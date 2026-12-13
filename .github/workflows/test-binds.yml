@@ -24,8 +24,12 @@ name: Test binds
 # a job in ci.yml runs on every PR that is not docs-only. Also on what the
 # forks build against without a line of their own changing (#4945): the
 # workspace's Cargo.lock, which both Windows jobs seed from, so a bump of
-# tokio, webrtc-util or turn reruns them; and tcp-turn-conn, the webrtc-ice
-# fork's path dependency.
+# tokio, webrtc-util or turn reruns them; tcp-turn-conn, the webrtc-ice
+# fork's path dependency; and the workspace's Cargo.toml, whose
+# [workspace.package] and [workspace.dependencies] give tcp-turn-conn its
+# edition and async-trait. A path filter is the whole workflow's, and every
+# version bump changes both root files, so each bump PR and bump push runs
+# both Windows jobs too (docs/testing.md, "How tests bind").
 on:
   pull_request:
     paths:
@@ -35,6 +39,7 @@ on:
       - 'crates/vendored/rtp/**'
       - 'crates/tcp-turn-conn/**'
       - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'scripts/test-binds-*'
       - 'scripts/vendored-webrtc-test.sh'
       - '.github/workflows/test-binds.yml'
@@ -47,6 +52,7 @@ on:
       - 'crates/vendored/rtp/**'
       - 'crates/tcp-turn-conn/**'
       - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'scripts/test-binds-*'
       - 'scripts/vendored-webrtc-test.sh'
       - '.github/workflows/test-binds.yml'

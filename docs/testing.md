@@ -555,9 +555,15 @@ lanes run under it:
   ([`scripts/vendored-webrtc-test.sh`](../scripts/vendored-webrtc-test.sh)), on a PR or a master
   push that changes the vendored `webrtc`, `webrtc-ice`, `webrtc-sctp` or `rtp`, the audit scripts
   or the workflow. Also on a change to `crates/tcp-turn-conn`, a path dependency of the
-  webrtc-ice fork, or to the workspace's `Cargo.lock` (#4945): both Windows jobs build from a
-  copy of it, so a bump of tokio, webrtc-util or turn moves them with no line of the forks
-  changing. Its `report-cases` job runs the report on eleven made-up event sets
+  webrtc-ice fork, to the workspace's `Cargo.lock` (#4945), or to the workspace's `Cargo.toml`.
+  Both Windows jobs build from a copy of the lock, so a bump of tokio, webrtc-util or turn moves
+  them with no line of the forks changing, and `tcp-turn-conn` takes its `edition` and
+  `async-trait` from the root manifest's `[workspace.package]` and `[workspace.dependencies]`.
+  **What the two root files cost:** every version bump changes both, so each bump PR and each
+  bump push runs both Windows jobs too, 2 to 3 minutes each. Their timing cells have run
+  steady, but a flake of theirs on a bump PR lands in the release's freeze window, since an open
+  bump PR holds every merge ([build-caches.md §2](build-caches.md#2-one-release-five-runs)).
+  The workflow's `report-cases` job runs the report on eleven made-up event sets
   ([`scripts/test-binds-audit-test.ps1`](../scripts/test-binds-audit-test.ps1)). One of them,
   `no-end`, is a log without the end canary, and the report must exit 2 on it. On Linux the
   same tests run in full, the one ignored on Windows too, as the `webrtc` entry of `ci.yml`'s
