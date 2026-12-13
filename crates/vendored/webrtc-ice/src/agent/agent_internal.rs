@@ -1698,8 +1698,11 @@ const READ_PAST_SAID: u32 = 64;
 ///   and it never ends the reader. Errors slower than that never wait,
 ///   however many come with no datagram between them.
 /// - The bound: a datagram queued behind N such errors is read at most
-///   N × 100 µs + 20 ms after the first of them is, plus one tick of the
-///   timer. After 40 ms with no error, the first 400 go at once.
+///   N × 100 µs + 20 ms after the first of them is, plus how late the last
+///   wait ends (one tick of a timer that keeps time), while each wait ends
+///   within 20 ms of its time; each wait that ends later adds what is past
+///   20 ms, plus the reads' own time. After 40 ms with no error, the first
+///   400 go at once.
 struct ReadPast {
     /// The candidate's conn is its own OS socket.
     reads_on: bool,

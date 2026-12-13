@@ -922,14 +922,26 @@ mod windows {
              past 500 ms"
         );
 
-        // A flood of 2,000 a second, at most 20 at once, is slower than the
-        // pace: one line, at the first error, and none that says the reader
-        // ended or waited.
+        // The property, not a count of the lines. A flood of 2,000 a second,
+        // at most 20 at once, is slower than the pace, and Windows 11 queued
+        // at most 191 port-unreachables at once, so here the reader never
+        // waits. Should a later image queue more than 400 while the runner
+        // stalls, the reader paces, as it should, and says so in one more
+        // line: so one line at the first error, naming 10054, and none that
+        // says the reader ended.
         let lines = warnings_naming(&at.to_string());
-        assert_eq!(lines.len(), 1, "one line, at the first error: {lines:?}");
+        let first: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("a receive reported an error about an earlier datagram"))
+            .collect();
+        assert_eq!(first.len(), 1, "one line at the first error: {lines:?}");
         assert!(
-            lines[0].contains("10054"),
+            first[0].contains("10054"),
             "the line names Windows' error: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("its reader ended")),
+            "a flood of port-unreachables must not end the reader: {lines:?}"
         );
         agent.close().await.unwrap();
     }
