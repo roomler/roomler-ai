@@ -1,0 +1,500 @@
+# The remote-desktop media path: what FR-135 built
+
+> **Scope.** The parts of the remote-desktop media path that [FR-135](fr/FR-135-one-rc-media-pipeline.md)
+> (#3293) built between 2026-11-02 and its close on 2026-12-13: what each one does, where it
+> lives, the PR and release that shipped it, the switch that sends it back, and its default.
+> Then what FR-135 measured, and what [FR-167](fr/FR-167-rc-media-pipeline-finished.md) (#4958)
+> finishes.
+>
+> This doc is the map. The detail stays where it was written:
+> [`remote-control.md`](remote-control.md) §5.1g, §5.1h and §11 for the agent's pumps and the
+> viewer, [`encoders.md`](encoders.md) for the cell table and the `gpu-cross` proof,
+> [`remote-config.md`](remote-config.md) §6 for the pushed switch, and [`testing.md`](testing.md)
+> for the L4 bench. The spec is the record of the decisions and the evidence.
+>
+> Anchors read at master `caad3c90e`. A `.rs` path with no directory is under `agents/roomlerd/src/`.
+
+---
+
+## 1. The path today, in one picture
+
+FR-135 did not replace the media path. It added the instruments, the plan a session reports,
+the capture's two new forms and the viewer's one worker and one rank, each **beside** the code
+it will replace and behind a switch, so that a before and an after can still be read on one
+build. The three pumps are all still there; one encode loop, one table that drives the open,
+and the deletes are FR-167's.
+
+```mermaid
+flowchart LR
+    subgraph host["Host: roomlerd, one session"]
+        direction TB
+        CAP["Capture: the platform's backend<br/>DXGI, WGC, GDI, scrap, ..."]
+        XAD["SYSTEM arm, AMD panel + NVIDIA<br/>copy_readback, cross_adapter (R17)"]
+        STG["Capture stage, a thread of its own<br/>capture_stage (R4b), on capture_wait (R4a)"]
+        PUMP["Pumps: FFmpeg DC, VP9 4:4:4 DC, RTP<br/>encode, heartbeat, summary (R0)"]
+        PLAN["rc:media-plan (R2)<br/>what the session got, and why"]
+        HELLO["Probe and hello<br/>the cell table beside it, shadow only (R9)"]
+    end
+    subgraph viewer["Viewer: a browser tab"]
+        direction TB
+        RANK["One codec rank and decodes() (R13)"]
+        PAGE["Page<br/>reads the plan, says why a page is black"]
+        WK["rc-dc-worker (R3)<br/>frame order, recovery (R1), freezes (N11), clock (N9)"]
+        PAINT["Paint"]
+    end
+    SRV[("Server<br/>remote_sessions, agent_logs")]
+
+    CAP --> STG
+    XAD --> STG
+    STG --> PUMP
+    HELLO -- "the hello, through the server" --> RANK
+    RANK -- "the cell it asks for" --> PUMP
+    PUMP -- "video DataChannel, P2P" --> WK
+    PUMP -- "RTP track, P2P" --> PAINT
+    WK --> PAINT
+    WK -- "its window" --> PAGE
+    PAGE -- "rc:decodestat, rc:viewer-hz" --> PUMP
+    PLAN -- "control DataChannel" --> PAGE
+    PUMP -- "rc:session.stats, heartbeats" --> SRV
+    PAGE -- "rc.l4 records" --> SRV
+```
+
+The server sees the session's summary and the heartbeat lines, never a frame: the plan and
+`rc:decodestat` ride the session's own control channel (`dc.send_text`, `media_plan.rs:487`),
+and the pixels ride the peer connection.
+
+**What was built, and how each part ships today.** An agent part rides the agent release named;
+a viewer part reaches a browser with the server image named, or at the promote after its merge.
+
+| Phase | What | PR | Release | Switch | Default |
+|---|---|---|---|---|---|
+| R0 | Each session names its cell and how long it moved; the viewer reports what its frames cost; the FFmpeg DC heartbeat carries the R0 fields; the two switch lists | #3543, #3546, #3549 | agent 0.4.205; server and viewer `hosted-20261107-2671b82` | `rc_media_legacy=stats` | on |
+| R0, N2 | A session's plan names the rate its encoder opened at, so an `rc.l4` record carries `target_fps` | #3554 | agent 0.4.206 | none | on |
+| R0, N9 | A decode worker reads the page's timestamps through one measured offset, and a relay hop inside that error counts as 0 | #3568, #3598 | viewer, `hosted-20261108-4297002`, `hosted-20261109-9192b6d` | `roomler-rc-clock-cal=0` | on |
+| N11 | A freeze is a paint gap that the host's own framing does not explain | #3877 | viewer, `hosted-20261114-a89adc2` | none | on |
+| R1 | A decode error recovers in place | #3294 | viewer, `hosted-20261102-b8c6d1b` | `roomler-rc-decode-recover=0` | on |
+| R2 | `rc:media-plan` and `rc:viewer-hz` | #3298 | agent 0.4.198; viewer `hosted-20261102-be06c70` | `rc_media_legacy=media_plan`, or `ROOMLERD_MEDIA_PLAN=0` | on; the grant cap is off |
+| SPC-46 | The SYSTEM-context arm reads its display's refresh rate | #3555 | agent 0.4.206 | none | on |
+| R3 | One data-channel worker for every codec | #3552 | viewer, `hosted-20261107-00d2a3d` | `roomler-rc-dc-worker=1` moves the channel into it | the move is off (D18) |
+| R9 | The hello's encoder fields derived from one cell table, held byte-identical | #3545 | agent 0.4.206 | none: derive only | on |
+| R4a | The DataChannel pumps wait in the capture | #4545 | agent 0.4.240 | `capture_wait` | off |
+| R4b | The FFmpeg DC pump captures on a stage of its own | #4782 | agent 0.4.246 | `capture_stage`, with `capture_wait` | off |
+| R17 PR 1 | The `gpu-cross` proof | #4824 | agent 0.4.244 | runs where `cross_adapter` or `copy_readback` is on | off |
+| R17 PR 2 | The SYSTEM arm reads back through the COPY queue | #4836 | agent 0.4.245 | `copy_readback` | off |
+| R17 PR 3 | The SYSTEM arm's frames land on NVENC's adapter | #4851 | agent 0.4.246 | `cross_adapter`, with `zero_copy` on | off |
+| R13 PR 1 | One codec rank over the device's cells, and one `decodes()` | #4901 | viewer, promoted 2026-12-09 | `roomler-rc-rank-legacy=1` brings the old rank back | on |
+
+FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
+
+---
+
+## 2. The switches: `rc_media_legacy` and `rc_media_canary`
+
+Every agent phase is a **media path**: a name, a new code path beside the old one, and a
+default. Two keys of the device's config move a session between the two, as lists of names
+(FR-135 §7.1, built by R0a, #3543).
+
+| Key | What a name in it does | Who can set it | Where it is read |
+|---|---|---|---|
+| `rc_media_legacy` | sends that path back to its OLD code, and every path that stands on it | the device (`roomler config set rc_media_legacy <names>`), or a push from the dashboard with `MANAGE_AGENTS` alone, which the device applies only if it opted in to remote config | at each session's open, so live from the next session with no restart |
+| `rc_media_canary` | turns that path's NEW code on before its default does | the device only: a push naming it is refused with a 403, `device_owned_switch` | the same |
+
+**The rules** (`media_paths.rs:13-17`, `resolve_with`, `media_paths.rs:350-422`):
+
+- **Legacy beats canary, which beats the built-in default.** A path legacy forces is refused to
+  the canary as `legacy` (`media_paths.rs:390-394`).
+- **Names match whole, by equality, never by prefix.** `none` names nothing. A name this build
+  does not know is ignored and logged once, so a newer phase's name reaches an older agent as
+  nothing (`parse`, `media_paths.rs:243-257`).
+- **An old path forces the paths that stand on it** (`needed_by`, `media_paths.rs:129-137`):
+  `capture_wait` in `rc_media_legacy` also sends back `capture_stage`, `encode_stage` and
+  `high_refresh`. A canary entry whose requirement is on the old path is refused as
+  `requires:<path>` (`media_paths.rs:403`).
+- **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
+  six paths built, and only `stats` and `media_plan` new by default (`:197`).
+- **The session says what the keys did**: its `rc:media-plan` lists `legacy` (named or implied)
+  and `refused` (`path:why`), so a reader sees it without the device's file.
+
+| Entry | Phase | New code | Default | Sends a session back to |
+|---|---|---|---|---|
+| `stats` | R0 | the session's window and summary | on | today's heartbeat, no window |
+| `media_plan` | R2 | `rc:media-plan` | on | no plan sent |
+| `capture_wait` | R4a | the capture waits; no pump sleeps on an empty | off | the DC pumps' own sleeps |
+| `capture_stage` | R4b | the capture on a stage of its own | off | the raw capturer on the pump's clock |
+| `copy_readback` | R17 | the COPY-queue readback on the SYSTEM arm | off | D3D11's `CopyResource` and `Map` |
+| `cross_adapter` | R17 | the route across adapters | off | GPU frames on the panel's adapter, which NVENC refuses, so the CPU path |
+
+The enum names eight more (`zero_copy_shared`, `dc_sink`, `sctp_rto`, `encode_stage`,
+`cell_table`, `rtp_sink`, `recording_door`, `high_refresh`, `media_paths.rs:37-76`): FR-167's
+phases. A canary entry for one of them is refused as `not_built`.
+
+**How a device gets them.**
+
+- **On the device**, both keys: `roomler config set rc_media_canary capture_wait,capture_stage`,
+  live from the next session, and `roomler config clear rc_media_canary` (`config_surface.rs:1796`,
+  `:1804`, in `crates/agent-core/src/`).
+- **By a push**, `rc_media_legacy` only: a spelling no device could read is a 400
+  (`check_media_path_list`, `crates/remote_control/src/models.rs:3469`), a body naming
+  `rc_media_canary` a 403 (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:100-103`),
+  and a device that has not opted in answers `not_opted_in` (`signaling.rs:7024-7034`). The whole
+  contract is [`remote-config.md` §6](remote-config.md#6-shape).
+- **The one read** is each session's open (`media_paths_with`, `remote_config.rs:332`, called at
+  `signaling.rs:5983`), so a session never changes path mid-flight. A supervised Mac's worker adds
+  the legacy entries the daemon hands it with the session to its own. `ROOMLERD_MEDIA_PLAN=0`
+  still reads as a `media_plan` entry (`media_plan.rs:78-81`).
+
+> ⚠️ **A canary is never pushed.** Turning a path's new code on stays the device's decision or a
+> release's, as FR-132 decided for `zero_copy`. On 2026-12-09 neo16 refused a pushed
+> `rc_media_legacy=cross_adapter` as `not_opted_in`: a device that has not opted in cannot be
+> sent back by a push either, and its real rollback is a forward release (FR-167's D20).
+
+**The viewer's switches** are stored per browser, in `localStorage`, and read when a session
+starts (`ui/src/composables/useRemoteControl.ts:4543-4600`):
+
+| Key | Phase | Set to | Does |
+|---|---|---|---|
+| `roomler-rc-decode-recover` | R1 | `0` | turns the in-place recovery off: an error waits for the watchdog |
+| `roomler-rc-dc-worker` | R3 | `1` | moves the video channel into the worker; off by default (`DC_WORKER_DEFAULT`, `:4568`) |
+| `roomler-rc-clock-cal` | R0, N9 | `0` | the worker reads the page's stamps raw again (`ui/src/workers/rc-clock-cal.ts:57`) |
+| `roomler-rc-rank-legacy` | R13 | `1` | the codec rank before R13, byte for byte (`:4592`) |
+
+---
+
+## 3. R0: the instruments
+
+R0 turned "what did this session run, and what did it cost" from log scraping into fields.
+Its RED was a bounded query that found nothing: 0 of 974 sessions carried a cell (2026-11-07).
+
+| Instrument | Made by | Lands in | Read it in |
+|---|---|---|---|
+| **The session summary and its cell**: `encoder` and `chroma`, the capture arm, the input path and its reason, moving and sparse seconds, frames encoded, kept alive and painted, freezes, the first frame | the pump's window, folded every 2 s (`session_telemetry.rs:251-276`, `MediaTally`, `VideoForm`); "moving" is 5 or more real frames a second (`media_window.rs:56`) | `video` on each `rc:session.stats` sample (`crates/remote_control/src/models.rs:6655`), checked and merged into `remote_sessions.video` (`crates/modules/remote/src/agent_socket.rs:87-91`, `crates/services/src/dao/remote_session.rs:146`) | [remote-control.md §11.13](remote-control.md#1113-what-a-session-did-and-each-window-of-it-fr-135-r0) |
+| **The viewer's half**: decode, paint, the hop into the worker, backlog, arrival, the key-frame gate's wait, the framing's gaps, freezes, painted frames, the decoder's form | each DC worker's window (`ui/src/workers/rc-media-window.ts`), which the page sends on `rc:decodestat` | the agent, which parses it as untrusted and keeps it in the heartbeat (`viewer_*`) and the summary | [§11.13.1](remote-control.md#11131-the-viewers-half-r0c) |
+| **`rc.l4`**: the L4 bench's input-to-paint record, joined to the session's form by 8 fields (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`, `render`, `decoder_hw`) | the page (`RcL4Join`, `ui/src/composables/rcBench.ts:384-401`; `benchJoin`, `ui/src/composables/useRemoteControl.ts:7852`) | `agent_logs`, through `/api/log/browser` (`ingest_browser`, `crates/modules/fleet/src/agent_log.rs:207`) | [testing.md, L4 in the real viewer](testing.md#l4-in-the-real-viewer) |
+| **Encode time** on the FFmpeg DC pump: `avg_encode_ms` per ~2 s window, beside N3, N7, N10 and N12, the IDR causes, the DC lock wait and `maxrate_bps` | `media_pump_ffmpeg_dc` (`peer.rs:10344`; the R0 block from `:10652`; the line `FFmpeg DC pump heartbeat (≈2s window)`, `:10699`) | `agent_logs` | FR-135 §13, 2026-11-08 and 2026-11-14 |
+| **Qualified freezes** (N11, #3877): a paint gap that is more than 200 ms longer than the host's own longest pause in framing between the two frames | `isFreeze`, `ui/src/workers/rc-freeze.ts:66`, fed from the frames' wire stamps (`ui/src/workers/rc-dc-worker.ts:1195`) | `freezes` in the viewer's window and the summary | [§11.13.1](remote-control.md#11131-the-viewers-half-r0c), FR-135 §3.5 |
+| **N9's clock**: the page measures each decode worker's clock against its own, once, as NTP does: it keeps the round trip with the lowest RTT and trusts none over 1 ms | `createClockCalibration`, `ui/src/workers/rc-clock-cal.ts:225`; a hop below zero by no more than the error counts as 0, and one further below is dropped (`calBandMs`, `:165`) | every worker-side age, arrival and `fwd_ms` (`HopStats`, `ui/src/workers/rc-hop-stats.ts:47`) | [§11.14.3](remote-control.md#11143-one-clock-for-the-page-and-its-worker-3566) |
+
+> ⚠️ **`freezes` changed meaning at #3877.** Before it, the worker counted every paint gap over
+> 200 ms, so the gap where motion stopped on the host counted too. A read across that build
+> compares two rules, not two rates.
+
+> ⚠️ **An `rc.l4` record carries no document agent id**: the target is the line's own
+> `agent_id` field, and a read must filter on it, since another viewer may bench another device
+> in the same minutes (FR-135 §13, 2026-11-09).
+
+**The ratchet.** R0b (#3546) also added `scripts/rc-media-ratchet.sh`: the env-knob reads in the
+agent's media path, the viewer's `roomler-rc-*` keys and the length of each of the three pumps
+may only fall. A count rises only in a PR that raises its line in
+`scripts/rc-media-ratchet.baseline` and names, on that line, the ledger row it adds to
+`docs/plans/rc-media-debt.tsv` and when that row retires.
+
+---
+
+## 4. R1: a decode error recovers in place
+
+Before R1 a decode error waited for the watchdog, which opened a new session: 9.1 to 11.5 s to
+the next paint. Since R1 the worker rebuilds its decoder, asks for a key frame and paints again,
+in the same session.
+
+- **The budget:** three attempts in 10 s (`DECODE_RECOVER_MAX_ATTEMPTS`,
+  `ui/src/workers/rc-decode-recovery.ts:49`); past it, the watchdog takes over
+  (`onFailure`, `:89`; `onDecoderFailure`, `ui/src/workers/rc-dc-worker.ts:828-830`).
+- **The record:** the worker posts `decode-recovered` with the time and the attempts
+  (`ui/src/workers/rc-dc-worker.ts:973`), and the page logs `decode recovered in <ms> ms`
+  (`ui/src/composables/useRemoteControl.ts:9308`).
+- **The switch:** `roomler-rc-decode-recover=0` (`ui/src/composables/useRemoteControl.ts:4543-4552`).
+
+**Where FR-148 moved its rule.** R1 also re-armed the key-frame gate when a gap reached the
+decoder on an ordered channel. FR-148 P4b-6 moved that rule into the viewer's frame order, which
+reads the frames across the two video channels (#4626: `createFrameOrder`,
+`ui/src/workers/rc-frame-order.ts:166`; `lost`, `:254-270`). Its step 6b restarts the decode
+path in place once a stall outlasts R1's budget, and tells a stalled decoder from a dead
+transport (#4644: `ui/src/composables/rcDecodeRestart.ts:52`, `:108`; `restartDecode`,
+`ui/src/workers/rc-dc-worker.ts:849`, which leaves R1's budget alone). Detail:
+[remote-control.md §11.11](remote-control.md#1111-a-decode-error-recovers-in-place-fr-135-r1),
+[§11.20.1](remote-control.md#11201-the-viewers-half-an-assembler-per-channel-and-the-frame-order-fr-148-p4b-6-step-6a)
+and
+[§11.20.2](remote-control.md#11202-a-decode-stall-restarts-the-decode-path-in-place-fr-148-p4b-6-step-6b).
+
+---
+
+## 5. R2: `rc:media-plan`, what a session got and why
+
+Before R2 a page could be black with no word on it: 0 of 3 sessions named a reason. The plan is
+one message the agent sends on the session's control channel, again at each change, its
+`epoch` rising so the viewer keeps the newest (`Plan`, `media_plan.rs:143-180`; sent from
+`start`, `:456`, which the session opens at `peer.rs:1706`). The server never sees it.
+
+| Field | Says |
+|---|---|
+| `transport`, `codec`, `chroma`, `cell` | what the session negotiated; `cell` in `encoder_cells_deny`'s spelling, `name:chroma` |
+| `input` | `gpu` or `cpu`, and why not GPU, in the heartbeat's words (`adapter_mismatch`, `unproven`, …) |
+| `fps` | what the stream runs at, and an ask that was refused with its reason (`refresh`, `denied`, …: `encode/frame_rate.rs:82`) |
+| `capture` | the capture arm as it names itself, and its frames' form |
+| `ladder` | each fallback the session took: `from`, `to`, `why`, when, and `kind: "capture"` for a capture step (`Step`, `media_plan.rs:85`) |
+| `stopped` | why there is no video: `no_encoder`, `encoder_fault` or `no_capture`, with the backend's own words |
+| `legacy`, `refused` | what the two switch lists did (§2) |
+| `gpu_cross` | the R17 proof's state in this session (§9) |
+
+The viewer parses it as untrusted (`parseMediaPlan`, `ui/src/composables/mediaPlan.ts:48`),
+words a black page from it ("This device could not open a video encoder. It tried …";
+`describeMediaStop`, `:148`; `noPictureWords`, `:201`; the overlay,
+`ui/src/views/remote/RemoteControl.vue:1433`, `:5121`), and puts the ladder on the stats pill
+(`mediaLadderLabel`, `mediaPlan.ts:246`; `RemoteControl.vue:274`).
+
+`rc:viewer-hz` carries the viewer's refresh rate to the agent (`viewerHzWireMessage`,
+`mediaPlan.ts:253`; `peer.rs:11482`). The **grant cap**, under which the grant reads that
+refresh, is built and off: `ROOMLERD_VIEWER_HZ_CAP` (`viewer_hz_cap_enabled`,
+`encode/frame_rate.rs:64-65`). Off, the refresh is only stored and logged. Its pair is owed once
+it is on.
+
+Detail: [remote-control.md §5.1h](remote-control.md#51h-a-session-says-what-it-got-fr-135-r2).
+
+---
+
+## 6. R3: one data-channel worker
+
+`ui/src/workers/rc-dc-worker.ts` replaced `rc-vp9-444-worker.ts` and its copy for HEVC,
+`rc-hevc-worker.ts`: one worker for every codec over the data channel, VP9, AV1, H.264 and HEVC.
+It reassembles the frames, orders them, decodes, paints, recovers and keeps the viewer's window.
+The data channel itself stays on the page by default, which relays each message to the worker.
+
+- **The move**: with `roomler-rc-dc-worker=1` the page transfers the video channel into the
+  worker (`moveVideoChannelToWorker`, `ui/src/workers/rc-video-channel.ts:126`;
+  `attachVideoChannel`, `rc-dc-worker.ts:729`), and the main thread is out of the path. A browser
+  that cannot transfer a channel throws `DataCloneError` and keeps the relay. A move the worker
+  does not take in time reconnects at once, and that page relays for the rest of its sessions.
+- **Why it is off (S11, D18).** On a fast viewer with a quiet page the move gained nothing
+  outside run-to-run spread (§11). The operator chose on 2026-11-08 to keep it off, and in the
+  code, until R13's per-browser reads; R15 deletes it if no browser class gains.
+
+Detail: [remote-control.md §11.14](remote-control.md#1114-one-data-channel-worker-fr-135-r3) and
+[§11.14.1](remote-control.md#11141-the-channel-in-the-worker-roomler-rc-dc-worker); the harness,
+[testing.md](testing.md#the-data-channel-worker-harness-fr-135-r3).
+
+---
+
+## 7. R9: the hello, derived from one cell table
+
+`encode/cell_table.rs` holds one row per cell the agent can advertise (`CellSpec`, `CELLS`,
+`:223`, `:313`), and a pure derive turns the table and a host's probe findings into the hello's
+probed fields (`derive`, `:983`). **It drives nothing yet**: the hello is still assembled as
+before, and a log-only shadow compares the two once per process (`shadow`, `:1287`, called in the
+probe child, `encode/caps.rs:4428`).
+
+The gate is its proof: the hellos of 17 host classes, written from fleet records or modelled,
+held byte for byte against the derive
+(`the_table_derives_every_recorded_hello_byte_for_byte`, `encode/cell_table/tests.rs:135`;
+`agents/roomlerd/tests/fixtures/cell-table.hellos.json`). Making probe, hello, pick and open read
+the table is R10, FR-167's. Detail:
+[encoders.md, the cell table](encoders.md#the-cell-table-the-hellos-encoder-fields-from-one-table-fr-135-r9).
+
+---
+
+## 8. R4a and R4b: the capture waits, then runs on a stage
+
+The DataChannel pumps were serial: ask for a frame, wait, encode, wait, so a frame cost capture
+plus encode, and an empty capture slept on the runtime.
+
+| | R4a, `capture_wait` (#4545) | R4b, `capture_stage` (#4782) |
+|---|---|---|
+| Pumps | the FFmpeg DC and the VP9 4:4:4 DC pumps | the FFmpeg DC pump |
+| What changes | the pump opens its capture paced, so an empty comes back after a bounded wait inside the capture; where the pump slept on an empty it rests (`EmptyGuard::rest`), and it lets go of its capture before it reopens one (`dc_capture_wait`, `capture/pace.rs:72`; `EmptyGuard`, `:411`) | the capture runs on a thread of its own at one cadence and hands the newest frame over a one-frame slot, with the motion of every frame it replaced, so a frame costs the longer of capture and encode, not their sum (`dc_capture_stage`, `capture/stage.rs:91-92`; `FrameCadence`, `LatestSlot`, `StagedCapture`) |
+| Stands on | nothing | `capture_wait`: a canary naming the stage without it is refused as `requires:capture_wait` |
+| Never applies to | a Mac, and a session on GPU frames that do not land on the encoder's adapter: the pump keeps its sleeps and logs why (`dc_held_back`, `pace.rs:314`) | the same, and a capture that is unavailable at its open |
+| In the heartbeat | `capture_wait=` (`peer.rs:5572`, `:10693`) | `capture_stage=` (`peer.rs:10698`) |
+| Turn it on | `rc_media_canary=capture_wait` | `rc_media_canary=capture_wait,capture_stage` |
+
+A lost capture is reopened on the stage, the old one dropped first; a reopen onto another backend
+is one ladder step, and a reopen that finds no capture stops the stage with its reason
+(`stopped: no_capture` in the plan). The pump branches on the stage beside its old code
+(`peer.rs:7014-7035`).
+
+> ⚠️ **On the lab's VP9 pump R4a bought nothing measurable** (2026-11-28, 0.4.240): no L4 move
+> beyond spread, about one ask in eight fewer, no CPU saving. Its carrier cell, the FFmpeg DC
+> pump on a CPU-form host, is still unread, and so is R4b's GREEN. Both stay off until they read.
+
+Detail: [remote-control.md §5.1g, R4a](remote-control.md#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)
+and [R4b](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b).
+
+---
+
+## 9. R17: SYSTEM on an AMD panel + NVIDIA
+
+On a host whose panel is driven by one adapter while NVENC sits on another (neo16: a Radeon 610M
+drives the panel, an RTX 5090 encodes), a SYSTEM session's GPU frames are on the panel's
+adapter. NVENC refuses them there (`input_reason=adapter_mismatch`), and the session runs the
+CPU path: D3D11's copy and `Map` on the panel's adapter, under a 3D engine the desktop keeps
+busy. The operator chose a cross-adapter copy (D5 = B, 2026-12-02) on spike S2b's measurements.
+
+| Form | Switch | What it does | Where it falls back |
+|---|---|---|---|
+| **`copy_readback`** (PR 2) | `copy_readback` | the SYSTEM arm reads its CPU frames back through the panel adapter's D3D12 COPY queue, off its 3D engine; the CPU waits at most 100 ms for the copy's fence, then releases the frame, and the rows go into a small pool (`Form`, `Gate`, `system_context/copy_readback.rs:101`, `:137`) | `Map` (`:112`): before the verdict, for 60 s after a refused step, and always for a scaled box, an FP16 desktop, GPU frames, scrap, GDI, WGC and the RTP pump |
+| **`cross_adapter`** (PR 3) | `cross_adapter`, with `zero_copy` on | each BGRA8 frame of an output that is not rotated crosses to NVENC's adapter through a buffer in a heap both adapters open, by both COPY queues, into a landing texture on NVENC's D3D11 device; the encoder takes it as a GPU frame, and the landed frame enters R4b's stage. The arm reads `dxgi-direct-cross` (`arm_name`, `system_context/dxgi_direct.rs:1412-1416`) | today's path, `dxgi-direct-gpu` with `adapter_mismatch`, and the CPU path. It claims only a host in the class: the panel's adapter has no GPU-input cell and NVENC's adapter is another (`class`, `system_context/cross_adapter.rs:122`) |
+
+**The proof, `gpu-cross` (PR 1).** Neither form runs on a host until a child process has proven
+it on one real frame from that host's duplication, compared byte for byte with D3D11's copy of the
+same frame (`prove`, `system_context/gpu_cross.rs:160`). The verdict is cached in `gpu-cross.json`
+under a key of stable ids, never a LUID: both adapters' PCI ids and driver versions, the build,
+and the OS build with its update revision (`CrossKey`, `encode/gpu_cross.rs:222`). The child runs
+in the SYSTEM worker at the first consented session that asks for it after the key changes, on a
+thread the session never waits for, and only where `cross_adapter` or `copy_readback` is on and no
+`rc_media_legacy` entry names either (D19 = C; `wanted`, `encode/gpu_cross/trigger.rs:50`).
+
+```mermaid
+stateDiagram-v2
+    [*] --> Waiting: a consented session with cross_adapter or copy_readback on
+    Waiting --> Waiting: not on Default, the pair not read yet, another child running
+    Waiting --> NoPair: no pair after the last key read, no child, no count
+    Waiting --> Cached: a verdict holds for the key of this boot
+    Waiting --> Running: no verdict under this key
+    Running --> Proven: ran to its end, the forms matched the D3D11 copy byte for byte
+    Running --> Refused: a form failed, or a fault or a timeout at a named step
+    Running --> CouldNotTry: no bind, no duplication, no frame, or a frame of one colour
+    Running --> Killed: killed by a security product or the OOM killer
+    Running --> Stopped: the session ended first, nothing cached or counted
+    Proven --> Cached: written under the key
+    Refused --> Cached: written under the key
+    CouldNotTry --> Cached: the third under one key
+    Killed --> Cached: the third under one key, as refused killed
+    Cached --> Waiting: a new key, from a driver, the build or the OS
+    NoPair --> [*]
+    Stopped --> [*]
+```
+
+| `gpu_cross` in the plan | Means | The session |
+|---|---|---|
+| `waiting:desktop:…`, `waiting:pair:…`, `waiting:child:…` | the input desktop is not `Default`; the key does not read yet; another session's child runs | stays on today's path; a wait is not a try |
+| `running` | the child is proving | starts on today's path |
+| `proven`, `cached:proven` | the forms matched | moves once the verdict is written: `copy_readback` from the next frame, `cross_adapter` with one encoder reopen and one key frame |
+| `refused:<form>:<why>`, `cached:refused:…` | a form failed at a named step, or a fault or a timeout cost it; `gpu-cross-smoke --fault <step>` plants one (`app.rs:439-449`) | stays on today's path; a fault costs that form, never the daemon |
+| `could_not_try:<step>:<why>`, `cached:could_not_try:…` | no frame that can tell a copy (a uniform frame proves nothing), no duplication, no bind; `could_not_try:pair:…` when the worker found no pair and ran no child | stays; counted under the key, and the third is cached (`cached_state`, `encode/gpu_cross.rs:776`), except the pair's, which counts nothing |
+| `killed` | the child died another way | stays; counted, and the third death caches `refused: killed` |
+| `stopped` | the session ended while its child ran | nothing cached, nothing counted |
+
+Each move between forms is a `ladder` step with `kind: "capture"`, at most four a session.
+
+> ⚠️ **On neo16 the route has not proven in a session yet.** On 0.4.244 the child proved every
+> form in one run of 962 ms (2026-12-04). On 0.4.246 all three tries read a uniform frame and
+> cached `could_not_try` (2026-12-09). One candidate: the child takes the duplication's first frame
+> and reads no `LastPresentTime`. #4921 is the bug and #4923 its fix, queued for 0.4.248, where
+> R17's session reads are owed.
+
+Detail: [encoders.md, the `gpu-cross` phase](encoders.md#the-gpu-cross-phase-one-frame-across-two-adapters-fr-135-r17)
+(the child's steps, the key, what a run leaves, when it runs);
+[remote-control.md, the proof](remote-control.md#the-cross-adapter-proof-fr-135-r17),
+[the COPY-queue readback](remote-control.md#the-system-arms-readback-through-the-copy-queue-fr-135-r17)
+and [the route across adapters](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)
+(what a session says in each state).
+
+---
+
+## 10. R13: one codec rank, and one `decodes()`
+
+The viewer's picker and its connect each had their own idea of what the browser decodes. R13's
+RED was a truth table, 10 rows by 7 answer sets: 19 of 70 cells disagreed, in 9 of the 10 rows,
+from six causes (FR-135 §13, 2026-12-06).
+
+- **One table of the browser's own answers**, asked once a page (`probeDecodes`,
+  `ui/src/composables/videoCells.ts:645`), and one `decodes(table, codec, chroma)` that the picker
+  and connect share (`:680`). The profile asked comes from the codec and chroma, and comes back in
+  the answer.
+- **One rank over the device's cells** (`rankRows`, `:916`; `pickRow`, `:1026`): the picker's
+  verdicts and connect's pick come from the same rows, so the picker, the request's chroma and the
+  decoder's profile cannot disagree. `rc.connect` v3 records the rank, the pick and which path
+  painted (`painted_by`).
+- **The switch** `roomler-rc-rank-legacy=1` brings back the rank before R13, byte for byte
+  (`useRemoteControl.ts:4592`). The truth table runs both ranks
+  (`ui/src/__tests__/composables/useRemoteControl.rankTruthTable.spec.ts`): all 70 cells agree
+  with the switch unset, and exactly the 19 disagree with it set.
+
+R13's second PR (#4943, a green draft) deletes the old rank, its switch, the RTP transform worker
+and `roomler-rc-render-path`. It merges under FR-167, behind three gates: a field session per
+browser class with the switch unset, the transform's share of painted attempts (`painted_by`) at
+zero for 7 days, and R13's before and after in FR-135 §14. Detail:
+[remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13).
+
+---
+
+## 11. What it measured
+
+FR-135 §14 holds each phase's before and after, read on one host, build, load and method, with
+the change in absolute and relative terms. At the close four pairs are measured:
+
+| Phase | Metric | Before | After | Change |
+|---|---|---|---|---|
+| R0 | DC sessions whose row names its cell | 0 of 974 | at least 684 of 693 (98.7 %) | +98.7 points |
+| R0 | its cost: encode p90 on one office desktop on `hevc_qsv` | 7.79 ms | 7.76 ms | −0.4 %, inside spread |
+| R1 | a forced decode error to the next paint, Chromium p50 | 10,217 ms | 188 ms | −98.2 % |
+| R2 | sessions whose black page says why | 0 of 3 | 5 of 5 | +100 points |
+| R3 | S11: a frame's arrival at the worker, max p95 | 36.6 ms | 34.1 ms | inside a 15.8 ms spread: no gain |
+
+R9 has no pair by design. R1's tails stay over 500 ms in 4 of 22 Chromium rounds, so its
+criterion moved partly met.
+
+> ⚠️ **S2b's figures are a bench outside the daemon, not a gain.** The COPY-queue readback at
+> 2.59 ms p50 against D3D11's 5.81, and the route handing NVENC a texture 5.55 ms after the acquire
+> at 119.9 frames a second, were measured by a standalone program on neo16 (#4784). R17's own pairs
+> are read in sessions, on agent 0.4.248.
+
+Every pair, its host, window and evidence, and the rows still owed:
+[FR-135 §14](fr/FR-135-one-rc-media-pipeline.md#14-results-the-measured-gain).
+
+---
+
+## 12. What is next
+
+FR-135 closed on 2026-12-13 on what it built. [FR-167](fr/FR-167-rc-media-pipeline-finished.md)
+(#4958) carries the rest, on FR-135's design (§6, §7) unchanged:
+
+- **The owed reads, first**, on agent 0.4.248 in a sitting the operator names: R4b's pair, and R17
+  at 120 on neo16 under SYSTEM over a direct path (the route, the COPY-queue readback, the proof's
+  states and the pushed switch). Two fixes they need are queued for 0.4.248: #4923 (#4921, the
+  uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
+  refuses 120). Their numbers go into FR-135 §14's rows.
+- **The phases FR-135 did not build**: R5 (two D3D11 devices), R7 (`DcSink`), R14 (if S5's RED
+  reads), R8 (one encode loop), R10 (readers flip to the cell table), R11 and R11b (the RTP sink
+  and one encoder door), R12 (120 and 144), R13's second PR, R15 (the deletions), R16 (the docs).
+- **The flips and deletes** of the six paths in §2, each on FR-135 §7.1's delete gate, and then
+  both switch lists, empty and removed.
+- **25 criteria**, moved from FR-135's §9 as open boxes. FR-167's AC18 extends this doc to the end
+  state.
+
+---
+
+## 13. Code map
+
+Names, not line numbers: search the file for the name. CI checks that each one is still in its
+file (`scripts/code-map-audit.sh`).
+
+| File | Owns |
+|---|---|
+| `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with`, `MediaPaths`, `Refusal` |
+| `agents/roomlerd/src/remote_config.rs` | the keys' live read at a session's open: `RemoteConfigServices`, `media_paths_with`, `adopt_local` |
+| `crates/agent-core/src/config_surface.rs` | the local keys and their shape check: `validate_media_path_list` |
+| `crates/remote_control/src/models.rs` | the pushed key and its shape: `DesiredConfig`, `check_media_path_list`; the summary, `SessionVideo` |
+| `crates/modules/fleet/src/remote_config.rs` | the push's door, and the switches a push may not name: `DeviceSwitch` |
+| `agents/roomlerd/src/session_telemetry.rs` | the session's summary and its cell: `MediaTally`, `VideoForm`, `note_media_fold` |
+| `crates/services/src/dao/remote_session.rs` | the summary, merged into the session's row: `merge_live_stats` |
+| `ui/src/composables/rcBench.ts` | the L4 record and its join: `RC_L4_LOG_TARGET`, `RcL4Join`, `buildL4Upload` |
+| `ui/src/workers/rc-freeze.ts` | the qualified freeze: `FREEZE_GAP_MS`, `isFreeze`, `createFreezeCounter` |
+| `ui/src/workers/rc-clock-cal.ts` | the page/worker clock: `CLOCK_CAL_STORAGE_KEY`, `createClockCalibration`, `calBandMs`, `fwdSampleMs` |
+| `ui/src/workers/rc-decode-recovery.ts` | R1's budget: `DECODE_RECOVER_MAX_ATTEMPTS`, `createDecodeRecovery` |
+| `ui/src/workers/rc-frame-order.ts` | FR-148's frame order, which holds R1's gap rule: `createFrameOrder` |
+| `ui/src/composables/rcDecodeRestart.ts` | the restart in place: `classifyStall`, `DECODE_RESTART_WAITS_MS`, `createDecodeRestartLadder` |
+| `agents/roomlerd/src/media_plan.rs` | `rc:media-plan`: `Plan`, `Step`, `Stopped`, `start`, `gpu_cross` |
+| `ui/src/composables/mediaPlan.ts` | the viewer's reading of the plan: `RcMediaPlan`, `parseMediaPlan`, `noPictureWords`, `mediaLadderLabel`, `viewerHzWireMessage` |
+| `ui/src/workers/rc-dc-worker.ts` | the one data-channel worker: `attachVideoChannel`, `onDecoderFailure`, `restartDecode`, `orderFrame` |
+| `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
+| `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
+| `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow` |
+| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard` |
+| `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture` |
+| `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |
+| `agents/roomlerd/src/system_context/gpu_cross.rs` | the `gpu-cross` child: `prove`, `key_now`, `at_session_start` |
+| `agents/roomlerd/src/encode/gpu_cross.rs` | its key and verdicts: `CrossKey`, `cached_state` |
+| `agents/roomlerd/src/encode/gpu_cross/trigger.rs` | when the child runs: `wanted` |
+| `agents/roomlerd/src/system_context/copy_readback.rs` | the COPY-queue readback: `Form`, `Gate` |
+| `agents/roomlerd/src/system_context/cross_adapter.rs` | the route's class: `class` |
+| `agents/roomlerd/src/system_context/dxgi_direct.rs` | the arm's name, `dxgi-direct-cross` among them: `arm_name` |
+| `ui/src/composables/videoCells.ts` | R13: `probeDecodes`, `decodes`, `rankRows`, `pickRow` |
