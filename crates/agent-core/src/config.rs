@@ -3419,13 +3419,14 @@ mod derived_port_tests {
     }
 }
 
-pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 99] {
+pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 100] {
     [
         ("SHARED_ENCODER", cfg.shared_encoder),
         ("AREA_MIN_BITRATE", cfg.area_min_bitrate),
         ("MEASURED_CEILING", cfg.measured_ceiling),
         ("ENCODER_INPLACE_RATE", cfg.encoder_inplace_rate),
         ("ICE_RELAY_TCP", cfg.ice_relay_tcp),
+        ("ICE_HOST_IPV6", cfg.ice_host_ipv6),
         ("RATE_SLOW_START", cfg.rate_slow_start),
         ("MEDIA_THREAD", cfg.media_thread),
         ("PUMP_STALL_WATCH", cfg.pump_stall_watch),

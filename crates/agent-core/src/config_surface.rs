@@ -747,6 +747,14 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-138: keep a live remote-control session through the loss of the control socket (a server roll, a path that drops) instead of closing it with the socket, until the server answers its claim on the next connection, for the window the server announces at most (capped at 120 s). Default ON (FR-138 P4-1): only off, false, no or 0 turns it off, and a cleared, empty or unknown value is on. On, it keeps nothing and changes nothing unless the server announced a window, so the server's resume scope decides. To turn it off on one device: set it to off. A stop, an update, sleep, rc:goodbye, a key rotation or a refused token still close every session, and kept sessions count against rc_max_sessions. Device-only: never pushable through remote config. Env: ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH. Restart required.",
     },
     KeyMeta {
+        key: "ice_host_ipv6",
+        group: Group::NetworkCarriers,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "#4947: host candidates on this device's IPv6 addresses, for its remote-desktop sessions and its tunnel peers alike. Default ON (empty): ICE gathers one on each IPv6 address the device holds, on Windows as on Linux and macOS (never on a link-local or loopback address, and a session keeps the overlay's own address out unless rc_overlay lets it ride the mesh), and ranks one on a Teredo (2001::/32) or 6to4 (2002::/16) address below every server-reflexive candidate. Only off, false, no or 0 turns it off: the device then gathers no host candidate on an IPv6 address, as Windows did before #4947, and its IPv4 candidates stay as they were. Turn it off on a device whose network drops IPv6 UDP at its edge (a session connects later while its IPv6 pairs fail), whose VPN carries IPv4 only and leaves native IPv6 up (a pair on that address would go around the VPN), or whose IPv6 path drops full-size packets (a tunnel's bulk data stalls on a pair that answers its checks). It does not touch a server-reflexive candidate on IPv6, which a STUN server reached over IPv6 can still give, nor the viewer's own candidates. Env: ROOMLERD_ICE_HOST_IPV6, which a Windows service and a supervised Mac hand on to their worker. This device only: never pushable. Restart required.",
+    },
+    KeyMeta {
         key: "control_ws_handover",
         group: Group::NetworkCarriers,
         tier: Tier::Advanced,
@@ -2215,6 +2223,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "measured_ceiling" => cfg.measured_ceiling.map(fmt_bool),
         "encoder_inplace_rate" => cfg.encoder_inplace_rate.map(fmt_bool),
         "ice_relay_tcp" => cfg.ice_relay_tcp.map(fmt_bool),
+        "ice_host_ipv6" => cfg.ice_host_ipv6.map(fmt_bool),
         "rc_carrier_rank" => cfg.rc_carrier_rank.clone(),
         "path_model" => cfg.path_model.clone(),
         "inflight_budget" => cfg.inflight_budget.clone(),
@@ -2812,6 +2821,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "measured_ceiling" => cfg.measured_ceiling = parse_tribool(value)?,
         "encoder_inplace_rate" => cfg.encoder_inplace_rate = parse_tribool(value)?,
         "ice_relay_tcp" => cfg.ice_relay_tcp = parse_tribool(value)?,
+        "ice_host_ipv6" => cfg.ice_host_ipv6 = parse_tribool(value)?,
         "rc_carrier_rank" => cfg.rc_carrier_rank = parse_declared(key, value, Some("0"))?,
         // `shadow` is stored, not cleared: a device taken back to it stays
         // there when the default changes (D28).

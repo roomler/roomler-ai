@@ -55,15 +55,15 @@ impl Drop for RealTurnSettled {
 /// ends, so an agent-side-only change reorders the browser's choice too.
 const OVERLAY_HOST_TYPE_PREFERENCE: u32 = 90;
 
-/// Returns a `priority` override for a host candidate on `ip`, or 0 (meaning
-/// "no override — compute the RFC 8445 value") for non-overlay interfaces.
-/// Escape hatch: `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` restores upstream
-/// behaviour for every interface.
+/// Returns a `priority` override for a host candidate on `ip`, or 0 (meaning "no override:
+/// compute the RFC 8445 value"). The overlay's addresses get one and, since #4947, so does an
+/// IPv6 transition tunnel's ([`is_ipv6_transition_tunnel`]). Escape hatch:
+/// `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` restores upstream behaviour for every interface.
 pub(crate) fn overlay_host_priority_override(ip: &std::net::IpAddr, component: u16) -> u32 {
     if std::env::var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE").as_deref() == Ok("0") {
         return 0;
     }
-    if !is_roomler_overlay_ip(ip) {
+    if !is_roomler_overlay_ip(ip) && !is_ipv6_transition_tunnel(ip) {
         return 0;
     }
     (1 << 24) * OVERLAY_HOST_TYPE_PREFERENCE + (1 << 8) * 65535 + (256 - u32::from(component))
@@ -1174,6 +1174,26 @@ impl Agent {
         }
 
         wg.wait().await;
+    }
+}
+
+/// Roomler patch (#4947): an address of an IPv6 transition tunnel, Teredo
+/// (`2001::/32`) or 6to4 (`2002::/16`). Either carries IPv6 inside IPv4 through
+/// a relay the operator does not run, so a host candidate on one ranks in the
+/// overlay's tier ([`overlay_host_priority_override`]): below every
+/// server-reflexive candidate and above every relay one, where a working IPv4
+/// pair to the same peer wins. Not dropped: RFC 8421 orders a candidate on an
+/// interface known to be unreliable, as it says a tunnel service can be (§1),
+/// at the end of the checklist rather than leaving it out (§3, §5), and RFC
+/// 6724 §2.1's precedence (Teredo 5, 6to4 30, IPv4 35) and libwebrtc's own
+/// (Teredo 10, 6to4 20, IPv4 30) rank both below IPv4.
+pub(crate) fn is_ipv6_transition_tunnel(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(_) => false,
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] == 0x2001 && s[1] == 0) || s[0] == 0x2002
+        }
     }
 }
 

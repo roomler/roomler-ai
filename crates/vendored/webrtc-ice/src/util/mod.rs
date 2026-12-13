@@ -114,16 +114,16 @@ pub async fn local_interfaces(
 
 /// Roomler patch (#4947): does `vnet`'s interface list hold each IPv6 address
 /// with the two bytes of every 16-bit group swapped? The OS's list on Windows
-/// does. webrtc-util 0.10.0 builds each IPv6 address there from `in6_addr`
-/// read as eight words in the host's byte order
-/// (`(*in6_addr.sin6_addr.u.Word()).into()`, `src/ifaces/ffi/windows/mod.rs:267`),
-/// and Windows is little-endian: `::1` is listed as `::100`, `fe80::…` as
-/// `80fe::…`, the overlay's `fd72:6f6f:6d6c::…` as `72fd:6f6f:6c6d::…`. No
-/// such address is the host's, so every IPv6 bind failed with 10049
-/// (WSAEADDRNOTAVAIL) and a Windows agent gathered no IPv6 host candidate,
-/// while the loopback rule and the address filters judged an address the
-/// host does not hold. A vnet's list holds its addresses as they were given,
-/// and Linux and macOS read `getifaddrs`, byte for byte.
+/// does: webrtc-util 0.10.0 reads each `in6_addr` there as eight words in the
+/// host's byte order (`(*in6_addr.sin6_addr.u.Word()).into()`, its
+/// `src/ifaces/ffi/windows/mod.rs:267`), and Windows is little-endian: `::1` is
+/// listed as `::100`, the overlay's `fd72:6f6f:6d6c::…` as `72fd:6f6f:6c6d::…`.
+/// No such address is the host's, so every IPv6 bind failed with 10049
+/// (WSAEADDRNOTAVAIL), while the loopback rule and the address filters judged
+/// an address the host does not hold. A vnet's list holds its addresses as they
+/// were given, and Linux and macOS read `getifaddrs`, byte for byte. A
+/// `Net::Ifs` built by hand is read as the OS's list, so on Windows it has to
+/// hold each IPv6 address as webrtc-util lists it there: swapped.
 pub(crate) fn lists_groups_reversed(vnet: &Net) -> bool {
     cfg!(all(windows, target_endian = "little")) && !vnet.is_virtual()
 }
@@ -140,10 +140,10 @@ pub(crate) fn host_order(ip: IpAddr, groups_reversed: bool) -> IpAddr {
     }
 }
 
-/// Roomler patch (#4947): a link-local IPv6 address (`fe80::/10`) gets no host
-/// candidate, on any OS. The list drops its scope, so it would be bound with
-/// none, which Linux refuses (EINVAL); RFC 8445 §5.1.1.1 leaves it out next
-/// to a privacy address, and browsers do not offer one.
+/// Roomler patch (#4947): a link-local IPv6 address (`fe80::/10`) gets no host candidate, on any
+/// OS: the list drops its scope, so it would be bound with none (Linux refuses: EINVAL), and
+/// browsers offer none. RFC 8445 §5.1.1.1 leaves it out beside a privacy address; that rule's other
+/// half, a trackable address left out beside a temporary one, is not done: the list has no flags.
 fn is_ipv6_link_local(ip: &IpAddr) -> bool {
     matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80)
 }

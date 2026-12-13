@@ -869,13 +869,16 @@ impl RcOverlay {
         &self,
         ipv6_hosts: bool,
     ) -> Option<webrtc::ice::agent::agent_config::IpFilterFn> {
-        // RED stub (the cells come first): master's filter, the switch ignored.
-        let _ = ipv6_hosts;
-        if self.allow {
+        if self.allow && ipv6_hosts {
             return None;
         }
-        let keep = self.clone();
-        Some(Box::new(move |ip| keep.keeps_local(ip)))
+        let off_the_mesh = (!self.allow).then(|| self.clone());
+        Some(Box::new(move |ip| {
+            tunnel_core::transport::webrtc_dc::keeps_host_ip(ipv6_hosts, ip)
+                && off_the_mesh
+                    .as_ref()
+                    .is_none_or(|session| session.keeps_local(ip))
+        }))
     }
 
     /// [`Self::describe`], and a note when the session offers no host

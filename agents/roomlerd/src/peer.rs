@@ -495,11 +495,11 @@ impl AgentPeer {
         // #1882 — unless the device lets remote desktop use the overlay, keep
         // its ADDRESSES out of the host candidates too, whatever the interface
         // is called: the overlay's blocks as they stand when ICE asks (#3359)
-        // and the derived-v6 ULA, never the whole CGNAT `/10`. Remote
-        // candidates and ICE servers get the same rule below and in `add_remote_candidate`.
-        if !rc_overlay.allow {
-            let keep = rc_overlay.clone();
-            setting.set_ip_filter(Box::new(move |ip| keep.keeps_local(ip)));
+        // and the derived-v6 ULA, never the whole CGNAT `/10`. Remote candidates and ICE servers
+        // get the same rule below and in `add_remote_candidate`. #4947: and, while the device's
+        // `ice_host_ipv6` is off, no IPv6 address at all (`RcOverlay::local_ip_filter`).
+        if let Some(filter) = rc_overlay.local_ip_filter() {
+            setting.set_ip_filter(filter);
         }
         // FR-148 P4 — the carrier rank, when its switch is on (`rc_overlay`).
         rc_overlay.rank_ice(&mut setting);
@@ -520,7 +520,7 @@ impl AgentPeer {
             srtp_replay_window = transport.replay_window,
             dtls_gcm_only = transport.gcm_only,
             "rc ICE: overlay {}",
-            rc_overlay.describe()
+            rc_overlay.describe_hosts()
         );
         let api = APIBuilder::new()
             .with_media_engine(engine)

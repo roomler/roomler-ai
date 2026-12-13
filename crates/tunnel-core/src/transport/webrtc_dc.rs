@@ -140,6 +140,12 @@ impl TunnelPeer {
         // Windows — the same unreliability `roomlerd`'s
         // `mdns_resolve` module exists to route around.
         setting_engine.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        // #4947 — the device's IPv6 host switch ([`ipv6_hosts`]). Set before a
+        // test's confinement, whose filter replaces it, so a test's peer stays
+        // on loopback whatever the switch says.
+        if let Some(filter) = host_ip_filter(ipv6_hosts()) {
+            setting_engine.set_ip_filter(filter);
+        }
         if gather == Gather::LoopbackOnly {
             confine_to_loopback(&mut setting_engine);
         }
@@ -361,25 +367,20 @@ pub const IPV6_HOST_SWITCH: &str = "ICE_HOST_IPV6";
 /// [`IPV6_HOST_SWITCH`] as this process reads it: an environment variable,
 /// then the config key, then on.
 pub fn ipv6_hosts() -> bool {
-    // RED stub (the cells come first): no switch is read yet.
-    true
+    crate::env::flag(IPV6_HOST_SWITCH, true)
 }
 
 /// May ICE gather a host candidate on `ip`, as far as [`IPV6_HOST_SWITCH`]
 /// goes? With IPv6 host candidates on, every address may; off, no IPv6 one.
 pub fn keeps_host_ip(ipv6_hosts: bool, ip: std::net::IpAddr) -> bool {
-    // RED stub: no rule yet, every address is kept as before.
-    let _ = (ipv6_hosts, ip);
-    true
+    ipv6_hosts || ip.is_ipv4()
 }
 
 /// The IP filter a tunnel peer gathers its host candidates through: none
 /// while IPv6 host candidates are on, as before the switch; off,
 /// [`keeps_host_ip`]. A tunnel peer has no other address filter.
 pub fn host_ip_filter(ipv6_hosts: bool) -> Option<IpFilterFn> {
-    // RED stub: no filter, as before the switch.
-    let _ = ipv6_hosts;
-    None
+    (!ipv6_hosts).then(|| Box::new(move |ip| keeps_host_ip(ipv6_hosts, ip)) as IpFilterFn)
 }
 
 // Compile-time lock — if the vendored SCTP rwnd setter is ever

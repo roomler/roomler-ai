@@ -326,11 +326,11 @@ pub const UPDATE_SERVER_ROUTE: &str = "UPDATE_SERVER_ROUTE";
 /// spends it on every Major but our own exit's capture, as before.
 pub const OVERLAY_NETMON_PATH_COOLDOWN: &str = "OVERLAY_NETMON_PATH_COOLDOWN";
 
-/// The device switches, by suffix: FR-156 P1's [`crate::liveness::SWITCH`]
-/// (`LIVE_WORK_PROOF`), D6's [`UPDATE_CONTROL_PATH_MOVE`], P2b1b's
-/// [`UPDATE_SERVER_ROUTE`], P2b's [`UPDATE_DEADLINE`] and FR-165 P1's (D5)
-/// [`OVERLAY_NETMON_PATH_COOLDOWN`]. Each is a default-ON kill switch, read with
-/// [`flag`]`(suffix, true)` and turned off by `ROOMLERD_<suffix>=0`.
+/// The device switches, by suffix: FR-156 P1's [`crate::liveness::SWITCH`] (`LIVE_WORK_PROOF`),
+/// D6's [`UPDATE_CONTROL_PATH_MOVE`], P2b1b's [`UPDATE_SERVER_ROUTE`], P2b's [`UPDATE_DEADLINE`],
+/// FR-165 P1's (D5) [`OVERLAY_NETMON_PATH_COOLDOWN`] and #4947's `ICE_HOST_IPV6`
+/// ([`crate::transport::webrtc_dc::IPV6_HOST_SWITCH`]). Each is a default-ON kill switch, read
+/// with [`flag`]`(suffix, true)` and turned off by `ROOMLERD_<suffix>=0`.
 ///
 /// Each process reads them from its own environment, and on Windows the worker
 /// a service starts as the person runs in the person's environment, which holds
@@ -344,6 +344,7 @@ pub const LIVE_WORK_SWITCHES: &[&str] = &[
     UPDATE_SERVER_ROUTE,
     UPDATE_DEADLINE,
     OVERLAY_NETMON_PATH_COOLDOWN,
+    crate::transport::webrtc_dc::IPV6_HOST_SWITCH,
 ];
 
 /// FR-156 P1c — the [`LIVE_WORK_SWITCHES`] this process reads a value for, as
@@ -413,8 +414,10 @@ pub fn start_handing_on<P>(
          UPDATE_CONTROL_PATH_MOVE off and the worker reads it on, the worker's update gate waits \
          out a move of the control path only, not every network move. Where it reads \
          UPDATE_SERVER_ROUTE off and the worker reads it on, the worker's update gate also waits \
-         out a move of the route to the server. To make the two agree, set the switch in the \
-         machine environment too, or unset it in the service."
+         out a move of the route to the server. Where it reads ICE_HOST_IPV6 off and the worker \
+         reads it on, the worker's remote-desktop sessions and tunnels still offer host \
+         candidates on this machine's IPv6 addresses. To make the two agree, set the switch in \
+         the machine environment too, or unset it in the service."
     );
     as_before()
 }

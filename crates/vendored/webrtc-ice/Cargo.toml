@@ -66,6 +66,11 @@
 #     address gets no host candidate on any OS. Cells: src/util/util_test.rs,
 #     and the OS's own list in tunnel-core's
 #     `transport::webrtc_dc::tests::windows_host_addresses`.
+#   - src/agent/agent_gather.rs (#4947): a host candidate on an IPv6
+#     transition tunnel's address, Teredo (2001::/32) or 6to4 (2002::/16),
+#     ranks in the overlay's tier (type preference 90: below server-reflexive,
+#     above relay; `is_ipv6_transition_tunnel`), so a working IPv4 pair to the
+#     same peer wins. Cell: `overlay_priority_tests` in agent_gather.rs.
 #   - this Cargo.toml: the `tcp-turn-conn` path dependency below.
 
 [package]
