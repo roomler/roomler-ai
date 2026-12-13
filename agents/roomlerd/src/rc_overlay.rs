@@ -850,6 +850,46 @@ impl RcOverlay {
     }
 }
 
+/// #4947 (review S2) — the session's host candidates and the device's IPv6
+/// host switch (`tunnel_core::transport::webrtc_dc::IPV6_HOST_SWITCH`).
+impl RcOverlay {
+    /// The `SettingEngine` IP filter of this session's host candidates, or
+    /// `None` when it keeps every address: the overlay's addresses stay out
+    /// unless the device lets the session ride the mesh ([`Self::keeps_local`]),
+    /// and every IPv6 address stays out while the device's `ice_host_ipv6` is
+    /// off. The switch is read here, in the process that builds the peer: a
+    /// Windows service and a supervised Mac hand it on to their worker.
+    pub fn local_ip_filter(&self) -> Option<webrtc::ice::agent::agent_config::IpFilterFn> {
+        self.local_ip_filter_with(tunnel_core::transport::webrtc_dc::ipv6_hosts())
+    }
+
+    /// [`Self::local_ip_filter`] with the switch passed in. (`IpFilterFn` is
+    /// named by its path here, so the imports above keep their lines.)
+    pub fn local_ip_filter_with(
+        &self,
+        ipv6_hosts: bool,
+    ) -> Option<webrtc::ice::agent::agent_config::IpFilterFn> {
+        // RED stub (the cells come first): master's filter, the switch ignored.
+        let _ = ipv6_hosts;
+        if self.allow {
+            return None;
+        }
+        let keep = self.clone();
+        Some(Box::new(move |ip| keep.keeps_local(ip)))
+    }
+
+    /// [`Self::describe`], and a note when the session offers no host
+    /// candidate on an IPv6 address.
+    pub fn describe_hosts(&self) -> String {
+        let described = self.describe();
+        if tunnel_core::transport::webrtc_dc::ipv6_hosts() {
+            described.to_string()
+        } else {
+            format!("{described}; no IPv6 host candidates (ice_host_ipv6 off)")
+        }
+    }
+}
+
 /// #3359 — what each of a session's four filters does with `addr`, in order:
 /// a host candidate on it ([`RcOverlay::keeps_local`]), a trickled remote
 /// candidate ([`RcOverlay::keeps_remote_candidate`]), a candidate in the offer
@@ -1870,5 +1910,79 @@ mod tests {
                 "read_ms=3",
             ],
         );
+    }
+
+    /// #4947 (review S2) — the session's host-candidate filter under the
+    /// device's IPv6 host switch, read through `local_ip_filter_with` as the
+    /// peer gets it. On, the default, nothing changes: a session allowed on
+    /// the mesh has no filter, one kept off it has `keeps_local`'s. Off, no
+    /// IPv6 address gets a host candidate in either, and the IPv4 rule stays
+    /// the session's own: the mesh's address kept when allowed, out when not.
+    #[test]
+    fn the_ipv6_host_switch_decides_a_sessions_host_addresses() {
+        let lan = ip("192.168.1.20");
+        let mesh = ip("100.65.4.33");
+        let lte = ip("100.80.1.2");
+        let v6 = [
+            "2001:db8::7",
+            "fd00::1",
+            "fd72:6f6f:6d6c::6441:421",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        ]
+        .map(ip);
+        let mut failed: Vec<String> = Vec::new();
+        let mut check = |held: bool, what: String| {
+            if !held {
+                failed.push(what);
+            }
+        };
+        check(
+            on().local_ip_filter_with(true).is_none(),
+            "on, allowed: no filter, as before".into(),
+        );
+        match off().local_ip_filter_with(true) {
+            None => check(false, "on, kept off the mesh: a filter".into()),
+            Some(keep) => {
+                for a in [lan, lte, mesh].into_iter().chain(v6) {
+                    check(
+                        keep(a) == off().keeps_local(a),
+                        format!("on, kept off the mesh: {a} as keeps_local judges it"),
+                    );
+                }
+                check(keep(v6[0]), "on: a global IPv6 address is kept".into());
+                // Review N3: the session's own filter, as the peer gets it,
+                // keeps the overlay's ULA out by its real address, and a home
+                // router's ULA in.
+                check(
+                    !keep(v6[2]),
+                    "on, kept off the mesh: the overlay's ULA gets no host candidate".into(),
+                );
+                check(
+                    !keep(mesh),
+                    "on, kept off the mesh: the mesh's IPv4 gets none".into(),
+                );
+                check(keep(v6[1]), "on: a home router's ULA is kept".into());
+            }
+        }
+        for (name, session, mesh_kept) in [("allowed", on(), true), ("kept off", off(), false)] {
+            match session.local_ip_filter_with(false) {
+                None => check(false, format!("off, {name}: a filter")),
+                Some(keep) => {
+                    check(keep(lan), format!("off, {name}: the LAN's IPv4 is kept"));
+                    check(
+                        keep(lte),
+                        format!("off, {name}: an IPv4 outside the blocks is kept"),
+                    );
+                    check(
+                        keep(mesh) == mesh_kept,
+                        format!("off, {name}: the mesh's IPv4 as the session rules it"),
+                    );
+                    for a in v6 {
+                        check(!keep(a), format!("off, {name}: {a} gets no host candidate"));
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }

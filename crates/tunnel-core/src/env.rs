@@ -1281,6 +1281,62 @@ mod tests {
         assert_eq!(handed("0"), named("0"));
         assert_eq!(handed("1"), named("1"));
     }
+
+    /// #4947 (review S2) — the IPv6 host switch is handed on with FR-156's, as
+    /// the service reads it: on Windows the worker the service starts as the
+    /// person builds the sessions' and tunnels' ICE agents, and a supervised
+    /// Mac's GUI worker builds a delegated session's, so a value the service or
+    /// the root daemon reads has to reach it there.
+    #[test]
+    fn the_switches_handed_on_include_the_ipv6_host_switch() {
+        use crate::transport::webrtc_dc::IPV6_HOST_SWITCH;
+        let handed = |value: &str| {
+            worker_switches(|suffix| (suffix == IPV6_HOST_SWITCH).then(|| value.to_string()))
+        };
+        let named = |value: &str| vec![("ROOMLERD_ICE_HOST_IPV6".to_string(), value.to_string())];
+        let failed: Vec<&str> = [
+            (
+                LIVE_WORK_SWITCHES.contains(&IPV6_HOST_SWITCH),
+                "the switch is in the list handed on",
+            ),
+            (handed("0") == named("0"), "off is handed on off"),
+            (handed("1") == named("1"), "on is handed on on"),
+            (
+                handed("no") == named("0"),
+                "a value the read takes as off is handed on off",
+            ),
+        ]
+        .into_iter()
+        .filter(|(held, _)| !held)
+        .map(|(_, what)| what)
+        .collect();
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// #4947 (review S2) — a start that cannot hand the IPv6 host switch on
+    /// says what the worker then offers, in the same one WARN.
+    #[test]
+    fn a_worker_the_ipv6_host_switch_cannot_be_handed_to_is_warned_about() {
+        let (logs, _guard) = Logs::start();
+        let handed = vec![("ROOMLERD_ICE_HOST_IPV6".into(), "0".into())];
+        let got = start_handing_on(
+            &handed,
+            || Err(anyhow::anyhow!("CreateEnvironmentBlock failed (err 8)")),
+            || Ok("as before"),
+        );
+        assert_eq!(got.unwrap(), "as before");
+        let warns = logs.warns();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        let missing: Vec<&str> = [
+            "ROOMLERD_ICE_HOST_IPV6=0",
+            "reads ICE_HOST_IPV6 off and the worker reads it on",
+            "host candidates on this machine's IPv6 addresses",
+        ]
+        .into_iter()
+        .filter(|said| !warns[0].contains(said))
+        .collect();
+        assert!(missing.is_empty(), "{missing:?} not in {:?}", warns[0]);
+    }
 }
 
 // RETIRED-NAME-ANCHOR-END

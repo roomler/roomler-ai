@@ -1234,6 +1234,11 @@ pub struct AgentConfig {
     /// config surface.
     #[serde(default)]
     pub ice_relay_tcp: Option<bool>,
+    /// #4947 — host candidates on this device's IPv6 addresses, for its
+    /// remote-desktop sessions and its tunnel peers. Default ON (unset); `false`
+    /// offers none on an IPv6 address. See `ice_host_ipv6` in the config surface.
+    #[serde(default)]
+    pub ice_host_ipv6: Option<bool>,
     /// FR-148 P4 — the carrier rank: `0` (unset; off, as before), `prio`, `1` or `route`.
     /// On, a remote-desktop session whose mesh link to the viewer is not direct ranks its
     /// mesh candidates below every relay; `1` also marks them ` network-cost 999`, and
@@ -3238,6 +3243,7 @@ pub fn test_fixture() -> AgentConfig {
         measured_ceiling: None,
         encoder_inplace_rate: None,
         ice_relay_tcp: None,
+        ice_host_ipv6: None,
         rc_carrier_rank: None,
         path_model: None,
         inflight_budget: None,

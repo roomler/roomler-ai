@@ -25,7 +25,7 @@ use webrtc::api::APIBuilder;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
-use webrtc::ice::agent::agent_config::ServerSocketBind;
+use webrtc::ice::agent::agent_config::{IpFilterFn, ServerSocketBind};
 use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -346,6 +346,42 @@ impl Drop for TunnelPeer {
     }
 }
 
+/// #4947 (review S2) — the device's switch for host candidates on its IPv6
+/// addresses, by suffix: `ROOMLERD_ICE_HOST_IPV6`, or the config key
+/// `ice_host_ipv6`. On, the default, ICE gathers a host candidate on each IPv6
+/// address the host holds, as it does on every OS since #4947. Off, neither a
+/// remote-desktop session (roomlerd's `RcOverlay::local_ip_filter`) nor a
+/// tunnel peer ([`TunnelPeer::new_with`]) gathers one on an IPv6 address: what
+/// a Windows agent offered before #4947. A server-reflexive or relay candidate
+/// is not a host candidate, and the switch leaves both as they are. A Windows
+/// service and a supervised Mac hand it on to their worker with the other
+/// device switches ([`crate::env::LIVE_WORK_SWITCHES`]).
+pub const IPV6_HOST_SWITCH: &str = "ICE_HOST_IPV6";
+
+/// [`IPV6_HOST_SWITCH`] as this process reads it: an environment variable,
+/// then the config key, then on.
+pub fn ipv6_hosts() -> bool {
+    // RED stub (the cells come first): no switch is read yet.
+    true
+}
+
+/// May ICE gather a host candidate on `ip`, as far as [`IPV6_HOST_SWITCH`]
+/// goes? With IPv6 host candidates on, every address may; off, no IPv6 one.
+pub fn keeps_host_ip(ipv6_hosts: bool, ip: std::net::IpAddr) -> bool {
+    // RED stub: no rule yet, every address is kept as before.
+    let _ = (ipv6_hosts, ip);
+    true
+}
+
+/// The IP filter a tunnel peer gathers its host candidates through: none
+/// while IPv6 host candidates are on, as before the switch; off,
+/// [`keeps_host_ip`]. A tunnel peer has no other address filter.
+pub fn host_ip_filter(ipv6_hosts: bool) -> Option<IpFilterFn> {
+    // RED stub: no filter, as before the switch.
+    let _ = ipv6_hosts;
+    None
+}
+
 // Compile-time lock — if the vendored SCTP rwnd setter is ever
 // removed (e.g. upstream bump), this call stops compiling and the
 // build fails loud. Easier-to-grep than a runtime check.
@@ -601,6 +637,49 @@ mod tests {
             );
         }
 
+        /// #4947 (review N3) — the same proof as `::1`'s, for each IPv6
+        /// address this host has: `if-addrs` reads each `in6_addr` as its
+        /// bytes (if-addrs 0.15.0 `src/sockaddr.rs:71`), and each address it
+        /// reads is in the list ICE gathers from, none of them byte-reversed.
+        /// One way only: if-addrs lists an address once its duplicate-address
+        /// check is done, webrtc-util every address but a deprecated one, so a
+        /// tentative address can be in the list and not in if-addrs' (and
+        /// fails its bind with 10049, as before #4947).
+        #[cfg(feature = "overlay")]
+        #[tokio::test]
+        async fn each_ipv6_address_the_host_holds_is_listed_as_it_holds_it() {
+            let net = Arc::new(Net::new(None));
+            let listed = local_interfaces(&net, &None, &None, &BOTH, true).await;
+            let held: HashSet<IpAddr> = if_addrs::get_if_addrs()
+                .expect("the host's addresses")
+                .into_iter()
+                .map(|i| i.ip())
+                .filter(|a| a.is_ipv6() && !link_local_or_reversed(a))
+                .collect();
+            let reversed = |a: &IpAddr| match a {
+                IpAddr::V6(v6) => IpAddr::V6(v6.segments().map(u16::swap_bytes).into()),
+                v4 => *v4,
+            };
+            let missing: Vec<&IpAddr> = held.iter().filter(|a| !listed.contains(a)).collect();
+            let swapped: Vec<&IpAddr> = listed
+                .iter()
+                .filter(|a| !held.contains(a) && held.contains(&reversed(a)))
+                .collect();
+            let failed = failed([
+                (held.contains(&ip("::1")), "if-addrs reads the loopback ::1"),
+                (missing.is_empty(), "each address the host holds is listed"),
+                (swapped.is_empty(), "none is listed byte-reversed"),
+            ]);
+            // Counts, never the addresses: a CI log is public.
+            assert!(
+                failed.is_empty(),
+                "{failed:#?}\n{} of {} held missing, {} listed reversed",
+                missing.len(),
+                held.len(),
+                swapped.len()
+            );
+        }
+
         /// The overlay's own ULA, listed the way webrtc-util hands a Windows
         /// interface's addresses over, reaches the gather's address filter in
         /// its real form, so the footprint keeps it out. That is the rule a
@@ -646,5 +725,75 @@ mod tests {
                 "{failed:#?}\nfiltered: {got:?}\nunfiltered: {unfiltered:?}"
             );
         }
+    }
+
+    /// #4947 (review S2) — the tunnel peer's address filter under the device's
+    /// IPv6 host switch. On, the default, it filters nothing, as before the
+    /// switch. Off, it keeps every IPv4 address, the overlay's own included,
+    /// and no IPv6 one: a global, a ULA, the overlay's ULA, a Teredo address,
+    /// the loopback. The switch's spelling is a device's setting, so it is
+    /// locked here, and so is its default, read with no variable set.
+    #[test]
+    fn the_ipv6_host_switch_decides_a_tunnel_peers_host_addresses() {
+        use crate::env::test_env;
+        let ip = |s: &str| -> std::net::IpAddr { s.parse().expect("an address") };
+        let v4 = ["192.0.2.10", "100.64.0.29", "127.0.0.1"].map(ip);
+        let v6 = [
+            "2001:db8::7",
+            "fd00::1",
+            "fd72:6f6f:6d6c::6441:422",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "::1",
+        ]
+        .map(ip);
+        let mut failed: Vec<String> = Vec::new();
+        let mut check = |held: bool, what: String| {
+            if !held {
+                failed.push(what);
+            }
+        };
+        check(
+            host_ip_filter(true).is_none(),
+            "on: a tunnel peer filters no address, as before".into(),
+        );
+        match host_ip_filter(false) {
+            None => check(false, "off: a tunnel peer has a filter".into()),
+            Some(keep) => {
+                for a in v4 {
+                    check(keep(a), format!("off: the IPv4 {a} is kept"));
+                }
+                for a in v6 {
+                    check(
+                        !keep(a),
+                        format!("off: the IPv6 {a} gets no host candidate"),
+                    );
+                }
+            }
+        }
+        for a in v4.iter().chain(&v6) {
+            check(keeps_host_ip(true, *a), format!("on: {a} is kept"));
+        }
+        for a in v6 {
+            check(!keeps_host_ip(false, a), format!("off: the rule drops {a}"));
+        }
+        check(
+            IPV6_HOST_SWITCH == "ICE_HOST_IPV6",
+            "the switch is ROOMLERD_ICE_HOST_IPV6".into(),
+        );
+        // The only test that sets this suffix, so nothing else races it; a
+        // peer another test builds meanwhile is confined to loopback, whose
+        // filter replaces this one.
+        let _restore = test_env::Saved::cleared(IPV6_HOST_SWITCH);
+        check(ipv6_hosts(), "unset, IPv6 host candidates are on".into());
+        // SAFETY: this is the only test that touches this suffix.
+        unsafe { test_env::set(IPV6_HOST_SWITCH, "0") };
+        check(
+            !ipv6_hosts(),
+            "ROOMLERD_ICE_HOST_IPV6=0 turns them off".into(),
+        );
+        // SAFETY: as above.
+        unsafe { test_env::set(IPV6_HOST_SWITCH, "1") };
+        check(ipv6_hosts(), "=1 keeps them on".into());
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }

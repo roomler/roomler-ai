@@ -1215,9 +1215,32 @@ mod overlay_priority_tests {
             assert_eq!(overlay_host_priority_override(ip, COMPONENT_RTP), 0, "{ip} must not be overridden");
         }
 
+        // #4947: a host on an IPv6 transition tunnel, Teredo (2001::/32) or
+        // 6to4 (2002::/16), ranks in the same tier. It carries IPv6 inside
+        // IPv4, so a working IPv4 pair to the same viewer is the shorter path
+        // (`is_ipv6_transition_tunnel`). A native address, and one beside
+        // either prefix, keeps the RFC 8445 value.
+        let teredo: IpAddr = "2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap();
+        let six_to_four: IpAddr = "2002:c000:20a::1".parse().unwrap();
+        let mut failed: Vec<String> = Vec::new();
+        for ip in [&teredo, &six_to_four] {
+            if overlay_host_priority_override(ip, COMPONENT_RTP) != p {
+                failed.push(format!("{ip}, a transition tunnel's, ranks with the overlay's host"));
+            }
+        }
+        // Native: 2001:db8::/32 (documentation), 2001:1::/32 beside Teredo's,
+        // and 2003::/16 beside 6to4's.
+        for ip in ["2001:db8::7", "2001:1::1", "2003::1"].map(|a| a.parse::<IpAddr>().unwrap()) {
+            if overlay_host_priority_override(&ip, COMPONENT_RTP) != 0 {
+                failed.push(format!("{ip}, beside the tunnels' prefixes, keeps the RFC 8445 value"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+
         // Escape hatch restores upstream behaviour everywhere.
         std::env::set_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE", "0");
         assert_eq!(overlay_host_priority_override(&overlay_v4, COMPONENT_RTP), 0);
+        assert_eq!(overlay_host_priority_override(&teredo, COMPONENT_RTP), 0, "the hatch: a tunnel's too");
         std::env::remove_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE");
     }
 }

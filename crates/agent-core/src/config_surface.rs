@@ -6466,3 +6466,66 @@ mod path_probe_surface_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod ice_host_ipv6_surface_tests {
+    use super::*;
+
+    /// #4947 (review S2) — the IPv6 host switch as a device setting: a tribool
+    /// the root half reads (it hands the value on to the worker), read at the
+    /// start, bridged to `ICE_HOST_IPV6` so a config value reaches the same
+    /// read as the variable, and named as a device-only key.
+    #[test]
+    fn ice_host_ipv6_sets_echoes_clears_and_bridges() {
+        let mut cfg = crate::config::test_fixture();
+        let mut failed: Vec<String> = Vec::new();
+        let mut check = |held: bool, what: &str| {
+            if !held {
+                failed.push(what.to_string());
+            }
+        };
+        match KEYS.iter().find(|m| m.key == "ice_host_ipv6") {
+            None => check(false, "the surface has the key"),
+            Some(meta) => {
+                check(meta.kind == "tribool", "a tribool");
+                check(!meta.live, "read at start: a restart applies it");
+                check(
+                    meta.group.owner() == Owner::Machine,
+                    "the root half reads it, and a Mac's root hands it to the worker",
+                );
+                for said in [
+                    "Env: ROOMLERD_ICE_HOST_IPV6",
+                    "never pushable",
+                    "Default ON",
+                ] {
+                    check(meta.description.contains(said), said);
+                }
+            }
+        }
+        let bridged = |cfg: &crate::config::AgentConfig| {
+            crate::config::env_fallbacks(cfg)
+                .get("ICE_HOST_IPV6")
+                .cloned()
+        };
+        check(bridged(&cfg).is_none(), "unset: bridged as nothing");
+        check(
+            apply(&mut cfg, "ice_host_ipv6", Some("off")).is_ok(),
+            "off is taken",
+        );
+        check(cfg.ice_host_ipv6 == Some(false), "off is stored as false");
+        check(bridged(&cfg).as_deref() == Some("0"), "off is bridged as 0");
+        check(
+            current_value(&cfg, "ice_host_ipv6").as_deref() == Some("false"),
+            "off reads back",
+        );
+        check(
+            apply(&mut cfg, "ice_host_ipv6", None).is_ok() && cfg.ice_host_ipv6.is_none(),
+            "a clear takes the default back",
+        );
+        check(
+            apply(&mut cfg, "ice_host_ipv6", Some("maybe")).is_err(),
+            "a word that is no tribool is refused",
+        );
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+}
