@@ -781,7 +781,7 @@ At the machine-global location, an elevated save (Setup, `roomlerd enroll
 the config file it judged, read through the same open file. It opens the file
 once, never through a link: the as-found rule and the check read the file's
 owner and DACL through that handle, and the bytes it folds come through it too
-(`crates/agent-core/src/config.rs:4051`; `open_config` and `may_fold`,
+(`crates/agent-core/src/config.rs:4058`; `open_config` and `may_fold`,
 `crates/agent-core/src/machine_tree.rs:2151`, `:2202`). A file it could not
 judge as the machine's, a link, a folder, or a path in a folder below the
 machine folder is never folded into, whatever `ROOMLERD_MACHINE_TREE_CHECK`
@@ -810,7 +810,7 @@ owner and DACL, nothing is closed and nothing is kept aside.
 
 At the same location, `roomlerd re-enroll` and `roomlerd org` load only the
 config file they judged as the machine's, read through the same open file
-(`crates/agent-core/src/config.rs:5499`; `may_load`,
+(`crates/agent-core/src/config.rs:5506`; `may_load`,
 `crates/agent-core/src/machine_tree.rs:2280`). The as-found rule reads the
 file's owner and DACL through that handle, with no repair, and the bytes they
 load come through it too. A config that was not the machine's as found is
@@ -822,7 +822,7 @@ start would restore it from (#4176).
 
 On the same host, the desktop companion of a machine-wide service uses the
 machine config (`active_config_in`, `agents/roomler-desktop/src/commands.rs:461`;
-`read_machine_config`, `crates/agent-core/src/config.rs:5431`) only when it
+`read_machine_config`, `crates/agent-core/src/config.rs:5438`) only when it
 judged that file the machine's as found, by the same rule, read through the same
 open file, with the check always on, whatever `ROOMLERD_MACHINE_TREE_CHECK` reads
 (that switch is the service's). Choosing and reading the machine config repairs
@@ -966,10 +966,10 @@ takes the leaf policy.
 
 | Writer | By handle | Code |
 |---|---|---|
-| The machine config's saves: the config, its `.prev`, the copy of a config that does not load | the machine folder held once per save, before its close and the repair; the temp file, the `.prev` and the config written below that handle. A refusal stops the save with the config as it was | `crates/agent-core/src/config.rs:5269` |
+| The machine config's saves: the config, its `.prev`, the copy of a config that does not load | the machine folder held once per save, before its close and the repair; the temp file, the `.prev` and the config written below that handle. A refusal stops the save with the config as it was | `crates/agent-core/src/config.rs:5276` |
 | A save's close, keeping aside what was not the machine's | each entry opened as itself below its own folder, reached by a walk, and renamed through its handle relative to the machine folder's, never over an entry already there. The keep-aside's own walk alone holds a machine folder or parent another account owns, so what such a folder holds that was not the machine's is kept aside too, and the check refuses the tree. A copy kept as found is a plain file of one link (P3b-2) | `crates/agent-core/src/machine_tree.rs:5526`, `:5474`, `crates/agent-core/src/machine_tree/held.rs:497`, `:898` |
 | The opens of the repair, the adoption, Setup's seal of the parent and a save's close | each entry they change opened below a walk from `%ProgramData%`: a link on the way is refused | `crates/agent-core/src/machine_tree.rs:579` |
-| Setup's probe, take, seal and look | the probe makes the save's temp file below the folder a save holds; the take takes the parent, then makes the machine folder below it, never in one another account owns; the seal makes the parent below `%ProgramData%` opened as itself; before the token, Setup takes an existing machine folder another account owns, then looks at `%ProgramData%`, the parent and the machine folder, whatever its takes and its seal answered, and makes nothing. Setup spends the enrollment token only on a machine tree its save will accept (FR-145 D12): a link, an entry that is not a folder, or one that ends elsewhere at any of the three, a parent or machine folder another account still owns, or that Setup may not open, once its take had its turn, and a parent or machine folder whose take wrote only its owner where a start's check would refuse it as it stands, or the look could not open it, each stop it before the token. A take from an owner that is not an administrator leaves that account no entry of the folder's own; a take opens a folder whose DACL keeps Administrators out with the right to restore files and directories in effect on its own thread, for that one open, never through a link. Any change made to the tree after the look still costs the token; the save's own hold, its repair or the service's check then refuses or seals it, and nothing is written through it | `crates/agent-core/src/config.rs:4269`, `:5687`, `:5713`, `:5768`, `:5828`, `:5874`; `crates/agent-core/src/machine_tree.rs:493`, `:613`, `:1650`; `crates/agent-core/src/machine_tree/held.rs:1436`, `:1548` |
+| Setup's probe, take, seal and look | the probe makes the save's temp file below the folder a save holds; the take takes the parent, then makes the machine folder below it, never in one another account owns; the seal makes the parent below `%ProgramData%` opened as itself; before the token, Setup takes an existing machine folder another account owns, then looks at `%ProgramData%`, the parent and the machine folder, whatever its takes and its seal answered, and makes nothing. Setup spends the enrollment token only on a machine tree its save will accept (FR-145 D12): a link, an entry that is not a folder, or one that ends elsewhere at any of the three, a parent or machine folder another account still owns, or that Setup may not open, once its take had its turn, and a parent or machine folder whose take wrote only its owner where a start's check would refuse it as it stands, or the look could not open it, each stop it before the token. A take from an owner that is not an administrator leaves that account no entry of the folder's own; a take opens a folder whose DACL keeps Administrators out with the right to restore files and directories in effect on its own thread, for that one open, never through a link. Any change made to the tree after the look still costs the token; the save's own hold, its repair or the service's check then refuses or seals it, and nothing is written through it | `crates/agent-core/src/config.rs:4276`, `:5694`, `:5720`, `:5775`, `:5835`, `:5881`; `crates/agent-core/src/machine_tree.rs:493`, `:613`, `:1650`; `crates/agent-core/src/machine_tree/held.rs:1436`, `:1548` |
 | The SystemContext attempt record, the machine attention file, the companion's launch marker | `write_file` (the marker `write_file_new`: the first one wins) and `remove_file` | `agents/roomlerd/src/win_service/system_context_attempt.rs:185`, `crates/agent-core/src/notify.rs:177`, `agents/roomlerd/src/companion/launch_once.rs:181` |
 | The peer-presence lock, in its folder directly below `%ProgramData%` | `sealed_dir` with the leaf policy, then `write_file` and `remove_file`; its reader reads through the same walk | `agents/roomlerd/src/system_context/peer_presence.rs:215` |
 | The service's restart record | `write_file(.., Seal::Private)` below the held machine folder | `agents/roomlerd/src/supervision.rs:612` |
@@ -1654,9 +1654,9 @@ person at the device cannot turn the record off.
 The value in the daemon's line is never a secret, because no secret is on the config surface:
 `agent_token`, `ssh_host_key`, `overlay_wg_secret_key`, each `[[orgs]]` entry's own, and FR-52's
 password record have no row there, and `apply` refuses them like any unknown key
-(`crates/agent-core/src/config_surface.rs:2983`). Two tests lock it:
-`secrets_and_identity_are_not_exposed` (`:5207`) and
-`no_external_credential_key_is_editable_through_the_config_surface` (`:6029`).
+(`crates/agent-core/src/config_surface.rs:2993`). Two tests lock it:
+`secrets_and_identity_are_not_exposed` (`:5217`) and
+`no_external_credential_key_is_editable_through_the_config_surface` (`:6039`).
 
 #3831 widened the allowlist by one read: `EncoderCaps`, the companion's encoder matrix. The
 daemon answers it from the probe's cached summary alone (`caps::summarize_cached`,

@@ -239,9 +239,9 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 
 ### The kill switch: `lock_from_session` (D4)
 
-- **The key:** `lock_from_session`, a tribool on `AgentConfig` (`crates/agent-core/src/config.rs:1701`). Unset
+- **The key:** `lock_from_session`, a tribool on `AgentConfig` (`crates/agent-core/src/config.rs:1706`). Unset
   or `true` reads the session's own state first; `false` gives each caller the reading it had before. On the config
-  surface: remote desktop, advanced, live (`crates/agent-core/src/config_surface.rs:1910`).
+  surface: remote desktop, advanced, live (`crates/agent-core/src/config_surface.rs:1918`).
 - **Set at the device, as `lock_on_end` is, never pushed.** It is not on the server's pushable list, and a test pins
   that (`crates/remote_control/src/models.rs:10911`). It is not on the person socket's list. On the daemon's own
   endpoint only the console person may set it, as for `lock_on_end` (`crates/localapi/src/lib.rs:3748`).
@@ -288,7 +288,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 | `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:5222` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, whatever whitespace stands between its `#`, `!` and `[`, and a stop at a line the guard cannot read that way or at an attribute still open at the end |
 | `off_windows_the_monitor_reads_nothing` | `lock_state.rs:3193` | AC6: off Windows the monitor reads nothing |
 | `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4765` | D4: live, and only a set of the key moves it |
-| `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:3997` | D4: the key on the surface |
+| `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4007` | D4: the key on the surface |
 | `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13234` | D4, D6: the console gate, for both keys |
 | `each_caller_is_a_kind_of_its_own`, `a_read_past_its_bound_reads_as_nothing_answered` | `lock_state.rs:3624`, `:3643` | AC8: a kind per caller; a caller past its bound, or after a read whose probe panicked, reads nothing answered (`source=none`) |
 | `a_wts_that_does_not_answer_leaves_one_read_in_flight_per_kind` | `lock_state.rs:3659` | AC8: eight monitors, eight callers on threads and eight on the runtime, on a stand-in that never answers: one probe entry and one reader per kind, and each caller answered within its bound |
@@ -311,7 +311,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 | `many_auto_reads_leave_one_read_in_flight` | `lock_on_end.rs:924` | AC8 for `auto` on Windows: eight session starts, one probe entry, each nothing answered within its bound with one WARN; nothing read under `never` or `always`; a start at the cap reads nothing answered with no WARN of its own |
 | `consent_s_notice_waits_off_the_signalling_loop_s_thread` | `signaling.rs:10230` | consent's notice on a task of its own: the call returns while its read waits at a gate only a task on the runtime opens, and the notice follows; no notice after a read past its bound, a panicked read, a kind at its cap, or a console that reads unlocked |
 | `config_set_lock_one_flight_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4846` | D6: live, and only a set of the key moves it |
-| `lock_one_flight_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4019` | D6: the key on the surface |
+| `lock_one_flight_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4029` | D6: the key on the surface |
 
 The callers' cells read stand-ins of each source (`lock_state::stand_in`, `lock_state.rs:2331`), never a
 live probe.
