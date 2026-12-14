@@ -290,7 +290,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 A session and a tunnel peer offer a host candidate on exactly the IPv6 addresses Chrome would gather on, on Windows, Linux and macOS: Chrome's full enumeration, the mode of a page with camera or microphone permission, which is what a native agent compares with. One selection serves both filters. `HostV6::now` (`crates/tunnel-core/src/transport/host_v6/mod.rs:522`) reads the switch the process follows ([below](#whose-switch-a-peer-follows)), then the OS's list with its flags, once, when a filter is built, on tokio's blocking pool and never on an async worker (`HostV6::read_off_the_workers`, `crates/tunnel-core/src/transport/host_v6/mod.rs:532`): those OS calls block, and Chrome makes them off its I/O thread too (`ScopedBlockingCall`). The session's filter (`RcOverlay::local_ip_filter`, `agents/roomlerd/src/rc_overlay.rs:866`) and a tunnel peer's (`host_ip_filter`, `crates/tunnel-core/src/transport/webrtc_dc.rs:381`) keep an IPv6 address only where the selection does (`HostV6::keeps`, `crates/tunnel-core/src/transport/host_v6/mod.rs:561`). IPv4 addresses, the overlay rule above and the overlay's rank stay as they were.
 
-**The daemon never turns IPv6 host candidates off by itself**, behind a VPN or anywhere else. It offers what Chrome would offer and lets ICE's checks find a pair that works, as Tailscale does: Tailscale lists the addresses of every interface that is up (`net/netmon/state.go`, `LocalAddresses`), offers each as an endpoint beside the ones STUN learned (`wgengine/magicsock/magicsock.go`, `determineEndpoints`) and picks among the paths that answered by their measured latency (`wgengine/magicsock/endpoint.go`, `betterAddr`), with no VPN test in any of them (revision `d901013859d2`). An admin's lever is the device switch: `ice_host_ipv6 = false` (`ROOMLERD_ICE_HOST_IPV6=0`, a restart applies it) offers no IPv6 host candidate at all.
+**The daemon never turns IPv6 host candidates off by itself**, behind a VPN or anywhere else. It offers what Chrome would offer and lets ICE's checks find a pair that works, as Tailscale does: Tailscale lists the addresses of every interface that is up (`net/netmon/state.go`, `LocalAddresses`), offers each as an endpoint beside the ones STUN learned (`wgengine/magicsock/magicsock.go`, `determineEndpoints`) and picks among the paths that answered by their measured latency (`wgengine/magicsock/endpoint.go`, `betterAddr`), with no VPN test in any of them (revision `d901013859d2`). An admin has two levers, and a restart applies either. One is the device switch: `ice_host_ipv6 = false` (`ROOMLERD_ICE_HOST_IPV6=0`) offers no IPv6 host candidate at all. The other is the push: with `MANAGE_AGENTS`, an admin pushes `off` through remote config to a device that opted in, and on a desktop where nobody can edit the config, such as a GPO-locked one, it is the only lever (the sixth key `MANAGE_AGENTS` alone may push, [remote-config.md](remote-config.md)).
 
 ##### Whose switch a peer follows
 
@@ -2587,7 +2587,7 @@ Both directions are additive:
 | Agent | Viewer, server | What happens |
 |---|---|---|
 | R17 | any viewer today | `parseMediaPlan` ([`mediaPlan.ts:48-84`](../ui/src/composables/mediaPlan.ts#L48-L84)) builds the plan from the fields it knows, so `gpu_cross` is dropped and the page reads as before. No viewer reads it yet |
-| Older | an R17 name in either key | The agent ignores a name it does not know and logs it once ([`media_paths.rs:15-17`](../agents/roomlerd/src/media_paths.rs#L15-L17)). The server checks only a list's shape ([`remote_config.rs:327-333`](../crates/modules/fleet/src/remote_config.rs#L327-L333)), so pushing `rc_media_legacy=cross_adapter` to any agent passes |
+| Older | an R17 name in either key | The agent ignores a name it does not know and logs it once ([`media_paths.rs:15-17`](../agents/roomlerd/src/media_paths.rs#L15-L17)). The server checks only a list's shape ([`remote_config.rs:337-343`](../crates/modules/fleet/src/remote_config.rs#L337-L343)), so pushing `rc_media_legacy=cross_adapter` to any agent passes |
 | R17 | a key with neither name | No child, no `gpu_cross`, no D3D12: the session is as before |
 
 #### The SYSTEM arm's readback through the COPY queue (FR-135 R17)
@@ -5426,7 +5426,7 @@ with no grep of `agent_logs`.
 | a failed read | a heartbeat whose `rate_stats` failed reads `InputForm`'s default, CPU with no reason. A real CPU form always names its reason, so this one is dropped and the reading before it stands | `SessionCounters::note_video`, `agents/roomlerd/src/session_telemetry.rs:237` |
 | the early sample | a new reading sends one `rc:session.stats` at once, by the carrier's road (§11.9), so the row has it within a heartbeat and follows a form that moves in the session's first seconds | same |
 | the wire | `video: Option<SessionVideo>` on `rc:session.stats`, absent until the pump's first heartbeat; an older server ignores it | `crates/remote_control/src/signaling.rs:812` |
-| the check | the device is the only writer, so a reading with any field that is not a short lowercase name is dropped whole, and the row keeps its last | `SessionVideo::checked`, `crates/remote_control/src/models.rs:6721` |
+| the check | the device is the only writer, so a reading with any field that is not a short lowercase name is dropped whole, and the row keeps its last | `SessionVideo::checked`, `crates/remote_control/src/models.rs:6742` |
 | the row | `remote_sessions.video`, beside `stats`, so `mark_ended`'s whole-`stats` write cannot reset it | `merge_live_stats`, `crates/services/src/dao/remote_session.rs:182` |
 
 ⚠️ **The reading cannot wait for the session's last sample.** When the viewer hangs up, the server
@@ -5475,7 +5475,7 @@ The VP9 pump now sends P1d's reading too (`vp9_libvpx`, CPU, `no_gpu_cell`,
 `agents/roomlerd/src/peer.rs:4506-4517`), so a VP9 session names its cell as an FFmpeg one does.
 The server checks every count against a bound (30 days, 240 fps, 64 followers, an hour) and drops
 a reading with one out of range whole, as it drops a bad name (`SessionVideo::checked`,
-`crates/remote_control/src/models.rs:6721`). The agent saturates every count at those bounds
+`crates/remote_control/src/models.rs:6742`). The agent saturates every count at those bounds
 (`SessionCounters::video`), so a session past one, an hour's wait for its first frame, keeps its
 cell and loses only that count's precision. The struct defaults field by field, so a later agent
 that drops a field costs that reading and never the rest of the sample.
@@ -5555,7 +5555,7 @@ cumulative for the worker's session.
 | the parse | the viewer is the untrusted side: a histogram must be exactly twelve counts that fit a `u32`, and a count must sit inside the row's bounds, so no viewer can make the agent send a reading the server drops whole | `ViewerReport::parse`, `agents/roomlerd/src/media_window.rs:403` |
 | the gate | kept only with `stats` on the session's new path | `note_viewer_decodestat`, `agents/roomlerd/src/peer.rs:11202` |
 | the tally | windows summed between two heartbeats, and the counts as last reported | `SessionCounters::note_viewer_report` / `take_viewer_window`, `agents/roomlerd/src/session_telemetry.rs:281` |
-| the reading | `frames_painted` beside `frames_encoded`, and `freezes`, bounded by `checked` (30 days at 240 fps; five freezes a second) | `SessionVideo`, `crates/remote_control/src/models.rs:6693` |
+| the reading | `frames_painted` beside `frames_encoded`, and `freezes`, bounded by `checked` (30 days at 240 fps; five freezes a second) | `SessionVideo`, `crates/remote_control/src/models.rs:6714` |
 
 ⚠️ **`frames_painted` and `freezes` are the viewer's word.** They are bounded on intake, never
 checked against what the agent sent. A read that takes painted frames as a cell's proof checks
@@ -6686,7 +6686,7 @@ with an agent release. Every pairing behaves as before FR-138, or ends the sessi
 | The page predates P1c | It ignores `resume_secs` and `rc:session.detached` and never rejoins. The device's claim resumes the session, which waits the window for a viewer and then ends `controller_hangup`, marked `limit: hold_expired`. The page's own socket loss holds the session the same way, and its next request, which names nothing in `replaces`, reaps the held one as the same person's | `a_resume_its_viewer_never_rejoins_ends_marked_hold_expired` (`crates/tests/src/rc_resume_ends_tests.rs:622`); `a_held_session_never_costs_its_own_viewer_the_slot` (`crates/tests/src/rc_resume_rejoin_tests.rs:407`), its second half |
 | The page predates D5 = A | It hangs up before it redials a session the server called detached, so the row reads `controller_hangup` (§11.18) | `a_controllers_end_during_the_gap_is_enforced_at_the_claim` (`crates/tests/src/rc_resume_rejoin_tests.rs:572`) |
 | A supervised Mac's GUI worker or daemon predates P2b | The delegated session takes the path it took before (§11.16.1's version table). A P2b daemon with an older worker claims nothing for it, and the server ends it at the hello | `p2b_only_a_worker_that_says_keep_delegated_gets_keepable_sessions` (`agents/roomlerd/src/delegate.rs:4230`); `p2b_the_orders_and_both_fields_keep_a_stable_wire_and_older_frames_parse` (`:6056`) |
-| The server is rolled back during a gap, to an image at or above the floor below | The session's audit listing still reads, a kind the image does not know as `unknown`. Whether a kept session resumes is that image's claim to decide; an image that never answers the claim leaves the device to close the peer at its own deadline, so the session ends at the window | `an_audit_listing_holding_the_new_kinds_and_an_unknown_one_still_reads` (`crates/tests/src/rc_resume_tests.rs:260`); `an_audit_page_holding_an_unknown_kind_still_reads` (`crates/remote_control/src/models.rs:12496`); `a_reconnect_does_not_move_the_deadline` (`agents/roomlerd/src/session_table.rs:2649`) |
+| The server is rolled back during a gap, to an image at or above the floor below | The session's audit listing still reads, a kind the image does not know as `unknown`. Whether a kept session resumes is that image's claim to decide; an image that never answers the claim leaves the device to close the peer at its own deadline, so the session ends at the window | `an_audit_listing_holding_the_new_kinds_and_an_unknown_one_still_reads` (`crates/tests/src/rc_resume_tests.rs:260`); `an_audit_page_holding_an_unknown_kind_still_reads` (`crates/remote_control/src/models.rs:12559`); `a_reconnect_does_not_move_the_deadline` (`agents/roomlerd/src/session_table.rs:2649`) |
 
 The integration tests run on every master push that touches the server or the agent (`integration-tests.yml`), the
 agent's unit tests on Linux and on Windows in `ci.yml`, and the page's in the frontend checks.
@@ -6708,13 +6708,13 @@ session not yet live, and an external one, end as before FR-138.
 
 ⚠️ **The rollback floor.** Production has written `session_detached` and `session_resumed` since P3 turned the window
 on, on 2026-11-10, so no server rollback goes to an image built before `79cf1019b` (P1a, #3607). `AuditKind` gained its
-tolerant `Unknown` there (`crates/remote_control/src/models.rs:7525-7526`), and the session's audit listing reads a
+tolerant `Unknown` there (`crates/remote_control/src/models.rs:7546-7547`), and the session's audit listing reads a
 page as one `Vec` (`AuditListResponse`, `crates/modules/remote/src/routes.rs:163-164`; `session_audit`, `:339`): on an older
 image one unknown kind fails the whole page, FR-137 S-B5's class. The row sets no floor. `RemoteSession` denies no
-unknown field (`crates/remote_control/src/models.rs:6749-6750`), so an older image ignores `attach_seq`, `detached_at`,
+unknown field (`crates/remote_control/src/models.rs:6770-6771`), so an older image ignores `attach_seq`, `detached_at`,
 `resume_by`, `stats_at` and `end_source`, and FR-138 added no `EndReason` and no phase. An `end_source` value from a
-later image, such as D5's `redial`, reads as `Unknown` from P1a on (`EndSource`, `:6835`, its `#[serde(other)]` at
-`:6852`).
+later image, such as D5's `redial`, reads as `Unknown` from P1a on (`EndSource`, `:6856`, its `#[serde(other)]` at
+`:6873`).
 
 What a rollback above the floor still costs:
 
@@ -8251,7 +8251,7 @@ default to `shadow`.
 
 | Side | Its switch | Default | Takes effect |
 |---|---|---|---|
-| the device | its own `control_ws_handover` key (`crates/agent-core/src/config_surface.rs:758`). A word that names no level is `off`, and `act` is the most this build does (`device_level`, `agents/roomlerd/src/handover.rs:85`; `DEVICE_CEILING`, `:80`). The server can never write it, and remote configuration has no field for it (`agents/roomlerd/src/remote_config.rs:220`) | `shadow`, when unset | live, with no restart: `act` after `shadow`, and `off`, at the next network change. Anything after `off` at the next connection, since a hello said with the key at `off` does not ask the server (`Handover::began`, `agents/roomlerd/src/handover.rs:907`) |
+| the device | its own `control_ws_handover` key (`crates/agent-core/src/config_surface.rs:758`). A word that names no level is `off`, and `act` is the most this build does (`device_level`, `agents/roomlerd/src/handover.rs:85`; `DEVICE_CEILING`, `:80`). The server can never write it, and remote configuration has no field for it (`agents/roomlerd/src/remote_config.rs:229`) | `shadow`, when unset | live, with no restart: `act` after `shadow`, and `off`, at the next network change. Anything after `off` at the next connection, since a hello said with the key at `off` does not ask the server (`Handover::began`, `agents/roomlerd/src/handover.rs:907`) |
 | the server | `rc.control_ws_handover`, env `ROOMLER__RC__CONTROL_WS_HANDOVER` (`crates/config/src/settings.rs:1174`). It is told after the hello as `rc:agent.handover {level}`, only to a hello that says the `ws-handover` verb, and not at all at `off` (`announcement`, `crates/modules/fleet/src/handover.rs:48`). The device reads silence, and a word it does not know, as `off` (`Level::heard`, `crates/remote_control/src/handover.rs:56`) | `shadow` (`crates/config/src/settings.rs:1302`) | at each device's next connection |
 
 A race at `act` that hands over, on a path whose way up is gone:

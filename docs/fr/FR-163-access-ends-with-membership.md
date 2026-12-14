@@ -132,7 +132,7 @@ flowchart LR
   end written fenced at the number the hub holds.
 - **The triggers.** `org_roles_changed` fires at every write of who holds which role, at a change of a role's
   permissions (`crates/api/src/routes/role.rs:229`), and at a change of a device's owner or allow-list
-  (`crates/modules/fleet/src/agent.rs:2129`, `:2179`): right after that write is tried, whatever the edit answers
+  (`crates/modules/fleet/src/agent.rs:2134`, `:2184`): right after that write is tried, whatever the edit answers
   after it, a later field's refusal or the write's own error included. A removal also re-fans the org's overlay
   (`crates/modules/network/src/membership.rs:107`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused` or `rc access ended`, with

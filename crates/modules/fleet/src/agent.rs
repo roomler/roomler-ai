@@ -1827,6 +1827,10 @@ pub struct DesiredConfigView {
     /// `""` is a request to clear the device's key. Absent = not managed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rc_media_legacy: Option<String>,
+    /// #4947 — the IPv6 host switch: `on`, `off`, or `""` (a request to clear
+    /// the device's key). Absent = not managed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ice_host_ipv6: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1855,6 +1859,7 @@ impl From<roomler_ai_remote_control::models::DesiredConfig> for DesiredConfigVie
             color_description: d.color_description,
             zero_copy_deny: d.zero_copy_deny,
             rc_media_legacy: d.rc_media_legacy,
+            ice_host_ipv6: d.ice_host_ipv6,
             updated_by: d.updated_by.map(|i| i.to_hex()),
             updated_at: d.updated_at.map(fmt_dt),
         }

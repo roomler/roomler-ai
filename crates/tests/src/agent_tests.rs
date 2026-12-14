@@ -1362,6 +1362,112 @@ async fn a_device_admin_pushes_the_colour_description_off_and_the_device_awaits_
     );
 }
 
+/// #4947 — the IPv6 host switch, pushed end to end on the colour
+/// description's terms. A device ADMIN (`MANAGE_AGENTS` and neither grant bit,
+/// which the exec refusal in `make_member_a_device_admin` proves) pushes
+/// `off`. The server keeps one spelling of it; a device that opted in writes
+/// `ice_host_ipv6 = false` to its config file and reports it as waiting for a
+/// restart, which the listing resolves into `needs_restart`. A plain member
+/// cannot push it, and a word no device could read is refused at the door,
+/// naming the key, with nothing recorded. Before the key joined the document
+/// a push naming it answered 200 and changed nothing, so every check is
+/// collected and reported at once.
+#[tokio::test]
+async fn a_device_admin_pushes_the_ipv6_host_switch_off_and_the_device_awaits_a_restart() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("rcfgipv6").await;
+    let mut cfg = enrol_via_agent_lib(&app, &seeded, "mach-rcfgipv6", "IPv6 box").await;
+    assert_eq!(cfg.ice_host_ipv6, None, "a fresh device: the default");
+    // The device's own opt-in, set where only someone at the machine can set
+    // it: in its config file.
+    cfg.remote_config_enabled = true;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    roomlerd::config::save(&path, &cfg).unwrap();
+    let desired = format!(
+        "/api/tenant/{}/agent/{}/desired-config",
+        seeded.tenant_id, cfg.agent_id
+    );
+    let member = seeded.member.access_token.clone();
+
+    // A plain member is not a device admin.
+    let (s, _) = put_json(&app, &desired, &member, json!({ "ice_host_ipv6": "off" })).await;
+    assert_eq!(s, 403, "MANAGE_AGENTS is still required");
+
+    make_member_a_device_admin(&app, &seeded, &desired).await;
+    let mut failed: Vec<String> = Vec::new();
+
+    // A word no device could read: refused, naming the key, nothing recorded.
+    let (s, body) = put_json(&app, &desired, &member, json!({ "ice_host_ipv6": "maybe" })).await;
+    if s != 400 || !body.to_string().contains("ice_host_ipv6") {
+        failed.push(format!(
+            "an unreadable word is a 400 naming the key: {s} {body}"
+        ));
+    }
+    let row = agent_row(&app, &seeded, &cfg.agent_id).await;
+    if !row["remote_config"].is_null() {
+        failed.push(format!("nothing requested yet: {}", row["remote_config"]));
+    }
+
+    // The push, in a word `roomler config set` takes; kept in one spelling.
+    let (s, body) = put_json(&app, &desired, &member, json!({ "ice_host_ipv6": " OFF " })).await;
+    if s != 200 || body["desired"]["ice_host_ipv6"] != json!("off") {
+        failed.push(format!(
+            "MANAGE_AGENTS alone pushes it, kept as off: {s} {body}"
+        ));
+    }
+    let Some(revision) = body["revision"].as_u64() else {
+        panic!("{failed:#?}\nand the write answered no revision: {s} {body}");
+    };
+
+    // Delivery is on connect; 20 reads in 10 s stay inside the API's burst of 60.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let sig_task = spawn_agent_signaling_on(
+        signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
+            cfg.agent_token.clone(),
+        )),
+        cfg.clone(),
+        path.clone(),
+        stop_rx,
+    );
+    let mut row = Value::Null;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        row = agent_row(&app, &seeded, &cfg.agent_id).await;
+        if row["remote_config"]["report"]["revision"].as_u64() == Some(revision) {
+            break;
+        }
+    }
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), sig_task).await;
+
+    let rc = &row["remote_config"];
+    if rc["report"]["revision"].as_u64() != Some(revision)
+        || rc["report"]["outcome"].as_str() != Some("applied")
+    {
+        failed.push(format!("the device applied this revision: {row}"));
+    }
+    if rc["report"]["needs_restart"] != json!(["ice_host_ipv6"])
+        || rc["report"]["live"]
+            .as_array()
+            .is_some_and(|l| !l.is_empty())
+    {
+        failed.push(format!(
+            "read at the start: written now, in force at the next start: {rc}"
+        ));
+    }
+    if rc["state"].as_str() != Some("needs_restart") {
+        failed.push(format!("the listing says a restart is needed: {rc}"));
+    }
+    let written = roomlerd::config::load(&path).unwrap().ice_host_ipv6;
+    if written != Some(false) {
+        failed.push(format!(
+            "the device wrote the switch off in its own config file: {written:?}"
+        ));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// FR-132 P1 (AC2, the integration half) — FR-118's kill switch, pushed end
 /// to end. A device admin with `MANAGE_AGENTS` alone pushes `zero_copy_deny`;
 /// the server passes the text on unread, as it does the two other denylists; a

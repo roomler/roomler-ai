@@ -2,7 +2,8 @@
 // Copyright (C) 2026 G ROX EOOD
 /**
  * FR-130 P1b — a TRIBOOL device key under remote configuration
- * (`color_description`), as the device dialog shows it.
+ * (`color_description`, and #4947's `ice_host_ipv6`), as the device dialog
+ * shows it.
  *
  * The device's key has three values: unset (its built-in default), off and
  * on. A request adds a fourth, not managed at all. On the wire those are an
