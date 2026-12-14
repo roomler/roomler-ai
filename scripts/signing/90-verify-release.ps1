@@ -20,8 +20,11 @@
 #         inside the same release's zip)
 #   .zip  the EXEs inside: chain, timestamp, subject
 #   .pkg  reported only; run the .sh variant on a Mac for pkgutil/spctl
-#   *     GitHub build provenance attestation, a .asc detached signature
-#         when one was published, and its .sha256 sidecar when one was
+#   *     GitHub build provenance attestation in either era (#4914), a .asc
+#         detached signature when one was published, and its .sha256
+#         sidecar when one was
+#   .sha256, .asc and the release key: build provenance. A file of the
+#         release with no attestation in either form fails the gate.
 #
 # Windows-only for the Authenticode half. Run 90-verify-release.sh on macOS
 # for the Gatekeeper half.
@@ -130,6 +133,32 @@ function Test-Authenticode {
     Info "          expires: $($sig.SignerCertificate.NotAfter)  (timestamped, so this is not a cliff)"
 }
 
+# Build provenance, in two eras (#4914): Test-BuildProvenance in _common.ps1
+# tries `--repo $Repo`, then the form a release built before the repository
+# moved needs, and the line says which form verified.
+#
+# A file that verifies in neither form FAILS the gate. The release workflows
+# attest exactly the folder they publish (`subject-path: 'release/*'`, after
+# the GPG step), so every file a release build published has an attestation,
+# the sidecars and the release key included. A file without one is not what
+# the build published: a hand upload or a swap.
+$provenance = @{ 'new' = 0; 'pre-move' = 0; 'none' = 0 }
+function Assert-Provenance {
+    param([System.IO.FileInfo]$File, [string]$What)
+
+    $r = Test-BuildProvenance -Path $File.FullName -Repo $Repo
+    if ($r.Era) {
+        $provenance[$r.Era]++
+        $when = if ($r.Era -eq 'pre-move') { ' (built before the move)' } else { '' }
+        Write-Host "      OK  $What$($r.Form)$when" -ForegroundColor Green
+        return
+    }
+    $provenance['none']++
+    $failures.Add("no build provenance in either form: $($File.Name)")
+    Write-Host "      NO PROVENANCE  $($File.Name)" -ForegroundColor Red
+    Info "          $($r.Detail)"
+}
+
 foreach ($a in $assets) {
     Write-Host ''
     Say $a.Name
@@ -224,15 +253,22 @@ foreach ($a in $assets) {
         } else { Info '  .asc present but gpg is not installed' }
     }
 
-    # Build provenance. Independent of the asset type and of GitHub's own
-    # `digest` field.
-    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    & gh attestation verify $a.FullName --repo $Repo 2>&1 | Out-Null
-    $attCode = $LASTEXITCODE
-    $ErrorActionPreference = $prev
-    if ($attCode -eq 0) { Write-Host '      OK  build provenance attestation' -ForegroundColor Green }
-    else { $notes.Add("no build provenance attestation for $($a.Name)") }
+    # Build provenance, in either era. Independent of the asset type and of
+    # GitHub's own `digest` field.
+    Assert-Provenance -File $a -What 'build provenance: '
 }
+
+# The sidecars and the release key were skipped above, since each is checked
+# through the file it belongs to. The workflows attest them like any other
+# file, so their provenance is checked here.
+$sidecars = Get-ChildItem $stage -File | Where-Object { $_.Name -like '*.sha256' -or $_.Name -like '*.asc' }
+Write-Host ''
+Say 'Sidecars and the release key: build provenance'
+foreach ($s in $sidecars) { Assert-Provenance -File $s -What "$($s.Name): " }
+
+Write-Host ''
+Say ("Build provenance: {0} file(s) verified with --repo {1}, {2} with --owner {3} --signer-repo {4}, {5} in neither form" -f
+     $provenance['new'], $Repo, $provenance['pre-move'], $script:PreMoveOwner, $script:PreMoveSignerRepo, $provenance['none'])
 
 # FR-129 C2 -- the wizard's EXE asset and the EXE in its zip are one program.
 foreach ($exeName in $exeAssetHash.Keys) {

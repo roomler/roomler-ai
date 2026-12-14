@@ -306,15 +306,40 @@ with `scripts/signing/pe-dependent-load-flags.ps1`: `DependentLoadFlags` must be
 `secur32.dll`, `wintrust.dll` and `wtsapi32.dll` must not be in the import table, because they are delay-loaded. That EXE sits in the
 person's Downloads and goes on to run elevated, so nothing it loads may come from there (FR-129
 C). CI's Windows job runs the same script on the debug EXE, and `release-setup.yml` on the EXE it
-signs. Manual user-level checks:
+signs.
+
+Both halves check every file's **build provenance**, the `.sha256` and `.asc` sidecars and the
+release key included, and a file with no attestation fails the gate (#4914). The release workflows
+attest exactly the folder they publish (`subject-path: 'release/*'`, after the GPG step,
+`.github/workflows/release-agent.yml:3818`), so a file without one is not what the build
+published: a hand upload or a swap. Provenance has two eras. GitHub keeps an attestation with the
+owner it was made under, and the repository's move from the user `gjovanov` to the `roomler`
+organisation on 2026-12-08 at 20:45Z left the older ones with the user:
+
+| A release built | Verifies with | Measured |
+|---|---|---|
+| after the move (the first: `tunnel-v0.4.246`) | `gh attestation verify <file> --repo roomler/roomler-ai` | all 19 files of `tunnel-v0.4.246` |
+| before it (the last: `agent-v0.4.246`) | `gh attestation verify <file> --owner gjovanov --signer-repo gjovanov/roomler-ai` | 36 of the 37 files of `agent-v0.4.246`; `--repo` with either slug answers HTTP 404 |
+
+Each file tries the first form, then the second, and its line says which one verified
+(`provenance()`, `scripts/signing/90-verify-release.sh:97`; `Test-BuildProvenance`,
+`scripts/signing/_common.ps1:145`). The run ends with a count for each form. The era is a file's,
+not a release's: an attestation is looked up by the file's digest, and `roomler-release-pubkey.asc`
+has the same bytes in every release, so on `agent-v0.4.246` it verifies in both forms, the first
+through `tunnel-v0.4.246`'s attestation. A person tells the
+era by the release's publish date, since the attestation is made in the job that publishes it, or
+simply runs the first form: on a file built before the move it answers HTTP 404. The updater never
+reads an attestation (§7b), so the move changed nothing for the fleet. Manual user-level checks:
 
 ```powershell
 Get-AuthenticodeSignature "$env:ProgramFiles\Roomler\roomlerd.exe"   # Valid, G ROX LTD
 ```
 ```bash
-spctl -a -vvv -t install roomler-agent-<v>-aarch64-apple-darwin.pkg  # source=Notarized Developer ID
-gh attestation verify roomler-agent-<v>-x86_64-unknown-linux-gnu.deb --repo gjovanov/roomler-ai
-curl -fsSL https://github.com/gjovanov/roomler-ai/releases/latest/download/roomler-release-pubkey.asc | gpg --import
+spctl -a -vvv -t install roomlerd-<v>-aarch64-apple-darwin.pkg  # source=Notarized Developer ID
+gh attestation verify roomlerd-<v>-x86_64-unknown-linux-gnu.deb --repo roomler/roomler-ai
+# a release built before 2026-12-08 20:45Z (agent-v0.4.246 and older):
+gh attestation verify roomlerd-<v>-x86_64-unknown-linux-gnu.deb --owner gjovanov --signer-repo gjovanov/roomler-ai
+curl -fsSL https://github.com/roomler/roomler-ai/releases/latest/download/roomler-release-pubkey.asc | gpg --import
 gpg --verify <asset>.asc <asset>
 ```
 

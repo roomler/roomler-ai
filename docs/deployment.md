@@ -641,7 +641,11 @@ same fix.
 Every `agent-v*`, `tunnel-v*` and `setup-v*` release cut since #599, merged
 2026-08-23, carries a `.sha256` and a GPG `.asc` for each artifact. Its SLSA
 provenance is a GitHub attestation, not a release asset: check it with
-`gh attestation verify <file> --repo gjovanov/roomler-ai`. ⚠️ Those cut
+`gh attestation verify <file> --repo roomler/roomler-ai`. ⚠️ One cut before the
+repository moved to the `roomler` organisation at 2026-12-08 20:45Z (the last:
+`agent-v0.4.246`) verifies only with `--owner gjovanov --signer-repo
+gjovanov/roomler-ai`, since GitHub keeps an attestation with the owner it was made
+under (#4914, [`code-signing.md` §7](code-signing.md#7-verifying-a-release)). ⚠️ Those cut
 before #599 have only `.sha256`, and the tunnel lane cut nothing between
 `tunnel-v0.3.0-rc.266` of 2026-07-28 and `tunnel-v0.4.149` of 2026-10-21, so
 until 10-21 its newest release had no `.asc` and no provenance. Releases are

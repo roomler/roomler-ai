@@ -15,10 +15,14 @@
 # hole this repo's macOS job had.
 #
 # On Linux the Apple checks are skipped and only GPG + provenance run.
+#
+# Build provenance has two eras (#4914), and every file of the release must
+# verify in one of them, the sidecars and the release key included: see
+# provenance() below.
 
 set -uo pipefail
 
-REPO="${REPO:-gjovanov/roomler-ai}"
+REPO="${REPO:-roomler/roomler-ai}"
 TAG=''
 LATEST=''
 KEEP=0
@@ -69,6 +73,45 @@ NOTES=''
 note() { NOTES="${NOTES}
   - $*"; }
 fail() { bad "$*"; FAILURES=$((FAILURES + 1)); }
+
+# Build provenance, in two eras (#4914). GitHub keeps an attestation with the
+# owner it was made under, and moving the repository from the user gjovanov to
+# the roomler organisation (2026-12-08 20:45Z) left the older ones with the
+# user. So a release built after the move (the first: tunnel-v0.4.246)
+# verifies with `--repo roomler/roomler-ai`, and one built before it (the
+# last: agent-v0.4.246) only with `--owner gjovanov --signer-repo
+# gjovanov/roomler-ai`. Each file tries the new form first, and its line says
+# which form verified.
+#
+# A file that verifies in neither form FAILS the gate. The release workflows
+# attest exactly the folder they publish (`subject-path: 'release/*'`, after
+# the GPG step), so every file a release build published has an attestation,
+# the sidecars and the release key included. A file without one is not what
+# the build published: a hand upload or a swap.
+PRE_MOVE_OWNER='gjovanov'
+PRE_MOVE_SIGNER_REPO='gjovanov/roomler-ai'
+PROV_NEW=0
+PROV_OLD=0
+PROV_NONE=0
+last_line() { printf '%s\n' "$1" | sed '/^[[:space:]]*$/d' | tail -n1; }
+provenance() {  # <file> <what its OK line starts with>
+    local file="$1" what="$2" out_new out_old
+    if out_new="$(gh attestation verify "$file" --repo "$REPO" 2>&1)"; then
+        ok "${what}--repo $REPO"
+        PROV_NEW=$((PROV_NEW + 1))
+        return
+    fi
+    if out_old="$(gh attestation verify "$file" --owner "$PRE_MOVE_OWNER" \
+                      --signer-repo "$PRE_MOVE_SIGNER_REPO" 2>&1)"; then
+        ok "${what}--owner $PRE_MOVE_OWNER --signer-repo $PRE_MOVE_SIGNER_REPO (built before the move)"
+        PROV_OLD=$((PROV_OLD + 1))
+        return
+    fi
+    PROV_NONE=$((PROV_NONE + 1))
+    fail "no build provenance in either form: $(basename "$file")"
+    info "    --repo $REPO: $(last_line "$out_new")"
+    info "    --owner $PRE_MOVE_OWNER: $(last_line "$out_old")"
+}
 
 for asset in "$STAGE"/*; do
     name="$(basename "$asset")"
@@ -166,12 +209,21 @@ for asset in "$STAGE"/*; do
         fi
     fi
 
-    if gh attestation verify "$asset" --repo "$REPO" >/dev/null 2>&1; then
-        ok 'build provenance attestation'
-    else
-        note "no build provenance attestation for $name"
-    fi
+    provenance "$asset" 'build provenance: '
 done
+
+# The sidecars and the release key were skipped above, since each is checked
+# through the file it belongs to. The workflows attest them like any other
+# file, so their provenance is checked here.
+printf '\n'
+say 'Sidecars and the release key: build provenance'
+for asset in "$STAGE"/*.sha256 "$STAGE"/*.asc; do
+    [ -f "$asset" ] || continue
+    provenance "$asset" "$(basename "$asset"): "
+done
+
+printf '\n'
+say "Build provenance: $PROV_NEW file(s) verified with --repo $REPO, $PROV_OLD with --owner $PRE_MOVE_OWNER --signer-repo $PRE_MOVE_SIGNER_REPO, $PROV_NONE in neither form"
 
 printf '\n%s\n' '------------------------------------------------------------'
 if [ -n "$NOTES" ]; then
