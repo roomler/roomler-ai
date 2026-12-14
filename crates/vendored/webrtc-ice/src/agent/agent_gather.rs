@@ -1203,10 +1203,35 @@ mod overlay_priority_tests {
 
     use super::*;
 
-    /// One test fn on purpose: the escape-hatch assertion mutates process env,
-    /// and cargo runs #[test] fns in parallel threads.
+    /// The escape hatch is process env, and cargo runs #[test] fns in parallel
+    /// threads: each cell here holds this lock while it sets or reads it.
+    static HATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const HATCH_VAR: &str = "ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE";
+
+    fn hatch() -> std::sync::MutexGuard<'static, ()> {
+        HATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// Teredo (`2001::/32`) and 6to4 (`2002::/16`).
+    const TUNNELS: [&str; 2] = ["2001:0:4136:e378:8000:63bf:3fff:fdd2", "2002:c000:20a::1"];
+
+    /// Native: 2001:db8::/32 (documentation), 2001:1::/32 beside Teredo's, and
+    /// 2003::/16 beside 6to4's.
+    const NATIVE: [&str; 3] = ["2001:db8::7", "2001:1::1", "2003::1"];
+
+    /// The lowest priority a relay candidate off the mesh gets: type preference
+    /// 0, local preference 32767 (TCP or TLS under the carrier rank). Every other
+    /// relay ranks above it.
+    const RELAY_FLOOR: u32 = (1 << 8) * RANK_TCP_RELAY_LOCAL_PREFERENCE;
+
     #[test]
     fn overlay_host_candidates_sink_below_srflx_but_stay_above_relay() {
+        let _hatch = hatch();
         let overlay_v4: IpAddr = "100.64.0.29".parse().unwrap();
         let overlay_v4_hi: IpAddr = "100.127.255.254".parse().unwrap();
         let overlay_v6: IpAddr = "fd72:6f6f:6d6c::6440:1d".parse().unwrap();
@@ -1215,7 +1240,7 @@ mod overlay_priority_tests {
         let above_cgnat: IpAddr = "100.128.0.1".parse().unwrap();
         let other_ula: IpAddr = "fd00:dead:beef::1".parse().unwrap();
 
-        std::env::remove_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE");
+        std::env::remove_var(HATCH_VAR);
 
         let p = overlay_host_priority_override(&overlay_v4, COMPONENT_RTP);
         assert_ne!(p, 0, "overlay v4 host must get an override");
@@ -1230,38 +1255,84 @@ mod overlay_priority_tests {
         assert!(p > relay_ceiling, "override {p} must rank above relay ceiling {relay_ceiling}");
 
         // Non-overlay interfaces keep the upstream computed priority (0 = no
-        // override).
+        // override), and so does a native IPv6 address beside the transition
+        // tunnels' prefixes.
         for ip in [&lan_v4, &below_cgnat, &above_cgnat, &other_ula] {
             assert_eq!(overlay_host_priority_override(ip, COMPONENT_RTP), 0, "{ip} must not be overridden");
         }
-
-        // #4947: a host on an IPv6 transition tunnel, Teredo (2001::/32) or
-        // 6to4 (2002::/16), ranks in the same tier. It carries IPv6 inside
-        // IPv4, so a working IPv4 pair to the same viewer is the shorter path
-        // (`is_ipv6_transition_tunnel`). A native address, and one beside
-        // either prefix, keeps the RFC 8445 value.
-        let teredo: IpAddr = "2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap();
-        let six_to_four: IpAddr = "2002:c000:20a::1".parse().unwrap();
-        let mut failed: Vec<String> = Vec::new();
-        for ip in [&teredo, &six_to_four] {
-            if overlay_host_priority_override(ip, COMPONENT_RTP) != p {
-                failed.push(format!("{ip}, a transition tunnel's, ranks with the overlay's host"));
-            }
+        for native in NATIVE.map(ip) {
+            assert_eq!(overlay_host_priority_override(&native, COMPONENT_RTP), 0, "{native} keeps the RFC 8445 value");
         }
-        // Native: 2001:db8::/32 (documentation), 2001:1::/32 beside Teredo's,
-        // and 2003::/16 beside 6to4's.
-        for ip in ["2001:db8::7", "2001:1::1", "2003::1"].map(|a| a.parse::<IpAddr>().unwrap()) {
-            if overlay_host_priority_override(&ip, COMPONENT_RTP) != 0 {
-                failed.push(format!("{ip}, beside the tunnels' prefixes, keeps the RFC 8445 value"));
+    }
+
+    /// #4947: a host on an IPv6 transition tunnel ranks below every relay, as
+    /// Chrome's network cost puts it (`is_ipv6_transition_tunnel`), and above
+    /// the carrier rank's mesh candidates only, which keep the rank's own
+    /// priority: the agent and roomlerd know a mesh candidate by that priority
+    /// alone (`rides_the_mesh`, `CarrierRank::local_on_mesh`).
+    #[test]
+    fn transition_tunnel_host_candidates_sink_below_every_relay() {
+        let _hatch = hatch();
+        std::env::remove_var(HATCH_VAR);
+        let mut failed: Vec<String> = Vec::new();
+        for tunnel in TUNNELS.map(ip) {
+            let p = overlay_host_priority_override(&tunnel, COMPONENT_RTP);
+            if p == 0 {
+                failed.push(format!("{tunnel}: a host gets an override, not the RFC 8445 value"));
+            }
+            if p >= RELAY_FLOOR {
+                failed.push(format!("{tunnel}: {p} ranks below every relay ({RELAY_FLOOR})"));
+            }
+            if p <= ranked_last_priority(COMPONENT_RTP) {
+                failed.push(format!("{tunnel}: {p} ranks above the mesh's ranked-last candidates"));
+            }
+            if rides_the_mesh(&|_: IpAddr| false, p, COMPONENT_RTP, &tunnel.to_string(), "203.0.113.7") {
+                failed.push(format!("{tunnel}: a pair from {p} is never read as riding the mesh"));
+            }
+            if host_priority(Some(&CarrierRank::default()), &tunnel, COMPONENT_RTP) != p {
+                failed.push(format!("{tunnel}: the same with a carrier rank that names no mesh"));
             }
         }
         assert!(failed.is_empty(), "{failed:#?}");
+    }
 
-        // Escape hatch restores upstream behaviour everywhere.
-        std::env::set_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE", "0");
-        assert_eq!(overlay_host_priority_override(&overlay_v4, COMPONENT_RTP), 0);
-        assert_eq!(overlay_host_priority_override(&teredo, COMPONENT_RTP), 0, "the hatch: a tunnel's too");
-        std::env::remove_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE");
+    /// #4947: a server-reflexive candidate whose mapped address is a transition
+    /// tunnel's ranks with the tunnel's host; any other keeps the RFC 8445 value.
+    #[test]
+    fn transition_tunnel_mapped_srflx_candidates_rank_with_the_tunnels_hosts() {
+        let _hatch = hatch();
+        std::env::remove_var(HATCH_VAR);
+        let mut failed: Vec<String> = Vec::new();
+        for tunnel in TUNNELS.map(ip) {
+            let p = srflx_priority(None, &tunnel, COMPONENT_RTP);
+            if p == 0 || p != overlay_host_priority_override(&tunnel, COMPONENT_RTP) {
+                failed.push(format!("{tunnel}: a srflx mapped to it ranks with its host ({p})"));
+            }
+            if srflx_priority(Some(&CarrierRank::default()), &tunnel, COMPONENT_RTP) != p {
+                failed.push(format!("{tunnel}: the same with a carrier rank that names no mesh"));
+            }
+        }
+        for other in NATIVE.into_iter().chain(["192.0.2.10", "100.64.0.29"]).map(ip) {
+            if srflx_priority(None, &other, COMPONENT_RTP) != 0 {
+                failed.push(format!("{other}: a srflx mapped to it keeps the RFC 8445 value"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The escape hatch returns the RFC 8445 value to each: the overlay's host,
+    /// a transition tunnel's host, and a srflx mapped to a tunnel.
+    #[test]
+    fn the_hatch_turns_each_back() {
+        let _hatch = hatch();
+        std::env::set_var(HATCH_VAR, "0");
+        let overlay = overlay_host_priority_override(&ip("100.64.0.29"), COMPONENT_RTP);
+        let hosts = TUNNELS.map(|t| overlay_host_priority_override(&ip(t), COMPONENT_RTP));
+        let srflx = TUNNELS.map(|t| srflx_priority(None, &ip(t), COMPONENT_RTP));
+        std::env::remove_var(HATCH_VAR);
+        assert_eq!(overlay, 0, "the hatch: the overlay's host");
+        assert_eq!(hosts, [0, 0], "the hatch: a tunnel's host");
+        assert_eq!(srflx, [0, 0], "the hatch: a srflx mapped to a tunnel");
     }
 }
 

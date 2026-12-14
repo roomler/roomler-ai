@@ -34,6 +34,8 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 
+pub use super::host_v6::HostV6;
+
 /// Number of pre-negotiated DataChannels per peer. Plan §"Performance
 /// levers" #4 locks this at 8; the multiplex framing in `crate::mux`
 /// fans many TCP flows onto these channels.
@@ -140,14 +142,16 @@ impl TunnelPeer {
         // Windows — the same unreliability `roomlerd`'s
         // `mdns_resolve` module exists to route around.
         setting_engine.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
-        // #4947 — the device's IPv6 host switch ([`ipv6_hosts`]). Set before a
-        // test's confinement, whose filter replaces it, so a test's peer stays
-        // on loopback whatever the switch says.
-        if let Some(filter) = host_ip_filter(ipv6_hosts()) {
-            setting_engine.set_ip_filter(filter);
-        }
-        if gather == Gather::LoopbackOnly {
-            confine_to_loopback(&mut setting_engine);
+        // #4947 — the IPv6 addresses Chrome would gather on, under the device's
+        // switch ([`HostV6::now`], read once here). A test's peer is confined
+        // to loopback instead.
+        match gather {
+            Gather::AllInterfaces => {
+                if let Some(filter) = host_ip_filter(HostV6::now()) {
+                    setting_engine.set_ip_filter(filter);
+                }
+            }
+            Gather::LoopbackOnly => confine_to_loopback(&mut setting_engine),
         }
 
         let api = APIBuilder::new()
@@ -354,8 +358,8 @@ impl Drop for TunnelPeer {
 
 /// #4947 (review S2) — the device's switch for host candidates on its IPv6
 /// addresses, by suffix: `ROOMLERD_ICE_HOST_IPV6`, or the config key
-/// `ice_host_ipv6`. On, the default, ICE gathers a host candidate on each IPv6
-/// address the host holds, as it does on every OS since #4947. Off, neither a
+/// `ice_host_ipv6`. On, the default, ICE gathers host candidates on the IPv6
+/// addresses Chrome would gather on ([`HostV6`]), on every OS. Off, neither a
 /// remote-desktop session (roomlerd's `RcOverlay::local_ip_filter`) nor a
 /// tunnel peer ([`TunnelPeer::new_with`]) gathers one on an IPv6 address: what
 /// a Windows agent offered before #4947. A server-reflexive or relay candidate
@@ -370,17 +374,14 @@ pub fn ipv6_hosts() -> bool {
     crate::env::flag(IPV6_HOST_SWITCH, true)
 }
 
-/// May ICE gather a host candidate on `ip`, as far as [`IPV6_HOST_SWITCH`]
-/// goes? With IPv6 host candidates on, every address may; off, no IPv6 one.
-pub fn keeps_host_ip(ipv6_hosts: bool, ip: std::net::IpAddr) -> bool {
-    ipv6_hosts || ip.is_ipv4()
-}
-
-/// The IP filter a tunnel peer gathers its host candidates through: none
-/// while IPv6 host candidates are on, as before the switch; off,
-/// [`keeps_host_ip`]. A tunnel peer has no other address filter.
-pub fn host_ip_filter(ipv6_hosts: bool) -> Option<IpFilterFn> {
-    (!ipv6_hosts).then(|| Box::new(move |ip| keeps_host_ip(ipv6_hosts, ip)) as IpFilterFn)
+/// The IP filter a tunnel peer gathers its host candidates through:
+/// [`HostV6::keeps`], the same selection a remote-desktop session's filter
+/// reads. None while the flags could not be read ([`HostV6::Unread`]), as
+/// before. A tunnel peer has no other address filter.
+pub fn host_ip_filter(host_v6: HostV6) -> Option<IpFilterFn> {
+    host_v6
+        .filters()
+        .then(|| Box::new(move |ip| host_v6.keeps(ip)) as IpFilterFn)
 }
 
 // Compile-time lock — if the vendored SCTP rwnd setter is ever
@@ -729,11 +730,12 @@ mod tests {
     }
 
     /// #4947 (review S2) — the tunnel peer's address filter under the device's
-    /// IPv6 host switch. On, the default, it filters nothing, as before the
-    /// switch. Off, it keeps every IPv4 address, the overlay's own included,
-    /// and no IPv6 one: a global, a ULA, the overlay's ULA, a Teredo address,
-    /// the loopback. The switch's spelling is a device's setting, so it is
-    /// locked here, and so is its default, read with no variable set.
+    /// IPv6 host switch. With the flags unread it filters nothing, as before.
+    /// Off, it keeps every IPv4 address, the overlay's own included, and no
+    /// IPv6 one: a global, a ULA, the overlay's ULA, a Teredo address, the
+    /// loopback. As Chrome, it keeps the selection's IPv6 addresses only. The
+    /// switch's spelling is a device's setting, so it is locked here, and so
+    /// is its default, read with no variable set.
     #[test]
     fn the_ipv6_host_switch_decides_a_tunnel_peers_host_addresses() {
         use crate::env::test_env;
@@ -754,10 +756,10 @@ mod tests {
             }
         };
         check(
-            host_ip_filter(true).is_none(),
-            "on: a tunnel peer filters no address, as before".into(),
+            host_ip_filter(HostV6::Unread).is_none(),
+            "unread: a tunnel peer filters no address, as before".into(),
         );
-        match host_ip_filter(false) {
+        match host_ip_filter(HostV6::Off) {
             None => check(false, "off: a tunnel peer has a filter".into()),
             Some(keep) => {
                 for a in v4 {
@@ -771,11 +773,35 @@ mod tests {
                 }
             }
         }
-        for a in v4.iter().chain(&v6) {
-            check(keeps_host_ip(true, *a), format!("on: {a} is kept"));
-        }
-        for a in v6 {
-            check(!keeps_host_ip(false, a), format!("off: the rule drops {a}"));
+        // As Chrome: one global /64 holding a stable and a temporary address.
+        use crate::transport::host_v6::{AdapterType, Listed, OsRead};
+        let listed = |a: &str, temporary: bool| Listed {
+            name: "eth0".into(),
+            ip: a.parse().expect("an address"),
+            prefix_len: 64,
+            temporary,
+            deprecated: false,
+            kind: AdapterType::Ethernet,
+        };
+        let read = OsRead {
+            listed: vec![listed("2001:db8::7", false), listed("2001:db8::99", true)],
+            dropped: vec![],
+        };
+        match host_ip_filter(HostV6::from_read(true, || Some(read))) {
+            None => check(false, "as Chrome: a tunnel peer has a filter".into()),
+            Some(keep) => {
+                check(
+                    keep(ip("2001:db8::99")),
+                    "as Chrome: the temporary address is kept".into(),
+                );
+                check(
+                    !keep(ip("2001:db8::7")),
+                    "as Chrome: the stable one beside it is not".into(),
+                );
+                for a in v4 {
+                    check(keep(a), format!("as Chrome: the IPv4 {a} is kept"));
+                }
+            }
         }
         check(
             IPV6_HOST_SWITCH == "ICE_HOST_IPV6",
@@ -792,9 +818,20 @@ mod tests {
             !ipv6_hosts(),
             "ROOMLERD_ICE_HOST_IPV6=0 turns them off".into(),
         );
+        check(
+            HostV6::now() == HostV6::Off,
+            "=0: the read gives no IPv6 host candidate".into(),
+        );
         // SAFETY: as above.
         unsafe { test_env::set(IPV6_HOST_SWITCH, "1") };
         check(ipv6_hosts(), "=1 keeps them on".into());
+        // Every OS the daemon ships on reads its flags (`host_v6::os_read`).
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+            check(
+                matches!(HostV6::now(), HostV6::AsChrome(_)),
+                "=1: the read selects as Chrome does on this OS".into(),
+            );
+        }
         assert!(failed.is_empty(), "{failed:#?}");
     }
 }
