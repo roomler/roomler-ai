@@ -66,17 +66,18 @@ fn link_flags() -> Option<HashMap<String, u32>> {
 }
 
 /// L8's socket (`network_interfaces_linux.cc:215-220`): `AF_INET6`, else
-/// `AF_INET`.
+/// `AF_INET`; closed on exec (review R6), since the daemon starts children.
 pub(super) struct IoctlSocket(pub(super) libc::c_int);
 
 impl IoctlSocket {
     pub(super) fn open() -> Option<Self> {
         // SAFETY: plain socket calls; the fd is owned by the value.
-        let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+        let kind = libc::SOCK_DGRAM | libc::SOCK_CLOEXEC;
+        let fd = unsafe { libc::socket(libc::AF_INET6, kind, 0) };
         let fd = if fd >= 0 {
             fd
         } else {
-            unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) }
+            unsafe { libc::socket(libc::AF_INET, kind, 0) }
         };
         (fd >= 0).then_some(Self(fd))
     }

@@ -97,10 +97,19 @@ pub(super) fn read() -> Option<OsRead> {
 }
 
 /// M4's and M7's socket: `AF_INET6`, datagram, as Chrome opens it
-/// (`network_interfaces_getifaddrs.cc:67`); -1 where none opens.
+/// (`network_interfaces_getifaddrs.cc:67`), and closed on exec (review R6:
+/// the daemon starts children; macOS' `socket` takes no `SOCK_CLOEXEC`); -1
+/// where none opens.
 pub(super) fn ioctl_socket() -> libc::c_int {
-    // SAFETY: a plain socket; the caller closes it.
-    unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) }
+    // SAFETY: a plain socket, and `fcntl` on the descriptor it returned; the
+    // caller closes it.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0);
+        if fd >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        fd
+    }
 }
 
 /// `sa` as a `sockaddr_in6`, when it is one.

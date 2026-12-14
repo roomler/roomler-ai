@@ -56,6 +56,13 @@ pub(super) fn read() -> Option<OsRead> {
     let mut tries = 0;
     let result = loop {
         tries += 1;
+        // Review R10: Chrome asks for `AF_UNSPEC` (`network_interfaces_win.cc:255`,
+        // `:265`), this reader for `AF_INET6`. The family only says which
+        // addresses come back: `AF_INET6` leaves out an adapter with IPv6 off,
+        // which holds no IPv6 address, and each adapter's IPv4 addresses, which
+        // no W rule reads; every IPv6 entry and the adapter fields W1-W8 read
+        // are the same. The reader cell checks the entries against if-addrs,
+        // which asks for `AF_UNSPEC`: the same addresses and prefixes.
         // SAFETY: `buffer` holds `len` writable bytes, 8-byte aligned.
         let result = unsafe {
             GetAdaptersAddresses(
@@ -144,5 +151,5 @@ pub(super) fn read() -> Option<OsRead> {
 /// Is a `SOCKET_ADDRESS` of `len` bytes (`iSockaddrLength`, an `INT`) long
 /// enough for a `SOCKADDR_IN6`?
 pub(super) fn holds_sockaddr_in6(len: i32) -> bool {
-    (len as usize) >= size_of::<SOCKADDR_IN6>()
+    usize::try_from(len).is_ok_and(|len| len >= size_of::<SOCKADDR_IN6>())
 }

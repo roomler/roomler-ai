@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 pub mod rules;
 
@@ -533,8 +533,13 @@ impl HostV6 {
         if !switch_on {
             return Self::Off;
         }
-        let read = read();
-        Self::from_read(true, || read)
+        match tokio::task::spawn_blocking(read).await {
+            Ok(read) => Self::from_read(true, || read),
+            Err(e) => {
+                tracing::warn!(error = %e, "the IPv6 host read failed: IPv6 host flags unread");
+                Self::Unread
+            }
+        }
     }
 
     /// [`Self::now`]'s decision over a read already made, or made here: the
@@ -570,57 +575,98 @@ impl HostV6 {
     /// [`Self::describe`] for a peer that applies rules of its own after the
     /// selection: `later` names the rule that leaves out an address the
     /// selection offers, given the name of the interface it is on, or `None`
-    /// where the peer keeps it.
+    /// where the peer keeps it. The line then offers what the peer offers.
     pub fn describe_after(&self, later: impl Fn(&str, Ipv6Addr) -> Option<&'static str>) -> String {
-        let _ = later;
-        self.describe()
+        let selection = match self {
+            Self::Off => return "no IPv6 host candidates (ice_host_ipv6 off)".to_string(),
+            Self::Unread => {
+                return "IPv6 host candidates on every listed address (the flags could not be read)"
+                    .to_string();
+            }
+            Self::AsChrome(selection) => selection,
+        };
+        let mut offered: Vec<String> = Vec::new();
+        let mut dropped_later: Vec<(Ipv6Addr, &'static str)> = Vec::new();
+        for (at, ip) in selection.order.iter().enumerate() {
+            let name = selection.names.get(at).map_or("", String::as_str);
+            match later(name, *ip) {
+                Some(rule) => dropped_later.push((*ip, rule)),
+                None => offered.push(ip.to_string()),
+            }
+        }
+        // Review R5: the selection's own decisions first (B1, B4, B5), then the
+        // peer's rules, then the OS's and R1's. A link-local, loopback or
+        // MAC-based address is counted, never named: a host holds many
+        // link-local ones, and an EUI-64 address carries the MAC.
+        let mut named: Vec<String> = Vec::new();
+        let mut counted = [0usize; 3];
+        let mut note = |ip: &Ipv6Addr, rule: &str| match unnamed(ip) {
+            Some(kind) => counted[kind] += 1,
+            None => named.push(format!("{ip} ({rule})")),
+        };
+        let selections =
+            |why: &Why| matches!(why, Why::NotBest { .. } | Why::LoopbackNetwork | Why::Cap);
+        for (ip, why) in selection.left_out.iter().filter(|(_, w)| selections(w)) {
+            note(ip, why.as_str());
+        }
+        for (ip, rule) in &dropped_later {
+            note(ip, rule);
+        }
+        for (ip, why) in selection.left_out.iter().filter(|(_, w)| !selections(w)) {
+            note(ip, why.as_str());
+        }
+        let more = named.len().saturating_sub(DESCRIBED_LEFT_OUT);
+        named.truncate(DESCRIBED_LEFT_OUT);
+        if more > 0 {
+            named.push(format!("{more} more"));
+        }
+        for (count, kind) in counted.iter().zip(UNNAMED) {
+            if *count > 0 {
+                named.push(format!("{count} {kind}"));
+            }
+        }
+        let offered = if offered.is_empty() {
+            "none".to_string()
+        } else {
+            offered.join(", ")
+        };
+        if named.is_empty() {
+            format!("IPv6 host candidates as Chrome's: {offered}")
+        } else {
+            format!(
+                "IPv6 host candidates as Chrome's: {offered}; left out: {}",
+                named.join(", ")
+            )
+        }
     }
 
     /// For a log line: which IPv6 addresses get a host candidate, and why
-    /// each other one does not, at most [`DESCRIBED_LEFT_OUT`] of them.
+    /// each other one does not, at most [`DESCRIBED_LEFT_OUT`] of them named.
     pub fn describe(&self) -> String {
-        match self {
-            Self::Off => "no IPv6 host candidates (ice_host_ipv6 off)".to_string(),
-            Self::Unread => {
-                "IPv6 host candidates on every listed address (the flags could not be read)"
-                    .to_string()
-            }
-            Self::AsChrome(selection) => {
-                let offered = if selection.order.is_empty() {
-                    "none".to_string()
-                } else {
-                    selection
-                        .order
-                        .iter()
-                        .map(Ipv6Addr::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let mut left_out: Vec<String> = selection
-                    .left_out
-                    .iter()
-                    .take(DESCRIBED_LEFT_OUT)
-                    .map(|(ip, why)| format!("{ip} ({})", why.as_str()))
-                    .collect();
-                let more = selection.left_out.len().saturating_sub(DESCRIBED_LEFT_OUT);
-                if more > 0 {
-                    left_out.push(format!("{more} more"));
-                }
-                if left_out.is_empty() {
-                    format!("IPv6 host candidates as Chrome's: {offered}")
-                } else {
-                    format!(
-                        "IPv6 host candidates as Chrome's: {offered}; left out: {}",
-                        left_out.join(", ")
-                    )
-                }
-            }
-        }
+        self.describe_after(|_, _| None)
     }
 }
 
 /// [`HostV6::describe`] names at most this many left-out addresses.
 pub const DESCRIBED_LEFT_OUT: usize = 12;
+
+/// The kinds of address [`HostV6::describe`] counts and never names, in the
+/// order it counts them.
+const UNNAMED: [&str; 3] = ["link-local", "loopback", "EUI-64"];
+
+/// Which of [`UNNAMED`] `ip` is, judged as R1 judges it: loopback, then
+/// link-local, then MAC-based.
+fn unnamed(ip: &Ipv6Addr) -> Option<usize> {
+    if is_loopback(ip) {
+        Some(1)
+    } else if is_link_local(ip) {
+        Some(0)
+    } else if is_mac_based(ip) {
+        Some(2)
+    } else {
+        None
+    }
+}
 
 /// #4947 (review R2) — the machine's IPv6 host switch, as this process last
 /// heard it from its root half's status ([`note_machine_switch`]): 0 not said,
@@ -635,14 +681,23 @@ static MACHINE_SWITCH: AtomicU8 = AtomicU8::new(0);
 /// root half's switch here, as it records the machine's overlay blocks
 /// (#4591), and [`switch_on`] follows it.
 pub fn note_machine_switch(said: Option<bool>) {
-    let _ = said;
+    let noted = match said {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    MACHINE_SWITCH.store(noted, Ordering::Relaxed);
 }
 
 /// The machine's IPv6 host switch as last noted, or `None` where no root half
 /// said it: off a two-row Mac's per-user half, before its first answer, or
 /// from a root half older than the field.
 pub fn machine_switch() -> Option<bool> {
-    None
+    match MACHINE_SWITCH.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
 }
 
 /// The IPv6 host switch this process's sessions and tunnel peers follow: the
@@ -650,5 +705,5 @@ pub fn machine_switch() -> Option<bool> {
 /// process's own read (`ice_host_ipv6`, [`super::webrtc_dc::ipv6_hosts`]). What
 /// a daemon's status says it follows (`NodeStatus::ice_host_ipv6`).
 pub fn switch_on() -> bool {
-    super::webrtc_dc::ipv6_hosts()
+    machine_switch().unwrap_or_else(super::webrtc_dc::ipv6_hosts)
 }

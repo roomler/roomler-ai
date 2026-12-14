@@ -1112,6 +1112,7 @@ pub(crate) async fn footprint_feed<A, F>(
                 let (said, why) = match reply {
                     RootReply::Answer(answer) => match *answer {
                         Response::Status(machine) => {
+                            record_machine_switch(&machine);
                             (Heard::Footprint(record_machine_footprint(&machine)), None)
                         }
                         other => (
@@ -1184,6 +1185,37 @@ fn log_heard(heard: &Heard, why: Option<&str>) {
             held,
             "footprint: no answer from the root half; sessions keep the blocks held, and it is \
              asked again (#4591)"
+        ),
+    }
+}
+
+/// #4947 (review R2) — the machine's IPv6 host switch, as a node-less half
+/// takes it from its root half's status beside the footprint: on a two-row Mac
+/// the key is the machine's (`config_surface::Owner::Machine`), the root
+/// half's file holds it and a push writes it there, while the half builds its
+/// own sessions and tunnel peers. They follow what the root half says
+/// (`host_v6::switch_on`); a root half older than the field says nothing, and
+/// the half's own read stands again. Each change is noted and logged once;
+/// no answer changes nothing.
+#[cfg(any(target_os = "macos", test))]
+pub fn record_machine_switch(machine: &NodeStatus) {
+    use tunnel_core::transport::host_v6::{machine_switch, note_machine_switch, switch_on};
+    let said = machine.ice_host_ipv6;
+    if machine_switch() == said {
+        return;
+    }
+    note_machine_switch(said);
+    let word = |on: bool| if on { "on" } else { "off" };
+    match said {
+        Some(on) => tracing::info!(
+            switch = word(on),
+            "ice_host_ipv6: the root half's switch, which this half's sessions and tunnel peers \
+             follow (#4947)"
+        ),
+        None => tracing::info!(
+            own = word(switch_on()),
+            "ice_host_ipv6: the root half says no switch (older than #4947), so this half's \
+             sessions and tunnel peers follow its own"
         ),
     }
 }
@@ -2416,6 +2448,7 @@ pub(crate) mod footprint_tests {
     #[tokio::test(start_paused = true)]
     async fn a_node_less_half_learns_the_machine_footprint_with_nobody_asking() {
         use crate::rc_overlay::{RcOverlay, four_filters};
+        let _switch = MACHINE_SWITCH.lock().await; // its answers carry no switch
         let machine = status(
             r#"{"node_id":"d","name":"mac-d","version":"0.4.241","mode":"service","connected":true,
                 "overlay_ip":"100.75.12.9","overlay_v4_blocks":["100.75.0.0/16"]}"#,
@@ -2512,6 +2545,7 @@ pub(crate) mod footprint_tests {
     async fn the_feed_asks_at_start_on_a_slow_cadence_and_at_a_new_socket() {
         const LEARNED: &str = "footprint: the machine's overlay blocks, from the root half";
         const NO_ANSWER: &str = "footprint: no answer from the root half";
+        let _switch = MACHINE_SWITCH.lock().await; // its answers carry no switch
         let logged = crate::peer::files_log_tests::Logged::start(tracing::Level::INFO);
         let machine = status(
             r#"{"node_id":"d","name":"mac-d","version":"0.4.241","mode":"service","connected":true,
@@ -2585,7 +2619,8 @@ pub(crate) mod footprint_tests {
     /// own sessions, so they follow the root half's switch, which the feed
     /// brings with the footprint: off there, no IPv6 host candidate here. No
     /// answer keeps the switch it heard; a root half older than the field says
-    /// none, and the half's own read stands again. Each change is logged once.
+    /// none, and the half's own read stands again. Each change is logged once,
+    /// and the same answer again is not.
     #[tokio::test(start_paused = true)]
     async fn a_node_less_half_follows_the_machines_ipv6_host_switch() {
         use tunnel_core::transport::host_v6::{HostV6, machine_switch, note_machine_switch};
@@ -2610,9 +2645,10 @@ pub(crate) mod footprint_tests {
             HostV6::Off,
             "so no IPv6 host candidate"
         );
+        sleep(2).await; // t = 3: asked again, the same answer
         root.serve_at(None); // the root half stopped
-        sleep(3).await;
-        assert_eq!(root.asked(), [0, 2]);
+        sleep(4).await; // t = 7
+        assert_eq!(root.asked(), [0, 2, 6]);
         assert_eq!(machine_switch(), Some(false), "no answer keeps it");
         stop.send(true).unwrap();
         feed.await.unwrap();

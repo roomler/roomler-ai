@@ -165,7 +165,6 @@ pub fn linux_rules(
     flags: Option<u32>,
     probe: impl FnOnce(&str) -> AdapterType,
 ) -> Result<Listed, Why> {
-    let probed = probe(&line.name);
     // L1 (`:142-144`; online: `address_tracker_linux.cc:585-586`).
     let Some(flags) = flags else {
         return Err(Why::Down);
@@ -206,8 +205,31 @@ pub fn linux_rules(
         temporary,
         deprecated,
         // L8 (`:87-114`), then R3.
-        kind: renderer_type(probed, &line.name, None),
+        kind: renderer_type(
+            probed_if_kept(line.ip, deprecated, &line.name, probe),
+            &line.name,
+            None,
+        ),
     })
+}
+
+/// Review R6 — L8's and M7's probe, made only for an address the OS's rules
+/// and R1 keep: a type matters only to a network (B2, B4, B5), and an address
+/// R1 drops is in none. So a k8s node's veths, which hold link-local
+/// addresses only, are never probed. Chrome probes each address its OS rules
+/// keep (`network_interfaces_linux.cc:188-189`,
+/// `network_interfaces_getifaddrs.cc:195-196`); the selection is the same.
+fn probed_if_kept(
+    ip: Ipv6Addr,
+    deprecated: bool,
+    name: &str,
+    probe: impl FnOnce(&str) -> AdapterType,
+) -> AdapterType {
+    if super::renderer_drop(&ip, deprecated).is_some() {
+        AdapterType::Unknown
+    } else {
+        probe(name)
+    }
 }
 
 /// The whole of `/proc/net/if_inet6` through [`linux_rules`]: one entry per
@@ -222,7 +244,20 @@ pub fn linux_list(
 ) -> OsRead {
     let mut by_address: BTreeMap<Ipv6Addr, IfInet6> = BTreeMap::new();
     for line in text.lines().filter_map(parse_if_inet6) {
-        by_address.insert(line.ip, line);
+        // L9, review R10: one address on two links is the higher ifindex's.
+        // Chrome keeps the last netlink message for an address, and the dump
+        // it reads walks the links by ascending ifindex (Linux v6.12,
+        // `inet6_dump_addr`, `for_each_netdev_dump`). v5.15 walks the 256
+        // buckets of `dev_index_head` (ifindex mod 256) and each bucket newest
+        // link first, which is the same order for ifindexes below 256 only.
+        // This file lists an address in the order of its hash bucket instead,
+        // which says nothing of the link.
+        if by_address
+            .get(&line.ip)
+            .is_none_or(|held| held.ifindex <= line.ifindex)
+        {
+            by_address.insert(line.ip, line);
+        }
     }
     let mut read = OsRead::default();
     for line in by_address.values() {
@@ -267,7 +302,6 @@ pub fn macos_rules(
     entry: &MacEntry,
     probe: impl FnOnce(&str) -> AdapterType,
 ) -> Result<Listed, Why> {
-    let probed = probe(&entry.name);
     // M1 (`:148-155`).
     if entry.ifa_flags & BSD_IFF_UP == 0 || entry.ifa_flags & BSD_IFF_RUNNING == 0 {
         return Err(Why::Down);
@@ -310,7 +344,11 @@ pub fn macos_rules(
         temporary,
         deprecated,
         // M7 (`:118-137`), then R3.
-        kind: renderer_type(probed, &entry.name, None),
+        kind: renderer_type(
+            probed_if_kept(entry.ip, deprecated, &entry.name, probe),
+            &entry.name,
+            None,
+        ),
     })
 }
 

@@ -881,9 +881,11 @@ impl RcOverlay {
     }
 
     /// [`Self::describe`], then which IPv6 addresses get a host candidate and
-    /// why each other one does not (`HostV6::describe`).
+    /// why each other one does not (`HostV6::describe_after`): the selection
+    /// less what this session's own rules leave out ([`Self::host_left_out`]).
     pub fn describe_hosts(&self, host_v6: &tunnel_core::transport::host_v6::HostV6) -> String {
-        format!("{}; {}", self.describe(), host_v6.describe())
+        let line = host_v6.describe_after(|name, ip| self.host_left_out(name, IpAddr::V6(ip)));
+        format!("{}; {line}", self.describe())
     }
 
     /// Review R1 — the rule of this session's that leaves out an IPv6 address
@@ -892,8 +894,17 @@ impl RcOverlay {
     /// peer's interface filter, every session), then the overlay's addresses
     /// ([`Self::keeps_local`], a session kept off the mesh).
     pub fn host_left_out(&self, name: &str, ip: IpAddr) -> Option<&'static str> {
-        let _ = (name, ip);
-        None
+        if crate::peer::is_overlay_iface(name) {
+            Some("overlay interface")
+        } else if !self.allow && !self.keeps_local(ip) {
+            Some(if self.auto {
+                "overlay, rc_overlay=auto"
+            } else {
+                "overlay, rc_overlay=off"
+            })
+        } else {
+            None
+        }
     }
 }
 
