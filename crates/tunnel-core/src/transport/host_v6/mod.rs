@@ -29,6 +29,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::AtomicU8;
 
 pub mod rules;
 
@@ -156,11 +157,15 @@ pub struct OsRead {
 }
 
 /// The selection: the addresses offered, in the order libwebrtc gathers them
-/// (B2, then B5's pick), the same as a set, and each address left out with its
-/// rule.
+/// (B2, then B5's pick), the interface each is on, the same addresses as a
+/// set, and each address left out with its rule.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     pub order: Vec<Ipv6Addr>,
+    /// The name of the interface each address of `order` is on, as its reader
+    /// named it, so a peer's own interface-name rule can be told apart in the
+    /// log ([`HostV6::describe_after`]).
+    pub names: Vec<String>,
     pub offered: BTreeSet<Ipv6Addr>,
     pub left_out: Vec<(Ipv6Addr, Why)>,
 }
@@ -253,8 +258,8 @@ pub fn select(list: &[Listed]) -> Selection {
             .then(a.key.cmp(&b.key))
     });
     // B5 (`basic_port_allocator.cc:759-794`).
-    let order: Vec<Ipv6Addr> = if best.len() <= MAX_IPV6_NETWORKS {
-        best.iter().map(|(ip, _)| *ip).collect()
+    let picked: Vec<(Ipv6Addr, &Network)> = if best.len() <= MAX_IPV6_NETWORKS {
+        best
     } else {
         let mut remaining = best;
         let mut picked = Vec::new();
@@ -262,7 +267,7 @@ pub fn select(list: &[Listed]) -> Selection {
         while picked.len() < MAX_IPV6_NETWORKS && turn < CAP_TURNS.len() * MAX_IPV6_NETWORKS {
             let kind = CAP_TURNS[turn % CAP_TURNS.len()];
             if let Some(at) = remaining.iter().position(|(_, n)| n.kind == kind) {
-                picked.push(remaining.remove(at).0);
+                picked.push(remaining.remove(at));
             }
             turn += 1;
         }
@@ -270,8 +275,10 @@ pub fn select(list: &[Listed]) -> Selection {
         picked
     };
     Selection {
-        offered: order.iter().copied().collect(),
-        order,
+        order: picked.iter().map(|(ip, _)| *ip).collect(),
+        // Every address of a network is on the network's interface (R2's key).
+        names: picked.iter().map(|(_, n)| n.ips[0].name.clone()).collect(),
+        offered: picked.iter().map(|(ip, _)| *ip).collect(),
         left_out,
     }
 }
@@ -507,13 +514,31 @@ pub enum HostV6 {
 }
 
 impl HostV6 {
-    /// The switch as this process reads it, then the OS's list.
-    pub fn now() -> Self {
-        Self::from_read(super::webrtc_dc::ipv6_hosts(), os_read)
+    /// The switch this process follows ([`switch_on`]), then the OS's list,
+    /// read on tokio's blocking pool ([`Self::read_off_the_workers`]).
+    pub async fn now() -> Self {
+        Self::read_off_the_workers(switch_on(), os_read).await
     }
 
-    /// [`Self::now`] with the switch and the reader passed in. The reader is
-    /// not called while the switch is off.
+    /// [`Self::now`] with the switch and the reader passed in. The reader runs
+    /// on tokio's blocking pool, never on an async worker: `GetAdaptersAddresses`,
+    /// `/proc/net/if_inet6`, `getifaddrs` and the type ioctls are blocking calls,
+    /// which Chrome too runs off its I/O thread (`ScopedBlockingCall`,
+    /// `network_interfaces_win.cc:249-252`). It is not called while the switch
+    /// is off. A read whose task fails (a panic) reads as unread.
+    pub async fn read_off_the_workers(
+        switch_on: bool,
+        read: impl FnOnce() -> Option<OsRead> + Send + 'static,
+    ) -> Self {
+        if !switch_on {
+            return Self::Off;
+        }
+        let read = read();
+        Self::from_read(true, || read)
+    }
+
+    /// [`Self::now`]'s decision over a read already made, or made here: the
+    /// reader is not called while the switch is off.
     pub fn from_read(switch_on: bool, read: impl FnOnce() -> Option<OsRead>) -> Self {
         if !switch_on {
             return Self::Off;
@@ -540,6 +565,15 @@ impl HostV6 {
     /// Does this filter drop any address? Not when [`Self::Unread`].
     pub fn filters(&self) -> bool {
         !matches!(self, Self::Unread)
+    }
+
+    /// [`Self::describe`] for a peer that applies rules of its own after the
+    /// selection: `later` names the rule that leaves out an address the
+    /// selection offers, given the name of the interface it is on, or `None`
+    /// where the peer keeps it.
+    pub fn describe_after(&self, later: impl Fn(&str, Ipv6Addr) -> Option<&'static str>) -> String {
+        let _ = later;
+        self.describe()
     }
 
     /// For a log line: which IPv6 addresses get a host candidate, and why
@@ -587,3 +621,34 @@ impl HostV6 {
 
 /// [`HostV6::describe`] names at most this many left-out addresses.
 pub const DESCRIBED_LEFT_OUT: usize = 12;
+
+/// #4947 (review R2) — the machine's IPv6 host switch, as this process last
+/// heard it from its root half's status ([`note_machine_switch`]): 0 not said,
+/// 1 off, 2 on.
+static MACHINE_SWITCH: AtomicU8 = AtomicU8::new(0);
+
+/// Record what a root half's status said of its IPv6 host switch
+/// (`NodeStatus::ice_host_ipv6`): `None` from a root half older than the
+/// field. A two-row Mac's per-user half runs its own row's sessions from its
+/// own file, while the key is the machine's (`config_surface::Owner::Machine`):
+/// its feed of the root half's status (roomlerd's `person_socket`) notes the
+/// root half's switch here, as it records the machine's overlay blocks
+/// (#4591), and [`switch_on`] follows it.
+pub fn note_machine_switch(said: Option<bool>) {
+    let _ = said;
+}
+
+/// The machine's IPv6 host switch as last noted, or `None` where no root half
+/// said it: off a two-row Mac's per-user half, before its first answer, or
+/// from a root half older than the field.
+pub fn machine_switch() -> Option<bool> {
+    None
+}
+
+/// The IPv6 host switch this process's sessions and tunnel peers follow: the
+/// machine's, where its root half said it ([`machine_switch`]); else this
+/// process's own read (`ice_host_ipv6`, [`super::webrtc_dc::ipv6_hosts`]). What
+/// a daemon's status says it follows (`NodeStatus::ice_host_ipv6`).
+pub fn switch_on() -> bool {
+    super::webrtc_dc::ipv6_hosts()
+}

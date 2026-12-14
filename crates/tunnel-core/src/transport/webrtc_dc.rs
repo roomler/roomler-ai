@@ -147,7 +147,7 @@ impl TunnelPeer {
         // to loopback instead.
         match gather {
             Gather::AllInterfaces => {
-                if let Some(filter) = host_ip_filter(HostV6::now()) {
+                if let Some(filter) = host_ip_filter(HostV6::now().await) {
                     setting_engine.set_ip_filter(filter);
                 }
             }
@@ -735,9 +735,12 @@ mod tests {
     /// IPv6 one: a global, a ULA, the overlay's ULA, a Teredo address, the
     /// loopback. As Chrome, it keeps the selection's IPv6 addresses only. The
     /// switch's spelling is a device's setting, so it is locked here, and so
-    /// is its default, read with no variable set.
-    #[test]
-    fn the_ipv6_host_switch_decides_a_tunnel_peers_host_addresses() {
+    /// is its default, read with no variable set. Review R2: where a root half
+    /// said the machine's switch, that word wins over this process's own read,
+    /// and a root half that said nothing leaves the own read; this is the only
+    /// test that notes one, so nothing else races it.
+    #[tokio::test]
+    async fn the_ipv6_host_switch_decides_a_tunnel_peers_host_addresses() {
         use crate::env::test_env;
         let ip = |s: &str| -> std::net::IpAddr { s.parse().expect("an address") };
         let v4 = ["192.0.2.10", "100.64.0.29", "127.0.0.1"].map(ip);
@@ -819,19 +822,41 @@ mod tests {
             "ROOMLERD_ICE_HOST_IPV6=0 turns them off".into(),
         );
         check(
-            HostV6::now() == HostV6::Off,
+            HostV6::now().await == HostV6::Off,
             "=0: the read gives no IPv6 host candidate".into(),
+        );
+        use crate::transport::host_v6::{machine_switch, note_machine_switch, switch_on};
+        note_machine_switch(Some(true));
+        check(
+            machine_switch() == Some(true) && switch_on(),
+            "=0, the root half said on: the machine's word wins".into(),
+        );
+        note_machine_switch(None);
+        check(
+            machine_switch().is_none() && !switch_on(),
+            "=0, a root half that said nothing: the own read".into(),
         );
         // SAFETY: as above.
         unsafe { test_env::set(IPV6_HOST_SWITCH, "1") };
         check(ipv6_hosts(), "=1 keeps them on".into());
         // Every OS the daemon ships on reads its flags (`host_v6::os_read`).
-        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+        let shipped = cfg!(any(windows, target_os = "linux", target_os = "macos"));
+        if shipped {
             check(
-                matches!(HostV6::now(), HostV6::AsChrome(_)),
+                matches!(HostV6::now().await, HostV6::AsChrome(_)),
                 "=1: the read selects as Chrome does on this OS".into(),
             );
         }
+        note_machine_switch(Some(false));
+        check(
+            HostV6::now().await == HostV6::Off,
+            "=1, the root half said off: no IPv6 host candidate".into(),
+        );
+        note_machine_switch(None);
+        check(
+            switch_on() && (!shipped || matches!(HostV6::now().await, HostV6::AsChrome(_))),
+            "=1, the root half's word gone: the own read again".into(),
+        );
         assert!(failed.is_empty(), "{failed:#?}");
     }
 }

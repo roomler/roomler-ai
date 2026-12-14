@@ -525,6 +525,14 @@ pub struct NodeStatus {
     /// daemon's `overlay_ip` as a `/32` instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlay_v4_blocks: Vec<String>,
+    /// #4947 (review R2) — the IPv6 host switch this daemon's sessions and
+    /// tunnel peers follow (`tunnel_core::transport::host_v6::switch_on`):
+    /// `true` on, `false` off. A two-row Mac's per-user half takes it from
+    /// its root half's status through the feed that brings it
+    /// `overlay_v4_blocks`, since the key is the machine's. Absent from a
+    /// daemon older than the field: the half then reads its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ice_host_ipv6: Option<bool>,
 }
 
 /// #3781 — what [`NodeStatus::companion_too_old`] reports.
@@ -7466,6 +7474,7 @@ mod tests {
                 gui_worker: None,
                 companion_too_old: None,
                 overlay_v4_blocks: Vec::new(),
+                ice_host_ipv6: None,
             }
         }
         fn peers(&self) -> Vec<PeerInfo> {
@@ -14718,5 +14727,40 @@ mod tests {
         let later = wire.replacen('{', r#"{"a_key_from_a_later_daemon":[1,2],"#, 1);
         let read: NodeStatus = serde_json::from_str(&later).unwrap();
         assert_eq!(read.overlay_v4_blocks, served.overlay_v4_blocks);
+    }
+
+    /// #4947 (review R2) — `ice_host_ipv6` is additive both ways. A root half
+    /// older than the field sends no key, which reads as not said, so a
+    /// two-row Mac's per-user half keeps its own read; a newer one says on or
+    /// off; and a per-user half older than the field skips the key.
+    #[test]
+    fn ice_host_ipv6_is_additive_both_ways() {
+        let old = r#"{"node_id":"d","name":"mac-d","version":"0.4.240","mode":"service","connected":true}"#;
+        let st: NodeStatus = serde_json::from_str(old).unwrap();
+        assert_eq!(st.ice_host_ipv6, None, "an older root half: not said");
+        assert!(
+            !serde_json::to_string(&st)
+                .unwrap()
+                .contains("ice_host_ipv6")
+        );
+        for said in [false, true] {
+            let served = NodeStatus {
+                ice_host_ipv6: Some(said),
+                ..st.clone()
+            };
+            let wire = serde_json::to_string(&served).unwrap();
+            assert!(
+                wire.contains(&format!(r#""ice_host_ipv6":{said}"#)),
+                "{wire}"
+            );
+            let back: NodeStatus = serde_json::from_str(&wire).unwrap();
+            assert_eq!(back.ice_host_ipv6, Some(said));
+            #[derive(Deserialize)]
+            struct Before {
+                node_id: String,
+            }
+            let older: Before = serde_json::from_str(&wire).unwrap();
+            assert_eq!(older.node_id, "d", "an older reader skips the key");
+        }
     }
 }

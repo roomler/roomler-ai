@@ -592,17 +592,22 @@ fn line(ip: &str, flags: u8, name: &str) -> IfInet6 {
     }
 }
 
-fn link(flags: u32, kind: AdapterType) -> Option<LinuxLink> {
-    Some(LinuxLink { flags, kind })
+/// A link of these flags whose type probe answers `kind`.
+fn link(flags: u32, kind: AdapterType) -> (Option<u32>, AdapterType) {
+    (Some(flags), kind)
 }
 
 #[test]
 fn l1_to_l8_linux_rules() {
     let mut c = Checks::new();
     let eth = link(ONLINE, AdapterType::Ethernet);
-    let rule = |l: IfInet6, k: Option<LinuxLink>| linux_rules(&l, k.as_ref());
+    let rule =
+        |l: IfInet6, (flags, kind): (Option<u32>, AdapterType)| linux_rules(&l, flags, |_| kind);
     c.check(
-        rule(line("2001:db8:1::5", 0, "eth0"), None) == Err(Why::Down),
+        rule(
+            line("2001:db8:1::5", 0, "eth0"),
+            (None, AdapterType::Ethernet),
+        ) == Err(Why::Down),
         "L1: no link",
     );
     for (flags, what) in [
@@ -624,6 +629,63 @@ fn l1_to_l8_linux_rules() {
             link(ONLINE | LINUX_IFF_LOOPBACK, AdapterType::Unknown),
         ) == Err(Why::LoopbackInterface),
         "L1: the loopback link",
+    );
+    // Review R6: the type is probed only for an address that can get a
+    // candidate, past the OS's rules and R1, so a k8s node's veths, which
+    // hold link-local addresses only, are never probed. A type matters only
+    // to B2, B4 and B5, so the selection is the same.
+    for (l, flags, what) in [
+        (
+            line("2001:db8:1::5", 0, "veth1"),
+            ONLINE & !LINUX_IFF_UP,
+            "a link that is down",
+        ),
+        (
+            line("2001:db8:1::5", IFA_F_TENTATIVE, "eth0"),
+            ONLINE,
+            "a tentative address",
+        ),
+        (
+            line("fe80::1", 0, "veth2"),
+            ONLINE,
+            "a link-local address (R1)",
+        ),
+        (
+            line("2001:db8:1::5", IFA_F_DEPRECATED, "eth0"),
+            ONLINE,
+            "a deprecated address (R1)",
+        ),
+        (
+            line("2001:db8:2::211:22ff:fe33:4455", 0, "eth0"),
+            ONLINE,
+            "an EUI-64 address (R1)",
+        ),
+    ] {
+        let mut probed = 0;
+        let _ = linux_rules(&l, Some(flags), |_| {
+            probed += 1;
+            AdapterType::Ethernet
+        });
+        c.check(probed == 0, format!("R6: {what} is not probed"));
+    }
+    let mut probed = Vec::new();
+    let read = linux_list(
+        "fe800000000000000000000000000001 03 40 20 80    veth1\n\
+         20010db8000100000000000000000005 02 40 00 00     eth0\n\
+         fe800000000000000000000000000002 02 40 20 80     eth0\n",
+        |_| Some(ONLINE),
+        |name| {
+            probed.push(name.to_string());
+            AdapterType::Ethernet
+        },
+    );
+    c.check(
+        probed == ["eth0"]
+            && read
+                .listed
+                .iter()
+                .all(|l| l.ip != v6("2001:db8:1::5") || l.kind == AdapterType::Ethernet),
+        format!("R6: only eth0, which holds a global address, is probed: {probed:?}"),
     );
     for ip in ["::1", "::"] {
         c.check(
@@ -692,10 +754,14 @@ fe800000000000000000000000000007 0a 40 20 80 enx0123456789ab
             }),
         "a line parses, a name past 8 characters whole",
     );
-    let read = linux_list(text, |name| match name {
-        "lo" => link(ONLINE | LINUX_IFF_LOOPBACK, AdapterType::Unknown),
-        _ => link(ONLINE, AdapterType::Ethernet),
-    });
+    let read = linux_list(
+        text,
+        |name| match name {
+            "lo" => Some(ONLINE | LINUX_IFF_LOOPBACK),
+            _ => Some(ONLINE),
+        },
+        |_| AdapterType::Ethernet,
+    );
     let ips: Vec<Ipv6Addr> = read.listed.iter().map(|l| l.ip).collect();
     c.check(
         ips == ["2001:db8:1::5", "2001:db8:1::6", "fe80::7"].map(v6),
@@ -716,6 +782,30 @@ fe800000000000000000000000000007 0a 40 20 80 enx0123456789ab
     c.done();
 }
 
+/// Review R10 — one address on two links. Chrome keeps the last netlink
+/// message for an address, and the dump it reads walks the links by ascending
+/// ifindex (`inet6_dump_addr`, Linux v6.12: `for_each_netdev_dump`), so the
+/// link with the higher ifindex wins. `/proc/net/if_inet6` lists the two in
+/// the order of the address hash's bucket, newest first, which says nothing of
+/// the ifindex: the reader keeps the higher ifindex, whichever line is last.
+#[test]
+fn l9_one_address_on_two_links_is_the_higher_ifindexs() {
+    let mut c = Checks::new();
+    let low = "20010db8000100000000000000000005 02 40 00 01     eth0";
+    let high = "20010db8000100000000000000000005 07 40 00 00     eth1";
+    for (text, order) in [
+        (format!("{low}\n{high}\n"), "the lower first"),
+        (format!("{high}\n{low}\n"), "the higher first"),
+    ] {
+        let read = linux_list(&text, |_| Some(ONLINE), |_| AdapterType::Ethernet);
+        c.check(
+            read.listed.len() == 1 && read.listed[0].name == "eth1" && !read.listed[0].temporary,
+            format!("{order}: one entry, eth1's (ifindex 7): {:?}", read.listed),
+        );
+    }
+    c.done();
+}
+
 // ---- M: macOS' rules -------------------------------------------------------------
 
 fn entry() -> MacEntry {
@@ -725,14 +815,51 @@ fn entry() -> MacEntry {
         ip: v6("2001:db8:1::5"),
         netmask: Some(v6("ffff:ffff:ffff:ffff::")),
         in6_flags: Some(0),
-        kind: AdapterType::Ethernet,
     }
 }
 
 #[test]
 fn m1_to_m7_macos_rules() {
     let mut c = Checks::new();
-    let rule = |e: MacEntry| macos_rules(&e);
+    let rule = |e: MacEntry| macos_rules(&e, |_| AdapterType::Ethernet);
+    // Review R6: no type is probed for an address the M rules or R1 drop.
+    for (e, what) in [
+        (
+            MacEntry {
+                ifa_flags: BSD_IFF_UP,
+                ..entry()
+            },
+            "an interface not running",
+        ),
+        (
+            MacEntry {
+                in6_flags: Some(IN6_IFF_TENTATIVE),
+                ..entry()
+            },
+            "a tentative address",
+        ),
+        (
+            MacEntry {
+                ip: v6("fe80::1"),
+                ..entry()
+            },
+            "a link-local address (R1)",
+        ),
+        (
+            MacEntry {
+                in6_flags: Some(IN6_IFF_DEPRECATED),
+                ..entry()
+            },
+            "a deprecated address (R1)",
+        ),
+    ] {
+        let mut probed = 0;
+        let _ = macos_rules(&e, |_| {
+            probed += 1;
+            AdapterType::Ethernet
+        });
+        c.check(probed == 0, format!("R6: {what} is not probed"));
+    }
     for (flags, want, what) in [
         (BSD_IFF_RUNNING, Why::Down, "not up"),
         (BSD_IFF_UP, Why::Down, "not running"),
@@ -825,11 +952,13 @@ fn m1_to_m7_macos_rules() {
         ("utun3", AdapterType::Unknown, AdapterType::Vpn),
     ] {
         c.check(
-            rule(MacEntry {
-                name: name.into(),
-                kind: os,
-                ..entry()
-            })
+            macos_rules(
+                &MacEntry {
+                    name: name.into(),
+                    ..entry()
+                },
+                |_| os,
+            )
             .is_ok_and(|l| l.kind == kind),
             format!("M7: {name} is {kind:?}"),
         );
@@ -924,13 +1053,193 @@ fn the_log_names_each_address_offered_and_each_left_out_with_its_rule() {
             format!("as Chrome names {part:?}: {line}"),
         );
     }
-    let many: Vec<Listed> = (1..=20)
-        .map(|i| at("eth0", &format!("fe80::{i}"), 64, AdapterType::Ethernet))
-        .collect();
-    let line = HostV6::from_read(true, || Some(read_of(many))).describe();
+    c.done();
+}
+
+/// Review R5 — the line names B1's, B4's and B5's decisions first, then the
+/// OS's and R1's. A link-local, loopback or MAC-based (EUI-64) address is
+/// counted and never printed: Chrome leaves an EUI-64 address out for
+/// privacy, and a host's many link-local addresses would fill the line. At
+/// most 12 are named, and the rest are counted.
+#[test]
+fn the_log_names_b1_b4_b5_first_and_counts_link_local_loopback_and_eui64() {
+    let mut c = Checks::new();
+    let mut list = vec![
+        eth0("2001:db8:1::5"),
+        temporary(eth0("2001:db8:1::a1")),
+        at(
+            "lo0",
+            "2001:db8:9::9",
+            64,
+            renderer_type(AdapterType::Unknown, "lo0", None),
+        ),
+        eth0("2001:db8:2::211:22ff:fe33:4455"),
+        eth0("::ffff:127.0.0.1"),
+    ];
+    list.extend((1..=20).map(|i| eth0(&format!("fe80::{i}"))));
+    let mut read = read_of(list.clone());
+    read.dropped.push((v6("::1"), Why::LoopbackInterface));
+    let line = HostV6::from_read(true, || Some(read)).describe();
+    let first = |a: &str, b: &str| line.find(a).zip(line.find(b)).is_some_and(|(a, b)| a < b);
     c.check(
-        line.contains("9 more") && line.matches("(link-local)").count() == 11,
+        first(
+            "2001:db8:1::5 (temporary preferred)",
+            "2001:db8:7::9 (tentative)",
+        ) && first(
+            "2001:db8:9::9 (loopback network)",
+            "2001:db8:7::9 (tentative)",
+        ),
+        format!("B1 and B4 before the reader's drop: {line}"),
+    );
+    for part in ["20 link-local", "2 loopback", "1 EUI-64"] {
+        c.check(line.contains(part), format!("counts {part:?}: {line}"));
+    }
+    for never in ["fe80", "211:22ff:fe33:4455", " ::1 (", "127.0.0.1"] {
+        c.check(
+            !line.contains(never),
+            format!("never prints {never:?}: {line}"),
+        );
+    }
+    // The bound: 23 addresses with a rule to name, 12 named, 11 counted.
+    list.extend((1..=20).map(|i| deprecated(eth0(&format!("2001:db8:100::{i}")))));
+    let line = HostV6::from_read(true, || Some(read_of(list))).describe();
+    c.check(
+        line.contains("11 more") && line.matches("(deprecated)").count() == 9,
         format!("bounded: 12 named, the rest counted: {line}"),
+    );
+    c.done();
+}
+
+/// Review R1 — a peer that leaves out more than the selection (a session's
+/// overlay rule and interface-name filter) says so: each address it drops is
+/// named with its own rule, and the line's offer is what the peer offers.
+#[test]
+fn describe_after_names_a_later_rules_drop_and_offers_the_rest() {
+    let mut c = Checks::new();
+    let chrome = HostV6::from_read(true, || {
+        Some(read_of(vec![
+            temporary(eth0("2001:db8:1::a1")),
+            at("utun4", "fd72:6f6f:6d6c::6441:421", 96, AdapterType::Vpn),
+            at(
+                "roomler0",
+                "fd72:6f6f:6d6c::6441:422",
+                96,
+                AdapterType::Unknown,
+            ),
+        ]))
+    });
+    let line = chrome.describe_after(|name, ip| match (name, ip.segments()[0]) {
+        ("roomler0", _) => Some("overlay interface"),
+        (_, 0xfd72) => Some("overlay, rc_overlay=off"),
+        _ => None,
+    });
+    let offered = line
+        .split("as Chrome's: ")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .unwrap_or_default();
+    c.check(
+        offered == "2001:db8:1::a1",
+        format!("the peer's offer only: {line}"),
+    );
+    for part in [
+        "fd72:6f6f:6d6c::6441:421 (overlay, rc_overlay=off)",
+        "fd72:6f6f:6d6c::6441:422 (overlay interface)",
+    ] {
+        c.check(line.contains(part), format!("names {part:?}: {line}"));
+    }
+    c.check(
+        chrome.describe_after(|_, _| None) == chrome.describe(),
+        "with no later rule, the selection's own line",
+    );
+    c.done();
+}
+
+/// Review R8 — R1 judges an address that embeds an IPv4 address by that
+/// address, as libwebrtc's `IPIsLoopback` and `IPIsLinkLocal` do
+/// (`NormalizeWithCheckForEmbeddedIPv4Address`, `ip_address.cc:207-234`):
+/// Teredo's client address is stored inverted, NAT64 (`64:ff9b::/96`) and
+/// ISATAP (`…:0:5efe:` or `…:200:5efe:`) hold theirs in the last four bytes.
+#[test]
+fn r1_an_embedded_ipv4_address_is_judged_as_libwebrtc_judges_it() {
+    let mut c = Checks::new();
+    for (ip, want, what) in [
+        (
+            "2001:0:4136:e378:8000:63bf:80ff:fffe",
+            Some(Why::Loopback),
+            "Teredo, 127.0.0.1 inverted",
+        ),
+        (
+            "2001:0:4136:e378:8000:63bf:5601:fefe",
+            Some(Why::LinkLocal),
+            "Teredo, 169.254.1.1 inverted",
+        ),
+        (
+            "2001:0:4136:e378:8000:63bf:7f00:1",
+            None,
+            "Teredo, 128.255.255.254 (127.0.0.1 not inverted)",
+        ),
+        ("64:ff9b::7f00:1", Some(Why::Loopback), "NAT64, 127.0.0.1"),
+        (
+            "64:ff9b::a9fe:101",
+            Some(Why::LinkLocal),
+            "NAT64, 169.254.1.1",
+        ),
+        ("64:ff9b::c000:201", None, "NAT64, 192.0.2.1"),
+        (
+            "2001:db8::5efe:a9fe:101",
+            Some(Why::LinkLocal),
+            "ISATAP, 169.254.1.1",
+        ),
+        (
+            "2001:db8::200:5efe:a9fe:101",
+            Some(Why::LinkLocal),
+            "ISATAP (u bit), 169.254.1.1",
+        ),
+        (
+            "2001:db8::5efe:7f00:1",
+            Some(Why::Loopback),
+            "ISATAP, 127.0.0.1",
+        ),
+        ("2001:db8::5efe:c000:201", None, "ISATAP, 192.0.2.1"),
+    ] {
+        let s = select(&[eth0(ip)]);
+        c.check(
+            why(&s, ip) == want && s.offered.contains(&v6(ip)) == want.is_none(),
+            format!("{what}: {ip} is {want:?}, got {:?}", why(&s, ip)),
+        );
+    }
+    c.done();
+}
+
+/// Review R6 — the OS's list is read on tokio's blocking pool, never on the
+/// async worker that builds the peer; and not at all while the switch is off.
+#[tokio::test]
+async fn the_os_read_runs_off_the_async_workers() {
+    let mut c = Checks::new();
+    let caller = std::thread::current().id();
+    let ran_on = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = ran_on.clone();
+    let host = HostV6::read_off_the_workers(true, move || {
+        *seen.lock().unwrap() = Some(std::thread::current().id());
+        Some(read_of(vec![eth0("2001:db8:1::5")]))
+    })
+    .await;
+    let ran_on = *ran_on.lock().unwrap();
+    c.check(
+        ran_on.is_some_and(|t| t != caller),
+        format!("the read ran on another thread than the caller's: {ran_on:?}"),
+    );
+    c.check(
+        matches!(host, HostV6::AsChrome(_)),
+        "and its list was selected",
+    );
+    let off = HostV6::read_off_the_workers(false, || panic!("never read while off")).await;
+    c.check(off == HostV6::Off, "off: the OS is not asked");
+    let failed = HostV6::read_off_the_workers(true, || panic!("a read that fails")).await;
+    c.check(
+        failed == HostV6::Unread,
+        "a read whose task fails reads as unread",
     );
     c.done();
 }
@@ -986,6 +1295,19 @@ fn windows_the_reader_lists_what_if_addrs_reads() {
     match ours {
         None => c.check(false, "the reader reads the list"),
         Some(ours) => {
+            // Review R8: the counts compared, always, and whether there was
+            // anything to compare: a runner with no IPv6 address but
+            // link-local ones compares two empty sets.
+            println!(
+                "compared: {} listed, {} read by if-addrs{}",
+                ours.len(),
+                theirs.len(),
+                if ours.is_empty() && theirs.is_empty() {
+                    " (both empty: no IPv6 address here but link-local ones, so nothing was compared)"
+                } else {
+                    ""
+                }
+            );
             c.check(
                 ours == theirs,
                 format!(
@@ -1002,6 +1324,57 @@ fn windows_the_reader_lists_what_if_addrs_reads() {
         }
     }
     c.done();
+}
+
+/// Review R6 — `iSockaddrLength` is an `INT`: a negative one is never long
+/// enough, where `as usize` would read it as a huge length.
+#[cfg(windows)]
+#[test]
+fn windows_a_negative_sockaddr_length_holds_nothing() {
+    let mut c = Checks::new();
+    for (len, holds) in [
+        (-1, false),
+        (i32::MIN, false),
+        (0, false),
+        (27, false),
+        (28, true),
+    ] {
+        c.check(
+            super::os_windows::holds_sockaddr_in6(len) == holds,
+            format!("{len} bytes hold a SOCKADDR_IN6: {holds}"),
+        );
+    }
+    c.done();
+}
+
+/// Review R6 — the daemon starts children (the capability probe, updates),
+/// so the reader's ioctl socket is closed on exec.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_the_ioctl_socket_is_closed_on_exec() {
+    let socket = super::os_linux::IoctlSocket::open().expect("a datagram socket");
+    // SAFETY: F_GETFD on a descriptor this test owns.
+    let flags = unsafe { libc::fcntl(socket.0, libc::F_GETFD) };
+    assert!(
+        flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+        "FD_CLOEXEC: {flags}"
+    );
+}
+
+/// Review R6 — as on Linux; macOS' `socket` takes no `SOCK_CLOEXEC`, so the
+/// reader sets it with `fcntl`.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_the_ioctl_socket_is_closed_on_exec() {
+    let socket = super::os_macos::ioctl_socket();
+    assert!(socket >= 0, "a datagram socket");
+    // SAFETY: F_GETFD on, then close of, a descriptor this test owns.
+    let flags = unsafe { libc::fcntl(socket, libc::F_GETFD) };
+    unsafe { libc::close(socket) };
+    assert!(
+        flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+        "FD_CLOEXEC: {flags}"
+    );
 }
 
 /// The Linux reader: every IPv6 address `getifaddrs` gives is one the reader

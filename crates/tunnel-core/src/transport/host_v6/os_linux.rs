@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::CStr;
 
-use super::rules::{self, LinuxLink};
+use super::rules;
 use super::{AdapterType, OsRead};
 
 /// The host's IPv6 addresses through the L rules, or `None` where the file
@@ -25,15 +25,17 @@ pub(super) fn read() -> Option<OsRead> {
     let flags = link_flags()?;
     let socket = IoctlSocket::open();
     let mut kinds: HashMap<String, AdapterType> = HashMap::new();
-    Some(rules::linux_list(&text, |name| {
-        let flags = *flags.get(name)?;
-        let kind = *kinds.entry(name.to_string()).or_insert_with(|| {
-            socket
-                .as_ref()
-                .map_or(AdapterType::Unknown, |s| s.kind(name))
-        });
-        Some(LinuxLink { flags, kind })
-    }))
+    Some(rules::linux_list(
+        &text,
+        |name| flags.get(name).copied(),
+        |name| {
+            *kinds.entry(name.to_string()).or_insert_with(|| {
+                socket
+                    .as_ref()
+                    .map_or(AdapterType::Unknown, |s| s.kind(name))
+            })
+        },
+    ))
 }
 
 /// Each link's flags by name. glibc and musl copy the link's `ifi_flags` into
@@ -65,10 +67,10 @@ fn link_flags() -> Option<HashMap<String, u32>> {
 
 /// L8's socket (`network_interfaces_linux.cc:215-220`): `AF_INET6`, else
 /// `AF_INET`.
-struct IoctlSocket(libc::c_int);
+pub(super) struct IoctlSocket(pub(super) libc::c_int);
 
 impl IoctlSocket {
-    fn open() -> Option<Self> {
+    pub(super) fn open() -> Option<Self> {
         // SAFETY: plain socket calls; the fd is owned by the value.
         let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
         let fd = if fd >= 0 {

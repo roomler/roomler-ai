@@ -156,26 +156,25 @@ pub fn parse_if_inet6(line: &str) -> Option<IfInet6> {
     })
 }
 
-/// A link as the rules read it: its flags (getifaddrs' `ifa_flags`, the link's
-/// `ifi_flags`) and its type (L8: `SIOCGIWNAME`, then `SIOCETHTOOL`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LinuxLink {
-    pub flags: u32,
-    pub kind: AdapterType,
-}
-
-/// L1-L8 (`network_interfaces_linux.cc:133-196`). `link` is `None` where the
-/// address's interface has no link the reader saw.
-pub fn linux_rules(line: &IfInet6, link: Option<&LinuxLink>) -> Result<Listed, Why> {
+/// L1-L8 (`network_interfaces_linux.cc:133-196`). `flags` are the link's
+/// (getifaddrs' `ifa_flags`, the link's `ifi_flags`), `None` where the
+/// address's interface has no link the reader saw. `probe` is L8's type of the
+/// named interface (`SIOCGIWNAME`, then `SIOCETHTOOL`).
+pub fn linux_rules(
+    line: &IfInet6,
+    flags: Option<u32>,
+    probe: impl FnOnce(&str) -> AdapterType,
+) -> Result<Listed, Why> {
+    let probed = probe(&line.name);
     // L1 (`:142-144`; online: `address_tracker_linux.cc:585-586`).
-    let Some(link) = link else {
+    let Some(flags) = flags else {
         return Err(Why::Down);
     };
-    if link.flags & LINUX_IFF_LOOPBACK != 0 {
+    if flags & LINUX_IFF_LOOPBACK != 0 {
         return Err(Why::LoopbackInterface);
     }
     let online = LINUX_IFF_UP | LINUX_IFF_LOWER_UP | LINUX_IFF_RUNNING;
-    if link.flags & online != online {
+    if flags & online != online {
         return Err(Why::Down);
     }
     // L2 (`:155-157`).
@@ -197,31 +196,37 @@ pub fn linux_rules(line: &IfInet6, link: Option<&LinuxLink>) -> Result<Listed, W
     if is_vmware_host_name(&line.name) {
         return Err(Why::VirtualHostInterface);
     }
+    // L4 (`:70-72`), L5 (`:74-76`).
+    let temporary = line.flags & IFA_F_TEMPORARY != 0;
+    let deprecated = line.flags & IFA_F_DEPRECATED != 0;
     Ok(Listed {
         name: line.name.clone(),
         ip: line.ip,
         prefix_len: line.prefix_len,
-        // L4 (`:70-72`), L5 (`:74-76`).
-        temporary: line.flags & IFA_F_TEMPORARY != 0,
-        deprecated: line.flags & IFA_F_DEPRECATED != 0,
+        temporary,
+        deprecated,
         // L8 (`:87-114`), then R3.
-        kind: renderer_type(link.kind, &line.name, None),
+        kind: renderer_type(probed, &line.name, None),
     })
 }
 
 /// The whole of `/proc/net/if_inet6` through [`linux_rules`]: one entry per
-/// address, the last line for an address winning (L9: Chrome's map is keyed by
-/// address, `address_tracker_linux.cc:522`, `:535-547`), in ascending address
-/// order (Chrome's list is a `std::map<IPAddress, ifaddrmsg>`,
-/// `address_map_linux.h:35`, which B1 walks).
-pub fn linux_list(text: &str, mut link: impl FnMut(&str) -> Option<LinuxLink>) -> OsRead {
+/// address (L9: Chrome's map is keyed by address, `address_tracker_linux.cc:522`,
+/// `:535-547`), in ascending address order (Chrome's list is a
+/// `std::map<IPAddress, ifaddrmsg>`, `address_map_linux.h:35`, which B1 walks).
+/// `flags` gives a link's flags by name, `probe` its type.
+pub fn linux_list(
+    text: &str,
+    mut flags: impl FnMut(&str) -> Option<u32>,
+    mut probe: impl FnMut(&str) -> AdapterType,
+) -> OsRead {
     let mut by_address: BTreeMap<Ipv6Addr, IfInet6> = BTreeMap::new();
     for line in text.lines().filter_map(parse_if_inet6) {
         by_address.insert(line.ip, line);
     }
     let mut read = OsRead::default();
     for line in by_address.values() {
-        match linux_rules(line, link(&line.name).as_ref()) {
+        match linux_rules(line, flags(&line.name), &mut probe) {
             Ok(listed) => read.listed.push(listed),
             Err(why) => read.dropped.push((line.ip, why)),
         }
@@ -254,12 +259,15 @@ pub struct MacEntry {
     /// `SIOCGIFAFLAG_IN6`'s flags; `None` where the ioctl failed or there was
     /// no socket to ask on (M4's two fallbacks: the address is kept).
     pub in6_flags: Option<u32>,
-    /// M7: `SIOCGIFMEDIA`'s type; unknown where it failed.
-    pub kind: AdapterType,
 }
 
-/// M1-M7 (`network_interfaces_getifaddrs.cc:141-227`).
-pub fn macos_rules(entry: &MacEntry) -> Result<Listed, Why> {
+/// M1-M7 (`network_interfaces_getifaddrs.cc:141-227`). `probe` is M7's type of
+/// the named interface (`SIOCGIFMEDIA`; unknown where it fails).
+pub fn macos_rules(
+    entry: &MacEntry,
+    probe: impl FnOnce(&str) -> AdapterType,
+) -> Result<Listed, Why> {
+    let probed = probe(&entry.name);
     // M1 (`:148-155`).
     if entry.ifa_flags & BSD_IFF_UP == 0 || entry.ifa_flags & BSD_IFF_RUNNING == 0 {
         return Err(Why::Down);
@@ -289,6 +297,9 @@ pub fn macos_rules(entry: &MacEntry) -> Result<Listed, Why> {
     if flags & IN6_IFF_DETACHED != 0 {
         return Err(Why::Detached);
     }
+    // M5 (`:81-88`).
+    let temporary = flags & IN6_IFF_TEMPORARY != 0;
+    let deprecated = flags & IN6_IFF_DEPRECATED != 0;
     Ok(Listed {
         name: entry.name.clone(),
         ip: entry.ip,
@@ -296,11 +307,10 @@ pub fn macos_rules(entry: &MacEntry) -> Result<Listed, Why> {
         prefix_len: entry
             .netmask
             .map_or(0, |mask| u128::from(mask).leading_ones() as u8),
-        // M5 (`:81-88`).
-        temporary: flags & IN6_IFF_TEMPORARY != 0,
-        deprecated: flags & IN6_IFF_DEPRECATED != 0,
+        temporary,
+        deprecated,
         // M7 (`:118-137`), then R3.
-        kind: renderer_type(entry.kind, &entry.name, None),
+        kind: renderer_type(probed, &entry.name, None),
     })
 }
 

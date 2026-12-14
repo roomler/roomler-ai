@@ -46,8 +46,7 @@ pub(super) fn read() -> Option<OsRead> {
         tracing::debug!("getifaddrs failed: IPv6 host flags unread");
         return None;
     }
-    // SAFETY: a plain socket; closed below.
-    let socket = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    let socket = ioctl_socket();
     let mut kinds: HashMap<String, AdapterType> = HashMap::new();
     let mut read = OsRead::default();
     let mut entry = head;
@@ -68,22 +67,22 @@ pub(super) fn read() -> Option<OsRead> {
         let in6_flags = (socket >= 0)
             .then(|| address_flags(socket, e.ifa_name, &sin6))
             .flatten();
-        let kind = if socket >= 0 {
-            *kinds
-                .entry(name.clone())
-                .or_insert_with(|| media_type(socket, e.ifa_name))
-        } else {
-            AdapterType::Unknown
-        };
         let mac_entry = MacEntry {
             name,
             ifa_flags: e.ifa_flags,
             ip,
             netmask: unsafe { netmask(e.ifa_netmask) },
             in6_flags,
-            kind,
         };
-        match rules::macos_rules(&mac_entry) {
+        let probe = |name: &str| {
+            if socket < 0 {
+                return AdapterType::Unknown;
+            }
+            *kinds
+                .entry(name.to_string())
+                .or_insert_with(|| media_type(socket, e.ifa_name))
+        };
+        match rules::macos_rules(&mac_entry, probe) {
             Ok(listed) => read.listed.push(listed),
             Err(why) => read.dropped.push((ip, why)),
         }
@@ -95,6 +94,13 @@ pub(super) fn read() -> Option<OsRead> {
     // SAFETY: the list `getifaddrs` returned, freed once.
     unsafe { libc::freeifaddrs(head) };
     Some(read)
+}
+
+/// M4's and M7's socket: `AF_INET6`, datagram, as Chrome opens it
+/// (`network_interfaces_getifaddrs.cc:67`); -1 where none opens.
+pub(super) fn ioctl_socket() -> libc::c_int {
+    // SAFETY: a plain socket; the caller closes it.
+    unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) }
 }
 
 /// `sa` as a `sockaddr_in6`, when it is one.
@@ -179,7 +185,7 @@ pub(super) fn flags_asked() -> Option<(usize, usize)> {
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return None;
     }
-    let socket = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    let socket = ioctl_socket();
     let (mut asked, mut failed) = (0, 0);
     let mut entry = head;
     while let Some(e) = unsafe { entry.as_ref() } {

@@ -111,9 +111,7 @@ pub(super) fn read() -> Option<OsRead> {
         while let Some(address) = unsafe { unicast.as_ref() } {
             unicast = address.Next;
             let sockaddr = address.Address.lpSockaddr;
-            if sockaddr.is_null()
-                || (address.Address.iSockaddrLength as usize) < size_of::<SOCKADDR_IN6>()
-            {
+            if sockaddr.is_null() || !holds_sockaddr_in6(address.Address.iSockaddrLength) {
                 continue;
             }
             // SAFETY: non-null, and long enough for a `SOCKADDR_IN6`.
@@ -141,4 +139,10 @@ pub(super) fn read() -> Option<OsRead> {
         adapter = record.Next;
     }
     Some(read)
+}
+
+/// Is a `SOCKET_ADDRESS` of `len` bytes (`iSockaddrLength`, an `INT`) long
+/// enough for a `SOCKADDR_IN6`?
+pub(super) fn holds_sockaddr_in6(len: i32) -> bool {
+    (len as usize) >= size_of::<SOCKADDR_IN6>()
 }

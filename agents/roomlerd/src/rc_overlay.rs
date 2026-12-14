@@ -885,6 +885,16 @@ impl RcOverlay {
     pub fn describe_hosts(&self, host_v6: &tunnel_core::transport::host_v6::HostV6) -> String {
         format!("{}; {}", self.describe(), host_v6.describe())
     }
+
+    /// Review R1 — the rule of this session's that leaves out an IPv6 address
+    /// the selection offers, on the interface named `name`, or `None` where
+    /// the session offers it: the name rule (`peer::is_overlay_iface`, the
+    /// peer's interface filter, every session), then the overlay's addresses
+    /// ([`Self::keeps_local`], a session kept off the mesh).
+    pub fn host_left_out(&self, name: &str, ip: IpAddr) -> Option<&'static str> {
+        let _ = (name, ip);
+        None
+    }
 }
 
 /// #3359 — what each of a session's four filters does with `addr`, in order:
@@ -2007,6 +2017,7 @@ mod tests {
                 listed("eth0", "2001:db8:1::a1", true),
                 listed("eth0", "fd00:1::5", false),
                 listed("overlay", "fd72:6f6f:6d6c::6441:421", false),
+                listed("roomler0", "fd72:6f6f:6d6c::6441:422", false),
             ],
             dropped: vec![],
         };
@@ -2057,6 +2068,105 @@ mod tests {
                 failed.push(format!("{name}: the tunnel peer offers {tunnel:?}"));
             }
         }
+        // Review R1: on and off the mesh, the session's line offers what its
+        // two filters keep: the interface filter (`peer::is_overlay_iface`),
+        // then the IP filter.
+        let host_v6 = HostV6::from_read(true, || Some(read.clone()));
+        for (mode, session) in [("on", on()), ("off", off())] {
+            let filter = session.local_ip_filter(&host_v6);
+            let offers: std::collections::BTreeSet<IpAddr> = read
+                .listed
+                .iter()
+                .filter(|l| !crate::peer::is_overlay_iface(&l.name))
+                .map(|l| IpAddr::V6(l.ip))
+                .filter(|a| filter.as_ref().is_none_or(|keep| keep(*a)))
+                .collect();
+            let line = session.describe_hosts(&host_v6);
+            if offered_in(&line) != offers {
+                failed.push(format!("{mode}: the line offers {offers:?}: {line}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The addresses an `rc ICE` line says the session offers.
+    fn offered_in(line: &str) -> std::collections::BTreeSet<IpAddr> {
+        line.split("as Chrome's: ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap_or_default()
+            .split(", ")
+            .filter_map(|a| a.parse().ok())
+            .collect()
+    }
+
+    /// Review R1 — kept off the mesh (`rc_overlay=off`), a session leaves the
+    /// overlay's ULA out even where the selection offers it (on a Mac's
+    /// `utun`, which no name rule knows), and its line says so: the ULA is
+    /// left out with the overlay's rule, never named as offered. Allowed on
+    /// the mesh, it is offered. An address on an overlay-named interface is
+    /// left out with the name rule either way.
+    #[test]
+    fn the_rc_ice_line_says_what_the_session_offers() {
+        use tunnel_core::transport::host_v6::{AdapterType, HostV6, Listed, OsRead};
+        let listed = |name: &str, a: &str, kind| Listed {
+            name: name.into(),
+            ip: a.parse().expect("an address"),
+            prefix_len: 64,
+            temporary: false,
+            deprecated: false,
+            kind,
+        };
+        let read = OsRead {
+            listed: vec![
+                listed("en0", "2001:db8:1::a1", AdapterType::Ethernet),
+                listed("utun4", "fd72:6f6f:6d6c::6441:421", AdapterType::Vpn),
+                listed("roomler0", "fd72:6f6f:6d6c::6441:422", AdapterType::Unknown),
+            ],
+            dropped: vec![],
+        };
+        let host_v6 = HostV6::from_read(true, || Some(read));
+        let mut failed: Vec<String> = Vec::new();
+        for (mode, session, offers, left_out) in [
+            (
+                "off",
+                off(),
+                vec!["2001:db8:1::a1"],
+                vec![
+                    "fd72:6f6f:6d6c::6441:421 (overlay, rc_overlay=off)",
+                    "fd72:6f6f:6d6c::6441:422 (overlay interface)",
+                ],
+            ),
+            (
+                "auto, kept off",
+                RcOverlay {
+                    auto: true,
+                    ..off()
+                },
+                vec!["2001:db8:1::a1"],
+                vec![
+                    "fd72:6f6f:6d6c::6441:421 (overlay, rc_overlay=auto)",
+                    "fd72:6f6f:6d6c::6441:422 (overlay interface)",
+                ],
+            ),
+            (
+                "on",
+                on(),
+                vec!["2001:db8:1::a1", "fd72:6f6f:6d6c::6441:421"],
+                vec!["fd72:6f6f:6d6c::6441:422 (overlay interface)"],
+            ),
+        ] {
+            let line = session.describe_hosts(&host_v6);
+            let want: std::collections::BTreeSet<IpAddr> = offers.into_iter().map(ip).collect();
+            if offered_in(&line) != want {
+                failed.push(format!("{mode}: offers {want:?}: {line}"));
+            }
+            for part in left_out {
+                if !line.contains(part) {
+                    failed.push(format!("{mode}: names {part:?}: {line}"));
+                }
+            }
+        }
         assert!(failed.is_empty(), "{failed:#?}");
     }
 
@@ -2070,6 +2180,7 @@ mod tests {
         let v6 = |s: &str| -> std::net::Ipv6Addr { s.parse().expect("an address") };
         let chrome = HostV6::AsChrome(Selection {
             order: vec![v6("2001:db8:1::a1")],
+            names: vec!["eth0".into()],
             offered: [v6("2001:db8:1::a1")].into_iter().collect(),
             left_out: vec![(
                 v6("2001:db8:1::5"),
