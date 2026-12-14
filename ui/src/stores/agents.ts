@@ -727,6 +727,11 @@ export interface DesiredConfig {
    *  to clear the device's key. `rc_media_canary`, which turns new code on
    *  early, is never pushable. */
   rc_media_legacy?: string
+  /** #4947 — the IPv6 host switch: whether the device's sessions and tunnels
+   *  offer host candidates on its IPv6 addresses; MANAGE_AGENTS only. `''` is
+   *  a request to CLEAR the device's key (back to its built-in default, on),
+   *  which is not the same as leaving it unmanaged (`undefined`). */
+  ice_host_ipv6?: PushedTribool
   updated_by?: string
   updated_at?: string
 }

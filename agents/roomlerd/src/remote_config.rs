@@ -71,6 +71,7 @@ struct RunningKeys {
     fps_deny: Option<String>,
     color_description: Option<bool>,
     zero_copy_deny: Option<String>,
+    ice_host_ipv6: Option<bool>,
 }
 
 impl RunningKeys {
@@ -87,6 +88,7 @@ impl RunningKeys {
             fps_deny: cfg.fps_deny.clone(),
             color_description: cfg.color_description,
             zero_copy_deny: cfg.zero_copy_deny.clone(),
+            ice_host_ipv6: cfg.ice_host_ipv6,
         }
     }
 
@@ -115,6 +117,8 @@ impl RunningKeys {
             fps_deny,
             color_description,
             zero_copy_deny,
+            // #4947 — read once per process, through the config fallbacks.
+            ice_host_ipv6,
             revision: _,
             updated_by: _,
             updated_at: _,
@@ -159,6 +163,11 @@ impl RunningKeys {
                 "zero_copy_deny",
                 zero_copy_deny.is_some(),
                 cfg.zero_copy_deny != self.zero_copy_deny,
+            ),
+            (
+                "ice_host_ipv6",
+                ice_host_ipv6.is_some(),
+                cfg.ice_host_ipv6 != self.ice_host_ipv6,
             ),
         ]
         .into_iter()
@@ -693,6 +702,28 @@ impl RemoteConfigServices {
                     Err(e) => tracing::warn!(
                         error = %e,
                         "rc:agent.config — color_description left as it is"
+                    ),
+                }
+            }
+            // #4947 — the IPv6 host switch, a tribool pushed as a word on the
+            // colour description's terms: `off` / `on` set it, a blank push
+            // clears it back to the built-in default (on). Sessions and
+            // tunnel peers read it through the config fallbacks, registered
+            // once per process (a supervised Mac's root hands it on to its
+            // worker from there), hence `needs_restart`. A word this build
+            // cannot read leaves the key as it is and never fails the keys
+            // beside it.
+            if let Some(want) = desired.ice_host_ipv6.as_deref() {
+                match roomler_ai_remote_control::models::parse_pushed_tribool(want) {
+                    Ok(next) => {
+                        if cfg.ice_host_ipv6 != next {
+                            cfg.ice_host_ipv6 = next;
+                            applied.needs_restart.push("ice_host_ipv6");
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        "rc:agent.config — ice_host_ipv6 left as it is"
                     ),
                 }
             }
@@ -1476,6 +1507,168 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #4947 — a pushed `ice_host_ipv6` is written to the file and reported as
+    /// waiting on a restart: the switch rides the config fallbacks, which a
+    /// process registers once, at its start. After that restart it reaches
+    /// what reads it exactly as the owner's own `roomler config set` does. The
+    /// restarted daemon's fallbacks carry `ICE_HOST_IPV6`, which its sessions
+    /// and tunnel peers read, and the switches it hands on to a worker carry
+    /// `ROOMLERD_ICE_HOST_IPV6`: a supervised Mac's root hands them so, from its
+    /// own reads, and a Windows worker reads the file itself. Not managed keeps
+    /// the device's value, a word this build cannot read leaves it as it is,
+    /// and a blank push clears it back to the built-in default (on), which
+    /// hands nothing on. Each document is read from JSON, as a frame's arrives.
+    #[tokio::test]
+    async fn a_pushed_ipv6_host_switch_is_written_reaches_the_worker_and_a_blank_clears_it() {
+        use tunnel_core::transport::webrtc_dc::IPV6_HOST_SWITCH;
+        let dir = std::env::temp_dir().join(format!("i4947-push-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        crate::config::save(&path, &crate::config::test_fixture()).unwrap();
+        let svc = RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        );
+        let push = |doc: serde_json::Value| -> DesiredConfig {
+            serde_json::from_value(doc).expect("a document")
+        };
+        let on_disk = || crate::config::load(&path).unwrap().ice_host_ipv6;
+        // What a daemon started on `cfg` reads, and what it hands a worker.
+        let started_on = |cfg: &crate::config::AgentConfig| {
+            let fallbacks = crate::config::env_fallbacks(cfg);
+            let handed: Vec<(String, String)> =
+                tunnel_core::env::worker_switches(|suffix| fallbacks.get(suffix).cloned())
+                    .into_iter()
+                    .filter(|(name, _)| name == "ROOMLERD_ICE_HOST_IPV6")
+                    .collect();
+            (fallbacks.get(IPV6_HOST_SWITCH).cloned(), handed)
+        };
+        // The same, after the owner's own edit to the same value.
+        let set_locally = |value: Option<&str>| {
+            let mut cfg = crate::config::test_fixture();
+            crate::config_surface::apply(&mut cfg, "ice_host_ipv6", value).expect("a local edit");
+            started_on(&cfg)
+        };
+        let read_as = |value: &str| {
+            (
+                Some(value.to_string()),
+                vec![("ROOMLERD_ICE_HOST_IPV6".to_string(), value.to_string())],
+            )
+        };
+        assert_eq!(on_disk(), None, "the fixture leaves the key unset");
+        let mut failed: Vec<String> = Vec::new();
+
+        let off = push(serde_json::json!({ "ice_host_ipv6": "off" }));
+        let applied = svc.apply(&off).await.unwrap();
+        if applied.needs_restart != vec!["ice_host_ipv6"] || !applied.live.is_empty() {
+            failed.push(format!(
+                "off is written and waits on a restart: {applied:?}"
+            ));
+        }
+        if on_disk() != Some(false) {
+            failed.push(format!("off is written as false: {:?}", on_disk()));
+        }
+        let restarted = started_on(&crate::config::load(&path).unwrap());
+        if restarted != read_as("0") || restarted != set_locally(Some("off")) {
+            failed.push(format!(
+                "after the restart, off is read and handed on as a local edit's is: {restarted:?}"
+            ));
+        }
+        if !svc.apply(&off).await.unwrap().is_noop() {
+            failed.push("the same push again changes nothing".into());
+        }
+        let unmanaged = svc.apply(&DesiredConfig::default()).await.unwrap();
+        if !unmanaged.is_noop() || on_disk() != Some(false) {
+            failed.push(format!("not managed is not a revert: {unmanaged:?}"));
+        }
+        let mixed =
+            push(serde_json::json!({ "ice_host_ipv6": "maybe", "fps_deny": "hevc_qsv:120" }));
+        let applied = svc.apply(&mixed).await.unwrap();
+        if applied.needs_restart != vec!["fps_deny"] || on_disk() != Some(false) {
+            failed.push(format!(
+                "a word it cannot read is never guessed, and the key beside it lands: {applied:?}"
+            ));
+        }
+        let applied = svc
+            .apply(&push(serde_json::json!({ "ice_host_ipv6": "on" })))
+            .await
+            .unwrap();
+        let restarted = started_on(&crate::config::load(&path).unwrap());
+        if applied.needs_restart != vec!["ice_host_ipv6"]
+            || on_disk() != Some(true)
+            || restarted != read_as("1")
+            || restarted != set_locally(Some("on"))
+        {
+            failed.push(format!(
+                "on is written as true, then read and handed on as 1: {applied:?} {restarted:?}"
+            ));
+        }
+        let clear = push(serde_json::json!({ "ice_host_ipv6": "" }));
+        let applied = svc.apply(&clear).await.unwrap();
+        let restarted = started_on(&crate::config::load(&path).unwrap());
+        if applied.needs_restart != vec!["ice_host_ipv6"]
+            || on_disk().is_some()
+            || restarted != (None, Vec::new())
+            || restarted != set_locally(None)
+        {
+            failed.push(format!(
+                "a blank clears the key, and nothing is read or handed on: {applied:?} {restarted:?}"
+            ));
+        }
+        if !svc.apply(&clear).await.unwrap().is_noop() {
+            failed.push("the same clear again changes nothing".into());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// #4947 — like every key read at the start, a pushed `ice_host_ipv6` stays
+    /// in `needs_restart` across reconnects until a process runs it (FR-132
+    /// P1c), and the process that loaded the file runs it. So a reconnect, or
+    /// a pod roll, cannot turn the row to `applied` while the device still
+    /// offers the candidates it started with.
+    #[tokio::test]
+    async fn a_pushed_ipv6_host_switch_waits_for_a_restart_across_reconnects() {
+        let dir = std::env::temp_dir().join(format!("i4947-restart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let started = crate::config::test_fixture();
+        crate::config::save(&path, &started).unwrap();
+        let process = |cfg: &crate::config::AgentConfig| {
+            RemoteConfigServices::new(
+                path.clone(),
+                Arc::new(tokio::sync::Mutex::new(())),
+                false,
+                true,
+            )
+            .running_on(cfg)
+        };
+        let off: DesiredConfig =
+            serde_json::from_value(serde_json::json!({ "ice_host_ipv6": "off" }))
+                .expect("a document");
+        let svc = process(&started);
+        let mut failed: Vec<String> = Vec::new();
+
+        let delivered = svc.apply(&off).await.unwrap();
+        if delivered.needs_restart != vec!["ice_host_ipv6"] {
+            failed.push(format!("delivered, it waits on a restart: {delivered:?}"));
+        }
+        let reconnect = svc.apply(&off).await.unwrap();
+        if reconnect.needs_restart != vec!["ice_host_ipv6"] || !reconnect.live.is_empty() {
+            failed.push(format!(
+                "a reconnect: the file matches, the daemon does not: {reconnect:?}"
+            ));
+        }
+        let restarted = process(&crate::config::load(&path).unwrap());
+        if !restarted.apply(&off).await.unwrap().is_noop() {
+            failed.push("the process that loaded the file runs it, so nothing waits".into());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
     /// FR-132 P1c — `needs_restart` says the daemon is not on the value, and a
     /// reconnect does not change that. The document is re-delivered on every
     /// connect, the file already matches, and this used to read as nothing to
@@ -1566,6 +1759,7 @@ mod tests {
             fps_deny: Some("hevc_qsv:120".to_string()),
             color_description: Some("off".to_string()),
             zero_copy_deny: Some("hevc_qsv:gpu".to_string()),
+            ice_host_ipv6: Some("off".to_string()),
             ..Default::default()
         };
         let every_key = vec![
@@ -1577,6 +1771,7 @@ mod tests {
             "fps_deny",
             "color_description",
             "zero_copy_deny",
+            "ice_host_ipv6",
         ];
 
         let first = svc.apply(&desired).await.unwrap();

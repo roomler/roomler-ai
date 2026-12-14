@@ -3345,6 +3345,23 @@ pub struct DesiredConfig {
     /// device or by a release, as `zero_copy` is (FR-132 decision 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rc_media_legacy: Option<String>,
+    /// #4947 — the IPv6 host switch (`ice_host_ipv6`): whether the device's
+    /// sessions and data-channel tunnels offer ICE host candidates on its IPv6
+    /// addresses. A tribool pushed as a word, as `color_description` is: `on`
+    /// pins `true`, `off`, or blank, which CLEARS the key back to its built-in
+    /// default (on), which follows each release. `MANAGE_AGENTS` alone:
+    /// it is no gate, and `off` only removes host candidates on IPv6 addresses
+    /// (on Windows, what agents before #4949 offered). `on` or a blank also
+    /// undoes an `off` the owner set on the device, the ground on which
+    /// `ssh_exec_streaming` is absent above. This key is no kill switch for a
+    /// data path: a session's data flows either way. The operator kept both
+    /// directions behind `remote_config_enabled`, as for `exec_enabled` (the
+    /// ruling of 2026-12-14); `ROOMLERD_ICE_HOST_IPV6=0` beats every push. The
+    /// control socket, Fleet RPC, SSH and the overlay never read it, so a push
+    /// cannot cut a device off. The server reads the word with
+    /// [`parse_pushed_tribool`]; a push applies at a restart (`needs_restart`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ice_host_ipv6: Option<String>,
     /// Bumped on every write. The agent reports the revision it has applied,
     /// so "asked for" and "actually running" can be told apart in the UI —
     /// without it, a device that refused the config and one that never heard
@@ -3371,6 +3388,7 @@ impl DesiredConfig {
             && self.color_description.is_none()
             && self.zero_copy_deny.is_none()
             && self.rc_media_legacy.is_none()
+            && self.ice_host_ipv6.is_none()
     }
 
     /// Whether this request touches the Fleet-RPC grant. Drives the
@@ -3423,6 +3441,9 @@ impl DesiredConfig {
             zero_copy_deny: _,
             // FR-135 — neither: it only sends a session back to old code.
             rc_media_legacy: _,
+            // #4947 — neither: the IPv6 host switch only chooses whether a
+            // session offers host candidates on IPv6 addresses.
+            ice_host_ipv6: _,
             revision: _,
             updated_by: _,
             updated_at: _,
@@ -8775,6 +8796,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -8823,6 +8845,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -8855,6 +8878,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -8907,6 +8931,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -8952,6 +8977,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
             updated_at: None,
@@ -10844,6 +10870,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            ice_host_ipv6: Some("off".into()),
             revision: 1,
             updated_by: Some(ObjectId::new()),
             updated_at: Some(DateTime::now()),
@@ -11043,6 +11070,42 @@ mod tests {
         assert_eq!(old.zero_copy_deny, None, "absent = not managed");
         let unmanaged = serde_json::to_string(&DesiredConfig::default()).unwrap();
         assert!(!unmanaged.contains("zero_copy"), "{unmanaged}");
+    }
+
+    /// #4947 — the IPv6 host switch (`ice_host_ipv6`) is a pushed tribool, as
+    /// `color_description` is. Each word the server stores travels to the
+    /// device as that word, a clear (`""`) is a request rather than "not
+    /// managed", an absent key stays absent, and no word is an exec or an SSH
+    /// change, so pushing it asks for no grant bit. Read from JSON, as a frame
+    /// arrives at a device.
+    #[test]
+    fn the_ipv6_host_switch_travels_as_a_pushed_word_and_grants_nothing() {
+        let mut failed: Vec<String> = Vec::new();
+        for word in ["off", "on", ""] {
+            let push: DesiredConfig = serde_json::from_value(serde_json::json!({
+                "ice_host_ipv6": word,
+                "revision": 2,
+            }))
+            .expect("a frame's document");
+            let json = serde_json::to_value(&push).expect("serialises");
+            if json.get("ice_host_ipv6") != Some(&serde_json::json!(word)) {
+                failed.push(format!("{word:?} travels as that word: {json}"));
+            }
+            if push.is_empty() {
+                failed.push(format!("{word:?} is a request, a clear included"));
+            }
+            if push.touches_exec()
+                || push.touches_ssh()
+                || !push.same_ssh_as(&DesiredConfig::default())
+            {
+                failed.push(format!("{word:?} is neither an exec nor an SSH change"));
+            }
+        }
+        let unmanaged = serde_json::to_value(DesiredConfig::default()).expect("serialises");
+        if unmanaged.get("ice_host_ipv6").is_some() {
+            failed.push(format!("absent stays absent (not managed): {unmanaged}"));
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     // ── #1630: an audit row must read back through the driver's own pair ───

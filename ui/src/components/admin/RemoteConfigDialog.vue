@@ -248,6 +248,48 @@
           before you stop managing it. It grants nothing, so no extra
           permission bit; takes effect at the next daemon restart.
         </div>
+        <!-- #4947 — the IPv6 host switch, in the colour description's four
+             states: cleared (not managed), the built-in default, off, on. -->
+        <v-select
+          v-model="iceHostIpv6Choice"
+          :items="iceHostIpv6Options"
+          label="IPv6 host candidates (ice_host_ipv6)"
+          density="compact"
+          variant="outlined"
+          clearable
+          hide-details
+          class="mb-1"
+        />
+        <div class="text-caption text-medium-emphasis mb-4 ml-1">
+          Whether the device's remote-desktop sessions and tunnels offer host
+          candidates on its IPv6 addresses. <strong>Off</strong> is the lever
+          for a network whose IPv6 path misbehaves: the device offers none on
+          an IPv6 address, and its IPv4 host, server-reflexive and relay
+          candidates stay as they are. Nothing that keeps the device reachable
+          reads it (the control connection, remote execution, SSH, the
+          overlay), so a push cannot take the device offline. A session can
+          still lose its path: on a device with no IPv4 address, Off leaves
+          remote desktop and data-channel tunnels only a server-reflexive
+          candidate on IPv6 and a relay over TCP (TURNS), each only where its
+          server is reachable over IPv6, and no path at all where neither is.
+          <strong>On</strong> pins the value, where the built-in default
+          follows each release: should a release turn the default off, a
+          device pushed On stays on. On, or the built-in default, also undoes
+          an Off set on the device itself (<code>roomler config set</code>): a
+          device that opted in to remote config accepts both, as it accepts a
+          push of remote execution. An Off in the daemon's environment
+          (<code>ROOMLERD_ICE_HOST_IPV6=0</code>) beats every push.
+          Cleared = not managed, and the device keeps its own value, so after
+          an Off choose the default before you stop managing it. It grants
+          nothing, so no extra permission bit; takes effect at the next daemon
+          restart. A value set in the daemon's environment
+          (<code>ROOMLERD_ICE_HOST_IPV6</code>) still wins over a push to its
+          row, and the device reports the push applied. On a Mac shown as two
+          rows, the person's sessions offer IPv6 host candidates only while
+          both rows say on, so an On pushed to one row reads applied and
+          leaves them off while the other says Off. A device whose roomlerd
+          predates this key ignores it and reports the push applied.
+        </div>
 
         <!-- The combination checks. Each is a key-list session that would sign
              in and then run nothing, caught here rather than discovered later
@@ -582,6 +624,19 @@ const colorDescriptionOptions = [
   { title: 'On: describe the colour', value: 'on' },
   { title: 'The device’s built-in default (on)', value: 'default' },
 ]
+/** #4947 — the IPv6 host switch, read and written as the colour description
+ *  is: a cleared select is "not managed", and "default" sends `''`. */
+const iceHostIpv6Choice = computed({
+  get: () => triboolChoice(draft.value.ice_host_ipv6),
+  set: (v: unknown) => {
+    draft.value.ice_host_ipv6 = triboolWord(v)
+  },
+})
+const iceHostIpv6Options = [
+  { title: 'Off: no host candidates on IPv6 addresses', value: 'off' },
+  { title: 'On: host candidates on IPv6 addresses', value: 'on' },
+  { title: 'The device’s built-in default (on)', value: 'default' },
+]
 const accountOptions = [
   { title: 'The signed-in user at the device', value: 'console_user' },
   { title: 'The daemon account (root, or on Windows roomlerd\'s own)', value: 'daemon' },
@@ -612,6 +667,7 @@ watch(
       color_description: d?.color_description,
       zero_copy_deny: d?.zero_copy_deny,
       rc_media_legacy: d?.rc_media_legacy,
+      ice_host_ipv6: d?.ice_host_ipv6,
     }
     original.value = JSON.stringify(draft.value)
     // #4332 — this org's switches, not any: a switch that holds another org's

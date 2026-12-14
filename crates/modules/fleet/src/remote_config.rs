@@ -51,6 +51,10 @@ pub struct DesiredConfigBody {
     /// denylists are: the device ignores a name its build does not know.
     #[serde(default)]
     pub rc_media_legacy: Option<String>,
+    /// #4947 — the IPv6 host switch: `on`, `off`, or blank (back to the
+    /// device's default), read as `color_description` is.
+    #[serde(default)]
+    pub ice_host_ipv6: Option<String>,
     /// Every other key in the body, kept only to be refused if it is a device
     /// owner's ([`names_a_device_owned_key`], [`DeviceSwitch::named_in`]).
     /// Dropped silently, such a key would answer 200 as if the push had taken.
@@ -324,6 +328,12 @@ pub async fn set_desired_config(
         .as_deref()
         .map(|v| pushed_tribool("color_description", v))
         .transpose()?;
+    // #4947 — the IPv6 host switch, the same kind of word, refused the same way.
+    let ice_host_ipv6 = body
+        .ice_host_ipv6
+        .as_deref()
+        .map(|v| pushed_tribool("ice_host_ipv6", v))
+        .transpose()?;
     // FR-135 §7.1 — the same for the media-path list's SHAPE: a typo would be
     // written, reported applied, and read by the device as no entry at all.
     // The names are the device build's own, so a later phase's name passes.
@@ -355,6 +365,7 @@ pub async fn set_desired_config(
         color_description,
         zero_copy_deny: body.zero_copy_deny,
         rc_media_legacy: body.rc_media_legacy,
+        ice_host_ipv6,
         revision: agent.desired_config.revision + 1,
         updated_by: Some(auth.user_id),
         updated_at: Some(DateTime::now()),
@@ -882,6 +893,68 @@ mod tests {
                 Ok(s) => panic!("{unread:?} must be refused, got {s:?}"),
             }
         }
+    }
+
+    /// #4947 — the IPv6 host switch is no gate either. `off` takes away only
+    /// the device's host candidates on its IPv6 addresses, and its IPv4 host,
+    /// server-reflexive and relay candidates stay as they were; `on` and a
+    /// clear ask for the built-in default (on). So `MANAGE_AGENTS` alone may
+    /// push any of the three, a clear included, and nothing less may push
+    /// any. Read from JSON, as the route reads a body.
+    #[test]
+    fn the_ipv6_host_switch_needs_only_manage_agents() {
+        for word in ["off", "on", ""] {
+            let push: DesiredConfig =
+                serde_json::from_value(serde_json::json!({ "ice_host_ipv6": word }))
+                    .expect("a document");
+            assert!(!push.is_empty(), "{word:?}: a clear is a request too");
+            decide(DEFAULT_ADMIN, &DesiredConfig::default(), &push)
+                .unwrap_or_else(|e| panic!("MANAGE_AGENTS alone may push {word:?}: {e:?}"));
+            for short in [0, DEFAULT_MEMBER] {
+                assert_eq!(
+                    decide(short, &DesiredConfig::default(), &push),
+                    Err(ConfigDenyReason::NotDeviceAdmin),
+                    "{word:?}"
+                );
+            }
+        }
+    }
+
+    /// #4947 — a body naming the IPv6 host switch is read by a field of its
+    /// own. Before, it fell into `rest` with the body's other unknown keys and
+    /// was dropped unread, so a push answered 200 having changed nothing. No
+    /// device switch is named like it, so the route never refuses it as the
+    /// device's own, and the write's answer, the listing's projection, shows
+    /// it as the route stored it.
+    #[test]
+    fn a_body_naming_the_ipv6_host_switch_is_read_and_shown() {
+        let body: DesiredConfigBody =
+            serde_json::from_value(serde_json::json!({ "ice_host_ipv6": "off" })).expect("a body");
+        let unread: Vec<&String> = body.rest.keys().collect();
+        assert!(
+            unread.is_empty(),
+            "a field of the body takes it: {unread:?}"
+        );
+        assert!(
+            DeviceSwitch::ALL.iter().all(|s| s.key() != "ice_host_ipv6"),
+            "no device switch is the IPv6 host switch"
+        );
+
+        let stored: DesiredConfig = serde_json::from_value(serde_json::json!({
+            "ice_host_ipv6": "off",
+            "revision": 4,
+        }))
+        .expect("a stored document");
+        let answer = serde_json::to_value(DesiredConfigResponse {
+            revision: stored.revision,
+            desired: stored.into(),
+        })
+        .expect("serialises");
+        assert_eq!(
+            answer["desired"]["ice_host_ipv6"],
+            serde_json::json!("off"),
+            "{answer}"
+        );
     }
 }
 
