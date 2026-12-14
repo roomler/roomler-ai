@@ -10,8 +10,8 @@
 $ErrorActionPreference = 'Stop'
 
 # State shared across the numbered scripts so the operator types each
-# value once. Deliberately NOT secret: account names, GUIDs and a
-# tenant id are all public-ish identifiers. Gitignored anyway.
+# value once: ids and names only, nothing secret. The file is TRACKED (it
+# predates its .gitignore line), so whatever is written here gets committed.
 $script:StatePath = Join-Path $PSScriptRoot '.roomler-signing.json'
 
 function Say  ([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan }

@@ -133,7 +133,7 @@ flowchart LR
         S["saas — an ADD-ON, never in a published self-host image"]
     end
     DF["Dockerfile<br/>ARG PROFILE=full · ARG SAAS=1<br/>--no-default-features --features roomler-ai-api/profile-$PROFILE[,saas]"]
-    subgraph images["images on ghcr.io/gjovanov/roomler-ai"]
+    subgraph images["images on GHCR"]
         H["hosted-&lt;date&gt;-&lt;sha7&gt; · <b>hosted</b><br/>full + saas — what roomler.ai runs (FR-73)"]
         V["&lt;tag&gt; = full · <b>latest</b><br/>&lt;tag&gt;-collab · -remote · -mesh · -access<br/>SAAS=0, asserted by the publish smoke"]
     end
@@ -142,6 +142,11 @@ flowchart LR
     style S fill:#fff4e5
     style H fill:#e8f0fe
 ```
+
+A tag built since the repository moved to the `roomler` organisation on 2026-12-08 is in
+`ghcr.io/roomler/roomler-ai`. An older one, hosted or self-host, is only in
+`ghcr.io/gjovanov/roomler-ai`, since GHCR keeps a package with its owner
+([Deployment](deployment.md#the-hosted-image-pipeline-fr-73)).
 
 | Profile | Carries | Needs beside it | Leaves out (and CI asserts it) |
 |---|---|---|---|
