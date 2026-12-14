@@ -352,6 +352,17 @@ pub fn macos_rules(
     })
 }
 
+/// Review F1's N4 — stub until the fix: the reader's order today, the flags
+/// asked before any rule.
+pub fn macos_entry(
+    mut entry: MacEntry,
+    flags: impl FnOnce() -> Option<u32>,
+    probe: impl FnOnce(&str) -> AdapterType,
+) -> Result<Listed, Why> {
+    entry.in6_flags = flags();
+    macos_rules(&entry, probe)
+}
+
 /// BSD's `_IOWR(group, num, len)` (`sys/ioccom.h`): in and out, the length in
 /// bits 16-28.
 pub const fn iowr(group: u8, num: u8, len: usize) -> u32 {

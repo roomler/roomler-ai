@@ -974,6 +974,143 @@ fn m1_to_m7_macos_rules() {
     c.done();
 }
 
+/// Review F1's N4 — the reader asks `SIOCGIFAFLAG_IN6` about an address only
+/// where M1-M3 keep its entry, as Chrome asks only then
+/// (`network_interfaces_getifaddrs.cc:148-182`): never for a down, loopback or
+/// VMware interface's address, or for `::1` or `::`. The flags then decide M4.
+#[test]
+fn m4_asks_the_flags_only_where_m1_to_m3_keep_the_entry() {
+    let mut c = Checks::new();
+    let up = BSD_IFF_UP | BSD_IFF_RUNNING;
+    let asked_for = |e: MacEntry, flags: Option<u32>| {
+        let mut asked = 0;
+        let got = macos_entry(
+            MacEntry {
+                in6_flags: None,
+                ..e
+            },
+            || {
+                asked += 1;
+                flags
+            },
+            |_| AdapterType::Ethernet,
+        );
+        (asked, got)
+    };
+    for (e, want, what) in [
+        (
+            MacEntry {
+                ifa_flags: BSD_IFF_RUNNING,
+                ..entry()
+            },
+            Why::Down,
+            "M1: not up",
+        ),
+        (
+            MacEntry {
+                ifa_flags: BSD_IFF_UP,
+                ..entry()
+            },
+            Why::Down,
+            "M1: not running",
+        ),
+        (
+            MacEntry {
+                name: "lo0".into(),
+                ifa_flags: up | BSD_IFF_LOOPBACK,
+                ..entry()
+            },
+            Why::LoopbackInterface,
+            "M1: loopback",
+        ),
+        (
+            MacEntry {
+                ip: v6("::1"),
+                ..entry()
+            },
+            Why::LoopbackOrUnspecified,
+            "M2: ::1",
+        ),
+        (
+            MacEntry {
+                ip: v6("::"),
+                ..entry()
+            },
+            Why::LoopbackOrUnspecified,
+            "M2: ::",
+        ),
+        (
+            MacEntry {
+                name: "vmnet8".into(),
+                ..entry()
+            },
+            Why::VirtualHostInterface,
+            "M3: vmnet8",
+        ),
+    ] {
+        let (asked, got) = asked_for(e, Some(IN6_IFF_TENTATIVE));
+        c.check(asked == 0, format!("{what}: the flags are not asked"));
+        c.check(got == Err(want), format!("{what}: {want:?}, not {got:?}"));
+    }
+    let (asked, got) = asked_for(entry(), Some(IN6_IFF_TENTATIVE));
+    c.check(
+        asked == 1,
+        format!("kept by M1-M3: asked once, not {asked}"),
+    );
+    c.check(
+        got == Err(Why::Tentative),
+        format!("kept by M1-M3, tentative: M4 drops it, not {got:?}"),
+    );
+    let (asked, got) = asked_for(entry(), Some(IN6_IFF_TEMPORARY));
+    c.check(
+        asked == 1 && got.as_ref().is_ok_and(|l| l.temporary),
+        "kept by M1-M3, temporary: M5 reads the flags asked",
+    );
+    let (asked, got) = asked_for(entry(), None);
+    c.check(
+        asked == 1 && got.as_ref().is_ok_and(|l| !l.temporary && !l.deprecated),
+        "kept by M1-M3, the ioctl failed: kept with no flags (M4)",
+    );
+    c.done();
+}
+
+/// Review F1's N2 — macOS' `socket` takes no `SOCK_CLOEXEC`, so the reader
+/// marks its ioctl socket closed on exec with `fcntl`. Where that fails, the
+/// descriptor is closed and the reader goes on with no socket (M4's fallback),
+/// never with a socket a child could inherit.
+#[test]
+fn a_socket_that_cannot_be_marked_closed_on_exec_is_closed() {
+    let mut c = Checks::new();
+    let run = |fd: std::ffi::c_int, set_returns: std::ffi::c_int| {
+        let (mut set, mut closed) = (Vec::new(), Vec::new());
+        let got = closed_on_exec(
+            fd,
+            |fd| {
+                set.push(fd);
+                set_returns
+            },
+            |fd| closed.push(fd),
+        );
+        (got, set, closed)
+    };
+    let (got, set, closed) = run(7, -1);
+    c.check(
+        got == -1 && set == [7] && closed == [7],
+        format!("fcntl fails: closed and -1, not {got} (closed {closed:?})"),
+    );
+    let (got, set, closed) = run(7, 0);
+    c.check(
+        got == 7 && set == [7] && closed.is_empty(),
+        format!("fcntl holds: the socket, not {got} (closed {closed:?})"),
+    );
+    let (got, set, closed) = run(-1, 0);
+    c.check(
+        got == -1 && set.is_empty() && closed.is_empty(),
+        format!("no socket: -1, nothing asked (set {set:?}, closed {closed:?})"),
+    );
+    c.done();
+}
+
 // ---- The switch, the read and the log ------------------------------------------
 
 fn read_of(listed: Vec<Listed>) -> OsRead {
@@ -996,16 +1133,45 @@ fn the_read_decides_off_unread_or_as_chrome_and_what_each_keeps() {
         off == HostV6::Off && !asked,
         "switch off: off, the OS not asked",
     );
+    let ip = |s: &str| -> IpAddr { s.parse().expect("an address") };
+    // Review F1's N5: where the flags cannot be read, Windows offers no IPv6
+    // host candidate, what every Windows agent offered before #4947; Linux,
+    // macOS and any other OS offer every listed address, what they offered
+    // before (`HostV6::Unread`).
+    let none = HostV6::unread_on(true);
     c.check(
-        HostV6::from_read(true, || None) == HostV6::Unread,
-        "switch on, no flags: unread",
+        none.filters()
+            && !none.keeps(ip("2001:db8:1::5"))
+            && !none.keeps(ip("fd00::1"))
+            && none.keeps(ip("192.0.2.10")),
+        format!("unread on Windows: no IPv6 host candidate, IPv4 kept: {none:?}"),
     );
+    c.check(
+        none.describe()
+            == "no IPv6 host candidates (the flags could not be read; Windows then offers \
+                none, as before #4947)",
+        format!("unread on Windows: the line says none: {}", none.describe()),
+    );
+    c.check(
+        HostV6::unread_on(false) == HostV6::Unread,
+        "unread elsewhere: every listed address",
+    );
+    let failed = HostV6::from_read(true, || None);
+    if cfg!(windows) {
+        c.check(
+            failed.filters()
+                && !failed.keeps(ip("2001:db8:1::5"))
+                && failed.keeps(ip("192.0.2.10")),
+            format!("switch on, no flags, Windows: no IPv6 host candidate: {failed:?}"),
+        );
+    } else {
+        c.check(failed == HostV6::Unread, "switch on, no flags: unread");
+    }
     let chrome = HostV6::from_read(true, || Some(read_of(list.clone())));
     c.check(
         chrome == HostV6::AsChrome(select_read(&read_of(list.clone()))),
         "switch on, flags read: as Chrome",
     );
-    let ip = |s: &str| -> IpAddr { s.parse().expect("an address") };
     for h in [&off, &HostV6::Unread, &chrome] {
         c.check(h.keeps(ip("192.0.2.10")), format!("{h:?}: IPv4 kept"));
     }
@@ -1035,6 +1201,14 @@ fn the_log_names_each_address_offered_and_each_left_out_with_its_rule() {
     c.check(
         HostV6::Unread.describe().contains("could not be read"),
         "unread: says the flags could not be read",
+    );
+    // Review N1: a session's own rules still leave out what they leave out
+    // (the overlay's addresses with rc_overlay off, an overlay interface).
+    c.check(
+        HostV6::Unread.describe()
+            == "IPv6 host candidates on every listed address, less what this session's own \
+                rules leave out (the flags could not be read)",
+        format!("unread: the line: {}", HostV6::Unread.describe()),
     );
     let chrome = HostV6::from_read(true, || {
         Some(read_of(vec![
@@ -1237,9 +1411,16 @@ async fn the_os_read_runs_off_the_async_workers() {
     let off = HostV6::read_off_the_workers(false, || panic!("never read while off")).await;
     c.check(off == HostV6::Off, "off: the OS is not asked");
     let failed = HostV6::read_off_the_workers(true, || panic!("a read that fails")).await;
+    // Review N5: as a read that gives no flags: none on Windows, every listed
+    // address on Linux and macOS.
+    let v6: IpAddr = "2001:db8:1::5".parse().expect("an address");
     c.check(
-        failed == HostV6::Unread,
-        "a read whose task fails reads as unread",
+        if cfg!(windows) {
+            failed.filters() && !failed.keeps(v6)
+        } else {
+            failed == HostV6::Unread
+        },
+        format!("a read whose task fails reads as a read with no flags: {failed:?}"),
     );
     c.done();
 }

@@ -1933,9 +1933,10 @@ mod tests {
     /// #4947 (review S2) — the session's host-candidate filter under the
     /// device's IPv6 host switch, as the peer gets it. With the flags unread
     /// nothing changes: a session allowed on the mesh has no filter, one kept
-    /// off it has `keeps_local`'s. Off, no IPv6 address gets a host candidate
-    /// in either, and the IPv4 rule stays the session's own: the mesh's
-    /// address kept when allowed, out when not.
+    /// off it has `keeps_local`'s; on Windows a failed read offers no IPv6
+    /// address (review N5). Off, no IPv6 address gets a host candidate in
+    /// either, and the IPv4 rule stays the session's own: the mesh's address
+    /// kept when allowed, out when not.
     #[test]
     fn the_ipv6_host_switch_decides_a_sessions_host_addresses() {
         use tunnel_core::transport::host_v6::HostV6;
@@ -1981,6 +1982,22 @@ mod tests {
                     "on, kept off the mesh: the mesh's IPv4 gets none".into(),
                 );
                 check(keep(v6[1]), "on: a home router's ULA is kept".into());
+            }
+        }
+        // Review N5: a read with no flags offers no IPv6 host candidate on
+        // Windows, what every Windows agent offered before #4947.
+        if cfg!(windows) {
+            let failed_read = HostV6::from_read(true, || None);
+            for (name, session) in [("allowed", on()), ("kept off", off())] {
+                match session.local_ip_filter(&failed_read) {
+                    None => check(false, format!("a failed read on Windows, {name}: a filter")),
+                    Some(keep) => {
+                        check(keep(lan), format!("a failed read, {name}: the LAN's IPv4"));
+                        for a in v6 {
+                            check(!keep(a), format!("a failed read, {name}: {a} gets none"));
+                        }
+                    }
+                }
             }
         }
         for (name, session, mesh_kept) in [("allowed", on(), true), ("kept off", off(), false)] {
@@ -2183,8 +2200,9 @@ mod tests {
 
     /// #4947 — the session's `rc ICE` line: the overlay's part, then which IPv6
     /// addresses get a host candidate. Off keeps #4947's first sentence word for
-    /// word; unread says the flags were not read; as Chrome names each address
-    /// offered and each left out with its rule.
+    /// word; unread says the flags were not read, and that the session's own
+    /// rules still apply (review N1), or on Windows that none is offered (N5);
+    /// as Chrome names each address offered and each left out with its rule.
     #[test]
     fn the_rc_ice_line_names_the_ipv6_host_candidates() {
         use tunnel_core::transport::host_v6::{HostV6, Selection, Why};
@@ -2210,7 +2228,20 @@ mod tests {
             (
                 "unread",
                 HostV6::Unread,
-                "; IPv6 host candidates on every listed address (the flags could not be read)",
+                "; IPv6 host candidates on every listed address, less what this session's own \
+                 rules leave out (the flags could not be read)",
+            ),
+            // Review N5: on Windows a read with no flags offers none.
+            (
+                "a failed read",
+                HostV6::from_read(true, || None),
+                if cfg!(windows) {
+                    "; no IPv6 host candidates (the flags could not be read; Windows then offers \
+                     none, as before #4947)"
+                } else {
+                    "; IPv6 host candidates on every listed address, less what this session's \
+                     own rules leave out (the flags could not be read)"
+                },
             ),
             (
                 "as Chrome",

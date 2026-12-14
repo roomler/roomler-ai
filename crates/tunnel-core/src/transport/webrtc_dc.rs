@@ -730,15 +730,17 @@ mod tests {
     }
 
     /// #4947 (review S2) — the tunnel peer's address filter under the device's
-    /// IPv6 host switch. With the flags unread it filters nothing, as before.
-    /// Off, it keeps every IPv4 address, the overlay's own included, and no
-    /// IPv6 one: a global, a ULA, the overlay's ULA, a Teredo address, the
+    /// IPv6 host switch. With the flags unread it filters nothing, as before,
+    /// except on Windows, where a failed read offers no IPv6 address (review
+    /// N5). Off, it keeps every IPv4 address, the overlay's own included, and
+    /// no IPv6 one: a global, a ULA, the overlay's ULA, a Teredo address, the
     /// loopback. As Chrome, it keeps the selection's IPv6 addresses only. The
     /// switch's spelling is a device's setting, so it is locked here, and so
-    /// is its default, read with no variable set. Review R2: where a root half
-    /// said the machine's switch, that word wins over this process's own read,
-    /// and a root half that said nothing leaves the own read; this is the only
-    /// test that notes one, so nothing else races it.
+    /// is its default, read with no variable set. Review R2 and F1-1: an off
+    /// wins from either side, a root half's over this process's own read and
+    /// this process's over a root half's on, and a root half that said
+    /// nothing leaves the own read; this is the only test that notes one, so
+    /// nothing else races it.
     #[tokio::test]
     async fn the_ipv6_host_switch_decides_a_tunnel_peers_host_addresses() {
         use crate::env::test_env;
@@ -762,6 +764,30 @@ mod tests {
             host_ip_filter(HostV6::Unread).is_none(),
             "unread: a tunnel peer filters no address, as before".into(),
         );
+        // Review N5: a read that fails offers no IPv6 host candidate on
+        // Windows, what every Windows agent offered before #4947; on Linux and
+        // macOS it filters nothing, what they offered before.
+        match host_ip_filter(HostV6::from_read(true, || None)) {
+            None => check(
+                !cfg!(windows),
+                "a failed read on Windows: a tunnel peer has a filter".into(),
+            ),
+            Some(keep) => {
+                check(
+                    cfg!(windows),
+                    "a failed read off Windows: a tunnel peer filters nothing".into(),
+                );
+                for a in v4 {
+                    check(keep(a), format!("a failed read: the IPv4 {a} is kept"));
+                }
+                for a in v6 {
+                    check(
+                        !keep(a),
+                        format!("a failed read on Windows: the IPv6 {a} gets none"),
+                    );
+                }
+            }
+        }
         match host_ip_filter(HostV6::Off) {
             None => check(false, "off: a tunnel peer has a filter".into()),
             Some(keep) => {
@@ -826,11 +852,19 @@ mod tests {
             "=0: the read gives no IPv6 host candidate".into(),
         );
         use crate::transport::host_v6::{machine_switch, note_machine_switch, switch_on};
+        // Review F1-1: off wins. An off this process reads stands under a
+        // root half that says on, as the root half's off stands under its on.
         note_machine_switch(Some(true));
         check(
-            machine_switch() == Some(true) && switch_on(),
-            "=0, the root half said on: the machine's word wins".into(),
+            machine_switch() == Some(true) && !switch_on(),
+            "=0, the root half said on: this process's own off stands".into(),
         );
+        check(
+            HostV6::now().await == HostV6::Off,
+            "=0, the root half said on: no IPv6 host candidate".into(),
+        );
+        note_machine_switch(Some(false));
+        check(!switch_on(), "=0, the root half said off: off".into());
         note_machine_switch(None);
         check(
             machine_switch().is_none() && !switch_on(),
@@ -852,6 +886,8 @@ mod tests {
             HostV6::now().await == HostV6::Off,
             "=1, the root half said off: no IPv6 host candidate".into(),
         );
+        note_machine_switch(Some(true));
+        check(switch_on(), "=1, the root half said on: on".into());
         note_machine_switch(None);
         check(
             switch_on() && (!shipped || matches!(HostV6::now().await, HostV6::AsChrome(_))),

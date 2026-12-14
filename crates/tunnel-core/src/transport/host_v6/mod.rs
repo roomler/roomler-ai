@@ -500,6 +500,21 @@ pub fn os_list() -> Option<Vec<Listed>> {
     os_read().map(|read| read.listed)
 }
 
+/// Review F1's N2 — stub until the fix: the macOS reader's behaviour today,
+/// which ignores what `set` returns.
+#[cfg(test)]
+fn closed_on_exec(
+    fd: std::ffi::c_int,
+    set: impl FnOnce(std::ffi::c_int) -> std::ffi::c_int,
+    close: impl FnOnce(std::ffi::c_int),
+) -> std::ffi::c_int {
+    let _ = close;
+    if fd >= 0 {
+        set(fd);
+    }
+    fd
+}
+
 /// The device's IPv6 host candidates, read once when a filter is built: the
 /// switch (`ice_host_ipv6`, [`super::webrtc_dc::ipv6_hosts`]), then the OS's
 /// list.
@@ -552,6 +567,12 @@ impl HostV6 {
             Some(read) => Self::AsChrome(select_read(&read)),
             None => Self::Unread,
         }
+    }
+
+    /// Review F1's N5 — stub until the fix: unread on every OS.
+    #[cfg(test)]
+    fn unread_on(_windows: bool) -> Self {
+        Self::Unread
     }
 
     /// May ICE gather a host candidate on `ip`? Every IPv4 address may.

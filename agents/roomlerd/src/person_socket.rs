@@ -2610,14 +2610,16 @@ pub(crate) mod footprint_tests {
     }
 
     /// #4947 (review R2) — the IPv6 host switch a half heard from its root
-    /// half is process-wide (`host_v6::note_machine_switch`): a test that
-    /// notes one holds this, and leaves none noted.
+    /// half is process-wide (`host_v6::note_machine_switch`), and so is the
+    /// process's own read of it (`ROOMLERD_ICE_HOST_IPV6`): a test that notes
+    /// one or sets the variable holds this, and leaves none noted and the
+    /// variable as it was.
     pub(crate) static MACHINE_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// #4947 (review R2) — on a two-row Mac `ice_host_ipv6` is the machine's
     /// key (`config_surface::Owner::Machine`), and the per-user half builds its
-    /// own sessions, so they follow the root half's switch, which the feed
-    /// brings with the footprint: off there, no IPv6 host candidate here. No
+    /// own sessions, so the root half's switch, which the feed brings with the
+    /// footprint, reaches them: off there, no IPv6 host candidate here. No
     /// answer keeps the switch it heard; a root half older than the field says
     /// none, and the half's own read stands again. Each change is logged once,
     /// and the same answer again is not.
@@ -2666,5 +2668,42 @@ pub(crate) mod footprint_tests {
         assert_eq!(text.matches(SAID).count(), 2, "{text}");
         assert_eq!(text.matches(NOT_SAID).count(), 1, "{text}");
         note_machine_switch(None);
+    }
+
+    /// #4947 (review F1-1: off wins) — the per-user half's own off stands
+    /// under a root half that says on: an off in its own file or environment,
+    /// a push to its own row's included, leaves its sessions and tunnel peers
+    /// no IPv6 host candidate, as the root half's off does.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_less_halfs_own_off_stands_under_a_root_half_that_says_on() {
+        use tunnel_core::env::test_env;
+        use tunnel_core::transport::host_v6::{
+            HostV6, machine_switch, note_machine_switch, switch_on,
+        };
+        use tunnel_core::transport::webrtc_dc::IPV6_HOST_SWITCH;
+        let _held = MACHINE_SWITCH.lock().await;
+        let _restore = test_env::Saved::cleared(IPV6_HOST_SWITCH);
+        // SAFETY: every test that reads this suffix holds `MACHINE_SWITCH`.
+        unsafe { test_env::set(IPV6_HOST_SWITCH, "0") };
+        let root = ScriptedRoot::new(
+            status(
+                r#"{"node_id":"d","name":"mac-d","version":"0.4.250","mode":"service",
+                    "connected":true,"ice_host_ipv6":true}"#,
+            ),
+            Some((3, 3)),
+        );
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let feed = root.feed(None, shutdown);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let heard = machine_switch();
+        let on = switch_on();
+        let host = HostV6::now().await;
+        stop.send(true).unwrap();
+        feed.await.unwrap();
+        note_machine_switch(None);
+        assert_eq!(heard, Some(true), "the root half's on is heard");
+        assert!(!on, "the half's own off stands under the root half's on");
+        // Never the selection's addresses in a failure: a CI log is public.
+        assert!(host == HostV6::Off, "so no IPv6 host candidate");
     }
 }

@@ -6129,8 +6129,24 @@ pub(crate) mod tests {
             let s = st.status();
             assert_eq!(s.ice_host_ipv6, Some(switch_on()), "noted {said:?}");
             if said.is_some() {
-                assert_eq!(s.ice_host_ipv6, said, "the machine's word");
+                assert_eq!(s.ice_host_ipv6, said, "this process's own read is on");
             }
         }
+        // Review F1-1: off wins. This process's own off stands under a root
+        // half that says on, and its status says so.
+        use tunnel_core::env::test_env;
+        use tunnel_core::transport::webrtc_dc::IPV6_HOST_SWITCH;
+        let _restore = test_env::Saved::cleared(IPV6_HOST_SWITCH);
+        // SAFETY: every test that reads this suffix holds `MACHINE_SWITCH`.
+        unsafe { test_env::set(IPV6_HOST_SWITCH, "0") };
+        for said in [Some(true), Some(false), None] {
+            note_machine_switch(said);
+            assert_eq!(
+                st.status().ice_host_ipv6,
+                Some(false),
+                "own off, noted {said:?}"
+            );
+        }
+        note_machine_switch(None);
     }
 }
