@@ -17,8 +17,9 @@
 #                      the notes above it was refused, HTTP 422 "body is too
 #                      long (maximum is 125000 characters)"
 #
-#   A create GitHub refuses fails "Create release", and the tag publishes
-#   nothing.
+#   Past the limit, softprops/action-gh-release cuts the body at 124,999
+#   characters: the list loses its tail, its compare link with it, and no
+#   notes fit above it any more.
 #
 # WHAT IT DOES
 #
@@ -35,8 +36,8 @@
 #   3. The body goes to stdout; the choice and the body's size to stderr.
 #
 #   It never fails a release. On any failure, or on a body over 100,000
-#   characters (GitHub refuses 125,000; the rest is room for the notes the
-#   cutter puts above the list), it prints one line instead,
+#   characters (GitHub refuses a body over 125,000; the rest is room for the
+#   notes the cutter puts above the list), it prints one line instead,
 #   `**Full Changelog**: https://github.com/<repo>/compare/<previous>...<tag>`,
 #   and a ::warning:: on stderr. It always exits 0.
 #
