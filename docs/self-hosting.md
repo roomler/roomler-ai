@@ -70,7 +70,7 @@ a Docker restart can [cost you the relay until you run `up -d`](#after-a-reboot-
 the rest of the product comes back by itself.
 
 ```bash
-git clone https://github.com/gjovanov/roomler-ai.git
+git clone https://github.com/roomler/roomler-ai.git
 cd roomler-ai
 
 cp .env.selfhost.example .env.selfhost
@@ -113,6 +113,11 @@ silently.
 > empty cache, runs `up -d`, and makes a two-party call directly and over the relay
 > (`scripts/selfhost-pull-check.sh`, on every pull request that changes a compose
 > file, and weekly).
+>
+> A `v*` tag older than `v0.4.247` is only in the old package,
+> `ghcr.io/gjovanov/roomler-ai`: GHCR keeps a package with its owner, and the
+> repository moved to the `roomler` organisation on 2026-12-08. To pin one, or roll
+> back to one, name that package in `ROOMLER_IMAGE`.
 
 ### Or build it from source
 

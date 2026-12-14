@@ -21,7 +21,7 @@ file storage.
 ## Quickstart
 
 ```bash
-git clone https://github.com/gjovanov/roomler-ai.git
+git clone https://github.com/roomler/roomler-ai.git
 cd roomler-ai
 cp .env.selfhost.example .env.selfhost
 ```

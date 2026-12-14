@@ -1053,7 +1053,7 @@ A digest stored before P7 reads both halves as `arrives_with: P7`.
 
 The counters work on the hosted deployment as soon as `saas` runs this build. Traffic needs a
 **fine-grained personal access token** created by the repository's owner: resource owner
-`gjovanov`, repository access *Only select repositories* → `gjovanov/roomler-ai`, repository
+`roomler`, repository access *Only select repositories* → `roomler/roomler-ai`, repository
 permission **Administration: Read-only** (GitHub adds *Metadata: Read-only* itself), sealed into
 `roomler2-secret` as `ROOMLER__GROWTH__GITHUB_TOKEN`. GitHub's traffic endpoints answer only
 someone with push access, which is why a read-only token still needs that one permission; a
@@ -2190,7 +2190,7 @@ FR's field-verification log ([FR-102 §8](fr/FR-102-growth-observability.md#8-fi
 
 The GitHub puller (P7a) is to be shown on production after the promote: for the first closed
 day after the roll, `growth_pulls github:<day>` is `ok` and its `by: repo` row's stars and forks
-equal `GET https://api.github.com/repos/gjovanov/roomler-ai` read in the same window, its
+equal `GET https://api.github.com/repos/roomler/roomler-ai` read in the same window, its
 `downloads` equals the sum of `download_count` over the assets of every published **product**
 release (`agent-v`, `setup-v`, `tunnel-v`, `tunnel-wizard-v`) but its `.asc`/`.sha256` sidecars,
 and its `helper_downloads` the same sum over every other published release, and the day after,

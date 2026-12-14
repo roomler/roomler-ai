@@ -48,7 +48,7 @@ the build if one appears.
 
 Item **(1)** is published in advance and needs no request:
 
-**<https://github.com/gjovanov/roomler-ai/releases/tag/vendored-ffmpeg-9.0.1>**
+**<https://github.com/roomler/roomler-ai/releases/tag/vendored-ffmpeg-9.0.1>**
 — asset `ffmpeg-<version>-corresponding-source.tar.xz`, containing the upstream
 tarball, every change our builds make to it, and the complete build recipe, with
 a SHA-256 sidecar. The changes are our own patches from

@@ -5,7 +5,7 @@ input and route your traffic. We treat security reports accordingly.
 
 ## Reporting a vulnerability
 
-**security@roomler.ai** — or open a [private security advisory](https://github.com/gjovanov/roomler-ai/security/advisories/new)
+**security@roomler.ai** — or open a [private security advisory](https://github.com/roomler/roomler-ai/security/advisories/new)
 on GitHub, which is preferred because it keeps the discussion attached to the code.
 
 Please do **not** open a public issue for a suspected vulnerability.

@@ -319,7 +319,7 @@ if [ -n "$UNEXPECTED" ]; then
   echo "$UNEXPECTED" | tee -a "$LOG"
   echo "$STAMP REGRESSION ($SUMMARY) tag=$PRODTAG agents=${AGENTS_TAG:--} — see $LOG" > "$OUT/LATEST"
   if command -v gh > /dev/null 2>&1 && gh auth status > /dev/null 2>&1; then
-    gh issue create --repo gjovanov/roomler-ai \
+    gh issue create --repo roomler/roomler-ai \
       --title "e2e nightly regression ($STAMP)" \
       --body "$(printf 'Image: %s\nSummary: %s\n\nRegressions (failed the main run AND the isolated re-run):\n```\n%s```\n' "$PRODIMG" "$SUMMARY" "$UNEXPECTED")" \
       >> "$LOG" 2>&1 || note "gh issue creation failed"

@@ -63,7 +63,7 @@ tarball.
 ### 1. Get the FFmpeg corresponding source
 
 ```bash
-gh release download vendored-ffmpeg-9.0.1 --repo gjovanov/roomler-ai \
+gh release download vendored-ffmpeg-9.0.1 --repo roomler/roomler-ai \
   --pattern 'ffmpeg-*-corresponding-source.tar.xz*'
 sha256sum -c ffmpeg-n9.0.1-corresponding-source.tar.xz.sha256
 tar xf ffmpeg-n9.0.1-corresponding-source.tar.xz
@@ -109,7 +109,7 @@ requires static linkage.
 ### 3. Relink the agent
 
 ```bash
-git clone https://github.com/gjovanov/roomler-ai
+git clone https://github.com/roomler/roomler-ai
 cd roomler-ai
 git checkout <the tag matching your binary, e.g. agent-v0.4.13>
 ```
