@@ -3810,12 +3810,29 @@ jobs:
 
       # SLSA build provenance for EVERY asset (all platforms in one step) --
       # ties each artifact to this exact workflow run + commit, verifiable
-      # with `gh attestation verify <file> --repo gjovanov/roomler-ai`
+      # with `gh attestation verify <file> --repo roomler/roomler-ai`
       # independently of GitHub's per-asset digest field.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v3
         with:
           subject-path: 'release/*'
+
+      # The release body: the PRs merged since the previous agent-v* release
+      # (#4973). `generate_release_notes` listed them from the newest release
+      # tag on the tag's ancestry, and an agent-v* tag sits on its own bump
+      # commit off master, so that stayed tunnel-v0.4.215 and the list grew by
+      # every PR: 121,367 bytes for the list alone at 0.4.247, against GitHub's
+      # 125,000-character limit. The script never fails: a failed call, or a
+      # list over 100,000 characters, gives a one-line compare link and a
+      # ::warning::. The `|| true` and the fallback line cover the script
+      # itself going wrong, so this step never blocks a release.
+      - name: Release notes since the previous agent release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate-version.outputs.tag }}
+        run: |
+          bash scripts/release-notes-prev.sh "$TAG" "$GITHUB_SHA" > release-notes.md || true
+          [ -s release-notes.md ] || echo "**Full Changelog**: https://github.com/$GITHUB_REPOSITORY/commits/$TAG" > release-notes.md
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -3829,7 +3846,7 @@ jobs:
           # previous policy) made every release invisible to /releases/latest,
           # which 404'd and broke self-update for every 0.1.36 agent in the field.
           prerelease: false
-          generate_release_notes: true
+          body_path: release-notes.md   # the step above; never generate_release_notes (#4973)
           files: release/*
 
   # ---------------------------------------------------------------------------
