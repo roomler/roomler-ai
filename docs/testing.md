@@ -844,7 +844,7 @@ each a check named `Vendored <fork> tests`, so the two old checks keep their nam
 | `webrtc-ice` ([`:3418`](../.github/workflows/ci.yml#L3418)) | ubuntu-latest | `--lib`. Since FR-148 P4 the fork holds the carrier rank, and `agent_carrier_rank_test.rs` is its only proof. Since #4945, `agent_reader_test.rs` proves a candidate's reader; its two Windows cells run in `test-binds.yml` ([above](#how-tests-bind-4500)) | none | 148 passed on ubuntu-latest, the four mDNS cells and the seven reader cells among them. By hand on a WSL2 host the four were skipped and each passed alone; `test_udp_mux` fails there, and `test_agent_restart_both_side` can hang (below) |
 | `webrtc-sctp` ([`:3422`](../.github/workflows/ci.yml#L3422)) | ubuntu-latest | `--lib` | `fuzz_artifact_test::packet_crash_artifacts` and `fuzz_artifact_test::param_crash_artifacts`: both read `fuzz/artifacts`, which the crates.io package does not ship | 181 passed |
 | `wintun-bindings` ([`:3438`](../.github/workflows/ci.yml#L3438)) | windows-latest | `--lib --all-features`: the features the agent ships (`tun` asks for `panic_on_unsent_packets`, `async`, `enable_inner_logging` and `winreg`) and `verify_binary_signature`, which the fork's one test needs. It checks the publisher's signature on the bundled `wintun/bin/amd64/wintun.dll`, with no driver, no admin and no revocation fetch | none | 1 passed, natively on Windows |
-| `turn` ([`:3446`](../.github/workflows/ci.yml#L3446)) | windows-latest | `--lib`: the fork's whole suite, upstream's tests too, on the OS whose sockets report on a later receive the ICMP error an earlier datagram drew (#4964) | none | 63 passed, natively on Windows |
+| `turn` ([`:3446`](../.github/workflows/ci.yml#L3446)) | windows-latest | `--lib`: the fork's whole suite, upstream's tests too, on the OS whose sockets report on a later receive the ICMP error an earlier datagram drew (#4964). Of the cells of its three receive loops (`crates/vendored/turn/src/read_loops_test.rs`), four are Windows's own and four failed on upstream's loops; [tunnels.md](tunnels.md#the-read-loops-read-on-past-what-windows-reports-of-an-earlier-datagram-4964) lists them | none | 73 passed, natively on Windows |
 
 **Each entry** names its runner, its timeout (15 minutes each), its `args` to cargo and, where
 it needs them, its `patches` and `system-deps`. Its skips sit in `skip`, one exact test name a
@@ -1326,7 +1326,7 @@ roomlerd encoder-smoke --bench --name hevc_vaapi                 # one FFmpeg en
 **What each cell opens.** The bench opens every cell through the constructor a session calls for
 it (`SessionOpener`, `agents/roomlerd/src/encode/bench.rs:906`), so the encoder that answers is the
 one a session would get. The quick profile is the seven cells a session opens by default (the
-VP9 DataChannel is 4:4:4 by default), less what the build cannot open (`BuildCaps`, `bench.rs:329`).
+VP9 DataChannel is 4:4:4 by default), less what the build cannot open (`BuildCaps`, `encode/bench.rs:329`).
 
 | Cell | Opens through | Hardware on its path when the build has |
 |---|---|---|
@@ -1346,7 +1346,7 @@ the table. An `L1 #` preamble (version, OS, build, encoder, fps, frames, pace, b
 clock) comes first, then the header, then one row per cell as each one finishes, so a run that
 `roomler exec` cuts off keeps the rows it finished. An `L1 # done` line counts the verdicts.
 
-The columns (`COLUMNS`, `bench.rs:792`) are a contract: a fleet run splits rows on whitespace and
+The columns (`COLUMNS`, `encode/bench.rs:792`) are a contract: a fleet run splits rows on whitespace and
 reads them by position, so a column is only ever appended, never renamed, moved or dropped
 (pinned by `the_header_is_the_contract`). An empty field is `-`.
 
@@ -1364,7 +1364,7 @@ reads them by position, so a column is only ever appended, never renamed, moved 
 | `idr_n` `idr_p50_B` `idr_max_B` | Keyframes: the first frame, and one requested every `fps` frames after it. A frame is everything one `encode()` returned: OpenH264 returns an IDR as two packets (the parameter sets, then the slice), and counted by packet every IDR would count twice |
 | `delta_p50_B` `delta_p95_B` `delta_max_B` | Every other frame |
 
-The verdict (`verdict()`, `bench.rs:699`) is always read from the encoder that opened, never
+The verdict (`verdict()`, `encode/bench.rs:699`) is always read from the encoder that opened, never
 from what was requested or advertised:
 
 | Verdict | When |
@@ -1506,7 +1506,7 @@ encoder smoke tried: media-foundation: Windows only; ffmpeg: not compiled into t
 ```
 
 `tried` (`Tried`, `smoke.rs:217`) names each backend the request could reach and why one was not there
-(`Reach`, `bench.rs:366`); each candidate that failed to open, with its error, as FFmpeg's cascade and
+(`Reach`, `encode/bench.rs:366`); each candidate that failed to open, with its error, as FFmpeg's cascade and
 the RTP track's Media Foundation note it (`media_plan::OpenTrail`, only names this build carries); and
 each FFmpeg cell the denylist kept out. Tests assert on that value, not on its prose. The PASSED line
 keeps its three fields first and appends the rest, so a script that reads it keeps working:
