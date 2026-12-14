@@ -665,6 +665,31 @@ roll — verify one by its tag, `git ls-remote origin 'refs/tags/setup-v<V>'`
 recipe, the re-run after a failure, and why the release no longer records a
 `targetCommitish` (#2013) are in the `ship-it` skill §6.
 
+⚠️ **An agent release lists the pull requests merged since the previous agent
+release (#4973).** GitHub's `generate_release_notes` starts its list at the newest
+release tag on the tagged commit's ancestry. Each `agent-v*` tag sits on its own
+bump commit off master, so that tag stayed `tunnel-v0.4.215` and every round's list
+held every PR merged since: `agent-v0.4.246`'s body was 124,211 characters with its
+notes, against GitHub's limit of 125,000, and at `agent-v0.4.247` the edit that put
+the notes above the list was refused with HTTP 422. Past the limit,
+`softprops/action-gh-release` cuts the body at 124,999 characters: the list loses
+its tail, its compare link with it, and no notes fit above it. So the `release`
+job's step "Release notes since the previous agent release"
+(`.github/workflows/release-agent.yml:3829`)
+runs `scripts/release-notes-prev.sh`, and "Create release" publishes what it wrote
+(`body_path`, `release-agent.yml:3849`):
+
+| Case | The body | Where |
+|---|---|---|
+| A tag | GitHub's list with `previous_tag_name` = the highest **version** among the published (non-draft) `agent-v*` releases below the tag, read from the API. Never the newest by date, never a `setup-v*`, `tunnel-v*` or `seed-cache` release; a final ranks above every rc of its own version | `scripts/release-notes-prev.sh:101`, `:107` |
+| A publishing dispatch, whose tag does not exist yet | The same, with `target_commitish` = the run's commit. It is sent only then, never for a tag that exists (#2013) | `scripts/release-notes-prev.sh:127`, `:135` |
+| A call fails, or the list is over 100,000 characters | One line, `**Full Changelog**: https://github.com/<repo>/compare/<previous>...<tag>`, and a `::warning::`. The step stays green. The 25,000 characters left are room for the notes the cutter puts above the list | `scripts/release-notes-prev.sh:61`, `:152` |
+
+Measured from neo16 against the real API on 2026-12-14: `agent-v0.4.247` lists from
+`agent-v0.4.246`, 7,259 characters and 43 PRs, and `agent-v0.4.246` from
+`agent-v0.4.245`. The old range, `tunnel-v0.4.215...agent-v0.4.247`, is 121,282
+characters, and the script gives the one-line body for it.
+
 ## Reading production Mongo
 
 ⚠️ **Never `kubectl exec -i mongodb-0 -- mongosh`.** A client started inside the
