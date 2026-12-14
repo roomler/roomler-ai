@@ -31,6 +31,7 @@ use crate::proto::channum::*;
 use crate::proto::data::*;
 use crate::proto::peeraddr::*;
 use crate::proto::*;
+use crate::read_past::ReadPast;
 
 const RTP_MTU: usize = 1500;
 
@@ -353,6 +354,12 @@ impl Allocation {
 
         tokio::spawn(async move {
             let mut buffer = vec![0u8; RTP_MTU];
+            // Roomler patch (#4964): on an OS UDP socket the loop reads on
+            // past a receive error that reports an earlier datagram, where
+            // upstream's ended and removed the allocation. See
+            // `crate::read_past`.
+            let mut read_past = ReadPast::new(relay_socket.as_ref());
+            let who = format!("turn allocation {relay_addr}");
 
             tokio::pin!(drop_rx);
 
@@ -361,7 +368,10 @@ impl Allocation {
                     result = relay_socket.recv_from(&mut buffer) => {
                         match result {
                             Ok((n, src_addr)) => (n, src_addr),
-                            Err(_) => {
+                            Err(err) => {
+                                if read_past.read_on(&err, &who) {
+                                    continue;
+                                }
                                 if let Some(allocs) = &allocations.upgrade() {
                                     let mut allocs = allocs.lock().await;
                                     allocs.remove(&five_tuple);
@@ -375,6 +385,7 @@ impl Allocation {
                         break;
                     }
                 };
+                read_past.datagram();
 
                 log::debug!(
                     "relay socket {:?} received {} bytes from {}",

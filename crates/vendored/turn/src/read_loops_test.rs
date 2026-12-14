@@ -385,3 +385,109 @@ async fn a_client_over_another_conn_ends_its_loop_on_a_receive_error() {
     assert_eq!(conn.receives.load(Ordering::SeqCst), 1);
     client.close().await.unwrap();
 }
+
+/// The set an OS socket's loop reads past is the overlay's and the ICE
+/// candidates' readers' (#4965, #4946): each error in it, and none of these
+/// others.
+#[test]
+fn the_set_read_past_is_the_siblings() {
+    use crate::read_past::recv_error_is_transient;
+
+    let io_err = |e: io::Error| util::Error::from(e);
+    for kind in [
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionRefused,
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::WouldBlock,
+    ] {
+        assert!(recv_error_is_transient(&io_err(kind.into())), "{kind:?}");
+    }
+    for code in [10040, 10052] {
+        let e = io::Error::from_raw_os_error(code);
+        assert!(recv_error_is_transient(&io_err(e)), "{code}");
+    }
+    #[cfg(windows)]
+    assert!(recv_error_is_transient(&io_err(
+        io::Error::from_raw_os_error(10054)
+    )));
+
+    for kind in [
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::NotConnected,
+        io::ErrorKind::TimedOut,
+        io::ErrorKind::BrokenPipe,
+        io::ErrorKind::UnexpectedEof,
+        io::ErrorKind::Other,
+    ] {
+        assert!(!recv_error_is_transient(&io_err(kind.into())), "{kind:?}");
+    }
+    // What the TURNS/TCP adapter returns: never an io error.
+    for err in [
+        util::Error::Other("tcp-turn read: connection reset".to_owned()),
+        util::Error::Other("tcp-turn peer closed connection".to_owned()),
+        util::Error::ErrBufferShort,
+    ] {
+        assert!(!recv_error_is_transient(&err), "{err}");
+    }
+}
+
+/// Only an OS UDP socket reads on: tokio's, which `util`'s `Net` binds
+/// outside a virtual net.
+#[tokio::test]
+async fn only_an_os_udp_socket_reads_on() {
+    use crate::read_past::is_os_udp_socket;
+
+    let bound = Net::new(None)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    assert!(is_os_udp_socket(bound.as_ref()));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    assert!(is_os_udp_socket(&socket));
+    let stand_in = Failing {
+        receives: AtomicUsize::new(0),
+    };
+    assert!(!is_os_udp_socket(&stand_in));
+}
+
+/// A loop reads on past an error in the set on an OS UDP socket, and ends on
+/// any other error there, and on any error on another conn.
+#[tokio::test]
+async fn a_loop_reads_on_only_on_an_os_socket_and_only_past_the_set() {
+    use crate::read_past::ReadPast;
+
+    let reset = util::Error::from(io::Error::from(io::ErrorKind::ConnectionReset));
+    let aborted = util::Error::from(io::Error::from(io::ErrorKind::ConnectionAborted));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut os = ReadPast::new(&socket);
+    assert!(os.read_on(&reset, "cell"));
+    assert!(os.read_on(&reset, "cell"));
+    assert!(!os.read_on(&aborted, "cell"));
+    let stand_in = Failing {
+        receives: AtomicUsize::new(0),
+    };
+    let mut other = ReadPast::new(&stand_in);
+    assert!(!other.read_on(&reset, "cell"));
+}
+
+/// What a loop says about what it reads past or drops: the first at WARN,
+/// then each of the first 64 of a run at DEBUG and the rest of the run
+/// nothing. A good datagram ends a run.
+#[test]
+fn a_loop_says_the_first_at_warn_and_64_of_a_run_at_debug() {
+    use crate::read_past::{Said, Saying, READ_PAST_SAID};
+
+    assert_eq!(READ_PAST_SAID, 64);
+    let mut said = Said::default();
+    assert_eq!(said.one(), Saying::Warn);
+    for _ in 2..=READ_PAST_SAID {
+        assert_eq!(said.one(), Saying::Debug);
+    }
+    assert_eq!(said.one(), Saying::Quiet);
+    assert_eq!(said.one(), Saying::Quiet);
+    said.reset();
+    for _ in 1..=READ_PAST_SAID {
+        assert_eq!(said.one(), Saying::Debug);
+    }
+    assert_eq!(said.one(), Saying::Quiet);
+}

@@ -40,6 +40,7 @@ use crate::proto::peeraddr::*;
 use crate::proto::relayaddr::*;
 use crate::proto::reqtrans::*;
 use crate::proto::PROTO_UDP;
+use crate::read_past::{ReadPast, Unhandled};
 
 const DEFAULT_RTO_IN_MS: u16 = 200;
 const MAX_DATA_BUFFER_SIZE: usize = u16::MAX as usize; // message size limit for Chromium
@@ -238,6 +239,16 @@ impl ClientInternal {
             let mut buf = vec![0u8; MAX_DATA_BUFFER_SIZE];
             let wait_cancel = close_notify.cancelled();
             pin!(wait_cancel);
+            // Roomler patch (#4964): on an OS UDP socket the loop reads on
+            // past a receive error that reports an earlier datagram, and on
+            // any conn it drops a datagram it cannot handle and reads on.
+            // Upstream's ended on both. See `crate::read_past`.
+            let mut read_past = ReadPast::new(conn.as_ref());
+            let mut unhandled = Unhandled::default();
+            let who = match conn.local_addr() {
+                Ok(local) => format!("turn client on {local}"),
+                Err(_) => "turn client".to_owned(),
+            };
 
             loop {
                 let (n, from) = select! {
@@ -250,11 +261,14 @@ impl ClientInternal {
                     result = conn.recv_from(&mut buf) => match result {
                         Ok((n, from)) => (n, from),
                         Err(err) => {
-                            log::debug!("exiting read loop: {}", err);
+                            if read_past.read_on(&err, &who) {
+                                continue;
+                            }
                             break;
                         }
                     }
                 };
+                read_past.datagram();
                 log::debug!("received {} bytes of udp from {}", n, from);
 
                 select! {
@@ -272,9 +286,9 @@ impl ClientInternal {
                         &tr_map,
                         &binding_mgr,
                     ) => {
-                        if let Err(err) = result {
-                            log::debug!("exiting read loop: {}", err);
-                            break;
+                        match result {
+                            Ok(()) => unhandled.handled(),
+                            Err(err) => unhandled.dropped(&err, from),
                         }
                     }
                 }

@@ -5,8 +5,18 @@
 # Upstream is verbatim EXCEPT (the delta IS `crates/vendored/turn.patch`;
 # re-derive with `scripts/revendor-turn.sh`, drift-checked in CI):
 #   - this header, in place of the one cargo generates.
+#   - src/read_past.rs, declared in src/lib.rs, and its use in the three
+#     receive loops: the client's (`listen`, src/client/mod.rs), the
+#     server's (`read_loop`, src/server/mod.rs) and an allocation's
+#     (`packet_handler`, src/allocation/mod.rs) (#4964). On an OS UDP
+#     socket each reads on past a receive error that reports an earlier
+#     datagram: Windows reports an ICMP port-unreachable or time-exceeded,
+#     or a datagram too long, so on the socket's next receive. Upstream's
+#     ended on the first error of any kind; on any other conn, the TURNS/TCP
+#     adapter among them, they still do. The client's loop also drops a
+#     datagram it cannot handle and reads on, where upstream's ended.
 #   - src/read_loops_test.rs, declared in src/lib.rs: the cells of the
-#     client's, the server's and an allocation's receive loops (#4964).
+#     three loops and of src/read_past.rs (#4964).
 
 [package]
 edition = "2021"

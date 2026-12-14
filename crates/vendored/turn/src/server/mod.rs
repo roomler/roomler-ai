@@ -21,6 +21,7 @@ use crate::allocation::AllocationInfo;
 use crate::auth::AuthHandler;
 use crate::error::*;
 use crate::proto::lifetime::DEFAULT_LIFETIME;
+use crate::read_past::ReadPast;
 
 const INBOUND_MTU: usize = 1500;
 
@@ -184,19 +185,31 @@ impl Server {
             }
         });
 
+        // Roomler patch (#4964): on an OS UDP socket the loop reads on past a
+        // receive error that reports an earlier datagram, where upstream's
+        // ended. See `crate::read_past`.
+        let mut read_past = ReadPast::new(conn.as_ref());
+        let who = match conn.local_addr() {
+            Ok(local) => format!("turn server on {local}"),
+            Err(_) => "turn server".to_owned(),
+        };
+
         loop {
             let (n, addr) = tokio::select! {
                 v = conn.recv_from(&mut buf) => {
                     match v {
                         Ok(v) => v,
                         Err(err) => {
-                            log::debug!("exit read loop on error: {}", err);
+                            if read_past.read_on(&err, &who) {
+                                continue;
+                            }
                             break;
                         }
                     }
                 },
                 _ = close_tx.closed() => break
             };
+            read_past.datagram();
 
             let mut r = Request {
                 conn: Arc::clone(&conn),

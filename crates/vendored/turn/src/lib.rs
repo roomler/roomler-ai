@@ -12,6 +12,8 @@ pub mod server;
 
 pub use error::Error;
 
-// Roomler patch (#4964): the cells of the three receive loops.
+// Roomler patch (#4964): what the three receive loops read past, and their
+// cells.
 #[cfg(test)]
 mod read_loops_test;
+mod read_past;
