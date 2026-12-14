@@ -46,9 +46,11 @@ use tracing::debug;
 /// - `ConnectionRefused` (Linux and macOS report an ICMP so, on a connected
 ///   socket only), `Interrupted` and `WouldBlock`.
 ///
-/// #4946 (#4945) gives the vendored ICE reader the same set, in
-/// `crates/vendored/webrtc-ice/src/agent/agent_internal.rs`: change both
-/// together.
+/// The same set stands in two places, each a `recv_error_is_transient` too:
+/// the vendored ICE candidates' readers', in
+/// `crates/vendored/webrtc-ice/src/agent/agent_internal.rs`, and the vendored
+/// turn's three receive loops', in `crates/vendored/turn/src/read_past.rs`.
+/// Change the three together.
 pub(crate) fn recv_error_is_transient(e: &io::Error) -> bool {
     use io::ErrorKind;
     matches!(

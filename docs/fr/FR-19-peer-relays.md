@@ -651,7 +651,7 @@ So the design is:
   just calls `conn.send_to(buf, dst)`. DERP plugs in exactly this way — `impl RelayConn for
   DerpConn` (`transport/derp.rs:281`), `DerpMux::conn_for` (`derp.rs:486`) vending one per
   peer off a shared connection — and there are already **three** production impls
-  (`DerpConn`, `TurnRelayConn` `transport/relay.rs:415`, `UdpRelayConn` `:564`). An org relay
+  (`DerpConn`, `TurnRelayConn` `transport/relay.rs:415`, `UdpRelayConn` `:566`). An org relay
   is a fourth, plus an `OrgRelayMux` shaped like `DerpMux`.
 - **`relay_strategy` (`relay_link.rs:1324`) gains a branch**; the server verdict picks Org
   over Turn/Derp when a session exists.

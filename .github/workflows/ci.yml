@@ -328,17 +328,17 @@ jobs:
       # crate — Linux CI never compiles it, but the content gate runs here).
       - name: Vendored wintun-bindings drift check
         run: bash scripts/revendor-wintun-bindings.sh --check
-
       # Same invariant for the scrap fork (the macOS IOSurface row-pitch
       # accessor). The patched arms compile only on a Mac, so this content
       # gate is the part that can run here.
       - name: Vendored scrap drift check
         run: bash scripts/revendor-scrap.sh --check
-
-      # Same invariant for the webrtc-sctp fork (its deltas are listed in
-      # crates/vendored/webrtc-sctp/Cargo.toml; its tests: vendored-tests).
+      # Same invariant for the webrtc-sctp and turn (#4964) forks (each lists
+      # its deltas atop its Cargo.toml; their tests: vendored-tests).
       - name: Vendored webrtc-sctp drift check
         run: bash scripts/revendor-webrtc-sctp.sh --check
+      - name: Vendored turn drift check
+        run: bash scripts/revendor-turn.sh --check
 
       # The GTK/WebKit set (workspace clippy, the tray and wizard crates) and
       # the libvpx / xcb / alsa / cmake / libclang set (vp9-444, capture,
@@ -3439,6 +3439,14 @@ jobs:
             runner: windows-latest
             timeout: 15
             args: --lib --all-features
+          # Windows, because its loops' cells are Windows's own (#4964): an
+          # ICMP error an earlier datagram drew comes back on the socket's
+          # next receive, which Linux never reports on an unconnected socket.
+          # The fork's whole suite runs here, upstream's tests too.
+          - crate: turn
+            runner: windows-latest
+            timeout: 15
+            args: --lib
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain

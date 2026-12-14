@@ -2288,7 +2288,7 @@ It scans every package of this repository that `roomlerd` links, so a crate is s
 it is linked. It takes them from the link graph with no network:
 `cargo metadata --no-deps --offline` reads the workspace members' manifests, and `Cargo.lock`
 gives the edges through the packages that are not members (`Graph::read`,
-`crates/agent-core/src/folder_gate.rs:1840`). In each package it reads the files its library
+`crates/agent-core/src/folder_gate.rs:1841`). In each package it reads the files its library
 compiles, and the daemon's binary too, through every `mod` the build keeps
 (`crates/agent-core/src/folder_gate.rs:1168`), once as a Windows, once as a Linux and once as a
 macOS non-test build (`crates/agent-core/src/folder_gate.rs:369`). A `mod` whose file is moved
@@ -2296,7 +2296,7 @@ by `#[path]`, or by a `cfg_attr` that applies one, fails the gate, which does no
 (`moves_file`, `crates/agent-core/src/folder_gate.rs:1125`, refused at
 `crates/agent-core/src/folder_gate.rs:1147-1151`). The vendored forks are linked and not
 scanned, and each is listed with the reason (`crates/agent-core/src/folder_gate.rs:1804`);
-`the_scan_is_what_roomlerd_links` (`crates/agent-core/src/folder_gate.rs:1976`) fails on a
+`the_scan_is_what_roomlerd_links` (`crates/agent-core/src/folder_gate.rs:1977`) fails on a
 linked package of this repository that is neither scanned nor listed.
 
 A function, `const`, `static` or macro outside `appdirs.rs` counts as a read when it reads the

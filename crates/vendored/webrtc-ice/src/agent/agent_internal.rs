@@ -1820,9 +1820,11 @@ fn reads_its_own_socket(candidate_type: CandidateType) -> bool {
 /// - `ConnectionRefused` (Linux and macOS report an ICMP so, on a connected
 ///   socket only), `Interrupted` and `WouldBlock`.
 ///
-/// The overlay's `crates/tunnel-core/src/overlay/udp_recv.rs`
-/// (`recv_error_is_transient`, #2214, #2222) holds the same set less 10052:
-/// change both together.
+/// The same set stands in two places, each a `recv_error_is_transient` too:
+/// the overlay's receive loops', in
+/// `crates/tunnel-core/src/overlay/udp_recv.rs`, and the vendored turn's
+/// three receive loops', in `crates/vendored/turn/src/read_past.rs`. Change
+/// the three together.
 fn recv_error_is_transient(err: &util::Error) -> bool {
     let util::Error::Io(io_err) = err else {
         return false;
