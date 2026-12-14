@@ -56,10 +56,19 @@ Releases are signed and attested — Windows Authenticode (publisher
 the binary, and SLSA build provenance:
 
 ```
-gh attestation verify <artifact> --repo gjovanov/roomler-ai
+gh attestation verify <artifact> --repo roomler/roomler-ai
 ```
 
-See [docs/code-signing.md](docs/code-signing.md).
+A release published before the repository moved to the `roomler` organisation
+(2026-12-08 20:45 UTC, `agent-v0.4.246` and older) was attested under the old
+owner, since GitHub keeps an attestation with the owner it was made under. It
+verifies with:
+
+```
+gh attestation verify <artifact> --owner gjovanov --signer-repo gjovanov/roomler-ai
+```
+
+See [docs/code-signing.md](docs/code-signing.md#7-verifying-a-release).
 
 ---
 

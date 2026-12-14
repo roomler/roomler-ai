@@ -5069,9 +5069,17 @@ Every release asset ships with a `.sha256` sidecar, a detached **GPG signature**
 provenance**:
 
 ```bash
-gh attestation verify roomlerd-<v>-x86_64-unknown-linux-gnu.deb --repo gjovanov/roomler-ai
+# a release published after 2026-12-08 20:45Z
+gh attestation verify roomlerd-<v>-x86_64-unknown-linux-gnu.deb --repo roomler/roomler-ai
+# one published before it (agent-v0.4.246 and older)
+gh attestation verify roomlerd-<v>-x86_64-unknown-linux-gnu.deb --owner gjovanov --signer-repo gjovanov/roomler-ai
 ```
 <!-- RETIRED-NAME-ANCHOR-END -->
+
+Two forms, because GitHub keeps an attestation with the owner it was made under, and the
+repository moved from the user `gjovanov` to the `roomler` organisation at that time (#4914). Not
+sure when a file was built? Run the first form: on a file built before the move it answers
+`HTTP 404`, and the second verifies it.
 
 Windows binaries are Authenticode-signed; macOS artifacts are Developer-ID signed
 and notarized where the format allows. [code-signing.md](code-signing.md) covers

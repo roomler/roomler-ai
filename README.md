@@ -312,7 +312,9 @@ and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 | **Viewer / web app** | any modern browser; WebCodecs low-latency paths are Chrome-first | | |
 
 All release artifacts ship with SHA-256 sidecars, GPG signatures, and SLSA build
-provenance (`gh attestation verify --repo gjovanov/roomler-ai`).
+provenance: `gh attestation verify <file> --repo roomler/roomler-ai`, or, for a release
+published before the repository moved to the `roomler` organisation (2026-12-08 20:45 UTC),
+`--owner gjovanov --signer-repo gjovanov/roomler-ai` ([how to verify](docs/code-signing.md#7-verifying-a-release)).
 
 ## Documentation
 
