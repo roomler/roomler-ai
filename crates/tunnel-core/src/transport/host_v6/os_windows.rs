@@ -3,8 +3,6 @@
 //! #4947 — the Windows reader: `GetAdaptersAddresses`, as Chrome calls it
 //! (`network_interfaces_win.cc:227-278`), through [`rules::windows_rules`].
 
-#![allow(dead_code, unused_imports, unused_variables, unused_mut)]
-
 use std::ffi::CStr;
 use std::net::Ipv6Addr;
 
@@ -39,8 +37,10 @@ const _: () = {
 
 /// W9: Chrome's flags (`:240-241`). Anycast addresses are not in the unicast
 /// list with them.
-// STUB: webrtc-util's flags.
-pub(super) const GAA_FLAGS: u32 = 0;
+pub(super) const GAA_FLAGS: u32 = GAA_FLAG_SKIP_ANYCAST
+    | GAA_FLAG_SKIP_MULTICAST
+    | GAA_FLAG_SKIP_DNS_SERVER
+    | GAA_FLAG_SKIP_DNS_INFO;
 
 /// Chrome's first buffer, 15 KB as MSDN recommends, and its bound on the
 /// retries `ERROR_BUFFER_OVERFLOW` asks for (`:231-234`).

@@ -56,17 +56,39 @@ impl Drop for RealTurnSettled {
 const OVERLAY_HOST_TYPE_PREFERENCE: u32 = 90;
 
 /// Returns a `priority` override for a host candidate on `ip`, or 0 (meaning "no override:
-/// compute the RFC 8445 value"). The overlay's addresses get one and, since #4947, so does an
-/// IPv6 transition tunnel's ([`is_ipv6_transition_tunnel`]). Escape hatch:
-/// `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` restores upstream behaviour for every interface.
+/// compute the RFC 8445 value"). The overlay's addresses get the overlay's tier and, since #4947,
+/// an IPv6 transition tunnel's rank below every relay ([`transition_tunnel_priority`]). Escape
+/// hatch: `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` restores upstream behaviour for every interface.
 pub(crate) fn overlay_host_priority_override(ip: &std::net::IpAddr, component: u16) -> u32 {
-    if std::env::var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE").as_deref() == Ok("0") {
-        return 0;
+    if upstream_priorities() {
+        0
+    } else if is_roomler_overlay_ip(ip) {
+        (1 << 24) * OVERLAY_HOST_TYPE_PREFERENCE + (1 << 8) * 65535 + (256 - u32::from(component))
+    } else if is_ipv6_transition_tunnel(ip) {
+        transition_tunnel_priority(component)
+    } else {
+        0
     }
-    if !is_roomler_overlay_ip(ip) && !is_ipv6_transition_tunnel(ip) {
-        return 0;
-    }
-    (1 << 24) * OVERLAY_HOST_TYPE_PREFERENCE + (1 << 8) * 65535 + (256 - u32::from(component))
+}
+
+/// Roomler patch: is the escape hatch `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` set, which gives
+/// each candidate this file ranks by its address its RFC 8445 value back?
+fn upstream_priorities() -> bool {
+    std::env::var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE").as_deref() == Ok("0")
+}
+
+/// Roomler patch (#4947): the local preference of a candidate on an IPv6 transition tunnel, at
+/// type preference 0: one above the carrier rank's 0 ([`ranked_last_priority`]). That priority
+/// marks a candidate only the mesh carries, and the agent and roomlerd know one by it alone
+/// ([`rides_the_mesh`], `CarrierRank::local_on_mesh`, roomlerd's `carrier_rank::is_ranked_last`).
+const TRANSITION_TUNNEL_LOCAL_PREFERENCE: u32 = 1;
+
+/// Roomler patch (#4947): the priority of a host candidate on an IPv6 transition tunnel's address,
+/// and of a server-reflexive candidate mapped to one ([`is_ipv6_transition_tunnel`]): below every
+/// relay (local preference 65535, or 32767 over TCP or TLS under the carrier rank), above only the
+/// carrier rank's mesh candidates. 511 for component 1.
+pub(crate) fn transition_tunnel_priority(component: u16) -> u32 {
+    (1 << 8) * TRANSITION_TUNNEL_LOCAL_PREFERENCE + (256 - u32::from(component))
 }
 
 /// Roomler patch (FR-148 P4): local preference of a relay candidate allocated
@@ -88,10 +110,14 @@ pub(crate) fn host_priority(rank: Option<&CarrierRank>, ip: &std::net::IpAddr, c
 /// Roomler patch (FR-148 P4): the priority override of a server-reflexive
 /// candidate whose mapped address is `mapped`. A STUN answer that crossed the
 /// mesh maps to this machine's mesh address, and nothing else lowers it: as a
-/// server-reflexive candidate it would rank above the mesh host itself.
+/// server-reflexive candidate it would rank above the mesh host itself. Since
+/// #4947 one mapped to an IPv6 transition tunnel's address ranks with that
+/// tunnel's host candidate ([`transition_tunnel_priority`]), behind the same
+/// escape hatch.
 pub(crate) fn srflx_priority(rank: Option<&CarrierRank>, mapped: &std::net::IpAddr, component: u16) -> u32 {
     match rank {
         Some(rank) if rank.ranks_last(*mapped) => ranked_last_priority(component),
+        _ if is_ipv6_transition_tunnel(mapped) && !upstream_priorities() => transition_tunnel_priority(component),
         _ => 0,
     }
 }

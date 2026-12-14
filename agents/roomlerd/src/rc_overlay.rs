@@ -2059,4 +2059,48 @@ mod tests {
         }
         assert!(failed.is_empty(), "{failed:#?}");
     }
+
+    /// #4947 — the session's `rc ICE` line: the overlay's part, then which IPv6
+    /// addresses get a host candidate. Off keeps #4947's first sentence word for
+    /// word; unread says the flags were not read; as Chrome names each address
+    /// offered and each left out with its rule.
+    #[test]
+    fn the_rc_ice_line_names_the_ipv6_host_candidates() {
+        use tunnel_core::transport::host_v6::{HostV6, Selection, Why};
+        let v6 = |s: &str| -> std::net::Ipv6Addr { s.parse().expect("an address") };
+        let chrome = HostV6::AsChrome(Selection {
+            order: vec![v6("2001:db8:1::a1")],
+            offered: [v6("2001:db8:1::a1")].into_iter().collect(),
+            left_out: vec![(
+                v6("2001:db8:1::5"),
+                Why::NotBest {
+                    temporary_chosen: true,
+                },
+            )],
+        });
+        let mut failed: Vec<String> = Vec::new();
+        for (name, host_v6, ends) in [
+            (
+                "off",
+                HostV6::Off,
+                "; no IPv6 host candidates (ice_host_ipv6 off)",
+            ),
+            (
+                "unread",
+                HostV6::Unread,
+                "; IPv6 host candidates on every listed address (the flags could not be read)",
+            ),
+            (
+                "as Chrome",
+                chrome,
+                "; IPv6 host candidates as Chrome's: 2001:db8:1::a1; left out: 2001:db8:1::5 (temporary preferred)",
+            ),
+        ] {
+            let line = off().describe_hosts(&host_v6);
+            if line != format!("{}{ends}", off().describe()) {
+                failed.push(format!("{name}: {line}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
 }

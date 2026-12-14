@@ -5,8 +5,6 @@
 //! each OS's reader gathers, so every rule has a cell on every OS. The readers
 //! (`os_windows`, `os_linux`, `os_macos`) only gather the data and call these.
 
-#![allow(dead_code, unused_imports, unused_variables, unused_mut)]
-
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
 
@@ -16,8 +14,7 @@ use super::{AdapterType, Listed, OsRead, Why, renderer_type};
 /// (`network_interfaces_posix.cc:21-31`; the P2P socket manager passes
 /// `EXCLUDE_HOST_SCOPE_VIRTUAL_INTERFACES`, `socket_manager.cc:332`).
 pub fn is_vmware_host_name(name: &str) -> bool {
-    // STUB.
-    false
+    name.contains("vmnet") || name.contains("vnic")
 }
 
 // ---- Windows (`network_interfaces_win.cc`) ---------------------------------
@@ -66,14 +63,44 @@ pub struct WinUnicast {
 
 /// W1-W8 (`network_interfaces_win.cc:138-213`).
 pub fn windows_rules(adapter: &WinAdapter, address: &WinUnicast) -> Result<Listed, Why> {
-    // STUB: webrtc-util's list, every address named "" at /128, no flags.
+    // W1 (`:143-146`).
+    if adapter.if_type == IF_TYPE_SOFTWARE_LOOPBACK {
+        return Err(Why::LoopbackInterface);
+    }
+    // W2 (`:148-150`).
+    if !adapter.oper_up {
+        return Err(Why::Down);
+    }
+    // W3 (`:152-160`): Chrome reads `AdapterName`, a GUID, so this never
+    // matches in practice; kept as Chrome has it.
+    if adapter.name.contains("VMnet") {
+        return Err(Why::VirtualHostInterface);
+    }
+    // W4 (`:180-184`).
+    match address.dad_state {
+        IP_DAD_STATE_PREFERRED => {}
+        IP_DAD_STATE_TENTATIVE => return Err(Why::Tentative),
+        IP_DAD_STATE_DUPLICATE => return Err(Why::Duplicate),
+        IP_DAD_STATE_DEPRECATED => return Err(Why::Deprecated),
+        _ => return Err(Why::Invalid),
+    }
+    // W8 (`:33-43`), then the renderer's R3 and R4.
+    let os = match adapter.if_type {
+        IF_TYPE_ETHERNET_CSMACD => AdapterType::Ethernet,
+        IF_TYPE_IEEE80211 => AdapterType::Wifi,
+        _ => AdapterType::Unknown,
+    };
     Ok(Listed {
-        name: String::new(),
+        // W7 (`:178`, `:203-207`).
+        name: adapter.name.clone(),
         ip: address.ip,
-        prefix_len: 128,
-        temporary: false,
-        deprecated: false,
-        kind: AdapterType::Unknown,
+        prefix_len: address.prefix_len,
+        // W5 (`:189-198`).
+        temporary: address.prefix_origin == IP_PREFIX_ORIGIN_ROUTER_ADVERTISEMENT
+            && address.suffix_origin == IP_SUFFIX_ORIGIN_RANDOM,
+        // W6 (`:199-201`).
+        deprecated: address.preferred_lifetime == 0,
+        kind: renderer_type(os, &adapter.name, adapter.mac),
     })
 }
 
@@ -140,14 +167,45 @@ pub struct LinuxLink {
 /// L1-L8 (`network_interfaces_linux.cc:133-196`). `link` is `None` where the
 /// address's interface has no link the reader saw.
 pub fn linux_rules(line: &IfInet6, link: Option<&LinuxLink>) -> Result<Listed, Why> {
-    // STUB: every address, no flags.
+    // L1 (`:142-144`; online: `address_tracker_linux.cc:585-586`).
+    let Some(link) = link else {
+        return Err(Why::Down);
+    };
+    if link.flags & LINUX_IFF_LOOPBACK != 0 {
+        return Err(Why::LoopbackInterface);
+    }
+    let online = LINUX_IFF_UP | LINUX_IFF_LOWER_UP | LINUX_IFF_RUNNING;
+    if link.flags & online != online {
+        return Err(Why::Down);
+    }
+    // L2 (`:155-157`).
+    if line.ip.is_loopback() || line.ip.is_unspecified() {
+        return Err(Why::LoopbackOrUnspecified);
+    }
+    // L3 (`:62-68`). A failed DAD keeps the tentative flag, and an optimistic
+    // address holds it too: the more telling word first.
+    if line.flags & IFA_F_DADFAILED != 0 {
+        return Err(Why::DadFailed);
+    }
+    if line.flags & IFA_F_OPTIMISTIC != 0 {
+        return Err(Why::Optimistic);
+    }
+    if line.flags & IFA_F_TENTATIVE != 0 {
+        return Err(Why::Tentative);
+    }
+    // L6 (`:174-177`) is moot: the file names the interface. L7 (`:183-186`).
+    if is_vmware_host_name(&line.name) {
+        return Err(Why::VirtualHostInterface);
+    }
     Ok(Listed {
         name: line.name.clone(),
         ip: line.ip,
         prefix_len: line.prefix_len,
-        temporary: false,
-        deprecated: false,
-        kind: AdapterType::Unknown,
+        // L4 (`:70-72`), L5 (`:74-76`).
+        temporary: line.flags & IFA_F_TEMPORARY != 0,
+        deprecated: line.flags & IFA_F_DEPRECATED != 0,
+        // L8 (`:87-114`), then R3.
+        kind: renderer_type(link.kind, &line.name, None),
     })
 }
 
@@ -157,10 +215,13 @@ pub fn linux_rules(line: &IfInet6, link: Option<&LinuxLink>) -> Result<Listed, W
 /// order (Chrome's list is a `std::map<IPAddress, ifaddrmsg>`,
 /// `address_map_linux.h:35`, which B1 walks).
 pub fn linux_list(text: &str, mut link: impl FnMut(&str) -> Option<LinuxLink>) -> OsRead {
-    // STUB: every line, in file order.
-    let mut read = OsRead::default();
+    let mut by_address: BTreeMap<Ipv6Addr, IfInet6> = BTreeMap::new();
     for line in text.lines().filter_map(parse_if_inet6) {
-        match linux_rules(&line, link(&line.name).as_ref()) {
+        by_address.insert(line.ip, line);
+    }
+    let mut read = OsRead::default();
+    for line in by_address.values() {
+        match linux_rules(line, link(&line.name).as_ref()) {
             Ok(listed) => read.listed.push(listed),
             Err(why) => read.dropped.push((line.ip, why)),
         }
@@ -199,22 +260,52 @@ pub struct MacEntry {
 
 /// M1-M7 (`network_interfaces_getifaddrs.cc:141-227`).
 pub fn macos_rules(entry: &MacEntry) -> Result<Listed, Why> {
-    // STUB: webrtc-util's list: the netmask, /128 without one, no flags.
+    // M1 (`:148-155`).
+    if entry.ifa_flags & BSD_IFF_UP == 0 || entry.ifa_flags & BSD_IFF_RUNNING == 0 {
+        return Err(Why::Down);
+    }
+    if entry.ifa_flags & BSD_IFF_LOOPBACK != 0 {
+        return Err(Why::LoopbackInterface);
+    }
+    // M2 (`:156-164`).
+    if entry.ip.is_loopback() || entry.ip.is_unspecified() {
+        return Err(Why::LoopbackOrUnspecified);
+    }
+    // M3 (`:166-170`).
+    if is_vmware_host_name(&entry.name) {
+        return Err(Why::VirtualHostInterface);
+    }
+    // M4 (`:179-193`).
+    let flags = entry.in6_flags.unwrap_or(0);
+    if flags & IN6_IFF_ANYCAST != 0 {
+        return Err(Why::Anycast);
+    }
+    if flags & IN6_IFF_DUPLICATED != 0 {
+        return Err(Why::Duplicate);
+    }
+    if flags & IN6_IFF_TENTATIVE != 0 {
+        return Err(Why::Tentative);
+    }
+    if flags & IN6_IFF_DETACHED != 0 {
+        return Err(Why::Detached);
+    }
     Ok(Listed {
         name: entry.name.clone(),
         ip: entry.ip,
+        // M6 (`:209-219`): the netmask's leading ones; 0 without one.
         prefix_len: entry
             .netmask
-            .map_or(128, |m| u128::from(m).leading_ones() as u8),
-        temporary: false,
-        deprecated: false,
-        kind: AdapterType::Unknown,
+            .map_or(0, |mask| u128::from(mask).leading_ones() as u8),
+        // M5 (`:81-88`).
+        temporary: flags & IN6_IFF_TEMPORARY != 0,
+        deprecated: flags & IN6_IFF_DEPRECATED != 0,
+        // M7 (`:118-137`), then R3.
+        kind: renderer_type(entry.kind, &entry.name, None),
     })
 }
 
 /// BSD's `_IOWR(group, num, len)` (`sys/ioccom.h`): in and out, the length in
 /// bits 16-28.
 pub const fn iowr(group: u8, num: u8, len: usize) -> u32 {
-    // STUB.
-    0
+    0xc000_0000 | (((len as u32) & 0x1fff) << 16) | ((group as u32) << 8) | num as u32
 }

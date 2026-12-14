@@ -27,8 +27,6 @@
 //! one #4947 shipped first: every IPv6 address the list holds
 //! ([`HostV6::Unread`]).
 
-#![allow(dead_code, unused_imports, unused_variables, unused_mut)]
-
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -198,20 +196,84 @@ struct Network<'a> {
 /// The renderer's and libwebrtc's half, over Chrome's list: R1, R2, B1, B4,
 /// then B5 over B2's order.
 pub fn select(list: &[Listed]) -> Selection {
-    // STUB (cells first): #4947's first filter, every address but the fork's
-    // link-local and loopback ones, in list order.
-    let mut selection = Selection::default();
+    let mut left_out = Vec::new();
+    let mut networks: Vec<Network> = Vec::new();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
     for listed in list {
-        if listed.ip.segments()[0] & 0xffc0 == 0xfe80 {
-            selection.left_out.push((listed.ip, Why::LinkLocal));
-        } else if listed.ip.is_loopback() {
-            selection.left_out.push((listed.ip, Why::Loopback));
-        } else {
-            selection.order.push(listed.ip);
-            selection.offered.insert(listed.ip);
+        // R1 (`ipc_network_manager.cc:159-166`).
+        if let Some(why) = renderer_drop(&listed.ip, listed.deprecated) {
+            left_out.push((listed.ip, why));
+            continue;
+        }
+        // R2: the network's key, `name%prefix/len` (`network.cc:262-268`). Its
+        // addresses keep the list's order (B1; RULES.md on `MergeNetworkList`).
+        let key = network_key(&listed.name, &listed.ip, listed.prefix_len);
+        match by_key.get(&key) {
+            Some(&at) => networks[at].ips.push(listed),
+            None => {
+                by_key.insert(key.clone(), networks.len());
+                networks.push(Network {
+                    key,
+                    kind: listed.kind,
+                    ips: vec![listed],
+                });
+            }
         }
     }
-    selection
+    // B1: each network's best address; the others are left out.
+    let mut best: Vec<(Ipv6Addr, &Network)> = Vec::new();
+    for network in &networks {
+        let Some((ip, temporary)) = best_ip(&network.ips) else {
+            continue;
+        };
+        for other in &network.ips {
+            if other.ip != ip {
+                left_out.push((
+                    other.ip,
+                    Why::NotBest {
+                        temporary_chosen: temporary,
+                    },
+                ));
+            }
+        }
+        // B4: a loopback-typed network gets no candidate (`network.h:58`,
+        // `basic_port_allocator.cc:713-718`).
+        if network.kind == AdapterType::Loopback {
+            left_out.push((ip, Why::LoopbackNetwork));
+            continue;
+        }
+        best.push((ip, network));
+    }
+    // B2: adapter type, then the best address's precedence (higher first),
+    // then the key (`network.cc:93-115`).
+    best.sort_by(|(a_ip, a), (b_ip, b)| {
+        (a.kind as u32)
+            .cmp(&(b.kind as u32))
+            .then(precedence(b_ip).cmp(&precedence(a_ip)))
+            .then(a.key.cmp(&b.key))
+    });
+    // B5 (`basic_port_allocator.cc:759-794`).
+    let order: Vec<Ipv6Addr> = if best.len() <= MAX_IPV6_NETWORKS {
+        best.iter().map(|(ip, _)| *ip).collect()
+    } else {
+        let mut remaining = best;
+        let mut picked = Vec::new();
+        let mut turn = 0;
+        while picked.len() < MAX_IPV6_NETWORKS && turn < CAP_TURNS.len() * MAX_IPV6_NETWORKS {
+            let kind = CAP_TURNS[turn % CAP_TURNS.len()];
+            if let Some(at) = remaining.iter().position(|(_, n)| n.kind == kind) {
+                picked.push(remaining.remove(at).0);
+            }
+            turn += 1;
+        }
+        left_out.extend(remaining.iter().map(|(ip, _)| (*ip, Why::Cap)));
+        picked
+    };
+    Selection {
+        offered: order.iter().copied().collect(),
+        order,
+        left_out,
+    }
 }
 
 /// [`select`] over a reader's list, with the reader's own drops first.
@@ -264,14 +326,37 @@ fn best_ip(ips: &[&Listed]) -> Option<(Ipv6Addr, bool)> {
 /// R2: libwebrtc's network key, `name%prefix/len`, the prefix the address
 /// truncated to `prefix_len` bits (`network.cc:262-268`; `TruncateIP`).
 pub fn network_key(name: &str, ip: &Ipv6Addr, prefix_len: u8) -> String {
-    // STUB: no networks.
-    name.to_string()
+    let bits = u32::from(prefix_len.min(128));
+    let mask = if bits == 0 {
+        0
+    } else {
+        u128::MAX << (128 - bits)
+    };
+    let prefix = Ipv6Addr::from(u128::from(*ip) & mask);
+    format!("{name}%{prefix}/{prefix_len}")
 }
 
 /// B3: libwebrtc's precedence (`ip_address.cc:610-633`).
 pub fn precedence(ip: &Ipv6Addr) -> u8 {
-    // STUB.
-    40
+    let o = ip.octets();
+    if is_loopback(ip) {
+        60
+    } else if is_ula(ip) {
+        50
+    } else if ip.to_ipv4_mapped().is_some() {
+        30
+    } else if o[0] == 0x20 && o[1] == 0x02 {
+        20
+    } else if is_teredo(ip) {
+        10
+    } else if v4_compatible(ip).is_some()
+        || (o[0] == 0xfe && o[1] & 0xc0 == 0xc0)
+        || (o[0] == 0x3f && o[1] == 0xfe)
+    {
+        1
+    } else {
+        40
+    }
 }
 
 /// `IPIsMacBased` (`ip_address.cc:565-569`): the U/L bit set and `ff:fe` in
@@ -342,8 +427,14 @@ pub fn is_loopback(ip: &Ipv6Addr) -> bool {
 /// desktop arms); a VPN wherever the MAC is a known VPN client's
 /// (`network.cc:74-81`, `:584-595`).
 pub fn renderer_type(os: AdapterType, name: &str, mac: Option<[u8; 6]>) -> AdapterType {
-    // STUB: no name or MAC rule.
-    os
+    let mut kind = os;
+    if kind == AdapterType::Unknown {
+        kind = type_from_name(name);
+    }
+    if mac.is_some_and(|mac| VPN_MACS.contains(&mac)) {
+        kind = AdapterType::Vpn;
+    }
+    kind
 }
 
 /// R4: Cisco AnyConnect (SSL, IPsec) and GlobalProtect (`network.cc:74-81`).
@@ -380,8 +471,7 @@ fn type_from_name(name: &str) -> AdapterType {
 /// (`GetAdaptersAddresses` fails on Windows; `/proc/net/if_inet6` or
 /// `getifaddrs` fails on Linux; `getifaddrs` fails on macOS; any other target).
 pub fn os_read() -> Option<OsRead> {
-    // STUB: flags never read.
-    None
+    read_os()
 }
 
 #[cfg(windows)]
@@ -425,8 +515,13 @@ impl HostV6 {
     /// [`Self::now`] with the switch and the reader passed in. The reader is
     /// not called while the switch is off.
     pub fn from_read(switch_on: bool, read: impl FnOnce() -> Option<OsRead>) -> Self {
-        // STUB: #4947's switch alone.
-        if switch_on { Self::Unread } else { Self::Off }
+        if !switch_on {
+            return Self::Off;
+        }
+        match read() {
+            Some(read) => Self::AsChrome(select_read(&read)),
+            None => Self::Unread,
+        }
     }
 
     /// May ICE gather a host candidate on `ip`? Every IPv4 address may.
