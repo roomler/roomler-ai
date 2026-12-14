@@ -165,7 +165,7 @@ scrap = { path = "crates/vendored/scrap" }
 turn = { path = "crates/vendored/turn" }
 
 [workspace.package]
-version = "0.4.247"
+version = "0.4.248"
 edition = "2024"
 authors = ["Goran Jovanov <goran.jovanov@gmail.com>"]
 
