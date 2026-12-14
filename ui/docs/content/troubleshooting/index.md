@@ -52,5 +52,5 @@ and do not "restart to fix" on that basis.
 
 Gather [diagnostics](/docs/troubleshooting/collecting-diagnostics/) and open an
 issue at
-[github.com/gjovanov/roomler-ai/issues](https://github.com/gjovanov/roomler-ai/issues).
+[github.com/roomler/roomler-ai/issues](https://github.com/roomler/roomler-ai/issues).
 Include what you expected, what happened, and the output of `roomler status`.

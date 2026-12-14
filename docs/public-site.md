@@ -455,7 +455,7 @@ server said yes, and none does anything when `window.purestat` is absent:
 | `signup` | a successful register, or an OAuth callback whose redirect says `#signup=1` (this sign-in created the account) | [`RegisterView.vue`](../ui/src/views/auth/RegisterView.vue), [`OAuthCallbackView.vue`](../ui/src/views/auth/OAuthCallbackView.vue) |
 | `subscribe` | the newsletter form's 202 | [`home.js`](../ui/docs/theme/home.js), [`StayInTouch.vue`](../ui/src/components/landing/StayInTouch.vue) |
 | `install-copy` | the copy button on an install or enroll command | [`docs.js`](../ui/docs/theme/docs.js), [`EnrollmentDialog.vue`](../ui/src/components/enroll/EnrollmentDialog.vue) |
-| `github-outbound` | a click or a middle click on a link into the repository | [`docs.js`](../ui/docs/theme/docs.js) |
+| `github-outbound` | a click or a middle click on a link into the repository, under its owner `roomler` or its owner until 2026-12-08, `gjovanov` (a link under the old name still leads into it); never a profile, another repository or a name that only starts the same | [`docs.js`](../ui/docs/theme/docs.js) |
 
 **The activation view** is `GET /api/admin/stats/attribution?since=&until=`
 ([`routes/attribution.rs`](../crates/api/src/routes/attribution.rs)), platform admin only and a

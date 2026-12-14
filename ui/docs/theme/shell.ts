@@ -196,7 +196,7 @@ export function renderTopbar(nav: ShellNav = DOCS_NAV, logo?: string): string {
     </button>
     <nav class="topbar__links" aria-label="Site">
       ${links}
-      <a href="https://github.com/gjovanov/roomler-ai" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="https://github.com/roomler/roomler-ai" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a class="btn btn--primary" href="/register">Get started free</a>
     </nav>
   </div>

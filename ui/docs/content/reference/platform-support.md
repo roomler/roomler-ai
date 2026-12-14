@@ -21,7 +21,7 @@ that is greyed out always carries the device's own reason.
 These tables describe roomlerd 0.4.170; a row that names a later version is coming
 in the next release. The engineering record behind them, with
 the code each verdict comes from, is
-[`docs/platform-support.md`](https://github.com/gjovanov/roomler-ai/blob/master/docs/platform-support.md).
+[`docs/platform-support.md`](https://github.com/roomler/roomler-ai/blob/master/docs/platform-support.md).
 
 ## Which install does what
 

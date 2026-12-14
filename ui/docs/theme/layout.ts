@@ -276,7 +276,7 @@ function pageMeta(page: DocPage): string {
   if (page.lastmod) parts.push(`Last updated <time datetime="${page.lastmod}">${page.lastmod.slice(0, 10)}</time>`)
   if (page.sourceFile) {
     parts.push(
-      `<a href="https://github.com/gjovanov/roomler-ai/edit/master/ui/docs/content/${page.sourceFile}.md" target="_blank" rel="noopener noreferrer">Edit this page</a>`,
+      `<a href="https://github.com/roomler/roomler-ai/edit/master/ui/docs/content/${page.sourceFile}.md" target="_blank" rel="noopener noreferrer">Edit this page</a>`,
     )
   }
   return parts.length ? `<p class="page-meta">\n      ${parts.join(' ·\n      ')}\n    </p>` : ''
