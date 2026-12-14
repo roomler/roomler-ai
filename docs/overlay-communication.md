@@ -1951,7 +1951,7 @@ to a third, with a live SSH session on it, while `roomler peers` on each printed
 control socket was down, under a rule written before the runtime outlived it.
 
 Each org's list is now decided by that org's own control socket (`fn peers`,
-`agents/roomlerd/src/localapi_state.rs:1246`, through `Listing`, `:2673`):
+`agents/roomlerd/src/localapi_state.rs:1247`, through `Listing`, `:2674`):
 
 | That org's control socket | Its overlay runtime | Listed |
 |---|---|---|
@@ -1967,7 +1967,7 @@ Each org's list is now decided by that org's own control socket (`fn peers`,
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
   `localapi_state.rs:604`, from `agents/roomlerd/src/app.rs:5394`); the
   constructor without one is test-only.
-- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1080`) is
+- **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1088`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
   connection's guard before its flag drops
   (`agents/roomlerd/src/signaling.rs:1139`); the server's last frame came at most
