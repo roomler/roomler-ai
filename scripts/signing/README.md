@@ -36,9 +36,16 @@ Other platforms:
 Gate:
 
 ```
-90-verify-release.ps1 -Tag <tag>    Authenticode half (incl. MSI payload)
+90-verify-release.ps1 -Tag <tag>    Authenticode half (incl. MSI payload) + provenance
 90-verify-release.sh  --tag <tag>   Gatekeeper + GPG + provenance half
 ```
+
+Both halves check every file's build provenance, the sidecars and the release
+key included, and fail a file with none. A release built before the repository
+moved to the `roomler` organisation (2026-12-08 20:45Z) verifies only in the old
+owner's form, so each file tries `--repo roomler/roomler-ai` first and then
+`--owner gjovanov --signer-repo gjovanov/roomler-ai`, and says which verified
+([`docs/code-signing.md`](../../docs/code-signing.md) §7, #4914).
 
 ## State
 
