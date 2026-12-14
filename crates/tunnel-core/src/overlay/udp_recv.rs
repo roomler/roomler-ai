@@ -4,8 +4,9 @@
 //!
 //! On Windows, an unconnected UDP socket reports an ICMP port-unreachable
 //! drawn by a datagram it SENT as `WSAECONNRESET` (10054) on the NEXT
-//! receive, and a datagram larger than the buffer as `WSAEMSGSIZE` (10040).
-//! Neither is about the socket, which goes on working. A receive loop that
+//! receive, an ICMP time-exceeded (TTL expired) so as `WSAENETRESET`
+//! (10052), and a datagram larger than the buffer as `WSAEMSGSIZE` (10040).
+//! None is about the socket, which goes on working. A receive loop that
 //! ends on them leaves its socket bound, and a carrier's advertised, with
 //! nothing reading it. Linux and macOS never report the ICMP on an
 //! unconnected socket.
@@ -29,7 +30,25 @@ use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 use tracing::debug;
 
-/// A `recv_from` error that reports an EARLIER datagram, not the socket.
+/// A `recv_from` error that reports an EARLIER datagram, not the socket. Each
+/// is one packet that arrived, and the receive that reports it consumes it, so
+/// reading on cannot spin:
+/// - `ConnectionReset`: Windows' WSAECONNRESET (10054), an ICMP
+///   port-unreachable (#2213, #2220);
+/// - WSAENETRESET (10052): an ICMP time-exceeded (#4963). Microsoft documents
+///   `SIO_UDP_NETRESET`, which reports it on the next receive, as on by
+///   default, and `recvfrom`'s 10052 on a datagram socket as "the time to live
+///   has expired". On Windows 11 each send with TTL 1 drew one 10052, which
+///   the receive that reported it consumed. std reads it as `Uncategorized`,
+///   hence the raw code;
+/// - WSAEMSGSIZE (10040): a datagram larger than the buffer, whose rest is
+///   dropped (`Uncategorized` too);
+/// - `ConnectionRefused` (Linux and macOS report an ICMP so, on a connected
+///   socket only), `Interrupted` and `WouldBlock`.
+///
+/// #4946 (#4945) gives the vendored ICE reader the same set, in
+/// `crates/vendored/webrtc-ice/src/agent/agent_internal.rs`: change both
+/// together.
 pub(crate) fn recv_error_is_transient(e: &io::Error) -> bool {
     use io::ErrorKind;
     matches!(
@@ -38,7 +57,7 @@ pub(crate) fn recv_error_is_transient(e: &io::Error) -> bool {
             | ErrorKind::ConnectionRefused
             | ErrorKind::Interrupted
             | ErrorKind::WouldBlock
-    ) || e.raw_os_error() == Some(10040)
+    ) || matches!(e.raw_os_error(), Some(10040 | 10052))
 }
 
 /// `recv_from`, reading on past [`recv_error_is_transient`] errors: an error
@@ -79,6 +98,22 @@ mod tests {
         ] {
             assert!(!recv_error_is_transient(&Error::from(kind)), "{kind:?}");
         }
+    }
+
+    /// #4963 — an ICMP time-exceeded drawn by a datagram the socket SENT,
+    /// which Windows reports as `WSAENETRESET` (10052) on the NEXT receive.
+    /// std reads it as `Uncategorized`, so only the raw code names it. It is
+    /// about an earlier datagram, as 10054 is, so it must not end a loop.
+    /// A real one cannot be drawn on loopback (a TTL-0 datagram there is
+    /// delivered and draws nothing), so the classification is the cell.
+    #[test]
+    fn a_ttl_expired_report_is_about_an_earlier_datagram() {
+        let e = std::io::Error::from_raw_os_error(10052);
+        assert!(
+            recv_error_is_transient(&e),
+            "os error 10052 ({:?}) ends the overlay's receive loops",
+            e.kind()
+        );
     }
 
     /// The field case, on loopback. The socket sends to ports nothing listens
