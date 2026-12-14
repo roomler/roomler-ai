@@ -159,7 +159,7 @@ reads and the baseline per surface: [FR-133 § The guard (P4)](fr/FR-133-roomler
 ## Reserved after FR-90 was parked (FR-137)
 
 FR-90 (Hive: agent sessions, the vault, knowhow) is parked on
-[`park/hive-fr90`](https://github.com/gjovanov/roomler-ai/tree/park/hive-fr90), and its code has left
+[`park/hive-fr90`](https://github.com/roomler/roomler-ai/tree/park/hive-fr90), and its code has left
 master ([FR-137](fr/FR-137-hive-leaves-master.md)). Some of its spellings,
 bits, data and frames stay, because agents up to 0.4.199 still use them or stored rows still
 hold them. Each is the kind of surface this page is about: deleting or reusing one fails no

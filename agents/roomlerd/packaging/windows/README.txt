@@ -228,5 +228,5 @@ Set `RUST_LOG=roomlerd=debug,webrtc=debug` for verbose output.
 Support
 -------
 Project:  https://roomler.ai/
-Source:   https://github.com/gjovanov/roomler-ai
+Source:   https://github.com/roomler/roomler-ai
 # RETIRED-NAME-ANCHOR-END

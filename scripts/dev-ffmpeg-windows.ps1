@@ -46,7 +46,7 @@ param(
   [string]$LibvpxRelease = 'vendored-libvpx-1.12.0',
   [string]$LibvpxAsset   = 'libvpx-1.12.0-win64-msvc.zip',
   [string]$Root          = 'C:\ffmpeg-pin',
-  [string]$Repo          = 'gjovanov/roomler-ai',
+  [string]$Repo          = 'roomler/roomler-ai',
   [string]$Vcpkg         = 'C:\dev\vcpkg',
   [switch]$Env,
   [switch]$Force

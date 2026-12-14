@@ -119,7 +119,7 @@ Here is the complete [Getting Started](/docs/start/quickstart/) guide for all su
 Self-hosted — unlimited devices, no licence key, no activation, no phone-home. Same code as the hosted service; there is no crippled community build.
 
 ```bash
-git clone https://github.com/gjovanov/roomler-ai.git && cd roomler-ai
+git clone https://github.com/roomler/roomler-ai.git && cd roomler-ai
 cp .env.selfhost.example .env.selfhost      # fill in 4 values; 2 are `openssl rand -hex 32`
 docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost pull
 docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d

@@ -54,12 +54,15 @@ if [ -n "$TAG" ]; then
       # the deploy repo's clone on this host is stale by construction since
       # FR-73 (promotes push GitHub, nothing pulls here), so it is only the
       # fallback, pulled first.
+      # ⚠️ Each read names one package, and a tag built before the repository
+      # moved to the `roomler` organisation (2026-12-08) is only in the old one,
+      # ghcr.io/gjovanov/roomler-ai: pin such a tag by its full reference.
       REG=$(kubectl -n roomler-ai get deploy roomler2 -o jsonpath='{.spec.template.spec.containers[?(@.name=="roomler2")].image}' 2>/dev/null | sed -E 's/:[^:/]+$//')
       if [ -z "$REG" ]; then
         DEPLOY_REPO="${DEPLOY_REPO:-$HOME/roomler-ai-deploy}"
         git -C "$DEPLOY_REPO" pull --quiet --ff-only 2>/dev/null || true
         REG=$(awk '/newName:/ {print $2; exit}' "$DEPLOY_REPO/k8s/overlays/prod/kustomization.yaml" 2>/dev/null)
-        [ -n "$REG" ] || { REG=ghcr.io/gjovanov/roomler-ai; note "no cluster read and no deploy repo at $DEPLOY_REPO — assuming $REG"; }
+        [ -n "$REG" ] || { REG=ghcr.io/roomler/roomler-ai; note "no cluster read and no deploy repo at $DEPLOY_REPO — assuming $REG"; }
       fi
       IMG="$REG:$TAG" ;;
   esac

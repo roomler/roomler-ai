@@ -1,7 +1,7 @@
 # Functional Requirements
 
 Every substantial feature or multi-step program gets an **FR**: a spec in this directory
-and a tracking issue in [`gjovanov/roomler-ai/issues`](https://github.com/gjovanov/roomler-ai/issues),
+and a tracking issue in [`roomler/roomler-ai/issues`](https://github.com/roomler/roomler-ai/issues),
 modeled on [`gjovanov/lgr#21`](https://github.com/gjovanov/lgr/issues/21). The convention
 itself is the next section, `## Functional Requirements (FR) workflow`, which stood in
 `CLAUDE.md` until 2026-12-10; `CLAUDE.md` keeps one line on opening an FR and one on
