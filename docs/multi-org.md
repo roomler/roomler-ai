@@ -590,6 +590,14 @@ shared with the per-device demux (`wg.rs`) and the MagicDNS resolver (#2213).
 Only real OS sockets use it: a relay carrier reports a CLOSED session as
 `ConnectionReset`, and reading on past that would spin.
 
+It reads on past 10054, an oversized datagram's 10040 and, since #4963,
+`WSAENETRESET` (10052): Windows' report of an ICMP time-exceeded, drawn by a
+datagram caught in a routing loop on its way, as while a full-tunnel VPN
+changes routes underneath. Each such report is one ICMP, consumed by the
+receive that returns it, so reading on cannot spin. std reads 10052 as
+`Uncategorized`, so the set names it by its raw code
+(`recv_error_is_transient`, `crates/tunnel-core/src/overlay/udp_recv.rs:52`).
+
 Default ON since rc.339 (after the 4-host field soak: winhost-a + fleet-host-2 +
 fleet-host-1 + buildhost, both flags, 08-08→08-10). Explicit `overlay_shared_carrier =
 false` is the kill switch: per-runtime binds, byte-identical to the
