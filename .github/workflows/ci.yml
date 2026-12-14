@@ -1914,7 +1914,7 @@ jobs:
         # step above runs only the utun tests, so on a Mac (`route -n monitor`, CLOCK_MONOTONIC's
         # sleep, the macOS IPv6 reader's SIOCGIFAFLAG_IN6) nothing ran them. The same build as the
         # step above, run as the normal user: the cells start `sh` stand-ins, never `route`.
-        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3 --lib -- monitor_child liveness::tests transport::host_v6:: --test-threads=1 --nocapture
+        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3 --lib -- monitor_child liveness::tests transport::host_v6 --test-threads=1 --nocapture
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
