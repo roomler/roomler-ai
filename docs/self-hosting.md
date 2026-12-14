@@ -41,7 +41,7 @@ and `GET /health` on any of them lists the modules it actually mounts.
 | `mesh` | `<tag>-mesh` | devices + overlay mesh, tunnels, `roomler ssh` | MongoDB, Redis, coturn (and DERP relays if you run them) | the SFU worker build, MinIO |
 | `access` | `<tag>-access` | devices + remote desktop + mesh — no chat, no calls | MongoDB, Redis, coturn | the SFU worker build, MinIO |
 
-Pick one by **tag** when you pull (`ROOMLER_IMAGE=ghcr.io/gjovanov/roomler-ai:<tag>-mesh`
+Pick one by **tag** when you pull (`ROOMLER_IMAGE=ghcr.io/roomler/roomler-ai:<tag>-mesh`
 in `.env.selfhost`, with the `<tag>` that `docker-compose.selfhost.yml` names) or by
 **`ROOMLER_PROFILE`** when you build from source. No published
 `v*` image carries the hosted service's billing and newsletter module — that is what `roomler.ai`
@@ -104,7 +104,7 @@ you the twenty minutes the published image exists to save, and it does it
 silently.
 
 > Images are published at
-> [`ghcr.io/gjovanov/roomler-ai`](https://github.com/users/gjovanov/packages/container/package/roomler-ai)
+> [`ghcr.io/roomler/roomler-ai`](https://github.com/orgs/roomler/packages/container/package/roomler-ai)
 > for **linux/amd64 and linux/arm64**. The tag is a manifest list, so a
 > Raspberry Pi, an Apple Silicon Mac and an x86 VPS all pull the same name and
 > get the right image. Each architecture is built on its own native runner and
@@ -730,7 +730,7 @@ dropped a flag this file passed (#3287).
 | `redis` | `redis:7.4.12-alpine` | digest |
 | `minio`, `minio-init` | `ghcr.io/gjovanov/minio:RELEASE.2026-09-22T19-25-18Z` | digest, on our own registry |
 | `coturn` | `coturn/coturn:4.18.0-r0` | digest |
-| `roomler` | `ghcr.io/gjovanov/roomler-ai:v0.4.197` | exact tag |
+| `roomler` | `ghcr.io/roomler/roomler-ai:v0.4.247` | exact tag |
 
 **The cost.** Upstream fixes, security fixes included, reach you only when this file
 moves. Nothing updates on its own: `git pull` moves the pins, and `pull` then fetches
