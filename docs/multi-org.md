@@ -596,7 +596,7 @@ datagram caught in a routing loop on its way, as while a full-tunnel VPN
 changes routes underneath. Each such report is one ICMP, consumed by the
 receive that returns it, so reading on cannot spin. std reads 10052 as
 `Uncategorized`, so the set names it by its raw code
-(`recv_error_is_transient`, `crates/tunnel-core/src/overlay/udp_recv.rs:52`).
+(`recv_error_is_transient`, `crates/tunnel-core/src/overlay/udp_recv.rs:54`).
 
 Default ON since rc.339 (after the 4-host field soak: winhost-a + fleet-host-2 +
 fleet-host-1 + buildhost, both flags, 08-08→08-10). Explicit `overlay_shared_carrier =

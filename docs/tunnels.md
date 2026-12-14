@@ -418,7 +418,7 @@ with nothing reading it. Linux and macOS never report the ICMP on an unconnected
 
 | Loop | Its socket in the daemon | Upstream, on a receive error | Since #4964 |
 |---|---|---|---|
-| the client's, `listen` (`crates/vendored/turn/src/client/mod.rs:230`) | a relay candidate's own UDP socket (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:970`); the underlay of tunnel-core's `TurnRelayConn` (`crates/tunnel-core/src/transport/relay.rs:476`); over TURNS/TCP, the adapter (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:1004`, `crates/tunnel-core/src/transport/relay.rs:967`) | ended, with the allocation still refreshed, so its relay went silent | on a UDP socket, reads on past the set; over TURNS/TCP, ends as upstream's did |
+| the client's, `listen` (`crates/vendored/turn/src/client/mod.rs:230`) | a relay candidate's own UDP socket (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:972`); the underlay of tunnel-core's `TurnRelayConn` (`crates/tunnel-core/src/transport/relay.rs:476`); over TURNS/TCP, the adapter (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:1006`, `crates/tunnel-core/src/transport/relay.rs:969`) | ended, with the allocation still refreshed, so its relay went silent | on a UDP socket, reads on past the set; over TURNS/TCP, ends as upstream's did |
 | the server's, `read_loop` (`crates/vendored/turn/src/server/mod.rs:144`) | the loopback TURN host's socket (`crates/tunnel-core/src/transport/turn_host.rs:98`), which every agent hosts (`agents/roomlerd/src/rc_local_turn.rs`) | ended, closed every allocation (`crates/vendored/turn/src/server/mod.rs:230`) and answered no one again | reads on past the set |
 | an allocation's, `packet_handler` (`crates/vendored/turn/src/allocation/mod.rs:344`) | the relay socket of each allocation on that host | ended and removed the allocation (`crates/vendored/turn/src/allocation/mod.rs:377`) | reads on past the set |
 
@@ -449,11 +449,11 @@ sequenceDiagram
     end
 ```
 
-**The set** (`recv_error_is_transient`, `read_past.rs:177`) is the overlay's
+**The set** (`recv_error_is_transient`, `read_past.rs:203`) is the overlay's
 (`crates/tunnel-core/src/overlay/udp_recv.rs`, #2222, with 10052 since #4965) and the ICE
 candidates' readers' (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs`, #4946). The
-fork cannot depend on either, so it keeps its own copy, whose comment names the other two:
-change the three together.
+fork cannot depend on either, so it keeps its own copy. Each of the three copies' comments
+names the other two by path: change the three together.
 
 | Error | What it reports | std reads it as |
 |---|---|---|
@@ -463,13 +463,18 @@ change the three together.
 | `ConnectionRefused` | an ICMP port-unreachable, which Linux and macOS report on a connected socket only | `ConnectionRefused` |
 | `Interrupted`, `WouldBlock` | no state of the socket | themselves |
 
-**Only an OS UDP socket reads on** (`is_os_udp_socket`, `read_past.rs:155`): tokio's
+**Only an OS UDP socket reads on** (`is_os_udp_socket`, `read_past.rs:182`): tokio's
 `UdpSocket`, which `util`'s `Net` binds and tunnel-core hands its client, as the conn's
 `as_any()` tells. On any other conn a receive error ends the loop, as upstream's did. The
 TURNS/TCP adapter is one: each of its receive errors reports the connection
-(`crates/tcp-turn-conn/src/lib.rs:198-255`, every one a `util::Error::Other`, never an io
-error), and every later receive would report the same at once, so reading on would spin. The
-vnet conns of upstream's own tests are the other. Over TURNS/TCP nothing above the loop hears
+(`crates/tcp-turn-conn/src/lib.rs:198-247`, every one a non-io `util::Error`, `Other` or
+`ErrBufferShort`), and every later receive would report the same at once, so reading on would
+spin. The vnet conns of upstream's own tests are the other. The test is the conn's concrete
+type, so a wrapper around the socket turns the read-past off for that path: each of the three
+places that hand turn its socket says so in a comment
+(`crates/tunnel-core/src/transport/relay.rs:522`,
+`crates/tunnel-core/src/transport/turn_host.rs:99`,
+`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:970`). Over TURNS/TCP nothing above the loop hears
 its end, as [below](#%EF%B8%8F-the-same-trap-a-fourth-time-a-close-that-never-reaches-the-ice-agent-3716)
 says.
 
@@ -478,30 +483,39 @@ reports it consumes it, so the loop turns once per packet, as it does for data. 
 reader has read on so, with no pace, since #2222. #4946's ICE readers also pace theirs,
 against an error that would repeat with nothing consumed.
 
-**What a loop says** (`Said`, `read_past.rs:56`). The daemon's default filter keeps turn's
-WARN lines (`crates/agent-core/src/logging.rs:496`), so no line comes per datagram at WARN:
+**What a loop says** (`Said`, `read_past.rs:65`). The daemon's default filter keeps turn's
+WARN lines and drops DEBUG (`crates/agent-core/src/logging.rs:496`), so no line comes per
+datagram at WARN, and a loop that lives for days, as the loopback TURN host's server does, still
+says an incident at WARN at most an hour after its last:
 
 | What | Level | How often |
 |---|---|---|
-| an error in the set, read past | WARN | the first in the loop |
-| | DEBUG | each of the first 64 in a row with no datagram between them (`READ_PAST_SAID`, `read_past.rs:40`), then nothing until a datagram |
+| an error in the set, read past | WARN | the first in the loop, and the first of a run that starts more than an hour after the loop's last WARN (`WARN_AGAIN_AFTER`, `read_past.rs:48`) |
+| | DEBUG | the rest of the first 64 in a row with no datagram between them (`READ_PAST_SAID`, `read_past.rs:42`), then nothing until a datagram |
 | an error outside the set, on an OS UDP socket | WARN | once: the loop ends |
 | a receive error on any other conn | DEBUG | once: the loop ends, as upstream's did |
-| a datagram the client cannot handle, dropped | WARN, then DEBUG | the same rule; a datagram it handles ends a run (`Unhandled`, `read_past.rs:128`) |
+| a datagram the client cannot handle, dropped | WARN, then DEBUG | the same rule; a datagram it handles ends a run (`Unhandled`, `read_past.rs:155`) |
+
+The hour is checked when a run starts, not when the run before it ended: checked at the end, a
+run that ended within the hour of its WARN would leave the first incident after the hour at
+DEBUG. The clock is read at a run's first error only, never on a datagram.
 
 **The cells**, `crates/vendored/turn/src/read_loops_test.rs`, run by the check "Vendored turn
 tests" on windows-latest ([testing.md](testing.md#the-tests-of-the-vendored-forks-4503)). On a
-Windows 11 box, upstream's loops failed four, and the fork passes all 73 of the suite:
+Windows 11 box, upstream's loops failed six, and the fork passes all 77 of the suite:
 
 | Cell | Where it runs | On upstream's loops | What it shows |
 |---|---|---|---|
-| `windows_reports_a_port_unreachable_on_the_next_receive` (`read_loops_test.rs:197`) | Windows | passed | the precondition: the next receive reports 10054 and consumes it. Without it the three below prove nothing |
-| `the_client_reads_on_past_a_port_unreachable` (`read_loops_test.rs:217`) | Windows | **failed**: nothing came in 3 s | #4964's first probe: the client's own datagram to a closed port |
-| `the_server_reads_on_past_a_port_unreachable` (`read_loops_test.rs:239`) | Windows | **failed**: the next request drew 10054, the server's port gone | #4964's second probe: an answer to a client whose port closed first, on a current-thread runtime so the port is closed before the server reads the request |
-| `an_allocation_reads_on_past_a_port_unreachable` (`read_loops_test.rs:258`) | Windows | **failed**: nothing came in 3 s | the third loop: a datagram it relayed to a closed peer port |
-| `the_client_reads_on_past_datagrams_it_cannot_handle` (`read_loops_test.rs:276`) | every platform | **failed** at the first: nothing came in 3 s | a STUN request, a STUN message cut short, ChannelData on a channel never bound |
-| `a_client_over_another_conn_ends_its_loop_on_a_receive_error` (`read_loops_test.rs:356`) | every platform | passed | a stand-in conn that is no OS socket ends the loop after one receive, `ConnectionReset` included |
-| `the_set_read_past_is_the_siblings`, `only_an_os_udp_socket_reads_on`, `a_loop_reads_on_only_on_an_os_socket_and_only_past_the_set`, `a_loop_says_the_first_at_warn_and_64_of_a_run_at_debug` (`read_loops_test.rs:393-477`) | every platform | came with the fix | the set, the gate, a loop's decision and what it says |
+| `windows_reports_a_port_unreachable_on_the_next_receive` (`read_loops_test.rs:205`) | Windows | passed | the precondition: the next receive reports 10054 and consumes it. Without it the three port-unreachable cells below prove nothing |
+| `windows_reports_a_datagram_too_long_for_the_buffer` (`read_loops_test.rs:226`) | Windows | passed | the precondition of the two cells of a datagram too long: a 2,000-byte datagram into a 1,500-byte buffer is reported as 10040, never as the bytes that fit, and the receive consumes it |
+| `the_client_reads_on_past_a_port_unreachable` (`read_loops_test.rs:253`) | Windows | **failed**: nothing came in 3 s | #4964's first probe: the client's own datagram to a closed port |
+| `the_server_reads_on_past_a_port_unreachable` (`read_loops_test.rs:275`) | Windows | **failed**: the next request drew 10054, the server's port gone | #4964's second probe: an answer to a client whose port closed first, on a current-thread runtime so the port is closed before the server reads the request |
+| `the_server_reads_on_past_a_datagram_too_long` (`read_loops_test.rs:294`) | Windows | **failed**: no answer in 3 s | a 2,000-byte datagram from a stranger, past the server's 1,500-byte buffer (`INBOUND_MTU`) |
+| `an_allocation_reads_on_past_a_port_unreachable` (`read_loops_test.rs:310`) | Windows | **failed**: nothing came in 3 s | the third loop: a datagram it relayed to a closed peer port |
+| `an_allocation_reads_on_past_a_datagram_too_long` (`read_loops_test.rs:327`) | Windows | **failed**: nothing came in 3 s | a 2,000-byte datagram from its peer, past the allocation's 1,500-byte buffer (`RTP_MTU`) |
+| `the_client_reads_on_past_datagrams_it_cannot_handle` (`read_loops_test.rs:344`) | every platform | **failed** at the first: nothing came in 3 s | a STUN request, a STUN message cut short, ChannelData on a channel never bound |
+| `a_client_over_another_conn_ends_its_loop_on_a_receive_error` (`read_loops_test.rs:424`) | every platform | passed | a stand-in conn that is no OS socket ends the loop after one receive, `ConnectionReset` included |
+| `the_set_read_past_is_the_siblings`, `only_an_os_udp_socket_reads_on`, `a_loop_reads_on_only_on_an_os_socket_and_only_past_the_set`, `a_loop_says_the_first_at_warn_and_64_of_a_run_at_debug`, `a_loop_warns_again_at_the_first_of_a_run_an_hour_after_its_last_warn` (`read_loops_test.rs:461-577`) | every platform | came with the fix | the set, among the errors outside it the kinds a widening would most likely add; the gate; a loop's decision; what it says, and when it warns again, on the cell's own clock |
 | `a_reset_ends_the_turn_clients_read_loop` (`crates/tcp-turn-conn/src/lib.rs:543`) | the Linux unit lane | passed | over the real TURNS/TCP adapter, on a TLS session with a fresh certificate, a reset ends the client's loop, which lets go of the adapter |
 
 Two mutants, each run once and undone: taking the gate out turned three cells red, and reading
@@ -522,6 +536,12 @@ off-link address, whose ICMP comes from the first router, and the tests bind loo
 - webrtc-ice's UDP mux worker (`crates/vendored/webrtc-ice/src/udp_mux/mod.rs:206-209`) has the
   same shape: it ends on the first receive error that is not a timeout. The daemon configures
   no UDP mux, so it never runs, and #4964 changes nothing there.
+- A channel the client forgot. When a ChannelBind or its refresh fails with no error response, a
+  transaction timeout or a send error, the client forgets the channel
+  (`crates/vendored/turn/src/client/relay_conn.rs:276-283`, `:335-345`). The peer's ChannelData
+  on it is then dropped (`crates/vendored/turn/src/client/mod.rs:428-430`) until the server's
+  channel expires, up to about 5 minutes. The loop survives this but does not recover from it,
+  and sends still succeed, so nothing above it re-allocates. #4971 tracks the code fix.
 - The fleet: the field read on the first release that carries the fork is still to come.
 
 ### ⚠️ The same trap, a third time: a closed ICE agent kept by its mDNS resolution (#1740)
