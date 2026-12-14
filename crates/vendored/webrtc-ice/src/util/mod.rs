@@ -142,8 +142,11 @@ pub(crate) fn host_order(ip: IpAddr, groups_reversed: bool) -> IpAddr {
 
 /// Roomler patch (#4947): a link-local IPv6 address (`fe80::/10`) gets no host candidate, on any
 /// OS: the list drops its scope, so it would be bound with none (Linux refuses: EINVAL), and
-/// browsers offer none. RFC 8445 §5.1.1.1 leaves it out beside a privacy address; that rule's other
-/// half, a trackable address left out beside a temporary one, is not done: the list has no flags.
+/// browsers offer none. RFC 8445 §5.1.1.1 leaves it out beside a privacy address. That rule's other
+/// half, a trackable address left out beside a temporary one, is done outside the fork, which reads
+/// no flags: the daemon's IP filter offers only the addresses Chrome would (tunnel-core's
+/// `transport::host_v6`, read by roomlerd's `RcOverlay::local_ip_filter` and tunnel-core's
+/// `webrtc_dc::host_ip_filter`), one per network, a temporary one first.
 fn is_ipv6_link_local(ip: &IpAddr) -> bool {
     matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80)
 }
