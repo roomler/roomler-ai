@@ -650,14 +650,14 @@ sequenceDiagram
   remote-desktop sessions keep the machine's mesh out by the blocks its root half's `Status`
   names (`overlay_v4_blocks`), which a feed of the half's own asks for over the same socket,
   with no app open: [remote-control.md §4.4](remote-control.md#44-whether-a-session-may-ride-the-overlay-1882).
-  The same answer brings the machine's IPv6 host switch (`ice_host_ipv6`, #4947), which the
-  half's sessions and tunnel peers then follow: [whose switch a peer follows](remote-control.md#whose-switch-a-peer-follows).
+  The same answer brings the machine's IPv6 host switch (`ice_host_ipv6`, #4947): an off there
+  reaches the half's sessions and tunnel peers, as their own off does: [whose switch a peer follows](remote-control.md#whose-switch-a-peer-follows).
 - **What the per-user half does NOT borrow: configuration (#2871).** The per-user half
   never forwards a config verb to the root half. Since design A the COMPANION asks the root
   half's person socket itself for the machine-side rows and sends their changes there
   (§5), so the person always knows which daemon answered; the per-user half's own
   `ConfigGet` / `ConfigSet` stay its own file's. One machine key's effect is the
-  exception, read and never written: the IPv6 host switch above, which the half follows
+  exception, read and never written: the IPv6 host switch above, whose off the half takes
   from the root half's status while its own file keeps whatever it holds (#4947). The
   same socket tells the companion, and
   the CLI's `config ls` / `config set` note (`localapi::other_daemon_socket`,
