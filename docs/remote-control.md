@@ -7729,7 +7729,7 @@ flowchart TD
 
 | The candidate's conn | An error about an earlier datagram | Any other error | A close |
 |---|---|---|---|
-| its own OS socket: a host or server-reflexive candidate (bound at `agent_gather.rs:416`, `:639`, `:804`) | read on at the pace below, said once per candidate | the reader ends, said once | the reader ends, saying nothing |
+| its own OS socket: a host or server-reflexive candidate (bound at `agent_gather.rs:442`, `:665`, `:830`) | read on at the pace below, said once per candidate | the reader ends, said once | the reader ends, saying nothing |
 | a relay candidate's: the TURN client's relay conn, whose errors report the session, so a closed session fails every receive | the reader ends, said once: reading on would spin | the reader ends, said once | the reader ends, saying nothing |
 
 "An error about an earlier datagram" is `ConnectionReset`, `ConnectionRefused`, `Interrupted`, `WouldBlock`, or OS error 10040 or 10052 (`recv_error_is_transient`, `agent_internal.rs:1826`). std reads the last two as `Uncategorized`, hence the raw codes. 10052 is in because Microsoft documents `SIO_UDP_NETRESET`, which reports a time-exceeded on the next receive, as on by default, and on Windows 11 each send with a TTL of 1 drew one 10052, which the receive that reported it consumed. The overlay's set is the same, 10052 included since roomler/roomler-ai#4963, so change both together. A close is told apart from an error the close caused by the closed channel: `CandidateBase::close` drops it before it closes the conn (`crates/vendored/webrtc-ice/src/candidate/candidate_base.rs:244-262`), and the reader looks at it before it judges an error (`closing`, `agent_internal.rs:1842`).
