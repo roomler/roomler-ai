@@ -519,6 +519,8 @@ pub async fn allocate_turn_relay_from(
         realm,
         software: String::new(),
         rto_in_ms: 0,
+        // The turn fork reads past ICMP-driven errors only on a bare tokio `UdpSocket`
+        // (`read_past::is_os_udp_socket`): wrap this socket and its read loop ends on the first.
         conn: underlay,
         vnet: None,
     })

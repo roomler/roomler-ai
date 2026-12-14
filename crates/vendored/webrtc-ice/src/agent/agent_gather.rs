@@ -967,6 +967,8 @@ impl Agent {
                         // Roomler patch (#4549): upstream's 0.0.0.0 unless a
                         // test's config says loopback.
                         let bind = agent_internal2.server_socket_bind.addr(true);
+                        // #4964: the turn fork reads past ICMP-driven errors only on a
+                        // bare tokio `UdpSocket`, as `net2` binds (`read_past::is_os_udp_socket`).
                         let loc_conn = match net2.bind(bind).await {
                             Ok(c) => c,
                             Err(err) => {
