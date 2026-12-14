@@ -492,12 +492,11 @@ impl AgentPeer {
         // carrier-grade NAT.
         let mut setting = webrtc::api::setting_engine::SettingEngine::default();
         setting.set_interface_filter(Box::new(|name: &str| !is_overlay_iface(name)));
-        // #1882 — unless the device lets remote desktop use the overlay, keep
-        // its ADDRESSES out of the host candidates too, whatever the interface
-        // is called: the overlay's blocks as they stand when ICE asks (#3359)
-        // and the derived-v6 ULA, never the whole CGNAT `/10`. Remote candidates and ICE servers
-        // get the same rule below and in `add_remote_candidate`. #4947: and an IPv6 address only
-        // where Chrome would gather on it, none while `ice_host_ipv6` is off (`HostV6`, read once).
+        // #1882 — unless the device lets remote desktop use the overlay, keep its ADDRESSES out
+        // of the host candidates too, whatever the interface is called: the overlay's blocks as
+        // they stand when ICE asks (#3359) and the derived-v6 ULA, never the whole CGNAT `/10`.
+        // Remote candidates and ICE servers get the same rule below and in `add_remote_candidate`.
+        // #4947: an IPv6 address only where Chrome would gather; none if `ice_host_ipv6` is off.
         let host_v6 = tunnel_core::transport::host_v6::HostV6::now();
         if let Some(filter) = rc_overlay.local_ip_filter(&host_v6) {
             setting.set_ip_filter(filter);
