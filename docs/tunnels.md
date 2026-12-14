@@ -439,9 +439,9 @@ sequenceDiagram
     L->>S: recv_from
     S-->>L: Err 10054 or 10052, the ICMP message, consumed
     alt upstream
-        Note over L: the loop ends; the socket stays bound, read by no one
+        Note over L: the loop ends, and the socket stays bound, read by no one
         P->>S: the next datagram, never read
-    else since #4964
+    else since #35;4964
         Note over L: read past, at WARN the first time
         L->>S: recv_from
         P->>S: the next datagram
