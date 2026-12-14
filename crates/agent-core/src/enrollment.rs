@@ -674,6 +674,7 @@ fn fresh_config(issued: Issued) -> AgentConfig {
         measured_ceiling: None,
         encoder_inplace_rate: None,
         ice_relay_tcp: None,
+        ice_host_ipv6: None,
         rc_carrier_rank: None,
         path_model: None,
         inflight_budget: None,

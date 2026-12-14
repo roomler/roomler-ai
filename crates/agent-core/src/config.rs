@@ -1234,6 +1234,11 @@ pub struct AgentConfig {
     /// config surface.
     #[serde(default)]
     pub ice_relay_tcp: Option<bool>,
+    /// #4947 — host candidates on this device's IPv6 addresses, for its
+    /// remote-desktop sessions and its tunnel peers. Default ON (unset); `false`
+    /// offers none on an IPv6 address. See `ice_host_ipv6` in the config surface.
+    #[serde(default)]
+    pub ice_host_ipv6: Option<bool>,
     /// FR-148 P4 — the carrier rank: `0` (unset; off, as before), `prio`, `1` or `route`.
     /// On, a remote-desktop session whose mesh link to the viewer is not direct ranks its
     /// mesh candidates below every relay; `1` also marks them ` network-cost 999`, and
@@ -3238,6 +3243,7 @@ pub fn test_fixture() -> AgentConfig {
         measured_ceiling: None,
         encoder_inplace_rate: None,
         ice_relay_tcp: None,
+        ice_host_ipv6: None,
         rc_carrier_rank: None,
         path_model: None,
         inflight_budget: None,
@@ -3413,13 +3419,14 @@ mod derived_port_tests {
     }
 }
 
-pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 99] {
+pub fn env_bridge_bools(cfg: &AgentConfig) -> [(&'static str, Option<bool>); 100] {
     [
         ("SHARED_ENCODER", cfg.shared_encoder),
         ("AREA_MIN_BITRATE", cfg.area_min_bitrate),
         ("MEASURED_CEILING", cfg.measured_ceiling),
         ("ENCODER_INPLACE_RATE", cfg.encoder_inplace_rate),
         ("ICE_RELAY_TCP", cfg.ice_relay_tcp),
+        ("ICE_HOST_IPV6", cfg.ice_host_ipv6),
         ("RATE_SLOW_START", cfg.rate_slow_start),
         ("MEDIA_THREAD", cfg.media_thread),
         ("PUMP_STALL_WATCH", cfg.pump_stall_watch),

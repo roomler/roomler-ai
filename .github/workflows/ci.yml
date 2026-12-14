@@ -1907,14 +1907,14 @@ jobs:
           sudo ROOMLER_TUN_KERNEL_TEST=1 "$BIN" macos_kernel_tests \
             --test-threads=1 --nocapture
 
-      - name: The route monitor's supervisor (#4382) and the liveness clock (FR-156) on macOS
+      - name: The route monitor's supervisor (#4382), the liveness clock (FR-156) and the IPv6 host reader (#4947) on macOS
         if: matrix.part == 3
-        # #1867's respawn and #4382's stop cells, and FR-156's C1 (the clock a liveness age
-        # reads counts the host's sleep), run on Linux in rust-agent-overlay's tunnel-core step. The
-        # step above runs only the utun tests, so on a Mac, the platform of `route -n monitor`
-        # and of CLOCK_MONOTONIC's sleep, nothing ran them. The same build as the step above,
-        # run as the normal user: the cells start `sh` stand-ins, never `route`.
-        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3 --lib -- monitor_child liveness::tests --test-threads=1 --nocapture
+        # #1867's respawn and #4382's stop cells, FR-156's C1 (the clock a liveness age reads counts
+        # the host's sleep) and #4947's host_v6 cells run on Linux in rust-agent-overlay's step; the
+        # step above runs only the utun tests, so on a Mac (`route -n monitor`, CLOCK_MONOTONIC's
+        # sleep, the macOS IPv6 reader's SIOCGIFAFLAG_IN6) nothing ran them. The same build as the
+        # step above, run as the normal user: the cells start `sh` stand-ins, never `route`.
+        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3 --lib -- monitor_child liveness::tests transport::host_v6 --test-threads=1 --nocapture
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.
@@ -3794,6 +3794,13 @@ jobs:
       - name: The CLI's tests on Windows, every bind on loopback (#4550)
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
         run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
+      # #4947 (review R8) — the IPv6 host reader's cells again, with their output: the reader
+      # cell prints how many addresses it compared with if-addrs, and says so where there was
+      # nothing to compare (a runner with no IPv6 address but link-local ones), which libtest
+      # keeps for a cell that passes unless the run has `--nocapture`. The build above; no bind.
+      - name: The Windows IPv6 host reader's comparison, printed (#4947)
+        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
+        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- transport::host_v6::tests::windows_ --nocapture
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.

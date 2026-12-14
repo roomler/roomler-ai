@@ -55,18 +55,40 @@ impl Drop for RealTurnSettled {
 /// ends, so an agent-side-only change reorders the browser's choice too.
 const OVERLAY_HOST_TYPE_PREFERENCE: u32 = 90;
 
-/// Returns a `priority` override for a host candidate on `ip`, or 0 (meaning
-/// "no override — compute the RFC 8445 value") for non-overlay interfaces.
-/// Escape hatch: `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` restores upstream
-/// behaviour for every interface.
+/// Returns a `priority` override for a host candidate on `ip`, or 0 (meaning "no override:
+/// compute the RFC 8445 value"). The overlay's addresses get the overlay's tier and, since #4947,
+/// an IPv6 transition tunnel's rank below every relay ([`transition_tunnel_priority`]). Escape
+/// hatch: `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` restores upstream behaviour for every interface.
 pub(crate) fn overlay_host_priority_override(ip: &std::net::IpAddr, component: u16) -> u32 {
-    if std::env::var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE").as_deref() == Ok("0") {
-        return 0;
+    if upstream_priorities() {
+        0
+    } else if is_roomler_overlay_ip(ip) {
+        (1 << 24) * OVERLAY_HOST_TYPE_PREFERENCE + (1 << 8) * 65535 + (256 - u32::from(component))
+    } else if is_ipv6_transition_tunnel(ip) {
+        transition_tunnel_priority(component)
+    } else {
+        0
     }
-    if !is_roomler_overlay_ip(ip) {
-        return 0;
-    }
-    (1 << 24) * OVERLAY_HOST_TYPE_PREFERENCE + (1 << 8) * 65535 + (256 - u32::from(component))
+}
+
+/// Roomler patch: is the escape hatch `ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE=0` set, which gives
+/// each candidate this file ranks by its address its RFC 8445 value back?
+fn upstream_priorities() -> bool {
+    std::env::var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE").as_deref() == Ok("0")
+}
+
+/// Roomler patch (#4947): the local preference of a candidate on an IPv6 transition tunnel, at
+/// type preference 0: one above the carrier rank's 0 ([`ranked_last_priority`]). That priority
+/// marks a candidate only the mesh carries, and the agent and roomlerd know one by it alone
+/// ([`rides_the_mesh`], `CarrierRank::local_on_mesh`, roomlerd's `carrier_rank::is_ranked_last`).
+const TRANSITION_TUNNEL_LOCAL_PREFERENCE: u32 = 1;
+
+/// Roomler patch (#4947): the priority of a host candidate on an IPv6 transition tunnel's address,
+/// and of a server-reflexive candidate mapped to one ([`is_ipv6_transition_tunnel`]): below every
+/// relay (local preference 65535, or 32767 over TCP or TLS under the carrier rank), above only the
+/// carrier rank's mesh candidates. 511 for component 1.
+pub(crate) fn transition_tunnel_priority(component: u16) -> u32 {
+    (1 << 8) * TRANSITION_TUNNEL_LOCAL_PREFERENCE + (256 - u32::from(component))
 }
 
 /// Roomler patch (FR-148 P4): local preference of a relay candidate allocated
@@ -88,10 +110,14 @@ pub(crate) fn host_priority(rank: Option<&CarrierRank>, ip: &std::net::IpAddr, c
 /// Roomler patch (FR-148 P4): the priority override of a server-reflexive
 /// candidate whose mapped address is `mapped`. A STUN answer that crossed the
 /// mesh maps to this machine's mesh address, and nothing else lowers it: as a
-/// server-reflexive candidate it would rank above the mesh host itself.
+/// server-reflexive candidate it would rank above the mesh host itself. Since
+/// #4947 one mapped to an IPv6 transition tunnel's address ranks with that
+/// tunnel's host candidate ([`transition_tunnel_priority`]), behind the same
+/// escape hatch.
 pub(crate) fn srflx_priority(rank: Option<&CarrierRank>, mapped: &std::net::IpAddr, component: u16) -> u32 {
     match rank {
         Some(rank) if rank.ranks_last(*mapped) => ranked_last_priority(component),
+        _ if is_ipv6_transition_tunnel(mapped) && !upstream_priorities() => transition_tunnel_priority(component),
         _ => 0,
     }
 }
@@ -1177,16 +1203,67 @@ impl Agent {
     }
 }
 
+/// Roomler patch (#4947): an address of an IPv6 transition tunnel, Teredo (`2001::/32`) or 6to4
+/// (`2002::/16`). Either carries IPv6 inside IPv4 through a relay the operator does not run.
+/// A host candidate on one, and a server-reflexive candidate mapped to one, rank below every
+/// relay ([`transition_tunnel_priority`]), which is where Chrome on Windows puts them: it types
+/// a Teredo or 6to4 adapter unknown, network cost 50 (Ethernet 0, Wi-Fi 10: WebRTC
+/// `rtc_base/network.cc`), and Chrome's controlling ICE agent compares network cost before
+/// pair priority (`p2p/base/basic_ice_controller.cc`), so it takes any working Ethernet or
+/// Wi-Fi pair over the tunnel's, a relay's included. The viewer is Chrome and controls the
+/// session: ranked last, the tunnel's pairs come last in every such case, where the overlay's
+/// tier (type preference 90) put them above a relay. On Linux, Chrome types a Miredo `teredo`
+/// TUN Ethernet, as `SIOCETHTOOL` succeeds on a tun device (`network_interfaces_linux.cc:103-110`),
+/// and ranks it as an ordinary host: exact parity there needs libwebrtc's network cost and
+/// network preference, #4969. Not dropped: Chrome offers them, RFC 8421 orders a candidate on
+/// an interface known to be unreliable at the end of the checklist rather than leaving it out
+/// (§3, §5), and where only the tunnel works a session still connects, once the checks above
+/// it have failed.
+pub(crate) fn is_ipv6_transition_tunnel(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(_) => false,
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] == 0x2001 && s[1] == 0) || s[0] == 0x2002
+        }
+    }
+}
+
 #[cfg(test)]
 mod overlay_priority_tests {
     use std::net::IpAddr;
 
     use super::*;
 
-    /// One test fn on purpose: the escape-hatch assertion mutates process env,
-    /// and cargo runs #[test] fns in parallel threads.
+    /// The escape hatch is process env, and cargo runs #[test] fns in parallel
+    /// threads: each cell here holds this lock while it sets or reads it.
+    static HATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const HATCH_VAR: &str = "ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE";
+
+    fn hatch() -> std::sync::MutexGuard<'static, ()> {
+        HATCH.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// Teredo (`2001::/32`) and 6to4 (`2002::/16`).
+    const TUNNELS: [&str; 2] = ["2001:0:4136:e378:8000:63bf:3fff:fdd2", "2002:c000:20a::1"];
+
+    /// Native: 2001:db8::/32 (documentation), 2001:1::/32 beside Teredo's, and
+    /// 2003::/16 beside 6to4's.
+    const NATIVE: [&str; 3] = ["2001:db8::7", "2001:1::1", "2003::1"];
+
+    /// The lowest priority a relay candidate off the mesh gets: type preference
+    /// 0, local preference 32767 (TCP or TLS under the carrier rank). Every other
+    /// relay ranks above it.
+    const RELAY_FLOOR: u32 = (1 << 8) * RANK_TCP_RELAY_LOCAL_PREFERENCE;
+
     #[test]
     fn overlay_host_candidates_sink_below_srflx_but_stay_above_relay() {
+        let _hatch = hatch();
         let overlay_v4: IpAddr = "100.64.0.29".parse().unwrap();
         let overlay_v4_hi: IpAddr = "100.127.255.254".parse().unwrap();
         let overlay_v6: IpAddr = "fd72:6f6f:6d6c::6440:1d".parse().unwrap();
@@ -1195,7 +1272,7 @@ mod overlay_priority_tests {
         let above_cgnat: IpAddr = "100.128.0.1".parse().unwrap();
         let other_ula: IpAddr = "fd00:dead:beef::1".parse().unwrap();
 
-        std::env::remove_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE");
+        std::env::remove_var(HATCH_VAR);
 
         let p = overlay_host_priority_override(&overlay_v4, COMPONENT_RTP);
         assert_ne!(p, 0, "overlay v4 host must get an override");
@@ -1210,15 +1287,84 @@ mod overlay_priority_tests {
         assert!(p > relay_ceiling, "override {p} must rank above relay ceiling {relay_ceiling}");
 
         // Non-overlay interfaces keep the upstream computed priority (0 = no
-        // override).
+        // override), and so does a native IPv6 address beside the transition
+        // tunnels' prefixes.
         for ip in [&lan_v4, &below_cgnat, &above_cgnat, &other_ula] {
             assert_eq!(overlay_host_priority_override(ip, COMPONENT_RTP), 0, "{ip} must not be overridden");
         }
+        for native in NATIVE.map(ip) {
+            assert_eq!(overlay_host_priority_override(&native, COMPONENT_RTP), 0, "{native} keeps the RFC 8445 value");
+        }
+    }
 
-        // Escape hatch restores upstream behaviour everywhere.
-        std::env::set_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE", "0");
-        assert_eq!(overlay_host_priority_override(&overlay_v4, COMPONENT_RTP), 0);
-        std::env::remove_var("ROOMLER_ICE_OVERLAY_HOST_DEPRIORITIZE");
+    /// #4947: a host on an IPv6 transition tunnel ranks below every relay, as
+    /// Chrome's network cost puts it on Windows (`is_ipv6_transition_tunnel`), and above
+    /// the carrier rank's mesh candidates only, which keep the rank's own
+    /// priority: the agent and roomlerd know a mesh candidate by that priority
+    /// alone (`rides_the_mesh`, `CarrierRank::local_on_mesh`).
+    #[test]
+    fn transition_tunnel_host_candidates_sink_below_every_relay() {
+        let _hatch = hatch();
+        std::env::remove_var(HATCH_VAR);
+        let mut failed: Vec<String> = Vec::new();
+        for tunnel in TUNNELS.map(ip) {
+            let p = overlay_host_priority_override(&tunnel, COMPONENT_RTP);
+            if p == 0 {
+                failed.push(format!("{tunnel}: a host gets an override, not the RFC 8445 value"));
+            }
+            if p >= RELAY_FLOOR {
+                failed.push(format!("{tunnel}: {p} ranks below every relay ({RELAY_FLOOR})"));
+            }
+            if p <= ranked_last_priority(COMPONENT_RTP) {
+                failed.push(format!("{tunnel}: {p} ranks above the mesh's ranked-last candidates"));
+            }
+            if rides_the_mesh(&|_: IpAddr| false, p, COMPONENT_RTP, &tunnel.to_string(), "203.0.113.7") {
+                failed.push(format!("{tunnel}: a pair from {p} is never read as riding the mesh"));
+            }
+            if host_priority(Some(&CarrierRank::default()), &tunnel, COMPONENT_RTP) != p {
+                failed.push(format!("{tunnel}: the same with a carrier rank that names no mesh"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// #4947: a server-reflexive candidate whose mapped address is a transition
+    /// tunnel's ranks with the tunnel's host; any other keeps the RFC 8445 value.
+    #[test]
+    fn transition_tunnel_mapped_srflx_candidates_rank_with_the_tunnels_hosts() {
+        let _hatch = hatch();
+        std::env::remove_var(HATCH_VAR);
+        let mut failed: Vec<String> = Vec::new();
+        for tunnel in TUNNELS.map(ip) {
+            let p = srflx_priority(None, &tunnel, COMPONENT_RTP);
+            if p == 0 || p != overlay_host_priority_override(&tunnel, COMPONENT_RTP) {
+                failed.push(format!("{tunnel}: a srflx mapped to it ranks with its host ({p})"));
+            }
+            if srflx_priority(Some(&CarrierRank::default()), &tunnel, COMPONENT_RTP) != p {
+                failed.push(format!("{tunnel}: the same with a carrier rank that names no mesh"));
+            }
+        }
+        for other in NATIVE.into_iter().chain(["192.0.2.10", "100.64.0.29"]).map(ip) {
+            if srflx_priority(None, &other, COMPONENT_RTP) != 0 {
+                failed.push(format!("{other}: a srflx mapped to it keeps the RFC 8445 value"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The escape hatch returns the RFC 8445 value to each: the overlay's host,
+    /// a transition tunnel's host, and a srflx mapped to a tunnel.
+    #[test]
+    fn the_hatch_turns_each_back() {
+        let _hatch = hatch();
+        std::env::set_var(HATCH_VAR, "0");
+        let overlay = overlay_host_priority_override(&ip("100.64.0.29"), COMPONENT_RTP);
+        let hosts = TUNNELS.map(|t| overlay_host_priority_override(&ip(t), COMPONENT_RTP));
+        let srflx = TUNNELS.map(|t| srflx_priority(None, &ip(t), COMPONENT_RTP));
+        std::env::remove_var(HATCH_VAR);
+        assert_eq!(overlay, 0, "the hatch: the overlay's host");
+        assert_eq!(hosts, [0, 0], "the hatch: a tunnel's host");
+        assert_eq!(srflx, [0, 0], "the hatch: a srflx mapped to a tunnel");
     }
 }
 

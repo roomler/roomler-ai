@@ -14,6 +14,7 @@
 use async_trait::async_trait;
 
 pub mod derp;
+pub mod host_v6;
 pub mod quic;
 pub mod relay;
 pub mod stun;

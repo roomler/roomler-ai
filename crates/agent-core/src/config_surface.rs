@@ -747,6 +747,14 @@ const KEYS: &[KeyMeta] = &[
         description: "FR-138: keep a live remote-control session through the loss of the control socket (a server roll, a path that drops) instead of closing it with the socket, until the server answers its claim on the next connection, for the window the server announces at most (capped at 120 s). Default ON (FR-138 P4-1): only off, false, no or 0 turns it off, and a cleared, empty or unknown value is on. On, it keeps nothing and changes nothing unless the server announced a window, so the server's resume scope decides. To turn it off on one device: set it to off. A stop, an update, sleep, rc:goodbye, a key rotation or a refused token still close every session, and kept sessions count against rc_max_sessions. Device-only: never pushable through remote config. Env: ROOMLERD_RC_SESSIONS_SURVIVE_REATTACH. Restart required.",
     },
     KeyMeta {
+        key: "ice_host_ipv6",
+        group: Group::NetworkCarriers,
+        tier: Tier::Advanced,
+        live: false,
+        kind: "tribool",
+        description: "#4947: host candidates on this device's IPv6 addresses, for its remote-desktop sessions and its tunnel peers alike. Default ON (empty): ICE gathers one on exactly the IPv6 addresses Chrome would use, on Windows as on Linux and macOS: one per network, a temporary one first, never a link-local, loopback, deprecated, MAC-based, tentative or duplicate one, and five networks at most (a session also keeps the overlay's own address out unless rc_overlay lets it ride the mesh). It ranks one on a Teredo (2001::/32) or 6to4 (2002::/16) address, and a server-reflexive one mapped to such an address, below every relay. Only off, false, no or 0 turns it off: the device then gathers no host candidate on an IPv6 address, as Windows did before #4947, and its IPv4 candidates stay as they were. Turn it off on a device whose network drops IPv6 UDP at its edge (a session connects later while its IPv6 pairs fail), whose VPN carries IPv4 only and leaves native IPv6 up (a pair on that address would go around the VPN), or whose IPv6 path drops full-size packets (a tunnel's bulk data stalls on a pair that answers its checks). It does not touch a server-reflexive candidate on IPv6, which a STUN server reached over IPv6 can still give, nor the viewer's own candidates. Env: ROOMLERD_ICE_HOST_IPV6, which a Windows service and a supervised Mac hand on to their worker, where it beats the worker's own file. On a two-row Mac an off from either half turns the person's sessions off: the per-user half takes the root half's off, and its own off stands under the root half's on. This device only: never pushable. Restart required.",
+    },
+    KeyMeta {
         key: "control_ws_handover",
         group: Group::NetworkCarriers,
         tier: Tier::Advanced,
@@ -2215,6 +2223,7 @@ fn current_value(cfg: &AgentConfig, key: &str) -> Option<String> {
         "measured_ceiling" => cfg.measured_ceiling.map(fmt_bool),
         "encoder_inplace_rate" => cfg.encoder_inplace_rate.map(fmt_bool),
         "ice_relay_tcp" => cfg.ice_relay_tcp.map(fmt_bool),
+        "ice_host_ipv6" => cfg.ice_host_ipv6.map(fmt_bool),
         "rc_carrier_rank" => cfg.rc_carrier_rank.clone(),
         "path_model" => cfg.path_model.clone(),
         "inflight_budget" => cfg.inflight_budget.clone(),
@@ -2812,6 +2821,7 @@ pub fn apply(cfg: &mut AgentConfig, key: &str, value: Option<&str>) -> Result<()
         "measured_ceiling" => cfg.measured_ceiling = parse_tribool(value)?,
         "encoder_inplace_rate" => cfg.encoder_inplace_rate = parse_tribool(value)?,
         "ice_relay_tcp" => cfg.ice_relay_tcp = parse_tribool(value)?,
+        "ice_host_ipv6" => cfg.ice_host_ipv6 = parse_tribool(value)?,
         "rc_carrier_rank" => cfg.rc_carrier_rank = parse_declared(key, value, Some("0"))?,
         // `shadow` is stored, not cleared: a device taken back to it stays
         // there when the default changes (D28).
@@ -6464,5 +6474,68 @@ mod path_probe_surface_tests {
             meta.description.contains("reads `session` as `off`"),
             "R25: the description says what an older agent reads"
         );
+    }
+}
+
+#[cfg(test)]
+mod ice_host_ipv6_surface_tests {
+    use super::*;
+
+    /// #4947 (review S2) — the IPv6 host switch as a device setting: a tribool
+    /// the root half reads (it hands the value on to the worker), read at the
+    /// start, bridged to `ICE_HOST_IPV6` so a config value reaches the same
+    /// read as the variable, and named as a device-only key.
+    #[test]
+    fn ice_host_ipv6_sets_echoes_clears_and_bridges() {
+        let mut cfg = crate::config::test_fixture();
+        let mut failed: Vec<String> = Vec::new();
+        let mut check = |held: bool, what: &str| {
+            if !held {
+                failed.push(what.to_string());
+            }
+        };
+        match KEYS.iter().find(|m| m.key == "ice_host_ipv6") {
+            None => check(false, "the surface has the key"),
+            Some(meta) => {
+                check(meta.kind == "tribool", "a tribool");
+                check(!meta.live, "read at start: a restart applies it");
+                check(
+                    meta.group.owner() == Owner::Machine,
+                    "the root half reads it, and a Mac's root hands it to the worker",
+                );
+                for said in [
+                    "Env: ROOMLERD_ICE_HOST_IPV6",
+                    "never pushable",
+                    "Default ON",
+                ] {
+                    check(meta.description.contains(said), said);
+                }
+            }
+        }
+        let bridged = |cfg: &crate::config::AgentConfig| {
+            crate::config::env_fallbacks(cfg)
+                .get("ICE_HOST_IPV6")
+                .cloned()
+        };
+        check(bridged(&cfg).is_none(), "unset: bridged as nothing");
+        check(
+            apply(&mut cfg, "ice_host_ipv6", Some("off")).is_ok(),
+            "off is taken",
+        );
+        check(cfg.ice_host_ipv6 == Some(false), "off is stored as false");
+        check(bridged(&cfg).as_deref() == Some("0"), "off is bridged as 0");
+        check(
+            current_value(&cfg, "ice_host_ipv6").as_deref() == Some("false"),
+            "off reads back",
+        );
+        check(
+            apply(&mut cfg, "ice_host_ipv6", None).is_ok() && cfg.ice_host_ipv6.is_none(),
+            "a clear takes the default back",
+        );
+        check(
+            apply(&mut cfg, "ice_host_ipv6", Some("maybe")).is_err(),
+            "a word that is no tribool is refused",
+        );
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }
