@@ -65,6 +65,9 @@ exclude = [
     # Vendored upstream with the FORWARD-TSN bundled-chunk parse fix —
     # see the webrtc-sctp patch note below [patch.crates-io].
     "crates/vendored/webrtc-sctp",
+    # Vendored upstream turn 0.9.0 (#4964) — see the turn patch note above
+    # [patch.crates-io].
+    "crates/vendored/turn",
 ]
 
 # Patch webrtc-rs's rtp-0.12.0 dependency with our local vendored copy
@@ -145,6 +148,13 @@ exclude = [
 # session; ours drops the packet and lets SCTP retransmit it. The later
 # deltas are listed atop crates/vendored/webrtc-sctp/Cargo.toml. One canonical
 # diff: crates/vendored/webrtc-sctp.patch (scripts/revendor-webrtc-sctp.sh).
+#
+# turn-0.9.0 (#4964): the TURN client, the loopback TURN host's server and its
+# allocations. Every webrtc-rs relay candidate, tunnel-core's TurnRelayConn and
+# rc_local_turn's host run it, through tunnel-core and the vendored webrtc and
+# webrtc-ice, so this one row moves all of them. Its deltas are listed atop
+# crates/vendored/turn/Cargo.toml. One canonical diff:
+# crates/vendored/turn.patch (scripts/revendor-turn.sh).
 [patch.crates-io]
 rtp = { path = "crates/vendored/rtp" }
 webrtc-ice = { path = "crates/vendored/webrtc-ice" }
@@ -152,6 +162,7 @@ webrtc = { path = "crates/vendored/webrtc" }
 webrtc-sctp = { path = "crates/vendored/webrtc-sctp" }
 wintun-bindings = { path = "crates/vendored/wintun-bindings" }
 scrap = { path = "crates/vendored/scrap" }
+turn = { path = "crates/vendored/turn" }
 
 [workspace.package]
 version = "0.4.247"

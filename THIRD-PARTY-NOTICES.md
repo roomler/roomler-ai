@@ -150,7 +150,7 @@ as a known, unpriced business risk."*
 
 ## Vendored upstream forks
 
-`crates/vendored/` holds five upstream crates carrying local patches. Each keeps
+`crates/vendored/` holds seven upstream crates carrying local patches. Each keeps
 its **upstream licence, unmodified**, and is excluded from our SPDX header sweep
 (`scripts/licence-classes.sh`). The patch rationale for each is in the root
 `Cargo.toml`.
@@ -162,6 +162,8 @@ its **upstream licence, unmodified**, and is excluded from our SPDX header sweep
 | `webrtc-ice` | webrtc-rs | MIT/Apache-2.0 |
 | `wintun-bindings` | upstream | MIT |
 | `scrap` | upstream | MIT |
+| `webrtc-sctp` | webrtc-rs | MIT/Apache-2.0 |
+| `turn` | webrtc-rs | MIT/Apache-2.0 |
 
 ---
 

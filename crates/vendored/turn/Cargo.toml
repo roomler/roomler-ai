@@ -1,0 +1,123 @@
+# Vendored copy of turn 0.9.0 from crates.io (#4964), the release the
+# workspace's Cargo.lock resolves for tunnel-core and for the vendored
+# webrtc and webrtc-ice. The root Cargo.toml's [patch.crates-io] puts this
+# copy in its place for all three.
+# Upstream is verbatim EXCEPT (the delta IS `crates/vendored/turn.patch`;
+# re-derive with `scripts/revendor-turn.sh`, drift-checked in CI):
+#   - this header, in place of the one cargo generates.
+
+[package]
+edition = "2021"
+name = "turn"
+version = "0.9.0"
+authors = ["Rain Liu <yliu@webrtc.rs>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "A pure Rust implementation of TURN"
+homepage = "https://webrtc.rs"
+documentation = "https://docs.rs/turn"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/webrtc-rs/webrtc/tree/master/turn"
+
+[lib]
+name = "turn"
+path = "src/lib.rs"
+
+[[example]]
+name = "turn_client_udp"
+path = "examples/turn_client_udp.rs"
+bench = false
+
+[[example]]
+name = "turn_server_udp"
+path = "examples/turn_server_udp.rs"
+bench = false
+
+[[bench]]
+name = "bench"
+path = "benches/bench.rs"
+harness = false
+
+[dependencies.async-trait]
+version = "0.1"
+
+[dependencies.base64]
+version = "0.22.1"
+
+[dependencies.futures]
+version = "0.3"
+
+[dependencies.log]
+version = "0.4"
+
+[dependencies.md-5]
+version = "0.10"
+
+[dependencies.portable-atomic]
+version = "1.6"
+
+[dependencies.rand]
+version = "0.8"
+
+[dependencies.ring]
+version = "0.17"
+
+[dependencies.stun]
+version = "0.7.0"
+
+[dependencies.thiserror]
+version = "1"
+
+[dependencies.tokio]
+version = "1.32.0"
+features = [
+    "fs",
+    "io-util",
+    "io-std",
+    "macros",
+    "net",
+    "parking_lot",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+]
+
+[dependencies.tokio-util]
+version = "0.7"
+
+[dependencies.util]
+version = "0.10.0"
+features = [
+    "conn",
+    "vnet",
+]
+default-features = false
+package = "webrtc-util"
+
+[dev-dependencies.chrono]
+version = "0.4.28"
+
+[dev-dependencies.clap]
+version = "3"
+
+[dev-dependencies.criterion]
+version = "0.5"
+
+[dev-dependencies.env_logger]
+version = "0.11.3"
+
+[dev-dependencies.hex]
+version = "0.4"
+
+[dev-dependencies.tokio-test]
+version = "0.4"
+
+[features]
+metrics = []

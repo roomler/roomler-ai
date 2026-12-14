@@ -103,7 +103,7 @@ crates/
   derp-relay/         → the standalone regional DERP relay
   tcp-turn-conn/      → TURNS-over-TLS-over-TCP for UDP-blocked networks
   roomler-setup-core/ → shared install-wizard machinery
-  vendored/           → patched forks (scrap, webrtc*, rtp, wintun-bindings)
+  vendored/           → patched forks (scrap, webrtc*, rtp, wintun-bindings, turn)
   core/               → roomler-core (AGPL, server only): Module trait, hooks, jobs, the module
                         DAG, composition, Core (/ws registry, Redis fan-out, storage, rate limits)
   modules/<name>/     → roomler-ai-mod-<name>: chat · conference (the only mediasoup crate) ·
