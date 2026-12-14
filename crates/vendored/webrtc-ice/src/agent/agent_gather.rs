@@ -1214,8 +1214,8 @@ impl Agent {
 /// session: ranked last, the tunnel's pairs come last in every such case, where the overlay's
 /// tier (type preference 90) put them above a relay. On Linux, Chrome types a Miredo `teredo`
 /// TUN Ethernet, as `SIOCETHTOOL` succeeds on a tun device (`network_interfaces_linux.cc:103-110`),
-/// and ranks it as an ordinary host: exact parity there needs libwebrtc's network cost, which
-/// this agent does not signal. Not dropped: Chrome offers them, RFC 8421 orders a candidate on
+/// and ranks it as an ordinary host: exact parity there needs libwebrtc's network cost and
+/// network preference, #4969. Not dropped: Chrome offers them, RFC 8421 orders a candidate on
 /// an interface known to be unreliable at the end of the checklist rather than leaving it out
 /// (§3, §5), and where only the tunnel works a session still connects, once the checks above
 /// it have failed.
