@@ -138,5 +138,5 @@ back those up, not the container.
 
 The server is **AGPL-3.0**; the daemon that runs on your machines (`roomlerd`) is **MPL-2.0**.
 Running it for yourself, your family or your company is exactly what the licence
-is for. See [`LICENSING.md`](https://github.com/gjovanov/roomler-ai/blob/master/LICENSING.md)
+is for. See [`LICENSING.md`](https://github.com/roomler/roomler-ai/blob/master/LICENSING.md)
 for the split and what it means if you intend to offer it as a service.

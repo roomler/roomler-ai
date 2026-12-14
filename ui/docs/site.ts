@@ -69,7 +69,7 @@ export const DOCS_FRONTMATTER_KEYS = [
   'seoTitle',
 ] as const
 
-export const REPO_URL = 'https://github.com/gjovanov/roomler-ai'
+export const REPO_URL = 'https://github.com/roomler/roomler-ai'
 
 /**
  * FR-88 (#1790) P2: Roomler's own channel profiles, the ONE list of them.

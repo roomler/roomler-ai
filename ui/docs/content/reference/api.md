@@ -96,7 +96,7 @@ audiences.
 ## Full route list
 
 The complete surface, with request and response shapes, is in
-[`docs/api.md`](https://github.com/gjovanov/roomler-ai/blob/master/docs/api.md)
+[`docs/api.md`](https://github.com/roomler/roomler-ai/blob/master/docs/api.md)
 in the repository — generated from the routes themselves rather than maintained
 separately, so it does not drift.
 

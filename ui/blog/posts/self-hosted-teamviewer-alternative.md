@@ -55,7 +55,7 @@ Well, it turns out, that there is a lot more to it, than I initially thought.
 - **Encoders**: H.264 · H.265 · VP8 · VP9 · AV1 and their **Backends**: NVENC · QSV · AMF · VideoToolbox · VAAPI · D3D12 · Vulkan · Media Foundation · openh264 · libvpx
 - **Chroma**: 4:4:4 · 4:2:0 (how much color the bitstream keeps)
 
-Fast forward 7 months, and an open source ([self-hostable](/docs/start/self-hosting/)) remote control tool [Roomler-AI](https://github.com/gjovanov/roomler-ai) is live and used by dozens of users. My wife and few of her colleagues being the first users of it.
+Fast forward 7 months, and an open source ([self-hostable](/docs/start/self-hosting/)) remote control tool [Roomler-AI](https://github.com/roomler/roomler-ai) is live and used by dozens of users. My wife and few of her colleagues being the first users of it.
 
 What it looks like today:
 
@@ -150,7 +150,7 @@ On top of the mesh sit **port forwards**, a **SOCKS5 proxy**, **exit nodes**, an
 
 ## 📢 Where it stands
 
-Roomler is open source, **AGPL-3.0** for the server and **MPL-2.0** for the agent, and you can host it yourself with no device limit. The server is **AGPL-3.0**; the agent that runs on your machines is **MPL-2.0**. See [LICENSING.md](https://github.com/gjovanov/roomler-ai/blob/master/LICENSING.md) for the split and what it means if you intend to offer it as a service.
+Roomler is open source, **AGPL-3.0** for the server and **MPL-2.0** for the agent, and you can host it yourself with no device limit. The server is **AGPL-3.0**; the agent that runs on your machines is **MPL-2.0**. See [LICENSING.md](https://github.com/roomler/roomler-ai/blob/master/LICENSING.md) for the split and what it means if you intend to offer it as a service.
 
 Development is heavily AI-assisteted with Claude Code and covered with automated e2e testing with throwaway VMs.
 
