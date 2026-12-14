@@ -376,8 +376,8 @@ pub fn ipv6_hosts() -> bool {
 
 /// The IP filter a tunnel peer gathers its host candidates through:
 /// [`HostV6::keeps`], the same selection a remote-desktop session's filter
-/// reads. None while the flags could not be read ([`HostV6::Unread`]), as
-/// before. A tunnel peer has no other address filter.
+/// reads; none while [`HostV6::Unread`], as before (a failed read on Windows is
+/// [`HostV6::UnreadNone`]: no IPv6 address). A tunnel peer has no other filter.
 pub fn host_ip_filter(host_v6: HostV6) -> Option<IpFilterFn> {
     host_v6
         .filters()

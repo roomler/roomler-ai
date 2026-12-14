@@ -1190,13 +1190,12 @@ fn log_heard(heard: &Heard, why: Option<&str>) {
 }
 
 /// #4947 (review R2) — the machine's IPv6 host switch, as a node-less half
-/// takes it from its root half's status beside the footprint: on a two-row Mac
-/// the key is the machine's (`config_surface::Owner::Machine`), the root
-/// half's file holds it and a push writes it there, while the half builds its
-/// own sessions and tunnel peers. They follow what the root half says
-/// (`host_v6::switch_on`); a root half older than the field says nothing, and
-/// the half's own read stands again. Each change is noted and logged once;
-/// no answer changes nothing.
+/// takes it from its root half's status beside the footprint: the key is the
+/// machine's (`config_surface::Owner::Machine`) and the root half's file holds
+/// it, while the half builds its own sessions and tunnel peers; they take the
+/// root half's off as their own (review F1-1: off wins, `host_v6::switch_on`).
+/// A root half older than the field says nothing: the half's own read stands
+/// alone. Each change is noted and logged once; no answer changes nothing.
 #[cfg(any(target_os = "macos", test))]
 pub fn record_machine_switch(machine: &NodeStatus) {
     use tunnel_core::transport::host_v6::{machine_switch, note_machine_switch, switch_on};
@@ -1209,8 +1208,9 @@ pub fn record_machine_switch(machine: &NodeStatus) {
     match said {
         Some(on) => tracing::info!(
             switch = word(on),
-            "ice_host_ipv6: the root half's switch, which this half's sessions and tunnel peers \
-             follow (#4947)"
+            follows = word(switch_on()),
+            "ice_host_ipv6: the root half's switch; this half's sessions and tunnel peers offer \
+             IPv6 host candidates only while it and this half's own are on (#4947)"
         ),
         None => tracing::info!(
             own = word(switch_on()),

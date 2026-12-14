@@ -527,10 +527,10 @@ pub struct NodeStatus {
     pub overlay_v4_blocks: Vec<String>,
     /// #4947 (review R2) — the IPv6 host switch this daemon's sessions and
     /// tunnel peers follow (`tunnel_core::transport::host_v6::switch_on`):
-    /// `true` on, `false` off. A two-row Mac's per-user half takes it from
-    /// its root half's status through the feed that brings it
-    /// `overlay_v4_blocks`, since the key is the machine's. Absent from a
-    /// daemon older than the field: the half then reads its own.
+    /// `true` on, `false` off. A two-row Mac's per-user half takes it from its
+    /// root half's status (the feed that brings `overlay_v4_blocks`): an off
+    /// there wins over its own on (review F1-1). Absent from a daemon older
+    /// than the field: the half then reads its own alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ice_host_ipv6: Option<bool>,
 }

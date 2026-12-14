@@ -296,12 +296,10 @@ pub struct MacEntry {
     pub in6_flags: Option<u32>,
 }
 
-/// M1-M7 (`network_interfaces_getifaddrs.cc:141-227`). `probe` is M7's type of
-/// the named interface (`SIOCGIFMEDIA`; unknown where it fails).
-pub fn macos_rules(
-    entry: &MacEntry,
-    probe: impl FnOnce(&str) -> AdapterType,
-) -> Result<Listed, Why> {
+/// M1-M3 (`network_interfaces_getifaddrs.cc:148-170`): the rules Chrome
+/// applies to an entry before it asks `SIOCGIFAFLAG_IN6` about its address
+/// (`:179-182`).
+pub fn macos_link_rules(entry: &MacEntry) -> Result<(), Why> {
     // M1 (`:148-155`).
     if entry.ifa_flags & BSD_IFF_UP == 0 || entry.ifa_flags & BSD_IFF_RUNNING == 0 {
         return Err(Why::Down);
@@ -317,6 +315,17 @@ pub fn macos_rules(
     if is_vmware_host_name(&entry.name) {
         return Err(Why::VirtualHostInterface);
     }
+    Ok(())
+}
+
+/// M1-M7 (`network_interfaces_getifaddrs.cc:141-227`) over an entry whose
+/// flags were asked. `probe` is M7's type of the named interface
+/// (`SIOCGIFMEDIA`; unknown where it fails).
+pub fn macos_rules(
+    entry: &MacEntry,
+    probe: impl FnOnce(&str) -> AdapterType,
+) -> Result<Listed, Why> {
+    macos_link_rules(entry)?;
     // M4 (`:179-193`).
     let flags = entry.in6_flags.unwrap_or(0);
     if flags & IN6_IFF_ANYCAST != 0 {
@@ -352,13 +361,16 @@ pub fn macos_rules(
     })
 }
 
-/// Review F1's N4 — stub until the fix: the reader's order today, the flags
-/// asked before any rule.
+/// Review F1's N4 — one IPv6 entry of `getifaddrs` in Chrome's order: M1-M3
+/// first, then `flags` (`SIOCGIFAFLAG_IN6`, `None` where the ioctl fails or no
+/// socket opened), asked only for an entry M1-M3 keep, as Chrome asks only
+/// then (`:179-182`), then M4-M7 ([`macos_rules`]).
 pub fn macos_entry(
     mut entry: MacEntry,
     flags: impl FnOnce() -> Option<u32>,
     probe: impl FnOnce(&str) -> AdapterType,
 ) -> Result<Listed, Why> {
+    macos_link_rules(&entry)?;
     entry.in6_flags = flags();
     macos_rules(&entry, probe)
 }

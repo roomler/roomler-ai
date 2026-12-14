@@ -23,9 +23,9 @@
 //! made, just after this read: an address that appears between the two is not
 //! in the set, and gets no host candidate in that gather.
 //!
-//! Where the flags cannot be read ([`os_read`] is `None`), the filter is the
-//! one #4947 shipped first: every IPv6 address the list holds
-//! ([`HostV6::Unread`]).
+//! Where the flags cannot be read ([`os_read`] is `None`, or its task panics),
+//! each OS offers what its agents offered before #4947 ([`HostV6::unread`]):
+//! none on Windows, every IPv6 address the list holds elsewhere.
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -500,21 +500,6 @@ pub fn os_list() -> Option<Vec<Listed>> {
     os_read().map(|read| read.listed)
 }
 
-/// Review F1's N2 — stub until the fix: the macOS reader's behaviour today,
-/// which ignores what `set` returns.
-#[cfg(test)]
-fn closed_on_exec(
-    fd: std::ffi::c_int,
-    set: impl FnOnce(std::ffi::c_int) -> std::ffi::c_int,
-    close: impl FnOnce(std::ffi::c_int),
-) -> std::ffi::c_int {
-    let _ = close;
-    if fd >= 0 {
-        set(fd);
-    }
-    fd
-}
-
 /// The device's IPv6 host candidates, read once when a filter is built: the
 /// switch (`ice_host_ipv6`, [`super::webrtc_dc::ipv6_hosts`]), then the OS's
 /// list.
@@ -524,8 +509,11 @@ pub enum HostV6 {
     Off,
     /// Exactly the addresses Chrome would gather on.
     AsChrome(Selection),
-    /// The flags could not be read: every IPv6 address the list holds.
+    /// The flags could not be read, off Windows: every IPv6 address listed.
     Unread,
+    /// Review F1's N5 — the flags could not be read, on Windows: no IPv6 host
+    /// candidate, what every Windows agent offered before #4947.
+    UnreadNone,
 }
 
 impl HostV6 {
@@ -540,7 +528,7 @@ impl HostV6 {
     /// `/proc/net/if_inet6`, `getifaddrs` and the type ioctls are blocking calls,
     /// which Chrome too runs off its I/O thread (`ScopedBlockingCall`,
     /// `network_interfaces_win.cc:249-252`). It is not called while the switch
-    /// is off. A read whose task fails (a panic) reads as unread.
+    /// is off. A read whose task fails (a panic) is a failed read ([`Self::unread`]).
     pub async fn read_off_the_workers(
         switch_on: bool,
         read: impl FnOnce() -> Option<OsRead> + Send + 'static,
@@ -552,7 +540,7 @@ impl HostV6 {
             Ok(read) => Self::from_read(true, || read),
             Err(e) => {
                 tracing::warn!(error = %e, "the IPv6 host read failed: IPv6 host flags unread");
-                Self::Unread
+                Self::unread()
             }
         }
     }
@@ -565,21 +553,15 @@ impl HostV6 {
         }
         match read() {
             Some(read) => Self::AsChrome(select_read(&read)),
-            None => Self::Unread,
+            None => Self::unread(),
         }
-    }
-
-    /// Review F1's N5 — stub until the fix: unread on every OS.
-    #[cfg(test)]
-    fn unread_on(_windows: bool) -> Self {
-        Self::Unread
     }
 
     /// May ICE gather a host candidate on `ip`? Every IPv4 address may.
     pub fn keeps(&self, ip: IpAddr) -> bool {
         match (self, ip) {
             (_, IpAddr::V4(_)) => true,
-            (Self::Off, IpAddr::V6(_)) => false,
+            (Self::Off | Self::UnreadNone, IpAddr::V6(_)) => false,
             (Self::AsChrome(selection), IpAddr::V6(v6)) => selection.offered.contains(&v6),
             // The flags were not read: the filter #4947 shipped first, which
             // keeps every IPv6 address; the fork still drops `::1` and
@@ -600,8 +582,15 @@ impl HostV6 {
     pub fn describe_after(&self, later: impl Fn(&str, Ipv6Addr) -> Option<&'static str>) -> String {
         let selection = match self {
             Self::Off => return "no IPv6 host candidates (ice_host_ipv6 off)".to_string(),
+            // Review F1's N1: a session's own rules still leave out theirs.
             Self::Unread => {
-                return "IPv6 host candidates on every listed address (the flags could not be read)"
+                return "IPv6 host candidates on every listed address, less what this session's \
+                        own rules leave out (the flags could not be read)"
+                    .to_string();
+            }
+            Self::UnreadNone => {
+                return "no IPv6 host candidates (the flags could not be read; Windows then \
+                        offers none, as before #4947)"
                     .to_string();
             }
             Self::AsChrome(selection) => selection,
@@ -666,6 +655,23 @@ impl HostV6 {
     pub fn describe(&self) -> String {
         self.describe_after(|_, _| None)
     }
+
+    /// Where the flags could not be read, this OS's agents' offer before
+    /// #4947 (review F1's N5): [`Self::UnreadNone`] on Windows, so a failed
+    /// read never offers a set no released Windows agent offered;
+    /// [`Self::Unread`] elsewhere.
+    fn unread() -> Self {
+        Self::unread_on(cfg!(windows))
+    }
+
+    /// [`Self::unread`] for Windows or not, so every OS's cells hold both.
+    fn unread_on(windows: bool) -> Self {
+        if windows {
+            Self::UnreadNone
+        } else {
+            Self::Unread
+        }
+    }
 }
 
 /// [`HostV6::describe`] names at most this many left-out addresses.
@@ -700,7 +706,7 @@ static MACHINE_SWITCH: AtomicU8 = AtomicU8::new(0);
 /// own file, while the key is the machine's (`config_surface::Owner::Machine`):
 /// its feed of the root half's status (roomlerd's `person_socket`) notes the
 /// root half's switch here, as it records the machine's overlay blocks
-/// (#4591), and [`switch_on`] follows it.
+/// (#4591), and [`switch_on`] takes an off from it.
 pub fn note_machine_switch(said: Option<bool>) {
     let noted = match said {
         None => 0,
@@ -721,10 +727,35 @@ pub fn machine_switch() -> Option<bool> {
     }
 }
 
-/// The IPv6 host switch this process's sessions and tunnel peers follow: the
-/// machine's, where its root half said it ([`machine_switch`]); else this
-/// process's own read (`ice_host_ipv6`, [`super::webrtc_dc::ipv6_hosts`]). What
-/// a daemon's status says it follows (`NodeStatus::ice_host_ipv6`).
+/// The IPv6 host switch this process's sessions and tunnel peers follow: on
+/// only while this process's own read (`ice_host_ipv6`,
+/// [`super::webrtc_dc::ipv6_hosts`]) is on and the machine's word, where its
+/// root half said one ([`machine_switch`]), is on too. Review F1-1: an off wins
+/// from either side, so the root half's off reaches a per-user half's
+/// sessions, and that half's own off (its file, its environment, a push to its
+/// own row) stands under a root half that says on; a per-user half can only
+/// take its own candidates away. What a daemon's status says it follows
+/// (`NodeStatus::ice_host_ipv6`).
 pub fn switch_on() -> bool {
-    machine_switch().unwrap_or_else(super::webrtc_dc::ipv6_hosts)
+    machine_switch() != Some(false) && super::webrtc_dc::ipv6_hosts()
+}
+
+/// Review F1's N2 — `fd` once `set` marks it closed on exec (macOS:
+/// `fcntl(F_SETFD, FD_CLOEXEC)`); where `set` fails, `fd` is closed and the
+/// result is -1, as where no socket opened (`fd` < 0), so the reader goes on
+/// with no socket (M4's fallback) and never with one a child can inherit.
+#[cfg(any(target_os = "macos", test))]
+fn closed_on_exec(
+    fd: std::ffi::c_int,
+    set: impl FnOnce(std::ffi::c_int) -> std::ffi::c_int,
+    close: impl FnOnce(std::ffi::c_int),
+) -> std::ffi::c_int {
+    if fd < 0 {
+        return -1;
+    }
+    if set(fd) == -1 {
+        close(fd);
+        return -1;
+    }
+    fd
 }

@@ -84,7 +84,7 @@ pub(super) fn read() -> Option<OsRead> {
     if result != NO_ERROR {
         tracing::debug!(
             result,
-            "GetAdaptersAddresses failed: IPv6 host flags unread"
+            "GetAdaptersAddresses failed: IPv6 host flags unread, so no IPv6 host candidate"
         );
         return None;
     }

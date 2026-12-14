@@ -64,15 +64,19 @@ pub(super) fn read() -> Option<OsRead> {
             .to_string_lossy()
             .into_owned();
         let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-        let in6_flags = (socket >= 0)
-            .then(|| address_flags(socket, e.ifa_name, &sin6))
-            .flatten();
         let mac_entry = MacEntry {
             name,
             ifa_flags: e.ifa_flags,
             ip,
             netmask: unsafe { netmask(e.ifa_netmask) },
-            in6_flags,
+            in6_flags: None,
+        };
+        // Review F1's N4: asked only for an entry M1-M3 keep
+        // (`rules::macos_entry`), as Chrome asks.
+        let flags = || {
+            (socket >= 0)
+                .then(|| address_flags(socket, e.ifa_name, &sin6))
+                .flatten()
         };
         let probe = |name: &str| {
             if socket < 0 {
@@ -82,7 +86,7 @@ pub(super) fn read() -> Option<OsRead> {
                 .entry(name.to_string())
                 .or_insert_with(|| media_type(socket, e.ifa_name))
         };
-        match rules::macos_rules(&mac_entry, probe) {
+        match rules::macos_entry(mac_entry, flags, probe) {
             Ok(listed) => read.listed.push(listed),
             Err(why) => read.dropped.push((ip, why)),
         }
@@ -98,18 +102,25 @@ pub(super) fn read() -> Option<OsRead> {
 
 /// M4's and M7's socket: `AF_INET6`, datagram, as Chrome opens it
 /// (`network_interfaces_getifaddrs.cc:67`), and closed on exec (review R6:
-/// the daemon starts children; macOS' `socket` takes no `SOCK_CLOEXEC`); -1
-/// where none opens.
+/// the daemon starts children); -1 where none opens, or where it cannot be
+/// marked closed on exec (review F1's N2: it is closed then, and the reader
+/// goes on with no socket, M4's fallback).
+///
+/// macOS' `socket` takes no `SOCK_CLOEXEC`, so the mark comes from `fcntl`
+/// after `socket` returns. A child that another thread forks and execs in
+/// that window (a run, an SSH session, the capability probe) inherits the
+/// descriptor: an unbound datagram socket, which grants it nothing.
 pub(super) fn ioctl_socket() -> libc::c_int {
-    // SAFETY: a plain socket, and `fcntl` on the descriptor it returned; the
-    // caller closes it.
-    unsafe {
-        let fd = libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0);
-        if fd >= 0 {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        fd
-    }
+    // SAFETY: a plain socket; `fcntl` on, and `close` of, the descriptor it
+    // returned, closed once; the caller closes a socket returned.
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    super::closed_on_exec(
+        fd,
+        |fd| unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+        |fd| {
+            unsafe { libc::close(fd) };
+        },
+    )
 }
 
 /// `sa` as a `sockaddr_in6`, when it is one.
@@ -117,13 +128,26 @@ pub(super) fn ioctl_socket() -> libc::c_int {
 /// # Safety
 /// `sa` is null or a `sockaddr` of at least its `sa_len` bytes.
 unsafe fn sockaddr_in6(sa: *const libc::sockaddr) -> Option<libc::sockaddr_in6> {
-    let sa_ref = unsafe { sa.as_ref() }?;
-    if i32::from(sa_ref.sa_family) != libc::AF_INET6
-        || usize::from(sa_ref.sa_len) < size_of::<libc::sockaddr_in6>()
-    {
+    let (len, family) = unsafe { header(sa) }?;
+    if i32::from(family) != libc::AF_INET6 || usize::from(len) < size_of::<libc::sockaddr_in6>() {
         return None;
     }
     Some(unsafe { std::ptr::read_unaligned(sa.cast::<libc::sockaddr_in6>()) })
+}
+
+/// `sa`'s `sa_len` and `sa_family`, read through the raw pointer (review F1's
+/// N3): a `&sockaddr` would claim 16 bytes, and a routing-socket mask can be
+/// shorter. `None` where `sa` is null.
+///
+/// # Safety
+/// `sa` is null or points at a `sockaddr`'s first two bytes.
+unsafe fn header(sa: *const libc::sockaddr) -> Option<(u8, libc::sa_family_t)> {
+    if sa.is_null() {
+        return None;
+    }
+    // SAFETY: two one-byte fields at the start of the `sockaddr`, read by
+    // place, with no reference made to the whole struct.
+    Some(unsafe { ((*sa).sa_len, (*sa).sa_family) })
 }
 
 /// M6: the netmask's address, its family taken as the address's where it is
@@ -133,13 +157,13 @@ unsafe fn sockaddr_in6(sa: *const libc::sockaddr) -> Option<libc::sockaddr_in6> 
 /// # Safety
 /// `sa` is null or a `sockaddr` of at least its `sa_len` bytes.
 unsafe fn netmask(sa: *const libc::sockaddr) -> Option<Ipv6Addr> {
-    let sa_ref = unsafe { sa.as_ref() }?;
-    let family = i32::from(sa_ref.sa_family);
+    let (len, family) = unsafe { header(sa) }?;
+    let family = i32::from(family);
     if family != 0 && family != libc::AF_INET6 {
         return None;
     }
     let mut bytes = [0u8; size_of::<libc::sockaddr_in6>()];
-    let len = usize::from(sa_ref.sa_len).min(bytes.len());
+    let len = usize::from(len).min(bytes.len());
     // SAFETY: `len` bytes of `sa` are readable.
     unsafe { std::ptr::copy_nonoverlapping(sa.cast::<u8>(), bytes.as_mut_ptr(), len) };
     let at = std::mem::offset_of!(libc::sockaddr_in6, sin6_addr);
