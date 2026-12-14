@@ -624,10 +624,13 @@ The gate and the merge run in **one** shell call, so a freeze stops the merge it
 just get printed beside it:
 
 ```bash
-N=$(gh pr list -R gjovanov/roomler-ai --state open --search 'bump in:title' --json number -q length)
+N=$(gh pr list -R roomler/roomler-ai --state open --search 'bump in:title' --json number -q length)
 [ "$N" = 0 ] || exit 1
-gh pr merge <n> -R gjovanov/roomler-ai --squash --match-head-commit <verified sha>
+gh pr merge <n> -R roomler/roomler-ai --squash --match-head-commit <verified sha>
 ```
+
+⚠️ The gate names the repository as it is today. GitHub's search does not follow the redirect from
+the old name, so `-R gjovanov/roomler-ai` reads 0 open bump PRs and lets the merge through.
 
 One merge at a time. The branch is kept (no `--delete-branch`). After each merge the hub posts the FR's
 `## Step log` row, brings the issue body's ticks in line with the merged spec, and fetches master, because

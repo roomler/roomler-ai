@@ -29,7 +29,7 @@
 
 set -euo pipefail
 
-REPO="${REPO:-gjovanov/roomler-ai}"
+REPO="${REPO:-roomler/roomler-ai}"
 OUTDIR="${OUTDIR:-$(cd "$(dirname "$0")" && pwd)/gpg}"
 REAL_NAME="${GPG_REAL_NAME:-Roomler Release Signing}"
 REAL_EMAIL="${GPG_REAL_EMAIL:-releases@roomler.ai}"

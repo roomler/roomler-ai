@@ -10,8 +10,8 @@
 $ErrorActionPreference = 'Stop'
 
 # State shared across the numbered scripts so the operator types each
-# value once. Deliberately NOT secret: account names, GUIDs and a
-# tenant id are all public-ish identifiers. Gitignored anyway.
+# value once: ids and names only, nothing secret. The file is TRACKED (it
+# predates its .gitignore line), so whatever is written here gets committed.
 $script:StatePath = Join-Path $PSScriptRoot '.roomler-signing.json'
 
 function Say  ([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -128,4 +128,40 @@ function Test-PublicTrustCountry([string]$TwoLetter) {
     return $script:PublicTrustOrgCountries -contains $TwoLetter.ToUpper()
 }
 
-$script:DefaultRepo = 'gjovanov/roomler-ai'
+# The repository moved from the user gjovanov to the roomler organisation on
+# 2026-12-08 at 20:45Z. GitHub keeps a build provenance attestation with the
+# owner it was made under, so a release built before the move (the last:
+# agent-v0.4.246) verifies only in the old owner's form (#4914).
+$script:DefaultRepo       = 'roomler/roomler-ai'
+$script:PreMoveOwner      = 'gjovanov'
+$script:PreMoveSignerRepo = 'gjovanov/roomler-ai'
+
+# One file's build provenance: `--repo <Repo>` first, then the form a release
+# built before the move needs. Returns the era that verified ('new' or
+# 'pre-move') and its flags, or no era and gh's last line for each form.
+# Here rather than in 90-verify-release.ps1, so that it runs on a file at hand
+# with no release download and no MSI extract:
+#   . scripts/signing/_common.ps1; Test-BuildProvenance <file>
+function Test-BuildProvenance {
+    param([Parameter(Mandatory)][string]$Path, [string]$Repo = $script:DefaultRepo)
+    $forms = @(
+        @{ Era = 'new';      Flags = @('--repo', $Repo) },
+        @{ Era = 'pre-move'; Flags = @('--owner', $script:PreMoveOwner, '--signer-repo', $script:PreMoveSignerRepo) }
+    )
+    $detail = @()
+    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try {
+        foreach ($f in $forms) {
+            $flags = $f.Flags
+            $out = & gh attestation verify $Path @flags 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                return [pscustomobject]@{ Era = $f.Era; Form = ($flags -join ' '); Detail = '' }
+            }
+            $last = $out | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Last 1
+            $detail += "$($flags[0]) $($flags[1]): $last"
+        }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    return [pscustomobject]@{ Era = $null; Form = $null; Detail = ($detail -join ' | ') }
+}

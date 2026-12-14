@@ -36,15 +36,26 @@ Other platforms:
 Gate:
 
 ```
-90-verify-release.ps1 -Tag <tag>    Authenticode half (incl. MSI payload)
+90-verify-release.ps1 -Tag <tag>    Authenticode half (incl. MSI payload) + provenance
 90-verify-release.sh  --tag <tag>   Gatekeeper + GPG + provenance half
 ```
+
+Both halves check every file's build provenance, the sidecars and the release
+key included, and fail a file with none. A release built before the repository
+moved to the `roomler` organisation (2026-12-08 20:45Z) verifies only in the old
+owner's form, so each file tries `--repo roomler/roomler-ai` first and then
+`--owner gjovanov --signer-repo gjovanov/roomler-ai`, and says which verified
+([`docs/code-signing.md`](../../docs/code-signing.md) §7, #4914).
 
 ## State
 
 `00-preflight.ps1` writes `.roomler-signing.json` here; every later script
-reads it, so each value is typed once. It holds only public identifiers
-(subscription id, tenant id, account/profile names) and is gitignored anyway.
+reads it, so each value is typed once. It holds only setup state that is not
+secret: the repository, the Azure ids, names and region, and the certificate
+subject. **It is tracked.** `.gitignore` names it, but the file was committed
+a day before that line was added (#599), and git ignores no file it already
+tracks. So what a script writes into it shows in `git status` and is
+committed like any other file: never write a secret into it.
 
 ## What must never be committed
 

@@ -74,9 +74,9 @@ flowchart LR
         P["push hosted-&lt;date&gt;-&lt;sha7&gt;<br/>move <b>hosted</b> · attest provenance"]
         GE --> B --> L --> S --> P
     end
-    G[("ghcr.io/gjovanov/roomler-ai<br/>public · no pull secret")]
-    PR["promote.yml (dispatch)<br/>resolve the tag · refuse non-hosted<br/>pre-pull on the nodes, wait 30 s<br/>bump newTag in the deploy repo"]
-    D["deploy repo · k8s/overlays/prod<br/>newName: ghcr.io/gjovanov/roomler-ai<br/>newTag: hosted-…"]
+    G[("ghcr.io/roomler/roomler-ai<br/>public · no pull secret")]
+    PR["promote.yml (dispatch)<br/>resolve the tag and its package · refuse non-hosted<br/>pre-pull on the nodes, wait 30 s<br/>bump newTag (and newName) in the deploy repo"]
+    D["deploy repo · k8s/overlays/prod<br/>newName: ghcr.io/roomler/roomler-ai<br/>newTag: hosted-…"]
     A["ArgoCD (webhook, automated + selfHeal)"]
     K["cluster: RollingUpdate<br/>maxSurge 0 / maxUnavailable 1<br/>pull ≈ 3 s per node (81 MB)"]
     F["field-verify from the fleet<br/>pods · online agents · an RC session<br/>an overlay pair · a tunnel"]
@@ -87,6 +87,14 @@ flowchart LR
     style G fill:#e8f0fe
     style PR fill:#fff4e5
 ```
+
+⚠️ **Two packages since 2026-12-08.** The repository moved to the `roomler` organisation at
+20:45Z that day, and GHCR keeps a package with its owner. So a tag built since then is only in
+`ghcr.io/roomler/roomler-ai`, and an older one only in `ghcr.io/gjovanov/roomler-ai`. `promote`
+finds the package that holds the tag (`.github/workflows/promote.yml:118-131`) and moves
+`newName` to it in the same commit as `newTag` (`.github/workflows/promote.yml:244-260`). The
+move forward ran on 2026-12-09, and a roll back across it has not run yet. By hand, change both
+lines or neither: either alone points the cluster at an image that does not exist.
 
 | Step | Who | Measured (first day) |
 |---|---|---|
@@ -641,7 +649,11 @@ same fix.
 Every `agent-v*`, `tunnel-v*` and `setup-v*` release cut since #599, merged
 2026-08-23, carries a `.sha256` and a GPG `.asc` for each artifact. Its SLSA
 provenance is a GitHub attestation, not a release asset: check it with
-`gh attestation verify <file> --repo gjovanov/roomler-ai`. ⚠️ Those cut
+`gh attestation verify <file> --repo roomler/roomler-ai`. ⚠️ One cut before the
+repository moved to the `roomler` organisation at 2026-12-08 20:45Z (the last:
+`agent-v0.4.246`) verifies only with `--owner gjovanov --signer-repo
+gjovanov/roomler-ai`, since GitHub keeps an attestation with the owner it was made
+under (#4914, [`code-signing.md` §7](code-signing.md#7-verifying-a-release)). ⚠️ Those cut
 before #599 have only `.sha256`, and the tunnel lane cut nothing between
 `tunnel-v0.3.0-rc.266` of 2026-07-28 and `tunnel-v0.4.149` of 2026-10-21, so
 until 10-21 its newest release had no `.asc` and no provenance. Releases are

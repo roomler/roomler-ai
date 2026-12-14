@@ -79,8 +79,22 @@ Get-AuthenticodeSignature "C:\Program Files\Roomler\roomlerd.exe" |
 
 ```bash
 gpg --verify roomlerd-<version>-x86_64-unknown-linux-gnu.deb.asc roomlerd-<version>-x86_64-unknown-linux-gnu.deb
-gh attestation verify roomlerd-<version>-x86_64-unknown-linux-gnu.deb --repo gjovanov/roomler-ai
+gh attestation verify roomlerd-<version>-x86_64-unknown-linux-gnu.deb --repo roomler/roomler-ai
 ```
+
+:::note A release from before 8 December 2026, 20:45 UTC
+That is when the project moved from a personal GitHub account to the `roomler`
+organisation, and GitHub keeps a build attestation with the account it was made
+under. A release published before it (`agent-v0.4.246` and older) verifies with:
+
+```bash
+gh attestation verify roomlerd-<version>-x86_64-unknown-linux-gnu.deb \
+  --owner gjovanov --signer-repo gjovanov/roomler-ai
+```
+
+Not sure which one a file is? Run the first command: on a file from before the
+move it answers `HTTP 404`, and this one verifies it.
+:::
 
 ## Where downloads come from
 

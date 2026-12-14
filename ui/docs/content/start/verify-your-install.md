@@ -72,11 +72,26 @@ release key, plus a SHA-256 sidecar and SLSA build provenance:
 ```bash
 gpg --verify roomlerd-<version>-x86_64-unknown-linux-gnu.deb.asc roomlerd-<version>-x86_64-unknown-linux-gnu.deb
 
-gh attestation verify roomlerd-<version>-x86_64-unknown-linux-gnu.deb --repo gjovanov/roomler-ai
+gh attestation verify roomlerd-<version>-x86_64-unknown-linux-gnu.deb --repo roomler/roomler-ai
 ```
 
 The updater verifies that signature against a key **pinned inside the binary**,
 and refuses fail-closed if the signature is missing or does not match.
+
+:::tip Build provenance of an older release
+A release published before 20:45 UTC on 8 December 2026 (`agent-v0.4.246` and
+older) was attested before the project moved to the `roomler` organisation, and
+GitHub keeps an attestation with the account it was made under. Its files verify
+with:
+
+```bash
+gh attestation verify roomlerd-<version>-x86_64-unknown-linux-gnu.deb \
+  --owner gjovanov --signer-repo gjovanov/roomler-ai
+```
+
+Not sure which one you have? Run the `--repo` command first: on such a file it
+answers `HTTP 404`.
+:::
 
 ### Why a checksum is not enough on its own
 
