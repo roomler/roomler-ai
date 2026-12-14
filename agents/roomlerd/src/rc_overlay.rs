@@ -850,6 +850,64 @@ impl RcOverlay {
     }
 }
 
+/// #4947 — the session's host candidates: the overlay's rule, and the IPv6
+/// addresses Chrome would gather on under the device's switch
+/// (`tunnel_core::transport::host_v6::HostV6`, the selection a tunnel peer's
+/// filter reads too).
+impl RcOverlay {
+    /// The `SettingEngine` IP filter of this session's host candidates, or
+    /// `None` when it keeps every address: the overlay's addresses stay out
+    /// unless the device lets the session ride the mesh ([`Self::keeps_local`]),
+    /// and an IPv6 address gets a candidate only where `host_v6` keeps it.
+    /// `host_v6` is read once, in the process that builds the peer
+    /// (`HostV6::now`): a Windows service and a supervised Mac hand the switch
+    /// on to their worker. (`IpFilterFn` and `HostV6` are named by their paths
+    /// here, so the imports above keep their lines.)
+    pub fn local_ip_filter(
+        &self,
+        host_v6: &tunnel_core::transport::host_v6::HostV6,
+    ) -> Option<webrtc::ice::agent::agent_config::IpFilterFn> {
+        if self.allow && !host_v6.filters() {
+            return None;
+        }
+        let host_v6 = host_v6.clone();
+        let off_the_mesh = (!self.allow).then(|| self.clone());
+        Some(Box::new(move |ip| {
+            host_v6.keeps(ip)
+                && off_the_mesh
+                    .as_ref()
+                    .is_none_or(|session| session.keeps_local(ip))
+        }))
+    }
+
+    /// [`Self::describe`], then which IPv6 addresses get a host candidate and
+    /// why each other one does not (`HostV6::describe_after`): the selection
+    /// less what this session's own rules leave out ([`Self::host_left_out`]).
+    pub fn describe_hosts(&self, host_v6: &tunnel_core::transport::host_v6::HostV6) -> String {
+        let line = host_v6.describe_after(|name, ip| self.host_left_out(name, IpAddr::V6(ip)));
+        format!("{}; {line}", self.describe())
+    }
+
+    /// Review R1 — the rule of this session's that leaves out an IPv6 address
+    /// the selection offers, on the interface named `name`, or `None` where
+    /// the session offers it: the name rule (`peer::is_overlay_iface`, the
+    /// peer's interface filter, every session), then the overlay's addresses
+    /// ([`Self::keeps_local`], a session kept off the mesh).
+    pub fn host_left_out(&self, name: &str, ip: IpAddr) -> Option<&'static str> {
+        if crate::peer::is_overlay_iface(name) {
+            Some("overlay interface")
+        } else if !self.allow && !self.keeps_local(ip) {
+            Some(if self.auto {
+                "overlay, rc_overlay=auto"
+            } else {
+                "overlay, rc_overlay=off"
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// #3359 — what each of a session's four filters does with `addr`, in order:
 /// a host candidate on it ([`RcOverlay::keeps_local`]), a trickled remote
 /// candidate ([`RcOverlay::keeps_remote_candidate`]), a candidate in the offer
@@ -1870,5 +1928,332 @@ mod tests {
                 "read_ms=3",
             ],
         );
+    }
+
+    /// #4947 (review S2) — the session's host-candidate filter under the
+    /// device's IPv6 host switch, as the peer gets it. With the flags unread
+    /// nothing changes: a session allowed on the mesh has no filter, one kept
+    /// off it has `keeps_local`'s; on Windows a failed read offers no IPv6
+    /// address (review N5). Off, no IPv6 address gets a host candidate in
+    /// either, and the IPv4 rule stays the session's own: the mesh's address
+    /// kept when allowed, out when not.
+    #[test]
+    fn the_ipv6_host_switch_decides_a_sessions_host_addresses() {
+        use tunnel_core::transport::host_v6::HostV6;
+        let lan = ip("192.168.1.20");
+        let mesh = ip("100.65.4.33");
+        let lte = ip("100.80.1.2");
+        let v6 = [
+            "2001:db8::7",
+            "fd00::1",
+            "fd72:6f6f:6d6c::6441:421",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        ]
+        .map(ip);
+        let mut failed: Vec<String> = Vec::new();
+        let mut check = |held: bool, what: String| {
+            if !held {
+                failed.push(what);
+            }
+        };
+        check(
+            on().local_ip_filter(&HostV6::Unread).is_none(),
+            "unread, allowed: no filter, as before".into(),
+        );
+        match off().local_ip_filter(&HostV6::Unread) {
+            None => check(false, "unread, kept off the mesh: a filter".into()),
+            Some(keep) => {
+                for a in [lan, lte, mesh].into_iter().chain(v6) {
+                    check(
+                        keep(a) == off().keeps_local(a),
+                        format!("on, kept off the mesh: {a} as keeps_local judges it"),
+                    );
+                }
+                check(keep(v6[0]), "on: a global IPv6 address is kept".into());
+                // Review N3: the session's own filter, as the peer gets it,
+                // keeps the overlay's ULA out by its real address, and a home
+                // router's ULA in.
+                check(
+                    !keep(v6[2]),
+                    "on, kept off the mesh: the overlay's ULA gets no host candidate".into(),
+                );
+                check(
+                    !keep(mesh),
+                    "on, kept off the mesh: the mesh's IPv4 gets none".into(),
+                );
+                check(keep(v6[1]), "on: a home router's ULA is kept".into());
+            }
+        }
+        // Review N5: a read with no flags offers no IPv6 host candidate on
+        // Windows, what every Windows agent offered before #4947.
+        if cfg!(windows) {
+            let failed_read = HostV6::from_read(true, || None);
+            for (name, session) in [("allowed", on()), ("kept off", off())] {
+                match session.local_ip_filter(&failed_read) {
+                    None => check(false, format!("a failed read on Windows, {name}: a filter")),
+                    Some(keep) => {
+                        check(keep(lan), format!("a failed read, {name}: the LAN's IPv4"));
+                        for a in v6 {
+                            check(!keep(a), format!("a failed read, {name}: {a} gets none"));
+                        }
+                    }
+                }
+            }
+        }
+        for (name, session, mesh_kept) in [("allowed", on(), true), ("kept off", off(), false)] {
+            match session.local_ip_filter(&HostV6::Off) {
+                None => check(false, format!("off, {name}: a filter")),
+                Some(keep) => {
+                    check(keep(lan), format!("off, {name}: the LAN's IPv4 is kept"));
+                    check(
+                        keep(lte),
+                        format!("off, {name}: an IPv4 outside the blocks is kept"),
+                    );
+                    check(
+                        keep(mesh) == mesh_kept,
+                        format!("off, {name}: the mesh's IPv4 as the session rules it"),
+                    );
+                    for a in v6 {
+                        check(!keep(a), format!("off, {name}: {a} gets no host candidate"));
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// #4947 — one selection, both filters: from the same list, a session's
+    /// filter (`rc_overlay` on and off) and a tunnel peer's offer the same
+    /// IPv6 addresses, apart from the overlay's own ULA, which a session kept
+    /// off the mesh leaves out (`keeps_local`). As Chrome, that set is the
+    /// selection's; off, none; unread, every one.
+    #[test]
+    fn both_filters_offer_the_same_ipv6_set_from_the_same_list() {
+        use tunnel_core::transport::host_v6::{AdapterType, HostV6, Listed, OsRead};
+        use tunnel_core::transport::webrtc_dc::host_ip_filter;
+        let listed = |name: &str, a: &str, temporary: bool| Listed {
+            name: name.into(),
+            ip: a.parse().expect("an address"),
+            prefix_len: 64,
+            temporary,
+            deprecated: false,
+            kind: AdapterType::Ethernet,
+        };
+        let read = OsRead {
+            listed: vec![
+                listed("eth0", "2001:db8:1::5", false),
+                listed("eth0", "2001:db8:1::a1", true),
+                listed("eth0", "fd00:1::5", false),
+                listed("overlay", "fd72:6f6f:6d6c::6441:421", false),
+                listed("roomler0", "fd72:6f6f:6d6c::6441:422", false),
+            ],
+            dropped: vec![],
+        };
+        let ula = ip("fd72:6f6f:6d6c::6441:421");
+        let v6 = [
+            "2001:db8:1::5",
+            "2001:db8:1::a1",
+            "fd00:1::5",
+            "fd72:6f6f:6d6c::6441:421",
+            "2001:db8:9::9",
+        ]
+        .map(ip);
+        let kept = |filter: Option<webrtc::ice::agent::agent_config::IpFilterFn>| {
+            v6.iter()
+                .copied()
+                .filter(|a| filter.as_ref().is_none_or(|keep| keep(*a)))
+                .collect::<Vec<IpAddr>>()
+        };
+        let mut failed: Vec<String> = Vec::new();
+        for (name, host_v6) in [
+            ("off", HostV6::Off),
+            ("unread", HostV6::Unread),
+            ("as Chrome", HostV6::from_read(true, || Some(read.clone()))),
+        ] {
+            let tunnel = kept(host_ip_filter(host_v6.clone()));
+            let allowed = kept(on().local_ip_filter(&host_v6));
+            let kept_off = kept(off().local_ip_filter(&host_v6));
+            if allowed != tunnel {
+                failed.push(format!(
+                    "{name}: rc_overlay on offers the tunnel peer's set"
+                ));
+            }
+            let tunnel_off_the_mesh: Vec<IpAddr> =
+                tunnel.iter().copied().filter(|a| *a != ula).collect();
+            if kept_off != tunnel_off_the_mesh {
+                failed.push(format!(
+                    "{name}: rc_overlay off offers it less the overlay's ULA"
+                ));
+            }
+            let want: Vec<IpAddr> = match name {
+                "off" => vec![],
+                "unread" => v6.to_vec(),
+                _ => ["2001:db8:1::a1", "fd00:1::5", "fd72:6f6f:6d6c::6441:421"]
+                    .map(ip)
+                    .to_vec(),
+            };
+            if tunnel != want {
+                failed.push(format!("{name}: the tunnel peer offers {tunnel:?}"));
+            }
+        }
+        // Review R1: on and off the mesh, the session's line offers what its
+        // two filters keep: the interface filter (`peer::is_overlay_iface`),
+        // then the IP filter.
+        let host_v6 = HostV6::from_read(true, || Some(read.clone()));
+        for (mode, session) in [("on", on()), ("off", off())] {
+            let filter = session.local_ip_filter(&host_v6);
+            let offers: std::collections::BTreeSet<IpAddr> = read
+                .listed
+                .iter()
+                .filter(|l| !crate::peer::is_overlay_iface(&l.name))
+                .map(|l| IpAddr::V6(l.ip))
+                .filter(|a| filter.as_ref().is_none_or(|keep| keep(*a)))
+                .collect();
+            let line = session.describe_hosts(&host_v6);
+            if offered_in(&line) != offers {
+                failed.push(format!("{mode}: the line offers {offers:?}: {line}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The addresses an `rc ICE` line says the session offers.
+    fn offered_in(line: &str) -> std::collections::BTreeSet<IpAddr> {
+        line.split("as Chrome's: ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap_or_default()
+            .split(", ")
+            .filter_map(|a| a.parse().ok())
+            .collect()
+    }
+
+    /// Review R1 — kept off the mesh (`rc_overlay=off`), a session leaves the
+    /// overlay's ULA out even where the selection offers it (on a Mac's
+    /// `utun`, which no name rule knows), and its line says so: the ULA is
+    /// left out with the overlay's rule, never named as offered. Allowed on
+    /// the mesh, it is offered. An address on an overlay-named interface is
+    /// left out with the name rule either way.
+    #[test]
+    fn the_rc_ice_line_says_what_the_session_offers() {
+        use tunnel_core::transport::host_v6::{AdapterType, HostV6, Listed, OsRead};
+        let listed = |name: &str, a: &str, kind| Listed {
+            name: name.into(),
+            ip: a.parse().expect("an address"),
+            prefix_len: 64,
+            temporary: false,
+            deprecated: false,
+            kind,
+        };
+        let read = OsRead {
+            listed: vec![
+                listed("en0", "2001:db8:1::a1", AdapterType::Ethernet),
+                listed("utun4", "fd72:6f6f:6d6c::6441:421", AdapterType::Vpn),
+                listed("roomler0", "fd72:6f6f:6d6c::6441:422", AdapterType::Unknown),
+            ],
+            dropped: vec![],
+        };
+        let host_v6 = HostV6::from_read(true, || Some(read));
+        let mut failed: Vec<String> = Vec::new();
+        for (mode, session, offers, left_out) in [
+            (
+                "off",
+                off(),
+                vec!["2001:db8:1::a1"],
+                vec![
+                    "fd72:6f6f:6d6c::6441:421 (overlay, rc_overlay=off)",
+                    "fd72:6f6f:6d6c::6441:422 (overlay interface)",
+                ],
+            ),
+            (
+                "auto, kept off",
+                RcOverlay {
+                    auto: true,
+                    ..off()
+                },
+                vec!["2001:db8:1::a1"],
+                vec![
+                    "fd72:6f6f:6d6c::6441:421 (overlay, rc_overlay=auto)",
+                    "fd72:6f6f:6d6c::6441:422 (overlay interface)",
+                ],
+            ),
+            (
+                "on",
+                on(),
+                vec!["2001:db8:1::a1", "fd72:6f6f:6d6c::6441:421"],
+                vec!["fd72:6f6f:6d6c::6441:422 (overlay interface)"],
+            ),
+        ] {
+            let line = session.describe_hosts(&host_v6);
+            let want: std::collections::BTreeSet<IpAddr> = offers.into_iter().map(ip).collect();
+            if offered_in(&line) != want {
+                failed.push(format!("{mode}: offers {want:?}: {line}"));
+            }
+            for part in left_out {
+                if !line.contains(part) {
+                    failed.push(format!("{mode}: names {part:?}: {line}"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// #4947 — the session's `rc ICE` line: the overlay's part, then which IPv6
+    /// addresses get a host candidate. Off keeps #4947's first sentence word for
+    /// word; unread says the flags were not read, and that the session's own
+    /// rules still apply (review N1), or on Windows that none is offered (N5);
+    /// as Chrome names each address offered and each left out with its rule.
+    #[test]
+    fn the_rc_ice_line_names_the_ipv6_host_candidates() {
+        use tunnel_core::transport::host_v6::{HostV6, Selection, Why};
+        let v6 = |s: &str| -> std::net::Ipv6Addr { s.parse().expect("an address") };
+        let chrome = HostV6::AsChrome(Selection {
+            order: vec![v6("2001:db8:1::a1")],
+            names: vec!["eth0".into()],
+            offered: [v6("2001:db8:1::a1")].into_iter().collect(),
+            left_out: vec![(
+                v6("2001:db8:1::5"),
+                Why::NotBest {
+                    temporary_chosen: true,
+                },
+            )],
+        });
+        let mut failed: Vec<String> = Vec::new();
+        for (name, host_v6, ends) in [
+            (
+                "off",
+                HostV6::Off,
+                "; no IPv6 host candidates (ice_host_ipv6 off)",
+            ),
+            (
+                "unread",
+                HostV6::Unread,
+                "; IPv6 host candidates on every listed address, less what this session's own \
+                 rules leave out (the flags could not be read)",
+            ),
+            // Review N5: on Windows a read with no flags offers none.
+            (
+                "a failed read",
+                HostV6::from_read(true, || None),
+                if cfg!(windows) {
+                    "; no IPv6 host candidates (the flags could not be read; Windows then offers \
+                     none, as before #4947)"
+                } else {
+                    "; IPv6 host candidates on every listed address, less what this session's \
+                     own rules leave out (the flags could not be read)"
+                },
+            ),
+            (
+                "as Chrome",
+                chrome,
+                "; IPv6 host candidates as Chrome's: 2001:db8:1::a1; left out: 2001:db8:1::5 (temporary preferred)",
+            ),
+        ] {
+            let line = off().describe_hosts(&host_v6);
+            if line != format!("{}{ends}", off().describe()) {
+                failed.push(format!("{name}: {line}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 }

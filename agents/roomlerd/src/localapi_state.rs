@@ -986,6 +986,7 @@ impl LocalApiState for DaemonState {
             overlay_ip,
             overlay_ip6,
             overlay_v4_blocks: tunnel_core::overlay_footprint::v4_cidrs(), // #4591, never lent
+            ice_host_ipv6: Some(tunnel_core::transport::host_v6::switch_on()), // #4947 R2
             // #2892 — its own, until `person_socket::with_machine_network`
             // lends a Mac's per-user half the root half's and says so.
             network_from: None,
@@ -6098,5 +6099,54 @@ pub(crate) mod tests {
             "recorded while acme's loop is connected: at once"
         );
         assert_eq!(*reads.lock().unwrap(), [true, true], "one read a call");
+    }
+
+    /// #4947 (review R2) — a daemon's status says the IPv6 host switch its
+    /// sessions and tunnel peers follow (`host_v6::switch_on`): the machine's,
+    /// where this process heard its root half say one; else its own read. A
+    /// two-row Mac's per-user half takes the root half's from here.
+    #[tokio::test]
+    async fn status_says_the_ipv6_host_switch_its_sessions_follow() {
+        use tunnel_core::transport::host_v6::{note_machine_switch, switch_on};
+        let _held = crate::person_socket::footprint_tests::MACHINE_SWITCH
+            .lock()
+            .await;
+        let (_tx, rx) = watch::channel(view());
+        let st = DaemonState::new(
+            "aid".into(),
+            "host".into(),
+            DaemonMode::Service,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            rx,
+            consent_broker("privileged"),
+            None,
+            crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
+            empty_rtt_cache(),
+        );
+        for said in [Some(false), Some(true), None] {
+            note_machine_switch(said);
+            let s = st.status();
+            assert_eq!(s.ice_host_ipv6, Some(switch_on()), "noted {said:?}");
+            if said.is_some() {
+                assert_eq!(s.ice_host_ipv6, said, "this process's own read is on");
+            }
+        }
+        // Review F1-1: off wins. This process's own off stands under a root
+        // half that says on, and its status says so.
+        use tunnel_core::env::test_env;
+        use tunnel_core::transport::webrtc_dc::IPV6_HOST_SWITCH;
+        let _restore = test_env::Saved::cleared(IPV6_HOST_SWITCH);
+        // SAFETY: every test that reads this suffix holds `MACHINE_SWITCH`.
+        unsafe { test_env::set(IPV6_HOST_SWITCH, "0") };
+        for said in [Some(true), Some(false), None] {
+            note_machine_switch(said);
+            assert_eq!(
+                st.status().ice_host_ipv6,
+                Some(false),
+                "own off, noted {said:?}"
+            );
+        }
+        note_machine_switch(None);
     }
 }

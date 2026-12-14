@@ -1355,7 +1355,7 @@ only where both say `act` ([what a device is told](#how-an-agent-socket-ended-35
 
 | Whose | Switch | Values | Takes effect |
 |---|---|---|---|
-| the device's | `control_ws_handover` in its config (`roomler config set control_ws_handover off`; `crates/agent-core/src/config_surface.rs:750`). The device's own: the server can never write it (`agents/roomlerd/src/remote_config.rs:220`) | `shadow` (unset, the default) · `act` · `off` | `off`, and `act` after `shadow`: at the next network change, with no restart (`RemoteConfigServices::control_ws_handover`, `agents/roomlerd/src/remote_config.rs:411`). Anything after `off`: at the device's next connection, when its hello says the verb |
+| the device's | `control_ws_handover` in its config (`roomler config set control_ws_handover off`; `crates/agent-core/src/config_surface.rs:758`). The device's own: the server can never write it (`agents/roomlerd/src/remote_config.rs:220`) | `shadow` (unset, the default) · `act` · `off` | `off`, and `act` after `shadow`: at the next network change, with no restart (`RemoteConfigServices::control_ws_handover`, `agents/roomlerd/src/remote_config.rs:411`). Anything after `off`: at the device's next connection, when its hello says the verb |
 | the server's | `rc.control_ws_handover` (`ROOMLER__RC__CONTROL_WS_HANDOVER`) | `shadow` (the default) · `off` · `act` | at each device's next connection, after a server restart |
 
 A device told `act` by its server does `act` only where its own key says `act` too, and

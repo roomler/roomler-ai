@@ -67,6 +67,24 @@
 #     paces the errors on a clock: 100 us each, 10,000 a second, the first
 #     400 of a burst at once, a wait that a close ends. Cells:
 #     src/agent/agent_reader_test.rs.
+#   - src/util/mod.rs (#4947): `local_interfaces` reads each address of the
+#     OS's interface list as the host holds it. On Windows, webrtc-util 0.10.0
+#     lists every IPv6 address with the two bytes of each 16-bit group swapped
+#     (its `src/ifaces/ffi/windows/mod.rs:267`), so every IPv6 bind failed
+#     with 10049 and the address filters judged an address the host does not
+#     hold. `host_order` swaps them back before the loopback rule and the
+#     filters read it; a vnet's list is taken as given. A link-local IPv6
+#     address gets no host candidate on any OS. Cells: src/util/util_test.rs,
+#     and the OS's own list in tunnel-core's
+#     `transport::webrtc_dc::tests::windows_host_addresses`.
+#   - src/agent/agent_gather.rs (#4947): a host candidate on an IPv6
+#     transition tunnel's address, Teredo (2001::/32) or 6to4 (2002::/16), and
+#     a server-reflexive candidate mapped to one, rank below every relay (type
+#     preference 0, local preference 1: `transition_tunnel_priority`,
+#     `is_ipv6_transition_tunnel`), where Chrome's network cost puts them on
+#     Windows (on Linux, where Chrome types a Miredo TUN Ethernet: #4969);
+#     never at the carrier rank's 255, which marks the mesh. The hatch turns it
+#     off with the overlay's. Cells: `overlay_priority_tests` in agent_gather.rs.
 #   - this Cargo.toml: the `tcp-turn-conn` path dependency below.
 
 [package]
