@@ -7694,7 +7694,7 @@ The wait ends 20 ms ahead rather than at none, so a timer that fires late (Windo
 
 At DEBUG it says each of the first 64 errors in a row it reads past after the first (`read on past <error>`), and each later wait that begins after its errors were paid up (`receive errors came faster than 10000 a second again (<error>); its reader paces them`).
 
-**Not covered here.** turn's own receive loops are not this reader: the TURN client's, which reads its TURN server on a socket of its own, and the loopback TURN host's server's and allocations'. turn is vendored since roomler/roomler-ai#4964 (`crates/vendored/turn`), and its loops read on past the same set on an OS UDP socket: [tunnels.md](tunnels.md#the-read-loops-read-on-past-what-windows-reports-of-an-earlier-datagram-4964) has them. The UDP mux's worker (`crates/vendored/webrtc-ice/src/udp_mux/mod.rs:163`) ends on any error too, and the agent sets up no mux.
+**Not covered here.** turn's own receive loops are not this reader: the TURN client's, which reads its TURN server on a socket of its own, and the loopback TURN host's server's and allocations'. turn is vendored since roomler/roomler-ai#4964 (`crates/vendored/turn`), and its loops read on past the same set on an OS UDP socket: [tunnels.md](tunnels.md#the-read-loops-read-on-past-what-windows-reports-of-an-earlier-datagram-4964) has them. The UDP mux's worker (`crates/vendored/webrtc-ice/src/udp_mux/mod.rs:163`) still ends on any error, and the agent sets up no mux.
 
 **The cells** (`crates/vendored/webrtc-ice/src/agent/agent_reader_test.rs`), each red on the unfixed reader. The pace's run on tokio's paused clock, so their times are exact on any machine:
 

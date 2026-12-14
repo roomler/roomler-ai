@@ -485,8 +485,8 @@ against an error that would repeat with nothing consumed.
 
 **What a loop says** (`Said`, `read_past.rs:65`). The daemon's default filter keeps turn's
 WARN lines and drops DEBUG (`crates/agent-core/src/logging.rs:496`), so no line comes per
-datagram at WARN, and a loop that lives for days, as the loopback TURN host's server does, still
-says an incident at WARN at most an hour after its last:
+datagram at WARN. A loop that lives for days, as the loopback TURN host's server does, says at
+WARN again the first incident that starts more than an hour after its last WARN:
 
 | What | Level | How often |
 |---|---|---|
