@@ -74,9 +74,9 @@ flowchart LR
         P["push hosted-&lt;date&gt;-&lt;sha7&gt;<br/>move <b>hosted</b> · attest provenance"]
         GE --> B --> L --> S --> P
     end
-    G[("ghcr.io/gjovanov/roomler-ai<br/>public · no pull secret")]
-    PR["promote.yml (dispatch)<br/>resolve the tag · refuse non-hosted<br/>pre-pull on the nodes, wait 30 s<br/>bump newTag in the deploy repo"]
-    D["deploy repo · k8s/overlays/prod<br/>newName: ghcr.io/gjovanov/roomler-ai<br/>newTag: hosted-…"]
+    G[("ghcr.io/roomler/roomler-ai<br/>public · no pull secret")]
+    PR["promote.yml (dispatch)<br/>resolve the tag and its package · refuse non-hosted<br/>pre-pull on the nodes, wait 30 s<br/>bump newTag (and newName) in the deploy repo"]
+    D["deploy repo · k8s/overlays/prod<br/>newName: ghcr.io/roomler/roomler-ai<br/>newTag: hosted-…"]
     A["ArgoCD (webhook, automated + selfHeal)"]
     K["cluster: RollingUpdate<br/>maxSurge 0 / maxUnavailable 1<br/>pull ≈ 3 s per node (81 MB)"]
     F["field-verify from the fleet<br/>pods · online agents · an RC session<br/>an overlay pair · a tunnel"]
@@ -87,6 +87,14 @@ flowchart LR
     style G fill:#e8f0fe
     style PR fill:#fff4e5
 ```
+
+⚠️ **Two packages since 2026-12-08.** The repository moved to the `roomler` organisation at
+20:45Z that day, and GHCR keeps a package with its owner. So a tag built since then is only in
+`ghcr.io/roomler/roomler-ai`, and an older one only in `ghcr.io/gjovanov/roomler-ai`. `promote`
+finds the package that holds the tag (`.github/workflows/promote.yml:118-131`) and moves
+`newName` to it in the same commit as `newTag` (`.github/workflows/promote.yml:244-260`), so a
+roll back across the move works. By hand, never change one of the two lines without the other:
+either alone points the cluster at an image that does not exist.
 
 | Step | Who | Measured (first day) |
 |---|---|---|

@@ -1,7 +1,3 @@
-<!-- RETIRED-NAME-ANCHOR-BEGIN
-     Every retired name in this runbook names a PUBLISHED release asset. Filenames are fixed by what is already on GitHub Releases (FR-21 D6). The commands here are meant to
-     be pasted against a real downloaded artifact, so the filenames must match
-     what is actually published. -->
 # Code signing
 
 How every published Roomler artifact gets signed, why the pipeline is shaped
@@ -202,7 +198,7 @@ installing it, and is also bound to the release it claims to be: the Windows
 | `roomler_msi_ca.dll` in the perMachine MSI's Binary table (#3375: msiexec extracts and loads it on every upgrade) | release-agent | sign-windows with the payload; the lane then reads it out of the built MSI and asserts the payload's signer and its imports (`.github/workflows/release-agent.yml:2202`) |
 | perUser + perMachine `.msi` | release-agent | sign-windows, before the size-budget/sha256 steps |
 | `roomler-desktop-<v>….exe` | release-agent | sign-windows |
-| `roomler-agent-<v>-aarch64-apple-darwin.pkg` | release-agent | inline codesign → productbuild → notarytool → staple → **verify** |
+| `roomlerd-<v>-aarch64-apple-darwin.pkg` | release-agent | inline codesign → productbuild → notarytool → staple → **verify** |
 | `roomler-setup.exe`: its own asset `roomler-setup-<v>-x86_64-pc-windows-msvc.exe` (what `/api/setup/windows` serves, FR-129 C2) and the same file in the zip | release-setup | sign-windows, before zipping and staging; the staged EXE is checked byte for byte against the zip's, and `90-verify-release.ps1` checks both signatures, the `.exe.sha256` and that the two are one program |
 | `Roomler Setup.app` (in the macOS tarball) | release-setup | sign-macos: bundle → notarise → **staple** (ticket survives tar) |
 | `roomler.exe` (tunnel zip) | release-tunnel | sign-windows (was never signed before) |
@@ -435,7 +431,7 @@ Re-check after any change to a reader, or to how the release workflow names
 and versions its artifacts:
 
 ```bash
-gh release download agent-v<version> --repo gjovanov/roomler-ai --pattern 'roomlerd-*' --dir /tmp/rel
+gh release download agent-v<version> --repo roomler/roomler-ai --pattern 'roomlerd-*' --dir /tmp/rel
 for f in /tmp/rel/roomlerd-*.deb /tmp/rel/roomlerd-*.tar.gz; do   # the .pkg on a Mac
   roomlerd artifact-version "$f" agent-v<version>                 # hidden: bound / refused / unsupported
 done
@@ -479,9 +475,9 @@ freeze, not an error. Re-check the Rust side against a real artifact after any
 change to either:
 
 ```bash
-gh release download agent-v<version> --repo gjovanov/roomler-ai \
+gh release download agent-v<version> --repo roomler/roomler-ai \
   --pattern '*perMachine*.msi' --dir /tmp
-ROOMLER_TEST_MSI=/tmp/roomler-agent-<version>-perMachine-x86_64-pc-windows-msvc.msi \
+ROOMLER_TEST_MSI=/tmp/roomlerd-<version>-perMachine-x86_64-pc-windows-msvc.msi \
 ROOMLER_TEST_MSI_TAG=agent-v<version> \
   cargo test -p roomlerd --lib -- --ignored real_published_msi
 ```
@@ -565,4 +561,3 @@ workspace version (the hardcoded `rc.30`/`rc.197` pins are gone).
   --push`.
 - If the Azure *subject* ever changes (rename, re-registration), update
   `AZURE_SIGNING_EXPECT_SUBJECT` **and** do the §9 sweep in the same PR.
-<!-- RETIRED-NAME-ANCHOR-END -->

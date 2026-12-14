@@ -50,8 +50,12 @@ owner's form, so each file tries `--repo roomler/roomler-ai` first and then
 ## State
 
 `00-preflight.ps1` writes `.roomler-signing.json` here; every later script
-reads it, so each value is typed once. It holds only public identifiers
-(subscription id, tenant id, account/profile names) and is gitignored anyway.
+reads it, so each value is typed once. It holds only setup state that is not
+secret: the repository, the Azure ids, names and region, and the certificate
+subject. **It is tracked.** `.gitignore` names it, but the file was committed
+a day before that line was added (#599), and git ignores no file it already
+tracks. So what a script writes into it shows in `git status` and is
+committed like any other file: never write a secret into it.
 
 ## What must never be committed
 
