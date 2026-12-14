@@ -1804,6 +1804,7 @@ const ROOT: &str = "roomlerd";
 const NOT_SCANNED: &[(&str, &str)] = &[
     ("rtp", VENDORED),
     ("scrap", VENDORED),
+    ("turn", VENDORED),
     ("webrtc", VENDORED),
     ("webrtc-ice", VENDORED),
     ("webrtc-sctp", VENDORED),
