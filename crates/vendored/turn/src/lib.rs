@@ -11,3 +11,7 @@ pub mod relay;
 pub mod server;
 
 pub use error::Error;
+
+// Roomler patch (#4964): the cells of the three receive loops.
+#[cfg(test)]
+mod read_loops_test;

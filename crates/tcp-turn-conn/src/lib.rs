@@ -518,3 +518,112 @@ mod tests {
         assert_eq!(next.len(), 12);
     }
 }
+
+/// #4964: the TURN client's read loop over this adapter. The workspace's turn
+/// fork reads on past a receive error that reports an earlier datagram (an
+/// ICMP message Windows reports on an unconnected UDP socket), on an OS UDP
+/// socket only. Over this adapter a receive error reports the connection,
+/// which every later receive would report again, so it still ends the loop.
+#[cfg(test)]
+mod turn_client_tests {
+    use std::time::Duration;
+
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tokio::time::Instant;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig, crypto};
+
+    use super::*;
+
+    /// A reset of the TCP connection under a listening TURN client ends its
+    /// read loop, which then lets go of the adapter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_ends_the_turn_clients_read_loop() {
+        let provider = Arc::new(crypto::ring::default_provider());
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = certified.cert.der().clone();
+        let key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
+
+        // A TLS server on loopback that resets the connection when told.
+        let server_config = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let (reset_tx, reset_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tcp.set_zero_linger().unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let _ = reset_rx.await;
+            // A zero linger makes the close a reset.
+            drop(tls);
+        });
+
+        // The adapter, as `connect_tls` builds it, over a TLS session that
+        // trusts the cell's certificate.
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let client_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(remote).await.unwrap();
+        let local = tcp.local_addr().unwrap();
+        let tls = TlsConnector::from(Arc::new(client_config))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (rd, wr) = tokio::io::split(tls);
+        let conn = Arc::new(TcpTurnConn {
+            read: Mutex::new(ReadState {
+                half: rd,
+                rx_buf: Vec::with_capacity(INITIAL_RX_CAPACITY),
+            }),
+            write: Mutex::new(wr),
+            local,
+            remote,
+            closed: AtomicBool::new(false),
+        });
+
+        let client = turn::client::Client::new(turn::client::ClientConfig {
+            stun_serv_addr: String::new(),
+            turn_serv_addr: String::new(),
+            username: String::new(),
+            password: String::new(),
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 0,
+            conn: conn.clone(),
+            vnet: None,
+        })
+        .await
+        .unwrap();
+        client.listen().await.unwrap();
+        assert_eq!(
+            Arc::strong_count(&conn),
+            3,
+            "the cell, the client and its read loop hold the adapter"
+        );
+
+        reset_tx.send(()).unwrap();
+        server.await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&conn) > 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the read loop still holds the adapter 5 s after the reset"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        client.close().await.unwrap();
+    }
+}

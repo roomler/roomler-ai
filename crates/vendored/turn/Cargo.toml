@@ -5,6 +5,8 @@
 # Upstream is verbatim EXCEPT (the delta IS `crates/vendored/turn.patch`;
 # re-derive with `scripts/revendor-turn.sh`, drift-checked in CI):
 #   - this header, in place of the one cargo generates.
+#   - src/read_loops_test.rs, declared in src/lib.rs: the cells of the
+#     client's, the server's and an allocation's receive loops (#4964).
 
 [package]
 edition = "2021"

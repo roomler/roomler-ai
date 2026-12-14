@@ -40,3 +40,11 @@ version = "0.10.0"
 features = ["conn", "vnet", "sync"]
 default-features = false
 package = "webrtc-util"
+
+# #4964: the cell that drives the TURN client over this adapter. `turn` is the
+# workspace's fork, through the root `[patch.crates-io]`; rcgen makes the
+# cell's certificate, ring-only as tunnel-core's is.
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+turn = { workspace = true }

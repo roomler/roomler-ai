@@ -11049,9 +11049,11 @@ version = "0.4.247"
 dependencies = [
  "async-trait",
  "log",
+ "rcgen",
  "rustls-native-certs",
  "tokio",
  "tokio-rustls",
+ "turn",
  "webpki-roots 0.26.11",
  "webrtc-util",
 ]
