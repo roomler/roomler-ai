@@ -4491,7 +4491,7 @@ sequenceDiagram
 ```
 
 The deadline the frame carries (`push_deadline`,
-`crates/modules/fleet/src/agent.rs:2424`):
+`crates/modules/fleet/src/agent.rs:2429`):
 
 | The body's `deadline_secs` | `rc.update_wait` | The frame's `deadline_secs` |
 |---|---|---|
@@ -4502,7 +4502,7 @@ The deadline the frame carries (`push_deadline`,
 | anything | off | 0: every push at once, as before P2a |
 
 Each target's result (`TriggerUpdateResult`,
-`crates/modules/fleet/src/agent.rs:2345`; `Push::to`, `:2464`), and the line
+`crates/modules/fleet/src/agent.rs:2350`; `Push::to`, `:2469`), and the line
 the page shows for it (`pushLine`, `ui/src/utils/updateWait.ts:125`):
 
 | `delivered` | `waits` | `push_id`, `deadline_secs` | The page's line |
@@ -4529,13 +4529,13 @@ The device's word for the push (`UpdateWaitWord`,
 
 | What | Where |
 |---|---|
-| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2491`; `trigger_agents_update`, `:2585` |
-| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2435` |
+| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2496`; `trigger_agents_update`, `:2590` |
+| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2440` |
 | the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2870` |
 | the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1496`) |
 | the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
 | what the page reads before it offers a deadline | `features.update_wait`, `crates/api/src/routes/capabilities.rs:46` |
-| the page | the dialogs, each push's result and the row's chip, `ui/src/components/admin/AgentsSection.vue`; the pushes it sent, `sentPushes`, `ui/src/stores/agents.ts:1344` |
+| the page | the dialogs, each push's result and the row's chip, `ui/src/components/admin/AgentsSection.vue`; the pushes it sent, `sentPushes`, `ui/src/stores/agents.ts:1349` |
 
 - **`waits` is not waiting.** It says that the push reached a live socket of
   the device's and that the device advertises `update-wait`, so it will wait

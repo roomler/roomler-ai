@@ -752,7 +752,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: false,
         kind: "tribool",
-        description: "#4947: host candidates on this device's IPv6 addresses, for its remote-desktop sessions and its tunnel peers alike. Default ON (empty): ICE gathers one on exactly the IPv6 addresses Chrome would use, on Windows as on Linux and macOS: one per network, a temporary one first, never a link-local, loopback, deprecated, MAC-based, tentative or duplicate one, and five networks at most (a session also keeps the overlay's own address out unless rc_overlay lets it ride the mesh). It ranks one on a Teredo (2001::/32) or 6to4 (2002::/16) address, and a server-reflexive one mapped to such an address, below every relay. Only off, false, no or 0 turns it off: the device then gathers no host candidate on an IPv6 address, as Windows did before #4947, and its IPv4 candidates stay as they were. Turn it off on a device whose network drops IPv6 UDP at its edge (a session connects later while its IPv6 pairs fail), whose VPN carries IPv4 only and leaves native IPv6 up (a pair on that address would go around the VPN), or whose IPv6 path drops full-size packets (a tunnel's bulk data stalls on a pair that answers its checks). It does not touch a server-reflexive candidate on IPv6, which a STUN server reached over IPv6 can still give, nor the viewer's own candidates. Env: ROOMLERD_ICE_HOST_IPV6, which a Windows service and a supervised Mac hand on to their worker, where it beats the worker's own file. On a two-row Mac an off from either half turns the person's sessions off: the per-user half takes the root half's off, and its own off stands under the root half's on. This device only: never pushable. Restart required.",
+        description: "#4947: host candidates on this device's IPv6 addresses, for its remote-desktop sessions and its tunnel peers alike. Default ON (empty): ICE gathers one on exactly the IPv6 addresses Chrome would use, on Windows as on Linux and macOS: one per network, a temporary one first, never a link-local, loopback, deprecated, MAC-based, tentative or duplicate one, and five networks at most (a session also keeps the overlay's own address out unless rc_overlay lets it ride the mesh). It ranks one on a Teredo (2001::/32) or 6to4 (2002::/16) address, and a server-reflexive one mapped to such an address, below every relay. Only off, false, no or 0 turns it off: the device then gathers no host candidate on an IPv6 address, as Windows did before #4947, and its IPv4 candidates stay as they were. Turn it off on a device whose network drops IPv6 UDP at its edge (a session connects later while its IPv6 pairs fail), whose VPN carries IPv4 only and leaves native IPv6 up (a pair on that address would go around the VPN), or whose IPv6 path drops full-size packets (a tunnel's bulk data stalls on a pair that answers its checks). It does not touch a server-reflexive candidate on IPv6, which a STUN server reached over IPv6 can still give, nor the viewer's own candidates. Env: ROOMLERD_ICE_HOST_IPV6, which a Windows service and a supervised Mac hand on to their worker, where it beats the worker's own file. On a two-row Mac an off from either half turns the person's sessions off: the per-user half takes the root half's off, and its own off stands under the root half's on. Pushable through remote config. Restart required.",
     },
     KeyMeta {
         key: "control_ws_handover",
@@ -6484,7 +6484,9 @@ mod ice_host_ipv6_surface_tests {
     /// #4947 (review S2) — the IPv6 host switch as a device setting: a tribool
     /// the root half reads (it hands the value on to the worker), read at the
     /// start, bridged to `ICE_HOST_IPV6` so a config value reaches the same
-    /// read as the variable, and named as a device-only key.
+    /// read as the variable. Remote config may push it (the operator's ruling
+    /// of 12-13, Q2), and a restart applies a push as it applies a local edit,
+    /// so the description says both and no longer says "never pushable".
     #[test]
     fn ice_host_ipv6_sets_echoes_clears_and_bridges() {
         let mut cfg = crate::config::test_fixture();
@@ -6505,11 +6507,16 @@ mod ice_host_ipv6_surface_tests {
                 );
                 for said in [
                     "Env: ROOMLERD_ICE_HOST_IPV6",
-                    "never pushable",
+                    "Pushable through remote config.",
+                    "Restart required.",
                     "Default ON",
                 ] {
                     check(meta.description.contains(said), said);
                 }
+                check(
+                    !meta.description.contains("never pushable"),
+                    "remote config may push it: the description no longer says never pushable",
+                );
             }
         }
         let bridged = |cfg: &crate::config::AgentConfig| {

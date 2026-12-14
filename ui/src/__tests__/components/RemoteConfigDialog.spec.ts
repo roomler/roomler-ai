@@ -257,3 +257,103 @@ describe('RemoteConfigDialog says what an SSH key list does (#4325)', () => {
     ).toBe(true)
   })
 })
+
+// #4947 — the IPv6 host switch is pushable on the colour description's terms:
+// a select of four states (not managed, the device's default, off, on), whose
+// managed word the dialog shows and a Request carries on.
+describe('RemoteConfigDialog pushes the IPv6 host switch (#4947)', () => {
+  it('shows a managed off and keeps it in a Request', async () => {
+    mountOpen(sshAgent({ ice_host_ipv6: 'off' }))
+    await flushPromises()
+    expect(selection('ice_host_ipv6')).toBe('Off: no host candidates on IPv6 addresses')
+    const fps = field('fps_deny')!
+    fps.value = '*:144'
+    fps.dispatchEvent(new Event('input'))
+    await flushPromises()
+    button('Request')!.click()
+    await flushPromises()
+    expect(store.updateDesiredConfig).toHaveBeenCalledWith(TID, AGENT_ID, {
+      fps_deny: '*:144',
+      ice_host_ipv6: 'off',
+    })
+  })
+
+  it('shows a requested clear as the device default, and says what off leaves', async () => {
+    mountOpen(sshAgent({ ice_host_ipv6: '' }))
+    await flushPromises()
+    expect(selection('ice_host_ipv6')).toBe('The device’s built-in default (on)')
+    const page = document.body.textContent?.replace(/\s+/g, ' ') ?? ''
+    expect(page).toContain('its IPv4 host, server-reflexive and relay candidates stay as they are')
+    expect(page).toContain('cannot take the device offline')
+  })
+
+  // #4947 review R3 — the caption says the three cases its doc states
+  // (docs/remote-config.md): where a push reads applied while the sessions
+  // keep their IPv6 host candidates, and where Off leaves a session no path.
+  // Read from this select's own caption: rc_media_legacy's says the first
+  // sentence for its own key.
+  it('says where a push reads applied with nothing changed, and where off can leave no path', async () => {
+    mountOpen(sshAgent({ ice_host_ipv6: 'off' }))
+    await flushPromises()
+    const caption = captionOf('ice_host_ipv6')
+    expect(caption).toContain('cannot take the device offline')
+    expect(caption).toContain(
+      'on a device with no IPv4 address, Off leaves remote desktop and data-channel tunnels only a server-reflexive candidate on IPv6 and a relay over TCP (TURNS), each only where its server is reachable over IPv6, and no path at all where neither is',
+    )
+    // Review F1-1: on a two-row Mac a value in one half's environment wins
+    // over a push to that half's row only, so the sentence names the row.
+    expect(caption).toContain(
+      "A value set in the daemon's environment (ROOMLERD_ICE_HOST_IPV6) still wins over a push to its row, and the device reports the push applied",
+    )
+    expect(caption).toContain(
+      'A device whose roomlerd predates this key ignores it and reports the push applied',
+    )
+  })
+
+  // #4947 review F1-1 — an off wins from either half of a two-row Mac (#4949),
+  // so the caption says where an On reads applied and the person's sessions
+  // stay off: under an Off on the other row.
+  it("says that on a two-row Mac the person's sessions follow an Off on either row", async () => {
+    mountOpen(sshAgent({ ice_host_ipv6: 'on' }))
+    await flushPromises()
+    const caption = captionOf('ice_host_ipv6')
+    expect(caption).toContain(
+      "On a Mac shown as two rows, the person's sessions offer IPv6 host candidates only while both rows say on, so an On pushed to one row reads applied and leaves them off while the other says Off",
+    )
+  })
+
+  // #4947 review N6 — a pushed On writes `true`, which stays when a release
+  // turns the default off; only the built-in default follows releases.
+  it('says that On pins the value and the built-in default follows each release', async () => {
+    mountOpen(sshAgent({ ice_host_ipv6: 'on' }))
+    await flushPromises()
+    const caption = captionOf('ice_host_ipv6')
+    expect(caption).toContain(
+      'On pins the value, where the built-in default follows each release: should a release turn the default off, a device pushed On stays on',
+    )
+  })
+
+  // #4947 review F1-2 — the operator kept both directions behind the device's
+  // opt-in (the ruling of 2026-12-14), as for exec_enabled, and said to say it
+  // plainly: a pushed On, or the default, also undoes an Off the owner set on
+  // the device, and an Off in the daemon's environment beats every push.
+  it('says that On or the default also undoes an Off set on the device, and what beats every push', async () => {
+    mountOpen(sshAgent({ ice_host_ipv6: '' }))
+    await flushPromises()
+    const caption = captionOf('ice_host_ipv6')
+    expect(caption).toContain(
+      'On, or the built-in default, also undoes an Off set on the device itself (roomler config set): a device that opted in to remote config accepts both, as it accepts a push of remote execution',
+    )
+    expect(caption).toContain(
+      "An Off in the daemon's environment (ROOMLERD_ICE_HOST_IPV6=0) beats every push",
+    )
+  })
+})
+
+/** The caption under the select whose label names `key`, its spaces folded. */
+function captionOf(key: string): string {
+  const select = [...document.body.querySelectorAll('.v-select')].find((s) =>
+    s.textContent?.includes(`(${key})`),
+  )
+  return select?.nextElementSibling?.textContent?.replace(/\s+/g, ' ') ?? ''
+}

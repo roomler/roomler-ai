@@ -71,7 +71,7 @@ sequenceDiagram
   - never before the first connect, so a device that cannot reach its server asks it nothing;
   - a random 0–60 s delay spreads a fleet that reconnected at once;
   - after a failure that may pass, it waits a full hour, and reconnects meanwhile do not trigger another try.
-- **Saving** (`RemoteConfigServices::persist_agent_token`, `agents/roomlerd/src/remote_config.rs:843`). A compare-and-swap under the daemon's config lock, finding the enrollment by `(server_url, tenant_id)` wherever it now lives (scalar or `[[orgs]]`).
+- **Saving** (`RemoteConfigServices::persist_agent_token`, `agents/roomlerd/src/remote_config.rs:874`). A compare-and-swap under the daemon's config lock, finding the enrollment by `(server_url, tenant_id)` wherever it now lives (scalar or `[[orgs]]`).
   - A file holding a *different* token was re-enrolled meanwhile, and that token wins.
   - A file naming another device for the enrollment is refused, with nothing written.
   - A save that fails still puts the renewed token in use: the file's token stays valid, so nothing is lost.
@@ -355,7 +355,7 @@ A module that fails is logged, counted (`credential_rotation_hook_failed_total` 
 
 | The answer (`agents/roomlerd/src/credential_rotation.rs:701-814`) | The entry | The next look |
 |---|---|---|
-| 200 with a token above `from_gen` | the token saved, comparing generations and never bytes, since a renewal changes the bytes at the same generation (`persist_rotated_token`, `agents/roomlerd/src/remote_config.rs:976`); then `done`, and the slot takes it | — |
+| 200 with a token above `from_gen` | the token saved, comparing generations and never bytes, since a renewal changes the bytes at the same generation (`persist_rotated_token`, `agents/roomlerd/src/remote_config.rs:1007`); then `done`, and the slot takes it | — |
 | 401 | `refused` | — |
 | 404 to a first request | back to `pending`, the key dropped | after the renewal's interval, 12 h, as the renewal reads its own 404 (`agents/roomlerd/src/token_renewal.rs:57`) |
 | 429 or 400 to a first request | back to `pending`, the key dropped | after the retry period, 1 h (`agents/roomlerd/src/token_renewal.rs:60`) |
