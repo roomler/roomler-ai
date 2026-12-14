@@ -29,15 +29,23 @@
 //! What a loop reads past or drops it says at WARN the first time, then each
 //! of the first [`READ_PAST_SAID`] in a row with no good datagram between
 //! them at DEBUG, and the rest of such a run not at all: never a line per
-//! datagram at WARN.
+//! datagram at WARN. The first of a run that starts more than
+//! [`WARN_AGAIN_AFTER`] after the loop's last WARN goes out at WARN again.
 
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use util::Conn;
 
 /// The errors (or dropped datagrams) in a row with no good datagram between
 /// them that a loop says at DEBUG, each.
 pub(crate) const READ_PAST_SAID: u32 = 64;
+
+/// How long after a loop's last WARN the first of a new run goes out at WARN
+/// again. A loop lives as long as its socket, the loopback TURN host's server
+/// for days, and the daemon's default filter drops DEBUG: without it, every
+/// incident after a loop's first would go unseen.
+pub(crate) const WARN_AGAIN_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// What a loop says about one more error read past, or datagram dropped.
 #[derive(Debug, PartialEq, Eq)]
@@ -51,28 +59,47 @@ pub(crate) enum Saying {
 }
 
 /// How much a loop has said: the first at WARN, then [`READ_PAST_SAID`] of a
-/// run at DEBUG.
+/// run at DEBUG, and the first of a run at WARN again once the last WARN is
+/// more than [`WARN_AGAIN_AFTER`] old.
 #[derive(Debug, Default)]
 pub(crate) struct Said {
-    told: bool,
+    /// When the loop last said one at WARN; `None` before the first.
+    told: Option<Instant>,
     run: u32,
 }
 
 impl Said {
     /// One more in a row.
     pub(crate) fn one(&mut self) -> Saying {
+        self.one_with(Instant::now)
+    }
+
+    /// [`Said::one`], reading the clock `now` only at the first of a run, so a
+    /// run's later errors read none. The last WARN's age is checked when a run
+    /// starts, not when the run before it ended: checked at the end, a run
+    /// that ended within the hour of its WARN would leave the first incident
+    /// after the hour at DEBUG.
+    pub(crate) fn one_with(&mut self, now: impl FnOnce() -> Instant) -> Saying {
         self.run = self.run.saturating_add(1);
-        if !self.told {
-            self.told = true;
-            Saying::Warn
-        } else if self.run <= READ_PAST_SAID {
+        if self.run == 1 {
+            let now = now();
+            if self
+                .told
+                .is_none_or(|at| now.saturating_duration_since(at) > WARN_AGAIN_AFTER)
+            {
+                self.told = Some(now);
+                return Saying::Warn;
+            }
+        }
+        if self.run <= READ_PAST_SAID {
             Saying::Debug
         } else {
             Saying::Quiet
         }
     }
 
-    /// A good datagram came: a run is over.
+    /// A good datagram came: a run is over. No clock is read here, which
+    /// every datagram calls.
     pub(crate) fn reset(&mut self) {
         self.run = 0;
     }
@@ -168,12 +195,11 @@ pub(crate) fn is_os_udp_socket(conn: &(dyn Conn + Send + Sync)) -> bool {
 /// - `ConnectionRefused` (Linux and macOS report an ICMP so, on a connected
 ///   socket only), `Interrupted` and `WouldBlock`.
 ///
-/// The same set stands in two places this crate cannot depend on: the
-/// overlay's `recv_error_is_transient` in
-/// `crates/tunnel-core/src/overlay/udp_recv.rs` (#2214, #2222, #4965) and the
-/// ICE candidates' readers' in
-/// `crates/vendored/webrtc-ice/src/agent/agent_internal.rs` (#4946). Change
-/// the three together.
+/// The same set stands in two places this crate cannot depend on, each a
+/// `recv_error_is_transient` too: the overlay's receive loops', in
+/// `crates/tunnel-core/src/overlay/udp_recv.rs`, and the ICE candidates'
+/// readers', in `crates/vendored/webrtc-ice/src/agent/agent_internal.rs`.
+/// Change the three together.
 pub(crate) fn recv_error_is_transient(err: &util::Error) -> bool {
     let util::Error::Io(io_err) = err else {
         return false;

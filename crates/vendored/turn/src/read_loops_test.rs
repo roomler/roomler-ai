@@ -7,7 +7,8 @@
 //! Upstream's loops ended on the first receive error of any kind: the client
 //! then heard nothing more from its server, the server answered no one, and
 //! the allocation relayed nothing. The Windows cells draw the port-unreachable
-//! from a real socket on loopback, as #4964 measured it.
+//! from a real socket on loopback, as #4964 measured it, or send the server or
+//! an allocation a datagram too long for its buffer (WSAEMSGSIZE, 10040).
 //!
 //! Upstream's client loop also ended on the first datagram it could not
 //! handle, on every platform; its cell sends three such datagrams.
@@ -189,6 +190,13 @@ async fn answers(turn_addr: SocketAddr) -> Result<(), String> {
     }
 }
 
+/// A datagram longer than the 1,500 bytes the server's and an allocation's
+/// loops read into (`INBOUND_MTU`, `RTP_MTU`).
+#[cfg(windows)]
+fn too_long() -> Vec<u8> {
+    vec![0x5A; 2_000]
+}
+
 /// The precondition of the Windows cells, which fail to prove anything
 /// without it: Windows reports the port-unreachable that a datagram drew as
 /// WSAECONNRESET on the socket's next receive, and that receive consumes it.
@@ -206,6 +214,34 @@ async fn windows_reports_a_port_unreachable_on_the_next_receive() {
     assert_eq!(err.raw_os_error(), Some(10054), "{err}");
     assert!(
         timeout(SETTLE, s.recv_from(&mut buf)).await.is_err(),
+        "the receive that reported it consumed it"
+    );
+}
+
+/// The precondition of the two cells of a datagram too long: Windows reports
+/// a datagram longer than the buffer as WSAEMSGSIZE (10040), never as the
+/// bytes that fit, and that receive consumes it.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_reports_a_datagram_too_long_for_the_buffer() {
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let from = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let to = s.local_addr().unwrap();
+    from.send_to(&too_long(), to).await.unwrap();
+    from.send_to(b"next", to).await.unwrap();
+    let mut buf = [0u8; 1_500];
+    let err = timeout(WAIT, s.recv_from(&mut buf))
+        .await
+        .expect("the receive returns")
+        .expect_err("the receive reports the datagram too long");
+    assert_eq!(err.raw_os_error(), Some(10040), "{err}");
+    let (n, _) = timeout(WAIT, s.recv_from(&mut buf))
+        .await
+        .expect("the next datagram comes")
+        .unwrap();
+    assert_eq!(
+        &buf[..n],
+        b"next",
         "the receive that reported it consumed it"
     );
 }
@@ -251,6 +287,22 @@ async fn the_server_reads_on_past_a_port_unreachable() {
         .expect("the server answers after the port-unreachable");
 }
 
+/// The server's loop reads on past a datagram too long for its buffer
+/// (10040), from a stranger on loopback.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_server_reads_on_past_a_datagram_too_long() {
+    let (_server, turn_addr) = loopback_server().await;
+    answers(turn_addr)
+        .await
+        .expect("control: the server answers");
+    let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    stranger.send_to(&too_long(), turn_addr).await.unwrap();
+    answers(turn_addr)
+        .await
+        .expect("the server answers after a datagram too long");
+}
+
 /// An allocation's loop reads on past a port-unreachable that a datagram it
 /// relayed drew, to a peer port that had closed.
 #[cfg(windows)]
@@ -265,6 +317,22 @@ async fn an_allocation_reads_on_past_a_port_unreachable() {
     r.hears(b"after")
         .await
         .expect("the allocation relays after the port-unreachable");
+    r.client.close().await.unwrap();
+}
+
+/// An allocation's loop reads on past a datagram from its peer too long for
+/// its buffer (10040).
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_allocation_reads_on_past_a_datagram_too_long() {
+    let r = Relayed::new().await;
+    r.hears(b"before")
+        .await
+        .expect("control: the relay carries");
+    r.peer.send_to(&too_long(), r.relayed).await.unwrap();
+    r.hears(b"after")
+        .await
+        .expect("the allocation relays after a datagram too long");
     r.client.close().await.unwrap();
 }
 
@@ -411,6 +479,8 @@ fn the_set_read_past_is_the_siblings() {
         io::Error::from_raw_os_error(10054)
     )));
 
+    // Among them the kinds a widening would most likely add, and their raw
+    // Windows codes: WSAENETDOWN, WSAENETUNREACH and WSAEHOSTUNREACH.
     for kind in [
         io::ErrorKind::ConnectionAborted,
         io::ErrorKind::NotConnected,
@@ -418,8 +488,16 @@ fn the_set_read_past_is_the_siblings() {
         io::ErrorKind::BrokenPipe,
         io::ErrorKind::UnexpectedEof,
         io::ErrorKind::Other,
+        io::ErrorKind::HostUnreachable,
+        io::ErrorKind::NetworkUnreachable,
+        io::ErrorKind::NetworkDown,
+        io::ErrorKind::AddrNotAvailable,
     ] {
         assert!(!recv_error_is_transient(&io_err(kind.into())), "{kind:?}");
+    }
+    for code in [10050, 10051, 10065] {
+        let e = io::Error::from_raw_os_error(code);
+        assert!(!recv_error_is_transient(&io_err(e)), "{code}");
     }
     // What the TURNS/TCP adapter returns: never an io error.
     for err in [
@@ -490,4 +568,33 @@ fn a_loop_says_the_first_at_warn_and_64_of_a_run_at_debug() {
         assert_eq!(said.one(), Saying::Debug);
     }
     assert_eq!(said.one(), Saying::Quiet);
+}
+
+/// A loop says the first of a run at WARN again once its last WARN is more
+/// than an hour old, and never in the middle of a run. The clock is the
+/// cell's, so nothing waits.
+#[test]
+fn a_loop_warns_again_at_the_first_of_a_run_an_hour_after_its_last_warn() {
+    use crate::read_past::{Said, Saying, WARN_AGAIN_AFTER};
+
+    assert_eq!(WARN_AGAIN_AFTER, Duration::from_secs(60 * 60));
+    let t0 = std::time::Instant::now();
+    let mut said = Said::default();
+    assert_eq!(said.one_with(|| t0), Saying::Warn);
+    said.reset();
+    // A run that starts an hour after the WARN, no more: DEBUG.
+    assert_eq!(said.one_with(|| t0 + WARN_AGAIN_AFTER), Saying::Debug);
+    // The same run, past the hour: still DEBUG, with no clock read.
+    assert_eq!(
+        said.one_with(|| unreachable!("the clock is read at a run's first only")),
+        Saying::Debug
+    );
+    said.reset();
+    // A run that starts more than an hour after the WARN: WARN, and the hour
+    // runs from this one.
+    let t1 = t0 + WARN_AGAIN_AFTER + Duration::from_secs(1);
+    assert_eq!(said.one_with(|| t1), Saying::Warn);
+    assert_eq!(said.one_with(|| t1), Saying::Debug);
+    said.reset();
+    assert_eq!(said.one_with(|| t1 + WARN_AGAIN_AFTER), Saying::Debug);
 }
