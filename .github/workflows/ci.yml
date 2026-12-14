@@ -3794,6 +3794,13 @@ jobs:
       - name: The CLI's tests on Windows, every bind on loopback (#4550)
         if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
         run: bash scripts/test-binds-run.sh 'roomler_cli-*.exe' /usr/bin/timeout 300 cargo test -p roomler-cli --lib
+      # #4947 (review R8) — the IPv6 host reader's cells again, with their output: the reader
+      # cell prints how many addresses it compared with if-addrs, and says so where there was
+      # nothing to compare (a runner with no IPv6 address but link-local ones), which libtest
+      # keeps for a cell that passes unless the run has `--nocapture`. The build above; no bind.
+      - name: The Windows IPv6 host reader's comparison, printed (#4947)
+        if: ${{ !cancelled() && steps.binds-build.outcome == 'success' }}
+        run: cargo test -p roomler-ai-tunnel-core --features overlay-l3,overlay-netstack --lib -- transport::host_v6::tests::windows_ --nocapture
 
       # FR-6 wave 22 (#773): the job's LAST step. Only a master push
       # publishes, and an unchanged cache is not re-uploaded; see the action.

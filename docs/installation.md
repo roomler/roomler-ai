@@ -3857,6 +3857,12 @@ gone silent for the console user, because the root socket's `0700` directory
 refuses their `stat`; the root half's person socket is the evidence now
 (`crates/localapi/src/lib.rs:5967`).
 
+One machine key reaches the per-user half's sessions without its file:
+`ice_host_ipv6`, the IPv6 host switch. The per-user half builds its own sessions and
+tunnel peers, so it follows the switch the root half's status says it follows, which
+its footprint feed brings (#4591's road, #4947); its own file counts only while the root
+half says none ([whose switch a peer follows](remote-control.md#whose-switch-a-peer-follows)).
+
 On a **one-row Mac** (FR-43 P3a, above) there is no per-user half. What answers
 the console user's `roomler …` is the screen worker the root daemon starts for
 them, which holds no enrollment and runs on that person's own file, and since

@@ -70,10 +70,10 @@
 #     transition tunnel's address, Teredo (2001::/32) or 6to4 (2002::/16), and
 #     a server-reflexive candidate mapped to one, rank below every relay (type
 #     preference 0, local preference 1: `transition_tunnel_priority`,
-#     `is_ipv6_transition_tunnel`), where Chrome's network cost puts them;
-#     never at the carrier rank's 255, which marks the mesh. The escape hatch
-#     turns it off with the overlay's. Cells: `overlay_priority_tests` in
-#     agent_gather.rs.
+#     `is_ipv6_transition_tunnel`), where Chrome's network cost puts them on
+#     Windows (on Linux Chrome types a Miredo TUN Ethernet: an open question);
+#     never at the carrier rank's 255, which marks the mesh. The hatch turns it
+#     off with the overlay's. Cells: `overlay_priority_tests` in agent_gather.rs.
 #   - this Cargo.toml: the `tcp-turn-conn` path dependency below.
 
 [package]

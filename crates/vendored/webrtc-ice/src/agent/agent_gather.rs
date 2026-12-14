@@ -1203,22 +1203,22 @@ impl Agent {
     }
 }
 
-/// Roomler patch (#4947): an address of an IPv6 transition tunnel, Teredo
-/// (`2001::/32`) or 6to4 (`2002::/16`). Either carries IPv6 inside IPv4 through
-/// a relay the operator does not run. A host candidate on one, and a
-/// server-reflexive candidate mapped to one, rank below every relay
-/// ([`transition_tunnel_priority`]), which is where Chrome puts them. Chrome on
-/// Windows types a Teredo or 6to4 adapter unknown, network cost 50 (Ethernet 0,
-/// Wi-Fi 10: WebRTC `rtc_base/network.cc`), and Chrome's controlling ICE agent
-/// compares network cost before pair priority (`p2p/base/basic_ice_controller.cc`),
-/// so Chrome to Chrome takes any working Ethernet or Wi-Fi pair over the
-/// tunnel's, a relay's included. The viewer is Chrome and controls the session:
-/// ranked last, the tunnel's pairs come last in every such case, where the
-/// overlay's tier (type preference 90) put them above a relay. Not dropped:
-/// Chrome offers them, RFC 8421 orders a candidate on an interface known to be
-/// unreliable at the end of the checklist rather than leaving it out (§3, §5),
-/// and where only the tunnel works a session still connects, once the checks
-/// above it have failed.
+/// Roomler patch (#4947): an address of an IPv6 transition tunnel, Teredo (`2001::/32`) or 6to4
+/// (`2002::/16`). Either carries IPv6 inside IPv4 through a relay the operator does not run.
+/// A host candidate on one, and a server-reflexive candidate mapped to one, rank below every
+/// relay ([`transition_tunnel_priority`]), which is where Chrome on Windows puts them: it types
+/// a Teredo or 6to4 adapter unknown, network cost 50 (Ethernet 0, Wi-Fi 10: WebRTC
+/// `rtc_base/network.cc`), and Chrome's controlling ICE agent compares network cost before
+/// pair priority (`p2p/base/basic_ice_controller.cc`), so it takes any working Ethernet or
+/// Wi-Fi pair over the tunnel's, a relay's included. The viewer is Chrome and controls the
+/// session: ranked last, the tunnel's pairs come last in every such case, where the overlay's
+/// tier (type preference 90) put them above a relay. On Linux, Chrome types a Miredo `teredo`
+/// TUN Ethernet, as `SIOCETHTOOL` succeeds on a tun device (`network_interfaces_linux.cc:103-110`),
+/// and ranks it as an ordinary host: exact parity there needs libwebrtc's network cost, which
+/// this agent does not signal. Not dropped: Chrome offers them, RFC 8421 orders a candidate on
+/// an interface known to be unreliable at the end of the checklist rather than leaving it out
+/// (§3, §5), and where only the tunnel works a session still connects, once the checks above
+/// it have failed.
 pub(crate) fn is_ipv6_transition_tunnel(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(_) => false,
@@ -1298,7 +1298,7 @@ mod overlay_priority_tests {
     }
 
     /// #4947: a host on an IPv6 transition tunnel ranks below every relay, as
-    /// Chrome's network cost puts it (`is_ipv6_transition_tunnel`), and above
+    /// Chrome's network cost puts it on Windows (`is_ipv6_transition_tunnel`), and above
     /// the carrier rank's mesh candidates only, which keep the rank's own
     /// priority: the agent and roomlerd know a mesh candidate by that priority
     /// alone (`rides_the_mesh`, `CarrierRank::local_on_mesh`).
