@@ -59,7 +59,7 @@ stretches: an earlier run over a home connection took 88 seconds in all.
 Building instead takes roughly **six minutes** on a 16-core machine.
 :::
 
-Images are published at `ghcr.io/gjovanov/roomler-ai` for **linux/amd64 and
+Images are published at `ghcr.io/roomler/roomler-ai` for **linux/amd64 and
 linux/arm64** and are anonymously pullable; every other image in the file is
 published for both as well. The whole stack runs on both: an anonymous `pull`
 and `up -d` on a native arm64 machine and an x86 one, then a two-party call,

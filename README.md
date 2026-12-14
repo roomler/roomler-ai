@@ -66,7 +66,7 @@ Then open <http://localhost:8080>. Full walkthrough — TLS, reverse proxy, medi
 ports, backups — in **[`docs/self-hosting.md`](docs/self-hosting.md)**.
 
 Images are published at
-[`ghcr.io/gjovanov/roomler-ai`](https://github.com/users/gjovanov/packages/container/package/roomler-ai)
+[`ghcr.io/roomler/roomler-ai`](https://github.com/orgs/roomler/packages/container/package/roomler-ai)
 for **linux/amd64 and linux/arm64** — a Raspberry Pi, an Apple Silicon Mac or an
 ARM VPS pulls the same tag. To build from source instead — always supported, and
 never merely a fallback — swap the last two lines for `up -d --build`; that

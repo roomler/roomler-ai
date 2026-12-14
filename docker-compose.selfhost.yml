@@ -195,7 +195,7 @@ services:
     # image has an exact tag and no digest: `up -d --build` cannot tag a build with
     # one (`failed to solve: build tag cannot contain a digest`). A release moves
     # this default in a commit, so `git pull` then `pull` is the upgrade.
-    image: ${ROOMLER_IMAGE:-ghcr.io/gjovanov/roomler-ai:v0.4.197}
+    image: ${ROOMLER_IMAGE:-ghcr.io/roomler/roomler-ai:v0.4.247}
     build:
       context: .
       args:
