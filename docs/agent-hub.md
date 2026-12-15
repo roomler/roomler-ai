@@ -290,33 +290,52 @@ sends an answer to it.
 ## 6. Tiers and effort
 
 Every worker gets a tier (a model) and an effort when it is added. The defaults are
-`tier.complex: opus[1m]`, `tier.simple: sonnet`, `effort.default: max` and `effort.casual: xhigh`.
+`tier.complex: opus[1m]`, `tier.simple: opus[1m]`, `effort.default: high` and `effort.casual: medium`.
+
+**The operator's ruling of 2026-12-15:** every worker runs on Opus, never above xhigh: medium for
+casual work, high for advanced work, xhigh where max brain is needed. Fable serves only architecture
+and larger design reviews, never as a worker tier. `hub.mjs` enforces the cap whatever a stored
+config or an older worker record says:
+- `add`, `set` and the `hub-config` block store at most xhigh, and the block turns a Sonnet or Haiku
+  tier into `opus[1m]`.
+- `spawn` caps both, writes an event line when it does, and records the model and effort on the
+  generation.
+- `respawn` refuses a generation that started above the cap, because a respawn revives the effort it
+  started with. The hub rotates such a worker instead.
 
 | Work | Tier | Effort |
 |---|---|---|
-| **CLAUDE.md §3 scope**, at any size: remote desktop and control (capture, encode, input, consent, recording, the RC wire); the overlay, WireGuard, NAT traversal, relays, DERP, tunnels, roomler SSH; WebRTC conferencing, coturn included | complex | **max**. This is the floor, and nothing lowers it. |
-| fleet-critical outside §3: the updater, installers and their trust (MSI, signing), the daemon's lifecycle, server security, device identity, releases and deploys | complex | xhigh |
-| other code and judgement: server features, UI, flaky tests and CI, packaging bugs, removing code, merging finished work, restructuring docs, an FR spec outside the pillars | complex | high |
-| non-product or fully specified: promo, blog, attribution, test-only additions, renames, link and anchor fixes, gathering data with citations | simple | high |
-| casual: triage, labels, status sweeps, issue hygiene | simple | high |
+| **max brain: CLAUDE.md §3 scope**, at any size: remote desktop and control (capture, encode, input, consent, recording, the RC wire); the overlay, WireGuard, NAT traversal, relays, DERP, tunnels, roomler SSH; WebRTC conferencing, coturn included | complex | **xhigh**, the ceiling: nothing raises a worker above it |
+| **max brain: fleet-critical outside §3**: the updater, installers and their trust (MSI, signing), the daemon's lifecycle, server security, device identity, releases and deploys | complex | xhigh |
+| **advanced**: other code and judgement: server features, UI, flaky tests and CI, packaging bugs, removing code, merging finished work, restructuring docs, an FR spec outside the pillars, a field run from a written run sheet | complex | high |
+| **advanced**: non-product writing or test-only work: promo, blog, attribution, test-only additions | simple | high |
+| **casual**: triage, labels, status sweeps, issue hygiene, CI watching, renames, link and anchor fixes, gathering data with citations | simple | medium |
 
-Until 2026-11-04 most rows ran at max and the rest at xhigh. The 7-day window then ran fast with
-every worker on Opus at max, and the operator had the tiers set by each worker's need
-([FR-136](fr/FR-136-hub-process-hygiene.md), field log, 16:00). The hub judges by what a worker's
-code touches, not by its title: a "flaky tests" worker whose tests are consent and recording is §3.
-When unsure whether work is §3, it is.
+How the tiers got here:
 
-A worker below max that runs into a §3 surface asks `QUESTION for hub: re-tier`, and the hub sets
-`tier=complex effort=max` and rotates it. **A tier binds at `spawn` only**, for a new worker or at
+| Period | Tiers |
+|---|---|
+| Until 2026-11-04 | Most rows ran at max and the rest at xhigh. |
+| 2026-11-04 to 2026-12-15 | The 7-day window ran fast with every worker on Opus at max, and the operator had the tiers set by each worker's need ([FR-136](fr/FR-136-hub-process-hygiene.md), field log, 16:00). §3 kept a floor of max, and casual work ran on Sonnet. |
+| Since 2026-12-15 | The operator's ruling above. |
+
+The hub judges by what a worker's code touches, not by its title: a "flaky tests" worker whose tests
+are consent and recording is §3. When unsure whether work is §3, it is.
+
+A worker below xhigh that runs into a §3 surface asks `QUESTION for hub: re-tier`, and the hub sets
+`tier=complex effort=xhigh` and rotates it. **A tier binds at `spawn` only**, for a new worker or at
 `--rotate`: `respawn` revives the same session on the model and effort it started with. So a
 re-tiered worker takes its new tier at its next rotation, never in place.
 
-**Why the effort goes through `--settings`.** This repo's `.claude/settings.json:4` sets
-`CLAUDE_CODE_EFFORT_LEVEL=max` in the project env, and that env beats the `--effort` flag: a worker
-started with `--effort low` recorded `max` in its transcript. An env passed through `--settings`
-outranks the project file: a worker started with
-`--settings '{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}'` recorded `high`. So `spawn` passes the
-effort that way, and `status` reads the effort each turn actually used, which is what the `EFFORT`
+**Why the effort goes through `--settings`.** An env passed through `--settings` outranks every
+settings file and the `--effort` flag. A worker started with
+`--settings '{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}'` recorded `high`, while until 2026-12-15
+this repo's own project env pinned `CLAUDE_CODE_EFFORT_LEVEL=max`. That pin beat `--effort` (a
+worker started with `--effort low` recorded `max`), and it beat a subagent definition's `effort:`
+too: probed on 2026-12-15, an `effort: medium` subagent ran at max under the pin and at medium
+without it. The repo now sets a plain `"effortLevel": "xhigh"` in `.claude/settings.json`, with no
+env, so that an Agent-tool subagent's own `effort:` holds. `spawn` still passes the effort as
+`--settings` env. `status` reads the effort each turn actually used, which is what the `EFFORT`
 signal compares. `spawn` runs, in the worker's worktree:
 
 ```bash
@@ -571,7 +590,7 @@ until it breaks a run.
 | Rail | Why |
 |---|---|
 | **The hub merges and deploys a READY PR, and closes an FR once it is complete; workers never merge or close.** The operator keeps scope, priority, money and accounts, risk to a host they use, operator-only ACs, and the design choices a spec leaves open. | A ready PR that waits goes stale as master moves (§11, lesson 2). Ready means verified on the surface, because a worker's report is a claim until someone has looked. Complete means every criterion `[x]` with its evidence and the docs merged; a `[~]`, an open AC or an operator-only AC keeps the issue open. The rest are decisions about the product. |
-| **`Refs #n` only**, never `close`, `fix` or `resolve #n`, in a PR body or a commit | GitHub closes the issue the moment the PR merges. On 2026-09-25 "close #819" in a worker's PR body closed FR-22 with two criteria still open ([`.claude/agents/fr-worker.md:51-52`](../.claude/agents/fr-worker.md)). |
+| **`Refs #n` only**, never `close`, `fix` or `resolve #n`, in a PR body or a commit | GitHub closes the issue the moment the PR merges. On 2026-09-25 "close #819" in a worker's PR body closed FR-22 with two criteria still open ([`.claude/agents/fr-worker.md:52-53`](../.claude/agents/fr-worker.md)). |
 | **The only commit the hub pushes to master is an FR claim**: the spec and its ledger row in one commit, made back to back with the issue, and only while no release-bump PR is open | Only master arbitrates a number ([`fr/README.md`](fr/README.md)). Only the hub claims, one claim at a time, so its workers never race each other for N. |
 | **Public text names no hostnames, local paths, session ids or account names** | The repo is public. A name edited out later stays in the edit history. The hub issue lives in the private docs repo for this reason. |
 | **Every brief has a live-systems line** | "Prove it in the field" left open once became live network manipulation on the dev box. |
