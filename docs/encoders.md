@@ -803,7 +803,7 @@ proved `copy_readback`; with it, every form proved, as the service's own run had
 A QSV cell's GPU input is a frame pool derived from the capture's own D3D11 device
 (`QsvGpuInput::open`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:334`). A capture rebuild
 (a lock edge, a desktop switch, `ACCESS_LOST`) makes a new device, and the encoder reopens on it
-(`follow_capture_device`, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:2861`), which blocks for
+(`follow_capture_device`, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:2920`), which blocks for
 0.6-0.9 s on Iris Xe. R5 gives the encoder a device of its own
 ([FR-135 §6.3](fr/FR-135-one-rc-media-pipeline.md#63-zero-copy-on-each-os-and-backend),
 [FR-167 §3.1](fr/FR-167-rc-media-pipeline-finished.md#31-the-phases-fr-135-did-not-build)). The capture writes on its device A, the encoder reads on a device B made by A's adapter
