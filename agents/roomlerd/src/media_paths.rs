@@ -555,6 +555,29 @@ pub fn resolve_guarded(
     out
 }
 
+/// FR-135 R8 (#5003, review M1) — why a session its paths put on
+/// `encode_stage` cannot stand on it, from what its FFmpeg data-channel pump
+/// set up, in this order: no capture stage (a Mac, GPU frames, or a capture
+/// the stage cannot take); `bg_rebuild` or `bg_rebuild_constrained` off
+/// (`bg_rebuild` is both), since the stage never rebuilds inline; no R7 sink.
+/// `None`: it stands. The words are `refused`'s `path:why` after the path.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn encode_stage_refusal(
+    capture_stage: bool,
+    bg_rebuild: bool,
+    dc_sink: bool,
+) -> Option<&'static str> {
+    if !capture_stage {
+        Some("no_capture_stage")
+    } else if !bg_rebuild {
+        Some("requires:bg_rebuild")
+    } else if !dc_sink {
+        Some("requires:dc_sink")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1186,5 +1209,26 @@ mod tests {
             }
             check(&[], &legacy);
         }
+    }
+
+    /// FR-135 R8 (#5003, review M1) — the refusals in their order, each with
+    /// its word, and none when the session stands on all three.
+    #[test]
+    fn encode_stage_is_refused_in_order_with_its_reason() {
+        assert_eq!(encode_stage_refusal(true, true, true), None);
+        assert_eq!(
+            encode_stage_refusal(false, false, false),
+            Some("no_capture_stage"),
+            "no capture stage comes first"
+        );
+        assert_eq!(
+            encode_stage_refusal(true, false, false),
+            Some("requires:bg_rebuild"),
+            "then a `bg_rebuild` knob off, ahead of the sink"
+        );
+        assert_eq!(
+            encode_stage_refusal(true, true, false),
+            Some("requires:dc_sink")
+        );
     }
 }

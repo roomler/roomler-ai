@@ -7730,15 +7730,15 @@ async fn media_pump_ffmpeg_dc(
     // the loop below and says why, once. ⚠️ `bg_rebuild=0` and
     // `bg_rebuild_constrained=0` refuse it: the stage never rebuilds inline.
     if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {
-        let refused = match (&stage, &dc_sink) {
-            (None, _) => Some("encode_stage:no_capture_stage"),
-            _ if !bg_rebuild || !bg_rebuild_constrained => Some("encode_stage:requires:bg_rebuild"),
-            (_, None) => Some("encode_stage:requires:dc_sink"),
-            _ => None,
-        };
-        if let Some(why) = refused {
-            info!(%session_id, codec_label, why, "FR-135 R8: encode_stage refused — the FFmpeg DC pump's own loop runs");
-        } else if let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take()) {
+        // Review M1: one call decides, says why at INFO and tells the plan
+        // (`encode_stage:<why>` in `refused`, out of `new`); a refused session's
+        // heartbeat has no `encode_stage`, and the loop below runs it. The two
+        // `take()`s run only when it stands, so both are `Some` there.
+        let bg_rebuild_both = bg_rebuild && bg_rebuild_constrained;
+        let stands = (stage.is_some(), bg_rebuild_both, dc_sink.is_some());
+        if !encode_stage::refused(session_id, codec_label, stands)
+            && let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take())
+        {
             let high_refresh = plan_knobs.high_refresh;
             let capture_backend = capturer.backend();
             let sink_facts = sink.facts().clone();

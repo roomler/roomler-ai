@@ -58,6 +58,9 @@ use super::TargetResolution;
 /// cadence, and the longest a key-frame ask or a viewer's report waits when no
 /// event wakes the task.
 pub(crate) const SHELL_TICK: Duration = Duration::from_millis(50);
+/// Review m1 — the words a viewer's plan reads when the stage's thread ended
+/// with no `Exited` (it unwound).
+pub(crate) const STAGE_UNWOUND: &str = "the encode stage's thread ended without a word";
 
 /// What a codec adds to the shell (#5003 Q-C). Every method runs on the
 /// shell's task between two events: sync, never awaiting, never blocking.
@@ -1101,6 +1104,29 @@ impl Drop for FanOutTask {
     }
 }
 
+/// FR-135 R8 (#5003, review M1) — whether a session its paths put on
+/// `encode_stage` stays on the FFmpeg data-channel pump's own loop. The one
+/// point that decides it also says so, once at INFO and in the session's
+/// `rc:media-plan` (`encode_stage` out of `new`, `encode_stage:<why>` into
+/// `refused`), so the viewer and a field read see the arm the session runs;
+/// a pair reads the heartbeat's own `encode_stage` (`scripts/rc-pair.cjs`).
+/// `stands`: the capture stage, both `bg_rebuild` knobs, R7's sink.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn refused(
+    session_id: ObjectId,
+    codec_label: &'static str,
+    stands: (bool, bool, bool),
+) -> bool {
+    let (capture_stage, bg_rebuild, dc_sink) = stands;
+    let Some(why) = crate::media_paths::encode_stage_refusal(capture_stage, bg_rebuild, dc_sink)
+    else {
+        return false;
+    };
+    info!(%session_id, codec_label, why, "FR-135 R8: encode_stage refused — the FFmpeg DC pump's own loop runs");
+    crate::media_plan::path_refused(session_id, crate::media_paths::MediaPath::EncodeStage, why);
+    true
+}
+
 /// What the old pump did as it ended on a stopped capture, for the caller to
 /// run once [`run`] has returned and the stage's thread is told to stop. Every
 /// other end, `run` has already said in full (its line, `rc:media-plan`).
@@ -1146,11 +1172,16 @@ pub(crate) async fn run<H: ShellHooks>(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The stage reads a plan from its first pass on.
     st.publish(&hooks);
+    // Review m1: the stage's last word is `Exited`, sent blocking. A channel
+    // that closes without it is a stage thread that unwound (a panic in the
+    // pass or in FFI under it): a fault the viewer is told, never a stop.
+    let mut unwound = false;
     let why = 'run: loop {
         tokio::select! {
             ev = events.recv() => {
                 let Some(ev) = ev else {
-                    break 'run ExitWhy::Stopped;
+                    unwound = true;
+                    break 'run ExitWhy::EncoderFault(STAGE_UNWOUND.to_string());
                 };
                 if let Some(why) = st.on_event(ev, &mut hooks) {
                     break 'run why;
@@ -1169,6 +1200,10 @@ pub(crate) async fn run<H: ShellHooks>(
     };
     let (session_id, codec_label) = (st.session_id, st.codec_label);
     match &why {
+        ExitWhy::EncoderFault(e) if unwound => {
+            tracing::error!(%session_id, codec_label, error = %e, "FR-135 R8: the encode stage's thread ended without a word — ending the session's media");
+            crate::media_plan::encoder_fault(session_id, e);
+        }
         ExitWhy::EncoderFault(e) => {
             warn!(%session_id, codec_label, error = %e, "FR-135 R8: the encoder failed past its rebuilds — ending the session's media");
             crate::media_plan::encoder_fault(session_id, e);

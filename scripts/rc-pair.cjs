@@ -41,7 +41,8 @@
 //   one build      every line's agent version (the batch's `agent_version`) is one; two builds is no pair
 //   one window     the window given; nothing outside it is read
 //   the arms       the path off ("before") and on ("after"), each session's arm from the daemon's own log: a field the
-//                  heartbeat carries (`capture_wait`, `capture_stage`), or the per-session line
+//                  heartbeat carries (`capture_wait`, `capture_stage`; R8's `encode_stage`, which the old loop's heartbeat
+//                  lacks, so a heartbeat without it is off: a session refused at its start reads off), or the per-session line
 //                  "FR-135 media paths: rc_media_legacy and rc_media_canary decided this session" (a canary entry not
 //                  refused = on; a legacy entry, listed or implied = off; no line = the build's default, off for every
 //                  path not yet flipped)
@@ -142,7 +143,8 @@ const METRICS = {
 };
 
 /**
- * The phases. `arm.field`: the heartbeat's own boolean says the arm. `arm.paths`: the per-session paths line does.
+ * The phases. `arm.field`: the heartbeat's own boolean says the arm, and `arm.absent` the arm of a heartbeat without it
+ * (R8: the old loop logs no `encode_stage`). `arm.paths`: the per-session paths line does.
  * `external`: what the phase's pair also needs that no log line carries; printed with every result, so a pair is
  * never read as complete without it.
  */
@@ -213,7 +215,9 @@ const PHASES = {
   R8: {
     title: 'R8, EncodeStage, one loop (part 1 built off: the FFmpeg loop)',
     switch: 'encode_stage',
-    arm: { paths: true },
+    // #5003 review M1: the heartbeat says which loop ran. The paths line says what the keys asked, and a session
+    // refused at its start (no capture stage, `bg_rebuild=0`, no sink) runs the old loop under a canary entry.
+    arm: { field: 'encode_stage', absent: 'off' },
     lines: [HB_FFMPEG, HB_VP9],
     metrics: ['encode_ms', 'fps_moving', 'freezes'],
     external: ["VP9's rebuild stall at a dims change on a VP9-only Linux host", "N16's summary on an FFmpeg pair"],
@@ -470,6 +474,7 @@ function fold(lines, phase, host, win) {
     if (spec.arm && spec.arm.field) {
       const b = bool(l.f[spec.arm.field]);
       if (b !== null) setArm(s, b ? 'on' : 'off', `heartbeat ${spec.arm.field}`);
+      else if (spec.arm.absent) setArm(s, spec.arm.absent, `heartbeat without ${spec.arm.field}`);
     }
     s.hb.push(l);
   }
@@ -683,7 +688,9 @@ function readPair(lines, args) {
 // ---------------------------------------------------------------- the hours (the delete gate's traffic)
 
 /** The wire names this harness can read an arm for: a heartbeat field, or the per-session paths line. */
-const FIELD_ARMS = ['capture_wait', 'capture_stage'];
+const FIELD_ARMS = ['capture_wait', 'capture_stage', 'encode_stage'];
+// A field arm whose old path logs no such field, so a heartbeat without it is off (R8's old loop).
+const ABSENT_OFF = ['encode_stage'];
 
 /**
  * The moving hours of a window, by session (FR-167 D21: the delete gate's traffic is 20 moving hours on the new path
@@ -696,7 +703,7 @@ function readHours(lines, args) {
   const sw = args.switch || null;
   const spec = {
     switch: sw,
-    arm: sw ? (FIELD_ARMS.includes(sw) ? { field: sw } : { paths: true }) : null,
+    arm: sw ? (FIELD_ARMS.includes(sw) ? { field: sw, absent: ABSENT_OFF.includes(sw) ? 'off' : undefined } : { paths: true }) : null,
     lines: [HB_FFMPEG, HB_VP9],
   };
   const { sessions, dropped, versions } = fold(lines, spec, args.host, args.window);
@@ -938,6 +945,15 @@ function selfTest() {
   const r7 = readPair(fixture({ paths: true, pathSwitch: 'dc_sink' }), { phase: 'R7', host: HOST, window: win });
   ok(r7.sequence === 'off on off on' && r7.alternating && r7.pair === false && r7.problems.length === 1 && /D27/.test(r7.problems[0]), "R7: its rounds read, and the verdict is never a pair: R7's pair is FR-167 D27's");
   ok(['send_wait_ms', 'viewer_age_ms'].every((k) => /^meaning changed/.test(r7.metrics.find((m) => m.metric === k).verdict)), 'R7: send_wait and the viewer age change meaning between the arms, so no change is read on them');
+  // R8 (#5003 review M1): every session's paths line names the canary, and the last one was refused at its start and
+  // ran the old loop: its heartbeats carry no `encode_stage`, so it reads off, whatever its paths line asked.
+  const r8rows = fixture({ paths: true, pathSwitch: 'encode_stage', arms: ['off', 'on', 'off', 'on', 'on'] });
+  for (const l of r8rows) {
+    if (l.msg.startsWith(PATHS_LINE)) l.f.canary = '["encode_stage"]';
+    if (l.msg.startsWith(HB_FFMPEG) && ['1', '3'].some((k) => l.session === `69f00000000000000000000${k}`)) l.f.encode_stage = true;
+  }
+  const r8 = readPair(r8rows, { phase: 'R8', host: HOST, window: win });
+  ok(r8.sequence === 'off on off on off' && r8.rounds[4].sessions[0].armFrom === 'heartbeat without encode_stage', `R8: the arm is the heartbeat's encode_stage, and a refused session reads off under its canary (read ${r8.sequence})`);
   ok(r7.metrics.find((m) => m.metric === 'fps_moving').verdict === 'better, outside spread', "R7: a metric whose meaning holds still reads its change");
   const narrow = readPair(fixture({}), { phase: 'R4b', host: HOST, window: { from: t0 + 6 * 60_000, to: t0 + 60 * 60_000 } });
   ok(narrow.rounds.length === 3 && narrow.dropped.outside > 0, 'lines outside the window are not read');
@@ -989,6 +1005,8 @@ function selfTest() {
     for (const k of ['frames_captured, frames_encoded', 'frames_empty', 'avg_capture_ms, avg_scale_ms, avg_encode_ms', 'avg_readback_ms', 'send_wait_avg_ms', 'frames_keepalive = ?', 'window_ms = ?', 'viewer_freezes = ?', 'capture_wait = pace_capture', 'capture_stage = stage.is_some()', 'viewer_age_ms = ?'])
       ok(peer.includes(k), `peer.rs's heartbeat still carries \`${k}\``);
     ok(paths.includes(`"${PATHS_LINE}"`), 'media_paths.rs still logs the per-session paths line');
+    const stageHb = src('agents/roomlerd/src/peer/encode_stage_ffmpeg.rs');
+    ok(stageHb.includes('encode_stage = true,') && stageHb.includes(`"${HB_FFMPEG} (≈2s window)"`) && !peer.includes('encode_stage = true,'), "R8's arm: only the encode stage's heartbeat carries `encode_stage`, the old loop's none");
     for (const k of ['legacy = ?names(&self.legacy)', 'canary = ?names(&self.canary)', 'refused = ?self.refused_wire()', 'implied = ?names(&self.implied)'])
       ok(paths.includes(k), `the paths line still carries \`${k}\``);
     for (const p of Object.values(PHASES)) {
