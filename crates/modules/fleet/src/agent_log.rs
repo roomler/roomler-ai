@@ -636,6 +636,55 @@ mod tests {
         );
     }
 
+    /// FR-167 R12 part 3 (N15) — the scroll bench's record, the exact shape
+    /// `ui/src/composables/rcScrollBench.ts` (`buildSsimUpload`) posts: a
+    /// browser line whose fields are free-form, scores and frame numbers only.
+    #[test]
+    fn browser_ssim_scroll_record_parses() {
+        let raw = r#"{
+            "tenant_id": "69f0000000000000000000a1",
+            "source": "browser",
+            "session_id": "69f0000000000000000000b2",
+            "lines": [{
+                "ts": {"$date": {"$numberLong": "1760364000000"}},
+                "level": "INFO",
+                "target": "rc.ssim",
+                "msg": "N15 n=2 unread=1 ssim mean=0.970 p5=0.900 worst=0.700 speed=8 path=webcodecs 1920x1080",
+                "fields": {
+                    "v": 1,
+                    "paths": ["webcodecs"],
+                    "n": 2,
+                    "unread": 1,
+                    "ssim_mean": 0.97,
+                    "ssim_p5": 0.9,
+                    "ssim_worst": 0.7,
+                    "speed": 8,
+                    "reads": [[1, 0.99, 0.95], [2, 0.95, 0.7]],
+                    "agent_id": "69f0000000000000000000c3",
+                    "width": 1920,
+                    "height": 1080,
+                    "codec": "h265"
+                }
+            }]
+        }"#;
+        let payload: BrowserLogBatchPayload =
+            serde_json::from_str(raw).expect("the scroll bench's record must parse");
+        let tid = ObjectId::parse_str(&payload.tenant_id).expect("tenant hex");
+        let batch =
+            build_batch(tid, None, Some(ObjectId::new()), payload.inner).expect("build_batch");
+        let line = &batch.lines[0];
+        assert_eq!(line.target, "rc.ssim");
+        assert_eq!(line.level, LogLevel::Info);
+        assert_eq!(line.fields.get_f64("ssim_p5"), Ok(0.9));
+        let reads = line.fields.get_array("reads").expect("reads array");
+        assert_eq!(reads.len(), 2);
+        assert_eq!(
+            reads[0].as_array().map(Vec::len),
+            Some(3),
+            "a read is [frame, mean, p5]"
+        );
+    }
+
     /// #4189 — a listed batch as the device logs dialog reads it
     /// (`ui/src/components/admin/AgentLogsDialog.vue`): each line's `ts` is an
     /// RFC 3339 string, never bson's `{"$date": …}`. With the object the

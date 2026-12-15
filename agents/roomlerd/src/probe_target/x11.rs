@@ -18,8 +18,15 @@
 //! - **The pointer.** `MotionNotify` on the window, read through
 //!   [`super::repaint_for`]. The wait between events is a `poll` on the
 //!   connection, so a move paints as soon as it arrives.
+//! - **The cursor (N5).** Each cell has its own core cursor, made from
+//!   [`super::cell_cursor`]'s pixels ([`cell_cursor_x`]) and set as the
+//!   window's cursor on the move that reaches the cell. The capture reads it
+//!   through XFixes (`capture::x11_cursor`) and the cursor channel sends it.
 
-use super::{HEIGHT, WIDTH, close_after, placement_line, render, repaint_for, window_rect};
+use super::{
+    CELLS, CURSOR_HOT, CURSOR_W, HEIGHT, WIDTH, cell_cursor, close_after, placement_line, render,
+    repaint_for, window_rect,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,8 +35,9 @@ use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
-    ImageFormat, ImageOrder, StackMode, VisualClass, Window, WindowClass,
+    ChangeGCAux, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
+    CreateWindowAux, Cursor, EventMask, Gcontext, ImageFormat, ImageOrder, Rectangle, StackMode,
+    VisualClass, Window, WindowClass,
 };
 
 /// Restack above this often, as the Windows window re-asserts topmost.
@@ -82,6 +90,83 @@ struct Target {
     rect: (i32, i32, u32, u32),
     /// The capture monitor's size.
     mon: (u32, u32),
+    /// N5 — the cells' cursors, cell 1 first.
+    cursors: Vec<Cursor>,
+}
+
+/// Each row's runs of pixels a predicate holds for, as one-pixel-high
+/// rectangles, from BGRA pixels `side` wide.
+fn runs(bgra: &[u8], side: u32, on: impl Fn(&[u8]) -> bool) -> Vec<Rectangle> {
+    let mut out = Vec::new();
+    for y in 0..side {
+        let mut x = 0;
+        while x < side {
+            let at = |x: u32| &bgra[((y * side + x) * 4) as usize..][..4];
+            if !on(at(x)) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < side && on(at(x)) {
+                x += 1;
+            }
+            out.push(Rectangle {
+                x: start as i16,
+                y: y as i16,
+                width: (x - start) as u16,
+                height: 1,
+            });
+        }
+    }
+    out
+}
+
+/// N5 — `cell`'s cursor as a core X cursor, from [`cell_cursor`]'s pixels:
+/// two depth-1 pixmaps filled with rectangles, so no bitmap's bit or byte
+/// order is involved. A set source bit is the foreground, black, a clear one
+/// the background, white; the mask holds the opaque pixels.
+fn cell_cursor_x<C: Connection>(conn: &C, root: Window, cell: u16) -> Result<Cursor> {
+    let px = cell_cursor(cell);
+    let side = CURSOR_W as u16;
+    let whole = Rectangle {
+        x: 0,
+        y: 0,
+        width: side,
+        height: side,
+    };
+    let (source, mask, gc) = (
+        conn.generate_id()?,
+        conn.generate_id()?,
+        conn.generate_id()?,
+    );
+    conn.create_pixmap(1, source, root, side, side)?;
+    conn.create_pixmap(1, mask, root, side, side)?;
+    conn.create_gc(gc, source, &CreateGCAux::new().foreground(0))?;
+    conn.poly_fill_rectangle(source, gc, &[whole])?;
+    conn.poly_fill_rectangle(mask, gc, &[whole])?;
+    conn.change_gc(gc, &ChangeGCAux::new().foreground(1))?;
+    let black =
+        |p: &[u8]| p[3] >= 0x80 && u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) < 0x180;
+    conn.poly_fill_rectangle(source, gc, &runs(&px, CURSOR_W, black))?;
+    conn.poly_fill_rectangle(mask, gc, &runs(&px, CURSOR_W, |p| p[3] >= 0x80))?;
+    let cursor = conn.generate_id()?;
+    conn.create_cursor(
+        cursor,
+        source,
+        mask,
+        0,
+        0,
+        0,
+        0xFFFF,
+        0xFFFF,
+        0xFFFF,
+        CURSOR_HOT.0 as u16,
+        CURSOR_HOT.1 as u16,
+    )?;
+    conn.free_gc(gc)?;
+    conn.free_pixmap(source)?;
+    conn.free_pixmap(mask)?;
+    Ok(cursor)
 }
 
 impl Target {
@@ -164,6 +249,10 @@ impl Target {
         )?;
         let gc = conn.generate_id()?;
         conn.create_gc(gc, win, &CreateGCAux::new())?;
+        let cursors = (1..=CELLS)
+            .map(|cell| cell_cursor_x(conn, screen.root, cell))
+            .collect::<Result<Vec<_>>>()
+            .context("making the cells' cursors")?;
         conn.map_window(win)?;
         conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
         conn.flush()?;
@@ -173,6 +262,7 @@ impl Target {
             depth,
             rect,
             mon: (mon_w, mon_h),
+            cursors,
         })
     }
 
@@ -205,6 +295,9 @@ impl Target {
         let served = self.serve_until(conn, fd, deadline, stop);
         let _ = conn.destroy_window(self.win);
         let _ = conn.free_gc(self.gc);
+        for cursor in &self.cursors {
+            let _ = conn.free_cursor(*cursor);
+        }
         let _ = conn.flush();
         served
     }
@@ -227,6 +320,12 @@ impl Target {
                             repaint_for(painted, i32::from(e.event_x), i32::from(e.event_y))
                         {
                             painted = Some(cell);
+                            if let Some(cursor) = self.cursors.get(usize::from(cell) - 1) {
+                                conn.change_window_attributes(
+                                    self.win,
+                                    &ChangeWindowAttributesAux::new().cursor(*cursor),
+                                )?;
+                            }
                             self.paint(conn, painted)?;
                         }
                     }
@@ -284,6 +383,7 @@ pub(super) fn run(seconds: u64) -> Result<()> {
         "{}",
         placement_line(target.rect, target.mon, "X11 capture monitor", seconds)
     );
+    println!("probe-target: each cell shows its own cursor (N5)");
     let fd = conn.stream().as_raw_fd();
     target.serve(&conn, fd, deadline, &AtomicBool::new(false))
 }
@@ -291,7 +391,39 @@ pub(super) fn run(seconds: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe_target::cell_centre;
+    use crate::probe_target::{cell_centre, cursor_cell};
+    use x11rb::protocol::xfixes::ConnectionExt as _;
+
+    /// N5 — the rectangles a cursor is built from cover exactly the pixels
+    /// they are for, so the core cursor is the contract's image.
+    #[test]
+    fn a_cells_cursor_is_built_from_its_own_pixels() {
+        for cell in 1..=CELLS {
+            let px = cell_cursor(cell);
+            let mut drawn = vec![false; (CURSOR_W * CURSOR_W) as usize];
+            let black = |p: &[u8]| p[0] == 0;
+            for r in runs(&px, CURSOR_W, black) {
+                assert_eq!(r.height, 1);
+                for x in r.x..r.x + r.width as i16 {
+                    let i = (r.y as u32 * CURSOR_W + x as u32) as usize;
+                    assert!(!drawn[i], "cell {cell}: a pixel drawn twice");
+                    drawn[i] = true;
+                }
+            }
+            for (i, p) in px.chunks_exact(4).enumerate() {
+                assert_eq!(drawn[i], black(p), "cell {cell}: pixel {i}");
+            }
+            let opaque: u32 = runs(&px, CURSOR_W, |p| p[3] >= 0x80)
+                .iter()
+                .map(|r| u32::from(r.width))
+                .sum();
+            assert_eq!(
+                opaque,
+                CURSOR_W * CURSOR_W,
+                "cell {cell}: every pixel opaque"
+            );
+        }
+    }
 
     #[test]
     fn the_window_goes_on_the_monitor_the_capture_reads() {
@@ -409,6 +541,33 @@ mod tests {
             c2.flush().expect("flush");
         };
 
+        // N5 — the cursor XFixes reports, through the capture's own reader
+        // (`x11_cursor::shape_of`), as the cursor channel would send it.
+        c2.xfixes_query_version(5, 0)
+            .expect("XFixes")
+            .reply()
+            .expect("XFixes' version");
+        let shown = || -> Option<u16> {
+            let r = c2.xfixes_get_cursor_image().ok()?.reply().ok()?;
+            let shape = crate::capture::x11_cursor::shape_of(
+                (u32::from(r.width), u32::from(r.height)),
+                (i32::from(r.xhot), i32::from(r.yhot)),
+                &r.cursor_image,
+                None,
+            )?;
+            cursor_cell(&shape.info.bgra, shape.info.width, shape.info.height)
+        };
+        let shows = |want: u16| -> bool {
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until {
+                if shown() == Some(want) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        };
+
         for cell in [7u16, 12, 1, 16] {
             let (cx, cy) = cell_centre(mon_w, mon_h, cell).expect("centre");
             warp(cx, cy);
@@ -416,6 +575,11 @@ mod tests {
                 reads(Some(cell)),
                 "a move onto cell {cell} never painted it: the corner reads {:?}",
                 read()
+            );
+            assert!(
+                shows(cell),
+                "a move onto cell {cell} never showed its cursor: XFixes reads {:?}",
+                shown()
             );
         }
         // Onto the marker area: no cell, so the number shown stays.
@@ -430,6 +594,86 @@ mod tests {
             .expect("the window served without an error");
         println!(
             "x11-real: probe-target painted cells 7, 12, 1 and 16 where the capture reads them"
+        );
+        println!(
+            "x11-real: probe-target showed the cursors of cells 7, 12, 1 and 16 as the capture reads them"
+        );
+    }
+
+    /// #5015's review, m2 — against a REAL X server: the refusal asks the
+    /// server itself, as the capture does. Xvfb runs; the same Xvfb with an
+    /// `XWAYLAND0` RandR monitor (how an Xwayland before 23.1 is known,
+    /// `capture::xwayland_probe_tests`) is refused whatever the environment
+    /// says, and a display only TCP reaches is refused without a connect.
+    /// ⚠️ It adds that monitor to the SHARED Xvfb, so run it with
+    /// `--test-threads=1` as CI does (#5017's review, n5): beside the cell
+    /// test or `capture::xwayland_probe_tests` it races their monitor read.
+    #[test]
+    fn x11_real_an_xwayland_server_is_refused_before_anything_opens() {
+        use crate::probe_target::{NO_LOCAL_X_REFUSAL, XWAYLAND_REFUSAL, linux_session_refusal};
+        use x11rb::protocol::randr::MonitorInfo;
+        use x11rb::wrapper::ConnectionExt as _;
+        if std::env::var("ROOMLERD_TEST_X11").as_deref() != Ok("1") {
+            eprintln!("ROOMLERD_TEST_X11 unset — skipping (the Xvfb lane sets it)");
+            return;
+        }
+        let display = std::env::var("DISPLAY").expect("ROOMLERD_TEST_X11=1 but DISPLAY is unset");
+        let probe = crate::capture::x_server_xwayland;
+        assert_eq!(
+            linux_session_refusal(None, None, Some(&display), probe),
+            None,
+            "Xvfb on {display} was refused: every X11 host would be"
+        );
+        let (conn, screen) = x11rb::connect(Some(&display)).expect("the lane's X server");
+        let root = conn.setup().roots[screen].root;
+        conn.randr_query_version(1, 5).unwrap().reply().unwrap();
+        let name = conn
+            .intern_atom(false, b"XWAYLAND0")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let monitor = MonitorInfo {
+            name,
+            primary: false,
+            automatic: false,
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+            width_in_millimeters: 10,
+            height_in_millimeters: 10,
+            outputs: Vec::new(),
+        };
+        conn.randr_set_monitor(root, monitor).unwrap();
+        conn.sync().unwrap();
+        // A bare DISPLAY (ssh with DISPLAY=:0), and a session that says X11.
+        let bare = linux_session_refusal(None, None, Some(&display), probe);
+        let x11 = linux_session_refusal(Some("x11"), None, Some(&display), probe);
+        conn.randr_delete_monitor(root, name).unwrap();
+        conn.sync().unwrap();
+        assert_eq!(
+            bare,
+            Some(XWAYLAND_REFUSAL),
+            "a bare DISPLAY on Xwayland ran"
+        );
+        assert_eq!(
+            x11,
+            Some(XWAYLAND_REFUSAL),
+            "an X11-typed shell on Xwayland ran"
+        );
+        assert_eq!(
+            linux_session_refusal(None, None, Some(&display), probe),
+            None,
+            "and once the monitor is gone, the server is plain X again"
+        );
+        // `ssh -X`'s display: a host name, so TCP only, never connected to.
+        assert_eq!(
+            linux_session_refusal(None, None, Some("localhost:10.0"), probe),
+            Some(NO_LOCAL_X_REFUSAL)
+        );
+        println!(
+            "x11-real: probe-target refuses an Xwayland server behind a bare DISPLAY and runs on Xvfb"
         );
     }
 }

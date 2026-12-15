@@ -74,6 +74,7 @@ import {
   type ChunkFramingState,
 } from './rc-chunk-framing'
 import { createBenchSampler } from './rc-bench-sampler'
+import { createScrollSampler, type ScrollSampler } from './rc-scroll-sampler'
 import { startViewerHzBursts } from './rc-viewer-hz'
 import { createDecoderColorSpace, frameColorSpace, rcDecoderConfig } from './rc-decoder-config'
 import { createDecodeRecovery } from './rc-decode-recovery'
@@ -100,6 +101,10 @@ type InitCanvasMessage = {
    *  Set only when the knob is on AND the agent advertised `bench`; sticks
    *  across the idempotent visible-canvas re-init, like `ctxMode`. */
   bench?: boolean
+  /** FR-167 R12 part 3 (N15) — scroll mode: read the scroll page off a
+   *  painted frame twice a second. Only `true` makes the sampler; a later
+   *  init that omits it (the visible-canvas re-init) keeps it. */
+  scroll?: boolean
   /** FR-130 P2 — tell the decoder the colour space the agent converted with
    *  (set S, BT.601 limited; `rc-decoder-config.ts`). Resolved per session by
    *  the composable (`sessionColorSpace`, off under the kill switch
@@ -216,6 +221,8 @@ const workerScope = self as unknown as {
 
 /** FR-16 L4 — reads the bench probe off painted frames, only while armed. */
 const bench = createBenchSampler({ post: (m) => workerScope.postMessage(m), now: epochNowMs })
+/** FR-167 R12 part 3 (N15) — the scroll read; null unless scroll mode. */
+let scroll: ScrollSampler | null = null
 
 /** FR-130 P2 — the session's decoder colour space, and its one fallback: a
  *  browser that refuses it gets the config without it (one console line on
@@ -587,6 +594,7 @@ workerScope.onmessage = (e) => {
     if (msg.sharpen !== undefined) sharpenMode = normalizeSharpenMode(msg.sharpen)
     if (msg.sharpness !== undefined) sharpness = normalizeSharpness(msg.sharpness)
     if (typeof msg.bench === 'boolean') bench.setEnabled(msg.bench)
+    if (msg.scroll === true) scroll ??= createScrollSampler({ post: (m) => workerScope.postMessage(m) })
     ctx = canvas.getContext('2d', ctxOptionsFor(ctxMode))
     if (typeof msg.codec === 'string' && msg.codec.length > 0) {
       activeCodec = msg.codec
@@ -955,6 +963,7 @@ function initDecoder() {
       // FR-16 L4 — a clone for the probe read, taken before paint closes
       // `render`; null unless a bench probe is outstanding.
       const benchClone = bench.take(render)
+      const scrollClone = scroll?.take(render, performance.now()) ?? null
       const paintT0 = performance.now()
       const drew = paintFrame(render, renderW, renderH)
       const paintT1 = performance.now()
@@ -967,6 +976,7 @@ function initDecoder() {
       // #3566 — the page times the probe from its own clock, so the paint
       // stamp goes back on it.
       if (benchClone) bench.settle(benchClone, toPageEpochMs(epochNowMs(), pageSkewMs))
+      if (scrollClone) scroll?.settle(scrollClone)
       // FR-135 R1 — this paint ends an outage, if one is open.
       const recovered = decodeRecovery.onOutput(performance.now())
       if (recovered) {

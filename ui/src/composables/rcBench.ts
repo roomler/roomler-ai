@@ -71,15 +71,20 @@ export type BenchPath = 'video' | 'webcodecs' | 'hevc' | 'vp9-444'
  *  - `target`: `roomlerd probe-target` paints it, a window on the host whose
  *    marker changes when a real pointer move reaches one of its cells. Any
  *    build; Windows, macOS and X11 hosts (N17). The probe is a pointer move,
- *    so the round trip also counts injection and the host's compositor. */
-export type BenchMode = 'probe' | 'target'
+ *    so the round trip also counts injection and the host's compositor.
+ *  - `scroll`: FR-167 R12 part 3 (N15). The host shows
+ *    `scripts/rc-bench/scroll.html`; no probe and no input is sent, and the
+ *    decode worker (or the `<video>` reader) scores the text twice a second
+ *    (`rcScrollBench.ts`). Any build, like `target`. */
+export type BenchMode = 'probe' | 'target' | 'scroll'
 
-/** `roomler-rc-bench`: `1` → `probe`, `target` → `target`, anything else off.
+/** `roomler-rc-bench`: `1` → `probe`, `target` → `target`, `scroll` →
+ *  `scroll`, anything else off.
  *  Read once per session, like every other `roomler-rc-*` knob. */
 export function storedBenchMode(): BenchMode | null {
   try {
     const v = globalThis.localStorage?.getItem(BENCH_STORAGE_KEY)
-    return v === '1' ? 'probe' : v === 'target' ? 'target' : null
+    return v === '1' ? 'probe' : v === 'target' ? 'target' : v === 'scroll' ? 'scroll' : null
   } catch {
     return null
   }
@@ -92,8 +97,9 @@ export function storedBench(): boolean {
 
 /** The mode a session runs. `probe` only when the agent advertised `bench`:
  *  a probe sent to anything else is noise on the input channel and a number
- *  nobody can read. `target` whenever asked: the window answers it, not the
- *  agent, and the operator who set the knob started the window. */
+ *  nobody can read. `target` and `scroll` whenever asked: the window or the
+ *  page answers them, not the agent, and the operator who set the knob
+ *  started it. */
 export function benchSessionMode(
   mode: BenchMode | null,
   videoCaps: readonly string[] | null | undefined,
@@ -131,6 +137,38 @@ export function probeTargetPointer(monW: number, monH: number, cell: number): { 
   const c = probeTargetCellCentre(monW, monH, cell)
   if (!c) return null
   return { x: c.x / (monW - 1), y: c.y / (monH - 1) }
+}
+
+/** FR-167 R12 part 3 (N5) — `probe_target::cell_cursor`: the cursor
+ *  `roomlerd probe-target` shows while the pointer is in a cell, `side` px
+ *  square, a `grid × grid` of blocks carrying `word(cell)` (the cell and its
+ *  CRC-4) most significant bit first, row by row; black is 1, white 0. Its
+ *  Rust side reads this line (`the_viewers_mirror_carries_this_geometry`). */
+export const PROBE_CURSOR = { side: 32, grid: 4 } as const
+
+/** The cell a `cursor:shape` image carries (BGRA, top-down, `w × h`), read
+ *  at each block's centre, or null for any other cursor: not square, a block
+ *  neither clearly black nor clearly white or not opaque, or a CRC that does
+ *  not match. Any square whose side is a multiple of the grid reads, so a
+ *  cursor an OS drew larger still does. Mirrors `probe_target::cursor_cell`. */
+export function probeCursorCell(bgra: ArrayLike<number>, w: number, h: number): number | null {
+  const g = PROBE_CURSOR.grid
+  if (!Number.isInteger(w) || w !== h || w < g || w % g !== 0 || bgra.length < w * h * 4) return null
+  const block = w / g
+  let word = 0
+  for (let by = 0; by < g; by++) {
+    for (let bx = 0; bx < g; bx++) {
+      const x = bx * block + Math.floor(block / 2)
+      const y = by * block + Math.floor(block / 2)
+      const i = (y * w + x) * 4
+      if ((bgra[i + 3] ?? 0) < 0xc0) return null
+      const luma = Math.floor((299 * (bgra[i + 2] ?? 0) + 587 * (bgra[i + 1] ?? 0) + 114 * (bgra[i] ?? 0)) / 1000)
+      if (luma > 63 && luma < 193) return null
+      word = (word << 1) | (luma <= 63 ? 1 : 0)
+    }
+  }
+  const cell = word >> 4
+  return cell >= 1 && cell <= PROBE_TARGET.cells && benchMarker.word(cell) === word ? cell : null
 }
 
 export interface BenchStats {
@@ -180,6 +218,11 @@ export interface BenchBatch {
   rtts: number[]
   lost: number
   paths: BenchPath[]
+  /** FR-167 R12 part 3 (N5), target mode: each move sent → the host's
+   *  cursor message showing its cell's cursor. Absent until a cursor answered
+   *  in this run: a host whose cursor channel sends no shape (a Mac draws the
+   *  pointer into its frames) counts nothing, not every move lost. */
+  cursor?: { rtts: number[]; lost: number }
 }
 
 export interface BenchProber {
@@ -190,7 +233,13 @@ export interface BenchProber {
    *  the round trip, or null for a probe this prober did not send, sent
    *  already answered, or expired. */
   onPainted(seq: number, paintedAt: number, path: BenchPath): number | null
+  /** N5 — a cursor message showing cell `seq`'s cursor arrived at
+   *  `arrivedAt` (the page's epoch ms). Returns the round trip, or null for a
+   *  move this prober did not send, already answered, or expired. */
+  onCursor(seq: number, arrivedAt: number): number | null
   stats(): BenchStats
+  /** N5 — the cursor's round trips so far; null until one answered. */
+  cursorStats(): BenchStats | null
   running(): boolean
 }
 
@@ -208,6 +257,14 @@ export function createBenchProber(deps: BenchProberDeps): BenchProber {
   let batchLost = 0
   let batchPaths = new Set<BenchPath>()
   const all: number[] = []
+  // N5 — the same moves, timed to the cursor message instead of the paint.
+  // Lost ones count only once a cursor answered in this run.
+  const cursorSent = new Map<number, number>()
+  let cursorSeen = false
+  let cursorLost = 0
+  let cursorBatch: number[] = []
+  let cursorBatchLost = 0
+  const cursorAll: number[] = []
 
   function expire(nowMs: number) {
     for (const [s, at] of sent) {
@@ -217,14 +274,27 @@ export function createBenchProber(deps: BenchProberDeps): BenchProber {
         batchLost++
       }
     }
+    for (const [s, at] of cursorSent) {
+      if (nowMs - at > BENCH_PROBE_TTL_MS) {
+        cursorSent.delete(s)
+        if (cursorSeen) {
+          cursorLost++
+          cursorBatchLost++
+        }
+      }
+    }
   }
 
   function flush(final: boolean) {
-    if (batch.length === 0 && batchLost === 0) return
-    deps.flush?.({ rtts: batch, lost: batchLost, paths: [...batchPaths] }, final)
+    if (batch.length === 0 && batchLost === 0 && cursorBatch.length === 0 && cursorBatchLost === 0) return
+    const out: BenchBatch = { rtts: batch, lost: batchLost, paths: [...batchPaths] }
+    if (cursorSeen) out.cursor = { rtts: cursorBatch, lost: cursorBatchLost }
+    deps.flush?.(out, final)
     batch = []
     batchLost = 0
     batchPaths = new Set()
+    cursorBatch = []
+    cursorBatchLost = 0
   }
 
   function tick() {
@@ -238,6 +308,7 @@ export function createBenchProber(deps: BenchProberDeps): BenchProber {
     seq = (seq % maxSeq) + 1
     if (deps.send({ t: 'probe', seq })) {
       sent.set(seq, nowMs)
+      cursorSent.set(seq, nowMs)
       deps.arm(seq)
     }
     schedule()
@@ -257,6 +328,7 @@ export function createBenchProber(deps: BenchProberDeps): BenchProber {
       // What is still in flight never had its full TTL: dropped, not lost.
       expire(now())
       sent.clear()
+      cursorSent.clear()
       flush(true)
     },
     onPainted(s, paintedAt, path) {
@@ -271,8 +343,22 @@ export function createBenchProber(deps: BenchProberDeps): BenchProber {
       if (batch.length >= BENCH_UPLOAD_EVERY) flush(false)
       return rtt
     },
+    onCursor(s, arrivedAt) {
+      const at = cursorSent.get(s)
+      if (at === undefined) return null
+      const rtt = arrivedAt - at
+      if (!Number.isFinite(rtt) || rtt < 0) return null
+      cursorSent.delete(s)
+      cursorSeen = true
+      cursorAll.push(rtt)
+      cursorBatch.push(rtt)
+      return rtt
+    },
     stats() {
       return benchStats(all, lost)
+    },
+    cursorStats() {
+      return cursorSeen ? benchStats(cursorAll, cursorLost) : null
     },
     running() {
       return timer !== null
@@ -430,6 +516,14 @@ export interface RcL4RecordFields {
   carrier?: string
   render?: string
   decoder_hw?: boolean
+  /** FR-167 R12 part 3 (N5) — move sent → cursor message received, in
+   *  target mode once a cursor answered (`BenchBatch.cursor`); absent means
+   *  not counted, never zero. */
+  cursor_n?: number
+  cursor_lost?: number
+  cursor_p50_ms?: number | null
+  cursor_p95_ms?: number | null
+  cursor_rtt_ms?: number[]
 }
 
 export interface RcL4UploadBody {
@@ -453,9 +547,10 @@ const hexOrNull = (v: string | null | undefined) => (v && OBJECT_ID_HEX.test(v) 
 const RECORD_NAME = /^[a-z0-9][a-z0-9_.-]{0,31}$/
 const tenth = (v: number | null) => (v === null ? null : Math.round(v * 10) / 10)
 
-export function formatBenchLine(s: BenchStats, paths: readonly BenchPath[]): string {
+export function formatBenchLine(s: BenchStats, paths: readonly BenchPath[], cursor?: BenchStats | null): string {
   const ms = (v: number | null) => (v === null ? '—' : `${v.toFixed(1)}ms`)
-  return `L4 n=${s.n} lost=${s.lost} p50=${ms(s.p50)} p95=${ms(s.p95)} max=${ms(s.max)} path=${paths.join('+') || '—'}`
+  const line = `L4 n=${s.n} lost=${s.lost} p50=${ms(s.p50)} p95=${ms(s.p95)} max=${ms(s.max)} path=${paths.join('+') || '—'}`
+  return cursor ? `${line} cursor n=${cursor.n} lost=${cursor.lost} p50=${ms(cursor.p50)} p95=${ms(cursor.p95)}` : line
 }
 
 /** One batch → one `rc.l4` line. Pure; null without a tenant to file it
@@ -479,6 +574,15 @@ export function buildL4Upload(
     max_ms: tenth(s.max),
     rtt_ms: batch.rtts.map((v) => Math.round(v * 10) / 10),
     agent_id: hexOrNull(ctx.agentId),
+  }
+  // N5 — the cursor's path, only where a cursor answered in the run.
+  const c = batch.cursor ? benchStats(batch.cursor.rtts, batch.cursor.lost) : null
+  if (c && batch.cursor) {
+    fields.cursor_n = c.n
+    fields.cursor_lost = c.lost
+    fields.cursor_p50_ms = tenth(c.p50)
+    fields.cursor_p95_ms = tenth(c.p95)
+    fields.cursor_rtt_ms = batch.cursor.rtts.map((v) => Math.round(v * 10) / 10)
   }
   const agentOrg = hexOrNull(ctx.agentOrgId)
   if (agentOrg && agentOrg !== tenantId) fields.agent_org_id = agentOrg
@@ -517,7 +621,7 @@ export function buildL4Upload(
         ts: { $date: { $numberLong: String(Math.round(nowMs)) } },
         level: 'INFO',
         target: RC_L4_LOG_TARGET,
-        msg: formatBenchLine(s, batch.paths),
+        msg: formatBenchLine(s, batch.paths, c),
         fields,
       },
     ],
