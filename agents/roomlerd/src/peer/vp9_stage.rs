@@ -39,8 +39,7 @@ use super::TargetResolution;
 use super::encode_stage::{ShellHooks, ShellParts, ShellState};
 use crate::capture::ScreenCapture;
 use crate::encode::controller::{OpenerGrace, RateLaw, SessionController, Stepped};
-use crate::encode::plan::{Plan, PlanCell, PlanKnobs, StageFields};
-use crate::encode::policy::{self, RungReason};
+use crate::encode::plan::{Plan, PlanCell, PlanKnobs};
 use crate::encode::stage::{
     DcSinkPort, DropWhy, EVENT_DEPTH, EncodeStage, Encoded, FrameSource, Parts, StageWindow, Taken,
     WINDOW_EVERY,
@@ -100,6 +99,9 @@ pub(super) struct Session {
     pub pump_started: Instant,
     /// R4a's switch, for the heartbeat's `capture_wait`.
     pub pace_capture: bool,
+    /// FR-93 P6c — a capture stopped at the screen ends the session, as the
+    /// old pump's capture error did (`encode_stage::after_exit`).
+    pub rc_sessions: crate::rc_sessions::RcSessionRegistry,
 }
 
 /// R4b's stage for this session's capture, which `encode_stage` stands on.
@@ -501,17 +503,6 @@ impl ShellHooks for Vp9Hooks {
     }
 }
 
-/// The plan the stage reads from its first pass: the shell's own read of the
-/// session ([`ShellState::session_facts`], the dims plan), produced before the
-/// stage starts, so its first pass never reads a placeholder.
-fn first_plan(st: &mut ShellState, hooks: &Vp9Hooks) -> Plan {
-    let mut dims = st.dims_inputs(hooks.refined());
-    dims.soft_cap = hooks.soft_cap(dims.soft_cap);
-    let user_pick = matches!(policy::plan_dims(&dims).reason, RungReason::UserPick);
-    let facts = st.session_facts(hooks, user_pick);
-    st.controller.produce(&facts, dims, false, Instant::now())
-}
-
 /// The session on the stage, until the stage ends. `media_pump_vp9_444_dc`
 /// returns when this does.
 pub(super) async fn run(s: Session) {
@@ -544,6 +535,7 @@ pub(super) async fn run(s: Session) {
         relay_idr_thrift,
         pump_started,
         pace_capture,
+        rc_sessions,
     } = s;
     let pipeline = Arc::new(pipeline);
     // rc.166 — the send queue at the old pump's depths.
@@ -613,9 +605,10 @@ pub(super) async fn run(s: Session) {
         None,
     );
     controller.grace = OpenerGrace::spent();
-    // P5 — the followers, fanned out on a task of their own (I6).
+    // P5 — the followers, fanned out on a task of their own (I6), aborted
+    // when the session ends (`FanOutTask`'s drop).
     let (fan_out, fan_task) = crate::media_share::FanOutSink::start(Arc::clone(&pipeline));
-    tokio::spawn(fan_task);
+    let fan_task = super::encode_stage::FanOutTask(tokio::spawn(fan_task));
     let tele = Arc::new(VpxTelemetry::default());
     let overlay = Arc::new(AtomicBool::new(lock_state_rx.borrow().holds()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -646,17 +639,10 @@ pub(super) async fn run(s: Session) {
         dc_unopen_drops: 0,
         seen: Seen::default(),
     };
-    // A placeholder the first plan replaces before the stage starts.
-    let cell = Arc::new(PlanCell::new(Plan {
-        bitrate_bps: 0,
-        dims: (0, 0),
-        fps: target_fps,
-        queue_budget_bytes: usize::MAX,
-        queue_hard_budget_bytes: usize::MAX,
-        queue_lag_bound_ms: 0,
-        stage: StageFields::neutral(),
-        epoch: 0,
-    }));
+    // A placeholder the first plan replaces before the stage starts (`prime`).
+    let cell = Arc::new(PlanCell::new(Plan::placeholder()));
+    // `after_exit`'s, past the shell's end.
+    let (exit_dc, exit_pipeline) = (Arc::clone(&control_dc), Arc::clone(&pipeline));
     let mut st = ShellState::new(ShellParts {
         session_id,
         codec_label: CODEC_LABEL,
@@ -695,8 +681,9 @@ pub(super) async fn run(s: Session) {
         stop: Arc::clone(&stop),
         cell_444: chroma_444,
     });
-    let first = first_plan(&mut st, &hooks);
-    cell.publish(&first);
+    // The stage's first pass reads the controller's first plan, never the
+    // placeholder (`ShellState::prime`).
+    st.prime(&hooks);
     let (events_tx, events_rx) = tokio::sync::mpsc::channel(EVENT_DEPTH);
     let started = EncodeStage::spawn(Parts {
         session: session_id.to_hex()[18..].to_string(),
@@ -740,7 +727,12 @@ pub(super) async fn run(s: Session) {
     );
     // The stage leaves at its next pass once the shell sets its stop flag,
     // however the shell ends; its thread is not joined here.
-    let _ = super::encode_stage::run(st, hooks, events_rx).await;
+    let why = super::encode_stage::run(st, hooks, events_rx).await;
+    drop(fan_task);
+    // FR-93 P6c — a capture stopped at the screen ends the session, as the old
+    // pump's capture error did; a capture the stage could not reopen tells the
+    // viewers why (the old pump reopened its own, without end).
+    super::encode_stage::after_exit(&why, session_id, &exit_dc, &exit_pipeline, &rc_sessions).await;
 }
 
 #[cfg(test)]

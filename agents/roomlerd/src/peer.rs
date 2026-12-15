@@ -4289,6 +4289,7 @@ async fn media_pump_vp9_444_dc(
                 relay_idr_thrift: crate::encode::relay_idr_thrift_enabled(),
                 pump_started,
                 pace_capture,
+                rc_sessions,
             })
             .await;
             return;
