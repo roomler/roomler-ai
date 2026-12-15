@@ -54,7 +54,7 @@ pub(crate) use cross::{Knobs as GpuCrossKnobs, run as run_gpu_cross};
 /// FR-167 R5 — the `gpu-shared` phase: the child that proves a cell's GPU input
 /// on device B of the two-device hand-off, run once per process when a session
 /// first asks for it, and the proof the gate reads at every open there.
-mod shared;
+pub(crate) mod shared;
 pub use shared::smoke as gpu_shared_smoke;
 // Read only by the gate at a GPU-input open on device B (`gpu_input::plan`).
 #[cfg(all(

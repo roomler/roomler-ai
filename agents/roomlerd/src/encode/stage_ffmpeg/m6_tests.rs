@@ -90,6 +90,9 @@ fn recording(high_refresh: bool) -> (FfmpegOpener, Arc<Mutex<Vec<Asked>>>) {
 ///
 /// Red: `FfmpegOpener::open` reads the chroma inverted (`chroma444` matched
 /// against `Yuv420`): a 4:4:4 session would open 4:2:0.
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): the two opens asked `chroma444` false, then true.
 #[test]
 fn the_cascade_gets_the_plans_open_its_chroma_and_the_sessions_scope() {
     let (mut opener, asked) = recording(true);
@@ -105,7 +108,9 @@ fn the_cascade_gets_the_plans_open_its_chroma_and_the_sessions_scope() {
             (1280, 720, 60, 4_000_000, -2, true, true, None, true),
             (1280, 720, 60, 4_000_000, -2, false, true, None, true),
         ],
-        "a failed open prefers nothing next time either"
+        "(w, h, fps, bps, cq_bias, chroma444, constrained, preferred, in the \
+         high_refresh scope): the plan's open as it is, 4:4:4 asked as true, and \
+         a failed open prefers nothing next time either"
     );
     assert!(
         !crate::encode::ffmpeg::high_refresh::current(),
@@ -130,6 +135,9 @@ fn the_cascade_gets_the_plans_open_its_chroma_and_the_sessions_scope() {
 ///
 /// Red: `let _recording = trail.recording();` removed from
 /// `FfmpegOpener::open` (the trail comes back empty).
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): the trail came back `[]`.
 #[test]
 fn a_failed_open_is_a_fault_with_every_candidate_it_tried() {
     let mut opener = FfmpegOpener::new(

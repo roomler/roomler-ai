@@ -84,7 +84,8 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | R17 PR 3 | The SYSTEM arm's frames land on NVENC's adapter | #4851 | agent 0.4.246 | `cross_adapter`, with `zero_copy` on | off |
 | R13 PR 1 | One codec rank over the device's cells, and one `decodes()` | #4901 | viewer, promoted 2026-12-09 | `roomler-rc-rank-legacy=1` brings the old rank back | on |
 | R12 PR 1 (FR-167) | The rate above 25 M on the session's own ladder, VideoToolbox's low delay, and the plan's `new` (§12) | #5001 | the agent release after its merge | `high_refresh`, which stands on `capture_wait`, `capture_stage` and R7's `dc_sink` | off |
-| R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§13) | #5000 | the next agent release | `zero_copy_shared`, not built until PR 2: nothing asks for the proof yet | off |
+| R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§13) | #5000 | the next agent release | `zero_copy_shared`: the first session with it on asks for the proof (PR 2) | off |
+| R5 PR 2 (FR-167) | A session's frames cross to device B on the capture thread, copied into B's own pool (D29), where the proof covers every proven cell of the panel's vendor (§13) | #5010 | the agent release after its merge | `zero_copy_shared`; its canary is `rc_media_canary=capture_wait,zero_copy_shared` | off |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -129,11 +130,12 @@ default. Two keys of the device's config move a session between the two, as list
 | `copy_readback` | R17 | the COPY-queue readback on the SYSTEM arm | off | D3D11's `CopyResource` and `Map` |
 | `cross_adapter` | R17 | the route across adapters | off | GPU frames on the panel's adapter, which NVENC refuses, so the CPU path |
 | `high_refresh` | R12, first PR (FR-167) | the session's ladder above 25 M; VideoToolbox's low delay | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink` (§12) | today's ladder, topping at 25 M, and VideoToolbox's open as before |
+| `zero_copy_shared` | R5 (FR-167) | on the SYSTEM arm's DXGI-direct capture, a session's frames go out on device B, copied into B's own pool on the capture thread (§13) | off; its canary is `capture_wait,zero_copy_shared`, so such a session waits in the capture | one device: the capture's, which the encoder follows at every rebuild |
 | `encode_stage` | R8, first part (FR-167) | the FFmpeg data-channel session's frame path on a stage thread, its rate law on the session controller (§14) | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and a session with no capture stage or with a `bg_rebuild` knob at `0` keeps the old loop (§14) | `media_pump_ffmpeg_dc`'s own loop |
 
-The enum names five more (`zero_copy_shared`, `sctp_rto`, `cell_table`, `rtp_sink`,
-`recording_door`, `media_paths.rs:37-76`): FR-167's phases. A canary entry for one of them is
-refused as `not_built`.
+The enum names four more (`sctp_rto`, `cell_table`, `rtp_sink`, `recording_door`,
+`media_paths.rs:37-76`): FR-167's phases. A canary entry for one of them is refused as
+`not_built`.
 
 **How a device gets them.**
 
@@ -590,10 +592,90 @@ a push may turn on:
 
 A verdict file that outlives the process is left for later.
 
-**PR 2, the hand-off** (not built): the trigger at a session's open in the DXGI arm, the two
-devices, the per-frame counters S13 asked for, and `zero_copy_shared`'s bit in `THIS_BUILD`. Its
-pair is FR-167 §9's R5 row: about 15,500 calls per 30 s and a 0.6-0.9 s reopen at a lock edge,
-against at most 2,000 calls, encode p90 within ±0.5 ms and no reopen.
+**PR 2, the hand-off** (#5010, built and off). The SYSTEM worker's DXGI-direct arm, for a session
+whose `zero_copy_shared` is on. `dc_open` (`capture/pace.rs`) reads the path once into
+`Open.zero_copy_shared`, and the worker makes the session's home from it (`home_for`,
+`system_context/zero_copy_shared.rs`). With the path off it makes none, and no existing test
+changes behaviour. Its anchors by line are in
+[encoders.md](encoders.md#the-sessions-form-pr-2-fr-167-d29), which reads at master.
+
+- **The claim**, once, at the session's first open, held for its life (`Home::at_open` and
+  `claim`, `system_context/zero_copy_shared.rs`). The session takes device B only
+  where the proof covers every proven GPU-input cell of the panel adapter's vendor, and at least
+  one. Otherwise it keeps one device, and the claim's info line names why: `zero_copy_off`,
+  `cross_adapter`, `no_cell`, `running` (the first session, whose open started the child),
+  `failed` or `not_proven:<cell>`
+  ([encoders.md](encoders.md#the-sessions-form-pr-2-fr-167-d29)).
+- **The exclusion runs both ways** (#5010). Whichever of R5 and R17's route claims a session first
+  holds it for its life: R5 refuses a session the route took (`cross_adapter`), and the route
+  refuses one R5 holds (`zero_copy_shared`, read through `holds` at each of its opens). A held
+  frame's branch order is one pure function, `route`: a shared claim wins, so a claimed session's
+  misses and falls go to the CPU, never across.
+- **The form: a copy into B's own pool, on the capture thread** (FR-167 D29). FR-135 §6.3 drew the
+  encoder taking the slot on B. That would put a keyed-mutex wait into every consumer's frame path
+  and hold the slot across convert and encode, which FR-70 M3 and D28 forbid. D29 amends that row
+  of §6.3's diagram.
+
+```mermaid
+sequenceDiagram
+  participant A as Capture thread, device A
+  participant S as Slot n, keyed mutex
+  participant B as Capture thread, device B
+  participant E as Encode, device B
+  A->>A: AcquireNextFrame, a real wait that holds only A's lock
+  A->>S: AcquireSync(slot's key, 20 ms), copy the frame in, ReleaseSync(1), Flush A
+  B->>S: AcquireSync(1, 0 ms), at once or a miss
+  alt B has the slot
+    B->>B: copy slot n into a texture of B's own pool, ReleaseSync(0), Flush B
+    B->>E: an ordinary pooled frame on B
+    E->>E: convert and encode on B, with no keyed mutex
+  else a miss
+    B->>E: this frame on the CPU, counted as sync_timeouts
+    Note over A,E: three misses running, or B, its pool or the slots not made: CPU frames for 60 s, then a retry that makes the slots again
+  end
+```
+
+- **B never waits** (`B_SYNC_MS`, `capture/gpu_shared.rs`). Measured on
+  WARP in #5010's CI: an `AcquireSync` that waits holds the device's lock, and B is the encoder's
+  device. B's acquire comes right after A's release and flush on the same thread, and on WARP it
+  took 200 of 200 frames at 0 ms.
+- **A claimed session never hands out a frame of A's own pool**, which the encoder on B would
+  follow to A, not even with GPU frames turned off at a later open (those go out on the CPU). A
+  new A makes the slots again, and so do a fall and A's timeout on a slot; a new LUID, or a
+  removed B, rebuilds B make before break (a ladder entry, `device_b:rebuilt`), and the encoder
+  follows it once.
+- **The capture waits for real.** With the proof answered, the session is not held to the poll
+  for GPU frames (`shares`, `capture/pace.rs`).
+- **The child proves what runs.** Its `handoff:<cell>` step hands each frame over through the same
+  `SharedSlots::hand_over` (`capture/gpu_shared.rs`), so the proof's key
+  covers the B-side copy.
+
+**The counters**: one INFO line every 30 s while claimed, beside the worker's `calls` line
+(`window_line`, `system_context/zero_copy_shared.rs`):
+
+| Field | What |
+|---|---|
+| `form` | `shared` while frames go out on B, `cpu` after a fall |
+| `frames`, `cpu_frames` | the window's frames on B, and on the CPU |
+| `handoff_p50_us`, `handoff_p90_us` | the whole hand-off on the capture thread |
+| `a_us_p50` | A's acquire, copy, release and flush |
+| `b_us_p50`, `b_us_p99`, `b_us_max` | B's acquire, copy, release and flush: a lock tail on B shows here |
+| `sync_timeouts`, `abandoned`, `sync_failed` | the misses, by the keyed mutex's answer |
+| `falls`, `b_rebuilds`, `slots_made` | the falls to the CPU, B rebuilt, the slots made again |
+
+**The flip's shape** is `rc_media_canary=capture_wait,zero_copy_shared` on an Intel canary, which
+#5006's pushable canary flips per device after agent 0.4.249. Its pair is FR-167 §9's R5 row:
+about 15,500 calls per 30 s and a 0.6-0.9 s reopen at a lock edge, against at most 2,000 calls,
+encode p90 within ±0.5 ms and no reopen. The session form's frame p50 and p90 are read against one
+device on the same host, with the bar of §6.3's +0.3-0.5 ms plus B's copy (`b_us_p50`). Where
+Intel reads worse with the copy, R5 stays on one device there, by cell.
+
+The pair's run sheet reads the pace's `shares=` beside the claim's info line. **`shares=true`
+beside a claim refusal is a session on the CPU form**: its capture waits and keeps one device, so
+every frame is read back. It is neither side of the pair. The pace asks whether the process's
+proof answered every cell it was asked, and the claim asks about this panel's vendor's cells,
+so the two can disagree (an NVIDIA output on a hybrid laptop after an Intel session, a cell
+adopted after the proof). One predicate for both is #5014.
 
 > ⚠️ **S13 is not measured on Intel.** Smart App Control on the Intel iGPU host refuses any
 > unsigned program, read again on 2026-12-15 (FR-135 §13), so no bench runs there. R5's canary on
@@ -633,7 +715,7 @@ flowchart LR
 | The sink's own `Full` | R7's park | the same park, on I1 (`wake_when_ready`, registered once at the thread's start) |
 | The followers | `fan_out` and `followers_congested` under the pipeline's mutex, every pass | `FanOutSink` (`media_share.rs`): the stage `try_send`s each unit to a task that fans out under the lock, and reads the congestion as an atomic the task keeps. A unit lost to a full queue desyncs the followers, who wait for a key frame (I6) |
 | A rebuild-bound rate move | a background swap, or inline when `bg_rebuild=0` | always a replacement off the thread (`spawn_build`), adopted at a frame boundary (make-before-break, FR-70 M2) |
-| Log lines from the pass | written in the pass | none: the controller writes each from the event that carries its facts (FR-167 D28) |
+| Log lines from the pass | written in the pass | none: the controller writes each from the event that carries its facts (FR-167 D28). The AIMD's move is `FR-135 R8: set_bitrate (AIMD)` at INFO with the old line's fields (`ceiling_bps`, `target_bps`, `why`, `deferred`), and FR-148's timeline reads both (#5008 review m5). The old loop's lines for a held target's landing ("deferred bitrate scheduled", "applied at quiet") have no line on this arm |
 
 - **The plan the stage reads** (`StageFields` in `encode/plan.rs`): the target, the keepalive, the
   chroma, `idr_epoch` and `reopen_epoch` (an ask survives a republish), `skip_divisor`,
@@ -646,7 +728,16 @@ flowchart LR
   controller heard of a new encoder never re-rates it to the old dims' rate (FR-70 M3a.4).
 - **A plan rate is acted on once.** A rate replacement that failed is not asked again until the
   controller moves the plan, and a rate equal to the one the encoder runs at makes no call, so
-  no reconfigure and no key frame.
+  no reconfigure and no key frame. The stage acts on it on a pass the gate shut too, as the old
+  loop started its swap at its top, before its gate (#5008 review M5): a decrease taken in
+  congestion does not wait for the gate to open.
+- **A swap on the rung the encoder runs at is no swap** (`RateMove::schedule`, #5008 review M5).
+  The old pump's tick hands out a target nearly every frame, changed or not, and on a
+  rebuild-bound encoder each one is the wanted swap; its `rebuild_spec` started nothing when the
+  target coarsened to the live rung. The controller keeps that rule by the session's ladder and
+  leaves the run rate where it was. Without it, the stage was asked for the live rate (no call,
+  no `Adopted`, and the swap pending for the rest of the session) or for a rate within the rung
+  (no spec: a failed replacement and its warning every `SWAP_MIN_INTERVAL`).
 - **The open asks first.** At `FrameStep::Open` the stage sends `OpenAsked` once per dims and
   drops the frame; the controller answers in the plan with `plan::open_rate` under the ceiling at
   those dims, ticking first on a rebuild (M3a.4). The stage opens on the answer, one pass later.
@@ -663,7 +754,9 @@ once a session. A session it takes never enters the loop: the pump's task become
 shell (`run` in `peer/encode_stage.rs`), handed the state the setup built (the governor, the pair
 memory, FR-119's grant, the capture stage, the sink), so both arms open a session from the same
 state. Off, the loop runs as it did, the switch's read apart. A session the stage cannot stand on
-keeps the loop and logs one line naming why:
+keeps the loop, logs one line naming why, and says it in `rc:media-plan` (`path_refused`: the
+path leaves `new`, and `refused` gains `encode_stage:<why>`, #5008 review M1), so the viewer's
+half and the pair read the arm the session runs:
 
 | Refusal | When |
 |---|---|
@@ -710,9 +803,22 @@ sequenceDiagram
   no encoder reach `rc:media-plan` as on the old loop. A stopped capture ends through `after_exit`:
   the person's stop at the screen as their Disconnect (FR-93 P6c), any other stop with FR-80's
   notice to every viewer. A stage thread that cannot start is an encoder fault with its reason.
+  The stage's last word is `Exited`, sent blocking; a channel that closes without it is a thread
+  that unwound (a panic in the pass or in the FFI under it), and the shell ends the session's
+  media as an encoder fault (`STAGE_UNWOUND`, #5008 review m1), never as a stop.
 - **The event channel holds `EVENT_DEPTH` (2,048) events**: over four seconds of the shut gate's
-  2 ms passes, and seventeen of frames at 120. A full channel is a stage fault, counted and
-  reported first when room returns (`stage_events_lost`), never a silent drop.
+  2 ms passes, and seventeen of frames at 120. Its events are of two kinds (#5008 review M2):
+
+  | Kind | Events | On a full channel |
+  |---|---|---|
+  | Transitions (`StageEvent::must_deliver`) | `OpenAsked`, `Built`, `Adopted`, and every `Fault` but `EventsLost` | held in order on the stage, sent ahead of anything newer when room returns; never dropped. Past `MUST_DEPTH` (256) held, the stage ends with the reason `MUST_OVERFLOW`, after sending the ones it held |
+  | Samples | `Encoded`, `GateSkip`, `Dropped`, `Note`, `Stall`, `Window`, `Screen` | a counted loss, reported first when room returns (`stage_events_lost`), never silent |
+
+  A lost transition would have left the controller on the old encoder: its plans would name an
+  `encoder_seq` the stage no longer runs, and the stage would refuse every rate and dims move
+  for the rest of the session. The shell takes at most `EVENT_BATCH` (the channel's depth) events
+  a wake before the plan's publish and the tick get their turn, so a stage that keeps the
+  channel full never starves them; the channel keeps its order across the cap.
 - **The stall verdict rides each event** (`stalls_total`), so FR-79's `AgentStalled` reads the
   stage's passes as it read the pump's.
 - **What the old pump and its M1 thread did beside the encode, the stage does for every codec:**
@@ -722,30 +828,50 @@ sequenceDiagram
     live session has an idle limit, `session_idle::armed`) and hands it over as
     `StageEvent::Screen`; the shell notes it (`session_idle::note_sample`: the claim and the fold
     under the screen's lock, and the line). Without it, a session whose only activity is the
-    screen would read idle and could be ended while someone watches it.
+    screen would read idle and could be ended while someone watches it. Two costs move, both
+    small against a limit counted in minutes: the claim that keeps a screen to one sample a
+    second now comes after the grid's reads, so a screen two pumps share is read by each; and a
+    drain takes no frame, so it takes no sample.
   - *FR-112 P1's clock.* The stage's thread asks for its clock first thing, before any open, by what
     encodes on it (`StageBackend::HARDWARE`, M1's `EncoderOps::HARDWARE`), as M1's encoder thread
     does (`encode::clock::ask_for_encoder_thread`). On Linux the threads it starts afterwards
     inherit the clamp: libvpx's workers, an FFmpeg open's own threads, and the builder's, which
     M1's thread did not start.
 
-> ⚠️ **The locks in the frame path are named** (FR-167 D28): R4b's slot and its `commands`, `facts`,
-> `due` and `stopped`, tokio's `Notify` waiter list, and `OpenTrail` at an open, none held across a
-> wait. `the_stage_loop_decides_nothing_and_takes_no_lock` and
-> `the_capture_reader_takes_only_the_named_short_locks` fail on any other.
+> ⚠️ **The locks in the frame path are named** (FR-167 D28), none held across a wait, and the pass
+> writes no log line. Three source tests fail on any other: `the_stage_loop_decides_nothing_and_takes_no_lock`
+> (the pass), `the_capture_reader_takes_only_the_named_short_locks` (R4b's reader), and
+> `the_passs_callees_take_no_lock_and_write_no_line` (what the pass calls: the sink, the
+> followers, the gate, the opener, the plan cell's read, the screen's sample, and the encoder's
+> code under `Ops`, #5008 review M3).
+
+| On the pass | What it takes | Why it may |
+|---|---|---|
+| R4b's slot and its `commands`, `facts`, `due` and `stopped` | a short mutex each | the capture stage's hand-off (R4b) |
+| The sink's park (R7, I1) | tokio's `Notify` waiter list | the park is the wait; the list is held only to register |
+| An open | `OpenTrail` | at an open only, for `rc:media-plan`'s trail |
+| `PlanCell::load_or` | nothing: a seqlock read, at most 64 spins and 4 yields while a publish is under way, then the last plan (#5008 review m3) | a publish never holds the pass |
+| A `try_send` to the shell or to `FanOutSink` | the channel's atomics; the wake of an idle task from outside the runtime takes tokio's scheduler queue lock | a short lock in tokio, never a wait |
+| `set_bitrate` in place | two `tracing::debug!` lines (the reconfigure and its key frame) | debug only, off on the fleet; its rebuild arm never runs on the pass, as the stage replaces off the thread |
+| The encoder's caps | nothing: read once at the open into `Ops::caps` (#5008 review M3) | `reconfig_forces_idr()` reads the environment (`node_env`), which takes the process's lock: it ran every pass, through `facts()` |
+| GPU frames: `Frame::cpu()`'s readback warning, FR-118's device-move reopen lines in `encode_sync` | a log line | unreachable today: a session with GPU frames is refused `encode_stage:no_capture_stage`. They are D28 rows to answer before GPU frames reach the stage |
 
 **The proofs** (#4984 §8), in the PR:
 
 | Claim | Test |
 |---|---|
 | The loop decides nothing and takes no lock | `encode::stage::tests::the_stage_loop_decides_nothing_and_takes_no_lock`, `…::the_capture_reader_takes_only_the_named_short_locks` |
-| The same targets, the applied rate one frame later | `encode::sim::tests::the_b0_cells_keep_their_law_through_the_controller_and_the_plan_cell`: the B0 cells' samples through two real governors, the pump's order against the controller and the plan cell. Open-loop on purpose: closed, the lag feeds back, which the pair reads |
+| The same targets, the applied rate one frame later | `encode::sim::tests::the_b0_cells_keep_their_law_through_the_controller_and_the_plan_cell`: the B0 cells' samples through two real governors, the pump's order and its own ceiling chain (`rate_plan`, `effective_ceiling`, the area floor, the split) against the controller and the plan cell, and each plan's frame rate against the pump's pace. Open-loop on purpose: closed, the lag feeds back, which the pair reads |
+| The rate roads on a rebuild-bound encoder (#5008 review M5) | `encode::sim::tests::the_b0_cells_keep_their_rate_roads_on_a_rebuild_bound_encoder`: the same samples, constrained and direct, with motion coming and going, through the controller and a model of the stage's replacement, against `OldRoads`, the old loop's roads transcribed from its text (the loop top's adoption and schedule, the gate arm, the tick's arms, the quiet flush, `rebuild_spec`'s rung). The target, the held target, the swap in flight and the rate the encoder runs at agree after every sample. Its one departure, B3 as one rule, is counted (`--nocapture`). With `encode::stage::tests::a_rate_replacement_starts_and_lands_while_the_gate_is_shut` and the rung's cell in `…::controller::tests::a_held_target_never_survives_a_newer_one` |
+| Transitions never drop; samples are a counted loss (#5008 review M2) | `encode::stage::tests::transitions_must_deliver_and_samples_may_be_lost`, `…::a_full_channel_holds_the_transitions_and_the_session_opens_and_moves`, `…::a_backlog_past_its_depth_ends_the_stage_with_a_reason_after_the_held_ones` |
+| A publish under way costs the pass a bound (#5008 review m3) | `encode::plan::tests::a_publish_under_way_costs_the_stages_read_a_bound_and_the_last_plan` |
+| What the pass calls takes no lock and writes no line (#5008 review M3) | `encode::stage::tests::the_passs_callees_take_no_lock_and_write_no_line` |
 | The gate's cadence | `encode::stage::tests::the_gate_passes_every_two_ms_while_shut_one_skip_a_pass` |
 | B3, one rule | `encode::controller::tests::a_held_target_never_survives_a_newer_one` |
 | The dims rate (design §4) | `encode::controller::tests::a_dims_replacement_from_the_plan_is_not_re_rated_by_the_next_tick`, and the stage's `a_plan_for_another_encoder_moves_neither_its_rate_nor_its_dims` |
 | The plan cell is read whole | `encode::plan::tests::a_plan_cell_load_is_always_one_plan_whole` |
 | The FFmpeg loop's own code on the pass takes no lock and writes no line | `encode::stage::tests::ffmpegs_code_on_the_pass_takes_no_lock_and_writes_no_line`: its backend over M1's encoder and R4b's reader as its source |
-| FR-101's screen leg on the on arm, for every codec | `encode::stage::tests::the_screen_leg_is_sampled_on_the_pass_once_a_second_while_a_limit_runs`, `…::every_codec_on_the_stage_notes_the_screen_leg_through_the_shell` |
+| FR-101's screen leg on the on arm, for every codec | `encode::stage::tests::the_screen_leg_is_sampled_on_the_pass_once_a_second_while_a_limit_runs`, `…::every_codec_on_the_stage_notes_the_screen_leg_through_the_shell`, and the two halves against `note_frame` (#5008 review P2-2): `session_idle::tests::the_stages_two_halves_read_the_screen_as_note_frame_does` |
 | FR-112 P1: the stage's thread asks for its clock | `encode::stage::tests::the_stage_thread_asks_for_its_clock_first_as_m1s_encoder_thread_does` |
 
 | | |
@@ -803,7 +929,7 @@ What it carries:
   states and the pushed switch). Two fixes they need are queued for 0.4.248: #4923 (#4921, the
   uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
   refuses 120). Their numbers go into FR-135 §14's rows.
-- **The phases FR-135 did not build**: R5 (two D3D11 devices; its first PR, the proof, is §13), R7 (`DcSink`, built off by default: §9), R14 (if S5's RED
+- **The phases FR-135 did not build**: R5 (two D3D11 devices; its two PRs, the proof and the hand-off, are §13), R7 (`DcSink`, built off by default: §9), R14 (if S5's RED
   reads), R8 (one encode loop, with FR-70's M3b; its first part, the FFmpeg loop, is §14), R10 (readers flip to the cell table), R11 and R11b (the RTP sink,
   or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144; its first PR is
   §12), R13's second PR,
@@ -842,7 +968,7 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
 | `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
 | `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow` |
-| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard` |
+| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard`; R5's lifted hold: `shares` |
 | `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |
@@ -851,7 +977,7 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/gpu_cross/trigger.rs` | when the child runs: `wanted` |
 | `agents/roomlerd/src/system_context/copy_readback.rs` | the COPY-queue readback: `Form`, `Gate` |
 | `agents/roomlerd/src/system_context/cross_adapter.rs` | the route's class: `class` |
-| `agents/roomlerd/src/system_context/dxgi_direct.rs` | the arm's name, `dxgi-direct-cross` among them: `arm_name` |
+| `agents/roomlerd/src/system_context/dxgi_direct.rs` | the arm's name, `dxgi-direct-cross` and `dxgi-direct-shared` among them: `arm_name`; R5's frame: `try_shared_frame` |
 | `ui/src/composables/videoCells.ts` | R13: `probeDecodes`, `decodes`, `rankRows`, `pickRow` |
 | `agents/roomlerd/src/encode/aimd.rs` | R12's ladder: `Ladder`, `coarsen_bitrate`, `BITRATE_LADDER_HIGH_BPS` |
 | `agents/roomlerd/src/encode/ffmpeg/high_refresh.rs` | the switch at an encoder's open: `opening`, `current`; the pump's one call under both scopes is `opening` in `encode/ffmpeg/mod.rs` |
@@ -863,6 +989,7 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/peer/encode_stage.rs` | the session shell: `ShellHooks`, `ShellState`, `ShellParts`, `prime`, `run`, `after_exit`, `FanOutTask`, `SHELL_TICK` |
 | `agents/roomlerd/src/peer/encode_stage_ffmpeg.rs` | FFmpeg's hooks into the shell: `FfmpegHooks`, `Counts` |
 | `agents/roomlerd/src/media_share.rs` | the followers as the stage reaches them (I6): `FanOutSink`, `desync_followers` |
-| `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
-| `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `Proof`, `admits`, `smoke` |
+| `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `hand_over`, `HandOff`, `B_SYNC_MS`, `SESSION_SYNC_MS`, `MAX_SYNC_MS`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
+| `agents/roomlerd/src/system_context/zero_copy_shared.rs` | R5's session: `home_for`, `claim`, `Home`, `Health`, `MISSES_TO_FALL`, `window_line` |
+| `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `current`, `Proof`, `admits`, `SettleOnUnwind`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |
