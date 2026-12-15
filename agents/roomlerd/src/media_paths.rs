@@ -989,6 +989,25 @@ mod tests {
                 Rules::THIS_BUILD,
             );
             assert!(s.is_new(CopyReadback) && s.refused_wire().is_empty());
+
+            // R12's `high_refresh` stands on `dc_sink` (and the two capture
+            // paths): a held sink holds it back, and a held `high_refresh`
+            // leaves the three under it running.
+            let all_four = entries(&[CaptureWait, CaptureStage, DcSink, HighRefresh]);
+            let s = resolve_guarded(&none, &all_four, &[(DcSink, why)], Rules::THIS_BUILD);
+            assert!(!s.is_new(DcSink) && !s.is_new(HighRefresh), "{why}");
+            assert!(s.is_new(CaptureWait) && s.is_new(CaptureStage), "{why}");
+            assert_eq!(
+                s.refused_wire(),
+                vec![
+                    format!("dc_sink:{why}"),
+                    "high_refresh:requires:dc_sink".to_string()
+                ]
+            );
+            let s = resolve_guarded(&none, &all_four, &[(HighRefresh, why)], Rules::THIS_BUILD);
+            assert!(!s.is_new(HighRefresh), "{why}");
+            assert_eq!(s.canary(), &[CaptureWait, CaptureStage, DcSink]);
+            assert_eq!(s.refused_wire(), vec![format!("high_refresh:{why}")]);
         }
         // A path new by default stays on its default: the guard takes the
         // entry away, never the release's flip.

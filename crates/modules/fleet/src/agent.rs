@@ -1757,6 +1757,15 @@ pub struct RemoteConfigView {
     pub report: Option<ConfigReportView>,
     /// Where this stands, resolved server-side — see [`RemoteConfigState`].
     pub state: RemoteConfigState,
+    /// FR-167 D23 (#4991, review F3) — managed keys the device's agent cannot
+    /// read, so the push does nothing there in either direction, whatever
+    /// the report says: `rc_media_canary` on an agent whose last hello did not
+    /// say `media-canary` (matched by equality). Such an agent drops the field
+    /// unread and answers `noop`; the kill there is `rc_media_legacy`. A note
+    /// beside the state rather than a state of its own: the rest of the
+    /// document did apply. Absent when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<&'static str>,
 }
 
 /// Where a device's remote config stands. One enum rather than three booleans
@@ -1938,6 +1947,14 @@ fn remote_config_view(
         None if !caps.has_rpc(RpcCap::ConfigReport) => RemoteConfigState::ReportsUnsupported,
         None => RemoteConfigState::Pending,
     };
+    // FR-167 D23 (review F3) — a canary list the agent cannot read: taking
+    // entries away is still the operator's right (200, ruling (f)), but it
+    // changes nothing there, and the screen must not read it as done.
+    let ignored = if desired.rc_media_canary.is_some() && !caps.has_rpc(RpcCap::MediaCanary) {
+        vec!["rc_media_canary"]
+    } else {
+        Vec::new()
+    };
     Some(RemoteConfigView {
         desired: desired.into(),
         report: report.map(|r| ConfigReportView {
@@ -1950,6 +1967,7 @@ fn remote_config_view(
             reported_at: fmt_dt(r.reported_at),
         }),
         state,
+        ignored,
     })
 }
 
@@ -3490,6 +3508,44 @@ mod remote_config_state_tests {
         .unwrap();
         let json = serde_json::to_value(&quiet).unwrap();
         assert!(json["report"].get("held").is_none(), "{json}");
+    }
+
+    /// FR-167 D23 (review F3) — a managed canary list on an agent whose hello
+    /// lacks `media-canary` carries the `ignored` note: such an agent drops
+    /// the field unread and answers `noop`, so a take-away there reads
+    /// `applied` and changes nothing. The state stays what the report says
+    /// (the rest of the document did apply); the note says the list did not.
+    /// The verb is matched by equality, and the note is absent wherever the
+    /// agent reads the key or the request does not manage it.
+    #[test]
+    fn a_canary_list_an_agent_cannot_read_is_noted_ignored() {
+        let with_canary = |v: &str| DesiredConfig {
+            rc_media_canary: Some(v.to_string()),
+            ..desired(1)
+        };
+        let noop = || Some(report(1, ConfigOutcome::Noop, &[]));
+        for v in ["none", "", "capture_wait"] {
+            let view = remote_config_view(with_canary(v), noop(), &modern()).unwrap();
+            assert_eq!(view.state, RemoteConfigState::Applied, "{v:?}");
+            assert_eq!(view.ignored, vec!["rc_media_canary"], "{v:?}");
+            let json = serde_json::to_value(&view).unwrap();
+            assert_eq!(json["ignored"], serde_json::json!(["rc_media_canary"]));
+        }
+        // A longer verb that starts with the right one is not it.
+        let mut near = modern();
+        near.rpc.push("media-canary-v2".into());
+        let view = remote_config_view(with_canary("none"), noop(), &near).unwrap();
+        assert_eq!(view.ignored, vec!["rc_media_canary"]);
+
+        let mut reads = modern();
+        reads.rpc.push(RpcCap::MediaCanary.wire().to_string());
+        let view = remote_config_view(with_canary("none"), noop(), &reads).unwrap();
+        assert!(view.ignored.is_empty());
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("ignored").is_none(), "{json}");
+        // Not managed: nothing to note, on any agent.
+        let view = remote_config_view(desired(1), noop(), &modern()).unwrap();
+        assert!(view.ignored.is_empty());
     }
 
     /// `config` is a PREFIX of `config-report`. A device advertising only

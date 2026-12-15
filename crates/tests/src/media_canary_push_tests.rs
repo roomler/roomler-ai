@@ -88,21 +88,40 @@ async fn hello_says(app: &TestApp, aid: &str, verbs: &[&str]) {
 const WITH_VERB: &[&str] = &["config", "config-report", "media-plan", "media-canary"];
 const WITHOUT_VERB: &[&str] = &["config", "config-report", "media-plan"];
 
-/// The refusal words on the record for this device, oldest first.
-async fn refusals(app: &TestApp, aid: &str) -> Vec<String> {
+/// Every audit row on the record for this device, oldest first: its refusal
+/// word, or `None` for a request let through.
+async fn audit_rows(app: &TestApp, aid: &str) -> Vec<Option<String>> {
     use futures::TryStreamExt;
     app.db
         .collection::<Document>("config_audit")
         .find(doc! { "agent_id": ObjectId::parse_str(aid).unwrap() })
-        .sort(doc! { "at": 1 })
+        .sort(doc! { "at": 1, "_id": 1 })
         .await
         .unwrap()
         .try_collect::<Vec<Document>>()
         .await
         .unwrap()
         .into_iter()
-        .filter_map(|d| d.get_str("denied").ok().map(str::to_owned))
+        .map(|d| d.get_str("denied").ok().map(str::to_owned))
         .collect()
+}
+
+/// The refusal words on the record for this device, oldest first.
+async fn refusals(app: &TestApp, aid: &str) -> Vec<String> {
+    audit_rows(app, aid).await.into_iter().flatten().collect()
+}
+
+/// One request's audit (review F10): exactly one row more than the `before`
+/// rows read just ahead of it, with `word`. A refusal audited twice, or not
+/// at all, fails here, where a read of the newest row alone would pass.
+async fn audited_once(app: &TestApp, aid: &str, before: usize, word: Option<&str>, what: &str) {
+    let rows = audit_rows(app, aid).await;
+    assert_eq!(
+        rows.len(),
+        before + 1,
+        "{what}: one row a request: {rows:?}"
+    );
+    assert_eq!(rows[before].as_deref(), word, "{what}: {rows:?}");
 }
 
 /// The stored request's revision and canary list.
@@ -151,15 +170,19 @@ async fn an_add_without_administrator_is_refused_cannot_add_media_canary() {
             assert_eq!(s, 200, "the owner leaves the list unmanaged: {body}");
         }
         let was = stored(&app, &seeded, &aid).await;
+        let rows = audit_rows(&app, &aid).await.len();
         let (s, body) = put_json(&app, &desired, &admin, json!({ "rc_media_canary": add })).await;
         assert_eq!(s, 403, "{before:?} -> {add:?}: {body}");
         let words = body["message"].as_str().unwrap_or_default();
         assert!(words.contains("ADMINISTRATOR"), "{body}");
-        assert_eq!(
-            refusals(&app, &aid).await.last().map(String::as_str),
+        audited_once(
+            &app,
+            &aid,
+            rows,
             Some("cannot_add_media_canary"),
-            "{before:?} -> {add:?}"
-        );
+            &format!("{before:?} -> {add:?}"),
+        )
+        .await;
         assert_eq!(stored(&app, &seeded, &aid).await, was, "nothing stored");
     }
     let (s, body) = put_json(
@@ -192,6 +215,7 @@ async fn an_add_to_a_device_whose_hello_lacks_the_verb_is_refused_media_canary_u
         &["media-canary-v2", "media-plan"][..],
     ] {
         hello_says(&app, &aid, verbs).await;
+        let rows = audit_rows(&app, &aid).await.len();
         let (s, body) = put_json(
             &app,
             &desired,
@@ -207,11 +231,15 @@ async fn an_add_to_a_device_whose_hello_lacks_the_verb_is_refused_media_canary_u
                 .contains("Update the device"),
             "{body}"
         );
-        assert_eq!(
-            refusals(&app, &aid).await.last().map(String::as_str),
+        audited_once(
+            &app,
+            &aid,
+            rows,
             Some("media_canary_unsupported"),
-            "{verbs:?}: a longer verb that starts like it is not it"
-        );
+            &format!("{verbs:?}: a longer verb that starts like it is not it"),
+        )
+        .await;
+        let rows = audit_rows(&app, &aid).await.len();
         let (s, _) = put_json(
             &app,
             &desired,
@@ -220,11 +248,14 @@ async fn an_add_to_a_device_whose_hello_lacks_the_verb_is_refused_media_canary_u
         )
         .await;
         assert_eq!(s, 403);
-        assert_eq!(
-            refusals(&app, &aid).await.last().map(String::as_str),
+        audited_once(
+            &app,
+            &aid,
+            rows,
             Some("cannot_add_media_canary"),
-            "the bit first"
-        );
+            "the bit first",
+        )
+        .await;
     }
     assert_eq!(stored(&app, &seeded, &aid).await, (None, Value::Null));
 
@@ -239,11 +270,14 @@ async fn an_add_to_a_device_whose_hello_lacks_the_verb_is_refused_media_canary_u
     assert_eq!(s, 200, "{body}");
 }
 
-/// Row 3 — taking entries away needs `MANAGE_AGENTS` alone, on an agent of
-/// any version: a shorter list, `none`, a clear and not managed, each 200 for
-/// a device admin on a device whose hello lacks the verb (a rollback to an
-/// older agent must not strand its list). Below `MANAGE_AGENTS` even a
-/// take-away is refused.
+/// Row 3 — taking entries away needs `MANAGE_AGENTS` alone, whatever the
+/// device's hello says (ruling (f)): a shorter list, `none`, a clear and not
+/// managed, each 200 for a device admin, here on a device whose hello lacks
+/// the verb. Such an agent drops the key unread, so there the list does
+/// nothing in EITHER direction: the device's view carries the `ignored` note
+/// whenever the request manages the key, and the kill on that agent is
+/// `rc_media_legacy` (review F3). Below `MANAGE_AGENTS` even a take-away is
+/// refused.
 #[tokio::test]
 async fn taking_entries_away_needs_only_manage_agents_on_an_old_agent_too() {
     let app = TestApp::spawn().await;
@@ -293,6 +327,14 @@ async fn taking_entries_away_needs_only_manage_agents_on_an_old_agent_too() {
             want,
             "{body}"
         );
+        // The 200 never reads as a kill that took: the agent ignores the key.
+        let view = agent_row(&app, &seeded, &aid).await["remote_config"].clone();
+        let note = view.get("ignored").cloned().unwrap_or(Value::Null);
+        if want.is_null() {
+            assert!(note.is_null(), "not managed: nothing to note: {view}");
+        } else {
+            assert_eq!(note, json!(["rc_media_canary"]), "{body}: {view}");
+        }
     }
     assert!(
         !refusals(&app, &aid)

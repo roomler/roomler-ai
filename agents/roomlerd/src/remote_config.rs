@@ -715,6 +715,7 @@ impl RemoteConfigServices {
         let exec_flag = self.exec_enabled.clone();
         let media_keys = self.media_keys.clone();
         let running = self.running.clone();
+        let canary_guard = self.canary_guard.clone();
 
         tokio::task::spawn_blocking(move || {
             let loaded = if may_write {
@@ -914,6 +915,15 @@ impl RemoteConfigServices {
                         applied.live.push("rc_media_canary");
                     }
                 }
+            }
+            // FR-167 D23 (review F4) — and the guard remembers the list this
+            // push named: an entry held under it lifts only when a push stops
+            // naming it, never by a local edit the standing push would undo
+            // at the next reconnect.
+            if let (Some(want), Some(guard)) =
+                (desired.rc_media_canary.as_deref(), canary_guard.as_ref())
+            {
+                guard.note_push(want);
             }
             // FR-132 P1c — the lists above say what changed in the FILE, and
             // the report means what this process does not run yet. On a later
@@ -1707,8 +1717,10 @@ mod tests {
     /// session runs `capture_wait` and the daemon does not survive it. The
     /// next start holds the entry: every session refuses it `crashed`, runs
     /// its path's old code, and the config report names it under `held`,
-    /// with no word in `live`. A kill push lifts the hold, and naming it
-    /// again (the server's new `ADMINISTRATOR` add) runs it.
+    /// with no word in `live`. A local edit lifts no hold a push named, so
+    /// the standing push that writes the entry back finds it still held
+    /// (review F4). A kill push lifts the hold, and naming it again (the
+    /// server's new `ADMINISTRATOR` add) runs it.
     #[tokio::test]
     async fn an_entry_the_daemon_died_under_is_held_until_the_list_stops_naming_it() {
         use crate::media_paths::MediaPath;
@@ -1722,7 +1734,7 @@ mod tests {
             std::mem::forget(mark);
         }
         // The next start, on the same file.
-        let (svc, _, started) = canary_daemon(dir.path(), true);
+        let (svc, path, started) = canary_daemon(dir.path(), true);
         assert_eq!(started.rc_media_canary.as_deref(), Some("capture_wait"));
         let (s, mark) = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
         assert!(!s.is_new(MediaPath::CaptureWait));
@@ -1733,6 +1745,27 @@ mod tests {
         let again = svc.apply(&canary_push("capture_wait")).await.unwrap();
         assert!(again.is_noop(), "{again:?}");
         assert_eq!(svc.canary_held(), vec!["capture_wait:crashed"]);
+
+        // Review F4: the owner's local edit (`roomler config set
+        // rc_media_canary none`) lifts no hold a push named...
+        let mut cfg = crate::config::load(&path).unwrap();
+        cfg.rc_media_canary = Some("none".into());
+        crate::config::save(&path, &cfg).unwrap();
+        svc.adopt_local(&cfg);
+        let (s, mark) = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        assert!(!s.is_new(MediaPath::CaptureWait) && mark.is_none());
+        assert_eq!(
+            svc.canary_held(),
+            vec!["capture_wait:crashed"],
+            "a local edit lifts no hold a push named"
+        );
+        // ...so the standing push, which writes the entry back at the next
+        // reconnect, finds it held: no run without a new add.
+        let back = svc.apply(&canary_push("capture_wait")).await.unwrap();
+        assert_eq!(back.live, vec!["rc_media_canary"], "written back");
+        let (s, mark) = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        assert!(!s.is_new(MediaPath::CaptureWait) && mark.is_none());
+        assert_eq!(s.refused_wire(), vec!["capture_wait:crashed"]);
 
         // The kill push lifts it.
         svc.apply(&canary_push("none")).await.unwrap();

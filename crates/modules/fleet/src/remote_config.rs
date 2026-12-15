@@ -283,8 +283,12 @@ pub fn decide(
 /// A daemon without the verb drops the unknown field (its `DesiredConfig`
 /// denies no unknown field) and reports the push `applied`: a canary the
 /// dialog shows on and no session runs, on a device with no crash guard. Only
-/// an ADD is refused: taking entries away must always work, or a device that
-/// rolled back to an older agent could never have its list taken away.
+/// an ADD is refused. A take-away still passes (ruling (f)), but on such a
+/// daemon the key does nothing in EITHER direction: an entry in its file (set
+/// there by hand, or by a push before a rollback to an older agent) keeps
+/// running, and the kill there is `rc_media_legacy`. The view says so with
+/// its `ignored` note (`agent::remote_config_view`, review F3), so the 200
+/// never reads as a kill that took.
 ///
 /// Read from the row's last hello, all the server knows: an offline device
 /// that advertised it takes the add at its next connect.
