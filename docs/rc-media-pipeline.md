@@ -763,14 +763,14 @@ flowchart LR
 | The send | the `video-bytes` mutex per frame (D26's scope) | R7's `DcSink` at the old depths (2 on a relay, 8 direct); the followers through `FanOutSink` |
 | The watermark shed | `buffered_amount() > dc_buffered_high` → the frame shed, the AIMD's cut, a key frame for a referenced frame | `DcSink::set_watermark`: over it `submit` refuses `Full`, which is the stage's existing shed. 256 KiB on a relay, 1 MiB direct, none while FR-148's budget acts (`DeliverySampler::budget_acts`); counted apart (`SinkFacts::watermark_sheds`) |
 | The lock overlay (rc.26) | substituted after the resample | `LockOverlay`, a `FrameSource` around R4b's reader; the shell stores the lock watch into an atomic at each event and tick |
-| The idle limit's screen leg (FR-101 P4b-2) | `session_idle::note_frame` on each real capture: the screen's lock, and a line when the screen turns active | split in two (FR-167 D28): the pass takes the sample at most once a second while a limit runs (`IdleLeg::offer`, `session_idle::sample`: the grid's reads, no lock) and hands it over with a `try_send`; the shell notes it at its next tick (`Vp9Hooks::on_tick`, `session_idle::note_sample`: the claim and the fold under the screen's lock, the line), at most 50 ms later |
+| The idle limit's screen leg (FR-101 P4b-2) | `session_idle::note_frame` on each real capture: the screen's lock, and a line when the screen turns active | the stage's, as for every codec (part 1, FR-167 D28): the pass samples at most once a second while a limit runs (`EncodeStage::offer_screen`, `session_idle::sample`: the grid's reads, no lock) and hands the sample over as `StageEvent::Screen`; the shell notes it (`session_idle::note_sample`: the claim and the fold under the screen's lock, the line). VP9's hooks note nothing themselves. The pass samples what `LockOverlay` hands it: while the lock holds, the overlay |
 | The capture-time steps | where the pump took the frame, upstream of its drops: the media window's real and keepalive counts, the settle gate's episode (rc.187) | the shell's `captured` for a frame encoded or dropped after the take: the window's counts in the shell, the settle gate in `Vp9Hooks::on_captured` |
 | A capture error | stopped at the screen ends the session (FR-93 P6c); any other reopens the capture after a backoff, without end | R4b's stage reopens a lost capture through the pump's own open; when the stage ends, `encode_stage::after_exit`: stopped at the screen ends the session, a capture the stage stopped tells the viewers its reason (the unavailable notice, `rc:media-plan`'s `capture_stopped`) |
 | The first frame's plan | read inline by the loop's first pass | `ShellState::prime` publishes the controller's first plan before the stage's thread starts, so no pass reads `Plan::placeholder`; the followers' fan-out task (`FanOutTask`) is aborted when the session ends |
 | An odd side | the frame dropped | the encoder opens at the even crop and codes the frame at it (`Vp9Encoder::bgra_to_yuv` takes a frame one pixel over) |
 | The scene change, the motion boost (rc.39/43/45) | INFO lines from the loop | inside `VpxBackend::encode`; counted in `VpxTelemetry` and written by the heartbeat (D28) |
 | The heartbeat | every 30 access units (≈1 s) | the stage's 2 s window: `FR-135 R8: VP9-444 heartbeat (encode stage, 2s window)` |
-| FR-112 P1's clock | asked by FR-70 M1's encoder thread | asked once on the stage's thread, at the first open (`VpxOpener::open`) |
+| FR-112 P1's clock | asked by FR-70 M1's encoder thread | the stage's, as for every codec (part 1): its thread asks before any open (`EncodeStage::spawn`), by `VpxBackend`'s `HARDWARE`, which is `false`. libvpx's opener asks none of its own, so the ask is one |
 
 What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
 
@@ -806,8 +806,16 @@ What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
   (`vp9s_code_on_the_pass_takes_no_lock_and_writes_no_line`). Below the backend, libvpx's own
   lines stay where they were: a control that failed, and the worst-quality cap applied at a flip
   (`Vp9Encoder::set_max_quantizer`), as an FFmpeg open's are FFmpeg's. At an open, the session's
-  own stall (FR-65), the encoder reads its environment and FR-112 P1's clock is asked once per
-  process, each with its line, as the old pump's open did.
+  own stall (FR-65), the encoder reads its environment, with its lines, as the old pump's open
+  did. FR-112 P1's clock and FR-101's screen leg are the stage's, for every codec (part 1): the
+  thread asks for its clock before any open, and the pass samples the screen and the shell notes
+  it, so VP9's own blocks call neither `note_frame` nor `note_sample`, and its opener asks no clock.
+- ⚠️ **While the host's screen is locked, the idle limit samples the overlay.** The stage's pass
+  samples the frame its source hands it, and VP9's source is `LockOverlay`, so while the lock holds
+  the sample is the overlay the viewer sees; the old pump's `note_frame` read the capture beneath
+  it. A change behind the lock is not one a watcher is watching (`session_idle`'s rule), so on the
+  stage it no longer keeps a locked session from reading idle. Input still counts while the lock
+  screen suppresses it.
 
 **The proofs** (#5004 AC3):
 
@@ -826,8 +834,7 @@ What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
 | The switch's off arm: off by default, refused without the capture stage | `peer::vp9_stage::tests::off_by_default_and_refused_without_the_capture_stage` |
 | Refused without a capture stage, under either `bg_rebuild` at `0`, or for a capture that is unavailable | `…::refused_without_a_capture_stage_under_either_bg_rebuild_or_unavailable` |
 | The lock overlay replaces the frame only while the lock holds | `peer::vp9_stage::tests::the_lock_overlay_replaces_the_frame_only_while_the_lock_holds` |
-| The idle limit's screen leg: sampled on the pass once a second, noted off it | `…::the_idle_limits_screen_leg_is_sampled_on_the_pass_and_noted_off_it` |
-| VP9's own code on the pass takes no lock and writes no line (D28) | `…::vp9s_code_on_the_pass_takes_no_lock_and_writes_no_line` |
+| VP9's own code on the pass takes no lock, writes no line and notes no screen sample (D28); libvpx's opener asks no clock: FR-101's screen leg and FR-112 P1's clock are the stage's (part 1's proofs above) | `…::vp9s_code_on_the_pass_takes_no_lock_and_writes_no_line` |
 | The heartbeat's law is the old pump's: the software pace, FR-148's `note_plan` and `heartbeat`, no encode-pressure step | `…::vp9_takes_no_encode_pressure_step_on_either_arm` |
 | The off arm's one shared touch: one `SCENE_KF` reader, read as the old pump read it | `encode::libvpx::tests::scene_kf_reads_as_the_old_pump_read_it` |
 
@@ -949,6 +956,6 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `Proof`, `admits`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |
 | `agents/roomlerd/src/encode/stage_vp9.rs` | R8 part 2's libvpx on the stage: `VpxBackend`, `VpxOpener`, `VpxSession`, `VpxTelemetry` |
-| `agents/roomlerd/src/peer/vp9_stage.rs` | R8 part 2's VP9 session: `capture_stage`, `refusal`, `run`, `Vp9Hooks`, `LockOverlay`, `IdleLeg` |
-| `agents/roomlerd/src/session_idle.rs` | FR-101's screen leg in two halves, for a pass that takes no lock: `sample`, `note_sample`, `armed`, `Sample` |
+| `agents/roomlerd/src/peer/vp9_stage.rs` | R8 part 2's VP9 session: `capture_stage`, `refusal`, `run`, `Vp9Hooks`, `LockOverlay` |
+| `agents/roomlerd/src/session_idle.rs` | FR-101's screen leg in two halves, for the stage's pass, which takes no lock (R8 part 1, every codec): `sample`, `note_sample`, `armed`, `Sample` |
 | `agents/roomlerd/src/encode/controller.rs` | R8 part 2's law: `RateLaw`, `vp9_ceiling_at`, `law_paced_fps`, `unbounded_plan`, `OpenerGrace`, `spent` |

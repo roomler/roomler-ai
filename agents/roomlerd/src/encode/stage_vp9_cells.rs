@@ -315,6 +315,7 @@ struct FakeBackend {
 impl StageBackend for FakeBackend {
     type Replacement = ();
     type Spec = ();
+    const HARDWARE: bool = false;
 
     fn encode(&mut self, _: &Frame, force_idr: bool) -> anyhow::Result<Vec<EncodedPacket>> {
         let key = force_idr || self.coded == 0;

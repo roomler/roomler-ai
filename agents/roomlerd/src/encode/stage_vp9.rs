@@ -14,7 +14,7 @@
 //! | FR-74 P3's worst-quality cap at each rebuild and each transport flip, in place | at the open and in [`VpxBackend::apply_profile`], in place (no IDR, no reopen) |
 //! | rc.39/43's scene-change detector and rc.45's motion boost (`set_speed`), after each encode | [`Motion`], inside [`VpxBackend::encode`] |
 //! | an odd frame dropped before the encoder | the open at its even crop, the frame coded at that crop (`Vp9Encoder::bgra_to_yuv`) |
-//! | FR-112 P1's clock, asked by FR-70 M1's encoder thread | asked once, at the first open, on the stage's thread ([`VpxOpener::open`]) |
+//! | FR-112 P1's clock, asked by FR-70 M1's encoder thread | asked once by the stage's thread before its first open (`EncodeStage::spawn`, by [`VpxBackend`]'s `HARDWARE = false`), as for every backend on the stage |
 //!
 //! ⚠️ **No log in the pass (FR-167 D28).** The old pump wrote the scene
 //! change and the boost's two edges as INFO lines from its loop. Here they are
@@ -327,6 +327,10 @@ impl VpxBackend {
 impl StageBackend for VpxBackend {
     type Replacement = VpxReplacement;
     type Spec = VpxSpec;
+    /// libvpx codes on the CPU. The stage's thread asks for its clock by this
+    /// before its first open (FR-112 P1, `EncodeStage::spawn`), and libvpx's
+    /// workers, made at the first encode, inherit it: the one ask there is.
+    const HARDWARE: bool = false;
 
     fn encode(&mut self, frame: &Frame, force_idr: bool) -> Result<Vec<EncodedPacket>> {
         if force_idr {
@@ -461,7 +465,6 @@ impl StageBackend for VpxBackend {
 pub(crate) struct VpxOpener {
     session: VpxSession,
     tele: Arc<VpxTelemetry>,
-    clock_asked: bool,
 }
 
 impl VpxOpener {
@@ -470,11 +473,7 @@ impl VpxOpener {
     /// the shell resolves as the old pump did at each rebuild: the session's
     /// pick, else `ROOMLERD_VP9_CHROMA`, else 4:4:4.
     pub(crate) fn new(session: VpxSession, tele: Arc<VpxTelemetry>) -> Self {
-        VpxOpener {
-            session,
-            tele,
-            clock_asked: false,
-        }
+        VpxOpener { session, tele }
     }
 }
 
@@ -482,13 +481,6 @@ impl StageOpener for VpxOpener {
     type Backend = VpxBackend;
 
     fn open(&mut self, at: &OpenAt, _frame: &Frame) -> Result<(VpxBackend, OpenTrail), OpenFault> {
-        if !self.clock_asked {
-            // FR-112 P1 — FR-70 M1's encoder thread asked for its clock before
-            // its first encode; the stage's thread is the encoder's now, and
-            // libvpx's workers, made at the first encode, inherit it.
-            self.clock_asked = true;
-            super::clock::ask_for_encoder_thread(false);
-        }
         let trail = OpenTrail::default();
         let opened = {
             let _recording = trail.recording();
