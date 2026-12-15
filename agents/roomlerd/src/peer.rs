@@ -4245,6 +4245,58 @@ async fn media_pump_vp9_444_dc(
     if let Some(reason) = capturer.unavailable() {
         pipeline.tell_unavailable(reason);
     }
+    // FR-135 R8 part 2 (#5004) — read once, here, after the session's start:
+    // on `encode_stage` the frame path is the encode stage's (`vp9_stage`), its
+    // send side R7's sink, and this pump returns when the stage ends. Off, the
+    // default, or refused for this session (`vp9_stage::capture_stage`: a host
+    // R4a holds back, a capture that is unavailable), everything below runs as
+    // before.
+    if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {
+        let (back, stage) = vp9_stage::capture_stage(
+            capturer,
+            pace_capture,
+            target_fps,
+            session_id,
+            &control_dc,
+            &pipeline,
+            &media_paths,
+        );
+        capturer = back;
+        if let Some(capture) = stage {
+            vp9_stage::run(vp9_stage::Session {
+                session_id,
+                video_bytes_dc,
+                keyframe_requested,
+                target_resolution,
+                lock_state_rx,
+                quality_state,
+                chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
+                control_dc,
+                pc,
+                capture_native_dims,
+                encoded_dims,
+                viewer_report,
+                priority,
+                chunk_framing,
+                stats_now,
+                media_paths,
+                media_window,
+                delivery,
+                lanes,
+                pipeline,
+                capturer,
+                capture,
+                constrained: constrained_transport,
+                target_fps,
+                sw_tier,
+                relay_idr_thrift: crate::encode::relay_idr_thrift_enabled(),
+                pump_started,
+                pace_capture,
+            })
+            .await;
+            return;
+        }
+    }
     let mut last_viewers: usize = 0;
 
     let mut frames_captured: u64 = 0;
@@ -16004,6 +16056,10 @@ mod codec_cap_tests {
 // FR-135 R8 — the session shell a session on `encode_stage` runs: the
 // controller's task, generic over the codec (`encode_stage::ShellHooks`).
 mod encode_stage;
+// FR-135 R8 part 2 (#5004) — the VP9-444 session on the encode stage: libvpx's
+// hooks for the shell, R4b's capture stage and R7's sink for this pump.
+#[cfg(feature = "vp9-444")]
+mod vp9_stage;
 
 #[cfg(test)]
 mod tests {

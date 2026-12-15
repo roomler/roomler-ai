@@ -148,8 +148,6 @@ pub(crate) mod stage_ffmpeg;
 /// backend seam and the session's opener, so the VP9-444 loop's dims change
 /// opens its replacement off the frame path (make-before-break).
 #[cfg(feature = "vp9-444")]
-// TEMP(#5004): until the VP9 session's wiring lands in this PR.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod stage_vp9;
 /// FR-135 R8 part 2 (#5004, AC3) — the VP9-444 loop's simulator cells that
 /// need no libvpx (its law, the plan's pace and triple, the hand-off, the
