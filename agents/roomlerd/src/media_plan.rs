@@ -1440,12 +1440,17 @@ mod tests {
         assert_eq!(registry().get(&id).unwrap().snapshot().0, epoch);
         end.cancel();
 
-        // The switch: the one call, with both knobs, and the loop after it.
+        // The switch: the one call, with both knobs, and the loop after it. It
+        // is read in FFmpeg's pump: R8 part 2 (#5004) gives the VP9-444 pump,
+        // above it in peer.rs, a switch of the same words.
         let peer = include_str!("peer.rs").replace("\r\n", "\n");
-        let at = peer
+        let pump = &peer[peer
+            .find("\nasync fn media_pump_ffmpeg_dc(")
+            .expect("the FFmpeg pump")..];
+        let at = pump
             .find("if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {")
             .expect("the switch");
-        let switch = &peer[at..];
+        let switch = &pump[at..];
         let call = switch
             .find("if !encode_stage::refused(session_id, codec_label, stands)")
             .expect("the one call");
