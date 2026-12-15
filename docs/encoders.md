@@ -798,6 +798,143 @@ variable still winning (`agents/roomlerd/src/encode/caps.rs:1498`). Read on neo1
 without the variable the diagnostic refused all three `cross_adapter` forms as `default_off` and
 proved `copy_readback`; with it, every form proved, as the service's own run had (#4812).
 
+### The `gpu-shared` phase: a cell's GPU input on a second device (FR-167 R5)
+
+A QSV cell's GPU input is a frame pool derived from the capture's own D3D11 device
+(`QsvGpuInput::open`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:334`). A capture rebuild
+(a lock edge, a desktop switch, `ACCESS_LOST`) makes a new device, and the encoder reopens on it
+(`follow_capture_device`, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:2861`), which blocks for
+0.6-0.9 s on Iris Xe. R5 gives the encoder a device of its own
+([FR-135 §6.3](fr/FR-135-one-rc-media-pipeline.md#63-zero-copy-on-each-os-and-backend),
+[FR-167 §3.1](fr/FR-167-rc-media-pipeline-finished.md#31-the-phases-fr-135-did-not-build)). The capture writes on its device A, the encoder reads on a device B made by A's adapter
+LUID, and each frame crosses between them in a keyed-mutex texture shared by NT handle
+(`SharedSlots`, `agents/roomlerd/src/capture/gpu_shared.rs:239`). A rebuild of A on the same
+adapter leaves B, and the encoder, where they are.
+
+A form no child has opened never opens in the daemon. So R5's PR 1 builds a child phase of its
+own, `gpu-shared`, the process's one proof it leaves, and the gate an encoder meets on a device B.
+It builds nothing a session sends. No session asks for the proof yet, no device B is made, and
+`zero_copy_shared` is not built (`media_paths.rs`), so a canary entry naming it is refused as a
+typo is. The trigger at a session's open, the two devices in the DXGI arm and their counters are
+PR 2's. Until then, `roomlerd gpu-shared-smoke` (below) runs the child by hand.
+
+**When it runs: R5's own design, E** (2026-12-15, under FR-167's D23). Not at the daemon's start
+and not in the probe: D23 keeps a media path's one read site at a session's open, so a push may
+turn the path on, and a fault comes after the device has connected and can take its next push.
+So the first session whose paths say `zero_copy_shared` asks (`ensure`,
+`agents/roomlerd/src/encode/caps/shared.rs:195`), with the cells whose GPU-input form the `gpu`
+phase proved. Then:
+
+- **once per process.** The first ask with a cell starts the child; every later ask reads the
+  proof as it stands and starts nothing (`ensure_with`, `agents/roomlerd/src/encode/caps/shared.rs:200`). The proof lives in the process
+  (`PROOF`, `agents/roomlerd/src/encode/caps/shared.rs:165`): no file, no key, no cache. A verdict file that outlives the process is left
+  for later;
+- **on a thread of its own** (`gpu-shared-proof`), never the runtime's blocking pool, whose
+  shutdown waits on its tasks. The session that asked never waits on it, and stays on one device;
+  the sessions after the answer take device B for the cells it proved;
+- **as every probe child runs**: the same signed binary in child mode (`caps-probe` with
+  `ROOMLERD_CAPS_PHASE=gpu-shared`), a first probe's bounds (60 s, then 10 s to die), the job
+  tie, and the same spawn and wait (`run`, `agents/roomlerd/src/encode/caps/shared.rs:245`; `child_command`,
+  `agents/roomlerd/src/encode/caps.rs:1507`). Not while a probe child is stuck in a driver
+  (`stuck_children`), and it takes nothing from Media Foundation at a hang, since no first probe
+  waits on it (`try_for`, `agents/roomlerd/src/encode/caps/shared.rs:279`);
+- **final for the process.** A crash, a kill or a timeout fails the proof; it is logged once,
+  plainly (`settle`, `agents/roomlerd/src/encode/caps/shared.rs:228`), and never retried, nor the child started again, until the next
+  start.
+
+```mermaid
+sequenceDiagram
+    participant S as first session with zero_copy_shared (PR 2)
+    participant P as the process's proof
+    participant T as gpu-shared-proof thread
+    participant C as gpu-shared child
+    participant E as a later encoder on device B
+    S->>P: ensure(the cells the gpu phase proved)
+    P-->>S: running: the session stays on one device, never waits
+    P->>T: the first ask with a cell, once per process
+    T->>C: caps-probe, ROOMLERD_CAPS_PHASE=gpu-shared
+    C->>C: devices, slots, open:cell, handoff:cell, teardown
+    C-->>T: ROOMLER_CAPS_GPU_SHARED: proven, refused, setup; then exit 0
+    T->>P: answered, or failed: logged once
+    E->>P: gpu_input::plan on a marked device: admits(cell)?
+    P-->>E: a proven cell opens on B; any other takes CPU frames (unproven)
+```
+
+**The child's steps** (`prove`, `agents/roomlerd/src/encode/caps/shared.rs:423`). Each is
+announced as `ROOMLER_CAPS_PROGRESS:gpu-shared:<step>` before it runs, and ended with
+`ROOMLER_CAPS_PROGRESS:-`, so a death names it.
+
+| Step | What | A failure |
+|---|---|---|
+| (before) | FFmpeg loads in the child | `setup: FFmpeg is not available in this process`; no cell tried |
+| `devices` | device A on the adapter that owns the primary output, the device the `gpu` phase proves QSV's GPU input on (`primary_output_device`, `agents/roomlerd/src/system_context/dxgi_direct.rs:1653`); device B on A's adapter, found by its LUID (`EnumAdapterByLuid`) and made as the DXGI arm makes its own (`device_on_luid`, `agents/roomlerd/src/capture/gpu_shared.rs:172`) | `setup: devices: …`; no cell tried |
+| `slots` | three 480×270 BGRA textures made on A with `SHARED_KEYEDMUTEX \| SHARED_NTHANDLE`, each opened on B through its NT handle now, never at a first frame, as S13 found; both devices' multithread protection on; B marked (`SharedSlots::new`, `agents/roomlerd/src/capture/gpu_shared.rs:252`) | `setup: slots: …`; no cell tried |
+| `open:<cell>` | the cell opened on B with B as its GPU-input device (`gpu_hint::opening_on`), and it must take GPU frames | that cell refused: `open: it opened on CPU frames (<reason>)`, or the open's error |
+| `handoff:<cell>` | four frames, each written on A into the next slot and taken on B: A acquires with the slot's key and releases with 1, B acquires with 1, encodes the slot as a frame of no pool (`GpuFrame::unpooled`, `agents/roomlerd/src/capture/gpu_frame.rs:303`) and releases with 0. The fourth frame writes the first slot again, with key 0. The frames must encode to bytes (`hand_over`, `agents/roomlerd/src/encode/caps/shared.rs:539`) | that cell refused: `handoff: A's AcquireSync(<key>) on slot <n>: …`, `handoff: B's AcquireSync(1) on slot <n>: timeout` (or `abandoned`, `hr=0x…`), `handoff: 4 frames across the hand-off encoded to nothing` |
+| `teardown` | the slots and both devices dropped, as a session's end will drop them | every cell: a death here comes before the answer is printed (below) |
+
+Each acquire waits at most 500 ms (`PROBE_SYNC_MS`), far longer than a hand-off takes and short
+enough that a slot nobody releases costs the cell, not the child's whole bound. `AcquireSync`'s
+answer is read raw (`acquire_sync`, `classify`,
+`agents/roomlerd/src/capture/gpu_shared.rs:141-156`): `WAIT_TIMEOUT` (0x102) and `WAIT_ABANDONED`
+(0x80) are codes ≥ 0, which the windows crate's `Result` maps to `Ok`, and only `S_OK` holds the
+mutex. An abandoned slot is retired, since its contents and its mutex are undefined.
+
+**An answer counts only from a child that ended clean** (`proof_of`,
+`agents/roomlerd/src/encode/caps/shared.rs:290`). In the probe's phases a report the child
+printed stands however it ended afterwards. Here the answer is printed after the teardown, and
+a death after it (a driver's unload at exit) fails the proof too: the daemon tears the same down
+at every session's end.
+
+| The child | The proof | Logged once |
+|---|---|---|
+| ended clean, with its answer | `proven: <cells>`, then each other cell with the step it stopped at and why, and `setup: …` when no cell was tried | `info` when a cell is proven ("later sessions take device B for these cells"), else the `warn` below |
+| died of a fault (`is_fault`'s list, the planted fault's `0xC0000409` included) | `failed: fault (<status>) at gpu-shared:<step>` | `warn`: "sessions keep one device until the next start, and the daemon is unaffected (rc_media_legacy=zero_copy_shared turns the path off)" |
+| died any other way (an EDR's terminate, an OOM kill) | `failed: killed (<status>) at …` | `warn` |
+| ran out of time, or ended with its output cut off | `failed: out of time at …`, with `, and it would not die` when the kill failed | `warn` |
+| ended clean with no answer | `failed: it ended with no answer` | `warn` |
+| never started: a probe child stuck in a driver, no path to its own binary, a failed spawn, no thread | `failed: not started: …` | `warn` |
+
+**The gate** (`shared_gate`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:201`).
+`gpu_input::plan` reads every gate at an encoder's open
+(`agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:132`). After the probe's proof and R17's landed
+mark, a device that carries R5's mark (`shared_mark`,
+`agents/roomlerd/src/capture/gpu_shared.rs:96`) also needs the cell's `gpu-shared` proof from
+this process. Without it the cell takes CPU frames, `input_reason=unproven`, and the warn line's
+`detail` says why:
+
+| `detail` | The proof | Means |
+|---|---|---|
+| none: GPU input on B | answered, the cell proven | the child opened the cell on B, and frames A wrote encoded there |
+| `gpu_shared:not_asked` | not asked | no session in this process asked |
+| `gpu_shared:running` | running | the child is running |
+| `gpu_shared:not_proven` | answered without the cell | the child ended clean: the cell was refused at a step, or the devices or the slots were not made |
+| `gpu_shared:failed` | failed | the child faulted, was killed, ran out of time, ended with no answer, or never started |
+
+The gate is the floor, not the road: PR 2 is to make a device B only for a cell the proof
+admits, and the gate holds at every open all the same. A device with no mark reads nothing here, and a
+process that never marked one makes no call it did not make before (`SHARED_ANY`,
+`agents/roomlerd/src/capture/gpu_shared.rs:76`). The mark is private data under a GUID of our
+own, set when the slots are made (`mark_shared`, `agents/roomlerd/src/capture/gpu_shared.rs:86`). The probe child is exempt, as it is from
+the `gpu` phase's proof and R17's landing: proving the form is its job (`in_probe_child`).
+
+**The planted fault and the diagnostic.** `roomlerd gpu-shared-smoke` runs the parent's real
+path by hand (`smoke`, `agents/roomlerd/src/encode/caps/shared.rs:618`): the same spawn, bounds,
+job tie and reading of its end as a session's ask, outside the process's proof. It prints how the
+child ended, its lines, and the proof it leaves (`proof: proven: h264_qsv; hevc_qsv: open: …`),
+and keeps nothing.
+
+| Flag | Default | What |
+|---|---|---|
+| `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2186-2188`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
+| `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:652`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1525`), so a service whose environment carries one plants nothing |
+
+**S13 on Intel.** FR-135 §8.2's S13 asks whether two devices cost at most 1 ms p50 a frame on an
+Intel iGPU, with encode p90 within ±0.5 ms of one device. No bench answers it: Smart App Control
+on the Intel iGPU host refuses any unsigned program (FR-135 §13, 2026-12-02 and 2026-12-15). R5's
+canary does, in the signed daemon, with the bench's per-frame counters in PR 2. R5's QSV flips
+wait for it, under D2 and D16.
+
 ### The device is online while its first probe runs (#3439)
 
 Until #3439, `signaling::run` awaited the whole first probe before its connect loop (#2551 put
@@ -1660,7 +1797,7 @@ The session reports which form it opened and why, on the heartbeat as
 | `cpu_frames` | the capture delivered frames in memory: another arm, an FP16 desktop, a rotated output, a fallback. Never on a Mac: VideoToolbox's GPU form takes a frame in memory too, with one copy |
 | `no_gpu_cell` | this encoder or chroma takes no GPU frames yet |
 | `denied` | `zero_copy_deny` names it |
-| `unproven` | the probe's `gpu` child did not prove this form on this host. On a device the SYSTEM arm's route across adapters lands its frames on (FR-135 R17), also when the `gpu-cross` child did not prove this cell's `cross_adapter` under the key that device carries: the warn line's `detail` reads `cross_adapter:<why>`, and the encoder reads that device's frames back for its life ([remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)) |
+| `unproven` | the probe's `gpu` child did not prove this form on this host. On a device the SYSTEM arm's route across adapters lands its frames on (FR-135 R17), also when the `gpu-cross` child did not prove this cell's `cross_adapter` under the key that device carries: the warn line's `detail` reads `cross_adapter:<why>`, and the encoder reads that device's frames back for its life ([remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)). On a device B of FR-167 R5's two-device hand-off, also when this process's `gpu-shared` child did not prove this cell: `detail` reads `gpu_shared:<why>` (`not_asked`, `running`, `not_proven`, `failed`; [the `gpu-shared` phase](#the-gpu-shared-phase-a-cells-gpu-input-on-a-second-device-fr-167-r5)) |
 | `adapter_mismatch` | the capture's device is on an adapter this backend cannot encode from: no QSV behind it, or not NVIDIA's for NVENC |
 | `open_failed` | the GPU form failed to open, and the CPU form took over |
 
