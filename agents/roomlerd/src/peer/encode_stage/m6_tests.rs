@@ -335,6 +335,10 @@ async fn a_slow_tick_is_followed_by_the_next_beat_not_a_burst_and_nothing_spins(
 /// Red: the batch's `try_recv` made an awaiting `recv().await` (inside the
 /// `EVENT_BATCH` cap): the batch waits for the stage's next events, up to the
 /// cap, so no tick runs while they come in one a millisecond.
+///
+/// Seen red: CI run 49618305715, job 152806356452 (mutation vehicle #5016, its
+/// third push, on #5008 with master merged): "1 ticks in 600.738319ms of
+/// events: the stream starved the tick".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_channel_and_a_steady_stream_never_starve_the_tick() {
     let _serial = crate::media_share::test_serial();
