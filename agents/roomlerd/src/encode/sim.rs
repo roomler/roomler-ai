@@ -3268,6 +3268,143 @@ mod tests {
         ]
     }
 
+    /// One B0 cell's samples as the pump's governor read them: each frame's
+    /// free places and instant, and each gate skip (R8's replays).
+    #[derive(Clone, Copy)]
+    enum Rec {
+        Frame {
+            occupied: u32,
+            full: bool,
+            at: Instant,
+        },
+        Budget,
+    }
+
+    struct Recording {
+        inner: GovernorLaw,
+        recs: Vec<Rec>,
+    }
+
+    impl RateLaw for Recording {
+        fn label(&self) -> &'static str {
+            self.inner.label()
+        }
+        fn on_frame(&mut self, occupied: u32, full: bool, now: Instant) -> u32 {
+            self.recs.push(Rec::Frame {
+                occupied,
+                full,
+                at: now,
+            });
+            self.inner.on_frame(occupied, full, now)
+        }
+        fn on_window(&mut self, w: &WindowStats, now: Instant) {
+            self.inner.on_window(w, now);
+        }
+        fn target_bps(&self) -> u32 {
+            self.inner.target_bps()
+        }
+        fn queue_budget_bytes(&self) -> usize {
+            self.inner.queue_budget_bytes()
+        }
+        fn remembered_candidate_bps(&self) -> Option<u32> {
+            self.inner.remembered_candidate_bps()
+        }
+        fn pipe_state(&self) -> Option<super::super::pipe_state::PipeState> {
+            self.inner.pipe_state()
+        }
+        fn rejected_windows(&self) -> u32 {
+            self.inner.rejected_windows()
+        }
+        fn on_budget_skip(&mut self, now: Instant) {
+            self.recs.push(Rec::Budget);
+            self.inner.on_budget_skip(now);
+        }
+    }
+
+    struct B0Rec {
+        label: &'static str,
+        fps: u32,
+        ceiling_hi: u32,
+        knobs: crate::encode::plan::PlanKnobs,
+        recs: Vec<Rec>,
+    }
+
+    /// Each B0 cell run once in the simulator under its B0 law, recorded.
+    fn b0_recordings() -> Vec<B0Rec> {
+        b0_cells()
+            .into_iter()
+            .map(|(label, sc, law)| {
+                let law = law.with_measure(MeasureRule::OnPushBack).with_fps(sc.fps);
+                let knobs = crate::encode::plan::PlanKnobs {
+                    relay_max_bps: law.nominal_ceiling_bps,
+                    constrained_queue_ms: 450,
+                    constrained_queue_measured: true,
+                    direct_queue_ms: 150,
+                    direct_hrd_pct: 100,
+                    refined_cap: None,
+                    priority_caps: super::super::PriorityCaps::default(),
+                    high_refresh: false,
+                };
+                let ceiling_hi = law.nominal_ceiling_bps;
+                let mut rec = Recording {
+                    inner: law,
+                    recs: Vec::new(),
+                };
+                run_opts(
+                    &sc,
+                    &mut rec,
+                    SimOptions {
+                        budget_gate: true,
+                        rebuild_idr: true,
+                    },
+                );
+                B0Rec {
+                    label,
+                    fps: sc.fps,
+                    ceiling_hi,
+                    knobs,
+                    recs: rec.recs,
+                }
+            })
+            .collect()
+    }
+
+    /// The old pump's ceiling chain before its tick, transcribed from
+    /// `media_pump_ffmpeg_dc` (`rate_plan` → `effective_ceiling` →
+    /// `area_min_bitrate_bps` → `shared_split_ceiling_bps`), not through the
+    /// controller's `ceiling_at` (#5008 review M5): one viewer, the Sharper
+    /// dial, no user pick, 4:2:0, at the native dims. The ceiling and the floor.
+    fn pump_ceiling(
+        governor: &mut crate::encode::governor::RateGovernor,
+        s: &crate::encode::controller::SessionFacts,
+        constrained: bool,
+    ) -> (u32, u32) {
+        let (w, h) = s.native;
+        let rate = crate::encode::policy::rate_plan(
+            w,
+            h,
+            w,
+            h,
+            s.target_fps,
+            constrained,
+            s.codec_label,
+            false,
+            governor.encode_factor(),
+            false,
+            crate::encode::dial_rate_factor_pct(crate::encode::priority::SHARPER),
+        );
+        let ceiling = governor.effective_ceiling(rate.ceiling_bps, constrained);
+        let aimd_floor = crate::encode::area_min_bitrate_bps(w, h, constrained);
+        let ceiling = crate::encode::shared_split_ceiling_bps(
+            ceiling,
+            1,
+            aimd_floor,
+            constrained,
+            crate::encode::shared_rate_split_enabled(),
+        );
+        (ceiling, aimd_floor)
+    }
+
     /// FR-135 R8 (#4984 c.7720865596 §8 row 2, FR-70 M3 acceptance 2): the B0
     /// cells' samples, replayed through the session controller and the plan
     /// cell in the stage's event order, keep the law.
@@ -3289,61 +3426,12 @@ mod tests {
     fn the_b0_cells_keep_their_law_through_the_controller_and_the_plan_cell() {
         use crate::encode::controller::{SessionController, SessionFacts, TodayPath};
         use crate::encode::governor::{GateSkip as Skip, GovernorFlags, RateGovernor};
-        use crate::encode::plan::{PlanCell, PlanKnobs};
+        use crate::encode::plan::PlanCell;
         use crate::encode::policy::DimsInputs;
         use crate::encode::stage::{
             BackendFacts, Built, Encoded, GateSkip, OpenAsked, RateMoveCost,
         };
         use crate::peer::TargetResolution;
-
-        #[derive(Clone, Copy)]
-        enum Rec {
-            Frame {
-                occupied: u32,
-                full: bool,
-                at: Instant,
-            },
-            Budget,
-        }
-        struct Recording {
-            inner: GovernorLaw,
-            recs: Vec<Rec>,
-        }
-        impl RateLaw for Recording {
-            fn label(&self) -> &'static str {
-                self.inner.label()
-            }
-            fn on_frame(&mut self, occupied: u32, full: bool, now: Instant) -> u32 {
-                self.recs.push(Rec::Frame {
-                    occupied,
-                    full,
-                    at: now,
-                });
-                self.inner.on_frame(occupied, full, now)
-            }
-            fn on_window(&mut self, w: &WindowStats, now: Instant) {
-                self.inner.on_window(w, now);
-            }
-            fn target_bps(&self) -> u32 {
-                self.inner.target_bps()
-            }
-            fn queue_budget_bytes(&self) -> usize {
-                self.inner.queue_budget_bytes()
-            }
-            fn remembered_candidate_bps(&self) -> Option<u32> {
-                self.inner.remembered_candidate_bps()
-            }
-            fn pipe_state(&self) -> Option<super::super::pipe_state::PipeState> {
-                self.inner.pipe_state()
-            }
-            fn rejected_windows(&self) -> u32 {
-                self.inner.rejected_windows()
-            }
-            fn on_budget_skip(&mut self, now: Instant) {
-                self.recs.push(Rec::Budget);
-                self.inner.on_budget_skip(now);
-            }
-        }
 
         const FHD: (u32, u32) = (1920, 1080);
         let depth = usize::try_from(CONSTRAINED_DEPTH).unwrap();
@@ -3369,32 +3457,14 @@ mod tests {
         };
 
         let (mut total_skips, mut total_moves) = (0u32, 0u32);
-        for (label, sc, law) in b0_cells() {
-            let law = law.with_measure(MeasureRule::OnPushBack).with_fps(sc.fps);
-            let knobs = PlanKnobs {
-                relay_max_bps: law.nominal_ceiling_bps,
-                constrained_queue_ms: 450,
-                constrained_queue_measured: true,
-                direct_queue_ms: 150,
-                direct_hrd_pct: 100,
-                refined_cap: None,
-                priority_caps: super::super::PriorityCaps::default(),
-                high_refresh: false,
-            };
-            let ceiling_hi = law.nominal_ceiling_bps;
-            let mut rec = Recording {
-                inner: law,
-                recs: Vec::new(),
-            };
-            run_opts(
-                &sc,
-                &mut rec,
-                SimOptions {
-                    budget_gate: true,
-                    rebuild_idr: true,
-                },
-            );
-            let recs = rec.recs;
+        for B0Rec {
+            label,
+            fps,
+            ceiling_hi,
+            knobs,
+            recs,
+        } in b0_recordings()
+        {
             let Some(Rec::Frame { at: t0, .. }) = recs.first().copied() else {
                 panic!("{label}: no frame recorded");
             };
@@ -3405,19 +3475,13 @@ mod tests {
                 dial_pct: 100,
                 viewers: 1,
                 shared_split: false,
-                target_fps: sc.fps,
-                want_fps: sc.fps,
+                target_fps: fps,
+                want_fps: fps,
                 native: FHD,
             };
             let session = || {
-                let gov = RateGovernor::new(
-                    sc.fps,
-                    depth,
-                    GovernorFlags::default(),
-                    ceiling_hi,
-                    None,
-                    t0,
-                );
+                let gov =
+                    RateGovernor::new(fps, depth, GovernorFlags::default(), ceiling_hi, None, t0);
                 SessionController::new(gov, knobs, true, true, None)
             };
             // `c` is the stage's controller; `r` is the old pump's parts,
@@ -3536,7 +3600,9 @@ mod tests {
                         r.grace.on_key(at);
                     }
                     r.grace.on_frame(0, at);
-                    let (ceiling, floor, _) = r.ceiling_at(&s, FHD, s.target_fps, true);
+                    // #5008 review M5: the pump's own chain, not `ceiling_at`.
+                    let (ceiling, floor) = pump_ceiling(&mut r.governor, &s, true);
+                    assert_eq!(ceiling, c.last_ceiling_bps, "{label}: the pump's ceiling");
                     if let Some(a) = r
                         .governor
                         .pre_encode_tick(ceiling, floor, true, capacity, at)
@@ -3552,6 +3618,11 @@ mod tests {
                 );
                 let plan = c.produce(&s, dims, false, at);
                 r.produce(&s, dims, false, at);
+                assert_eq!(
+                    plan.fps,
+                    r.governor.paced_fps().unwrap_or(s.target_fps),
+                    "{label}: the plan's fps is the pump's pace"
+                );
                 cell.publish(&plan);
                 let read = cell.load();
                 assert_eq!(
@@ -3569,6 +3640,424 @@ mod tests {
         assert!(
             total_skips > 0 && total_moves > 0,
             "the replay must cross skips ({total_skips}) and rate moves ({total_moves})"
+        );
+    }
+
+    /// #5008 review M5 — the old loop's rate roads on a REBUILD-bound encoder,
+    /// transcribed from `media_pump_ffmpeg_dc`'s text (`peer.rs`) with
+    /// `bg_rebuild` and `bg_rebuild_constrained` on, their defaults, and not
+    /// from `RateMove`: the loop top's adoption of a finished swap (held for
+    /// the quiet on a constrained path) and its schedule (`SWAP_MIN_INTERVAL`),
+    /// the gate arm's decrease, the tick's arms (FR-10's thrift through
+    /// `rebuild_apply_allowed`) and the quiet flush of a held target. Its
+    /// constants are the pump's own: `DEFER_QUIET` 1.2 s, `SWAP_MIN_INTERVAL`
+    /// 3 s, the motion clock's 4 KB.
+    ///
+    /// Its one departure is design §2.3's B3 as ONE rule: a newer target also
+    /// clears a wanted swap not yet scheduled. The pump's held arms clear
+    /// `deferred_bps` only, so a swap it wanted before them was still started;
+    /// `departures` counts the samples where that mattered.
+    struct OldRoads {
+        constrained: bool,
+        thrift: bool,
+        /// `enc.current_maxrate_bps()`.
+        live: u32,
+        deferred: Option<crate::encode::governor::AppliedBitrate>,
+        swap_wanted: Option<u32>,
+        /// The swap in flight and the pass that started it; it has finished
+        /// by the next pass (`handle.is_finished()`).
+        pending: Option<(u32, u32)>,
+        last_swap_at: Option<Instant>,
+        last_deferred_apply_at: Option<Instant>,
+        last_motion_at: Option<Instant>,
+        departures: u32,
+    }
+
+    impl OldRoads {
+        const DEFER_QUIET: Duration = Duration::from_millis(1200);
+        const SWAP_MIN_INTERVAL: Duration = Duration::from_secs(3);
+        const MOTION_MIN_BYTES: usize = 4096;
+
+        fn quiet(&self, now: Instant) -> bool {
+            crate::clock::gap_passed(self.last_motion_at, now, Self::DEFER_QUIET)
+        }
+
+        fn allowed(&self, bps: u32, now: Instant) -> bool {
+            crate::encode::rebuild_apply_allowed(
+                self.constrained,
+                self.thrift,
+                self.last_deferred_apply_at
+                    .map(|t| now.saturating_duration_since(t)),
+                self.live,
+                bps,
+            )
+        }
+
+        /// The loop top's adoption, at the pass's instant. The rate adopted.
+        fn adopt(&mut self, pass: u32, now: Instant) -> Option<u32> {
+            let (bps, spawned) = self.pending?;
+            if spawned >= pass || (self.constrained && !self.quiet(now)) {
+                return None;
+            }
+            self.pending = None;
+            self.last_swap_at = Some(now);
+            self.live = bps;
+            Some(bps)
+        }
+
+        /// The loop top's schedule. `now` is the instant the stage's
+        /// controller schedules at, the event's before this pass: the one
+        /// timing the replay aligns (the plan's one-frame lag).
+        fn schedule(&mut self, pass: u32, now: Instant) {
+            if self.pending.is_none()
+                && let Some(bps) = self.swap_wanted
+                && crate::clock::gap_passed(self.last_swap_at, now, Self::SWAP_MIN_INTERVAL)
+            {
+                self.swap_wanted = None;
+                self.pending = Some((bps, pass));
+            }
+        }
+
+        /// A held arm: `deferred_bps = Some(applied)`, and B3's one rule.
+        fn hold(&mut self, a: crate::encode::governor::AppliedBitrate) {
+            if self.swap_wanted.take().is_some() {
+                self.departures += 1;
+            }
+            self.deferred = Some(a);
+        }
+
+        /// The gate arm's decrease (and the overflow's, the same arms).
+        fn decrease(&mut self, a: crate::encode::governor::AppliedBitrate) {
+            if self.constrained {
+                self.hold(a);
+            } else {
+                self.deferred = None;
+                self.swap_wanted = Some(a.bps);
+            }
+        }
+
+        /// The tick's arms with no in-place road, or the quiet flush when the
+        /// tick moved nothing.
+        fn tick(&mut self, tick: Option<crate::encode::governor::AppliedBitrate>, now: Instant) {
+            let Some(a) = tick else {
+                if let Some(held) = self.deferred
+                    && self.quiet(now)
+                    && self.allowed(held.bps, now)
+                {
+                    self.deferred = None;
+                    self.last_deferred_apply_at = Some(now);
+                    self.swap_wanted = Some(held.bps);
+                }
+                return;
+            };
+            if !self.constrained {
+                self.swap_wanted = Some(a.bps);
+                self.deferred = None;
+            } else if self.quiet(now) {
+                if self.allowed(a.bps, now) {
+                    self.deferred = None;
+                    self.last_deferred_apply_at = Some(now);
+                    self.swap_wanted = Some(a.bps);
+                } else {
+                    self.hold(a);
+                }
+            } else {
+                self.hold(a);
+            }
+        }
+
+        /// The motion clock, after the encode (rc.446).
+        fn encoded(&mut self, bytes: usize, now: Instant) {
+            if bytes >= Self::MOTION_MIN_BYTES {
+                self.last_motion_at = Some(now);
+            }
+        }
+    }
+
+    /// #5008 review M5 — the B0 cells' samples on a REBUILD-bound encoder,
+    /// constrained and direct, through the controller and a model of the
+    /// stage's rate replacement (`apply_rate`, asked once per plan rate on any
+    /// pass; `adopt_finished` at step 1 once the plan's `rate_adopt_after`
+    /// passed), against [`OldRoads`] driven by a second governor in the pump's
+    /// order with its ceiling from [`pump_ceiling`]. Motion comes and goes in
+    /// 3 s stretches, so the quiet roads run. After every sample the target,
+    /// the held target and the rate the encoder runs at are the pump's, and
+    /// each plan's `fps` is the pump's pace.
+    #[test]
+    fn the_b0_cells_keep_their_rate_roads_on_a_rebuild_bound_encoder() {
+        use crate::encode::controller::{SessionController, SessionFacts, TodayPath};
+        use crate::encode::governor::{GateSkip as Skip, GovernorFlags, RateGovernor};
+        use crate::encode::plan::PlanCell;
+        use crate::encode::policy::DimsInputs;
+        use crate::encode::stage::{
+            BackendFacts, Built, Encoded, GateSkip, OpenAsked, RateMoveCost, Replaced,
+        };
+        use crate::peer::TargetResolution;
+
+        const FHD: (u32, u32) = (1920, 1080);
+        let depth = usize::try_from(CONSTRAINED_DEPTH).unwrap();
+        let facts = |bps: u32| BackendFacts {
+            name: "h264_qsv",
+            hw: true,
+            chroma444: false,
+            rate_move: RateMoveCost::Rebuild,
+            maxrate_bps: bps,
+            fresh: false,
+            dims: FHD,
+            fps: 30,
+        };
+        let dims = DimsInputs {
+            native_w: FHD.0,
+            native_h: FHD.1,
+            merged_target: TargetResolution::Native,
+            merged_priority_cap: None,
+            slow_link_cap: None,
+            refined: false,
+            refined_cap: None,
+            soft_cap: None,
+        };
+
+        let (mut swaps, mut held, mut departures) = (0u32, 0u32, 0u32);
+        for constrained in [true, false] {
+            for B0Rec {
+                label,
+                fps,
+                ceiling_hi,
+                knobs,
+                recs,
+            } in b0_recordings()
+            {
+                let Some(Rec::Frame { at: t0, .. }) = recs.first().copied() else {
+                    panic!("{label}: no frame recorded");
+                };
+                let s = SessionFacts {
+                    codec_label: "h264",
+                    cell_444: false,
+                    user_pick: false,
+                    dial_pct: 100,
+                    viewers: 1,
+                    shared_split: false,
+                    target_fps: fps,
+                    want_fps: fps,
+                    native: FHD,
+                };
+                let session = || {
+                    let gov = RateGovernor::new(
+                        fps,
+                        depth,
+                        GovernorFlags::default(),
+                        ceiling_hi,
+                        None,
+                        t0,
+                    );
+                    SessionController::new(gov, knobs, constrained, true, None)
+                };
+                // `c` is the stage's controller; `r` lends the pump its
+                // governor and opener grace, and nothing else.
+                let (mut c, mut r) = (session(), session());
+                let ask = OpenAsked {
+                    at: t0,
+                    ask: 1,
+                    dims: FHD,
+                    native: FHD,
+                    capacity: depth,
+                    rebuild: false,
+                    real: true,
+                    stalled: false,
+                    stalls_total: 0,
+                };
+                let open = c.on_open_asked(&ask, &s);
+                assert_eq!(open, r.on_open_asked(&ask, &s), "{label}");
+                let built = Built {
+                    at: t0,
+                    facts: facts(open.bps),
+                    bps: open.bps,
+                    open_us: 0,
+                    trail: crate::media_plan::OpenTrail::default(),
+                    capture_backend: "sim",
+                    capture_gpu: false,
+                    cq_bias: 0,
+                    target: TargetResolution::Native,
+                    encoder_seq: 1,
+                    open_ask: 1,
+                };
+                c.on_built(&built);
+                r.on_built(&built);
+                let cell = PlanCell::new(c.produce(&s, dims, false, t0));
+                r.produce(&s, dims, false, t0);
+                let mut old = OldRoads {
+                    constrained,
+                    thrift: true,
+                    live: open.bps,
+                    deferred: None,
+                    swap_wanted: None,
+                    pending: None,
+                    last_swap_at: None,
+                    last_deferred_apply_at: None,
+                    last_motion_at: None,
+                    departures: 0,
+                };
+                // The stage's side: what it runs at, its encoder count, the
+                // plan rate it last acted on, the replacement in flight.
+                let (mut live, mut seq) = (open.bps, 1u64);
+                let (mut asked, mut pending) = (None::<u32>, None::<(u32, u32)>);
+                let (mut frames, mut prev_at) = (0u32, t0);
+                for (pass, rec) in (1u32..).zip(recs.iter()) {
+                    let Rec::Frame { occupied, full, at } = *rec else {
+                        continue;
+                    };
+                    let plan = cell.load();
+                    // Step 1 / the loop top: a finished replacement adopted.
+                    let mut adopted = None;
+                    if let Some((bps, spawned)) = pending
+                        && spawned < pass
+                        && plan.stage.rate_adopt_after.is_none_or(|t| at >= t)
+                    {
+                        pending = None;
+                        live = bps;
+                        seq += 1;
+                        c.on_adopted(facts(bps), Replaced::Rate, seq, at);
+                        adopted = Some(bps);
+                    }
+                    assert_eq!(
+                        adopted,
+                        old.adopt(pass, at),
+                        "{label} ({constrained}): adoption at {pass}"
+                    );
+                    old.schedule(pass, prev_at);
+                    // The stage asks the plan's rate once, on any pass.
+                    let bps = plan.bitrate_bps;
+                    if bps != 0
+                        && plan.stage.encoder_seq == seq
+                        && asked != Some(bps)
+                        && pending.is_none()
+                    {
+                        asked = Some(bps);
+                        if live != bps {
+                            pending = Some((bps, pass));
+                        }
+                    }
+                    assert_eq!(
+                        pending, old.pending,
+                        "{label} ({constrained}): the swap in flight at {pass}"
+                    );
+                    assert_eq!(live, old.live, "{label} ({constrained}): runs at, {pass}");
+                    let bytes_gate =
+                        matches!(recs.get(usize::try_from(pass).unwrap()), Some(Rec::Budget));
+                    let capacity = depth - usize::try_from(occupied).unwrap();
+                    if full || bytes_gate {
+                        c.on_gate_skip(
+                            &GateSkip {
+                                at,
+                                full,
+                                bytes: bytes_gate,
+                                follower: false,
+                                hold: false,
+                                capacity,
+                                inflight: 0,
+                                measured_wait_ms: 0.0,
+                                plan_epoch: 0,
+                                stalled: false,
+                                stalls_total: 0,
+                            },
+                            &mut TodayPath,
+                        );
+                        r.grace.note_ledger(0, usize::MAX);
+                        let (in_grace, _) = r.grace.on_skip(constrained, at);
+                        if !in_grace
+                            && let Some(a) = r.governor.on_gate_skip(Skip::Backpressure(at))
+                        {
+                            old.decrease(a);
+                        }
+                    } else {
+                        // Motion in 3 s stretches: the quiet roads run.
+                        let bytes = if (frames / 90).is_multiple_of(2) {
+                            10_000
+                        } else {
+                            1_000
+                        };
+                        let key = frames == 0;
+                        c.on_encoded(
+                            &Encoded {
+                                at_gate: at,
+                                capacity_at_gate: capacity,
+                                inflight_at_gate: 0,
+                                plan_epoch: 0,
+                                real: true,
+                                key,
+                                forced: false,
+                                bytes,
+                                handed: bytes,
+                                handed_at: at,
+                                key_handed: key,
+                                shed: 0,
+                                withheld: 0,
+                                resync_asks: 0,
+                                backstop_ask: false,
+                                encode_us: 1_000,
+                                dims: FHD,
+                                native: FHD,
+                                captured_at: None,
+                                capture_us: 0,
+                                motion: Vec::new(),
+                                damage_pm: None,
+                                qp: (0, 0, 0),
+                                facts: facts(live),
+                                sink_park: Duration::ZERO,
+                                stalled: false,
+                                stalls_total: 0,
+                                encoder_seq: seq,
+                            },
+                            &s,
+                            0,
+                            &mut TodayPath,
+                        );
+                        if key {
+                            r.grace.on_key(at);
+                        }
+                        r.grace.on_frame(0, at);
+                        let (ceiling, floor) = pump_ceiling(&mut r.governor, &s, constrained);
+                        assert_eq!(ceiling, c.last_ceiling_bps, "{label}: the pump's ceiling");
+                        let tick =
+                            r.governor
+                                .pre_encode_tick(ceiling, floor, constrained, capacity, at);
+                        old.tick(tick, at);
+                        old.encoded(bytes, at);
+                        frames += 1;
+                    }
+                    assert_eq!(
+                        c.governor.applied_bps(),
+                        r.governor.applied_bps(),
+                        "{label} ({constrained}): the target at {pass}"
+                    );
+                    assert_eq!(
+                        c.rate.held().map(|a| a.bps),
+                        old.deferred.map(|a| a.bps),
+                        "{label} ({constrained}): the held target at {pass}"
+                    );
+                    held += u32::from(old.deferred.is_some());
+                    swaps += u32::from(adopted.is_some());
+                    let plan = c.produce(&s, dims, false, at);
+                    r.produce(&s, dims, false, at);
+                    assert_eq!(
+                        plan.fps,
+                        r.governor.paced_fps().unwrap_or(s.target_fps),
+                        "{label}: the plan's fps is the pump's pace"
+                    );
+                    cell.publish(&plan);
+                    prev_at = at;
+                }
+                departures += old.departures;
+                assert!(frames > 100, "{label}: {frames} frames");
+            }
+        }
+        // What the replay crossed, for the PR's record (`--nocapture`).
+        println!(
+            "rebuild-bound replay: {swaps} swaps adopted, {held} held samples, {departures} B3 departures"
+        );
+        assert!(
+            swaps > 0 && held > 0,
+            "the replay must cross swaps ({swaps}) and holds ({held})"
         );
     }
 }
