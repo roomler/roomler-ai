@@ -340,9 +340,9 @@ export function createBenchProber(deps: BenchProberDeps): BenchProber {
     onCursor(s, arrivedAt) {
       const at = cursorSent.get(s)
       if (at === undefined) return null
-      cursorSent.delete(s)
       const rtt = arrivedAt - at
       if (!Number.isFinite(rtt) || rtt < 0) return null
+      cursorSent.delete(s)
       cursorSeen = true
       cursorAll.push(rtt)
       cursorBatch.push(rtt)

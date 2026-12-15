@@ -263,7 +263,7 @@ pub fn cell_cursor(cell: u16) -> Vec<u8> {
 /// square whose side is a multiple of the grid reads, so a cursor an OS drew
 /// larger still does. BGRA, top-down, `w × h × 4` bytes.
 pub fn cursor_cell(bgra: &[u8], w: u32, h: u32) -> Option<u16> {
-    if w != h || w < CURSOR_GRID || w % CURSOR_GRID != 0 {
+    if w != h || w < CURSOR_GRID || !w.is_multiple_of(CURSOR_GRID) {
         return None;
     }
     let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
