@@ -932,7 +932,7 @@ sequenceDiagram
 
 The agent drops send futures on purpose. On the control channel, `send_control_notice`
 (`agents/roomlerd/src/peer.rs:6417`) bounds each attempt with a timeout and retries, and the
-idle warning (`agents/roomlerd/src/session_idle.rs:512`) and the session's `rc:ended`
+idle warning (`agents/roomlerd/src/session_idle.rs:516`) and the session's `rc:ended`
 (`agents/roomlerd/src/session_table.rs:377`) each have a 2 s budget. Other sends race the
 session's end in a `select!` or die with an aborted pump. A tunnel flow's cancel cuts its
 write on a `tunnel-N` channel, and the eight channels are shared by every flow of the tunnel,
