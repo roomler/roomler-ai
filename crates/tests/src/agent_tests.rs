@@ -79,6 +79,21 @@ pub(crate) fn spawn_agent_signaling_guarded(
 ) -> tokio::task::JoinHandle<()> {
     let guard =
         roomlerd::canary_guard::CanaryGuard::start(&config_path, cfg.rc_media_canary.as_deref());
+    spawn_agent_signaling_with_guard(ctx, cfg, config_path, stop_rx, guard)
+}
+
+/// FR-167 D23 (review F10) — [`spawn_agent_signaling_guarded`] with a guard
+/// the test started and keeps a clone of: to give it a grace of its own
+/// (`CanaryGuard::with_release_grace`), and to take `main`'s step after the
+/// runtime's shutdown (`CanaryGuard::finish_clean_stop`), which a harness
+/// with no `main` takes itself.
+pub(crate) fn spawn_agent_signaling_with_guard(
+    ctx: signaling::OrgCtx,
+    cfg: AgentConfig,
+    config_path: std::path::PathBuf,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    guard: roomlerd::canary_guard::CanaryGuard,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let _ = run_agent_signaling_on(ctx, cfg, Some(config_path), stop_rx, Some(guard)).await;
     })

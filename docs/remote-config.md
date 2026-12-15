@@ -175,7 +175,7 @@ and the UI must show "device too old" rather than a spinner.
 is satisfied because the daemon is SYSTEM/root.
 
 On a one-row Mac, root's daemon takes the one-row lock before this save (FR-155
-P3b, `agents/roomlerd/src/signaling.rs:4510-4594`). While a conversion or a
+P3b, `agents/roomlerd/src/signaling.rs:4510-4614`). While a conversion or a
 `--revert` holds it, a push that needs no write to the file is answered at once;
 one that needs a write writes nothing and is not answered yet: the newest such
 push is kept, then written and answered on its connection once the lock is free,
@@ -222,7 +222,7 @@ found the file matching and answered `noop`. A report is last-write-wins, so any
 reconnect turned the row to `applied` while the daemon still ran the old value,
 and a pod roll did that to every such device at once. The server cannot tell a
 reconnect from a restart, so the device does it: the daemon records what it started
-on (`running_on`, `agents/roomlerd/src/remote_config.rs:395`), and a key the pushed
+on (`running_on`, `agents/roomlerd/src/remote_config.rs:400`), and a key the pushed
 document manages stays in `needs_restart` until this process runs it. A reconnect
 still writes nothing to disk. A local edit waiting on a restart is left out,
 because this report is about the push. A save back to the value this process runs
@@ -273,11 +273,11 @@ owner's: gate 3 of cross-org access, and the password record behind it. `Desired
 cannot hold one, under a prefix test, so the key that matters is also the one added
 after the test was written. The route says so instead of answering 200 for a key it
 dropped: a body naming one is refused with a 403 and audited as `device_owned_key`
-(`names_a_device_owned_key`, `crates/modules/fleet/src/remote_config.rs:242`). That
+(`names_a_device_owned_key`, `crates/modules/fleet/src/remote_config.rs:260`). That
 refusal is a courtesy to the admin who asked. What stops a compromised server is the
 device, whose frame type drops the key whatever a frame carries
 (`a_pushed_external_key_never_reaches_the_device`,
-`agents/roomlerd/src/remote_config.rs:1117`).
+`agents/roomlerd/src/remote_config.rs:1116`).
 
 **A non-security key on the same surface (FR-77 P3).** `encoder_cells_deny`
 — the cell matrix's denylist, comma-separated `name:chroma` entries or `none`
@@ -323,13 +323,13 @@ Unlike the two denylists, the server reads the word. It takes the words
 `roomler config set` takes (`true`/`false`, `1`/`0`, `yes`/`no`, in any case),
 stores the spelling above, and refuses anything else with a 400 that names the
 key, recording nothing (`pushed_tribool`,
-`crates/modules/fleet/src/remote_config.rs:253`). A tribool has no entries a
+`crates/modules/fleet/src/remote_config.rs:271`). A tribool has no entries a
 device could skip, so an unreadable word would reach every device as a no-op
 reported as applied. Both ends read the word with one function
 (`parse_pushed_tribool`, `crates/remote_control/src/models.rs:3466`), and a test
 holds it to what `roomler config set` reads. A word that reaches a device anyway,
 from some other server, leaves its key as it is, logged, and never fails the
-keys beside it (`agents/roomlerd/src/remote_config.rs:694`).
+keys beside it (`agents/roomlerd/src/remote_config.rs:693`).
 
 ⚠️ **Not managed is not a revert.** A device keeps what it was pushed last, so
 an `off` is undone by pushing the default, and only then stopping management:
@@ -347,8 +347,8 @@ on the terms of the two other denylists. It needs `MANAGE_AGENTS` alone, because
 it only ever *removes* a GPU form a device would otherwise open. It reports
 `needs_restart`, because the probe reads it once per process and the encoders
 read it through the config fallbacks
-(`agents/roomlerd/src/remote_config.rs:730`). The server passes it on unread
-(`crates/modules/fleet/src/remote_config.rs:366`): an entry the gate cannot read
+(`agents/roomlerd/src/remote_config.rs:729`). The server passes it on unread
+(`crates/modules/fleet/src/remote_config.rs:384`): an entry the gate cannot read
 denies nothing, because `gpu_hint::is_denied` matches only an exact `name:gpu`.
 It exists so that a GPU-input cell can be turned off from the server before any
 cell is on by default ([FR-132](fr/FR-132-zero-copy-by-default.md)). It binds a
@@ -393,10 +393,10 @@ built-in defaults, and never further, because nothing pushed can turn a path's n
 code on ahead of its default. The server checks the value's shape and refuses a
 spelling no device could read with a 400 (`check_media_path_list`,
 `crates/remote_control/src/models.rs:3490`, called at
-`crates/modules/fleet/src/remote_config.rs:341`), so `media-plan` or `Media_Plan`
+`crates/modules/fleet/src/remote_config.rs:359`), so `media-plan` or `Media_Plan`
 never reads as applied while doing nothing. It does not check the names, which
 belong to the device's build: it stores the value as given
-(`crates/modules/fleet/src/remote_config.rs:367`), and a device ignores a name its
+(`crates/modules/fleet/src/remote_config.rs:385`), and a device ignores a name its
 build does not know. A newer phase's name therefore reaches an older agent as
 nothing, and still sits in its file for the release that knows it.
 
@@ -404,7 +404,7 @@ It is **live**, unlike the four before it. Its one read site is each session's
 open (`RemoteConfigServices::media_paths_with`,
 `agents/roomlerd/src/remote_config.rs:341`), so a push applies from the device's
 next session with no restart, and the device reports it under `live`, never
-`needs_restart` (`agents/roomlerd/src/remote_config.rs:757`). A session never
+`needs_restart` (`agents/roomlerd/src/remote_config.rs:756`). A session never
 changes path mid-flight.
 
 | pushed `rc_media_legacy` | what the device's key becomes |
@@ -477,34 +477,56 @@ proof, so it has a line of its own, decided against the **stored** request:
   keeps what its file holds, a name pushed earlier included. The kill is `none`, a
   shorter list or a clear.
 - **The bit** is `decide`'s own arm, after SSH's
-  (`crates/modules/fleet/src/remote_config.rs:271`). ⚠️ It is never `MANAGE_AGENTS` "for
+  (`crates/modules/fleet/src/remote_config.rs:289`). ⚠️ It is never `MANAGE_AGENTS` "for
   symmetry with `rc_media_legacy`": legacy only sends a session back to code it
   already ran, and the canary runs code no field read has proven yet. No new
   permission bit either: `ADMINISTRATOR` is the bypass every role below it lacks.
 - **The verb.** A device whose agent predates D23 drops the field unread and
   reports the push applied, with no crash guard behind it, so an add needs the
   device's last hello to carry `media-canary` (`media_canary_supported`,
-  `crates/modules/fleet/src/remote_config.rs:291`). ⚠️ The verb is matched by equality,
+  `crates/modules/fleet/src/remote_config.rs:313`). ⚠️ The verb is matched by equality,
   never by prefix: a later `media-canary-v2` is not it
   (`media_canary_matches_by_equality_only`). The bit is asked first, so a device
   admin is told about the bit, never about the device's build.
 - **One audit call site** records every arm, the two new refusals included
-  (`route_verdict`, `crates/modules/fleet/src/remote_config.rs:310`).
+  (`route_verdict`, `crates/modules/fleet/src/remote_config.rs:332`).
+- **The store is a compare-and-swap** on the revision the route read and decided
+  on (`AgentDao::set_desired_config`, review F2). Two requests that read one
+  revision cannot both land: without it, a device admin's re-statement of an
+  entry, decided against the list before an `ADMINISTRATOR`'s `none`, was stored
+  over that kill, and the kill's nudge was skipped as a revision already sent.
+  The loser stores nothing and answers 409, audited `stale_revision`; the
+  dialog says so, reloads the device and keeps the admin's draft, and saving
+  again is decided against the new request. The write comes before the one
+  audit call, so the row says what happened (a device removed in between is
+  `device_removed`, 404). The route reads the row on the primary.
 
 Version skew, each way:
 
 | server | agent | an add | a take-away |
 |---|---|---|---|
 | before D23 | any | 403 `device_owned_switch`, as before | 403 `device_owned_switch` |
-| D23 | before D23 (no `media-canary`) | 403 `media_canary_unsupported` | 200: the old agent ignores the key, which it never ran from a push |
+| D23 | before D23 (no `media-canary`) | 403 `media_canary_unsupported` | 200, and it changes nothing there: the old agent drops the key unread either way |
 | D23 | D23 | 200, and the device's gates decide | 200 |
+
+⚠️ **On an agent before D23 the stored list does nothing in either direction**
+(review F3). Such an agent runs `rc_media_canary` from its own file only (FR-135
+R4a), so a take-away push is stored and answered `noop`, and its file keeps its
+entries. The listing says so: `remote_config.ignored` holds `rc_media_canary`
+whenever the request manages the key and the device's hello lacks
+`media-canary` (`remote_config_view`), and the dialog adds that the kill there is
+`rc_media_legacy`, which every agent since FR-135 §7.1 reads. A pushed entry that
+outlives a rollback to an agent before D23 runs there with no crash guard: the
+residual risk, with `rc_media_legacy` as its kill.
 
 **The device keeps its gates** (`agents/roomlerd/src/remote_config.rs`): only the
 primary org's push is taken, the opt-in is read live and is never in
 `DesiredConfig`, and the list is read at each session's open, so a session never
-changes path mid-flight. ⚠️ Revoking the opt-in afterwards does not undo an entry
-already written: the way back is a take-away push before the revoke, a local
-`roomler config clear rc_media_canary`, or the crash guard. On a one-row Mac the
+changes path mid-flight. A push parked while another run held the one-row lock
+reads the opt-in again before it is written (review F9), and is answered
+`not_opted_in` when it was revoked meanwhile. ⚠️ Revoking the opt-in afterwards
+does not undo an entry already written: the way back is a take-away push before
+the revoke, a local `roomler config clear rc_media_canary`, or the crash guard. On a one-row Mac the
 root hands its screen worker its LEGACY entries only (`media_legacy_for_delegate`),
 so a pushed canary entry runs in no delegated session
 (`a_pushed_canary_entry_is_never_handed_to_a_one_row_macs_worker`). `zero_copy`
@@ -512,30 +534,55 @@ stays local: the route still knows no such key.
 
 **The crash guard** (`agents/roomlerd/src/canary_guard.rs`). A session about to run
 a canary entry beyond the build's default writes a record beside the config first
-(`rc-media-canary.json`, through the machine folder's held write on Windows), and
-its peer holds the mark until it drops, which every end of a session goes through.
-The record goes `RELEASE_GRACE` (30 s) after that drop, not at it: the session's
-pump is aborted, not awaited, and its encoder, capture and GPU context are released
-as their owners drop, so a crash in that teardown is still a crash under the entry.
-A record left open when the daemon ended, however it ended, HOLDS its entries at
-the next start:
+(`rc-media-canary.json`, through the machine folder's held write on Windows), off
+the signalling task (`spawn_blocking`, review F8). That write is **durable before
+the session runs the entry** (review F1): the bytes and the rename are flushed
+(Unix: the folder is fsynced after the rename; Windows by path:
+`MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`; the machine folder: the held
+file's handle is flushed after the rename by handle), so an OS crash cannot take
+the record back. A write or a flush that fails refuses the session's entries
+`unguarded`. The session's paths carry the mark (`MediaPaths::with_mark`), and
+the peer, the pump and the capture stage each hold a clone: the record goes
+`RELEASE_GRACE` (30 s) after the LAST of them drops (review F6), a floor rather
+than the whole wait, since an encoder, a capture or a GPU context is released as
+its own owner drops, and a crash in that teardown is still a crash under the
+entry. A record left open when the daemon ended, however it ended, HOLDS its
+entries at the next start:
 
 - every session refuses a held entry as `<path>:crashed`, and that path runs its
   old code;
-- the config report names it under `held`, and the server's state is `held`,
-  never `applied` (`RemoteConfigState::Held`);
-- the hold lifts only when the list stops naming the entry: a take-away push, a
-  local edit, or a clear. Naming it again is a new add, so an `ADMINISTRATOR`'s.
-  The desired config is re-sent at every reconnect, and the standing list re-sent
-  changes nothing.
+- the config report names it under `held` on every answer of the primary org's
+  push (`applied`, `noop`, `not_opted_in`, `failed`: review F7; never on
+  `not_primary`, since the guard is machine-wide state a secondary org's admin must
+  not read), and the server's state is `held`, never `applied`
+  (`RemoteConfigState::Held`);
+- the hold lifts only when the list stops naming the entry, and **once a push
+  has carried the key, only a push lifts a hold a push named** (review F4, the
+  hub's ruling A): the guard keeps the names of the last push that carried the
+  key (`CanaryGuard::note_push`), and a local edit or a clear lifts only an entry
+  no push names. Otherwise a local `none` would lift the hold and the standing
+  request, re-sent at every reconnect, would write the entry back with no new
+  add. Naming it again after a lift is a new add, so an `ADMINISTRATOR`'s.
+
+⚠️ **One false hold, on the safe side** (the hub's ruling of 2026-12-15): a removal
+and a re-add the device never saw, because it was offline in between, leave the
+entry held, since the device only ever sees the newest request. The way out:
+with the device ONLINE, push a removal (the hold lifts as the push stops naming
+the entry), then the `ADMINISTRATOR`'s add. The listing shows `held` meanwhile.
 
 ⚠️ **The guard's verdict is conservative, on purpose, and differs from #3289's.**
 The crash bookkeeping reads a run its host ended (an OS restart, a power loss)
 as no crash. The guard does not: a record left by a session that did not end
 cleanly holds its entries even across an unclean OS restart, because a GPU path
-can take the operating system down with it. Only a clean stop (`run`'s graceful
-shutdown, a deliberate end of the daemon's own) or the session's real end, its
-teardown's grace included, clears a record. A false hold costs one
+can take the operating system down with it. Only a clean stop or the session's
+real end, its teardown's grace included, clears a record, and a clean stop is
+read where no media code can still run (review F5): `run`'s graceful door only
+asks for it (`CanaryGuard::ask_clean_stop`), and `main` clears the records after
+the runtime has shut down within its budget (`run_end::finish_clean_stop`; a
+blocking task left behind keeps them); a deliberate end of the daemon's own
+clears them last, just before its exit (`run_end::mark_deliberate_end`). A
+process the OS or a supervisor ends between the two keeps its records, and the
+next start holds them. A false hold costs one
 `ADMINISTRATOR` re-add; a false clear risks a crash loop on a fleet device. A
 record that cannot be read holds every entry beyond the default the list names,
 and one that cannot be written refuses the session's entries as `unguarded`.
@@ -548,7 +595,7 @@ stays the device's decision, as `ws_flat_redial`, `ws_path_wake` and
 starts (`crates/agent-core/src/config_surface.rs:742`). A body that names it is
 refused, as one naming `rc_media_canary` was before FR-167 D23: a 403 whose message names this key,
 audited as `device_owned_switch`, by whole name, so a key that only starts like it
-is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:104`;
+is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:122`;
 `a_push_naming_the_resume_switch_is_refused_by_its_whole_name`,
 `crates/tests/src/rc_resume_tests.rs:519`). Until FR-138's AC6 it was dropped
 unread with the body's other unknown keys (`rest`,
@@ -568,8 +615,8 @@ such field, and the daemon reads the key when it starts
 same way: a 403 whose message names this key, audited as `device_owned_switch`, by
 whole name, so neither a key that only starts like it nor R3's
 `tunnel_peers_survive_reattach` is it (`DeviceSwitch::TunnelSessionsSurviveReattach`,
-`crates/modules/fleet/src/remote_config.rs:115`;
-`a_device_switch_is_refused_by_its_whole_name`, `:812`;
+`crates/modules/fleet/src/remote_config.rs:133`;
+`a_device_switch_is_refused_by_its_whole_name`, `:859`;
 `a_push_naming_the_tunnel_resume_switch_is_refused_by_its_whole_name`,
 `crates/tests/src/rc_resume_tests.rs:594`). It is off by default, and on it changes
 nothing until the server announces a window. Turn it on or off on the device
@@ -589,10 +636,10 @@ by default, and the daemon never turns it off by itself, so on a device where
 nobody can run `roomler config set`, such as a GPO-locked desktop, a push is an
 admin's only lever. It rides the same document on `color_description`'s terms. It
 is a tribool carried as a word, which the server reads with `pushed_tribool` and
-keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:332`).
+keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:350`).
 It needs `MANAGE_AGENTS` alone. It reports `needs_restart`, because that read
 reaches it through the config fallbacks, registered once per process
-(`agents/roomlerd/src/app.rs:4343`).
+(`agents/roomlerd/src/app.rs:4349`).
 
 | pushed `ice_host_ipv6` | what the device's key becomes | what its sessions and tunnels offer after the restart |
 |---|---|---|
@@ -623,7 +670,7 @@ sends the device back to code it already ran, or clears the key back to the
 built-in default, "and never further" (`rc_media_legacy`, `:3329-3334`). Turning
 new code on ahead of its default stays the device's decision, or a release's
 (`zero_copy`, `:3322-3326`; the device switches,
-`crates/modules/fleet/src/remote_config.rs:100-102`). `ice_host_ipv6` meets each
+`crates/modules/fleet/src/remote_config.rs:118-120`). `ice_host_ipv6` meets each
 part:
 
 - **`off` only removes.** The ICE agent applies the session's IP filter to host
@@ -663,7 +710,7 @@ part:
   tunnel policies and SSH's gates read nothing of it.
 - **It cannot cut the device off.** The control socket is TCP and TLS, with no ICE
   in it (`agents/roomlerd/src/ws_connect.rs:294`), and DERP dials the same way.
-  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7052`), and a
+  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7107`), and a
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
   whose WireGuard carriers gather LAN endpoints on IPv4 only
@@ -709,8 +756,8 @@ restart` under exec's own gates.
 
 **After the restart, a pushed value reaches what a local edit reaches.** A push
 writes the file that the daemon holding the control socket loaded at its start
-(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5122`, in the `run_cmd`
-that registered that file's fallbacks at `:4343`). `roomler config set` writes the
+(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5128`, in the `run_cmd`
+that registered that file's fallbacks at `:4349`). `roomler config set` writes the
 same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1656`), so the
 next start reads either the same way:
 
@@ -749,7 +796,7 @@ next start reads either the same way:
 A test follows a pushed `off`, `on` and clear to the value read and the value
 handed on, and holds each to what a local edit gives
 (`a_pushed_ipv6_host_switch_is_written_reaches_the_worker_and_a_blank_clears_it`,
-`agents/roomlerd/src/remote_config.rs:1522`). An environment variable beats
+`agents/roomlerd/src/remote_config.rs:1521`). An environment variable beats
 the file here as it does for the encoder keys (the two limits above), so a device
 that sets `ROOMLERD_ICE_HOST_IPV6` reads `applied` after a restart while the
 environment's value is in force. Pushed and local values share the one key, as

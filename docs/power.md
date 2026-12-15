@@ -205,7 +205,7 @@ sequenceDiagram
 heartbeat as an optional `power`
 ([`signaling.rs:727`](../crates/remote_control/src/signaling.rs#L727)). It is a
 claim by the device, shown and never enforced on. The keeper publishes it before
-anything connects ([`app.rs:5309`](../agents/roomlerd/src/app.rs#L5309)) and
+anything connects ([`app.rs:5315`](../agents/roomlerd/src/app.rs#L5315)) and
 after every pass, with what it actually holds, not what it wanted
 ([`power.rs:371`](../agents/roomlerd/src/power.rs#L371)). A request the OS has
 not answered yet holds nothing (§1.1).
@@ -253,7 +253,7 @@ sleep would say hello again and erase the reason.
   the goodbye the device would read online until the receive deadline reaped a
   socket nobody answers.
 - `AgentDao::record_sleep`
-  ([`agent.rs:735`](../crates/services/src/dao/agent.rs#L735)) is keyed by the
+  ([`agent.rs:747`](../crates/services/src/dao/agent.rs#L747)) is keyed by the
   connection's `conn_id`, like `mark_offline_if_conn`: a displaced connection's
   late notice matches nothing, so it can never mark a reconnected device asleep.
 - The offline `device:presence` row carries `sleep`
@@ -261,7 +261,7 @@ sleep would say hello again and erase the reason.
   without one is byte-for-byte the old shape
   ([`presence.rs:190`](../crates/modules/fleet/src/presence.rs#L190)).
 - The next hello `$unset`s `sleep`
-  ([`agent.rs:723`](../crates/services/src/dao/agent.rs#L723)), and every reader
+  ([`agent.rs:735`](../crates/services/src/dao/agent.rs#L735)), and every reader
   goes through `SleepView::of`, which shows a notice only on a device that is not
   online ([`models.rs:2472`](../crates/remote_control/src/models.rs#L2472)). A
   read between the reconnect and that write never shows a stale "asleep".

@@ -132,16 +132,38 @@ fn logged_debug_sees_a_line_another_thread_reached_first() {
 }
 
 /// A viewer on a real session: the page's control channel, and each JSON message
-/// that came in on it. `_ctl` stays open, or the server ends the session.
-struct Viewer {
-    pc: Arc<RTCPeerConnection>,
+/// that came in on it. `ctl` stays open, or the server ends the session.
+pub(crate) struct Viewer {
+    pub(crate) pc: Arc<RTCPeerConnection>,
     control: Arc<RTCDataChannel>,
     inbox: mpsc::UnboundedReceiver<Value>,
-    _ctl: Ws,
+    ctl: Ws,
+    session_id: String,
+}
+
+impl Viewer {
+    /// End the session as the real viewer's disconnect does (`rc:terminate`,
+    /// `controller_hangup`), then close the peer. FR-167 D23's wiring test.
+    pub(crate) async fn hang_up(mut self) {
+        let _ = self
+            .ctl
+            .send(Message::Text(
+                json!({
+                    "t": "rc:terminate",
+                    "session_id": self.session_id,
+                    "reason": "controller_hangup",
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+        self.pc.close().await.ok();
+    }
 }
 
 /// Ask for a session and run the handshake until the control channel opens.
-async fn open_viewer(app: &TestApp, seeded: &SeededTenant, cfg: &AgentConfig) -> Viewer {
+/// FR-167 D23's wiring test opens its sessions with it too.
+pub(crate) async fn open_viewer(app: &TestApp, seeded: &SeededTenant, cfg: &AgentConfig) -> Viewer {
     let mut me = MediaEngine::default();
     me.register_default_codecs().unwrap();
     // #4500, #4611 — host candidates on loopback only, and no mDNS socket, so
@@ -265,7 +287,8 @@ async fn open_viewer(app: &TestApp, seeded: &SeededTenant, cfg: &AgentConfig) ->
         pc,
         control,
         inbox,
-        _ctl: ctl,
+        ctl,
+        session_id: sid_hex,
     }
 }
 

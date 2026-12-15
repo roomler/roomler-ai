@@ -431,6 +431,88 @@ async fn none_and_not_managed_stay_two_requests_and_from_not_managed_every_name_
     assert_eq!(s, 200, "{body}");
 }
 
+/// Review F2 — the store is a compare-and-swap on the revision the route
+/// read, so two requests that read one revision cannot both land. Without it,
+/// a device admin's re-statement of an entry, decided against the list before
+/// an ADMINISTRATOR's `none`, was stored over that kill. Through the DAO,
+/// because a race through the route cannot be made deterministic: the route
+/// answers the loser 409 and audits it `stale_revision`
+/// (`fleet::remote_config::set_desired_config`).
+#[tokio::test]
+async fn the_store_is_a_compare_and_swap_on_the_revision_read() {
+    use roomler_ai_remote_control::models::DesiredConfig;
+    use roomler_ai_services::dao::agent::DesiredConfigWrite::{Stale, Stored};
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("canarycas").await;
+    let (aid, desired) = device(&app, &seeded, "mach-canarycas").await;
+    hello_says(&app, &aid, WITH_VERB).await;
+    let owner = seeded.admin.access_token.clone();
+    let (s, body) = put_json(
+        &app,
+        &desired,
+        &owner,
+        json!({ "rc_media_canary": "capture_wait" }),
+    )
+    .await;
+    assert_eq!(s, 200, "{body}");
+    let rev = stored(&app, &seeded, &aid).await.0.expect("a revision");
+
+    let agents = &app.state.fleet().agents;
+    let tid = ObjectId::parse_str(&seeded.tenant_id).unwrap();
+    let agent = ObjectId::parse_str(&aid).unwrap();
+    let request = |canary: &str, revision: u64| DesiredConfig {
+        rc_media_canary: Some(canary.to_owned()),
+        revision,
+        ..Default::default()
+    };
+
+    // Two requests read `rev`. The kill lands first...
+    let kill = agents
+        .set_desired_config(tid, agent, rev, &request("none", rev + 1))
+        .await
+        .unwrap();
+    assert_eq!(kill, Stored);
+    // ...and the re-statement that read the same revision stores nothing.
+    let late = agents
+        .set_desired_config(tid, agent, rev, &request("capture_wait", rev + 1))
+        .await
+        .unwrap();
+    assert_eq!(late, Stale);
+    assert_eq!(
+        stored(&app, &seeded, &aid).await,
+        (Some(rev + 1), json!("none")),
+        "the kill stands"
+    );
+    // Read again, the same request is a new one, decided on the new revision.
+    let again = agents
+        .set_desired_config(tid, agent, rev + 1, &request("capture_wait", rev + 2))
+        .await
+        .unwrap();
+    assert_eq!(again, Stored);
+
+    // A row from before the field holds no revision: a read of 0 matches it,
+    // once.
+    app.db
+        .collection::<Document>("agents")
+        .update_one(
+            doc! { "_id": agent },
+            doc! { "$unset": { "desired_config": "" } },
+        )
+        .await
+        .unwrap();
+    let first = agents
+        .set_desired_config(tid, agent, 0, &request("none", 1))
+        .await
+        .unwrap();
+    assert_eq!(first, Stored);
+    let second = agents
+        .set_desired_config(tid, agent, 0, &request("capture_wait", 1))
+        .await
+        .unwrap();
+    assert_eq!(second, Stale);
+    assert_eq!(stored(&app, &seeded, &aid).await, (Some(1), json!("none")));
+}
+
 /// The device's own gate, which no server can move: an agent of this build
 /// advertises `media-canary` in its hello, so the owner's add is accepted at
 /// the door, and a device that has not opted in refuses it, `not_opted_in`,
@@ -572,4 +654,121 @@ async fn an_entry_the_last_run_died_under_reads_held_until_the_list_stops_naming
             .as_deref(),
         Some("none")
     );
+}
+
+/// The sessions the guard's record holds open now: each one's session id and
+/// entries, read from the file as the next start would read it.
+fn open_records(record: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    let Ok(bytes) = std::fs::read(record) else {
+        return Vec::new();
+    };
+    let v: Value = serde_json::from_slice(&bytes).expect("the record parses");
+    v["open"]
+        .as_array()
+        .map(|open| {
+            open.iter()
+                .map(|o| {
+                    let entries = o["entries"]
+                        .as_array()
+                        .map(|e| {
+                            e.iter()
+                                .filter_map(|n| n.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (o["session"].as_str().unwrap_or("").to_owned(), entries)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Until the record holds `n` sessions open, at most `within`.
+async fn records_reach(record: &std::path::Path, n: usize, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if open_records(record).len() == n {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    open_records(record).len() == n
+}
+
+/// Review F10 — the crash guard's wiring through a REAL guarded agent and
+/// real viewer sessions, where its unit tests drive the guard alone:
+///
+/// * a live session that runs `capture_wait` has its record open in the file
+///   the next start reads, written before its peer was built;
+/// * the session ends, and the record goes no sooner than the grace after;
+/// * a graceful stop with a session live leaves the record standing through
+///   the loop's own end (the media code winds down after it, review F5), and
+///   `main`'s step after the runtime's shutdown clears it. This harness has
+///   no `main`, so the test takes that step itself
+///   (`CanaryGuard::finish_clean_stop`, which `run_end::finish_clean_stop`
+///   calls); the next start then holds nothing.
+#[tokio::test]
+async fn a_live_sessions_record_goes_after_its_end_or_at_a_clean_stop() {
+    use crate::session_media_plan_tests::open_viewer;
+    use roomlerd::canary_guard::{CanaryGuard, record_path};
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("canarywire").await;
+    let mut cfg = enrol_via_agent_lib(&app, &seeded, "mach-canarywire", "canary wire").await;
+    // The device's own list: no push is needed for a session to run it.
+    cfg.rc_media_canary = Some("capture_wait".into());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    roomlerd::config::save(&path, &cfg).unwrap();
+    let record = record_path(&path);
+    let grace = Duration::from_millis(1500);
+    let guard = CanaryGuard::start(&path, cfg.rc_media_canary.as_deref()).with_release_grace(grace);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let sig = crate::agent_tests::spawn_agent_signaling_with_guard(
+        roomlerd::signaling::OrgCtx::primary(roomlerd::token_slot::TokenSlot::new(
+            cfg.agent_token.clone(),
+        )),
+        cfg.clone(),
+        path.clone(),
+        stop_rx,
+        guard.clone(),
+    );
+    wait_for_the_verb(&app, &seeded, &cfg.agent_id).await;
+
+    // A live session: its record is open, naming the entry it runs.
+    let viewer = open_viewer(&app, &seeded, &cfg).await;
+    assert!(
+        records_reach(&record, 1, Duration::from_secs(5)).await,
+        "{:?}",
+        open_records(&record)
+    );
+    assert_eq!(open_records(&record)[0].1, ["capture_wait"]);
+
+    // It ends: the record goes, and never before the grace.
+    let ended = tokio::time::Instant::now();
+    viewer.hang_up().await;
+    assert!(
+        records_reach(&record, 0, Duration::from_secs(45)).await,
+        "the ended session's record stayed: {:?}",
+        open_records(&record)
+    );
+    assert!(ended.elapsed() >= grace, "released inside the grace");
+
+    // A graceful stop with a session live. The grace is long now, so only
+    // the clean stop can clear the record.
+    let guard = guard.with_release_grace(Duration::from_secs(3600));
+    let viewer = open_viewer(&app, &seeded, &cfg).await;
+    assert!(records_reach(&record, 1, Duration::from_secs(5)).await);
+    guard.ask_clean_stop();
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sig).await;
+    assert_eq!(
+        open_records(&record).len(),
+        1,
+        "the loop's end is no clean stop: the media code winds down after it"
+    );
+    assert_eq!(guard.finish_clean_stop(true), Some(true));
+    assert!(open_records(&record).is_empty());
+    viewer.hang_up().await;
+    let next = CanaryGuard::start(&path, cfg.rc_media_canary.as_deref());
+    assert!(next.held_named(cfg.rc_media_canary.as_deref()).is_empty());
 }

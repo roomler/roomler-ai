@@ -159,19 +159,23 @@ of them is refused as `not_built`.
 > a forward release (FR-167's D20).
 
 **The crash guard** (FR-167 D23, `agents/roomlerd/src/canary_guard.rs`). A session that runs a
-canary entry beyond the build's default writes a record first, beside the config, and its peer
-holds it until the session ends. It goes 30 s after the peer (`RELEASE_GRACE`), so a crash while
-the session's encoder and capture are released still counts. A record the daemon never closed,
-whatever ended it, holds its entries at the next start: every session refuses them as
-`<path>:crashed` in its plan's `refused`, and the config report names them in `held` until the
-list stops naming them.
+canary entry beyond the build's default writes a record first, beside the config, with its rename
+flushed so an OS crash cannot take it back (`CanaryGuard::open`). The session's paths carry its
+mark (`MediaPaths::with_mark`): the peer, the pump and the capture stage each hold a clone, and
+the record goes 30 s after the LAST of them drops (`RELEASE_GRACE`), so a crash while the
+session's encoder and capture are released still counts. A clean stop clears it only once no
+media code can run (`CanaryGuard::finish_clean_stop`, after the runtime's shutdown). A record the
+daemon never closed, whatever ended it, holds its entries at the next start: every session
+refuses them as `<path>:crashed` in its plan's `refused`, and the config report names them in
+`held` until the list stops naming them; once a push named an entry, only a push lifts its hold
+(`CanaryGuard::note_push`).
 
 ```mermaid
 flowchart LR
   O["a session opens<br/>with capture_wait"] --> W["the record is written<br/>(write-ahead)"]
   W -->|"written"| R["the session runs<br/>the new code"]
   W -->|"not written"| U["refused unguarded:<br/>the old code"]
-  R -->|"the session ends (+30 s),<br/>or a clean stop"| C["the record is cleared"]
+  R -->|"the last holder of its paths<br/>drops (+30 s), or a clean stop"| C["the record is cleared"]
   R -->|"a crash, a power loss,<br/>an OS restart"| H["next start: HELD,<br/>refused crashed"]
   H -->|"a push stops<br/>naming it"| L["the hold lifts"]
   L -->|"named again: a new<br/>ADMINISTRATOR add"| O
@@ -615,7 +619,7 @@ file (`scripts/code-map-audit.sh`).
 | File | Owns |
 |---|---|
 | `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with` and `resolve_guarded`, `MediaPaths`, `Refusal`, `new_wire` |
-| `agents/roomlerd/src/canary_guard.rs` | FR-167 D23, the crash guard of `rc_media_canary`: the write-ahead record, `CanaryMark` and its `RELEASE_GRACE`, the hold at start, `clean_stop` |
+| `agents/roomlerd/src/canary_guard.rs` | FR-167 D23, the crash guard of `rc_media_canary`: the write-ahead record (flushed before the session runs), `CanaryMark` and its `RELEASE_GRACE`, the hold at start, `note_push`, `ask_clean_stop` and `finish_clean_stop` |
 | `agents/roomlerd/src/remote_config.rs` | the keys' live read at a session's open: `RemoteConfigServices`, `media_paths_with`, `media_paths_for_session` (behind the crash guard), `canary_held`, `adopt_local` |
 | `crates/agent-core/src/config_surface.rs` | the local keys and their shape check: `validate_media_path_list` |
 | `crates/remote_control/src/models.rs` | the pushed key and its shape: `DesiredConfig`, `check_media_path_list`; the summary, `SessionVideo` |

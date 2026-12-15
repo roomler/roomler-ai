@@ -18,7 +18,7 @@ use roomler_ai_db::models::role::permissions;
 use roomler_ai_remote_control::models::{
     DesiredConfig, RpcCap, parse_pushed_tribool, pushed_tribool_wire,
 };
-use roomler_ai_services::dao::base::DaoError;
+use roomler_ai_services::dao::{agent::DesiredConfigWrite, base::DaoError};
 use serde::{Deserialize, Serialize};
 
 use roomler_core::{ApiError, extractors::auth::AuthUser};
@@ -87,6 +87,24 @@ pub struct DesiredConfigResponse {
     pub revision: u64,
     pub desired: crate::agent::DesiredConfigView,
 }
+
+/// FR-167 D23 — the audit word of an allowed request that another write beat
+/// to the store ([`AgentDao::set_desired_config`] is a compare-and-swap on the
+/// revision the route read). Not a [`ConfigDenyReason`]: no rule refused it,
+/// and the same request sent again is decided against what the other write
+/// stored. Answered 409 ([`STALE_REVISION_MESSAGE`]).
+///
+/// [`AgentDao::set_desired_config`]: roomler_ai_services::dao::agent::AgentDao::set_desired_config
+pub const STALE_REVISION: &str = "stale_revision";
+
+/// The audit word of an allowed request whose device was removed between the
+/// route's read and its write. Answered 404, as a removed device is.
+pub const DEVICE_REMOVED: &str = "device_removed";
+
+/// The 409's words. The dialog shows them and reloads the device's row.
+pub const STALE_REVISION_MESSAGE: &str = "Another change to this device's configuration was \
+     stored while yours was on its way, so yours was not stored. Look at the device's \
+     configuration again and save once more";
 
 /// Why a desired-config write was refused. Enumerated rather than stringly
 /// typed for the same reason `SshDenyReason` is: every arm has to be auditable,
@@ -459,7 +477,13 @@ pub async fn set_desired_config(
     // Tenant-scoped, so an agent id from another org is a 404 rather than a
     // cross-tenant read — and LIVE, so a removed device's tombstone cannot
     // keep taking configuration intents nothing will ever reconcile (#1821).
-    let agent = state.agents.find_live_in_tenant(tid, aid).await?;
+    // On the primary: the verdict is decided on this read and the write below
+    // is a compare-and-swap on its revision (FR-167 D23), so a lagging
+    // secondary would only turn a good request into a 409.
+    let agent = state
+        .agents
+        .find_live_in_tenant_on_the_primary(tid, aid)
+        .await?;
 
     let requested = DesiredConfig {
         exec_enabled: body.exec_enabled,
@@ -489,15 +513,33 @@ pub async fn set_desired_config(
         &body.rest,
         agent.capabilities.has_rpc(RpcCap::MediaCanary),
     );
+
+    // FR-167 D23 — an allowed request is WRITTEN before it is audited, as a
+    // compare-and-swap on the revision the verdict was decided on, so the
+    // audit row says what happened to it: stored (no word), lost to a write
+    // that landed between the read and this one (`stale_revision`, 409), or
+    // aimed at a device removed meanwhile (`device_removed`, 404). Without the
+    // swap, two requests that read one revision both landed: a device admin's
+    // re-statement of a canary entry could be stored over an ADMINISTRATOR's
+    // `none`, and the kill's nudge was skipped as a revision already sent.
+    let write = match verdict {
+        Ok(()) => Some(
+            state
+                .agents
+                .set_desired_config(tid, aid, agent.desired_config.revision, &requested)
+                .await?,
+        ),
+        Err(_) => None,
+    };
+    let audit_word = match (&verdict, write) {
+        (Err(reason), _) => Some(reason.wire()),
+        (Ok(()), Some(DesiredConfigWrite::Stale)) => Some(STALE_REVISION),
+        (Ok(()), Some(DesiredConfigWrite::Gone)) => Some(DEVICE_REMOVED),
+        (Ok(()), Some(DesiredConfigWrite::Stored) | None) => None,
+    };
     if let Err(e) = state
         .config_audit
-        .record(
-            tid,
-            aid,
-            auth.user_id,
-            &requested,
-            verdict.as_ref().err().map(|r| r.wire()),
-        )
+        .record(tid, aid, auth.user_id, &requested, audit_word)
         .await
     {
         // Best-effort, exactly like ssh_audit: an audit insert must never be
@@ -522,14 +564,19 @@ pub async fn set_desired_config(
         return Err(ApiError::Forbidden(reason.message().to_string()));
     }
 
-    // `false`: the removal won the race with the lookup above, and nothing was
-    // stored.
-    if !state
-        .agents
-        .set_desired_config(tid, aid, &requested)
-        .await?
-    {
-        return Err(DaoError::NotFound.into());
+    match write {
+        Some(DesiredConfigWrite::Stored) => {}
+        Some(DesiredConfigWrite::Stale) => {
+            tracing::info!(
+                tenant = %tenant_id, agent = %agent_id, admin = %auth.user_id,
+                revision = agent.desired_config.revision,
+                "desired-config: another write landed after this request's read — 409"
+            );
+            return Err(ApiError::Conflict(STALE_REVISION_MESSAGE.to_string()));
+        }
+        // The removal won the race with the lookup above, and nothing was
+        // stored.
+        Some(DesiredConfigWrite::Gone) | None => return Err(DaoError::NotFound.into()),
     }
     nudge_connected_device(&state, tid, aid, &requested).await;
 

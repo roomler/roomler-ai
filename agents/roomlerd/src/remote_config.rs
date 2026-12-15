@@ -387,22 +387,24 @@ impl RemoteConfigServices {
     /// behind the crash guard: the ONE read of the two lists for a session.
     ///
     /// An entry the guard holds is refused `crashed`. Before the session runs
-    /// a canary entry beyond the build's default, its record is written; the
-    /// returned mark releases it when the session's peer drops. A record that
-    /// cannot be written refuses those entries `unguarded`, and the session
-    /// runs the rest. A process with no guard resolves as before D23.
+    /// a canary entry beyond the build's default, its record is written, and
+    /// the returned paths carry its mark (review F6): every clone of them
+    /// keeps the record open, and it goes the guard's grace after the last
+    /// one drops ([`crate::media_paths::MediaPaths::with_mark`]). A record
+    /// that cannot be written refuses those entries `unguarded`, and the
+    /// session runs the rest. A process with no guard resolves as before D23.
+    ///
+    /// ⚠️ Blocking: the record's write flushes the file and its name. Call it
+    /// off the async runtime's workers (`spawn_blocking`, review F8).
     pub fn media_paths_for_session(
         &self,
         session_id: bson::oid::ObjectId,
         delegated: Option<&str>,
-    ) -> (
-        crate::media_paths::MediaPaths,
-        Option<crate::canary_guard::CanaryMark>,
-    ) {
+    ) -> crate::media_paths::MediaPaths {
         use crate::media_paths::{Refusal, Rules, resolve_guarded};
         let (legacy, canary) = self.media_entries(delegated);
         let Some(guard) = &self.canary_guard else {
-            return (crate::media_paths::resolve(&legacy, &canary), None);
+            return crate::media_paths::resolve(&legacy, &canary);
         };
         let mut withheld = guard.withheld(&canary);
         let paths = resolve_guarded(&legacy, &canary, &withheld, Rules::THIS_BUILD);
@@ -413,10 +415,10 @@ impl RemoteConfigServices {
             .filter(|p| !p.new_by_default())
             .collect();
         if beyond.is_empty() {
-            return (paths, None);
+            return paths;
         }
         match guard.open(session_id, &beyond) {
-            Ok(mark) => (paths, Some(mark)),
+            Ok(mark) => paths.with_mark(mark),
             Err(e) => {
                 tracing::warn!(
                     %session_id,
@@ -426,10 +428,7 @@ impl RemoteConfigServices {
                      record; the session runs none of these entries (unguarded)"
                 );
                 withheld.extend(beyond.into_iter().map(|p| (p, Refusal::Unguarded)));
-                (
-                    resolve_guarded(&legacy, &canary, &withheld, Rules::THIS_BUILD),
-                    None,
-                )
+                resolve_guarded(&legacy, &canary, &withheld, Rules::THIS_BUILD)
             }
         }
     }
@@ -1680,15 +1679,16 @@ mod tests {
             false,
         );
         let carried = root.media_legacy_for_delegate();
-        let (s, mark) =
-            worker.media_paths_for_session(bson::oid::ObjectId::new(), carried.as_deref());
+        let s = worker.media_paths_for_session(bson::oid::ObjectId::new(), carried.as_deref());
         assert!(!s.is_new(MediaPath::CaptureWait), "the delegated session");
-        assert!(mark.is_none());
+        assert!(!s.is_marked());
     }
 
     /// FR-167 D23 — a session runs an entry beyond the build's default only
-    /// behind its record: written before the peer is built, held by the
-    /// mark, gone when the mark drops. An entry on by default needs none.
+    /// behind its record: written before the peer is built, carried by every
+    /// clone of the session's paths, gone when the LAST clone drops (review
+    /// F6: the pump and the capture stage hold theirs past the peer). An
+    /// entry on by default needs none.
     #[tokio::test]
     async fn a_session_runs_a_canary_entry_only_behind_its_record() {
         use crate::media_paths::MediaPath;
@@ -1698,19 +1698,28 @@ mod tests {
         svc.apply(&canary_push("capture_wait")).await.unwrap();
 
         let session = bson::oid::ObjectId::new();
-        let (s, mark) = svc.media_paths_for_session(session, None);
-        assert!(s.is_new(MediaPath::CaptureWait) && mark.is_some());
+        let s = svc.media_paths_for_session(session, None);
+        assert!(s.is_new(MediaPath::CaptureWait) && s.is_marked());
         let written = std::fs::read_to_string(&record).unwrap();
         assert!(written.contains(&session.to_hex()), "{written}");
         assert!(written.contains("capture_wait"), "{written}");
-        drop(mark);
+        // The pump's clone outlives the peer's.
+        let pump = s.clone();
+        assert!(pump.is_marked() && pump == s);
+        drop(s);
+        let written = std::fs::read_to_string(&record).unwrap();
+        assert!(
+            written.contains(&session.to_hex()),
+            "the pump still holds it"
+        );
+        drop(pump);
         let written = std::fs::read_to_string(&record).unwrap();
         assert!(!written.contains(&session.to_hex()), "{written}");
 
         svc.apply(&canary_push("media_plan")).await.unwrap();
-        let (s, mark) = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
         assert!(s.is_new(MediaPath::MediaPlan));
-        assert!(mark.is_none(), "on by default: nothing to guard");
+        assert!(!s.is_marked(), "on by default: nothing to guard");
     }
 
     /// FR-167 D23 — the crash guard, end to end on the daemon's side: a
@@ -1728,18 +1737,18 @@ mod tests {
         {
             let (svc, _, _) = canary_daemon(dir.path(), true);
             svc.apply(&canary_push("capture_wait")).await.unwrap();
-            let (s, mark) = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+            let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
             assert!(s.is_new(MediaPath::CaptureWait));
             // The crash: the process goes with the session live.
-            std::mem::forget(mark);
+            std::mem::forget(s);
         }
         // The next start, on the same file.
         let (svc, path, started) = canary_daemon(dir.path(), true);
         assert_eq!(started.rc_media_canary.as_deref(), Some("capture_wait"));
-        let (s, mark) = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
         assert!(!s.is_new(MediaPath::CaptureWait));
         assert_eq!(s.refused_wire(), vec!["capture_wait:crashed"]);
-        assert!(mark.is_none(), "nothing runs, nothing to record");
+        assert!(!s.is_marked(), "nothing runs, nothing to record");
         assert_eq!(svc.canary_held(), vec!["capture_wait:crashed"]);
         // The standing push sent again at the reconnect changes nothing.
         let again = svc.apply(&canary_push("capture_wait")).await.unwrap();
@@ -1752,8 +1761,8 @@ mod tests {
         cfg.rc_media_canary = Some("none".into());
         crate::config::save(&path, &cfg).unwrap();
         svc.adopt_local(&cfg);
-        let (s, mark) = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
-        assert!(!s.is_new(MediaPath::CaptureWait) && mark.is_none());
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        assert!(!s.is_new(MediaPath::CaptureWait) && !s.is_marked());
         assert_eq!(
             svc.canary_held(),
             vec!["capture_wait:crashed"],
@@ -1763,8 +1772,8 @@ mod tests {
         // reconnect, finds it held: no run without a new add.
         let back = svc.apply(&canary_push("capture_wait")).await.unwrap();
         assert_eq!(back.live, vec!["rc_media_canary"], "written back");
-        let (s, mark) = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
-        assert!(!s.is_new(MediaPath::CaptureWait) && mark.is_none());
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        assert!(!s.is_new(MediaPath::CaptureWait) && !s.is_marked());
         assert_eq!(s.refused_wire(), vec!["capture_wait:crashed"]);
 
         // The kill push lifts it.
@@ -1772,8 +1781,8 @@ mod tests {
         assert!(svc.canary_held().is_empty());
         // And naming it again runs it.
         svc.apply(&canary_push("capture_wait")).await.unwrap();
-        let (s, mark) = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
-        assert!(s.is_new(MediaPath::CaptureWait) && mark.is_some());
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        assert!(s.is_new(MediaPath::CaptureWait) && s.is_marked());
     }
 
     /// FR-167 D23 — a record that cannot be written refuses the session's
@@ -1792,8 +1801,8 @@ mod tests {
         svc.apply(&canary_push("capture_wait,copy_readback"))
             .await
             .unwrap();
-        let (s, mark) = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
-        assert!(mark.is_none());
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        assert!(!s.is_marked());
         assert!(!s.is_new(MediaPath::CaptureWait) && !s.is_new(MediaPath::CopyReadback));
         assert_eq!(
             s.refused_wire(),

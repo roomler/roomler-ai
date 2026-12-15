@@ -4586,6 +4586,26 @@ async fn write_parked_push(remote_cfg: crate::remote_config::RemoteConfigService
             continue;
         };
         parked.waiter = false;
+        // FR-167 D23 (review F9) — gate 4 is read again, live: the person at
+        // the machine may have revoked the opt-in while this push waited for
+        // the lock, and a revocation that a parked push outlived would be the
+        // slower half of the device's last word.
+        if !remote_cfg.remote_config_enabled() {
+            drop(permit);
+            info!(
+                revision = push.revision,
+                "rc:agent.config — the opt-in was revoked while the push waited for the one-row \
+                 lock: nothing is written"
+            );
+            report_config_status(
+                &push.outbound,
+                push.revision,
+                roomler_ai_remote_control::models::ConfigOutcome::NotOptedIn,
+                None,
+                remote_cfg.canary_held(),
+            );
+            return;
+        }
         info!(
             revision = push.revision,
             "rc:agent.config — the one-row lock is free: the parked push is written now (FR-155 P3b)"
@@ -4604,7 +4624,8 @@ async fn write_parked_push(remote_cfg: crate::remote_config::RemoteConfigService
 
 /// The report of one push's reconcile ([`answer_config_push`]). `held` is
 /// FR-167 D23's: the `rc_media_canary` entries the crash guard holds that the
-/// list names, said on an `applied` or a `noop` answer, apart from `live`.
+/// list names, said apart from `live` on every answer (a `failed` one
+/// included, review F7).
 fn report_applied(
     outbound_tx: &mpsc::Sender<ClientMsg>,
     revision: u64,
@@ -4666,12 +4687,14 @@ fn report_applied(
         }
         Err(e) => {
             warn!(revision, %e, "rc:agent.config apply failed");
+            // FR-167 D23 (review F7) — a failed write leaves the file's list
+            // in force, and what the guard holds of it still matters.
             report_config_status(
                 outbound_tx,
                 revision,
                 ConfigOutcome::Failed,
                 Some(e.as_str()),
-                Vec::new(),
+                held,
             );
         }
     }
@@ -6004,11 +6027,43 @@ async fn handle_server_msg(
             // next session. One log line when either key spoke, none otherwise.
             // FR-167 D23 — behind the crash guard: a held entry is refused
             // `crashed`, and the record of the canary entries this session
-            // runs is written BEFORE the peer is built. The peer holds its
-            // mark: whichever way it ends, its drop releases the record after
-            // the teardown's grace, and a peer never built drops the mark here.
-            let (media_paths, canary_mark) =
-                remote_cfg.media_paths_for_session(session_id, delegated_media_legacy.as_deref());
+            // runs is written BEFORE the peer is built. The paths carry its
+            // mark, and the peer, the pump and the capture stage each hold a
+            // clone: the record goes the teardown's grace after the last of
+            // them drops (review F6), and paths never handed to a peer drop
+            // it here. The write flushes a file and its name (review F1), so
+            // it runs off this task's worker (review F8; never
+            // `block_in_place`, which panics on a current-thread runtime).
+            let media_paths = {
+                let cfg = remote_cfg.clone();
+                tokio::task::spawn_blocking(move || {
+                    cfg.media_paths_for_session(session_id, delegated_media_legacy.as_deref())
+                })
+                .await
+            };
+            let media_paths = match media_paths {
+                Ok(paths) => paths,
+                Err(e) => {
+                    // No decision was made, so no path can be run: the guard's
+                    // record may or may not be written, and neither the
+                    // legacy list nor the default is the session's answer.
+                    warn!(%session_id, %e, "the session's media paths were not decided; terminating");
+                    let _ = reply_for_session(
+                        ws,
+                        delegated,
+                        &ClientMsg::Terminate {
+                            session_id,
+                            reason: EndReason::Error,
+                            limit: None,
+                        },
+                    )
+                    .await;
+                    #[cfg(feature = "recording")]
+                    crate::recording::remote::session_ended(session_id);
+                    setups.end(&session_id);
+                    return Ok(());
+                }
+            };
             media_paths.log(session_id);
             // FR-138 — a session this connection may keep through its loss
             // holds one sender for everything (its link), which the table
@@ -6063,10 +6118,7 @@ async fn handle_server_msg(
             )
             .await
             {
-                Ok(p) => {
-                    p.hold_canary_mark(canary_mark);
-                    p
-                }
+                Ok(p) => p,
                 Err(e) => {
                     warn!(%session_id, %e, "AgentPeer::new failed; terminating");
                     let _ = reply_for_session(
@@ -7040,6 +7092,9 @@ async fn handle_server_msg(
                     "rc:agent.config ignored — only the primary enrollment may \
                      change machine-wide config"
                 );
+                // FR-167 D23 (review F7) — no `held` here, on purpose: the
+                // crash guard is machine-wide state, and a secondary org's
+                // admin must not read the primary enrollment's.
                 report_config_status(
                     outbound_tx,
                     revision,
@@ -7068,12 +7123,16 @@ async fn handle_server_msg(
                 // the server already knows it pushed and got nothing. What it
                 // does not know is WHY, and that difference is the whole gap
                 // between "update this device" and "go set one key on it".
+                // FR-167 D23 (review F7) — with what the crash guard holds: the
+                // device's own list still runs at each session's open, so a
+                // held entry matters here too. (A lift it allows writes the
+                // record on this task: rare, and small.)
                 report_config_status(
                     outbound_tx,
                     revision,
                     ConfigOutcome::NotOptedIn,
                     None,
-                    Vec::new(),
+                    remote_cfg.canary_held(),
                 );
                 return Ok(());
             }
@@ -16659,6 +16718,81 @@ mod one_row_write_tests {
             statuses(&mut rx),
             [(3, ConfigOutcome::Applied)],
             "and answered, once"
+        );
+        assert_eq!(
+            lock.alive.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "let go"
+        );
+    }
+
+    /// FR-167 D23 (review F7) — a failed write's report says what the crash
+    /// guard holds, as an applied one does: the file's list stays in force.
+    #[tokio::test]
+    async fn a_failed_report_carries_what_the_guard_holds() {
+        let (tx, mut rx) = mpsc::channel(4);
+        report_applied(
+            &tx,
+            7,
+            Err("disk full".to_string()),
+            vec!["capture_wait:crashed".to_string()],
+        );
+        match rx.try_recv() {
+            Ok(ClientMsg::ConfigStatus {
+                revision,
+                outcome,
+                held,
+                ..
+            }) => {
+                assert_eq!((revision, outcome), (7, ConfigOutcome::Failed));
+                assert_eq!(held, ["capture_wait:crashed"]);
+            }
+            other => panic!("a config report: {other:?}"),
+        }
+    }
+
+    /// FR-167 D23 (review F9) — a push parked while another run holds the
+    /// one-row lock, whose opt-in the person at the machine revokes while it
+    /// waits, writes nothing once the lock is free and is answered
+    /// `not_opted_in`: gate 4 is read again, live, before the write.
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_push_whose_opt_in_was_revoked_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = crate::config::test_fixture();
+        cfg.exec_enabled = false;
+        cfg.remote_config_enabled = true;
+        crate::config::save(&path, &cfg).unwrap();
+        let lock = FakeLock::new();
+        let svc = crate::remote_config::RemoteConfigServices::new(
+            path.clone(),
+            Arc::new(tokio::sync::Mutex::new(())),
+            false,
+            true,
+        )
+        .with_write_gate(gate(&lock));
+        let (tx, mut rx) = mpsc::channel(16);
+        lock.hold_elsewhere(true);
+        let before = std::fs::read(&path).unwrap();
+
+        answer_config_push(&svc, 1, &exec(true), &tx).await;
+        tokio::time::sleep(RETRY_EVERY * 2).await;
+        assert_eq!(statuses(&mut rx), [], "parked, not answered");
+
+        // The person revokes the delegation while the push waits.
+        cfg.remote_config_enabled = false;
+        svc.adopt_local(&cfg);
+        lock.hold_elsewhere(false);
+        tokio::time::sleep(RETRY_EVERY * 2).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing written");
+        assert!(!crate::config::load(&path).unwrap().exec_enabled);
+        assert_eq!(
+            statuses(&mut rx),
+            [(1, ConfigOutcome::NotOptedIn)],
+            "answered as the live gate says"
         );
         assert_eq!(
             lock.alive.load(std::sync::atomic::Ordering::SeqCst),

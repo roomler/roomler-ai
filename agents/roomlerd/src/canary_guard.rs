@@ -15,11 +15,15 @@
 //!    written or flushed, the session runs no canary entry at all
 //!    (`<path>:unguarded`): a crash under it would leave nothing to hold it
 //!    by.
-//! 2. The record goes [`RELEASE_GRACE`] after the session's peer goes
-//!    ([`CanaryMark`]'s drop: `AgentPeer`'s drop is the one point every end
-//!    funnels through), so a crash while the session's media code winds down
-//!    still holds; and at once at a clean stop ([`CanaryGuard::clean_stop`]:
-//!    the graceful door and `run_end`'s deliberate ends).
+//! 2. The session's paths carry its [`CanaryMark`]
+//!    (`media_paths::MediaPaths::with_mark`), and the peer, the pump and the
+//!    capture stage each hold a clone. The record goes [`RELEASE_GRACE`] after
+//!    the LAST of them drops (review F6), so a crash while the session's media
+//!    code winds down still holds. A clean stop clears every record, only
+//!    where no media code can still run (review F5): after the runtime shut
+//!    down within its budget ([`CanaryGuard::finish_clean_stop`], which the
+//!    graceful door asks for), and just before a deliberate exit
+//!    (`run_end::mark_deliberate_end`).
 //! 3. A record still there when the daemon starts ([`CanaryGuard::start`])
 //!    HOLDS its entries: every session refuses each (`<path>:crashed`) until
 //!    `rc_media_canary` stops naming it, and the config report says so
@@ -60,18 +64,19 @@ use crate::supervision::Durable;
 /// The guard's record, beside the config file the daemon runs from.
 pub const RECORD_FILE: &str = "rc-media-canary.json";
 
-/// How long a session's record outlives its peer.
+/// How long a session's record outlives the last holder of its paths.
 ///
-/// The peer's drop is where a session ends, but its media code winds down
-/// after it: the pump is aborted and never awaited (`AgentPeer::stop_serving`),
-/// and an encoder, a capture or a GPU context is released as its owner drops,
-/// on whichever thread holds it. A crash in that teardown (a GPU path's
+/// The session's paths travel with its media code (the peer, the pump, the
+/// capture stage: review F6), but not into everything that code builds: an
+/// encoder, a capture or a GPU context is released as ITS owner drops, on
+/// whichever thread holds it, and the pump is aborted and never awaited
+/// (`AgentPeer::stop_serving`). A crash in that teardown (a GPU path's
 /// release) is a crash under the entry, so the record stays this long after
-/// the drop. An unclean end inside the grace holds the entry, as any unclean
-/// end does (the hub's ruling (a)); a clean stop inside it clears the record
-/// at once, as any clean stop does. Zero in this crate's unit tests, which
-/// read a release at once; `a_record_outlives_its_peer_by_the_grace` reads
-/// the grace itself.
+/// the last holder drops: a floor, not the whole wait. An unclean end inside
+/// the grace holds the entry, as any unclean end does (the hub's ruling (a));
+/// a clean stop inside it clears the record, as any clean stop does. Zero in
+/// this crate's unit tests, which read a release at once;
+/// `a_record_outlives_its_peer_by_the_grace` reads the grace itself.
 pub const RELEASE_GRACE: Duration = if cfg!(test) {
     Duration::ZERO
 } else {
@@ -145,10 +150,13 @@ struct Inner {
     next_mark: u64,
     /// [`RELEASE_GRACE`], or a test's own.
     grace: Duration,
+    /// The graceful door was taken ([`CanaryGuard::ask_clean_stop`]).
+    stop_asked: bool,
 }
 
-/// A session's record, held by its peer: dropping it releases the record
-/// [`RELEASE_GRACE`] later.
+/// A session's record, carried by the session's paths (one `Arc` shared by
+/// every clone): dropping the last releases the record [`RELEASE_GRACE`]
+/// later.
 pub struct CanaryMark {
     guard: CanaryGuard,
     mark: u64,
@@ -161,8 +169,9 @@ impl Drop for CanaryMark {
             self.guard.release(self.mark);
             return;
         }
-        // A thread of its own: the drop runs on the signalling loop's task,
-        // which must not wait out the grace.
+        // A thread of its own: the drop runs where the last holder of the
+        // session's paths drops them (the signalling loop's task, the pump's,
+        // the capture stage's thread), none of which may wait out the grace.
         let (guard, mark) = (self.guard.clone(), self.mark);
         let scheduled = std::thread::Builder::new()
             .name("rc-canary-release".into())
@@ -238,6 +247,7 @@ impl CanaryGuard {
             record: Record::default(),
             next_mark: 1,
             grace: RELEASE_GRACE,
+            stop_asked: false,
         };
         let names = crate::media_paths::parse(canary);
         let before = match std::fs::read(&inner.path) {
@@ -309,9 +319,12 @@ impl CanaryGuard {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// This guard with a release grace of its own (tests of the grace).
-    #[cfg(test)]
-    fn with_release_grace(self, grace: Duration) -> Self {
+    /// This guard, and every clone of it, with a release grace of its own:
+    /// the tests of the grace, here and in the integration harness, which
+    /// cannot wait out [`RELEASE_GRACE`]'s 30 s (review F10). Production never
+    /// calls it (`no_production_code_sets_a_grace`).
+    #[doc(hidden)]
+    pub fn with_release_grace(self, grace: Duration) -> Self {
         self.lock().grace = grace;
         self
     }
@@ -422,12 +435,44 @@ impl CanaryGuard {
     }
 
     /// A clean stop: every session's record goes, and what is held stays.
+    /// Called where the process is about to end with no session's media code
+    /// left running: after the runtime has shut down within its budget
+    /// ([`Self::finish_clean_stop`]), and just before a deliberate exit
+    /// (`run_end::mark_deliberate_end`).
     pub fn clean_stop(&self) {
         let mut inner = self.lock();
         if !inner.record.open.is_empty() {
             inner.record.open.clear();
             inner.save_or_say("a clean stop");
         }
+    }
+
+    /// The graceful door was taken (review F5): a stop that has been asked
+    /// for is not yet a clean stop, since the sessions' media code winds down
+    /// after it, so this clears nothing. [`Self::finish_clean_stop`] does,
+    /// once the runtime is gone.
+    pub fn ask_clean_stop(&self) {
+        self.lock().stop_asked = true;
+    }
+
+    /// After the daemon's runtime has shut down: a stop the graceful door
+    /// asked for clears the sessions' records when the runtime ended within
+    /// its budget (`runtime_ended`). A blocking task left behind may still be
+    /// running a session's media code, so the records then stay, and an
+    /// unclean end before the exit holds their entries. `None` when there was
+    /// nothing to decide (no stop asked, or no session's record open),
+    /// `Some(true)` when it cleared, `Some(false)` when it kept them.
+    pub fn finish_clean_stop(&self, runtime_ended: bool) -> Option<bool> {
+        let mut inner = self.lock();
+        if !inner.stop_asked || inner.record.open.is_empty() {
+            return None;
+        }
+        if !runtime_ended {
+            return Some(false);
+        }
+        inner.record.open.clear();
+        inner.save_or_say("a clean stop");
+        Some(true)
     }
 
     /// The sessions' records, as the file should hold them (tests).
@@ -621,6 +666,69 @@ mod tests {
         let next = guard_in(dir.path(), Some("capture_wait"));
         assert!(next.withheld(&entries("capture_wait")).is_empty());
         assert!(next.held_named(Some("capture_wait")).is_empty());
+    }
+
+    /// Review F10: the grace builder is the tests' alone. No source file of
+    /// the daemon but this one names it, so production runs [`RELEASE_GRACE`].
+    #[test]
+    fn no_production_code_sets_a_grace() {
+        fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if path.extension().is_some_and(|x| x == "rs")
+                    && std::fs::read_to_string(&path)
+                        .unwrap_or_default()
+                        .contains("with_release_grace")
+                {
+                    found.push(path);
+                }
+            }
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        walk(&src, &mut found);
+        assert_eq!(found, vec![src.join("canary_guard.rs")]);
+    }
+
+    /// Review F5: the graceful door only ASKS for the clean stop, since the
+    /// sessions' media code winds down as the runtime goes. The records go
+    /// once the runtime has shut down within its budget, and stay when a
+    /// blocking task was left behind, so the next start holds their entries.
+    #[test]
+    fn a_graceful_stop_clears_only_once_the_runtime_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard_in(dir.path(), Some("capture_wait"));
+        let live = guard
+            .open(bson::oid::ObjectId::new(), &[CaptureWait])
+            .unwrap();
+        // No stop was asked: the runtime's end alone clears nothing.
+        assert_eq!(guard.finish_clean_stop(true), None);
+        assert_eq!(on_disk(dir.path()).open.len(), 1);
+
+        guard.ask_clean_stop();
+        assert_eq!(on_disk(dir.path()).open.len(), 1, "asked is not cleared");
+        // A blocking task outlived the budget: the record stays.
+        assert_eq!(guard.finish_clean_stop(false), Some(false));
+        assert_eq!(on_disk(dir.path()).open.len(), 1);
+        let left = tempfile::tempdir().unwrap();
+        std::fs::copy(dir.path().join(RECORD_FILE), left.path().join(RECORD_FILE)).unwrap();
+        assert_eq!(
+            guard_in(left.path(), Some("capture_wait")).held_named(Some("capture_wait")),
+            vec!["capture_wait:crashed"],
+            "an exit with the task left behind holds the entry"
+        );
+        // Within the budget: cleared.
+        assert_eq!(guard.finish_clean_stop(true), Some(true));
+        assert!(on_disk(dir.path()).open.is_empty());
+        assert_eq!(guard.finish_clean_stop(true), None, "nothing left to clear");
+        drop(live);
+        assert!(
+            guard_in(dir.path(), Some("capture_wait"))
+                .held_named(Some("capture_wait"))
+                .is_empty()
+        );
     }
 
     /// The record outlives its session's peer by the grace: an unclean end

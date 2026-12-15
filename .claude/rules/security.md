@@ -75,6 +75,8 @@ Full treatment, with the reasoning behind every control: [`docs/security-baselin
   - `decide` counts the add against the STORED list, as sets of whole names. A shorter list, `none` or a clear is any device admin's (`MANAGE_AGENTS`), as `rc_media_legacy` is: taking new code away is a kill, not a grant.
   - ⚠️ Never move the add to `MANAGE_AGENTS` "for symmetry" with `rc_media_legacy`, and never give it a bit of its own: a bit rides the additive reconcile above into every org.
   - ⚠️ An add also needs the device's hello to say `media-canary`, matched by equality: an older agent drops the field unread and reports the push applied, with no crash guard.
+  - ⚠️ The store is a compare-and-swap on the revision the verdict read (409 on a lost race): without it a re-statement decided against the old list lands over an `ADMINISTRATOR`'s kill.
+  - ⚠️ Once a push named a held entry, only a push lifts its hold: a local edit that lifted it would let the standing request write the entry back with no new add (`CanaryGuard::note_push`).
   - ⚠️ The device's crash guard holds an entry the daemon died under, an OS restart or a power loss included. Never relax it to #3289's "a host's end is not a crash": a GPU path can take the OS down. `docs/remote-config.md`, the canary's line.
 - **`users.email` holds an address only if that account PROVED it.**
   - It is a UNIQUE index, so it is a reservation, not a contact field, and account-linking keys off it.

@@ -1381,11 +1381,16 @@ pub fn main() -> Result<()> {
 /// stop's 8 s budget into a terminate, and hung its own restart until the
 /// watchdog forced `exit(2)` (`runtime_exit`'s module docs have both
 /// measurements). Says so when something blocked was left behind.
+///
+/// FR-167 D23 (review F5) — then a stop the graceful door asked for clears
+/// the canary guard's session records, only when nothing was left behind:
+/// a blocking task still running may be a session's media code.
 fn shut_down_runtime(rt: tokio::runtime::Runtime) {
     let budget = roomlerd::runtime_exit::SHUTDOWN_BUDGET;
     let took = roomlerd::runtime_exit::shut_down(rt, budget);
     let elapsed_ms = took.as_millis() as u64;
-    if took >= budget {
+    let ended = took < budget;
+    if !ended {
         tracing::warn!(
             elapsed_ms,
             "runtime shut down at its budget: a blocking task was left behind (#2718)"
@@ -1393,6 +1398,7 @@ fn shut_down_runtime(rt: tokio::runtime::Runtime) {
     } else if elapsed_ms >= 1_000 {
         tracing::info!(elapsed_ms, "runtime shut down");
     }
+    roomlerd::run_end::finish_clean_stop(ended);
 }
 
 /// What `#[tokio::main]` expanded to — a multi-thread runtime with every
@@ -6228,11 +6234,13 @@ async fn run_cmd(
     // have just promoted the version, in which case the unhealthy
     // flag is already false — load+save is a no-op).
     if graceful_shutdown {
-        // FR-167 D23 — a clean stop: no session's canary entry is left
-        // standing in the crash guard's record. Its own file, so it does not
-        // wait on the one-row lock below: the stop is clean either way.
+        // FR-167 D23 — the stop is graceful, but not yet clean for the crash
+        // guard: the sessions' media code winds down as the runtime goes
+        // (review F5). So this only marks it; `main` clears the sessions'
+        // records once the runtime has shut down within its budget
+        // (`run_end::finish_clean_stop`).
         if let Some(guard) = &canary_guard {
-            guard.clean_stop();
+            guard.ask_clean_stop();
         }
         // FR-155 P3b (W11) — the one-row lock first, for `MARK_BUDGET` at
         // most. Held by another run all that time (a conversion or a

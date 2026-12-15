@@ -34,7 +34,7 @@ use roomler_ai_remote_control::models::{
     EnrollingProgramName, ExecMode, ExecPolicy, ExternalAccessPolicy, KeyRotationRequest, OsKind,
     PeerRelayPolicy, PolicySubject, PolicyTarget, SshMode, SshPolicy,
 };
-use roomler_ai_services::dao::base::DaoError;
+use roomler_ai_services::dao::{agent::DesiredConfigWrite, base::DaoError};
 use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -268,12 +268,20 @@ async fn grant_everything(app: &TestApp, tid: ObjectId, aid: ObjectId, member: O
             .await
             .unwrap(),
     );
+    // FR-167 D23: the write is a compare-and-swap on the revision read.
+    let read = agents
+        .find_live_in_tenant(tid, aid)
+        .await
+        .unwrap()
+        .desired_config
+        .revision;
     ok(
         "desired_config",
         agents
             .set_desired_config(
                 tid,
                 aid,
+                read,
                 &DesiredConfig {
                     exec_enabled: Some(true),
                     ssh_enabled: Some(true),
@@ -287,7 +295,8 @@ async fn grant_everything(app: &TestApp, tid: ObjectId, aid: ObjectId, member: O
                 },
             )
             .await
-            .unwrap(),
+            .unwrap()
+            == DesiredConfigWrite::Stored,
     );
     ok(
         "routes",

@@ -436,6 +436,13 @@ Every push, taken or refused, is audited as every desired-config write is (`conf
 - **An add is a set difference of whole names against the STORED request**, and from not managed every name is one. `none` and not managed stay two requests on the wire, in the store, on the device and in the dialog.
 - **An add also needs the device's last hello to say `media-canary`**, matched by equality only: an agent before #4991 would drop the field unread and report the push applied, with no guard. A take-away needs nothing but `MANAGE_AGENTS`, on any agent.
 - **No role definition, and no bit, changed.** One audit call site records every arm.
+- **2026-12-15, the review's fixes (#5006), under the hub's ruling on its q2 (A for F4 and F3), with no new decision.**
+  - The record's open is durable before the session runs the entry: its rename is flushed, so an OS crash cannot take it back.
+  - Once a push named a held entry, only a push lifts its hold (`CanaryGuard::note_push`); a local edit lifts only an entry no push names.
+  - **A false hold, on the conservative side:** a removal and a re-add the device never saw, because it was offline in between, leave the entry held. The way out: with the device online, a removal push (the hold lifts), then the `ADMINISTRATOR`'s add.
+  - The store is a compare-and-swap on the revision the verdict read (409 on a lost race, audited `stale_revision`).
+  - On an agent before #4991 the stored list does nothing either way; the listing notes it (`remote_config.ignored`), and the kill there is `rc_media_legacy`.
+  - The record is released the grace after the LAST holder of the session's paths drops, and a clean stop clears it only once no media code can run (after the runtime's shutdown within its budget, or just before a deliberate exit).
 
 The line as built, with its anchors, the version skew and the guard's diagram: [remote-config.md](../remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23) and [rc-media-pipeline.md §2](../rc-media-pipeline.md#2-the-switches-rc_media_legacy-and-rc_media_canary).
 

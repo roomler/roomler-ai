@@ -309,6 +309,38 @@ pub struct MediaPaths {
     refused: Vec<(MediaPath, Refusal)>,
     /// Entries of either key that name no path in this build.
     unknown: Vec<String>,
+    /// FR-167 D23 (review F6) — the crash guard's record of the canary
+    /// entries this session runs, carried by every clone of the session's
+    /// paths: the peer, the pump and each task or thread it hands them to. The
+    /// record goes [`crate::canary_guard::RELEASE_GRACE`] after the LAST
+    /// holder drops, so a crash anywhere the session's media code still runs
+    /// holds the entries. Not part of what the paths ARE: equality and the
+    /// log ignore it.
+    mark: SessionMark,
+}
+
+/// The session's canary mark, shared by the clones of its [`MediaPaths`].
+/// Every two are equal, and it prints only whether it holds a mark, so the
+/// paths compare and print as the decision they are.
+#[derive(Clone, Default)]
+struct SessionMark(Option<std::sync::Arc<crate::canary_guard::CanaryMark>>);
+
+impl PartialEq for SessionMark {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SessionMark {}
+
+impl std::fmt::Debug for SessionMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "marked"
+        } else {
+            "unmarked"
+        })
+    }
 }
 
 impl Default for MediaPaths {
@@ -351,6 +383,19 @@ impl MediaPaths {
     /// them.
     pub fn canary(&self) -> &[MediaPath] {
         &self.canary
+    }
+
+    /// FR-167 D23 (review F6) — these paths, carrying the crash guard's
+    /// record of the session's canary entries: every clone keeps the record
+    /// open, and it goes after the last of them drops (see the field).
+    pub fn with_mark(mut self, mark: crate::canary_guard::CanaryMark) -> Self {
+        self.mark = SessionMark(Some(std::sync::Arc::new(mark)));
+        self
+    }
+
+    /// Whether these paths carry a crash guard's mark.
+    pub fn is_marked(&self) -> bool {
+        self.mark.0.is_some()
     }
 
     /// The paths this session runs on their NEW code, by a canary entry or a
@@ -445,6 +490,7 @@ pub fn resolve_guarded(
             .collect(),
         canary: Vec::new(),
         refused: Vec::new(),
+        mark: SessionMark::default(),
         unknown: legacy.unknown.iter().chain(&canary.unknown).fold(
             Vec::new(),
             |mut acc: Vec<String>, u| {

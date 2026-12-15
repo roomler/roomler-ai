@@ -14,6 +14,7 @@ import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import type { Agent } from '@/stores/agents'
+import { ApiError } from '@/api/client'
 import { DEFAULT_ADMIN } from '@/utils/permissions'
 
 const hoisted = vi.hoisted(() => ({
@@ -22,6 +23,20 @@ const hoisted = vi.hoisted(() => ({
 }))
 
 vi.mock('@/stores/agents', () => ({ useAgentStore: () => hoisted.agent }))
+// The real client imports the app router. The dialog reads only ApiError's
+// status (FR-167 D23: a 409 reloads the device), so a stand-in of its shape.
+vi.mock('@/api/client', () => {
+  class ApiError extends Error {
+    constructor(
+      public status: number,
+      public data: unknown,
+      message?: string,
+    ) {
+      super(message || (data as Record<string, string> | null)?.message || `API error ${status}`)
+    }
+  }
+  return { api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() }, ApiError }
+})
 // An owner may grant both exec and SSH, so no switch is disabled. FR-167 D23's
 // cells set a device admin's mask instead, for one test each.
 vi.mock('@/stores/tenant', () => ({
@@ -66,6 +81,7 @@ function agentStore() {
     ensureOrgExecEnabled: vi.fn(),
     ensureOrgSshEnabled: vi.fn(),
     updateDesiredConfig: vi.fn().mockResolvedValue({ revision: 4 }),
+    fetchAgent: vi.fn().mockResolvedValue({}),
   }
 }
 
@@ -509,5 +525,33 @@ describe('RemoteConfigDialog pushes the canary list inside D23 (FR-167)', () => 
     const status = alerts().find((t) => t.startsWith('Applied'))
     expect(status).toBeDefined()
     expect(status).not.toContain('predates rc_media_canary')
+  })
+
+  // F2: the store is a compare-and-swap, and a lost race answers 409 with
+  // nothing stored. The dialog stays open with the admin's draft, says so, and
+  // reloads the device's row; a 403 reloads nothing.
+  it('reloads the device after a 409 and keeps the draft', async () => {
+    const lost = new ApiError(409, {
+      error: 'conflict',
+      message: "Another change to this device's configuration was stored while yours was on its way",
+    })
+    store.updateDesiredConfig.mockRejectedValueOnce(lost)
+    mountOpen(canaryAgent({ rc_media_canary: 'capture_wait' }))
+    await flushPromises()
+    await typeInto('rc_media_canary', 'none')
+    button('Request')!.click()
+    await flushPromises()
+    expect(alerts().some((t) => t.includes('was stored while yours was on its way'))).toBe(true)
+    expect(store.fetchAgent).toHaveBeenCalledWith(TID, AGENT_ID)
+    expect(field('rc_media_canary')?.value).toBe('none')
+    expect(wrapper?.emitted('saved')).toBeUndefined()
+
+    store.updateDesiredConfig.mockRejectedValueOnce(
+      new ApiError(403, { error: 'forbidden', message: 'requires ADMINISTRATOR' }),
+    )
+    store.fetchAgent.mockClear()
+    button('Request')!.click()
+    await flushPromises()
+    expect(store.fetchAgent).not.toHaveBeenCalled()
   })
 })

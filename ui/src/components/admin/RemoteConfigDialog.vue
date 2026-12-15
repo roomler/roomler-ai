@@ -421,6 +421,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { ApiError } from '@/api/client'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useAgentStore, type Agent, type DesiredConfig } from '@/stores/agents'
@@ -808,6 +809,13 @@ async function submit(body: Draft) {
     // dialog stays OPEN so the admin sees which bit they are missing rather
     // than walking away believing the change landed.
     error.value = e instanceof Error ? e.message : 'Could not record the request.'
+    // FR-167 D23 — a 409 is another change stored while this one was on its
+    // way, and nothing of this one was. Reload the device's row so the status
+    // shows what is stored now; the draft stays the admin's, and saving again
+    // is decided against the new request.
+    if (e instanceof ApiError && e.status === 409) {
+      void agentStore.fetchAgent(props.tenantId, agent.value.id).catch(() => {})
+    }
   }
 }
 

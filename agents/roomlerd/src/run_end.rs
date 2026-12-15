@@ -170,11 +170,6 @@ pub fn mark_deliberate_end(why: &str) -> Marked {
         return Marked::NoRun;
     };
     ENDING.store(true, std::sync::atomic::Ordering::SeqCst);
-    // FR-167 D23 — its own small file, so it does not wait on the marks'
-    // locks: the end is deliberate either way.
-    if let Some(guard) = book.canary.get() {
-        guard.clean_stop();
-    }
     let gate = book.gate.get().cloned().unwrap_or_default();
     let marked = mark_within(
         book.path.clone(),
@@ -183,7 +178,35 @@ pub fn mark_deliberate_end(why: &str) -> Marked {
         MARK_BUDGET,
     );
     say(&marked, why);
+    // FR-167 D23 (review F5) — last, just before the exit: the sessions'
+    // media code runs on through the mark, and a crash in it until here is a
+    // crash under their entries. Its own small file, so it waits on none of
+    // the marks' locks: the end is deliberate whatever the mark came to.
+    if let Some(guard) = book.canary.get() {
+        guard.clean_stop();
+    }
     marked
+}
+
+/// FR-167 D23 (review F5) — `main`, after the daemon's runtime has shut down:
+/// a stop the graceful door asked for clears the crash guard's session
+/// records when the runtime ended within its budget (`runtime_ended`), and
+/// keeps them when a blocking task was left behind
+/// ([`crate::canary_guard::CanaryGuard::finish_clean_stop`]).
+pub fn finish_clean_stop(runtime_ended: bool) {
+    let Some(guard) = BOOK.get().and_then(|b| b.canary.get()) else {
+        return;
+    };
+    match guard.finish_clean_stop(runtime_ended) {
+        Some(true) => {
+            tracing::info!("FR-167 D23: a clean stop cleared the rc_media_canary guard's sessions")
+        }
+        Some(false) => tracing::warn!(
+            "FR-167 D23: a blocking task outlived the runtime's budget; the rc_media_canary \
+             guard keeps its sessions' records, and the next start holds their entries"
+        ),
+        None => {}
+    }
 }
 
 /// End the process with `code`, for a reason of its own: mark the run clean

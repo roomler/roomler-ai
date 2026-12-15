@@ -306,14 +306,15 @@ pub struct AgentPeer {
     /// delegation channel, relayed by the daemon under the DAEMON's identity,
     /// which is the identity the session row carries.
     outbound: mpsc::Sender<ClientMsg>,
-    /// FR-167 D23 — the crash guard's record of the `rc_media_canary` entries
-    /// this session runs ([`crate::canary_guard::CanaryMark`]), held for the
-    /// peer's life: its drop, the one point every end funnels through (see
-    /// `impl Drop`), releases the record once the session's media code has
-    /// had its teardown's grace (`canary_guard::RELEASE_GRACE`). `None` for a
-    /// session that runs no entry beyond the build's default, or in a process
-    /// with no guard.
-    canary_mark: std::sync::Mutex<Option<crate::canary_guard::CanaryMark>>,
+    /// FR-167 D23 — this session's media paths, kept for the peer's life for
+    /// the crash guard's record they carry
+    /// ([`crate::media_paths::MediaPaths::with_mark`]): the pump, the capture
+    /// stage and the peer each hold a clone, and the record goes the
+    /// teardown's grace (`canary_guard::RELEASE_GRACE`) after the LAST of
+    /// them drops (review F6), whichever way the session ends. Unmarked for a
+    /// session that runs no entry beyond the build's default, or in a
+    /// process with no guard.
+    _media_paths: crate::media_paths::MediaPaths,
 }
 
 /// FR-16 L0 — the in-process latency harness's one seam into a session.
@@ -1743,6 +1744,9 @@ impl AgentPeer {
         // VP9 4:4:4 frames over the DC instead of the track when the
         // session negotiated `data-channel-vp9-444`.
         let no_video = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // FR-167 D23 — the peer's own clone, for the crash guard's record
+        // (the field `_media_paths`).
+        let peer_paths = media_paths.clone();
         let pump = tokio::spawn(media_pump(
             session_id,
             video_track,
@@ -1801,14 +1805,8 @@ impl AgentPeer {
             _sleep_notice: sleep_notice,
             carrier,
             outbound,
-            canary_mark: std::sync::Mutex::new(None),
+            _media_paths: peer_paths,
         })
-    }
-
-    /// FR-167 D23 — hold the crash guard's record of this session's canary
-    /// entries for the peer's life (see the field).
-    pub fn hold_canary_mark(&self, mark: Option<crate::canary_guard::CanaryMark>) {
-        *self.canary_mark.lock().unwrap_or_else(|p| p.into_inner()) = mark;
     }
 
     /// FR-43 P2b-2 / FR-102 P9d — the sender this peer was constructed with:
