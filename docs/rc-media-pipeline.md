@@ -579,8 +579,14 @@ flowchart LR
     OP --> MAC["a Mac: FrameSlot::wait_within"]
 ```
 
-The single overlay gate, `lock_overlay::over`, is built here. The pumps move onto it, and C14's
-`PaceGrid` replaces the three pumps' copied grid, after R8 (#5008, #5009), on this PR. The pair at
+Two refactors ride with it, with no switch, since R8's first part (#5008) is on master:
+
+| Copy | Was | Now |
+|---|---|---|
+| The overlay gate (CPY-16) | the lock's keyframe edge and its frame swap, copied in the RTP and VP9-444 pumps | `lock_overlay::gate`, which calls `lock_overlay::over`; R8's VP9-444 loop (#5009) takes the same call |
+| The cadence grid (C14) | the paced slot's arithmetic, copied in the RTP, VP9-444 and FFmpeg pumps and R8's encode stage | `capture::pace::PaceGrid`; each caller keeps its own wait, and a test holds the grid to the old copy at every rate to 240 |
+
+The pumps' lines fell with them (`scripts/rc-media-ratchet.baseline`). The pair at
 120 and 144 on neo16's WGC and the MacBook's scrap reads the capture's delivered rate and its
 period's spread, off and on.
 
@@ -1016,7 +1022,7 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
 | `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
 | `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow` |
-| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard`; R5's lifted hold: `shares` |
+| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard`; R5's lifted hold: `shares`; R12's cadence grid: `PaceGrid` |
 | `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |
@@ -1047,5 +1053,5 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/capture/scrap_backend.rs` | scrap under the stage: `primary_paced`, `capture_one_blocking` |
 | `agents/roomlerd/src/system_context/capture_pump.rs` | GDI under the stage: `runs_a_gdi_bucket` |
 | `crates/vendored/scrap/src/common/slot.rs` | the Mac's stream slot with a wake: `FrameSlot`, `wait_within` |
-| `agents/roomlerd/src/lock_overlay.rs` | the one overlay gate and N18: `over`, `produce`, `bench_mode` |
+| `agents/roomlerd/src/lock_overlay.rs` | the one overlay gate and N18: `over`, `gate`, `produce`, `bench_mode` |
 | `agents/roomlerd/src/capture/bench_marker.rs` | bench mode's one read: `bench_env` |

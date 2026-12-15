@@ -57,6 +57,23 @@ pub fn over(frame: Arc<Frame>, holds: bool) -> Arc<Frame> {
     }
 }
 
+/// FR-135 R12 CPY-16 — the overlay gate as the RTP and VP9-444 pumps run it,
+/// once for both: a keyframe at an edge of either lock reading (FR-164 D1;
+/// `on_edge` asks for it), then [`over`] on this reading. `last` is the
+/// pump's previous reading, replaced by `seen`. Read `seen` off the watch on
+/// a line of its own, so no borrow of it is held while `on_edge` runs.
+pub fn gate(
+    frame: Arc<Frame>,
+    seen: crate::lock_state::Observed,
+    last: &mut crate::lock_state::Observed,
+    on_edge: impl FnOnce(),
+) -> Arc<Frame> {
+    if seen.keyframe_edge(std::mem::replace(last, seen)) {
+        on_edge();
+    }
+    over(frame, seen.holds())
+}
+
 /// Produce a BGRA `Frame` of the requested dimensions painted with
 /// the lock overlay. `monotonic_us` should be the encoder-pump
 /// monotonic clock so timestamps stay coherent with surrounding
@@ -404,6 +421,34 @@ mod tests {
             (held.width, held.height, held.monotonic_us, held.monitor),
             (320, 200, 42, 2)
         );
+    }
+
+    /// FR-135 R12 CPY-16 — the pumps' gate: a keyframe at each edge of a
+    /// reading and at no other pass, the reading kept for the next pass, and
+    /// the frame replaced exactly while the lock holds.
+    #[test]
+    fn the_pumps_gate_asks_a_keyframe_at_each_edge_and_overlays_while_held() {
+        use crate::lock_state::{LockState, Observed};
+        let frame = produce_before_r12(320, 200, 42, 2);
+        let open = Observed::user_desktop(LockState::Unlocked);
+        let locked = Observed::user_desktop(LockState::Locked);
+        let mut last = open;
+        let mut edges = 0;
+        for (seen, edge, held) in [
+            (open, false, false),
+            (locked, true, true),
+            (locked, false, true),
+            (open, true, false),
+            (open, false, false),
+        ] {
+            let mut asked = false;
+            let out = gate(frame.clone(), seen, &mut last, || asked = true);
+            assert_eq!(asked, edge, "{seen:?}");
+            assert_eq!(last, seen, "the reading is kept for the next pass");
+            assert_eq!(!Arc::ptr_eq(&out, &frame), held, "{seen:?}");
+            edges += usize::from(asked);
+        }
+        assert_eq!(edges, 2);
     }
 
     #[test]

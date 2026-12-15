@@ -934,6 +934,17 @@ impl Observed {
         self.readings() != before.readings()
     }
 
+    /// A User worker's reading of the desktop question alone, the console
+    /// unread (a test outside this module: `lock_overlay::gate`'s).
+    #[cfg(test)]
+    pub(crate) fn user_desktop(desktop: LockState) -> Observed {
+        Observed {
+            desktop,
+            console: ConsoleLock::UNREAD,
+            system: false,
+        }
+    }
+
     /// What presence reads, from this poll: the console locked, or input not
     /// on this worker's desktop. A lock nothing could read counts as locked,
     /// as presence decides it.

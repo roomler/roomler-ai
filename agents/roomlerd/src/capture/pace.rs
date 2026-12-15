@@ -486,6 +486,45 @@ pub fn idle_line_due(last: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last) >= IDLE_LINE_EVERY
 }
 
+/// FR-135 R12 C14 — the cadence grid, once: the RTP, VP9-444 and FFmpeg
+/// data-channel pumps each carried a copy, and R8's encode stage a fourth.
+///
+/// At a paced rate a pump takes its frames on an even grid at that rate
+/// instead of a ragged mix of gaps (FR-1 P5, FR-112 P2). The slots run from
+/// consumption: the next one is an interval after the take, so a pass longer
+/// than the interval degrades to the natural cadence, never a burst. Unpaced,
+/// there is no slot. The pump does its own wait (a tokio sleep, or the stage's
+/// own), so each one times it as it did; this holds only the arithmetic.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PaceGrid {
+    due: Option<Instant>,
+}
+
+impl PaceGrid {
+    /// One slot's length at `fps`; 0 counts as 1.
+    pub fn interval(fps: u32) -> Duration {
+        Duration::from_micros(1_000_000 / u64::from(fps.max(1)))
+    }
+
+    /// The next take's slot, `None` unpaced: what the capture stage is told
+    /// (`stage::Stage::due`).
+    pub fn due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    /// The slot this take waits for: only at a paced rate, and only when it
+    /// lies after `now`.
+    pub fn ahead(&self, paced: Option<u32>, now: Instant) -> Option<Instant> {
+        paced.and(self.due).filter(|&due| due > now)
+    }
+
+    /// After the wait, at `now`: the next slot is one interval ahead at the
+    /// paced rate, or none unpaced.
+    pub fn took(&mut self, paced: Option<u32>, now: Instant) {
+        self.due = paced.map(|fps| now + Self::interval(fps));
+    }
+}
+
 /// Watches a pump's empties, so a backend that breaks the contract costs a
 /// warning and 2 ms each rather than a core.
 ///
@@ -554,6 +593,70 @@ mod tests {
     use anyhow::Result;
 
     const INSTANT: Duration = Duration::from_micros(20);
+
+    /// The copy each pump carried before C14, as one pass: the wait it made
+    /// (`due - now`, taken before the wait) and the slot it left (`after` is
+    /// the `Instant::now()` read after the wait).
+    fn the_pumps_copy(
+        paced: Option<u32>,
+        pace_due: Option<Instant>,
+        now: Instant,
+        after: Instant,
+    ) -> (Option<Duration>, Option<Instant>) {
+        if let Some(paced) = paced {
+            let interval = Duration::from_micros(1_000_000 / paced.max(1) as u64);
+            let mut slept = None;
+            if let Some(due) = pace_due
+                && due > now
+            {
+                slept = Some(due - now);
+            }
+            (slept, Some(after + interval))
+        } else {
+            (None, None)
+        }
+    }
+
+    /// FR-135 R12 C14 — the grid is the pumps' copy, pass for pass: the same
+    /// wait and the same next slot at every rate from unpaced to 240, from no
+    /// slot, a slot ahead, one just past and one long gone.
+    #[test]
+    fn the_grid_waits_and_slots_as_the_pumps_copy_did() {
+        let t0 = Instant::now();
+        let rates = std::iter::once(None).chain((0..=240).map(Some));
+        for paced in rates {
+            for due in [
+                None,
+                Some(t0 + Duration::from_millis(7)),
+                Some(t0),
+                Some(t0 + Duration::from_micros(1)),
+            ] {
+                for (now, after) in [
+                    (t0, t0 + Duration::from_millis(7)),
+                    (t0 + Duration::from_millis(3), t0 + Duration::from_millis(9)),
+                    (t0 + Duration::from_secs(2), t0 + Duration::from_secs(2)),
+                ] {
+                    let (slept, next) = the_pumps_copy(paced, due, now, after);
+                    let mut grid = PaceGrid { due };
+                    let waited = grid.ahead(paced, now).map(|d| d - now);
+                    grid.took(paced, after);
+                    assert_eq!((waited, grid.due()), (slept, next), "{paced:?} {due:?}");
+                }
+            }
+        }
+    }
+
+    /// FR-135 R12 C14 — the slot's length: 0 counts as 1 fps, and 120 and 144
+    /// keep the microsecond the pumps' integer division gave.
+    #[test]
+    fn the_grid_s_interval_at_the_rates_above_60() {
+        assert_eq!(PaceGrid::interval(0), Duration::from_secs(1));
+        assert_eq!(PaceGrid::interval(1), Duration::from_secs(1));
+        assert_eq!(PaceGrid::interval(60), Duration::from_micros(16_666));
+        assert_eq!(PaceGrid::interval(120), Duration::from_micros(8_333));
+        assert_eq!(PaceGrid::interval(144), Duration::from_micros(6_944));
+        assert_eq!(PaceGrid::default().due(), None);
+    }
 
     /// A backend that breaks the contract: it answers at once, always.
     struct Spinner;

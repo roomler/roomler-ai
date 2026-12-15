@@ -2822,7 +2822,7 @@ async fn media_pump(
     // cadence gate's next slot, and the frame rate last handed to the encoder.
     let mut sw_live = false;
     let mut sw_pace = crate::encode::encode_pressure::SoftwarePace::new();
-    let mut sw_pace_due: Option<std::time::Instant> = None;
+    let mut sw_pace_grid = crate::capture::pace::PaceGrid::default();
     let mut sw_rate_applied: Option<u32> = None;
     // Floor on the gap the RTP clock advances by before each frame. DXGI
     // Desktop Duplication only emits a frame when the screen changes, so on
@@ -2941,18 +2941,12 @@ async fn media_pump(
         // it sustains, never below 30. Slots run from consumption, so a frame
         // that takes longer than the interval degrades to the natural cadence.
         if sw_live {
-            if let Some(paced) = sw_pace.paced() {
-                let interval = Duration::from_micros(1_000_000 / paced.max(1) as u64);
-                let now = std::time::Instant::now();
-                if let Some(due) = sw_pace_due
-                    && due > now
-                {
-                    tokio::time::sleep(due - now).await;
-                }
-                sw_pace_due = Some(std::time::Instant::now() + interval);
-            } else {
-                sw_pace_due = None;
+            let paced = sw_pace.paced();
+            let now = std::time::Instant::now();
+            if let Some(due) = sw_pace_grid.ahead(paced, now) {
+                tokio::time::sleep(due - now).await;
             }
+            sw_pace_grid.took(paced, std::time::Instant::now());
         }
         // #3272 — the transport coming up owes a keyframe. Whatever this pump
         // encoded before then is lost, and a browser asks only once a packet
@@ -3148,15 +3142,10 @@ async fn media_pump(
         // at an edge of either reading, in both arms, so the new captured
         // surface (or the resumed desktop) snaps into view.
         let seen = *lock_state_rx.borrow();
-        if seen.keyframe_edge(std::mem::replace(&mut last_seen, seen)) {
+        let frame = lock_overlay::gate(frame, seen, &mut last_seen, || {
             keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::session_telemetry::counters(session_id).note_keyframe();
-        }
-        let frame = if seen.holds() {
-            lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
-        } else {
-            frame
-        };
+        });
 
         // (Re)build the encoder if the frame dimensions change.
         if encoder_dims != Some((frame.width, frame.height)) {
@@ -4135,7 +4124,7 @@ async fn media_pump_vp9_444_dc(
     // FR-112 P2 — the software tier: pace to what the encoder sustains, and a
     // bitrate base that follows the rate actually run at.
     let sw_tier = crate::encode::sw_fps_60_enabled();
-    let mut pace_due: Option<std::time::Instant> = None;
+    let mut pace_grid = crate::capture::pace::PaceGrid::default();
     // BGRA capture; never downscale (libvpx + dcv_color_primitives
     // BGRA→I444 is fast enough at 1080p without the 2× capture
     // downsample). Operator-controlled `rc:resolution` still applies
@@ -4690,18 +4679,12 @@ async fn media_pump_vp9_444_dc(
         // Slots run from consumption, so an encode longer than the interval
         // degrades to the natural cadence, never a burst. Never below 30, the
         // pace 0.4.141 ran at (`paced_software_fps`).
-        if let Some(paced) = governor.paced_software_fps() {
-            let interval = Duration::from_micros(1_000_000 / paced.max(1) as u64);
-            let now = std::time::Instant::now();
-            if let Some(due) = pace_due
-                && due > now
-            {
-                tokio::time::sleep(due - now).await;
-            }
-            pace_due = Some(std::time::Instant::now() + interval);
-        } else {
-            pace_due = None;
+        let paced = governor.paced_software_fps();
+        let now = std::time::Instant::now();
+        if let Some(due) = pace_grid.ahead(paced, now) {
+            tokio::time::sleep(due - now).await;
         }
+        pace_grid.took(paced, std::time::Instant::now());
 
         // A local first, so `capturer`'s borrow ends before the idle arm asks
         // it what it waits for (FR-93 P3e).
@@ -4933,15 +4916,10 @@ async fn media_pump_vp9_444_dc(
         // substitute a static "Host is locked" overlay frame.
         // rc.26, FR-164 D1 — none under SystemContext; see media_pump.
         let seen = *lock_state_rx.borrow();
-        if seen.keyframe_edge(std::mem::replace(&mut last_seen, seen)) {
+        let frame = lock_overlay::gate(frame, seen, &mut last_seen, || {
             keyframe_requested.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::session_telemetry::counters(session_id).note_keyframe();
-        }
-        let frame = if seen.holds() {
-            lock_overlay::produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
-        } else {
-            frame
-        };
+        });
 
         let w = frame.width & !1;
         let h = frame.height & !1;
@@ -7405,9 +7383,10 @@ async fn media_pump_ffmpeg_dc(
     // "gate bounded the queue" from "gate never engaged".
     let mut last_ceiling_bps: u32 = 0;
     let mut direct_gate_logged = false;
-    // P5 (FR-1) — cadence-pacing state: the next consumption slot, and the
-    // last paced value logged (changes only — engage / move / release).
-    let mut pace_due: Option<std::time::Instant> = None;
+    // P5 (FR-1) — cadence-pacing state: the next consumption slot (FR-135
+    // R12 C14: `pace::PaceGrid`), and the last paced value logged (changes
+    // only — engage / move / release).
+    let mut pace_grid = crate::capture::pace::PaceGrid::default();
     let mut last_paced_logged: Option<Option<u32>> = None;
     // FR-10 — relay IDR thrift: suppress settle-IDRs and space deferred
     // applies on constrained sessions (each such IDR was a 1.2-1.5 s lump
@@ -8685,28 +8664,22 @@ async fn media_pump_ffmpeg_dc(
         if let Some(s) = stage.as_ref() {
             s.pace(governor.paced_fps());
         }
-        if let Some(paced) = governor.paced_fps() {
-            let interval = Duration::from_micros(1_000_000 / paced.max(1) as u64);
-            let now = std::time::Instant::now();
-            if let Some(due) = pace_due
-                && due > now
-            {
-                // FR-65 — at a paced 2 fps this is ~500 ms of a single pass.
-                // Timed AND excluded from `work_us` (see `encode::stall`): it
-                // is the loop idling on purpose, exactly like a capture wait,
-                // and counting it as work would re-create the warning storm the
-                // capture rule removed.
-                let pace_start = watch.start();
-                tokio::time::sleep(due - now).await;
-                PassWatch::stop(pace_start, &mut pace_us);
-            }
-            pace_due = Some(std::time::Instant::now() + interval);
-        } else {
-            pace_due = None;
+        let paced = governor.paced_fps();
+        let now = std::time::Instant::now();
+        if let Some(due) = pace_grid.ahead(paced, now) {
+            // FR-65 — at a paced 2 fps this is ~500 ms of a single pass.
+            // Timed AND excluded from `work_us` (see `encode::stall`): it
+            // is the loop idling on purpose, exactly like a capture wait,
+            // and counting it as work would re-create the warning storm the
+            // capture rule removed.
+            let pace_start = watch.start();
+            tokio::time::sleep(due - now).await;
+            PassWatch::stop(pace_start, &mut pace_us);
         }
+        pace_grid.took(paced, std::time::Instant::now());
         // FR-135 R4b — the stage asks just before this pump's next take.
         if let Some(s) = stage.as_ref() {
-            s.due(pace_due);
+            s.due(pace_grid.due());
         }
 
         // Capture one frame; on transient failure, reuse the last

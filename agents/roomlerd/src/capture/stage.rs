@@ -182,7 +182,7 @@ fn interval_of(fps: u32) -> Duration {
 const ALIGN_MARGIN: Duration = Duration::from_millis(2);
 
 /// A paced pump's take, met (#4782's second review, A1). The pump paces its
-/// takes on a grid of its own, from its last take (`pace_due`). The stage's
+/// takes on a grid of its own, from its last take (`pace::PaceGrid`). The stage's
 /// grid runs from its own frames, so the two drift apart, and a frame waits in
 /// the slot for up to a paced interval. While the pump's pace sets the
 /// cadence's rate it hands the stage its next take's due time, and the stage
@@ -837,7 +837,7 @@ impl Stage {
         self.shared.reopens.swap(0, Ordering::AcqRel)
     }
 
-    /// The paced pump's next take is due at `due` (its `pace_due`, `None`
+    /// The paced pump's next take is due at `due` (its `PaceGrid::due`, `None`
     /// while it keeps up), handed over once its pace has slept: while the pace
     /// sets the cadence's rate, the stage asks just before it ([`Align`]).
     /// The stage hears a change only.
@@ -1987,7 +1987,7 @@ mod tests {
     /// A paced pump over `secs` of a test clock, through the real cadence,
     /// slot and [`Align`]: the stage asks at a cadence of `fps`, the pump's
     /// pace, with an ask that takes `c`; the pump takes on its own grid, each
-    /// due one interval after its last take (`peer.rs`'s `pace_due`), and
+    /// due one interval after its last take (the pump's `pace::PaceGrid`), and
     /// wakes 0 to 4 ms late. Each pass hands the stage the pump's next due
     /// ([`Stage::due`]), which the stage hears at once while it waits for its
     /// tick, and after its ask while it asks. Hands back the mean age of a
@@ -3857,7 +3857,7 @@ mod tests {
             "let opens_epoch = stage.as_ref().map(|_| pipeline.opens_epoch());",
             "if let Some(s) = stage.as_ref() { s.hold(); }",
             "if let Some(s) = stage.as_ref() { s.pace(governor.paced_fps()); }",
-            "if let Some(s) = stage.as_ref() { s.due(pace_due); }",
+            "if let Some(s) = stage.as_ref() { s.due(pace_grid.due()); }",
             "if let Some(took) = stage.as_ref().and_then(|s| s.took()) {",
             "if stage.is_some() {",
             "if let Some(s) = stage.as_ref() && let Some(w) = media_window.as_mut() \

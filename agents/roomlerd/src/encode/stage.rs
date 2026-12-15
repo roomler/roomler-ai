@@ -859,7 +859,7 @@ pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
     resampler: Resampler,
     last_good: Option<Arc<Frame>>,
     last_capture_at: Instant,
-    pace_due: Option<Instant>,
+    pace: crate::capture::pace::PaceGrid,
     skip_counter: u32,
     err_ladder: EncodeErrorLadder,
     rebuild_after_error: bool,
@@ -931,7 +931,7 @@ where
             resampler: Resampler::new(),
             last_good: None,
             last_capture_at: now,
-            pace_due: None,
+            pace: crate::capture::pace::PaceGrid::default(),
             skip_counter: 0,
             err_ladder: EncodeErrorLadder::default(),
             rebuild_after_error: false,
@@ -1203,21 +1203,14 @@ where
         // 4. The pace (the governor's, published), and the drain.
         let paced = plan.stage.paced.then_some(plan.fps);
         self.p.source.pace(paced);
-        if let Some(fps) = paced {
-            let interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
-            let now = Instant::now();
-            if let Some(due) = self.pace_due
-                && due > now
-            {
-                let t = Instant::now();
-                self.sleep_until(due);
-                self.phases.pace_us += us_since(t);
-            }
-            self.pace_due = Some(Instant::now() + interval);
-        } else {
-            self.pace_due = None;
+        // FR-135 R12 C14: the pumps' grid, `pace::PaceGrid`.
+        if let Some(due) = self.pace.ahead(paced, Instant::now()) {
+            let t = Instant::now();
+            self.sleep_until(due);
+            self.phases.pace_us += us_since(t);
         }
-        self.p.source.due(self.pace_due);
+        self.pace.took(paced, Instant::now());
+        self.p.source.due(self.pace.due());
         if let Some(until) = plan.stage.drain_until
             && Instant::now() < until
         {
@@ -3106,6 +3099,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// FR-167 D28, FR-135 R12 (#4996) — the Mac's capture slot (the vendored
+    /// scrap's `FrameSlot`), which the capture stage's thread waits on under
+    /// `high_refresh`: each of its functions takes only its `value` lock, for
+    /// a swap or a look, and the one wait in it is the condvar's
+    /// `wait_timeout`, which releases that lock while it waits. No I/O and no
+    /// log line under it. Any other lock or wait there fails here.
+    #[test]
+    fn the_mac_s_frame_slot_holds_its_lock_for_a_swap_only() {
+        let src = include_str!("../../../../crates/vendored/scrap/src/common/slot.rs")
+            .replace("\r\n", "\n");
+        let src = &src[..src.find("#[cfg(test)]").expect("the slot's tests")];
+        let anchor = "impl<T> FrameSlot<T> {";
+        let banned = [
+            "print",
+            "log::",
+            "tracing",
+            "std::fs",
+            "std::io::Write",
+            "sleep",
+            "park",
+            "RwLock",
+            ".wait(",
+        ];
+        for name in ["put", "try_take", "wait_within"] {
+            let body = body_of(src, anchor, name);
+            for word in banned {
+                assert!(!body.contains(word), "`{word}` in `FrameSlot::{name}`");
+            }
+            for (i, _) in body.match_indices("lock()") {
+                let before = &body[..i];
+                assert!(
+                    before.ends_with("self.value.") || before.ends_with("self.value.try_"),
+                    "`FrameSlot::{name}` takes a lock other than its `value`"
+                );
+            }
+        }
+        let wait = body_of(src, anchor, "wait_within");
+        assert_eq!(
+            wait.matches("wait_timeout(").count(),
+            1,
+            "one wait, the condvar's, which releases the lock while it waits"
+        );
+        assert!(wait.contains("self.ready.wait_timeout(held,"));
     }
 
     // ─── On-arm parity with the old pumps (#5008) ───────────────────────────

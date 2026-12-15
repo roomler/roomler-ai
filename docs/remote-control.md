@@ -3220,7 +3220,11 @@ alone` names the timer's kind.
 
 **The overlay gate, and N18.** `lock_overlay::over(frame, holds)` is the one place a held lock
 replaces a captured frame ([`lock_overlay.rs:52`](../agents/roomlerd/src/lock_overlay.rs#L52)). The
-pumps move onto it after R8. In bench mode only (`ROOMLERD_BENCH`, read once a process), the lock
+RTP and VP9-444 pumps, which each carried a copy (CPY-16), run it through `lock_overlay::gate`,
+which first asks a keyframe at an edge of either lock reading (FR-164 D1)
+([`lock_overlay.rs:65`](../agents/roomlerd/src/lock_overlay.rs#L65); [`peer.rs:3145`](../agents/roomlerd/src/peer.rs#L3145),
+[`:4919`](../agents/roomlerd/src/peer.rs#L4919)). The pump reads the lock's watch on a line of its
+own, so no borrow of it is held while the keyframe is asked. In bench mode only (`ROOMLERD_BENCH`, read once a process), the lock
 frame carries the frame-number marker bottom-left, as the synthetic source paints it, and its
 blocks are the frame's damage ([`lock_overlay.rs:160`](../agents/roomlerd/src/lock_overlay.rs#L160)).
 
@@ -3228,6 +3232,23 @@ blocks are the frame's damage ([`lock_overlay.rs:160`](../agents/roomlerd/src/lo
 > locked screen delivers, with its gaps and repeats; the probe that times a keystroke to its
 > picture is `roomlerd probe-target`'s. One INFO line says so when bench mode is on. Outside bench
 > mode the lock frame is byte-equal to the one before R12, which a golden test holds.
+
+**The cadence grid, once (C14).** At a paced rate a pump takes its frames on an even grid: the next
+slot is one interval after the take, so a pass longer than the interval degrades to the natural
+cadence and never bursts (FR-1 P5, FR-112 P2). The RTP, VP9-444 and FFmpeg data-channel pumps each
+carried that arithmetic, and R8's encode stage a fourth copy. `capture::pace::PaceGrid` holds it
+once ([`pace.rs:499`](../agents/roomlerd/src/capture/pace.rs#L499)): `ahead(paced, now)` is the slot
+to wait for, `took(paced, now)` sets the next, and `due()` is what the capture stage is told.
+
+| Caller | Its wait, as before | Where |
+|---|---|---|
+| The RTP pump, software tier only | a tokio sleep | [`peer.rs:2946`](../agents/roomlerd/src/peer.rs#L2946) |
+| The VP9-444 pump, software tier | a tokio sleep | [`peer.rs:4684`](../agents/roomlerd/src/peer.rs#L4684) |
+| The FFmpeg data-channel pump | a tokio sleep, timed into `pace_us` and kept out of `work_us` (FR-65) | [`peer.rs:8669`](../agents/roomlerd/src/peer.rs#L8669) |
+| R8's encode stage | the stage's own `sleep_until` on its thread | [`encode/stage.rs:1207`](../agents/roomlerd/src/encode/stage.rs#L1207) |
+
+It has no switch: it is a refactor. `the_grid_waits_and_slots_as_the_pumps_copy_did` holds it to
+the old copy, the same wait and the same next slot, at every rate from unpaced to 240 fps.
 
 ⚠️ **Only a device's canary runs it**, as for the first part: `high_refresh` stands on
 `capture_wait`, `capture_stage` and `dc_sink`. Its pair at 120 and 144, on neo16's WGC and the
