@@ -210,6 +210,12 @@ impl Rules {
     /// above 25 M (`encode::aimd::Ladder`) and VideoToolbox's low-delay flag
     /// above 60 fps.
     ///
+    /// FR-135 R8 (#5003, FR-167 D25) — `encode_stage` is built and off by
+    /// default: the FFmpeg data-channel pump's frame path on a stage thread,
+    /// with the rate law on a controller task. It stands on the same three as
+    /// `high_refresh`, so a canary takes it only with all three, and
+    /// `rc_media_legacy=encode_stage` sends a session back to the old pump.
+    ///
     /// R5's `zero_copy_shared` is built and off by default too (FR-167, #4987,
     /// PR 2). It stands on nothing and nothing stands on it. On, a session's
     /// open in the SYSTEM worker's DXGI arm asks the `gpu-shared` proof once a
@@ -225,6 +231,7 @@ impl Rules {
             | CaptureStage.bit()
             | ZeroCopyShared.bit()
             | DcSink.bit()
+            | EncodeStage.bit()
             | HighRefresh.bit()
             | CrossAdapter.bit()
             | CopyReadback.bit(),
@@ -558,6 +565,29 @@ pub fn resolve_guarded(
     out
 }
 
+/// FR-135 R8 (#5003, review M1) — why a session its paths put on
+/// `encode_stage` cannot stand on it, from what its FFmpeg data-channel pump
+/// set up, in this order: no capture stage (a Mac, GPU frames, or a capture
+/// the stage cannot take); `bg_rebuild` or `bg_rebuild_constrained` off
+/// (`bg_rebuild` is both), since the stage never rebuilds inline; no R7 sink.
+/// `None`: it stands. The words are `refused`'s `path:why` after the path.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn encode_stage_refusal(
+    capture_stage: bool,
+    bg_rebuild: bool,
+    dc_sink: bool,
+) -> Option<&'static str> {
+    if !capture_stage {
+        Some("no_capture_stage")
+    } else if !bg_rebuild {
+        Some("requires:bg_rebuild")
+    } else if !dc_sink {
+        Some("requires:dc_sink")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,16 +825,18 @@ mod tests {
     /// A canary entry for a path this build has no new code for is refused.
     #[test]
     fn a_canary_entry_is_refused_without_its_code() {
-        let s = resolve(&Entries::default(), &entries(&[EncodeStage]));
-        assert!(!s.is_new(EncodeStage));
-        assert_eq!(s.refused, vec![(EncodeStage, Refusal::NotBuilt)]);
-        assert_eq!(s.refused_wire(), vec!["encode_stage:not_built"]);
+        assert!(!SctpRto.built());
+        let s = resolve(&Entries::default(), &entries(&[SctpRto]));
+        assert!(!s.is_new(SctpRto));
+        assert_eq!(s.refused, vec![(SctpRto, Refusal::NotBuilt)]);
+        assert_eq!(s.refused_wire(), vec!["sctp_rto:not_built"]);
     }
 
     /// FR-135 R4a (#3275) — this build has `capture_wait`'s new code and runs
     /// the old by default. The device's canary key turns it on, a pushed legacy
-    /// entry sends the session back and wins, and of what stands on it only
-    /// R4b's `capture_stage` has code yet (#4769).
+    /// entry sends the session back and wins. Of what stands on it R4b's
+    /// `capture_stage` (#4769), R12's `high_refresh` (#4995) and R8's
+    /// `encode_stage` (#5003) have code; R11's `rtp_sink` has none yet.
     #[test]
     fn capture_wait_is_built_and_off_until_a_device_s_canary_asks() {
         assert!(CaptureWait.built());
@@ -819,7 +851,38 @@ mod tests {
         assert!(!s.is_new(CaptureWait));
         assert_eq!(s.refused_wire(), vec!["capture_wait:legacy"]);
 
-        assert!(!EncodeStage.built());
+        assert!(EncodeStage.built() && HighRefresh.built() && !RtpSink.built());
+    }
+
+    /// FR-135 R8 (FR-167 #5003) — `encode_stage` is built and off by default.
+    /// It stands on the same three as `high_refresh`, so a device's canary
+    /// takes it only with all three, the one left out named in its refusal, and
+    /// `rc_media_legacy=encode_stage`, or a legacy entry for any path under it,
+    /// sends the session back to the old pump.
+    #[test]
+    fn encode_stage_is_built_and_off_until_a_canary_asks_with_all_three_below() {
+        assert!(EncodeStage.built());
+        assert!(!MediaPaths::default().is_new(EncodeStage));
+
+        let all_below = [CaptureWait, CaptureStage, DcSink, EncodeStage];
+        let s = resolve(&Entries::default(), &entries(&all_below));
+        assert!(s.is_new(EncodeStage), "with all three below it, it takes");
+        assert!(s.refused.is_empty());
+        assert_eq!(s.canary, all_below.to_vec());
+
+        let s = resolve(
+            &Entries::default(),
+            &entries(&[CaptureWait, CaptureStage, EncodeStage]),
+        );
+        assert!(!s.is_new(EncodeStage));
+        assert_eq!(s.refused_wire(), vec!["encode_stage:requires:dc_sink"]);
+
+        // The kill switch: a pushed legacy entry for it, or for any path under
+        // it, sends the session back to the old pump.
+        for legacy in all_below {
+            let s = resolve(&entries(&[legacy]), &entries(&all_below));
+            assert!(!s.is_new(EncodeStage), "{legacy} sends it back");
+        }
     }
 
     /// FR-135 R12 (FR-167 #4995) — `high_refresh` is built and off by default.
@@ -1181,5 +1244,26 @@ mod tests {
             }
             check(&[], &legacy);
         }
+    }
+
+    /// FR-135 R8 (#5003, review M1) — the refusals in their order, each with
+    /// its word, and none when the session stands on all three.
+    #[test]
+    fn encode_stage_is_refused_in_order_with_its_reason() {
+        assert_eq!(encode_stage_refusal(true, true, true), None);
+        assert_eq!(
+            encode_stage_refusal(false, false, false),
+            Some("no_capture_stage"),
+            "no capture stage comes first"
+        );
+        assert_eq!(
+            encode_stage_refusal(true, false, false),
+            Some("requires:bg_rebuild"),
+            "then a `bg_rebuild` knob off, ahead of the sink"
+        );
+        assert_eq!(
+            encode_stage_refusal(true, true, false),
+            Some("requires:dc_sink")
+        );
     }
 }

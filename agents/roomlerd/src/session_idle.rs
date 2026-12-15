@@ -273,6 +273,57 @@ pub fn note_frame(frame: &Frame) {
     }
 }
 
+/// [`note_frame`] in two halves, for a frame path that takes no lock and
+/// writes no line (FR-167 D28: the encode stage's pass, `encode::stage`, for
+/// every codec on it). The pass takes the sample ([`sample`]: the grid's
+/// reads, no lock), and the session shell notes it off the pass
+/// ([`note_sample`]: the claim and the fold under the screen's lock, and the
+/// line). Together they do what one `note_frame` does, a sample later than the
+/// frame by the hand-off.
+#[derive(Debug)]
+pub struct Sample {
+    key: SurfaceKey,
+    sigs: Vec<u64>,
+    at: Instant,
+}
+
+/// Whether a live session has an idle limit running: while none does, a
+/// frame's sample is not worth taking. One atomic load.
+pub fn armed() -> bool {
+    ARMED.load(Ordering::Relaxed) != 0
+}
+
+/// A real capture's sample, taken where the frame is (no lock, no line), by a
+/// caller that read [`armed`]. `None` for a frame too small to sample. A GPU
+/// frame is read back for it, as [`note_frame`] reads one (FR-118's
+/// `Frame::cpu`: the device's own lock, below the crate on both arms).
+pub fn sample(frame: &Frame, at: Instant) -> Option<Sample> {
+    Some(Sample {
+        key: SurfaceKey::of(frame),
+        sigs: signatures(frame)?,
+        at,
+    })
+}
+
+/// Note a [`sample`] off the frame path: skipped within [`ANALYZE_EVERY`] of
+/// the screen's last sample (another pump's included), folded otherwise.
+pub fn note_sample(s: Sample) {
+    let (monitor, became_active) = {
+        let mut screen = screen().lock().unwrap_or_else(|p| p.into_inner());
+        (s.key.monitor, fold(&mut screen, s))
+    };
+    if became_active {
+        debug!(monitor, "idle limit: the screen is active");
+    }
+}
+
+/// [`note_sample`]'s fold, under the screen's lock: the claim, then the
+/// observation, as [`note_frame`]'s second half does them. Whether the screen
+/// became active.
+fn fold(screen: &mut ScreenActivity, s: Sample) -> bool {
+    screen.claim(s.key, s.at) && screen.observe(s.key, s.sigs, s.at)
+}
+
 /// When the screen last counted as active.
 pub fn last_screen_activity() -> Option<Instant> {
     screen()
@@ -595,6 +646,65 @@ mod tests {
             let key = SurfaceKey::of(&f);
             assert!(s.claim(key, now));
             assert!(!s.observe(key, signatures(&f).unwrap(), now), "frame {i}");
+        }
+    }
+
+    /// #5008 review P2-2: the stage's two halves (`sample` on the pass, then
+    /// `note_sample`'s fold in the shell) read a run of frames as `note_frame`
+    /// does: typing is activity and a still screen or a ticking clock is not,
+    /// on both roads, with the same surface and the same signatures.
+    #[test]
+    fn the_stages_two_halves_read_the_screen_as_note_frame_does() {
+        // A run: its name, its frame at each second, and whether it is activity.
+        type Run<'a> = (&'a str, &'a dyn Fn(u32) -> Frame, bool);
+        let typing = |i: u32| {
+            let mut f = bgra(W, H);
+            for w in 0..=i {
+                paint(
+                    &mut f,
+                    100 + (w % 10) * 160,
+                    200 + (w / 10) * 120,
+                    140,
+                    24,
+                    230,
+                );
+            }
+            f
+        };
+        let clock = |i: u32| {
+            let mut f = bgra(W, H);
+            paint(&mut f, W - 140, H - 40, 120, 30, 100 + (i % 60) as u8);
+            f
+        };
+        let still = |_: u32| bgra(W, H);
+        let runs: [Run<'_>; 3] = [
+            ("typing", &typing, true),
+            ("a clock", &clock, false),
+            ("still", &still, false),
+        ];
+        for (what, frame, active) in runs {
+            let t0 = Instant::now();
+            let (mut halves, mut whole) = (ScreenActivity::default(), ScreenActivity::default());
+            let (mut by_halves, mut by_whole) = (false, false);
+            for i in 0..30u32 {
+                let f = frame(i);
+                let now = t0 + Duration::from_secs(u64::from(i));
+                let s = sample(&f, now).expect("sampled");
+                assert!(s.key == SurfaceKey::of(&f) && s.at == now, "{what}: {i}");
+                assert_eq!(Some(&s.sigs), signatures(&f).as_ref(), "{what}: {i}");
+                by_halves |= fold(&mut halves, s);
+                // `note_frame`'s steps.
+                let key = SurfaceKey::of(&f);
+                assert!(whole.claim(key, now));
+                by_whole |= whole.observe(key, signatures(&f).unwrap(), now);
+                assert_eq!(by_halves, by_whole, "{what}: frame {i}");
+                assert_eq!(
+                    halves.last_active(),
+                    whole.last_active(),
+                    "{what}: frame {i}"
+                );
+            }
+            assert_eq!(by_halves, active, "{what}");
         }
     }
 

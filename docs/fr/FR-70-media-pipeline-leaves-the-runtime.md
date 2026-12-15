@@ -599,7 +599,12 @@ byte-identical decisions. That is what makes it provable.
 **Acceptance for M3** (to be written into the criteria when it is built):
 
 1. The media loop contains no call that decides — no governor tick, no budget
-   arithmetic, no `merged_target`, no lock taken in the frame path.
+   arithmetic, no `merged_target` — and, as FR-167 D28 reads it, no lock that
+   can be held across a wait, an await or another task's I/O is taken in the
+   frame path. The named short locks are R4b's slot and its `commands`, `facts`,
+   `due` and `stopped`, tokio's `Notify` waiter list, and `OpenTrail` at an
+   open. The locks M3 removes (the data-channel mutex, the pipeline's mutex)
+   are gone from the pass.
 2. The B0 cells and a field session produce the SAME targets, skips and dims as
    the pre-M3 build: a boundary move with a behaviour diff is a bug, not a
    refactor.
@@ -917,7 +922,7 @@ every rate move is a background open and a swap):
 **It is not a plan bug.** The loop built that replacement at exactly the plan's
 rate at the moment it decided it: `rebuild_spec(bps)` coarsens the controller's
 applied rate onto the ladder, and `after_tick` folds the same
-`governor.applied_bps()` into the plan (`peer.rs:10027`). What the counter
+`governor.applied_bps()` into the plan (`peer.rs:10171`). What the counter
 measured is the plan MOVING during a build that takes seconds — which is what
 make-before-break is, with one swap in flight and an encoder that cannot re-rate
 in place. M3b's loop, reading the plan, would do the same thing. The check
@@ -942,7 +947,7 @@ viewer's Fit mode and the stage shrunk below the DPR-1.5 native box:
 | 11:03:04 | Priority Balanced → Smoother | `rc:priority updated`; no geometry move on a direct path with the dial's dims caps at their default (off); no divergence |
 
 **The plan held** through that 4 ms open — this is not a stale adoption. The dims
-replacement was opened at `min(last_ceiling, applied)` (`peer.rs:9045`): the
+replacement was opened at `min(last_ceiling, applied)` (`peer.rs:9189`): the
 **old** 1600×900 frame's ceiling and the applied 22.95 M, the 25 M rung. The plan
 already aimed at 1050×590. The controller's first tick after adoption clamped the
 target to the smaller frame's ceiling — 9.87 M, which is 0.43 × 23 M, the pixel
@@ -976,21 +981,21 @@ been lost.
 
 ### The change
 
-- `Shadow::swap_spawn` (`plan.rs:618`) captures the plan's rate and dims when a
+- `Shadow::swap_spawn` (`plan.rs:1030`) captures the plan's rate and dims when a
   replacement spawns, and the pump carries it beside the handle: `pending_swap`
-  is now `(handle, spawn)` (`peer.rs:7992`), and `PendingDimsOpen` gains a fifth
+  is now `(handle, spawn)` (`peer.rs:8136`), and `PendingDimsOpen` gains a fifth
   field (`peer.rs:7080`).
-- At adoption, `judge_swap` (`plan.rs:667`, through `note_rate_swap_adopted`
-  `:629` and `note_dims_swap_adopted` `:639`, wired at `peer.rs:7943` and
-  `:7799`) asks one question: **did the plan move while it opened?**
+- At adoption, `judge_swap` (`plan.rs:1079`, through `note_rate_swap_adopted`
+  `:1041` and `note_dims_swap_adopted` `:1051`, wired at `peer.rs:8087` and
+  `:7943`) asks one question: **did the plan move while it opened?**
   - **It held** — the common case; opens are milliseconds on most backends: the
     replacement is judged exactly as an inline open is, against the
-    controller's first target after adoption (`after_tick`, `plan.rs:593`).
+    controller's first target after adoption (`after_tick`, `plan.rs:1005`).
     Re-rated there although the plan did not move is a divergence — the `zeus`
     finding above.
   - **It moved**: a **stale adoption**, counted apart — `plan_stale_swaps` on
-    the heartbeat (`peer.rs:10698`), and the session's first logs once at INFO
-    with its three rates (`log_plan_stale_swap`, `peer.rs:10858`): *`FR-70 M3a: a
+    the heartbeat (`peer.rs:10842`), and the session's first logs once at INFO
+    with its three rates (`log_plan_stale_swap`, `peer.rs:11002`): *`FR-70 M3a: a
     replacement was adopted after the plan moved while it opened (built at the
     plan of its spawn; first time this session)`*. Not judged at the tick. That
     is the lag M4 will trade against an IDR per adoption.
@@ -1008,14 +1013,14 @@ been lost.
   Windows). Both field cases verbatim: the QSV cascade → a stale adoption,
   reported once, no divergence
   (`a_replacement_adopted_after_the_plan_moved_is_stale_not_a_divergence`,
-  `plan.rs:1168`), and the same sequence judged the way M3a first shipped
-  reproduces that field's line — plan `3000000`, inline `12000000` (`:1199`);
+  `plan.rs:1580`), and the same sequence judged the way M3a first shipped
+  reproduces that field's line — plan `3000000`, inline `12000000` (`:1611`);
   the `zeus` dims swap → plan held, judged at the tick → plan `8000000`, inline
   `25000000` (`a_dims_replacement_opened_at_the_old_frame_s_rate_is_a_divergence`,
-  `:1217`). Plus: a replacement built at a plan that held is clean (`:1242`); a
+  `:1629`). Plus: a replacement built at a plan that held is clean (`:1654`); a
   dims replacement is judged on its dims, a moved geometry stales a dims
-  replacement but not a rate one (`:1263`); nothing at the spawn → judged as held
-  (`:1311`); reported once, counted every time (`:1333`).
+  replacement but not a rate one (`:1675`); nothing at the spawn → judged as held
+  (`:1723`); reported once, counted every time (`:1745`).
 - **Negative control 1 — the stale branch.** Every replacement treated as held
   (`moved && false`, marked `NEGATIVE CONTROL 1`) → **FAILED, 3 failed / 17
   passed**: exactly the three stale-branch tests (`None` where the stale report

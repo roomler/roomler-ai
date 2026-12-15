@@ -86,6 +86,11 @@ pub mod charge;
 /// FR-112 P1 — an encoding thread asks the scheduler for its clock (a Linux
 /// utilisation clamp): a periodic encoder is otherwise parked on a slow core.
 pub mod clock;
+/// FR-135 R8 — the session controller: today's `RateGovernor`, moved off the
+/// frame path with its law unchanged, deciding from the stage's events and
+/// publishing the plan the stage reads.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) mod controller;
 /// FR-79 — the validity gate every estimator consumes: was this window
 /// evidence about the PIPE? (pure; no clock, no I/O, and no kill switch —
 /// it replaced three).
@@ -129,6 +134,16 @@ pub mod ratectl;
 pub mod sim;
 /// FR-63 — slow-start for the session opener (pure; no clock, no I/O).
 pub mod slow_start;
+/// FR-135 R8 — the encode stage: the session's encoder on a thread of its
+/// own, reading the controller's plan at each frame boundary (FR-70's M3b,
+/// built inside R8, FR-167 D25). Behind `encode_stage`, off by default; only
+/// the FFmpeg DC session runs it, and the libvpx loop joins in R8's part 2.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) mod stage;
+/// FR-135 R8 — the FFmpeg encoder on the encode stage: the backend seam and
+/// the session's opener (`stage::StageBackend`, `stage::StageOpener`).
+#[cfg(feature = "ffmpeg-encoder")]
+pub(crate) mod stage_ffmpeg;
 /// FR-65 P0 — the pump stall watch's verdict and phase attribution (pure).
 /// Extracted from the pump so it compiles and is tested on the DEFAULT feature
 /// set: the rule deciding whether an operator ever sees a stall used to live
