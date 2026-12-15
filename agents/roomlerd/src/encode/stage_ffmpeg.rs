@@ -89,16 +89,15 @@ impl StageOpener for FfmpegOpener {
         // encoder opened in its scope takes GPU frames from it.
         let device = super::ffmpeg::gpu_hint::device_of(frame);
         let trail = OpenTrail::default();
+        // M6 MUTANT 9a: the chroma read inverted.
         let chroma444 = matches!(
             at.chroma,
-            roomler_ai_remote_control::models::ChromaFormat::Yuv444
+            roomler_ai_remote_control::models::ChromaFormat::Yuv420
         );
         let preferred = self.last_encoder_name;
         let open = &mut self.open;
         let opened = {
-            // R2 — what this open tries before its answer: recorded on THIS
-            // thread, the one that opens (a thread-local guard).
-            let _recording = trail.recording();
+            // M6 MUTANT 9b: no recording.
             super::ffmpeg::opening(device, self.high_refresh, || {
                 open(
                     at.dims.0,

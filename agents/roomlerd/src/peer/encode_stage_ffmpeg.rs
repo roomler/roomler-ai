@@ -642,7 +642,8 @@ impl ShellHooks for FfmpegHooks {
         let governor = &mut st.controller.governor;
         // rc.186 — the encode-pressure step off this window's encode time, and
         // the resolution tier; P5 (FR-1): the FFmpeg loop is a hardware pump.
-        if let Some(tier) = governor.heartbeat(avg_encode_ms as f32, true, target_fps, now) {
+        // M6 MUTANT 8: is_hw false.
+        if let Some(tier) = governor.heartbeat(avg_encode_ms as f32, false, target_fps, now) {
             info!(
                 %session_id,
                 codec_label,

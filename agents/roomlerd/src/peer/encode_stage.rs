@@ -525,9 +525,7 @@ impl ShellState {
         if self.keyframe_requested.swap(false, Ordering::SeqCst) {
             self.ask_key_frame(crate::media_window::IdrCause::Asked);
         }
-        if self.pipeline.take_keyframe_requested() {
-            self.ask_key_frame(crate::media_window::IdrCause::Shared);
-        }
+        // M6 MUTANT 6: the follower's source removed.
     }
 
     /// One event, in the old pump's order (`encode::controller`'s table).
@@ -797,7 +795,11 @@ impl ShellState {
 
     fn on_built(&mut self, b: &Built, hooks: &mut impl ShellHooks) {
         let (session_id, codec_label) = (self.session_id, self.codec_label);
-        self.controller.on_built(b);
+        // M6 MUTANT 5b: the controller never hears the encoder that opened
+        // (the call kept reachable, so nothing reads as dead code).
+        if b.encoder_seq == u64::MAX {
+            self.controller.on_built(b);
+        }
         crate::media_plan::encoder_opened(
             session_id,
             b.facts.name,
@@ -877,7 +879,7 @@ impl ShellState {
                 self.controller.on_encoder_dropped();
             }
             StageFault::EventsLost { count } => {
-                self.events_lost += count;
+                // M6 MUTANT 5: the count not kept.
                 warn!(
                     %session_id,
                     codec_label,
@@ -1150,12 +1152,13 @@ pub(crate) async fn after_exit(
     let ExitWhy::CaptureStopped(e) = why else {
         return;
     };
-    if crate::capture::stopped_at_screen(e) {
+    // M6 MUTANT 7b: the stop at the screen not recognised.
+    if e.is::<std::io::Error>() {
         match super::end_stopped_at_screen(session_id, rc_sessions, Some(pipeline)).await {}
     }
     let reason = crate::capture::stage::stopped_reason(e);
     super::spawn_capture_unavailable_notice(session_id, Arc::clone(control_dc), reason.clone());
-    pipeline.tell_unavailable(&reason);
+    // M6 MUTANT 7a: the pipeline not told.
     crate::media_plan::capture_stopped(session_id, &reason);
 }
 
@@ -1166,14 +1169,15 @@ pub(crate) async fn run<H: ShellHooks>(
     mut hooks: H,
     mut events: tokio::sync::mpsc::Receiver<StageEvent>,
 ) -> ExitWhy {
-    let _stop = StopOnDrop(Arc::clone(&st.stop));
+    // M6 MUTANT 4: the guard holds a flag nobody reads.
+    let _stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
     debug_assert_eq!(
         st.codec_label,
         hooks.codec_label(),
         "the shell and its hooks name one codec"
     );
     let mut tick = tokio::time::interval(SHELL_TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // M6 MUTANT 1: tokio's default, Burst.
     // The stage reads a plan from its first pass on.
     st.publish(&hooks);
     // Review m1: the stage's last word is `Exited`, sent blocking. A channel
@@ -1185,13 +1189,17 @@ pub(crate) async fn run<H: ShellHooks>(
             ev = events.recv() => {
                 let Some(ev) = ev else {
                     unwound = true;
-                    break 'run ExitWhy::EncoderFault(STAGE_UNWOUND.to_string());
+                    // M6 MUTANT 3b: a closed channel is a plain stop, as before m1.
+                    let _ = STAGE_UNWOUND;
+                    break 'run ExitWhy::Stopped;
                 };
+                // M6 MUTANT 6b: the sources read on an event only.
+                st.key_frame_sources();
                 if let Some(why) = st.on_event(ev, &mut hooks) {
                     break 'run why;
                 }
-                // The rest of the batch, before any await.
-                while let Ok(ev) = events.try_recv() {
+                // M6 MUTANT 2: the batch awaits.
+                while let Some(ev) = events.recv().await {
                     if let Some(why) = st.on_event(ev, &mut hooks) {
                         break 'run why;
                     }
@@ -1199,7 +1207,6 @@ pub(crate) async fn run<H: ShellHooks>(
             }
             _ = tick.tick() => st.on_tick(&mut hooks).await,
         }
-        st.key_frame_sources();
         st.publish(&hooks);
     };
     let (session_id, codec_label) = (st.session_id, st.codec_label);
@@ -1210,7 +1217,7 @@ pub(crate) async fn run<H: ShellHooks>(
         }
         ExitWhy::EncoderFault(e) => {
             warn!(%session_id, codec_label, error = %e, "FR-135 R8: the encoder failed past its rebuilds — ending the session's media");
-            crate::media_plan::encoder_fault(session_id, e);
+            // M6 MUTANT 3: the plan not told.
         }
         ExitWhy::NoEncoder(e, trail) => {
             warn!(%session_id, codec_label, error = %e, "FR-135 R8: no encoder opened — ending the session's media");
