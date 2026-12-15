@@ -29,7 +29,8 @@
 //! so a pair reads both arms with the same fields.
 
 // The switch in `media_pump_ffmpeg_dc` (FFmpeg) and part 2's VP9 session are
-// the callers; on a build with neither, the shell is compiled and unused.
+// the callers; a build with only one of them leaves part of it unused (the
+// module is not built with neither, `peer.rs`).
 #![allow(dead_code)]
 
 use std::sync::Arc;
@@ -898,10 +899,7 @@ impl ShellState {
 
     /// Relay-escape — the selected pair, every recheck interval; a flip that
     /// persists reopens the capture and the encoder at the new profile's
-    /// rate (P3), the open ticking first (FR-70 M3a.3). Its helpers are built
-    /// with a media pump that has a transport to read (`vp9-444`,
-    /// `ffmpeg-encoder`); a build with neither runs no session on the shell.
-    #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
+    /// rate (P3), the open ticking first (FR-70 M3a.3).
     async fn transport_recheck(&mut self, hooks: &mut impl ShellHooks) {
         let (session_id, codec_label) = (self.session_id, self.codec_label);
         if self.last_transport_check.elapsed() >= super::TRANSPORT_RECHECK_INTERVAL {
@@ -941,11 +939,6 @@ impl ShellState {
                 }
             }
         }
-    }
-
-    #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
-    async fn transport_recheck(&mut self, hooks: &mut impl ShellHooks) {
-        let _ = hooks;
     }
 
     /// Badge-truth — `rc:video-info`, retried until delivered.
