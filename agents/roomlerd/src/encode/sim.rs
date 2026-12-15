@@ -3651,15 +3651,14 @@ mod tests {
     /// the gate arm's decrease, the tick's arms (FR-10's thrift through
     /// `rebuild_apply_allowed`) and the quiet flush of a held target. Its
     /// constants are the pump's own: `DEFER_QUIET` 1.2 s, `SWAP_MIN_INTERVAL`
-    /// 3 s, the motion clock's 4 KB.
+    /// 3 s, the motion clock's 4 KB; and the encoder's: `rebuild_spec` starts
+    /// no swap on the rung it runs at (`no_rung_move` counts them), and a swap
+    /// lands on its rung.
     ///
-    /// Its two departures, each counted where it mattered:
-    /// - design §2.3's B3 as ONE rule: a newer target also clears a wanted
-    ///   swap not yet scheduled. The pump's held arms clear `deferred_bps`
-    ///   only, so a swap it wanted before them was still started (`departures`);
-    /// - a wanted rate the encoder already runs at is no swap (#5008 review
-    ///   M5, `RateMove::schedule`): the pump rebuilt the same encoder, for an
-    ///   IDR and nothing else (`same_rate`).
+    /// Its one departure is design §2.3's B3 as ONE rule: a newer target also
+    /// clears a wanted swap not yet scheduled. The pump's held arms clear
+    /// `deferred_bps` only, so a swap it wanted before them was still started;
+    /// `departures` counts the samples where that mattered.
     struct OldRoads {
         constrained: bool,
         thrift: bool,
@@ -3674,7 +3673,12 @@ mod tests {
         last_deferred_apply_at: Option<Instant>,
         last_motion_at: Option<Instant>,
         departures: u32,
-        same_rate: u32,
+        no_rung_move: u32,
+    }
+
+    /// The encoder's ladder on a session that is not `high_refresh`.
+    fn rung(bps: u32) -> u32 {
+        crate::encode::aimd::Ladder::Legacy.coarsen(bps)
     }
 
     impl OldRoads {
@@ -3705,8 +3709,8 @@ mod tests {
             }
             self.pending = None;
             self.last_swap_at = Some(now);
-            self.live = bps;
-            Some(bps)
+            self.live = rung(bps);
+            Some(self.live)
         }
 
         /// The loop top's schedule. `now` is the instant the stage's
@@ -3718,8 +3722,8 @@ mod tests {
                 && crate::clock::gap_passed(self.last_swap_at, now, Self::SWAP_MIN_INTERVAL)
             {
                 self.swap_wanted = None;
-                if bps == self.live {
-                    self.same_rate += 1;
+                if rung(bps) == rung(self.live) {
+                    self.no_rung_move += 1;
                 } else {
                     self.pending = Some((bps, pass));
                 }
@@ -3825,7 +3829,7 @@ mod tests {
             soft_cap: None,
         };
 
-        let (mut swaps, mut held, mut departures, mut same_rate) = (0u32, 0u32, 0u32, 0u32);
+        let (mut swaps, mut held, mut departures, mut no_rung_move) = (0u32, 0u32, 0u32, 0u32);
         for constrained in [true, false] {
             for B0Rec {
                 label,
@@ -3904,7 +3908,7 @@ mod tests {
                     last_deferred_apply_at: None,
                     last_motion_at: None,
                     departures: 0,
-                    same_rate: 0,
+                    no_rung_move: 0,
                 };
                 // The stage's side: what it runs at, its encoder count, the
                 // plan rate it last acted on, the replacement in flight.
@@ -3922,11 +3926,14 @@ mod tests {
                         && spawned < pass
                         && plan.stage.rate_adopt_after.is_none_or(|t| at >= t)
                     {
+                        // The replacement runs on the rung (`rebuild_spec`),
+                        // and the stage marks that rate asked.
                         pending = None;
-                        live = bps;
+                        live = rung(bps);
+                        asked = Some(live);
                         seq += 1;
-                        c.on_adopted(facts(bps), Replaced::Rate, seq, at);
-                        adopted = Some(bps);
+                        c.on_adopted(facts(live), Replaced::Rate, seq, at);
+                        adopted = Some(live);
                     }
                     assert_eq!(
                         adopted,
@@ -3943,6 +3950,13 @@ mod tests {
                     {
                         asked = Some(bps);
                         if live != bps {
+                            // `spec_for` has none on the live rung: the
+                            // stage would report a failed replacement.
+                            assert_ne!(
+                                rung(bps),
+                                rung(live),
+                                "{label} ({constrained}): a replacement on the live rung at {pass}"
+                            );
                             pending = Some((bps, pass));
                         }
                     }
@@ -4057,13 +4071,13 @@ mod tests {
                     prev_at = at;
                 }
                 departures += old.departures;
-                same_rate += old.same_rate;
+                no_rung_move += old.no_rung_move;
                 assert!(frames > 100, "{label}: {frames} frames");
             }
         }
         // What the replay crossed, for the PR's record (`--nocapture`).
         println!(
-            "rebuild-bound replay: {swaps} swaps adopted, {held} held samples, {departures} B3 departures, {same_rate} same-rate swaps"
+            "rebuild-bound replay: {swaps} swaps adopted, {held} held samples, {departures} B3 departures, {no_rung_move} wanted swaps on the live rung"
         );
         assert!(
             swaps > 0 && held > 0,
