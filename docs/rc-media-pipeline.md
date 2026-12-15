@@ -83,7 +83,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | R17 PR 2 | The SYSTEM arm reads back through the COPY queue | #4836 | agent 0.4.245 | `copy_readback` | off |
 | R17 PR 3 | The SYSTEM arm's frames land on NVENC's adapter | #4851 | agent 0.4.246 | `cross_adapter`, with `zero_copy` on | off |
 | R13 PR 1 | One codec rank over the device's cells, and one `decodes()` | #4901 | viewer, promoted 2026-12-09 | `roomler-rc-rank-legacy=1` brings the old rank back | on |
-| R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§11) | #R5PR1 | the next agent release | `zero_copy_shared`, not built until PR 2: nothing asks for the proof yet | off |
+| R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§11) | #5000 | the next agent release | `zero_copy_shared`, not built until PR 2: nothing asks for the proof yet | off |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -428,7 +428,7 @@ a lock edge reopens the encoder, 0.6-0.9 s on Iris Xe. R5 gives the encoder a de
 made by the capture adapter's LUID, and hands each frame across in a keyed-mutex texture shared by
 NT handle.
 
-**PR 1, the proof** (#R5PR1). A form no child has opened never opens in the daemon, so the first
+**PR 1, the proof** (#5000). A form no child has opened never opens in the daemon, so the first
 PR is the `gpu-shared` child and the process's one proof of it, and nothing a session sends:
 
 | Part | Where | What |
