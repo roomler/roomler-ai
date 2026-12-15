@@ -21,7 +21,7 @@ fleet, and what the watch itself costs (measured, FR-65 AC1).
 | The pump's sites | `peer.rs:7211` (the watch), `:7223` (the one phase list), `:7695` (the pass boundary), `:10734` (the heartbeat's rebase) |
 | Kill switch | `pump_stall_watch` / `ROOMLERD_PUMP_STALL_WATCH=0` (`encode/mod.rs:568`), restart required |
 | The bar | `pump_stall_warn_ms` / `ROOMLERD_PUMP_STALL_WARN_MS`, default 100 (`encode/mod.rs:656`) |
-| Its own cost | `roomlerd stall-watch-cost` (`stall.rs:593`, §8) |
+| Its own cost | `roomlerd stall-watch-cost` (`stall.rs:608`, §8) |
 | The census | `scripts/fr65-stall-census.sh`, a fleet-wide server read of `agent_logs` (§7) |
 
 ## 1. A pass, and where its time goes
@@ -95,7 +95,7 @@ from it, and both are judgements a reader would "simplify" into something wrong:
 | Rule | Code | Why |
 |---|---|---|
 | **A stall is judged on `work = iter − capture − pace`**, never on `iter` | `work_us` (`stall.rs:327`), `is_stall` (`:374`) | A quiet screen sleeps inside capture. At the 100 ms bar that made idling the MAJORITY of warnings (2026-09-03: seven in 45 s, each `iter 111 / capture 101.9`). A watch that cries about idling is ignored. `pace` is the same idle one door along: at a paced 2 fps it is ~500 ms of one pass. |
-| **`other = iter − Σphases` is computed** | `other_us` (`stall.rs:367`) | An overrun whose named phases read ~0 is itself the finding: the encoder open hid there for months, spotted by eye on the fourth occurrence. |
+| **`other = iter − Σphases` is computed** | `other_us` (`stall.rs:382`) | An overrun whose named phases read ~0 is itself the finding: the encoder open hid there for months, spotted by eye on the fourth occurrence. |
 
 ⚠️ The cost of the first rule: a **wedged capture cannot trip the watch**.
 `capture_ms` still shows it on the line and `avg_capture_ms` on the heartbeat;
@@ -107,13 +107,13 @@ out of `other` (`naming_a_phase_moves_time_out_of_other_and_changes_no_verdict`)
 That is what made it safe to name six more on 2026-10-30 without a release of
 evidence first.
 
-`dominant_phase` (`stall.rs:387`) names the phase that dominated the pass, and
+`dominant_phase` (`stall.rs:402`) names the phase that dominated the pass, and
 **refuses** to name one when `other` is larger — so a line never blames a phase
 for time it did not take (AC2's attribution tests).
 
 ## 3. The bookkeeping — `PassWatch`
 
-`PassWatch` (`stall.rs:406`) owns the pass marks, the STALL line's rate limit
+`PassWatch` (`stall.rs:421`) owns the pass marks, the STALL line's rate limit
 (one per 2 s), the window's worst pass and stall count (the heartbeat's
 `iter_ms_max` and `pump_stalls`), and a **monotonic** stall total.
 
@@ -145,7 +145,7 @@ counted as work, its encoder open as nothing, and the pass went to `other`.
 
 🔑 A pass longer than the heartbeat interval **always** holds a heartbeat — the
 long pass is what makes it due — so the rule was blind to exactly the stalls
-worth finding. `PassWatch::rebase` (`stall.rs:523`) carries what the open pass
+worth finding. `PassWatch::rebase` (`stall.rs:538`) carries what the open pass
 had accrued and moves its mark past the reset (`peer.rs:10734`). The census that
 found it is §6.
 
@@ -156,7 +156,7 @@ FR-79's gate asks whether the agent's own loop was free in a window
 `pump_stalls − win_stalls_last`, and the heartbeat zeroed `pump_stalls` but not
 the mark: after a window that held a stall, the next verdict read `1 − N`,
 which saturates to 0. The first verdict after a reset is the heartbeat pass's
-own — the long one. It now reads `PassWatch::stalls_total` (`stall.rs:557`,
+own — the long one. It now reads `PassWatch::stalls_total` (`stall.rs:572`,
 `peer.rs:9603`), which only grows.
 
 **What the two fixes change for the controller**, since a stall verdict gates
@@ -468,7 +468,7 @@ restart count read 1 before and after, and `oom_kill` stayed 0 (FR-65 AC5).
 > `Instant::now()` is ~20–40 ns, and there are N of them") the switch's own
 > description used to quote.
 
-`roomlerd stall-watch-cost` (`stall.rs:593`, dispatched in `app.rs:1289` before
+`roomlerd stall-watch-cost` (`stall.rs:608`, dispatched in `app.rs:1289` before
 any runtime, config, log, lock or updater) runs the pump's per-pass watch work
 through the **real** `PassWatch`, once enabled and once disabled, rounds
 alternating which arm goes first. Everything else in a pass is the same in
@@ -526,7 +526,7 @@ as the warm cells do. A cold pass is ~80–280 µs of walking whose time varies 
 microseconds, so the watch came out at −6.4…+5.7 µs medians and p90s up to
 37 µs — a bound set by noise, which multiplied by 322 passes/s is 1.2 % of each
 second and proves nothing. The cold cells now bracket only the watch's own
-operations after each eviction walk (`pass_timed`, `stall.rs:823`). And the
+operations after each eviction walk (`pass_timed`, `stall.rs:838`). And the
 first control was a CALIBRATED LOOP COUNT: it came back at 0.83–1.16× over
 eight runs, because a core that changes its clock between calibration and run
 shrinks a step count — on a shared CI runner that is a flake waiting to happen.
