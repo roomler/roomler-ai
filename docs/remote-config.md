@@ -473,7 +473,9 @@ proof, so it has a line of its own, decided against the **stored** request:
   (`DesiredConfig::adds_media_canary`, `crates/remote_control/src/models.rs:3450`, on
   `media_path_names`, `:3595`). `none` and blanks name nothing. `none` (managed, no
   entries) and an absent key (not managed) stay two requests on the wire, in the
-  store, on the device and in the dialog.
+  store, on the device and in the dialog. ⚠️ Not managed is no kill: the device
+  keeps what its file holds, a name pushed earlier included. The kill is `none`, a
+  shorter list or a clear.
 - **The bit** is `decide`'s own arm, after SSH's
   (`crates/modules/fleet/src/remote_config.rs:271`). ⚠️ It is never `MANAGE_AGENTS` "for
   symmetry with `rc_media_legacy`": legacy only sends a session back to code it
@@ -512,6 +514,9 @@ stays local: the route still knows no such key.
 a canary entry beyond the build's default writes a record beside the config first
 (`rc-media-canary.json`, through the machine folder's held write on Windows), and
 its peer holds the mark until it drops, which every end of a session goes through.
+The record goes `RELEASE_GRACE` (30 s) after that drop, not at it: the session's
+pump is aborted, not awaited, and its encoder, capture and GPU context are released
+as their owners drop, so a crash in that teardown is still a crash under the entry.
 A record left open when the daemon ended, however it ended, HOLDS its entries at
 the next start:
 
@@ -529,11 +534,11 @@ The crash bookkeeping reads a run its host ended (an OS restart, a power loss)
 as no crash. The guard does not: a record left by a session that did not end
 cleanly holds its entries even across an unclean OS restart, because a GPU path
 can take the operating system down with it. Only a clean stop (`run`'s graceful
-shutdown, a deliberate end of the daemon's own) or the session's real end clears a
-record. A false hold costs one `ADMINISTRATOR` re-add; a false clear risks a crash
-loop on a fleet device. A record that cannot be read holds every entry beyond the
-default the list names, and one that cannot be written refuses the session's
-entries as `unguarded`.
+shutdown, a deliberate end of the daemon's own) or the session's real end, its
+teardown's grace included, clears a record. A false hold costs one
+`ADMINISTRATOR` re-add; a false clear risks a crash loop on a fleet device. A
+record that cannot be read holds every entry beyond the default the list names,
+and one that cannot be written refuses the session's entries as `unguarded`.
 
 ⚠️ **`rc_sessions_survive_reattach`, FR-138's switch that keeps a live remote
 session through the loss of the control socket, is not pushable.** It

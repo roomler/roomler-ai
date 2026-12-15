@@ -245,15 +245,16 @@
           device's sessions run before a release turns it on. Adding a name runs
           new code in a SYSTEM or root process before its field proof, so it
           takes an ADMINISTRATOR, and a device whose roomlerd says it takes the
-          list; taking names away (a shorter list, <code>none</code>, or a blank
-          box) is any device admin's, on any roomlerd. Blank = not managed (the
-          device keeps its own); <code>none</code> = no entries, which also
-          clears an entry set on the device itself. It applies from the device's
-          next session, with no restart. A name a session ran when roomlerd last
-          ended without a clean stop (a crash, a power loss, an OS restart) is
-          held by the device's crash guard: every session runs that path's old
-          code until this list stops naming it, and naming it again is a new
-          add.
+          list; taking names away (a shorter list, or <code>none</code>) is any
+          device admin's, on any roomlerd. Blank = not managed: the device keeps
+          what its file holds, a name pushed earlier included, so the kill is
+          <code>none</code>, never a blank box. <code>none</code> = no entries,
+          which also clears an entry set on the device itself. It applies from
+          the device's next session, with no restart. A name a session ran when
+          roomlerd last ended without a clean stop (a crash, a power loss, an OS
+          restart) is held by the device's crash guard: every session runs that
+          path's old code until this list stops naming it, and naming it again
+          is a new add.
         </div>
         <v-alert
           v-if="canaryAddRefusal"

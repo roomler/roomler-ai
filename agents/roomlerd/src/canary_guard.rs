@@ -13,10 +13,11 @@
 //!    ([`CanaryGuard::open`]). If it cannot be written, the session runs no
 //!    canary entry at all (`<path>:unguarded`): a crash under it would leave
 //!    nothing to hold it by.
-//! 2. The record goes when the session's peer goes ([`CanaryMark`]'s drop:
-//!    `AgentPeer`'s drop is the one point every end funnels through), and
-//!    at a clean stop ([`CanaryGuard::clean_stop`]: the graceful door and
-//!    `run_end`'s deliberate ends).
+//! 2. The record goes [`RELEASE_GRACE`] after the session's peer goes
+//!    ([`CanaryMark`]'s drop: `AgentPeer`'s drop is the one point every end
+//!    funnels through), so a crash while the session's media code winds down
+//!    still holds; and at once at a clean stop ([`CanaryGuard::clean_stop`]:
+//!    the graceful door and `run_end`'s deliberate ends).
 //! 3. A record still there when the daemon starts ([`CanaryGuard::start`])
 //!    HOLDS its entries: every session refuses each (`<path>:crashed`) until
 //!    `rc_media_canary` stops naming it, and the config report says so
@@ -44,11 +45,30 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::media_paths::{Entries, MediaPath, Refusal};
 
 /// The guard's record, beside the config file the daemon runs from.
 pub const RECORD_FILE: &str = "rc-media-canary.json";
+
+/// How long a session's record outlives its peer.
+///
+/// The peer's drop is where a session ends, but its media code winds down
+/// after it: the pump is aborted and never awaited (`AgentPeer::stop_serving`),
+/// and an encoder, a capture or a GPU context is released as its owner drops,
+/// on whichever thread holds it. A crash in that teardown (a GPU path's
+/// release) is a crash under the entry, so the record stays this long after
+/// the drop. An unclean end inside the grace holds the entry, as any unclean
+/// end does (the hub's ruling (a)); a clean stop inside it clears the record
+/// at once, as any clean stop does. Zero in this crate's unit tests, which
+/// read a release at once; `a_record_outlives_its_peer_by_the_grace` reads
+/// the grace itself.
+pub const RELEASE_GRACE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(30)
+};
 
 /// The record: the sessions running canary entries now, and the entries held.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -102,9 +122,12 @@ struct Inner {
     machine: Option<PathBuf>,
     record: Record,
     next_mark: u64,
+    /// [`RELEASE_GRACE`], or a test's own.
+    grace: Duration,
 }
 
-/// A session's record, held by its peer: dropping it releases the record.
+/// A session's record, held by its peer: dropping it releases the record
+/// [`RELEASE_GRACE`] later.
 pub struct CanaryMark {
     guard: CanaryGuard,
     mark: u64,
@@ -112,7 +135,29 @@ pub struct CanaryMark {
 
 impl Drop for CanaryMark {
     fn drop(&mut self) {
-        self.guard.release(self.mark);
+        let grace = self.guard.lock().grace;
+        if grace.is_zero() {
+            self.guard.release(self.mark);
+            return;
+        }
+        // A thread of its own: the drop runs on the signalling loop's task,
+        // which must not wait out the grace.
+        let (guard, mark) = (self.guard.clone(), self.mark);
+        let scheduled = std::thread::Builder::new()
+            .name("rc-canary-release".into())
+            .spawn(move || {
+                std::thread::sleep(grace);
+                guard.release(mark);
+            });
+        if let Err(e) = scheduled {
+            // The conservative way round: the record stays until a clean
+            // stop, and an unclean end before that holds its entries.
+            tracing::warn!(
+                mark, error = %e,
+                "FR-167 D23: the rc_media_canary guard could not schedule a session's release; \
+                 its record stays until a clean stop"
+            );
+        }
     }
 }
 
@@ -169,6 +214,7 @@ impl CanaryGuard {
             machine,
             record: Record::default(),
             next_mark: 1,
+            grace: RELEASE_GRACE,
         };
         let names = crate::media_paths::parse(canary);
         let before = match std::fs::read(&inner.path) {
@@ -238,6 +284,13 @@ impl CanaryGuard {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// This guard with a release grace of its own (tests of the grace).
+    #[cfg(test)]
+    fn with_release_grace(self, grace: Duration) -> Self {
+        self.lock().grace = grace;
+        self
     }
 
     /// The entries of `canary` this guard holds, each refused
@@ -499,6 +552,60 @@ mod tests {
         let next = guard_in(dir.path(), Some("capture_wait"));
         assert!(next.withheld(&entries("capture_wait")).is_empty());
         assert!(next.held_named(Some("capture_wait")).is_empty());
+    }
+
+    /// The record outlives its session's peer by the grace: an unclean end
+    /// while the session's media code winds down still holds the entry, and
+    /// after the grace the record goes. A clean stop inside the grace clears
+    /// it at once.
+    #[test]
+    fn a_record_outlives_its_peer_by_the_grace() {
+        let grace = std::time::Duration::from_millis(400);
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard_in(dir.path(), Some("capture_wait")).with_release_grace(grace);
+        let dropped_at = std::time::Instant::now();
+        drop(
+            guard
+                .open(bson::oid::ObjectId::new(), &[CaptureWait])
+                .unwrap(),
+        );
+        // Inside the grace: a crash now leaves the record, and the next start
+        // holds the entry.
+        let crashed = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            dir.path().join(RECORD_FILE),
+            crashed.path().join(RECORD_FILE),
+        )
+        .unwrap();
+        if dropped_at.elapsed() < grace {
+            assert_eq!(
+                guard_in(crashed.path(), Some("capture_wait")).held_named(Some("capture_wait")),
+                vec!["capture_wait:crashed"]
+            );
+        }
+        // After it, the record is gone.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !on_disk(dir.path()).open.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "released after the grace"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(dropped_at.elapsed() >= grace, "never before the grace");
+
+        // A clean stop inside the grace clears the record at once, and the
+        // late release then finds nothing to write.
+        let guard = guard_in(dir.path(), Some("capture_wait"))
+            .with_release_grace(std::time::Duration::from_secs(3600));
+        drop(
+            guard
+                .open(bson::oid::ObjectId::new(), &[CaptureWait])
+                .unwrap(),
+        );
+        assert_eq!(on_disk(dir.path()).open.len(), 1);
+        guard.clean_stop();
+        assert!(on_disk(dir.path()).open.is_empty());
     }
 
     /// A re-offer builds a new peer for the same session: the displaced

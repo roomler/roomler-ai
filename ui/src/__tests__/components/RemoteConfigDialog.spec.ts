@@ -421,7 +421,8 @@ describe('RemoteConfigDialog pushes the canary list inside D23 (FR-167)', () => 
     // The stored names again, in another order: nothing to stop.
     await typeInto('rc_media_canary', 'copy_readback, capture_wait')
     expect(canaryWarning()).toBeUndefined()
-    // A shorter list, none, and a blank box (not managed) are take-aways.
+    // A shorter list, none, and a blank box (not managed) add nothing, so
+    // nothing stops them (a blank box is no kill: the device keeps its file).
     for (const v of ['capture_wait', 'none', '']) {
       await typeInto('rc_media_canary', v)
       expect(canaryWarning(), v).toBeUndefined()

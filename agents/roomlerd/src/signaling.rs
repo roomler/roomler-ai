@@ -6005,8 +6005,8 @@ async fn handle_server_msg(
             // FR-167 D23 — behind the crash guard: a held entry is refused
             // `crashed`, and the record of the canary entries this session
             // runs is written BEFORE the peer is built. The peer holds its
-            // mark: whichever way it ends, its drop releases the record, and
-            // a peer never built drops the mark here.
+            // mark: whichever way it ends, its drop releases the record after
+            // the teardown's grace, and a peer never built drops the mark here.
             let (media_paths, canary_mark) =
                 remote_cfg.media_paths_for_session(session_id, delegated_media_legacy.as_deref());
             media_paths.log(session_id);

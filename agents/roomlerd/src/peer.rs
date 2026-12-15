@@ -309,8 +309,10 @@ pub struct AgentPeer {
     /// FR-167 D23 — the crash guard's record of the `rc_media_canary` entries
     /// this session runs ([`crate::canary_guard::CanaryMark`]), held for the
     /// peer's life: its drop, the one point every end funnels through (see
-    /// `impl Drop`), releases the record. `None` for a session that runs no
-    /// entry beyond the build's default, or in a process with no guard.
+    /// `impl Drop`), releases the record once the session's media code has
+    /// had its teardown's grace (`canary_guard::RELEASE_GRACE`). `None` for a
+    /// session that runs no entry beyond the build's default, or in a process
+    /// with no guard.
     canary_mark: std::sync::Mutex<Option<crate::canary_guard::CanaryMark>>,
 }
 
