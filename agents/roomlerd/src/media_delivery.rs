@@ -3733,6 +3733,7 @@ mod tests {
             direct_hrd_pct: 100,
             refined_cap: None,
             priority_caps: Default::default(),
+            high_refresh: false,
         };
         let inputs = PlanInputs {
             constrained: true,

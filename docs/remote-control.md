@@ -2320,7 +2320,7 @@ as the thread's name does:
 | `agents/roomlerd/src/peer.rs:8046`, `:8440`, `:8529`, `:8552`, `:8603`, `:8835` | the flip's reopen, the gate's hold, the pace, the paced take's due, the motion replayed on a taken frame, the stop |
 | `agents/roomlerd/src/peer.rs:8152`, `:8194` | the count of the capture's opens, read before the payload's arm, and the staged publish |
 | `agents/roomlerd/src/peer.rs:10510`, `:10515`, `:10774` | the rungs into the window, `rc:video-info` again after a reopen, the heartbeat's `capture_stage` |
-| `agents/roomlerd/src/media_plan.rs:627`, `:634` | the ladder step and `no_capture` |
+| `agents/roomlerd/src/media_plan.rs:636`, `:643` | the ladder step and `no_capture` |
 | `agents/roomlerd/src/media_share.rs:806`, `:828` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
 | `agents/roomlerd/src/media_share.rs:670`, `:685`, `:712` | `Pipeline::opens_epoch`, `publish_staged_video_info`, and `capture_opens_again`, which counts each open: a staged payload stores no capture off X once an open began after its arm was read |
 
@@ -2432,6 +2432,7 @@ that reports the same input form costs nothing.
 | `stopped` | the pump, on its way out | `no_encoder`, `encoder_fault` or (FR-135 R4b) `no_capture`, and the backend's own words, one line of at most 160 characters. `no_capture` leads with the FR-80 code |
 | `legacy` | session start | FR-135 §7.1 — the media paths this session runs on their OLD code because `rc_media_legacy` says so, listed or implied by a path they stand on. Absent when no key sent one back |
 | `refused` | session start | FR-135 §7.1 — `rc_media_canary` entries this session did not honour, as `path:why` (`legacy`, `not_built`, `requires:<path>`). Absent when none |
+| `new` | session start | FR-167 #4995 (FR-135 R12) — the media paths this session runs on their NEW code, by a canary entry or a built-in default, in FR-135 §7.1's order (`MediaPaths::new_wire`): `stats` and `media_plan` on every session of this build. The viewer's half of a phase follows it, so one switch turns a whole phase on or off: R12's viewer half runs only where it names `high_refresh`. An agent before it sends none, which a viewer reads as nothing on |
 | `gpu_cross` | the `gpu-cross` proof's thread, in a SYSTEM worker | FR-135 R17 — where this host's proof of the cross-adapter copy stands: before its child, `waiting:<step>:<why>`, once a reason (`desktop` until the console shows `Default`, `pair` while the adapters do not read, `child` while another session's child runs), or `could_not_try:pair:<why>` when ten reads found no pair and no child ran; `running`; what the run left: `proven`, `refused:<form>:<why>`, `could_not_try:<step>:<why>`, `killed`, or `stopped` when the session ended first; or, with no run, what the cache holds: `cached:proven`, `cached:refused:…`, `cached:could_not_try:…`. Absent unless the session's `cross_adapter` or `copy_readback` is on and the session runs in the SYSTEM worker ([below](#the-cross-adapter-proof-fr-135-r17)) |
 
 ⚠️ **Three of those arrows are written by one pump.** The FFmpeg data-channel pump is
@@ -2442,7 +2443,7 @@ learns less, never something wrong.
 
 ⚠️ **The capture's arrows carry `kind: "capture"`, and name no cell** (FR-135 R17). The
 capture writes them, not a pump, through one writer, `Plan::capture_arrow`
-([`media_plan.rs:351-375`](../agents/roomlerd/src/media_plan.rs#L351-L375)), which caps
+([`media_plan.rs:359-383`](../agents/roomlerd/src/media_plan.rs#L359-L383)), which caps
 each kind of move on its own, so neither starves the other. In this build they are the
 SYSTEM arm's readback moving between `map` and `copy_readback`
 ([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)), through
@@ -2700,7 +2701,7 @@ recorded session's pool then makes a new buffer at a later frame, which is what 
 
 | Where | Says |
 |---|---|
-| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `map` or `copy_readback`, and `why` is `gpu_cross:proven`, `retry`, the step refused, or `gpu_cross:<why not>`. At most 4 a session ([`media_plan.rs:344-375`](../agents/roomlerd/src/media_plan.rs#L344-L375)), so a step refused at every retry, two moves a minute, cannot fill the 24 the session's other steps need. Written by the capture, so a VP9 DataChannel session carries them too ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)) |
+| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `map` or `copy_readback`, and `why` is `gpu_cross:proven`, `retry`, the step refused, or `gpu_cross:<why not>`. At most 4 a session ([`media_plan.rs:352-383`](../agents/roomlerd/src/media_plan.rs#L352-L383)), so a step refused at every retry, two moves a minute, cannot fill the 24 the session's other steps need. Written by the capture, so a VP9 DataChannel session carries them too ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)) |
 | `capture_backend`, the plan's `capture` | `dxgi-direct` and `cpu` on both forms |
 | `avg_readback_ms` (the DataChannel heartbeat) | the same span on both forms: from the readback's start, with the frame held, to its last row in CPU memory. The damage and the release are outside it on both ([`dxgi_direct.rs:1327-1350`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1327-L1350)) |
 | the SYSTEM worker's log | the lines below |
@@ -2810,7 +2811,7 @@ reads that count before each frame, and reads the verdict again only when the co
 ([`cross_adapter.rs:200-290`](../agents/roomlerd/src/system_context/cross_adapter.rs#L200-L290)),
 as the readback's gate does. The first landed frame reaches the encoder on the NVIDIA device,
 and the encoder reopens there once, as FR-118's late reopen does for any GPU frame after CPU
-ones ([`encoder.rs:2851-2871`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2851-L2871)):
+ones ([`encoder.rs:2910-2930`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2910-L2930)):
 one reopen, one key frame. The landing device carries the key's digest
 ([`gpu_frame.rs:216-249`](../agents/roomlerd/src/capture/gpu_frame.rs#L216-L249)). An
 encoder that opens its GPU input on a marked device needs its own cell's `cross_adapter`
@@ -2897,7 +2898,7 @@ thread, at its first landed frame. A session's before and after on the real desk
 
 | Where | Says |
 |---|---|
-| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `cross_adapter` and the arm's CPU form (`map` or `copy_readback`), and `why` is `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or `gpu_cross:<why not>` ([`cross_adapter.rs:693-709`](../agents/roomlerd/src/system_context/cross_adapter.rs#L693-L709)). At most 4 a session, the readback's moves included ([`media_plan.rs:568-586`](../agents/roomlerd/src/media_plan.rs#L568-L586)) |
+| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `cross_adapter` and the arm's CPU form (`map` or `copy_readback`), and `why` is `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or `gpu_cross:<why not>` ([`cross_adapter.rs:693-709`](../agents/roomlerd/src/system_context/cross_adapter.rs#L693-L709)). At most 4 a session, the readback's moves included ([`media_plan.rs:577-595`](../agents/roomlerd/src/media_plan.rs#L577-L595)) |
 | the encoder's input | `cpu` to `gpu`, why `reopened`, at the move, as FR-118's late reopen writes it |
 | the arm's name | `dxgi-direct-cross` while frames land, and `dxgi-direct` on a claimed session's CPU frames ([`dxgi_direct.rs:1412-1423`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1412-L1423)), in the SYSTEM worker's capture-timing line (`backend=`, 30 s apart at the least, [`capture_pump.rs:604-613`](../agents/roomlerd/src/system_context/capture_pump.rs#L604-L613)). With `capture_stage` on, the stage writes each change as a capture rung of its own, `dxgi-direct` to `dxgi-direct-cross` or back, why `in place`, and the plan's `capture.arm` then reads it ([`stage.rs:1198-1221`](../agents/roomlerd/src/capture/stage.rs#L1198-L1221)). The rung counts against the stage's 4, apart from the route's arrows |
 | the SYSTEM worker's log | the lines below |
@@ -3046,6 +3047,92 @@ picker shows its default hint, never a stale refusal.
 | neo16, AV1 2560×1600, 144 | proven at 141.4 fps |
 | neo16, HEVC 4:4:4 2560×1600, 144 | encoder-bound: 101–131 fps over six trials. Since P2b-18 the session steps down to 120, proven at 117.0 fps (2026-10-27), where before it fell to 60 |
 | neo16, AV1 scaled to 1704×1066, 144 | 44–61 fps: the pump's CPU resample takes 14.7 ms a frame, so a scaled session cannot reach 144 there until FR-118's GPU scale |
+
+#### The rate above 25 M, and VideoToolbox's low delay (FR-135 R12)
+
+Built and **off**, behind the `high_refresh` media path (the first part of R12, issue #4995
+under [FR-167](fr/FR-167-rc-media-pipeline-finished.md); FR-135 §6.6 and §6.11). A session on
+it snaps its encoder's rate to a ladder that goes past 25 M, and on VideoToolbox above 60 fps it
+also opens with low-delay rate control. Off, every session is today's, byte for byte.
+
+**Why.** Every rate move snaps to a ladder first
+([`coarsen_bitrate`, `aimd.rs:527`](../agents/roomlerd/src/encode/aimd.rs#L527)), and today's
+ladder tops at 25 M. A direct session's ceiling runs well past that: the direct band alone is
+48 M at 60 fps, before the codec's factor and the dial
+([`ffmpeg_maxrate_bps_scaled`, `rate_profile.rs:225`](../agents/roomlerd/src/encode/rate_profile.rs#L225)),
+and it grows above 60; FR-119's AV1 session at 144 and 2560×1600 asked for 96.7 Mbit/s. So a session that dipped
+and recovered climbed back to 25 M and stayed there (#3050), and at 120 and 144 the heartbeat's
+`maxrate_bps` reads 25 M (FR-135 §7.5's RED for R12).
+
+| | Off: every session today | On: `high_refresh` |
+|---|---|---|
+| The ladder | 100 k … 16, 20, 25 M ([`BITRATE_LADDER_BPS`, `aimd.rs:507`](../agents/roomlerd/src/encode/aimd.rs#L507)) | the same rungs, then 32, 40, 50, 65, 80, 100, 130 and 160 M ([`BITRATE_LADDER_HIGH_BPS`, `aimd.rs:540`](../agents/roomlerd/src/encode/aimd.rs#L540)) |
+| A target of 96.7 M | 25 M | 100 M |
+| A target up to 28.5 M, the midpoint of 25 and 32 | the rung it has today | the same rung, value for value |
+| A VideoToolbox open | `realtime` and `prio_speed`, in the low-latency tier | the same, and above 60 fps `flags=+low_delay` in the tier above it, on `h264_videotoolbox`, and on `hevc_videotoolbox` on arm64; at 60 and below, today's |
+
+**One ladder for the session, three readers.** The pump reads the switch once, where it starts,
+into the session's plan knobs ([`PlanKnobs::for_session`, `plan.rs:243`](../agents/roomlerd/src/encode/plan.rs#L243);
+[`peer.rs:7491`](../agents/roomlerd/src/peer.rs#L7491)), so a session never changes ladder
+mid-flight ([`Ladder`, `aimd.rs:577`](../agents/roomlerd/src/encode/aimd.rs#L577)). The encoder,
+its replacements and FR-70's plan snap on the same rungs, so the plan's shadow
+(`plan_divergences`) agrees with the pump above 25 M as it does below.
+
+```mermaid
+flowchart LR
+    MP["MediaPaths::is_new(HighRefresh)"] --> PK["PlanKnobs::for_session<br/>once, where the pump starts"]
+    PK --> LD["PlanKnobs::ladder<br/>the plan's bitrate_bps and its shadow"]
+    PK --> SC["encode::ffmpeg::opening<br/>a scope around each open"]
+    SC --> EN["FfmpegEncoder.high_refresh<br/>read once, in new_with_dispatch_opts"]
+    EN --> SB["set_bitrate<br/>in place, or a rebuild"]
+    EN --> RS["rebuild_spec, rebuild_spec_at<br/>the spec carries it to open_rebuilt"]
+    EN --> TO["throughput_options<br/>flags=+low_delay on VideoToolbox above 60"]
+```
+
+| Reader | Where it snaps |
+|---|---|
+| The encoder's own move, in place or by a rebuild | `set_bitrate` ([`encoder.rs:3086`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L3086)), on `FfmpegEncoder::ladder` ([`encoder.rs:2608`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2608)) |
+| A background replacement, at a new rate or new dims | `rebuild_spec` and `rebuild_spec_at` ([`encoder.rs:2615`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2615), [`:2639`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2639)); `RebuildSpec` carries the switch ([`:2521`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2521)), so the replacement opens as the live encoder did |
+| FR-70's plan, and its shadow's every judgement | `PlanKnobs::high_refresh` and `ladder` ([`plan.rs:223`](../agents/roomlerd/src/encode/plan.rs#L223), [`:252`](../agents/roomlerd/src/encode/plan.rs#L252)); `rung` ([`plan.rs:345`](../agents/roomlerd/src/encode/plan.rs#L345)) |
+
+⚠️ **The switch reaches the encoder through a scope**, a thread-local around the open
+([`high_refresh.rs:35`](../agents/roomlerd/src/encode/ffmpeg/high_refresh.rs#L35)), as
+`gpu_hint`'s capture device does. The pump opens under both in one call, inside its
+`spawn_blocking` closure ([`opening`, `ffmpeg/mod.rs:73`](../agents/roomlerd/src/encode/ffmpeg/mod.rs#L73);
+[`peer.rs:9402`](../agents/roomlerd/src/peer.rs#L9402)), and the one constructor a session's
+cascade opens through reads it ([`encoder.rs:1711`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L1711)).
+A probe, a recording and the `gpu-cross` child never set it, so they open on today's options.
+The pump's own length does not change: FR-135's ratchet holds `pump_lines_ffmpeg_dc` at its
+baseline.
+
+⚠️ **The ladder is the session's, not the rate's.** A 60 fps session on the switch whose direct
+ceiling is above 25 M climbs past 25 M too: on a 2560×1440 screen at 60 the direct ceiling is
+33.6 M at its lowest (AV1 on the Smoother dial), with no encode pressure.
+
+**VideoToolbox's low delay.** FFmpeg 9.0.1 turns `AV_CODEC_FLAG_LOW_DELAY` into VideoToolbox's
+`EnableLowLatencyRateControl`, one frame in and one out with no reordering, on H.264, and on HEVC
+only on arm64; it refuses the flag without a bit rate (`libavcodec/videotoolboxenc.c`), and
+VideoToolbox always opens with one, since `build_encoder` zeroes it on NVENC only. The flag is
+added above 60 fps only, as NVENC's split is, so a 60 fps session's bitstream stays today's on the
+switch too, and R12's pair, read at 120 and 144, measures all it changes. It rides the throughput
+tier, the tier above the low-latency one
+([`throughput_options`, `encoder.rs:617`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L617);
+[`vt_low_delay_applies`, `:640`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L640)), so an OS
+that refuses it costs the session only the flag: the next tier opens on today's options, and the
+open's line says which tier opened. FR-135 §6.11 reasons it is unset today; only a session on the
+MacBook proves what it buys.
+
+**What the session says.** `rc:media-plan`'s `new` names `high_refresh`
+([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)), and the line `ffmpeg encoder opened
+(constant-quality + maxrate cap)` carries `high_refresh=true`.
+
+⚠️ **Only a device's canary runs it, by construction.** `high_refresh` stands on `capture_wait`,
+`capture_stage` and R7's `dc_sink` (FR-135 §7.1), so a device turns it on with
+`rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`. A canary that leaves one of the
+three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:432`](../agents/roomlerd/src/media_paths.rs#L432)),
+and a flipped default takes only where the three are new (`:444`), so R12's flip waits for R7's.
+The viewer's half, the pointer-move gap per rate tier and the MediaCapabilities query from the
+session's target, is #4995's second PR; the capture's half is #4996, and the bench on macOS #4997.
 
 ## 6. Input injection
 
