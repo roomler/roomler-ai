@@ -129,6 +129,7 @@ import {
   createL4Uploader,
   createVideoBenchSampler,
   formatBenchLine,
+  probeCursorCell,
   probeTargetPointer,
   storedBenchMode,
   type BenchMode,
@@ -6401,6 +6402,8 @@ export function useRemoteControl(
     onFailed: (why) => onVideoChannelMoveFailed(why),
   })
   let benchProber: BenchProber | null = null
+  /** N5 — the cell each cursor id carries (null: no cell), read once per id. */
+  const benchCursorCells = new Map<number, number | null>()
   let videoBench: VideoBenchSampler | null = null
   /** The element `attachInput` was given: the `<video>` the bench sampler
    *  reads on the plain RTP path lives inside it. */
@@ -7846,6 +7849,26 @@ export function useRemoteControl(
     benchProber?.onPainted(seq, paintedAt, path)
   }
 
+  /** FR-167 R12 part 3 (N5) — target mode: a cursor message whose image is
+   *  a `probe-target` cell's cursor answers the move sent to that cell, timed
+   *  on its arrival here. The cell is read once per cursor id, from its
+   *  `cursor:shape`; a later `cursor:pos` names the id alone. */
+  function onBenchCursor(msg: Record<string, unknown>) {
+    const arrivedAt = performance.timeOrigin + performance.now()
+    const id = Number(msg.id)
+    if (!benchProber || !Number.isFinite(id)) return
+    let cell = benchCursorCells.get(id)
+    if (cell === undefined && msg.t === 'cursor:shape' && typeof msg.bgra === 'string') {
+      try {
+        cell = probeCursorCell(base64ToBytes(msg.bgra), Number(msg.w), Number(msg.h))
+      } catch {
+        cell = null
+      }
+      benchCursorCells.set(id, cell)
+    }
+    if (cell) benchProber.onCursor(cell, arrivedAt)
+  }
+
   /** FR-135 R0 (N2) — what this session is, for the `rc.l4` record, as the
    *  page knows it at the flush. A decode worker's renderer and decoder count
    *  only while one paints. */
@@ -7886,6 +7909,7 @@ export function useRemoteControl(
       onProbe: (seq, paintedAt) => onBenchProbe(seq, paintedAt, 'video'),
     })
     const target = sessionBenchMode === 'target'
+    benchCursorCells.clear()
     benchProber = createBenchProber({
       send: target ? sendBenchTargetMove : sendBenchProbe,
       maxSeq: target ? PROBE_TARGET.cells : undefined,
@@ -7895,7 +7919,8 @@ export function useRemoteControl(
         videoBench?.arm(seq)
       },
       flush: (batch, final) => {
-        console.info('[rc] bench', formatBenchLine(benchStats(batch.rtts, batch.lost), batch.paths))
+        const cursor = batch.cursor ? benchStats(batch.cursor.rtts, batch.cursor.lost) : null
+        console.info('[rc] bench', formatBenchLine(benchStats(batch.rtts, batch.lost), batch.paths, cursor))
         l4Uploader.send(batch, { ...run, sessionId: run.sessionId ?? sessionId.value, join: benchJoin() }, { final })
       },
     })
@@ -11539,6 +11564,8 @@ export function useRemoteControl(
       } catch {
         return
       }
+      // N5 — before the shape's own handling, which skips an id it has.
+      if (sessionBenchMode === 'target' && (msg.t === 'cursor:shape' || msg.t === 'cursor:pos')) onBenchCursor(msg)
       if (msg.t === 'cursor:pos') {
         const id = Number(msg.id)
         const x = Number(msg.x)

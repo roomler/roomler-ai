@@ -223,6 +223,79 @@ pub fn pad_cursor() -> Vec<u8> {
     px
 }
 
+/// N5 — a cell's cursor carries its number in a grid of `CURSOR_GRID ×
+/// CURSOR_GRID` blocks, the 16 bits of `bench_marker::word(cell)` (the cell
+/// and its CRC-4), most significant first, row by row: black is 1, white 0.
+pub const CURSOR_GRID: u32 = 4;
+/// One block's side in a cell's cursor, in pixels.
+pub const CURSOR_BLOCK: u32 = CURSOR_W / CURSOR_GRID;
+
+/// FR-167 R12 part 3, N5 — the cursor a window shows while the pointer is in
+/// `cell`, BGRA, top-down, `CURSOR_W × CURSOR_W`, every pixel opaque, its
+/// hotspot at [`CURSOR_HOT`]. A move onto another cell changes the cursor as
+/// it changes the marker, and the host's cursor channel sends the new image
+/// (`cursor:shape`, `capture::cursor`), so a viewer that reads the cell back
+/// out of it ([`cursor_cell`], mirrored by `probeCursorCell` in
+/// `ui/src/composables/rcBench.ts`) times move sent → cursor message
+/// received: the cursor's own path, beside the picture's. Opaque all over, so
+/// no capture crops it (`x11_cursor::shape_of` drops a transparent border).
+pub fn cell_cursor(cell: u16) -> Vec<u8> {
+    let word = bench_marker::word(cell);
+    let mut px = vec![0u8; (CURSOR_W * CURSOR_W * 4) as usize];
+    for y in 0..CURSOR_W {
+        for x in 0..CURSOR_W {
+            let bit = (y / CURSOR_BLOCK) * CURSOR_GRID + x / CURSOR_BLOCK;
+            let v = if (word >> (15 - bit)) & 1 == 1 {
+                0x00
+            } else {
+                0xFF
+            };
+            let i = ((y * CURSOR_W + x) * 4) as usize;
+            px[i..i + 4].copy_from_slice(&[v, v, v, 0xFF]);
+        }
+    }
+    px
+}
+
+/// The cell a cursor image carries ([`cell_cursor`]), read at each block's
+/// centre, or `None` for any other image: not square, a block neither clearly
+/// black nor clearly white or not opaque, or a CRC that does not match. Any
+/// square whose side is a multiple of the grid reads, so a cursor an OS drew
+/// larger still does. BGRA, top-down, `w × h × 4` bytes.
+pub fn cursor_cell(bgra: &[u8], w: u32, h: u32) -> Option<u16> {
+    if w != h || w < CURSOR_GRID || w % CURSOR_GRID != 0 {
+        return None;
+    }
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let px = bgra.get(..len)?;
+    let block = w / CURSOR_GRID;
+    let mut word: u16 = 0;
+    for by in 0..CURSOR_GRID {
+        for bx in 0..CURSOR_GRID {
+            let (x, y) = (bx * block + block / 2, by * block + block / 2);
+            let i = ((y * w + x) * 4) as usize;
+            let (b, g, r, a) = (
+                u32::from(px[i]),
+                u32::from(px[i + 1]),
+                u32::from(px[i + 2]),
+                px[i + 3],
+            );
+            if a < 0xC0 {
+                return None;
+            }
+            let luma = (299 * r + 587 * g + 114 * b) / 1000;
+            let bit = match luma {
+                0..=63 => 1,
+                193..=255 => 0,
+                _ => return None,
+            };
+            word = (word << 1) | bit;
+        }
+    }
+    let cell = word >> 4;
+    ((1..=CELLS).contains(&cell) && bench_marker::word(cell) == word).then_some(cell)
+}
+
 /// The refusal a Wayland session gets (N17): said before anything opens.
 pub const WAYLAND_REFUSAL: &str = "probe-target cannot run on a Wayland session: a Wayland client \
      cannot place its window or keep it above others, and an Xwayland window is placed and \
@@ -452,6 +525,66 @@ mod tests {
         assert_eq!(read_back(&window, 1920, 1080), Some(9));
     }
 
+    /// N5 — each cell's cursor reads back as that cell and no other, at its
+    /// own size and drawn twice as large; the number sits where the viewer's
+    /// mirror looks (cell 7's word is 0x0079, MSB first, row by row); and a
+    /// cursor that is not one of these reads as nothing.
+    #[test]
+    fn a_cells_cursor_carries_its_number() {
+        for cell in 1..=CELLS {
+            let px = cell_cursor(cell);
+            assert_eq!(px.len(), (CURSOR_W * CURSOR_W * 4) as usize);
+            assert!(
+                px.chunks_exact(4).all(|p| p[3] == 0xFF),
+                "cell {cell}: opaque"
+            );
+            assert_eq!(cursor_cell(&px, CURSOR_W, CURSOR_W), Some(cell));
+            let big = CURSOR_W * 2;
+            let mut doubled = vec![0u8; (big * big * 4) as usize];
+            for y in 0..big {
+                for x in 0..big {
+                    let s = (((y / 2) * CURSOR_W + x / 2) * 4) as usize;
+                    let d = ((y * big + x) * 4) as usize;
+                    doubled[d..d + 4].copy_from_slice(&px[s..s + 4]);
+                }
+            }
+            assert_eq!(
+                cursor_cell(&doubled, big, big),
+                Some(cell),
+                "cell {cell} at 2x"
+            );
+        }
+        assert_eq!(bench_marker::word(7), 0x0079);
+        let seven = cell_cursor(7);
+        let bit_at = |bx: u32, by: u32| {
+            let (x, y) = (bx * CURSOR_BLOCK + 1, by * CURSOR_BLOCK + 1);
+            u16::from(seven[((y * CURSOR_W + x) * 4) as usize] == 0)
+        };
+        let read: u16 = (0..CURSOR_GRID * CURSOR_GRID).fold(0, |w, i| {
+            (w << 1) | bit_at(i % CURSOR_GRID, i / CURSOR_GRID)
+        });
+        assert_eq!(read, 0x0079);
+        // Not a cell's cursor: the pad's cross, all white, a grey block, a
+        // flipped bit (the CRC), and a cursor that is not square.
+        assert_eq!(cursor_cell(&pad_cursor(), CURSOR_W, CURSOR_W), None);
+        assert_eq!(
+            cursor_cell(&vec![0xFF; seven.len()], CURSOR_W, CURSOR_W),
+            None
+        );
+        let mut grey = seven.clone();
+        let c = ((4 * CURSOR_W + 4) * 4) as usize;
+        grey[c..c + 3].copy_from_slice(&[128, 128, 128]);
+        assert_eq!(cursor_cell(&grey, CURSOR_W, CURSOR_W), None);
+        let mut flipped = seven.clone();
+        let c = ((28 * CURSOR_W + 28) * 4) as usize;
+        let v = 0xFF - flipped[c];
+        flipped[c..c + 3].copy_from_slice(&[v, v, v]);
+        assert_eq!(cursor_cell(&flipped, CURSOR_W, CURSOR_W), None);
+        assert_eq!(cursor_cell(&seven, CURSOR_W, CURSOR_W / 2), None);
+        // A cell's cursor parked on a cell's centre stays inside the pad.
+        assert!(CURSOR_HOT.1 <= PAD_H / 2 && CURSOR_W - CURSOR_HOT.1 <= PAD_H / 2);
+    }
+
     /// N17 — a Wayland session refuses before anything opens, with the
     /// reason; an X11 session with a display runs; a shell with no display
     /// is told where to run it.
@@ -550,6 +683,15 @@ mod tests {
             want,
             "rcBench.ts's PROBE_TARGET drifted from probe_target.rs"
         );
+        // N5 — the cursor the viewer reads a cell out of.
+        let line = ts
+            .lines()
+            .find(|l| l.trim_start().starts_with("export const PROBE_CURSOR ="))
+            .expect("rcBench.ts exports PROBE_CURSOR on one line");
+        let want = format!(
+            "export const PROBE_CURSOR = {{ side: {CURSOR_W}, grid: {CURSOR_GRID} }} as const"
+        );
+        assert_eq!(line.trim(), want, "rcBench.ts's PROBE_CURSOR drifted");
         // The marker the viewer decodes: the same blocks, grid and margin.
         let marker = include_str!("../../../ui/src/workers/rc-bench-marker.ts");
         for (name, value) in [

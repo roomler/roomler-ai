@@ -1294,7 +1294,7 @@ jobs:
           grep -q "x11-real: a nudge woke a root listener" /tmp/x11-tests.log
           grep -q "x11-real: a killed X server came back on" /tmp/x11-tests.log
           grep -q "x11-real: after two vd-keeper exits the desktop on" /tmp/x11-tests.log
-          grep -q "x11-real: a killed X server on .* took the orphan of its X client with it" /tmp/x11-tests.log; grep -q "x11-real: probe-target painted cells 7, 12, 1 and 16 where the capture reads them" /tmp/x11-tests.log
+          grep -q "x11-real: a killed X server on .* took the orphan of its X client with it" /tmp/x11-tests.log; grep -q "x11-real: probe-target painted cells 7, 12, 1 and 16 where the capture reads them" /tmp/x11-tests.log; grep -q "x11-real: probe-target showed the cursors of cells 7, 12, 1 and 16 as the capture reads them" /tmp/x11-tests.log
 
       # #3813 — the real clipboard on X11. A test that writes it replaces what
       # the person at the display had copied, so each such test runs only
