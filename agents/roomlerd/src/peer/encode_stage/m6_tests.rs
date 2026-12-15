@@ -41,6 +41,9 @@ struct Seen {
     lost_at_heartbeat: Mutex<Vec<u64>>,
     /// Each `on_exit`'s reason.
     exits: Mutex<Vec<String>>,
+    /// How many events had been stepped as each plan was produced (with only
+    /// `Window` events, `refined` is read once per publish).
+    stepped_at_publish: Mutex<Vec<usize>>,
 }
 
 struct Fake {
@@ -48,6 +51,12 @@ struct Fake {
     /// The first tick's hook sleeps this long, on the shell's thread.
     slow_tick_once: Option<Duration>,
     panic_at_heartbeat: bool,
+    /// A stage that keeps the channel full: each event the shell steps is
+    /// replaced at once, this many times; then `Exited{Stopped}` goes in and
+    /// the sender is dropped.
+    refill: Option<(mpsc::Sender<StageEvent>, usize)>,
+    /// What each event costs the shell, spun on its thread.
+    cost_per_event: Option<Duration>,
 }
 
 impl Fake {
@@ -56,6 +65,8 @@ impl Fake {
             seen: seen.clone(),
             slow_tick_once: None,
             panic_at_heartbeat: false,
+            refill: None,
+            cost_per_event: None,
         }
     }
 }
@@ -78,6 +89,8 @@ impl ShellHooks for Fake {
     }
     fn refined(&self) -> bool {
         self.seen.produced.fetch_add(1, Ordering::Relaxed);
+        let stepped = self.seen.heartbeats.load(Ordering::Relaxed);
+        self.seen.stepped_at_publish.lock().unwrap().push(stepped);
         false
     }
     fn on_tick(&mut self, _: &mut ShellState) {
@@ -96,6 +109,29 @@ impl ShellHooks for Fake {
             .lock()
             .unwrap()
             .push(st.events_lost);
+        if let Some(cost) = self.cost_per_event {
+            let until = Instant::now() + cost;
+            while Instant::now() < until {
+                std::hint::spin_loop();
+            }
+        }
+        let last = match self.refill.as_mut() {
+            Some((tx, left)) if *left > 0 => {
+                *left -= 1;
+                tx.try_send(window())
+                    .expect("one place is free: the shell just took an event");
+                false
+            }
+            Some((tx, _)) => {
+                tx.try_send(stopped())
+                    .expect("one place is free: the shell just took an event");
+                true
+            }
+            None => false,
+        };
+        if last {
+            self.refill = None;
+        }
     }
     fn on_exit(&mut self, why: &ExitWhy, _: &mut ShellState) {
         self.seen.exits.lock().unwrap().push(format!("{why:?}"));
@@ -334,6 +370,56 @@ async fn a_full_channel_and_a_steady_stream_never_starve_the_tick() {
         while_sending >= 5,
         "{while_sending} ticks in {:?} of events: the stream starved the tick",
         until - from
+    );
+    close(pc).await;
+}
+
+/// Property 1, the batch's bound (#5008: `run`'s batch capped at
+/// `EVENT_BATCH`) — a stage that keeps the channel full, so `try_recv` never
+/// comes back empty (each event the shell steps is replaced at once), still
+/// gets the plan published at least every `EVENT_BATCH` events and the tick
+/// run while it sends; every event is stepped, and the session ends at the
+/// stage's own end. The tick competes with the next batch in `select!`
+/// (tokio polls the ready branches in a random order), so the stream runs for
+/// 25 batches, each long enough (30 µs an event) for the tick to be due at
+/// its end, and the test asks for 3 ticks.
+///
+/// Red: the cap removed (the batch back to `while let Ok(ev) =
+/// events.try_recv()`): one batch takes every event, so nothing is published
+/// and no tick runs until the stage's end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_channel_kept_full_still_gets_a_publish_every_batch_and_the_tick() {
+    const REFILLS: usize = 24 * EVENT_BATCH;
+    let _serial = crate::media_share::test_serial();
+    let r = rig("M6-BATCH").await;
+    let pc = r.pc.clone();
+    let seen = Arc::new(Seen::default());
+    let (tx, rx) = mpsc::channel(EVENT_DEPTH);
+    for _ in 0..EVENT_DEPTH {
+        tx.try_send(window()).expect("room for the stage's backlog");
+    }
+    let mut hooks = Fake::new(&seen);
+    hooks.refill = Some((tx, REFILLS));
+    hooks.cost_per_event = Some(Duration::from_micros(30));
+    let back = ended(tokio::spawn(run(r.st, hooks, rx))).await;
+    assert!(matches!(back, ExitWhy::Stopped), "{back:?}");
+
+    let stepped = seen.heartbeats.load(Ordering::Relaxed);
+    assert_eq!(stepped, EVENT_DEPTH + REFILLS, "every event was stepped");
+    let mut marks = seen.stepped_at_publish.lock().unwrap().clone();
+    marks.push(stepped);
+    let longest = marks.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+    assert!(
+        longest <= EVENT_BATCH,
+        "{longest} events stepped with no publish between them: the batch has no bound \
+         (cap {EVENT_BATCH}, {} publishes)",
+        marks.len() - 1
+    );
+    let ticks = seen.ticks.lock().unwrap().len();
+    assert!(
+        ticks >= 3,
+        "{ticks} ticks in {} batches of a full channel: the stream starved the tick",
+        stepped / EVENT_BATCH
     );
     close(pc).await;
 }
