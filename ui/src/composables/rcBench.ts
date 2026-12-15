@@ -71,15 +71,20 @@ export type BenchPath = 'video' | 'webcodecs' | 'hevc' | 'vp9-444'
  *  - `target`: `roomlerd probe-target` paints it, a window on the host whose
  *    marker changes when a real pointer move reaches one of its cells. Any
  *    build; Windows, macOS and X11 hosts (N17). The probe is a pointer move,
- *    so the round trip also counts injection and the host's compositor. */
-export type BenchMode = 'probe' | 'target'
+ *    so the round trip also counts injection and the host's compositor.
+ *  - `scroll`: FR-167 R12 part 3 (N15). The host shows
+ *    `scripts/rc-bench/scroll.html`; no probe and no input is sent, and the
+ *    decode worker (or the `<video>` reader) scores the text twice a second
+ *    (`rcScrollBench.ts`). Any build, like `target`. */
+export type BenchMode = 'probe' | 'target' | 'scroll'
 
-/** `roomler-rc-bench`: `1` → `probe`, `target` → `target`, anything else off.
+/** `roomler-rc-bench`: `1` → `probe`, `target` → `target`, `scroll` →
+ *  `scroll`, anything else off.
  *  Read once per session, like every other `roomler-rc-*` knob. */
 export function storedBenchMode(): BenchMode | null {
   try {
     const v = globalThis.localStorage?.getItem(BENCH_STORAGE_KEY)
-    return v === '1' ? 'probe' : v === 'target' ? 'target' : null
+    return v === '1' ? 'probe' : v === 'target' ? 'target' : v === 'scroll' ? 'scroll' : null
   } catch {
     return null
   }
@@ -92,8 +97,9 @@ export function storedBench(): boolean {
 
 /** The mode a session runs. `probe` only when the agent advertised `bench`:
  *  a probe sent to anything else is noise on the input channel and a number
- *  nobody can read. `target` whenever asked: the window answers it, not the
- *  agent, and the operator who set the knob started the window. */
+ *  nobody can read. `target` and `scroll` whenever asked: the window or the
+ *  page answers them, not the agent, and the operator who set the knob
+ *  started it. */
 export function benchSessionMode(
   mode: BenchMode | null,
   videoCaps: readonly string[] | null | undefined,

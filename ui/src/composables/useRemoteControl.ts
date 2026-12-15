@@ -138,6 +138,16 @@ import {
   type RcL4Join,
   type VideoBenchSampler,
 } from './rcBench'
+import {
+  createScrollCollector,
+  createSsimUploader,
+  createVideoScrollSampler,
+  formatScrollLine,
+  scrollStats,
+  type ScrollCollector,
+  type VideoScrollSampler,
+} from './rcScrollBench'
+import type { ScrollSample } from '@/workers/rc-scroll-page'
 import { useSnackbar } from './useSnackbar'
 import { useRemoteRecording, type RecordChannel } from './useRemoteRecording'
 import {
@@ -6360,7 +6370,12 @@ export function useRemoteControl(
    *  answers). Resolved beside `sessionChunkFraming`, before any worker gets
    *  its `init-canvas`, which carries `sessionBench`. */
   let sessionBenchMode: BenchMode | null = null
+  /** The probe modes, `probe` and `target`: a prober runs and the workers
+   *  sample their markers. */
   let sessionBench = false
+  /** FR-167 R12 part 3 (N15) — `scroll`: no prober; the painters read the
+   *  scroll page twice a second (`rcScrollBench.ts`). */
+  let sessionScroll = false
   /** FR-130 P2 — true when THIS session's decoders are told the colour space
    *  the agent converted with (set S: BT.601 matrix, limited range;
    *  `workers/rc-decoder-config.ts`). Resolved beside `sessionChunkFraming`,
@@ -6409,6 +6424,10 @@ export function useRemoteControl(
    *  reads on the plain RTP path lives inside it. */
   let benchSurface: HTMLElement | null = null
   const l4Uploader = createL4Uploader()
+  /** N15 — scroll mode's collector and `<video>` reader; null otherwise. */
+  let scrollCollector: ScrollCollector | null = null
+  let videoScroll: VideoScrollSampler | null = null
+  const ssimUploader = createSsimUploader()
   // rc.190 (A1) — true once the USER changed resolution this session, so
   // connect()'s per-agent restore doesn't clobber a pre-connect pick.
   let resolutionUserPickedThisSession = false
@@ -7892,18 +7911,9 @@ export function useRemoteControl(
    *  no-op unless this session resolved `sessionBench`. Every sampler is
    *  armed per probe; only the one painting frames can answer. */
   function startBench() {
+    if (sessionScroll) return startScroll()
     if (!sessionBench || benchProber) return
-    // #4664 — what files this run's records, read while its session is live.
-    // Every end clears some of it before teardown() stops the bench (the
-    // replay arguments, the session id, or the org in the URL), so the run's
-    // last batch went out without its device or session, or not at all. A run
-    // is one input channel, which opens only once its session was created.
-    const run = {
-      tenantId: expectedOrgTid(null, location.pathname) ?? lastConnectArgs?.orgId ?? null,
-      agentOrgId: lastConnectArgs?.orgId ?? null,
-      agentId: lastConnectArgs?.agentId ?? null,
-      sessionId: sessionId.value,
-    }
+    const run = benchRun()
     videoBench = createVideoBenchSampler({
       findVideo: () => (benchSurface?.querySelector('video') as HTMLVideoElement | null) ?? null,
       onProbe: (seq, paintedAt) => onBenchProbe(seq, paintedAt, 'video'),
@@ -7932,6 +7942,57 @@ export function useRemoteControl(
     benchProber = null
     videoBench?.stop()
     videoBench = null
+    videoScroll?.stop()
+    videoScroll = null
+    scrollCollector?.stop()
+    scrollCollector = null
+  }
+
+  /** #4664 — what files a run's records, read while its session is live.
+   *  Every end clears some of it before teardown() stops the bench (the
+   *  replay arguments, the session id, or the org in the URL), so the run's
+   *  last batch went out without its device or session, or not at all. A run
+   *  is one input channel, which opens only once its session was created. */
+  function benchRun() {
+    return {
+      tenantId: expectedOrgTid(null, location.pathname) ?? lastConnectArgs?.orgId ?? null,
+      agentOrgId: lastConnectArgs?.orgId ?? null,
+      agentId: lastConnectArgs?.agentId ?? null,
+      sessionId: sessionId.value,
+    }
+  }
+
+  /** FR-167 R12 part 3 (N15) — scroll mode: collect what the painters read
+   *  off the scroll page, log a line and file an `rc.ssim` record per batch.
+   *  No probe and no input. Starts and stops with the input channel, as a
+   *  probe run does. */
+  function startScroll() {
+    if (!sessionScroll || scrollCollector) return
+    const run = benchRun()
+    scrollCollector = createScrollCollector({
+      flush: (batch, final) => {
+        console.info('[rc] bench', formatScrollLine(scrollStats(batch), batch.paths, batch.w, batch.h))
+        ssimUploader.send(batch, { ...run, sessionId: run.sessionId ?? sessionId.value, join: benchJoin() }, { final })
+      },
+    })
+    videoScroll = createVideoScrollSampler({
+      findVideo: () => (benchSurface?.querySelector('video') as HTMLVideoElement | null) ?? null,
+      onSample: (sample) => scrollCollector?.add(sample, 'video'),
+    })
+  }
+
+  /** N15 — a decode worker's `bench-ssim`: one read of a painted frame. */
+  function onBenchSsim(msg: Record<string, unknown>, path: BenchPath) {
+    if (!scrollCollector) return
+    const w = Number(msg.w)
+    const h = Number(msg.h)
+    if (!Number.isFinite(w) || !Number.isFinite(h)) return
+    const r = msg.read as ScrollSample['read'] | undefined
+    const read =
+      r && typeof r.frame === 'number' && typeof r.speed === 'number' && typeof r.ssim?.mean === 'number' && typeof r.ssim?.p5 === 'number'
+        ? r
+        : null
+    scrollCollector.add({ read, w, h }, path)
   }
 
   /** Type literal text on the remote host. Used by the on-screen
@@ -8712,6 +8773,10 @@ export function useRemoteControl(
         onBenchProbe(msg.seq, msg.paintedAt, 'webcodecs')
         return
       }
+      if (msg.type === 'bench-ssim') {
+        onBenchSsim(msg, 'webcodecs')
+        return
+      }
       // FR-138 — its answers to a hold's mark (`rc.resume`'s `gap_ms`).
       if (msg.type === PAINT_GAP_MARKED || msg.type === PAINT_GAP_CLOSED) {
         if (holdGapPath === 'webcodecs' && worker === webcodecsWorker) {
@@ -8820,7 +8885,7 @@ export function useRemoteControl(
     }
     try {
       webcodecsWorker.postMessage(
-        { type: 'init-canvas', canvas: offscreen, bench: sessionBench },
+        { type: 'init-canvas', canvas: offscreen, bench: sessionBench, scroll: sessionScroll },
         [offscreen],
       )
       console.info('[rc] webcodecs: canvas attached to worker')
@@ -9070,6 +9135,8 @@ export function useRemoteControl(
           chunkFraming: sessionChunkFraming,
           // FR-16 L4 — resolved per session; see `sessionBench`.
           bench: sessionBench,
+          // FR-167 R12 part 3 (N15) — resolved per session; see `sessionScroll`.
+          scroll: sessionScroll,
           // FR-130 P2 — resolved per session; see `sessionColorSpace`.
           colorSpace: sessionColorSpace,
           // FR-135 R1 — resolved per session; see `sessionDecodeRecover`.
@@ -9199,6 +9266,10 @@ export function useRemoteControl(
     if (dcClockCal?.onWorkerMessage(msg)) return
     if (msg.type === 'bench-probe') {
       onBenchProbe(msg.seq, msg.paintedAt, label)
+      return
+    }
+    if (msg.type === 'bench-ssim') {
+      onBenchSsim(msg, label)
       return
     }
     // FR-138 — its answers to a hold's mark (`rc.resume`'s `gap_ms`).
@@ -12219,7 +12290,8 @@ export function useRemoteControl(
     // FR-16 L4 — the same rule for the bench probe: on only when the agent
     // will answer it, decided before any worker is told.
     sessionBenchMode = benchSessionMode(storedBenchMode(), agent?.value?.capabilities?.video)
-    sessionBench = sessionBenchMode !== null
+    sessionBench = sessionBenchMode === 'probe' || sessionBenchMode === 'target'
+    sessionScroll = sessionBenchMode === 'scroll'
     // FR-130 P2 — tell the decoders the colour space the agent converted with,
     // on every session from every agent (open decision 2): every agent so far
     // converts the captured BGRA with BT.601 at limited range and advertises

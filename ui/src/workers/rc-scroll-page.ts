@@ -247,3 +247,90 @@ export function readScrollFrame(
   const ssim = blockLumaSsim(at, r.w, ref, r.w, r.w, r.h)
   return ssim ? { frame, speed, ssim } : null
 }
+
+// ── the live read (roomler-rc-bench=scroll) ─────────────────────────────────
+
+/** How often a viewer in scroll mode reads a painted frame. */
+export const SCROLL_READ_EVERY_MS = 500
+
+/** A live read never scores a whole frame: it lays the three pieces it needs
+ *  into a small plane shaped like the frame's corner and top-left, and reads
+ *  that. The scored region keeps its own place (its reference depends on
+ *  where it is on the screen), and each marker sits in its own corner. */
+export const SCROLL_PIECES = {
+  w: SCROLL_REGION.x + SCROLL_REGION.w + 32,
+  h: SCROLL_REGION.y + SCROLL_REGION.h + 48,
+} as const
+
+/** One piece: `w × h` from the frame at `(sx, sy)` to the small plane at
+ *  `(dx, dy)`. */
+export interface ScrollPiece {
+  sx: number
+  sy: number
+  dx: number
+  dy: number
+  w: number
+  h: number
+}
+
+/** The pieces of a `w × h` frame a read needs: the scored region, and the
+ *  bottom-left and bottom-right 144 × 48 marker areas. Null for a frame too
+ *  small to hold them apart. Every coordinate is even when `w` and `h` are,
+ *  as a 4:2:0 copy needs. */
+export function scrollPieces(w: number, h: number): ScrollPiece[] | null {
+  const r = SCROLL_REGION
+  const mw = 144
+  const mh = 48
+  if (w < SCROLL_PIECES.w || h < SCROLL_PIECES.h) return null
+  return [
+    { sx: r.x, sy: r.y, dx: r.x, dy: r.y, w: r.w, h: r.h },
+    { sx: 0, sy: h - mh, dx: 0, dy: SCROLL_PIECES.h - mh, w: mw, h: mh },
+    { sx: w - mw, sy: h - mh, dx: SCROLL_PIECES.w - mw, dy: SCROLL_PIECES.h - mh, w: mw, h: mh },
+  ]
+}
+
+/** Lay a frame's pieces into the small plane, from its luma (`stride` bytes
+ *  a row) or its RGBA/BGRA pixels (`stride` bytes a row, 4 a pixel, BT.601
+ *  luma as `lumaFromRgba`). Null for a frame too small. */
+export function composeScrollLuma(
+  src: ArrayLike<number>,
+  w: number,
+  h: number,
+  stride: number,
+  kind: 'luma' | 'rgba' | 'bgra',
+): Uint8Array | null {
+  const pieces = scrollPieces(w, h)
+  if (!pieces) return null
+  const out = new Uint8Array(SCROLL_PIECES.w * SCROLL_PIECES.h).fill(0x80)
+  const [ri, bi] = kind === 'bgra' ? [2, 0] : [0, 2]
+  for (const p of pieces) {
+    for (let y = 0; y < p.h; y++) {
+      for (let x = 0; x < p.w; x++) {
+        const at = (p.sy + y) * stride
+        const v =
+          kind === 'luma'
+            ? (src[at + p.sx + x] ?? 0)
+            : (77 * (src[at + (p.sx + x) * 4 + ri] ?? 0)
+                + 150 * (src[at + (p.sx + x) * 4 + 1] ?? 0)
+                + 29 * (src[at + (p.sx + x) * 4 + bi] ?? 0))
+              >> 8
+        out[(p.dy + y) * SCROLL_PIECES.w + p.dx + x] = v
+      }
+    }
+  }
+  return out
+}
+
+/** What one live read found: the scroll page's frame and speed and the score,
+ *  or `null` where the frame did not read as the page (`unread`), and the
+ *  frame's size either way, since a scaled stream reads low or not at all. */
+export interface ScrollSample {
+  read: ScrollRead | null
+  w: number
+  h: number
+}
+
+/** Read a frame through its pieces. `limited`: a YUV frame's luma. */
+export function readScrollPieces(small: Uint8Array, limited: boolean): ScrollRead | null {
+  return readScrollFrame(small, SCROLL_PIECES.w, SCROLL_PIECES.h, SCROLL_PIECES.w, { limited })
+}
