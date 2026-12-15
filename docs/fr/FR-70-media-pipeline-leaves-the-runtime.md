@@ -981,16 +981,16 @@ been lost.
 
 ### The change
 
-- `Shadow::swap_spawn` (`plan.rs:1028`) captures the plan's rate and dims when a
+- `Shadow::swap_spawn` (`plan.rs:1030`) captures the plan's rate and dims when a
   replacement spawns, and the pump carries it beside the handle: `pending_swap`
   is now `(handle, spawn)` (`peer.rs:8136`), and `PendingDimsOpen` gains a fifth
   field (`peer.rs:7080`).
-- At adoption, `judge_swap` (`plan.rs:1077`, through `note_rate_swap_adopted`
-  `:1039` and `note_dims_swap_adopted` `:1049`, wired at `peer.rs:8087` and
+- At adoption, `judge_swap` (`plan.rs:1079`, through `note_rate_swap_adopted`
+  `:1041` and `note_dims_swap_adopted` `:1051`, wired at `peer.rs:8087` and
   `:7943`) asks one question: **did the plan move while it opened?**
   - **It held** — the common case; opens are milliseconds on most backends: the
     replacement is judged exactly as an inline open is, against the
-    controller's first target after adoption (`after_tick`, `plan.rs:1003`).
+    controller's first target after adoption (`after_tick`, `plan.rs:1005`).
     Re-rated there although the plan did not move is a divergence — the `zeus`
     finding above.
   - **It moved**: a **stale adoption**, counted apart — `plan_stale_swaps` on
@@ -1013,14 +1013,14 @@ been lost.
   Windows). Both field cases verbatim: the QSV cascade → a stale adoption,
   reported once, no divergence
   (`a_replacement_adopted_after_the_plan_moved_is_stale_not_a_divergence`,
-  `plan.rs:1578`), and the same sequence judged the way M3a first shipped
-  reproduces that field's line — plan `3000000`, inline `12000000` (`:1609`);
+  `plan.rs:1580`), and the same sequence judged the way M3a first shipped
+  reproduces that field's line — plan `3000000`, inline `12000000` (`:1611`);
   the `zeus` dims swap → plan held, judged at the tick → plan `8000000`, inline
   `25000000` (`a_dims_replacement_opened_at_the_old_frame_s_rate_is_a_divergence`,
-  `:1627`). Plus: a replacement built at a plan that held is clean (`:1652`); a
+  `:1629`). Plus: a replacement built at a plan that held is clean (`:1654`); a
   dims replacement is judged on its dims, a moved geometry stales a dims
-  replacement but not a rate one (`:1673`); nothing at the spawn → judged as held
-  (`:1721`); reported once, counted every time (`:1743`).
+  replacement but not a rate one (`:1675`); nothing at the spawn → judged as held
+  (`:1723`); reported once, counted every time (`:1745`).
 - **Negative control 1 — the stale branch.** Every replacement treated as held
   (`moved && false`, marked `NEGATIVE CONTROL 1`) → **FAILED, 3 failed / 17
   passed**: exactly the three stale-branch tests (`None` where the stale report
