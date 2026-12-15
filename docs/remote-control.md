@@ -5755,6 +5755,12 @@ code by name; the whole of it is
   M3a shadow's fields, since the plan is the decision.
 - **The kill switch** is `rc_media_legacy=encode_stage`, or a legacy entry for any path it stands
   on (`capture_wait`, `capture_stage`, `dc_sink`).
+- **The VP9 4:4:4 pump reads the same switch** (R8 part 2, #5004). `media_pump_vp9_444_dc` reads it
+  after its start and hands the session to `vp9_stage::run`; a session it refuses keeps the old
+  loop with one line in this switch's words (`encode_stage:no_capture_stage`,
+  `encode_stage:requires:bg_rebuild`, `encode_stage:capture_unavailable`,
+  `encode_stage:capture_stage_not_started`). Its backend, its watermark and its lock overlay:
+  [rc-media-pipeline.md §14](rc-media-pipeline.md#part-2-the-vp9-444-loop-on-the-same-stage-5004).
 
 ### 11.14 One data-channel worker (FR-135 R3)
 

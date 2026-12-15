@@ -104,10 +104,33 @@ pub(super) struct Session {
     pub rc_sessions: crate::rc_sessions::RcSessionRegistry,
 }
 
+/// Why `encode_stage` is refused for this session, in the words of the FFmpeg
+/// pump's switch: no capture stage (R4a holds the host back: a Mac, GPU frames
+/// that do not land), `bg_rebuild=0` or `bg_rebuild_constrained=0` (the stage
+/// never rebuilds inline, so a device that turned either off keeps the loop),
+/// or a capture that is unavailable. Pure, so a cell reads it without the
+/// environment.
+fn refusal(
+    capture_stage: bool,
+    bg_rebuild: bool,
+    bg_rebuild_constrained: bool,
+    unavailable: bool,
+) -> Option<&'static str> {
+    if !capture_stage {
+        Some("encode_stage:no_capture_stage")
+    } else if !bg_rebuild || !bg_rebuild_constrained {
+        Some("encode_stage:requires:bg_rebuild")
+    } else if unavailable {
+        Some("encode_stage:capture_unavailable")
+    } else {
+        None
+    }
+}
+
 /// R4b's stage for this session's capture, which `encode_stage` stands on.
 /// The capture comes back with `None` where the stage cannot run, and the pump
-/// keeps its own loop: a host R4a holds back (a Mac, GPU frames that do not
-/// land), a capture that is unavailable, or a stage thread that did not start.
+/// keeps its own loop: a reason of [`refusal`]'s, or a stage thread that did
+/// not start.
 pub(super) fn capture_stage(
     capturer: Box<dyn ScreenCapture>,
     pace_capture: bool,
@@ -117,13 +140,12 @@ pub(super) fn capture_stage(
     pipeline: &crate::media_share::Pipeline,
     media_paths: &crate::media_paths::MediaPaths,
 ) -> (Box<dyn ScreenCapture>, Option<crate::capture::stage::Stage>) {
-    let refused = if !crate::capture::stage::dc_capture_stage(media_paths, pace_capture) {
-        Some("capture_stage")
-    } else if capturer.unavailable().is_some() {
-        Some("capture_unavailable")
-    } else {
-        None
-    };
+    let refused = refusal(
+        crate::capture::stage::dc_capture_stage(media_paths, pace_capture),
+        crate::encode::bg_rebuild_enabled(),
+        crate::encode::bg_rebuild_constrained_enabled(),
+        capturer.unavailable().is_some(),
+    );
     if let Some(why) = refused {
         info!(
             %session_id,
@@ -152,7 +174,7 @@ pub(super) fn capture_stage(
         info!(
             %session_id,
             codec_label = CODEC_LABEL,
-            why = "capture_stage_not_started",
+            why = "encode_stage:capture_stage_not_started",
             "FR-135 R8: encode_stage refused for this session — the VP9-444 pump keeps its own loop"
         );
     }
@@ -169,15 +191,42 @@ pub(super) fn capture_stage(
 struct LockOverlay<F> {
     inner: F,
     holds: Arc<AtomicBool>,
+    idle: IdleLeg,
+}
+
+/// FR-101 P4b-2's screen leg, off the pass (FR-167 D28). The old pump called
+/// `session_idle::note_frame` on each real capture, which takes the screen's
+/// lock and can write a line. Here the pass takes the sample at most once a
+/// second while an idle limit runs (`session_idle::sample`: the grid's reads,
+/// no lock) and hands it over with a `try_send`, as R7's sink takes a frame;
+/// the shell notes it at its next tick (`Vp9Hooks::on_tick`,
+/// `session_idle::note_sample`), at most 50 ms later.
+struct IdleLeg {
+    tx: tokio::sync::mpsc::Sender<crate::session_idle::Sample>,
+    due: Option<Instant>,
+}
+
+impl IdleLeg {
+    /// One real capture at `now`. `armed` is `session_idle::armed()`, passed
+    /// in so a test decides it without the process-wide count. Whether a
+    /// sample went to the shell.
+    fn offer(&mut self, frame: &crate::capture::Frame, now: Instant, armed: bool) -> bool {
+        if !armed || self.due.is_some_and(|due| now < due) {
+            return false;
+        }
+        self.due = Some(now + crate::session_idle::ANALYZE_EVERY);
+        crate::session_idle::sample(frame, now).is_some_and(|s| self.tx.try_send(s).is_ok())
+    }
 }
 
 impl<F: FrameSource> FrameSource for LockOverlay<F> {
     fn take(&mut self, deadline: Instant) -> Taken {
         match self.inner.take(deadline) {
             Taken::Frame(frame, at, motion) => {
-                // FR-101 P4b-2 — a real capture: the idle limit's screen leg
-                // (a `try_lock`, never a wait).
-                crate::session_idle::note_frame(&frame);
+                // FR-101 P4b-2 — a real capture: the idle limit's screen leg,
+                // sampled here and noted by the shell (`IdleLeg`).
+                self.idle
+                    .offer(&frame, Instant::now(), crate::session_idle::armed());
                 if self.holds.load(Relaxed) {
                     let overlay = crate::lock_overlay::produce(
                         frame.width,
@@ -233,6 +282,8 @@ struct Vp9Hooks {
     sink: DcSink,
     tele: Arc<VpxTelemetry>,
     overlay: Arc<AtomicBool>,
+    /// FR-101 P4b-2 — the screen samples the pass took (`IdleLeg`).
+    idle_rx: tokio::sync::mpsc::Receiver<crate::session_idle::Sample>,
     stats_now: tokio::sync::mpsc::Sender<ObjectId>,
     send_errors: Arc<AtomicU64>,
     pace_capture: bool,
@@ -378,6 +429,11 @@ impl ShellHooks for Vp9Hooks {
     fn on_tick(&mut self, st: &mut ShellState) {
         self.overlay(st);
         self.mark(st);
+        // FR-101 P4b-2 — the screen leg, noted off the pass (`IdleLeg`): the
+        // screen's lock is a short one, and taken here, never by the stage.
+        while let Ok(sample) = self.idle_rx.try_recv() {
+            crate::session_idle::note_sample(sample);
+        }
     }
 
     fn heartbeat(&mut self, w: &StageWindow, st: &mut ShellState) {
@@ -611,6 +667,8 @@ pub(super) async fn run(s: Session) {
     let fan_task = super::encode_stage::FanOutTask(tokio::spawn(fan_task));
     let tele = Arc::new(VpxTelemetry::default());
     let overlay = Arc::new(AtomicBool::new(lock_state_rx.borrow().holds()));
+    // One sample in flight at most: the next is a second away.
+    let (idle_tx, idle_rx) = tokio::sync::mpsc::channel(1);
     let stop = Arc::new(AtomicBool::new(false));
     let reader = capture.reader();
     let capture_backend = capturer.backend();
@@ -623,6 +681,7 @@ pub(super) async fn run(s: Session) {
         sink: sink.clone(),
         tele: Arc::clone(&tele),
         overlay: Arc::clone(&overlay),
+        idle_rx,
         stats_now,
         send_errors,
         pace_capture,
@@ -694,6 +753,10 @@ pub(super) async fn run(s: Session) {
         source: LockOverlay {
             inner: reader,
             holds: overlay,
+            idle: IdleLeg {
+                tx: idle_tx,
+                due: None,
+            },
         },
         followers: fan_out,
         stop: Arc::clone(&stop),
@@ -759,6 +822,15 @@ mod tests {
         fn due(&self, _due: Option<Instant>) {}
     }
 
+    /// An idle leg and the shell's end of it.
+    fn idle_leg() -> (
+        IdleLeg,
+        tokio::sync::mpsc::Receiver<crate::session_idle::Sample>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        (IdleLeg { tx, due: None }, rx)
+    }
+
     fn ones(w: u32, h: u32) -> Frame {
         let mut f = (*crate::lock_overlay::produce(w, h, 7, 0)).clone();
         f.data = FrameData::Cpu(vec![1u8; (w * h * 4) as usize]);
@@ -787,6 +859,30 @@ mod tests {
         assert_eq!(back.backend(), backend, "the capture it opened comes back");
     }
 
+    /// The hub's R8 checklist — `encode_stage` is refused, with a reason the
+    /// log names, without a capture stage, under `bg_rebuild=0` or
+    /// `bg_rebuild_constrained=0` (the stage never rebuilds inline), and for a
+    /// capture that is unavailable: the FFmpeg switch's words.
+    #[test]
+    fn refused_without_a_capture_stage_under_either_bg_rebuild_or_unavailable() {
+        assert_eq!(refusal(true, true, true, false), None);
+        assert_eq!(
+            refusal(false, true, true, false),
+            Some("encode_stage:no_capture_stage")
+        );
+        for (bg, bg_constrained) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(
+                refusal(true, bg, bg_constrained, false),
+                Some("encode_stage:requires:bg_rebuild"),
+                "bg_rebuild={bg} bg_rebuild_constrained={bg_constrained}"
+            );
+        }
+        assert_eq!(
+            refusal(true, true, true, true),
+            Some("encode_stage:capture_unavailable")
+        );
+    }
+
     /// #5004 (H9) — the lock overlay as the stage's source: the overlay at
     /// the frame's dims while the lock holds, the frame itself otherwise.
     #[test]
@@ -795,6 +891,7 @@ mod tests {
         let mut src = LockOverlay {
             inner: One(Some(ones(64, 48))),
             holds: Arc::clone(&holds),
+            idle: idle_leg().0,
         };
         let Taken::Frame(f, ..) = src.take(Instant::now()) else {
             panic!("a frame");
@@ -805,6 +902,7 @@ mod tests {
         let mut src = LockOverlay {
             inner: One(Some(ones(64, 48))),
             holds,
+            idle: idle_leg().0,
         };
         let Taken::Frame(f, ..) = src.take(Instant::now()) else {
             panic!("a frame");
@@ -840,6 +938,84 @@ mod tests {
             assert!(body.contains(".pace_software("), "{arm}: the software pace");
             assert!(body.contains(".note_plan("), "{arm}: FR-148 P3-3");
             assert!(body.contains(".heartbeat(&"), "{arm}: FR-148 P0");
+        }
+    }
+
+    /// FR-101 P4b-2 under FR-167 D28 — the idle limit's screen leg leaves the
+    /// pass: nothing while no limit runs, one sample a second while one does,
+    /// handed to the shell, which notes it (`Vp9Hooks::on_tick`).
+    #[test]
+    fn the_idle_limits_screen_leg_is_sampled_on_the_pass_and_noted_off_it() {
+        let (mut leg, mut rx) = idle_leg();
+        let frame = ones(160, 90);
+        let t0 = Instant::now();
+        assert!(!leg.offer(&frame, t0, false), "no idle limit: no sample");
+        assert!(rx.try_recv().is_err());
+        assert!(
+            leg.offer(&frame, t0, true),
+            "a limit runs: the sample goes over"
+        );
+        assert!(
+            !leg.offer(&frame, t0 + Duration::from_millis(500), true),
+            "at most one a second, as `note_frame` claims"
+        );
+        assert!(rx.try_recv().is_ok(), "the shell's end holds it");
+        assert!(rx.try_recv().is_err(), "and only it");
+        assert!(leg.offer(&frame, t0 + Duration::from_secs(1), true));
+        assert!(
+            !leg.offer(&frame, t0 + Duration::from_secs(2), true),
+            "a sample the shell has not noted yet: the next is dropped, never waited for"
+        );
+    }
+
+    /// FR-167 D28 — VP9's own code on the stage's pass (its frame source and
+    /// its backend) takes no lock, awaits nothing and writes no line; the
+    /// idle limit's screen leg is noted by the shell, never here. The encoder's
+    /// own lines below the backend (a failed control, the worst-quality cap at
+    /// a flip) are libvpx's, as an FFmpeg open's are FFmpeg's.
+    #[test]
+    fn vp9s_code_on_the_pass_takes_no_lock_and_writes_no_line() {
+        fn block<'a>(src: &'a str, head: &str) -> &'a str {
+            assert_eq!(src.matches(head).count(), 1, "one {head:?}");
+            let rest = &src[src.find(head).unwrap()..];
+            &rest[..rest.find("\n}\n").expect("the block's end")]
+        }
+        let here = include_str!("vp9_stage.rs").replace("\r\n", "\n");
+        let backend = include_str!("../encode/stage_vp9.rs").replace("\r\n", "\n");
+        // Built, so this cell's own text does not match them.
+        let blocks = [
+            (
+                &here,
+                ["impl<F: FrameSource> FrameSource for ", "LockOverlay<F> {"].concat(),
+            ),
+            (&here, ["impl ", "IdleLeg {"].concat()),
+            (
+                &backend,
+                ["impl StageBackend for ", "VpxBackend {"].concat(),
+            ),
+            (&backend, ["impl ", "Motion {"].concat()),
+        ];
+        let banned = [
+            ".lock()",
+            "lock(&",
+            "Mutex",
+            "RwLock",
+            ".await",
+            "tracing::",
+            "info!(",
+            "warn!(",
+            "debug!(",
+            "note_frame(",
+            "note_sample(",
+            "blocking_send",
+            "std::env",
+            "node_env(",
+        ];
+        for (src, head) in blocks {
+            let body = block(src, &head);
+            for word in banned {
+                assert!(!body.contains(word), "`{word}` in {head:?}: D28");
+            }
         }
     }
 }
