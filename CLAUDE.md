@@ -21,7 +21,7 @@ Three products, one binary, one identity, one install: that packaging is the pro
 - A change that works on the dev box and breaks a corporate laptop behind a full-tunnel VPN **has not worked**.
 - **CI green ≠ done**: networking and remote-desktop changes are proven on the real fleet (`roomler exec`, `roomler ssh`) across those topologies after every roll.
 
-**§3 Model tier.** Any task touching remote desktop or control, the WireGuard overlay (NAT traversal, relays, DERP, tunnels) or WebRTC video conferencing is top-tier work: **Opus 5.5 (`opus`) at maximum effort**. Never a weaker model and never a quietly smaller effort budget, whether a router, a subagent spawn or a cost heuristic picks the tier. The reason is the shape of the bugs here:
+**§3 Model tier.** Any task touching remote desktop or control, the WireGuard overlay (NAT traversal, relays, DERP, tunnels) or WebRTC video conferencing is top-tier work: **Opus 5.5 (`opus`) at xhigh effort**, the ceiling. Never a weaker model and never a quietly smaller effort budget, whether a router, a subagent spawn or a cost heuristic picks the tier. The tiers (the operator, 2026-12-15): nothing runs above xhigh; work outside §3 takes high when advanced and medium when casual; every worker runs on Opus; Fable serves only architecture and larger design reviews. The reason for the top tier is the shape of the bugs here:
 - The cause sits three layers below the symptom.
 - One change spans every layer and is wrong in exactly one of them.
 - The invariants are non-obvious and each was paid for in the field. Each of these reads as a harmless simplification to a model that is pattern-matching instead of reasoning, and each was a live production incident:

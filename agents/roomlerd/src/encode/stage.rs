@@ -1810,3 +1810,824 @@ impl PacketSink for DcSinkPort {
             .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The stage's own proofs (#4984 c.7720865596 §8, #5003 AC3), driven pass
+    //! by pass with fakes and no thread of the stage's own, so each cell reads
+    //! what one pass did.
+
+    use super::*;
+    use crate::capture::{Damage, FrameData};
+    use crate::encode::plan::StageFields;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A rate whose replacement the fake builder refuses to open.
+    const FAIL_BPS: u32 = 1_234_567;
+    const FHD: (u32, u32) = (1920, 1080);
+
+    type Shape = ((u32, u32), u32, u32);
+
+    #[derive(Default)]
+    struct Log {
+        /// `force_idr` of each encode.
+        encodes: Vec<bool>,
+        applies: Vec<u32>,
+        opens: Vec<OpenAt>,
+        specs: Vec<Shape>,
+        adopted: Vec<Shape>,
+    }
+
+    type SharedLog = Arc<Mutex<Log>>;
+
+    struct FakeBackend {
+        log: SharedLog,
+        dynamic: bool,
+        maxrate: u32,
+        dims: (u32, u32),
+        fps: u32,
+        fresh: bool,
+    }
+
+    impl StageBackend for FakeBackend {
+        type Replacement = Shape;
+        type Spec = Shape;
+
+        fn encode(&mut self, _: &Frame, force_idr: bool) -> anyhow::Result<Vec<EncodedPacket>> {
+            self.log.lock().unwrap().encodes.push(force_idr);
+            let key = force_idr || self.fresh;
+            self.fresh = false;
+            Ok(vec![EncodedPacket {
+                data: vec![0; 64],
+                is_keyframe: key,
+                duration_us: 0,
+                qp: None,
+                discardable: false,
+            }])
+        }
+        fn apply_rate(&mut self, bps: u32) -> RateApplied {
+            self.log.lock().unwrap().applies.push(bps);
+            if self.dynamic {
+                self.maxrate = bps;
+                RateApplied::InPlace
+            } else {
+                RateApplied::NeedsReplacement
+            }
+        }
+        fn spec_for(&self, w: u32, h: u32, fps: u32, bps: u32) -> Option<Shape> {
+            let spec = ((w, h), fps, bps);
+            self.log.lock().unwrap().specs.push(spec);
+            Some(spec)
+        }
+        fn build(spec: Shape) -> anyhow::Result<Shape> {
+            if spec.2 == FAIL_BPS {
+                anyhow::bail!("the fake refuses this rate");
+            }
+            Ok(spec)
+        }
+        fn replacement_shape(r: &Shape) -> ((u32, u32), u32) {
+            (r.0, r.1)
+        }
+        fn adopt(&mut self, r: Shape) -> bool {
+            self.log.lock().unwrap().adopted.push(r);
+            (self.dims, self.fps, self.maxrate) = r;
+            self.fresh = true;
+            true
+        }
+        fn facts(&self) -> BackendFacts {
+            BackendFacts {
+                name: "fake",
+                hw: false,
+                chroma444: false,
+                rate_move: if self.dynamic {
+                    RateMoveCost::InPlace { idr: false }
+                } else {
+                    RateMoveCost::Rebuild
+                },
+                maxrate_bps: self.maxrate,
+                fresh: self.fresh,
+                dims: self.dims,
+                fps: self.fps,
+            }
+        }
+        fn stats(&mut self) -> BackendStats {
+            BackendStats::default()
+        }
+    }
+
+    struct FakeOpener {
+        log: SharedLog,
+        dynamic: bool,
+    }
+
+    impl StageOpener for FakeOpener {
+        type Backend = FakeBackend;
+        fn open(
+            &mut self,
+            at: &OpenAt,
+            _: &Frame,
+        ) -> Result<(FakeBackend, crate::media_plan::OpenTrail), OpenFault> {
+            self.log.lock().unwrap().opens.push(*at);
+            Ok((
+                FakeBackend {
+                    log: self.log.clone(),
+                    dynamic: self.dynamic,
+                    maxrate: at.bps,
+                    dims: at.dims,
+                    fps: at.fps,
+                    fresh: true,
+                },
+                crate::media_plan::OpenTrail::default(),
+            ))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeSink {
+        capacity: Arc<AtomicUsize>,
+        not_open: Arc<AtomicBool>,
+        taken: Arc<AtomicUsize>,
+    }
+
+    impl PacketSink for FakeSink {
+        fn state(&self) -> SinkState {
+            if self.not_open.load(Ordering::Relaxed) {
+                SinkState::NotOpen
+            } else {
+                SinkState::Ready
+            }
+        }
+        fn wake_when_ready(&self, _: std::thread::Thread) {}
+        fn submit(&self, _: u64, _: Instant, _: bytes::Bytes) -> Submitted {
+            if self.capacity.load(Ordering::Relaxed) == 0 {
+                Submitted::Full
+            } else {
+                self.taken.fetch_add(1, Ordering::Relaxed);
+                Submitted::Taken
+            }
+        }
+        fn capacity(&self) -> usize {
+            self.capacity.load(Ordering::Relaxed)
+        }
+        fn inflight(&self) -> usize {
+            0
+        }
+        fn send_wait_avg_ms(&self, _: &mut crate::media_inflight::SendWaitSince) -> Option<f64> {
+            None
+        }
+        fn head_age_ms(&self, _: Instant) -> f64 {
+            0.0
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeSource {
+        dims: Arc<AtomicU64>,
+        takes: Arc<AtomicUsize>,
+        holds: Arc<AtomicUsize>,
+    }
+
+    fn frame_of(w: u32, h: u32) -> Frame {
+        Frame {
+            width: w,
+            height: h,
+            stride: w * 4,
+            pixel_format: PixelFormat::Bgra,
+            data: FrameData::Cpu(Vec::new()),
+            monotonic_us: 0,
+            monitor: 0,
+            damage: Damage::Unknown,
+            source: None,
+        }
+    }
+
+    impl FrameSource for FakeSource {
+        fn take(&mut self, _: Instant) -> Taken {
+            self.takes.fetch_add(1, Ordering::Relaxed);
+            let d = self.dims.load(Ordering::Relaxed);
+            let w = u32::try_from(d >> 32).unwrap();
+            let h = u32::try_from(d & 0xffff_ffff).unwrap();
+            Taken::Frame(frame_of(w, h), Some(Instant::now()), Vec::new())
+        }
+        fn set_output_cap(&mut self, _: Option<(u32, u32)>) {}
+        fn waiting(&self) -> bool {
+            false
+        }
+        fn hold(&self) {
+            self.holds.fetch_add(1, Ordering::Relaxed);
+        }
+        fn pace(&self, _: Option<u32>) {}
+        fn due(&self, _: Option<Instant>) {}
+    }
+
+    /// A plan with the gate open and nothing asked: constrained, so the byte
+    /// gate reads the ledger alone, against a budget nothing reaches.
+    fn plan0() -> Plan {
+        let mut stage = StageFields::neutral();
+        stage.constrained = true;
+        stage.keepalive = Duration::from_secs(3600);
+        stage.open_fps = 30;
+        stage.swap_fps = 30;
+        Plan {
+            bitrate_bps: 0,
+            dims: (0, 0),
+            fps: 30,
+            queue_budget_bytes: usize::MAX,
+            queue_hard_budget_bytes: usize::MAX,
+            queue_lag_bound_ms: 0,
+            stage,
+            epoch: 1,
+        }
+    }
+
+    struct Rig {
+        stage: EncodeStage<FakeOpener, FakeSink, FakeSource, Alone>,
+        cell: Arc<PlanCell>,
+        rx: tokio::sync::mpsc::Receiver<StageEvent>,
+        log: SharedLog,
+        sink: FakeSink,
+        source: FakeSource,
+        plan: Plan,
+    }
+
+    impl Rig {
+        fn new(dynamic: bool) -> Rig {
+            let log = SharedLog::default();
+            let plan = plan0();
+            let cell = Arc::new(PlanCell::new(plan));
+            let (events, rx) = tokio::sync::mpsc::channel(EVENT_DEPTH);
+            let sink = FakeSink::default();
+            sink.capacity.store(8, Ordering::Relaxed);
+            let source = FakeSource::default();
+            source
+                .dims
+                .store(pack_dims(FHD.0, FHD.1), Ordering::Relaxed);
+            let stage = EncodeStage::new(Parts {
+                session: "t".into(),
+                cell: cell.clone(),
+                events,
+                opener: FakeOpener {
+                    log: log.clone(),
+                    dynamic,
+                },
+                sink: sink.clone(),
+                source: source.clone(),
+                followers: Alone,
+                stop: Arc::new(AtomicBool::new(false)),
+                native_dims: Arc::new(AtomicU64::new(0)),
+                encoded_dims: Arc::new(AtomicU64::new(0)),
+                send_epoch: Arc::new(AtomicU64::new(0)),
+                kf_gate: KeyframeGate::new(false),
+                stall_watch: (false, Duration::from_secs(1)),
+                capture_backend: "fake",
+            });
+            Rig {
+                stage,
+                cell,
+                rx,
+                log,
+                sink,
+                source,
+                plan,
+            }
+        }
+
+        fn publish(&mut self, f: impl FnOnce(&mut Plan)) {
+            f(&mut self.plan);
+            self.plan.epoch += 1;
+            self.cell.publish(&self.plan);
+        }
+
+        fn pass(&mut self) {
+            assert!(matches!(self.stage.pass(), Pass::Next));
+        }
+
+        fn events(&mut self) -> Vec<StageEvent> {
+            let mut v = Vec::new();
+            while let Ok(e) = self.rx.try_recv() {
+                v.push(e);
+            }
+            v
+        }
+
+        /// Ask, answer at `bps`, open: the session's first encoder. Answers
+        /// the `Built` and drains the events.
+        fn open_at(&mut self, bps: u32) -> Built {
+            self.pass();
+            let ev = self.events();
+            let [StageEvent::OpenAsked(ask)] = ev.as_slice() else {
+                panic!("no ask: {ev:?}");
+            };
+            let (n, dims) = (ask.ask, ask.dims);
+            self.publish(|p| {
+                p.stage.open_ask = n;
+                p.stage.open_for = dims;
+                p.stage.open_bps = bps;
+            });
+            self.pass();
+            let built = self.events().into_iter().find_map(|e| match e {
+                StageEvent::Built(b) => Some(*b),
+                _ => None,
+            });
+            built.expect("the answered ask opens")
+        }
+
+        /// Passes until an event matches, or two seconds: a replacement's
+        /// answer comes from the builder thread.
+        fn pass_until(&mut self, mut hit: impl FnMut(&StageEvent) -> bool) -> Vec<StageEvent> {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut seen = Vec::new();
+            while Instant::now() < deadline {
+                self.pass();
+                let ev = self.events();
+                let found = ev.iter().any(&mut hit);
+                seen.extend(ev);
+                if found {
+                    return seen;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("no matching event in 2 s: {seen:?}");
+        }
+
+        fn encoded(ev: &[StageEvent]) -> Vec<&Encoded> {
+            ev.iter()
+                .filter_map(|e| match e {
+                    StageEvent::Encoded(e) => Some(&**e),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn the_open_is_asked_once_per_dims_and_opens_on_its_answer() {
+        let mut r = Rig::new(true);
+        r.pass();
+        let ev = r.events();
+        let [StageEvent::OpenAsked(ask)] = ev.as_slice() else {
+            panic!("{ev:?}");
+        };
+        assert_eq!((ask.ask, ask.dims, ask.native), (1, FHD, FHD));
+        assert!(ask.real && !ask.rebuild);
+        assert_eq!(ask.capacity, 8, "the open's own tick samples the sink");
+
+        // Unanswered: the frame is dropped and nothing is asked again.
+        r.pass();
+        r.pass();
+        let ev = r.events();
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(ev.iter().all(|e| matches!(
+            e,
+            StageEvent::Dropped {
+                why: DropWhy::NoEncoder,
+                ..
+            }
+        )));
+
+        // An answer for other dims opens nothing.
+        r.publish(|p| {
+            p.stage.open_ask = 1;
+            p.stage.open_for = (1280, 720);
+            p.stage.open_bps = 2_000_000;
+        });
+        r.pass();
+        assert!(r.log.lock().unwrap().opens.is_empty());
+        r.events();
+
+        // The answer to this ask: it opens at the answer's rate, and the same
+        // pass encodes.
+        r.publish(|p| p.stage.open_for = FHD);
+        r.pass();
+        let opens = r.log.lock().unwrap().opens.clone();
+        assert_eq!(opens.len(), 1);
+        assert_eq!(
+            (opens[0].dims, opens[0].fps, opens[0].bps),
+            (FHD, 30, 2_000_000)
+        );
+        let ev = r.events();
+        let built = ev
+            .iter()
+            .find_map(|e| match e {
+                StageEvent::Built(b) => Some(b),
+                _ => None,
+            })
+            .expect("built");
+        assert_eq!(
+            (built.encoder_seq, built.open_ask, built.bps),
+            (1, 1, 2_000_000)
+        );
+        let enc = Rig::encoded(&ev);
+        assert_eq!(enc.len(), 1);
+        assert_eq!(enc[0].encoder_seq, 1);
+        assert!(enc[0].key, "a fresh encoder's first frame is a key frame");
+    }
+
+    #[test]
+    fn a_plan_for_another_encoder_moves_neither_its_rate_nor_its_dims() {
+        let mut r = Rig::new(true);
+        r.open_at(2_000_000);
+
+        // A plan produced before the controller heard of encoder 1.
+        r.publish(|p| p.bitrate_bps = 3_000_000);
+        r.pass();
+        assert!(r.log.lock().unwrap().applies.is_empty());
+
+        // Its own plan: applied once, however many passes read it.
+        r.publish(|p| p.stage.encoder_seq = 1);
+        r.pass();
+        r.pass();
+        r.pass();
+        assert_eq!(r.log.lock().unwrap().applies, vec![3_000_000]);
+
+        // A dims move rated for another encoder opens no replacement.
+        r.publish(|p| {
+            p.stage.encoder_seq = 0;
+            p.stage.target = TargetResolution::Fixed {
+                width: 1280,
+                height: 720,
+            };
+            p.stage.replace_bps = 1_000_000;
+        });
+        r.pass();
+        assert!(r.log.lock().unwrap().specs.is_empty());
+        r.publish(|p| p.stage.encoder_seq = 1);
+        r.pass();
+        assert_eq!(
+            r.log.lock().unwrap().specs,
+            vec![((1280, 720), 30, 1_000_000)],
+            "the move opens at the plan's rate for the NEW dims (design §4)"
+        );
+        let ev = r.events();
+        assert!(ev.iter().any(|e| matches!(
+            e,
+            StageEvent::Note {
+                what: StageNote::Replacing {
+                    kind: Replaced::Dims,
+                    ..
+                },
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn a_plan_rate_at_the_open_rate_makes_no_call() {
+        let mut r = Rig::new(true);
+        r.open_at(2_000_000);
+        r.publish(|p| {
+            p.stage.encoder_seq = 1;
+            p.bitrate_bps = 2_000_000;
+        });
+        r.pass();
+        r.pass();
+        assert!(
+            r.log.lock().unwrap().applies.is_empty(),
+            "no reconfigure, so no IDR, for the rate it runs at"
+        );
+    }
+
+    #[test]
+    fn a_failed_rate_replacement_is_not_asked_again_until_the_plan_moves() {
+        let mut r = Rig::new(false);
+        r.open_at(2_000_000);
+        r.publish(|p| {
+            p.stage.encoder_seq = 1;
+            p.bitrate_bps = FAIL_BPS;
+        });
+        let ev = r.pass_until(|e| {
+            matches!(
+                e,
+                StageEvent::Fault {
+                    what: StageFault::Replacement {
+                        kind: Replaced::Rate,
+                        ..
+                    },
+                    ..
+                }
+            )
+        });
+        assert!(!ev.iter().any(|e| matches!(e, StageEvent::Adopted { .. })));
+        for _ in 0..5 {
+            r.pass();
+        }
+        assert_eq!(r.log.lock().unwrap().applies, vec![FAIL_BPS], "#5003 A7");
+        assert_eq!(r.log.lock().unwrap().specs.len(), 1);
+
+        r.publish(|p| p.bitrate_bps = 3_000_000);
+        r.pass();
+        assert_eq!(r.log.lock().unwrap().applies, vec![FAIL_BPS, 3_000_000]);
+    }
+
+    #[test]
+    fn a_rate_replacement_held_for_the_quiet_is_kept_and_adopted_after() {
+        let mut r = Rig::new(false);
+        r.open_at(2_000_000);
+        let quiet = Instant::now() + Duration::from_secs(3600);
+        r.publish(|p| {
+            p.stage.encoder_seq = 1;
+            p.bitrate_bps = 3_000_000;
+            p.stage.rate_adopt_after = Some(quiet);
+        });
+        r.pass();
+        // The builder answers within this; the quiet holds the answer.
+        std::thread::sleep(Duration::from_millis(100));
+        for _ in 0..3 {
+            r.pass();
+        }
+        let ev = r.events();
+        assert!(!ev.iter().any(|e| matches!(e, StageEvent::Adopted { .. })));
+        assert!(
+            Rig::encoded(&ev)
+                .iter()
+                .all(|e| e.facts.maxrate_bps == 2_000_000)
+        );
+
+        r.publish(|p| p.stage.rate_adopt_after = None);
+        let ev = r.pass_until(|e| matches!(e, StageEvent::Adopted { .. }));
+        let adopted = ev
+            .iter()
+            .find_map(|e| match e {
+                StageEvent::Adopted {
+                    kind,
+                    facts,
+                    encoder_seq,
+                    ..
+                } => Some((*kind, facts.maxrate_bps, *encoder_seq)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(adopted, (Replaced::Rate, 3_000_000, 2));
+        let enc = Rig::encoded(&ev);
+        assert_eq!(enc.last().unwrap().encoder_seq, 2);
+        assert_eq!(r.log.lock().unwrap().applies, vec![3_000_000], "asked once");
+    }
+
+    #[test]
+    fn the_drain_reports_each_pass_and_takes_no_frame() {
+        let mut r = Rig::new(true);
+        r.open_at(2_000_000);
+        let takes = r.source.takes.load(Ordering::Relaxed);
+        r.publish(|p| p.stage.drain_until = Some(Instant::now() + Duration::from_secs(3600)));
+        for _ in 0..3 {
+            r.pass();
+        }
+        let ev = r.events();
+        assert_eq!(ev.len(), 3, "{ev:?}");
+        assert!(ev.iter().all(|e| matches!(
+            e,
+            StageEvent::Dropped {
+                why: DropWhy::Drain,
+                real: false,
+                ..
+            }
+        )));
+        assert_eq!(r.source.takes.load(Ordering::Relaxed), takes);
+    }
+
+    #[test]
+    fn the_viewer_skip_takes_delta_frames_and_never_a_key_frame() {
+        let mut r = Rig::new(true);
+        r.open_at(2_000_000); // its pass encoded the fresh key frame
+        r.publish(|p| p.stage.skip_divisor = 2);
+        let mut seq = Vec::new();
+        for _ in 0..4 {
+            r.pass();
+            for e in r.events() {
+                match e {
+                    StageEvent::Encoded(_) => seq.push('E'),
+                    StageEvent::Dropped {
+                        why: DropWhy::ViewerSkip,
+                        ..
+                    } => seq.push('S'),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            seq,
+            ['S', 'E', 'S', 'E'],
+            "rc.188's counter, the governor's"
+        );
+        // A key frame asked mid-run is coded, never skipped.
+        r.publish(|p| p.stage.idr_epoch = 1);
+        r.pass();
+        let ev = r.events();
+        let enc = Rig::encoded(&ev);
+        assert_eq!(enc.len(), 1, "{ev:?}");
+        assert!(enc[0].forced && enc[0].key);
+    }
+
+    /// FR-70 M3 acceptance 2 (design §3): the gate PASSES every ~2 ms while
+    /// shut, one `GateSkip` a pass, each at its own instant, never coalesced:
+    /// the AIMD's occupancy average and `last_full_at` move per sample, as on
+    /// the old pump. The lower bound on the count is the host's timer, as the
+    /// old pump's `tokio::time::sleep(2 ms)` was; the stage never runs faster.
+    #[test]
+    fn the_gate_passes_every_two_ms_while_shut_one_skip_a_pass() {
+        let mut r = Rig::new(true);
+        r.open_at(2_000_000);
+        let takes = r.source.takes.load(Ordering::Relaxed);
+        r.sink.capacity.store(0, Ordering::Relaxed);
+        let from = Instant::now();
+        const PASSES: usize = 20;
+        for _ in 0..PASSES {
+            r.pass();
+        }
+        let held = from.elapsed();
+        let ev = r.events();
+        let skips: Vec<GateSkip> = ev
+            .iter()
+            .map(|e| match e {
+                StageEvent::GateSkip(s) => *s,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(skips.len(), PASSES, "one skip a pass");
+        assert!(skips.iter().all(|s| s.full && s.capacity == 0 && !s.bytes));
+        for w in skips.windows(2) {
+            assert!(
+                w[1].at.duration_since(w[0].at) >= GATE_PASS,
+                "never faster than the old pump's 2 ms"
+            );
+        }
+        let ceiling = held.as_millis() / GATE_PASS.as_millis() + 1;
+        assert!(u128::try_from(PASSES).unwrap() <= ceiling);
+        assert_eq!(r.source.holds.load(Ordering::Relaxed), PASSES);
+        assert_eq!(
+            r.source.takes.load(Ordering::Relaxed),
+            takes,
+            "no take while shut"
+        );
+    }
+
+    #[test]
+    fn a_full_channel_counts_its_losses_and_reports_them_when_room_returns() {
+        let mut r = Rig::new(true);
+        r.open_at(2_000_000);
+        r.sink.capacity.store(0, Ordering::Relaxed);
+        // Fill the channel, then two more skips are lost.
+        for _ in 0..EVENT_DEPTH + 2 {
+            r.stage.emit(StageEvent::GateSkip(GateSkip {
+                at: Instant::now(),
+                full: true,
+                bytes: false,
+                follower: false,
+                hold: false,
+                capacity: 0,
+                inflight: 0,
+                measured_wait_ms: 0.0,
+                plan_epoch: 0,
+                stalled: false,
+                stalls_total: 0,
+            }));
+        }
+        assert_eq!(r.stage.events_lost, 2);
+        let drained = r.events();
+        assert_eq!(drained.len(), EVENT_DEPTH);
+        r.pass();
+        let ev = r.events();
+        assert!(
+            matches!(
+                ev.first(),
+                Some(StageEvent::Fault {
+                    what: StageFault::EventsLost { count: 2 },
+                    ..
+                })
+            ),
+            "{ev:?}"
+        );
+    }
+
+    // ─── The source test (design §8 row 1, FR-167 D28) ─────────────────────
+
+    /// The body of `fn <name>(` found after `anchor`, comments stripped.
+    fn body_of(src: &str, anchor: &str, name: &str) -> String {
+        let from = src.find(anchor).unwrap_or_else(|| panic!("no {anchor}"));
+        let sig = format!("fn {name}(");
+        let at = from + src[from..].find(&sig).unwrap_or_else(|| panic!("no {sig}"));
+        let open = at + src[at..].find('{').unwrap();
+        let mut depth = 0usize;
+        let mut end = open;
+        for (i, c) in src[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        src[open..=end]
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The source before this module: the stage itself.
+    fn stage_src() -> String {
+        let src = include_str!("stage.rs").replace("\r\n", "\n");
+        let cut = src.find("#[cfg(test)]\nmod tests {").unwrap();
+        src[..cut].to_string()
+    }
+
+    /// The stage's loop decides nothing (FR-135 rule 3) and takes no lock
+    /// (FR-167 D28): no governor, no budget or target computed, no lock, no
+    /// await, no log line, no blocking send in any function the pass runs.
+    #[test]
+    fn the_stage_loop_decides_nothing_and_takes_no_lock() {
+        let src = stage_src();
+        let anchor = "impl<O, S, F, L> EncodeStage<O, S, F, L>";
+        let pass_fns = [
+            "pass",
+            "gate",
+            "skip",
+            "open",
+            "move_dims",
+            "apply_rate",
+            "spawn_build",
+            "adopt_finished",
+            "land",
+            "turn",
+            "maybe_window",
+            "emit",
+            "dropped",
+            "drop_encoder",
+            "replacement_failed",
+            "park_until",
+            "sleep_until",
+        ];
+        let banned = [
+            "governor",
+            "_budget_bytes(",
+            "merged_target",
+            "rate_plan",
+            ".lock()",
+            "lock(&",
+            "Mutex",
+            "RwLock",
+            ".await",
+            "tracing::",
+            "blocking_send",
+            "std::env",
+        ];
+        for name in pass_fns {
+            let body = body_of(&src, anchor, name);
+            for word in banned {
+                assert!(
+                    !body.contains(word),
+                    "`{word}` in the stage's `fn {name}`: the pass decides nothing and \
+                     takes no lock (FR-135 rule 3, FR-167 D28)"
+                );
+            }
+        }
+        // The thread's body may log its end and block on its last word, outside
+        // the pass; nothing else in it.
+        let run = body_of(&src, anchor, "run");
+        assert!(!run.contains(".lock()") && !run.contains("governor"));
+    }
+
+    /// FR-167 D28 — the capture stage's reader, as the pass calls it, takes
+    /// only R4b's named short locks, none held across a wait (each holder is
+    /// listed in `docs/rc-media-pipeline.md` § R8): `value` (the slot),
+    /// `commands`, `facts`, `due`, and `stopped` at the capture's end. Any
+    /// other lock in these bodies fails here.
+    #[test]
+    fn the_capture_reader_takes_only_the_named_short_locks() {
+        let src = include_str!("../capture/stage.rs").replace("\r\n", "\n");
+        let allowed = ["value", "commands", "facts", "due", "stopped"];
+        let bodies = [
+            ("impl StageReader {", "take_blocking"),
+            ("impl StageReader {", "stopped"),
+            ("impl StageReader {", "set_output_cap"),
+            ("impl StageReader {", "waiting"),
+            ("impl StageReader {", "hold"),
+            ("impl StageReader {", "pace"),
+            ("impl StageReader {", "due"),
+            ("impl Shared {", "command"),
+            ("impl Shared {", "facts"),
+            ("impl<T> LatestSlot<T> {", "take_blocking"),
+            ("impl<T> LatestSlot<T> {", "withhold"),
+            ("impl<T> LatestSlot<T> {", "is_closed"),
+        ];
+        for (anchor, name) in bodies {
+            let body = body_of(&src, anchor, name);
+            assert!(!body.contains(".lock()"), "a bare lock in `{name}`");
+            assert!(!body.contains(".await"), "an await in `{name}`");
+            for (i, _) in body.match_indices("lock(&") {
+                let rest = &body[i + "lock(&".len()..];
+                let field = rest.split(')').next().unwrap().rsplit('.').next().unwrap();
+                assert!(
+                    allowed.contains(&field),
+                    "`{name}` takes `{field}`, which is not one of D28's named locks"
+                );
+            }
+        }
+    }
+}
