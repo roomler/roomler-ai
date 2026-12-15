@@ -211,7 +211,7 @@ const PHASES = {
     external: ["D27's two claims and its corrected reads, which this harness does not compute", "the week's compare of freezes, IDRs and L4 by switch (FR-135 §14's R7 row)"],
   },
   R8: {
-    title: 'R8, EncodeStage, one loop (not built)',
+    title: 'R8, EncodeStage, one loop (part 1 built off: the FFmpeg loop)',
     switch: 'encode_stage',
     arm: { paths: true },
     lines: [HB_FFMPEG, HB_VP9],

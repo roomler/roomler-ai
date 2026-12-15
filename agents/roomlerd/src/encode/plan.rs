@@ -315,6 +315,24 @@ impl StageFields {
 }
 
 impl Plan {
+    /// FR-135 R8 — what a [`PlanCell`] holds before the controller's first
+    /// plan. The session's switch publishes the controller's own before the
+    /// stage's thread starts (`peer::encode_stage::ShellState::prime`), so no
+    /// stage acts on it: its budgets shut nothing, it names no geometry and no
+    /// rate, and its epoch is the one no produced plan carries.
+    pub(crate) const fn placeholder() -> Self {
+        Plan {
+            bitrate_bps: 0,
+            dims: (0, 0),
+            fps: 0,
+            queue_budget_bytes: usize::MAX,
+            queue_hard_budget_bytes: usize::MAX,
+            queue_lag_bound_ms: 0,
+            stage: StageFields::neutral(),
+            epoch: 0,
+        }
+    }
+
     /// Every field but the epoch.
     fn same_fields(&self, other: &Plan) -> bool {
         self.bitrate_bps == other.bitrate_bps

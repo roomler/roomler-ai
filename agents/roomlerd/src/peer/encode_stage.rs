@@ -29,9 +29,9 @@
 //! so a pair reads both arms with the same fields.
 
 // The switch in `media_pump_ffmpeg_dc` (FFmpeg) and part 2's VP9 session are
-// the callers; a build with only one of them leaves part of it unused (the
-// module is not built with neither, `peer.rs`).
-#![allow(dead_code)]
+// the callers; a build without FFmpeg's has none yet (the module is not built
+// with neither, `peer.rs`).
+#![cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -407,6 +407,15 @@ impl ShellState {
                 since: &mut self.win_send_wait,
             },
         )
+    }
+
+    /// The controller's first plan, published before the stage's thread
+    /// starts: the stage's first pass reads it, never the cell's
+    /// [`Plan::placeholder`](crate::encode::plan::Plan::placeholder), whose
+    /// budgets shut nothing, so a pass under it could take a frame the
+    /// controller's gate holds.
+    pub(crate) fn prime(&mut self, hooks: &impl ShellHooks) {
+        self.publish(hooks);
     }
 
     /// Produce the plan, and publish it when its epoch moved.
@@ -1087,6 +1096,47 @@ impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
+}
+
+/// The followers' fan-out task (`media_share::FanOutSink`), aborted when the
+/// session's media ends however it ends: a session's teardown aborts the
+/// caller's task mid-`run`, and the pipeline's drop (which detaches the
+/// followers so they re-dispatch) must not wait for the stage's thread to let
+/// go of its end of the queue.
+pub(crate) struct FanOutTask(pub tokio::task::JoinHandle<()>);
+
+impl Drop for FanOutTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// What the old pump did as it ended on a stopped capture, for the caller to
+/// run once [`run`] has returned and the stage's thread is told to stop. Every
+/// other end, `run` has already said in full (its line, `rc:media-plan`).
+///
+/// - FR-93 P6c — the person at the screen stopped the share: the session ends
+///   as their Disconnect does, the followers' first, and the capture is never
+///   reopened. Never returns: the session's teardown aborts the caller.
+/// - FR-135 R4b (§6.9) — the capture stage's `Stopped`: the viewers are told
+///   why (FR-80), every follower too, and the plan says so.
+pub(crate) async fn after_exit(
+    why: &ExitWhy,
+    session_id: ObjectId,
+    control_dc: &Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+    pipeline: &crate::media_share::Pipeline,
+    rc_sessions: &crate::rc_sessions::RcSessionRegistry,
+) {
+    let ExitWhy::CaptureStopped(e) = why else {
+        return;
+    };
+    if crate::capture::stopped_at_screen(e) {
+        match super::end_stopped_at_screen(session_id, rc_sessions, Some(pipeline)).await {}
+    }
+    let reason = crate::capture::stage::stopped_reason(e);
+    super::spawn_capture_unavailable_notice(session_id, Arc::clone(control_dc), reason.clone());
+    pipeline.tell_unavailable(&reason);
+    crate::media_plan::capture_stopped(session_id, &reason);
 }
 
 /// The shell's task: events in the stage's order, the tick, and the plan after
