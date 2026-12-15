@@ -286,6 +286,11 @@ struct Vp9Hooks {
     /// Totals, as the old pump's heartbeat carried them.
     shed_total: u64,
     dc_unopen_drops: u64,
+    /// The session's captured and empty takes, summed over the stage's
+    /// windows: the old line's counters are totals, which the pair's readers
+    /// difference from line to line (`scripts/rc-pair.cjs`).
+    frames_captured: u64,
+    frames_empty: u64,
     seen: Seen,
 }
 
@@ -478,6 +483,13 @@ impl ShellHooks for Vp9Hooks {
         } else {
             u32::MAX
         };
+        // The old line's name and its counters as totals, with part 1's
+        // `encode_stage = true`, so a pair reads both arms alike and takes the
+        // arm from this field (`scripts/rc-pair.cjs`); the keepalive frames
+        // are the window's, as on part 1's line.
+        self.frames_captured += w.frames_captured;
+        self.frames_empty += w.frames_empty;
+        let frames_encoded = st.frames_encoded;
         let now = Instant::now();
         let g = &mut st.controller.governor;
         info!(
@@ -486,9 +498,9 @@ impl ShellHooks for Vp9Hooks {
             target_fps = self.target_fps,
             cpu_used = t.cpu_used.load(Relaxed),
             max_q = t.max_q.load(Relaxed),
-            frames_captured = w.frames_captured,
-            frames_encoded = w.frames_encoded,
-            frames_empty = w.frames_empty,
+            frames_captured = self.frames_captured,
+            frames_encoded,
+            frames_empty = self.frames_empty,
             frames_keepalive = w.frames_keepalive,
             frames_sent,
             bytes_written,
@@ -523,7 +535,8 @@ impl ShellHooks for Vp9Hooks {
             open_ms_max = w.open_us_max as f64 / 1000.0,
             events_lost = w.events_lost,
             capture_wait = self.pace_capture,
-            "FR-135 R8: VP9-444 heartbeat (encode stage, 2s window)"
+            encode_stage = true,
+            "VP9-444 DC pump heartbeat (encode stage, 2s window)"
         );
         let pending = st.keyframe_requested.load(Relaxed);
         st.delivery.note_plan(crate::media_probe::session::Plan::of(
@@ -672,6 +685,8 @@ pub(super) async fn run(s: Session) {
         win_qp: (0, 0, 0),
         shed_total: 0,
         dc_unopen_drops: 0,
+        frames_captured: 0,
+        frames_empty: 0,
         seen: Seen::default(),
     };
     // A placeholder the first plan replaces before the stage starts (`prime`).

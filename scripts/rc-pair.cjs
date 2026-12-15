@@ -1007,6 +1007,10 @@ function selfTest() {
     ok(paths.includes(`"${PATHS_LINE}"`), 'media_paths.rs still logs the per-session paths line');
     const stageHb = src('agents/roomlerd/src/peer/encode_stage_ffmpeg.rs');
     ok(stageHb.includes('encode_stage = true,') && stageHb.includes(`"${HB_FFMPEG} (≈2s window)"`) && !peer.includes('encode_stage = true,'), "R8's arm: only the encode stage's heartbeat carries `encode_stage`, the old loop's none");
+    // R8 part 2 (#5004): the VP9-444 loop on the stage logs the old VP9 line's name and its counters as totals, with
+    // `encode_stage = true`, so the pair reads VP9's arms as it reads FFmpeg's.
+    const vp9Hb = src('agents/roomlerd/src/peer/vp9_stage.rs');
+    ok(vp9Hb.includes('encode_stage = true,') && vp9Hb.includes(`"${HB_VP9} (encode stage, 2s window)"`) && vp9Hb.includes('frames_captured = self.frames_captured,') && peer.includes(`"${HB_VP9} (≈1s window)"`), "R8 part 2's arm: the VP9-444 stage's heartbeat is the old line's, with `encode_stage` and the counters as totals");
     for (const k of ['legacy = ?names(&self.legacy)', 'canary = ?names(&self.canary)', 'refused = ?self.refused_wire()', 'implied = ?names(&self.implied)'])
       ok(paths.includes(k), `the paths line still carries \`${k}\``);
     for (const p of Object.values(PHASES)) {
