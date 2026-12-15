@@ -1464,6 +1464,12 @@ mod tests {
     /// `zero_copy_shared::route`, whose `PanelGpu` arm is reached only with
     /// `gpu_frames`. Red: that arm without `gpu_frames`, or `try_gpu_frame`
     /// off it.
+    ///
+    /// The R5 follow-up (#4987, the review's P2-m1): the cross branch is
+    /// reached only through the same `route`, whose `Cross` arm comes after a
+    /// shared claim, so a session `zero_copy_shared` holds never crosses even
+    /// if R17 claimed it too. Red: the cross branch back on `self.claimed`, a
+    /// second crossing, or the `Cross` arm before the `Shared` one.
     #[test]
     fn a_wait_keeps_the_frames_off_the_gpu() {
         let source = include_str!("dxgi_direct.rs").replace("\r\n", "\n");
@@ -1476,6 +1482,10 @@ mod tests {
             "} else if route == Route::PanelGpu\n            && let Some(f) = self.try_gpu_frame(&src)",
             // That `if` is the only way to a GPU frame.
             ".try_gpu_frame(",
+            "if route == Route::Cross\n            && let Some(cross) = self.cross.clone()",
+            // And that one the only way across.
+            "Route::Cross",
+            ".borrow_mut().cross(",
         ] {
             assert_eq!(code.matches(link).count(), 1, "in dxgi_direct.rs: {link}");
         }
@@ -1485,6 +1495,8 @@ mod tests {
             "const fn route(shared_claimed: bool, cross_claimed: bool, gpu_frames: bool)",
             "} else if gpu_frames {\n        Route::PanelGpu",
             "Route::PanelGpu",
+            "if shared_claimed {\n        Route::Shared\n    } else if cross_claimed {\n        Route::Cross",
+            "Route::Cross",
         ] {
             assert_eq!(
                 code.matches(link).count(),
