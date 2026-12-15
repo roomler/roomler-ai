@@ -436,7 +436,8 @@ pub(crate) struct SessionController {
     pub last_ceiling_bps: u32,
     pub cq_bias: i32,
     /// #5003 A7 — the stage's encoder count, mirrored from `Built` and
-    /// `Adopted`: the plan names it, and the stage applies a plan's rate,
+    /// `Adopted` (and, as #5008 M2's defence, raised to each `Encoded`'s
+    /// count): the plan names it, and the stage applies a plan's rate,
     /// dims and frame-rate moves only for the encoder it was produced for.
     pub encoder_seq: u64,
     /// Counters the heartbeat and `note_window_sender` read.
@@ -640,6 +641,10 @@ impl SessionController {
         let mut out = Stepped::default();
         self.note_stalls(ev.stalls_total);
         self.live = Some(ev.facts);
+        // #5008 review M2's defence: the encoder that coded this frame is the
+        // live one. The stage never drops its `Built` or `Adopted` (they go
+        // ahead of this frame), so this only holds if that ever breaks.
+        self.encoder_seq = self.encoder_seq.max(ev.encoder_seq);
         if ev.key {
             self.grace.on_key(ev.at_gate);
         }

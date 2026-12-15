@@ -47,9 +47,13 @@
 //! congestion episode (FR-70 M3 acceptance 2). The sink's own `Full` is the
 //! other hold, and it IS a park (R7's I7).
 //!
-//! ⚠️ The event channel is bounded and the stage only `try_send`s: a lost
-//! `Encoded` or `GateSkip` is a lost AIMD sample, so an overflow is counted as
-//! a stage fault and reported when room returns, never dropped silently.
+//! ⚠️ The event channel is bounded and the stage only `try_send`s. A SAMPLE
+//! that does not fit (`Encoded`, `GateSkip`, …) is a lost AIMD sample: counted
+//! as a stage fault and reported when room returns, never dropped silently. A
+//! TRANSITION (`OpenAsked`, `Built`, `Adopted`, a fault that moves the
+//! controller's state) is never dropped: the stage holds it, in order, ahead
+//! of anything newer, and ends as a fault past [`MUST_DEPTH`] held (#5008
+//! review M2, [`StageEvent::must_deliver`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,7 +65,7 @@ use super::kf_policy::{KeyframeGate, RebuildVerdict};
 use super::plan::{FrameFacts, FrameStep, Plan, PlanCell, StaleBudget};
 use super::resample::Resampler;
 use super::stall::{PassWatch, PhaseAccum};
-use super::thread::EncoderOps;
+use super::thread::{EncoderCaps, EncoderOps};
 use super::{EncodeErrorAction, EncodeErrorLadder, EncodedPacket};
 use crate::capture::stage::Motion;
 use crate::capture::{Frame, PixelFormat};
@@ -85,6 +89,15 @@ pub(crate) const FPS_SWAP_RETRY: Duration = Duration::from_secs(10);
 /// The event channel's bound: two seconds of the fastest pass, a 2 ms gate pass
 /// and a 144 fps frame each sending one (design §9 risk 3).
 pub(crate) const EVENT_DEPTH: usize = 2048;
+/// #5008 review M2 — the transitions the stage holds while the channel is
+/// full ([`StageEvent::must_deliver`]). Past it the controller is that many
+/// state changes behind a full channel, and the stage ends as a fault
+/// ([`MUST_OVERFLOW`]) rather than drop one.
+pub(crate) const MUST_DEPTH: usize = 256;
+/// The exit's reason when the backlog passed [`MUST_DEPTH`]: it reaches the
+/// viewer as `media_plan::encoder_fault`.
+pub(crate) const MUST_OVERFLOW: &str =
+    "the controller fell 256 transitions behind a full event channel (FR-135 R8, #5008 M2)";
 
 // ─── The backend seam (#5003 §2) ────────────────────────────────────────────
 
@@ -233,6 +246,13 @@ pub(crate) trait Rebuilds: EncoderOps {
 /// rate it was built for (the trait has neither).
 pub(crate) struct Ops<E: EncoderOps> {
     encoder: E,
+    /// The encoder's caps, read once at the open as M1's thread handle reads
+    /// them (`EncoderHandle`; stable for the encoder's life, since an
+    /// adoption keeps the backend or is refused). #5008 review M3: FFmpeg's
+    /// `caps()` reads `reconfig_forces_idr`, which reads the environment
+    /// (`encode::nvenc_assume_reconfig_idr`), and the environment's read takes
+    /// the process's lock: read per pass, that was a lock on the pass (D28).
+    caps: EncoderCaps,
     dims: (u32, u32),
     fps: u32,
     /// The rate stats at the last window (the old pump's `stage_base`).
@@ -242,6 +262,7 @@ pub(crate) struct Ops<E: EncoderOps> {
 impl<E: Rebuilds> Ops<E> {
     pub(crate) fn new(encoder: E, dims: (u32, u32), fps: u32) -> Self {
         Ops {
+            caps: encoder.caps(),
             encoder,
             dims,
             fps,
@@ -263,7 +284,7 @@ impl<E: Rebuilds> StageBackend for Ops<E> {
     }
 
     fn apply_rate(&mut self, bps: u32) -> RateApplied {
-        if self.encoder.caps().supports_dynamic_bitrate {
+        if self.caps.supports_dynamic_bitrate {
             self.encoder.set_bitrate(bps);
             RateApplied::InPlace
         } else {
@@ -298,7 +319,7 @@ impl<E: Rebuilds> StageBackend for Ops<E> {
     }
 
     fn facts(&self) -> BackendFacts {
-        let caps = self.encoder.caps();
+        let caps = self.caps;
         BackendFacts {
             name: caps.name,
             hw: E::HARDWARE,
@@ -473,6 +494,35 @@ pub(crate) enum StageEvent {
     /// on each real capture, which takes the screen's lock and can write a
     /// line (D28); the shell notes the sample (`session_idle::note_sample`).
     Screen(crate::session_idle::Sample),
+}
+
+impl StageEvent {
+    /// #5008 review M2 — a TRANSITION carries state no later event rebuilds,
+    /// so it is never dropped: a lost `OpenAsked` never opens (the stage asks
+    /// once per dims), a lost `Built` or `Adopted` leaves the plan naming an
+    /// encoder that is gone (#5003 A7 refuses every later rate and dims move),
+    /// and a lost replacement fault leaves the controller's swap pending or
+    /// FR-119's grant where it was. While the channel is full the stage holds
+    /// them, in order, ahead of anything newer ([`MUST_DEPTH`]).
+    ///
+    /// A SAMPLE is superseded by the next one (`Encoded`, `GateSkip`,
+    /// `Dropped`, `Window`, `Screen`, `Stall`, `Note`): one that does not fit is
+    /// counted and reported as `Fault{EventsLost}`, a bounded and stated cost.
+    /// `Exited` is neither: `run` blocks on it.
+    pub(crate) fn must_deliver(&self) -> bool {
+        match self {
+            StageEvent::OpenAsked(_) | StageEvent::Built(_) | StageEvent::Adopted { .. } => true,
+            StageEvent::Fault { what, .. } => !matches!(what, StageFault::EventsLost { .. }),
+            StageEvent::Encoded(_)
+            | StageEvent::GateSkip(_)
+            | StageEvent::Dropped { .. }
+            | StageEvent::Note { .. }
+            | StageEvent::Stall(_)
+            | StageEvent::Exited { .. }
+            | StageEvent::Window(_)
+            | StageEvent::Screen(_) => false,
+        }
+    }
 }
 
 // #5003's record, posted before the build: a field the FFmpeg shell does not
@@ -773,6 +823,9 @@ impl<R> Pending<R> {
 /// The encode stage. [`EncodeStage::run`] is its thread's body.
 pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
     p: Parts<O, S, F, L>,
+    /// The plan the last pass read: what `PlanCell::load_or` keeps when a
+    /// publish is under way (#5008 review m3).
+    plan: Plan,
     encoder: Option<O::Backend>,
     encoder_dims: Option<(u32, u32)>,
     encoder_fps: u32,
@@ -814,6 +867,11 @@ pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
     window_at: Instant,
     events_lost: u64,
     lost_unreported: u64,
+    /// #5008 review M2 — the transitions a full channel did not take, oldest
+    /// first; allocated once at [`MUST_DEPTH`], so a hold never allocates.
+    must: std::collections::VecDeque<StageEvent>,
+    /// The backlog passed [`MUST_DEPTH`]: `run` ends the stage as a fault.
+    must_overflow: bool,
     /// FR-101 P4b-2 — when the idle limit's screen leg takes its next sample
     /// ([`EncodeStage::offer_screen`]).
     screen_due: Option<Instant>,
@@ -843,8 +901,10 @@ where
     pub(crate) fn new(p: Parts<O, S, F, L>) -> Self {
         let watch = PassWatch::new(p.stall_watch.0, p.stall_watch.1);
         let now = Instant::now();
+        let plan = p.cell.load();
         EncodeStage {
             p,
+            plan,
             encoder: None,
             encoder_dims: None,
             encoder_fps: 0,
@@ -877,6 +937,8 @@ where
             window_at: now,
             events_lost: 0,
             lost_unreported: 0,
+            must: std::collections::VecDeque::with_capacity(MUST_DEPTH),
+            must_overflow: false,
             screen_due: None,
         }
     }
@@ -906,13 +968,22 @@ where
             if self.p.stop.load(Ordering::Acquire) {
                 break ExitWhy::Stopped;
             }
+            if self.must_overflow {
+                break ExitWhy::EncoderFault(MUST_OVERFLOW.to_string());
+            }
             match self.pass() {
                 Pass::Next => {}
                 Pass::Exit(why) => break why,
             }
         };
         tracing::info!(session = %self.p.session, ?why, "FR-135 R8: the encode stage ended");
-        // The last word is not try_send's to lose: the controller waits on it.
+        // The held transitions, then the last word, are not try_send's to
+        // lose: the controller waits on them, in order (#5008 M2).
+        for held in self.must.drain(..) {
+            if self.p.events.blocking_send(held).is_err() {
+                return;
+            }
+        }
         let _ = self.p.events.blocking_send(StageEvent::Exited { why });
     }
 
@@ -934,8 +1005,33 @@ where
         }
     }
 
+    /// Send one event; false when the controller is gone. A transition the
+    /// channel has no room for is held, and goes ahead of anything newer; a
+    /// sample is counted lost (#5008 M2, [`StageEvent::must_deliver`]).
     fn emit(&mut self, event: StageEvent) -> bool {
         use tokio::sync::mpsc::error::TrySendError;
+        while let Some(held) = self.must.pop_front() {
+            match self.p.events.try_send(held) {
+                Ok(()) => {}
+                Err(TrySendError::Full(held)) => {
+                    self.must.push_front(held);
+                    break;
+                }
+                Err(TrySendError::Closed(_)) => return false,
+            }
+        }
+        let must = event.must_deliver();
+        if !self.must.is_empty() {
+            // Still behind: a sample would overtake the held transitions (an
+            // `Encoded` ahead of its encoder's `Built`), so it is lost here.
+            if must {
+                self.hold(event);
+            } else {
+                self.events_lost += 1;
+                self.lost_unreported += 1;
+            }
+            return true;
+        }
         if self.lost_unreported > 0 {
             let lost = StageEvent::Fault {
                 at: Instant::now(),
@@ -949,6 +1045,10 @@ where
         }
         match self.p.events.try_send(event) {
             Ok(()) => true,
+            Err(TrySendError::Full(event)) if must => {
+                self.hold(event);
+                true
+            }
             Err(TrySendError::Full(_)) => {
                 // Counted, and reported as `Fault{EventsLost}` once room
                 // returns: the controller warns then (no log line here, D28).
@@ -957,6 +1057,18 @@ where
                 true
             }
             Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Hold a transition for the next `emit`. Past [`MUST_DEPTH`] it is not
+    /// held: the stage ends as a fault at the top of the next pass, so a
+    /// controller that far behind ends the session's media with a reason
+    /// (`media_plan::encoder_fault`) instead of running it on a wrong state.
+    fn hold(&mut self, event: StageEvent) {
+        if self.must.len() < MUST_DEPTH {
+            self.must.push_back(event);
+        } else {
+            self.must_overflow = true;
         }
     }
 
@@ -1028,8 +1140,10 @@ where
             self.drop_encoder();
         }
 
-        // 1. The plan, and the replacements that finished.
-        let plan = self.p.cell.load();
+        // 1. The plan, and the replacements that finished. Bounded: a publish
+        // under way leaves this pass on the last plan (#5008 m3).
+        let plan = self.p.cell.load_or(&self.plan);
+        self.plan = plan;
         if plan.stage.reopen_epoch > self.seen_reopen_epoch {
             self.seen_reopen_epoch = plan.stage.reopen_epoch;
             if self.encoder.is_some() {
@@ -2126,10 +2240,15 @@ mod tests {
 
     impl Rig {
         fn new(dynamic: bool) -> Rig {
+            Rig::with_depth(dynamic, EVENT_DEPTH)
+        }
+
+        /// A rig whose event channel holds `depth` events (#5008 M2's cells).
+        fn with_depth(dynamic: bool, depth: usize) -> Rig {
             let log = SharedLog::default();
             let plan = plan0();
             let cell = Arc::new(PlanCell::new(plan));
-            let (events, rx) = tokio::sync::mpsc::channel(EVENT_DEPTH);
+            let (events, rx) = tokio::sync::mpsc::channel(depth);
             let sink = FakeSink::default();
             sink.capacity.store(8, Ordering::Relaxed);
             let source = FakeSource::default();
@@ -2573,6 +2692,180 @@ mod tests {
         );
     }
 
+    fn a_skip() -> StageEvent {
+        StageEvent::GateSkip(GateSkip {
+            at: Instant::now(),
+            full: true,
+            bytes: false,
+            follower: false,
+            hold: false,
+            capacity: 0,
+            inflight: 0,
+            measured_wait_ms: 0.0,
+            plan_epoch: 0,
+            stalled: false,
+            stalls_total: 0,
+        })
+    }
+
+    /// #5008 review M2 — a transition is never lost to a full channel. The
+    /// session's first `OpenAsked` and its `Built` each meet a full channel:
+    /// each is held, goes ahead of everything newer once the controller
+    /// drains, and the session opens and its rate moves (#5003 A7 accepts the
+    /// plan that names the encoder). The samples meanwhile are counted lost.
+    #[test]
+    fn a_full_channel_holds_the_transitions_and_the_session_opens_and_moves() {
+        const DEPTH: usize = 4;
+        let mut r = Rig::with_depth(true, DEPTH);
+        for _ in 0..DEPTH {
+            r.stage.emit(a_skip());
+        }
+        // The ask meets a full channel: held, not lost.
+        r.pass();
+        assert_eq!(r.stage.must.len(), 1);
+        assert_eq!(r.stage.events_lost, 0);
+        // Unanswered, the next pass drops its frame: a sample behind the held
+        // ask, so it is lost rather than overtake it.
+        r.pass();
+        assert_eq!((r.stage.must.len(), r.stage.events_lost), (1, 1));
+        assert_eq!(r.events().len(), DEPTH, "the controller drains the skips");
+
+        // Room: the held ask goes first, then the loss report, then the pass.
+        r.pass();
+        let ev = r.events();
+        let Some(StageEvent::OpenAsked(ask)) = ev.first() else {
+            panic!("the held ask goes first: {ev:?}");
+        };
+        assert_eq!((ask.ask, ask.dims), (1, FHD));
+        assert!(
+            matches!(
+                ev.get(1),
+                Some(StageEvent::Fault {
+                    what: StageFault::EventsLost { count: 1 },
+                    ..
+                })
+            ),
+            "{ev:?}"
+        );
+        assert!(r.stage.must.is_empty());
+
+        // The answer; the `Built` meets a full channel too, and the frame it
+        // coded is a sample behind it.
+        let (n, dims) = (ask.ask, ask.dims);
+        r.publish(|p| {
+            p.stage.open_ask = n;
+            p.stage.open_for = dims;
+            p.stage.open_bps = 2_000_000;
+        });
+        for _ in 0..DEPTH {
+            r.stage.emit(a_skip());
+        }
+        r.pass();
+        assert_eq!(r.log.lock().unwrap().opens.len(), 1, "it opened");
+        assert!(matches!(r.stage.must.front(), Some(StageEvent::Built(_))));
+        assert_eq!(r.stage.events_lost, 2, "the encoded frame, counted");
+        assert_eq!(r.events().len(), DEPTH);
+
+        // Drained: the `Built` arrives before any later frame's `Encoded`.
+        r.pass();
+        let ev = r.events();
+        let built = ev
+            .iter()
+            .position(|e| matches!(e, StageEvent::Built(_)))
+            .expect("the held Built arrives");
+        let first_encoded = ev
+            .iter()
+            .position(|e| matches!(e, StageEvent::Encoded(_)))
+            .expect("the next frame is coded");
+        assert!(built < first_encoded, "{ev:?}");
+        let StageEvent::Built(b) = &ev[built] else {
+            unreachable!()
+        };
+        assert_eq!(b.encoder_seq, 1);
+
+        // The controller's plan names the encoder the `Built` reported: its
+        // rate applies (#5003 A7).
+        r.publish(|p| {
+            p.stage.encoder_seq = 1;
+            p.bitrate_bps = 3_000_000;
+        });
+        r.pass();
+        assert_eq!(r.log.lock().unwrap().applies, vec![3_000_000]);
+    }
+
+    /// #5008 review M2 — past `MUST_DEPTH` held transitions the stage ends as
+    /// a fault with its reason, after handing every held one over in order:
+    /// never a dropped transition and a session run on a wrong state.
+    #[test]
+    fn a_backlog_past_its_depth_ends_the_stage_with_a_reason_after_the_held_ones() {
+        const DEPTH: usize = 2;
+        let mut r = Rig::with_depth(true, DEPTH);
+        for _ in 0..DEPTH {
+            r.stage.emit(a_skip());
+        }
+        for i in 0..=MUST_DEPTH {
+            r.stage.emit(StageEvent::Fault {
+                at: Instant::now(),
+                what: StageFault::Replacement {
+                    error: i.to_string(),
+                    kind: Replaced::Dims,
+                },
+            });
+        }
+        assert_eq!(r.stage.must.len(), MUST_DEPTH);
+        assert!(r.stage.must_overflow);
+
+        let Rig { stage, mut rx, .. } = r;
+        let runner = std::thread::spawn(move || stage.run());
+        let mut seen = Vec::new();
+        while let Some(e) = rx.blocking_recv() {
+            seen.push(e);
+        }
+        runner.join().unwrap();
+        assert_eq!(seen.len(), DEPTH + MUST_DEPTH + 1, "nothing else was sent");
+        for (i, e) in seen[DEPTH..DEPTH + MUST_DEPTH].iter().enumerate() {
+            let StageEvent::Fault {
+                what: StageFault::Replacement { error, .. },
+                ..
+            } = e
+            else {
+                panic!("held faults, in order: {e:?}");
+            };
+            assert_eq!(error, &i.to_string());
+        }
+        let Some(StageEvent::Exited {
+            why: ExitWhy::EncoderFault(why),
+        }) = seen.last()
+        else {
+            panic!("{:?}", seen.last());
+        };
+        assert_eq!(why, MUST_OVERFLOW);
+    }
+
+    /// The split the backlog keeps: what a later event cannot rebuild is a
+    /// transition; what the next one supersedes is a sample.
+    #[test]
+    fn transitions_must_deliver_and_samples_may_be_lost() {
+        let at = Instant::now();
+        let fault = |what| StageEvent::Fault { at, what };
+        assert!(
+            fault(StageFault::Refused {
+                kind: Replaced::Rate
+            })
+            .must_deliver()
+        );
+        assert!(fault(StageFault::ForceIgnored { pending_ms: 1 }).must_deliver());
+        assert!(!fault(StageFault::EventsLost { count: 1 }).must_deliver());
+        assert!(!a_skip().must_deliver());
+        assert!(
+            !StageEvent::Note {
+                at,
+                what: StageNote::BackstopEngaged
+            }
+            .must_deliver()
+        );
+    }
+
     // ─── The source test (design §8 row 1, FR-167 D28) ─────────────────────
 
     /// The body of `fn <name>(` found after `anchor`, comments stripped.
@@ -2630,6 +2923,7 @@ mod tests {
             "turn",
             "maybe_window",
             "emit",
+            "hold",
             "dropped",
             "dropped_taken",
             "damage_pm_of",
@@ -2650,6 +2944,11 @@ mod tests {
             "RwLock",
             ".await",
             "tracing::",
+            // #5008 review M3: the bare macros too.
+            "info!(",
+            "warn!(",
+            "debug!(",
+            "error!(",
             "blocking_send",
             "std::env",
             // FR-101 P4b-2: the screen's lock and its line are the shell's.
@@ -2851,6 +3150,7 @@ mod tests {
             "info!(",
             "warn!(",
             "debug!(",
+            "error!(",
             "note_frame(",
             "note_sample(",
             "blocking_send",
@@ -2865,5 +3165,163 @@ mod tests {
                 assert!(!body.contains(word), "`{word}` in {head:?}: D28");
             }
         }
+    }
+
+    /// The words no code on the stage's pass may hold (FR-167 D28): a lock,
+    /// an await, a log line of this crate's, the screen's lock, a blocking
+    /// send, an environment read (it takes the process's lock).
+    const D28_BANNED: [&str; 16] = [
+        ".lock()",
+        "lock(&",
+        "Mutex",
+        "RwLock",
+        ".await",
+        "tracing::",
+        "info!(",
+        "warn!(",
+        "debug!(",
+        "error!(",
+        "note_frame(",
+        "note_sample(",
+        "blocking_send",
+        "std::env",
+        // No paren: it bans `node_env_os` too, and it is not a call the
+        // FR-135 ratchet's `agent_env_reads` would count.
+        "node_env",
+        "caps()",
+    ];
+
+    /// Comments are not code: they are cut before the scan, as `body_of` cuts
+    /// them.
+    fn d28_clean(body: &str, what: &str) {
+        let body = body
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for word in D28_BANNED {
+            assert!(!body.contains(word), "`{word}` in {what}: FR-167 D28");
+        }
+    }
+
+    /// #5008 review M3 — the pass's callees, one level down, as the pass
+    /// reaches them: R7's sink and its port, the followers' fan-out (I6), the
+    /// plan's read, the key-frame gate, the FFmpeg opener's wrapper, the idle
+    /// limit's sample, and FR-70 M1's FFmpeg encoder under `Ops<E>`. Each
+    /// exception is named here and in `docs/rc-media-pipeline.md` § R8's D28
+    /// table; anything else these bodies gain fails.
+    #[test]
+    fn the_passs_callees_take_no_lock_and_write_no_line() {
+        let norm = |s: &str| s.replace("\r\n", "\n");
+        let stage = stage_src();
+        let sink = norm(include_str!("../media_sink.rs"));
+        let share = norm(include_str!("../media_share.rs"));
+        let inflight = norm(include_str!("../media_inflight.rs"));
+        let plan = norm(include_str!("plan.rs"));
+        let kf = norm(include_str!("kf_policy.rs"));
+        let opener = norm(include_str!("stage_ffmpeg.rs"));
+        let idle = norm(include_str!("../session_idle.rs"));
+        let handle = norm(include_str!("ffmpeg/handle.rs"));
+        let enc = norm(include_str!("ffmpeg/encoder.rs"));
+
+        let blocks = [
+            (&stage, "impl PacketSink for DcSinkPort {"),
+            (&sink, "impl SinkFacts {"),
+            (&inflight, "impl SendWaitSince {"),
+            (
+                &share,
+                "impl crate::encode::stage::Followers for FanOutSink {",
+            ),
+            (&kf, "impl KeyframeGate {"),
+            (&opener, "impl StageOpener for FfmpegOpener {"),
+            (&idle, "pub fn sample(frame: &Frame, at: Instant)"),
+            (&idle, "pub fn signatures(frame: &Frame)"),
+        ];
+        for (src, head) in blocks {
+            d28_clean(block(src, head), head);
+        }
+        let bodies = [
+            (&sink, "impl DcSink {", "state"),
+            (&sink, "impl DcSink {", "submit"),
+            (&sink, "impl DcSink {", "facts"),
+            (&plan, "impl PlanCell {", "load_or"),
+            (&plan, "impl PlanCell {", "try_load"),
+            (&plan, "impl PlanCell {", "decode"),
+        ];
+        for (src, anchor, name) in bodies {
+            d28_clean(&body_of(src, anchor, name), name);
+        }
+
+        // FR-70 M1's FFmpeg encoder, as `Ops<E>` drives it on the pass. Its
+        // `caps()` reads the environment (`reconfig_forces_idr`), so `Ops`
+        // reads it once, at the open (`Ops::new`), and never on the pass.
+        let ops = block(&stage, "impl<E: Rebuilds> StageBackend for Ops<E> {");
+        d28_clean(ops, "Ops<E>");
+        assert!(
+            squeeze(&body_of(&stage, "impl<E: Rebuilds> Ops<E> {", "new"))
+                .contains("caps:encoder.caps(),")
+        );
+        let delegates = block(&handle, "impl EncoderOps for FfmpegEncoder {");
+        for name in [
+            "encode_sync",
+            "set_bitrate",
+            "request_keyframe",
+            "adopt_rebuilt",
+            "rebuild_spec",
+            "rebuild_spec_at",
+            "current_maxrate_bps",
+            "rate_stats",
+            "is_fresh",
+        ] {
+            d28_clean(&body_of(delegates, "", name), name);
+        }
+        for name in [
+            "encode_sync",
+            "request_keyframe",
+            "adopt_rebuilt",
+            "rebuild_spec_at",
+            "current_maxrate_bps",
+            "rate_stats",
+            "is_fresh",
+            "take_frame",
+            "give_back",
+            "convert_into",
+            "stamp_frame",
+            "drain_packets",
+            "encode_through_gpu_input",
+            "encode_through_vt",
+        ] {
+            d28_clean(&body_of(&enc, "impl FfmpegEncoder {", name), name);
+        }
+        // `set_bitrate`: D28's named exception. Its two in-place arms each
+        // write one `tracing::debug!` per rate move, off at the default INFO
+        // filter; the encoder is the OFF arm's too, which keeps them. Its
+        // rebuild arm logs, and the stage never reaches it: `Ops` calls
+        // `set_bitrate` only for an in-place encoder, and a rebuild-bound one
+        // is exactly `RateReconfig::Rebuild`.
+        let set = body_of(&enc, "impl FfmpegEncoder {", "set_bitrate");
+        let (in_place, rebuild) = set
+            .split_once("RateReconfig::Rebuild =>")
+            .expect("set_bitrate's rebuild arm");
+        assert_eq!(in_place.matches("tracing::debug!(").count(), 2);
+        d28_clean(&in_place.replace("tracing::debug!(", ""), "set_bitrate");
+        assert!(rebuild.contains("self.reopen("), "the rebuild arm");
+        assert!(
+            squeeze(&body_of(
+                &enc,
+                "impl FfmpegEncoder {",
+                "supports_dynamic_bitrate"
+            ))
+            .contains("!matches!(self.rate_mode,RateReconfig::Rebuild)")
+        );
+        assert!(
+            squeeze(&body_of(ops, "", "apply_rate"))
+                .contains("ifself.caps.supports_dynamic_bitrate{self.encoder.set_bitrate(bps);")
+        );
+    }
+
+    /// A body with its whitespace gone, for a form that rustfmt may wrap.
+    fn squeeze(s: &str) -> String {
+        s.split_whitespace().collect()
     }
 }
