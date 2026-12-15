@@ -379,7 +379,7 @@ works, always measured, never assumed… chosen by a **server verdict over measu
    capability verb `relay-server` through `models::RpcCap` — variant → `wire()` arm → `ALL`
    entry. ⚠️ Equality matching only: `relay` is a prefix of `relay-server`, the
    `ssh`/`ssh-consent` trap. (`RpcCap::ALL` is `[RpcCap; 27]` at
-   `crates/remote_control/src/models.rs:1354`, `[RpcCap; 6]` when this was written, a
+   `crates/remote_control/src/models.rs:1369`, `[RpcCap; 6]` when this was written, a
    fixed-size array — the **compiler** forces the entry, not a test.)
 2. An admin approves the device — the offer is not the grant (§2, gate 3).
 3. The **server** mints the session and pushes it to both nodes plus the relay.
