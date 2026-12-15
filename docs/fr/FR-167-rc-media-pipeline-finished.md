@@ -705,6 +705,11 @@ The first reads are FR-135's owed ones, on agent 0.4.248 (§3.4). Their numbers 
 | Date | What | Result | Link |
 |---|---|---|---|
 | 2026-12-15 | R7's RED on agent 0.4.248: two relayed self-sessions on neo16, TURN over TCP (17 min) and over UDP (9 min), AV1 at 30 fps, a 60 Hz motion window | Red per frame: 26-47 % of the sender-side wait is outside `send_wait` and the age. The bar set before the run missed it, because the wait comes in episodes (D27) | [#4985](https://github.com/roomler/roomler-ai/issues/4985#issuecomment-7723235860) |
+| 2026-12-15 | R7's first field RED, on agent 0.4.248 with `dc_sink` off: a held session to CORPLAP-1, the corporate laptop, in the release's field reads after 0.4.248 published | One STALL line with `dominant=dc_lock` and `dc_lock_ms=614.288` at +79 s into the session; beside it a STALL line with `open_ms=912` and `dominant=open`. One pass waited 614 ms at the mutex, outside its own `send_wait` and age | [#4985](https://github.com/roomler/roomler-ai/issues/4985), [D27](#d27-r7s-pair-reads-r7s-two-claims-and-what-the-user-sees) |
+| 2026-12-15 | R7's second field RED, on agent 0.4.248 with `dc_sink` off: CORPLAP-1 again, in the field reads after the server's promote | One STALL line with `dominant=dc_lock` and `dc_lock_ms=224` at +124 s into the session | [#4985](https://github.com/roomler/roomler-ai/issues/4985), [D27](#d27-r7s-pair-reads-r7s-two-claims-and-what-the-user-sees) |
+
+- **The two field REDs show D27's episode on a host outside the lab.** neo16's self-sessions are not the only place a pass waits hundreds of ms at the mutex: a held session to a corporate laptop does it too.
+- **They are single STALL lines, not an arm's totals.** So they set no figure for D27's two claims, and D27's bar stands as written. They are recorded here, with their build and switch state, before any GREEN read exists. D27's pair is read after 0.4.249 publishes, on a Windows lab host.
 
 ## 9. Results: the measured gain
 
