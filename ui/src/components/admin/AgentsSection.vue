@@ -2613,6 +2613,15 @@ function remoteConfigChip(
         text: 'restart needed',
         tooltip: 'Config saved on the device but not yet in effect.',
       }
+    // FR-167 D23 — the crash guard holds a canary entry: someone decides
+    // whether it comes back, so the row says so.
+    case 'held':
+      return {
+        color: 'warning',
+        icon: 'mdi-shield-alert-outline',
+        text: 'canary held',
+        tooltip: `The device's crash guard holds ${(a.remote_config?.report?.held ?? []).join(', ') || 'a canary entry'}: its sessions run that media path's old code until the list stops naming it.`,
+      }
     case 'refused':
       return {
         color: 'warning',

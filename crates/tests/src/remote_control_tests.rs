@@ -604,12 +604,21 @@ async fn a_removed_device_is_a_404_on_every_per_device_route() {
         revision: 99,
         ..Default::default()
     };
-    assert!(
-        !fleet
+    // The revision the tombstone holds, so the tombstone alone refuses it.
+    let read = fleet
+        .agents
+        .find_any_in_tenant(tid, aid)
+        .await
+        .unwrap()
+        .desired_config
+        .revision;
+    assert_eq!(
+        fleet
             .agents
-            .set_desired_config(tid, aid, &late_config)
+            .set_desired_config(tid, aid, read, &late_config)
             .await
             .unwrap(),
+        roomler_ai_services::dao::agent::DesiredConfigWrite::Gone,
         "a desired config must not land on a tombstone"
     );
     // The removal time is written once: a repeat tombstoning is a no-op.

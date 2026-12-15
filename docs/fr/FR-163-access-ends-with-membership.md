@@ -120,7 +120,7 @@ flowchart LR
   `crates/modules/fleet/src/access.rs:184`; the answer, `wire_recheck`, `crates/modules/remote/src/access.rs:190`).
   A pod asked answers at once and queues its pass the same way, one per org, person and cause, and that pass decides
   its own sessions alone. The org's devices are read by id alone, with a projection
-  (`AgentDao::live_ids_for_tenant`, `crates/services/src/dao/agent.rs:474`). A pod that does not answer is logged
+  (`AgentDao::live_ids_for_tenant`, `crates/services/src/dao/agent.rs:486`). A pod that does not answer is logged
   with `alert = rc_access_unreached`.
 - **The re-check.** Every `rc.access_recheck_secs` (D2: 60 s) each pod decides every session its hub holds again,
   from the database (`spawn_recheck`, `access.rs:224`), so a session ends even when the message about a change never
@@ -132,7 +132,7 @@ flowchart LR
   end written fenced at the number the hub holds.
 - **The triggers.** `org_roles_changed` fires at every write of who holds which role, at a change of a role's
   permissions (`crates/api/src/routes/role.rs:229`), and at a change of a device's owner or allow-list
-  (`crates/modules/fleet/src/agent.rs:2134`, `:2184`): right after that write is tried, whatever the edit answers
+  (`crates/modules/fleet/src/agent.rs:2174`, `:2224`): right after that write is tried, whatever the edit answers
   after it, a later field's refusal or the write's own error included. A removal also re-fans the org's overlay
   (`crates/modules/network/src/membership.rs:107`).
 - **The lines.** Every refusal and every end writes one INFO line, `rc access refused` or `rc access ended`, with
@@ -204,7 +204,7 @@ flowchart LR
 
 | What | Where the server finds it | How it ends | On the device |
 |---|---|---|---|
-| An exec call in flight | its waiter, on the pod that holds the device's socket (`ExecWaiter`, `crates/modules/fleet/src/hub.rs:4040`), which gains the org and the person | the waiter is answered at once with `no_permission` or `caller_not_allowed`, existing reasons, so every pod reads the audit row; `rc:rpc.cancel` (`hub.rs:3519`) ends the process; a command routed to the SYSTEM service has its pending row withdrawn | `rc:rpc.cancel` (`agents/roomlerd/src/signaling.rs:7367`) ends the request at any point before its result: a question that waits on the person at the device is withdrawn, and nothing runs after it |
+| An exec call in flight | its waiter, on the pod that holds the device's socket (`ExecWaiter`, `crates/modules/fleet/src/hub.rs:4040`), which gains the org and the person | the waiter is answered at once with `no_permission` or `caller_not_allowed`, existing reasons, so every pod reads the audit row; `rc:rpc.cancel` (`hub.rs:3519`) ends the process; a command routed to the SYSTEM service has its pending row withdrawn | `rc:rpc.cancel` (`agents/roomlerd/src/signaling.rs:7474`) ends the request at any point before its result: a question that waits on the person at the device is withdrawn, and nothing runs after it |
 | An SSH session | the granted `ssh_audit` rows (`crates/modules/network/src/routes/agent_ssh.rs:354`) of the devices on this pod that advertise `ssh-revoke`, whose session can be live (`window_floor`, `in_window`, `crates/modules/network/src/access.rs:99`, `:108`) and that were written before the pass began (`granted_on`, `crates/services/src/dao/ssh_audit.rs:199`), read by `granted_pairs` and `granted_rows` (`:100`, `:153`) through the `{agent_id, at}` and `{tenant_id, user_id, at}` indexes (`crates/modules/network/src/lib.rs:952-953`) | `rc:ssh.revoke {grant_ids}` to the device (`tell_ssh_revoke`, `crates/modules/fleet/src/hub/access.rs:220`): a grant the worker holds once per connection (D8), and one the SYSTEM service claimed at every pass that refuses it, so it is ended within one re-check period (`rc.access_recheck_secs`) of that pass while the device stays connected and its SYSTEM service answers it; a grant the SYSTEM service has not claimed has no granted row and no pass names it: the first pass after its claim tells it, and every pass after that while it is refused | each session a named grant authenticated ends, and a named grant not yet redeemed is dropped and refused if it arrives again (#3558's rule for a copy); a worker passes the ids it holds nothing of to its SYSTEM service (FR-105) (`revoke_grants`, `agents/roomlerd/src/ssh.rs:4141`) |
 | An open forward | a flow table on each pod (`Flows`, `crates/modules/network/src/flows.rs:175`): a flow is recorded once the gate allows it and its relay to the exit is sent (`record_flow`, `crates/modules/network/src/tunnel.rs:1869`, called at `:1814`), and dropped at its close, its reject or its session's end; each re-check drops the flows of a session the pod holds no part of (`recheck_here`, `flows.rs:1036`); at most 4096 flows a session and 262,144 a pod, past which a flow is admitted and not recorded | `rc:tunnel.tcp.end` or `rc:tunnel.udp.end {session_id, flow_id}` to the exit, and to a device that opened the flow, once per connection (`tell_flow_end`, `crates/modules/fleet/src/hub/access.rs:296`), through the hub of whichever pod holds the device's socket (D11) | the flow's own end beside its session's cancel (`FlowEnd`, `FlowCancel::with_end`, `crates/tunnel-core/src/forward.rs:597`, `:570`), held in the process's live flows (`crates/tunnel-core/src/live_flows.rs`), on every transport; the exit's close carries `server_terminated` |
 
@@ -215,7 +215,7 @@ flowchart LR
   person's membership, permissions and roles, the device's row and the grants, goes to the primary, whatever the
   connection string prefers (`get_member_permissions_on_the_primary`, `member_live_role_ids_on_the_primary`,
   `crates/services/src/dao/tenant.rs:808`, `:879`; `find_live_in_tenant_on_the_primary`,
-  `crates/services/src/dao/agent.rs:550`; `granted_pairs`, `granted_rows`).
+  `crates/services/src/dao/agent.rs:562`; `granted_pairs`, `granted_rows`).
 - **The triggers.** P1's; an edit of a device's exec allow-list (`set_policy`,
   `crates/modules/fleet/src/agent_exec.rs:980`), which queues fleet's own pass over the org's exec calls when its
   allowed users or roles change, and only while `rc.device_access_ends` is on (`:1054`); and an edit of its SSH
@@ -327,7 +327,7 @@ its merge.
   flow limit, and a flow it names that does not belong to that session's originator and exit is dropped. A server
   that does not know the tag skips the frame. Built in PR-3: the exit answers a claim it settles, and a repeated
   answer, with the flows it carries as that session's exit (`report_tunnel_flows`,
-  `agents/roomlerd/src/signaling.rs:8288`), and the server reads a report only from the exit of a session kept live
+  `agents/roomlerd/src/signaling.rs:8395`), and the server reads a report only from the exit of a session kept live
   on its pod and records it under the kept session's own origin, owner and org, at most 4096 flows (`take_report`,
   `crates/modules/network/src/flows.rs:1113`).
 - **D7, what the person's decision reads.** Decided: the person only: their membership of the device's org, the

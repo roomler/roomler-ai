@@ -9,8 +9,9 @@
 //! heartbeats out of the uploader.
 //!
 //! FR-135 R4a (FR-98 C7, #3275) moves the two DataChannel pumps here too, behind
-//! the `capture_wait` media path ([`dc_capture_wait`]): off by default, on from a
-//! device's own `rc_media_canary`. With it on a pump opens its capture paced,
+//! the `capture_wait` media path ([`dc_capture_wait`]): off by default, on from
+//! `rc_media_canary` (the device's own, or pushed: FR-167 D23). With it on a
+//! pump opens its capture paced,
 //! runs [`EmptyGuard::rest`] where it slept on an empty, and lets go of its
 //! capture before it reopens one. The opt-in goes when that path has been read
 //! in the field (#3275's delete).
@@ -64,8 +65,8 @@ pub fn rtp_capture_wait_enabled() -> bool {
 /// the pump as it has always run, its own sleep on every empty included.
 ///
 /// The switch is the `capture_wait` media path (`crate::media_paths`): off by
-/// default, on from the device's own `rc_media_canary`, and sent back by a
-/// pushed `rc_media_legacy`. Two kinds of session keep their sleeps with it on,
+/// default, on from `rc_media_canary` (the device's own, or pushed: FR-167
+/// D23), and sent back by `rc_media_legacy`. Two kinds of session keep their sleeps with it on,
 /// and say so once ([`dc_held_back`]).
 ///
 /// [`ScreenCapture::next_frame`]: super::ScreenCapture::next_frame

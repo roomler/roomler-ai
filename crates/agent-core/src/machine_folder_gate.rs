@@ -488,9 +488,32 @@ const BY_PATH: &[Row] = &[
     (
         "agents/roomlerd/src/supervision.rs",
         "write_record_in",
+        &[],
+        Why::Switch(
+            "no write by path of its own: it writes through `write_whole_in`, whose row is the \
+             by-path branch; watched, because its callers hand it the service's record",
+        ),
+    ),
+    // FR-167 D23 — the restart record's writer, shared with the canary
+    // guard's record (`canary_guard`), which its callers hand a file beside
+    // the machine config.
+    (
+        "agents/roomlerd/src/supervision.rs",
+        "write_whole_in",
         &["File::create", "fs::rename", "fs::remove_file"],
         Why::Switch(
             "with the switch at 0, or a record outside the machine folder (a person's daemon)",
+        ),
+    ),
+    // FR-167 D23, review F1 — `write_whole_in`'s durable rename by path, for
+    // the canary guard's record.
+    (
+        "agents/roomlerd/src/supervision.rs",
+        "rename_durably",
+        &["MoveFileExW"],
+        Why::Switch(
+            "write_whole_in's by-path branch for a record whose rename must be flushed: with the \
+             switch at 0, or a record outside the machine folder (a person's daemon)",
         ),
     ),
     (

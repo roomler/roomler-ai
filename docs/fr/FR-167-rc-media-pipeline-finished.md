@@ -389,7 +389,7 @@ On 2026-12-15 the operator approved every proposal to bring this FR's end forwar
 
 - `rc_media_canary` becomes pushable to a device that opted in to remote config, so a canary can start without a person at the device and without a release.
 - It overturns FR-135 §7.1's "`rc_media_canary`, local only", and, for this key alone, FR-132's decision 1. `zero_copy` stays local.
-- Until the code of #4991 ships, the server refuses the key by its whole name (`crates/modules/fleet/src/remote_config.rs:380-384`), as it does today.
+- Before the code of #4991, the server refused the key by its whole name (`crates/modules/fleet/src/remote_config.rs:380-384`). This decision's anchors at `50ae77a54`, the master it was decided on, as all of §5.1's; the line as built is anchored in [remote-config.md](../remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23).
 
 **The security line:**
 
@@ -426,6 +426,27 @@ On 2026-12-15 the operator approved every proposal to bring this FR's end forwar
    - The way back is a kill push sent while the opt-in holds, the crash guard, or the owner's `roomler config clear rc_media_canary`.
 
 Every push, taken or refused, is audited as every desired-config write is (`config_audit`, `crates/modules/fleet/src/remote_config.rs:389-403`).
+
+**As built (2026-12-15, #4991).** The hub approved the design with conditions, and the code follows them:
+
+- **"Dropped" is built as HELD, and no new decision number is taken** (D27 is R7's AC5 bar).
+  - An entry the daemon died under is held, never deleted from the file: every session refuses it as `<path>:crashed`, in its plan's `refused`, until the list stops naming it.
+  - The desired config is re-sent at every reconnect, so a deleted entry would come straight back; the hold is what makes the drop stick.
+  - The config report names it in `held`, and the server's state is `held`, never `applied`.
+  - Re-adding it is a new add, so an `ADMINISTRATOR`'s.
+- **The crash verdict is conservative, and deviates from #3289 on purpose.** A record left by a canary session that did not end cleanly holds its entries even across an unclean OS restart (a bugcheck, a power loss, a hard reset). Only a clean stop, a deliberate end, or the session's real end clears it, and the real end is the session's peer gone plus 30 s, since the media code's teardown runs after the peer. A GPU path can take the operating system down; a false hold costs one re-add, a false clear risks a crash loop on a fleet device.
+- **An add is a set difference of whole names against the STORED request**, and from not managed every name is one. `none` and not managed stay two requests on the wire, in the store, on the device and in the dialog.
+- **An add also needs the device's last hello to say `media-canary`**, matched by equality only: an agent before #4991 would drop the field unread and report the push applied, with no guard. A take-away needs nothing but `MANAGE_AGENTS`, on any agent.
+- **No role definition, and no bit, changed.** One audit call site records every arm.
+- **2026-12-15, the review's fixes (#5006), under the hub's ruling on its q2 (A for F4 and F3), with no new decision.**
+  - The record's open is durable before the session runs the entry: its rename is flushed, so an OS crash cannot take it back.
+  - Once a push named a held entry, only a push lifts its hold (`CanaryGuard::note_push`); a local edit lifts only an entry no push names. The reverse holds too (the hub's second review, P1): an entry only the device's own list names stays held while that list names it, whatever a push once named, and a record that cannot be read counts the list as pushed (P3).
+  - **A false hold, on the conservative side:** a removal and a re-add the device never saw, because it was offline in between, leave the entry held. The way out: with the device online, a removal push (the hold lifts), then the `ADMINISTRATOR`'s add.
+  - The store is a compare-and-swap on the revision the verdict read (409 on a lost race, audited `stale_revision`).
+  - On an agent before #4991 the stored list does nothing either way; the listing notes it (`remote_config.ignored`), and the kill there is `rc_media_legacy`.
+  - The record is released the grace after the LAST holder of the session's paths drops, and a clean stop clears it only once no media code can run (after the runtime's shutdown within its budget, or just before a deliberate exit).
+
+The line as built, with its anchors, the version skew and the guard's diagram: [remote-config.md](../remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23) and [rc-media-pipeline.md §2](../rc-media-pipeline.md#2-the-switches-rc_media_legacy-and-rc_media_canary).
 
 #### D24: RTP deleted in R11, not ported, if no browser class paints through it
 
