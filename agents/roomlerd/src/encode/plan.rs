@@ -1718,22 +1718,17 @@ mod tests {
         assert_eq!(first[0].inline, "25000000");
     }
 
-    /// FR-135 R12 — a session's knobs carry its `high_refresh` path: off for
-    /// every session of this build (no `dc_sink`), and on only where the
-    /// session resolved it on, as a build with R7's sink would.
+    /// FR-135 R12 — a session's knobs carry its `high_refresh` path: off by
+    /// default, and on only where the session's canary turned it on, with the
+    /// three paths it stands on.
     #[test]
     fn a_session_s_knobs_carry_its_high_refresh_path() {
-        use crate::media_paths::{MediaPath, MediaPaths, Rules, parse, resolve_with};
+        use crate::media_paths::{MediaPaths, parse, resolve};
         assert!(!PlanKnobs::for_session(&MediaPaths::default()).high_refresh);
         assert!(!PlanKnobs::from_env().high_refresh);
-        let with_sink = Rules {
-            built: Rules::THIS_BUILD.built | (1 << MediaPath::DcSink as u16),
-            ..Rules::THIS_BUILD
-        };
-        let on = resolve_with(
+        let on = resolve(
             &parse(None),
             &parse(Some("capture_wait,capture_stage,dc_sink,high_refresh")),
-            with_sink,
         );
         let knobs = PlanKnobs::for_session(&on);
         assert!(knobs.high_refresh);

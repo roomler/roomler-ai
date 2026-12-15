@@ -188,18 +188,26 @@ impl Rules {
     /// adapters there, on a host in its class (PR 3,
     /// `system_context::cross_adapter`).
     ///
+    /// R7's data-channel sink likewise (#4985), on the FFmpeg DataChannel
+    /// pump (`crate::media_sink`): built and off by default, on with
+    /// `rc_media_canary=dc_sink`. It stands on nothing, and `encode_stage` and
+    /// `high_refresh` stand on it, so `rc_media_legacy=dc_sink` keeps those on
+    /// their old paths too.
+    ///
     /// R12's `high_refresh` is built and off by default too (FR-167, #4995).
     /// It stands on `capture_wait`, `capture_stage` and `dc_sink` (§7.1's
-    /// second table), and `dc_sink` has no code in this build, so a canary
-    /// entry for it is refused `requires:dc_sink` until R7's code ships: R12's
-    /// flip waits for R7's by construction. Its first part is the ladder above
-    /// 25 M (`encode::aimd::Ladder`) and VideoToolbox's low-delay flag above
-    /// 60 fps.
+    /// second table), so a device turns it on with
+    /// `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`, and
+    /// its default, once flipped, takes only where the three under it are new:
+    /// R12's flip waits for R7's by construction. Its first part is the ladder
+    /// above 25 M (`encode::aimd::Ladder`) and VideoToolbox's low-delay flag
+    /// above 60 fps.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
             | CaptureWait.bit()
             | CaptureStage.bit()
+            | DcSink.bit()
             | HighRefresh.bit()
             | CrossAdapter.bit()
             | CopyReadback.bit(),
@@ -629,6 +637,28 @@ mod tests {
         assert_eq!(s.implied, vec![EncodeStage, RtpSink, HighRefresh]);
     }
 
+    /// FR-135 R7 (#4985) — `dc_sink` is built and off by default. A device's
+    /// canary turns it on alone, since it stands on nothing; a pushed legacy
+    /// entry wins, and sends back what stands on it.
+    #[test]
+    fn dc_sink_is_built_and_off_until_a_device_s_canary_asks() {
+        assert!(DcSink.built());
+        assert!(!MediaPaths::default().is_new(DcSink));
+
+        let s = resolve(&Entries::default(), &entries(&[DcSink]));
+        assert!(s.is_new(DcSink));
+        assert_eq!(s.canary, vec![DcSink]);
+        assert!(s.refused_wire().is_empty() && s.any_key());
+
+        let s = resolve(&entries(&[DcSink]), &entries(&[DcSink]));
+        assert!(!s.is_new(DcSink));
+        assert_eq!(s.refused_wire(), vec!["dc_sink:legacy"]);
+        assert_eq!(
+            s.legacy_wire(),
+            vec!["dc_sink", "encode_stage", "rtp_sink", "high_refresh"]
+        );
+    }
+
     /// A canary entry for a path this build has no new code for is refused.
     #[test]
     fn a_canary_entry_is_refused_without_its_code() {
@@ -660,37 +690,51 @@ mod tests {
     }
 
     /// FR-135 R12 (FR-167 #4995) — `high_refresh` is built and off by default.
-    /// It stands on the wait, the stage and the sink, and this build has no
-    /// sink, so even a device that asks for all three below it is refused for
-    /// the sink: no session runs R12 before R7's code does. On a build with the
-    /// sink it takes, and a pushed legacy entry for it, or for any path under
-    /// it, sends it back.
+    /// It stands on the wait, the stage and R7's sink (#4994), so a device's
+    /// canary takes it only with all three, and one left out is the
+    /// requirement its refusal names. A pushed legacy entry for it, or for any
+    /// path under it, sends it back. Its default, once flipped, stands on the
+    /// three as well: it takes only where they are new, so R12's flip waits
+    /// for R7's.
     #[test]
-    fn high_refresh_is_built_and_off_and_waits_for_the_sink() {
+    fn high_refresh_is_built_and_off_until_a_canary_asks_with_all_three_below() {
         assert!(HighRefresh.built());
+        assert!(DcSink.built(), "R7's sink is in this build");
         assert!(!MediaPaths::default().is_new(HighRefresh));
-        assert!(!DcSink.built(), "R7 has not shipped in this build");
 
         let all_below = [CaptureWait, CaptureStage, DcSink, HighRefresh];
         let s = resolve(&Entries::default(), &entries(&all_below));
-        assert!(!s.is_new(HighRefresh));
-        assert!(s.refused_wire().contains(&"dc_sink:not_built".to_string()));
-        assert!(
-            s.refused_wire()
-                .contains(&"high_refresh:requires:dc_sink".to_string())
-        );
-
-        let with_sink = Rules {
-            built: Rules::THIS_BUILD.built | DcSink.bit(),
-            ..Rules::THIS_BUILD
-        };
-        let s = resolve_with(&Entries::default(), &entries(&all_below), with_sink);
         assert!(s.is_new(HighRefresh), "with all three below it, it takes");
         assert!(s.refused.is_empty());
+        assert_eq!(s.canary, all_below.to_vec());
+
+        let s = resolve(
+            &Entries::default(),
+            &entries(&[CaptureWait, CaptureStage, HighRefresh]),
+        );
+        assert!(!s.is_new(HighRefresh));
+        assert_eq!(s.refused_wire(), vec!["high_refresh:requires:dc_sink"]);
+
         for legacy in all_below {
-            let s = resolve_with(&entries(&[legacy]), &entries(&all_below), with_sink);
+            let s = resolve(&entries(&[legacy]), &entries(&all_below));
             assert!(!s.is_new(HighRefresh), "{legacy} sends it back");
         }
+
+        let flipped = Rules {
+            new_by_default: Rules::THIS_BUILD.new_by_default | HighRefresh.bit(),
+            ..Rules::THIS_BUILD
+        };
+        let s = resolve_with(&Entries::default(), &Entries::default(), flipped);
+        assert!(
+            !s.is_new(HighRefresh),
+            "a flipped default waits for the sink's"
+        );
+        let s = resolve_with(
+            &Entries::default(),
+            &entries(&[CaptureWait, CaptureStage, DcSink]),
+            flipped,
+        );
+        assert!(s.is_new(HighRefresh));
     }
 
     /// FR-135 R4b (#4769) — `capture_stage` is built and off by default. It

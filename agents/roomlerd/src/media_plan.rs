@@ -1313,17 +1313,12 @@ mod tests {
             "{v}"
         );
 
-        // FR-167 #4995 — a session whose canary turned `high_refresh` on (on a
-        // build with R7's sink) is told so, which is what R12's viewer half
-        // follows.
-        let with_sink = crate::media_paths::Rules {
-            built: crate::media_paths::Rules::THIS_BUILD.built | (1 << MediaPath::DcSink as u16),
-            ..crate::media_paths::Rules::THIS_BUILD
-        };
-        let on = crate::media_paths::resolve_with(
+        // FR-167 #4995 — a session whose canary turned `high_refresh` on, with
+        // the three paths it stands on, is told so, which is what R12's viewer
+        // half follows.
+        let on = crate::media_paths::resolve(
             &parse(None),
             &parse(Some("capture_wait,capture_stage,dc_sink,high_refresh")),
-            with_sink,
         );
         assert!(on.is_new(MediaPath::HighRefresh));
         let id = ObjectId::new();
