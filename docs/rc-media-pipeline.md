@@ -99,7 +99,7 @@ default. Two keys of the device's config move a session between the two, as list
 | Key | What a name in it does | Who can set it | Where it is read |
 |---|---|---|---|
 | `rc_media_legacy` | sends that path back to its OLD code, and every path that stands on it | the device (`roomler config set rc_media_legacy <names>`), or a push from the dashboard with `MANAGE_AGENTS` alone, which the device applies only if it opted in to remote config | at each session's open, so live from the next session with no restart |
-| `rc_media_canary` | turns that path's NEW code on before its default does | the device only: a push naming it is refused with a 403, `device_owned_switch` | the same |
+| `rc_media_canary` | turns that path's NEW code on before its default does | the device, or a push (FR-167 D23, from the release that carries #4991): a push that ADDS a name needs `ADMINISTRATOR` and a device whose hello says `media-canary`, one that takes names away `MANAGE_AGENTS` alone; the device applies either only if it opted in | the same, behind the crash guard |
 
 **The rules** (`media_paths.rs:13-17`, `resolve_with`, `media_paths.rs:350-422`):
 
@@ -139,22 +139,53 @@ of them is refused as `not_built`.
 - **On the device**, both keys: `roomler config set rc_media_canary capture_wait,capture_stage`,
   live from the next session, and `roomler config clear rc_media_canary` (`config_surface.rs:1796`,
   `:1804`, in `crates/agent-core/src/`).
-- **By a push**, `rc_media_legacy` only: a spelling no device could read is a 400
-  (`check_media_path_list`, `crates/remote_control/src/models.rs:3469`), a body naming
-  `rc_media_canary` a 403 (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:100-103`),
-  and a device that has not opted in answers `not_opted_in` (`signaling.rs:7024-7034`). The whole
-  contract is [`remote-config.md` §6](remote-config.md#6-shape).
+- **By a push**, both keys: a spelling no device could read is a 400
+  (`check_media_path_list`, `crates/remote_control/src/models.rs:3469`), a canary add by a
+  caller below `ADMINISTRATOR` a 403 `cannot_add_media_canary`, one to a device whose agent
+  predates D23 a 403 `media_canary_unsupported`, and a device that has not opted in answers
+  `not_opted_in` (`signaling.rs:7024-7034`). The whole contract is
+  [`remote-config.md` §6](remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23).
 - **The one read** is each session's open (`media_paths_with`, `remote_config.rs:332`, called at
-  `signaling.rs:5983`), so a session never changes path mid-flight. A supervised Mac's worker adds
-  the legacy entries the daemon hands it with the session to its own. `ROOMLERD_MEDIA_PLAN=0`
-  still reads as a `media_plan` entry (`media_plan.rs:78-81`).
+  `signaling.rs:5983`; since FR-167 D23 the open calls `media_paths_for_session` in the same file,
+  which puts the crash guard in front of it), so a session never changes path mid-flight. A
+  supervised Mac's worker adds the legacy entries the daemon hands it with the session to its own,
+  and never a canary entry. `ROOMLERD_MEDIA_PLAN=0` still reads as a `media_plan` entry
+  (`media_plan.rs:78-81`).
 
-> ⚠️ **A canary is not pushed today.** Turning a path's new code on is the device's decision or a
-> release's, as FR-132 decided for `zero_copy`. FR-167's D23 (2026-12-15) makes it pushable to a
-> device that opted in, an added entry needing `ADMINISTRATOR`, once the code of #4991 ships; until
-> then the server refuses the key as above. On 2026-12-09 neo16 refused a pushed
-> `rc_media_legacy=cross_adapter` as `not_opted_in`: a device that has not opted in cannot be
-> sent back by a push either, and its real rollback is a forward release (FR-167's D20).
+> ⚠️ **A pushed canary needs the release that carries #4991 on both ends.** Before FR-167's D23
+> (2026-12-15) turning a path's new code on was the device's decision or a release's, as FR-132
+> decided for `zero_copy`, and a server before it still refuses the key as a device switch. On
+> 2026-12-09 neo16 refused a pushed `rc_media_legacy=cross_adapter` as `not_opted_in`: a device
+> that has not opted in can neither be sent back nor turned on by a push, and its real rollback is
+> a forward release (FR-167's D20).
+
+**The crash guard** (FR-167 D23, `agents/roomlerd/src/canary_guard.rs`). A session that runs a
+canary entry beyond the build's default writes a record first, beside the config, with its rename
+flushed so an OS crash cannot take it back (`CanaryGuard::open`). The session's paths carry its
+mark (`MediaPaths::with_mark`): the peer, the pump and the capture stage each hold a clone, and
+the record goes 30 s after the LAST of them drops (`RELEASE_GRACE`), so a crash while the
+session's encoder and capture are released still counts. A clean stop clears it only once no
+media code can run (`CanaryGuard::finish_clean_stop`, after the runtime's shutdown). A record the
+daemon never closed, whatever ended it, holds its entries at the next start: every session
+refuses them as `<path>:crashed` in its plan's `refused`, and the config report names them in
+`held` until nothing names them any more: a push lifts what the last push named, and the device's
+own list what only it names (`CanaryGuard::note_push`, `Inner::lift_unnamed`).
+
+```mermaid
+flowchart LR
+  O["a session opens<br/>with capture_wait"] --> W["the record is written<br/>(write-ahead)"]
+  W -->|"written"| R["the session runs<br/>the new code"]
+  W -->|"not written"| U["refused unguarded:<br/>the old code"]
+  R -->|"the last holder of its paths<br/>drops (+30 s), or a clean stop"| C["the record is cleared"]
+  R -->|"a crash, a power loss,<br/>an OS restart"| H["next start: HELD,<br/>refused crashed"]
+  H -->|"nothing names it: a kill push,<br/>or a local edit for an entry<br/>only the device's list names"| L["the hold lifts"]
+  L -->|"named again: a new<br/>ADMINISTRATOR add"| O
+```
+
+⚠️ Unlike the crash bookkeeping of #3289, the guard reads an OS restart or a power loss as a
+crash: a GPU path can take the operating system down with it, and a false hold costs one
+re-add where a false clear risks a crash loop. The full line is in
+[remote-config.md](remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23).
 
 **The viewer's switches** are stored per browser, in `localStorage`, and read when a session
 starts (`ui/src/composables/useRemoteControl.ts:4543-4600`):
@@ -638,11 +669,12 @@ file (`scripts/code-map-audit.sh`).
 
 | File | Owns |
 |---|---|
-| `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with`, `MediaPaths`, `Refusal`, `new_wire` |
-| `agents/roomlerd/src/remote_config.rs` | the keys' live read at a session's open: `RemoteConfigServices`, `media_paths_with`, `adopt_local` |
+| `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with` and `resolve_guarded`, `MediaPaths`, `Refusal`, `new_wire` |
+| `agents/roomlerd/src/canary_guard.rs` | FR-167 D23, the crash guard of `rc_media_canary`: the write-ahead record (flushed before the session runs), `CanaryMark` and its `RELEASE_GRACE`, the hold at start, `note_push`, `ask_clean_stop` and `finish_clean_stop` |
+| `agents/roomlerd/src/remote_config.rs` | the keys' live read at a session's open: `RemoteConfigServices`, `media_paths_with`, `media_paths_for_session` (behind the crash guard), `canary_held`, `adopt_local` |
 | `crates/agent-core/src/config_surface.rs` | the local keys and their shape check: `validate_media_path_list` |
 | `crates/remote_control/src/models.rs` | the pushed key and its shape: `DesiredConfig`, `check_media_path_list`; the summary, `SessionVideo` |
-| `crates/modules/fleet/src/remote_config.rs` | the push's door, and the switches a push may not name: `DeviceSwitch` |
+| `crates/modules/fleet/src/remote_config.rs` | the push's door, and the switches a push may not name: `DeviceSwitch`; FR-167 D23, the canary add in `decide` and `media_canary_supported` |
 | `agents/roomlerd/src/session_telemetry.rs` | the session's summary and its cell: `MediaTally`, `VideoForm`, `note_media_fold` |
 | `crates/services/src/dao/remote_session.rs` | the summary, merged into the session's row: `merge_live_stats` |
 | `ui/src/composables/rcBench.ts` | the L4 record and its join: `RC_L4_LOG_TARGET`, `RcL4Join`, `buildL4Upload` |

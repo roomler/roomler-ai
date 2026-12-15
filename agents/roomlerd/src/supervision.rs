@@ -614,32 +614,151 @@ pub fn write_record_in(
     path: &Path,
     rec: &RestartRecord,
 ) -> Result<(), String> {
-    use std::io::Write as _;
     let body = serde_json::to_vec(rec).map_err(|e| format!("encoding the record: {e}"))?;
+    write_whole_in(machine, path, &body, "restart record", Durable::Bytes)
+}
+
+/// How much of [`write_whole_in`]'s write is on the disk when it returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Durable {
+    /// The bytes: the temp file is flushed before the rename. A crash of the
+    /// process leaves the old record or the new one; an OS crash inside the
+    /// file system's commit window can leave the old one (the restart record,
+    /// where that only means an older record).
+    Bytes,
+    /// The bytes and the NAME: the rename itself is flushed before the call
+    /// returns (the folder fsynced on Unix; on Windows `MOVEFILE_WRITE_THROUGH`
+    /// and the renamed file's own handle flushed, which on NTFS writes the
+    /// volume's log through the rename's record). FR-167 D23's crash guard
+    /// writes its sessions' records this way, before they run a canary entry:
+    /// a rename an OS crash loses there is a false clear (#4991, review F1).
+    /// A flush that fails is a failed write, with the file already renamed.
+    Name,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests (FR-167 D23, review F1): the [`Durable::Name`] writes this thread
+    /// finished, counted once the name's flush returned.
+    static NAMES_FLUSHED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Tests: the next [`Durable::Name`] write's flush fails, after its rename.
+    static FAIL_NEXT_NAME_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: how many [`Durable::Name`] writes this thread finished.
+#[cfg(test)]
+pub(crate) fn names_flushed() -> u32 {
+    NAMES_FLUSHED.get()
+}
+
+/// Tests: make this thread's next [`Durable::Name`] flush fail.
+#[cfg(test)]
+pub(crate) fn fail_next_name_flush() {
+    FAIL_NEXT_NAME_FLUSH.set(true);
+}
+
+/// A small record beside the config, written WHOLE: below the machine folder
+/// held from `machine` on Windows ([`write_held`]), else a temp file, fsync,
+/// rename, so a crash mid-write leaves the old record or the new one, never
+/// half of either. `site` names the record in the one WARN the held switch's
+/// `0` gives ([`roomler_node_core::machine_tree::held_switch_on`]); `durable`
+/// says whether the rename is flushed too.
+///
+/// The restart record's ([`write_record_in`]) and FR-167 D23's crash guard's
+/// (`canary_guard`): one by-path branch for both (FR-145 D8).
+pub(crate) fn write_whole_in(
+    machine: Option<&Path>,
+    path: &Path,
+    body: &[u8],
+    site: &'static str,
+    durable: Durable,
+) -> Result<(), String> {
+    use std::io::Write as _;
     #[cfg(windows)]
     if let Some(base) = machine
-        && roomler_node_core::machine_tree::held_switch_on("restart record")
+        && roomler_node_core::machine_tree::held_switch_on(site)
     {
-        return write_held(base, path, &body);
+        let written = write_held(base, path, body, durable);
+        #[cfg(test)]
+        if written.is_ok() && durable == Durable::Name {
+            NAMES_FLUSHED.set(NAMES_FLUSHED.get() + 1);
+        }
+        return written;
     }
     #[cfg(not(windows))]
-    let _ = machine;
+    let _ = (machine, site);
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&body)?;
+        f.write_all(body)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        match durable {
+            Durable::Bytes => std::fs::rename(&tmp, path),
+            Durable::Name => rename_durably(&f, &tmp, path),
+        }
     };
-    write().map_err(|e| {
+    let written = write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("writing {}: {e}", path.display())
-    })
+    });
+    #[cfg(test)]
+    if written.is_ok() && durable == Durable::Name {
+        NAMES_FLUSHED.set(NAMES_FLUSHED.get() + 1);
+    }
+    written
+}
+
+/// [`Durable::Name`]'s rename by path (Unix): the rename, then its folder
+/// fsynced, as `config::save_with_base` does, except that a failed fsync
+/// fails the write here.
+#[cfg(not(windows))]
+fn rename_durably(_file: &std::fs::File, tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, path)?;
+    #[cfg(test)]
+    if FAIL_NEXT_NAME_FLUSH.replace(false) {
+        return Err(std::io::Error::other("a test's failed flush"));
+    }
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::File::open(folder)?.sync_all()
+}
+
+/// [`Durable::Name`]'s rename by path (Windows): `MoveFileExW` with
+/// `MOVEFILE_WRITE_THROUGH`, then `file`, the temp file's own handle (std
+/// opens it sharing delete, so the move takes the name from under it), is
+/// flushed: it names the renamed file now, and its flush writes NTFS's log
+/// through the rename, the held branch's mechanism (`write_file_durable`).
+#[cfg(windows)]
+fn rename_durably(file: &std::fs::File, tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain(Some(0)).collect() };
+    let (from, to) = (wide(tmp), wide(path));
+    // SAFETY: two NUL-terminated paths that live across the call.
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(test)]
+    if FAIL_NEXT_NAME_FLUSH.replace(false) {
+        return Err(std::io::Error::other("a test's failed flush"));
+    }
+    file.sync_all()
 }
 
 /// [`write_record_in`]'s write below the machine folder held from `base`.
 #[cfg(windows)]
-fn write_held(base: &Path, path: &Path, body: &[u8]) -> Result<(), String> {
+fn write_held(base: &Path, path: &Path, body: &[u8], durable: Durable) -> Result<(), String> {
     use roomler_node_core::machine_tree::{HeldPath, Seal};
     let not_written = |e: &dyn std::fmt::Display| format!("writing {}: {e}", path.display());
     let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
@@ -647,14 +766,17 @@ fn write_held(base: &Path, path: &Path, body: &[u8]) -> Result<(), String> {
         return Err(not_written(&"it has no folder or no name"));
     };
     HeldPath::machine_owned(base, folder, Seal::Private)
-        .and_then(|held| held.write_file(name, body, Seal::Private))
+        .and_then(|held| match durable {
+            Durable::Bytes => held.write_file(name, body, Seal::Private),
+            Durable::Name => held.write_file_durable(name, body, Seal::Private),
+        })
         .map_err(|r| not_written(&r))
 }
 
 /// The machine's `%PROGRAMDATA%` when `path` is directly in the machine folder
 /// (`appdirs::machine_global_dir`) on Windows: the service's record; `None`
 /// anywhere else.
-fn machine_base_of(path: &Path) -> Option<PathBuf> {
+pub(crate) fn machine_base_of(path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         use roomler_node_core::appdirs::{in_folder, machine_global_dir, machine_program_data};

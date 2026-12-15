@@ -5025,6 +5025,11 @@ fn rpc_caps() -> Vec<String> {
     if crate::media_plan::enabled() {
         caps.push(RpcCap::MediaPlan);
     }
+    // FR-167 D23 — it takes a pushed `rc_media_canary` behind its gates and
+    // keeps the crash guard that holds back an entry its daemon did not
+    // survive. A property of the BUILD: the server refuses an ADD to a device
+    // that does not say it, since an older one drops the field unread.
+    caps.push(RpcCap::MediaCanary);
     if cfg!(feature = "ssh-server") {
         caps.push(RpcCap::Ssh);
         // P5d. Distinct from `ssh` because agents rc.419 and earlier advertise

@@ -1044,6 +1044,11 @@ pub enum ClientMsg {
         /// see [`crate::models::ConfigReport::needs_restart`].
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         needs_restart: Vec<String>,
+        /// FR-167 D23 — `rc_media_canary` entries the device holds back,
+        /// `<path>:<why>` — see [`crate::models::ConfigReport::held`]. Absent
+        /// from an older daemon's frame, and ignored by an older server.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        held: Vec<String>,
         /// Why, for `failed`. Redacted and capped by the device; re-clamped on
         /// receipt.
         #[serde(default, skip_serializing_if = "Option::is_none")]

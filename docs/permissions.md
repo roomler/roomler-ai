@@ -140,7 +140,7 @@ of a grant, never the lookup.
 | add a member with roles, `POST …/member` | `INVITE_MEMBERS` | 404, the same two checks (`TenantDao::add_member`, `tenant.rs:566`) |
 | create an invite, `POST …/invite`, `…/invite/batch` | `INVITE_MEMBERS` | 404, `check_grant_roles` |
 | redeem an invite, `POST /api/invite/{code}/accept` or registering with its code | the invitee | the invite's roles the org still has (`redeemed_role_ids`, `crates/api/src/routes/invite.rs:166`). If none is left, 409 `conflict` and nothing is spent: the inviter sends a new invite. An invite that names no role gives `member` |
-| a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2115`, `crates/modules/fleet/src/agent_exec.rs:1034`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
+| a device's remote-control, exec or SSH allow-list: `PUT …/agent/{aid}`, `…/exec-policy`, `…/ssh-policy` | `MANAGE_AGENTS` | 400 `bad_request` `Unknown role id: <hex>` (`guards::require_org_roles`, `crates/core/src/guards.rs:71`; called at `crates/modules/fleet/src/agent.rs:2155`, `crates/modules/fleet/src/agent_exec.rs:1034`, `crates/modules/network/src/routes/agent_ssh.rs:1012`) |
 | a tunnel policy's `RoleId` subject, `POST`/`PUT …/tunnel-policy` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/tunnel.rs:1161`, `:1245`) |
 | an overlay ACL rule's `RoleId` source, `POST`/`PUT …/overlay-acl` | `MANAGE_AGENTS` | 400, the same guard (`crates/modules/network/src/routes/overlay_policy.rs:203`, `:262`) |
 
@@ -176,7 +176,7 @@ are recompiled. Every write that changes it (assign, unassign, delete, adding a
 member, an invite's redemption, registration with an invite) calls
 `HookRegistry::org_roles_changed` (`crates/core/src/hooks.rs:427`) after its write,
 as do an edit of a role's permissions (`crates/api/src/routes/role.rs:229`) and of a
-device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2134`, `:2184`), which change
+device's allow-list or owner (`crates/modules/fleet/src/agent.rs:2174`, `:2224`), which change
 what a role or a device admits (FR-163). A removal from the org re-fans it too
 (`crates/modules/network/src/membership.rs:107`).
 The network module's hook (`crates/modules/network/src/membership.rs:87`) re-fans the
@@ -521,11 +521,19 @@ The catalogue splits powers that look adjacent, and each split was paid for:
 | `ADMINISTRATOR` under break-glass | recording | break-glass skips the host's consent, so a recording made under it would be covert — the hub strips `RECORD` whatever the mask says |
 | `ADMINISTRATOR` under break-glass | privacy mode | the same session never covers the device's screen: a curtain would hide it from the one person who could object — the hub strips the session's `PRIVACY` bit (FR-99) |
 | any bit below `ADMINISTRATOR` | `MANAGE_TENANT` | configuring the org is the owner's job — nothing in `DEFAULT_ADMIN` reaches it, only the bypass does |
+| any bit below `ADMINISTRATOR`, `MANAGE_AGENTS` with every grant bit included | adding an `rc_media_canary` entry (FR-167 D23) | an added name runs a media path's new code in a SYSTEM or root process before its field proof; the add has no bit of its own, so only the bypass reaches it ([remote-config.md](remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23)) |
 
 And the escalation rule that ties them together: **you cannot grant a permission
 you do not hold** (#600/#605). Enabling exec on a device needs `MANAGE_AGENTS`
 *and* `EXEC_DEVICE`; any `ssh_*` key needs `SSH_DEVICE`. Clearing an approval
-needs only `MANAGE_AGENTS` — revocation is not a grant.
+needs only `MANAGE_AGENTS` — revocation is not a grant. The canary list follows
+the same split (FR-167 D23): an add, counted against the stored list by whole
+names, needs `ADMINISTRATOR` (`cannot_add_media_canary`), and a shorter list,
+`none` or a clear needs only `MANAGE_AGENTS`, because taking new code away is a
+kill, not a grant. ⚠️ Never move the add to `MANAGE_AGENTS` for symmetry with
+`rc_media_legacy`, and never give it a bit of its own: a bit is one a managed
+role could carry, and the reconcile in §3 would hand it to every org at the next
+boot.
 
 ## 7 · Reference
 
@@ -542,4 +550,4 @@ needs only `MANAGE_AGENTS` — revocation is not a grant.
 | error → wire | `crates/core/src/error.rs` |
 | client contract | `ui/src/api/client.ts` |
 | UI mirror + predicates | `ui/src/utils/permissions.ts` |
-| tests | `crates/tests/src/member_role_ids_tests.rs`, `crates/tests/src/role_reconcile_tests.rs`, `crates/tests/src/device_diagnostics_tests.rs`, `crates/tests/src/tunnel_policy_permission_tests.rs`, `crates/tests/src/magic_dns_permission_tests.rs`, `ui/src/__tests__/api/client.spec.ts`, `ui/src/__tests__/stores/agents.spec.ts`, `ui/src/__tests__/stores/tunnelPolicies.spec.ts`, `ui/src/__tests__/stores/overlayRoutes.spec.ts` |
+| tests | `crates/tests/src/member_role_ids_tests.rs`, `crates/tests/src/role_reconcile_tests.rs`, `crates/tests/src/device_diagnostics_tests.rs`, `crates/tests/src/tunnel_policy_permission_tests.rs`, `crates/tests/src/magic_dns_permission_tests.rs`, `crates/tests/src/media_canary_push_tests.rs`, `ui/src/__tests__/api/client.spec.ts`, `ui/src/__tests__/stores/agents.spec.ts`, `ui/src/__tests__/stores/tunnelPolicies.spec.ts`, `ui/src/__tests__/stores/overlayRoutes.spec.ts` |
