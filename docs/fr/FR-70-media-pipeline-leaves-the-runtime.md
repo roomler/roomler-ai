@@ -599,7 +599,12 @@ byte-identical decisions. That is what makes it provable.
 **Acceptance for M3** (to be written into the criteria when it is built):
 
 1. The media loop contains no call that decides — no governor tick, no budget
-   arithmetic, no `merged_target`, no lock taken in the frame path.
+   arithmetic, no `merged_target` — and, as FR-167 D28 reads it, no lock that
+   can be held across a wait, an await or another task's I/O is taken in the
+   frame path. The named short locks are R4b's slot and its `commands`, `facts`,
+   `due` and `stopped`, tokio's `Notify` waiter list, and `OpenTrail` at an
+   open. The locks M3 removes (the data-channel mutex, the pipeline's mutex)
+   are gone from the pass.
 2. The B0 cells and a field session produce the SAME targets, skips and dims as
    the pre-M3 build: a boundary move with a behaviour diff is a bug, not a
    refactor.

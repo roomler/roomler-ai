@@ -3181,8 +3181,40 @@ mod tests {
     /// both runs are recorded in the spec's M3a section.
     #[test]
     fn the_plan_producer_reproduces_the_b0_cells_budget_frame_for_frame() {
+        for (label, sc, law) in b0_cells() {
+            let law = law.with_measure(MeasureRule::OnPushBack).with_fps(sc.fps);
+            let mut shadowed = ShadowedLaw::new(law);
+            let tr = run_opts(
+                &sc,
+                &mut shadowed,
+                SimOptions {
+                    budget_gate: true,
+                    rebuild_idr: true,
+                },
+            );
+            assert!(
+                shadowed.checked.get() > 100,
+                "{label}: the harness asked for the budget only {} times",
+                shadowed.checked.get()
+            );
+            assert_eq!(
+                shadowed.diverged.get(),
+                0,
+                "{label}: the producer's budget diverged on {} of {} frames — first: {}{}",
+                shadowed.diverged.get(),
+                shadowed.checked.get(),
+                shadowed.first.borrow().as_deref().unwrap_or("-"),
+                tr.render()
+            );
+        }
+    }
+
+    /// The B0 cells: the four plan cells, the FR-63 AC0b cell, the early-stall
+    /// cell, FR-70 P1's remembered-pair cells (seed 200 k, the prior pinned and
+    /// decaying) and FR-71's finding-4 cell.
+    fn b0_cells() -> Vec<(&'static str, Scenario, GovernorLaw)> {
         let seeded = |law: GovernorLaw, decay: bool| law.with_prior_decay(decay).with_seed(200_000);
-        let cells: Vec<(&str, Scenario, GovernorLaw)> = vec![
+        vec![
             (
                 "AC0b corp VPN thin pipe (arm B)",
                 corp_vpn_thin_pipe(),
@@ -3233,32 +3265,309 @@ mod tests {
                 finding4_transit_stall(),
                 arm_a(FLAT_FLOOR_BPS, RELAY_CEILING_BPS),
             ),
-        ];
-        for (label, sc, law) in cells {
+        ]
+    }
+
+    /// FR-135 R8 (#4984 c.7720865596 §8 row 2, FR-70 M3 acceptance 2): the B0
+    /// cells' samples, replayed through the session controller and the plan
+    /// cell in the stage's event order, keep the law.
+    ///
+    /// Each cell runs once in the simulator under its B0 law, recording what
+    /// the pump's governor samples: each frame's free places and instant, and
+    /// each gate skip. The same samples then drive two real `RateGovernor`s:
+    /// the reference, in the old pump's order (its gate arm and its tick,
+    /// transcribed from `media_pump_ffmpeg_dc`, with the M3a plan produced
+    /// every pass as the pump did), and one through `SessionController`'s
+    /// handlers, `produce` and a `PlanCell`, read back as the stage reads it.
+    /// The target is identical after every sample, and the rate the encoder
+    /// RUNS at on each frame is the reference's after the sample before: the
+    /// one-frame lag, and nothing else. Open-loop on purpose: closed, the lag
+    /// itself feeds back into the pipe, which R8's field pair reads (FR-135
+    /// §14). The viewer window is the shell's, as the pump's, and is not
+    /// replayed.
+    #[test]
+    fn the_b0_cells_keep_their_law_through_the_controller_and_the_plan_cell() {
+        use crate::encode::controller::{SessionController, SessionFacts, TodayPath};
+        use crate::encode::governor::{GateSkip as Skip, GovernorFlags, RateGovernor};
+        use crate::encode::plan::{PlanCell, PlanKnobs};
+        use crate::encode::policy::DimsInputs;
+        use crate::encode::stage::{
+            BackendFacts, Built, Encoded, GateSkip, OpenAsked, RateMoveCost,
+        };
+        use crate::peer::TargetResolution;
+
+        #[derive(Clone, Copy)]
+        enum Rec {
+            Frame {
+                occupied: u32,
+                full: bool,
+                at: Instant,
+            },
+            Budget,
+        }
+        struct Recording {
+            inner: GovernorLaw,
+            recs: Vec<Rec>,
+        }
+        impl RateLaw for Recording {
+            fn label(&self) -> &'static str {
+                self.inner.label()
+            }
+            fn on_frame(&mut self, occupied: u32, full: bool, now: Instant) -> u32 {
+                self.recs.push(Rec::Frame {
+                    occupied,
+                    full,
+                    at: now,
+                });
+                self.inner.on_frame(occupied, full, now)
+            }
+            fn on_window(&mut self, w: &WindowStats, now: Instant) {
+                self.inner.on_window(w, now);
+            }
+            fn target_bps(&self) -> u32 {
+                self.inner.target_bps()
+            }
+            fn queue_budget_bytes(&self) -> usize {
+                self.inner.queue_budget_bytes()
+            }
+            fn remembered_candidate_bps(&self) -> Option<u32> {
+                self.inner.remembered_candidate_bps()
+            }
+            fn pipe_state(&self) -> Option<super::super::pipe_state::PipeState> {
+                self.inner.pipe_state()
+            }
+            fn rejected_windows(&self) -> u32 {
+                self.inner.rejected_windows()
+            }
+            fn on_budget_skip(&mut self, now: Instant) {
+                self.recs.push(Rec::Budget);
+                self.inner.on_budget_skip(now);
+            }
+        }
+
+        const FHD: (u32, u32) = (1920, 1080);
+        let depth = usize::try_from(CONSTRAINED_DEPTH).unwrap();
+        let facts = |bps: u32| BackendFacts {
+            name: "h264_nvenc",
+            hw: true,
+            chroma444: false,
+            rate_move: RateMoveCost::InPlace { idr: false },
+            maxrate_bps: bps,
+            fresh: false,
+            dims: FHD,
+            fps: 30,
+        };
+        let dims = DimsInputs {
+            native_w: FHD.0,
+            native_h: FHD.1,
+            merged_target: TargetResolution::Native,
+            merged_priority_cap: None,
+            slow_link_cap: None,
+            refined: false,
+            refined_cap: None,
+        };
+
+        let (mut total_skips, mut total_moves) = (0u32, 0u32);
+        for (label, sc, law) in b0_cells() {
             let law = law.with_measure(MeasureRule::OnPushBack).with_fps(sc.fps);
-            let mut shadowed = ShadowedLaw::new(law);
-            let tr = run_opts(
+            let knobs = PlanKnobs {
+                relay_max_bps: law.nominal_ceiling_bps,
+                constrained_queue_ms: 450,
+                constrained_queue_measured: true,
+                direct_queue_ms: 150,
+                direct_hrd_pct: 100,
+                refined_cap: None,
+                priority_caps: super::super::PriorityCaps::default(),
+                high_refresh: false,
+            };
+            let ceiling_hi = law.nominal_ceiling_bps;
+            let mut rec = Recording {
+                inner: law,
+                recs: Vec::new(),
+            };
+            run_opts(
                 &sc,
-                &mut shadowed,
+                &mut rec,
                 SimOptions {
                     budget_gate: true,
                     rebuild_idr: true,
                 },
             );
-            assert!(
-                shadowed.checked.get() > 100,
-                "{label}: the harness asked for the budget only {} times",
-                shadowed.checked.get()
-            );
-            assert_eq!(
-                shadowed.diverged.get(),
-                0,
-                "{label}: the producer's budget diverged on {} of {} frames — first: {}{}",
-                shadowed.diverged.get(),
-                shadowed.checked.get(),
-                shadowed.first.borrow().as_deref().unwrap_or("-"),
-                tr.render()
-            );
+            let recs = rec.recs;
+            let Some(Rec::Frame { at: t0, .. }) = recs.first().copied() else {
+                panic!("{label}: no frame recorded");
+            };
+            let s = SessionFacts {
+                codec_label: "h264",
+                cell_444: false,
+                user_pick: false,
+                dial_pct: 100,
+                viewers: 1,
+                shared_split: false,
+                target_fps: sc.fps,
+                want_fps: sc.fps,
+                native: FHD,
+            };
+            let session = || {
+                let gov = RateGovernor::new(
+                    sc.fps,
+                    depth,
+                    GovernorFlags::default(),
+                    ceiling_hi,
+                    None,
+                    t0,
+                );
+                SessionController::new(gov, knobs, true, true, None)
+            };
+            // `c` is the stage's controller; `r` is the old pump's parts,
+            // driven by hand in its order.
+            let (mut c, mut r) = (session(), session());
+            let ask = OpenAsked {
+                at: t0,
+                ask: 1,
+                dims: FHD,
+                native: FHD,
+                capacity: depth,
+                rebuild: false,
+                real: true,
+                stalled: false,
+                stalls_total: 0,
+            };
+            let open = c.on_open_asked(&ask, &s);
+            assert_eq!(open, r.on_open_asked(&ask, &s), "{label}");
+            let built = Built {
+                at: t0,
+                facts: facts(open.bps),
+                bps: open.bps,
+                open_us: 0,
+                trail: crate::media_plan::OpenTrail::default(),
+                capture_backend: "sim",
+                capture_gpu: false,
+                cq_bias: 0,
+                target: TargetResolution::Native,
+                encoder_seq: 1,
+                open_ask: 1,
+            };
+            c.on_built(&built);
+            r.on_built(&built);
+            let cell = PlanCell::new(c.produce(&s, dims, false, t0));
+            r.produce(&s, dims, false, t0);
+
+            // What the encoder runs at (the plan the stage read), and the
+            // reference's rate after the sample before.
+            let mut stage_bps = open.bps;
+            let mut ref_run = open.bps;
+            let mut frames = 0u32;
+            for (i, rec) in recs.iter().enumerate() {
+                let Rec::Frame { occupied, full, at } = *rec else {
+                    continue;
+                };
+                let bytes = matches!(recs.get(i + 1), Some(Rec::Budget));
+                if full || bytes {
+                    total_skips += 1;
+                    c.on_gate_skip(
+                        &GateSkip {
+                            at,
+                            full,
+                            bytes,
+                            follower: false,
+                            hold: false,
+                            capacity: depth - usize::try_from(occupied).unwrap(),
+                            inflight: 0,
+                            measured_wait_ms: 0.0,
+                            plan_epoch: 0,
+                            stalled: false,
+                            stalls_total: 0,
+                        },
+                        &mut TodayPath,
+                    );
+                    // The pump's gate arm: the opener grace's stuck rule, then
+                    // the decrease outside the grace, at the pass's instant.
+                    r.grace.note_ledger(0, usize::MAX);
+                    let (in_grace, _) = r.grace.on_skip(true, at);
+                    if !in_grace && let Some(a) = r.governor.on_gate_skip(Skip::Backpressure(at)) {
+                        ref_run = a.bps;
+                    }
+                } else {
+                    assert_eq!(
+                        stage_bps, ref_run,
+                        "{label}: frame {frames} runs at the reference's rate of the sample before"
+                    );
+                    let capacity = depth - usize::try_from(occupied).unwrap();
+                    let key = frames == 0;
+                    c.on_encoded(
+                        &Encoded {
+                            at_gate: at,
+                            capacity_at_gate: capacity,
+                            inflight_at_gate: 0,
+                            plan_epoch: 0,
+                            real: true,
+                            key,
+                            forced: false,
+                            bytes: 10_000,
+                            handed: 10_000,
+                            handed_at: at,
+                            key_handed: key,
+                            shed: 0,
+                            withheld: 0,
+                            resync_asks: 0,
+                            backstop_ask: false,
+                            encode_us: 1_000,
+                            dims: FHD,
+                            native: FHD,
+                            captured_at: None,
+                            capture_us: 0,
+                            motion: Vec::new(),
+                            damage_pm: None,
+                            qp: (0, 0, 0),
+                            facts: facts(stage_bps),
+                            sink_park: Duration::ZERO,
+                            stalled: false,
+                            stalls_total: 0,
+                            encoder_seq: 1,
+                        },
+                        &s,
+                        0,
+                        &mut TodayPath,
+                    );
+                    // The pump's tick, right before its encode.
+                    if key {
+                        r.grace.on_key(at);
+                    }
+                    r.grace.on_frame(0, at);
+                    let (ceiling, floor, _) = r.ceiling_at(&s, FHD, s.target_fps, true);
+                    if let Some(a) = r
+                        .governor
+                        .pre_encode_tick(ceiling, floor, true, capacity, at)
+                    {
+                        ref_run = a.bps;
+                    }
+                    frames += 1;
+                }
+                assert_eq!(
+                    c.governor.applied_bps(),
+                    r.governor.applied_bps(),
+                    "{label}: the target diverged at record {i}"
+                );
+                let plan = c.produce(&s, dims, false, at);
+                r.produce(&s, dims, false, at);
+                cell.publish(&plan);
+                let read = cell.load();
+                assert_eq!(
+                    (read.epoch, read.bitrate_bps),
+                    (plan.epoch, plan.bitrate_bps),
+                    "{label}: the cell hands the stage the plan"
+                );
+                if read.bitrate_bps != stage_bps {
+                    total_moves += 1;
+                }
+                stage_bps = read.bitrate_bps;
+            }
+            assert!(frames > 100, "{label}: {frames} frames");
         }
+        assert!(
+            total_skips > 0 && total_moves > 0,
+            "the replay must cross skips ({total_skips}) and rate moves ({total_moves})"
+        );
     }
 }

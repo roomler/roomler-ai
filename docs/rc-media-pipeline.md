@@ -273,7 +273,7 @@ The data channel itself stays on the page by default, which relays each message 
   that cannot transfer a channel throws `DataCloneError` and keeps the relay. A move the worker
   does not take in time reconnects at once, and that page relays for the rest of its sessions.
 - **Why it is off (S11, D18).** On a fast viewer with a quiet page the move gained nothing
-  outside run-to-run spread (§13). The operator chose on 2026-11-08 to keep it off, and in the
+  outside run-to-run spread (§14). The operator chose on 2026-11-08 to keep it off, and in the
   code, until R13's per-browser reads; R15 deletes it if no browser class gains.
 
 Detail: [remote-control.md §11.14](remote-control.md#1114-one-data-channel-worker-fr-135-r3) and
@@ -521,7 +521,85 @@ and [§5.1h](remote-control.md#51h-a-session-says-what-it-got-fr-135-r2) for `ne
 
 ---
 
-## 13. What it measured
+## 13. R8, first part: the encode stage and the session controller (FR-167)
+
+> R8 came after this doc's pin, so this section names its code by name and never by line. Its
+> design is #4984's (FR-70's M3b, built inside R8 by FR-167 D25); its interface is #5003's.
+
+R8 takes the FFmpeg DC pump's frame path off the runtime. The first PR of #5002 (#5003) builds it
+behind `encode_stage` and leaves it **off**. Part 2 (#5004) puts the VP9 4:4:4 loop on the same
+stage.
+
+```mermaid
+flowchart LR
+    CAP["capture stage (R4b)<br/>LatestSlot"] --> ST["encode stage<br/>an OS thread: rc-enc-&lt;session&gt;"]
+    ST -- "StageEvent, bounded try_send" --> CT["session controller<br/>a runtime task: RateGovernor, RateMove"]
+    CT -- "publish" --> PC["PlanCell<br/>a seqlock over atomics"]
+    PC -- "load, once a pass" --> ST
+    ST -- "submit" --> SK["DcSink (R7)"]
+    ST -- "try_send" --> FO["FanOutSink (I6)<br/>a task: the pipeline's lock"]
+    ST -. "a replacement" .-> BL["builder thread<br/>rc-build-&lt;session&gt;"]
+```
+
+| | The old pump (`rc_media_legacy=encode_stage`) | The stage |
+|---|---|---|
+| Where the frame path runs | the pump's async task, on the runtime | `EncodeStage::run` on its own thread (`encode/stage.rs`): it never awaits |
+| Who decides | the pump, inline: the governor's tick, the four roads of a rate move, the dims and frame-rate moves, the key frame's sources | the controller (`encode/controller.rs`), from the stage's events, in the pump's order. The stage applies the plan and decides nothing (FR-135 rule 3) |
+| How the decision reaches the encoder | at once, in the same pass | through the plan: `PlanCell::publish`, read by `PlanCell::load` at the next pass. The AIMD samples the same fact at the same point (the sink's free places at the gate, carried in `Encoded`), and its move lands one frame later |
+| The capacity gate while shut | a 2 ms sleep and a skip a pass | a 2 ms pass and one `GateSkip` a pass, each at its own instant (design §3: a park would be a law change) |
+| The sink's own `Full` | R7's park | the same park, on I1 (`wake_when_ready`, registered once at the thread's start) |
+| The followers | `fan_out` and `followers_congested` under the pipeline's mutex, every pass | `FanOutSink` (`media_share.rs`): the stage `try_send`s each unit to a task that fans out under the lock, and reads the congestion as an atomic the task keeps. A unit lost to a full queue desyncs the followers, who wait for a key frame (I6) |
+| A rebuild-bound rate move | a background swap, or inline when `bg_rebuild=0` | always a replacement off the thread (`spawn_build`), adopted at a frame boundary (make-before-break, FR-70 M2) |
+| Log lines from the pass | written in the pass | none: the controller writes each from the event that carries its facts (FR-167 D28) |
+
+- **The plan the stage reads** (`StageFields` in `encode/plan.rs`): the target, the keepalive, the
+  chroma, `idr_epoch` and `reopen_epoch` (an ask survives a republish), `skip_divisor`,
+  `drain_until`, `rate_adopt_after` (FR-62's quiet), `gate_hold`, the pace, the open's and the
+  swap's frame rates, `replace_bps` (design §4: a dims or frame-rate replacement opens under the
+  NEW dims' ceiling), `encoder_seq`, and the open's answer (`open_ask`, `open_for`, `open_bps`).
+- **`encoder_seq`.** The stage counts its encoders, one at each open and each adoption, and the
+  controller mirrors the count from `Built` and `Adopted`. The stage applies a plan's rate, dims
+  and frame-rate moves only when the plan names its own count, so a plan produced before the
+  controller heard of a new encoder never re-rates it to the old dims' rate (FR-70 M3a.4).
+- **A plan rate is acted on once.** A rate replacement that failed is not asked again until the
+  controller moves the plan, and a rate equal to the one the encoder runs at makes no call, so
+  no reconfigure and no key frame.
+- **The open asks first.** At `FrameStep::Open` the stage sends `OpenAsked` once per dims and
+  drops the frame; the controller answers in the plan with `plan::open_rate` under the ceiling at
+  those dims, ticking first on a rebuild (M3a.4). The stage opens on the answer, one pass later.
+  ⚠️ That costs a frame at each open and about one frame interval of time to first frame, at the
+  start and at each open; R8's pair reads both (time to first frame, and the dims change's stall,
+  on both arms).
+- **The drain** (FR-59 P4) runs before the take, not after it: the slot keeps only the newest
+  frame, so the first frame after the drain is the freshest.
+- **FR-148's hold** under `path_model on` (lab only) reaches the stage one frame late, through
+  `gate_hold`. Under `off`, the fleet's, it is always false.
+
+> ⚠️ **The locks in the frame path are named** (FR-167 D28): R4b's slot and its `commands`, `facts`,
+> `due` and `stopped`, tokio's `Notify` waiter list, and `OpenTrail` at an open, none held across a
+> wait. `the_stage_loop_decides_nothing_and_takes_no_lock` and
+> `the_capture_reader_takes_only_the_named_short_locks` fail on any other.
+
+**The proofs** (#4984 §8), in the PR:
+
+| Claim | Test |
+|---|---|
+| The loop decides nothing and takes no lock | `encode::stage::tests::the_stage_loop_decides_nothing_and_takes_no_lock`, `…::the_capture_reader_takes_only_the_named_short_locks` |
+| The same targets, the applied rate one frame later | `encode::sim::tests::the_b0_cells_keep_their_law_through_the_controller_and_the_plan_cell`: the B0 cells' samples through two real governors, the pump's order against the controller and the plan cell. Open-loop on purpose: closed, the lag feeds back, which the pair reads |
+| The gate's cadence | `encode::stage::tests::the_gate_passes_every_two_ms_while_shut_one_skip_a_pass` |
+| B3, one rule | `encode::controller::tests::a_held_target_never_survives_a_newer_one` |
+| The dims rate (design §4) | `encode::controller::tests::a_dims_replacement_from_the_plan_is_not_re_rated_by_the_next_tick`, and the stage's `a_plan_for_another_encoder_moves_neither_its_rate_nor_its_dims` |
+| The plan cell is read whole | `encode::plan::tests::a_plan_cell_load_is_always_one_plan_whole` |
+
+| | |
+|---|---|
+| Pumps | the FFmpeg DC pump; part 2 the VP9 4:4:4 pump |
+| Stands on | `capture_wait`, `capture_stage` and `dc_sink`, refused `encode_stage:requires:<path>` without them; and on both `bg_rebuild` knobs, refused `encode_stage:requires:bg_rebuild` when either is `0` |
+| Turn it on | `rc_media_canary=capture_wait,capture_stage,dc_sink,encode_stage`; `rc_media_legacy=encode_stage` keeps the old pump |
+
+---
+
+## 14. What it measured
 
 FR-135 §14 holds each phase's before and after, read on one host, build, load and method, with
 the change in absolute and relative terms. At the close four pairs are measured:
@@ -547,7 +625,7 @@ Every pair, its host, window and evidence, and the rows still owed:
 
 ---
 
-## 14. What is next
+## 15. What is next
 
 FR-135 closed on 2026-12-13 on what it built. [FR-167](fr/FR-167-rc-media-pipeline-finished.md)
 (#4958) carries the rest, on FR-135's design (§6, §7). Its §5.1 records the changes to §7's rules
@@ -580,7 +658,7 @@ What it carries:
 
 ---
 
-## 15. Code map
+## 16. Code map
 
 Names, not line numbers: search the file for the name. CI checks that each one is still in its
 file (`scripts/code-map-audit.sh`).

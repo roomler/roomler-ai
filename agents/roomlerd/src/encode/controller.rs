@@ -527,8 +527,9 @@ impl SessionController {
     }
 
     /// The ceiling chain at `dims` and `fps` (`rate_plan` → the learner →
-    /// the area floor → the shared split), and that rate plan.
-    fn ceiling_at(
+    /// the area floor → the shared split), and that rate plan. The B0 replay's
+    /// reference arm calls it too (`encode::sim`'s R8 replay).
+    pub(crate) fn ceiling_at(
         &mut self,
         s: &SessionFacts,
         dims: (u32, u32),
@@ -865,5 +866,327 @@ impl SessionController {
     pub(crate) fn rebuild_bound(&self) -> bool {
         self.live
             .is_some_and(|l| matches!(l.rate_move, RateMoveCost::Rebuild))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The controller's cells (#4984 c.7720865596 §2.3, §4 and §8).
+
+    use super::*;
+    use crate::encode::governor::{GovernorFlags, Why};
+    use crate::peer::TargetResolution;
+
+    const FHD: (u32, u32) = (1920, 1080);
+    const HD: (u32, u32) = (1280, 720);
+    const FRAME: Duration = Duration::from_millis(33);
+
+    fn applied(bps: u32) -> AppliedBitrate {
+        AppliedBitrate {
+            bps,
+            changed: true,
+            why: Why::default(),
+        }
+    }
+
+    fn rebuild_bound(maxrate_bps: u32) -> Live {
+        Live {
+            dynamic: false,
+            forces_idr: false,
+            maxrate_bps,
+        }
+    }
+
+    /// B3 as one rule (design §2.3): a relay start with motion holds the
+    /// tick's target on a rebuild-bound cell; every newer target, at the tick
+    /// or at a decrease, clears the held one; and the quiet's escape flushes
+    /// only the newest.
+    #[test]
+    fn a_held_target_never_survives_a_newer_one() {
+        let t0 = Instant::now();
+        let mut m = RateMove::new(true);
+        m.opened(2_000_000);
+        let live = rebuild_bound(2_000_000);
+        m.note_frame(true, 8 * 1024, t0);
+
+        m.on_tick(Some(applied(3_000_000)), live, true, t0);
+        assert_eq!(
+            m.held().map(|a| a.bps),
+            Some(3_000_000),
+            "held for the quiet"
+        );
+        assert_eq!(m.run_bps(), 2_000_000);
+
+        // A newer target at the gate's decrease: the 3 M never survives it.
+        m.on_decrease(applied(1_500_000), live, true);
+        assert_eq!(m.held().map(|a| a.bps), Some(1_500_000));
+
+        // And at the tick.
+        m.on_tick(Some(applied(2_500_000)), live, true, t0 + FRAME);
+        assert_eq!(m.held().map(|a| a.bps), Some(2_500_000));
+        assert_eq!(m.swap_wanted(), None);
+
+        // The escape: the quiet passed with no motion, and a tick that moved
+        // nothing flushes the held target, the newest, to the swap road.
+        let quiet = t0 + DEFER_QUIET + FRAME;
+        m.on_tick(None, live, true, quiet);
+        assert_eq!(m.held(), None);
+        assert_eq!(m.swap_wanted(), Some(2_500_000));
+        m.schedule(quiet);
+        assert!(m.swap_pending());
+        assert_eq!(m.run_bps(), 2_500_000);
+
+        // A held relay increase that would cost an IDR (FR-62 A2) is cleared by
+        // the next decrease too, which runs at once on an in-place cell.
+        let mut m = RateMove::new(true);
+        m.opened(2_000_000);
+        let idr = Live {
+            dynamic: true,
+            forces_idr: true,
+            maxrate_bps: 2_000_000,
+        };
+        m.on_tick(Some(applied(4_000_000)), idr, true, t0);
+        assert_eq!(m.held().map(|a| a.bps), Some(4_000_000));
+        m.on_decrease(applied(1_000_000), idr, true);
+        assert_eq!(m.held(), None);
+        assert_eq!(m.run_bps(), 1_000_000);
+    }
+
+    fn knobs() -> PlanKnobs {
+        PlanKnobs {
+            relay_max_bps: 2_000_000,
+            constrained_queue_ms: 450,
+            constrained_queue_measured: true,
+            direct_queue_ms: 150,
+            direct_hrd_pct: 100,
+            refined_cap: None,
+            priority_caps: super::super::PriorityCaps::default(),
+            high_refresh: false,
+        }
+    }
+
+    fn session() -> SessionFacts {
+        SessionFacts {
+            codec_label: "h264",
+            cell_444: false,
+            user_pick: false,
+            dial_pct: 100,
+            viewers: 1,
+            shared_split: false,
+            target_fps: 30,
+            want_fps: 30,
+            native: FHD,
+        }
+    }
+
+    fn dims(target: TargetResolution) -> DimsInputs {
+        DimsInputs {
+            native_w: FHD.0,
+            native_h: FHD.1,
+            merged_target: target,
+            merged_priority_cap: None,
+            slow_link_cap: None,
+            refined: false,
+            refined_cap: None,
+        }
+    }
+
+    fn facts(dims: (u32, u32), maxrate_bps: u32) -> BackendFacts {
+        BackendFacts {
+            name: "h264_nvenc",
+            hw: true,
+            chroma444: false,
+            rate_move: RateMoveCost::InPlace { idr: false },
+            maxrate_bps,
+            fresh: false,
+            dims,
+            fps: 30,
+        }
+    }
+
+    fn encoded(at: Instant, f: BackendFacts, encoder_seq: u64) -> Encoded {
+        Encoded {
+            at_gate: at,
+            capacity_at_gate: 6,
+            inflight_at_gate: 0,
+            plan_epoch: 0,
+            real: true,
+            key: false,
+            forced: false,
+            bytes: 10_000,
+            handed: 10_000,
+            handed_at: at,
+            key_handed: false,
+            shed: 0,
+            withheld: 0,
+            resync_asks: 0,
+            backstop_ask: false,
+            encode_us: 1_000,
+            dims: f.dims,
+            native: FHD,
+            captured_at: None,
+            capture_us: 0,
+            motion: Vec::new(),
+            damage_pm: None,
+            qp: (0, 0, 0),
+            facts: f,
+            sink_park: Duration::ZERO,
+            stalled: false,
+            stalls_total: 0,
+            encoder_seq,
+        }
+    }
+
+    fn ask(at: Instant, n: u64, dims: (u32, u32), rebuild: bool) -> OpenAsked {
+        OpenAsked {
+            at,
+            ask: n,
+            dims,
+            native: FHD,
+            capacity: 6,
+            rebuild,
+            real: true,
+            stalled: false,
+            stalls_total: 0,
+        }
+    }
+
+    fn built(at: Instant, f: BackendFacts, encoder_seq: u64, open_ask: u64) -> Built {
+        Built {
+            at,
+            facts: f,
+            bps: f.maxrate_bps,
+            open_us: 0,
+            trail: crate::media_plan::OpenTrail::default(),
+            capture_backend: "fake",
+            capture_gpu: false,
+            cq_bias: 0,
+            target: TargetResolution::Native,
+            encoder_seq,
+            open_ask,
+        }
+    }
+
+    /// A direct session at its first open, then `frames` frames on an empty
+    /// sink, the stage applying each plan's rate on the next frame (an
+    /// in-place cell). Returns the controller, the clock and the live rate.
+    fn running(frames: u32) -> (SessionController, Instant, u32) {
+        let t0 = Instant::now();
+        let gov = RateGovernor::new(30, 6, GovernorFlags::default(), 20_000_000, None, t0);
+        let mut c = SessionController::new(gov, knobs(), false, true, None);
+        let s = session();
+        let open = c.on_open_asked(&ask(t0, 1, FHD, false), &s);
+        assert!(!open.ticked, "the session's first open has no tick");
+        c.on_built(&built(t0, facts(FHD, open.bps), 1, 1));
+        let mut at = t0;
+        let mut live = open.bps;
+        for _ in 0..frames {
+            at += FRAME;
+            c.on_encoded(&encoded(at, facts(FHD, live), 1), &s, 0, &mut TodayPath);
+            let plan = c.produce(&s, dims(TargetResolution::Native), false, at);
+            assert_eq!(plan.stage.encoder_seq, 1);
+            if plan.bitrate_bps > 0 {
+                live = plan.bitrate_bps;
+            }
+        }
+        (c, at, live)
+    }
+
+    /// Design §4 (FR-70 M3a.2's half left to M3b): a dims replacement the plan
+    /// asks for opens at the rate under the NEW dims' ceiling, and once it is
+    /// adopted no tick re-rates it to the old dims' rate.
+    #[test]
+    fn a_dims_replacement_from_the_plan_is_not_re_rated_by_the_next_tick() {
+        let (mut c, mut at, fhd_rate) = running(90);
+        let s = session();
+        let to_hd = dims(TargetResolution::Fixed {
+            width: HD.0,
+            height: HD.1,
+        });
+        let plan = c.produce(&s, to_hd, false, at);
+        let replace = plan.stage.replace_bps;
+        assert!(replace > 0, "the move is rated in the plan that asks it");
+        assert!(
+            replace < fhd_rate,
+            "the cell needs the 1080p rate ({fhd_rate}) above the 720p one ({replace})"
+        );
+        assert_eq!(plan.stage.encoder_seq, 1, "rated for the live encoder");
+
+        // The stage adopts it: encoder 2, at the rate it was built at.
+        // The plan published before the controller heard of encoder 2 still
+        // names encoder 1, so the stage never applies its 1080p rate to it
+        // (the stage's `a_plan_for_another_encoder_moves_neither_its_rate_nor_its_dims`).
+        c.on_adopted(facts(HD, replace), Replaced::Dims, 2, at);
+        let mut live = replace;
+        for _ in 0..30 {
+            at += FRAME;
+            c.on_encoded(&encoded(at, facts(HD, live), 2), &s, 0, &mut TodayPath);
+            let plan = c.produce(&s, to_hd, false, at);
+            assert_eq!(plan.stage.encoder_seq, 2);
+            assert_eq!(plan.stage.replace_bps, 0, "no move left to make");
+            assert!(
+                plan.bitrate_bps <= c.last_ceiling_bps && plan.bitrate_bps < fhd_rate,
+                "re-rated to {} (720p ceiling {}, 1080p rate {fhd_rate})",
+                plan.bitrate_bps,
+                c.last_ceiling_bps
+            );
+            live = plan.bitrate_bps;
+        }
+    }
+
+    /// FR-70 M3a.4: a rebuild's open ticks the governor first, and the first
+    /// frame of the encoder it opens skips its own tick, one tick a frame (the
+    /// old pump's `ticked_before_open`). An open that did not tick skips none.
+    #[test]
+    fn a_ticked_open_skips_the_tick_of_its_first_frame_only() {
+        let (mut c, mut at, _) = running(10);
+        let s = session();
+        c.on_encoder_dropped();
+        at += FRAME;
+        let open = c.on_open_asked(&ask(at, 2, FHD, true), &s);
+        assert!(open.ticked, "a rebuild ticks before it opens");
+        let plan = c.produce(&s, dims(TargetResolution::Native), false, at);
+        assert_eq!(
+            (
+                plan.stage.open_ask,
+                plan.stage.open_for,
+                plan.stage.open_bps
+            ),
+            (2, FHD, open.bps)
+        );
+        c.on_built(&built(at, facts(FHD, open.bps), 2, 2));
+        assert_eq!(c.skip_tick_seq, Some(2));
+        // A frame of the OLD encoder, late, does not spend it.
+        c.on_encoded(&encoded(at, facts(FHD, open.bps), 1), &s, 0, &mut TodayPath);
+        assert_eq!(c.skip_tick_seq, Some(2));
+        at += FRAME;
+        c.on_encoded(&encoded(at, facts(FHD, open.bps), 2), &s, 0, &mut TodayPath);
+        assert_eq!(c.skip_tick_seq, None, "spent on encoder 2's first frame");
+
+        // The answer is cleared by the open it answered.
+        let plan = c.produce(&s, dims(TargetResolution::Native), false, at);
+        assert_eq!(plan.stage.open_ask, 0);
+
+        // An answer the stage never used (its ask moved on) skips nothing.
+        let open = c.on_open_asked(&ask(at, 3, FHD, true), &s);
+        assert!(open.ticked);
+        c.on_built(&built(at, facts(FHD, open.bps), 3, 4));
+        assert_eq!(c.skip_tick_seq, None);
+    }
+
+    /// The stall count each event carries is monotonic, and the window reads
+    /// its delta (FR-65): an event that arrives late never moves it back.
+    #[test]
+    fn the_window_reads_the_delta_of_the_stage_stall_total() {
+        let (mut c, at, _) = running(1);
+        c.note_stalls(5);
+        c.note_stalls(3);
+        assert_eq!(c.stalls_total, 5);
+        c.note_window(0, 1, &mut TodayPath);
+        assert_eq!(c.win_stalls_last, 5);
+        let mut ev = encoded(at, facts(FHD, 2_000_000), 1);
+        ev.stalls_total = 7;
+        c.on_encoded(&ev, &session(), 0, &mut TodayPath);
+        assert_eq!(c.stalls_total - c.win_stalls_last, 2);
     }
 }
