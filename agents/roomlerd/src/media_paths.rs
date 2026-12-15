@@ -187,11 +187,18 @@ impl Rules {
     /// `system_context::copy_readback`), and `cross_adapter` the route across
     /// adapters there, on a host in its class (PR 3,
     /// `system_context::cross_adapter`).
+    ///
+    /// R7's data-channel sink likewise (#4985), on the FFmpeg DataChannel
+    /// pump (`crate::media_sink`): built and off by default, on with
+    /// `rc_media_canary=dc_sink`. It stands on nothing, and `encode_stage` and
+    /// `high_refresh` stand on it, so `rc_media_legacy=dc_sink` keeps those on
+    /// their old paths too.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
             | CaptureWait.bit()
             | CaptureStage.bit()
+            | DcSink.bit()
             | CrossAdapter.bit()
             | CopyReadback.bit(),
         new_by_default: Stats.bit() | MediaPlan.bit(),
@@ -585,6 +592,28 @@ mod tests {
         }
         let s = resolve(&entries(&[DcSink]), &Entries::default());
         assert_eq!(s.implied, vec![EncodeStage, RtpSink, HighRefresh]);
+    }
+
+    /// FR-135 R7 (#4985) — `dc_sink` is built and off by default. A device's
+    /// canary turns it on alone, since it stands on nothing; a pushed legacy
+    /// entry wins, and sends back what stands on it.
+    #[test]
+    fn dc_sink_is_built_and_off_until_a_device_s_canary_asks() {
+        assert!(DcSink.built());
+        assert!(!MediaPaths::default().is_new(DcSink));
+
+        let s = resolve(&Entries::default(), &entries(&[DcSink]));
+        assert!(s.is_new(DcSink));
+        assert_eq!(s.canary, vec![DcSink]);
+        assert!(s.refused_wire().is_empty() && s.any_key());
+
+        let s = resolve(&entries(&[DcSink]), &entries(&[DcSink]));
+        assert!(!s.is_new(DcSink));
+        assert_eq!(s.refused_wire(), vec!["dc_sink:legacy"]);
+        assert_eq!(
+            s.legacy_wire(),
+            vec!["dc_sink", "encode_stage", "rtp_sink", "high_refresh"]
+        );
     }
 
     /// A canary entry for a path this build has no new code for is refused.

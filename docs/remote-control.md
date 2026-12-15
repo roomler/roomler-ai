@@ -5505,7 +5505,8 @@ line's older `frames_encoded` is.
 | `handoff_gap_ms` | N10, the agent's half | the cadence the channel is fed at |
 | `kf_ask_to_queued_ms`, `kf_asks`, `kf_asks_gapped` | N12 | how long the oldest unanswered `rc:keyframe` waited for a key frame, and the session's asks so far with how many the 500 ms gap dropped. FR-135 R1's slow recoveries pointed at that gap with no counter. Under `ROOMLERD_VIDEO_DEADLINE=on` the send tasks' own asks are counted with the viewer's (§11.20), and an ask the key frame rule owes counts as one not let through, its wait running until the key frame (FR-148 P4b-4) |
 | `idr_causes` | IDR by cause | forces per window: `[asked, shared, lock, backstop, resync, settle]` (`IdrCause`, `media_window.rs:158`). `asked` is the session's key-frame flag, which the viewer, the settle request and the channel-not-open request all set; `shared` is the pipeline's; `resync` is the chain rule's ask, at the shed itself when a frame finds the owner's send queue full, and again at a withheld frame when no force is pending (FR-148 P4b-6 step 6f, [rate-control.md](rate-control.md#the-chain-rule-fr-148-p4b-6-step-6f--after-a-shed-no-frame-until-a-key-frame)). ⚠️ The causes overlap: one force with both flags set counts `asked` and `shared`, a settle counts `settle` when requested and `asked` when forced, and each pass while the channel is not open forces and counts `asked`. Their sum is not the number of key frames, and `idr_count` minus it means nothing |
-| `dc_lock_ms` | §2.5 | the video channel's mutex wait, which `send_wait` does not contain |
+| `dc_lock_ms` | §2.5 | the video channel's mutex wait, which `send_wait` does not contain. Empty under `dc_sink` (§11.13a): the encode stage takes no lock there |
+| `sink_wait_ms` | R7 (§11.13a) | under `dc_sink`, the park of each encoded frame's pass: the same wait, moved before capture, which `send_wait` and the age now contain. Empty on the old path |
 | `maxrate_bps` | R12's red | the bitrate ceiling the encoder runs now, from the handle's own copy, which a failed `rate_stats` read cannot zero |
 
 The switch is `rc_media_legacy=stats` (§5.1, "The media paths"): with it, the pumps keep no window
@@ -5599,6 +5600,37 @@ is not built: it waits for the RTP pump to name its cell (R11). A follower's vie
 own session, which has no reading either. A session re-offered under a new peer (only an older or
 hostile server sends a second offer) starts its viewer counts again, as R0b's summary does, and a
 short session's reading carries its first window only, as above.
+
+### 11.13a The data-channel sink (FR-135 R7)
+
+`dc_sink` (#4985, off by default, `rc_media_canary=dc_sink`) gives the FFmpeg data-channel pump's
+send side to a sink that owns the channel (`agents/roomlerd/src/media_sink.rs`). On the old path
+the send task holds the `video-bytes` mutex through each frame's chunked send, and the pump takes
+the same mutex after every encode, so a frame waits out the previous send before it is stamped:
+the wait `dc_lock_ms` shows and `send_wait` and the age miss (FR-135 §2.5). Under the sink:
+
+| Step | What the pump does | Where |
+|---|---|---|
+| The park | before the plan and the gate read their facts, `DcSink::ready` waits while a frame is queued behind the one on the wire; the wait is the pass's `sink` phase, which is work | `peer.rs:8247`, `media_sink.rs:302` |
+| Capture, encode | as on the old path | |
+| The open check | `DcSink::state`, from the stash state the sink's task publishes between frames (at most 5 ms old): `NotOpen` forces a key frame and drops the frame, as the mutex's `None` and not-`Open` arms do | `peer.rs:10208`, `media_sink.rs:285` |
+| The hand-over | the same `try_send` into the same channel, now at encode end with no lock in front of it, so the record's stamp and `send_wait`'s start are the encode's end | `peer.rs`, the `send_tx.try_send` after the open check |
+| The send | the sink's task: the old send task's body (the lane, the chunks, the epoch discard, the ledgers), started instead of it | `media_sink.rs:411-500`, `peer.rs:7565` |
+
+- ⚠️ **The park is pass work, never `capture` or `pace` (FR-167 D26).** A send that blocks stalls
+  the pass that parks for it, as it stalled the pass that waited at the mutex, so FR-79's
+  `AgentStalled` keeps rejecting the window that 2026-09-08 12:15 cut on (`encode/stall.rs:183`).
+- ⚠️ **The stall law's inputs stay the frame's own send.** `send_stall_us`, the opener's longest
+  wait and goodput are measured from the sink's dequeue (`Measured`, `media_sink.rs:375`); only
+  `send_wait`, the head's age and the frame's age run from the stamp. The pair memory never
+  receives a queue wait.
+- ⚠️ **The sink's `Full` is not congestion.** The park emits no gate skip and no AIMD sample, and
+  the AIMD's occupancy sample is the same channel's depth − capacity, which reads 0 at the
+  pre-encode tick because the park ran first (FR-167 D25's conditions).
+- ⚠️ **The heartbeat takes no lock either**: `video_dc_ordered` comes from the sink's published
+  state (`peer.rs:10428`).
+- The VP9 4:4:4 pump keeps its per-frame take of the mutex, and a follower's congestion check
+  still takes the pipeline's mutex: both move in R8.
 
 ### 11.14 One data-channel worker (FR-135 R3)
 
