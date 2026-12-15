@@ -244,11 +244,6 @@ impl<E: Rebuilds> Ops<E> {
             stats_base: E::Stats::default(),
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn encoder(&self) -> &E {
-        &self.encoder
-    }
 }
 
 impl<E: Rebuilds> StageBackend for Ops<E> {
