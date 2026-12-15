@@ -62,7 +62,7 @@ use super::stall::{PassWatch, PhaseAccum};
 use super::thread::EncoderOps;
 use super::{EncodeErrorAction, EncodeErrorLadder, EncodedPacket};
 use crate::capture::stage::Motion;
-use crate::capture::{CaptureUnavailable, Frame, PixelFormat};
+use crate::capture::{Frame, PixelFormat};
 use crate::media_sink::SinkState;
 use crate::peer::TargetResolution;
 
@@ -722,6 +722,12 @@ where
 
     /// The thread's body: passes until the stage exits, then says why.
     pub(crate) fn run(mut self) {
+        // I1: registered ONCE, so the pass takes no lock to park on the sink.
+        // The sink unparks this thread at every dequeue from here on, so a
+        // wake between a `state()` read and the park leaves the token set and
+        // is never lost; a wake with no park pending costs one early return
+        // from a later `park_timeout`, which every wait here re-checks.
+        self.p.sink.wake_when_ready(std::thread::current());
         let why = loop {
             if self.p.stop.load(Ordering::Acquire) {
                 break ExitWhy::Stopped;
@@ -814,10 +820,7 @@ where
                 SinkState::Closed => return Pass::Exit(ExitWhy::SinkClosed),
                 SinkState::Full => {
                     let from = Instant::now();
-                    self.p.sink.wake_when_ready(std::thread::current());
-                    if self.p.sink.state() == SinkState::Full {
-                        self.park_until(from + SINK_PARK_SLICE);
-                    }
+                    self.park_until(from + SINK_PARK_SLICE);
                     sink_park += from.elapsed();
                     if self.p.stop.load(Ordering::Acquire) {
                         return Pass::Exit(ExitWhy::Stopped);

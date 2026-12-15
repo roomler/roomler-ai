@@ -3190,8 +3190,6 @@ mod tests {
     fn a_plan_cell_load_is_always_one_plan_whole() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
-        let k = knobs();
-        let base = produce(&direct(8_000_000, 10), &k, None);
         let plan_of = move |n: u64| -> Plan {
             let n32 = n as u32;
             Plan {
@@ -3230,7 +3228,6 @@ mod tests {
                     constrained: n % 5 == 0,
                 },
                 epoch: n,
-                ..base
             }
         };
         let cell = Arc::new(PlanCell::new(plan_of(0)));

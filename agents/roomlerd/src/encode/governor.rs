@@ -728,25 +728,27 @@ impl RateGovernor {
         open_at.map_or(ceiling, |o| o.min(ceiling))
     }
 
-    /// FR-59 P4 — is production paused for a queue drain right now?
-    ///
-    /// Polled by the pump every iteration. Clearing the deadline here
-    /// (rather than on a timer) is what tells the link loop the drain was
-    /// SERVED, so the next deep window can order another one — without
-    /// that hand-back a single drain would suppress every later one.
     /// FR-135 R8 — the drain's deadline, for the plan the encode stage reads
     /// (FR-59 P4). [`Self::draining`] still clears it when due, so "served"
     /// reaches the link loop as on the old pump.
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
     pub fn drain_until(&self) -> Option<Instant> {
         self.drain_until
     }
 
     /// FR-135 R8 — rc.188's divisor, for the plan: the encode stage keeps
     /// the counter ([`Self::should_skip_delta_frame`]'s, moved).
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
     pub fn skip_divisor(&self) -> u32 {
         self.skip_divisor
     }
 
+    /// FR-59 P4 — is production paused for a queue drain right now?
+    ///
+    /// Polled by the pump every iteration. Clearing the deadline here
+    /// (rather than on a timer) is what tells the link loop the drain was
+    /// SERVED, so the next deep window can order another one — without
+    /// that hand-back a single drain would suppress every later one.
     pub fn draining(&mut self, now: Instant) -> bool {
         match self.drain_until {
             Some(until) if now < until => true,
