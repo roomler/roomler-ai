@@ -7708,6 +7708,150 @@ async fn media_pump_ffmpeg_dc(
         }
     }
 
+    // FR-135 R8 (#5003, FR-167 D25) — `encode_stage`: the frame path moves onto
+    // a stage thread of its own (`encode::stage`) and the rate law onto the
+    // session shell (`encode_stage::run`), which this pump's task becomes. It
+    // starts from the state set up above, so both arms open a session alike.
+    // Off, the default, the loop below runs as it did. Its kill switch is
+    // `rc_media_legacy=encode_stage`; a session the stage cannot stand on keeps
+    // the loop below and says why, once. ⚠️ `bg_rebuild=0` and
+    // `bg_rebuild_constrained=0` refuse it: the stage never rebuilds inline.
+    if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {
+        let refused = match (&stage, &dc_sink) {
+            (None, _) => Some("encode_stage:no_capture_stage"),
+            _ if !bg_rebuild || !bg_rebuild_constrained => Some("encode_stage:requires:bg_rebuild"),
+            (_, None) => Some("encode_stage:requires:dc_sink"),
+            _ => None,
+        };
+        if let Some(why) = refused {
+            info!(%session_id, codec_label, why, "FR-135 R8: encode_stage refused — the FFmpeg DC pump's own loop runs");
+        } else if let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take()) {
+            let high_refresh = plan_knobs.high_refresh;
+            let capture_backend = capturer.backend();
+            let sink_facts = sink.facts().clone();
+            let source = capture.reader();
+            let controller = crate::encode::controller::SessionController::new(
+                governor,
+                plan_knobs,
+                constrained,
+                relay_idr_thrift,
+                send_stall_threshold,
+            );
+            let cell = Arc::new(crate::encode::plan::PlanCell::new(
+                crate::encode::plan::Plan::placeholder(),
+            ));
+            let (events, events_rx) = mpsc::channel(crate::encode::stage::EVENT_DEPTH);
+            let pipeline = Arc::new(pipeline);
+            let (followers, fan_out) = crate::media_share::FanOutSink::start(Arc::clone(&pipeline));
+            let fan_out = encode_stage::FanOutTask(tokio::spawn(fan_out));
+            let opener = crate::encode::stage_ffmpeg::FfmpegOpener::new(
+                Box::new(move |w, h, fps, bps, cq, c444, constr, pref| {
+                    codec.open(w, h, fps, bps, cq, c444, constr, pref)
+                }),
+                high_refresh,
+            );
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut st = encode_stage::ShellState::new(encode_stage::ShellParts {
+                session_id,
+                codec_label,
+                controller,
+                cell: Arc::clone(&cell),
+                pc,
+                control_dc: control_dc.clone(),
+                keyframe_requested,
+                target_resolution,
+                priority,
+                viewer_report,
+                lock_state_rx,
+                capture_native_dims: capture_native_dims.clone(),
+                pipeline: Arc::clone(&pipeline),
+                delivery,
+                lanes,
+                capturer,
+                capture,
+                media_window,
+                constrained,
+                target_fps,
+                base_fps,
+                flip_tracker,
+                rate_profile_rebuild,
+                shared_split: crate::encode::shared_rate_split_enabled(),
+                slow_link_cap: slow_link_profile.map(|p| p.max_long_edge),
+                frames_sent,
+                bytes_written,
+                inflight: inflight_bytes.clone(),
+                send_stall_us,
+                in_opener_grace,
+                pump_started,
+                stop: Arc::clone(&stop),
+                cell_444,
+            });
+            let hooks = encode_stage_ffmpeg::FfmpegHooks {
+                codec,
+                session_id,
+                codec_label,
+                fps_state,
+                fps_cache,
+                fps_deny,
+                viewer_hz_cap,
+                fps_decided_on,
+                fps_decided_at,
+                fps_told,
+                high_rate_pin,
+                idle_refine,
+                settle_kf,
+                relay_idr_thrift,
+                rate_seed,
+                pair_memory,
+                probe,
+                seed_age,
+                rate_hi_bps,
+                opener_bytes,
+                opener_wait_us_max,
+                stats_now,
+                send_errors,
+                sink_facts,
+                pace_capture,
+                counts: Default::default(),
+            };
+            st.prime(&hooks);
+            let spawned = crate::encode::stage::EncodeStage::spawn(crate::encode::stage::Parts {
+                session: session_id.to_hex()[18..].to_string(),
+                cell,
+                events,
+                opener,
+                sink: crate::encode::stage::DcSinkPort {
+                    sink,
+                    inflight: inflight_bytes,
+                },
+                source,
+                followers,
+                stop,
+                native_dims: capture_native_dims,
+                encoded_dims,
+                send_epoch,
+                kf_gate,
+                stall_watch: (
+                    crate::encode::pump_stall_watch_enabled(),
+                    Duration::from_millis(crate::encode::pump_stall_warn_ms()),
+                ),
+                capture_backend,
+            });
+            if spawned.is_none() {
+                tracing::error!(%session_id, codec_label, "FR-135 R8: the encode stage's thread did not start — ending the session's media");
+                crate::media_plan::encoder_fault(
+                    session_id,
+                    "the encode stage's thread did not start",
+                );
+                return;
+            }
+            let why = encode_stage::run(st, hooks, events_rx).await;
+            drop(fan_out);
+            encode_stage::after_exit(&why, session_id, &control_dc, &pipeline, &rc_sessions).await;
+            return;
+        }
+    }
+
     loop {
         // FR-65 P0 — close the PREVIOUS pass and open this one. At the top
         // rather than the tail, so every `continue` path in this loop counts.
