@@ -239,8 +239,8 @@ pub mod presence;
 pub mod privacy;
 /// FR-16 L4 — `roomlerd probe-target`: a corner window whose marker changes
 /// on real pointer moves, so a bench viewer times input to photon on a
-/// release build. The layout is pure and tested everywhere; the window is
-/// Windows-only.
+/// release build. The contract is pure and tested everywhere; the window is
+/// per OS: Windows, macOS, X11, and a stated refusal on Wayland (N17).
 pub mod probe_target;
 /// Pseudo-terminals for Roomler SSH interactive sessions (P4a, Unix only —
 /// the module gates itself, so the `cfg` here would be redundant).

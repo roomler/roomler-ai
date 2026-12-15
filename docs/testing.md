@@ -1197,9 +1197,10 @@ its records counts each run without it.
 ### L4 on a release build: `roomlerd probe-target`
 
 The probe above needs an agent built with the synthetic source, and no release profile has
-it. `roomlerd probe-target` brings L4 to any Windows host. It opens a small topmost window
-flush in the primary monitor's bottom-right corner. Its marker changes when a **real pointer
-move** reaches one of the 16 cells across its pad. The probe is therefore an ordinary
+it. `roomlerd probe-target` brings L4 to a Windows, macOS or X11 host (X11 and macOS since
+FR-167 R12 part 3, N17, #4997). It opens a small window that stays on top, flush in the
+bottom-right corner of the monitor the capture streams. Its marker changes when a **real
+pointer move** reaches one of the 16 cells across its pad. The probe is therefore an ordinary
 `mouse_move`, and a round trip also counts what the in-process probe cannot: injection, the
 host's compositor and the capture.
 
@@ -1210,34 +1211,77 @@ sequenceDiagram
     participant T as probe-target window
     participant S as painter: decode worker or <video>
     V->>A: mouse_move onto cell N (aimed with rc:video-info's native size)
-    A->>T: injects it like any move (SendInput)
-    Note over T: WM_MOUSEMOVE in the pad → paints N into its marker
+    A->>T: injects it like any move (SendInput, CGEventPost, XTest)
+    Note over T: its pointer event in the pad → repaint_for → paints N into its marker
     T-->>S: the next captured, encoded frames carry N bottom-right
     S->>V: bench-probe {seq: N, paintedAt}: round trip = paintedAt − sent
 ```
 
 | | |
 |---|---|
-| Layout (`agents/roomlerd/src/probe_target.rs`) | 144 × 80 physical px: a 32 px pad of 16 cells × 9 px above the 48 px marker area. The marker area is exactly the region the viewer's bottom-right decoder reads, at native size or a 2× or 4× downscale |
-| Aiming | The viewer aims at a cell's centre, `x = w − 144 + (cell − 1)·9 + 4`, `y = h − 64`, sent as `x / (w − 1)`, `y / (h − 1)`. That is the agent's own mapping (`map_normalised_to_virtual` rounds `x·(w − 1)`), so the move lands on that pixel exactly. Both suites pin the same vectors |
+| Layout (`agents/roomlerd/src/probe_target.rs:75-86`) | 144 × 80 physical px: a 32 px pad of 16 cells × 9 px above the 48 px marker area. The marker area is exactly the region the viewer's bottom-right decoder reads, at native size or a 2× or 4× downscale |
+| Aiming | The viewer aims at a cell's centre, `x = w − 144 + (cell − 1)·9 + 4`, `y = h − 64`, sent as `x / (w − 1)`, `y / (h − 1)`. That is the agent's own mapping (`map_normalised_to_virtual` rounds `x·(w − 1)`), so the move lands on that pixel exactly. On a 2× Mac the pointer moves in whole points, so the move lands one pixel off the centre at most, inside the same cell (`a_centre_a_point_off_still_lands_in_its_cell`) |
 | Numbers | Probe numbers are the cells, 1..16. At ~4 probes a second, a number comes round again only after its last probe has expired (2 s) |
 
-**Run it.**
-1. On the host, start it in the signed-in desktop session: `roomlerd probe-target` from a
-   terminal there. It prints its placement, and closes after `--seconds` (default 600) or
-   on a right-click.
+#### One contract, three windows (N17)
+
+Everything a viewer depends on lives in one file, and each OS's module only makes the window,
+places it, keeps it on top, reads its pointer and blits the contract's pixels. So the viewer's
+decoder, its aim and its prober are the same for every host.
+
+```mermaid
+flowchart TD
+  CMD["roomlerd probe-target --seconds N"] --> OS{"the build"}
+  OS -->|Windows| WIN["win::run<br/>WS_POPUP + WS_EX_TOPMOST, per-monitor DPI aware"]
+  OS -->|"macOS + viewer-indicator-macos"| MAC["mac::run<br/>a main-thread job opens an NSWindow<br/>at the screen-saver level"]
+  OS -->|"Linux + scrap-capture"| SESS{"linux_session_refusal"}
+  SESS -->|"XDG_SESSION_TYPE=wayland,<br/>or a Wayland socket"| WREF["refused with the reason,<br/>before anything opens"]
+  SESS -->|"no DISPLAY"| DREF["refused: run it in the X11 session"]
+  SESS -->|X11| X11["x11::run<br/>override-redirect on the RandR primary monitor"]
+  OS -->|"any other build"| BREF["refused: not in this build"]
+  WIN & MAC & X11 --> C["the contract: window_rect · cell_at → repaint_for · render (bench_marker) · close_after · placement_line"]
+```
+
+| Piece | Where | What it fixes |
+|---|---|---|
+| The contract | `agents/roomlerd/src/probe_target.rs:75-222` | `window_rect`, `cell_at`, `cell_centre`, `repaint_for` (a move repaints only on reaching another cell), `close_after` (1 s to a day), `placement_line`, `render` (BGRA, the marker through `capture::bench_marker`), and `pad_cursor`, the cursor a window shows where the capture draws the pointer into its frames |
+| Windows | `agents/roomlerd/src/probe_target/win.rs:49`, `:123` | a `WS_POPUP` on the primary monitor, `WM_MOUSEMOVE`, topmost re-asserted every 500 ms (the taskbar is topmost too), `SetDIBitsToDevice` |
+| macOS | `agents/roomlerd/src/probe_target/mac.rs:265`, `:357` | the primary screen (`NSScreen.screens[0]`, the display `CGDisplayStream` streams). The window is `144/scale × 80/scale` points, so its backing holds exactly 144 × 80 pixels; a device-RGB bitmap drawn 1:1, no colour matching or interpolation (`:207`); `mouseMoved:` through an always-active tracking area; the screen-saver level, above the Dock and the menu bar. A non-activating panel that becomes key (`:91`), so its pad shows `pad_cursor` (`:243`) without activating this process: the Mac capture draws the pointer into its frames, and the system arrow parked on the pad would cover the marker. Its second line says whether it became key. `roomlerd` hands its main thread to AppKit (`app::main`), so the window is opened and closed by main-loop jobs (`indicator::mac::on_main`) |
+| X11 | `agents/roomlerd/src/probe_target/x11.rs:47`, `:88`, `:212` | the monitor the X11 capture takes (`scrap::Display::primary`: RandR's primary, else its first; the root without RandR), override-redirect, restacked above every 500 ms, `MotionNotify` read through a `poll` on the connection, `put_image` of the contract's bytes. A screen that is not 32-bit BGRX is refused rather than painted wrong |
+| Wayland | `linux_session_refusal`, `probe_target.rs:242-265` | refused before anything opens. A Wayland client cannot choose where its window goes or keep it above others, and an Xwayland window is placed and stacked by the compositor, so the marker would not sit in the corner the viewer reads. Bench such a host from an Xorg session, or with a synthetic-source build |
+| The pin | `probe_target.rs:536`, `the_viewers_mirror_carries_this_geometry` | reads `ui/src/composables/rcBench.ts`'s `PROBE_TARGET` and its cell-centre formula, and `ui/src/workers/rc-bench-marker.ts`'s block, grid and margin, so the viewer cannot aim at or decode a geometry the window no longer has |
+
+**Where its tests run.**
+
+| Test | Lane |
+|---|---|
+| The contract (`probe_target::tests`, every OS's cases, the Wayland refusal, the pad cursor clear of the marker (`:418`) and the pin included) | every lane that runs the agent's lib tests: the Windows unit shards, the Linux agent lane, the Mac-only units step (named `probe_target::`), the X11 step |
+| The X11 window against a real X server (`x11_real_a_move_onto_a_cell_paints_its_number_in_the_capture_corner`, `x11.rs:340`): a warped pointer onto cells 7, 12, 1 and 16 paints each where the capture reads it, and a move off the pad keeps the number | the Xvfb step of `ci.yml`, which greps its `x11-real:` line |
+| The AppKit window | compiled by the macOS `viewer-indicator-macos` check; it needs the main thread a test does not have, so it is proven in the field |
+
+**Run it.** Nothing starts it but a person: it needs no switch, adds no setting and is gated as
+before (the viewer's `target` mode is the operator's knob).
+1. On the host, start it in the signed-in desktop session, from a terminal there:
+   - Windows: `roomlerd probe-target`;
+   - macOS: `/usr/local/bin/roomlerd probe-target` (the bundle's binary,
+     `/Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd`), as the person signed in;
+   - Linux: `roomlerd probe-target` in an Xorg session. On Wayland it says why it cannot run.
+
+   It prints its placement, in the capture's pixels, and closes after `--seconds` (default 600,
+   at most a day) or on a right-click.
 2. In the viewer, set `localStorage['roomler-rc-bench'] = 'target'`, reload, and connect with
-   input. Keep the session on the **primary** monitor, at native resolution or an exact 2× or
-   4× downscale.
+   input. Keep the session on the **primary** monitor (the Mac's menu-bar screen; on X11 the
+   RandR primary), at native resolution or an exact 2× or 4× downscale.
 3. Don't touch the mouse while it runs: a person's own move across the pad paints a number
    too.
 
 The console and `rc.l4` records then read as they do for the probe.
 
-⚠️ It covers the screen's corner, on Windows the taskbar clock, and re-asserts topmost every
-500 ms to stay above the taskbar. It reads nothing but the pointer over its own pad: no hook,
-no key reading (FR-92). It is Windows-only for now; a Linux or macOS host is benched with a
-synthetic-source build.
+⚠️ It covers the screen's corner (on Windows the taskbar clock, on a Mac the Dock's end when the
+Dock sits at the bottom). It reads nothing but the pointer over its own pad: no hook, no key
+reading (FR-92). On a Mac it takes the keyboard focus from the app in front, without activating
+itself, because only a key window sets the cursor: keys typed then go nowhere. Keep the Mac's
+pointer size at its default, or the pad's cursor grows into the marker area.
 
 #### A field run that holds up
 
