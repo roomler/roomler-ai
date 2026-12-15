@@ -209,11 +209,21 @@ impl Rules {
     /// R12's flip waits for R7's by construction. Its first part is the ladder
     /// above 25 M (`encode::aimd::Ladder`) and VideoToolbox's low-delay flag
     /// above 60 fps.
+    ///
+    /// R5's `zero_copy_shared` is built and off by default too (FR-167, #4987,
+    /// PR 2). It stands on nothing and nothing stands on it. On, a session's
+    /// open in the SYSTEM worker's DXGI arm asks the `gpu-shared` proof once a
+    /// process, and the sessions after it take device B where the proof covers
+    /// every proven cell of the panel's vendor
+    /// (`system_context::zero_copy_shared`). Its canary is
+    /// `rc_media_canary=capture_wait,zero_copy_shared`: with the wait, such a
+    /// session waits in the capture, since its frames go out on B.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
             | CaptureWait.bit()
             | CaptureStage.bit()
+            | ZeroCopyShared.bit()
             | DcSink.bit()
             | HighRefresh.bit()
             | CrossAdapter.bit()
@@ -755,6 +765,31 @@ mod tests {
             s.legacy_wire(),
             vec!["dc_sink", "encode_stage", "rtp_sink", "high_refresh"]
         );
+    }
+
+    /// FR-167 R5 PR 2 (#4987, the hub's condition 5) — `zero_copy_shared` is
+    /// built and off by default. A device's canary turns it on, alone or with
+    /// the wait its flip is canaried with; a pushed legacy entry wins, and
+    /// sends back nothing else, since nothing stands on it.
+    #[test]
+    fn zero_copy_shared_is_built_and_off_until_a_device_s_canary_asks() {
+        assert!(ZeroCopyShared.built());
+        assert!(!MediaPaths::default().is_new(ZeroCopyShared));
+
+        let s = resolve(&Entries::default(), &entries(&[ZeroCopyShared]));
+        assert!(s.is_new(ZeroCopyShared));
+        assert!(s.refused_wire().is_empty() && s.any_key());
+
+        let canary = [CaptureWait, ZeroCopyShared];
+        let s = resolve(&Entries::default(), &entries(&canary));
+        assert!(s.is_new(ZeroCopyShared) && s.is_new(CaptureWait));
+        assert_eq!(s.canary, canary.to_vec());
+
+        let s = resolve(&entries(&[ZeroCopyShared]), &entries(&canary));
+        assert!(!s.is_new(ZeroCopyShared), "legacy beats a canary");
+        assert!(s.is_new(CaptureWait));
+        assert_eq!(s.refused_wire(), vec!["zero_copy_shared:legacy"]);
+        assert_eq!(s.legacy_wire(), vec!["zero_copy_shared"]);
     }
 
     /// A canary entry for a path this build has no new code for is refused.
