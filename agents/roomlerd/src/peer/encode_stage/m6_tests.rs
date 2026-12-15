@@ -240,10 +240,10 @@ async fn ended(shell: tokio::task::JoinHandle<ExitWhy>) -> ExitWhy {
 }
 
 /// Property 1 — the tick keeps its own beat (`MissedTickBehavior::Delay`): a
-/// tick whose work overran by 500 ms is followed by the next beat 50 ms on,
-/// never by the ten it missed run back to back; the beat goes on after it; and
-/// with no event the loop wakes for its tick only (one plan produced per
-/// wake, so nothing spins).
+/// tick whose work overran by 500 ms is followed by one tick at once and then
+/// its beat, 50 ms apart (at most 3 within 100 ms), never by the ten it missed
+/// run back to back; the beat goes on after it; and with no event the loop
+/// wakes for its tick only (one plan produced per wake, so nothing spins).
 ///
 /// Red: the `set_missed_tick_behavior(Delay)` line removed (tokio's default is
 /// `Burst`): the missed ticks run at once after the slow one.
@@ -519,8 +519,8 @@ async fn lost_events_are_counted_into_the_heartbeat_and_end_nothing() {
 /// viewer joining the pipeline), and rc.97's, a pass dropped on a channel not
 /// open. Nothing asked, nothing moves.
 ///
-/// Red: the `keyframe_requested.swap(false, ..)` read removed from
-/// `key_frame_sources` (the viewer's ask never moves the epoch).
+/// Red: the follower's source (`pipeline.take_keyframe_requested()`) removed
+/// from `key_frame_sources` (a joiner's ask never moves the epoch).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_key_frame_source_asks_one_key_frame_and_is_consumed() {
     let _serial = crate::media_share::test_serial();

@@ -88,8 +88,8 @@ fn recording(high_refresh: bool) -> (FfmpegOpener, Arc<Mutex<Vec<Asked>>>) {
 /// cascade runs inside R12's `high_refresh` scope exactly when the session's
 /// opener was built with it, and the scope ends with the open.
 ///
-/// Red: the cascade's `chroma444` argument given `false` in
-/// `FfmpegOpener::open` (a 4:4:4 session would open 4:2:0).
+/// Red: `FfmpegOpener::open` reads the chroma inverted (`chroma444` matched
+/// against `Yuv420`): a 4:4:4 session would open 4:2:0.
 #[test]
 fn the_cascade_gets_the_plans_open_its_chroma_and_the_sessions_scope() {
     let (mut opener, asked) = recording(true);
