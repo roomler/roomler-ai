@@ -9,14 +9,14 @@
 //! reaches it. A bench viewer (`roomler-rc-bench=target`) moves the remote
 //! pointer onto one of the 16 cells across the window's pad. The agent
 //! injects that move like any other, and the window reads the cell from its
-//! own `WM_MOUSEMOVE` and paints the cell's number into the marker. The
+//! own pointer event and paints the cell's number into the marker. The
 //! viewer then times send → the first painted frame carrying that number,
 //! the same way it times a bench probe. So a round trip here also counts
 //! injection, the host's compositor and the capture, which the in-process
 //! probe cannot.
 //!
-//! Layout, in physical pixels (the window is per-monitor DPI aware, as the
-//! capture is):
+//! Layout, in physical pixels (each window is placed and painted in the
+//! pixels the capture reads, whatever the desktop's scale):
 //!
 //! ```text
 //!   ┌──────────────────── 144 px ────────────────────┐
@@ -32,13 +32,42 @@
 //! and `y = mon_h − 64`, normalised by `(w − 1)` and `(h − 1)`: the agent's
 //! own mapping (`input::enigo_backend::map_normalised_to_virtual`), so the
 //! move lands on that pixel exactly. `ui/src/composables/rcBench.ts` mirrors
-//! [`cell_centre`] and pins the same vectors.
+//! [`cell_centre`] and pins the same vectors, and
+//! `tests::the_viewers_mirror_carries_this_geometry` reads that file, so the
+//! two cannot drift apart.
+//!
+//! ## One contract, three windows (FR-167 R12 part 3, N17)
+//!
+//! Everything a viewer depends on lives in this file and nowhere else: the
+//! geometry ([`window_rect`], [`cell_at`], [`cell_centre`]), the pixels
+//! ([`render`], which paints the marker through `capture::bench_marker`),
+//! what a pointer move repaints ([`repaint_for`]), how long a window stays up
+//! ([`close_after`]) and the line it prints ([`placement_line`]). Each
+//! platform's module only makes the window, places it, keeps it on top,
+//! reads its pointer and blits [`render`]'s pixels:
+//!
+//! | OS | Module | Window | Pointer | On top |
+//! |---|---|---|---|---|
+//! | Windows | `win` | a `WS_POPUP` with `WS_EX_TOPMOST`, per-monitor DPI aware | `WM_MOUSEMOVE` | re-asserted every 500 ms (the taskbar is topmost too) |
+//! | macOS | `mac` (`viewer-indicator-macos`) | a borderless `NSWindow` at the screen-saver level, sized in points so its backing holds exactly 144 × 80 pixels | `mouseMoved:` through an always-active tracking area | its level is above the Dock and the menu bar |
+//! | Linux, X11 | `x11` (`scrap-capture`) | an override-redirect window on the RandR primary monitor, the one the X11 capture reads | `MotionNotify` | restacked above every 500 ms |
+//! | Linux, Wayland | none: [`linux_session_refusal`] | — | — | — |
+//!
+//! ⚠️ **Wayland has no way to place the window.** A Wayland client cannot
+//! choose its position or stay above other windows, and an Xwayland window is
+//! placed and stacked by the compositor, so the marker would not land in the
+//! corner the viewer reads. On a Wayland session `probe-target` refuses with
+//! that reason, before it opens anything, rather than open a window in the
+//! wrong place and let a run time nothing.
 //!
 //! ⚠️ **A bench tool, run on purpose.** It covers the corner of the screen
 //! (on Windows, the clock in the taskbar), it holds the remote pointer in its
 //! pad while probing, and it closes on its own after `--seconds` (default
-//! 600), or on a right-click. It has no input of its own beyond reading the
-//! pointer over its pad: no hook, no key reading (FR-92).
+//! 600, at most a day), or on a right-click. It has no input of its own beyond
+//! reading the pointer over its pad: no hook, no key reading (FR-92). Nothing
+//! starts it but a person typing `roomlerd probe-target` in their session.
+
+use std::time::Duration;
 
 use crate::capture::bench_marker;
 
@@ -52,6 +81,9 @@ pub const HEIGHT: u32 = PAD_H + MARKER_H;
 /// Cells across the pad, numbered 1..=CELLS.
 pub const CELLS: u16 = 16;
 pub const CELL_W: u32 = WIDTH / CELLS as u32;
+/// The longest a window stays up, whatever `--seconds` asks: a bench window
+/// is never left on a host for more than a day.
+pub const MAX_SECONDS: u64 = 24 * 3600;
 
 /// The window's rectangle `(x, y, w, h)`: flush with the bottom-right corner
 /// of a monitor at `(left, top)` sized `mon_w × mon_h`.
@@ -83,6 +115,40 @@ pub fn cell_centre(mon_w: u32, mon_h: u32, cell: u16) -> Option<(u32, u32)> {
     let x = mon_w - WIDTH + (u32::from(cell) - 1) * CELL_W + CELL_W / 2;
     let y = mon_h - HEIGHT + PAD_H / 2;
     Some((x, y))
+}
+
+/// What a pointer move to the window-relative pixel `(x, y)` repaints: the
+/// cell's number when the move reached a cell other than the one the marker
+/// shows (`painted`), else `None` (the marker area, outside the window, or
+/// the cell already shown). Every platform's window reads its pointer
+/// through this, so a cell means the same pixels on each.
+pub fn repaint_for(painted: Option<u16>, x: i32, y: i32) -> Option<u16> {
+    let cell = cell_at(x, y)?;
+    (painted != Some(cell)).then_some(cell)
+}
+
+/// How long a window stays up for `--seconds`: at least a second, at most
+/// [`MAX_SECONDS`].
+pub fn close_after(seconds: u64) -> Duration {
+    Duration::from_secs(seconds.clamp(1, MAX_SECONDS))
+}
+
+/// The line a window prints once it is up: where it sits, on what, and when
+/// it closes. Every platform prints the same words, so a run's log reads the
+/// same on each.
+pub fn placement_line(
+    rect: (i32, i32, u32, u32),
+    mon: (u32, u32),
+    on: &str,
+    seconds: u64,
+) -> String {
+    let (x, y, w, h) = rect;
+    let (mon_w, mon_h) = mon;
+    format!(
+        "probe-target: {w}x{h} at ({x},{y}) on a {mon_w}x{mon_h} {on}; {CELLS} cells; \
+         closes after {} s or on a right-click",
+        close_after(seconds).as_secs()
+    )
 }
 
 /// The window's pixels, BGRA, top-down, `WIDTH × HEIGHT`. The pad's cells
@@ -117,225 +183,135 @@ pub fn render(value: Option<u16>) -> Vec<u8> {
     px
 }
 
+/// The side of the cursor a window may show over its pad, in pixels.
+pub const CURSOR_W: u32 = 32;
+/// That cursor's hotspot: its centre, so the image reaches at most 16 px
+/// above and below the point the viewer aims at.
+pub const CURSOR_HOT: (u32, u32) = (16, 16);
+
+/// The cursor a window shows over its pad where the capture draws the
+/// pointer into its frames (a Mac: `kCGDisplayStreamShowCursor`), BGRA,
+/// top-down, `CURSOR_W × CURSOR_W`, its hotspot at [`CURSOR_HOT`]: a black
+/// cross with a white edge, opaque only within 11 px of the hotspot. The
+/// system arrow hangs about 46 px below its tip on a 2× screen, and parked on
+/// the pad's middle row it would cover the marker's top blocks and margin, so
+/// no probe would read. Centred on the pad's middle row this one stays inside
+/// the pad (`the_pad_cursor_never_reaches_the_marker`).
+pub fn pad_cursor() -> Vec<u8> {
+    let (hx, hy) = (CURSOR_HOT.0 as i32, CURSOR_HOT.1 as i32);
+    // The cross: two 2-px bars, 21 px long, through the hotspot's pixels.
+    let core = |x: i32, y: i32| {
+        let along = |v: i32, h: i32| (h - 10..=h + 10).contains(&v);
+        let across = |v: i32, h: i32| (h - 1..=h).contains(&v);
+        (across(y, hy) && along(x, hx)) || (across(x, hx) && along(y, hy))
+    };
+    let mut px = vec![0u8; (CURSOR_W * CURSOR_W * 4) as usize];
+    for y in 0..CURSOR_W as i32 {
+        for x in 0..CURSOR_W as i32 {
+            let edge = (-1..=1).any(|dy| (-1..=1).any(|dx| core(x + dx, y + dy)));
+            let bgra = if core(x, y) {
+                [0x00, 0x00, 0x00, 0xFF]
+            } else if edge {
+                [0xFF, 0xFF, 0xFF, 0xFF]
+            } else {
+                [0, 0, 0, 0]
+            };
+            let i = ((y as u32 * CURSOR_W + x as u32) * 4) as usize;
+            px[i..i + 4].copy_from_slice(&bgra);
+        }
+    }
+    px
+}
+
+/// The refusal a Wayland session gets (N17): said before anything opens.
+pub const WAYLAND_REFUSAL: &str = "probe-target cannot run on a Wayland session: a Wayland client \
+     cannot place its window or keep it above others, and an Xwayland window is placed and \
+     stacked by the compositor, so the marker would not sit in the corner the viewer reads. \
+     Bench this host from an X11 (Xorg) session, or with a roomlerd built with the synthetic \
+     source";
+
+/// The refusal a Linux shell with no X display gets.
+pub const NO_DISPLAY_REFUSAL: &str = "probe-target needs the signed-in X11 desktop: DISPLAY is \
+     not set. Run it from a terminal in that session, as the person signed in there";
+
+/// Why a Linux session cannot run the window, or `None` when it can: an X11
+/// session with a display. Read from the session's own environment
+/// (`XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`), so a terminal in a
+/// Wayland session refuses even though Xwayland gives it a `DISPLAY`. A pure
+/// function, so every OS's test lane reads its cases.
+pub fn linux_session_refusal(
+    session_type: Option<&str>,
+    wayland_display: Option<&str>,
+    display: Option<&str>,
+) -> Option<&'static str> {
+    let set = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty());
+    let session = set(session_type).map(str::to_ascii_lowercase);
+    let wayland = match session.as_deref() {
+        Some("wayland") => true,
+        // A session that says X11 is X11, whatever else is in the
+        // environment (a nested compositor's socket, say).
+        Some("x11") => false,
+        // Unset, or `tty` / `unspecified` from a terminal the session
+        // manager did not start: a Wayland compositor's socket decides.
+        _ => set(wayland_display).is_some(),
+    };
+    if wayland {
+        return Some(WAYLAND_REFUSAL);
+    }
+    if set(display).is_none() {
+        return Some(NO_DISPLAY_REFUSAL);
+    }
+    None
+}
+
 /// Run the window until it closes: after `seconds`, or on a right-click.
 #[cfg(windows)]
 pub fn run(seconds: u64) -> anyhow::Result<()> {
     win::run(seconds)
 }
 
-#[cfg(not(windows))]
+/// Run the window until it closes: after `seconds`, or on a right-click.
+#[cfg(all(target_os = "macos", feature = "viewer-indicator-macos"))]
+pub fn run(seconds: u64) -> anyhow::Result<()> {
+    mac::run(seconds)
+}
+
+/// Run the window until it closes: after `seconds`, or on a right-click.
+#[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+pub fn run(seconds: u64) -> anyhow::Result<()> {
+    let var = |k: &str| std::env::var(k).ok();
+    if let Some(why) = linux_session_refusal(
+        var("XDG_SESSION_TYPE").as_deref(),
+        var("WAYLAND_DISPLAY").as_deref(),
+        var("DISPLAY").as_deref(),
+    ) {
+        anyhow::bail!(why);
+    }
+    x11::run(seconds)
+}
+
+#[cfg(not(any(
+    windows,
+    all(target_os = "macos", feature = "viewer-indicator-macos"),
+    all(target_os = "linux", feature = "scrap-capture")
+)))]
 pub fn run(_seconds: u64) -> anyhow::Result<()> {
     anyhow::bail!(
-        "probe-target is Windows-only for now: it paints from WM_MOUSEMOVE. \
-         Bench a Linux or macOS host with a roomlerd built with the synthetic source"
+        "probe-target is not in this build: it needs Windows, macOS with the \
+         `viewer-indicator-macos` feature, or Linux with `scrap-capture` (an X11 session). \
+         The release builds carry each. Bench this host with a roomlerd built with the \
+         synthetic source instead"
     )
 }
 
 #[cfg(windows)]
-mod win {
-    use super::{CELLS, HEIGHT, WIDTH, cell_at, render, window_rect};
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint,
-        GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-        PAINTSTRUCT, SetDIBitsToDevice,
-    };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        HWND_TOPMOST, IDC_ARROW, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage,
-        RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos,
-        TranslateMessage, WM_DESTROY, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-        WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-        WS_VISIBLE,
-    };
+mod win;
 
-    /// Re-assert topmost this often: the taskbar is topmost too, and wins
-    /// the corner back whenever it is activated.
-    const TOPMOST_TIMER: usize = 1;
-    const TOPMOST_MS: u32 = 500;
-    const CLOSE_TIMER: usize = 2;
+#[cfg(all(target_os = "macos", feature = "viewer-indicator-macos"))]
+mod mac;
 
-    /// The number the marker carries; 0 = none yet. The window procedure is
-    /// a plain `extern "system"` function, so its one piece of state lives
-    /// here (one window per process).
-    static VALUE: AtomicU32 = AtomicU32::new(0);
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
-
-    pub(super) fn run(seconds: u64) -> anyhow::Result<()> {
-        unsafe {
-            // Physical pixels, the capture's own: the pad and the marker must
-            // land where the viewer aims and reads.
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(monitor, &mut info) == 0 {
-                anyhow::bail!("GetMonitorInfoW failed for the primary monitor");
-            }
-            let r: RECT = info.rcMonitor;
-            let (mon_w, mon_h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-            let (x, y, w, h) = window_rect(r.left, r.top, mon_w, mon_h);
-
-            let instance = GetModuleHandleW(std::ptr::null());
-            let class = wide("RoomlerProbeTarget");
-            let title = wide("Roomler L4 probe target");
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: 0,
-                lpfnWndProc: Some(wnd_proc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: instance,
-                hIcon: std::ptr::null_mut(),
-                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                hbrBackground: std::ptr::null_mut(),
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class.as_ptr(),
-                hIconSm: std::ptr::null_mut(),
-            };
-            if RegisterClassExW(&wc) == 0 {
-                anyhow::bail!("RegisterClassExW failed");
-            }
-            let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                class.as_ptr(),
-                title.as_ptr(),
-                WS_POPUP | WS_VISIBLE,
-                x,
-                y,
-                w as i32,
-                h as i32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                instance,
-                std::ptr::null::<c_void>(),
-            );
-            if hwnd.is_null() {
-                anyhow::bail!("CreateWindowExW failed");
-            }
-            SetTimer(hwnd, TOPMOST_TIMER, TOPMOST_MS, None);
-            let close_ms = seconds.clamp(1, 24 * 3600).saturating_mul(1000);
-            SetTimer(
-                hwnd,
-                CLOSE_TIMER,
-                close_ms.min(u64::from(u32::MAX)) as u32,
-                None,
-            );
-            println!(
-                "probe-target: {w}x{h} at ({x},{y}) on a {mon_w}x{mon_h} primary monitor; \
-                 {CELLS} cells; closes after {seconds} s or on a right-click"
-            );
-
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        Ok(())
-    }
-
-    unsafe extern "system" fn wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        match msg {
-            WM_MOUSEMOVE => {
-                // Window-relative, signed 16-bit each (GET_X_LPARAM / GET_Y_LPARAM).
-                let x = (lparam & 0xFFFF) as u16 as i16 as i32;
-                let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
-                if let Some(cell) = cell_at(x, y)
-                    && VALUE.swap(u32::from(cell), Ordering::AcqRel) != u32::from(cell)
-                {
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
-                }
-                0
-            }
-            WM_PAINT => {
-                let value = match VALUE.load(Ordering::Acquire) {
-                    0 => None,
-                    v => Some(v as u16),
-                };
-                let px = render(value);
-                unsafe {
-                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    let mut bmi: BITMAPINFO = std::mem::zeroed();
-                    bmi.bmiHeader = BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: WIDTH as i32,
-                        // Negative: a top-down bitmap, as `render` lays it out.
-                        biHeight: -(HEIGHT as i32),
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB,
-                        biSizeImage: 0,
-                        biXPelsPerMeter: 0,
-                        biYPelsPerMeter: 0,
-                        biClrUsed: 0,
-                        biClrImportant: 0,
-                    };
-                    SetDIBitsToDevice(
-                        hdc,
-                        0,
-                        0,
-                        WIDTH,
-                        HEIGHT,
-                        0,
-                        0,
-                        0,
-                        HEIGHT,
-                        px.as_ptr().cast(),
-                        &bmi,
-                        DIB_RGB_COLORS,
-                    );
-                    EndPaint(hwnd, &ps);
-                }
-                0
-            }
-            WM_TIMER => {
-                unsafe {
-                    if wparam == TOPMOST_TIMER {
-                        SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                    } else if wparam == CLOSE_TIMER {
-                        DestroyWindow(hwnd);
-                    }
-                }
-                0
-            }
-            // A click must not take focus from whatever the person was using.
-            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
-            WM_RBUTTONUP => {
-                unsafe { DestroyWindow(hwnd) };
-                0
-            }
-            WM_DESTROY => {
-                unsafe { PostQuitMessage(0) };
-                0
-            }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-        }
-    }
-}
+#[cfg(all(target_os = "linux", feature = "scrap-capture"))]
+mod x11;
 
 #[cfg(test)]
 mod tests {
@@ -384,9 +360,133 @@ mod tests {
         assert_eq!(cell_centre(100, 1080, 1), None);
     }
 
+    /// N17 — a Mac at 2× puts the pointer in whole points, so a move lands on
+    /// an even pixel, never the odd centre a viewer aims at. Every cell's
+    /// centre, moved to the even pixel on either side, still lands in its own
+    /// cell: a 2× desktop reads the same cells as a 1× one.
+    #[test]
+    fn a_centre_a_point_off_still_lands_in_its_cell() {
+        for cell in 1..=CELLS {
+            let x = i32::from(cell - 1) * CELL_W as i32 + (CELL_W / 2) as i32;
+            for dx in [-1, 0, 1] {
+                assert_eq!(
+                    cell_at(x + dx, (PAD_H / 2) as i32),
+                    Some(cell),
+                    "cell {cell} {dx:+}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_repaints_only_when_it_reaches_another_cell() {
+        // The first move into a cell paints it.
+        assert_eq!(repaint_for(None, 4, 16), Some(1));
+        // A move inside the cell already shown repaints nothing.
+        assert_eq!(repaint_for(Some(1), 8, 30), None);
+        // The next cell repaints.
+        assert_eq!(repaint_for(Some(1), 9, 0), Some(2));
+        // The marker area and outside the window keep the number shown.
+        assert_eq!(repaint_for(Some(2), 50, 40), None);
+        assert_eq!(repaint_for(Some(2), -3, 10), None);
+        assert_eq!(repaint_for(None, 200, 10), None);
+    }
+
+    #[test]
+    fn a_window_stays_up_between_a_second_and_a_day() {
+        assert_eq!(close_after(0), Duration::from_secs(1));
+        assert_eq!(close_after(600), Duration::from_secs(600));
+        assert_eq!(close_after(u64::MAX), Duration::from_secs(MAX_SECONDS));
+    }
+
+    #[test]
+    fn every_window_prints_the_same_line() {
+        assert_eq!(
+            placement_line((1776, 1000, 144, 80), (1920, 1080), "primary monitor", 600),
+            "probe-target: 144x80 at (1776,1000) on a 1920x1080 primary monitor; 16 cells; \
+             closes after 600 s or on a right-click"
+        );
+        // The clamp shows in the line, so a typo never reads as a day-long window.
+        assert!(placement_line((0, 0, 144, 80), (144, 80), "screen", 0).contains("after 1 s"));
+    }
+
+    /// N17 — on a Mac the capture draws the pointer into the frames. The
+    /// cursor the window shows, its hotspot on any cell's centre, never
+    /// reaches the marker area below the pad, so the marker reads with the
+    /// pointer parked on the pad.
+    #[test]
+    fn the_pad_cursor_never_reaches_the_marker() {
+        let cursor = pad_cursor();
+        assert_eq!(cursor.len(), (CURSOR_W * CURSOR_W * 4) as usize);
+        let opaque: Vec<(i32, i32)> = (0..CURSOR_W as i32)
+            .flat_map(|y| (0..CURSOR_W as i32).map(move |x| (x, y)))
+            .filter(|&(x, y)| cursor[((y as u32 * CURSOR_W + x as u32) * 4 + 3) as usize] != 0)
+            .collect();
+        assert!(!opaque.is_empty());
+        // The hotspot itself is drawn, so a person can see where it is.
+        let (hx, hy) = (CURSOR_HOT.0 as i32, CURSOR_HOT.1 as i32);
+        assert!(opaque.contains(&(hx, hy)));
+        // Every cell's centre sits on the pad's middle row (`cell_centre`).
+        let cy = (PAD_H / 2) as i32;
+        for &(x, y) in &opaque {
+            let wy = cy - hy + y;
+            assert!(
+                wy < PAD_H as i32,
+                "the cursor's pixel ({x},{y}) lands on window row {wy}, in the marker area \
+                 (from row {PAD_H})"
+            );
+        }
+        // And a screen of that cursor over a painted window still reads.
+        let mut window = render(Some(9));
+        let (cx, cy) = (8 * CELL_W as i32 + (CELL_W / 2) as i32, (PAD_H / 2) as i32);
+        for &(x, y) in &opaque {
+            let (wx, wy) = (cx - hx + x, cy - hy + y);
+            if (0..WIDTH as i32).contains(&wx) && (0..HEIGHT as i32).contains(&wy) {
+                let i = ((wy as u32 * WIDTH + wx as u32) * 4) as usize;
+                let s = ((y as u32 * CURSOR_W + x as u32) * 4) as usize;
+                window[i..i + 4].copy_from_slice(&cursor[s..s + 4]);
+            }
+        }
+        assert_eq!(read_back(&window, 1920, 1080), Some(9));
+    }
+
+    /// N17 — a Wayland session refuses before anything opens, with the
+    /// reason; an X11 session with a display runs; a shell with no display
+    /// is told where to run it.
+    #[test]
+    fn a_wayland_session_is_refused_and_an_x11_one_runs() {
+        let r = linux_session_refusal;
+        // GNOME or KDE on Wayland: Xwayland gives the terminal a DISPLAY, and
+        // the window would still land where the compositor puts it.
+        assert_eq!(
+            r(Some("wayland"), Some("wayland-0"), Some(":0")),
+            Some(WAYLAND_REFUSAL)
+        );
+        assert_eq!(r(Some("Wayland"), None, Some(":0")), Some(WAYLAND_REFUSAL));
+        // No session type, a compositor's socket: Wayland.
+        assert_eq!(
+            r(None, Some("wayland-1"), Some(":1")),
+            Some(WAYLAND_REFUSAL)
+        );
+        assert_eq!(
+            r(Some("tty"), Some("wayland-0"), Some(":0")),
+            Some(WAYLAND_REFUSAL)
+        );
+        // An X11 session runs, a stray Wayland socket in it included.
+        assert_eq!(r(Some("x11"), None, Some(":0")), None);
+        assert_eq!(r(Some("x11"), Some("wayland-0"), Some(":0")), None);
+        assert_eq!(r(None, None, Some(":0")), None);
+        assert_eq!(r(None, Some("  "), Some(":0")), None);
+        // No display at all: a service's shell, or SSH without forwarding.
+        assert_eq!(r(Some("x11"), None, None), Some(NO_DISPLAY_REFUSAL));
+        assert_eq!(r(None, None, Some("")), Some(NO_DISPLAY_REFUSAL));
+        assert!(WAYLAND_REFUSAL.contains("Wayland"));
+        assert!(NO_DISPLAY_REFUSAL.contains("DISPLAY"));
+    }
+
     /// Paste the window into a `w × h` frame's bottom-right corner and read
     /// the frame the way the viewer does (BT.601 luma of the BGRA).
-    fn read_back(window: &[u8], w: u32, h: u32) -> Option<u16> {
+    pub(super) fn read_back(window: &[u8], w: u32, h: u32) -> Option<u16> {
         let mut frame = vec![0x22u8; (w * h * 4) as usize];
         let (wx, wy, _, _) = window_rect(0, 0, w, h);
         for row in 0..HEIGHT {
@@ -395,6 +495,12 @@ mod tests {
             frame[dst..dst + (WIDTH * 4) as usize]
                 .copy_from_slice(&window[src..src + (WIDTH * 4) as usize]);
         }
+        decode_bgra(&frame, w, h)
+    }
+
+    /// Read a BGRA frame's bottom-right marker as the viewer does: BT.601
+    /// luma, then the decoder at native size or a 2× or 4× downscale.
+    pub(super) fn decode_bgra(frame: &[u8], w: u32, h: u32) -> Option<u16> {
         let luma: Vec<u8> = frame
             .chunks_exact(4)
             .map(|p| {
@@ -419,5 +525,48 @@ mod tests {
     #[test]
     fn before_the_first_move_the_marker_reads_as_nothing() {
         assert_eq!(read_back(&render(None), 1920, 1080), None);
+    }
+
+    /// N17 — the contract has one home here and one mirror in the viewer
+    /// (`ui/src/composables/rcBench.ts`), which aims with it. Both suites pin
+    /// the same vectors, but a change to both a constant and its own suite
+    /// would still pass each. This reads the mirror itself, so the viewer
+    /// cannot aim at a geometry the window no longer has.
+    #[test]
+    fn the_viewers_mirror_carries_this_geometry() {
+        let ts = include_str!("../../../ui/src/composables/rcBench.ts");
+        let line = ts
+            .lines()
+            .find(|l| l.trim_start().starts_with("export const PROBE_TARGET ="))
+            .expect("rcBench.ts exports PROBE_TARGET on one line");
+        let want = format!(
+            "export const PROBE_TARGET = {{ width: {WIDTH}, height: {HEIGHT}, padH: {PAD_H}, \
+             cells: {CELLS}, cellW: {CELL_W} }} as const"
+        );
+        assert_eq!(
+            line.trim(),
+            want,
+            "rcBench.ts's PROBE_TARGET drifted from probe_target.rs"
+        );
+        // The marker the viewer decodes: the same blocks, grid and margin.
+        let marker = include_str!("../../../ui/src/workers/rc-bench-marker.ts");
+        for (name, value) in [
+            ("BLOCK", bench_marker::BLOCK),
+            ("COLS", bench_marker::COLS),
+            ("ROWS", bench_marker::ROWS),
+            ("MARGIN", bench_marker::MARGIN),
+        ] {
+            let decl = format!("export const {name} = {value}");
+            assert!(
+                marker.lines().any(|l| l.trim() == decl),
+                "rc-bench-marker.ts lacks `{decl}`: the viewer's decoder drifted from bench_marker.rs"
+            );
+        }
+        // And the cell centre the viewer computes is this one's formula.
+        assert!(
+            ts.contains("x: monW - t.width + (cell - 1) * t.cellW + Math.floor(t.cellW / 2),")
+                && ts.contains("y: monH - t.height + t.padH / 2,"),
+            "rcBench.ts's probeTargetCellCentre no longer computes cell_centre's point"
+        );
     }
 }
