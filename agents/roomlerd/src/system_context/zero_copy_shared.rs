@@ -35,6 +35,11 @@
 //! | `failed` | the child did not end clean, or never started |
 //! | `not_proven:<cell>` | the child's answer lacks one of the vendor's cells |
 //!
+//! The mirror holds at each of R17's opens: the route refuses a session this
+//! form holds (`zero_copy_shared`, read through [`holds`]). Whichever claims a
+//! session first holds it for its life, so the two claims never hold
+//! together, and [`route`] is a held frame's one branch order (#5010, M1).
+//!
 //! ## What lives where
 //!
 //! A [`Home`] lives on the capture thread, made by the worker for a session
@@ -43,7 +48,8 @@
 //! `reset`, a fall to GDI and the climb back keep device B and its pool. A new
 //! A (the re-climb's fresh build, or a `reset` that could not keep A) makes
 //! the slots again on it; a new LUID, or a removed B, rebuilds B, make before
-//! break, which the encoder follows once.
+//! break, which the encoder follows once (a ladder entry). A fall drops the
+//! slots, and so does A's timeout on one, so a retry makes them again.
 
 #![cfg(all(
     target_os = "windows",
@@ -76,6 +82,9 @@ const SLOTS: usize = 2;
 /// `VP_RETRY_AFTER`.
 pub(crate) const MISSES_TO_FALL: u32 = 3;
 
+// FR-167 D29, the hub's condition 1: B never waits for a slot (#5010, m5).
+const _: () = assert!(gpu_shared::B_SYNC_MS == 0, "B takes a slot at once");
+
 /// The most samples a window keeps of each timing.
 const WINDOW_SAMPLES: usize = 8192;
 
@@ -87,6 +96,47 @@ pub(crate) type Shared = Rc<RefCell<Home>>;
 pub(crate) fn home_for(open: &crate::capture::pace::Open) -> Option<Shared> {
     open.zero_copy_shared
         .then(|| Rc::new(RefCell::new(Home::new(open.session, Seams::LIVE))))
+}
+
+/// FR-167 R5 PR 2 (#5010, M1) — whether this form holds the session whose
+/// home is `shared`. R17's route reads it at every open and refuses such a
+/// session (`zero_copy_shared`), as this form refuses one the route took
+/// first (`cross_adapter`): whichever claims a session first holds it for its
+/// life, so the two claims never hold together.
+pub(crate) fn holds(shared: Option<&Shared>) -> bool {
+    shared.is_some_and(|home| home.borrow().claimed())
+}
+
+/// Where a held frame goes ([`route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// Device B, or the CPU: never the backend's own pool, never across.
+    Shared,
+    /// R17's route to NVENC's adapter, or the CPU.
+    Cross,
+    /// The backend's own GPU pool (FR-118 P2), or the CPU.
+    PanelGpu,
+    /// The CPU.
+    Cpu,
+}
+
+/// FR-167 R5 PR 2 (#5010, M1) — the one branch order of a held frame
+/// (`DxgiDirectBackend::read_acquired`). A session this form claims goes out
+/// on device B or on the CPU, whatever else reads as claimed: never on the
+/// backend's own pool, whose device the encoder would follow, and never
+/// across. One R17's route claims crosses or is read on the CPU, and never
+/// takes a GPU frame on the panel's adapter (`cross_adapter::panel_gpu`).
+/// Otherwise GPU frames where the capture asked for them.
+pub(crate) const fn route(shared_claimed: bool, cross_claimed: bool, gpu_frames: bool) -> Route {
+    if shared_claimed {
+        Route::Shared
+    } else if cross_claimed {
+        Route::Cross
+    } else if gpu_frames {
+        Route::PanelGpu
+    } else {
+        Route::Cpu
+    }
 }
 
 /// What the claim reads, passed in so a test reads its own.
@@ -276,6 +326,9 @@ pub(crate) struct Home {
     seams: Seams,
     /// The claim, read at the first open and held for the session's life.
     claim: Option<Result<(), String>>,
+    /// GPU frames at the last open (`gpu_frame::gpu_frames_at_open`): off, a
+    /// claimed session's frames go out on the CPU, never on A's pool.
+    zero_copy: bool,
     b: Option<DeviceB>,
     slots: Option<Slots>,
     health: Health,
@@ -291,6 +344,7 @@ impl Home {
             session,
             seams,
             claim: None,
+            zero_copy: false,
             b: None,
             slots: None,
             health: Health::default(),
@@ -319,8 +373,8 @@ impl Home {
     }
 
     /// At each backend open, each `reset`'s included. The first reads the
-    /// claim; every one keeps device B on A's adapter. Whether the session is
-    /// claimed.
+    /// claim; every one keeps device B on A's adapter, and reads `zero_copy`
+    /// for the frames until the next. Whether the session is claimed.
     pub(crate) fn at_open(
         &mut self,
         a: &ID3D11Device,
@@ -328,6 +382,7 @@ impl Home {
         cross_claimed: bool,
         cpu: &'static str,
     ) -> bool {
+        self.zero_copy = zero_copy;
         if self.claim.is_none() {
             let claim = if !zero_copy {
                 Err("zero_copy_off".to_string())
@@ -391,6 +446,10 @@ impl Home {
             tracing::info!(
                 "DXGI-direct: zero_copy_shared rebuilt device B on the capture's adapter (FR-167 R5); the encoder follows it once"
             );
+            // FR-135 §6.3: the step is a ladder entry (#5010, m3).
+            if let Some(session) = self.session {
+                crate::media_plan::capture_step(session, SHARED, SHARED, "device_b:rebuilt");
+            }
         }
         Ok(())
     }
@@ -408,6 +467,13 @@ impl Home {
         cpu: &'static str,
     ) -> Option<GpuFrame> {
         if !self.claimed() {
+            return None;
+        }
+        if !self.zero_copy {
+            // GPU frames off since this backend's open (#5010, m4): the CPU,
+            // still never A's pool.
+            self.window.cpu_frames += 1;
+            self.moved(Form::Cpu, cpu, "zero_copy_off");
             return None;
         }
         let now = Instant::now();
@@ -495,7 +561,14 @@ impl Home {
     fn missed(&mut self, e: &HandOff, now: Instant, cpu: &'static str) {
         self.window.cpu_frames += 1;
         match e.sync() {
-            Some(SyncError::Timeout) => self.window.sync_timeouts += 1,
+            Some(SyncError::Timeout) => {
+                self.window.sync_timeouts += 1;
+                // A waited `SESSION_SYNC_MS` for a slot B gave back on this
+                // thread: a fault of the slot, made again (#5010, m2).
+                if matches!(e, HandOff::OnA(_)) {
+                    self.slots = None;
+                }
+            }
             Some(SyncError::Abandoned | SyncError::Retired) => {
                 self.window.abandoned += 1;
                 // A retired slot is undefined: the slots are made again.
@@ -518,8 +591,10 @@ impl Home {
         self.fell(cpu, why);
     }
 
-    /// The session has fallen: one line, and the ladder's entry.
+    /// The session has fallen: one line, and the ladder's entry. The slots
+    /// go, so the retry makes again what failed (D3; #5010, m2).
     fn fell(&mut self, cpu: &'static str, why: &str) {
+        self.slots = None;
         self.window.falls += 1;
         tracing::warn!(
             why,
@@ -853,5 +928,253 @@ mod tests {
             assert!(!home.at_open(&a, zero_copy, cross, "dxgi-direct"));
             assert_eq!(home.refusal(), Some(why));
         }
+    }
+
+    /// A home claimed on `a`, with stand-in seams.
+    fn claimed_home(a: &ID3D11Device) -> Home {
+        let mut home = Home::new(
+            None,
+            Seams {
+                cells_of: qsv_cells,
+                ask: proven,
+            },
+        );
+        assert!(home.at_open(a, true, false, "dxgi-direct"));
+        home
+    }
+
+    /// #5010, M1 — the one branch order, every row: a shared claim wins over
+    /// anything else read as claimed, so a claimed shared session never
+    /// reaches the route's branch or the one-device form's; a claimed route
+    /// never takes a GPU frame on the panel's adapter.
+    #[test]
+    fn a_shared_claim_wins_every_row_of_the_route() {
+        let rows = [
+            ((false, false, false), Route::Cpu),
+            ((false, false, true), Route::PanelGpu),
+            ((false, true, false), Route::Cross),
+            ((false, true, true), Route::Cross),
+            ((true, false, false), Route::Shared),
+            ((true, false, true), Route::Shared),
+            ((true, true, false), Route::Shared),
+            ((true, true, true), Route::Shared),
+        ];
+        for ((shared, cross, gpu), want) in rows {
+            assert_eq!(
+                route(shared, cross, gpu),
+                want,
+                "shared {shared}, cross {cross}, gpu {gpu}"
+            );
+        }
+    }
+
+    /// #5010, M1 — what R17's route reads at every open: no home, a home
+    /// before its first open, or one refused, holds nothing; a claimed one
+    /// holds the session for its life.
+    #[test]
+    fn the_route_reads_whether_this_form_holds_the_session() {
+        assert!(!holds(None));
+        let a = warp();
+        let seams = Seams {
+            cells_of: qsv_cells,
+            ask: proven,
+        };
+        let home: Shared = Rc::new(RefCell::new(Home::new(None, seams)));
+        assert!(!holds(Some(&home)), "before its first open");
+        assert!(home.borrow_mut().at_open(&a, true, false, "dxgi-direct"));
+        assert!(holds(Some(&home)));
+        assert!(home.borrow_mut().at_open(&a, true, true, "dxgi-direct"));
+        assert!(holds(Some(&home)), "held: read at the first open only");
+        let refused: Shared = Rc::new(RefCell::new(Home::new(None, seams)));
+        assert!(!refused.borrow_mut().at_open(&a, true, true, "dxgi-direct"));
+        assert!(!holds(Some(&refused)), "the route's first");
+    }
+
+    /// #5010, m2 — a fall drops the slots, so the retry after its wait makes
+    /// again what failed (D3); the frames between go out on the CPU.
+    #[test]
+    fn a_fall_drops_the_slots_and_the_retry_makes_them_again() {
+        let a = warp();
+        let mut home = claimed_home(&a);
+        let (w, h) = (16, 8);
+        let src = filled(&a, w, h, &pattern(w, h, 1));
+        let cpu = "dxgi-direct";
+        assert!(home.hand_over(&a, &src, (w, h), (w, h), cpu).is_some());
+        assert_eq!(home.window.slots_made, 1);
+        let t0 = Instant::now();
+        home.fall(t0, cpu, "test");
+        assert!(home.slots.is_none(), "the fall drops the slots");
+        assert!(!home.shares());
+        assert!(
+            home.hand_over(&a, &src, (w, h), (w, h), cpu).is_none(),
+            "within the wait: the CPU"
+        );
+        // The wait runs out.
+        home.health.fell_at = Some(t0.checked_sub(VP_RETRY_AFTER).expect("a minute's uptime"));
+        let frame = home
+            .hand_over(&a, &src, (w, h), (w, h), cpu)
+            .expect("the retry crosses");
+        assert_eq!(home.window.slots_made, 2, "made again at the retry");
+        let b = home.device_b().expect("device B").as_raw();
+        assert_eq!(frame.device().as_raw(), b);
+        assert!(home.shares());
+    }
+
+    /// #5010, m2 and m5 — A's side timing out is a fault of the slot. Slot 0
+    /// is held by B through a forgotten guard, as
+    /// `neither_side_takes_a_slot_the_other_has_not_released` holds it: A's
+    /// next frame on it waits `SESSION_SYNC_MS` and misses, and the slots are
+    /// made again, so the frame after crosses instead of missing every other
+    /// frame for the session's life.
+    #[test]
+    fn a_side_s_timeout_makes_the_slots_again() {
+        let a = warp();
+        let mut home = claimed_home(&a);
+        let (w, h) = (16, 8);
+        let bytes = pattern(w, h, 2);
+        let src = filled(&a, w, h, &bytes);
+        let cpu = "dxgi-direct";
+        for _ in 0..2 {
+            assert!(home.hand_over(&a, &src, (w, h), (w, h), cpu).is_some());
+        }
+        // Slot 0 is next: A writes it, B takes it and never gives it back.
+        let slots = &mut home.slots.as_mut().expect("the slots").slots;
+        slots.fill_on_a(0, SESSION_SYNC_MS, |_, _| Ok(())).unwrap();
+        std::mem::forget(slots.hold_on_b(0, 0).expect("B takes it"));
+        assert!(
+            home.hand_over(&a, &src, (w, h), (w, h), cpu).is_none(),
+            "A times out on it"
+        );
+        assert_eq!(home.window.sync_timeouts, 1);
+        assert!(home.slots.is_none(), "the slots go");
+        let frame = home
+            .hand_over(&a, &src, (w, h), (w, h), cpu)
+            .expect("the next frame crosses");
+        assert_eq!(home.window.slots_made, 2);
+        assert_eq!(frame.cpu(), bytes.as_slice());
+    }
+
+    /// #5010, m5 — what a miss maps to, by its kind: an abandoned or retired
+    /// slot makes the slots again, and so does A's timeout, while B's does
+    /// not; a failure is counted; three misses running fall; the pool's
+    /// refusal falls at once.
+    #[test]
+    fn a_miss_maps_to_its_counter_and_its_remedy() {
+        let a = warp();
+        let (w, h) = (16, 8);
+        let src = filled(&a, w, h, &pattern(w, h, 3));
+        let cpu = "dxgi-direct";
+        let cross = |home: &mut Home| {
+            assert!(home.hand_over(&a, &src, (w, h), (w, h), cpu).is_some());
+            assert!(home.slots.is_some());
+        };
+        let on_a = |sync: SyncError| HandOff::OnA(anyhow::Error::new(sync).context("A's acquire"));
+        let now = Instant::now();
+        let mut home = claimed_home(&a);
+
+        cross(&mut home);
+        home.missed(&HandOff::OnB(SyncError::Timeout), now, cpu);
+        assert_eq!(home.window.sync_timeouts, 1);
+        assert!(home.slots.is_some(), "B's timeout keeps the slots");
+        cross(&mut home);
+        home.missed(&HandOff::OnB(SyncError::Abandoned), now, cpu);
+        assert_eq!(home.window.abandoned, 1);
+        assert!(home.slots.is_none(), "abandoned: made again");
+        cross(&mut home);
+        home.missed(&HandOff::OnB(SyncError::Retired), now, cpu);
+        assert_eq!(home.window.abandoned, 2);
+        assert!(home.slots.is_none(), "retired: made again");
+        cross(&mut home);
+        home.missed(&on_a(SyncError::Timeout), now, cpu);
+        assert_eq!(home.window.sync_timeouts, 2);
+        assert!(home.slots.is_none(), "A's timeout: made again");
+        cross(&mut home);
+        home.missed(&HandOff::OnB(SyncError::Failed(-1)), now, cpu);
+        assert_eq!(home.window.sync_failed, 1);
+        assert!(home.slots.is_some());
+        assert_eq!(home.window.falls, 0, "no three misses running yet");
+        home.missed(&HandOff::OnB(SyncError::Timeout), now, cpu);
+        home.missed(&HandOff::OnB(SyncError::Timeout), now, cpu);
+        assert_eq!(home.window.falls, 1, "the third running falls");
+        assert!(home.slots.is_none(), "a fall drops the slots");
+        assert_eq!(home.health.may_try(now), Try::Cpu);
+        assert_eq!(home.window.cpu_frames, 7);
+
+        let mut home = claimed_home(&a);
+        cross(&mut home);
+        home.missed(&HandOff::Pool(anyhow::anyhow!("no texture")), now, cpu);
+        assert_eq!(home.window.falls, 1, "the pool's refusal falls at once");
+        assert_eq!(home.health.may_try(now), Try::Cpu);
+    }
+
+    /// #5010, m3 and m5 — device B on a new LUID is made again before the old
+    /// one goes: counted, one ladder entry, the slots made on the new B, and
+    /// the next frame on it. A removed B is the same `alive` test
+    /// (`GetDeviceRemovedReason`), and no seam removes a WARP device, so that
+    /// half is not reached here.
+    #[test]
+    fn a_new_luid_rebuilds_b_with_a_ladder_entry() {
+        let a = warp();
+        let (w, h) = (16, 8);
+        let bytes = pattern(w, h, 4);
+        let src = filled(&a, w, h, &bytes);
+        let cpu = "dxgi-direct";
+        let session = ObjectId::new();
+        let ladder = crate::media_plan::test_ladder(session, || {
+            let seams = Seams {
+                cells_of: qsv_cells,
+                ask: proven,
+            };
+            let mut home = Home::new(Some(session), seams);
+            assert!(home.at_open(&a, true, false, cpu));
+            assert!(home.hand_over(&a, &src, (w, h), (w, h), cpu).is_some());
+            let old = home.device_b().expect("device B").clone();
+            // B's adapter moved: its LUID is no longer A's.
+            home.b.as_mut().expect("device B").luid.0 ^= 1;
+            assert!(home.at_open(&a, true, false, cpu));
+            let new = home.device_b().expect("a new B").clone();
+            assert_ne!(new.as_raw(), old.as_raw(), "a new B");
+            assert_eq!(home.window.b_rebuilds, 1);
+            assert!(home.slots.is_none(), "the slots were opened on the old B");
+            let frame = home
+                .hand_over(&a, &src, (w, h), (w, h), cpu)
+                .expect("a frame on the new B");
+            assert_eq!(frame.device().as_raw(), new.as_raw());
+            assert_eq!(frame.cpu(), bytes.as_slice());
+        });
+        let steps: Vec<(&str, &str, &str)> = ladder
+            .iter()
+            .map(|s| (s.from.as_str(), s.to.as_str(), s.why.as_str()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (cpu, SHARED, "crossed"),
+                (SHARED, SHARED, "device_b:rebuilt")
+            ]
+        );
+    }
+
+    /// #5010, m4 — GPU frames off at a later open: a claimed session's frames
+    /// go out on the CPU (one move), never on A's pool, and on B again once an
+    /// open has them on. Not a fall.
+    #[test]
+    fn zero_copy_off_at_a_later_open_is_cpu_frames_never_a_s_pool() {
+        let a = warp();
+        let mut home = claimed_home(&a);
+        let (w, h) = (16, 8);
+        let src = filled(&a, w, h, &pattern(w, h, 5));
+        let cpu = "dxgi-direct";
+        assert!(home.hand_over(&a, &src, (w, h), (w, h), cpu).is_some());
+        assert!(home.at_open(&a, false, false, cpu), "still claimed");
+        for _ in 0..3 {
+            assert!(home.hand_over(&a, &src, (w, h), (w, h), cpu).is_none());
+        }
+        assert!(!home.shares());
+        assert_eq!(home.window.cpu_frames, 3);
+        assert_eq!(home.window.falls, 0, "not a fall");
+        assert!(home.at_open(&a, true, false, cpu));
+        assert!(home.hand_over(&a, &src, (w, h), (w, h), cpu).is_some());
+        assert!(home.shares());
     }
 }

@@ -100,7 +100,7 @@ use windows::core::Interface;
 use super::copy_readback::{CopyReadback, Outcome};
 use super::cross_adapter::{self, Crossing, Shared};
 use super::dxgi_dup::{BackendBail, DxgiCapture, DxgiFrame};
-use super::zero_copy_shared;
+use super::zero_copy_shared::{self, Route};
 use crate::capture::gpu_frame::{self, TexturePool};
 use crate::capture::{Damage, DirtyRect, FrameData};
 use crate::fp16;
@@ -537,6 +537,7 @@ impl DxgiDirectBackend {
             backend.claimed = cross.borrow_mut().at_open(
                 &backend.device,
                 backend.zero_copy,
+                zero_copy_shared::holds(shared.as_ref()),
                 backend.copy.cpu_form(),
             );
             backend.cross = Some(cross);
@@ -1230,15 +1231,17 @@ impl DxgiDirectBackend {
         })?;
         let src: ID3D11Texture2D = resource.cast().map_err(map_dxgi_err)?;
 
-        // FR-167 R5 PR 2 — `zero_copy_shared`, in a session it claims: the
-        // frame goes out on device B, whether this capture waited or polled
-        // (B is not the device a wait locks), or on the CPU below; never on
-        // this backend's own pool, whose device the encoder would follow.
-        if self.shared_claimed {
+        // FR-167 R5 PR 2 — one branch order ([`zero_copy_shared::route`]): a
+        // session `zero_copy_shared` claims goes out on device B (not the device
+        // a wait locks) or on the CPU below, never on this pool, never across.
+        let route = zero_copy_shared::route(self.shared_claimed, self.claimed, gpu_frames);
+        if route == Route::Shared {
             if let Some(f) = self.try_shared_frame(&src) {
                 return Ok(Held::Read(f));
             }
-        } else if gpu_frames && let Some(f) = self.try_gpu_frame(&src) {
+        } else if route == Route::PanelGpu
+            && let Some(f) = self.try_gpu_frame(&src)
+        {
             // FR-118 P2 — with the switch on, the frame stays on the GPU:
             // nothing is read back here, so it reports no readback time.
             return Ok(Held::Read(f));
@@ -1248,7 +1251,7 @@ impl DxgiDirectBackend {
         // frame on an output that is not rotated crosses to NVENC's adapter
         // where the route is proven, and lands after the release. Not crossed,
         // it is read on the CPU below. Off, nothing here runs.
-        if self.claimed
+        if route == Route::Cross
             && let Some(cross) = self.cross.clone()
         {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -1706,6 +1709,7 @@ impl DxgiCapture for DxgiDirectBackend {
             rebuilt.claimed = cross.borrow_mut().at_open(
                 &rebuilt.device,
                 rebuilt.zero_copy,
+                zero_copy_shared::holds(self.shared.as_ref()),
                 rebuilt.copy.cpu_form(),
             );
             rebuilt.cross = Some(cross);
@@ -2372,6 +2376,96 @@ mod tests {
         assert!(home.claimed() && !home.lands());
         println!(
             "FR-135 R17 PR 3, T1 hw: 20 first frames, none on the panel's GPU, kind dxgi-direct"
+        );
+    }
+
+    /// FR-167 R5 PR 2 (#5010, M1) — the backend's branch order on a desktop,
+    /// the reported sequence through `primary_with` and `reset`: the route
+    /// reads no class at the first open and `zero_copy_shared` claims; every
+    /// later open reads a class, and the route still refuses the session.
+    /// Every first frame goes out on device B or on the CPU: never on the
+    /// capture's own device, never crossed. Stand-in seams for both claims.
+    #[test]
+    #[ignore = "needs a desktop to duplicate: neo16, console unlocked"]
+    fn zero_copy_shared_on_a_desktop_a_shared_session_is_never_the_route_s() {
+        use crate::encode::caps::shared::{Answer, Proof};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tunnel_core::env::test_env::{Saved, set};
+        static CLASS: AtomicBool = AtomicBool::new(false);
+        quiet_faults();
+        let _knobs = crate::encode::DENY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _switch = Saved::cleared("ZERO_COPY");
+        // SAFETY: serialised by DENY_ENV_LOCK; the guard restores it.
+        unsafe { set("ZERO_COPY", "1") };
+        let cross: Shared = Rc::new(RefCell::new(cross_adapter::Home::new(
+            None,
+            cross_adapter::Seams {
+                proof: |_| Err("no_verdict".into()),
+                stored: || 0,
+                class: |panel| Ok(CLASS.load(Ordering::Relaxed).then(|| panel.wrapping_add(1))),
+            },
+            cross_adapter::Live::default(),
+        )));
+        let seams = zero_copy_shared::Seams {
+            cells_of: |_| vec!["h264_qsv".to_string()],
+            ask: |_| {
+                Proof::Answered(Answer {
+                    proven: vec!["h264_qsv".to_string()],
+                    refused: Default::default(),
+                    setup: None,
+                })
+            },
+        };
+        let shared = Rc::new(RefCell::new(zero_copy_shared::Home::new(None, seams)));
+        let open = crate::capture::pace::Open {
+            paced: true,
+            cross_adapter: true,
+            zero_copy_shared: true,
+            ..crate::capture::pace::Open::default()
+        };
+        let open_one = || {
+            DxgiDirectBackend::primary_with(open, Some(cross.clone()), Some(shared.clone()))
+                .unwrap_or_else(|e| panic!("no duplication on this desktop: {e:?}"))
+        };
+        let backend = open_one();
+        assert!(backend.zero_copy, "ZERO_COPY=1: GPU frames at the open");
+        assert!(backend.shared_claimed && !backend.claimed, "no class: R5's");
+        drop(backend);
+        CLASS.store(true, Ordering::Relaxed);
+        let mut on_b = 0;
+        for n in 0..20 {
+            // A fresh backend (a re-climb's), then its `reset`.
+            let mut backend = open_one();
+            if n % 2 == 1 {
+                backend
+                    .reset()
+                    .unwrap_or_else(|e| panic!("reset {n}: {e:?}"));
+            }
+            assert!(backend.shared_claimed, "open {n}: still R5's");
+            assert!(!backend.claimed, "open {n}: a class, and the route refuses");
+            let f = first_gpu_wait_frame(&mut backend);
+            if let FrameData::Gpu(g) = &f.data {
+                assert_ne!(
+                    g.device().as_raw(),
+                    backend.device.as_raw(),
+                    "frame {n}: on the capture's own device"
+                );
+                on_b += 1;
+            }
+            let kind = backend.kind();
+            assert!(
+                kind != "dxgi-direct-cross" && kind != "dxgi-direct-gpu",
+                "frame {n}: {kind}"
+            );
+        }
+        assert!(!cross.borrow().claimed() && !cross.borrow().lands());
+        assert!(shared.borrow().claimed());
+        println!(
+            "FR-167 R5 PR 2, M1 hw: 20 opens with a class, the route refused each; {on_b} of 20 first frames on device B, the rest on the CPU"
         );
     }
 
