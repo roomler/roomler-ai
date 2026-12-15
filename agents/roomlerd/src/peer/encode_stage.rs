@@ -1204,10 +1204,12 @@ pub(crate) async fn run<H: ShellHooks>(
                 if let Some(why) = st.on_event(ev, &mut hooks) {
                     break 'run why;
                 }
-                // M6 MUTANT 10: the batch's cap removed (it takes mutant 2's
-                // line, so mutant 2 is not in this push).
-                let _ = EVENT_BATCH;
-                while let Ok(ev) = events.try_recv() {
+                // M6 MUTANT 2: the batch awaits, in its capped form (it takes
+                // mutant 10's line, so mutant 10 is not in this push).
+                for _ in 1..EVENT_BATCH {
+                    let Some(ev) = events.recv().await else {
+                        break;
+                    };
                     if let Some(why) = st.on_event(ev, &mut hooks) {
                         break 'run why;
                     }
