@@ -521,6 +521,21 @@ impl Pipeline {
         inner.followers.iter().any(|f| f.send_tx.capacity() == 0)
     }
 
+    /// FR-135 R8 (#5003 A10) — every follower waits for a key frame, and the
+    /// owner is asked one: an access unit the encode stage could not hand to
+    /// the fan-out ([`FanOutSink`]) broke every follower's reference chain.
+    /// Additive: the old pump never calls it.
+    pub fn desync_followers(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.followers.is_empty() {
+            return;
+        }
+        for f in inner.followers.iter_mut() {
+            f.synced = false;
+        }
+        inner.kf_needed = true;
+    }
+
     /// Step every follower's viewer-rate controller for this ~1 s window and
     /// return the MAX divisor across followers (the owner takes the max with
     /// its own). Also runs the spill gate: a sustained large deviation
@@ -808,6 +823,157 @@ pub trait CaptureOpens {
     fn capture_opens_again(&self);
     /// [`Pipeline::wait_teller`].
     fn wait_teller(&self) -> WaitTeller;
+}
+
+// ─── FR-135 R8: the followers as the encode stage reaches them (I6) ──────
+
+/// Access units waiting for the fan-out task: well over a second of frames,
+/// so a runtime that is busy for a moment does not desync the followers.
+const FAN_OUT_DEPTH: usize = 256;
+/// While a follower is congested the fan-out task re-reads the followers'
+/// queues this often: the old pump read them at its gate, and its gate passed
+/// every 2 ms while shut.
+const CONGESTED_RECHECK: Duration = Duration::from_millis(2);
+/// The fan-out task's cadence otherwise: the owner's beat, and a follower
+/// that joined, left or filled up between two batches.
+const FAN_OUT_IDLE: Duration = Duration::from_millis(50);
+
+struct FanItem {
+    wire: bytes::Bytes,
+    key: bool,
+    native: u64,
+    encoded: u64,
+    /// The sink's overflow count when this unit was sent: a unit sent after a
+    /// lost one desyncs the followers first.
+    overflows: u64,
+}
+
+#[derive(Default)]
+struct FanShared {
+    congested: AtomicBool,
+    beat: AtomicU64,
+    overflows: AtomicU64,
+}
+
+/// FR-135 R8 (I6, #5003 A10) — the pipeline's followers as the encode stage
+/// reaches them: atomics and a bounded `try_send`, so the frame path takes
+/// neither the pipeline's mutex nor any other (FR-167 D28).
+///
+/// A task on the runtime ([`FanOutSink::start`]) runs [`Pipeline::fan_out`]
+/// under the pipeline's lock, publishes [`Pipeline::followers_congested`] after
+/// each batch and every 2 ms while it holds (the stage's capacity gate reads
+/// the flag), and beats the pipeline while the stage's own beat moves: a
+/// wedged stage stops beating, as a wedged pump did, so rc.443's eviction of a
+/// corpse still sees it.
+///
+/// ⚠️ Fidelity: the flag can be one fan-out batch stale where the old pump
+/// read the queues at its own gate. An access unit the channel could not take
+/// desyncs every follower ([`Pipeline::desync_followers`]) before the next
+/// unit reaches them, so each waits for a key frame: never a silent hole in a
+/// follower's chain.
+pub(crate) struct FanOutSink {
+    tx: tokio::sync::mpsc::Sender<FanItem>,
+    shared: Arc<FanShared>,
+}
+
+impl FanOutSink {
+    /// The sink, and the task that serves it, to spawn on the runtime. The
+    /// task ends once the sink is dropped and its queue is empty.
+    pub(crate) fn start(
+        pipeline: Arc<Pipeline>,
+    ) -> (Self, impl std::future::Future<Output = ()> + Send + 'static) {
+        Self::start_at(pipeline, FAN_OUT_DEPTH)
+    }
+
+    fn start_at(
+        pipeline: Arc<Pipeline>,
+        depth: usize,
+    ) -> (Self, impl std::future::Future<Output = ()> + Send + 'static) {
+        let (tx, rx) = tokio::sync::mpsc::channel(depth);
+        let shared = Arc::new(FanShared::default());
+        let task = Self::serve(pipeline, rx, shared.clone());
+        (FanOutSink { tx, shared }, task)
+    }
+
+    async fn serve(
+        pipeline: Arc<Pipeline>,
+        mut rx: tokio::sync::mpsc::Receiver<FanItem>,
+        shared: Arc<FanShared>,
+    ) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let mut seen_overflows = 0u64;
+        let mut last_beat = shared.beat.load(Acquire);
+        let fan = |item: FanItem, seen: &mut u64| {
+            if item.overflows > *seen {
+                *seen = item.overflows;
+                pipeline.desync_followers();
+            }
+            pipeline.fan_out(&item.wire, item.key, item.native, item.encoded);
+        };
+        loop {
+            let wait = if shared.congested.load(Acquire) {
+                CONGESTED_RECHECK
+            } else {
+                FAN_OUT_IDLE
+            };
+            tokio::select! {
+                item = rx.recv() => match item {
+                    Some(item) => {
+                        fan(item, &mut seen_overflows);
+                        while let Ok(item) = rx.try_recv() {
+                            fan(item, &mut seen_overflows);
+                        }
+                    }
+                    None => break,
+                },
+                () = tokio::time::sleep(wait) => {}
+            }
+            // A unit lost with nothing sent after it yet still desyncs.
+            let overflows = shared.overflows.load(Acquire);
+            if overflows > seen_overflows {
+                seen_overflows = overflows;
+                pipeline.desync_followers();
+            }
+            let beat = shared.beat.load(Acquire);
+            if beat != last_beat {
+                last_beat = beat;
+                pipeline.beat();
+            }
+            shared
+                .congested
+                .store(pipeline.followers_congested(), Release);
+        }
+    }
+}
+
+impl crate::encode::stage::Followers for FanOutSink {
+    fn congested(&self) -> bool {
+        self.shared
+            .congested
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn fan_out(&self, wire: &bytes::Bytes, key: bool, native: u64, encoded: u64) {
+        use tokio::sync::mpsc::error::TrySendError;
+        let item = FanItem {
+            wire: wire.clone(),
+            key,
+            native,
+            encoded,
+            overflows: self.shared.overflows.load(Relaxed),
+        };
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(item) {
+            self.shared
+                .overflows
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn beat(&self) {
+        self.shared
+            .beat
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl CaptureOpens for Pipeline {
@@ -1781,6 +1947,96 @@ mod tests {
         }
     }
 
+    // ── FR-135 R8 (I6): the followers through `FanOutSink` ──
+
+    /// Wait (bounded) until `done` holds on the pipeline's inner state.
+    async fn until(owner: &Pipeline, done: impl Fn(&PipelineInner) -> bool) -> bool {
+        for _ in 0..500 {
+            if done(&owner.inner.lock().unwrap()) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn the_fan_out_sink_reaches_the_followers_through_its_task() {
+        use crate::encode::stage::Followers;
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-R8-FAN-A");
+        let owner = Arc::new(Pipeline::register(key, ObjectId::new()));
+        let follower = sink(ObjectId::new());
+        let native = follower.capture_native_dims.clone();
+        let _guard = try_join(key, follower, 60).expect("join");
+        let (fan, task) = FanOutSink::start(owner.clone());
+        let task = tokio::spawn(task);
+        fan.fan_out(&bytes::Bytes::from_static(b"key"), true, 7, 9);
+        fan.fan_out(&bytes::Bytes::from_static(b"delta"), false, 7, 9);
+        assert!(
+            until(&owner, |i| i.followers[0].synced).await,
+            "the key frame reached the follower through the task"
+        );
+        assert!(until(&owner, |_| native.load(Relaxed) == 7).await);
+        assert!(!fan.congested(), "a follower with room is not congested");
+        drop(fan);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the task ends with its sink")
+            .expect("no panic");
+    }
+
+    #[tokio::test]
+    async fn a_unit_the_fan_out_could_not_take_desyncs_every_follower() {
+        use crate::encode::stage::Followers;
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-R8-FAN-B");
+        let owner = Arc::new(Pipeline::register(key, ObjectId::new()));
+        let _guard = try_join(key, sink(ObjectId::new()), 60).expect("join");
+        let _ = owner.take_keyframe_requested();
+        // A channel of one, and its task not yet running: the key frame waits
+        // in it, and the delta after it is lost.
+        let (fan, task) = FanOutSink::start_at(owner.clone(), 1);
+        fan.fan_out(&bytes::Bytes::from_static(b"key"), true, 0, 0);
+        fan.fan_out(&bytes::Bytes::from_static(b"delta"), false, 0, 0);
+        let task = tokio::spawn(task);
+        assert!(
+            until(&owner, |i| i.kf_needed && !i.followers[0].synced).await,
+            "the follower waits for a key frame, and the owner is asked one"
+        );
+        // A delta after the loss never reaches the desynced follower.
+        fan.fan_out(&bytes::Bytes::from_static(b"delta"), false, 0, 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!owner.inner.lock().unwrap().followers[0].synced);
+        drop(fan);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    #[tokio::test]
+    async fn the_fan_out_task_beats_for_the_stage_only_while_the_stage_beats() {
+        use crate::encode::stage::Followers;
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-R8-FAN-C");
+        let owner = Arc::new(Pipeline::register(key, ObjectId::new()));
+        let (fan, task) = FanOutSink::start(owner.clone());
+        let task = tokio::spawn(task);
+        owner.force_stale();
+        let stale = owner.inner.lock().unwrap().last_beat_ms.load(Relaxed);
+        // No beat from the stage: the task never beats on its own.
+        tokio::time::sleep(FAN_OUT_IDLE * 3).await;
+        assert_eq!(
+            owner.inner.lock().unwrap().last_beat_ms.load(Relaxed),
+            stale
+        );
+        fan.beat();
+        assert!(
+            until(&owner, |i| i.last_beat_ms.load(Relaxed) > stale).await,
+            "the stage's beat reaches the pipeline"
+        );
+        drop(fan);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
     #[tokio::test]
     async fn fan_out_gates_joiner_on_keyframe_then_streams() {
         let _s = serial();
@@ -2711,3 +2967,8 @@ mod tests {
         drop((joined, after, before));
     }
 }
+
+/// FR-167 R8 part 1 (#5008, M6) — the kept FR-80 notice, for the encode
+/// stage's shell tests.
+#[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+pub(crate) mod m6_probe;

@@ -658,7 +658,7 @@ thread_local! {
 ///
 /// Shared, because the open runs on the blocking pool and the pump reads it
 /// after. The same shape as `gpu_hint::opening_on`.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub(crate) struct OpenTrail(Arc<Mutex<Vec<(String, String)>>>);
 
@@ -697,6 +697,23 @@ pub(crate) fn note_candidate_failed(name: &str, error: &dyn std::fmt::Display) {
     RECORDING.with(|r| {
         if let Some(failed) = r.borrow_mut().as_mut() {
             failed.push((name.to_string(), error.to_string()));
+        }
+    });
+}
+
+/// FR-135 R8 (#5003, review M1) — the session's keys put `path` on its new
+/// code, and the session could not stand on it at its start: the path leaves
+/// `new` and `refused` gains `path:why`, so the viewer's half and a field read
+/// see the arm the session runs. Called from the point that decides it
+/// (`peer::encode_stage::refused`), beside its line.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn path_refused(session_id: ObjectId, path: crate::media_paths::MediaPath, why: &str) {
+    with(session_id, |p, _| {
+        let wire = path.wire();
+        p.new.retain(|n| *n != wire);
+        let entry = format!("{wire}:{why}");
+        if !p.refused.contains(&entry) {
+            p.refused.push(entry);
         }
     });
 }
@@ -1339,4 +1356,101 @@ mod tests {
         );
         end.cancel();
     }
+
+    /// FR-135 R8 (#5003, review M1) — a session whose canary names
+    /// `encode_stage` with the three paths below it, under `bg_rebuild=0`,
+    /// reads `refused: ["encode_stage:requires:bg_rebuild"]` and no
+    /// `encode_stage` in `new`, and the pump's switch hands it to the old
+    /// loop: the one call that decides it writes the plan, and nothing in the
+    /// switch's refused arm returns before the loop.
+    #[tokio::test]
+    async fn a_session_refused_encode_stage_reads_refused_and_runs_the_old_loop() {
+        use crate::media_paths::{MediaPath, encode_stage_refusal, parse, resolve};
+        let paths = resolve(
+            &parse(None),
+            &parse(Some("capture_wait,capture_stage,dc_sink,encode_stage")),
+        );
+        assert!(paths.is_new(MediaPath::EncodeStage), "this build has it");
+        let id = ObjectId::new();
+        let end = CancellationToken::new();
+        let dc = Arc::new(tokio::sync::Mutex::new(None));
+        start(
+            id,
+            Some("data-channel-h264"),
+            "h264",
+            dc,
+            end.clone(),
+            &paths,
+        );
+        let read = |id| {
+            let (_, payload) = registry().get(&id).expect("a plan").snapshot();
+            serde_json::from_str::<serde_json::Value>(&payload.expect("a payload")).unwrap()
+        };
+        assert!(
+            read(id)["new"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("encode_stage"))
+        );
+
+        // `bg_rebuild=0`: the capture stage and the sink are there.
+        let why = encode_stage_refusal(true, false, true).expect("refused");
+        path_refused(id, MediaPath::EncodeStage, why);
+        let v = read(id);
+        assert_eq!(
+            v["refused"],
+            serde_json::json!(["encode_stage:requires:bg_rebuild"])
+        );
+        assert_eq!(
+            v["new"],
+            serde_json::json!([
+                "stats",
+                "media_plan",
+                "capture_wait",
+                "capture_stage",
+                "dc_sink"
+            ]),
+            "the paths it ran stay"
+        );
+        // Said twice, it is one entry and no new epoch.
+        let (epoch, _) = registry().get(&id).unwrap().snapshot();
+        path_refused(id, MediaPath::EncodeStage, why);
+        assert_eq!(registry().get(&id).unwrap().snapshot().0, epoch);
+        end.cancel();
+
+        // The switch: the one call, with both knobs, and the loop after it.
+        let peer = include_str!("peer.rs").replace("\r\n", "\n");
+        let at = peer
+            .find("if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {")
+            .expect("the switch");
+        let switch = &peer[at..];
+        let call = switch
+            .find("if !encode_stage::refused(session_id, codec_label, stands)")
+            .expect("the one call");
+        assert!(
+            switch[..call].contains("let bg_rebuild_both = bg_rebuild && bg_rebuild_constrained;")
+                && switch[..call].contains(
+                    "let stands = (stage.is_some(), bg_rebuild_both, dc_sink.is_some());"
+                ),
+            "both bg_rebuild knobs, the stage and the sink"
+        );
+        let arm_end = switch
+            .find("\n    }\n\n    loop {\n")
+            .expect("the loop follows the switch");
+        assert!(call < arm_end);
+        let shell = include_str!("peer/encode_stage.rs").replace("\r\n", "\n");
+        let refused = &shell[shell.find("pub(crate) fn refused(").expect("refused")..];
+        let refused = &refused[..refused.find("\n}\n").unwrap()];
+        for step in [
+            "crate::media_paths::encode_stage_refusal(capture_stage, bg_rebuild, dc_sink)",
+            "crate::media_plan::path_refused(session_id, crate::media_paths::MediaPath::EncodeStage, why);",
+        ] {
+            assert!(refused.contains(step), "{step}");
+        }
+    }
 }
+
+/// FR-167 R8 part 1 (#5008, M6) — a session's plan for the encode stage's
+/// shell tests.
+#[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+pub(crate) mod m6_probe;

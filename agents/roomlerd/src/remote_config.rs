@@ -1484,13 +1484,13 @@ mod tests {
         );
         let mut cfg = crate::config::test_fixture();
         cfg.rc_media_legacy = Some("media_plan".into());
-        cfg.rc_media_canary = Some("media_plan,encode_stage".into());
+        cfg.rc_media_canary = Some("media_plan,sctp_rto".into());
         svc.adopt_local(&cfg);
         let s = svc.media_paths();
         assert!(!s.is_new(MediaPath::MediaPlan), "legacy beats canary");
         assert_eq!(
             s.refused_wire(),
-            vec!["media_plan:legacy", "encode_stage:not_built"]
+            vec!["media_plan:legacy", "sctp_rto:not_built"]
         );
         cfg.rc_media_legacy = None;
         cfg.rc_media_canary = None;
