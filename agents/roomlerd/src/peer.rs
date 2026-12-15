@@ -15998,6 +15998,10 @@ mod codec_cap_tests {
     }
 }
 
+// FR-135 R8 — the session shell a session on `encode_stage` runs: the
+// controller's task, generic over the codec (`encode_stage::ShellHooks`).
+mod encode_stage;
+
 #[cfg(test)]
 mod tests {
     use super::quality::*;
