@@ -129,6 +129,34 @@
 //! [`PlanKnobs`]. The shadow therefore adds no env read to the frame path
 //! (FR-70's rule), and the producer is pure over its arguments — which is what
 //! lets the B0 cells (`encode::sim`) drive it with the constants explicit.
+//!
+//! # M3b, built inside R8 (FR-167 D25)
+//!
+//! FR-135 R8's encode stage READS this plan, and FR-70's M3b is the move that
+//! makes it so: the controller (`encode::controller`) produces the plan off
+//! the frame path, from the stage's events, and publishes it in a
+//! [`PlanCell`]; the stage (`encode::stage`) loads it once a pass and decides
+//! nothing. Two things the shadow never needed come with it:
+//!
+//! - [`StageFields`]: what the stage acts on beside FR-70's fields — the
+//!   keepalive, the chroma, a monotonic `idr_epoch` (FR-135 §6.6, so a key
+//!   frame asked for survives a republish), the reopen, the viewer-rate
+//!   divisor, the drain, FR-62's quiet adoption, FR-148's hold, and what an
+//!   open is built at. The shadow's plan carries them [`StageFields::neutral`].
+//! - [`produce_staged`]: the plan's rate is the rate to RUN at, the
+//!   controller's `RateMove` output after any hold, where M3a's is the AIMD's
+//!   standing target. That is the one place the stage's plan is not the
+//!   shadow's (design §2.3), so R8's simulator asserts the applied rate per
+//!   frame, not only the target.
+//!
+//! On the old pump (`rc_media_legacy=encode_stage`, and the default until R8's
+//! flip) nothing here changes: the shadow runs as it did, its epochs move as
+//! they did, and AC10's counters read as they did.
+
+use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::time::{Duration, Instant};
+
+use roomler_ai_remote_control::models::ChromaFormat;
 
 use super::policy::{self, DimsInputs};
 use super::rate_profile;
@@ -172,9 +200,97 @@ pub(crate) struct Plan {
     /// both transports (locked by
     /// `the_constrained_gate_is_the_unified_gate_at_lag_zero`).
     pub queue_lag_bound_ms: u64,
+    /// FR-135 R8 — the fields only the encode stage reads ([`StageFields`]).
+    /// The M3a shadow leaves them at [`StageFields::neutral`], so on the old
+    /// pump they never move and never move the epoch.
+    pub stage: StageFields,
     /// Monotonic. Moves when any other field moves, so a plan recomputed with
     /// identical fields costs the reader nothing.
     pub epoch: u64,
+}
+
+/// FR-135 R8 (§6.6, FR-167 D25) — what the controller adds to FR-70's plan for
+/// the encode stage, beside the M3a fields: the stage reads these at a frame
+/// boundary and decides nothing with them (FR-135 rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StageFields {
+    /// The geometry `dims` was resolved from: `policy::plan_dims`'s effective
+    /// target. The stage resolves it against each frame's own native dims, as
+    /// the pump's `frame_step` and `dims_move` do, so a capture that changed
+    /// size is never scaled to the size the plan last saw. `dims` alone cannot
+    /// carry it: a target at or above native resolves to native either way.
+    pub target: TargetResolution,
+    /// Re-feed the last frame after this long with nothing captured: 60 ms on
+    /// the data channel. ⚠️ Not a constant to tidy (FR-135 §6.4): it drains
+    /// sparse input so the last keystroke paints, and it clocks the polish loop.
+    pub keepalive: Duration,
+    /// The chroma an open is built at. After an open, the one it fell back to.
+    pub chroma: ChromaFormat,
+    /// Monotonic. A key frame is due while this is above the one the stage
+    /// last coded, so an ask survives a republish (FR-135 §6.6).
+    pub idr_epoch: u64,
+    /// Monotonic. The stage drops its encoder and opens afresh when this
+    /// moves: a persisted transport flip, the force-ignored fallback (rc.217).
+    pub reopen_epoch: u64,
+    /// rc.188 — the viewer-rate divisor: 1 takes every frame. The stage keeps
+    /// the counter, and never skips a frame coded as a key frame.
+    pub skip_divisor: u32,
+    /// FR-59 P4 — take no frame before this: the transit queue drains.
+    pub drain_until: Option<Instant>,
+    /// FR-62 — a finished RATE replacement is adopted no sooner than this, the
+    /// quiet after the last motion on a constrained path. A dims or fps
+    /// replacement is adopted at once, as on the old pump.
+    pub rate_adopt_after: Option<Instant>,
+    /// FR-148 D46 under `on` (lab only): the in-flight budget holds
+    /// production, one more term of the capacity gate, published one frame
+    /// late. Always false under `off` and `shadow`.
+    pub gate_hold: bool,
+    /// [`Plan::fps`] is the governor's fps-first pace (`paced_fps`), not the
+    /// capture's rate: the stage paces its takes by it (the old pump's
+    /// `pace_due`) and tells the capture stage.
+    pub paced: bool,
+    /// The frame rate an inline open is built for: the capture's rate, as the
+    /// old pump opens at its `target_fps`.
+    pub open_fps: u32,
+    /// FR-119 P2b-2 — the frame rate the encoder should run at (the grant's
+    /// `want`): when it differs from the live encoder's, the stage opens a
+    /// replacement at it off the thread. `open_fps` without FR-119.
+    pub swap_fps: u32,
+    /// FR-70 M3a.2's other half, M3b's requirement (design §4): the rate a
+    /// replacement at `dims` and `swap_fps` opens at, under THOSE dims'
+    /// ceiling (`policy::replacement_open_bps`), never the live encoder's
+    /// target under the old one. 0 when no move is wanted. The live encoder
+    /// keeps `bitrate_bps` meanwhile, as the old pump's ticks kept it.
+    pub replace_bps: u32,
+    /// The open's deep-rung bias (`policy::rate_plan`'s `cq_bias`).
+    pub cq_bias: i32,
+    /// The transport profile an open is built for.
+    pub constrained: bool,
+}
+
+impl StageFields {
+    /// What the M3a shadow's plan carries: nothing the stage would act on.
+    /// Constants, read from no input, so the shadow's epoch moves exactly
+    /// when its own fields do, as before R8 (AC10's `plan_epoch`).
+    pub(crate) const fn neutral() -> Self {
+        StageFields {
+            target: TargetResolution::Native,
+            keepalive: Duration::ZERO,
+            chroma: ChromaFormat::Yuv420,
+            idr_epoch: 0,
+            reopen_epoch: 0,
+            skip_divisor: 1,
+            drain_until: None,
+            rate_adopt_after: None,
+            gate_hold: false,
+            paced: false,
+            open_fps: 0,
+            swap_fps: 0,
+            replace_bps: 0,
+            cq_bias: 0,
+            constrained: false,
+        }
+    }
 }
 
 impl Plan {
@@ -186,6 +302,7 @@ impl Plan {
             && self.queue_budget_bytes == other.queue_budget_bytes
             && self.queue_hard_budget_bytes == other.queue_hard_budget_bytes
             && self.queue_lag_bound_ms == other.queue_lag_bound_ms
+            && self.stage == other.stage
     }
 
     /// Does the plan carry a geometry yet?
@@ -294,14 +411,222 @@ pub(crate) fn produce(inputs: &PlanInputs, knobs: &PlanKnobs, prev: Option<&Plan
         queue_budget_bytes,
         queue_hard_budget_bytes,
         queue_lag_bound_ms,
+        stage: StageFields::neutral(),
         epoch: 0,
     };
+    with_epoch(fields, prev)
+}
+
+/// The epoch for `fields` after `prev`: kept when nothing moved, else one on.
+fn with_epoch(fields: Plan, prev: Option<&Plan>) -> Plan {
     let epoch = match prev {
         Some(p) if p.same_fields(&fields) => p.epoch,
         Some(p) => p.epoch + 1,
         None => 1,
     };
     Plan { epoch, ..fields }
+}
+
+/// FR-135 R8 — the encode stage's plan: [`produce`]'s M3a fields from the
+/// same facts, with the rate the stage runs at and the stage's own fields.
+/// Pure, as `produce` is, so the B0 cells drive it too.
+///
+/// `run_bps` is the controller's output after `RateMove` (the design's §2.3:
+/// the rate to run at now, after any hold), verbatim: the value the old pump
+/// handed `set_bitrate` or a replacement's spec, which coarsen it themselves.
+/// It is not M3a's `ladder(target_bps)`: a target `RateMove` holds is the
+/// AIMD's, and the stage must not see it until the hold releases it. When the
+/// plan's dims differ from the live encoder's, the controller has already put
+/// the rate under the new dims' ceiling (§4), so a replacement opened from
+/// this plan can never open at the old frame's rate.
+pub(crate) fn produce_staged(
+    inputs: &PlanInputs,
+    knobs: &PlanKnobs,
+    run_bps: u32,
+    stage: StageFields,
+    prev: Option<&Plan>,
+) -> Plan {
+    let m3a = produce(inputs, knobs, None);
+    with_epoch(
+        Plan {
+            bitrate_bps: run_bps,
+            stage,
+            ..m3a
+        },
+        prev,
+    )
+}
+
+/// How many `u64` words a [`Plan`] takes in a [`PlanCell`].
+const PLAN_WORDS: usize = 15;
+
+/// A [`TargetResolution`] as one word: 0 is `Native`, else the fixed dims
+/// with the top bit set (a fixed target of 0×0 is still told apart).
+fn target_word(t: TargetResolution) -> u64 {
+    match t {
+        TargetResolution::Native => 0,
+        TargetResolution::Fixed { width, height } => {
+            (1 << 63) | (u64::from(width & 0x7fff_ffff) << 32) | u64::from(height)
+        }
+    }
+}
+
+fn word_target(w: u64) -> TargetResolution {
+    if w & (1 << 63) == 0 {
+        TargetResolution::Native
+    } else {
+        TargetResolution::Fixed {
+            width: ((w >> 32) & 0x7fff_ffff) as u32,
+            height: w as u32,
+        }
+    }
+}
+
+/// FR-135 R8 (§6.1, FR-167 D25) — the plan as the encode and capture stages
+/// read it: one writer, the controller, and any number of readers, none of
+/// which ever waits for another.
+///
+/// A seqlock over atomic words. The crate has no `arc-swap` or `crossbeam`,
+/// and a `Mutex` is what the stage exists to be rid of. Every word is an
+/// atomic, so a torn read is never undefined behaviour; the sequence tells a
+/// reader that one happened, and it reads again.
+///
+/// - **`publish`, wait-free** (one writer): the sequence goes odd, a release
+///   fence, every word, then the sequence goes even with release.
+/// - **`load`, lock-free**: the sequence with acquire (odd: a publish is
+///   under way, read again), every word, an acquire fence, the sequence
+///   again; the same even number twice means one plan whole. A reader retries
+///   only across a concurrent publish, which the controller makes at most once
+///   per stage event.
+///
+/// ⚠️ One writer. Two publishers could interleave their words under one even
+/// sequence; the controller is the only one, and it is a single task.
+pub(crate) struct PlanCell {
+    seq: AtomicU64,
+    words: [AtomicU64; PLAN_WORDS],
+    /// The instant the plan's `Instant`s count from, in µs plus one (0 = none).
+    base: Instant,
+}
+
+impl PlanCell {
+    pub(crate) fn new(plan: Plan) -> Self {
+        let base = Instant::now();
+        let cell = PlanCell {
+            seq: AtomicU64::new(0),
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+            base,
+        };
+        cell.publish(&plan);
+        cell
+    }
+
+    /// The controller's write. Wait-free.
+    pub(crate) fn publish(&self, plan: &Plan) {
+        let words = self.encode(plan);
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        for (cell, w) in self.words.iter().zip(words) {
+            cell.store(w, Ordering::Relaxed);
+        }
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// A stage's read, once per pass. Lock-free.
+    pub(crate) fn load(&self) -> Plan {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let words: [u64; PLAN_WORDS] =
+                std::array::from_fn(|i| self.words[i].load(Ordering::Relaxed));
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s1 {
+                return self.decode(&words);
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// The plan's epoch alone, for a reader that only asks whether it moved.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.load().epoch
+    }
+
+    fn at(&self, t: Option<Instant>) -> u64 {
+        t.map_or(0, |t| {
+            u64::try_from(t.saturating_duration_since(self.base).as_micros())
+                .unwrap_or(u64::MAX - 1)
+                + 1
+        })
+    }
+
+    fn instant(&self, w: u64) -> Option<Instant> {
+        (w != 0).then(|| self.base + Duration::from_micros(w - 1))
+    }
+
+    fn encode(&self, p: &Plan) -> [u64; PLAN_WORDS] {
+        let s = &p.stage;
+        let chroma = u64::from(s.chroma == ChromaFormat::Yuv444);
+        [
+            u64::from(p.bitrate_bps) | (u64::from(p.fps) << 32),
+            u64::from(p.dims.0) | (u64::from(p.dims.1) << 32),
+            p.queue_budget_bytes as u64,
+            p.queue_hard_budget_bytes as u64,
+            p.queue_lag_bound_ms,
+            p.epoch,
+            u64::try_from(s.keepalive.as_micros()).unwrap_or(u64::MAX),
+            chroma
+                | (u64::from(s.gate_hold) << 8)
+                | (u64::from(s.constrained) << 16)
+                | (u64::from(s.paced) << 24)
+                | (u64::from(s.skip_divisor) << 32),
+            s.idr_epoch,
+            s.reopen_epoch,
+            self.at(s.drain_until),
+            self.at(s.rate_adopt_after),
+            u64::from(s.open_fps) | (u64::from(s.cq_bias as u32) << 32),
+            target_word(s.target),
+            u64::from(s.swap_fps) | (u64::from(s.replace_bps) << 32),
+        ]
+    }
+
+    fn decode(&self, w: &[u64; PLAN_WORDS]) -> Plan {
+        let lo = |x: u64| x as u32;
+        let hi = |x: u64| (x >> 32) as u32;
+        Plan {
+            bitrate_bps: lo(w[0]),
+            fps: hi(w[0]),
+            dims: (lo(w[1]), hi(w[1])),
+            queue_budget_bytes: w[2] as usize,
+            queue_hard_budget_bytes: w[3] as usize,
+            queue_lag_bound_ms: w[4],
+            epoch: w[5],
+            stage: StageFields {
+                target: word_target(w[13]),
+                keepalive: Duration::from_micros(w[6]),
+                chroma: if w[7] & 0xff == 1 {
+                    ChromaFormat::Yuv444
+                } else {
+                    ChromaFormat::Yuv420
+                },
+                gate_hold: (w[7] >> 8) & 0xff == 1,
+                constrained: (w[7] >> 16) & 0xff == 1,
+                paced: (w[7] >> 24) & 0xff == 1,
+                skip_divisor: hi(w[7]),
+                idr_epoch: w[8],
+                reopen_epoch: w[9],
+                drain_until: self.instant(w[10]),
+                rate_adopt_after: self.instant(w[11]),
+                open_fps: lo(w[12]),
+                swap_fps: lo(w[14]),
+                replace_bps: hi(w[14]),
+                cq_bias: hi(w[12]) as i32,
+            },
+        }
+    }
 }
 
 /// The plan's geometry for these inputs: the native dims under
@@ -2635,5 +2960,212 @@ mod tests {
         assert_eq!(rig.shadow.stale_swaps(), 0);
         assert_eq!(rig.encoder, Some((1474, 830)));
         assert!(rig.opened.is_empty());
+    }
+
+    // ── FR-135 R8: the stage's plan and its cell ──────────────────────────
+
+    fn staged(idr_epoch: u64) -> StageFields {
+        StageFields {
+            target: TargetResolution::Fixed {
+                width: 1280,
+                height: 720,
+            },
+            keepalive: Duration::from_millis(60),
+            chroma: ChromaFormat::Yuv444,
+            idr_epoch,
+            reopen_epoch: 3,
+            skip_divisor: 2,
+            drain_until: None,
+            rate_adopt_after: None,
+            gate_hold: true,
+            paced: true,
+            open_fps: 60,
+            swap_fps: 120,
+            replace_bps: 2_500_000,
+            cq_bias: -2,
+            constrained: true,
+        }
+    }
+
+    /// The shadow's plan carries nothing the stage would act on, so its epochs
+    /// move as they did before R8 (`the_epoch_moves_only_when_a_field_does`).
+    #[test]
+    fn the_shadow_s_plan_carries_neutral_stage_fields() {
+        let k = knobs();
+        let p = produce(&constrained(None), &k, None);
+        assert_eq!(p.stage, StageFields::neutral());
+        assert_eq!(p.stage.skip_divisor, 1);
+        assert_eq!(p.stage.idr_epoch, 0);
+        assert_eq!(p.stage.reopen_epoch, 0);
+        assert!(p.stage.drain_until.is_none() && !p.stage.gate_hold && !p.stage.paced);
+        // A paced plan is the same neutral stage half: only `fps` moved.
+        let mut paced = direct(8_000_000, 10);
+        paced.paced_fps = Some(20);
+        let q = produce(&paced, &k, None);
+        assert_eq!(q.stage, StageFields::neutral());
+    }
+
+    /// The stage's plan is M3a's for the same facts, with the rate to run at
+    /// and the stage's fields; any stage field that moves moves the epoch, and
+    /// a key frame asked for survives a republish because `idr_epoch` only
+    /// grows.
+    #[test]
+    fn the_stage_s_plan_is_m3a_s_with_the_run_rate_and_its_epoch_moves_on_every_field() {
+        let k = knobs();
+        let inputs = direct(8_000_000, 10);
+        let m3a = produce(&inputs, &k, None);
+        let a = produce_staged(&inputs, &k, 1_234_567, staged(1), None);
+        assert_eq!(a.bitrate_bps, 1_234_567, "the run rate, verbatim");
+        assert_eq!(
+            (
+                a.dims,
+                a.fps,
+                a.queue_budget_bytes,
+                a.queue_hard_budget_bytes
+            ),
+            (
+                m3a.dims,
+                m3a.fps,
+                m3a.queue_budget_bytes,
+                m3a.queue_hard_budget_bytes
+            )
+        );
+        assert_eq!(a.queue_lag_bound_ms, m3a.queue_lag_bound_ms);
+        assert_eq!(a.epoch, 1);
+        let same = produce_staged(&inputs, &k, 1_234_567, staged(1), Some(&a));
+        assert_eq!(same.epoch, 1, "nothing moved, nothing to read again");
+        let asked = produce_staged(&inputs, &k, 1_234_567, staged(2), Some(&same));
+        assert_eq!(asked.epoch, 2, "a key frame asked for is a plan move");
+        let mut held = staged(2);
+        held.rate_adopt_after = Some(Instant::now());
+        let quiet = produce_staged(&inputs, &k, 1_234_567, held, Some(&asked));
+        assert_eq!(quiet.epoch, 3);
+        let rerated = produce_staged(&inputs, &k, 1_000_000, held, Some(&quiet));
+        assert_eq!(rerated.epoch, 4);
+        assert!(rerated.stage.idr_epoch >= asked.stage.idr_epoch);
+    }
+
+    /// Every field comes out of the cell as it went in (instants to the µs),
+    /// including the extremes each word packs.
+    #[test]
+    fn the_plan_cell_round_trips_every_field() {
+        let k = knobs();
+        let mut stage = staged(u64::MAX - 7);
+        let cell = PlanCell::new(produce(&direct(8_000_000, 10), &k, None));
+        let now = Instant::now();
+        stage.drain_until = Some(now + Duration::from_millis(250));
+        stage.rate_adopt_after = Some(now + Duration::from_secs(2));
+        stage.cq_bias = i32::MIN;
+        stage.skip_divisor = u32::MAX;
+        stage.open_fps = u32::MAX;
+        stage.swap_fps = u32::MAX - 1;
+        let mut p = produce_staged(&constrained(Some(395_000)), &k, u32::MAX, stage, None);
+        p.dims = (u32::MAX, 1);
+        p.epoch = u64::MAX;
+        cell.publish(&p);
+        let got = cell.load();
+        let us = |t: Option<Instant>, base: Instant| {
+            t.map(|t| t.saturating_duration_since(base).as_micros())
+        };
+        assert_eq!(
+            us(got.stage.drain_until, cell.base),
+            us(p.stage.drain_until, cell.base)
+        );
+        assert_eq!(
+            us(got.stage.rate_adopt_after, cell.base),
+            us(p.stage.rate_adopt_after, cell.base)
+        );
+        let strip = |mut x: Plan| {
+            x.stage.drain_until = None;
+            x.stage.rate_adopt_after = None;
+            x
+        };
+        assert_eq!(strip(got), strip(p));
+        assert_eq!(cell.epoch(), u64::MAX);
+        // None stays None, and a chroma of 4:2:0 reads as one.
+        let neutral = produce(&direct(8_000_000, 10), &k, None);
+        cell.publish(&neutral);
+        assert_eq!(cell.load(), neutral);
+    }
+
+    /// The stress test the design asks for in place of `loom` (which this crate
+    /// does not depend on): one writer publishes plans whose every word derives
+    /// from one counter, four readers load as fast as they can, and every load
+    /// must be ONE plan whole, its counter never going backwards for a reader.
+    /// A torn read (words from two publishes) fails the derivation at once.
+    #[test]
+    fn a_plan_cell_load_is_always_one_plan_whole() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let k = knobs();
+        let base = produce(&direct(8_000_000, 10), &k, None);
+        let plan_of = move |n: u64| -> Plan {
+            let n32 = n as u32;
+            Plan {
+                bitrate_bps: n32,
+                dims: (n32.wrapping_add(1), n32.wrapping_add(2)),
+                fps: n32.wrapping_add(3),
+                queue_budget_bytes: n as usize + 4,
+                queue_hard_budget_bytes: n as usize + 5,
+                queue_lag_bound_ms: n + 6,
+                stage: StageFields {
+                    target: if n % 7 == 0 {
+                        TargetResolution::Native
+                    } else {
+                        TargetResolution::Fixed {
+                            width: n32 & 0x7fff_ffff,
+                            height: n32.wrapping_add(13),
+                        }
+                    },
+                    keepalive: Duration::from_micros(n + 7),
+                    chroma: if n % 2 == 0 {
+                        ChromaFormat::Yuv420
+                    } else {
+                        ChromaFormat::Yuv444
+                    },
+                    idr_epoch: n + 8,
+                    reopen_epoch: n + 9,
+                    skip_divisor: n32.wrapping_add(10),
+                    drain_until: None,
+                    rate_adopt_after: None,
+                    gate_hold: n % 3 == 0,
+                    paced: n % 11 == 0,
+                    open_fps: n32.wrapping_add(11),
+                    swap_fps: n32.wrapping_add(14),
+                    replace_bps: n32.wrapping_add(15),
+                    cq_bias: n32.wrapping_add(12) as i32,
+                    constrained: n % 5 == 0,
+                },
+                epoch: n,
+                ..base
+            }
+        };
+        let cell = Arc::new(PlanCell::new(plan_of(0)));
+        let done = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (cell, done) = (cell.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let mut last = 0u64;
+                    let mut loads = 0u64;
+                    while !done.load(Ordering::Relaxed) || loads < 10_000 {
+                        let p = cell.load();
+                        assert_eq!(p, plan_of(p.epoch), "a torn plan at epoch {}", p.epoch);
+                        assert!(p.epoch >= last, "went back from {last} to {}", p.epoch);
+                        last = p.epoch;
+                        loads += 1;
+                    }
+                    loads
+                })
+            })
+            .collect();
+        for n in 1..=200_000u64 {
+            cell.publish(&plan_of(n));
+        }
+        done.store(true, Ordering::Relaxed);
+        for r in readers {
+            assert!(r.join().expect("a reader panicked") >= 10_000);
+        }
+        assert_eq!(cell.load(), plan_of(200_000));
     }
 }

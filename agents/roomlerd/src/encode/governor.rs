@@ -734,6 +734,19 @@ impl RateGovernor {
     /// (rather than on a timer) is what tells the link loop the drain was
     /// SERVED, so the next deep window can order another one — without
     /// that hand-back a single drain would suppress every later one.
+    /// FR-135 R8 — the drain's deadline, for the plan the encode stage reads
+    /// (FR-59 P4). [`Self::draining`] still clears it when due, so "served"
+    /// reaches the link loop as on the old pump.
+    pub fn drain_until(&self) -> Option<Instant> {
+        self.drain_until
+    }
+
+    /// FR-135 R8 — rc.188's divisor, for the plan: the encode stage keeps
+    /// the counter ([`Self::should_skip_delta_frame`]'s, moved).
+    pub fn skip_divisor(&self) -> u32 {
+        self.skip_divisor
+    }
+
     pub fn draining(&mut self, now: Instant) -> bool {
         match self.drain_until {
             Some(until) if now < until => true,

@@ -1707,6 +1707,45 @@ impl DeliverySampler {
     /// no-decrease rule). FR-148 D51 B4a-1: the budget's own hold under `on`
     /// is [`GateSkip::BudgetHold`], no AIMD event. Anything else is
     /// [`GateSkip::Backpressure`], the decrease, as today.
+    /// FR-135 R8 — [`Self::on_skip`] at the encode stage's gate instant, which
+    /// the controller hears one event later: the AIMD's `last_full_at` and
+    /// occupancy then read the pass's own time, as on the old pump.
+    pub fn on_skip_at<T>(
+        &self,
+        grace: bool,
+        at: Instant,
+        skip: impl FnOnce(GateSkip) -> Option<T>,
+    ) -> Option<T> {
+        if self.pass.decreases(grace) {
+            skip(GateSkip::Backpressure(at))
+        } else if self.pass.hears_hold(grace) {
+            skip(GateSkip::BudgetHold(at))
+        } else {
+            None
+        }
+    }
+
+    /// FR-135 R8 — [`Self::on_frame`] with the encoder's maxrate as the stage
+    /// last reported it: the controller holds no encoder handle.
+    pub fn on_frame_rate(
+        &mut self,
+        pc: &RTCPeerConnection,
+        governor: &mut RateGovernor,
+        maxrate_bps: Option<u32>,
+    ) {
+        self.deadline
+            .note_rate(self.measured_rate_bps(), maxrate_bps);
+        if self.pass.acts() {
+            return;
+        }
+        self.beside_train(governor, Instant::now());
+        let marked = self.budget.as_mut().is_some_and(|b| {
+            b.on_frame(pc, governor.applied_bps(), governor.open_at_bps());
+            b.take_mark()
+        });
+        self.framed(governor, marked);
+    }
+
     pub fn on_skip<T>(&self, grace: bool, skip: impl FnOnce(GateSkip) -> Option<T>) -> Option<T> {
         if self.pass.decreases(grace) {
             skip(GateSkip::Backpressure(Instant::now()))

@@ -648,7 +648,7 @@ thread_local! {
 ///
 /// Shared, because the open runs on the blocking pool and the pump reads it
 /// after. The same shape as `gpu_hint::opening_on`.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub(crate) struct OpenTrail(Arc<Mutex<Vec<(String, String)>>>);
 

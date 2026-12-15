@@ -1,0 +1,1628 @@
+//! FR-135 R8 — the encode stage: one session's encoder on an OS thread of its
+//! own, which reads the controller's [`Plan`] at each frame boundary and
+//! decides nothing with it (FR-135 §6, rules 1 and 3).
+//!
+//! The interface is #5003's (posted before the build, FR-167 D25): the backend
+//! seam ([`StageBackend`], [`StageOpener`]) that part 2's libvpx backend also
+//! implements, the events ([`StageEvent`]) the controller
+//! (`encode::controller`) decides from, and the pass. What runs where is the
+//! table in `docs/rc-media-pipeline.md` § R8.
+//!
+//! ```text
+//!   controller task ──publish──▶ PlanCell ──load, once a pass──▶ stage thread
+//!   capture stage ──LatestSlot──▶ stage thread ──submit──▶ DcSink (R7)
+//!   stage thread ──StageEvent, bounded try_send──▶ controller task
+//! ```
+//!
+//! The pass, in the old pump's order (`peer.rs`, `media_pump_ffmpeg_dc`):
+//!
+//! 1. load the plan; adopt a finished replacement (FR-70 M2, make-before-break,
+//!    and the send epoch moves, I4); a moved `reopen_epoch` drops the encoder;
+//! 2. the sink's own `Full`: park on I1 until it is ready (R7, I7), timed as pass
+//!    work (D26), with no skip and no sample;
+//! 3. the capacity gate over the PLAN's triple, the ledger and the measured
+//!    wait, a congested follower (I6) and FR-148's published hold: shut, it
+//!    emits one [`StageEvent::GateSkip`] and passes again ~2 ms later;
+//! 4. the pace (the plan's `fps` when the governor paces), and the drain;
+//! 5. take the newest frame from the capture stage, or re-feed the last one at
+//!    the plan's keepalive;
+//! 6. `frame_step` (M3a.4): serve, skip as stale, or open; a dims or rate-of-
+//!    frames move opens its replacement off the thread;
+//! 7. the key frame: the plan's `idr_epoch`, the chain rule's resync and the
+//!    backstop; a forced key frame the encoder sat on rebuilds it (rc.217);
+//! 8. apply the plan's rate (in place, or a replacement through `spec_for`);
+//! 9. the viewer-rate skip under the plan's `skip_divisor` (rc.188), never on a
+//!    frame coded as a key frame (#4513);
+//! 10. encode, and hand each access unit to the followers and the sink, under
+//!     the chain rule (FR-148 P4b-6 6f);
+//! 11. report it: [`StageEvent::Encoded`] or [`StageEvent::Dropped`].
+//!
+//! ⚠️ The capacity gate PASSES every ~2 ms while shut and reports each pass. A
+//! park that looks cleaner than the spin is a LAW change: the AIMD's occupancy
+//! average moves on every sample, every full sample sets `last_full_at`, and
+//! the additive increase waits `AI_SETTLE` from it (`encode/aimd.rs`), so one
+//! skip for a long hold would let the rate climb back sooner after every
+//! congestion episode (FR-70 M3 acceptance 2). The sink's own `Full` is the
+//! other hold, and it IS a park (R7's I7).
+//!
+//! ⚠️ The event channel is bounded and the stage only `try_send`s: a lost
+//! `Encoded` or `GateSkip` is a lost AIMD sample, so an overflow is counted as
+//! a stage fault and reported when room returns, never dropped silently.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use roomler_ai_remote_control::models::ChromaFormat;
+
+use super::kf_policy::{KeyframeGate, RebuildVerdict};
+use super::plan::{FrameFacts, FrameStep, Plan, PlanCell, StaleBudget};
+use super::resample::Resampler;
+use super::stall::{PassWatch, PhaseAccum};
+use super::thread::EncoderOps;
+use super::{EncodeErrorAction, EncodeErrorLadder, EncodedPacket};
+use crate::capture::stage::Motion;
+use crate::capture::{CaptureUnavailable, Frame, PixelFormat};
+use crate::media_sink::SinkState;
+use crate::peer::TargetResolution;
+
+/// How long the stage waits for the capture stage's next frame before the pass
+/// reads as empty: R4b's `TAKE_WAIT`, the pump's own.
+pub(crate) const TAKE_WAIT: Duration = crate::capture::stage::TAKE_WAIT;
+/// The capacity gate's cadence while shut (the old pump's 2 ms sleep).
+pub(crate) const GATE_PASS: Duration = Duration::from_millis(2);
+/// The drain's re-check (the old pump's 10 ms sleep, FR-59 P4).
+const DRAIN_PASS: Duration = Duration::from_millis(10);
+/// The longest a park on the sink waits before the pass looks at the stop flag.
+const SINK_PARK_SLICE: Duration = Duration::from_millis(50);
+/// The stage's heartbeat window: the old pump's `HEARTBEAT_INTERVAL`.
+pub(crate) const WINDOW_EVERY: Duration = Duration::from_secs(2);
+/// FR-119 P2b-2 — after a replacement at a new frame rate failed to open, the
+/// rate is not asked again before this (the old pump's `FPS_SWAP_RETRY`).
+const FPS_SWAP_RETRY: Duration = Duration::from_secs(10);
+/// The event channel's bound: two seconds of the fastest pass, a 2 ms gate pass
+/// and a 144 fps frame each sending one (design §9 risk 3).
+pub(crate) const EVENT_DEPTH: usize = 2048;
+
+// ─── The backend seam (#5003 §2) ────────────────────────────────────────────
+
+/// One encoder as the stage drives it: FR-135 §6.4's `EncoderBackend`, sync,
+/// owned by the stage's thread. Every method runs on that thread except
+/// [`StageBackend::build`], which runs on the builder thread.
+pub(crate) trait StageBackend: Send + 'static {
+    /// A replacement opened off the frame path (FR-70 M2's make-before-break).
+    type Replacement: Send + 'static;
+    /// What a replacement is built from: pure data, so it crosses threads.
+    type Spec: Send + 'static;
+
+    /// One frame in, zero or more access units out. `force_idr`: code this
+    /// frame as a key frame.
+    fn encode(&mut self, frame: &Frame, force_idr: bool) -> anyhow::Result<Vec<EncodedPacket>>;
+    /// Apply a rate. `InPlace`: applied, the same stream. `NeedsReplacement`:
+    /// nothing applied; the stage opens a replacement through
+    /// [`StageBackend::spec_for`], off the frame path. Never reopens inline.
+    fn apply_rate(&mut self, bps: u32) -> RateApplied;
+    /// The spec for a replacement at these dims, frame rate and rate. `None`:
+    /// this backend has no replacement, and the change opens inline.
+    fn spec_for(&self, w: u32, h: u32, fps: u32, bps: u32) -> Option<Self::Spec>;
+    /// Build a replacement. On the builder thread, never the stage's.
+    fn build(spec: Self::Spec) -> anyhow::Result<Self::Replacement>;
+    /// The dims and frame rate a finished replacement was built for.
+    fn replacement_shape(replacement: &Self::Replacement) -> ((u32, u32), u32);
+    /// At a frame boundary. `false`: refused (the backend or the chroma
+    /// changed), `self` untouched.
+    fn adopt(&mut self, replacement: Self::Replacement) -> bool;
+    /// Read every pass; no driver call.
+    fn facts(&self) -> BackendFacts;
+    /// The heartbeat's encoder counters for the window since the last call.
+    fn stats(&mut self) -> BackendStats;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RateApplied {
+    InPlace,
+    NeedsReplacement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BackendFacts {
+    /// "hevc_nvenc", "av1_qsv", "libvpx-vp9", ...
+    pub name: &'static str,
+    pub hw: bool,
+    /// The ACTIVE chroma: a 4:4:4 ask may have fallen back at the open.
+    pub chroma444: bool,
+    /// FR-135 §6.6's per-cell cost of a rate move, `RateMove`'s input.
+    pub rate_move: RateMoveCost,
+    /// What it runs at now.
+    pub maxrate_bps: u32,
+    /// #4513 — its next frame is a key frame whatever is asked.
+    pub fresh: bool,
+    pub dims: (u32, u32),
+    /// The frame rate it was built for (FR-119 P2b-2).
+    pub fps: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RateMoveCost {
+    /// `apply_rate` answers `InPlace`; `idr`: the reconfigure ships a key
+    /// frame (FR-62 A2).
+    InPlace { idr: bool },
+    /// `apply_rate` answers `NeedsReplacement` (QSV, AMF, VAAPI in CBR; libvpx).
+    Rebuild,
+}
+
+impl RateMoveCost {
+    pub(crate) fn in_place(self) -> bool {
+        matches!(self, RateMoveCost::InPlace { .. })
+    }
+    pub(crate) fn forces_idr(self) -> bool {
+        matches!(self, RateMoveCost::InPlace { idr: true })
+    }
+}
+
+/// The heartbeat's encoder counters: what the old pump printed from the
+/// FFmpeg encoder's `rate_stats`. A backend fills what it has.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BackendStats {
+    pub rate_moves: u64,
+    pub rebuilds: u64,
+    pub swaps: u64,
+    pub idr_count: u64,
+    pub input_gpu: bool,
+    pub input_reason: &'static str,
+    pub input_path: &'static str,
+    /// The window's convert, upload, submit and drain averages, in ms.
+    pub stage_ms: [f64; 4],
+}
+
+/// The session's opens: the first, one the plan asks for (`reopen_epoch`),
+/// and `FrameStep::Open`. On the stage's thread; the session has no encoder
+/// during it, as the old pump's inline open (FR-65's stall, unchanged here).
+pub(crate) trait StageOpener: Send + 'static {
+    type Backend: StageBackend;
+    /// The frame is a GPU frame (FR-118): the open is told where it lives.
+    fn gpu_frame(&self, frame: &Frame) -> bool {
+        let _ = frame;
+        false
+    }
+    fn open(
+        &mut self,
+        at: &OpenAt,
+        frame: &Frame,
+    ) -> Result<(Self::Backend, crate::media_plan::OpenTrail), OpenFault>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenAt {
+    pub dims: (u32, u32),
+    /// The plan's `open_fps`.
+    pub fps: u32,
+    /// The plan's rate, already under the open dims' ceiling (design §4).
+    pub bps: u32,
+    pub chroma: ChromaFormat,
+    pub cq_bias: i32,
+    /// The transport profile the open is built for.
+    pub constrained: bool,
+}
+
+/// An open that failed, and its attempts (R2's trail).
+#[derive(Debug)]
+pub(crate) struct OpenFault {
+    pub error: String,
+    pub trail: crate::media_plan::OpenTrail,
+}
+
+/// The adapter every FR-70 M1 encoder gets the seam through: anything that
+/// already implements [`EncoderOps`] (the FFmpeg encoder; libvpx's in part 2)
+/// and can open a replacement from its spec.
+pub(crate) trait Rebuilds: EncoderOps {
+    fn open_rebuilt(spec: Self::RebuildSpec) -> anyhow::Result<Self::Rebuilt>;
+    fn rebuilt_shape(rebuilt: &Self::Rebuilt) -> ((u32, u32), u32);
+    /// The window's counters, from [`EncoderOps::rate_stats`].
+    fn window_stats(&mut self) -> BackendStats;
+}
+
+/// [`StageBackend`] over an [`EncoderOps`] encoder, with the dims and frame
+/// rate it was built for (the trait has neither).
+pub(crate) struct Ops<E> {
+    encoder: E,
+    dims: (u32, u32),
+    fps: u32,
+}
+
+impl<E: Rebuilds> Ops<E> {
+    pub(crate) fn new(encoder: E, dims: (u32, u32), fps: u32) -> Self {
+        Ops { encoder, dims, fps }
+    }
+}
+
+impl<E: Rebuilds> StageBackend for Ops<E> {
+    type Replacement = E::Rebuilt;
+    type Spec = E::RebuildSpec;
+
+    fn encode(&mut self, frame: &Frame, force_idr: bool) -> anyhow::Result<Vec<EncodedPacket>> {
+        if force_idr {
+            self.encoder.request_keyframe();
+        }
+        self.encoder.encode_sync(frame)
+    }
+
+    fn apply_rate(&mut self, bps: u32) -> RateApplied {
+        if self.encoder.caps().supports_dynamic_bitrate {
+            self.encoder.set_bitrate(bps);
+            RateApplied::InPlace
+        } else {
+            RateApplied::NeedsReplacement
+        }
+    }
+
+    fn spec_for(&self, w: u32, h: u32, fps: u32, bps: u32) -> Option<Self::Spec> {
+        if (w, h) == self.dims && fps == self.fps {
+            self.encoder.rebuild_spec(bps)
+        } else {
+            self.encoder.rebuild_spec_at(w, h, fps, bps)
+        }
+    }
+
+    fn build(spec: Self::Spec) -> anyhow::Result<Self::Replacement> {
+        E::open_rebuilt(spec)
+    }
+
+    fn replacement_shape(replacement: &Self::Replacement) -> ((u32, u32), u32) {
+        E::rebuilt_shape(replacement)
+    }
+
+    fn adopt(&mut self, replacement: Self::Replacement) -> bool {
+        let (dims, fps) = E::rebuilt_shape(&replacement);
+        let adopted = self.encoder.adopt_rebuilt(replacement);
+        if adopted {
+            self.dims = dims;
+            self.fps = fps;
+        }
+        adopted
+    }
+
+    fn facts(&self) -> BackendFacts {
+        let caps = self.encoder.caps();
+        BackendFacts {
+            name: caps.name,
+            hw: E::HARDWARE,
+            chroma444: caps.chroma444,
+            rate_move: if caps.supports_dynamic_bitrate {
+                RateMoveCost::InPlace {
+                    idr: caps.reconfig_forces_idr,
+                }
+            } else {
+                RateMoveCost::Rebuild
+            },
+            maxrate_bps: self.encoder.current_maxrate_bps(),
+            fresh: self.encoder.is_fresh(),
+            dims: self.dims,
+            fps: self.fps,
+        }
+    }
+
+    fn stats(&mut self) -> BackendStats {
+        self.encoder.window_stats()
+    }
+}
+
+// ─── What the stage stands on ───────────────────────────────────────────────
+
+/// The capture stage's pump end, as the encode stage reads it (R4b).
+pub(crate) trait FrameSource: Send + 'static {
+    /// The newest frame, waiting until `deadline`.
+    fn take(&mut self, deadline: Instant) -> Taken;
+    /// The capture's output cap (FR-70 M2's pin); called only when it moves.
+    fn set_output_cap(&mut self, cap: Option<(u32, u32)>);
+    /// The capture waits for something (a desktop, a grant): no keepalive.
+    fn waiting(&self) -> bool;
+    /// R4b's gate hold: the capture asks nothing while the gate is shut.
+    fn hold(&self);
+    /// R4b's release and pace, at the gate's opening.
+    fn pace(&self, paced: Option<u32>);
+    /// R4b's paced take.
+    fn due(&self, due: Option<Instant>);
+}
+
+pub(crate) enum Taken {
+    /// A frame, when the capture stage took it, and the motion it stands for.
+    Frame(Frame, Option<Instant>, Vec<Motion>),
+    Empty,
+    /// The capture stopped. `at_screen`: the person stopped it (FR-93 P6c).
+    Stopped(anyhow::Error),
+}
+
+/// The sink as the stage reads it (R7's `DcSink`, I1-I3), lock-free.
+pub(crate) trait PacketSink: Send + 'static {
+    fn state(&self) -> SinkState;
+    /// I1: unpark `thread` at the next dequeue, or when the task ends.
+    fn wake_when_ready(&self, thread: std::thread::Thread);
+    /// `try_send`, and on success the ledger's add (the old pump's
+    /// `inflight_bytes.fetch_add`).
+    fn submit(&self, epoch: u64, at: Instant, wire: bytes::Bytes) -> Submitted;
+    /// Free places in the queue (the old pump's `send_tx.capacity()`).
+    fn capacity(&self) -> usize;
+    /// I2's ledger.
+    fn inflight(&self) -> usize;
+    /// The send-wait average since `since` last read it (FR-74 P1).
+    fn send_wait_avg_ms(&self, since: &mut crate::media_inflight::SendWaitSince) -> Option<f64>;
+    /// The queue head's age, ms (FR-74 P1b), 0 when nothing waits.
+    fn head_age_ms(&self, now: Instant) -> f64;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Submitted {
+    Taken,
+    Full,
+    Closed,
+}
+
+/// The pipeline's followers (P5), as the stage reaches them: a lock-free fact
+/// and a hand-off to a task that fans out under the pipeline's lock (I6).
+pub(crate) trait Followers: Send + 'static {
+    /// A follower's queue is full: one more term of the capacity gate.
+    fn congested(&self) -> bool;
+    fn fan_out(&self, wire: &bytes::Bytes, key: bool, native: u64, encoded: u64);
+    /// The owner's beat (the old pump's `pipeline.beat()`), an atomic store.
+    fn beat(&self);
+}
+
+/// No followers: a stage with nothing to fan out to.
+pub(crate) struct Alone;
+
+impl Followers for Alone {
+    fn congested(&self) -> bool {
+        false
+    }
+    fn fan_out(&self, _: &bytes::Bytes, _: bool, _: u64, _: u64) {}
+    fn beat(&self) {}
+}
+
+// ─── The events (#5003 §3) ──────────────────────────────────────────────────
+
+#[derive(Debug)]
+pub(crate) enum StageEvent {
+    /// A frame reached the encoder (step 10), and its access units went to the
+    /// sinks.
+    Encoded(Box<Encoded>),
+    /// One ~2 ms pass with the capacity gate shut (step 3).
+    GateSkip(GateSkip),
+    /// A pass that took a frame and did not encode it, or encoded it and could
+    /// not hand it over.
+    Dropped {
+        at: Instant,
+        why: DropWhy,
+        real: bool,
+        stalled: bool,
+    },
+    /// An open landed (inline, or the session's first).
+    Built(Box<Built>),
+    /// A replacement adopted at a frame boundary (step 1). The send epoch moved.
+    Adopted {
+        at: Instant,
+        kind: Replaced,
+        facts: BackendFacts,
+        open_us: u64,
+        spawned_epoch: u64,
+    },
+    /// A fault, and what the stage did with it.
+    Fault { at: Instant, what: StageFault },
+    /// The stage ended. The controller ends the session's media with the
+    /// reason, so it reaches the viewer (`rc:media-plan`, R2).
+    Exited { why: ExitWhy },
+    /// Every 2 s: the stage's heartbeat counters.
+    Window(Box<StageWindow>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Encoded {
+    /// The pass's gate read: the governor's `now` for this frame's tick.
+    pub at_gate: Instant,
+    /// The sink's free places at the gate: the AIMD's sample (the old pump's
+    /// `send_tx.capacity()` just before the encode).
+    pub capacity_at_gate: usize,
+    /// The ledger at the gate (I2).
+    pub inflight_at_gate: usize,
+    /// The plan this pass applied.
+    pub plan_epoch: u64,
+    /// A captured frame; false is a keepalive re-feed.
+    pub real: bool,
+    /// A key-flagged access unit came out.
+    pub key: bool,
+    /// A key frame was asked for this pass.
+    pub forced: bool,
+    /// Σ access-unit bytes: the motion clock (rc.446's 4 KB) and idle
+    /// refine's bytes leg.
+    pub bytes: usize,
+    /// Bytes the sink took (R0's handoff).
+    pub handed: usize,
+    /// When the last access unit was handed over.
+    pub handed_at: Instant,
+    /// A key-flagged access unit was handed over.
+    pub key_handed: bool,
+    /// Access units the sink refused `Full`: each one is `on_send_overflow`.
+    pub shed: u32,
+    /// Access units the chain rule kept back (FR-148 P4b-6 6f).
+    pub withheld: u32,
+    /// Key frames the stage asked for itself: the chain rule's resync and the
+    /// backstop (R0's IDR causes).
+    pub resync_asks: u32,
+    pub backstop_ask: bool,
+    pub encode_us: u64,
+    /// Encoded dims.
+    pub dims: (u32, u32),
+    /// The capture's native dims.
+    pub native: (u32, u32),
+    /// The capture instant of a real frame.
+    pub captured_at: Option<Instant>,
+    /// The frame's capture timestamp (FR-119's trial).
+    pub capture_us: u64,
+    /// The capture stage's motion for a real frame (idle refine's area leg).
+    pub motion: Vec<Motion>,
+    /// The frame's own damage, permille, when the capture stage judged none.
+    pub damage_pm: Option<u32>,
+    /// Σ qp, max qp, count (P8 Phase 5).
+    pub qp: (u64, i32, u64),
+    /// The backend after this pass.
+    pub facts: BackendFacts,
+    /// The pass's park on the sink's `Full` (D26: pass work).
+    pub sink_park: Duration,
+    /// The pass's PassWatch verdict (FR-79's `AgentStalled`).
+    pub stalled: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GateSkip {
+    pub at: Instant,
+    /// The sink had no free place.
+    pub full: bool,
+    /// The byte gate tripped (the plan's triple against the ledger and wait).
+    pub bytes: bool,
+    /// A follower's queue was full (I6).
+    pub follower: bool,
+    /// The plan's `gate_hold` (FR-148 under `on`, lab only).
+    pub hold: bool,
+    pub capacity: usize,
+    pub inflight: usize,
+    /// The larger of the wait EMA and the head's age (FR-74 P1b).
+    pub measured_wait_ms: f64,
+    pub plan_epoch: u64,
+    pub stalled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropWhy {
+    /// The sink's channel is not open: the controller asks a key frame (rc.97).
+    NotOpen,
+    /// Every access unit was refused `Full`.
+    SinkFull,
+    /// `frame_step` answered Skip (M3a.4's stale budget).
+    Stale,
+    /// The plan's `skip_divisor` took this delta frame (rc.188).
+    ViewerSkip,
+    /// No encoder, and no open this pass: the controller produces the open's
+    /// plan (its first, or after a reopen).
+    NoEncoder,
+    /// The plan's drain (FR-59 P4).
+    Drain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replaced {
+    Rate,
+    Dims,
+    Fps,
+}
+
+#[derive(Debug)]
+pub(crate) struct Built {
+    pub at: Instant,
+    pub facts: BackendFacts,
+    /// The rate it opened at.
+    pub bps: u32,
+    pub open_us: u64,
+    pub trail: crate::media_plan::OpenTrail,
+    pub capture_backend: &'static str,
+    /// The frame it opened for was a GPU frame (FR-118).
+    pub capture_gpu: bool,
+    pub cq_bias: i32,
+    /// The target it was built for (the M2 pin's `built_target`).
+    pub target: TargetResolution,
+}
+
+#[derive(Debug)]
+pub(crate) enum StageFault {
+    /// rc.443's ladder: retried, or the encoder dropped for a fresh open.
+    Encode { error: String, rebuild: bool },
+    /// A replacement failed to open: the live encoder stays. `kind` says
+    /// which (an fps one steps FR-119's grant down).
+    Replacement { error: String, kind: Replaced },
+    /// A replacement refused at adoption (backend or chroma changed).
+    Refused { kind: Replaced },
+    /// The encoder sat on a forced key frame: dropped for a fresh open (rc.217).
+    ForceIgnored { pending_ms: u64 },
+    /// `count` events did not fit the channel: samples lost.
+    EventsLost { count: u64 },
+}
+
+#[derive(Debug)]
+pub(crate) enum ExitWhy {
+    /// rc.443's ladder ran out: `media_plan::encoder_fault`.
+    EncoderFault(String),
+    /// An open failed: `media_plan::no_encoder`.
+    NoEncoder(String, crate::media_plan::OpenTrail),
+    /// The sink's task is gone.
+    SinkClosed,
+    /// The capture stopped: the error the capture stage ended with.
+    CaptureStopped(anyhow::Error),
+    /// The controller asked, or the channel to it closed.
+    Stopped,
+}
+
+/// The heartbeat's stage-side half. Grows by appending a field.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StageWindow {
+    pub frames_captured: u64,
+    pub frames_encoded: u64,
+    pub frames_empty: u64,
+    pub frames_keepalive: u64,
+    pub dims_swaps: u32,
+    pub scale_ops: u64,
+    pub phases: PhaseAccum,
+    pub apply_us_max: u64,
+    pub open_us_max: u64,
+    pub iter_us_max: u64,
+    pub stalled_passes: u32,
+    pub passes: u32,
+    pub stalls_total: u64,
+    pub backend: BackendStats,
+    pub facts: Option<BackendFacts>,
+    pub dims: (u32, u32),
+    pub chain_withheld: u64,
+    pub events_lost: u64,
+    pub capture_reopens: u32,
+}
+
+// ─── The stage ──────────────────────────────────────────────────────────────
+
+/// What a stage is started with.
+pub(crate) struct Parts<O: StageOpener, S, F, L> {
+    pub session: String,
+    pub cell: Arc<PlanCell>,
+    pub events: tokio::sync::mpsc::Sender<StageEvent>,
+    pub opener: O,
+    pub sink: S,
+    pub source: F,
+    pub followers: L,
+    pub stop: Arc<AtomicBool>,
+    /// rc.183 — the capture's native dims for the cursor pump, and the
+    /// controller's plan.
+    pub native_dims: Arc<AtomicU64>,
+    /// rc.190 — the encoded dims for the cursor pump.
+    pub encoded_dims: Arc<AtomicU64>,
+    /// The send epoch (I4): stale access units are dropped by the sink.
+    pub send_epoch: Arc<AtomicU64>,
+    pub kf_gate: KeyframeGate,
+    pub stall_watch: (bool, Duration),
+    pub capture_backend: &'static str,
+}
+
+/// A replacement on the builder thread.
+struct Pending<R> {
+    done: std::sync::mpsc::Receiver<anyhow::Result<R>>,
+    kind: Replaced,
+    started: Instant,
+    spawned_epoch: u64,
+    /// A dims move: the target it serves, for the M2 pin.
+    target: Option<TargetResolution>,
+}
+
+/// The encode stage. [`EncodeStage::run`] is its thread's body.
+pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
+    p: Parts<O, S, F, L>,
+    encoder: Option<O::Backend>,
+    encoder_dims: Option<(u32, u32)>,
+    encoder_fps: u32,
+    built_target: Option<TargetResolution>,
+    /// The rate the stage last applied or asked a replacement for.
+    applied_bps: u32,
+    dims_open: Option<Pending<<O::Backend as StageBackend>::Replacement>>,
+    rate_open: Option<Pending<<O::Backend as StageBackend>::Replacement>>,
+    fps_retry_at: Option<Instant>,
+    seen_idr_epoch: u64,
+    seen_reopen_epoch: u64,
+    /// The chain rule or a shed asked for a key frame on the next encode.
+    resync: bool,
+    stale_budget: StaleBudget,
+    last_output_cap: Option<Option<(u32, u32)>>,
+    resampler: Resampler,
+    last_good: Option<Arc<Frame>>,
+    last_capture_at: Instant,
+    pace_due: Option<Instant>,
+    skip_counter: u32,
+    err_ladder: EncodeErrorLadder,
+    rebuild_after_error: bool,
+    gate_send_wait: crate::media_inflight::SendWaitSince,
+    wait_ema_ms: f64,
+    watch: PassWatch,
+    phases: PhaseAccum,
+    window: StageWindow,
+    window_at: Instant,
+    events_lost: u64,
+    lost_unreported: u64,
+}
+
+/// How the pass ends.
+enum Pass {
+    Next,
+    Exit(ExitWhy),
+}
+
+fn pack_dims(w: u32, h: u32) -> u64 {
+    (u64::from(w) << 32) | u64::from(h)
+}
+
+fn us_since(t: Instant) -> u64 {
+    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+impl<O, S, F, L> EncodeStage<O, S, F, L>
+where
+    O: StageOpener,
+    S: PacketSink,
+    F: FrameSource,
+    L: Followers,
+{
+    pub(crate) fn new(p: Parts<O, S, F, L>) -> Self {
+        let watch = PassWatch::new(p.stall_watch.0, p.stall_watch.1);
+        let now = Instant::now();
+        EncodeStage {
+            p,
+            encoder: None,
+            encoder_dims: None,
+            encoder_fps: 0,
+            built_target: None,
+            applied_bps: 0,
+            dims_open: None,
+            rate_open: None,
+            fps_retry_at: None,
+            seen_idr_epoch: 0,
+            seen_reopen_epoch: 0,
+            resync: false,
+            stale_budget: StaleBudget::SPENT,
+            last_output_cap: None,
+            resampler: Resampler::new(),
+            last_good: None,
+            last_capture_at: now,
+            pace_due: None,
+            skip_counter: 0,
+            err_ladder: EncodeErrorLadder::default(),
+            rebuild_after_error: false,
+            gate_send_wait: crate::media_inflight::SendWaitSince::default(),
+            wait_ema_ms: 0.0,
+            watch,
+            phases: PhaseAccum::default(),
+            window: StageWindow::default(),
+            window_at: now,
+            events_lost: 0,
+            lost_unreported: 0,
+        }
+    }
+
+    /// Start the stage on a thread named `rc-enc-<session>`. `None` when the
+    /// thread cannot be spawned: the caller ends the session's media.
+    pub(crate) fn spawn(p: Parts<O, S, F, L>) -> Option<std::thread::JoinHandle<()>> {
+        let name = format!("rc-enc-{}", p.session);
+        std::thread::Builder::new()
+            .name(name)
+            .spawn(move || EncodeStage::new(p).run())
+            .ok()
+    }
+
+    /// The thread's body: passes until the stage exits, then says why.
+    pub(crate) fn run(mut self) {
+        let why = loop {
+            if self.p.stop.load(Ordering::Acquire) {
+                break ExitWhy::Stopped;
+            }
+            match self.pass() {
+                Pass::Next => {}
+                Pass::Exit(why) => break why,
+            }
+        };
+        tracing::info!(session = %self.p.session, ?why, "FR-135 R8: the encode stage ended");
+        // The last word is not try_send's to lose: the controller waits on it.
+        let _ = self.p.events.blocking_send(StageEvent::Exited { why });
+    }
+
+    fn emit(&mut self, event: StageEvent) -> bool {
+        use tokio::sync::mpsc::error::TrySendError;
+        if self.lost_unreported > 0 {
+            let lost = StageEvent::Fault {
+                at: Instant::now(),
+                what: StageFault::EventsLost {
+                    count: self.lost_unreported,
+                },
+            };
+            if self.p.events.try_send(lost).is_ok() {
+                self.lost_unreported = 0;
+            }
+        }
+        match self.p.events.try_send(event) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.events_lost += 1;
+                self.lost_unreported += 1;
+                if self.events_lost == 1 {
+                    tracing::warn!(
+                        session = %self.p.session,
+                        "FR-135 R8: the controller fell behind — a stage event was lost (an AIMD sample); counted as a stage fault"
+                    );
+                }
+                true
+            }
+            Err(TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Park until `until`, a sink wake or a stop; never past it.
+    fn park_until(&self, until: Instant) {
+        let now = Instant::now();
+        if until > now && !self.p.stop.load(Ordering::Acquire) {
+            std::thread::park_timeout(until - now);
+        }
+    }
+
+    /// Sleep until `until` whatever wakes the thread (a sink's unpark, a
+    /// spurious one), short of a stop: the old pump's `tokio::time::sleep`,
+    /// so the gate's cadence, the pace and the drain keep their length.
+    fn sleep_until(&self, until: Instant) {
+        loop {
+            let now = Instant::now();
+            if now >= until || self.p.stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::park_timeout(until - now);
+        }
+    }
+
+    /// One pass (module docs, steps 1-11).
+    fn pass(&mut self) -> Pass {
+        let pass_from = Instant::now();
+        let stalled = self.turn();
+        self.p.followers.beat();
+        self.window.passes += 1;
+        if std::mem::take(&mut self.rebuild_after_error) {
+            self.drop_encoder();
+        }
+
+        // 1. The plan, and the replacements that finished.
+        let plan = self.p.cell.load();
+        if plan.stage.reopen_epoch > self.seen_reopen_epoch {
+            self.seen_reopen_epoch = plan.stage.reopen_epoch;
+            if self.encoder.is_some() {
+                self.drop_encoder();
+            }
+        }
+        self.adopt_finished(&plan);
+
+        // 2. The sink's own Full: park on I1 (R7, I7), timed as pass work.
+        let mut sink_park = Duration::ZERO;
+        loop {
+            match self.p.sink.state() {
+                SinkState::Closed => return Pass::Exit(ExitWhy::SinkClosed),
+                SinkState::Full => {
+                    let from = Instant::now();
+                    self.p.sink.wake_when_ready(std::thread::current());
+                    if self.p.sink.state() == SinkState::Full {
+                        self.park_until(from + SINK_PARK_SLICE);
+                    }
+                    sink_park += from.elapsed();
+                    if self.p.stop.load(Ordering::Acquire) {
+                        return Pass::Exit(ExitWhy::Stopped);
+                    }
+                }
+                SinkState::Ready | SinkState::NotOpen => break,
+            }
+        }
+        self.phases.sink_us += u64::try_from(sink_park.as_micros()).unwrap_or(u64::MAX);
+
+        // 3. The capacity gate, over the plan's triple.
+        let gate_from = Instant::now();
+        let gate = self.gate(&plan, gate_from, stalled);
+        self.phases.gate_us += us_since(gate_from);
+        if let Some(skip) = gate {
+            self.p.source.hold();
+            if !self.emit(StageEvent::GateSkip(skip)) {
+                return Pass::Exit(ExitWhy::Stopped);
+            }
+            let t = Instant::now();
+            self.sleep_until(gate_from + GATE_PASS);
+            self.phases.gate_us += us_since(t);
+            return Pass::Next;
+        }
+        let capacity_at_gate = self.p.sink.capacity();
+        let inflight_at_gate = self.p.sink.inflight();
+
+        // 4. The pace (the governor's, published), and the drain.
+        let paced = plan.stage.paced.then_some(plan.fps);
+        self.p.source.pace(paced);
+        if let Some(fps) = paced {
+            let interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+            let now = Instant::now();
+            if let Some(due) = self.pace_due
+                && due > now
+            {
+                let t = Instant::now();
+                self.sleep_until(due);
+                self.phases.pace_us += us_since(t);
+            }
+            self.pace_due = Some(Instant::now() + interval);
+        } else {
+            self.pace_due = None;
+        }
+        self.p.source.due(self.pace_due);
+        if let Some(until) = plan.stage.drain_until
+            && Instant::now() < until
+        {
+            self.sleep_until((Instant::now() + DRAIN_PASS).min(until));
+            return Pass::Next;
+        }
+
+        // 5. The newest frame, or the last one again at the keepalive.
+        let take_from = Instant::now();
+        let taken = self.p.source.take(take_from + TAKE_WAIT);
+        self.phases.capture_us += us_since(take_from);
+        let (frame, real, captured_at, motion) = match taken {
+            Taken::Frame(frame, captured_at, motion) => {
+                let frame = Arc::new(frame);
+                self.last_good = Some(frame.clone());
+                self.last_capture_at = Instant::now();
+                self.window.frames_captured += 1;
+                (frame, true, captured_at, motion)
+            }
+            Taken::Empty => {
+                self.window.frames_empty += 1;
+                if self.p.source.waiting() {
+                    return Pass::Next;
+                }
+                match self.last_good.clone() {
+                    Some(f) if self.last_capture_at.elapsed() >= plan.stage.keepalive => {
+                        self.last_capture_at = Instant::now();
+                        self.window.frames_keepalive += 1;
+                        (f, false, None, Vec::new())
+                    }
+                    _ => return Pass::Next,
+                }
+            }
+            Taken::Stopped(e) => return Pass::Exit(ExitWhy::CaptureStopped(e)),
+        };
+        let native = frame.native_dims();
+        let native_packed = pack_dims(native.0, native.1);
+        self.p.native_dims.store(native_packed, Ordering::Relaxed);
+
+        // 6. Serve, skip or open; a dims or rate-of-frames move.
+        let target = plan.stage.target;
+        self.move_dims(&plan, native);
+        let pinned = self.dims_open.as_ref().and(self.built_target);
+        let effective = pinned.unwrap_or(target);
+        let cap = match effective {
+            TargetResolution::Native => None,
+            TargetResolution::Fixed { width, height } => Some((width, height)),
+        };
+        if self.last_output_cap != Some(cap) {
+            self.last_output_cap = Some(cap);
+            self.p.source.set_output_cap(cap);
+            self.stale_budget = StaleBudget::FULL;
+        }
+        let step = super::plan::frame_step(
+            &FrameFacts {
+                dims: (frame.width, frame.height),
+                native,
+                scalable: frame.pixel_format == PixelFormat::Bgra,
+                keepalive: !real,
+                plan_target: target,
+                pinned,
+                encoder: self.encoder_dims,
+            },
+            &mut self.stale_budget,
+        );
+        let Some(frame_target) = step.target() else {
+            self.emit(StageEvent::Dropped {
+                at: Instant::now(),
+                why: DropWhy::Stale,
+                real,
+                stalled,
+            });
+            return Pass::Next;
+        };
+        let pre_scale = (frame.width, frame.height);
+        let scale_from = Instant::now();
+        let frame =
+            super::resample::apply_target_resolution(&mut self.resampler, frame, frame_target);
+        self.phases.scale_us += us_since(scale_from);
+        if (frame.width, frame.height) != pre_scale {
+            self.window.scale_ops += 1;
+        }
+        let dims = (frame.width, frame.height);
+        let encoded_packed = pack_dims(dims.0, dims.1);
+        self.p.encoded_dims.store(encoded_packed, Ordering::Relaxed);
+        if matches!(step, FrameStep::Open(_)) {
+            if plan.dims == (0, 0) || plan.bitrate_bps == 0 {
+                // The controller has not seen this capture yet: it produces
+                // the open's plan from the dims just stored, and the next
+                // pass opens at it.
+                self.emit(StageEvent::Dropped {
+                    at: Instant::now(),
+                    why: DropWhy::NoEncoder,
+                    real,
+                    stalled,
+                });
+                return Pass::Next;
+            }
+            if let Err(why) = self.open(&plan, &frame, frame_target) {
+                return Pass::Exit(why);
+            }
+        }
+
+        // 7. The key frame: the plan's ask and the backstop are this pass's
+        // forces (the old pump's `force_keyframe_this_iter`); the chain
+        // rule's resync was asked of the encoder in an earlier pass, so, as
+        // there, it rides the next frame encoded and exempts none from the skip.
+        let now = Instant::now();
+        let asked = plan.stage.idr_epoch > self.seen_idr_epoch;
+        let backstop = self.encoder.is_some() && self.p.kf_gate.backstop_due(now);
+        if backstop && self.p.kf_gate.take_backstop_log() {
+            tracing::info!(
+                session = %self.p.session,
+                "FR-135 R8 stage: keyframe force retry engaged (unanswered for 4s)"
+            );
+        }
+        let forced = self.encoder.is_some() && (asked || backstop);
+        self.p.kf_gate.arm_if_forced(forced, now);
+        if let RebuildVerdict::Rebuild { pending_ms } = self.p.kf_gate.rebuild_fallback(now) {
+            tracing::warn!(
+                session = %self.p.session,
+                pending_ms,
+                "FR-135 R8 stage: encoder ignored forced keyframe — rebuilding to emit a guaranteed IDR (rc.217)"
+            );
+            self.drop_encoder();
+            self.emit(StageEvent::Fault {
+                at: now,
+                what: StageFault::ForceIgnored { pending_ms },
+            });
+        }
+
+        // 9. The viewer-rate skip (rc.188), never on a key frame (#4513).
+        let fresh = self.encoder.as_ref().is_some_and(|e| e.facts().fresh);
+        if self.skip(plan.stage.skip_divisor, forced || fresh) {
+            self.emit(StageEvent::Dropped {
+                at: Instant::now(),
+                why: DropWhy::ViewerSkip,
+                real,
+                stalled,
+            });
+            return Pass::Next;
+        }
+        if self.encoder.is_none() {
+            self.emit(StageEvent::Dropped {
+                at: Instant::now(),
+                why: DropWhy::NoEncoder,
+                real,
+                stalled,
+            });
+            return Pass::Next;
+        }
+
+        // 8. The plan's rate: in place, or a replacement off the thread.
+        self.apply_rate(&plan);
+
+        // 10. Encode.
+        if forced && asked {
+            self.seen_idr_epoch = plan.stage.idr_epoch;
+        }
+        let force_idr = forced || std::mem::take(&mut self.resync);
+        let Some(enc) = self.encoder.as_mut() else {
+            return Pass::Next;
+        };
+        let encode_from = Instant::now();
+        let packets = match enc.encode(&frame, force_idr) {
+            Ok(p) => {
+                self.err_ladder.on_success();
+                p
+            }
+            Err(e) => {
+                let action = self.err_ladder.on_error();
+                tracing::warn!(
+                    session = %self.p.session,
+                    %e,
+                    consecutive = self.err_ladder.consecutive(),
+                    ?action,
+                    "FR-135 R8 stage: encode error (rc.443's ladder)"
+                );
+                return match action {
+                    EncodeErrorAction::ExitPump => Pass::Exit(ExitWhy::EncoderFault(e.to_string())),
+                    EncodeErrorAction::Rebuild | EncodeErrorAction::Retry => {
+                        let rebuild = action == EncodeErrorAction::Rebuild;
+                        self.rebuild_after_error = rebuild;
+                        self.emit(StageEvent::Fault {
+                            at: Instant::now(),
+                            what: StageFault::Encode {
+                                error: e.to_string(),
+                                rebuild,
+                            },
+                        });
+                        Pass::Next
+                    }
+                };
+            }
+        };
+        let encode_us = us_since(encode_from);
+        self.phases.encode_us += encode_us;
+        self.window.frames_encoded += 1;
+        let bytes: usize = packets.iter().map(|p| p.data.len()).sum();
+        let mut qp = (0u64, 0i32, 0u64);
+        for q in packets.iter().filter_map(|p| p.qp) {
+            qp.0 += u64::try_from(q.max(0)).unwrap_or(0);
+            qp.1 = qp.1.max(q);
+            qp.2 += 1;
+        }
+        let key = packets.iter().any(|p| p.is_keyframe);
+
+        // The sink's channel not open: drop it, and the controller asks a key
+        // frame (rc.97), as the old pump does.
+        if self.p.sink.state() == SinkState::NotOpen {
+            self.emit(StageEvent::Dropped {
+                at: Instant::now(),
+                why: DropWhy::NotOpen,
+                real,
+                stalled,
+            });
+            return Pass::Next;
+        }
+
+        // The hand-off: followers first, then the chain rule and the sink.
+        let send_from = Instant::now();
+        let (mut handed, mut shed, mut withheld, mut resync_asks) = (0usize, 0u32, 0u32, 0u32);
+        let mut key_handed = false;
+        let mut handed_at = send_from;
+        for pkt in packets {
+            let wire = bytes::Bytes::from(crate::peer::frame_video_bytes(
+                &pkt.data,
+                pkt.is_keyframe,
+                crate::peer::agent_epoch_us(),
+            ));
+            self.p
+                .followers
+                .fan_out(&wire, pkt.is_keyframe, native_packed, encoded_packed);
+            let chain = self.p.kf_gate.chain_rule(pkt.is_keyframe, Instant::now());
+            if chain.ask {
+                self.resync = true;
+                resync_asks += 1;
+            }
+            if !chain.hand_off {
+                withheld += 1;
+                continue;
+            }
+            let len = wire.len();
+            let epoch = self.p.send_epoch.load(Ordering::Relaxed);
+            match self.p.sink.submit(epoch, Instant::now(), wire) {
+                Submitted::Taken => {
+                    handed += len;
+                    handed_at = Instant::now();
+                    if pkt.is_keyframe {
+                        self.p.kf_gate.on_key_frame_queued();
+                        key_handed = true;
+                    }
+                }
+                Submitted::Full => {
+                    shed += 1;
+                    if self.p.kf_gate.on_shed(Instant::now()) {
+                        self.resync = true;
+                        resync_asks += 1;
+                    }
+                }
+                Submitted::Closed => return Pass::Exit(ExitWhy::SinkClosed),
+            }
+        }
+        self.phases.send_us += us_since(send_from);
+        self.window.chain_withheld = self.p.kf_gate.chain_withheld();
+
+        // 11. Report it.
+        let damage_pm = if real && motion.is_empty() {
+            frame
+                .damage
+                .area_permille(u64::from(frame.width) * u64::from(frame.height))
+        } else {
+            None
+        };
+        let facts = match self.encoder.as_ref() {
+            Some(e) => e.facts(),
+            None => return Pass::Next,
+        };
+        let encoded = Encoded {
+            at_gate: gate_from,
+            capacity_at_gate,
+            inflight_at_gate,
+            plan_epoch: plan.epoch,
+            real,
+            key,
+            forced: force_idr,
+            bytes,
+            handed,
+            handed_at,
+            key_handed,
+            shed,
+            withheld,
+            resync_asks,
+            backstop_ask: backstop && forced,
+            encode_us,
+            dims,
+            native,
+            captured_at,
+            capture_us: frame.monotonic_us,
+            motion,
+            damage_pm,
+            qp,
+            facts,
+            sink_park,
+            stalled,
+        };
+        if handed == 0 && shed > 0 {
+            self.emit(StageEvent::Dropped {
+                at: Instant::now(),
+                why: DropWhy::SinkFull,
+                real,
+                stalled,
+            });
+        }
+        if !self.emit(StageEvent::Encoded(Box::new(encoded))) {
+            return Pass::Exit(ExitWhy::Stopped);
+        }
+        self.maybe_window(pass_from);
+        Pass::Next
+    }
+
+    /// The pass's stall verdict (FR-79), with the old pump's STALL line.
+    fn turn(&mut self) -> bool {
+        let phases = self.phases;
+        match self.watch.turn_with(|| phases) {
+            Some(pass) => {
+                tracing::warn!(
+                    session = %self.p.session,
+                    iter_ms = pass.iter_us as f64 / 1000.0,
+                    capture_ms = pass.capture_us as f64 / 1000.0,
+                    scale_ms = pass.scale_us as f64 / 1000.0,
+                    encode_ms = pass.encode_us as f64 / 1000.0,
+                    send_ms = pass.send_us as f64 / 1000.0,
+                    apply_ms = pass.apply_us as f64 / 1000.0,
+                    open_ms = pass.open_us as f64 / 1000.0,
+                    pace_ms = pass.pace_us as f64 / 1000.0,
+                    gate_ms = pass.gate_us as f64 / 1000.0,
+                    sink_ms = pass.sink_us as f64 / 1000.0,
+                    swap_ms = pass.swap_us as f64 / 1000.0,
+                    close_ms = pass.close_us as f64 / 1000.0,
+                    other_ms = pass.other_us() as f64 / 1000.0,
+                    dominant = ?pass.dominant_phase(),
+                    "FR-135 R8 encode stage STALL — one pass exceeded the budget"
+                );
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Every [`WINDOW_EVERY`]: the stage's half of the heartbeat.
+    fn maybe_window(&mut self, now: Instant) {
+        if now.duration_since(self.window_at) < WINDOW_EVERY {
+            return;
+        }
+        self.window_at = now;
+        let mut w = std::mem::take(&mut self.window);
+        w.phases = std::mem::take(&mut self.phases);
+        w.iter_us_max = self.watch.window_iter_us_max();
+        w.stalled_passes = self.watch.window_stalls();
+        w.stalls_total = self.watch.stalls_total();
+        w.events_lost = self.events_lost;
+        w.chain_withheld = self.p.kf_gate.chain_withheld();
+        if let Some(e) = self.encoder.as_mut() {
+            w.backend = e.stats();
+            w.facts = Some(e.facts());
+        }
+        w.dims = self.encoder_dims.unwrap_or((0, 0));
+        self.watch.reset_window();
+        self.window.dims_swaps = 0;
+        self.emit(StageEvent::Window(Box::new(w)));
+    }
+
+    fn drop_encoder(&mut self) {
+        let t = Instant::now();
+        self.encoder = None;
+        self.phases.close_us += us_since(t);
+        self.encoder_dims = None;
+        self.dims_open = None;
+        self.rate_open = None;
+        self.applied_bps = 0;
+    }
+
+    /// The capacity gate (step 3): `Some` when shut, with what shut it.
+    fn gate(&mut self, plan: &Plan, at: Instant, stalled: bool) -> Option<GateSkip> {
+        let inflight = self.p.sink.inflight();
+        let (bytes, measured_wait_ms) = if plan.stage.constrained {
+            (inflight >= plan.queue_budget_bytes, 0.0)
+        } else {
+            if let Some(avg) = self.p.sink.send_wait_avg_ms(&mut self.gate_send_wait) {
+                self.wait_ema_ms = 0.7 * self.wait_ema_ms + 0.3 * avg;
+            }
+            let wait = self.wait_ema_ms.max(self.p.sink.head_age_ms(at));
+            (
+                super::rate_profile::direct_gate_trips(
+                    inflight,
+                    plan.queue_budget_bytes,
+                    plan.queue_hard_budget_bytes,
+                    wait,
+                    plan.queue_lag_bound_ms,
+                ),
+                wait,
+            )
+        };
+        let capacity = self.p.sink.capacity();
+        let full = capacity == 0;
+        let follower = self.p.followers.congested();
+        let hold = plan.stage.gate_hold;
+        (full || bytes || follower || hold).then_some(GateSkip {
+            at,
+            full,
+            bytes,
+            follower,
+            hold,
+            capacity,
+            inflight,
+            measured_wait_ms,
+            plan_epoch: plan.epoch,
+            stalled,
+        })
+    }
+
+    /// rc.188's divisor, the counter moved here from the governor
+    /// (`RateGovernor::should_skip_delta_frame`): a frame coded as a key frame
+    /// is never skipped and does not count.
+    fn skip(&mut self, divisor: u32, key: bool) -> bool {
+        if divisor > 1 && !key {
+            if self.skip_counter + 1 < divisor {
+                self.skip_counter += 1;
+                return true;
+            }
+            self.skip_counter = 0;
+        }
+        false
+    }
+
+    /// An open at the plan's rate and the frame's dims (`FrameStep::Open`).
+    fn open(
+        &mut self,
+        plan: &Plan,
+        frame: &Arc<Frame>,
+        frame_target: TargetResolution,
+    ) -> Result<(), ExitWhy> {
+        let dims = (frame.width, frame.height);
+        let at = OpenAt {
+            dims,
+            fps: plan.stage.open_fps,
+            bps: plan.bitrate_bps,
+            chroma: plan.stage.chroma,
+            cq_bias: plan.stage.cq_bias,
+            constrained: plan.stage.constrained,
+        };
+        let capture_gpu = self.p.opener.gpu_frame(frame);
+        let from = Instant::now();
+        let opened = self.p.opener.open(&at, frame);
+        let open_us = us_since(from);
+        self.phases.open_us += open_us;
+        self.window.open_us_max = self.window.open_us_max.max(open_us);
+        match opened {
+            Ok((backend, trail)) => {
+                let facts = backend.facts();
+                self.p.send_epoch.fetch_add(1, Ordering::Relaxed);
+                self.encoder = Some(backend);
+                self.encoder_dims = Some(dims);
+                self.encoder_fps = at.fps;
+                self.built_target = Some(frame_target);
+                self.dims_open = None;
+                self.applied_bps = at.bps;
+                self.emit(StageEvent::Built(Box::new(Built {
+                    at: Instant::now(),
+                    facts,
+                    bps: at.bps,
+                    open_us,
+                    trail,
+                    capture_backend: self.p.capture_backend,
+                    capture_gpu,
+                    cq_bias: at.cq_bias,
+                    target: frame_target,
+                })));
+                Ok(())
+            }
+            Err(fault) => Err(ExitWhy::NoEncoder(fault.error, fault.trail)),
+        }
+    }
+
+    /// FR-70 M2: a dims move, or FR-119 P2b-2's frame-rate move, opens its
+    /// replacement off the thread at the plan's rate.
+    fn move_dims(&mut self, plan: &Plan, native: (u32, u32)) {
+        let (Some(built), None, Some(enc_dims), Some(enc)) = (
+            self.built_target,
+            self.dims_open.as_ref(),
+            self.encoder_dims,
+            self.encoder.as_ref(),
+        ) else {
+            return;
+        };
+        let dims_move = super::plan::dims_move(native, plan.stage.target, built, enc_dims);
+        let want_fps = plan.stage.swap_fps;
+        let fps_move =
+            want_fps != self.encoder_fps && self.fps_retry_at.is_none_or(|t| Instant::now() >= t);
+        if dims_move.is_none() && !fps_move {
+            return;
+        }
+        let (to_dims, to_target) = dims_move.unwrap_or((enc_dims, built));
+        let to_fps = if fps_move { want_fps } else { self.encoder_fps };
+        let t = Instant::now();
+        if plan.stage.replace_bps == 0 {
+            // The controller has not rated this move yet (design §4): it
+            // does on the next event, and the move waits for it.
+            return;
+        }
+        let spec = enc.spec_for(to_dims.0, to_dims.1, to_fps, plan.stage.replace_bps);
+        self.phases.enc_cmd_us += us_since(t);
+        let Some(spec) = spec else {
+            return;
+        };
+        let kind = if dims_move.is_some() {
+            Replaced::Dims
+        } else {
+            Replaced::Fps
+        };
+        tracing::info!(
+            session = %self.p.session,
+            from = ?enc_dims,
+            to = ?to_dims,
+            from_fps = self.encoder_fps,
+            to_fps,
+            bps = plan.stage.replace_bps,
+            ?kind,
+            "FR-135 R8 stage: opening the replacement off the thread, serving the old one meanwhile (FR-70 M2)"
+        );
+        self.dims_open = self.spawn_build(spec, kind, plan.epoch, Some(to_target));
+    }
+
+    /// Step 8: the plan's rate, once it moved.
+    fn apply_rate(&mut self, plan: &Plan) {
+        let bps = plan.bitrate_bps;
+        if bps == 0 || bps == self.applied_bps {
+            return;
+        }
+        let Some(enc) = self.encoder.as_mut() else {
+            return;
+        };
+        let t = Instant::now();
+        let applied = enc.apply_rate(bps);
+        let us = us_since(t);
+        self.phases.apply_us += us;
+        self.window.apply_us_max = self.window.apply_us_max.max(us);
+        match applied {
+            RateApplied::InPlace => self.applied_bps = bps,
+            RateApplied::NeedsReplacement => {
+                if self.rate_open.is_some() {
+                    return;
+                }
+                let (dims, fps) = (self.encoder_dims.unwrap_or((0, 0)), self.encoder_fps);
+                let Some(spec) = enc.spec_for(dims.0, dims.1, fps, bps) else {
+                    return;
+                };
+                self.rate_open = self.spawn_build(spec, Replaced::Rate, plan.epoch, None);
+                if self.rate_open.is_some() {
+                    self.applied_bps = bps;
+                }
+            }
+        }
+    }
+
+    fn spawn_build(
+        &self,
+        spec: <O::Backend as StageBackend>::Spec,
+        kind: Replaced,
+        spawned_epoch: u64,
+        target: Option<TargetResolution>,
+    ) -> Option<Pending<<O::Backend as StageBackend>::Replacement>> {
+        let (tx, done) = std::sync::mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name(format!("rc-build-{}", self.p.session))
+            .spawn(move || {
+                let _ = tx.send(<O::Backend as StageBackend>::build(spec));
+            });
+        match spawned {
+            Ok(_) => Some(Pending {
+                done,
+                kind,
+                started: Instant::now(),
+                spawned_epoch,
+                target,
+            }),
+            Err(e) => {
+                tracing::warn!(session = %self.p.session, %e, "FR-135 R8 stage: no builder thread — the change waits");
+                None
+            }
+        }
+    }
+
+    /// Step 1's adoption of finished replacements, at a frame boundary.
+    fn adopt_finished(&mut self, plan: &Plan) {
+        let swap_from = Instant::now();
+        if let Some(done) = self.dims_open.as_ref().and_then(|p| p.done.try_recv().ok()) {
+            let pending = self.dims_open.take().expect("checked above");
+            self.land(pending, done);
+        }
+        let quiet = plan
+            .stage
+            .rate_adopt_after
+            .is_none_or(|t| Instant::now() >= t);
+        if quiet && let Some(done) = self.rate_open.as_ref().and_then(|p| p.done.try_recv().ok()) {
+            let pending = self.rate_open.take().expect("checked above");
+            self.land(pending, done);
+        }
+        self.phases.swap_us += us_since(swap_from);
+        if let Some(p) = self.dims_open.as_ref()
+            && matches!(
+                p.done.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            )
+        {
+            self.dims_open = None;
+        }
+    }
+
+    fn land(
+        &mut self,
+        pending: Pending<<O::Backend as StageBackend>::Replacement>,
+        done: anyhow::Result<<O::Backend as StageBackend>::Replacement>,
+    ) {
+        let kind = pending.kind;
+        let open_us = us_since(pending.started);
+        match done {
+            Ok(replacement) => {
+                let (dims, fps) = <O::Backend as StageBackend>::replacement_shape(&replacement);
+                // A rate replacement built for dims or a frame rate the
+                // encoder has since left is stale: discarded, as the old pump
+                // does.
+                let stale = kind == Replaced::Rate
+                    && (self.encoder_dims.is_some_and(|d| d != dims) || fps != self.encoder_fps);
+                let Some(enc) = self.encoder.as_mut() else {
+                    return;
+                };
+                let t = Instant::now();
+                let adopted = !stale && enc.adopt(replacement);
+                let us = us_since(t);
+                self.phases.apply_us += us;
+                self.window.apply_us_max = self.window.apply_us_max.max(us);
+                if !adopted {
+                    if kind == Replaced::Rate {
+                        self.applied_bps = 0;
+                    }
+                    self.emit(StageEvent::Fault {
+                        at: Instant::now(),
+                        what: StageFault::Refused { kind },
+                    });
+                    return;
+                }
+                self.p.send_epoch.fetch_add(1, Ordering::Relaxed);
+                if kind != Replaced::Rate {
+                    self.encoder_dims = Some(dims);
+                    if fps != self.encoder_fps {
+                        self.fps_retry_at = None;
+                    }
+                    self.encoder_fps = fps;
+                    if let Some(target) = pending.target {
+                        self.built_target = Some(target);
+                    }
+                    self.window.dims_swaps += 1;
+                }
+                let facts = enc.facts();
+                self.applied_bps = facts.maxrate_bps;
+                self.emit(StageEvent::Adopted {
+                    at: Instant::now(),
+                    kind,
+                    facts,
+                    open_us,
+                    spawned_epoch: pending.spawned_epoch,
+                });
+            }
+            Err(e) => {
+                if kind == Replaced::Fps {
+                    self.fps_retry_at = Some(Instant::now() + FPS_SWAP_RETRY);
+                }
+                if kind == Replaced::Rate {
+                    self.applied_bps = 0;
+                }
+                self.emit(StageEvent::Fault {
+                    at: Instant::now(),
+                    what: StageFault::Replacement {
+                        error: e.to_string(),
+                        kind,
+                    },
+                });
+            }
+        }
+    }
+}
+
+// ─── The production ends: R4b's reader and R7's sink ────────────────────────
+
+impl FrameSource for crate::capture::stage::StageReader {
+    fn take(&mut self, deadline: Instant) -> Taken {
+        match self.take_blocking(deadline) {
+            Ok(Some((frame, took))) => Taken::Frame(frame, Some(took.captured_at), took.motion),
+            Ok(None) => Taken::Empty,
+            Err(e) => Taken::Stopped(e),
+        }
+    }
+    fn set_output_cap(&mut self, cap: Option<(u32, u32)>) {
+        crate::capture::stage::StageReader::set_output_cap(self, cap);
+    }
+    fn waiting(&self) -> bool {
+        crate::capture::stage::StageReader::waiting(self)
+    }
+    fn hold(&self) {
+        crate::capture::stage::StageReader::hold(self);
+    }
+    fn pace(&self, paced: Option<u32>) {
+        crate::capture::stage::StageReader::pace(self, paced);
+    }
+    fn due(&self, due: Option<Instant>) {
+        crate::capture::stage::StageReader::due(self, due);
+    }
+}
+
+/// R7's sink as the stage submits to it, with the ledger the session shares
+/// with the sink's task (the old pump's `inflight_bytes`).
+pub(crate) struct DcSinkPort {
+    pub sink: crate::media_sink::DcSink,
+    pub inflight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl PacketSink for DcSinkPort {
+    fn state(&self) -> SinkState {
+        self.sink.state()
+    }
+    fn wake_when_ready(&self, thread: std::thread::Thread) {
+        self.sink.wake_when_ready(thread);
+    }
+    fn submit(&self, epoch: u64, at: Instant, wire: bytes::Bytes) -> Submitted {
+        let len = wire.len();
+        match self.sink.submit((epoch, at, wire)) {
+            Ok(()) => {
+                self.inflight.fetch_add(len, Ordering::Relaxed);
+                Submitted::Taken
+            }
+            Err(crate::media_sink::Rejected::Full(_)) => Submitted::Full,
+            Err(crate::media_sink::Rejected::Closed(_)) => Submitted::Closed,
+        }
+    }
+    fn capacity(&self) -> usize {
+        let f = self.sink.facts();
+        f.depth().saturating_sub(f.queued())
+    }
+    fn inflight(&self) -> usize {
+        self.inflight.load(Ordering::Relaxed)
+    }
+    fn send_wait_avg_ms(&self, since: &mut crate::media_inflight::SendWaitSince) -> Option<f64> {
+        since.avg_ms(self.sink.facts().send_wait())
+    }
+    fn head_age_ms(&self, now: Instant) -> f64 {
+        self.sink
+            .facts()
+            .head_age(now)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    }
+}

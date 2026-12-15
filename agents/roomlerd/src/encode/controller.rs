@@ -1,0 +1,770 @@
+//! FR-135 R8 — the session controller: the old pump's decisions, moved off the
+//! frame path onto the runtime, deciding from the encode stage's events
+//! (`encode::stage`) and publishing the plan the stage reads (FR-70's M3b,
+//! built inside R8, FR-167 D25).
+//!
+//! **The law is not redesigned.** The controller is today's `RateGovernor`,
+//! moved, with its inputs unchanged (FR-135 §6.6): each step below is the old
+//! pump's call with the old pump's arguments, in the old pump's order, at the
+//! event that carries the fact the step read (design §3):
+//!
+//! | Event | Steps, in the pump's order |
+//! |---|---|
+//! | `GateSkip` | the opener grace's stuck rule (FR-35 P3b) → FR-148's step → `on_gate_skip` at the pass's own instant → [`RateMove`]'s decrease |
+//! | `Encoded` | FR-148's step → `note_window_sender` → the viewer window → the opener grace's end → `note_send_stall` → `pre_encode_tick(…, capacity_at_gate, at_gate)` → [`RateMove`] → the motion clock (rc.446's 4 KB) → `on_send_overflow` for each access unit shed |
+//! | `Built`, `Adopted` | `on_encoder_rebuilt`, the live encoder's facts, the swap's end |
+//! | a timer | the drain's deadline, the viewer window and the heartbeat; never `pre_encode_tick`, one a frame by definition |
+//!
+//! **What moves is the application, not the sample.** The AIMD samples the
+//! sink's free places at the stage's gate, carried in `Encoded`, so its target
+//! sequence is the pump's for the same samples; the rate lands one frame later
+//! (FR-70 M3a.3/M3a.5 measure that lag in the field as `plan_stale_ticks`).
+//!
+//! ⚠️ [`RateMove`] holds state the M3a shadow never compared: the plan's rate
+//! is the rate to RUN at, after any hold, not the AIMD's standing target. So
+//! the proofs assert the applied rate per frame, not the target only.
+
+use std::time::{Duration, Instant};
+
+use roomler_ai_remote_control::models::ChromaFormat;
+
+use super::governor::{AppliedBitrate, RateGovernor, WindowSenderStats};
+use super::plan::{Plan, PlanInputs, PlanKnobs, StageFields};
+use super::policy::{self, DimsInputs};
+use super::stage::{BackendFacts, Encoded, GateSkip, RateMoveCost};
+
+/// FR-62 — a held rate waits this long after the last frame with motion.
+pub(crate) const DEFER_QUIET: Duration = Duration::from_millis(1200);
+/// A background rate swap is spawned no sooner than this after the last.
+pub(crate) const SWAP_MIN_INTERVAL: Duration = Duration::from_secs(3);
+/// FR-35 P3 — the opener grace: its floor, its cap, and the stuck rule.
+pub(crate) const OPENER_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const OPENER_GRACE_MAX: Duration = Duration::from_secs(3);
+pub(crate) const OPENER_GRACE_STUCK: Duration = Duration::from_millis(1200);
+/// rc.446 — a real frame of at least this many bytes is motion.
+pub(crate) const DEFER_MOTION_MIN_BYTES: usize = 4096;
+/// The data channel's keepalive (FR-135 §6.4: not a constant to tidy).
+pub(crate) const IDLE_KEEPALIVE: Duration = Duration::from_millis(60);
+
+fn gap_passed(last: Option<Instant>, gap: Duration, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= gap)
+}
+
+/// The live encoder as [`RateMove`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Live {
+    pub dynamic: bool,
+    pub forces_idr: bool,
+    pub maxrate_bps: u32,
+}
+
+impl Live {
+    pub(crate) fn of(facts: &BackendFacts) -> Self {
+        Live {
+            dynamic: facts.rate_move.in_place(),
+            forces_idr: facts.rate_move.forces_idr(),
+            maxrate_bps: facts.maxrate_bps,
+        }
+    }
+}
+
+/// The road a target takes to the encoder, in one place (design §2.3): in
+/// place, a background swap, held until quiet (FR-62, `DEFER_QUIET` and
+/// `rebuild_apply_allowed`), or held as a relay increase that would cost an
+/// IDR (FR-62 A2's `relay_idr_thrift`).
+///
+/// **B3, one rule:** every new target clears every held one, whichever road
+/// it then takes — at the tick, at the gate's decrease and at the overflow
+/// (FR-70 M3a.3). A held target never survives a newer one.
+///
+/// The stage path always replaces a rebuild-bound encoder off the frame path:
+/// `bg_rebuild` and `bg_rebuild_constrained` are on by default, and their `=0`
+/// kill switches stay the old pump's.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RateMove {
+    /// The old pump's `deferred_bps`.
+    held: Option<AppliedBitrate>,
+    /// The old pump's `swap_wanted`.
+    swap_wanted: Option<u32>,
+    /// A rate replacement is in flight on the stage's builder.
+    swap_pending: bool,
+    last_swap_at: Option<Instant>,
+    last_deferred_apply_at: Option<Instant>,
+    /// The motion clock: the last real frame of [`DEFER_MOTION_MIN_BYTES`].
+    last_motion_at: Option<Instant>,
+    /// What the stage runs at: the plan's `bitrate_bps`.
+    run_bps: u32,
+    relay_idr_thrift: bool,
+}
+
+impl RateMove {
+    pub(crate) fn new(relay_idr_thrift: bool) -> Self {
+        RateMove {
+            relay_idr_thrift,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn run_bps(&self) -> u32 {
+        self.run_bps
+    }
+
+    pub(crate) fn held(&self) -> Option<AppliedBitrate> {
+        self.held
+    }
+
+    pub(crate) fn swap_wanted(&self) -> Option<u32> {
+        self.swap_wanted
+    }
+
+    pub(crate) fn swap_pending(&self) -> bool {
+        self.swap_pending
+    }
+
+    /// An open landed at `bps`: the stage runs at it.
+    pub(crate) fn opened(&mut self, bps: u32) {
+        self.run_bps = bps;
+        self.swap_pending = false;
+    }
+
+    /// The motion clock (rc.446), after the frame's encode.
+    pub(crate) fn note_frame(&mut self, real: bool, bytes: usize, now: Instant) {
+        if real && bytes >= DEFER_MOTION_MIN_BYTES {
+            self.last_motion_at = Some(now);
+        }
+    }
+
+    fn supersede(&mut self) {
+        self.held = None;
+        self.swap_wanted = None;
+    }
+
+    fn allowed(&self, constrained: bool, live: Live, bps: u32, now: Instant) -> bool {
+        super::rebuild_apply_allowed(
+            constrained,
+            self.relay_idr_thrift,
+            self.last_deferred_apply_at
+                .map(|t| now.saturating_duration_since(t)),
+            live.maxrate_bps,
+            bps,
+        )
+    }
+
+    /// The tick's roads: the old pump's arms after `pre_encode_tick`, and the
+    /// quiet flush of a held target when the tick moved nothing.
+    pub(crate) fn on_tick(
+        &mut self,
+        applied: Option<AppliedBitrate>,
+        live: Live,
+        constrained: bool,
+        now: Instant,
+    ) {
+        let Some(applied) = applied else {
+            if let Some(held) = self.held
+                && gap_passed(self.last_motion_at, DEFER_QUIET, now)
+                && self.allowed(constrained, live, held.bps, now)
+            {
+                self.held = None;
+                self.last_deferred_apply_at = Some(now);
+                if live.dynamic {
+                    self.run_bps = held.bps;
+                } else {
+                    self.swap_wanted = Some(held.bps);
+                }
+            }
+            return;
+        };
+        self.supersede();
+        let held_increase = constrained
+            && self.relay_idr_thrift
+            && live.dynamic
+            && live.forces_idr
+            && applied.bps > live.maxrate_bps;
+        if held_increase {
+            self.held = Some(applied);
+        } else if live.dynamic {
+            if constrained && self.relay_idr_thrift {
+                self.last_deferred_apply_at = Some(now);
+            }
+            self.run_bps = applied.bps;
+        } else if !constrained {
+            self.swap_wanted = Some(applied.bps);
+        } else if gap_passed(self.last_motion_at, DEFER_QUIET, now) {
+            if self.allowed(constrained, live, applied.bps, now) {
+                self.last_deferred_apply_at = Some(now);
+                self.swap_wanted = Some(applied.bps);
+            } else {
+                self.held = Some(applied);
+            }
+        } else {
+            self.held = Some(applied);
+        }
+    }
+
+    /// A decrease at the gate (`on_gate_skip`) or at the overflow
+    /// (`on_send_overflow`): the old pump's arms there.
+    pub(crate) fn on_decrease(&mut self, applied: AppliedBitrate, live: Live, constrained: bool) {
+        self.supersede();
+        if live.dynamic {
+            self.run_bps = applied.bps;
+        } else if !constrained {
+            self.swap_wanted = Some(applied.bps);
+        } else {
+            self.held = Some(applied);
+        }
+    }
+
+    /// The swap road's schedule: the wanted rate becomes the run rate (the
+    /// stage then opens its replacement) once none is in flight and
+    /// [`SWAP_MIN_INTERVAL`] passed since the last one was taken.
+    pub(crate) fn schedule(&mut self, now: Instant) {
+        if !self.swap_pending
+            && let Some(bps) = self.swap_wanted
+            && gap_passed(self.last_swap_at, SWAP_MIN_INTERVAL, now)
+        {
+            self.swap_wanted = None;
+            self.swap_pending = true;
+            self.run_bps = bps;
+        }
+    }
+
+    /// The stage took a finished rate replacement: adopted at `adopted_bps`, or
+    /// failed or refused (`None`, the encoder stays at `live_bps`).
+    pub(crate) fn swap_done(&mut self, now: Instant, adopted_bps: Option<u32>, live_bps: u32) {
+        self.swap_pending = false;
+        self.last_swap_at = Some(now);
+        self.run_bps = adopted_bps.unwrap_or(live_bps);
+    }
+
+    /// FR-62 — a finished rate replacement waits for the quiet on a
+    /// constrained path; elsewhere it is adopted at once.
+    pub(crate) fn adopt_after(&self, constrained: bool) -> Option<Instant> {
+        (constrained && self.swap_pending)
+            .then(|| self.last_motion_at.map(|t| t + DEFER_QUIET))
+            .flatten()
+    }
+}
+
+/// FR-35 P3/P3b — the opener grace: the AIMD does not cut on the opening
+/// burst's skips until the burst drained, or until it is stuck.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OpenerGrace {
+    started: Option<Instant>,
+    done: bool,
+    soft_stalls: u32,
+    bp_skips: u32,
+    congested_since: Option<Instant>,
+}
+
+/// The grace's end, for the shell's line and FR-148's opener measure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GraceEnded {
+    pub stuck_ms: Option<u64>,
+    pub soft_stalls: u32,
+    pub bp_skips: u32,
+}
+
+impl OpenerGrace {
+    pub(crate) fn done(&self) -> bool {
+        self.done
+    }
+
+    /// The first key-flagged access unit starts it.
+    pub(crate) fn on_key(&mut self, now: Instant) {
+        if self.started.is_none() {
+            self.started = Some(now);
+        }
+    }
+
+    /// Every pass that read the ledger: the congestion clock resets below
+    /// half the budget.
+    pub(crate) fn note_ledger(&mut self, inflight: usize, budget: usize) {
+        if inflight < budget / 2 {
+            self.congested_since = None;
+        }
+    }
+
+    /// A gate skip: the stuck rule (P3b) on a constrained path. Answers
+    /// whether this skip falls in the grace, and the end when it cut it short.
+    pub(crate) fn on_skip(&mut self, constrained: bool, at: Instant) -> (bool, Option<GraceEnded>) {
+        let mut ended = None;
+        if constrained && !self.done {
+            match self.congested_since {
+                Some(t) if at.saturating_duration_since(t) >= OPENER_GRACE_STUCK => {
+                    self.done = true;
+                    ended = Some(GraceEnded {
+                        stuck_ms: Some(
+                            u64::try_from(at.saturating_duration_since(t).as_millis())
+                                .unwrap_or(u64::MAX),
+                        ),
+                        soft_stalls: self.soft_stalls,
+                        bp_skips: self.bp_skips,
+                    });
+                }
+                Some(_) => {}
+                None => self.congested_since = Some(at),
+            }
+        }
+        let in_grace = constrained && !self.done;
+        self.bp_skips += u32::from(in_grace);
+        (in_grace, ended)
+    }
+
+    /// The end by time (P3): the floor passed with nothing in flight, or the cap.
+    pub(crate) fn on_frame(&mut self, inflight: usize, now: Instant) -> Option<GraceEnded> {
+        if self.done {
+            return None;
+        }
+        let over = self.started.is_some_and(|t| {
+            let elapsed = now.saturating_duration_since(t);
+            (elapsed >= OPENER_GRACE && inflight == 0) || elapsed >= OPENER_GRACE_MAX
+        });
+        over.then(|| {
+            self.done = true;
+            GraceEnded {
+                stuck_ms: None,
+                soft_stalls: self.soft_stalls,
+                bp_skips: self.bp_skips,
+            }
+        })
+    }
+
+    pub(crate) fn soft_stall(&mut self) {
+        self.soft_stalls += 1;
+    }
+}
+
+/// The session's facts the ceiling chain reads, kept current by the shell.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SessionFacts {
+    pub codec_label: &'static str,
+    pub cell_444: bool,
+    pub user_pick: bool,
+    pub dial_pct: usize,
+    /// 1 + the followers.
+    pub viewers: u32,
+    pub shared_split: bool,
+    pub target_fps: u32,
+    /// FR-119's grant (`want`), else `target_fps`.
+    pub want_fps: u32,
+    pub native: (u32, u32),
+}
+
+/// FR-148's sampler as the controller drives it (the shell wraps the
+/// `DeliverySampler` and the peer connection; the proofs wrap today's pass).
+pub(crate) trait Path {
+    /// `DeliverySampler::gate`: the step before the capacity gate.
+    fn gate(&mut self, governor: &mut RateGovernor, constrained: bool, byte_gate: bool);
+    /// The budget's hold while it acts (lab only, `on`); false otherwise.
+    fn holds(&mut self) -> bool;
+    fn note_gate(&mut self, full: bool, ledger: bool);
+    /// `DeliverySampler::on_skip_at`, calling the governor's gate skip.
+    fn on_skip(
+        &self,
+        grace: bool,
+        at: Instant,
+        governor: &mut RateGovernor,
+    ) -> Option<AppliedBitrate>;
+    /// `DeliverySampler::on_frame_rate`: after an open gate.
+    fn on_frame(&mut self, governor: &mut RateGovernor, maxrate_bps: Option<u32>);
+    /// The hand-off's notes: the first write, the bytes handed, a key frame.
+    fn on_handed(&mut self, handed: u64, key: bool);
+    fn note_full(&mut self);
+    /// `send_wait().max_ms()` and the window's average.
+    fn send_wait_ms(&mut self) -> (f64, Option<f64>);
+}
+
+/// Today's pass under FR-148 `off`, the whole fleet: the budget acts on
+/// nothing and each skip outside the opener grace decreases.
+#[derive(Default)]
+pub(crate) struct TodayPath;
+
+impl Path for TodayPath {
+    fn gate(&mut self, _: &mut RateGovernor, _: bool, _: bool) {}
+    fn holds(&mut self) -> bool {
+        false
+    }
+    fn note_gate(&mut self, _: bool, _: bool) {}
+    fn on_skip(
+        &self,
+        grace: bool,
+        at: Instant,
+        governor: &mut RateGovernor,
+    ) -> Option<AppliedBitrate> {
+        (!grace)
+            .then(|| governor.on_gate_skip(super::governor::GateSkip::Backpressure(at)))
+            .flatten()
+    }
+    fn on_frame(&mut self, _: &mut RateGovernor, _: Option<u32>) {}
+    fn on_handed(&mut self, _: u64, _: bool) {}
+    fn note_full(&mut self) {}
+    fn send_wait_ms(&mut self) -> (f64, Option<f64>) {
+        (0.0, None)
+    }
+}
+
+/// What an `Encoded` step reports back to the shell beside the plan.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Stepped {
+    pub grace_ended: Option<GraceEnded>,
+    /// The tick moved the target: the shell's "set_bitrate (AIMD)" line.
+    pub moved: Option<AppliedBitrate>,
+    pub ceiling_bps: u32,
+    pub send_stall: bool,
+}
+
+/// The controller's sync core: everything the proofs drive.
+pub(crate) struct SessionController {
+    pub governor: RateGovernor,
+    pub knobs: PlanKnobs,
+    pub rate: RateMove,
+    pub grace: OpenerGrace,
+    pub constrained: bool,
+    pub send_stall_threshold: Option<Duration>,
+    /// The live encoder, as the stage last reported it.
+    pub live: Option<BackendFacts>,
+    pub idr_epoch: u64,
+    pub reopen_epoch: u64,
+    pub last_ceiling_bps: u32,
+    pub cq_bias: i32,
+    /// Counters the heartbeat and `note_window_sender` read.
+    pub gate_skips: u64,
+    pub shed_total: u64,
+    pub send_stalls: u64,
+    pub stalled_passes: u64,
+    win_skips_last: u64,
+    win_sent_last: u64,
+    win_stalls_last: u64,
+    plan: Option<Plan>,
+}
+
+impl SessionController {
+    pub(crate) fn new(
+        governor: RateGovernor,
+        knobs: PlanKnobs,
+        constrained: bool,
+        relay_idr_thrift: bool,
+        send_stall_threshold: Option<Duration>,
+    ) -> Self {
+        SessionController {
+            governor,
+            knobs,
+            rate: RateMove::new(relay_idr_thrift),
+            grace: OpenerGrace::default(),
+            constrained,
+            send_stall_threshold,
+            live: None,
+            idr_epoch: 0,
+            reopen_epoch: 0,
+            last_ceiling_bps: 0,
+            cq_bias: 0,
+            gate_skips: 0,
+            shed_total: 0,
+            send_stalls: 0,
+            stalled_passes: 0,
+            win_skips_last: 0,
+            win_sent_last: 0,
+            win_stalls_last: 0,
+            plan: None,
+        }
+    }
+
+    pub(crate) fn plan(&self) -> Option<&Plan> {
+        self.plan.as_ref()
+    }
+
+    fn live(&self) -> Live {
+        self.live.as_ref().map_or(
+            Live {
+                dynamic: true,
+                forces_idr: false,
+                maxrate_bps: 0,
+            },
+            Live::of,
+        )
+    }
+
+    /// A key frame for the next frame encoded: asked, shared, the lock edge,
+    /// the settle, the sink's open (FR-135 §6.6).
+    pub(crate) fn ask_key_frame(&mut self) {
+        self.idr_epoch += 1;
+    }
+
+    /// Drop the encoder and open afresh (a persisted transport flip, FR-35).
+    pub(crate) fn reopen(&mut self) {
+        self.reopen_epoch += 1;
+        self.live = None;
+    }
+
+    /// The ceiling chain at `dims` and `fps` (`rate_plan` → the learner →
+    /// the area floor → the shared split), and that rate plan.
+    fn ceiling_at(
+        &mut self,
+        s: &SessionFacts,
+        dims: (u32, u32),
+        fps: u32,
+        learned: bool,
+    ) -> (u32, u32, policy::RatePlan) {
+        let rate = policy::rate_plan(
+            dims.0,
+            dims.1,
+            s.native.0,
+            s.native.1,
+            fps,
+            self.constrained,
+            s.codec_label,
+            s.cell_444,
+            self.governor.encode_factor(),
+            s.user_pick,
+            s.dial_pct,
+        );
+        let ceiling = if learned {
+            self.governor
+                .effective_ceiling(rate.ceiling_bps, self.constrained)
+        } else {
+            self.governor
+                .ceiling_for(rate.ceiling_bps, self.constrained)
+        };
+        let floor = super::area_min_bitrate_bps(dims.0, dims.1, self.constrained);
+        let ceiling = super::shared_split_ceiling_bps(
+            ceiling,
+            s.viewers,
+            floor,
+            self.constrained,
+            s.shared_split,
+        );
+        (ceiling, floor, rate)
+    }
+
+    /// `GateSkip`: the stuck rule → FR-148 → the decrease at the pass's
+    /// instant → [`RateMove`].
+    pub(crate) fn on_gate_skip(
+        &mut self,
+        ev: &GateSkip,
+        path: &mut impl Path,
+    ) -> Option<GraceEnded> {
+        self.gate_skips += 1;
+        self.stalled_passes += u64::from(ev.stalled);
+        let budget = self.plan.map_or(usize::MAX, |p| p.queue_budget_bytes);
+        self.grace.note_ledger(ev.inflight, budget);
+        path.gate(&mut self.governor, self.constrained, ev.bytes);
+        path.note_gate(ev.full, ev.bytes);
+        let (in_grace, ended) = self.grace.on_skip(self.constrained, ev.at);
+        if let Some(applied) = path.on_skip(in_grace, ev.at, &mut self.governor)
+            && self.live.is_some()
+        {
+            self.rate
+                .on_decrease(applied, self.live(), self.constrained);
+        }
+        ended
+    }
+
+    /// The window's sender facts (the old pump's `note_window_sender`).
+    pub(crate) fn note_window(&mut self, inflight: usize, frames_sent: u64, path: &mut impl Path) {
+        let (max_ms, avg_ms) = path.send_wait_ms();
+        let budget = self.plan.map_or(usize::MAX, |p| p.queue_budget_bytes);
+        self.governor.note_window_sender(WindowSenderStats {
+            inflight_bytes: inflight,
+            budget_bytes: budget,
+            gate_skips: u32::try_from(self.gate_skips.saturating_sub(self.win_skips_last))
+                .unwrap_or(u32::MAX),
+            send_wait_max_ms: max_ms,
+            send_wait_avg_ms: avg_ms,
+            frames_sent: u32::try_from(frames_sent.saturating_sub(self.win_sent_last))
+                .unwrap_or(u32::MAX),
+            stalled_passes: u32::try_from(self.stalled_passes.saturating_sub(self.win_stalls_last))
+                .unwrap_or(u32::MAX),
+            opening: !self.grace.done(),
+        });
+        self.win_skips_last = self.gate_skips;
+        self.win_sent_last = frames_sent;
+        self.win_stalls_last = self.stalled_passes;
+    }
+
+    /// `Encoded`, from the opener grace's end to the overflow (the window's
+    /// sender facts and the viewer window run before it, in the shell, which
+    /// owns the viewer report and the pipeline). `send_stall_us` is the
+    /// sink's take-max since the last frame (I2).
+    pub(crate) fn on_encoded(
+        &mut self,
+        ev: &Encoded,
+        s: &SessionFacts,
+        send_stall_us: u64,
+        path: &mut impl Path,
+    ) -> Stepped {
+        let mut out = Stepped::default();
+        self.stalled_passes += u64::from(ev.stalled);
+        self.live = Some(ev.facts);
+        if ev.key {
+            self.grace.on_key(ev.at_gate);
+        }
+        out.grace_ended = self.grace.on_frame(ev.inflight_at_gate, ev.at_gate);
+        if let Some(threshold) = self.send_stall_threshold
+            && self.constrained
+            && send_stall_us >= u64::try_from(threshold.as_micros()).unwrap_or(u64::MAX)
+        {
+            self.send_stalls += 1;
+            out.send_stall = true;
+            let hard = send_stall_us
+                >= u64::try_from(super::ceiling_learn::HARD_STALL.as_micros()).unwrap_or(u64::MAX);
+            if !self.grace.done() && !hard {
+                self.grace.soft_stall();
+            } else {
+                self.governor
+                    .note_send_stall(Duration::from_micros(send_stall_us), ev.at_gate);
+            }
+        }
+        let (ceiling, floor, rate) = self.ceiling_at(s, ev.dims, s.target_fps, true);
+        self.last_ceiling_bps = ceiling;
+        self.cq_bias = rate.cq_bias;
+        let applied = self.governor.pre_encode_tick(
+            ceiling,
+            floor,
+            self.constrained,
+            ev.capacity_at_gate,
+            ev.at_gate,
+        );
+        out.moved = applied.filter(|a| a.changed);
+        out.ceiling_bps = ceiling;
+        let live = Live::of(&ev.facts);
+        self.rate
+            .on_tick(applied, live, self.constrained, ev.at_gate);
+        self.rate.note_frame(ev.real, ev.bytes, ev.handed_at);
+        path.on_handed(ev.handed as u64, ev.key_handed);
+        for _ in 0..ev.shed {
+            self.shed_total += 1;
+            path.note_full();
+            if let Some(applied) = self.governor.on_send_overflow(ev.handed_at) {
+                self.rate.on_decrease(applied, live, self.constrained);
+            }
+        }
+        out
+    }
+
+    /// The open's rate at `dims` (the old pump's `open_rate`): the first open
+    /// at the ceiling under the remembered seed; a later one at the standing
+    /// target under the new ceiling (the old pump ticked once there; the
+    /// stage's open uses the last tick's target, one frame staler).
+    fn open_bps(&mut self, s: &SessionFacts, dims: (u32, u32)) -> u32 {
+        let (ceiling, _, rate) = self.ceiling_at(s, dims, s.target_fps, true);
+        self.last_ceiling_bps = ceiling;
+        self.cq_bias = rate.cq_bias;
+        let applied = self.governor.applied_bps();
+        super::plan::open_rate(applied, self.governor.open_at_bps(), ceiling, false, || {
+            applied.min(ceiling)
+        })
+        .bps
+    }
+
+    /// The plan for the stage now (`produce_staged`), published by the shell
+    /// when its epoch moved. `want_dims` is the dims the plan resolves to.
+    pub(crate) fn produce(
+        &mut self,
+        s: &SessionFacts,
+        dims: DimsInputs,
+        gate_hold: bool,
+        now: Instant,
+    ) -> Plan {
+        self.rate.schedule(now);
+        let draining = self.governor.draining(now);
+        let target = policy::plan_dims(&dims).effective_target;
+        let want_dims = super::resample::target_dims(s.native, target);
+        let open = s.native != (0, 0);
+        if self.live.is_none() && open {
+            let bps = self.open_bps(s, want_dims);
+            self.rate.opened(bps);
+        }
+        let replace_bps = match self.live {
+            Some(live) if open && (live.dims != want_dims || live.fps != s.want_fps) => {
+                let (ceiling, _, _) = self.ceiling_at(s, want_dims, s.want_fps, false);
+                policy::replacement_open_bps(
+                    ceiling,
+                    self.governor.applied_bps(),
+                    self.governor.open_at_bps(),
+                )
+            }
+            _ => 0,
+        };
+        let hrd_pct = self.live.map_or(self.knobs.direct_hrd_pct, |l| {
+            super::rate_profile::hrd_pct_for(l.name, self.knobs.direct_hrd_pct)
+        });
+        let inputs = PlanInputs {
+            constrained: self.constrained,
+            target_fps: s.target_fps,
+            paced_fps: self.governor.paced_fps(),
+            pipe_bps: self.governor.pipe_bps(now, self.constrained),
+            ceiling_reference_bps: self.last_ceiling_bps,
+            hrd_pct,
+            target_bps: self.governor.applied_bps(),
+            dims,
+        };
+        let stage = StageFields {
+            target,
+            keepalive: IDLE_KEEPALIVE,
+            chroma: if s.cell_444 {
+                ChromaFormat::Yuv444
+            } else {
+                ChromaFormat::Yuv420
+            },
+            idr_epoch: self.idr_epoch,
+            reopen_epoch: self.reopen_epoch,
+            skip_divisor: self.governor.skip_divisor(),
+            drain_until: draining.then(|| self.governor.drain_until()).flatten(),
+            rate_adopt_after: self.rate.adopt_after(self.constrained),
+            gate_hold,
+            paced: self.governor.paced_fps().is_some(),
+            open_fps: s.target_fps,
+            swap_fps: s.want_fps,
+            replace_bps,
+            cq_bias: self.cq_bias,
+            constrained: self.constrained,
+        };
+        let plan = super::plan::produce_staged(
+            &inputs,
+            &self.knobs,
+            if open { self.rate.run_bps() } else { 0 },
+            stage,
+            self.plan.as_ref(),
+        );
+        self.plan = Some(plan);
+        plan
+    }
+
+    /// An open landed (`Built`).
+    pub(crate) fn on_built(&mut self, facts: BackendFacts, bps: u32) {
+        self.live = Some(facts);
+        self.rate.opened(bps);
+        self.governor.on_encoder_rebuilt();
+    }
+
+    /// A replacement adopted (`Adopted`): a dims or frame-rate move runs at
+    /// the rate it opened at until the next tick, at the new dims' ceiling;
+    /// a rate one ends the swap.
+    pub(crate) fn on_adopted(&mut self, facts: BackendFacts, rate_swap: bool, now: Instant) {
+        self.live = Some(facts);
+        if rate_swap {
+            self.rate
+                .swap_done(now, Some(facts.maxrate_bps), facts.maxrate_bps);
+        } else {
+            self.rate.opened(facts.maxrate_bps);
+            self.governor.on_encoder_rebuilt();
+        }
+    }
+
+    /// A rate replacement failed or was refused: the encoder stays.
+    pub(crate) fn on_swap_failed(&mut self, now: Instant) {
+        let live_bps = self.live.map_or(0, |l| l.maxrate_bps);
+        self.rate.swap_done(now, None, live_bps);
+    }
+
+    /// The stage dropped its encoder (rc.443's rebuild, rc.217's fallback).
+    pub(crate) fn on_encoder_dropped(&mut self) {
+        self.live = None;
+    }
+
+    /// Whether a rate move on this encoder would be a replacement.
+    pub(crate) fn rebuild_bound(&self) -> bool {
+        self.live
+            .is_some_and(|l| matches!(l.rate_move, RateMoveCost::Rebuild))
+    }
+}
