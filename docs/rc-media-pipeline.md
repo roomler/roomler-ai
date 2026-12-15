@@ -439,8 +439,8 @@ PR is the `gpu-shared` child and the process's one proof of it, and nothing a se
 | The gate | `encode/ffmpeg/gpu_input.rs`: `shared_gate` | an encoder on a marked device B takes GPU frames only for a cell the proof admits; any other reads `input_reason=unproven`, `detail=gpu_shared:<why>` |
 | The diagnostic | `roomlerd gpu-shared-smoke` | the child by hand, and a planted fault (`--fault <step>`) |
 
-**Design E: when the child runs** (2026-12-15: the hub's answer under FR-167's D23, R5's own
-design, with no decision number). D23 keeps a media path's one read site at a session's open, so
+**When the child runs**, R5's own design under FR-167's D23, taken on 2026-12-15 with no decision
+number of its own. D23 keeps a media path's one read site at a session's open, so
 the child runs neither at the daemon's start nor in the probe, and `zero_copy_shared` stays a key
 a push may turn on:
 
@@ -453,7 +453,7 @@ a push may turn on:
 4. The result reaches the gate (PR 1) and the session's counters (PR 2); a failed proof is logged
    once, plainly.
 
-A verdict file that outlives the process (B) is left for later.
+A verdict file that outlives the process is left for later.
 
 **PR 2, the hand-off** (not built): the trigger at a session's open in the DXGI arm, the two
 devices, the per-frame counters S13 asked for, and `zero_copy_shared`'s bit in `THIS_BUILD`. Its
