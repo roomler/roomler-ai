@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+/**
+ * FR-167 lane L6 (#4989): one remote-desktop session per browser class, the
+ * field read #4943's gate 1 asks for (FR-167 §3.3): a session with
+ * `roomler-rc-rank-legacy` unset, so the one codec rank picks, and the page's
+ * own `rc.connect` record (v3) saying what painted it.
+ *
+ * Run by `ui/playwright.browser-class.config.ts`, one project per browser, one
+ * session per run, headless:
+ *
+ *   msedge       the installed Microsoft Edge (Playwright's `msedge` channel)
+ *   moz-firefox  the installed release Firefox, driven over WebDriver BiDi
+ *   firefox      Playwright's own Firefox build: no H.264 on its RTP receiver
+ *   chrome       the installed Google Chrome, in a profile of its own
+ *
+ * Which FR-135 §12 class each one stands for, and which it cannot, is in
+ * `docs/rc-field-rig.md` (§ The browser classes), with the capability probe
+ * that decided it. Playwright's WebKit on Windows is no project: it has no
+ * `RTCPeerConnection` and no `VideoDecoder`, so it cannot open a session.
+ *
+ * What it does, and what it does not:
+ *  - Signs in from inside the page (`POST /api/auth/login`, the browser keeps
+ *    the HttpOnly cookie), so it works the same on every engine. The secret is
+ *    read from the environment and passed to the page only; it is never
+ *    printed.
+ *  - Clears `roomler-rc-rank-legacy` and `roomler-rc-render-path` before the
+ *    page's own code runs, and asserts the session's record says `rank: one`.
+ *  - Sends NO input to the device unless `RC_CLASS_INPUT=1`, and takes no
+ *    screenshot unless `RC_CLASS_SHOT=1`: the device's screen is somebody's.
+ *  - Ends with the page's own Disconnect, then closes the page, so the agent
+ *    closes its peer.
+ *
+ * Env (the spec skips without the first four):
+ *   E2E_BASE_URL or VMTEST_SERVER            the web app's origin
+ *   E2E_VMTEST_TENANT_ID or VMTEST_TENANT_ID the org the device is in
+ *   E2E_VMTEST_EMAIL or VMTEST_ADMIN_EMAIL   the viewer's sign-in
+ *   E2E_VMTEST_PASSWORD or VMTEST_ADMIN_PASSWORD
+ *   RC_CLASS_AGENT_ID     the device, by its exact id (no name match: two rows
+ *                         with one name cannot cross)
+ *   RC_CLASS_LABEL        the class, as the log names it ("Edge on Windows")
+ *   RC_CLASS_SECONDS      how long the session streams, default 120
+ *   RC_CLASS_INPUT=1      wiggle the pointer over the surface (a lab device only)
+ *   RC_CLASS_SHOT=1       save the viewer's screenshot (a lab device only)
+ *   RC_CLASS_FPS          60, 120 or 144: the viewer's stored pick (`roomler-rc-fps`)
+ *                         before the page runs. Unset leaves the default, 60. The rig
+ *                         pins 60, so no stored pick can ask a host above it.
+ *   RC_CLASS_OUT          a file the summary is appended to, one JSON line a session:
+ *                         the rig's log (`scripts/rc-rig.cjs`); Playwright empties its
+ *                         own output folder at every run
+ *   RC_CLASS_STOP         a file whose appearance ends the session early, with the
+ *                         page's own Disconnect (the rig's stop; read every 10 s)
+ */
+import { test, expect, type Page, type BrowserContext } from '@playwright/test'
+import { cpus } from 'node:os'
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
+
+const BASE_URL = (process.env.E2E_BASE_URL || process.env.VMTEST_SERVER || '').replace(/\/+$/, '')
+const TENANT_ID = process.env.E2E_VMTEST_TENANT_ID || process.env.VMTEST_TENANT_ID || ''
+const EMAIL = process.env.E2E_VMTEST_EMAIL || process.env.VMTEST_ADMIN_EMAIL || ''
+const PASSWORD = process.env.E2E_VMTEST_PASSWORD || process.env.VMTEST_ADMIN_PASSWORD || ''
+const AGENT_ID = process.env.RC_CLASS_AGENT_ID || ''
+const LABEL = process.env.RC_CLASS_LABEL || ''
+const SECONDS = Number(process.env.RC_CLASS_SECONDS || '120')
+const INPUT = process.env.RC_CLASS_INPUT === '1'
+const SHOT = process.env.RC_CLASS_SHOT === '1'
+/** `frameRate.ts`'s `FRAME_RATES`, spelled out for the same reason as below. */
+const FPS_PICK = process.env.RC_CLASS_FPS || ''
+const OUT = process.env.RC_CLASS_OUT || ''
+const STOP = process.env.RC_CLASS_STOP || ''
+const FPS_STORAGE_KEY = 'roomler-rc-fps'
+
+/** The two per-browser switches gate 1 needs unset (`useRemoteControl.ts`:
+ *  `RANK_LEGACY_STORAGE_KEY`, `RENDER_PATH_STORAGE_KEY`). Spelled out, not
+ *  imported: a spec must not pull the app's module graph into the runner. */
+const UNSET_KEYS = ['roomler-rc-rank-legacy', 'roomler-rc-render-path']
+
+const HEX24 = /^[0-9a-f]{24}$/
+
+const say = (s: string) => console.log(`[rc-class] ${new Date().toISOString()} ${s}`)
+
+/** The `rc.connect` record's fields the gate reads (`rcConnectTimingUpload.ts`,
+ *  `RcConnectRecordFields`). */
+interface ConnectRecord {
+  v?: number
+  outcome?: string
+  ttff_ms?: number | null
+  stalled_at?: string | null
+  painted_by?: string
+  pick?: string
+  rank?: string
+  decodes?: string
+  ua?: string
+  mobile?: boolean
+  build?: string
+  error_code?: string
+}
+
+/** This box's CPU busy share over an interval, from the kernel's own counters
+ *  (`os.cpus()` times), so a timing the viewer reads carries the load it ran
+ *  under. No child process. */
+function cpuTimes(): { idle: number; total: number } {
+  let idle = 0
+  let total = 0
+  for (const c of cpus()) {
+    const t = c.times
+    idle += t.idle
+    total += t.user + t.nice + t.sys + t.idle + t.irq
+  }
+  return { idle, total }
+}
+function busyPct(a: { idle: number; total: number }, b: { idle: number; total: number }): number | null {
+  const total = b.total - a.total
+  if (total <= 0) return null
+  return Math.round((1 - (b.idle - a.idle) / total) * 1000) / 10
+}
+
+/** The viewer's own fps readout (`vmtest-remote.spec.ts`'s oracle): the stats
+ *  pill renders only while frames arrive, on every transport. */
+async function viewerFps(page: Page): Promise<number> {
+  return await page.evaluate(() => {
+    const m = (document.body.innerText || '').match(/(\d+(?:\.\d+)?)\s*fps/i)
+    return m ? Number(m[1]) : 0
+  })
+}
+
+/** The codec pill (`H.264 4:2:0 HW (h264_nvenc) · relay · dec SW`). */
+async function codecPill(page: Page): Promise<string> {
+  const pills = await page.locator('.stats-pill').allInnerTexts().catch(() => [] as string[])
+  return pills.find((t) => /\b(H\.264|H\.265|VP9|AV1)\b/.test(t)) ?? ''
+}
+
+async function wiggle(page: Page): Promise<void> {
+  const box = await page.locator('video, canvas').first().boundingBox().catch(() => null)
+  if (!box) return
+  for (let i = 0; i < 6; i++) {
+    await page.mouse.move(box.x + box.width * (0.3 + 0.07 * i), box.y + box.height * (0.4 + 0.05 * (i % 3)), { steps: 4 })
+    await page.waitForTimeout(120)
+  }
+}
+
+/** Sign in from inside the page, so the browser itself keeps the HttpOnly
+ *  cookie on every engine. Answers the bearer for the listing; the secret
+ *  stays in the page's memory and this process's environment. */
+async function signIn(page: Page): Promise<string> {
+  // A same-origin page to fetch from: the app's own 404 shell is enough.
+  await page.goto(`${BASE_URL}/rc-browser-class-probe`)
+  const res = await page.evaluate(
+    async ([email, password]) => {
+      const r = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      })
+      const body = (await r.json().catch(() => ({}))) as { access_token?: string }
+      return { status: r.status, token: body.access_token ?? '' }
+    },
+    [EMAIL, PASSWORD] as [string, string],
+  )
+  expect(res.status, `sign-in failed: HTTP ${res.status}`).toBe(200)
+  expect(res.token, 'sign-in returned no access token').not.toBe('')
+  return res.token
+}
+
+/** The device's listing row: online, its version and name (the name stays in
+ *  this run's local output only). */
+async function deviceRow(
+  page: Page,
+  token: string,
+): Promise<{ online: boolean; version: string; name: string } | null> {
+  return await page.evaluate(
+    async ([tid, aid, bearer]) => {
+      for (let p = 1, pages = 1; p <= pages; p++) {
+        const r = await fetch(`/api/tenant/${tid}/agent?per_page=100&page=${p}`, {
+          headers: { Authorization: `Bearer ${bearer}` },
+        })
+        if (!r.ok) return null
+        const b = (await r.json()) as {
+          total_pages?: number
+          items?: Array<{ id: string; is_online: boolean; agent_version?: string; version?: string; name?: string; display_name?: string; machine_name?: string }>
+        }
+        pages = b.total_pages ?? 1
+        const hit = b.items?.find((a) => a.id === aid)
+        if (hit)
+          return {
+            online: hit.is_online,
+            version: hit.agent_version ?? hit.version ?? '',
+            name: hit.display_name || hit.name || hit.machine_name || '',
+          }
+      }
+      return null
+    },
+    [TENANT_ID, AGENT_ID, token] as [string, string, string],
+  )
+}
+
+test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
+  test.skip(
+    !BASE_URL || !HEX24.test(TENANT_ID) || !EMAIL || !PASSWORD || !HEX24.test(AGENT_ID),
+    'env not set: the base URL, the org, the viewer sign-in and RC_CLASS_AGENT_ID',
+  )
+  test.setTimeout((SECONDS + 240) * 1000)
+  if (FPS_PICK && !['60', '120', '144'].includes(FPS_PICK))
+    throw new Error(`RC_CLASS_FPS is 60, 120 or 144 (the picker's rates), not ${FPS_PICK}`)
+
+  test('a session with roomler-rc-rank-legacy unset paints, and its record says so', async ({ browser }, testInfo) => {
+    const project = testInfo.project.name
+    const version = browser.version()
+
+    // A headless Chromium names itself `HeadlessChrome/`, which the viewer's
+    // `uaFamily` files as `webkit`. The headed browser's own string is what a
+    // user's browser sends, so the record files the class as it is.
+    const probeCtx = await browser.newContext()
+    const rawUa = await (await probeCtx.newPage()).evaluate(() => navigator.userAgent)
+    await probeCtx.close()
+    const userAgent = rawUa.includes('HeadlessChrome/') ? rawUa.replace('HeadlessChrome/', 'Chrome/') : undefined
+
+    const context: BrowserContext = await browser.newContext(userAgent ? { userAgent } : {})
+    // Analytics never counts a test session (FR-102).
+    await context.route('https://purestat.ai/**', (r) => r.abort())
+    await context.addInitScript(
+      ([keys, fpsKey, fps]) => {
+        try {
+          for (const k of keys) window.localStorage.removeItem(k)
+          window.localStorage.setItem('roomler-signed-in', '1')
+          if (fps) window.localStorage.setItem(fpsKey, fps)
+        } catch {
+          /* storage blocked: the cookie still authenticates, and the record says the rank */
+        }
+      },
+      [UNSET_KEYS, FPS_STORAGE_KEY, FPS_PICK] as [string[], string, string],
+    )
+    // The page's own `rc.connect` POST, read inside the page: WebDriver BiDi
+    // (the release Firefox) reports a request without its body, so a
+    // `request` listener alone sees no record there. The uploader calls the
+    // global `fetch` at call time (`rcConnectTimingUpload.ts`), so a wrapper
+    // installed before the app's code sees every record on every engine.
+    await context.addInitScript(() => {
+      const w = window as unknown as { __rcClassBodies?: string[]; fetch: typeof fetch }
+      const orig = w.fetch
+      w.__rcClassBodies = []
+      w.fetch = function (this: unknown, input: RequestInfo | URL, init?: RequestInit) {
+        try {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+          if (/\/api\/log\/browser$/.test(url) && init && typeof init.body === 'string') w.__rcClassBodies!.push(init.body)
+        } catch {
+          /* never in the way of the page's own request */
+        }
+        return orig.call(this ?? globalThis, input, init)
+      } as typeof fetch
+    })
+    const page = await context.newPage()
+
+    const records: Array<{ at: string; session: string; fields: ConnectRecord }> = []
+    const seenBodies = new Set<string>()
+    const takeBody = (raw: string | null) => {
+      if (!raw || seenBodies.has(raw)) return
+      seenBodies.add(raw)
+      try {
+        const body = JSON.parse(raw) as {
+          session_id?: string
+          lines?: Array<{ target?: string; fields?: ConnectRecord }>
+        }
+        for (const line of body.lines ?? []) {
+          if (line.target === 'rc.connect' && line.fields)
+            records.push({ at: new Date().toISOString(), session: (body.session_id ?? '').slice(-6), fields: line.fields })
+        }
+      } catch {
+        /* not a record this spec reads */
+      }
+    }
+    const pageBodies = async () => {
+      const bodies = await page
+        .evaluate(() => (window as unknown as { __rcClassBodies?: string[] }).__rcClassBodies ?? [])
+        .catch(() => [] as string[])
+      for (const b of bodies) takeBody(b)
+    }
+    page.on('request', (req) => {
+      if (req.method() !== 'POST' || !req.url().endsWith('/api/log/browser')) return
+      takeBody(req.postData())
+    })
+    let consoleErrors = 0
+    const rcLines: string[] = []
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors++
+      const t = msg.text()
+      if (/^\[rc\] (rank|pick|codec|decode|media plan|viewer_hz)/.test(t) && rcLines.length < 40) rcLines.push(t.slice(0, 240))
+    })
+
+    const token = await signIn(page)
+    const row = await deviceRow(page, token)
+    expect(row, `device ${AGENT_ID.slice(-6)} not in the org's listing`).not.toBeNull()
+    expect(row!.online, `device ${AGENT_ID.slice(-6)} is offline`).toBe(true)
+
+    const started = new Date()
+    const cpu0 = cpuTimes()
+    await page.goto(`${BASE_URL}/tenant/${TENANT_ID}/agent/${AGENT_ID}/remote`)
+    const unset = await page.evaluate((keys) => keys.map((k) => window.localStorage.getItem(k)), UNSET_KEYS)
+    expect(unset, 'a per-browser switch is set').toEqual([null, null])
+    const fpsStored = await page.evaluate((k) => window.localStorage.getItem(k), FPS_STORAGE_KEY)
+    if (FPS_PICK) expect(fpsStored, 'the pinned frame-rate pick did not hold').toBe(FPS_PICK)
+    const connect = page.getByRole('button', { name: /^connect$/i }).first()
+    await expect(connect).toBeVisible({ timeout: 30_000 })
+    await connect.click()
+    // A device that asks its person to accept (`awaitingConsentLabel`, or a
+    // locked device) is not a device for an unattended read: cancel within
+    // 20 s by closing the page, which ends the request, and say so.
+    const connectDeadline = Date.now() + 90_000
+    let consentSince = 0
+    for (;;) {
+      if (await page.locator('text=/^connected( ·.*)?$/i').first().isVisible().catch(() => false)) break
+      const text = await page.evaluate(() => document.body.innerText || '').catch(() => '')
+      if (/approve the connection|allow the connection|That device is locked/.test(text)) {
+        consentSince ||= Date.now()
+        if (Date.now() - consentSince > 20_000) {
+          await page.close()
+          await context.close()
+          throw new Error('the device asks its person to accept the session: cancelled, not a device for an unattended read')
+        }
+      }
+      if (Date.now() > connectDeadline) throw new Error('not connected within 90 s')
+      await page.waitForTimeout(1_000)
+    }
+    const connectedAt = new Date()
+    say(`${project} connected after ${connectedAt.getTime() - started.getTime()} ms`)
+
+    const fps: number[] = []
+    const deadline = Date.now() + SECONDS * 1000
+    let stoppedEarly = false
+    while (Date.now() < deadline) {
+      if (STOP && existsSync(STOP)) {
+        stoppedEarly = true
+        say(`${project} the stop file appeared: ending the session now`)
+        break
+      }
+      if (INPUT) await wiggle(page)
+      await page.waitForTimeout(Math.min(10_000, Math.max(0, deadline - Date.now())))
+      fps.push(await viewerFps(page))
+    }
+    const pill = await codecPill(page)
+    if (SHOT) await page.screenshot({ path: testInfo.outputPath('rc-class-surface.png') }).catch(() => undefined)
+
+    // The page's own Disconnect: a `<video>` session's `painted_by` rides the
+    // record that closes its attempt.
+    const disconnect = page.getByRole('button', { name: 'Disconnect' }).first()
+    if (await disconnect.isVisible().catch(() => false)) await disconnect.click()
+    const recDeadline = Date.now() + 15_000
+    for (;;) {
+      await pageBodies()
+      if (records.some((r) => r.fields.painted_by) || Date.now() > recDeadline) break
+      await page.waitForTimeout(500)
+    }
+    const ended = new Date()
+    const cpu1 = cpuTimes()
+    await page.close()
+    await context.close()
+
+    const painted = records.find((r) => r.fields.painted_by) ?? records[records.length - 1]
+    const f: ConnectRecord = painted?.fields ?? {}
+    const moving = fps.filter((x) => x > 0)
+    const summary = {
+      class: LABEL || project,
+      project,
+      browser: version,
+      device: AGENT_ID.slice(-6),
+      device_version: row!.version,
+      started: started.toISOString(),
+      connected: connectedAt.toISOString(),
+      ended: ended.toISOString(),
+      session: painted?.session ?? '',
+      record: {
+        v: f.v,
+        outcome: f.outcome,
+        rank: f.rank,
+        painted_by: f.painted_by,
+        pick: f.pick,
+        decodes: f.decodes,
+        ua: f.ua,
+        mobile: f.mobile,
+        build: f.build,
+        ttff_ms: f.ttff_ms,
+        stalled_at: f.stalled_at,
+        error_code: f.error_code,
+      },
+      records: records.length,
+      codec_pill: pill,
+      fps_pick: fpsStored,
+      stopped_early: stoppedEarly,
+      fps_samples: fps,
+      fps_nonzero: `${moving.length}/${fps.length}`,
+      box_cpu_busy_pct: busyPct(cpu0, cpu1),
+      console_errors: consoleErrors,
+      rc_lines: rcLines,
+    }
+    say(JSON.stringify(summary))
+    writeFileSync(testInfo.outputPath(`rc-class-${project}.json`), JSON.stringify({ ...summary, device_name: row!.name }, null, 2))
+    // The rig's log: one line a session, before the assertions, so a session that
+    // fails one is still counted with what it was (`scripts/rc-rig.cjs` reads it).
+    if (OUT) appendFileSync(OUT, `${JSON.stringify(summary)}\n`)
+
+    expect(records.length, 'the page posted no rc.connect record').toBeGreaterThan(0)
+    expect(f.rank, 'the record does not say the one rank picked').toBe('one')
+    expect(['dc', 'video'], `painted_by is ${f.painted_by}`).toContain(f.painted_by)
+    expect(moving.length, 'the viewer never reported fps').toBeGreaterThan(0)
+  })
+})

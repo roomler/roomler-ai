@@ -6774,6 +6774,10 @@ async fn media_pump_ffmpeg_dc(
     let mut media_window = media_paths
         .is_new(crate::media_paths::MediaPath::Stats)
         .then(|| crate::media_window::MediaWindow::new(std::time::Instant::now()));
+    // FR-135 R7 — `dc_sink`: the send side through `crate::media_sink`, with no
+    // `video-bytes` mutex on the encode path. `None`: the old path.
+    let dc_sink_on = media_paths.is_new(crate::media_paths::MediaPath::DcSink);
+    let mut dc_sink: Option<crate::media_sink::DcSink> = None;
     let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
     let pump_started = std::time::Instant::now();
     let mut first_frame_noted = false;
@@ -7211,6 +7215,8 @@ async fn media_pump_ffmpeg_dc(
     // each field's docs on `encode::stall::PassTiming`). Watch-only, like the
     // five above: `watch.start()` reads no clock when the watch is off.
     let mut dc_lock_us: u64 = 0;
+    // FR-135 R7 — the sink's park before capture (`dc_sink`); 0 on the old path.
+    let mut sink_us: u64 = 0;
     let mut enc_cmd_us: u64 = 0;
     let mut close_us: u64 = 0;
     let mut recapture_us: u64 = 0;
@@ -7248,6 +7254,7 @@ async fn media_pump_ffmpeg_dc(
                 swap_us,
                 gate_us,
                 dc_lock_us,
+                sink_us,
                 enc_cmd_us,
                 close_us,
                 recapture_us,
@@ -7565,122 +7572,153 @@ async fn media_pump_ffmpeg_dc(
         let task_session = session_id;
         let goodput_sink = governor.goodput_sink();
         let budget_bytes = delivery.pump_count(); // FR-148 D46
-        tokio::spawn(async move {
-            use std::sync::atomic::Ordering::Relaxed;
-            const SCTP_CHUNK_SIZE: usize = 16 * 1024;
-            // FR-17 — monotonic per-frame sequence for the framing prefix.
-            // Lives in the SEND TASK (its lane, one space over both video
-            // channels: FR-148 P4b-3) because that is what puts messages on
-            // the wire: a pump's counter would drift from the wire.
-            // Measured-rate v2 — time each frame's chunked serialisation
-            // and report it; the sink keeps only genuinely blocked sends
-            // (≥10 ms of SCTP flow control), so buffer headroom never
-            // biases the estimate. Stage-0's busy-period bracketing was
-            // structurally unsatisfiable here: per-frame drain (~24 ms)
-            // sits just under inter-arrival (~25 ms), so the queue dried
-            // between frames and no ≥300 ms period ever formed — field
-            // heartbeats read `goodput_samples: "(0, N)"` all session
-            // (see `encode::goodput`).
-            while let Some(first) = send_rx.recv().await {
-                let mut next = Some(first);
-                while let Some((epoch, enqueued_at, wire)) = next.take() {
-                    let total = wire.len();
-                    let mut unsent = budget_bytes.unsent(total); // FR-148 D46
-                    // rc.445 — a frame from a PREVIOUS encoder epoch is stale
-                    // motion the rebuild obsoleted; drop it so the fresh IDR
-                    // behind it ships immediately (still settles the ledger).
-                    let stale = epoch < send_epoch.load(Relaxed);
-                    // The lane fetches the DC fresh each frame — the handle the
-                    // pump's open-check uses. None means it closed under us (the
-                    // pump's open-guard re-requests a keyframe), or the lane
-                    // dropped it; it must still leave the in-flight ledger below.
-                    if !stale && let Some(out) = lane.route(&wire, enqueued_at).await {
-                        let ser_start = std::time::Instant::now();
-                        // FR-74 P1b — publish the head frame's enqueue instant
-                        // so the pump's gate can age it while it is on the wire.
-                        send_head_enqueued_us.store(
-                            enqueued_at
-                                .saturating_duration_since(head_wait_epoch)
-                                .as_micros() as u64
-                                + 1,
-                            Relaxed,
-                        );
-                        let mut off = 0usize;
-                        let mut ok = true;
-                        // Ceiling division, floored at one: a zero-length frame
-                        // still counts as one message so the receiver sees a
-                        // complete frame rather than an empty set it can never
-                        // satisfy.
-                        let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
-                        let mut chunk_idx: u16 = 0;
-                        while off < total {
-                            let end = (off + SCTP_CHUNK_SIZE).min(total);
-                            // `wire.slice` is zero-copy (shares the Bytes
-                            // buffer); FR-17 framing costs one small copy per
-                            // message — 8 bytes on 16 KiB, 0.05 % — and only
-                            // when the controller negotiated it.
-                            let res = if chunk_framing {
-                                let framed = chunk_framed(
-                                    out.frame_seq,
-                                    chunk_idx,
-                                    chunk_count,
-                                    &wire.slice(off..end),
-                                );
-                                out.dc.send(&bytes::Bytes::from(framed)).await
-                            } else {
-                                out.dc.send(&wire.slice(off..end)).await
-                            };
-                            chunk_idx = chunk_idx.saturating_add(1);
-                            if let Err(e) = res {
-                                let n = send_errors.fetch_add(1, Relaxed) + 1;
-                                tracing::warn!(
-                                    session = %task_session, %e, send_errors = n,
-                                    "FFmpeg DC pump send task: DC send failed"
-                                );
-                                ok = false;
-                                break;
-                            }
-                            unsent.sent(end - off); // FR-148 D46
-                            off = end;
-                        }
-                        if lane.written(&out, ok) {
-                            frames_sent.fetch_add(1, Relaxed);
-                            bytes_written.fetch_add(total as u64, Relaxed);
-                            // Only a frame that reached the wire measures the
-                            // pipe; the sink discards sub-threshold (headroom)
-                            // sends itself.
-                            goodput_sink.record_frame(
-                                total as u64,
-                                ser_start.elapsed(),
-                                video_bytes_is_keyframe(&wire),
+        // FR-135 R7 — on `dc_sink` the send task is the sink's
+        // (`crate::media_sink`): the same lane and cells, the stamp at encode
+        // end, and no mutex the pump takes. The old path's task is untouched.
+        if dc_sink_on {
+            dc_sink = Some(crate::media_sink::DcSink::start(
+                &send_tx,
+                send_rx,
+                crate::media_sink::Parts {
+                    session_id: task_session,
+                    lane,
+                    stash: video_bytes_dc.clone(),
+                    chunk_framing,
+                    frames_sent,
+                    bytes_written,
+                    send_errors,
+                    inflight_bytes,
+                    send_epoch,
+                    send_wait,
+                    send_stall_us,
+                    send_head_enqueued_us,
+                    head_wait_epoch,
+                    opener_wait_us_max,
+                    opener_bytes,
+                    in_opener_grace,
+                    goodput: goodput_sink,
+                    budget_bytes,
+                },
+            ));
+        } else {
+            tokio::spawn(async move {
+                use std::sync::atomic::Ordering::Relaxed;
+                const SCTP_CHUNK_SIZE: usize = 16 * 1024;
+                // FR-17 — monotonic per-frame sequence for the framing prefix.
+                // Lives in the SEND TASK (its lane, one space over both video
+                // channels: FR-148 P4b-3) because that is what puts messages on
+                // the wire: a pump's counter would drift from the wire.
+                // Measured-rate v2 — time each frame's chunked serialisation
+                // and report it; the sink keeps only genuinely blocked sends
+                // (≥10 ms of SCTP flow control), so buffer headroom never
+                // biases the estimate. Stage-0's busy-period bracketing was
+                // structurally unsatisfiable here: per-frame drain (~24 ms)
+                // sits just under inter-arrival (~25 ms), so the queue dried
+                // between frames and no ≥300 ms period ever formed — field
+                // heartbeats read `goodput_samples: "(0, N)"` all session
+                // (see `encode::goodput`).
+                while let Some(first) = send_rx.recv().await {
+                    let mut next = Some(first);
+                    while let Some((epoch, enqueued_at, wire)) = next.take() {
+                        let total = wire.len();
+                        let mut unsent = budget_bytes.unsent(total); // FR-148 D46
+                        // rc.445 — a frame from a PREVIOUS encoder epoch is stale
+                        // motion the rebuild obsoleted; drop it so the fresh IDR
+                        // behind it ships immediately (still settles the ledger).
+                        let stale = epoch < send_epoch.load(Relaxed);
+                        // The lane fetches the DC fresh each frame — the handle the
+                        // pump's open-check uses. None means it closed under us (the
+                        // pump's open-guard re-requests a keyframe), or the lane
+                        // dropped it; it must still leave the in-flight ledger below.
+                        if !stale && let Some(out) = lane.route(&wire, enqueued_at).await {
+                            let ser_start = std::time::Instant::now();
+                            // FR-74 P1b — publish the head frame's enqueue instant
+                            // so the pump's gate can age it while it is on the wire.
+                            send_head_enqueued_us.store(
+                                enqueued_at
+                                    .saturating_duration_since(head_wait_epoch)
+                                    .as_micros() as u64
+                                    + 1,
+                                Relaxed,
                             );
-                            // P7 — queue-wait: enqueue→wire-complete. This is
-                            // the transport-added latency the viewer feels;
-                            // the pump's send wait keeps it (FR-148).
-                            let waited_us = send_wait.sent(enqueued_at, std::time::Instant::now());
-                            send_stall_us.fetch_max(waited_us, Relaxed);
-                            // FR-35 P3 — the opening burst as a probe.
-                            if in_opener_grace.load(Relaxed) {
-                                opener_wait_us_max.fetch_max(waited_us, Relaxed);
-                                opener_bytes.fetch_add(total as u64, Relaxed);
+                            let mut off = 0usize;
+                            let mut ok = true;
+                            // Ceiling division, floored at one: a zero-length frame
+                            // still counts as one message so the receiver sees a
+                            // complete frame rather than an empty set it can never
+                            // satisfy.
+                            let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
+                            let mut chunk_idx: u16 = 0;
+                            while off < total {
+                                let end = (off + SCTP_CHUNK_SIZE).min(total);
+                                // `wire.slice` is zero-copy (shares the Bytes
+                                // buffer); FR-17 framing costs one small copy per
+                                // message — 8 bytes on 16 KiB, 0.05 % — and only
+                                // when the controller negotiated it.
+                                let res = if chunk_framing {
+                                    let framed = chunk_framed(
+                                        out.frame_seq,
+                                        chunk_idx,
+                                        chunk_count,
+                                        &wire.slice(off..end),
+                                    );
+                                    out.dc.send(&bytes::Bytes::from(framed)).await
+                                } else {
+                                    out.dc.send(&wire.slice(off..end)).await
+                                };
+                                chunk_idx = chunk_idx.saturating_add(1);
+                                if let Err(e) = res {
+                                    let n = send_errors.fetch_add(1, Relaxed) + 1;
+                                    tracing::warn!(
+                                        session = %task_session, %e, send_errors = n,
+                                        "FFmpeg DC pump send task: DC send failed"
+                                    );
+                                    ok = false;
+                                    break;
+                                }
+                                unsent.sent(end - off); // FR-148 D46
+                                off = end;
+                            }
+                            if lane.written(&out, ok) {
+                                frames_sent.fetch_add(1, Relaxed);
+                                bytes_written.fetch_add(total as u64, Relaxed);
+                                // Only a frame that reached the wire measures the
+                                // pipe; the sink discards sub-threshold (headroom)
+                                // sends itself.
+                                goodput_sink.record_frame(
+                                    total as u64,
+                                    ser_start.elapsed(),
+                                    video_bytes_is_keyframe(&wire),
+                                );
+                                // P7 — queue-wait: enqueue→wire-complete. This is
+                                // the transport-added latency the viewer feels;
+                                // the pump's send wait keeps it (FR-148).
+                                let waited_us =
+                                    send_wait.sent(enqueued_at, std::time::Instant::now());
+                                send_stall_us.fetch_max(waited_us, Relaxed);
+                                // FR-35 P3 — the opening burst as a probe.
+                                if in_opener_grace.load(Relaxed) {
+                                    opener_wait_us_max.fetch_max(waited_us, Relaxed);
+                                    opener_bytes.fetch_add(total as u64, Relaxed);
+                                }
                             }
                         }
+                        // FR-74 P1b — nothing is on the wire between frames.
+                        send_head_enqueued_us.store(0, Relaxed);
+                        // Byte-budget ledger: the frame left the queue (delivered
+                        // into SCTP, failed, or dropped on a closed DC). Increments
+                        // strictly precede the frame's entry into the channel, so
+                        // this can't underflow.
+                        inflight_bytes.fetch_sub(total, Relaxed);
+                        // `try_recv` takes exactly what `recv().await` would have
+                        // returned immediately. Disconnected falls out here too —
+                        // the outer `recv` then returns None and the task exits.
+                        next = send_rx.try_recv().ok();
                     }
-                    // FR-74 P1b — nothing is on the wire between frames.
-                    send_head_enqueued_us.store(0, Relaxed);
-                    // Byte-budget ledger: the frame left the queue (delivered
-                    // into SCTP, failed, or dropped on a closed DC). Increments
-                    // strictly precede the frame's entry into the channel, so
-                    // this can't underflow.
-                    inflight_bytes.fetch_sub(total, Relaxed);
-                    // `try_recv` takes exactly what `recv().await` would have
-                    // returned immediately. Disconnected falls out here too —
-                    // the outer `recv` then returns None and the task exits.
-                    next = send_rx.try_recv().ok();
                 }
-            }
-            tracing::debug!(session = %task_session, "FFmpeg DC pump send task exiting (channel closed)");
-        });
+                tracing::debug!(session = %task_session, "FFmpeg DC pump send task exiting (channel closed)");
+            });
+        }
     }
 
     loop {
@@ -7723,6 +7761,7 @@ async fn media_pump_ffmpeg_dc(
                 swap_ms = pass.swap_us as f64 / 1000.0,
                 gate_ms = pass.gate_us as f64 / 1000.0,
                 dc_lock_ms = pass.dc_lock_us as f64 / 1000.0,
+                sink_ms = pass.sink_us as f64 / 1000.0,
                 enc_cmd_ms = pass.enc_cmd_us as f64 / 1000.0,
                 close_ms = pass.close_us as f64 / 1000.0,
                 recapture_ms = pass.recapture_us as f64 / 1000.0,
@@ -8213,6 +8252,22 @@ async fn media_pump_ffmpeg_dc(
                 "FFmpeg DC pump: send task gone (channel closed) — exiting pump"
             );
             return;
+        }
+        // FR-135 R7 — the park (FR-167 D26): on `dc_sink` no frame is taken
+        // while the sink has one queued. It waits here, before the plan and the
+        // gate read their facts, what the old path waits at the mutex after
+        // encode, and it is timed as the pass's `sink` phase, which is work.
+        let mut park = Duration::ZERO;
+        if let Some(sink) = dc_sink.as_ref() {
+            let t = watch.start();
+            let from = std::time::Instant::now();
+            let state = sink.ready().await;
+            PassWatch::stop(t, &mut sink_us);
+            park = from.elapsed();
+            if state == crate::media_sink::SinkState::Closed {
+                tracing::warn!(%session_id, codec_label, "FFmpeg DC pump: the sink's task gone — exiting pump");
+                return;
+            }
         }
         // 2026-08-26 — the byte budget now bounds BOTH paths; direct
         // re-derives 150 ms of the AIMD's live applied target each
@@ -10160,33 +10215,49 @@ async fn media_pump_ffmpeg_dc(
         // FR-65 — `dc_lock`: the send task holds this mutex for a frame's
         // whole chunked send (its lane's `Routed` keeps the guard alive
         // through the body), so this waits out the previous frame's send.
-        let t = watch.start();
-        let dc_lock_from = std::time::Instant::now();
-        let dc_arc = video_bytes_dc.lock().await.clone();
-        PassWatch::stop(t, &mut dc_lock_us);
-        if let Some(w) = media_window.as_mut() {
-            w.on_dc_lock(dc_lock_from.elapsed());
-        }
-        let Some(dc) = dc_arc else {
-            // rc.97 — DC not open yet (offer/answer/ICE/SCTP still setting
-            // up). Force a keyframe so that whenever the DC *does* open, the
-            // FIRST frame the browser receives is an IDR. Without this the
-            // encoder proceeds along its GOP and the first delivered frame is
-            // a delta → the browser's WebCodecs decoder rejects it with "A key
-            // frame is required after configure() or flush()" → black screen
-            // (field: DEVBOX HEVC). media_pump_vp9_444_dc already
-            // does this; the FFmpeg pump didn't, so it only rendered when the
-            // DC happened to open at a GOP boundary (timing luck). Covers both
-            // HEVC and vp9_qsv DC paths.
-            keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-            dc_unopen_drops += 1;
-            continue;
-        };
-        // Handle exists but the channel hasn't reached Open yet — same guard.
-        if dc.ready_state() != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open {
-            keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-            dc_unopen_drops += 1;
-            continue;
+        // FR-135 R7 — on `dc_sink` the encode stage takes no lock: the sink's
+        // task publishes the stash's state for rc.97's guard, and this frame's
+        // wait was the pass's park.
+        if let Some(sink) = dc_sink.as_ref() {
+            if let Some(w) = media_window.as_mut() {
+                w.on_sink_wait(park);
+            }
+            if sink.state() == crate::media_sink::SinkState::NotOpen {
+                keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                dc_unopen_drops += 1;
+                continue;
+            }
+        } else {
+            let t = watch.start();
+            let dc_lock_from = std::time::Instant::now();
+            let dc_arc = video_bytes_dc.lock().await.clone();
+            PassWatch::stop(t, &mut dc_lock_us);
+            if let Some(w) = media_window.as_mut() {
+                w.on_dc_lock(dc_lock_from.elapsed());
+            }
+            let Some(dc) = dc_arc else {
+                // rc.97 — DC not open yet (offer/answer/ICE/SCTP still setting
+                // up). Force a keyframe so that whenever the DC *does* open, the
+                // FIRST frame the browser receives is an IDR. Without this the
+                // encoder proceeds along its GOP and the first delivered frame is
+                // a delta → the browser's WebCodecs decoder rejects it with "A key
+                // frame is required after configure() or flush()" → black screen
+                // (field: DEVBOX HEVC). media_pump_vp9_444_dc already
+                // does this; the FFmpeg pump didn't, so it only rendered when the
+                // DC happened to open at a GOP boundary (timing luck). Covers both
+                // HEVC and vp9_qsv DC paths.
+                keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                dc_unopen_drops += 1;
+                continue;
+            };
+            // Handle exists but the channel hasn't reached Open yet — same guard.
+            if dc.ready_state()
+                != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
+            {
+                keyframe_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                dc_unopen_drops += 1;
+                continue;
+            }
         }
 
         // rc.106 — backpressure moved to the bounded send channel (the
@@ -10365,7 +10436,11 @@ async fn media_pump_ffmpeg_dc(
             // FR-17 - read the LIVE channel, not a cached flag: the
             // handle can be replaced mid-session, and a stale copy
             // would mislabel exactly the window someone is measuring.
-            let video_dc_ordered = video_bytes_dc.lock().await.as_ref().map(|d| d.ordered());
+            // FR-135 R7 — on `dc_sink`, as the sink's task last read it: no lock.
+            let video_dc_ordered = match dc_sink.as_ref() {
+                Some(sink) => sink.facts().ordered(),
+                None => video_bytes_dc.lock().await.as_ref().map(|d| d.ordered()),
+            };
             // rc.186 — step the encode-pressure controller off this window's
             // avg encode time; the new factor applies to the ceiling from the
             // next frame on (throttles a saturating encoder, restores when it
@@ -10680,6 +10755,7 @@ async fn media_pump_ffmpeg_dc(
                 kf_asks_gapped = ?kf_asks.map(|(_, gapped)| gapped),
                 idr_causes = ?media.as_ref().map(|m| m.idr_causes),
                 dc_lock_ms = ?media.as_ref().map(|m| m.dc_lock.counts()),
+                sink_wait_ms = ?media.as_ref().map(|m| m.sink_wait.counts()),
                 maxrate_bps = ?media.as_ref().map(|_| enc.current_maxrate_bps()),
                 // FR-135 R0, the viewer's half (N9-N12, N16): its decode
                 // worker's 1 s windows since the last line, `viewer_windows` of

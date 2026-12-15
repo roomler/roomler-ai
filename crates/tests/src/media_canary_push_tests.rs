@@ -502,7 +502,11 @@ async fn an_entry_the_last_run_died_under_reads_held_until_the_list_stops_naming
     let revision = body["revision"].as_u64().unwrap();
     let rc = answered(&app, &seeded, &cfg.agent_id, revision).await;
     assert_eq!(rc["state"].as_str(), Some("held"), "{rc}");
-    assert_eq!(rc["report"]["held"], json!(["capture_wait:crashed"]), "{rc}");
+    assert_eq!(
+        rc["report"]["held"],
+        json!(["capture_wait:crashed"]),
+        "{rc}"
+    );
 
     // The kill lifts the hold.
     let (s, body) = put_json(

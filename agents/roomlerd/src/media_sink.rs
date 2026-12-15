@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
+//! FR-135 R7 (§6.7; FR-167 lane L2, #4985) — the data-channel sink: the FFmpeg
+//! data-channel pump's send side without the `video-bytes` mutex on the encode
+//! path.
+//!
+//! On the old path the send task holds the `video-bytes` mutex through a
+//! frame's whole chunked send (its lane's `Routed` keeps the guard), and the
+//! pump takes the same mutex after each encode, so an encoded frame waits out
+//! the previous frame's send THERE, before it is stamped and handed over. That
+//! wait (`dc_lock_ms`, FR-135 R0) is in neither `send_wait` nor the viewer's
+//! age. The sink takes the mutex out of the encode path:
+//!
+//! | | Old path (`rc_media_legacy=dc_sink`) | The sink (`rc_media_canary=dc_sink`) |
+//! |---|---|---|
+//! | the encode stage waits | after encode, at the mutex | before capture, while anything is queued ([`DcSink::ready`], pass phase `sink`) |
+//! | the stamp and `send_wait`'s start | after the mutex | at encode end, so both contain the wait |
+//! | who reads `video-bytes`' state | the pump and its heartbeat, under the mutex | the sink's task, published lock-free ([`SinkFacts`]) |
+//! | depth | one on the wire, one at the mutex | one on the wire, one queued |
+//! | `send_stall_us`, the opener's wait, goodput | the frame's own send | the frame's own send, from the sink's dequeue |
+//!
+//! The depth is the same, so lag does not change; what moves is where the wait
+//! is measured (FR-135 §6.6: "R7 changes what B1 reads").
+//!
+//! ⚠️ **The park counts as pass work (FR-167 D26).** A send that blocks makes
+//! the encode stage wait once, at the mutex on the old path and at the park on
+//! this one, and either wait overruns the pass: FR-79's `AgentStalled` reads it
+//! the same on both arms, which is what keeps 2026-09-08 12:15's cut away. Never
+//! time the park as `pace` or `capture`, which the stall verdict subtracts.
+//!
+//! ⚠️ **The law's blocked-send inputs are the frame's own send**, from the
+//! dequeue ([`Measured`]): FR-35's stall law and the opener's probe, which the
+//! pair memory keeps across sessions, never see the queue wait. Only `send_wait`,
+//! the head stamp and the age move.
+//!
+//! ⚠️ **No lock on the encode path, and no new one here.** The task polls the
+//! stash between frames ([`POLL`]); the pump reads [`SinkFacts`], never the
+//! mutex. The VP9-444 pump keeps its per-frame take until R8 (D26's scope).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use bson::oid::ObjectId;
+use bytes::Bytes;
+use tokio::sync::{Mutex, Notify, mpsc};
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+
+use crate::encode::goodput::GoodputSink;
+use crate::media_deadline::{Lane, SessionWire};
+use crate::media_inflight::{PumpCount, SendWait};
+
+/// One access unit as the pump hands it over, the send channel's item on both
+/// arms: the send epoch it was encoded under, the instant it was stamped (on
+/// this path, encode end), and the framed record.
+pub type Item = (u64, Instant, Bytes);
+
+/// The `video-bytes` stash, as the session keeps it.
+pub type Stash = Arc<Mutex<Option<Arc<RTCDataChannel>>>>;
+
+/// How stale the stash's published state may be: the task reads it between
+/// frames at least this often (rc.97's keyframe on open waits at most this).
+pub const POLL: Duration = Duration::from_millis(5);
+
+/// The 16 KiB SCTP message the browser's reassembler takes (rc.85).
+const SCTP_CHUNK_SIZE: usize = 16 * 1024;
+
+/// The sink's state, as the encode stage reads it between frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkState {
+    /// Nothing queued: the encode stage may take a frame.
+    Ready,
+    /// An access unit is queued behind the one on the wire: take no frame.
+    Full,
+    /// `video-bytes` is not stashed, or not open: the pump forces a key frame
+    /// and drops the frame (rc.97), as it does on the old path.
+    NotOpen,
+    /// The sink's task has gone: the pump ends.
+    Closed,
+}
+
+/// What [`DcSink::submit`] could not take, handed back.
+#[derive(Debug)]
+pub enum Rejected {
+    Full(Item),
+    Closed(Item),
+}
+
+/// `video-bytes` as the task last read it, one byte: stashed, open, ordered.
+const STASHED: u8 = 1;
+const OPEN: u8 = 2;
+const ORDERED: u8 = 4;
+
+/// What the task publishes and the encode stage waits on.
+#[derive(Debug, Default)]
+pub struct Shared {
+    stash: AtomicU8,
+    /// FR-167 L1's I5 — moves from not open to open, so a controller can turn
+    /// "the channel opened" into a key frame without reading the mutex.
+    opened: AtomicU64,
+    /// Woken at each dequeue, and when the task ends.
+    woke: Notify,
+    /// FR-167 L1's I1 — R8's encode thread, unparked where `woke` is
+    /// notified. Locked only to register and to wake, never on a read.
+    stage: std::sync::Mutex<Option<std::thread::Thread>>,
+}
+
+impl Shared {
+    /// The stash as read: `None` with nothing stashed, else (open, ordered).
+    pub fn publish(&self, read: Option<(bool, bool)>) {
+        let bits = read.map_or(0, |(open, ordered)| {
+            STASHED | if open { OPEN } else { 0 } | if ordered { ORDERED } else { 0 }
+        });
+        let was = self.stash.swap(bits, Relaxed);
+        let open = |b: u8| b & (STASHED | OPEN) == STASHED | OPEN;
+        if open(bits) && !open(was) {
+            self.opened.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// A slot freed, or the task ended: end the park, on either side.
+    fn wake(&self) {
+        self.woke.notify_one();
+        let stage = self
+            .stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(t) = stage {
+            t.unpark();
+        }
+    }
+
+    fn open(&self) -> bool {
+        self.stash.load(Relaxed) & (STASHED | OPEN) == STASHED | OPEN
+    }
+
+    fn ordered(&self) -> Option<bool> {
+        let bits = self.stash.load(Relaxed);
+        (bits & STASHED != 0).then_some(bits & ORDERED != 0)
+    }
+}
+
+/// FR-167 L1's condition (c): what a controller reads of the sink, from any
+/// task, without a lock. The send channel's capacity is its semaphore's
+/// permits, an atomic load; every other fact is an atomic cell the task keeps.
+#[derive(Clone, Debug)]
+pub struct SinkFacts {
+    tx: mpsc::Sender<Item>,
+    shared: Arc<Shared>,
+    inflight_bytes: Arc<AtomicUsize>,
+    send_wait: Arc<SendWait>,
+    head_stamp_us: Arc<AtomicU64>,
+    head_epoch: Instant,
+    frames_sent: Arc<AtomicU64>,
+    bytes_written: Arc<AtomicU64>,
+    send_stall_us: Arc<AtomicU64>,
+    opener_wait_us_max: Arc<AtomicU64>,
+    opener_bytes: Arc<AtomicU64>,
+}
+
+impl SinkFacts {
+    /// The send channel's slots: 4 on a relay, 6 direct, as on the old path.
+    pub fn depth(&self) -> usize {
+        self.tx.max_capacity()
+    }
+
+    /// Access units queued behind the one on the wire: the send channel's
+    /// depth minus its capacity, the AIMD's occupancy sample.
+    pub fn queued(&self) -> usize {
+        self.tx.max_capacity().saturating_sub(self.tx.capacity())
+    }
+
+    /// The head frame's stamp, µs after [`Self::head_epoch`] plus one, 0 with
+    /// nothing on the wire: `send_wait`'s base.
+    pub fn head_stamp_us(&self) -> u64 {
+        self.head_stamp_us.load(Relaxed)
+    }
+
+    /// The instant [`Self::head_stamp_us`] counts from.
+    pub fn head_epoch(&self) -> Instant {
+        self.head_epoch
+    }
+
+    /// Frames whose every chunk SCTP took, and their bytes.
+    pub fn sent(&self) -> (u64, u64) {
+        (
+            self.frames_sent.load(Relaxed),
+            self.bytes_written.load(Relaxed),
+        )
+    }
+
+    /// The longest own send since the last take, µs, and the cell starts over
+    /// (FR-35's stall input). One reader: R7's pump drains this same cell
+    /// every pass, so only R8's controller, once it owns the law, calls this.
+    pub fn take_send_stall_us(&self) -> u64 {
+        self.send_stall_us.swap(0, Relaxed)
+    }
+
+    /// FR-35 P3 — the opener's longest own send, µs, and its bytes.
+    pub fn opener(&self) -> (u64, u64) {
+        (
+            self.opener_wait_us_max.load(Relaxed),
+            self.opener_bytes.load(Relaxed),
+        )
+    }
+
+    /// FR-167 L1's I5 — how many times `video-bytes` went from not open to open.
+    pub fn opened(&self) -> u64 {
+        self.shared.opened.load(Relaxed)
+    }
+
+    /// Bytes handed to the sink and not yet off the wire.
+    pub fn inflight_bytes(&self) -> usize {
+        self.inflight_bytes.load(Relaxed)
+    }
+
+    /// Each frame's wait from its stamp to its last chunk taken by SCTP.
+    pub fn send_wait(&self) -> &Arc<SendWait> {
+        &self.send_wait
+    }
+
+    /// How long the frame on the wire has waited since its stamp, `None` with
+    /// nothing on the wire.
+    pub fn head_age(&self, now: Instant) -> Option<Duration> {
+        let head = self.head_stamp_us.load(Relaxed);
+        (head != 0).then(|| {
+            let at = self.head_epoch + Duration::from_micros(head - 1);
+            now.saturating_duration_since(at)
+        })
+    }
+
+    /// Whether `video-bytes` is stashed and open, as the task last read it.
+    pub fn open(&self) -> bool {
+        self.shared.open()
+    }
+
+    /// `video-bytes`' `ordered()`, `None` with nothing stashed: the heartbeat's
+    /// `video_dc_ordered` (FR-17), read without the mutex.
+    pub fn ordered(&self) -> Option<bool> {
+        self.shared.ordered()
+    }
+}
+
+/// FR-135 §6.7's `PacketSink`, as R7 builds it on the FFmpeg data-channel
+/// pump. R8's thread stage adds `wake_when_ready(std::thread::Thread)`, woken
+/// from the same dequeue as [`DcSink::ready`].
+#[derive(Clone, Debug)]
+pub struct DcSink {
+    facts: SinkFacts,
+}
+
+impl DcSink {
+    /// Start the sink's task on `rx`, the receiving end of the send channel
+    /// whose sender the pump keeps.
+    pub fn start(tx: &mpsc::Sender<Item>, rx: mpsc::Receiver<Item>, parts: Parts) -> Self {
+        let shared = Arc::new(Shared::default());
+        let sink = Self {
+            facts: SinkFacts {
+                tx: tx.clone(),
+                shared: Arc::clone(&shared),
+                inflight_bytes: Arc::clone(&parts.inflight_bytes),
+                send_wait: Arc::clone(&parts.send_wait),
+                head_stamp_us: Arc::clone(&parts.send_head_enqueued_us),
+                head_epoch: parts.head_wait_epoch,
+                frames_sent: Arc::clone(&parts.frames_sent),
+                bytes_written: Arc::clone(&parts.bytes_written),
+                send_stall_us: Arc::clone(&parts.send_stall_us),
+                opener_wait_us_max: Arc::clone(&parts.opener_wait_us_max),
+                opener_bytes: Arc::clone(&parts.opener_bytes),
+            },
+        };
+        tracing::info!(
+            session = %parts.session_id,
+            depth = tx.max_capacity(),
+            "FR-135 R7 — dc_sink: the FFmpeg data-channel pump sends through the sink \
+             (no video-bytes mutex on the encode path; the stamp at encode end)"
+        );
+        tokio::spawn(run(parts, rx, shared));
+        sink
+    }
+
+    /// From the encode stage between frames. Atomics only.
+    pub fn state(&self) -> SinkState {
+        let f = &self.facts;
+        if f.tx.is_closed() {
+            SinkState::Closed
+        } else if !f.open() {
+            SinkState::NotOpen
+        } else if f.queued() > 0 {
+            SinkState::Full
+        } else {
+            SinkState::Ready
+        }
+    }
+
+    /// The park: resolves once nothing is queued ([`SinkState::Ready`]), or
+    /// once the task has gone ([`SinkState::Closed`]). Open or not, it does
+    /// not wait for the channel: a frame for a closed channel is dropped by
+    /// the task, and the pump asks for the key frame.
+    pub async fn ready(&self) -> SinkState {
+        let f = &self.facts;
+        loop {
+            if f.tx.is_closed() {
+                return SinkState::Closed;
+            }
+            if f.queued() == 0 {
+                return SinkState::Ready;
+            }
+            tokio::select! {
+                () = f.shared.woke.notified() => {}
+                () = f.tx.closed() => return SinkState::Closed,
+            }
+        }
+    }
+
+    /// FR-135 §6.7's thread form (FR-167 L1's I1), for R8's encode thread,
+    /// which cannot await [`Self::ready`]: the sink unparks `stage` at every
+    /// dequeue and when its task ends. Register, read [`Self::state`] again,
+    /// then `park_timeout`: a wake between the read and the park leaves the
+    /// thread's token set, so none is lost.
+    pub fn wake_when_ready(&self, stage: std::thread::Thread) {
+        *self
+            .facts
+            .shared
+            .stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stage);
+    }
+
+    /// Hand over one access unit, stamped. Never waits. R7's pump hands over
+    /// through the same channel's `try_send`, which this is, at encode end.
+    pub fn submit(&self, item: Item) -> Result<(), Rejected> {
+        self.facts.tx.try_send(item).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(item) => Rejected::Full(item),
+            mpsc::error::TrySendError::Closed(item) => Rejected::Closed(item),
+        })
+    }
+
+    /// What a controller reads, lock-free.
+    pub fn facts(&self) -> &SinkFacts {
+        &self.facts
+    }
+}
+
+/// What the sink's task takes over from the pump: the old send task's cells,
+/// the same ones, so every reader of them reads on either arm.
+pub struct Parts {
+    pub session_id: ObjectId,
+    /// FR-148 P4b-3 — the lane: `video-bytes` and `video-deadline`, and the
+    /// frame numbers.
+    pub lane: Lane<SessionWire>,
+    /// The `video-bytes` stash the lane writes on, for the state poll.
+    pub stash: Stash,
+    pub chunk_framing: bool,
+    pub frames_sent: Arc<AtomicU64>,
+    pub bytes_written: Arc<AtomicU64>,
+    pub send_errors: Arc<AtomicU64>,
+    pub inflight_bytes: Arc<AtomicUsize>,
+    pub send_epoch: Arc<AtomicU64>,
+    pub send_wait: Arc<SendWait>,
+    pub send_stall_us: Arc<AtomicU64>,
+    pub send_head_enqueued_us: Arc<AtomicU64>,
+    pub head_wait_epoch: Instant,
+    pub opener_wait_us_max: Arc<AtomicU64>,
+    pub opener_bytes: Arc<AtomicU64>,
+    pub in_opener_grace: Arc<AtomicBool>,
+    pub goodput: GoodputSink,
+    pub budget_bytes: PumpCount,
+}
+
+/// One frame's measures, and the instant each starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Measured {
+    /// `send_wait`'s, µs: from the stamp, so it contains the queue wait.
+    pub wait_us: u64,
+    /// The frame's own send, µs: from the dequeue. `send_stall_us` and the
+    /// opener's wait take this one, as they took the old path's
+    /// near-empty-channel wait.
+    pub own_us: u64,
+}
+
+impl Measured {
+    pub fn of(stamped_at: Instant, taken_at: Instant, done: Instant) -> Self {
+        Self {
+            wait_us: done.saturating_duration_since(stamped_at).as_micros() as u64,
+            own_us: done.saturating_duration_since(taken_at).as_micros() as u64,
+        }
+    }
+}
+
+/// Ends the encode stage's park when the task ends, however it ends.
+struct WakeOnExit(Arc<Shared>);
+
+impl Drop for WakeOnExit {
+    fn drop(&mut self) {
+        self.0.publish(None);
+        self.0.wake();
+    }
+}
+
+/// `video-bytes` as stashed now: `None` with nothing stashed.
+async fn read_stash(stash: &Stash) -> Option<(bool, bool)> {
+    let dc = stash.lock().await.clone()?;
+    Some((dc.ready_state() == RTCDataChannelState::Open, dc.ordered()))
+}
+
+/// The sink's task: the old send task's body, one frame at a time, with the
+/// stash polled between frames and each dequeue waking the encode stage.
+async fn run(mut p: Parts, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>) {
+    let _wake = WakeOnExit(Arc::clone(&shared));
+    let mut polled: Option<Instant> = None;
+    loop {
+        if polled.is_none_or(|at| at.elapsed() >= POLL) {
+            shared.publish(read_stash(&p.stash).await);
+            polled = Some(Instant::now());
+        }
+        let (epoch, stamped_at, wire) = match tokio::time::timeout(POLL, rx.recv()).await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => continue,
+        };
+        let taken_at = Instant::now();
+        shared.wake();
+        send_one(&mut p, epoch, stamped_at, taken_at, wire).await;
+    }
+    tracing::debug!(session = %p.session_id, "FFmpeg DC sink task exiting (channel closed)");
+}
+
+/// One frame, as the old send task writes it (`peer.rs`, the FFmpeg pump's
+/// send task): the epoch discard, the lane's road, the 16 KiB chunks and their
+/// FR-17 framing, the ledgers. Only the measures' starts differ ([`Measured`]).
+async fn send_one(p: &mut Parts, epoch: u64, stamped_at: Instant, taken_at: Instant, wire: Bytes) {
+    let total = wire.len();
+    let mut unsent = p.budget_bytes.unsent(total); // FR-148 D46
+    // rc.445 — a frame from a previous encoder epoch is stale.
+    let stale = epoch < p.send_epoch.load(Relaxed);
+    if !stale && let Some(out) = p.lane.route(&wire, stamped_at).await {
+        let ser_start = Instant::now();
+        // FR-74 P1b — the head frame's stamp, aged by the direct gate.
+        p.send_head_enqueued_us.store(
+            stamped_at
+                .saturating_duration_since(p.head_wait_epoch)
+                .as_micros() as u64
+                + 1,
+            Relaxed,
+        );
+        let mut off = 0usize;
+        let mut ok = true;
+        let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
+        let mut chunk_idx: u16 = 0;
+        while off < total {
+            let end = (off + SCTP_CHUNK_SIZE).min(total);
+            let res = if p.chunk_framing {
+                let framed = crate::peer::chunk_framed(
+                    out.frame_seq,
+                    chunk_idx,
+                    chunk_count,
+                    &wire.slice(off..end),
+                );
+                out.dc.send(&Bytes::from(framed)).await
+            } else {
+                out.dc.send(&wire.slice(off..end)).await
+            };
+            chunk_idx = chunk_idx.saturating_add(1);
+            if let Err(e) = res {
+                let n = p.send_errors.fetch_add(1, Relaxed) + 1;
+                tracing::warn!(
+                    session = %p.session_id, %e, send_errors = n,
+                    "FFmpeg DC sink: DC send failed"
+                );
+                ok = false;
+                break;
+            }
+            unsent.sent(end - off); // FR-148 D46
+            off = end;
+        }
+        if p.lane.written(&out, ok) {
+            p.frames_sent.fetch_add(1, Relaxed);
+            p.bytes_written.fetch_add(total as u64, Relaxed);
+            p.goodput.record_frame(
+                total as u64,
+                ser_start.elapsed(),
+                crate::peer::video_bytes_is_keyframe(&wire),
+            );
+            let done = Instant::now();
+            let m = Measured::of(stamped_at, taken_at, done);
+            p.send_wait.sent(stamped_at, done);
+            p.send_stall_us.fetch_max(m.own_us, Relaxed);
+            // FR-35 P3 — the opening burst as a probe.
+            if p.in_opener_grace.load(Relaxed) {
+                p.opener_wait_us_max.fetch_max(m.own_us, Relaxed);
+                p.opener_bytes.fetch_add(total as u64, Relaxed);
+            }
+        }
+    }
+    p.send_head_enqueued_us.store(0, Relaxed);
+    p.inflight_bytes.fetch_sub(total, Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(depth: usize) -> (SinkFacts, mpsc::Receiver<Item>) {
+        let (tx, rx) = mpsc::channel(depth);
+        let f = SinkFacts {
+            tx,
+            shared: Arc::new(Shared::default()),
+            inflight_bytes: Arc::new(AtomicUsize::new(0)),
+            send_wait: Arc::new(SendWait::default()),
+            head_stamp_us: Arc::new(AtomicU64::new(0)),
+            head_epoch: Instant::now(),
+            frames_sent: Arc::new(AtomicU64::new(0)),
+            bytes_written: Arc::new(AtomicU64::new(0)),
+            send_stall_us: Arc::new(AtomicU64::new(0)),
+            opener_wait_us_max: Arc::new(AtomicU64::new(0)),
+            opener_bytes: Arc::new(AtomicU64::new(0)),
+        };
+        (f, rx)
+    }
+
+    /// FR-167 L1's I1 and I3 — R8's encode thread: `state` and `submit` from a
+    /// plain OS thread, with no runtime, and the thread form of the park,
+    /// unparked at the dequeue that empties the queue.
+    #[test]
+    fn a_thread_reads_submits_and_parks_without_a_runtime() {
+        let (s, mut rx) = sink(4);
+        s.facts.shared.publish(Some((true, true)));
+        let stage = std::thread::spawn({
+            let s = s.clone();
+            move || {
+                assert_eq!(s.state(), SinkState::Ready);
+                s.submit(item(0)).unwrap();
+                s.wake_when_ready(std::thread::current());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while s.state() == SinkState::Full && Instant::now() < deadline {
+                    std::thread::park_timeout(Duration::from_millis(50));
+                }
+                s.state()
+            }
+        });
+        // The task's side: take the AU once it is there, then wake.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rx.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "the stage never submitted");
+            std::thread::yield_now();
+        }
+        s.facts.shared.wake();
+        assert_eq!(stage.join().unwrap(), SinkState::Ready);
+    }
+
+    /// FR-167 L1's I5 — each move to open counts once; staying open, or a
+    /// close, counts nothing.
+    #[test]
+    fn each_move_to_open_counts_once() {
+        let (f, _rx) = facts(4);
+        assert_eq!(f.opened(), 0);
+        f.shared.publish(Some((false, true)));
+        f.shared.publish(Some((true, true)));
+        f.shared.publish(Some((true, true)));
+        assert_eq!(f.opened(), 1);
+        f.shared.publish(None);
+        f.shared.publish(Some((true, false)));
+        assert_eq!(f.opened(), 2);
+    }
+
+    fn sink(depth: usize) -> (DcSink, mpsc::Receiver<Item>) {
+        let (facts, rx) = facts(depth);
+        (DcSink { facts }, rx)
+    }
+
+    fn item(epoch: u64) -> Item {
+        (epoch, Instant::now(), Bytes::from_static(b"au"))
+    }
+
+    /// One queued is `Full`; taking it is `Ready`. The channel keeps today's
+    /// slots, so the second packet of one access unit still fits.
+    #[test]
+    fn one_queued_is_full_and_a_second_packet_still_fits() {
+        let (s, mut rx) = sink(4);
+        s.facts.shared.publish(Some((true, true)));
+        assert_eq!(s.state(), SinkState::Ready);
+        s.submit(item(0)).unwrap();
+        assert_eq!(s.state(), SinkState::Full);
+        assert_eq!(s.facts().queued(), 1);
+        s.submit(item(0)).expect("the AU's second packet fits");
+        assert_eq!(s.facts().queued(), 2);
+        rx.try_recv().unwrap();
+        assert_eq!(s.state(), SinkState::Full, "one still queued");
+        rx.try_recv().unwrap();
+        assert_eq!(s.state(), SinkState::Ready);
+    }
+
+    /// A full channel hands the item back, as the old `try_send` did.
+    #[test]
+    fn a_full_channel_hands_the_item_back() {
+        let (s, _rx) = sink(1);
+        s.facts.shared.publish(Some((true, true)));
+        s.submit(item(1)).unwrap();
+        assert!(matches!(s.submit(item(2)), Err(Rejected::Full((2, _, _)))));
+    }
+
+    /// Nothing stashed, or stashed and not open, is `NotOpen` (rc.97).
+    #[test]
+    fn the_stash_reads_not_open_until_it_is_open() {
+        let (s, _rx) = sink(4);
+        assert_eq!(s.state(), SinkState::NotOpen, "nothing read yet");
+        assert_eq!(s.facts().ordered(), None);
+        s.facts.shared.publish(Some((false, true)));
+        assert_eq!(s.state(), SinkState::NotOpen);
+        assert_eq!(
+            s.facts().ordered(),
+            Some(true),
+            "stashed, so the heartbeat names it"
+        );
+        s.facts.shared.publish(Some((true, false)));
+        assert_eq!(s.state(), SinkState::Ready);
+        assert_eq!(s.facts().ordered(), Some(false));
+        s.facts.shared.publish(None);
+        assert_eq!(s.state(), SinkState::NotOpen);
+        assert_eq!(s.facts().ordered(), None);
+    }
+
+    /// The task gone is `Closed`, before anything else.
+    #[test]
+    fn a_gone_task_is_closed() {
+        let (s, rx) = sink(4);
+        s.facts.shared.publish(Some((true, true)));
+        drop(rx);
+        assert_eq!(s.state(), SinkState::Closed);
+        assert!(matches!(s.submit(item(3)), Err(Rejected::Closed(_))));
+    }
+
+    /// The park ends at the dequeue that leaves nothing queued, not before.
+    #[tokio::test]
+    async fn the_park_ends_when_nothing_is_queued() {
+        let (s, mut rx) = sink(4);
+        s.facts.shared.publish(Some((true, true)));
+        s.submit(item(0)).unwrap();
+        s.submit(item(0)).unwrap();
+        let parked = tokio::spawn({
+            let s = s.clone();
+            async move { s.ready().await }
+        });
+        tokio::task::yield_now().await;
+        rx.recv().await.unwrap();
+        s.facts.shared.wake();
+        tokio::task::yield_now().await;
+        assert!(!parked.is_finished(), "one is still queued");
+        rx.recv().await.unwrap();
+        s.facts.shared.wake();
+        assert_eq!(parked.await.unwrap(), SinkState::Ready);
+    }
+
+    /// A wake that came before the park is kept, so none is lost.
+    #[tokio::test]
+    async fn a_wake_before_the_park_is_not_lost() {
+        let (s, mut rx) = sink(4);
+        s.submit(item(0)).unwrap();
+        rx.recv().await.unwrap();
+        s.facts.shared.wake();
+        assert_eq!(s.ready().await, SinkState::Ready);
+    }
+
+    /// The park ends when the task goes, with nothing to wake it.
+    #[tokio::test]
+    async fn the_park_ends_when_the_task_goes() {
+        let (s, rx) = sink(4);
+        s.submit(item(0)).unwrap();
+        let parked = tokio::spawn({
+            let s = s.clone();
+            async move { s.ready().await }
+        });
+        tokio::task::yield_now().await;
+        drop(rx);
+        assert_eq!(parked.await.unwrap(), SinkState::Closed);
+    }
+
+    /// The task's exit wakes the park and says the stash is gone.
+    #[tokio::test]
+    async fn the_task_s_exit_wakes_the_park() {
+        let shared = Arc::new(Shared::default());
+        shared.publish(Some((true, true)));
+        drop(WakeOnExit(Arc::clone(&shared)));
+        assert!(!shared.open());
+        tokio::time::timeout(Duration::from_secs(1), shared.woke.notified())
+            .await
+            .expect("the exit left a wake");
+    }
+
+    /// `send_wait` runs from the stamp and contains the queue wait; the
+    /// frame's own send runs from the dequeue (FR-35's inputs, D26's table).
+    #[test]
+    fn the_wait_runs_from_the_stamp_and_the_own_send_from_the_dequeue() {
+        let stamped = Instant::now();
+        let taken = stamped + Duration::from_millis(40);
+        let done = taken + Duration::from_millis(25);
+        let m = Measured::of(stamped, taken, done);
+        assert_eq!(m.wait_us, 65_000);
+        assert_eq!(m.own_us, 25_000);
+        // A clock that moved under us reads 0, never wraps.
+        assert_eq!(Measured::of(done, done, taken).own_us, 0);
+    }
+
+    /// The head's age runs from its stamp, and nothing on the wire is `None`.
+    #[test]
+    fn the_head_age_runs_from_the_stamp() {
+        let (f, _rx) = facts(4);
+        assert_eq!(f.head_age(Instant::now()), None);
+        let stamped = f.head_epoch + Duration::from_millis(10);
+        let us = stamped.saturating_duration_since(f.head_epoch).as_micros() as u64 + 1;
+        f.head_stamp_us.store(us, Relaxed);
+        let age = f.head_age(stamped + Duration::from_millis(30)).unwrap();
+        assert_eq!(age, Duration::from_millis(30));
+    }
+}

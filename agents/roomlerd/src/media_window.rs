@@ -16,6 +16,7 @@
 //! | `kf_ask_to_queued_ms`, `kf_asks`, `kf_asks_gapped` | N12 | how long a viewer's keyframe ask waits, and how many the 500 ms gap drops |
 //! | `idr_causes` | cause-tagged IDR | why a session pays for each keyframe |
 //! | `dc_lock_ms` | §2.5 | the data-channel mutex wait that `send_wait` does not contain |
+//! | `sink_wait_ms` | R7 | the same wait on `dc_sink`, as the encode stage's park before capture (`media_sink`), per encoded frame |
 //! | `maxrate_bps`, `window_ms` | R12's red, L03 | the ceiling in force, and the window's real length |
 //!
 //! Histograms, not means, because a p99 over a second at 120 fps is about one
@@ -190,6 +191,8 @@ pub struct WindowReport {
     pub handoff_gap: LogHist,
     pub kf_ask_to_queued: LogHist,
     pub dc_lock: LogHist,
+    /// FR-135 R7 — the sink's park of each encoded frame's pass (`dc_sink`).
+    pub sink_wait: LogHist,
     pub idr_causes: [u32; IdrCause::COUNT],
     /// FR-135 R4b (§6.9) — the capture rungs a capture stage took: a reopen
     /// onto another backend, or onto none. Counted, not printed: the heartbeat
@@ -209,6 +212,7 @@ pub struct MediaWindow {
     last_handoff: Option<Instant>,
     kf_ask_to_queued: LogHist,
     dc_lock: LogHist,
+    sink_wait: LogHist,
     idr_causes: [u32; IdrCause::COUNT],
     capture_rungs: u32,
     /// The session fold's own clock and count, apart from the heartbeat's.
@@ -245,6 +249,7 @@ impl MediaWindow {
             last_handoff: None,
             kf_ask_to_queued: LogHist::default(),
             dc_lock: LogHist::default(),
+            sink_wait: LogHist::default(),
             idr_causes: [0; IdrCause::COUNT],
             capture_rungs: 0,
             fold: Fold {
@@ -296,6 +301,12 @@ impl MediaWindow {
         self.dc_lock.add(waited);
     }
 
+    /// FR-135 R7 — an encoded frame's pass parked `waited` for the sink
+    /// (`dc_sink`), the old path's [`Self::on_dc_lock`] moved before capture.
+    pub fn on_sink_wait(&mut self, waited: Duration) {
+        self.sink_wait.add(waited);
+    }
+
     /// A keyframe was forced, for `cause`.
     pub fn on_force(&mut self, cause: IdrCause) {
         let slot = &mut self.idr_causes[cause as usize];
@@ -326,6 +337,7 @@ impl MediaWindow {
             handoff_gap: self.handoff_gap,
             kf_ask_to_queued: self.kf_ask_to_queued,
             dc_lock: self.dc_lock,
+            sink_wait: self.sink_wait,
             idr_causes: self.idr_causes,
             capture_rungs: self.capture_rungs,
         };
@@ -337,6 +349,7 @@ impl MediaWindow {
         self.handoff_gap = LogHist::default();
         self.kf_ask_to_queued = LogHist::default();
         self.dc_lock = LogHist::default();
+        self.sink_wait = LogHist::default();
         self.idr_causes = [0; IdrCause::COUNT];
         self.capture_rungs = 0;
         report
