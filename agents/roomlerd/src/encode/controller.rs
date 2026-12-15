@@ -222,13 +222,19 @@ impl RateMove {
     /// The swap road's schedule: the wanted rate becomes the run rate (the
     /// stage then opens its replacement) once none is in flight and
     /// [`SWAP_MIN_INTERVAL`] passed since the last one was taken.
-    pub(crate) fn schedule(&mut self, now: Instant) {
+    ///
+    /// #5008 review M5: a wanted rate the encoder already runs at (`live_bps`)
+    /// is no swap. The stage opens no replacement at it (`apply_rate`'s
+    /// "already running at it"), so none would ever land, and a pending one
+    /// would hold every later move for the session. The old pump rebuilt the
+    /// same encoder there, for an IDR and nothing else.
+    pub(crate) fn schedule(&mut self, now: Instant, live_bps: Option<u32>) {
         if !self.swap_pending
             && let Some(bps) = self.swap_wanted
             && gap_passed(self.last_swap_at, SWAP_MIN_INTERVAL, now)
         {
             self.swap_wanted = None;
-            self.swap_pending = true;
+            self.swap_pending = live_bps != Some(bps);
             self.run_bps = bps;
         }
     }
@@ -752,7 +758,7 @@ impl SessionController {
         gate_hold: bool,
         now: Instant,
     ) -> Plan {
-        self.rate.schedule(now);
+        self.rate.schedule(now, self.live.map(|l| l.maxrate_bps));
         let draining = self.governor.draining(now);
         let target = policy::plan_dims(&dims).effective_target;
         let want_dims = super::resample::target_dims(s.native, target);
@@ -951,9 +957,34 @@ mod tests {
         m.on_tick(None, live, true, quiet);
         assert_eq!(m.held(), None);
         assert_eq!(m.swap_wanted(), Some(2_500_000));
-        m.schedule(quiet);
+        m.schedule(quiet, Some(live.maxrate_bps));
         assert!(m.swap_pending());
         assert_eq!(m.run_bps(), 2_500_000);
+
+        // #5008 review M5: a wanted rate the encoder runs at is no swap (the
+        // stage opens none at it), so nothing waits on one; the next differs.
+        m.swap_done(quiet, Some(2_500_000), 2_500_000);
+        let later = quiet + SWAP_MIN_INTERVAL;
+        m.on_decrease(applied(2_000_000), rebuild_bound(2_500_000), false);
+        m.on_tick(
+            Some(applied(2_500_000)),
+            rebuild_bound(2_500_000),
+            false,
+            later,
+        );
+        assert_eq!(m.swap_wanted(), Some(2_500_000));
+        m.schedule(later, Some(2_500_000));
+        assert!(!m.swap_pending());
+        assert_eq!((m.swap_wanted(), m.run_bps()), (None, 2_500_000));
+        m.on_tick(
+            Some(applied(1_800_000)),
+            rebuild_bound(2_500_000),
+            false,
+            later,
+        );
+        m.schedule(later, Some(2_500_000));
+        assert!(m.swap_pending());
+        assert_eq!(m.run_bps(), 1_800_000);
 
         // A held relay increase that would cost an IDR (FR-62 A2) is cleared by
         // the next decrease too, which runs at once on an in-place cell.

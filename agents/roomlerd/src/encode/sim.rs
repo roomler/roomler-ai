@@ -3653,10 +3653,13 @@ mod tests {
     /// constants are the pump's own: `DEFER_QUIET` 1.2 s, `SWAP_MIN_INTERVAL`
     /// 3 s, the motion clock's 4 KB.
     ///
-    /// Its one departure is design §2.3's B3 as ONE rule: a newer target also
-    /// clears a wanted swap not yet scheduled. The pump's held arms clear
-    /// `deferred_bps` only, so a swap it wanted before them was still started;
-    /// `departures` counts the samples where that mattered.
+    /// Its two departures, each counted where it mattered:
+    /// - design §2.3's B3 as ONE rule: a newer target also clears a wanted
+    ///   swap not yet scheduled. The pump's held arms clear `deferred_bps`
+    ///   only, so a swap it wanted before them was still started (`departures`);
+    /// - a wanted rate the encoder already runs at is no swap (#5008 review
+    ///   M5, `RateMove::schedule`): the pump rebuilt the same encoder, for an
+    ///   IDR and nothing else (`same_rate`).
     struct OldRoads {
         constrained: bool,
         thrift: bool,
@@ -3671,6 +3674,7 @@ mod tests {
         last_deferred_apply_at: Option<Instant>,
         last_motion_at: Option<Instant>,
         departures: u32,
+        same_rate: u32,
     }
 
     impl OldRoads {
@@ -3714,7 +3718,11 @@ mod tests {
                 && crate::clock::gap_passed(self.last_swap_at, now, Self::SWAP_MIN_INTERVAL)
             {
                 self.swap_wanted = None;
-                self.pending = Some((bps, pass));
+                if bps == self.live {
+                    self.same_rate += 1;
+                } else {
+                    self.pending = Some((bps, pass));
+                }
             }
         }
 
@@ -3817,7 +3825,7 @@ mod tests {
             soft_cap: None,
         };
 
-        let (mut swaps, mut held, mut departures) = (0u32, 0u32, 0u32);
+        let (mut swaps, mut held, mut departures, mut same_rate) = (0u32, 0u32, 0u32, 0u32);
         for constrained in [true, false] {
             for B0Rec {
                 label,
@@ -3896,6 +3904,7 @@ mod tests {
                     last_deferred_apply_at: None,
                     last_motion_at: None,
                     departures: 0,
+                    same_rate: 0,
                 };
                 // The stage's side: what it runs at, its encoder count, the
                 // plan rate it last acted on, the replacement in flight.
@@ -4048,12 +4057,13 @@ mod tests {
                     prev_at = at;
                 }
                 departures += old.departures;
+                same_rate += old.same_rate;
                 assert!(frames > 100, "{label}: {frames} frames");
             }
         }
         // What the replay crossed, for the PR's record (`--nocapture`).
         println!(
-            "rebuild-bound replay: {swaps} swaps adopted, {held} held samples, {departures} B3 departures"
+            "rebuild-bound replay: {swaps} swaps adopted, {held} held samples, {departures} B3 departures, {same_rate} same-rate swaps"
         );
         assert!(
             swaps > 0 && held > 0,
