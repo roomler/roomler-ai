@@ -414,16 +414,13 @@ async fn the_stages_end_reaches_the_plan_with_its_reason() {
     assert_eq!(exits.len(), 1, "on_exit once: {exits:?}");
 }
 
-/// #5008 m1 — a stage whose thread ends without its `Exited` (a panic on the
-/// stage's thread closes the channel and says nothing) is an encoder fault in
-/// the plan, so the viewer is told why its picture froze.
+/// #5008 review m1 — a stage whose thread ends without its `Exited` (a panic
+/// on the stage's thread, or in FFI under it, closes the channel and says
+/// nothing) is an encoder fault in the plan, with `STAGE_UNWOUND`'s words, so
+/// the viewer is told why its picture froze; `on_exit` hears it once.
 ///
-/// It lands with W-10's m1 on #5008, which maps a closed channel with no
-/// `Exited` to `ExitWhy::EncoderFault("the encode stage's thread ended without
-/// a word")`; this branch is cut before it, where a closed channel is a plain
-/// `Stopped`. Red before m1: `run` hands back `Stopped`, and the plan has no
-/// stop.
-#[ignore = "lands with #5008 m1"]
+/// Red: `run`'s closed-channel arm handing back `ExitWhy::Stopped`, as before
+/// m1 (`run` returns `Stopped`, and the plan has no stop).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stage_that_ends_without_a_word_is_an_encoder_fault_in_the_plan() {
     let _serial = crate::media_share::test_serial();
@@ -435,15 +432,15 @@ async fn a_stage_that_ends_without_a_word_is_an_encoder_fault_in_the_plan() {
     let (tx, rx) = mpsc::channel(8);
     drop(tx);
     let back = ended(tokio::spawn(run(r.st, Fake::new(&seen), rx))).await;
-    let words = "the encode stage's thread ended without a word";
     assert!(
-        matches!(&back, ExitWhy::EncoderFault(e) if e == words),
+        matches!(&back, ExitWhy::EncoderFault(e) if e == STAGE_UNWOUND),
         "{back:?}"
     );
     let plan = crate::media_plan::m6_probe::take(session_id).expect("the plan we registered");
     let stop = plan.stopped.expect("the plan says why the picture froze");
     assert_eq!(stop.why, "encoder_fault");
-    assert_eq!(stop.detail, words);
+    assert_eq!(stop.detail, STAGE_UNWOUND);
+    assert_eq!(seen.exits.lock().unwrap().len(), 1, "on_exit once");
     close(pc).await;
 }
 
@@ -479,37 +476,119 @@ async fn a_hook_that_panics_ends_the_shell_and_stops_the_stage() {
     close(pc).await;
 }
 
-/// Property 5 — the stage's `EventsLost` is counted, never an end: two
-/// reports of 3 and 4 lost events, then a window, and the heartbeat reads 7
-/// lost; the session runs on to the stage's own end. Observable behaviour
-/// only (the shell's count, which the heartbeat's `stage_events_lost` prints),
-/// so it holds whatever #5008's M2 does to how the stage keeps transitions.
+/// Polls `done` every 5 ms for at most 5 s; false when it never held.
+async fn within_5s(mut done: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if done() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    done()
+}
+
+/// Property 5 (#5008 review M2) — what a full channel costs, in the order the
+/// stage sends it once room returns (`EncodeStage::emit`): the transitions it
+/// held (`OpenAsked`, then `Built`), ahead of anything newer; then
+/// `Fault{EventsLost}`, which counts lost SAMPLES only; then the next sample.
+/// The shell takes the held transitions (the stage's plan names the new
+/// encoder, so #5003 A7 applies its next rate move, and `rc:media-plan` names
+/// its cell), the heartbeat reads every lost sample (3, then 3 + 4 = 7), and
+/// nothing ends: the session runs on to the stage's own end. Observable
+/// behaviour only: the plans, and the shell's count, which the heartbeat's
+/// `stage_events_lost` prints. That the stage holds a transition and never
+/// drops one is pinned on the stage's side, in `encode::stage`'s
+/// `a_full_channel_holds_the_transitions_and_the_session_opens_and_moves`.
 ///
 /// Red: `self.events_lost += count` removed from `on_fault` (the heartbeat
-/// reads 0).
+/// reads 0, then 0); and `self.controller.on_built(b)` removed from the
+/// shell's `on_built` (the stage's plan names no encoder: `encoder_seq` 0).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lost_events_are_counted_into_the_heartbeat_and_end_nothing() {
+async fn lost_samples_are_counted_and_the_transitions_held_ahead_of_them_land() {
     let _serial = crate::media_share::test_serial();
     let r = rig("M6-LOST").await;
-    let pc = r.pc.clone();
+    let (pc, cell, session_id) = (r.pc.clone(), r.cell.clone(), r.session_id);
+    crate::media_plan::m6_probe::register(session_id);
     let seen = Arc::new(Seen::default());
-    let (tx, rx) = mpsc::channel(8);
-    for count in [3, 4] {
-        tx.send(StageEvent::Fault {
-            at: Instant::now(),
-            what: StageFault::EventsLost { count },
-        })
-        .await
-        .expect("the shell listens");
-    }
+    let at = Instant::now();
+    let facts = BackendFacts {
+        name: "h264_m6",
+        hw: true,
+        chroma444: false,
+        rate_move: crate::encode::stage::RateMoveCost::InPlace { idr: false },
+        maxrate_bps: 4_000_000,
+        fresh: true,
+        dims: (1280, 720),
+        fps: 30,
+    };
+    let lost = |count| StageEvent::Fault {
+        at,
+        what: StageFault::EventsLost { count },
+    };
+    let (tx, rx) = mpsc::channel(16);
+    // Room has returned: the held transitions in their order, the loss
+    // report, then the sample that found room.
+    tx.send(StageEvent::OpenAsked(OpenAsked {
+        at,
+        ask: 1,
+        dims: (1280, 720),
+        native: (1280, 720),
+        capacity: 8,
+        rebuild: false,
+        real: true,
+        stalled: false,
+        stalls_total: 0,
+    }))
+    .await
+    .expect("the shell listens");
+    tx.send(StageEvent::Built(Box::new(Built {
+        at,
+        facts,
+        bps: facts.maxrate_bps,
+        open_us: 9_000,
+        trail: crate::media_plan::OpenTrail::default(),
+        capture_backend: "m6",
+        capture_gpu: false,
+        cq_bias: 0,
+        target: TargetResolution::Native,
+        encoder_seq: 1,
+        open_ask: 1,
+    })))
+    .await
+    .expect("the shell listens");
+    tx.send(lost(3)).await.expect("the shell listens");
+    tx.send(window()).await.expect("the shell listens");
+    let shell = tokio::spawn(run(r.st, Fake::new(&seen), rx));
+
+    assert!(
+        within_5s(|| seen.heartbeats.load(Ordering::Relaxed) == 1).await,
+        "the sample after the report is stepped"
+    );
+    assert!(
+        within_5s(|| cell.load().stage.encoder_seq == 1).await,
+        "the held `Built` landed: the stage's plan names its encoder (#5003 A7), seq {}",
+        cell.load().stage.encoder_seq
+    );
+    let plan = crate::media_plan::m6_probe::read(session_id).expect("the plan we registered");
+    assert_eq!(
+        plan.cell.as_deref(),
+        Some("h264_m6:yuv420"),
+        "and rc:media-plan names its cell"
+    );
+
+    // Later, a second episode: its report, then its sample.
+    tx.send(lost(4)).await.expect("the shell listens");
     tx.send(window()).await.expect("the shell listens");
     tx.send(stopped()).await.expect("the shell listens");
-    let back = ended(tokio::spawn(run(r.st, Fake::new(&seen), rx))).await;
+    let back = ended(shell).await;
     assert!(
         matches!(back, ExitWhy::Stopped),
-        "lost events end nothing: {back:?}"
+        "lost samples end nothing: {back:?}"
     );
-    assert_eq!(*seen.lost_at_heartbeat.lock().unwrap(), vec![7]);
+    assert_eq!(*seen.lost_at_heartbeat.lock().unwrap(), vec![3, 7]);
+    let plan = crate::media_plan::m6_probe::take(session_id).expect("the plan we registered");
+    assert!(plan.stopped.is_none(), "no fault in the plan: {plan:?}");
     close(pc).await;
 }
 
