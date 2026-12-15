@@ -2625,7 +2625,7 @@ sequenceDiagram
 
 **When it runs.** Each DataChannel pump's capture open carries the session's
 `copy_readback` and the session's id
-([`pace.rs:278-289`](../agents/roomlerd/src/capture/pace.rs#L278-L289), one changed line
+([`pace.rs:334-346`](../agents/roomlerd/src/capture/pace.rs#L334-L346), one changed line
 at each of the five opens). The arm reads the verdict for the adapter its device is on at
 each open, each `reset` included
 ([`copy_readback.rs:344-365`](../agents/roomlerd/src/system_context/copy_readback.rs#L344-L365)),
@@ -2675,7 +2675,7 @@ frame
 That is also when the worker loads `d3d12.dll`, from System32, the first time it asks
 ([encoders.md](encoders.md#the-gpu-cross-phase-one-frame-across-two-adapters-fr-135-r17)).
 They are the backend's: `reset` keeps the device they were made on, and them with it
-([`dxgi_direct.rs:1589-1628`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1589-L1628)).
+([`dxgi_direct.rs:1676-1726`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1676-L1726)).
 A fall to GDI drops the backend and them, and the next DXGI backend makes them again at
 its first frame. A backend dropped while a refused copy still runs waits for that copy at
 most 1 s, then leaves what it uses unfreed rather than free it under the copy
@@ -2703,7 +2703,7 @@ recorded session's pool then makes a new buffer at a later frame, which is what 
 |---|---|
 | `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `map` or `copy_readback`, and `why` is `gpu_cross:proven`, `retry`, the step refused, or `gpu_cross:<why not>`. At most 4 a session ([`media_plan.rs:352-383`](../agents/roomlerd/src/media_plan.rs#L352-L383)), so a step refused at every retry, two moves a minute, cannot fill the 24 the session's other steps need. Written by the capture, so a VP9 DataChannel session carries them too ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)) |
 | `capture_backend`, the plan's `capture` | `dxgi-direct` and `cpu` on both forms |
-| `avg_readback_ms` (the DataChannel heartbeat) | the same span on both forms: from the readback's start, with the frame held, to its last row in CPU memory. The damage and the release are outside it on both ([`dxgi_direct.rs:1327-1350`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1327-L1350)) |
+| `avg_readback_ms` (the DataChannel heartbeat) | the same span on both forms: from the readback's start, with the frame held, to its last row in CPU memory. The damage and the release are outside it on both ([`dxgi_direct.rs:1411-1434`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1411-L1434)) |
 | the SYSTEM worker's log | the lines below |
 
 | Line | When | Fields |
@@ -2770,7 +2770,7 @@ sequenceDiagram
 ```
 
 **The gate.** Read at each backend open, a `reset`'s included
-([`dxgi_direct.rs:515-533`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L515-L533),
+([`dxgi_direct.rs:526-554`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L526-L554),
 [`cross_adapter.rs:464-516`](../agents/roomlerd/src/system_context/cross_adapter.rs#L464-L516)),
 under this boot's key, as `copy_readback`'s is
 ([`gpu_cross.rs:1001-1014`](../agents/roomlerd/src/system_context/gpu_cross.rs#L1001-L1014),
@@ -2788,19 +2788,19 @@ under this boot's key, as `copy_readback`'s is
 rows claim the session for its life. Before its verdict, after a refusal and across a
 `reset`, its frames are CPU frames or landed ones
 ([`cross_adapter.rs:164-166`](../agents/roomlerd/src/system_context/cross_adapter.rs#L164-L166),
-[`dxgi_direct.rs:1525-1526`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1525-L1526)).
+[`dxgi_direct.rs:1612-1613`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1612-L1613)).
 The capture-hold rule stays as it was: a capture that waits hands out no GPU frame from its
-own device ([`dxgi_direct.rs:1492`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1492)).
+own device ([`dxgi_direct.rs:1579`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1579)).
 Landed frames are the one exception, because they sit on the NVIDIA device, which the
 waiting capture never locks. So R4a does not hold such a session back
-([`pace.rs:72-123`](../agents/roomlerd/src/capture/pace.rs#L72-L123)): the pump reads the
+([`pace.rs:72-173`](../agents/roomlerd/src/capture/pace.rs#L72-L173)): the pump reads the
 class that the SYSTEM capture's last backend open wrote
-([`pace.rs:148-150`](../agents/roomlerd/src/capture/pace.rs#L148-L150)), or walks the
+([`pace.rs:198-200`](../agents/roomlerd/src/capture/pace.rs#L198-L200)), or walks the
 adapters while nothing has been written, and a walk that fails keeps the hold
-([`pace.rs:152-193`](../agents/roomlerd/src/capture/pace.rs#L152-L193)). Only the SYSTEM
+([`pace.rs:202-243`](../agents/roomlerd/src/capture/pace.rs#L202-L243)). Only the SYSTEM
 worker walks them. A User worker captures through WGC or scrap, whose GPU frames land
 nowhere, so it reads no class, and its session on GPU frames keeps the hold as before R17
-([`pace.rs:195-220`](../agents/roomlerd/src/capture/pace.rs#L195-L220)). A wrong answer
+([`pace.rs:245-270`](../agents/roomlerd/src/capture/pace.rs#L245-L270)). A wrong answer
 there costs speed, never a stall: a held session that could have waited, or a waiting one on
 CPU frames until its route opens.
 
@@ -2842,7 +2842,7 @@ made again, and when: [`cross_adapter.rs:615-647`](../agents/roomlerd/src/system
 **What lives where.** The route's state lives on the capture thread, made by the SYSTEM
 worker for a session whose `cross_adapter` is on and shared by every DXGI-direct backend
 that worker builds
-([`capture_pump.rs:647-665`](../agents/roomlerd/src/system_context/capture_pump.rs#L647-L665)).
+([`capture_pump.rs:648-682`](../agents/roomlerd/src/system_context/capture_pump.rs#L648-L682)).
 It holds two halves and the route between them:
 
 | Object | Holds | Made | Let go |
@@ -2866,7 +2866,7 @@ it in D3D12 once, when it is made
 ([`d3d12.rs:859-900`](../agents/roomlerd/src/system_context/d3d12.rs#L859-L900)), so a take
 opens nothing. Two are made when a size first lands, and the pool keeps up to 6 free; a new
 size lets the old size's go as their frames drop
-([`gpu_frame.rs:431-472`](../agents/roomlerd/src/capture/gpu_frame.rs#L431-L472),
+([`gpu_frame.rs:405-446`](../agents/roomlerd/src/capture/gpu_frame.rs#L405-L446),
 [`:265-274`](../agents/roomlerd/src/capture/gpu_frame.rs#L265-L274)). The pool hands out
 its newest free texture first, and a D3D12 copy is not ordered after D3D11 work. So at each
 take the landing device's immediate context signals `released`, under the device's
@@ -2900,7 +2900,7 @@ thread, at its first landed frame. A session's before and after on the real desk
 |---|---|
 | `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `cross_adapter` and the arm's CPU form (`map` or `copy_readback`), and `why` is `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or `gpu_cross:<why not>` ([`cross_adapter.rs:693-709`](../agents/roomlerd/src/system_context/cross_adapter.rs#L693-L709)). At most 4 a session, the readback's moves included ([`media_plan.rs:577-595`](../agents/roomlerd/src/media_plan.rs#L577-L595)) |
 | the encoder's input | `cpu` to `gpu`, why `reopened`, at the move, as FR-118's late reopen writes it |
-| the arm's name | `dxgi-direct-cross` while frames land, and `dxgi-direct` on a claimed session's CPU frames ([`dxgi_direct.rs:1412-1423`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1412-L1423)), in the SYSTEM worker's capture-timing line (`backend=`, 30 s apart at the least, [`capture_pump.rs:604-613`](../agents/roomlerd/src/system_context/capture_pump.rs#L604-L613)). With `capture_stage` on, the stage writes each change as a capture rung of its own, `dxgi-direct` to `dxgi-direct-cross` or back, why `in place`, and the plan's `capture.arm` then reads it ([`stage.rs:1198-1221`](../agents/roomlerd/src/capture/stage.rs#L1198-L1221)). The rung counts against the stage's 4, apart from the route's arrows |
+| the arm's name | `dxgi-direct-cross` while frames land, and `dxgi-direct` on a claimed session's CPU frames ([`dxgi_direct.rs:1497-1510`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1497-L1510)), in the SYSTEM worker's capture-timing line (`backend=`, 30 s apart at the least, [`capture_pump.rs:604-613`](../agents/roomlerd/src/system_context/capture_pump.rs#L604-L613)). With `capture_stage` on, the stage writes each change as a capture rung of its own, `dxgi-direct` to `dxgi-direct-cross` or back, why `in place`, and the plan's `capture.arm` then reads it ([`stage.rs:1198-1221`](../agents/roomlerd/src/capture/stage.rs#L1198-L1221)). The rung counts against the stage's 4, apart from the route's arrows |
 | the SYSTEM worker's log | the lines below |
 
 | Line | When | Fields |
@@ -3129,8 +3129,8 @@ MacBook proves what it buys.
 ⚠️ **Only a device's canary runs it, by construction.** `high_refresh` stands on `capture_wait`,
 `capture_stage` and R7's `dc_sink` (FR-135 §7.1), so a device turns it on with
 `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`. A canary that leaves one of the
-three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:432`](../agents/roomlerd/src/media_paths.rs#L432)),
-and a flipped default takes only where the three are new (`:444`), so R12's flip waits for R7's.
+three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:442`](../agents/roomlerd/src/media_paths.rs#L442)),
+and a flipped default takes only where the three are new (`:454`), so R12's flip waits for R7's.
 The viewer's half, the pointer-move gap per rate tier and the MediaCapabilities query from the
 session's target, is #4995's second PR; the capture's half is #4996, and the bench on macOS #4997.
 
