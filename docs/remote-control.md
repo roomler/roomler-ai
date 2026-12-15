@@ -1157,7 +1157,7 @@ that does not know the map works exactly as before.
 ⚠️ **An absent key never means "unavailable".** Agents before P0c send no map
 at all; their lists say what they claim. The map is off the wire when empty,
 and the server stores caps whole
-([`agent.rs:671`](../crates/services/src/dao/agent.rs#L671)), so an older
+([`agent.rs:683`](../crates/services/src/dao/agent.rs#L683)), so an older
 server drops it and a newer one keeps it with no migration.
 
 ⚠️ **`not-applicable` is the only code that hides a control, and it is how
@@ -7612,7 +7612,7 @@ verb `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
 `crates/remote_control/src/models.rs:1309`), matched by equality; a device without it
 is sent nothing. The device ends that one flow, with `server_terminated`, and the
 session goes on. After `rc:tunnel.resumed`, an exit with the verb names the flows it
-carries in `rc:tunnel.flows` (`ClientMsg::TunnelFlows`, `signaling.rs:1983`), which the
+carries in `rc:tunnel.flows` (`ClientMsg::TunnelFlows`, `signaling.rs:1988`), which the
 server records for its next decision and admits nothing on. What ends, where, and
 within what time:
 [tunnels.md](tunnels.md#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163).

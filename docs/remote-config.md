@@ -738,7 +738,7 @@ part:
   through it.
 
 **What an admin sees.** The dialog offers the colour description's four states
-(`ui/src/components/admin/RemoteConfigDialog.vue:253`), and its caption
+(`ui/src/components/admin/RemoteConfigDialog.vue:303`), and its caption
 says what `off` leaves, that a push cannot take the device offline, and that
 `on` pins the value while the built-in default follows each release (above).
 It says that `on`, or the default, also undoes an `off` set on the device, and
