@@ -244,7 +244,9 @@ pub fn linux_session_refusal(
     wayland_display: Option<&str>,
     display: Option<&str>,
 ) -> Option<&'static str> {
-    let set = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty());
+    fn set(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
     let session = set(session_type).map(str::to_ascii_lowercase);
     let wayland = match session.as_deref() {
         Some("wayland") => true,
