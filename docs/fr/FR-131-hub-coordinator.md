@@ -44,7 +44,7 @@ flowchart LR
 
 | Part | Where | What it does |
 |---|---|---|
-| `/hub` skill | `~/.claude/skills/hub/SKILL.md` | The coordinator. It defines Start, Tick, the signal table, model and effort tiers (§3 scope pinned to the top tier at max), dispatch, rotation (handoff, then the next generation), verification on the surface, operator escalation with exact commands, pause and resume, FR claims (the hub is the only claimant) and nesting. |
+| `/hub` skill | `~/.claude/skills/hub/SKILL.md` | The coordinator. It defines Start, Tick, the signal table, model and effort tiers (§3 scope pinned to the top tier: max until 2026-12-15, then xhigh, the ceiling for every worker, on Opus only), dispatch, rotation (handoff, then the next generation), verification on the surface, operator escalation with exact commands, pause and resume, FR claims (the hub is the only claimant) and nesting. |
 | Worker protocol | `~/.claude/skills/hub/worker.md` | Start (orient on the surface, plan, report), the loop, the message verbs both ways (their single definition), questions, handoff, park, sub-hub, and the `status.json` schema. |
 | Templates | `~/.claude/skills/hub/templates.md` | The hub issue, the brief, the worker's progress comment, and the FR, task and sub-issue shapes. |
 | Helper | `~/.claude/skills/hub/hub.mjs` | No dependencies. `init`, `add`, `spawn` (including `--rotate [--from-status]`), `stop`, `respawn`, `msg`, `status` (the board plus recommendations), `sync` (reading the hub issue's controls and queue) and `attach`. |
