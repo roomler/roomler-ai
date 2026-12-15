@@ -187,11 +187,20 @@ impl Rules {
     /// `system_context::copy_readback`), and `cross_adapter` the route across
     /// adapters there, on a host in its class (PR 3,
     /// `system_context::cross_adapter`).
+    ///
+    /// R12's `high_refresh` is built and off by default too (FR-167, #4995).
+    /// It stands on `capture_wait`, `capture_stage` and `dc_sink` (§7.1's
+    /// second table), and `dc_sink` has no code in this build, so a canary
+    /// entry for it is refused `requires:dc_sink` until R7's code ships: R12's
+    /// flip waits for R7's by construction. Its first part is the ladder above
+    /// 25 M (`encode::aimd::Ladder`) and VideoToolbox's low-delay flag above
+    /// 60 fps.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
             | CaptureWait.bit()
             | CaptureStage.bit()
+            | HighRefresh.bit()
             | CrossAdapter.bit()
             | CopyReadback.bit(),
         new_by_default: Stats.bit() | MediaPlan.bit(),
@@ -309,6 +318,18 @@ impl MediaPaths {
             .iter()
             .chain(&self.implied)
             .map(|p| p.wire())
+            .collect()
+    }
+
+    /// The paths this session runs on their NEW code, by a canary entry or a
+    /// built-in default, in [`MediaPath::ALL`]'s order, for `rc:media-plan`'s
+    /// `new` (FR-167 #4995): the word a viewer's half of a phase follows, so
+    /// one switch turns the whole phase on or off, the viewer's side included.
+    pub fn new_wire(&self) -> Vec<&'static str> {
+        MediaPath::ALL
+            .into_iter()
+            .filter(|p| self.is_new(*p))
+            .map(MediaPath::wire)
             .collect()
     }
 
@@ -550,6 +571,27 @@ mod tests {
         }
         assert!(!d.any_key());
         assert!(d.legacy_wire().is_empty() && d.refused_wire().is_empty());
+        assert_eq!(
+            d.new_wire(),
+            MediaPath::ALL
+                .into_iter()
+                .filter(|p| default_new(Rules::THIS_BUILD, *p))
+                .map(MediaPath::wire)
+                .collect::<Vec<_>>(),
+            "a session with no key names its defaults"
+        );
+        assert!(!d.new_wire().contains(&"high_refresh"));
+    }
+
+    /// `new` names what a canary turned on beside the defaults, in ALL's order,
+    /// and never a path a key sent back or a canary entry that was refused.
+    #[test]
+    fn new_names_the_paths_on_their_new_code() {
+        let s = resolve(
+            &entries(&[MediaPlan]),
+            &entries(&[CopyReadback, CaptureWait, EncodeStage]),
+        );
+        assert_eq!(s.new_wire(), vec!["stats", "capture_wait", "copy_readback"]);
     }
 
     /// The push this R0 build exists to carry: `media_plan` off for the next
@@ -614,8 +656,40 @@ mod tests {
         assert!(!s.is_new(CaptureWait));
         assert_eq!(s.refused_wire(), vec!["capture_wait:legacy"]);
 
-        for p in [EncodeStage, HighRefresh] {
-            assert!(!p.built(), "{p}");
+        assert!(!EncodeStage.built());
+    }
+
+    /// FR-135 R12 (FR-167 #4995) — `high_refresh` is built and off by default.
+    /// It stands on the wait, the stage and the sink, and this build has no
+    /// sink, so even a device that asks for all three below it is refused for
+    /// the sink: no session runs R12 before R7's code does. On a build with the
+    /// sink it takes, and a pushed legacy entry for it, or for any path under
+    /// it, sends it back.
+    #[test]
+    fn high_refresh_is_built_and_off_and_waits_for_the_sink() {
+        assert!(HighRefresh.built());
+        assert!(!MediaPaths::default().is_new(HighRefresh));
+        assert!(!DcSink.built(), "R7 has not shipped in this build");
+
+        let all_below = [CaptureWait, CaptureStage, DcSink, HighRefresh];
+        let s = resolve(&Entries::default(), &entries(&all_below));
+        assert!(!s.is_new(HighRefresh));
+        assert!(s.refused_wire().contains(&"dc_sink:not_built".to_string()));
+        assert!(
+            s.refused_wire()
+                .contains(&"high_refresh:requires:dc_sink".to_string())
+        );
+
+        let with_sink = Rules {
+            built: Rules::THIS_BUILD.built | DcSink.bit(),
+            ..Rules::THIS_BUILD
+        };
+        let s = resolve_with(&Entries::default(), &entries(&all_below), with_sink);
+        assert!(s.is_new(HighRefresh), "with all three below it, it takes");
+        assert!(s.refused.is_empty());
+        for legacy in all_below {
+            let s = resolve_with(&entries(&[legacy]), &entries(&all_below), with_sink);
+            assert!(!s.is_new(HighRefresh), "{legacy} sends it back");
         }
     }
 

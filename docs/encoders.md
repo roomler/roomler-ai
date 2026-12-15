@@ -1983,10 +1983,13 @@ What a rate move costs decided the shape of the rate-control code: nine of its
 heuristics exist only to ration that cost
 ([FR-62](fr/FR-62-encoder-rate-changes-without-an-idr.md)). The pump hands every
 AIMD target to `FfmpegEncoder::set_bitrate`
-(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3027`), which snaps it to the
-ladder first (`encode/aimd.rs:507` — 100 k … 25 M, `coarsen_bitrate` at `:527`)
-and returns when the rung is the one already running. Only a rung crossing reaches
-the backend's arm, resolved once at open by `resolve_rate_mode` (`encoder.rs:869`).
+(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3086`), which snaps it to the
+session's ladder first and returns when the rung is the one already running: today's,
+100 k … 25 M (`encode/aimd.rs:507`, `coarsen_bitrate` at `:527`), or on a session whose
+`high_refresh` path is on, the same rungs and eight more up to 160 M (`Ladder`,
+`aimd.rs:577`; FR-135 R12, [remote-control.md §5.4](remote-control.md#the-rate-above-25-m-and-videotoolboxs-low-delay-fr-135-r12)).
+Only a rung crossing reaches the backend's arm, resolved once at open by
+`resolve_rate_mode` (`encoder.rs:904`).
 
 ```mermaid
 flowchart TD
