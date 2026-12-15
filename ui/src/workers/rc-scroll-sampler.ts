@@ -86,22 +86,25 @@ const RGB_ORDER: Record<string, 'rgba' | 'bgra'> = {
   BGRX: 'bgra',
 }
 
-/** Copy a frame's visible area out and read it as the scroll page. Null for
- *  a format with no 8-bit luma to read (10-bit, unknown); a sample with
- *  `read: null` for a frame that is not the page, or too small for it. */
+/** Copy a frame's visible area out and read it as the scroll page. A sample
+ *  with `read: null` for a frame that is not the page, too small for it, or
+ *  in a format with no 8-bit luma to read (10-bit, unknown, a GPU frame with
+ *  no format), so such a run counts as `unread` rather than as nothing
+ *  (#5017's review, n1). */
 export async function readScrollVideoFrame(frame: VideoFrame): Promise<ScrollSample | null> {
   const vr = frame.visibleRect
+  const w = vr?.width ?? frame.displayWidth
+  const h = vr?.height ?? frame.displayHeight
   const fmt = frame.format
-  if (!vr || !fmt) return null
-  const yuv = YUV_FORMATS.has(fmt)
-  const rgb = RGB_ORDER[fmt]
-  if (!yuv && !rgb) return null
-  const w = vr.width
-  const h = vr.height
+  const yuv = !!fmt && YUV_FORMATS.has(fmt)
+  const rgb = fmt ? RGB_ORDER[fmt] : undefined
+  if (!vr || (!yuv && !rgb)) return { read: null, w, h }
   const buf = new Uint8Array(frame.allocationSize())
   const layout = await frame.copyTo(buf)
   const plane0 = layout[0]
-  if (!plane0) return null
+  if (!plane0) return { read: null, w, h }
   const small = composeScrollLuma(buf.subarray(plane0.offset), w, h, plane0.stride, yuv ? 'luma' : rgb!)
-  return { read: small ? readScrollPieces(small, yuv) : null, w, h }
+  // n2: a full-range stream is scored against a full-range reference.
+  const limited = yuv && frame.colorSpace?.fullRange !== true
+  return { read: small ? readScrollPieces(small, limited) : null, w, h }
 }

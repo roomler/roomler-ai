@@ -25,7 +25,8 @@
 <button id="go" type="button">Start full screen (speed from ?speed=, 1-64 px a frame, default 4)</button>
 <script id="scroll-model">
 // The page's model: pure functions only, nothing that touches the page.
-// Mirrors ui/src/workers/rc-scroll-page.ts line for line.
+// Mirrors ui/src/workers/rc-scroll-page.ts line for line, but for
+// fillRefusal at the end, which is the page's alone.
 var SCROLL_PAGE = { cellW: 6, lineH: 10, glyphW: 5, glyphH: 7, glyphTop: 2, margin: 24, lines: 1024, glyphs: 32, ink: 16, paper: 235 };
 var SCROLL_PERIOD = SCROLL_PAGE.lines * SCROLL_PAGE.lineH;
 var SCROLL_MAX_SPEED = 64;
@@ -86,6 +87,23 @@ function paintMarkerLuma(luma, w, h, stride, corner, seq) {
     }
   }
   return true;
+}
+// #5017's review, m1. The viewer reads the text at a fixed place from the
+// frame's top-left and the markers at its bottom corners, so the page must be
+// the whole screen. A page that starts lower (a full-screen window below a
+// camera notch, a tab strip, a page left windowed) still reads both markers,
+// and would file a wrong, low score as if it were codec loss. So the page
+// refuses to start, and says why. This one is the page's alone (the viewer
+// has no screen to check); rcScrollPage.spec.ts pins it here.
+function fillRefusal(innerW, innerH, screenW, screenH) {
+  if (innerW === screenW && innerH === screenH) return null;
+  return 'Not started: the page is ' + innerW + ' x ' + innerH + ' but the screen is ' +
+    screenW + ' x ' + screenH + ' (CSS pixels), so the viewer would score the wrong pixels. ' +
+    (innerW === screenW && innerH < screenH
+      ? 'The top of the screen is not the page: a camera notch band, a tab strip or a menu bar. '
+      : 'The page is not full screen. ') +
+    'Make it fill the whole display at 100 % zoom (on a Mac with a camera notch, use a display ' +
+    'without one), then press again.';
 }
 </script>
 <script>
@@ -156,10 +174,28 @@ function paintMarkerLuma(luma, w, h, stride, corner, seq) {
     requestAnimationFrame(draw);
   }
 
+  // m1: the page runs only while it is the whole screen; otherwise it stops
+  // and the button says why.
+  function refusal() {
+    return fillRefusal(window.innerWidth, window.innerHeight, screen.width, screen.height);
+  }
+  function refuse(why) {
+    running = false;
+    var go = document.getElementById('go');
+    go.textContent = why;
+    go.style.display = '';
+  }
+
   document.getElementById('go').addEventListener('click', function () {
     var go = document.getElementById('go');
     go.textContent = 'Drawing the page...';
-    var start = function () {
+    // A full-screen change may still be settling: one more look a second on.
+    var start = function (looks) {
+      var why = refusal();
+      if (why) {
+        if (looks > 0) setTimeout(function () { start(looks - 1); }, 1000); else refuse(why);
+        return;
+      }
       go.style.display = 'none';
       size();
       if (!doc) doc = buildDoc();
@@ -167,9 +203,14 @@ function paintMarkerLuma(luma, w, h, stride, corner, seq) {
       requestAnimationFrame(draw);
     };
     var fs = document.documentElement.requestFullscreen ? document.documentElement.requestFullscreen() : null;
-    if (fs && fs.then) fs.then(function () { setTimeout(start, 300); }, start); else start();
+    if (fs && fs.then) fs.then(function () { setTimeout(function () { start(1); }, 300); }, function () { start(0); });
+    else start(0);
   });
-  window.addEventListener('resize', function () { if (running) size(); });
+  window.addEventListener('resize', function () {
+    if (!running) return;
+    var why = refusal();
+    if (why) refuse(why); else size();
+  });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') running = false; });
 })();
 </script>

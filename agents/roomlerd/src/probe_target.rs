@@ -324,10 +324,10 @@ pub const XWAYLAND_REFUSAL: &str = "probe-target cannot run on Xwayland: the X s
 /// m2 — the refusal a display no local socket reaches gets: `ssh -X`'s
 /// `localhost:10.0` is the viewer's own screen, never this host's, and a TCP
 /// connect to a closed port can hang for a minute (`capture::x_server_query`).
-pub const NO_LOCAL_X_REFUSAL: &str = "probe-target needs this host's own X server: no X server \
-     answers DISPLAY on a local socket (a forwarded ssh -X display is another machine's \
-     screen). Run it from a terminal in the signed-in X11 session, as the person signed in \
-     there";
+pub const NO_LOCAL_X_REFUSAL: &str = "probe-target needs this host's own X server: no local \
+     X server accepted this process on DISPLAY (a forwarded ssh -X display is another \
+     machine's screen; or no XAUTHORITY, as under sudo -u). Run it from a terminal in the \
+     signed-in X11 session, as the person signed in there";
 
 /// Why a Linux session cannot run the window, or `None` when it can: an X11
 /// session whose display is a local, real X server. Read from the session's
@@ -410,6 +410,11 @@ pub const KEY_LINE_EVERY: Duration = Duration::from_secs(10);
 /// reads nothing. So the window looks every [`KEY_LOOK_EVERY`], asks for key
 /// back when it lost it, and says so: one line per retake, at most one per
 /// [`KEY_LINE_EVERY`], a WARNING when it cannot, and a count at the end.
+///
+/// #5017's review, m2: it asks for key back only while the pointer is over
+/// the window ([`retake_key`]). The pad's cursor matters only there, and a
+/// probe puts the pointer there; a person answering a prompt that needs key,
+/// or pressing Ctrl-C in Terminal, has it elsewhere, and keeps key.
 #[derive(Debug, Default)]
 pub struct KeyWatch {
     retakes: u32,
@@ -419,12 +424,38 @@ pub struct KeyWatch {
     warned: bool,
 }
 
+/// m2 — whether a look asks for key back: only when the window is not key
+/// and the pointer is over it.
+pub fn retake_key(was_key: bool, pointer_over: bool) -> bool {
+    !was_key && pointer_over
+}
+
+/// m2 — whether the pointer `p` is over a window whose frame is `(x, y, w,
+/// h)`, both in AppKit's screen points (origin bottom-left). The edges count
+/// on both sides: AppKit's pointer y runs 1 to the screen's height, a point
+/// above the pixel rows, and the window sits on the screen's bottom edge.
+pub fn pointer_over(frame: (f64, f64, f64, f64), p: (f64, f64)) -> bool {
+    let (x, y, w, h) = frame;
+    p.0 >= x && p.0 <= x + w && p.1 >= y && p.1 <= y + h
+}
+
 impl KeyWatch {
-    /// One look, `at` after the window opened: `was_key` before it, and
-    /// `key_now` after the retake it asked for when the window was not key.
-    /// The line to print, if any.
-    pub fn look(&mut self, was_key: bool, key_now: bool, at: Duration) -> Option<String> {
+    /// One look, `at` after the window opened: `was_key` before it, whether
+    /// the pointer was over the window, and `key_now` after the retake it
+    /// asked for ([`retake_key`]). The line to print, if any.
+    pub fn look(
+        &mut self,
+        was_key: bool,
+        key_now: bool,
+        pointer_over: bool,
+        at: Duration,
+    ) -> Option<String> {
         if was_key && self.unkeyed == 0 {
+            return None;
+        }
+        if !was_key && !key_now && !pointer_over {
+            // m2 — not asked: the pointer is elsewhere, so whatever took key
+            // keeps it. No retake, and no step towards the warning.
             return None;
         }
         if was_key || key_now {
@@ -835,51 +866,110 @@ mod tests {
     fn the_mac_window_takes_key_back_and_says_so() {
         let s = Duration::from_secs_f64;
         let mut w = KeyWatch::default();
-        assert_eq!(w.look(true, true, s(0.5)), None, "key all along");
+        assert_eq!(w.look(true, true, true, s(0.5)), None, "key all along");
         assert_eq!(w.closing_line(), None, "never lost: nothing to say");
         // A click elsewhere at ~1 s; the next look takes key back at once.
-        let line = w.look(false, true, s(1.0)).expect("a retake is said");
+        let line = w.look(false, true, true, s(1.0)).expect("a retake is said");
         assert!(
             line.contains("+1.0 s") && line.contains("took key back"),
             "{line}"
         );
         // Lost again 2 s later: within KEY_LINE_EVERY, counted, not said.
-        assert_eq!(w.look(false, true, s(3.0)), None);
-        assert_eq!(w.look(false, true, s(5.0)), None);
+        assert_eq!(w.look(false, true, true, s(3.0)), None);
+        assert_eq!(w.look(false, true, true, s(5.0)), None);
         // The next line after KEY_LINE_EVERY carries the two unsaid and this.
-        let line = w.look(false, true, s(11.5)).expect("said again");
+        let line = w.look(false, true, true, s(11.5)).expect("said again");
         assert!(
             line.contains("3 times") && line.contains("(4 in all)"),
             "{line}"
         );
         // AppKit finishes a retake between looks: counted at the next look.
-        assert_eq!(w.look(false, false, s(30.0)), None, "one look without key");
-        let line = w.look(true, true, s(30.5)).expect("the late retake");
+        assert_eq!(
+            w.look(false, false, true, s(30.0)),
+            None,
+            "one look without key"
+        );
+        let line = w.look(true, true, true, s(30.5)).expect("the late retake");
         assert!(line.contains("+30.5 s"), "{line}");
         // A loss it cannot undo: a WARNING at the second look, once.
-        assert_eq!(w.look(false, false, s(50.0)), None);
-        let warn = w.look(false, false, s(50.5)).expect("the warning");
+        assert_eq!(w.look(false, false, true, s(50.0)), None);
+        let warn = w.look(false, false, true, s(50.5)).expect("the warning");
         assert!(
             warn.contains("WARNING") && warn.contains("left-click the pad"),
             "{warn}"
         );
-        assert_eq!(w.look(false, false, s(51.0)), None, "warned once");
+        assert_eq!(w.look(false, false, true, s(51.0)), None, "warned once");
         // A person's left-click on the pad makes it key: said, the warning
         // re-armed for a later loss.
-        assert!(w.look(true, true, s(70.0)).is_some());
-        assert_eq!(w.look(false, false, s(90.0)), None);
-        assert!(w.look(false, false, s(90.5)).is_some(), "warned again");
+        assert!(w.look(true, true, true, s(70.0)).is_some());
+        assert_eq!(w.look(false, false, true, s(90.0)), None);
+        assert!(
+            w.look(false, false, true, s(90.5)).is_some(),
+            "warned again"
+        );
         assert_eq!(
             w.closing_line().as_deref(),
             Some("probe-target: the window took key back 6 times in this run")
         );
         let mut once = KeyWatch::default();
-        once.look(false, true, s(1.0));
+        once.look(false, true, true, s(1.0));
         assert_eq!(
             once.closing_line().as_deref(),
             Some("probe-target: the window took key back once in this run")
         );
         assert_eq!(KEY_LOOK_EVERY, Duration::from_millis(500));
+    }
+
+    /// #5017's review, m2 — the Mac window asks for key back only while the
+    /// pointer is over it, so a prompt that needs key, or Terminal's Ctrl-C,
+    /// keeps key while the pointer is elsewhere: no retake, no line, and no
+    /// step towards the warning. Back over the pad, the next look retakes.
+    #[test]
+    fn the_mac_window_leaves_key_alone_while_the_pointer_is_elsewhere() {
+        let s = Duration::from_secs_f64;
+        assert!(retake_key(false, true), "not key, pointer over: ask");
+        assert!(
+            !retake_key(false, false),
+            "not key, pointer elsewhere: leave it"
+        );
+        assert!(!retake_key(true, true), "key: nothing to ask");
+        assert!(!retake_key(true, false));
+
+        // The window, 72 × 40 points at the screen's bottom-right corner of a
+        // 1512 × 982 point screen: AppKit's origin is bottom-left.
+        let frame = (1440.0, 0.0, 72.0, 40.0);
+        assert!(pointer_over(frame, (1476.0, 20.0)), "a cell's centre");
+        assert!(pointer_over(frame, (1440.0, 0.0)), "the bottom-left edge");
+        assert!(pointer_over(frame, (1512.0, 40.0)), "the top-right edge");
+        assert!(!pointer_over(frame, (1439.5, 20.0)), "left of it");
+        assert!(!pointer_over(frame, (1476.0, 40.5)), "above it");
+        assert!(!pointer_over(frame, (700.0, 500.0)), "a prompt mid-screen");
+
+        let mut w = KeyWatch::default();
+        assert_eq!(w.look(true, true, true, s(0.5)), None, "key all along");
+        // Terminal takes key for Ctrl-C, the pointer on Terminal: many looks,
+        // none asks, none warns.
+        for i in 0..10 {
+            let at = s(1.0 + f64::from(i) * 0.5);
+            assert_eq!(w.look(false, false, false, at), None, "{at:?}");
+        }
+        assert_eq!(w.closing_line(), None, "nothing was taken back");
+        // A probe puts the pointer on the pad: the next look retakes.
+        let line = w.look(false, true, true, s(7.0)).expect("a retake is said");
+        assert!(line.contains("took key back"), "{line}");
+        // A failed ask, then the pointer leaves: the leave is no step towards
+        // the warning; it comes at the second failed ask.
+        assert_eq!(w.look(false, false, true, s(20.0)), None, "one failed ask");
+        assert_eq!(w.look(false, false, false, s(20.5)), None, "not asked");
+        assert_eq!(w.look(false, false, false, s(21.0)), None, "not asked");
+        let warn = w
+            .look(false, false, true, s(21.5))
+            .expect("the second failed ask warns");
+        assert!(warn.contains("WARNING"), "{warn}");
+        assert_eq!(
+            w.closing_line().as_deref(),
+            Some("probe-target: the window took key back once in this run")
+        );
     }
 
     /// Paste the window into a `w × h` frame's bottom-right corner and read

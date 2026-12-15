@@ -11,7 +11,11 @@ its 5th percentile.
 
 1. On the host, open `scroll.html` in a browser, as a local file (nothing is served). Add
    `?speed=8` for 8 px a frame (1–64, default 4). Press the button: the page goes full screen,
-   draws its document and starts. Escape stops it.
+   draws its document and starts. Escape stops it. It starts only when it is the whole screen,
+   and otherwise says why on the button: the viewer reads the text from the frame's top-left, so
+   a page that starts lower would file a wrong score. On a MacBook with a camera notch, full
+   screen puts the page below the notch band, so it refuses there: bench on a display without
+   one.
 2. Keep the host's display at its native mode and at 100 % or 200 %. At a fractional scale the
    browser may resample the canvas, and the text is no longer the model's.
 3. In the viewer, set `localStorage['roomler-rc-bench'] = 'scroll'`, reload, and connect with

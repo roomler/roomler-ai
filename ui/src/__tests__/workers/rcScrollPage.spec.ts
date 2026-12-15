@@ -35,6 +35,7 @@ interface PageModel {
   docLuma: typeof docLuma
   scrollOffset: typeof scrollOffset
   paintMarkerLuma: typeof paintMarkerLuma
+  fillRefusal: (innerW: number, innerH: number, screenW: number, screenH: number) => string | null
 }
 
 /** The page's `<script id="scroll-model">`, run on its own: it touches nothing
@@ -43,7 +44,7 @@ function pageModel(): PageModel {
   const m = PAGE.match(/<script id="scroll-model">([\s\S]*?)<\/script>/)
   expect(m, 'scroll.html keeps its model in <script id="scroll-model">').not.toBeNull()
   return new Function(
-    `${m![1]}; return { SCROLL_PAGE, SCROLL_PERIOD, SCROLL_MAX_SPEED, docLuma, scrollOffset, paintMarkerLuma }`,
+    `${m![1]}; return { SCROLL_PAGE, SCROLL_PERIOD, SCROLL_MAX_SPEED, docLuma, scrollOffset, paintMarkerLuma, fillRefusal }`,
   )() as PageModel
 }
 
@@ -79,6 +80,30 @@ describe('N15 — the page draws what its model says', () => {
       expect(paintMarkerLuma(b, 400, 60, 400, corner, 1_234)).toBe(true)
       expect(Array.from(a)).toEqual(Array.from(b))
     }
+  })
+
+  // #5017's review, m1: the read assumes the page's (0, 0) is the frame's.
+  // A page that starts lower still reads both bottom markers, and would
+  // file a wrong, low score, so the page refuses unless it is the screen.
+  it('starts only when it is the whole screen, and says why it does not', () => {
+    const { fillRefusal } = pageModel()
+    expect(fillRefusal(1920, 1080, 1920, 1080)).toBeNull()
+    expect(fillRefusal(1512, 982, 1512, 982), 'a Mac without a notch band').toBeNull()
+    // Full screen on a MacBook with a camera notch: the system puts the
+    // window below the band, so the page is short at the top.
+    const notch = fillRefusal(1512, 945, 1512, 982)!
+    expect(notch).toContain('Not started')
+    expect(notch).toContain('1512 x 945')
+    expect(notch).toContain('1512 x 982')
+    expect(notch).toContain('notch')
+    // A maximised window with its tab strip, and the full-screen-refused
+    // fallback, which leaves the page windowed.
+    expect(fillRefusal(1920, 960, 1920, 1080)).toContain('notch band, a tab strip')
+    const windowed = fillRefusal(1280, 720, 1920, 1080)!
+    expect(windowed).toContain('not full screen')
+    expect(windowed).toContain('press again')
+    // Zoomed in: the page counts fewer CSS pixels than the screen.
+    expect(fillRefusal(1536, 864, 1920, 1080)).toContain('100 % zoom')
   })
 
   it('is text: small glyphs on paper, about one pixel in eight inked, and a whole-pixel scroll', () => {

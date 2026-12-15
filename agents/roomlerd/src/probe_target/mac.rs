@@ -30,7 +30,8 @@
 //!   Anything else can take key later (a click elsewhere, Approve on a
 //!   consent panel as the viewer reconnects), so the window looks every
 //!   500 ms and takes key back, and says so ([`super::KeyWatch`], #5015's
-//!   review, m1).
+//!   review, m1). It asks only while the pointer is over it (#5017's review,
+//!   m2), so a prompt that needs key, or Ctrl-C in Terminal, is not fought.
 //! - **The session.** Only a process in the person's GUI login session can
 //!   put a window on their screen, so a start over `roomler exec`, `roomler
 //!   ssh` or launchd is refused before any window is made, and a window the
@@ -44,7 +45,8 @@
 
 use super::{
     CURSOR_HOT, CURSOR_W, HEIGHT, KEY_LOOK_EVERY, KeyWatch, NO_GUI_SESSION_REFUSAL, WIDTH,
-    close_after, mac_window_refusal, pad_cursor, placement_line, render, repaint_for,
+    close_after, mac_window_refusal, pad_cursor, placement_line, pointer_over, render, repaint_for,
+    retake_key,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use objc2::rc::Retained;
@@ -391,13 +393,23 @@ fn open(mtm: MainThreadMarker) -> Result<Placed> {
     Ok(((x, y, WIDTH, HEIGHT), (mon_w, mon_h), key))
 }
 
-/// m1 — whether the window was key, and whether it is after asking for key
-/// back when it was not; `None` once it is gone. MAIN THREAD ONLY.
-fn keep_key(_mtm: MainThreadMarker) -> Option<(bool, bool)> {
+/// m1 — whether the window was key, whether it is after asking for key back,
+/// and whether the pointer was over it; `None` once it is gone. #5017's
+/// review, m2: it asks only while the pointer is over it ([`retake_key`]),
+/// so a prompt that needs key, or Terminal, keeps key while the pointer is
+/// elsewhere. MAIN THREAD ONLY.
+fn keep_key(_mtm: MainThreadMarker) -> Option<(bool, bool, bool)> {
     WINDOW.with_borrow(|w| {
         let (window, _view) = w.as_ref()?;
         let was = window.isKeyWindow();
-        if !was {
+        // Both in screen points, origin bottom-left.
+        let f = window.frame();
+        let p = NSEvent::mouseLocation();
+        let over = pointer_over(
+            (f.origin.x, f.origin.y, f.size.width, f.size.height),
+            (p.x, p.y),
+        );
+        if retake_key(was, over) {
             // A non-activating panel: key again without activating this
             // process or raising the person's app.
             window.makeKeyWindow();
@@ -405,7 +417,7 @@ fn keep_key(_mtm: MainThreadMarker) -> Option<(bool, bool)> {
                 set_pad_cursor();
             }
         }
-        Some((was, window.isKeyWindow()))
+        Some((was, window.isKeyWindow(), over))
     })
 }
 
@@ -459,8 +471,8 @@ pub(super) fn run(seconds: u64) -> Result<()> {
             continue;
         }
         // m1 — a late answer is no look: the next one comes 500 ms on.
-        if let Some(Some((was, now))) = crate::indicator::mac::on_main(MAIN_WAIT, keep_key)
-            && let Some(line) = watch.look(was, now, opened.elapsed())
+        if let Some(Some((was, now, over))) = crate::indicator::mac::on_main(MAIN_WAIT, keep_key)
+            && let Some(line) = watch.look(was, now, over, opened.elapsed())
         {
             println!("{line}");
         }

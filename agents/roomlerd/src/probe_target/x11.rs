@@ -605,6 +605,9 @@ mod tests {
     /// `XWAYLAND0` RandR monitor (how an Xwayland before 23.1 is known,
     /// `capture::xwayland_probe_tests`) is refused whatever the environment
     /// says, and a display only TCP reaches is refused without a connect.
+    /// ⚠️ It adds that monitor to the SHARED Xvfb, so run it with
+    /// `--test-threads=1` as CI does (#5017's review, n5): beside the cell
+    /// test or `capture::xwayland_probe_tests` it races their monitor read.
     #[test]
     fn x11_real_an_xwayland_server_is_refused_before_anything_opens() {
         use crate::probe_target::{NO_LOCAL_X_REFUSAL, XWAYLAND_REFUSAL, linux_session_refusal};
