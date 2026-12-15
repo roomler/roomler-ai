@@ -1176,6 +1176,13 @@ where
         self.phases.gate_us += us_since(gate_from);
         if let Some(skip) = gate {
             self.p.source.hold();
+            // #5008 review M5: the plan's rate applies on a shut pass too. The
+            // old loop started a wanted swap at its loop top, before its gate,
+            // and applied an in-place decrease in its gate arm; at step 8 only,
+            // a rebuild-bound encoder's replacement for a decrease taken while
+            // the gate is shut would wait for the gate to open, and the frames
+            // after the congestion would leave at the old rate for the open.
+            self.apply_rate(&plan);
             if !self.emit(StageEvent::GateSkip(skip)) {
                 return Pass::Exit(ExitWhy::Stopped);
             }
@@ -2815,13 +2822,17 @@ mod tests {
         assert_eq!(r.stage.must.len(), MUST_DEPTH);
         assert!(r.stage.must_overflow);
 
+        // The controller drains on a thread of its own; the stage runs here.
         let Rig { stage, mut rx, .. } = r;
-        let runner = std::thread::spawn(move || stage.run());
-        let mut seen = Vec::new();
-        while let Some(e) = rx.blocking_recv() {
-            seen.push(e);
-        }
-        runner.join().unwrap();
+        let drainer = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            while let Some(e) = rx.blocking_recv() {
+                seen.push(e);
+            }
+            seen
+        });
+        stage.run();
+        let seen = drainer.join().unwrap();
         assert_eq!(seen.len(), DEPTH + MUST_DEPTH + 1, "nothing else was sent");
         for (i, e) in seen[DEPTH..DEPTH + MUST_DEPTH].iter().enumerate() {
             let StageEvent::Fault {
@@ -2863,6 +2874,40 @@ mod tests {
                 what: StageNote::BackstopEngaged
             }
             .must_deliver()
+        );
+    }
+
+    /// #5008 review M5 — a rate replacement starts on a pass the gate shuts,
+    /// as the old loop's loop top started a wanted swap before its gate: a
+    /// rebuild-bound encoder's decrease taken in congestion is opened, and
+    /// adopted, while the gate stays shut.
+    #[test]
+    fn a_rate_replacement_starts_and_lands_while_the_gate_is_shut() {
+        let mut r = Rig::new(false);
+        r.open_at(2_000_000);
+        r.sink.capacity.store(0, Ordering::Relaxed);
+        r.publish(|p| {
+            p.stage.encoder_seq = 1;
+            p.bitrate_bps = 1_500_000;
+        });
+        r.pass();
+        let ev = r.events();
+        assert!(matches!(ev.as_slice(), [StageEvent::GateSkip(_)]), "{ev:?}");
+        assert_eq!(
+            r.log.lock().unwrap().specs.last(),
+            Some(&(FHD, 30, 1_500_000)),
+            "the replacement is asked on the shut pass"
+        );
+        let ev = r.pass_until(|e| matches!(e, StageEvent::Adopted { .. }));
+        assert!(
+            ev.iter()
+                .all(|e| matches!(e, StageEvent::GateSkip(_) | StageEvent::Adopted { .. })),
+            "adopted with the gate still shut: {ev:?}"
+        );
+        assert_eq!(r.log.lock().unwrap().adopted, vec![(FHD, 30, 1_500_000)]);
+        assert!(
+            r.log.lock().unwrap().encodes.len() == 1,
+            "no frame coded meanwhile"
         );
     }
 

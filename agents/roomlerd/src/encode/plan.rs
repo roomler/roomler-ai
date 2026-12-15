@@ -3370,7 +3370,7 @@ mod tests {
     /// stage last acted on; once the publish ends, the next read takes it.
     #[test]
     fn a_publish_under_way_costs_the_stages_read_a_bound_and_the_last_plan() {
-        let k = PlanKnobs::default();
+        let k = knobs();
         let last = produce(&direct(4_000_000, 10), &k, None);
         let next = produce(&direct(8_000_000, 10), &k, None);
         let cell = PlanCell::new(next);
