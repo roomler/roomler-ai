@@ -108,7 +108,7 @@ sequenceDiagram
     W->>D: the session
     Note over S,P: a consent panel or a locked device for 20 s: cancel, fail
     loop every 10 s, for RC_CLASS_SECONDS
-        S->>P: the viewer's fps readout; the STOP file?
+        S->>P: the viewer's fps readout, and is there a STOP file?
     end
     S->>P: the page's own Disconnect
     P->>W: the rc.connect record that closes the attempt (painted_by)
