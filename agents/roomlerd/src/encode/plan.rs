@@ -3237,7 +3237,7 @@ mod tests {
                 queue_hard_budget_bytes: n as usize + 5,
                 queue_lag_bound_ms: n + 6,
                 stage: StageFields {
-                    target: if n % 7 == 0 {
+                    target: if n.is_multiple_of(7) {
                         TargetResolution::Native
                     } else {
                         TargetResolution::Fixed {
@@ -3246,7 +3246,7 @@ mod tests {
                         }
                     },
                     keepalive: Duration::from_micros(n + 7),
-                    chroma: if n % 2 == 0 {
+                    chroma: if n.is_multiple_of(2) {
                         ChromaFormat::Yuv420
                     } else {
                         ChromaFormat::Yuv444
@@ -3256,13 +3256,13 @@ mod tests {
                     skip_divisor: n32.wrapping_add(10),
                     drain_until: None,
                     rate_adopt_after: None,
-                    gate_hold: n % 3 == 0,
-                    paced: n % 11 == 0,
+                    gate_hold: n.is_multiple_of(3),
+                    paced: n.is_multiple_of(11),
                     open_fps: n32.wrapping_add(11),
                     swap_fps: n32.wrapping_add(14),
                     replace_bps: n32.wrapping_add(15),
                     cq_bias: n32.wrapping_add(12) as i32,
-                    constrained: n % 5 == 0,
+                    constrained: n.is_multiple_of(5),
                     encoder_seq: n + 16,
                     open_ask: n + 17,
                     open_for: (n32.wrapping_add(18), n32.wrapping_add(19)),

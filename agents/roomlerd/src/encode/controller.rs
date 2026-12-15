@@ -566,6 +566,12 @@ impl SessionController {
         self.plan.as_ref()
     }
 
+    /// FR-35 — a persisted transport flip waits for its open (FR-148 P3-3's
+    /// `pending`, read by the heartbeat).
+    pub(crate) fn flip_rebuild_pending(&self) -> bool {
+        self.flip_rebuild_pending
+    }
+
     fn live(&self) -> Live {
         self.live.as_ref().map_or(
             Live {

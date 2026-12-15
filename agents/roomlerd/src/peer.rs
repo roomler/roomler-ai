@@ -16055,11 +16055,17 @@ mod codec_cap_tests {
 
 // FR-135 R8 — the session shell a session on `encode_stage` runs: the
 // controller's task, generic over the codec (`encode_stage::ShellHooks`).
+// Built with a media pump that runs on it (FFmpeg's, part 2's VP9); its
+// transport recheck reads helpers built only with them.
+#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
 mod encode_stage;
 // FR-135 R8 part 2 (#5004) — the VP9-444 session on the encode stage: libvpx's
 // hooks for the shell, R4b's capture stage and R7's sink for this pump.
 #[cfg(feature = "vp9-444")]
 mod vp9_stage;
+// FR-135 R8 — the FFmpeg data-channel session's hooks into that shell.
+#[cfg(feature = "ffmpeg-encoder")]
+mod encode_stage_ffmpeg;
 
 #[cfg(test)]
 mod tests {

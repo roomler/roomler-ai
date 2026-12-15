@@ -425,6 +425,14 @@ pub(crate) enum StageEvent {
         at: Instant,
         why: DropWhy,
         real: bool,
+        /// The capture stage's motion and the frame's own damage, for a frame
+        /// this pass took and dropped (empty for the drain's passes, which
+        /// take none, and for a keepalive). The old pump judged idle refine's
+        /// area leg and counted the settle gate at the capture, upstream of
+        /// its skips and drops (P8a), so the controller's side reads them
+        /// here as it reads them on [`Encoded`].
+        motion: Vec<Motion>,
+        damage_pm: Option<u32>,
         /// The pass's PassWatch verdict, and the watch's monotonic total
         /// (FR-65: the governor's window reads the total's delta).
         stalled: bool,
@@ -906,12 +914,36 @@ where
         }
     }
 
-    /// `Dropped`, with this pass's stall facts.
+    /// `Dropped`, with this pass's stall facts: a pass that took no frame.
     fn dropped(&mut self, why: DropWhy, real: bool) -> bool {
         let ev = StageEvent::Dropped {
             at: Instant::now(),
             why,
             real,
+            motion: Vec::new(),
+            damage_pm: None,
+            stalled: self.stalled,
+            stalls_total: self.watch.stalls_total(),
+        };
+        self.emit(ev)
+    }
+
+    /// `Dropped` for a frame this pass took: its motion and damage go with
+    /// it (see [`StageEvent::Dropped`]).
+    fn dropped_taken(
+        &mut self,
+        why: DropWhy,
+        real: bool,
+        frame: &Frame,
+        motion: &mut Vec<Motion>,
+    ) -> bool {
+        let damage_pm = damage_pm_of(real, motion, frame);
+        let ev = StageEvent::Dropped {
+            at: Instant::now(),
+            why,
+            real,
+            motion: std::mem::take(motion),
+            damage_pm,
             stalled: self.stalled,
             stalls_total: self.watch.stalls_total(),
         };
@@ -1030,7 +1062,7 @@ where
         let take_from = Instant::now();
         let taken = self.p.source.take(take_from + TAKE_WAIT);
         self.phases.capture_us += us_since(take_from);
-        let (frame, real, captured_at, motion) = match taken {
+        let (frame, real, captured_at, mut motion) = match taken {
             Taken::Frame(frame, captured_at, motion) => {
                 let frame = Arc::new(frame);
                 self.last_good = Some(frame.clone());
@@ -1085,7 +1117,7 @@ where
             &mut self.stale_budget,
         );
         let Some(frame_target) = step.target() else {
-            self.dropped(DropWhy::Stale, real);
+            self.dropped_taken(DropWhy::Stale, real, &frame, &mut motion);
             return Pass::Next;
         };
         let pre_scale = (frame.width, frame.height);
@@ -1112,7 +1144,7 @@ where
                 && plan.stage.open_bps > 0;
             if !answered {
                 let sent = if self.asked_dims == Some(dims) {
-                    self.dropped(DropWhy::NoEncoder, real)
+                    self.dropped_taken(DropWhy::NoEncoder, real, &frame, &mut motion)
                 } else {
                     self.open_ask += 1;
                     self.asked_dims = Some(dims);
@@ -1167,11 +1199,11 @@ where
         // 9. The viewer-rate skip (rc.188), never on a key frame (#4513).
         let fresh = self.encoder.as_ref().is_some_and(|e| e.facts().fresh);
         if self.skip(plan.stage.skip_divisor, forced || fresh) {
-            self.dropped(DropWhy::ViewerSkip, real);
+            self.dropped_taken(DropWhy::ViewerSkip, real, &frame, &mut motion);
             return Pass::Next;
         }
         if self.encoder.is_none() {
-            self.dropped(DropWhy::NoEncoder, real);
+            self.dropped_taken(DropWhy::NoEncoder, real, &frame, &mut motion);
             return Pass::Next;
         }
 
@@ -1230,7 +1262,7 @@ where
         // The sink's channel not open: drop it, and the controller asks a key
         // frame (rc.97), as the old pump does.
         if self.p.sink.state() == SinkState::NotOpen {
-            self.dropped(DropWhy::NotOpen, real);
+            self.dropped_taken(DropWhy::NotOpen, real, &frame, &mut motion);
             return Pass::Next;
         }
 
@@ -1290,13 +1322,7 @@ where
         self.window.chain_withheld = self.p.kf_gate.chain_withheld();
 
         // 11. Report it.
-        let damage_pm = if real && motion.is_empty() {
-            frame
-                .damage
-                .area_permille(u64::from(frame.width) * u64::from(frame.height))
-        } else {
-            None
-        };
+        let damage_pm = damage_pm_of(real, &motion, &frame);
         let facts = match self.encoder.as_ref() {
             Some(e) => e.facts(),
             None => return Pass::Next,
@@ -1767,6 +1793,20 @@ impl FrameSource for crate::capture::stage::StageReader {
     }
     fn due(&self, due: Option<Instant>) {
         crate::capture::stage::StageReader::due(self, due);
+    }
+}
+
+/// A real frame's own damage, permille, when the capture stage judged none
+/// (the old pump's area leg on a frame with no staged motion). The resample
+/// scales the damage with the frame, so the permille reads alike on either
+/// side of it.
+fn damage_pm_of(real: bool, motion: &[Motion], frame: &Frame) -> Option<u32> {
+    if real && motion.is_empty() {
+        frame
+            .damage
+            .area_permille(u64::from(frame.width) * u64::from(frame.height))
+    } else {
+        None
     }
 }
 
@@ -2560,6 +2600,8 @@ mod tests {
             "maybe_window",
             "emit",
             "dropped",
+            "dropped_taken",
+            "damage_pm_of",
             "drop_encoder",
             "replacement_failed",
             "park_until",
