@@ -605,6 +605,11 @@ changes behaviour. Its anchors by line are in
   `cross_adapter`, `no_cell`, `running` (the first session, whose open started the child),
   `failed` or `not_proven:<cell>`
   ([encoders.md](encoders.md#the-sessions-form-pr-2-fr-167-d29)).
+- **The exclusion runs both ways** (#5010). Whichever of R5 and R17's route claims a session first
+  holds it for its life: R5 refuses a session the route took (`cross_adapter`), and the route
+  refuses one R5 holds (`zero_copy_shared`, read through `holds` at each of its opens). A held
+  frame's branch order is one pure function, `route`: a shared claim wins, so a claimed session's
+  misses and falls go to the CPU, never across.
 - **The form: a copy into B's own pool, on the capture thread** (FR-167 D29). FR-135 §6.3 drew the
   encoder taking the slot on B. That would put a keyed-mutex wait into every consumer's frame path
   and hold the slot across convert and encode, which FR-70 M3 and D28 forbid. D29 amends that row
@@ -625,7 +630,7 @@ sequenceDiagram
     E->>E: convert and encode on B, with no keyed mutex
   else a miss
     B->>E: this frame on the CPU, counted as sync_timeouts
-    Note over A,E: three misses running, or B, its pool or the slots not made: CPU frames for 60 s, then a retry
+    Note over A,E: three misses running, or B, its pool or the slots not made: CPU frames for 60 s, then a retry that makes the slots again
   end
 ```
 
@@ -634,8 +639,10 @@ sequenceDiagram
   device. B's acquire comes right after A's release and flush on the same thread, and on WARP it
   took 200 of 200 frames at 0 ms.
 - **A claimed session never hands out a frame of A's own pool**, which the encoder on B would
-  follow to A. A new A makes the slots again; a new LUID, or a removed B, rebuilds B make before
-  break, and the encoder follows it once.
+  follow to A, not even with GPU frames turned off at a later open (those go out on the CPU). A
+  new A makes the slots again, and so do a fall and A's timeout on a slot; a new LUID, or a
+  removed B, rebuilds B make before break (a ladder entry, `device_b:rebuilt`), and the encoder
+  follows it once.
 - **The capture waits for real.** With the proof answered, the session is not held to the poll
   for GPU frames (`shares`, `capture/pace.rs`).
 - **The child proves what runs.** Its `handoff:<cell>` step hands each frame over through the same
@@ -661,6 +668,13 @@ about 15,500 calls per 30 s and a 0.6-0.9 s reopen at a lock edge, against at mo
 encode p90 within ±0.5 ms and no reopen. The session form's frame p50 and p90 are read against one
 device on the same host, with the bar of §6.3's +0.3-0.5 ms plus B's copy (`b_us_p50`). Where
 Intel reads worse with the copy, R5 stays on one device there, by cell.
+
+The pair's run sheet reads the pace's `shares=` beside the claim's info line. **`shares=true`
+beside a claim refusal is a session on the CPU form**: its capture waits and keeps one device, so
+every frame is read back. It is neither side of the pair. The pace asks whether the process's
+proof answered every cell it was asked, and the claim asks about this panel's vendor's cells,
+so the two can disagree (an NVIDIA output on a hybrid laptop after an Intel session, a cell
+adopted after the proof). One predicate for both is #5014.
 
 > ⚠️ **S13 is not measured on Intel.** Smart App Control on the Intel iGPU host refuses any
 > unsigned program, read again on 2026-12-15 (FR-135 §13), so no bench runs there. R5's canary on

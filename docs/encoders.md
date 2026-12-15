@@ -945,12 +945,12 @@ canary does, in the signed daemon, with the bench's per-frame counters in PR 2's
 path is on. `dc_open` reads the path once, at the pump's open, into
 `capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:344`), and the worker
 makes the session's home from it (`home_for`,
-`agents/roomlerd/src/system_context/zero_copy_shared.rs:87`). With the path off the worker makes
+`agents/roomlerd/src/system_context/zero_copy_shared.rs:96`). With the path off the worker makes
 no home, and every new call site is behind it. WGC and scrap sessions, and the User worker, are
 unchanged.
 
-**The claim** (`Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:324`;
-`claim`, `:139`). It is read once, at the session's first open, and held for the session's life,
+**The claim** (`Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:378`;
+`claim`, `:189`). It is read once, at the session's first open, and held for the session's life,
 as R17's is. The capture opens before the codec is known, so a session takes device B only where
 the `gpu-shared` proof covers EVERY proven GPU-input cell of the panel adapter's vendor, and at
 least one: a session whose cell is unproven on B would read every frame back. Only QSV cells are
@@ -967,8 +967,23 @@ refusal keeps today's form, and its word is in the claim's info line:
 | `failed` | the child did not end clean, or never started |
 | `not_proven:<cell>` | the child's answer lacks one of the vendor's cells |
 
+**The exclusion runs both ways (#5010).** Whichever form claims a session first holds it for the
+session's life, and the other refuses it, so the two claims never hold together:
+
+| Claimed first | The other refuses, with its word | Read where |
+|---|---|---|
+| R17's route (`cross_adapter`) | this form: `cross_adapter`, at its first open, held for the session | `Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:378` |
+| this form (`zero_copy_shared`) | R17's route: `zero_copy_shared`, at that open and every later one, whatever class a later open reads, said once in its info line | `agents/roomlerd/src/system_context/cross_adapter.rs:507`, from `holds` (`zero_copy_shared.rs:106`) |
+
+R17's route reads its class again at every open, so before #5010 it could claim a session at a
+later open that this form already held (a class read that erred, an NVIDIA adapter that arrived
+mid-session), and the session's missed frames then crossed to NVENC's device. A held frame's
+branch order is one pure function, `route` (`zero_copy_shared.rs:130`, every row tested): a shared
+claim wins, so a claimed session's misses and falls go to the CPU, never across and never on A's
+pool.
+
 **Each frame of a claimed session** (`Home::hand_over`,
-`agents/roomlerd/src/system_context/zero_copy_shared.rs:402`; `SharedSlots::hand_over`,
+`agents/roomlerd/src/system_context/zero_copy_shared.rs:461`; `SharedSlots::hand_over`,
 `agents/roomlerd/src/capture/gpu_shared.rs:390`). All on the capture thread: A copies the frame
 (the desktop, or the VideoProcessor's scaled output) into one of two keyed-mutex slots, releases
 it with 1 and flushes; B takes it at once, copies it into a texture of B's own pool, releases it
@@ -985,16 +1000,34 @@ arm reads `dxgi-direct-shared` while frames go out on B.
   make, turn the session's frames to the CPU for 60 s (`VP_RETRY_AFTER`), then it retries; each
   such move is a ladder entry (`media_plan::capture_step`). A claimed session never hands out a
   frame of A's own pool, which the encoder would follow to A with a reopen.
+- **What failed is made again.** A fall drops the slots, and so does A's timeout on a slot (A
+  waited `SESSION_SYNC_MS` for a slot B gives back on the same thread, so the slot is at fault) and
+  an abandoned or retired one: the next frame, or the retry after a fall, makes them again
+  (`slots_made`). B's own timeout keeps them: that is a miss of one frame.
 - **A new A** (a lock edge, the re-climb from GDI) makes the slots again on it. **A new LUID, or a
   removed B,** rebuilds B make-before-break (`keep_b`,
-  `agents/roomlerd/src/system_context/zero_copy_shared.rs:369`), and the encoder follows it once.
+  `agents/roomlerd/src/system_context/zero_copy_shared.rs:424`), and the encoder follows it once.
+  The rebuild is a ladder entry, `dxgi-direct-shared` to itself with `device_b:rebuilt`.
+- **GPU frames off at a later open** (`zero_copy`, read at each open, a `reset`'s included) turn a
+  claimed session's frames to the CPU, one move on the ladder (`zero_copy_off`), and never to A's
+  pool; an open with them on again sends them out on B.
 - **The capture waits for real.** A session on GPU frames is held to the poll (`dc_held_back`).
   With `zero_copy_shared` on and this process's proof answered for every cell it was asked, with
   at least one, the hold is lifted (`shares`, `agents/roomlerd/src/capture/pace.rs:106`): the
   wait in `AcquireNextFrame` holds only A's lock. That is a read of the proof, never an ask.
+- **`shares=true` beside a claim refusal is a session on the CPU form.** The pace and the claim
+  read two predicates today. The pace asks whether the process's proof answered every cell it was
+  asked; the claim asks whether the proof covers every proven GPU-input cell of THIS panel's
+  vendor. They disagree in the direction that lifts the hold in two cases: an NVIDIA-driven output
+  on a hybrid laptop after an Intel session answered the proof, and a GPU-input cell adopted after
+  the proof (`caps::arm_retry`'s ladder). Such a session waits in the capture but keeps one
+  device, so every frame is read back on the CPU for its life (a capture that waits hands out no
+  GPU frame of its own device). That costs speed and never stalls the session. One predicate
+  with two readers needs the panel's vendor at the pace, which is read before any capture device
+  exists: #5014.
 
 **The counters.** One INFO line every 30 s while the session is claimed, beside the worker's
-`calls` line (`window_line`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:561`):
+`calls` line (`window_line`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:636`):
 
 | Field | What |
 |---|---|
