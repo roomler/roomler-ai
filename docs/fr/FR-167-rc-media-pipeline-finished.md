@@ -589,6 +589,33 @@ The line as built, with its anchors, the version skew and the guard's diagram: [
 
 **Where it is read.** Under D22 the pair may be read on #4994's own build before R7 merges, so D27 is on master first. R7's PR does not carry it.
 
+#### D28: the frame path's locks, by name
+
+**The question.** FR-70 M3's acceptance 1 says "no lock taken in the frame path". R8's encode stage takes the newest frame from R4b's slot, which is a `std::sync::Mutex`, and tells the capture stage its pace through R4b's command cell. Does the stage meet the acceptance, and how is it kept met?
+
+**Taken on 2026-12-15** by the hub, from R8 part 1's build (#5003). The acceptance reads:
+
+> No lock that can be held across a wait, an await or another task's I/O is taken in the frame path. The named short locks are R4b's slot and its `commands`, `facts`, `due` and `stopped`, tokio's `Notify` waiter list, and `OpenTrail` at an open. The locks M3 removes (the data-channel mutex, the pipeline's mutex) are gone from the pass.
+
+| Lock | Where the stage's pass takes it | Every holder, and what it does under it | Held across a wait? |
+|---|---|---|---|
+| R4b's slot, `value` (`capture::stage::LatestSlot`) | `StageReader::take_blocking`, `StageReader::pace` (its `withhold`) | `publish_with` (a pure fold, `Staged::absorb`), `try_take`, `withhold`, `refresh`, `drain`, `take_until_async`, `take_blocking`, `close`: a swap, a fold, or the parked thread registered | No. `take_blocking` releases it before its `park_timeout`, and `take_until_async` before its await |
+| `commands` | `StageReader::set_output_cap`, only when the cap moves | `Shared::command` (a closure writes fields), the capture loop's take (one statement) | No |
+| `facts` | `StageReader::waiting` | `Shared::facts` (a copy), the capture loop's write | No |
+| `due` | `StageReader::due` | a replace, the capture loop's read | No |
+| `stopped` | `StageReader::stopped`, at the capture's end only | statement-scoped sets and takes | No |
+| tokio `Notify`'s waiter list | `notify_one` from `StageReader::pace`, `due` and `set_output_cap` | tokio's own, never held across an await | No |
+| `media_plan::OpenTrail` | an open, on the stage's thread | the open's candidate failures; the controller's `take()` | No. An open is the session's own stall (FR-65), as on the old pump |
+| R7's sink registration (`DcSink::wake_when_ready`) | once, at the thread's start, outside the pass | the sink's wake clones the `Thread` | Not in the pass |
+
+- **The locks M3 removes are gone from the pass.** The sink's `state`, `submit` and `facts` are atomics and a tokio `try_send` (R7's I2, I3). The followers' congestion is an atomic that the fan-out task keeps (`media_share::FanOutSink`, I6), and the fan-out itself runs on that task under the pipeline's lock.
+- **The pass writes no log line.** A log layer can take a lock (the console's, the upload's) and wait on another task's I/O. Every line the old pump wrote from its pass is written by the controller, from the event that carries its facts.
+- **Below the crate, the same on both arms:** the GPU device's `ID3D11Multithread` lock that FR-118's GPU frames share between capture and encoder, and FFmpeg's open-time lookups.
+
+**How it is kept.** `the_stage_loop_decides_nothing_and_takes_no_lock` (`agents/roomlerd/src/encode/stage.rs`) fails on any lock, await, log line or blocking send in the functions the pass runs. `the_capture_reader_takes_only_the_named_short_locks` fails on any lock in R4b's reader other than these, by name. A new lock in the frame path is a change to this decision, made here first.
+
+**Where it is written.** Here, and as FR-70 M3's acceptance 1 (`docs/fr/FR-70-media-pipeline-leaves-the-runtime.md`, "Acceptance for M3").
+
 #### D29: R5's hand-off copies into device B's own pool, on the capture thread
 
 **The question.** FR-135 §6.3 draws R5's hand-off with the encode stage taking the shared slot on device B: it acquires the slot's keyed mutex with key 1, converts and encodes from the slot, and releases it with 0. Building R5's second PR (#4987) showed what that form asks of the frame path: a frame that holds a keyed mutex from the capture stage until its last consumer lets go. Does R5 build the drawn form, or a copy into B's own pool on the capture thread?
