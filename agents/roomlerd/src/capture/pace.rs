@@ -130,16 +130,12 @@ pub(crate) fn shares_with(
         return false;
     }
     let proof = proof();
-    // RED FIRST (#5014): master's predicate, the panel's cells unread. The
-    // next commit replaces it with the one predicate.
-    let _ = panel_cells;
-    let verdict: Result<(), String> = match &proof {
-        crate::encode::caps::shared::Proof::Answered(answer)
-            if !answer.proven.is_empty() && answer.refused.is_empty() && answer.setup.is_none() =>
-        {
-            Ok(())
-        }
-        _ => Err("master".into()),
+    let verdict = match proof.proves_none() {
+        Some(why) => Err(why.to_string()),
+        None => match panel_cells() {
+            Ok(cells) => crate::encode::caps::shared::covers(&cells, &proof),
+            Err(why) => Err(format!("walk_failed:{why}")),
+        },
     };
     let shares = verdict.is_ok();
     tracing::info!(
