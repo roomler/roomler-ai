@@ -5727,6 +5727,35 @@ the wait `dc_lock_ms` shows and `send_wait` and the age miss (FR-135 §2.5). Und
   part 2, #5004): the libvpx session submits to this sink, its buffered-amount watermark a
   fact of the sink (`DcSink::set_watermark`), and its followers go through `FanOutSink`.
 
+### 11.13b The encode stage and the session controller (FR-135 R8, first part)
+
+`encode_stage` (#5003, off by default, `rc_media_canary=capture_wait,capture_stage,dc_sink,encode_stage`)
+moves the FFmpeg data-channel session's frame path onto a thread of its own, and its rate law onto
+the session's runtime task. It is FR-70's M3b, built inside R8 (FR-167 D25). This section names
+code by name; the whole of it is
+[rc-media-pipeline.md §14](rc-media-pipeline.md#14-r8-first-part-the-encode-stage-and-the-session-controller-fr-167).
+
+| Part | Where | What it does |
+|---|---|---|
+| The switch | `media_pump_ffmpeg_dc`, after its setup and before its loop | read once a session; a session it takes never enters the loop, and one it refuses keeps the loop with one line (`encode_stage:no_capture_stage`, `encode_stage:requires:bg_rebuild`, `encode_stage:requires:dc_sink`) |
+| The stage | `EncodeStage::run` (`agents/roomlerd/src/encode/stage.rs`), the thread `rc-enc-<session>` | takes the newest frame, applies the plan, encodes, hands the units to R7's sink and to the followers; never awaits, decides nothing, and takes only the short locks FR-167 D28 names |
+| The controller | `SessionController` (`agents/roomlerd/src/encode/controller.rs`) | today's `RateGovernor` with its law unchanged, stepped from the stage's events in the old pump's order; `RateMove` is the old pump's four roads of a rate move |
+| The shell | `run` (`agents/roomlerd/src/peer/encode_stage.rs`), the pump's own task | the session's inputs (the viewers' key-frame asks, the lock edge, the transport, the viewer's decode report, the followers), the plan produced and published, every line; FFmpeg's extras are its hooks (`FfmpegHooks`) |
+| The plan | `PlanCell` (`agents/roomlerd/src/encode/plan.rs`) | a seqlock over atomics: the controller publishes, the stage loads it once a pass, wait-free |
+
+- ⚠️ **The rate law does not change; its moves land one frame later.** The AIMD samples the same
+  facts at the same points (the sink's free places at the gate ride the stage's events), and the
+  stage applies the move at its next frame boundary. FR-148's hold under `path_model on` (the lab
+  only) reaches the stage one frame late too.
+- ⚠️ **`bg_rebuild=0` and `bg_rebuild_constrained=0` refuse the switch.** The stage never rebuilds
+  inline: a rebuild-bound rate move is always a replacement off its thread, adopted at a frame
+  boundary. A device that turned either knob off keeps the loop that honours it.
+- **The heartbeat is the same line** with the same fields, from the stage's 2 s window, so a pair
+  reads both arms alike; it adds `encode_stage = true` and `stage_events_lost`, and leaves out the
+  M3a shadow's fields, since the plan is the decision.
+- **The kill switch** is `rc_media_legacy=encode_stage`, or a legacy entry for any path it stands
+  on (`capture_wait`, `capture_stage`, `dc_sink`).
+
 ### 11.14 One data-channel worker (FR-135 R3)
 
 Every codec a session carries on the `video-bytes` channel is decoded by one worker,

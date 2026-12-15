@@ -253,10 +253,6 @@ impl<E: Rebuilds> Ops<E> {
             stats_base: E::Stats::default(),
         }
     }
-
-    pub(crate) fn encoder(&self) -> &E {
-        &self.encoder
-    }
 }
 
 impl<E: Rebuilds> StageBackend for Ops<E> {
@@ -394,9 +390,12 @@ pub(crate) trait Followers: Send + 'static {
     fn beat(&self);
 }
 
-/// No followers: a stage with nothing to fan out to.
+/// No followers: the tests' stage, with nothing to fan out to. A session's
+/// stage fans out through `media_share::FanOutSink`, followers or none.
+#[cfg(test)]
 pub(crate) struct Alone;
 
+#[cfg(test)]
 impl Followers for Alone {
     fn congested(&self) -> bool {
         false
@@ -412,6 +411,10 @@ impl Followers for Alone {
 /// I/O. Every line the old pump wrote from its pass is written by the
 /// controller, from the event that carries its facts ([`StageEvent::Note`],
 /// [`StageEvent::Stall`], the faults and the exit).
+// #5003's record, posted before the build: a field the FFmpeg shell does not
+// read yet stays, because part 2's hooks build against the record (the stall
+// flag beside `stalls_total`, which the controller reads, among them).
+#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) enum StageEvent {
     /// A frame reached the encoder (step 10), and its access units went to the
@@ -470,6 +473,10 @@ pub(crate) enum StageEvent {
     Window(Box<StageWindow>),
 }
 
+// #5003's record, posted before the build: a field the FFmpeg shell does not
+// read yet stays, because part 2's hooks build against the record (the stall
+// flag beside `stalls_total`, which the controller reads, among them).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OpenAsked {
     pub at: Instant,
@@ -505,6 +512,10 @@ pub(crate) enum StageNote {
     },
 }
 
+// #5003's record, posted before the build: a field the FFmpeg shell does not
+// read yet stays, because part 2's hooks build against the record (the stall
+// flag beside `stalls_total`, which the controller reads, among them).
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct Encoded {
     /// The pass's gate read: the governor's `now` for this frame's tick.
@@ -567,6 +578,10 @@ pub(crate) struct Encoded {
     pub encoder_seq: u64,
 }
 
+// #5003's record, posted before the build: a field the FFmpeg shell does not
+// read yet stays, because part 2's hooks build against the record (the stall
+// flag beside `stalls_total`, which the controller reads, among them).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GateSkip {
     pub at: Instant,
@@ -611,6 +626,10 @@ pub(crate) enum Replaced {
     Fps,
 }
 
+// #5003's record, posted before the build: a field the FFmpeg shell does not
+// read yet stays, because part 2's hooks build against the record (the stall
+// flag beside `stalls_total`, which the controller reads, among them).
+#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct Built {
     pub at: Instant,
@@ -667,6 +686,10 @@ pub(crate) enum ExitWhy {
 }
 
 /// The heartbeat's stage-side half. Grows by appending a field.
+// #5003's record, posted before the build: a field the FFmpeg shell does not
+// read yet stays, because part 2's hooks build against the record (the stall
+// flag beside `stalls_total`, which the controller reads, among them).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StageWindow {
     pub frames_captured: u64,
