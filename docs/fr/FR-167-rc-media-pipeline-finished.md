@@ -21,13 +21,14 @@ Both fixes are queued for 0.4.248. The numbers go into FR-135 §14's rows, and t
 
 - FR-135's D2, D7, D12, D14, D16 and D17 stand as FR-135 §10 left them. D3 is taken now, and D4 is amended.
 - **D20**, taken at A on 2026-12-14: neo16 opts in to remote config for the 0.4.248 sitting, so that AC23's pushed switch can be read. neo16 refused that push on 2026-12-09.
-- **D21 to D26**, taken on 2026-12-15 (§5.1):
+- **D21 to D27**, taken on 2026-12-15 (§5.1):
   - the operator's ruling on pace (D21): shorter field times, and R8 no longer waits for B2;
   - a path may merge on (D22);
   - a push may turn a path on (D23);
   - R11 may delete RTP instead of porting it (D24);
   - R7 lands before FR-70's M3b, and R8 builds M3b (D25);
-  - R7 keeps FR-79's stall proxy, and FR-71 T2's discriminator goes to FR-148 with B2 (D26).
+  - R7 keeps FR-79's stall proxy, and FR-71 T2's discriminator goes to FR-148 with B2 (D26);
+  - R7's pair reads R7's two claims, each red at its RED's figure, and four reads of what the user sees, none of which may regress (D27). The bar was set after the RED and before any GREEN.
 
 ## 1. Goal
 
@@ -269,7 +270,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 
 - The decisions taken there bind here unchanged: D1, D5, D6, D8, D9, D10, D13, D15, D18 and D19.
 - A new decision continues FR-135's numbers from D20, so that a Dn names one decision across both specs.
-- D21 to D26, taken on 2026-12-15, are written in full in §5.1. A phase PR that relies on one of them cites it.
+- D21 to D27, taken on 2026-12-15, are written in full in §5.1. A phase PR that relies on one of them cites it.
 
 | # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
 |---|---|---|---|
@@ -288,10 +289,11 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D24** | Does R11 port RTP, or delete it? | **taken 2026-12-15: delete**, if its read shows that no browser class paints through RTP (§5.1) | its read, before R11's PR; holds R11's shape |
 | **D25** | May R7 land before M3b, and may M3b be built inside R8 instead of on the pump R8 deletes? | **taken 2026-12-15: yes to both** (§5.1), on the design check of #4984 | R7: nothing. R8's first canary: FR-70's owed driven reads. Holds R8's scope, which now carries M3b |
 | **D26** | How does FR-79's stall verdict read a blocked send once R7 takes the DC mutex out? | **taken 2026-12-15 at A: keep FR-79's proxy** (§5.1). T2's discriminator goes to FR-148, with B2 | nothing; holds R7 (#4985), whose PR merges after this record. FR-148 (#3953) carries T2 with B2 |
+| **D27** | What does R7's pair read, now that its RED missed the bar set before the run? | **taken 2026-12-15** (§5.1): R7's two claims, each red at its RED's figure and nothing on the new arm, and four reads of what the user sees, none of which may regress. Set after the RED, before any GREEN | nothing; holds R7's pair (AC5 of #4985), which is read after this record is on master |
 
-### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, and R7's stall verdict
+### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, R7's stall verdict and its pair's bar
 
-On 2026-12-15 the operator approved every proposal to bring this FR's end forward, the looser field rules included, and then six ways to finish sooner, each to go ahead with the operator told as it starts. R7's stall verdict (D26) was decided the same day, with the operator informed. Each is recorded here before the PR that uses it, read with anchors at `50ae77a54`:
+On 2026-12-15 the operator approved every proposal to bring this FR's end forward, the looser field rules included, and then six ways to finish sooner, each to go ahead with the operator told as it starts. R7's stall verdict (D26) was decided the same day, with the operator informed, and R7's pair's bar (D27) was set that day after R7's RED, before any GREEN data existed. Each is recorded here before the PR that uses it, read with anchors at `50ae77a54`:
 
 | Way | Recorded |
 |---|---|
@@ -508,6 +510,62 @@ Every push, taken or refused, is audited as every desired-config write is (`conf
 
 **Scope.** R7 puts the sink in the FFmpeg data-channel pump only, as R4b put the capture stage there. The VP9-444 pump keeps its per-frame take of the mutex (`agents/roomlerd/src/peer.rs:5332`) until R8's loop takes the sink. R7 also keeps what D25 asks of it.
 
+#### D27: R7's pair reads R7's two claims, and what the user sees
+
+**Why a bar now.** R7's RED on agent 0.4.248 (#4985, two relayed self-sessions on neo16, TURN over TCP and over UDP) read red per frame and missed the bar set before the run:
+
+| | The bar set before the run | What the RED read |
+|---|---|---|
+| Each frame's wait at the mutex (`dc_lock`) | p50 ≥ 5 ms or p90 ≥ 20 ms over the moving windows | p50 and p90 under 1 ms, p99 32-64 ms; 1.7-2.0 % of frames waited 4 ms or more. **Missed** |
+| What those waits add up to | none set | 26-47 % of the sender-side wait sits outside `send_wait` and the age: the heartbeat buckets' lower bound to the STALL lines' exact waits |
+| A window's time at the mutex | none set | p90 32.5-32.7 % of the window, at most 55-59 % |
+
+- **The wait is episodic, not steady.**
+  - It comes when what the pump makes outruns what the pipe drains (`pipe_state` reads `overproduced` or `transit-stalled`).
+  - A pass then waits out a send of hundreds of ms, up to 12.8 s, and its frame rate falls under the bar's moving threshold.
+  - Between episodes 98 % of frames wait under 1 ms, so a per-frame percentile cannot see it.
+- **It is outside the waiting frame's own numbers.** The pump takes the mutex (`agents/roomlerd/src/peer.rs:10152`) before it stamps the frame for the viewer's age (`:10211`) and for `send_wait` (`:10238-10240`). `send_wait` runs from that stamp (`:7647`).
+- **In wall time it lies inside the previous frame's send.** So a window's `send_wait_max` shows the episode (in 247 of the 311 windows that had a wait). What no number shows is the waiting frame's own share.
+
+**This bar was set after the RED's data was seen.** That is allowed for the GREEN only because it is fixed here, before any GREEN data exists. A GREEN read against another bar is no GREEN.
+
+**R7's two claims.** Both are true by construction once the mutex is gone. So they prove that the change did what it says, not that the field got better:
+
+| Claim | How it is read | RED (0.4.248) | GREEN |
+|---|---|---|---|
+| 1. No sender-side wait outside `send_wait` | Σ `dc_lock` ÷ (Σ `dc_lock` + Σ `send_wait`) over an arm's frames. The STALL lines give the exact waits of passes over budget, and the heartbeat buckets' lower bound gives the rest | 26-47 % | 0 on the `dc_sink` arm, where `dc_lock_ms` reads empty |
+| 2. No time at the mutex | A window's time at the mutex, as a share of the window: p90 of the arm's windows | about 32 % | 0 on the `dc_sink` arm. Its `sink_wait_ms` share is recorded beside it: the same wait, moved before capture |
+
+- **The pair counts only if its old arm met the condition.** The old arm reads at least 10 % on both claims, or the pair is read again.
+
+**What the user sees, none of which may regress.** Each read follows FR-135 §14's pair method: the new arm against the old, and the change in its sense.
+
+| Read | Statistic | No regression means |
+|---|---|---|
+| Viewer age | p50, p90 and p99 of the round's windows, corrected as below | the new arm at most 10 % above the old at p50, and at most 20 % above at p90 and at p99 |
+| Delivered fps | the mean of the round's windows | the new arm at most 5 % below the old |
+| Stall episodes | a run of STALL lines no more than 4 s apart, from the start of its first pass to the end of its last. Their count per 5 min, and the longest | the count at most 10 % above the old (rounded up to a whole episode), and the longest at most 25 % above |
+| `frames_dropped_backpressure` | its count per arm | 0 where the old arm reads 0, else no more than the old |
+
+- **The age needs one correction, because R7 moves it on purpose.**
+  - The `dc_sink` arm's `viewer_age_ms` contains the queue wait, and the old arm's leaves out its wait at the mutex.
+  - So the old arm is read as its `viewer_age_ms` plus its mean wait at the mutex in the same window, counted as in claim 1. Where the buckets' lower bound is used, the test is stricter on the new arm.
+  - Where FR-98's L4 bench runs on the relay cell, its p50 and p95 are read as well, with no correction.
+- **The week's compare by switch is unchanged** (FR-135 §14's R7 row: freezes, IDRs and L4).
+
+**The setup:**
+
+- **Interleaved arms:** off, on, off, on, at least two rounds of each (FR-135 §14's conditions). Off is `rc_media_legacy=dc_sink`; on is `rc_media_canary=dc_sink`.
+- **Every round on the same host, path type and content:**
+  - a relay forced in the viewer by FR-98 cell 4's method;
+  - the same relay transport on both arms (the browser's pick, recorded);
+  - a 60 Hz motion window, or N0's motion page.
+- **The host's CPU load is recorded beside each round.**
+- **A quieter host than neo16 was on 2026-12-15 is preferred,** or neo16 at a quiet hour.
+- **A self-session's viewer decodes on the same host, so its decode is part of the pipe.** A round in which the viewer's tab stops answering ends there, and is read again.
+
+**Where it is read.** Under D22 the pair may be read on #4994's own build before R7 merges, so D27 is on master first. R7's PR does not carry it.
+
 ## 6. Out of scope
 
 FR-135 §11 binds here unchanged:
@@ -545,10 +603,11 @@ FR-135 §11 binds here unchanged:
 
 ## 8. Field log
 
-Empty. The first reads are FR-135's owed ones, on agent 0.4.248 (§3.4). Their numbers go into FR-135 §14's rows and its §13, and a row here names each one, with its build.
+The first reads are FR-135's owed ones, on agent 0.4.248 (§3.4). Their numbers go into FR-135 §14's rows and its §13, and a row here names each one, with its build.
 
 | Date | What | Result | Link |
 |---|---|---|---|
+| 2026-12-15 | R7's RED on agent 0.4.248: two relayed self-sessions on neo16, TURN over TCP (17 min) and over UDP (9 min), AV1 at 30 fps, a 60 Hz motion window | Red per frame: 26-47 % of the sender-side wait is outside `send_wait` and the age. The bar set before the run missed it, because the wait comes in episodes (D27) | [#4985](https://github.com/roomler/roomler-ai/issues/4985#issuecomment-7723235860) |
 
 ## 9. Results: the measured gain
 
@@ -561,7 +620,7 @@ AC26 closes on this section, in AC25's form. A pair is read by FR-135 §14's "Ho
 | Phase | Expected gain (FR-135 §7.4) | Pair, by its switch (FR-135 §14's row) | Before | After | Change |
 |---|---|---|---|---|---|
 | **R5** | About 1.5 ms mean net wake; no reopen at a lock edge; 15,500 → 2,000 calls per 30 s [reasoned] | `zero_copy_shared`: calls per 30 s, encode p90, a reopen across a lock edge | owed | owed | — |
-| **R7** | Numbers the controller can trust; lag unchanged | `dc_sink`: `dc_lock_ms` against `send_wait` and age on a relay; a week's freezes, IDRs and L4 | owed | owed | — |
+| **R7** | Numbers the controller can trust; lag unchanged | `dc_sink`, by D27: the share of the sender-side wait outside `send_wait` (RED 26-47 %) and a window's time at the mutex (RED p90 about 32 %), with D27's four reads of what the user sees; a week's freezes, IDRs and L4 | owed | owed | — |
 | **R14** | Fewer and shorter relay freezes [unmeasured] | `sctp_rto`: freezes per 5 min relayed, on S5's rig | owed, only if its RED reads | owed | — |
 | **R8** | −4,040 lines net; VP9's rebuild stall gone | `encode_stage`: the stall at a dims change on a VP9-only Linux host; N16 on an FFmpeg pair | owed | owed | — |
 | **R10** | The #3245 class unreachable; −2,618 lines with D3 | `cell_table`: sessions advertising what they cannot open | owed | owed | — |
