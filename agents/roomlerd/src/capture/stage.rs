@@ -3476,6 +3476,7 @@ mod tests {
                 paced: true,
                 copy_readback: true,
                 cross_adapter: false,
+                zero_copy_shared: false,
                 session: Some(session)
             }
         );
