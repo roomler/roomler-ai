@@ -289,6 +289,17 @@ pub(crate) struct GraceEnded {
 }
 
 impl OpenerGrace {
+    /// #5004 — a grace already over: the VP9-444 loop never had one (its pump
+    /// cut on every gate skip from the first frame; FR-35 P3 is the FFmpeg
+    /// pump's), so its controller starts with this.
+    #[cfg_attr(not(any(test, feature = "vp9-444")), allow(dead_code))]
+    pub(crate) fn spent() -> Self {
+        OpenerGrace {
+            done: true,
+            ..OpenerGrace::default()
+        }
+    }
+
     pub(crate) fn done(&self) -> bool {
         self.done
     }
@@ -394,8 +405,8 @@ pub(crate) enum RateLaw {
     /// (`paced_software_fps`), and the triple is unbounded: the old pump gates
     /// on the send channel's capacity and its followers only (`byte_gate`
     /// false), never on bytes in flight.
-    // TEMP(#5004): until the VP9 session's wiring lands in this PR.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Built only by the VP9-444 session (`peer::vp9_stage`, `vp9-444`).
+    #[cfg_attr(not(any(test, feature = "vp9-444")), allow(dead_code))]
     Vp9 {
         /// rc.33 — the quality pick, floor-merged across the shared
         /// pipeline's viewers (`Pipeline::min_quality`), kept current by the
