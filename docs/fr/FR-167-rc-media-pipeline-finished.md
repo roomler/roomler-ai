@@ -21,11 +21,13 @@ Both fixes are queued for 0.4.248. The numbers go into FR-135 §14's rows, and t
 
 - FR-135's D2, D7, D12, D14, D16 and D17 stand as FR-135 §10 left them. D3 is taken now, and D4 is amended.
 - **D20**, taken at A on 2026-12-14: neo16 opts in to remote config for the 0.4.248 sitting, so that AC23's pushed switch can be read. neo16 refused that push on 2026-12-09.
-- **D21 to D24**, taken on 2026-12-15, are the operator's ruling on pace (§5.1):
-  - shorter field times, and R8 no longer waits for B2;
+- **D21 to D26**, taken on 2026-12-15 (§5.1):
+  - the operator's ruling on pace (D21): shorter field times, and R8 no longer waits for B2;
   - a path may merge on (D22);
   - a push may turn a path on (D23);
-  - R11 may delete RTP instead of porting it (D24).
+  - R11 may delete RTP instead of porting it (D24);
+  - R7 lands before FR-70's M3b, and R8 builds M3b (D25);
+  - R7 keeps FR-79's stall proxy, and FR-71 T2's discriminator goes to FR-148 with B2 (D26).
 
 ## 1. Goal
 
@@ -75,7 +77,7 @@ neo16's own logs hold two findings behind the relayed self-session:
 - Its §7.1 binds every phase here, except where a decision in §5 changes it.
 - FR-135 §6.13's invariants bind as well.
 - A change to any of this is a decision, recorded in §5 before the PR that makes it.
-- The order is FR-135 §7.3's graph, with D21's one change: R8 no longer waits for B2.
+- The order is FR-135 §7.3's graph, with two changes: R8 no longer waits for B2 (D21), and R7 no longer waits for M3b, which R8 builds (D25).
 
 **FR-135 §7.1's rules, as they bind here.** The table gives each rule and what binds here. A row that names no decision binds as FR-135 states it.
 
@@ -119,9 +121,9 @@ A phase's kill switch is the `rc_media_legacy` entry FR-135 §7.1 names. A devic
 | Phase | FR-135 | Kill switch | Gate (FR-135 §7.3) | RED → GREEN, in short |
 |---|---|---|---|---|
 | **R5** `gpu-shared` child, then two D3D11 devices | §6.2, §6.3 | `zero_copy_shared` | S13, unread on Intel: R5's own Intel canary answers it before a QSV cell moves. Its `hevc_qsv` and `h264_qsv` flips wait for D2 and D16 | About 15,500 calls per 30 s and a 0.6-0.9 s reopen at a lock edge → ≤ 2,000 calls, encode p90 within ±0.5 ms, no reopen, a planted fault costing the form and not the daemon |
-| **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink` | R6, FR-70's M3b (D4). Whether R7 may land before M3b is the design check of #4984, which records its own decision (§5.1) | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds; a week's compare |
+| **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink` | R0's first week, met. Not M3b: R7 lands before it, and M3b is built inside R8 (D25) | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds, by its proxy (D26); a week's compare |
 | **R14** SCTP RTO floor, cursor class | §6.8 | `sctp_rto` | R7, and S5's RED. If S5 does not read red, R14 is dropped, and §8 says why | A lost chunk's stall on S5's rig → the freeze SLO, a lower floor only on an arm that reads clean |
-| **R8** `EncodeStage`, one loop | §6.1, §6.4 | `encode_stage` | R4b (built) and R7. B2 is not waited for: it lands on the new loop (D4, as D21 amends it). Field time 2 weeks (D21) | VP9's rebuild stall and a silent encoder exit → neither; before the delete, each `S` cell on the new loop or the signed list |
+| **R8** `EncodeStage`, one loop | §6.1, §6.4 | `encode_stage` | R4b (built) and R7. B2 is not waited for: it lands on the new loop (D4, as D21 amends it). Field time 2 weeks (D21). R8 also builds FR-70's M3b, a controller off the frame path that publishes the `Plan`, read by the stage. Its first canary waits for FR-70's owed driven reads (D25) | VP9's rebuild stall and a silent encoder exit → neither; before the delete, each `S` cell on the new loop or the signed list; and M3b's proof: the stage's loop decides nothing, and the B0 cells give the old pump's targets, skips and dims frame for frame (D25) |
 | **R10** readers flip to `CellTable`, MF out (D3, taken now) | §6.5 | `cell_table` | R9 (built) and R8 | A session advertises what it cannot open → one row for probe, advertise, pick and open; a fleet week with no refused cell opened |
 | **R11** `RtpSink`, `media_pump` deleted; or RTP deleted outright (D24) | §6.7, §6.8 | `rtp_sink` | R8, and W-1 (#3272). D24's read decides whether RTP is ported or deleted | REMB reaches no controller, and RTP's counters no store → REMB into the controller, RTP's counters in `rc:session.stats`; L4 within spread on the RTP cell. Under D24's delete: no RTP path left, and D24's read in place of the pair |
 | **R11b** one encoder door | §6.4 | `recording_door` | R11 | Recording opens through both doors → one; FR-85's recording read within spread |
@@ -267,13 +269,13 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 
 - The decisions taken there bind here unchanged: D1, D5, D6, D8, D9, D10, D13, D15, D18 and D19.
 - A new decision continues FR-135's numbers from D20, so that a Dn names one decision across both specs.
-- D21 to D24, taken on 2026-12-15, are written in full in §5.1. A phase PR that relies on one of them cites it.
+- D21 to D26, taken on 2026-12-15, are written in full in §5.1. A phase PR that relies on one of them cites it.
 
 | # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
 |---|---|---|---|
 | D2 | Do FR-132's flips wait for two devices? | taken at A, by cell: `hevc_qsv` and `h264_qsv` wait | D16, then R5 or a read of the floor; holds those two cells' GPU form, AC1 |
 | D3 | Retire Media Foundation? | **Taken at A, now** (2026-12-15, by D21's ruling): R10 retires it without waiting for #3278's reach read. The cost D3 named stands: a host with no FFmpeg hardware cell loses hardware H.264 on RTP, and runs OpenH264 there, or has no RTP at all under D24 | R10's own gate (R9 and R8). It no longer waits for #3278's reach read, nor for the #3275 soak listed with it. Holds R10's MF delete, AC9 |
-| D4 | The order of M3b, R7 and B2 | Taken at A. **Amended 2026-12-15 by D21: R8 does not wait for B2**, which lands on the new loop | R6 (FR-70), and the design check of #4984 on R7 before M3b; holds R7 |
+| D4 | The order of M3b, R7 and B2 | Taken at A. **Amended 2026-12-15 by D21: R8 does not wait for B2**, which lands on the new loop, **and by D25: R7 does not wait for M3b**, which R8 builds | nothing, for R7. R7's shadow week still comes before B2, which FR-148 owns; holds B2 |
 | D7 | Thread priorities | taken at A: measure first | S4; holds any stage priority |
 | D12 | Grant relays by measured capacity? | A, amended 2026-12-04 to FR-148's path model (its D94) | FR-148 P3-5; holds AC13 |
 | D14 | Who owns the idle cut? | taken at A: FR-38 | FR-38, and the date AC19 asks it to name; holds AC19 |
@@ -284,10 +286,12 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D22** | May a path merge on? | **taken 2026-12-15**, arm by arm, on its conditions (§5.1) | a clean lab canary on the PR's own build, for each arm it turns on |
 | **D23** | May a push turn a path on? | **taken 2026-12-15**, with its security line (§5.1) | the code of #4991; until it ships, `rc_media_canary` stays local |
 | **D24** | Does R11 port RTP, or delete it? | **taken 2026-12-15: delete**, if its read shows that no browser class paints through RTP (§5.1) | its read, before R11's PR; holds R11's shape |
+| **D25** | May R7 land before M3b, and may M3b be built inside R8 instead of on the pump R8 deletes? | **taken 2026-12-15: yes to both** (§5.1), on the design check of #4984 | R7: nothing. R8's first canary: FR-70's owed driven reads. Holds R8's scope, which now carries M3b |
+| **D26** | How does FR-79's stall verdict read a blocked send once R7 takes the DC mutex out? | **taken 2026-12-15 at A: keep FR-79's proxy** (§5.1). T2's discriminator goes to FR-148, with B2 | nothing; holds R7 (#4985), whose PR merges after this record. FR-148 (#3953) carries T2 with B2 |
 
-### 5.1 Taken on 2026-12-15: the pace, and the ways to finish sooner
+### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, and R7's stall verdict
 
-On 2026-12-15, at about 00:50Z, the operator approved every proposal to bring this FR's end forward, the looser field rules included. At about 00:55Z the operator approved six ways to finish sooner, each to go ahead with the operator told as it starts. Each is recorded here before the PR that uses it, read with anchors at `50ae77a54`:
+On 2026-12-15 the operator approved every proposal to bring this FR's end forward, the looser field rules included, and then six ways to finish sooner, each to go ahead with the operator told as it starts. R7's stall verdict (D26) was decided the same day, with the operator informed. Each is recorded here before the PR that uses it, read with anchors at `50ae77a54`:
 
 | Way | Recorded |
 |---|---|
@@ -296,7 +300,7 @@ On 2026-12-15, at about 00:50Z, the operator approved every proposal to bring th
 | A push may turn a path on | D23 |
 | RTP deleted, not ported | D24 |
 | Media Foundation retired now | D3's row, taken now |
-| R7 before M3b, or M3b folded into R8 | the design check of #4984, which records its own decision, the next after D24. Until then D4's order of M3b and R7 stands |
+| R7 before M3b, or M3b folded into R8 | D25: both. R7 lands first, and R8 builds M3b |
 | A slimmer release lab, for a release whose only change is a default flip | the release owner's, outside this FR |
 
 #### D21: the pace
@@ -322,7 +326,7 @@ On 2026-12-15, at about 00:50Z, the operator approved every proposal to bring th
 - **Lanes build ahead.** A phase is built and merged off while the phases before it in FR-135 §7.3 are still in the field, and it flips in the graph's order.
   - The switches hold that order: a canary entry whose requirement is on the old path is refused (`requires:<path>`, `agents/roomlerd/src/media_paths.rs:403`).
   - What may merge before what in code stays the graph's.
-- **FR-70's owed driven reads, and its M3b, start at once** (#4984).
+- **FR-70's owed driven reads start at once**, beside R7, and its M3b is built inside R8 (D25).
 - **An agent release every 2-3 days.** A flip, or a path merged on, waits at most that long for its release.
 - **A weekly field sitting with the operator**, for the reads only the operator can run.
 - **More devices opt in to remote config**, by D17's rule: each by its owner, at the device.
@@ -441,6 +445,69 @@ Every push, taken or refused, is audited as every desired-config write is (`conf
 
 **If it does not hold,** R11 ports RTP as FR-135 §6.7 designs it, and the class that painted through RTP is named here.
 
+#### D25: R7 before M3b, and M3b built inside R8
+
+**The decision.** Both halves of the way the table above names. R7 lands without waiting for FR-70's M3b, and M3b is not built on `media_pump_ffmpeg_dc`: R8 builds it. The design check behind it is on #4984, and the operator was told as it started.
+
+**What it changes.**
+
+| What | The rule here | It changes |
+|---|---|---|
+| R7's gate | R7 waits for no M3b. It lands as its own RED, build and lab canary allow | FR-135 §7.3's edge from M3b to R7, and D4's first step |
+| M3b, FR-135's R6 | Not built on `media_pump_ffmpeg_dc`. R8 builds it once: a `SessionController` that holds today's rate governor off the frame path, ticks it once per frame that reaches the encoder and publishes FR-70's `Plan` (`agents/roomlerd/src/encode/plan.rs:142-178`), and an `EncodeStage` that reads the plan and decides nothing | FR-135 §7.4's R6 row, and FR-70's phase line, which now points here |
+| FR-70's owed driven reads | S1 and S2 of FR-70 §"M3a.5", B3's driven green and the two driven moves of §"The restarted week" run beside R7, on lab hosts. S1 and S2 read red first on the release before M3a.5 (0.4.239, by #4984's read), and every read reads green on the release then current. They gate R8's first canary, the first session whose loop reads the plan | FR-70's gate "M3b does not start before the week holds", which now holds R8's canary |
+| R8's proof | Also M3's acceptance (FR-70 §"M3 — the plan handoff, as designed"): a source test that the stage's loop holds no governor tick, budget arithmetic, `merged_target` or lock; the B0 cells give the old pump's targets, skips and dims frame for frame in the simulator; and in the field, R8's pair within spread | FR-70's field gate for M3b, "a session whose heartbeat is indistinguishable from the release before it" |
+| The ledger | R6's three rows, `peer:E37`, `peer:C23` and `enc:I253`, burn in R8's PRs. The 26 rows whose `retire_when` names M3b read it as R8's plan read | `docs/plans/rc-media-debt.tsv`, edited by R8's PRs as they burn |
+
+**Why.**
+
+- **M3b's pump is the one R8 deletes.** M3b replaces the inline arithmetic of `media_pump_ffmpeg_dc` (`agents/roomlerd/src/peer.rs:6715-10741`; the budget and the gate at `:8257-8330`, the governor's ticks at `:9614` and `:9792-9798`). R8's delete PR removes that pump (FR-135 §7.1, the `encode_stage` row). M3b's one lasting part, a controller off the frame path that publishes the `Plan`, is R8's own `SessionController` (FR-135 §6.1).
+- **R7 needs nothing M3b builds.** R7 changes how two facts are measured: the DC wait, and the channel occupancy that the governor samples each frame (`agents/roomlerd/src/peer.rs:9796`, `agents/roomlerd/src/encode/governor.rs:1367-1371`). M3b changes who computes the decisions over them, and FR-70 keeps both inputs with the loop as facts (FR-70 §"M3a — the plan in SHADOW, as built"). The code holds the order R8 needs: `encode_stage` requires `dc_sink`, and no path requires M3b (`agents/roomlerd/src/media_paths.rs:133`).
+- **D4's reason stands.** D4 put R7 before B2, so that B2's signal stops moving under it (FR-135 §6.6). That order is kept: R7, its week's compare, the shadow week, then B2, now FR-148's P5.
+- **The chain gets shorter.** M3b has no estimate (FR-135 §7.4). By §7.4's costs and D21's rules, R8's field time starts 2-3 weeks sooner if M3b also takes the governor's tick off the frame path, as FR-135 §6.6 counted it, and about half a week sooner if M3b were only the plan read. R12, R14 and B2's shadow week hang off R7 and move up with it (FR-135 §7.3). The arithmetic is on #4984.
+
+**What it costs.**
+
+- R8 grows by the controller, about 3-5 engineer-days [reasoned], and becomes the head of the chain. Its design starts from R7's interface (#4985).
+- R8's pair carries M3b's field proof together with R8's other changes, within spread. The frame-for-frame proof is the simulator's. Byte-identity in the field was not available on either path: a controller off the frame path keeps the per-frame cadence and not the instant of each sample [reasoned].
+- The frame path keeps the governor's tick until R8 flips. FR-135 §7.4's R6 row names that move's gain without a number.
+
+**What R7 keeps, so that FR-70's AC10 stays readable.** On the `dc_sink` arm, the sink's own "full" stays out of the byte-budget verdict that M3a's shadow judges, and the inline gate and the shadow read the same wait (`agents/roomlerd/src/peer.rs:8344-8348`, `:8362`). The governor's occupancy sample keeps its meaning: a depth less the free capacity, full at none (`agents/roomlerd/src/encode/governor.rs:1367-1371`).
+
+**If an owed read finds a bug in the plan's producer**, it is fixed in `encode::plan`, which both loops share, before R8's first canary.
+
+#### D26: R7's stall verdict keeps FR-79's proxy
+
+**The question.** How does FR-79's stall verdict read a blocked send once R7 takes the data-channel mutex out?
+
+- Today a send that blocks makes the FFmpeg data-channel pump wait at the `video-bytes` mutex inside its pass (`agents/roomlerd/src/peer.rs:10152`). The pass overruns, and the window is rejected as `AgentStalled` (`agents/roomlerd/src/encode/evidence.rs:66`).
+- That stalled pass is what keeps the cut of 2026-09-08 12:15 away (6.60 → 0.68 Mbit/s in 36 s).
+- FR-135 §6.7 asks R7 for FR-71 T2's real discriminator instead, "next window still blocked" (`docs/fr/FR-135-one-rc-media-pipeline.md:1158`, `docs/fr/FR-71-transport-stall-classification.md:142-188`).
+
+| Option | What it does |
+|---|---|
+| **A, taken** | Keep FR-79's proxy. On the `dc_sink` arm the encode stage waits before capture while the sink is full, and that wait counts in its pass as the mutex wait does. So the 12:15 shape reads `AgentStalled` on both arms, and no rate law changes |
+| B | T2's deferred verdict in the governor, on the `dc_sink` arm only. That is a change to the rate law, which is FR-148's |
+| C | T2 on both arms. It changes the old path, so `dc_sink` would no longer be a kill switch |
+
+**Taken on 2026-12-15 at A**, from R7's design (#4985), with the operator informed. If the operator says wait, D26 reads "the operator's; recommend A", and R7's PR waits for it.
+
+**What it changes.**
+
+- FR-135 §6.7's "a real discriminator in the same phase" no longer binds R7.
+- FR-135 §7.2's "a discriminator and an honest wait" (`docs/fr/FR-135-one-rc-media-pipeline.md:1404`) reads "an honest wait".
+- R7's GREEN for FR-79's replay (AC7) is the replay staying up because the wait makes a stalled pass, as the mutex did.
+
+**Why.**
+
+- FR-148 owns the rate law.
+- The proxy keeps today's verdict on both arms. A send blocked for longer than a pass's budget makes one stalled pass, because the encode stage waits for it once: before capture on the new arm, after encode on the old one. FR-79's evidence gate, FR-35's ×0.5 and the goodput fold see the same facts on both arms.
+- So the week's compare by switch reads only what R7 moves: `send_wait` and the frame's age, which now contain the wait. The inputs of the law that R7 does not mean to move stay as they are on both arms: the blocked-send stall, the opener's probe, goodput and the send queue's occupancy.
+
+**What FR-148 carries:** T2's discriminator, with B2 (its P5) or later, tuned on R7's numbers as D4 orders.
+
+**Scope.** R7 puts the sink in the FFmpeg data-channel pump only, as R4b put the capture stage there. The VP9-444 pump keeps its per-frame take of the mutex (`agents/roomlerd/src/peer.rs:5332`) until R8's loop takes the sink. R7 also keeps what D25 asks of it.
+
 ## 6. Out of scope
 
 FR-135 §11 binds here unchanged:
@@ -458,11 +525,11 @@ FR-135 §11 binds here unchanged:
 | | How it touches this FR |
 |---|---|
 | [FR-135](FR-135-one-rc-media-pipeline.md) (#3293) | Its design, evidence and results are this FR's base. It closes on what it built, its unmet criteria move here, and its owed pairs are still read into its §14 |
-| [FR-70](FR-70-media-pipeline-leaves-the-runtime.md) (#1330) | Its three planes are what this FR finishes. Its M3b is R6, D4's first step and R7's gate |
+| [FR-70](FR-70-media-pipeline-leaves-the-runtime.md) (#1330) | Its three planes are what this FR finishes. Its M3b is built inside R8 (D25), and the driven reads its AC10 still owes gate R8's first canary |
 | [FR-98](FR-98-input-to-photon-budget.md) (#2090) | R4a is its C7 (#3275), whose A/B, flip and delete are left. Its cells 3 and 4 are the L4 cells of R4a's and R4b's pairs and of AC11 |
 | [FR-132](FR-132-zero-copy-by-default.md) (#3141) | D2 and D16 hold its `hevc_qsv` and `h264_qsv` flips, and those flips wait for R5 |
 | [FR-119](FR-119-high-refresh-streaming.md) (#2670) | AC21 needs its 120 trial to conclude `Proven`, and it runs none on a relay. R12's GREEN includes its default-on criteria |
-| [FR-148](FR-148-path-measured-plan-follows.md) (#3953) | It owns the rate-control law: B2 and B3 are its P5, D12's grant is its P3-5, R7 moves what its controller reads, and R12's rungs land on its ceiling. Its holds bind every phase and read here: none turns on a path FR-148 holds off |
+| [FR-148](FR-148-path-measured-plan-follows.md) (#3953) | It owns the rate-control law: B2 and B3 are its P5, FR-71 T2's stall discriminator comes with B2 (D26), D12's grant is its P3-5, R7 moves what its controller reads, and R12's rungs land on its ceiling. Its holds bind every phase and read here: none turns on a path FR-148 holds off |
 | [FR-164](FR-164-one-lock-state.md) (#4853) | One lock state: every part of the agent reads the console's lock from the session's own lock state. AC23's lock and `Winlogon` reads read that state |
 | [FR-108](FR-108-display-follows-the-viewer.md) (#2322) | Display match changes the host's mode, and only on an unattended screen, a locked one among them. A mode change reopens capture, so R4b's reopen rule and AC23's lock reads are read with its decision lines beside them |
 | #4921 | R17's child takes the duplication's first frame, which is uniform on neo16, so the route never proves there. It blocks AC21 and AC23 |

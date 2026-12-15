@@ -448,13 +448,15 @@ Every pair, its host, window and evidence, and the rows still owed:
 
 FR-135 closed on 2026-12-13 on what it built. [FR-167](fr/FR-167-rc-media-pipeline-finished.md)
 (#4958) carries the rest, on FR-135's design (§6, §7). Its §5.1 records the changes to §7's rules
-that the operator ruled on 2026-12-15 (D21 to D24):
+taken on 2026-12-15 (D21 to D26), the first of them the operator's ruling on pace:
 
 - shorter field times;
 - R8 no longer waits for B2;
 - a path may merge on;
 - a push may turn a path on;
-- R11 may delete RTP instead of porting it.
+- R11 may delete RTP instead of porting it;
+- R7 no longer waits for FR-70's M3b, which R8 builds;
+- R7 keeps FR-79's stall proxy, and FR-71 T2's discriminator goes to FR-148.
 
 What it carries:
 
@@ -464,7 +466,7 @@ What it carries:
   uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
   refuses 120). Their numbers go into FR-135 §14's rows.
 - **The phases FR-135 did not build**: R5 (two D3D11 devices), R7 (`DcSink`), R14 (if S5's RED
-  reads), R8 (one encode loop), R10 (readers flip to the cell table), R11 and R11b (the RTP sink,
+  reads), R8 (one encode loop, with FR-70's M3b), R10 (readers flip to the cell table), R11 and R11b (the RTP sink,
   or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144), R13's second PR,
   R15 (the deletions), R16 (the docs).
 - **The flips and deletes** of the six paths in §2, each on the delete gate as FR-167 §3 states
