@@ -2855,7 +2855,9 @@ mod tests {
             "note_sample(",
             "blocking_send",
             "std::env",
-            "node_env(",
+            // No paren: it bans `node_env_os` too, and it is not a call the
+            // FR-135 ratchet's `agent_env_reads` would count.
+            "node_env",
         ];
         for (src, head) in blocks {
             let body = block(src, head);
