@@ -109,7 +109,8 @@ pub(super) struct Session {
 /// that do not land), `bg_rebuild=0` or `bg_rebuild_constrained=0` (the stage
 /// never rebuilds inline, so a device that turned either off keeps the loop),
 /// or a capture that is unavailable. Pure, so a cell reads it without the
-/// environment.
+/// environment. The words are `refused`'s `path:why` after the path, as
+/// `media_paths::encode_stage_refusal`'s are.
 fn refusal(
     capture_stage: bool,
     bg_rebuild: bool,
@@ -117,14 +118,32 @@ fn refusal(
     unavailable: bool,
 ) -> Option<&'static str> {
     if !capture_stage {
-        Some("encode_stage:no_capture_stage")
+        Some("no_capture_stage")
     } else if !bg_rebuild || !bg_rebuild_constrained {
-        Some("encode_stage:requires:bg_rebuild")
+        Some("requires:bg_rebuild")
     } else if unavailable {
-        Some("encode_stage:capture_unavailable")
+        Some("capture_unavailable")
     } else {
         None
     }
+}
+
+/// R4b's stage thread did not start: `refused`'s reason.
+const STAGE_NOT_STARTED: &str = "capture_stage_not_started";
+
+/// #5008 review P2-9 — the session its keys put on `encode_stage` keeps the
+/// old loop: once at INFO, and in its `rc:media-plan` (`encode_stage` out of
+/// `new`, `encode_stage:<why>` into `refused`), so the viewer and a field
+/// read see the loop the session runs, as on FFmpeg's switch
+/// (`encode_stage::refused`). Called only under `encode_stage`.
+fn refused(session_id: ObjectId, why: &'static str) {
+    info!(
+        %session_id,
+        codec_label = CODEC_LABEL,
+        why,
+        "FR-135 R8: encode_stage refused for this session — the VP9-444 pump keeps its own loop"
+    );
+    crate::media_plan::path_refused(session_id, crate::media_paths::MediaPath::EncodeStage, why);
 }
 
 /// R4b's stage for this session's capture, which `encode_stage` stands on.
@@ -147,12 +166,7 @@ pub(super) fn capture_stage(
         capturer.unavailable().is_some(),
     );
     if let Some(why) = refused {
-        info!(
-            %session_id,
-            codec_label = CODEC_LABEL,
-            why,
-            "FR-135 R8: encode_stage refused for this session — the VP9-444 pump keeps its own loop"
-        );
+        self::refused(session_id, why);
         return (capturer, None);
     }
     let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
@@ -171,12 +185,7 @@ pub(super) fn capture_stage(
         Box::new(move |from, to, why| crate::media_plan::capture_rung(session_id, from, to, why)),
     );
     if stage.is_none() {
-        info!(
-            %session_id,
-            codec_label = CODEC_LABEL,
-            why = "encode_stage:capture_stage_not_started",
-            "FR-135 R8: encode_stage refused for this session — the VP9-444 pump keeps its own loop"
-        );
+        self::refused(session_id, STAGE_NOT_STARTED);
     }
     (capturer, stage)
 }
@@ -820,21 +829,59 @@ mod tests {
     #[test]
     fn refused_without_a_capture_stage_under_either_bg_rebuild_or_unavailable() {
         assert_eq!(refusal(true, true, true, false), None);
-        assert_eq!(
-            refusal(false, true, true, false),
-            Some("encode_stage:no_capture_stage")
-        );
+        assert_eq!(refusal(false, true, true, false), Some("no_capture_stage"));
         for (bg, bg_constrained) in [(false, true), (true, false), (false, false)] {
             assert_eq!(
                 refusal(true, bg, bg_constrained, false),
-                Some("encode_stage:requires:bg_rebuild"),
+                Some("requires:bg_rebuild"),
                 "bg_rebuild={bg} bg_rebuild_constrained={bg_constrained}"
             );
         }
-        assert_eq!(
-            refusal(true, true, true, true),
-            Some("encode_stage:capture_unavailable")
+        assert_eq!(refusal(true, true, true, true), Some("capture_unavailable"));
+    }
+
+    /// #5008 review P2-9 — a session its keys put on `encode_stage` that the
+    /// stage does not run (here R4a holds the host back, so no capture stage)
+    /// says so in its `rc:media-plan`: `encode_stage` leaves `new` and
+    /// `encode_stage:no_capture_stage` joins `refused`, the words FFmpeg's
+    /// switch uses. Before it, the refused arm only logged, and the plan named
+    /// a stage the session never ran.
+    #[tokio::test]
+    async fn a_refused_session_takes_encode_stage_out_of_its_plan() {
+        use crate::media_paths::{MediaPath, parse, resolve};
+        let paths = resolve(
+            &parse(None),
+            &parse(Some("capture_wait,capture_stage,dc_sink,encode_stage")),
         );
+        assert!(paths.is_new(MediaPath::EncodeStage), "this build has it");
+        let session_id = ObjectId::new();
+        let end = tokio_util::sync::CancellationToken::new();
+        let control_dc = Arc::new(tokio::sync::Mutex::new(None));
+        crate::media_plan::start(
+            session_id,
+            Some("data-channel-vp9-444"),
+            "vp9",
+            control_dc.clone(),
+            end.clone(),
+            &paths,
+        );
+        let plan = crate::media_plan::m6_probe::read(session_id).expect("a plan");
+        assert!(plan.new.contains(&"encode_stage"), "{:?}", plan.new);
+
+        let pipeline = crate::media_share::Pipeline::register(
+            crate::media_share::PipelineKey::Vp9Dc { chroma_444: true },
+            session_id,
+        );
+        let opened: Box<dyn ScreenCapture> = Box::new(crate::capture::NoopCapture::new());
+        let (_back, stage) =
+            capture_stage(opened, false, 30, session_id, &control_dc, &pipeline, &paths);
+        assert!(stage.is_none(), "no capture stage: the pump keeps its loop");
+
+        let plan = crate::media_plan::m6_probe::take(session_id).expect("a plan");
+        assert!(!plan.new.contains(&"encode_stage"), "{:?}", plan.new);
+        assert!(plan.new.contains(&"dc_sink"), "only encode_stage leaves");
+        assert_eq!(plan.refused, ["encode_stage:no_capture_stage"]);
+        end.cancel();
     }
 
     /// #5004 (H9) — the lock overlay as the stage's source: the overlay at

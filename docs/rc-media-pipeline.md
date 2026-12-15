@@ -903,14 +903,18 @@ The libvpx pump (`media_pump_vp9_444_dc`) reads `encode_stage` once, after its s
 (the capture opened, the notices sent, the pipeline registered, the transport read). On, it
 hands the session to `peer::vp9_stage::run` and returns when the stage ends. Off, or refused for
 the session by `vp9_stage::capture_stage`, its own loop runs: the switch read is the only change
-to it. A refusal writes one line in part 1's words (`vp9_stage::refusal`):
+to it. A refusal writes one line in part 1's words and says it in `rc:media-plan` as part 1's
+does (`vp9_stage::refused` → `path_refused`: the path leaves `new`, `refused` gains
+`encode_stage:<why>`, #5008 review P2-9), so the plan names the stage only for a session the
+stage runs. The reasons (`vp9_stage::refusal`):
 
-| `why` | When |
+| Refusal | When |
 |---|---|
 | `encode_stage:no_capture_stage` | R4a holds the host back (a Mac, GPU frames that do not land), so R4b's stage cannot run |
 | `encode_stage:requires:bg_rebuild` | `bg_rebuild=0` or `bg_rebuild_constrained=0`: the stage never rebuilds inline, so a device that turned either off keeps the old loop, as on FFmpeg's switch |
 | `encode_stage:capture_unavailable` | the capture the pump opened cannot capture (FR-80's notice went out at its start) |
 | `encode_stage:capture_stage_not_started` | R4b's stage thread did not start |
+| `encode_stage:rtp_track` | the session is on the RTP track, which the stage never runs: written where every RTP session's plan says so (`media_plan::on_rtp_track`), only when its keys named `encode_stage` |
 
 ```mermaid
 flowchart LR
@@ -1005,6 +1009,8 @@ What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
 | The watermark refuses `Full` over it and counts apart | `media_sink::tests::the_watermark_refuses_full_over_it_and_counts_apart` |
 | The switch's off arm: off by default, refused without the capture stage | `peer::vp9_stage::tests::off_by_default_and_refused_without_the_capture_stage` |
 | Refused without a capture stage, under either `bg_rebuild` at `0`, or for a capture that is unavailable | `…::refused_without_a_capture_stage_under_either_bg_rebuild_or_unavailable` |
+| A refused session's plan drops `encode_stage` from `new` and names why in `refused` (#5008 review P2-9) | `…::a_refused_session_takes_encode_stage_out_of_its_plan` |
+| An RTP session's plan never names `encode_stage` in `new`, and a session its keys left off it gains no `refused` entry (P2-9) | `media_plan::tests::an_rtp_session_does_not_name_encode_stage_in_new` |
 | The lock overlay replaces the frame only while the lock holds | `peer::vp9_stage::tests::the_lock_overlay_replaces_the_frame_only_while_the_lock_holds` |
 | VP9's own code on the pass takes no lock, writes no line and notes no screen sample (D28); libvpx's opener asks no clock: FR-101's screen leg and FR-112 P1's clock are the stage's (part 1's proofs above) | `…::vp9s_code_on_the_pass_takes_no_lock_and_writes_no_line` |
 | The heartbeat's law is the old pump's: the software pace, FR-148's `note_plan` and `heartbeat`, no encode-pressure step | `…::vp9_takes_no_encode_pressure_step_on_either_arm` |

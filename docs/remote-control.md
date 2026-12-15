@@ -2320,7 +2320,7 @@ as the thread's name does:
 | `agents/roomlerd/src/peer.rs:8203`, `:8597`, `:8686`, `:8709`, `:8760`, `:8992` | the flip's reopen, the gate's hold, the pace, the paced take's due, the motion replayed on a taken frame, the stop |
 | `agents/roomlerd/src/peer.rs:8309`, `:8351` | the count of the capture's opens, read before the payload's arm, and the staged publish |
 | `agents/roomlerd/src/peer.rs:10667`, `:10672`, `:10931` | the rungs into the window, `rc:video-info` again after a reopen, the heartbeat's `capture_stage` |
-| `agents/roomlerd/src/media_plan.rs:637`, `:644` | the ladder step and `no_capture` |
+| `agents/roomlerd/src/media_plan.rs:657`, `:664` | the ladder step and `no_capture` |
 | `agents/roomlerd/src/media_share.rs:821`, `:994` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
 | `agents/roomlerd/src/media_share.rs:685`, `:700`, `:727` | `Pipeline::opens_epoch`, `publish_staged_video_info`, and `capture_opens_again`, which counts each open: a staged payload stores no capture off X once an open began after its arm was read |
 
@@ -2447,7 +2447,7 @@ session writes them too, from the session shell: `encoder_opened` at each open,
 
 ⚠️ **The capture's arrows carry `kind: "capture"`, and name no cell** (FR-135 R17). The
 capture writes them, not a pump, through one writer, `Plan::capture_arrow`
-([`media_plan.rs:360-384`](../agents/roomlerd/src/media_plan.rs#L360-L384)), which caps
+([`media_plan.rs:380-404`](../agents/roomlerd/src/media_plan.rs#L380-L404)), which caps
 each kind of move on its own, so neither starves the other. In this build they are the
 SYSTEM arm's readback moving between `map` and `copy_readback`
 ([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)), through
@@ -2705,7 +2705,7 @@ recorded session's pool then makes a new buffer at a later frame, which is what 
 
 | Where | Says |
 |---|---|
-| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `map` or `copy_readback`, and `why` is `gpu_cross:proven`, `retry`, the step refused, or `gpu_cross:<why not>`. At most 4 a session ([`media_plan.rs:353-384`](../agents/roomlerd/src/media_plan.rs#L353-L384)), so a step refused at every retry, two moves a minute, cannot fill the 24 the session's other steps need. Written by the capture, so a VP9 DataChannel session carries them too ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)) |
+| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `map` or `copy_readback`, and `why` is `gpu_cross:proven`, `retry`, the step refused, or `gpu_cross:<why not>`. At most 4 a session ([`media_plan.rs:373-404`](../agents/roomlerd/src/media_plan.rs#L373-L404)), so a step refused at every retry, two moves a minute, cannot fill the 24 the session's other steps need. Written by the capture, so a VP9 DataChannel session carries them too ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)) |
 | `capture_backend`, the plan's `capture` | `dxgi-direct` and `cpu` on both forms |
 | `avg_readback_ms` (the DataChannel heartbeat) | the same span on both forms: from the readback's start, with the frame held, to its last row in CPU memory. The damage and the release are outside it on both ([`dxgi_direct.rs:1414-1437`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1414-L1437)) |
 | the SYSTEM worker's log | the lines below |
@@ -2902,7 +2902,7 @@ thread, at its first landed frame. A session's before and after on the real desk
 
 | Where | Says |
 |---|---|
-| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `cross_adapter` and the arm's CPU form (`map` or `copy_readback`), and `why` is `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or `gpu_cross:<why not>` ([`cross_adapter.rs:715-731`](../agents/roomlerd/src/system_context/cross_adapter.rs#L715-L731)). At most 4 a session, the readback's moves included ([`media_plan.rs:578-596`](../agents/roomlerd/src/media_plan.rs#L578-L596)) |
+| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `cross_adapter` and the arm's CPU form (`map` or `copy_readback`), and `why` is `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or `gpu_cross:<why not>` ([`cross_adapter.rs:715-731`](../agents/roomlerd/src/system_context/cross_adapter.rs#L715-L731)). At most 4 a session, the readback's moves included ([`media_plan.rs:598-616`](../agents/roomlerd/src/media_plan.rs#L598-L616)) |
 | the encoder's input | `cpu` to `gpu`, why `reopened`, at the move, as FR-118's late reopen writes it |
 | the arm's name | `dxgi-direct-cross` while frames land, and `dxgi-direct` on a claimed session's CPU frames ([`dxgi_direct.rs:1500-1513`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1500-L1513)), in the SYSTEM worker's capture-timing line (`backend=`, 30 s apart at the least, [`capture_pump.rs:604-613`](../agents/roomlerd/src/system_context/capture_pump.rs#L604-L613)). With `capture_stage` on, the stage writes each change as a capture rung of its own, `dxgi-direct` to `dxgi-direct-cross` or back, why `in place`, and the plan's `capture.arm` then reads it ([`stage.rs:1345-1368`](../agents/roomlerd/src/capture/stage.rs#L1345-L1368)). The rung counts against the stage's 4, apart from the route's arrows |
 | the SYSTEM worker's log | the lines below |
@@ -5757,9 +5757,12 @@ code by name; the whole of it is
   on (`capture_wait`, `capture_stage`, `dc_sink`).
 - **The VP9 4:4:4 pump reads the same switch** (R8 part 2, #5004). `media_pump_vp9_444_dc` reads it
   after its start and hands the session to `vp9_stage::run`; a session it refuses keeps the old
-  loop with one line in this switch's words (`encode_stage:no_capture_stage`,
-  `encode_stage:requires:bg_rebuild`, `encode_stage:capture_unavailable`,
-  `encode_stage:capture_stage_not_started`). Its backend, its watermark and its lock overlay:
+  loop with one line in this switch's words, the same reason in `rc:media-plan`'s `refused`
+  (`encode_stage:no_capture_stage`, `encode_stage:requires:bg_rebuild`,
+  `encode_stage:capture_unavailable`, `encode_stage:capture_stage_not_started`). An RTP session
+  its keys put on `encode_stage` reads `encode_stage:rtp_track` there (#5008 review P2-9), so a
+  plan names the stage in `new` only for a session the stage runs. Its backend, its watermark
+  and its lock overlay:
   [rc-media-pipeline.md §14](rc-media-pipeline.md#part-2-the-vp9-444-loop-on-the-same-stage-5004).
 
 ### 11.14 One data-channel worker (FR-135 R3)

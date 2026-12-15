@@ -228,11 +228,31 @@ impl Plan {
     /// The session ends up on the RTP track. A session that negotiated it reads
     /// so already; one that negotiated a data channel its pump is not in this
     /// build fell here, and a page decoding that channel would stay black.
+    ///
+    /// FR-135 R8 part 2 (#5004, #5008 review P2-9) — the encode stage runs
+    /// only the data-channel pumps, so a session its keys put on
+    /// `encode_stage` does not keep it in `new` here: `encode_stage:rtp_track`
+    /// goes into `refused`, as a refused data-channel session's reason does.
     fn on_rtp_track(&mut self, chosen_codec: &str, at_ms: u64) {
         if self.transport != "webrtc" {
             let from = std::mem::replace(&mut self.transport, "webrtc".to_string());
             self.step(&from, "webrtc", "no pump for it on this device", at_ms);
             self.codec = chosen_codec.to_string();
+        }
+        let stage = crate::media_paths::MediaPath::EncodeStage.wire();
+        if self.new.contains(&stage) {
+            self.refuse_path(stage, RTP_TRACK);
+        }
+    }
+
+    /// The session's keys put the path `wire` on its new code and the session
+    /// does not run it: `wire` leaves `new` and `refused` gains `wire:why`,
+    /// once.
+    fn refuse_path(&mut self, wire: &'static str, why: &str) {
+        self.new.retain(|n| *n != wire);
+        let entry = format!("{wire}:{why}");
+        if !self.refused.contains(&entry) {
+            self.refused.push(entry);
         }
     }
 
@@ -705,18 +725,17 @@ pub(crate) fn note_candidate_failed(name: &str, error: &dyn std::fmt::Display) {
 /// code, and the session could not stand on it at its start: the path leaves
 /// `new` and `refused` gains `path:why`, so the viewer's half and a field read
 /// see the arm the session runs. Called from the point that decides it
-/// (`peer::encode_stage::refused`), beside its line.
-#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+/// (`peer::encode_stage::refused`; VP9-444's `peer::vp9_stage::refused`,
+/// #5004), beside its line. An RTP session says it in [`on_rtp_track`].
+#[cfg_attr(not(any(feature = "ffmpeg-encoder", feature = "vp9-444")), allow(dead_code))]
 pub(crate) fn path_refused(session_id: ObjectId, path: crate::media_paths::MediaPath, why: &str) {
-    with(session_id, |p, _| {
-        let wire = path.wire();
-        p.new.retain(|n| *n != wire);
-        let entry = format!("{wire}:{why}");
-        if !p.refused.contains(&entry) {
-            p.refused.push(entry);
-        }
-    });
+    with(session_id, |p, _| p.refuse_path(path.wire(), why));
 }
+
+/// FR-135 R8 part 2 (#5004, #5008 review P2-9) — `refused`'s reason for an
+/// RTP session that its keys put on `encode_stage`: the stage runs only the
+/// data-channel pumps.
+const RTP_TRACK: &str = "rtp_track";
 
 #[cfg(test)]
 mod tests {
@@ -1446,6 +1465,52 @@ mod tests {
             "crate::media_plan::path_refused(session_id, crate::media_paths::MediaPath::EncodeStage, why);",
         ] {
             assert!(refused.contains(step), "{step}");
+        }
+    }
+
+    /// FR-135 R8 part 2 (#5004, #5008 review P2-9) — the encode stage runs
+    /// only the data-channel pumps. An RTP session its keys put on
+    /// `encode_stage` reads no `encode_stage` in `new` once it is on the
+    /// track, and `encode_stage:rtp_track` in `refused`, once; a session its
+    /// keys left off it gains no such entry. Before it, the plan of every RTP
+    /// session under the canary named a stage it never ran.
+    #[tokio::test]
+    async fn an_rtp_session_does_not_name_encode_stage_in_new() {
+        use crate::media_paths::{parse, resolve};
+        let read = |id| {
+            let (epoch, payload) = registry().get(&id).expect("a plan").snapshot();
+            let v: serde_json::Value = serde_json::from_str(&payload.expect("a payload")).unwrap();
+            (epoch, v)
+        };
+        let new_has = |v: &serde_json::Value, path: &str| {
+            v["new"]
+                .as_array()
+                .is_some_and(|a| a.contains(&serde_json::json!(path)))
+        };
+        let on = resolve(
+            &parse(None),
+            &parse(Some("capture_wait,capture_stage,dc_sink,encode_stage")),
+        );
+        for (paths, canary) in [(on, true), (resolve(&parse(None), &parse(None)), false)] {
+            let id = ObjectId::new();
+            let end = CancellationToken::new();
+            let dc = Arc::new(tokio::sync::Mutex::new(None));
+            start(id, Some("webrtc"), "h264", dc, end.clone(), &paths);
+            assert_eq!(new_has(&read(id).1, "encode_stage"), canary);
+
+            on_rtp_track(id, "h264");
+            let (epoch, v) = read(id);
+            assert!(!new_has(&v, "encode_stage"), "canary={canary}: {v}");
+            if canary {
+                assert_eq!(v["refused"], serde_json::json!(["encode_stage:rtp_track"]));
+                assert!(new_has(&v, "dc_sink"), "only encode_stage leaves");
+            } else {
+                assert!(v.get("refused").is_none(), "{v}");
+            }
+            // Said again, nothing changes.
+            on_rtp_track(id, "h264");
+            assert_eq!(read(id).0, epoch);
+            end.cancel();
         }
     }
 }
