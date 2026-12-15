@@ -724,7 +724,7 @@ impl ShellState {
             hooks.on_grace_ended(ended, e.facts.maxrate_bps, self);
         }
         if let Some(moved) = stepped.moved {
-            note_moved(session_id, codec_label, moved, stepped.ceiling_bps);
+            note_moved(session_id, codec_label, moved, &stepped);
         }
         // R0's window: the encode, and the pass's park on the sink's `Full`
         // (R7: the frame's wait on `dc_sink`, where the old path waited on
@@ -1015,19 +1015,23 @@ impl ShellState {
     }
 }
 
-/// The tick moved the target: the old pump's AIMD line, at debug (the
-/// heartbeat carries the rate).
+/// The tick moved the target: the old pump's AIMD line, at its INFO and with
+/// its fields, under the stage's name.
 fn note_moved(
     session_id: ObjectId,
     codec_label: &'static str,
-    moved: AppliedBitrate,
-    ceiling: u32,
+    applied: AppliedBitrate,
+    stepped: &crate::encode::controller::Stepped,
 ) {
-    tracing::debug!(
+    // #5008 review m5: the old pump's line at its level and with its fields
+    // (`peer.rs`, "FFmpeg DC pump set_bitrate (AIMD)"), so FR-148's timeline
+    // (`scripts/rc-path-timeline.cjs`, the `target` kind) reads both arms.
+    tracing::info!(
         %session_id,
         codec_label,
-        bps = moved.bps,
-        ceiling_bps = ceiling,
+        ceiling_bps = stepped.ceiling_bps,
+        target_bps = applied.bps, why = %applied.why,
+        deferred = stepped.deferred,
         "FR-135 R8: set_bitrate (AIMD)"
     );
 }

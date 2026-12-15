@@ -5736,9 +5736,9 @@ code by name; the whole of it is
 | The plan | `PlanCell` (`agents/roomlerd/src/encode/plan.rs`) | a seqlock over atomics: the controller publishes, the stage loads it once a pass, wait-free |
 
 - ⚠️ **The rate law does not change; its moves land one frame later.** The AIMD samples the same
-  facts at the same points (the sink's free places at the gate ride the stage's events), and the
-  stage applies the move at its next frame boundary. FR-148's hold under `path_model on` (the lab
-  only) reaches the stage one frame late too.
+  facts (the sink's free places, read at the gate, ride the stage's events) at an instant earlier by
+  the pace and the take (at most `TAKE_WAIT`), and the stage applies the move at its next frame
+  boundary. FR-148's hold under `path_model on` (the lab only) reaches the stage one frame late too.
 - ⚠️ **`bg_rebuild=0` and `bg_rebuild_constrained=0` refuse the switch.** The stage never rebuilds
   inline: a rebuild-bound rate move is always a replacement off its thread, adopted at a frame
   boundary. A device that turned either knob off keeps the loop that honours it.

@@ -17,10 +17,10 @@
 //! | `Built`, `Adopted` | `on_encoder_rebuilt`, the live encoder's facts, the swap's end |
 //! | a timer | the drain's deadline, the viewer window and the heartbeat; never `pre_encode_tick`, one a frame by definition |
 //!
-//! **What moves is the application, not the sample.** The AIMD samples the
-//! sink's free places at the stage's gate, carried in `Encoded`, so its target
-//! sequence is the pump's for the same samples; the rate lands one frame later
-//! (FR-70 M3a.3/M3a.5 measure that lag in the field as `plan_stale_ticks`).
+//! **What moves is the application, not the sample's fact.** The AIMD samples
+//! the sink's free places at the stage's gate (`Encoded`): the old pump's fact,
+//! at an instant earlier by the pace and the take (≤ `TAKE_WAIT`, #5008 m2);
+//! the rate lands one frame later (FR-70 M3a.3/M3a.5: `plan_stale_ticks`).
 //!
 //! ⚠️ [`RateMove`] holds state the M3a shadow never compared: the plan's rate
 //! is the rate to RUN at, after any hold, not the AIMD's standing target. So
@@ -417,6 +417,10 @@ pub(crate) struct Stepped {
     pub grace_ended: Option<GraceEnded>,
     /// The tick moved the target: the shell's "set_bitrate (AIMD)" line.
     pub moved: Option<AppliedBitrate>,
+    /// The tick's target is held (the old pump's `deferred_bps.is_some()`,
+    /// read where its line read it: after the tick's road, before the
+    /// overflows), for that line's `deferred` (#5008 review m5).
+    pub deferred: bool,
     pub ceiling_bps: u32,
     pub send_stall: bool,
 }
@@ -689,6 +693,7 @@ impl SessionController {
         let live = Live::of(&ev.facts);
         self.rate
             .on_tick(applied, live, self.constrained, ev.at_gate);
+        out.deferred = self.rate.held.is_some();
         self.rate.note_frame(ev.real, ev.bytes, ev.handed_at);
         path.on_handed(ev.handed as u64, ev.key_handed);
         for _ in 0..ev.shed {
