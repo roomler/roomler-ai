@@ -194,12 +194,21 @@ const PHASES = {
     external: ['a reopen across a lock edge (FR-135 §7.5)'],
   },
   R7: {
-    title: 'R7, DcSink, the DC mutex out (not built)',
+    title: 'R7, DcSink, the DC mutex out (#4994)',
     switch: 'dc_sink',
     arm: { paths: true },
     lines: [HB_FFMPEG, HB_VP9],
-    metrics: ['send_wait_ms', 'viewer_age_ms', 'freezes'],
-    external: ["dc_lock_ms against send_wait (its buckets; a week's compare of freezes, IDRs and L4)"],
+    metrics: ['fps_moving', 'send_wait_ms', 'viewer_age_ms', 'freezes'],
+    // FR-167 D27 (§5.1) is R7's pair, fixed before any GREEN. R7 moves the frame's stamp on purpose, so these two
+    // read a different span on each arm, and a plain before/after of them is no change (FR-135 §14: a metric whose
+    // meaning changed between its two reads is no pair).
+    meaningChanged: {
+      send_wait_ms: 'on dc_sink it holds the queue wait; the old arm leaves out its wait at the mutex (D27)',
+      viewer_age_ms: "on dc_sink it holds the queue wait; D27 reads the old arm's age plus its mean wait at the mutex",
+    },
+    pairBy:
+      "FR-167 D27 (§5.1): R7's two claims (the share of the sender-side wait outside send_wait, from dc_lock_ms's buckets and the STALL lines; a window's time at the mutex) and four reads of what the user sees (the viewer age corrected by the old arm's mutex wait, delivered fps as a mean, stall episodes, frames_dropped_backpressure)",
+    external: ["D27's two claims and its corrected reads, which this harness does not compute", "the week's compare of freezes, IDRs and L4 by switch (FR-135 §14's R7 row)"],
   },
   R8: {
     title: 'R8, EncodeStage, one loop (not built)',
@@ -608,6 +617,8 @@ function readPair(lines, args) {
   if (offRuns.length < 2) problems.push(`${offRuns.length} round(s) off: §14 needs two or more of each, alternating (a round is a run of sessions on one arm)`);
   if (onRuns.length < 2) problems.push(`${onRuns.length} round(s) on: §14 needs two or more of each, alternating (a round is a run of sessions on one arm)`);
   if (all.some((s) => s.armConflict)) problems.push('a session logged both arms: its arm is not one');
+  // A phase whose pair a decision fixed in its own terms: the rounds and the context print, the verdict never says pair.
+  if (spec.pairBy) problems.push(`${args.phase}'s pair is ${spec.pairBy}; this harness prints its rounds and context, not that pair`);
   if (unarmed.length > 0)
     warnings.push(`${unarmed.length} session(s) logged no arm (${unarmed.map((s) => `…${last6(s.id)}`).join(', ')}): left out of the rounds; a build older than the phase's field reads so`);
   for (const r of rounds) if (r.moving === 0) warnings.push(`round ${r.round} (${r.arm}) has no moving window: it reads nothing for a moving metric`);
@@ -634,6 +645,7 @@ function readPair(lines, args) {
       else if (Math.abs(change) <= spread) verdict = 'inside spread: no gain';
       else verdict = better ? 'better, outside spread' : 'WORSE, outside spread';
     }
+    if (spec.meaningChanged && spec.meaningChanged[key]) verdict = `meaning changed between the arms, so no change is read: ${spec.meaningChanged[key]}`;
     metrics.push({
       metric: key,
       label: m.label,
@@ -853,7 +865,8 @@ function selfTest() {
       const sid = `69f00000000000000000000${k}`;
       const start = t0 + k * 5 * 60_000;
       const version = opts.versions ? opts.versions[k] : '0.4.248';
-      if (opts.paths) rows.push({ ts: new Date(start - 500).toISOString(), msg: PATHS_LINE, fields: { session_id: sid, legacy: arm === 'off' ? '["copy_readback"]' : '[]', canary: arm === 'on' ? '["copy_readback"]' : '[]', refused: '[]', implied: '[]', from_env: '[]', unknown: '[]' }, agent_id: HOST, agent_version: version });
+      const ps = opts.pathSwitch || 'copy_readback';
+      if (opts.paths) rows.push({ ts: new Date(start - 500).toISOString(), msg: PATHS_LINE, fields: { session_id: sid, legacy: arm === 'off' ? `["${ps}"]` : '[]', canary: arm === 'on' ? `["${ps}"]` : '[]', refused: '[]', implied: '[]', from_env: '[]', unknown: '[]' }, agent_id: HOST, agent_version: version });
       rows.push({ ts: new Date(start - 200).toISOString(), msg: `${CARRIER_LINE} (FR-102 P9c)`, fields: { session_id: sid, carrier: k === 3 ? 'turn' : 'direct' }, agent_id: HOST, agent_version: version });
       let enc = 0;
       let cap = 0;
@@ -922,6 +935,10 @@ function selfTest() {
   ok(rb.before.p50 === 5.8 && rb.after.p50 === 2.5, `readback p50 5.8 → 2.5 (read ${rb.before.p50}, ${rb.after.p50})`);
   const f = readPair(fixture({}), { phase: 'R17-2', host: HOST, window: win });
   ok(f.sequence === 'off off off off' && f.pair === false, 'R17-2 with no paths line reads every session as the default, off: no pair');
+  const r7 = readPair(fixture({ paths: true, pathSwitch: 'dc_sink' }), { phase: 'R7', host: HOST, window: win });
+  ok(r7.sequence === 'off on off on' && r7.alternating && r7.pair === false && r7.problems.length === 1 && /D27/.test(r7.problems[0]), "R7: its rounds read, and the verdict is never a pair: R7's pair is FR-167 D27's");
+  ok(['send_wait_ms', 'viewer_age_ms'].every((k) => /^meaning changed/.test(r7.metrics.find((m) => m.metric === k).verdict)), 'R7: send_wait and the viewer age change meaning between the arms, so no change is read on them');
+  ok(r7.metrics.find((m) => m.metric === 'fps_moving').verdict === 'better, outside spread', "R7: a metric whose meaning holds still reads its change");
   const narrow = readPair(fixture({}), { phase: 'R4b', host: HOST, window: { from: t0 + 6 * 60_000, to: t0 + 60 * 60_000 } });
   ok(narrow.rounds.length === 3 && narrow.dropped.outside > 0, 'lines outside the window are not read');
   ok(value('Some(2001)') === 2001 && value('None') === null && value('"hold"') === 'hold' && value({ $numberLong: '7' }) === 7, 'a ?Debug field and a bson number read as values');
@@ -1048,7 +1065,7 @@ async function main(argv) {
   if (argv.includes('--self-test')) return selfTest();
   if (argv.includes('--phases')) {
     for (const [k, p] of Object.entries(PHASES))
-      console.log(`${k}\t${p.switch}\t${p.arm.field ? `heartbeat field ${p.arm.field}` : 'the paths line'}\t${p.metrics.join(', ')}\t| also: ${p.external.join('; ')}\t| ${p.title}`);
+      console.log(`${k}\t${p.switch}\t${p.arm.field ? `heartbeat field ${p.arm.field}` : 'the paths line'}\t${p.metrics.join(', ')}\t| also: ${p.external.join('; ')}\t| ${p.title}${p.pairBy ? `\t| its pair: ${p.pairBy}` : ''}`);
     return 0;
   }
   const pos = [];
