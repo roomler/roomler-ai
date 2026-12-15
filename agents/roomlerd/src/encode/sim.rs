@@ -3407,6 +3407,7 @@ mod tests {
                 target_fps: sc.fps,
                 want_fps: sc.fps,
                 native: FHD,
+                law: crate::encode::controller::RateLaw::Ffmpeg,
             };
             let session = || {
                 let gov = RateGovernor::new(

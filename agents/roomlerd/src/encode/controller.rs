@@ -1116,6 +1116,7 @@ mod tests {
             target_fps: 30,
             want_fps: 30,
             native: FHD,
+            law: RateLaw::Ffmpeg,
         }
     }
 
