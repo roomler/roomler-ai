@@ -599,4 +599,78 @@ mod tests {
             "x11-real: probe-target showed the cursors of cells 7, 12, 1 and 16 as the capture reads them"
         );
     }
+
+    /// #5015's review, m2 — against a REAL X server: the refusal asks the
+    /// server itself, as the capture does. Xvfb runs; the same Xvfb with an
+    /// `XWAYLAND0` RandR monitor (how an Xwayland before 23.1 is known,
+    /// `capture::xwayland_probe_tests`) is refused whatever the environment
+    /// says, and a display only TCP reaches is refused without a connect.
+    #[test]
+    fn x11_real_an_xwayland_server_is_refused_before_anything_opens() {
+        use crate::probe_target::{NO_LOCAL_X_REFUSAL, XWAYLAND_REFUSAL, linux_session_refusal};
+        use x11rb::protocol::randr::MonitorInfo;
+        use x11rb::wrapper::ConnectionExt as _;
+        if std::env::var("ROOMLERD_TEST_X11").as_deref() != Ok("1") {
+            eprintln!("ROOMLERD_TEST_X11 unset — skipping (the Xvfb lane sets it)");
+            return;
+        }
+        let display = std::env::var("DISPLAY").expect("ROOMLERD_TEST_X11=1 but DISPLAY is unset");
+        let probe = crate::capture::x_server_xwayland;
+        assert_eq!(
+            linux_session_refusal(None, None, Some(&display), probe),
+            None,
+            "Xvfb on {display} was refused: every X11 host would be"
+        );
+        let (conn, screen) = x11rb::connect(Some(&display)).expect("the lane's X server");
+        let root = conn.setup().roots[screen].root;
+        conn.randr_query_version(1, 5).unwrap().reply().unwrap();
+        let name = conn
+            .intern_atom(false, b"XWAYLAND0")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let monitor = MonitorInfo {
+            name,
+            primary: false,
+            automatic: false,
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 64,
+            width_in_millimeters: 10,
+            height_in_millimeters: 10,
+            outputs: Vec::new(),
+        };
+        conn.randr_set_monitor(root, monitor).unwrap();
+        conn.sync().unwrap();
+        // A bare DISPLAY (ssh with DISPLAY=:0), and a session that says X11.
+        let bare = linux_session_refusal(None, None, Some(&display), probe);
+        let x11 = linux_session_refusal(Some("x11"), None, Some(&display), probe);
+        conn.randr_delete_monitor(root, name).unwrap();
+        conn.sync().unwrap();
+        assert_eq!(
+            bare,
+            Some(XWAYLAND_REFUSAL),
+            "a bare DISPLAY on Xwayland ran"
+        );
+        assert_eq!(
+            x11,
+            Some(XWAYLAND_REFUSAL),
+            "an X11-typed shell on Xwayland ran"
+        );
+        assert_eq!(
+            linux_session_refusal(None, None, Some(&display), probe),
+            None,
+            "and once the monitor is gone, the server is plain X again"
+        );
+        // `ssh -X`'s display: a host name, so TCP only, never connected to.
+        assert_eq!(
+            linux_session_refusal(None, None, Some("localhost:10.0"), probe),
+            Some(NO_LOCAL_X_REFUSAL)
+        );
+        println!(
+            "x11-real: probe-target refuses an Xwayland server behind a bare DISPLAY and runs on Xvfb"
+        );
+    }
 }

@@ -1249,7 +1249,7 @@ jobs:
         # layouts configured as `setxkbmap` does it (xvfb brings it, with the
         # server's own keymap compiler) read back as the viewer's snapshot, and
         # the XKB group switched to the second and back. The test puts the
-        # display's one layout back for the tests that share it. FR-167 R12 part 3 (N17): `probe_target::`, a warped pointer onto a cell of `roomlerd probe-target` paints its number where the capture reads it (the RandR monitor's bottom-right corner), and the viewer's decoder reads it back; the shared contract's tests run with it.
+        # display's one layout back for the tests that share it. FR-167 R12 part 3 (N17): `probe_target::`, a warped pointer onto a cell of `roomlerd probe-target` paints its number where the capture reads it (the RandR monitor's bottom-right corner), and the viewer's decoder reads it back; the shared contract's tests run with it; #5015's review, m2: an Xwayland server behind a bare DISPLAY is refused, asked of the server itself.
         #
         # FR-97 P3e-3a — the clipboard's X11 change gate runs in the step
         # below (#3813), with every other test that writes the real clipboard,
@@ -1294,7 +1294,7 @@ jobs:
           grep -q "x11-real: a nudge woke a root listener" /tmp/x11-tests.log
           grep -q "x11-real: a killed X server came back on" /tmp/x11-tests.log
           grep -q "x11-real: after two vd-keeper exits the desktop on" /tmp/x11-tests.log
-          grep -q "x11-real: a killed X server on .* took the orphan of its X client with it" /tmp/x11-tests.log; grep -q "x11-real: probe-target painted cells 7, 12, 1 and 16 where the capture reads them" /tmp/x11-tests.log; grep -q "x11-real: probe-target showed the cursors of cells 7, 12, 1 and 16 as the capture reads them" /tmp/x11-tests.log
+          grep -q "x11-real: a killed X server on .* took the orphan of its X client with it" /tmp/x11-tests.log; grep -q "x11-real: probe-target painted cells 7, 12, 1 and 16 where the capture reads them" /tmp/x11-tests.log; grep -q "x11-real: probe-target showed the cursors of cells 7, 12, 1 and 16 as the capture reads them" /tmp/x11-tests.log; grep -q "x11-real: probe-target refuses an Xwayland server behind a bare DISPLAY and runs on Xvfb" /tmp/x11-tests.log
 
       # #3813 — the real clipboard on X11. A test that writes it replaces what
       # the person at the display had copied, so each such test runs only

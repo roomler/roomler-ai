@@ -27,6 +27,14 @@
 //!   cursor, so the window is a non-activating panel that becomes key: it
 //!   takes the keyboard from the app in front without activating this
 //!   process or raising anything. It says on its line whether it became key.
+//!   Anything else can take key later (a click elsewhere, Approve on a
+//!   consent panel as the viewer reconnects), so the window looks every
+//!   500 ms and takes key back, and says so ([`super::KeyWatch`], #5015's
+//!   review, m1).
+//! - **The session.** Only a process in the person's GUI login session can
+//!   put a window on their screen, so a start over `roomler exec`, `roomler
+//!   ssh` or launchd is refused before any window is made, and a window the
+//!   window server did not show is refused before a run starts (m3).
 //!
 //! ⚠️ Every AppKit call is the main thread's. `roomlerd` hands its main thread
 //! to AppKit under `viewer-indicator-macos` (`app::main`, FR-27), and the
@@ -35,8 +43,8 @@
 //! and the main loop's pump dispatches its events.
 
 use super::{
-    CURSOR_HOT, CURSOR_W, HEIGHT, WIDTH, close_after, pad_cursor, placement_line, render,
-    repaint_for,
+    CURSOR_HOT, CURSOR_W, HEIGHT, KEY_LOOK_EVERY, KeyWatch, NO_GUI_SESSION_REFUSAL, WIDTH,
+    close_after, mac_window_refusal, pad_cursor, placement_line, render, repaint_for,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use objc2::rc::Retained;
@@ -50,6 +58,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
 use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -61,6 +70,31 @@ static CLOSED: AtomicBool = AtomicBool::new(false);
 /// How long the command waits for the main loop to start pumping, and for
 /// each job it hands it.
 const MAIN_WAIT: Duration = Duration::from_secs(5);
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> *const c_void;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+}
+
+/// m3 — whether this process is in a GUI login session: CoreGraphics
+/// answers no session dictionary to one outside it (a root LaunchDaemon, a
+/// command over `roomler exec` or `roomler ssh`), as keep busy reads it
+/// (`keep_busy::host_mac`). Any thread, no window.
+fn in_gui_session() -> bool {
+    // SAFETY: no preconditions; NULL outside a GUI session.
+    let dict = unsafe { CGSessionCopyCurrentDictionary() };
+    if dict.is_null() {
+        return false;
+    }
+    // SAFETY: a Copy result, so ours, released once here.
+    unsafe { CFRelease(dict) };
+    true
+}
 
 thread_local! {
     /// The window and its view, the main thread's alone.
@@ -290,6 +324,12 @@ fn open(mtm: MainThreadMarker) -> Result<Placed> {
     // releases it again: objc2-app-kit requires this outside a controller.
     // SAFETY: set before the window is ever closed.
     unsafe { window.setReleasedWhenClosed(false) };
+    // m3 — made with its device at once (`defer: false`): a number of 0 or
+    // less is a window server that does not serve this process.
+    if let Some(why) = mac_window_refusal(window.windowNumber(), true) {
+        window.close();
+        bail!(why);
+    }
     window.setLevel(NSScreenSaverWindowLevel);
     window.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -338,12 +378,35 @@ fn open(mtm: MainThreadMarker) -> Result<Placed> {
     // pad's cursor needs a key window, and the person's app stays in front.
     window.makeKeyAndOrderFront(None);
     window.orderFrontRegardless();
+    if let Some(why) = mac_window_refusal(window.windowNumber(), window.isVisible()) {
+        window.close();
+        CURSOR.with_borrow_mut(|c| *c = None);
+        bail!(why);
+    }
     let key = window.isKeyWindow();
 
     let x = mon_w as i32 - WIDTH as i32;
     let y = mon_h as i32 - HEIGHT as i32;
     WINDOW.with_borrow_mut(|w| *w = Some((window, view)));
     Ok(((x, y, WIDTH, HEIGHT), (mon_w, mon_h), key))
+}
+
+/// m1 — whether the window was key, and whether it is after asking for key
+/// back when it was not; `None` once it is gone. MAIN THREAD ONLY.
+fn keep_key(_mtm: MainThreadMarker) -> Option<(bool, bool)> {
+    WINDOW.with_borrow(|w| {
+        let (window, _view) = w.as_ref()?;
+        let was = window.isKeyWindow();
+        if !was {
+            // A non-activating panel: key again without activating this
+            // process or raising the person's app.
+            window.makeKeyWindow();
+            if window.isKeyWindow() {
+                set_pad_cursor();
+            }
+        }
+        Some((was, window.isKeyWindow()))
+    })
 }
 
 /// Take the window down. MAIN THREAD ONLY.
@@ -355,6 +418,11 @@ fn close(_mtm: MainThreadMarker) {
 }
 
 pub(super) fn run(seconds: u64) -> Result<()> {
+    // m3 — first, before any wait or window: a process outside the person's
+    // GUI session cannot reach their screen.
+    if !in_gui_session() {
+        bail!(NO_GUI_SESSION_REFUSAL);
+    }
     // `app::main` starts this command's thread before the main loop pumps.
     let started = Instant::now();
     while !crate::indicator::mac::main_loop_running() {
@@ -382,9 +450,25 @@ pub(super) fn run(seconds: u64) -> Result<()> {
              cover the marker in the captured frames and probes may read nothing"
         );
     }
+    let opened = Instant::now();
+    let mut watch = KeyWatch::default();
+    let mut next_look = opened + KEY_LOOK_EVERY;
     while Instant::now() < deadline && !CLOSED.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(50));
+        if Instant::now() < next_look {
+            continue;
+        }
+        // m1 — a late answer is no look: the next one comes 500 ms on.
+        if let Some(Some((was, now))) = crate::indicator::mac::on_main(MAIN_WAIT, keep_key)
+            && let Some(line) = watch.look(was, now, opened.elapsed())
+        {
+            println!("{line}");
+        }
+        next_look = Instant::now() + KEY_LOOK_EVERY;
     }
     let _ = crate::indicator::mac::on_main(MAIN_WAIT, close);
+    if let Some(line) = watch.closing_line() {
+        println!("{line}");
+    }
     Ok(())
 }
