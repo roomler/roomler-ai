@@ -1985,7 +1985,7 @@ colour-manages by primaries and transfer (FR-130 §2.5).
 
 | Family | Where it is written | What the bitstream carries (read on neo16 in P1, and in the field in P3) |
 |---|---|---|
-| FFmpeg, every backend | the codec context's four fields in `build_encoder` (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:1929`), before the open, for every cell, rebuild, probe, recording and GPU form | NVENC, D3D12 and Vulkan: set S exactly (H.264, HEVC and AV1; NVENC 4:4:4 too). QSV (AV1, H.264) and VideoToolbox (HEVC, H.264): set S, as Chrome's decoder reads it in the field when it is told nothing. `hevc_amf`: S's values, with the matrix under code 5 (BT.470 BG, the same coefficients). `h264_amf`: matrix 2 (unspecified), AMD's runtime's choice. `vp9_qsv`, `vp9_vaapi`: nothing, because FFmpeg 9.0.1 cannot tag VP9 there. VAAPI: not yet read |
+| FFmpeg, every backend | the codec context's four fields in `build_encoder` (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:1973`), before the open, for every cell, rebuild, probe, recording and GPU form | NVENC, D3D12 and Vulkan: set S exactly (H.264, HEVC and AV1; NVENC 4:4:4 too). QSV (AV1, H.264) and VideoToolbox (HEVC, H.264): set S, as Chrome's decoder reads it in the field when it is told nothing. `hevc_amf`: S's values, with the matrix under code 5 (BT.470 BG, the same coefficients). `h264_amf`: matrix 2 (unspecified), AMD's runtime's choice. `vp9_qsv`, `vp9_vaapi`: nothing, because FFmpeg 9.0.1 cannot tag VP9 there. VAAPI: not yet read |
 | Media Foundation | `MF_MT_YUV_MATRIX`, `MF_MT_VIDEO_NOMINAL_RANGE`, `MF_MT_VIDEO_PRIMARIES` and `MF_MT_TRANSFER_FUNCTION` on both media types (`agents/roomlerd/src/encode/mf/sync_pipeline.rs:619`), and again on the renegotiated output type | Microsoft's H.264 and HEVC encoders ignore the attributes and write no description. NVIDIA's and AMD's MF encoders did not open on neo16, so they are unread |
 | openh264, live | the SPS VUI (`agents/roomlerd/src/encode/openh264_backend.rs:116`) | set S |
 | libvpx VP9 | `VP9E_SET_COLOR_SPACE` and `VP9E_SET_COLOR_RANGE` (`agents/roomlerd/src/encode/libvpx.rs:534`) | SMPTE 170M at studio range. VP9's header has no primaries or transfer field, and Chrome's WebCodecs ignores its colour space anyway |
@@ -2120,10 +2120,13 @@ What a rate move costs decided the shape of the rate-control code: nine of its
 heuristics exist only to ration that cost
 ([FR-62](fr/FR-62-encoder-rate-changes-without-an-idr.md)). The pump hands every
 AIMD target to `FfmpegEncoder::set_bitrate`
-(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3027`), which snaps it to the
-ladder first (`encode/aimd.rs:507` — 100 k … 25 M, `coarsen_bitrate` at `:527`)
-and returns when the rung is the one already running. Only a rung crossing reaches
-the backend's arm, resolved once at open by `resolve_rate_mode` (`encoder.rs:869`).
+(`agents/roomlerd/src/encode/ffmpeg/encoder.rs:3086`), which snaps it to the
+session's ladder first and returns when the rung is the one already running: today's,
+100 k … 25 M (`encode/aimd.rs:507`, `coarsen_bitrate` at `:527`), or on a session whose
+`high_refresh` path is on, the same rungs and eight more up to 160 M (`Ladder`,
+`aimd.rs:577`; FR-135 R12, [remote-control.md §5.4](remote-control.md#the-rate-above-25-m-and-videotoolboxs-low-delay-fr-135-r12)).
+Only a rung crossing reaches the backend's arm, resolved once at open by
+`resolve_rate_mode` (`encoder.rs:904`).
 
 ```mermaid
 flowchart TD
@@ -2168,7 +2171,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10574-10607`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10649-10682`):
 
 | Field | Meaning |
 |---|---|
@@ -2216,7 +2219,7 @@ drops `resetEncoder = forceIDR = 1` from `nvenc.c`'s bitrate-only reconfigure.
 writes `ROOMLER-PATCHES.txt` (sha256 per patch) into each; `release-agent.yml`
 refuses to tag when an asset's manifest differs from the committed patches
 (`.github/workflows/release-agent.yml:449-471`, `:1172` for arm64). The pump reads
-one const, `NVENC_RECONFIG_FORCES_IDR` (`encoder.rs:893`), so the binary and the
+one const, `NVENC_RECONFIG_FORCES_IDR` (`encoder.rs:928`), so the binary and the
 FFmpeg it links cannot disagree. The macOS builder carries no patch today.
 
 **Switches, and when each retires:**
@@ -2226,7 +2229,7 @@ FFmpeg it links cannot disagree. The macOS builder carries no patch today.
 | `encoder_inplace_rate` / `ROOMLERD_ENCODER_INPLACE_RATE` (`encode/mod.rs:365`) | off | ON: QSV applies in place (measured broken on Iris Xe) and NVENC sizes its buffer to the open's window (`inplace_rate_bufsize`, `:378`). OFF is the pre-A1 behaviour, pinned by `encode::tests::inplace_rate_off_writes_the_pre_a1_one_times_window` and `encoder::tests::rate_mode_resolves_per_backend_and_flag` | QSV has an in-place path (patch 0004) or the arm is dropped |
 | `ROOMLERD_ENCODER_NVENC_ASSUME_IDR` (`:371`) | off | reverts NVENC to the IDR-rationing pump path | a release of constrained NVENC heartbeats with `idr_count` flat across `rate_moves` |
 | `bg_rebuild_constrained` (`:515`) | on | a constrained session's rebuild runs off-thread (#1254), adopted at quiet | never while a rebuild backend exists |
-| `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3480`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
+| `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3541`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
 
 **Open**: QSV's `mfxExtEncoderResetOption` (patch 0004, an FFmpeg-level change),
 VideoToolbox's A0 on a Mac, and A4's per-backend retirements — NVENC can shed its
@@ -2239,21 +2242,21 @@ deletes it, is in the registry:
 ### QSV off constant bitrate (FR-148 P2)
 
 Every QSV open hands FFmpeg `bit_rate` = `maxrate` = the cap (`build_encoder`,
-`encoder.rs:1891-1896`), and FFmpeg 9.0.1's `select_rc_mode` reads that equality as
+`encoder.rs:1935-1940`), and FFmpeg 9.0.1's `select_rc_mode` reads that equality as
 constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every frame to
 `maxrate ÷ fps ÷ 8` bytes, a keepalive of a still screen as much as a frame of motion,
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10061`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10116`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
-equality. `QsvRateOpen` (`encoder.rs:3453`) decides it once per open inside
+equality. `QsvRateOpen` (`encoder.rs:3514`) decides it once per open inside
 `build_encoder`, so every open that function makes is decided the same way: a session's
-first open (`new_with_dispatch_opts`, `encoder.rs:1676`), the probe's, the
-make-before-break rebuild (`open_rebuilt`, `:2613`), the rate, resolution and GPU-device
-reopens (`reopen`, `:2656`), the `vp9_qsv` probe (`:1431`) and a recording's.
+first open (`new_with_dispatch_opts`, `encoder.rs:1715`), the probe's, the
+make-before-break rebuild (`open_rebuilt`, `:2670`), the rate, resolution and GPU-device
+reopens (`reopen`, `:2714`), the `vp9_qsv` probe (`:1466`) and a recording's.
 
 ```mermaid
 flowchart TD
@@ -2338,8 +2341,8 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8361-8451`) and captures after it (`:8506`), and its
-encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2357-2362`), so
+(`agents/roomlerd/src/peer.rs:8416-8506`) and captures after it (`:8561`), and its
+encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2401-2406`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
 carried 826, 500 and 411 kB against 389 kB for a second on time. That is why that pump
@@ -2350,7 +2353,7 @@ That charge does not reach the FFmpeg pump, so O18 asked what its encoders do wi
 same gap.
 
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
-(`encoder.rs:4891-5303`) opens each encoder as a relayed session does (`new_preferred`
+(`encoder.rs:5011-5423`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
 `agents/roomlerd/src/peer.rs:5646-5649`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three

@@ -83,7 +83,8 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | R17 PR 2 | The SYSTEM arm reads back through the COPY queue | #4836 | agent 0.4.245 | `copy_readback` | off |
 | R17 PR 3 | The SYSTEM arm's frames land on NVENC's adapter | #4851 | agent 0.4.246 | `cross_adapter`, with `zero_copy` on | off |
 | R13 PR 1 | One codec rank over the device's cells, and one `decodes()` | #4901 | viewer, promoted 2026-12-09 | `roomler-rc-rank-legacy=1` brings the old rank back | on |
-| R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§11) | #5000 | the next agent release | `zero_copy_shared`, not built until PR 2: nothing asks for the proof yet | off |
+| R12 PR 1 (FR-167) | The rate above 25 M on the session's own ladder, VideoToolbox's low delay, and the plan's `new` (§12) | #5001 | the agent release after its merge | `high_refresh`, which stands on `capture_wait`, `capture_stage` and R7's `dc_sink` | off |
+| R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§13) | #5000 | the next agent release | `zero_copy_shared`, not built until PR 2: nothing asks for the proof yet | off |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -112,9 +113,11 @@ default. Two keys of the device's config move a session between the two, as list
   `high_refresh`. A canary entry whose requirement is on the old path is refused as
   `requires:<path>` (`media_paths.rs:403`).
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  six paths built, and only `stats` and `media_plan` new by default (`:197`).
+  eight paths built, and only `stats` and `media_plan` new by default. R7's `dc_sink` (§9) and
+  R12's `high_refresh` (§12) are two of the six built and off.
 - **The session says what the keys did**: its `rc:media-plan` lists `legacy` (named or implied)
-  and `refused` (`path:why`), so a reader sees it without the device's file.
+  and `refused` (`path:why`), so a reader sees it without the device's file. Since R12's first
+  PR it also lists `new`: every path the session runs on its new code, the defaults included.
 
 | Entry | Phase | New code | Default | Sends a session back to |
 |---|---|---|---|---|
@@ -122,12 +125,14 @@ default. Two keys of the device's config move a session between the two, as list
 | `media_plan` | R2 | `rc:media-plan` | on | no plan sent |
 | `capture_wait` | R4a | the capture waits; no pump sleeps on an empty | off | the DC pumps' own sleeps |
 | `capture_stage` | R4b | the capture on a stage of its own | off | the raw capturer on the pump's clock |
+| `dc_sink` | R7 | the data-channel sink: no mutex on the encode path, the stamp at encode end (§9) | off | the mutex after encode, and the stamp after it |
 | `copy_readback` | R17 | the COPY-queue readback on the SYSTEM arm | off | D3D11's `CopyResource` and `Map` |
 | `cross_adapter` | R17 | the route across adapters | off | GPU frames on the panel's adapter, which NVENC refuses, so the CPU path |
+| `high_refresh` | R12, first PR (FR-167) | the session's ladder above 25 M; VideoToolbox's low delay | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink` (§12) | today's ladder, topping at 25 M, and VideoToolbox's open as before |
 
-The enum names eight more (`zero_copy_shared`, `dc_sink`, `sctp_rto`, `encode_stage`,
-`cell_table`, `rtp_sink`, `recording_door`, `high_refresh`, `media_paths.rs:37-76`): FR-167's
-phases. A canary entry for one of them is refused as `not_built`.
+The enum names six more (`zero_copy_shared`, `sctp_rto`, `encode_stage`, `cell_table`,
+`rtp_sink`, `recording_door`, `media_paths.rs:37-76`): FR-167's phases. A canary entry for one
+of them is refused as `not_built`.
 
 **How a device gets them.**
 
@@ -237,7 +242,8 @@ one message the agent sends on the session's control channel, again at each chan
 | `ladder` | each fallback the session took: `from`, `to`, `why`, when, and `kind: "capture"` for a capture step (`Step`, `media_plan.rs:85`) |
 | `stopped` | why there is no video: `no_encoder`, `encoder_fault` or `no_capture`, with the backend's own words |
 | `legacy`, `refused` | what the two switch lists did (§2) |
-| `gpu_cross` | the R17 proof's state in this session (§9) |
+| `new` | since R12's first PR: the paths the session runs on their new code, by a canary or a default, in FR-135 §7.1's order (`MediaPaths::new_wire`); a viewer's half of a phase follows it, and an agent before it sends none |
+| `gpu_cross` | the R17 proof's state in this session (§10) |
 
 The viewer parses it as untrusted (`parseMediaPlan`, `ui/src/composables/mediaPlan.ts:48`),
 words a black page from it ("This device could not open a video encoder. It tried …";
@@ -268,7 +274,7 @@ The data channel itself stays on the page by default, which relays each message 
   that cannot transfer a channel throws `DataCloneError` and keeps the relay. A move the worker
   does not take in time reconnects at once, and that page relays for the rest of its sessions.
 - **Why it is off (S11, D18).** On a fast viewer with a quiet page the move gained nothing
-  outside run-to-run spread (§12). The operator chose on 2026-11-08 to keep it off, and in the
+  outside run-to-run spread (§14). The operator chose on 2026-11-08 to keep it off, and in the
   code, until R13's per-browser reads; R15 deletes it if no browser class gains.
 
 Detail: [remote-control.md §11.14](remote-control.md#1114-one-data-channel-worker-fr-135-r3) and
@@ -322,7 +328,67 @@ and [R4b](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behi
 
 ---
 
-## 9. R17: SYSTEM on an AMD panel + NVIDIA
+## 9. R7: the data-channel sink takes the mutex out of the encode path
+
+> R7 came after this doc's pin, so this section names its code by name and never by line. It reads
+> at the master that carries R7 (#4994).
+
+On the old path the FFmpeg DC pump's send task holds the `video-bytes` mutex through a frame's whole
+chunked send (its lane's `Routed` keeps the guard), and the pump takes the same mutex after every
+encode. So an encoded frame waits out the previous frame's send at the mutex, before it is stamped
+and handed over, and that wait (`dc_lock_ms`, R0's instrument) is in neither `send_wait` nor the
+viewer's age. R7 (`dc_sink`, #4985) gives the send side to a sink that owns the channel; the encode
+stage never takes the mutex.
+
+```mermaid
+flowchart LR
+  subgraph old["rc_media_legacy=dc_sink"]
+    C1[capture] --> E1[encode] --> L1["mutex: wait out<br/>the previous send"] --> S1["stamp + hand over"] --> T1[send task]
+  end
+  subgraph new["rc_media_canary=dc_sink"]
+    P2["park while a frame<br/>is queued (pass phase sink)"] --> C2[capture] --> E2[encode] --> S2["stamp + submit"] --> T2["sink task<br/>(the same lane)"]
+  end
+```
+
+| | Old path | The sink |
+|---|---|---|
+| Where the encode stage waits | after encode, at the mutex (`dc_lock`) | before capture, while anything is queued (`DcSink::ready` in `media_sink.rs`; the pump parks right after its `send_tx.is_closed()` exit) |
+| The stamp, and `send_wait`'s start | after the mutex | at encode end, so `send_wait`, the viewer's age and the direct gate's head age contain the wait |
+| Depth | one frame on the wire, one waiting at the mutex | one on the wire, one queued: the same, so lag does not change |
+| Who reads `video-bytes`' state | the pump after encode and its heartbeat, each under the mutex | the sink's task, between frames and at most `POLL` (5 ms) old, published lock-free (`Shared::publish`) |
+| FR-35's stall input, the opener's probe, goodput | the frame's own send | the frame's own send, from the sink's dequeue (`Measured`), so no queue wait reaches the stall law or the pair memory |
+| The AIMD's occupancy sample | depth − capacity, about 0 | the same channel and slots (4 relay, 6 direct), empty at the pre-encode tick because the park ran first: 0 |
+| FR-79's stall verdict | the mutex wait overruns the pass | the park is pass work (`PassTiming::sink_us` in `encode/stall.rs`), so a blocked send stalls the pass on both arms (FR-167 D26) |
+
+- **The send body is the old one.** The sink's task (`run`, `send_one`) is
+  the old send task's: the lane (FR-148 P4b-3), the 16 KiB chunks and their framing, the epoch
+  discard, the ledgers. The pump starts it instead of the old task (`DcSink::start`), and the old task
+  stays as it was beside it.
+- **What moves on purpose** is what FR-135 §6.6 says R7 moves: `send_wait`, the age, and with them
+  the lane's road age (FR-148 P4b-6's D and its layering window), all from the stamp. A threshold
+  tuned on the old numbers is re-read in the week's compare by switch.
+- **What stays**: the sink's `Full` is never a gate skip and never an AIMD sample, and the byte gate
+  and the plan's shadow read one `measured_wait_ms` (FR-167 D25's conditions).
+- **Lock-free facts for R8** (`SinkFacts`): depth, queued, bytes in flight,
+  the head's stamp, `send_wait`, frames and bytes sent, the opener's counters, and how often the
+  channel opened; `DcSink::wake_when_ready` is the thread form of the park.
+  The followers' congestion check still takes the pipeline's mutex each pass: R8 moves the
+  followers onto sinks.
+- **Not in R7**: the VP9 4:4:4 pump keeps its per-frame take of the mutex until R8's loop takes the
+  sink.
+
+| | |
+|---|---|
+| Pumps | the FFmpeg DC pump |
+| Stands on | nothing; `encode_stage` and `high_refresh` stand on it |
+| In the heartbeat | `sink_wait_ms` beside `dc_lock_ms`; each reads empty on the other's arm. The STALL line names `sink_ms` |
+| Turn it on | `rc_media_canary=dc_sink`; `rc_media_legacy=dc_sink` keeps the old path |
+
+Detail: [remote-control.md §11.13a](remote-control.md#1113a-the-data-channel-sink-fr-135-r7).
+
+---
+
+## 10. R17: SYSTEM on an AMD panel + NVIDIA
 
 On a host whose panel is driven by one adapter while NVENC sits on another (neo16: a Radeon 610M
 drives the panel, an RTX 5090 encodes), a SYSTEM session's GPU frames are on the panel's
@@ -392,7 +458,7 @@ and [the route across adapters](remote-control.md#the-system-arms-route-across-a
 
 ---
 
-## 10. R13: one codec rank, and one `decodes()`
+## 11. R13: one codec rank, and one `decodes()`
 
 The viewer's picker and its connect each had their own idea of what the browser decodes. R13's
 RED was a truth table, 10 rows by 7 answer sets: 19 of 70 cells disagreed, in 9 of the 10 rows,
@@ -419,7 +485,44 @@ zero for 7 days, and R13's before and after in FR-135 §14. Detail:
 
 ---
 
-## 11. R5: two D3D11 devices on one adapter (FR-167)
+## 12. R12, first part: the rate above 25 M (FR-167)
+
+R12 makes 120 and 144 hold (FR-135 §6.11). FR-167 splits it in three (#4986): the switch, the
+rate and the viewer's half (#4995), the capture's half (#4996), and the bench on macOS (#4997).
+The first PR of #4995 builds `high_refresh` and leaves it **off**.
+
+| What | Off: every session today | On: `high_refresh` |
+|---|---|---|
+| The ladder a rate move snaps to | 100 k … 25 M | the same rungs, then 32, 40, 50, 65, 80, 100, 130 and 160 M (`Ladder` in `encode/aimd.rs`) |
+| Who snaps on it | the encoder, its replacements, FR-70's plan | the same three, on the same rungs, so the plan's shadow agrees with the pump above 25 M |
+| VideoToolbox's open | `realtime`, `prio_speed` | above 60 fps, and `flags=+low_delay` in the tier above them, where FFmpeg applies it: H.264, and HEVC on arm64 |
+| `rc:media-plan`'s `new` | `stats`, `media_plan` | and the paths it stands on, then `high_refresh` |
+
+The ladder fixes #3050: a session that dipped climbed back to 25 M and stayed there, though its
+direct ceiling at 144 can be near 100 M. Below 28.5 M, the midpoint of 25 and 32, the two
+ladders snap alike, value for value.
+
+```mermaid
+flowchart LR
+    SW["high_refresh, read once at the pump's start<br/>PlanKnobs::for_session"] --> PL["the plan's ladder<br/>PlanKnobs::ladder"]
+    SW --> OP["a scope around each open<br/>encode::ffmpeg::opening"]
+    OP --> EN["the encoder keeps it<br/>its moves, its replacements, VideoToolbox's flag"]
+```
+
+> ⚠️ **Only a device's canary runs it.** `high_refresh` stands on `capture_wait`, `capture_stage`
+> and R7's `dc_sink` (FR-135 §7.1, §9 here), so a device turns it on with
+> `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`. A canary that leaves one of
+> the three out is refused `high_refresh:requires:<path>`, and `rc_media_legacy` naming any of the
+> four sends it back. Its RED is read on 0.4.248 (the heartbeat's `maxrate_bps` holds 25 M at 120
+> and 144). Its pair, on neo16's NVENC and the MacBook's VideoToolbox, is read off and on through
+> those two entries, once R12's capture half (#4996) and viewer half are in.
+
+Detail: [remote-control.md §5.4, the rate above 25 M](remote-control.md#the-rate-above-25-m-and-videotoolboxs-low-delay-fr-135-r12),
+and [§5.1h](remote-control.md#51h-a-session-says-what-it-got-fr-135-r2) for `new`.
+
+---
+
+## 13. R5: two D3D11 devices on one adapter (FR-167)
 
 FR-135 designed R5 (its §6.3) and did not build it; FR-167 builds it (§3.1). A QSV cell's GPU
 input is a pool derived from the capture's own D3D11 device. So a thread waiting in
@@ -469,7 +572,7 @@ Detail: [encoders.md, the `gpu-shared` phase](encoders.md#the-gpu-shared-phase-a
 
 ---
 
-## 12. What it measured
+## 14. What it measured
 
 FR-135 §14 holds each phase's before and after, read on one host, build, load and method, with
 the change in absolute and relative terms. At the close four pairs are measured:
@@ -495,7 +598,7 @@ Every pair, its host, window and evidence, and the rows still owed:
 
 ---
 
-## 13. What is next
+## 15. What is next
 
 FR-135 closed on 2026-12-13 on what it built. [FR-167](fr/FR-167-rc-media-pipeline-finished.md)
 (#4958) carries the rest, on FR-135's design (§6, §7). Its §5.1 records the changes to §7's rules
@@ -516,25 +619,26 @@ What it carries:
   states and the pushed switch). Two fixes they need are queued for 0.4.248: #4923 (#4921, the
   uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
   refuses 120). Their numbers go into FR-135 §14's rows.
-- **The phases FR-135 did not build**: R5 (two D3D11 devices; its first PR, the proof, is §11), R7 (`DcSink`), R14 (if S5's RED
+- **The phases FR-135 did not build**: R5 (two D3D11 devices; its first PR, the proof, is §13), R7 (`DcSink`, built off by default: §9), R14 (if S5's RED
   reads), R8 (one encode loop, with FR-70's M3b), R10 (readers flip to the cell table), R11 and R11b (the RTP sink,
-  or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144), R13's second PR,
+  or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144; its first PR is
+  §12), R13's second PR,
   R15 (the deletions), R16 (the docs).
-- **The flips and deletes** of the six paths in §2, each on the delete gate as FR-167 §3 states
+- **The flips and deletes** of the seven paths in §2, each on the delete gate as FR-167 §3 states
   it (7 days since the flip, by its D21), and then both switch lists, empty and removed.
 - **25 criteria**, moved from FR-135's §9 as open boxes. FR-167's AC18 extends this doc to the end
   state.
 
 ---
 
-## 14. Code map
+## 16. Code map
 
 Names, not line numbers: search the file for the name. CI checks that each one is still in its
 file (`scripts/code-map-audit.sh`).
 
 | File | Owns |
 |---|---|
-| `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with`, `MediaPaths`, `Refusal` |
+| `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with`, `MediaPaths`, `Refusal`, `new_wire` |
 | `agents/roomlerd/src/remote_config.rs` | the keys' live read at a session's open: `RemoteConfigServices`, `media_paths_with`, `adopt_local` |
 | `crates/agent-core/src/config_surface.rs` | the local keys and their shape check: `validate_media_path_list` |
 | `crates/remote_control/src/models.rs` | the pushed key and its shape: `DesiredConfig`, `check_media_path_list`; the summary, `SessionVideo` |
@@ -547,7 +651,7 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/workers/rc-decode-recovery.ts` | R1's budget: `DECODE_RECOVER_MAX_ATTEMPTS`, `createDecodeRecovery` |
 | `ui/src/workers/rc-frame-order.ts` | FR-148's frame order, which holds R1's gap rule: `createFrameOrder` |
 | `ui/src/composables/rcDecodeRestart.ts` | the restart in place: `classifyStall`, `DECODE_RESTART_WAITS_MS`, `createDecodeRestartLadder` |
-| `agents/roomlerd/src/media_plan.rs` | `rc:media-plan`: `Plan`, `Step`, `Stopped`, `start`, `gpu_cross` |
+| `agents/roomlerd/src/media_plan.rs` | `rc:media-plan`: `Plan`, `Step`, `Stopped`, `start`, `gpu_cross`, `new` |
 | `ui/src/composables/mediaPlan.ts` | the viewer's reading of the plan: `RcMediaPlan`, `parseMediaPlan`, `noPictureWords`, `mediaLadderLabel`, `viewerHzWireMessage` |
 | `ui/src/workers/rc-dc-worker.ts` | the one data-channel worker: `attachVideoChannel`, `onDecoderFailure`, `restartDecode`, `orderFrame` |
 | `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
@@ -555,6 +659,7 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow` |
 | `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard` |
 | `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture` |
+| `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |
 | `agents/roomlerd/src/system_context/gpu_cross.rs` | the `gpu-cross` child: `prove`, `key_now`, `at_session_start` |
 | `agents/roomlerd/src/encode/gpu_cross.rs` | its key and verdicts: `CrossKey`, `cached_state` |
@@ -563,6 +668,10 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/system_context/cross_adapter.rs` | the route's class: `class` |
 | `agents/roomlerd/src/system_context/dxgi_direct.rs` | the arm's name, `dxgi-direct-cross` among them: `arm_name` |
 | `ui/src/composables/videoCells.ts` | R13: `probeDecodes`, `decodes`, `rankRows`, `pickRow` |
+| `agents/roomlerd/src/encode/aimd.rs` | R12's ladder: `Ladder`, `coarsen_bitrate`, `BITRATE_LADDER_HIGH_BPS` |
+| `agents/roomlerd/src/encode/ffmpeg/high_refresh.rs` | the switch at an encoder's open: `opening`, `current`; the pump's one call under both scopes is `opening` in `encode/ffmpeg/mod.rs` |
+| `agents/roomlerd/src/encode/ffmpeg/encoder.rs` | the encoder's side of R12: `throughput_options`, `vt_low_delay_applies`, `RebuildSpec` |
+| `agents/roomlerd/src/encode/plan.rs` | the plan's side of R12: `PlanKnobs`, `for_session`, `Shadow` |
 | `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `Proof`, `admits`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |
