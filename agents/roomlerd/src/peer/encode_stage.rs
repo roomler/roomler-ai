@@ -41,6 +41,7 @@ use tracing::{info, warn};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::peer_connection::RTCPeerConnection;
 
+use crate::capture::stage::Motion;
 use crate::encode::controller::{GraceEnded, Path, SessionController, SessionFacts, Stepped};
 use crate::encode::governor::{AppliedBitrate, RateGovernor};
 use crate::encode::plan::PlanCell;
@@ -96,6 +97,21 @@ pub(crate) trait ShellHooks: Send + 'static {
     /// Idle refine's lift for the dims plan (P7).
     fn refined(&self) -> bool {
         false
+    }
+    /// A frame the stage took, before anything else is stepped for it, whether
+    /// it was encoded or dropped after the take: the old pump's capture-time
+    /// steps (idle refine's area leg, the settle gate's count), which ran
+    /// upstream of its skips and drops (P8a). `real` false is a keepalive
+    /// re-feed; `motion` is the capture stage's, `damage_pm` the frame's own
+    /// damage when the capture stage judged none.
+    fn on_captured(
+        &mut self,
+        real: bool,
+        motion: &[Motion],
+        damage_pm: Option<u32>,
+        st: &mut ShellState,
+    ) {
+        let _ = (real, motion, damage_pm, st);
     }
     /// After the controller's `Encoded` step: FR-119's verdict, the QP fold,
     /// idle refine's legs, the settle key frame.
@@ -292,8 +308,27 @@ impl ShellState {
         }
     }
 
-    fn native(&self) -> (u32, u32) {
+    pub(crate) fn native(&self) -> (u32, u32) {
         super::unpack_dims(self.capture_native_dims.load(Ordering::Relaxed))
+    }
+
+    /// A frame the stage took (see [`ShellHooks::on_captured`]): R0's window
+    /// counts it at the take, as the old pump did at its capture.
+    fn captured(
+        &mut self,
+        real: bool,
+        motion: &[Motion],
+        damage_pm: Option<u32>,
+        hooks: &mut impl ShellHooks,
+    ) {
+        if let Some(w) = self.media_window.as_mut() {
+            if real {
+                w.on_real_frame();
+            } else {
+                w.on_keepalive();
+            }
+        }
+        hooks.on_captured(real, motion, damage_pm, self);
     }
 
     /// The dims plan's inputs now, as the old pump's plan read them (FR-70
@@ -459,7 +494,7 @@ impl ShellState {
         hooks.on_viewer_window(self);
     }
 
-    fn ask_key_frame(&mut self, cause: crate::media_window::IdrCause) {
+    pub(crate) fn ask_key_frame(&mut self, cause: crate::media_window::IdrCause) {
         self.controller.ask_key_frame();
         if let Some(w) = self.media_window.as_mut() {
             w.on_force(cause);
@@ -516,9 +551,23 @@ impl ShellState {
             }
             StageEvent::Encoded(e) => self.on_encoded(&e, hooks),
             StageEvent::Dropped {
-                why, stalls_total, ..
+                why,
+                real,
+                motion,
+                damage_pm,
+                stalls_total,
+                ..
             } => {
                 self.controller.note_stalls(stalls_total);
+                // A frame taken and then dropped still counts at its capture
+                // (P8a); the drain takes none, and a sink-full drop comes
+                // with its `Encoded`, which counted it.
+                if matches!(
+                    why,
+                    DropWhy::Stale | DropWhy::NoEncoder | DropWhy::ViewerSkip | DropWhy::NotOpen
+                ) {
+                    self.captured(real, &motion, damage_pm, hooks);
+                }
                 match why {
                     // rc.97 — the channel is not open: a key frame once it is.
                     DropWhy::NotOpen => self.controller.ask_key_frame(),
@@ -617,7 +666,19 @@ impl ShellState {
                 target_bps = self.controller.governor.applied_bps(),
                 "FR-135 R8: encode stage STALL — one pass exceeded the budget"
             ),
-            StageEvent::Window(w) => hooks.heartbeat(&w, self),
+            StageEvent::Window(w) => {
+                // FR-135 R4b (§6.9) — the capture stage's rungs, into R0's
+                // window; a reopen that landed re-sends `rc:video-info` with
+                // the new capture's arm (#3918). The old pump's heartbeat did
+                // both, just before its line.
+                if let Some(mw) = self.media_window.as_mut() {
+                    mw.on_capture_rungs(self.capture.take_rungs());
+                }
+                if self.capture.take_reopens() > 0 {
+                    self.video_info_sent = false;
+                }
+                hooks.heartbeat(&w, self);
+            }
             StageEvent::Exited { why } => return Some(why),
         }
         None
@@ -626,6 +687,7 @@ impl ShellState {
     fn on_encoded(&mut self, e: &Encoded, hooks: &mut impl ShellHooks) {
         let (session_id, codec_label) = (self.session_id, self.codec_label);
         self.frames_encoded += 1;
+        self.captured(e.real, &e.motion, e.damage_pm, hooks);
         // FR-148's step before the encode (`delivery.gate` → `on_frame`).
         {
             let constrained = self.constrained;
@@ -646,6 +708,13 @@ impl ShellState {
         }
         if let Some(moved) = stepped.moved {
             note_moved(session_id, codec_label, moved, stepped.ceiling_bps);
+        }
+        // R0's window: the encode, and the pass's park on the sink's `Full`
+        // (R7: the frame's wait on `dc_sink`, where the old path waited on
+        // the data channel's mutex).
+        if let Some(w) = self.media_window.as_mut() {
+            w.on_encoded();
+            w.on_sink_wait(e.sink_park);
         }
         // The hand-off's books (R0 N7/N10/N12, FR-148 O10): the stage handed
         // `handed` bytes; a key frame among them answers the viewer's ask.
@@ -806,7 +875,7 @@ impl ShellState {
     /// The shell's tick: the media window's fold, the transport, the viewers,
     /// and `rc:video-info` until delivered.
     async fn on_tick(&mut self, hooks: &mut impl ShellHooks) {
-        let (session_id, codec_label) = (self.session_id, self.codec_label);
+        let session_id = self.session_id;
         // FR-135 R0 (N16) — the summary folds on its own clock.
         if let Some(w) = self.media_window.as_mut()
             && let Some(f) = w.fold_if_due(Instant::now(), crate::media_window::FOLD_EVERY)
@@ -816,9 +885,25 @@ impl ShellState {
                 u32::try_from(self.pipeline.follower_count()).unwrap_or(u32::MAX),
             );
         }
-        // Relay-escape — the selected pair, every recheck interval; a flip
-        // that persists reopens the capture and the encoder at the new
-        // profile's rate (P3), the open ticking first (FR-70 M3a.3).
+        self.transport_recheck(hooks).await;
+        // P5 — a viewer joining or leaving refreshes the badge.
+        let viewers = 1 + self.pipeline.follower_count();
+        if viewers != self.viewers {
+            self.viewers = viewers;
+            self.video_info_sent = false;
+        }
+        hooks.on_tick(self);
+        self.send_video_info(hooks).await;
+    }
+
+    /// Relay-escape — the selected pair, every recheck interval; a flip that
+    /// persists reopens the capture and the encoder at the new profile's
+    /// rate (P3), the open ticking first (FR-70 M3a.3). Its helpers are built
+    /// with a media pump that has a transport to read (`vp9-444`,
+    /// `ffmpeg-encoder`); a build with neither runs no session on the shell.
+    #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
+    async fn transport_recheck(&mut self, hooks: &mut impl ShellHooks) {
+        let (session_id, codec_label) = (self.session_id, self.codec_label);
         if self.last_transport_check.elapsed() >= super::TRANSPORT_RECHECK_INTERVAL {
             self.last_transport_check = Instant::now();
             self.delivery
@@ -856,14 +941,11 @@ impl ShellState {
                 }
             }
         }
-        // P5 — a viewer joining or leaving refreshes the badge.
-        let viewers = 1 + self.pipeline.follower_count();
-        if viewers != self.viewers {
-            self.viewers = viewers;
-            self.video_info_sent = false;
-        }
-        hooks.on_tick(self);
-        self.send_video_info(hooks).await;
+    }
+
+    #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+    async fn transport_recheck(&mut self, hooks: &mut impl ShellHooks) {
+        let _ = hooks;
     }
 
     /// Badge-truth — `rc:video-info`, retried until delivered.

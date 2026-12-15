@@ -16001,6 +16001,9 @@ mod codec_cap_tests {
 // FR-135 R8 — the session shell a session on `encode_stage` runs: the
 // controller's task, generic over the codec (`encode_stage::ShellHooks`).
 mod encode_stage;
+// FR-135 R8 — the FFmpeg data-channel session's hooks into that shell.
+#[cfg(feature = "ffmpeg-encoder")]
+mod encode_stage_ffmpeg;
 
 #[cfg(test)]
 mod tests {
