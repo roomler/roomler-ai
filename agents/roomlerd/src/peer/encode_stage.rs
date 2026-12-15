@@ -61,6 +61,11 @@ pub(crate) const SHELL_TICK: Duration = Duration::from_millis(50);
 /// Review m1 — the words a viewer's plan reads when the stage's thread ended
 /// with no `Exited` (it unwound).
 pub(crate) const STAGE_UNWOUND: &str = "the encode stage's thread ended without a word";
+/// #5008 (the hub's ruling on W-15's finding) — the most events one wake
+/// handles before the shell's tick and the plan's publish get their turn: the
+/// channel's capacity, so a stage that keeps it full never starves them. The
+/// channel keeps its order across the cap, so a transition M2 held stays in it.
+pub(crate) const EVENT_BATCH: usize = crate::encode::stage::EVENT_DEPTH;
 
 /// What a codec adds to the shell (#5003 Q-C). Every method runs on the
 /// shell's task between two events: sync, never awaiting, never blocking.
@@ -1190,8 +1195,12 @@ pub(crate) async fn run<H: ShellHooks>(
                 if let Some(why) = st.on_event(ev, &mut hooks) {
                     break 'run why;
                 }
-                // The rest of the batch, before any await.
-                while let Ok(ev) = events.try_recv() {
+                // The rest of the batch, before any await, at most
+                // `EVENT_BATCH` in all: then the plan, and the tick's turn.
+                for _ in 1..EVENT_BATCH {
+                    let Ok(ev) = events.try_recv() else {
+                        break;
+                    };
                     if let Some(why) = st.on_event(ev, &mut hooks) {
                         break 'run why;
                     }
