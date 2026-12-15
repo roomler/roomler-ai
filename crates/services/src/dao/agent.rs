@@ -20,6 +20,18 @@ pub struct AgentDao {
     on_the_primary: BaseDao<Agent>,
 }
 
+/// What [`AgentDao::set_desired_config`] did with a request (FR-167 D23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesiredConfigWrite {
+    /// Stored: the live row still held the revision the caller read.
+    Stored,
+    /// Nothing stored: the live row holds another revision, so another write
+    /// landed between the caller's read and this one.
+    Stale,
+    /// Nothing stored: no live row (the device was removed meanwhile).
+    Gone,
+}
+
 /// FR-92 P7 — the slice of the agent row a heartbeat read BEFORE it wrote
 /// ([`AgentDao::touch_heartbeat`]): what the device last said about keep
 /// busy, and the name to denormalise into a history row.
@@ -1139,18 +1151,59 @@ impl AgentDao {
     /// Store the config an admin wants this device to apply
     /// (`docs/remote-config.md`). Through [`Self::live_row`], so a push that races
     /// the removal does not wait on the row for the machine's next enrollment.
+    ///
+    /// FR-167 D23 — a compare-and-swap on `read_revision`, the
+    /// `desired_config.revision` the caller read and decided on. The route
+    /// decides an `rc_media_canary` add against the STORED list, so two writes
+    /// that read the same revision must not both land: a device admin's
+    /// re-statement of an entry would otherwise be stored over an
+    /// ADMINISTRATOR's `none` without anyone holding ADMINISTRATOR adding it,
+    /// and the kill's nudge would be skipped as a revision the device already
+    /// carried. The loser is [`DesiredConfigWrite::Stale`] and writes nothing.
+    ///
+    /// A row from before the field holds no `desired_config.revision`, which
+    /// the model reads as 0 (`#[serde(default)]`), so a read of 0 matches an
+    /// absent revision too.
     pub async fn set_desired_config(
         &self,
         tenant_id: ObjectId,
         agent_id: ObjectId,
+        read_revision: u64,
         desired: &DesiredConfig,
-    ) -> DaoResult<bool> {
-        self.base
+    ) -> DaoResult<DesiredConfigWrite> {
+        let mut filter = Self::live_row(tenant_id, agent_id);
+        let read = bson::to_bson(&read_revision)?;
+        if read_revision == 0 {
+            // `$in` with null matches a missing field as well as a null one.
+            filter.insert(
+                "desired_config.revision",
+                doc! { "$in": [read, bson::Bson::Null] },
+            );
+        } else {
+            filter.insert("desired_config.revision", read);
+        }
+        let stored = self
+            .base
             .update_one(
-                Self::live_row(tenant_id, agent_id),
+                filter,
                 doc! { "$set": { "desired_config": bson::to_bson(desired)? } },
             )
-            .await
+            .await?;
+        if stored {
+            return Ok(DesiredConfigWrite::Stored);
+        }
+        // Nothing matched: either the row is gone or another write moved its
+        // revision. Read on the primary, so a lagging secondary cannot call a
+        // removed row stale or a stale one removed.
+        let live = self
+            .on_the_primary
+            .count(Self::live_row(tenant_id, agent_id))
+            .await?;
+        Ok(if live > 0 {
+            DesiredConfigWrite::Stale
+        } else {
+            DesiredConfigWrite::Gone
+        })
     }
 
     /// FR-52 — mint or rotate the device's connect code.

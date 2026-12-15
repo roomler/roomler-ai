@@ -1592,9 +1592,14 @@ pub struct AgentConfig {
     pub rc_media_legacy: Option<String>,
     /// FR-135 §7.1 — media paths a session runs on their NEW code before the
     /// built-in default does, comma-separated, the same names as
-    /// `rc_media_legacy`. LOCAL ONLY: never pushable, because turning a path on
-    /// stays a decision made on the device or by a release. Live like
-    /// `rc_media_legacy`, which it loses to. Temporary, like it.
+    /// `rc_media_legacy`. Live like `rc_media_legacy`, which it loses to.
+    /// Pushable since FR-167 D23, inside its own line: a push that ADDS a name
+    /// is an `ADMINISTRATOR`'s, one that takes names away a device admin's,
+    /// and the device's own gates stand (primary org only, the opt-in). Pushed
+    /// and local values share this one key. A name a session ran when the
+    /// daemon did not end cleanly is held by the crash guard
+    /// (`roomlerd::canary_guard`), and refused `crashed`, until this list stops
+    /// naming it. Temporary, like `rc_media_legacy`.
     #[serde(default)]
     pub rc_media_canary: Option<String>,
     /// FR-119 P2b-10 — how NVENC splits a frame across its engines above

@@ -167,7 +167,8 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub legacy: Vec<&'static str>,
     /// FR-135 §7.1 — `rc_media_canary` entries this session did not honour,
-    /// `path:why` (`legacy`, `not_built`, `requires:<path>`). Absent when none.
+    /// `path:why` (`legacy`, `not_built`, `requires:<path>`; FR-167 D23's
+    /// crash guard: `crashed`, `unguarded`). Absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
     /// FR-167 #4995 — the media paths this session runs on their NEW code, by
