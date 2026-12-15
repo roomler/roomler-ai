@@ -655,6 +655,8 @@ mod tests {
     /// on both roads, with the same surface and the same signatures.
     #[test]
     fn the_stages_two_halves_read_the_screen_as_note_frame_does() {
+        // A run: its name, its frame at each second, and whether it is activity.
+        type Run<'a> = (&'a str, &'a dyn Fn(u32) -> Frame, bool);
         let typing = |i: u32| {
             let mut f = bgra(W, H);
             for w in 0..=i {
@@ -675,7 +677,7 @@ mod tests {
             f
         };
         let still = |_: u32| bgra(W, H);
-        let runs: [(&str, &dyn Fn(u32) -> Frame, bool); 3] = [
+        let runs: [Run<'_>; 3] = [
             ("typing", &typing, true),
             ("a clock", &clock, false),
             ("still", &still, false),
