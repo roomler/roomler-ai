@@ -96,6 +96,10 @@ pub(crate) trait StageBackend: Send + 'static {
     type Replacement: Send + 'static;
     /// What a replacement is built from: pure data, so it crosses threads.
     type Spec: Send + 'static;
+    /// The encoder works on the GPU: FR-70 M1's [`EncoderOps::HARDWARE`]. The
+    /// stage's thread asks for its clock by it, first thing, as M1's encoder
+    /// thread does (FR-112 P1, `encode::clock::ask_for_encoder_thread`).
+    const HARDWARE: bool;
 
     /// One frame in, zero or more access units out. `force_idr`: code this
     /// frame as a key frame.
@@ -249,6 +253,7 @@ impl<E: Rebuilds> Ops<E> {
 impl<E: Rebuilds> StageBackend for Ops<E> {
     type Replacement = E::Rebuilt;
     type Spec = E::RebuildSpec;
+    const HARDWARE: bool = E::HARDWARE;
 
     fn encode(&mut self, frame: &Frame, force_idr: bool) -> anyhow::Result<Vec<EncodedPacket>> {
         if force_idr {
@@ -462,6 +467,12 @@ pub(crate) enum StageEvent {
     Exited { why: ExitWhy },
     /// Every 2 s: the stage's heartbeat counters.
     Window(Box<StageWindow>),
+    /// FR-101 P4b-2 — the idle limit's screen leg: a real capture's sample,
+    /// at most one a second and only while a live session has an idle limit
+    /// (`session_idle::armed`). The old pump called `session_idle::note_frame`
+    /// on each real capture, which takes the screen's lock and can write a
+    /// line (D28); the shell notes the sample (`session_idle::note_sample`).
+    Screen(crate::session_idle::Sample),
 }
 
 // #5003's record, posted before the build: a field the FFmpeg shell does not
@@ -803,6 +814,9 @@ pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
     window_at: Instant,
     events_lost: u64,
     lost_unreported: u64,
+    /// FR-101 P4b-2 — when the idle limit's screen leg takes its next sample
+    /// ([`EncodeStage::offer_screen`]).
+    screen_due: Option<Instant>,
 }
 
 /// How the pass ends.
@@ -863,6 +877,7 @@ where
             window_at: now,
             events_lost: 0,
             lost_unreported: 0,
+            screen_due: None,
         }
     }
 
@@ -872,7 +887,10 @@ where
         let name = format!("rc-enc-{}", p.session);
         std::thread::Builder::new()
             .name(name)
-            .spawn(move || EncodeStage::new(p).run())
+            .spawn(move || {
+                ask_for_the_clock::<O::Backend>();
+                EncodeStage::new(p).run()
+            })
             .ok()
     }
 
@@ -896,6 +914,24 @@ where
         tracing::info!(session = %self.p.session, ?why, "FR-135 R8: the encode stage ended");
         // The last word is not try_send's to lose: the controller waits on it.
         let _ = self.p.events.blocking_send(StageEvent::Exited { why });
+    }
+
+    /// FR-101 P4b-2 — the idle limit's screen leg, for every codec on the
+    /// stage. The old pumps called `session_idle::note_frame` on each real
+    /// capture, which takes the screen's lock and can write a line (FR-167
+    /// D28). Here the pass samples at most once a second, only while `armed`
+    /// (`session_idle::armed`, one atomic load, passed in so a test decides
+    /// it), and hands the sample to the shell as [`StageEvent::Screen`], which
+    /// notes it (`session_idle::note_sample`). Whether a sample went.
+    fn offer_screen(&mut self, frame: &Frame, now: Instant, armed: bool) -> bool {
+        if !armed || self.screen_due.is_some_and(|due| now < due) {
+            return false;
+        }
+        self.screen_due = Some(now + crate::session_idle::ANALYZE_EVERY);
+        match crate::session_idle::sample(frame, now) {
+            Some(sample) => self.emit(StageEvent::Screen(sample)),
+            None => false,
+        }
     }
 
     fn emit(&mut self, event: StageEvent) -> bool {
@@ -1078,6 +1114,9 @@ where
                 self.last_good = Some(frame.clone());
                 self.last_capture_at = Instant::now();
                 self.window.frames_captured += 1;
+                // FR-101 P4b-2 — a real capture, never a keepalive: the idle
+                // limit's screen leg, sampled here and noted by the shell.
+                self.offer_screen(&frame, self.last_capture_at, crate::session_idle::armed());
                 (frame, true, captured_at, motion)
             }
             Taken::Empty => {
@@ -1749,6 +1788,17 @@ where
     }
 }
 
+/// FR-112 P1 — the stage's thread is the session's encoder thread: it asks
+/// for its clock first thing, before it opens an encoder or starts a thread
+/// of its own, by what encodes on it, as FR-70 M1's encoder thread does
+/// (`encode::thread`). On Linux the threads it starts later inherit the
+/// clamp: libvpx's workers at the first encode, an FFmpeg open's own, and the
+/// builder's. Outside the pass: the ask reads its switch and says its line
+/// once per process.
+fn ask_for_the_clock<B: StageBackend>() -> super::clock::Outcome {
+    super::clock::ask_for_encoder_thread(B::HARDWARE)
+}
+
 // ─── The production ends: R4b's reader and R7's sink ────────────────────────
 
 impl FrameSource for crate::capture::stage::StageReader {
@@ -1875,6 +1925,7 @@ mod tests {
     impl StageBackend for FakeBackend {
         type Replacement = Shape;
         type Spec = Shape;
+        const HARDWARE: bool = false;
 
         fn encode(&mut self, _: &Frame, force_idr: bool) -> anyhow::Result<Vec<EncodedPacket>> {
             self.log.lock().unwrap().encodes.push(force_idr);
@@ -2586,6 +2637,7 @@ mod tests {
             "replacement_failed",
             "park_until",
             "sleep_until",
+            "offer_screen",
         ];
         let banned = [
             "governor",
@@ -2600,6 +2652,9 @@ mod tests {
             "tracing::",
             "blocking_send",
             "std::env",
+            // FR-101 P4b-2: the screen's lock and its line are the shell's.
+            "note_frame(",
+            "note_sample(",
         ];
         for name in pass_fns {
             let body = body_of(&src, anchor, name);
@@ -2651,6 +2706,161 @@ mod tests {
                     allowed.contains(&field),
                     "`{name}` takes `{field}`, which is not one of D28's named locks"
                 );
+            }
+        }
+    }
+
+    // ─── On-arm parity with the old pumps (#5008) ───────────────────────────
+
+    /// The block that starts at `head` and ends at the next `}` in column 0.
+    fn block<'a>(src: &'a str, head: &str) -> &'a str {
+        assert_eq!(src.matches(head).count(), 1, "one {head:?}");
+        let rest = &src[src.find(head).unwrap()..];
+        &rest[..rest.find("\n}\n").expect("the block's end")]
+    }
+
+    /// FR-101 P4b-2 under FR-167 D28 — the idle limit's screen leg on the
+    /// stage, for every codec: no sample while no limit runs, one a second
+    /// while one does, handed to the shell as `Screen`, and nothing for a
+    /// frame it cannot sample. `note_frame` claims a screen once a second the
+    /// same way.
+    #[test]
+    fn the_screen_leg_is_sampled_on_the_pass_once_a_second_while_a_limit_runs() {
+        let mut r = Rig::new(true);
+        let frame = Frame {
+            data: FrameData::Cpu(vec![1u8; 160 * 90 * 4]),
+            ..frame_of(160, 90)
+        };
+        let t0 = Instant::now();
+        assert!(
+            !r.stage.offer_screen(&frame, t0, false),
+            "no idle limit: no sample"
+        );
+        assert!(r.events().is_empty());
+        assert!(
+            r.stage.offer_screen(&frame, t0, true),
+            "a limit runs: the sample goes to the shell"
+        );
+        assert!(
+            !r.stage
+                .offer_screen(&frame, t0 + Duration::from_millis(500), true),
+            "at most one a second"
+        );
+        let ev = r.events();
+        assert!(matches!(ev.as_slice(), [StageEvent::Screen(_)]), "{ev:?}");
+        assert!(
+            r.stage
+                .offer_screen(&frame, t0 + Duration::from_secs(1), true)
+        );
+        assert!(
+            !r.stage
+                .offer_screen(&frame_of(160, 90), t0 + Duration::from_secs(2), true),
+            "a frame with no pixels to sample sends nothing"
+        );
+    }
+
+    /// FR-101 P4b-2 — the pass offers every REAL capture, never a keepalive,
+    /// with the process's own `armed`, and the shell notes what it hands over
+    /// for every codec (`peer::encode_stage`, `on_event`): the FFmpeg loop's
+    /// on arm keeps the old pump's screen leg, whose `note_frame` stays on
+    /// the off arm. Its hooks note nothing themselves: one copy, the shell's.
+    #[test]
+    fn every_codec_on_the_stage_notes_the_screen_leg_through_the_shell() {
+        let src = stage_src();
+        let pass = body_of(&src, "impl<O, S, F, L> EncodeStage<O, S, F, L>", "pass");
+        let offer = pass
+            .find("self.offer_screen(")
+            .expect("the pass offers the screen leg");
+        assert_eq!(pass.matches("offer_screen(").count(), 1);
+        assert!(
+            offer > pass.find("Taken::Frame(").unwrap(),
+            "a real capture"
+        );
+        assert!(
+            offer < pass.find("Taken::Empty").unwrap(),
+            "never a keepalive"
+        );
+        assert!(pass[offer..].starts_with(
+            "self.offer_screen(&frame, self.last_capture_at, crate::session_idle::armed())"
+        ));
+        let shell = include_str!("../peer/encode_stage.rs").replace("\r\n", "\n");
+        assert!(
+            shell.contains(
+                "StageEvent::Screen(sample) => crate::session_idle::note_sample(sample),"
+            )
+        );
+        let hooks = include_str!("../peer/encode_stage_ffmpeg.rs");
+        assert!(!hooks.contains("note_frame(") && !hooks.contains("note_sample("));
+    }
+
+    /// FR-112 P1 — the stage's thread asks for its clock first thing, by what
+    /// encodes on it, as FR-70 M1's encoder thread does (`encode::thread`):
+    /// the FFmpeg loop's as a hardware encoder, the same answer M1's thread
+    /// gave it (`EncoderOps::HARDWARE`).
+    #[test]
+    fn the_stage_thread_asks_for_its_clock_first_as_m1s_encoder_thread_does() {
+        let src = stage_src();
+        let spawn = body_of(&src, "impl<O, S, F, L> EncodeStage<O, S, F, L>", "spawn");
+        let ask = spawn
+            .find("ask_for_the_clock::<O::Backend>();")
+            .expect("the stage's thread asks for its clock");
+        assert!(
+            ask < spawn.find("EncodeStage::new(p).run()").unwrap(),
+            "first thing, before any open"
+        );
+        let asks = block(&src, "fn ask_for_the_clock<B: StageBackend>()");
+        assert!(asks.contains("super::clock::ask_for_encoder_thread(B::HARDWARE)"));
+        let m1 = include_str!("thread.rs");
+        assert!(m1.contains("crate::encode::clock::ask_for_encoder_thread(E::HARDWARE);"));
+        #[cfg(feature = "ffmpeg-encoder")]
+        const _: () = assert!(
+            <Ops<super::super::ffmpeg::FfmpegEncoder> as StageBackend>::HARDWARE
+                == <super::super::ffmpeg::FfmpegEncoder as EncoderOps>::HARDWARE
+        );
+        // It runs on a thread that asks nothing else (the OS may refuse).
+        let asked = std::thread::spawn(ask_for_the_clock::<FakeBackend>)
+            .join()
+            .expect("the ask returns");
+        let _ = asked;
+    }
+
+    /// FR-167 D28 — the FFmpeg loop's own code on the stage's pass (its
+    /// backend over FR-70 M1's encoder, and R4b's reader as its frame source)
+    /// takes no lock, awaits nothing and writes no line, and leaves the
+    /// screen leg to the shell. FFmpeg's own lines below the encoder call are
+    /// FFmpeg's, as an open's are (D28's "below the crate" row).
+    #[test]
+    fn ffmpegs_code_on_the_pass_takes_no_lock_and_writes_no_line() {
+        let src = stage_src();
+        let ffmpeg = include_str!("stage_ffmpeg.rs").replace("\r\n", "\n");
+        let blocks = [
+            (&src, "impl<E: Rebuilds> StageBackend for Ops<E> {"),
+            (
+                &src,
+                "impl FrameSource for crate::capture::stage::StageReader {",
+            ),
+            (&ffmpeg, "impl Rebuilds for FfmpegEncoder {"),
+        ];
+        let banned = [
+            ".lock()",
+            "lock(&",
+            "Mutex",
+            "RwLock",
+            ".await",
+            "tracing::",
+            "info!(",
+            "warn!(",
+            "debug!(",
+            "note_frame(",
+            "note_sample(",
+            "blocking_send",
+            "std::env",
+            "node_env(",
+        ];
+        for (src, head) in blocks {
+            let body = block(src, head);
+            for word in banned {
+                assert!(!body.contains(word), "`{word}` in {head:?}: D28");
             }
         }
     }
