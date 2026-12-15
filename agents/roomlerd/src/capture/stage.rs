@@ -267,6 +267,10 @@ struct Kept<T> {
     /// Kept back from the reader ([`LatestSlot::withhold`]) until the writer
     /// replaces it or hands it over ([`LatestSlot::refresh`]).
     withheld: bool,
+    /// FR-135 R8 — the thread waiting in [`LatestSlot::take_blocking`],
+    /// registered under this lock, so a value published after it read the
+    /// slot empty unparks it. `None` on the pump's async take.
+    parked: Option<std::thread::Thread>,
 }
 
 impl<T> Default for LatestSlot<T> {
@@ -281,6 +285,7 @@ impl<T> LatestSlot<T> {
             value: Mutex::new(Kept {
                 value: None,
                 withheld: false,
+                parked: None,
             }),
             wake: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
@@ -298,16 +303,17 @@ impl<T> LatestSlot<T> {
     /// the old one carried. Hands back what `fold` made of the old one. A
     /// withheld value is replaced like any other, and the new one is not.
     pub fn publish_with<R>(&self, mut value: T, fold: impl FnOnce(&mut T, T) -> R) -> Option<R> {
-        let replaced = {
+        let (replaced, parked) = {
             let mut kept = lock(&self.value);
             let replaced = kept.value.take().map(|old| fold(&mut value, old));
-            *kept = Kept {
-                value: Some(value),
-                withheld: false,
-            };
-            replaced
+            kept.value = Some(value);
+            kept.withheld = false;
+            (replaced, kept.parked.take())
         };
         self.wake.notify_one();
+        if let Some(thread) = parked {
+            thread.unpark();
+        }
         replaced
     }
 
@@ -331,7 +337,7 @@ impl<T> LatestSlot<T> {
     /// Hand a withheld value over after all, `renew` run on it first. Whether
     /// there was one.
     pub fn refresh(&self, renew: impl FnOnce(&mut T)) -> bool {
-        let renewed = {
+        let (renewed, parked) = {
             let mut guard = lock(&self.value);
             let kept = &mut *guard;
             if kept.withheld
@@ -339,13 +345,16 @@ impl<T> LatestSlot<T> {
             {
                 renew(value);
                 kept.withheld = false;
-                true
+                (true, kept.parked.take())
             } else {
-                false
+                (false, None)
             }
         };
         if renewed {
             self.wake.notify_one();
+        }
+        if let Some(thread) = parked {
+            thread.unpark();
         }
         renewed
     }
@@ -377,12 +386,48 @@ impl<T> LatestSlot<T> {
         }
     }
 
+    /// FR-135 R8 — [`Self::take_until_async`] for a reader on a thread of its
+    /// own, with no runtime: the encode stage's take. It registers its thread
+    /// under the slot's lock in the same hold that found the slot empty, so a
+    /// publish, a refresh or a close after that unparks it, and one before it
+    /// was read. A spurious wake reads the slot again. The lock is held for the
+    /// read only, never across the park.
+    pub fn take_blocking(&self, deadline: Instant) -> Option<T> {
+        loop {
+            {
+                let mut kept = lock(&self.value);
+                if !kept.withheld
+                    && let Some(value) = kept.value.take()
+                {
+                    kept.parked = None;
+                    return Some(value);
+                }
+                kept.parked = Some(std::thread::current());
+            }
+            let now = Instant::now();
+            if self.closed.load(Ordering::Acquire) || now >= deadline {
+                let mut kept = lock(&self.value);
+                kept.parked = None;
+                return if kept.withheld {
+                    None
+                } else {
+                    kept.value.take()
+                };
+            }
+            std::thread::park_timeout(deadline - now);
+        }
+    }
+
     /// No value will come again: every reader stops waiting. A reader enables
     /// its wake before it reads `closed`, so it either reads it set or is woken.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.wake.notify_waiters();
         self.wake.notify_one();
+        let parked = lock(&self.value).parked.take();
+        if let Some(thread) = parked {
+            thread.unpark();
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -839,6 +884,108 @@ impl Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         self.shared.stop.cancel();
+    }
+}
+
+/// FR-135 R8 — the encode stage's end of this stage: the slot's take on a
+/// thread with no runtime ([`LatestSlot::take_blocking`]), and the commands
+/// the old pump sent from its pass (the output cap, the gate's hold, the pace
+/// and the paced take), each the same as [`Stage`]'s and [`StagedCapture`]'s.
+/// It owns nothing: the [`Stage`] and the [`StagedCapture`] stay the session's,
+/// and dropping them ends the stage as before.
+pub struct StageReader {
+    shared: Arc<Shared>,
+}
+
+impl Stage {
+    /// The encode stage's end ([`StageReader`]).
+    pub fn reader(&self) -> StageReader {
+        StageReader {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// FR-135 R8 — [`StagedCapture`]'s rate, for a controller that holds the
+    /// stage and not the pump's end. A reopen still waiting opens at it.
+    pub fn set_target_fps(&self, fps: u32) {
+        self.shared.command(|c| {
+            c.fps = Some(fps);
+            if let Some(reopen) = c.reopen.as_mut() {
+                *reopen = fps;
+            }
+        });
+    }
+}
+
+impl StageReader {
+    /// The newest frame and what the stage read of it, waiting until
+    /// `deadline`: [`StagedCapture::next_frame`]'s answer, on this thread.
+    pub fn take_blocking(&mut self, deadline: Instant) -> Result<Option<(Frame, Took)>> {
+        match self.shared.slot.take_blocking(deadline) {
+            Some(staged) => Ok(Some((
+                staged.frame,
+                Took {
+                    captured_at: staged.captured_at,
+                    motion: staged.motion,
+                },
+            ))),
+            None if self.shared.slot.is_closed() => Err(self.stopped()),
+            None => Ok(None),
+        }
+    }
+
+    fn stopped(&self) -> anyhow::Error {
+        match lock(&self.shared.stopped).take() {
+            Some(StopWhy::AtScreen(e)) => e,
+            Some(StopWhy::Unavailable(reason)) => StageStopped(reason).into(),
+            Some(StopWhy::Ended(why)) => StageStopped(CaptureUnavailable::new(
+                CaptureUnavailableCode::BackendError,
+                why,
+            ))
+            .into(),
+            None => StageStopped(CaptureUnavailable::new(
+                CaptureUnavailableCode::BackendError,
+                "the capture stage ended",
+            ))
+            .into(),
+        }
+    }
+
+    pub fn set_output_cap(&self, target: Option<(u32, u32)>) {
+        self.shared.command(|c| c.cap = Some(target));
+    }
+
+    /// The capture waits for something ([`ScreenCapture::waits_for`]).
+    pub fn waiting(&self) -> bool {
+        self.shared.facts().waits_for.is_some()
+    }
+
+    /// [`Stage::hold`].
+    pub fn hold(&self) {
+        self.shared.held.store(true, Ordering::Release);
+    }
+
+    /// [`Stage::pace`].
+    pub fn pace(&self, paced: Option<u32>) {
+        let shared = &self.shared;
+        let released = shared.held.swap(false, Ordering::AcqRel);
+        if released {
+            shared.slot.withhold();
+            shared.releases.fetch_add(1, Ordering::AcqRel);
+        }
+        let paced = paced.map_or(0, |p| p.max(1));
+        let moved = shared.paced.swap(paced, Ordering::AcqRel) != paced;
+        if released || moved {
+            shared.commanded.notify_one();
+        }
+    }
+
+    /// [`Stage::due`].
+    pub fn due(&self, due: Option<Instant>) {
+        let moved = std::mem::replace(&mut *lock(&self.shared.due), due) != due;
+        if moved {
+            self.shared.commanded.notify_one();
+        }
     }
 }
 
@@ -3612,6 +3759,7 @@ mod tests {
                 paced: true,
                 copy_readback: true,
                 cross_adapter: false,
+                zero_copy_shared: false,
                 high_refresh: false,
                 session: Some(session)
             }
@@ -3700,7 +3848,7 @@ mod tests {
     #[test]
     fn with_the_switch_off_the_ffmpeg_pump_runs_its_own_clock_as_before() {
         let (code, mentions) = code_and_mentions(&ffmpeg_pump());
-        const FORMS: [&str; 12] = [
+        const FORMS: [&str; 14] = [
             "let mut stage = None;",
             "if capture::stage::dc_capture_stage(&media_paths, pace_capture) \
              && capturer.unavailable().is_none() {",
@@ -3717,6 +3865,11 @@ mod tests {
             // #4782's second review, A3: beside the rungs, with no window.
             "if let Some(s) = stage.as_ref() && s.take_reopens() > 0 \
              { video_info_sent = false; }",
+            // FR-135 R8 (#5003, #5008 M1): `encode_stage`'s switch, read once
+            // before the loop; the stage is taken only in the branch it stands.
+            "let stands = (stage.is_some(), bg_rebuild_both, dc_sink.is_some());",
+            "if !encode_stage::refused(session_id, codec_label, stands) \
+             && let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take()) {",
         ];
         // Compared as bytes: a form's offset can land inside a character of
         // the code before it (the pump's strings have dashes in them).

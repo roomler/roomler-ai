@@ -685,7 +685,7 @@ for the panel's adapter, at the first native frame its readback reads (`Path::bu
 `agents/roomlerd/src/system_context/copy_readback.rs:549`,
 [remote-control.md](remote-control.md#the-system-arms-readback-through-the-copy-queue-fr-135-r17)).
 So does one whose session `cross_adapter` claims, at the first frame its route carries once
-proven (`made_for`, `agents/roomlerd/src/system_context/cross_adapter.rs:615`,
+proven (`made_for`, `agents/roomlerd/src/system_context/cross_adapter.rs:637`,
 [remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)).
 The worker reads the key through DXGI alone, so a session with neither switch on, or without
 its proof, never loads it, and the daemon never does.
@@ -808,25 +808,27 @@ A QSV cell's GPU input is a frame pool derived from the capture's own D3D11 devi
 ([FR-135 §6.3](fr/FR-135-one-rc-media-pipeline.md#63-zero-copy-on-each-os-and-backend),
 [FR-167 §3.1](fr/FR-167-rc-media-pipeline-finished.md#31-the-phases-fr-135-did-not-build)). The capture writes on its device A, the encoder reads on a device B made by A's adapter
 LUID, and each frame crosses between them in a keyed-mutex texture shared by NT handle
-(`SharedSlots`, `agents/roomlerd/src/capture/gpu_shared.rs:239`). A rebuild of A on the same
+(`SharedSlots`, `agents/roomlerd/src/capture/gpu_shared.rs:279`). A rebuild of A on the same
 adapter leaves B, and the encoder, where they are.
 
-A form no child has opened never opens in the daemon. So R5's PR 1 builds a child phase of its
-own, `gpu-shared`, the process's one proof it leaves, and the gate an encoder meets on a device B.
-It builds nothing a session sends. No session asks for the proof yet, no device B is made, and
-`zero_copy_shared` is not built (`media_paths.rs`), so a canary entry naming it is refused as a
-typo is. The trigger at a session's open, the two devices in the DXGI arm and their counters are
-PR 2's. Until then, `roomlerd gpu-shared-smoke` (below) runs the child by hand.
+A form no child has opened never opens in the daemon. So R5's PR 1 (#5000) built a child phase of
+its own, `gpu-shared`, the process's one proof it leaves, and the gate an encoder meets on a
+device B. R5's PR 2 (#5010) builds the session's form on the SYSTEM worker's DXGI-direct arm:
+[the claim, the hand-off and its counters](#the-sessions-form-pr-2-fr-167-d29), below.
+`zero_copy_shared` is built and off (`media_paths.rs`): a device's `rc_media_canary` turns it on,
+and `rc_media_legacy=zero_copy_shared` beats a canary. Its first flip's shape is
+`rc_media_canary=capture_wait,zero_copy_shared` on an Intel canary. `roomlerd gpu-shared-smoke`
+(below) runs the child by hand.
 
 **When it runs**, R5's own design under FR-167's D23, taken on 2026-12-15. Not at the daemon's start
 and not in the probe: D23 keeps a media path's one read site at a session's open, so a push may
 turn the path on, and a fault comes after the device has connected and can take its next push.
 So the first session whose paths say `zero_copy_shared` asks (`ensure`,
-`agents/roomlerd/src/encode/caps/shared.rs:195`), with the cells whose GPU-input form the `gpu`
-phase proved. Then:
+`agents/roomlerd/src/encode/caps/shared.rs:209`), at its capture's open, with the QSV cells among
+the panel vendor's cells whose GPU-input form the `gpu` phase proved. Then:
 
 - **once per process.** The first ask with a cell starts the child; every later ask reads the
-  proof as it stands and starts nothing (`ensure_with`, `agents/roomlerd/src/encode/caps/shared.rs:200`). The proof lives in the process
+  proof as it stands and starts nothing (`ensure_with`, `agents/roomlerd/src/encode/caps/shared.rs:233`). The proof lives in the process
   (`PROOF`, `agents/roomlerd/src/encode/caps/shared.rs:165`): no file, no key, no cache. A verdict file that outlives the process is left
   for later;
 - **on a thread of its own** (`gpu-shared-proof`), never the runtime's blocking pool, whose
@@ -834,17 +836,18 @@ phase proved. Then:
   the sessions after the answer take device B for the cells it proved;
 - **as every probe child runs**: the same signed binary in child mode (`caps-probe` with
   `ROOMLERD_CAPS_PHASE=gpu-shared`), a first probe's bounds (60 s, then 10 s to die), the job
-  tie, and the same spawn and wait (`run`, `agents/roomlerd/src/encode/caps/shared.rs:245`; `child_command`,
+  tie, and the same spawn and wait (`run`, `agents/roomlerd/src/encode/caps/shared.rs:283`; `child_command`,
   `agents/roomlerd/src/encode/caps.rs:1514`). Not while a probe child is stuck in a driver
   (`stuck_children`), and it takes nothing from Media Foundation at a hang, since no first probe
-  waits on it (`try_for`, `agents/roomlerd/src/encode/caps/shared.rs:279`);
+  waits on it (`try_for`, `agents/roomlerd/src/encode/caps/shared.rs:317`);
 - **final for the process.** A crash, a kill or a timeout fails the proof; it is logged once,
-  plainly (`settle`, `agents/roomlerd/src/encode/caps/shared.rs:228`), and never retried, nor the child started again, until the next
-  start.
+  plainly (`settle`, `agents/roomlerd/src/encode/caps/shared.rs:266`), and never retried, nor the child started again, until the next
+  start. A panic on the proof's thread settles it `failed` too, never `running` for good
+  (`SettleOnUnwind`, `agents/roomlerd/src/encode/caps/shared.rs:216`): the release build unwinds.
 
 ```mermaid
 sequenceDiagram
-    participant S as first session with zero_copy_shared (PR 2)
+    participant S as first session with zero_copy_shared
     participant P as the process's proof
     participant T as gpu-shared-proof thread
     participant C as gpu-shared child
@@ -860,28 +863,28 @@ sequenceDiagram
     P-->>E: a proven cell opens on B, any other takes CPU frames (unproven)
 ```
 
-**The child's steps** (`prove`, `agents/roomlerd/src/encode/caps/shared.rs:423`). Each is
+**The child's steps** (`prove`, `agents/roomlerd/src/encode/caps/shared.rs:461`). Each is
 announced as `ROOMLER_CAPS_PROGRESS:gpu-shared:<step>` before it runs, and ended with
 `ROOMLER_CAPS_PROGRESS:-`, so a death names it.
 
 | Step | What | A failure |
 |---|---|---|
 | (before) | FFmpeg loads in the child | `setup: FFmpeg is not available in this process`; no cell tried |
-| `devices` | device A on the adapter that owns the primary output, the device the `gpu` phase proves QSV's GPU input on (`primary_output_device`, `agents/roomlerd/src/system_context/dxgi_direct.rs:1653`); device B on A's adapter, found by its LUID (`EnumAdapterByLuid`) and made as the DXGI arm makes its own (`device_on_luid`, `agents/roomlerd/src/capture/gpu_shared.rs:172`) | `setup: devices: …`; no cell tried |
-| `slots` | three 480×270 BGRA textures made on A with `SHARED_KEYEDMUTEX \| SHARED_NTHANDLE`, each opened on B through its NT handle now, never at a first frame, as S13 found; both devices' multithread protection on; B marked (`SharedSlots::new`, `agents/roomlerd/src/capture/gpu_shared.rs:252`) | `setup: slots: …`; no cell tried |
+| `devices` | device A on the adapter that owns the primary output, the device the `gpu` phase proves QSV's GPU input on (`primary_output_device`, `agents/roomlerd/src/system_context/dxgi_direct.rs:1760`); device B on A's adapter, found by its LUID (`EnumAdapterByLuid`) and made as the DXGI arm makes its own (`device_on_luid`, `agents/roomlerd/src/capture/gpu_shared.rs:212`) | `setup: devices: …`; no cell tried |
+| `slots` | three 480×270 BGRA textures made on A with `SHARED_KEYEDMUTEX \| SHARED_NTHANDLE`, each opened on B through its NT handle now, never at a first frame, as S13 found; both devices' multithread protection on; B marked (`SharedSlots::new`, `agents/roomlerd/src/capture/gpu_shared.rs:292`) | `setup: slots: …`; no cell tried |
 | `open:<cell>` | the cell opened on B with B as its GPU-input device (`gpu_hint::opening_on`), and it must take GPU frames | that cell refused: `open: it opened on CPU frames (<reason>)`, or the open's error |
-| `handoff:<cell>` | four frames, each written on A into the next slot and taken on B: A acquires with the slot's key and releases with 1, B acquires with 1, encodes the slot as a frame of no pool (`GpuFrame::unpooled`, `agents/roomlerd/src/capture/gpu_frame.rs:303`) and releases with 0. The fourth frame writes the first slot again, with key 0. The frames must encode to bytes (`hand_over`, `agents/roomlerd/src/encode/caps/shared.rs:539`) | that cell refused: `handoff: A's AcquireSync(<key>) on slot <n>: …`, `handoff: B's AcquireSync(1) on slot <n>: timeout` (or `abandoned`, `hr=0x…`), `handoff: 4 frames across the hand-off encoded to nothing` |
+| `handoff:<cell>` | four frames, each in the session's own form (`SharedSlots::hand_over`, `agents/roomlerd/src/capture/gpu_shared.rs:390`, FR-167 D29): written on A into the next slot (A acquires with the slot's key, waiting at most 20 ms, releases with 1 and flushes), taken by B at once (0 ms), copied into a texture of a pool on B, released with 0, and encoded from there as a pooled frame on B. The fourth frame writes the first slot again, with key 0. The frames must encode to bytes (`hand_over`, `agents/roomlerd/src/encode/caps/shared.rs:578`). So the proof covers the B-side copy a session's frame takes | that cell refused: `handoff: slot <n>: on A: A's AcquireSync(<key>) on slot <n>: …`, `handoff: slot <n>: B's AcquireSync(1): timeout` (or `abandoned`, `hr=0x…`), `handoff: slot <n>: B's pool: …`, `handoff: 4 frames across the hand-off encoded to nothing` |
 | `teardown` | the slots and both devices dropped, as a session's end will drop them | every cell: a death here comes before the answer is printed (below) |
 
-Each acquire waits at most 500 ms (`PROBE_SYNC_MS`), far longer than a hand-off takes and short
-enough that a slot nobody releases costs the cell, not the child's whole bound. `AcquireSync`'s
-answer is read raw (`acquire_sync`, `classify`,
-`agents/roomlerd/src/capture/gpu_shared.rs:141-156`): `WAIT_TIMEOUT` (0x102) and `WAIT_ABANDONED`
+The child's acquires wait as a session's do: A at most 20 ms (`SESSION_SYNC_MS`), B not at all
+(`B_SYNC_MS`), so a slot nobody releases costs the cell, not the child's whole bound. Every wait is
+clamped to 1 s (`MAX_SYNC_MS`), an `INFINITE` one included. `AcquireSync`'s answer is read raw
+(`classify`, `acquire_sync`, `agents/roomlerd/src/capture/gpu_shared.rs:179-196`): `WAIT_TIMEOUT` (0x102) and `WAIT_ABANDONED`
 (0x80) are codes ≥ 0, which the windows crate's `Result` maps to `Ok`, and only `S_OK` holds the
 mutex. An abandoned slot is retired, since its contents and its mutex are undefined.
 
 **An answer counts only from a child that ended clean** (`proof_of`,
-`agents/roomlerd/src/encode/caps/shared.rs:290`). In the probe's phases a report the child
+`agents/roomlerd/src/encode/caps/shared.rs:328`). In the probe's phases a report the child
 printed stands however it ended afterwards. Here the answer is printed after the teardown, and
 a death after it (a driver's unload at exit) fails the proof too: the daemon tears the same down
 at every session's end.
@@ -899,7 +902,7 @@ at every session's end.
 `gpu_input::plan` reads every gate at an encoder's open
 (`agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:132`). After the probe's proof and R17's landed
 mark, a device that carries R5's mark (`shared_mark`,
-`agents/roomlerd/src/capture/gpu_shared.rs:96`) also needs the cell's `gpu-shared` proof from
+`agents/roomlerd/src/capture/gpu_shared.rs:134`) also needs the cell's `gpu-shared` proof from
 this process. Without it the cell takes CPU frames, `input_reason=unproven`, and the warn line's
 `detail` says why:
 
@@ -911,15 +914,16 @@ this process. Without it the cell takes CPU frames, `input_reason=unproven`, and
 | `gpu_shared:not_proven` | answered without the cell | the child ended clean: the cell was refused at a step, or the devices or the slots were not made |
 | `gpu_shared:failed` | failed | the child faulted, was killed, ran out of time, ended with no answer, or never started |
 
-The gate is the floor, not the road: PR 2 is to make a device B only for a cell the proof
-admits, and the gate holds at every open all the same. A device with no mark reads nothing here, and a
+The gate is the floor, not the road: a session takes device B only where the proof admits every
+cell its panel's vendor could open on it (the claim, below), and the gate holds at every open all
+the same. A device with no mark reads nothing here, and a
 process that never marked one makes no call it did not make before (`SHARED_ANY`,
-`agents/roomlerd/src/capture/gpu_shared.rs:76`). The mark is private data under a GUID of our
-own, set when the slots are made (`mark_shared`, `agents/roomlerd/src/capture/gpu_shared.rs:86`). The probe child is exempt, as it is from
+`agents/roomlerd/src/capture/gpu_shared.rs:98`). The mark is private data under a GUID of our
+own, set when the slots are made (`mark_shared`, `agents/roomlerd/src/capture/gpu_shared.rs:124`). The probe child is exempt, as it is from
 the `gpu` phase's proof and R17's landing: proving the form is its job (`in_probe_child`).
 
 **The planted fault and the diagnostic.** `roomlerd gpu-shared-smoke` runs the parent's real
-path by hand (`smoke`, `agents/roomlerd/src/encode/caps/shared.rs:618`): the same spawn, bounds,
+path by hand (`smoke`, `agents/roomlerd/src/encode/caps/shared.rs:665`): the same spawn, bounds,
 job tie and reading of its end as a session's ask, outside the process's proof. It prints how the
 child ended, its lines, and the proof it leaves (`proof: proven: h264_qsv; hevc_qsv: open: …`),
 and keeps nothing.
@@ -927,13 +931,117 @@ and keeps nothing.
 | Flag | Default | What |
 |---|---|---|
 | `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2192-2194`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
-| `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:652`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1532`), so a service whose environment carries one plants nothing |
+| `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:699`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1532`), so a service whose environment carries one plants nothing |
 
 **S13 on Intel.** FR-135 §8.2's S13 asks whether two devices cost at most 1 ms p50 a frame on an
 Intel iGPU, with encode p90 within ±0.5 ms of one device. No bench answers it: Smart App Control
 on the Intel iGPU host refuses any unsigned program (FR-135 §13, 2026-12-02 and 2026-12-15). R5's
-canary does, in the signed daemon, with the bench's per-frame counters in PR 2. R5's QSV flips
-wait for it, under D2 and D16.
+canary does, in the signed daemon, with the bench's per-frame counters in PR 2's window line
+(below). R5's QSV flips wait for it, under D2 and D16.
+
+#### The session's form (PR 2, FR-167 D29)
+
+**Where it runs.** The SYSTEM worker's DXGI-direct arm, for a session whose `zero_copy_shared`
+path is on. `dc_open` reads the path once, at the pump's open, into
+`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:344`), and the worker
+makes the session's home from it (`home_for`,
+`agents/roomlerd/src/system_context/zero_copy_shared.rs:96`). With the path off the worker makes
+no home, and every new call site is behind it. WGC and scrap sessions, and the User worker, are
+unchanged.
+
+**The claim** (`Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:378`;
+`claim`, `:189`). It is read once, at the session's first open, and held for the session's life,
+as R17's is. The capture opens before the codec is known, so a session takes device B only where
+the `gpu-shared` proof covers EVERY proven GPU-input cell of the panel adapter's vendor, and at
+least one: a session whose cell is unproven on B would read every frame back. Only QSV cells are
+asked of the child, so an NVIDIA panel reads `not_proven:<an NVENC cell>` and keeps one device. A
+refusal keeps today's form, and its word is in the claim's info line:
+
+| Refusal | Means |
+|---|---|
+| none: the session is claimed | its frames go out on device B, and never on A's own pool |
+| `zero_copy_off` | GPU frames are off at the open (`gpu_frame::gpu_frames_at_open`) |
+| `cross_adapter` | R17's route across adapters claimed the session first |
+| `no_cell` | the panel's vendor has no proven GPU-input cell |
+| `running` | the child is running: this session's own open started it, so the first session keeps one device |
+| `failed` | the child did not end clean, or never started |
+| `not_proven:<cell>` | the child's answer lacks one of the vendor's cells |
+
+**The exclusion runs both ways (#5010).** Whichever form claims a session first holds it for the
+session's life, and the other refuses it, so the two claims never hold together:
+
+| Claimed first | The other refuses, with its word | Read where |
+|---|---|---|
+| R17's route (`cross_adapter`) | this form: `cross_adapter`, at its first open, held for the session | `Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:378` |
+| this form (`zero_copy_shared`) | R17's route: `zero_copy_shared`, at that open and every later one, whatever class a later open reads, said once in its info line | `agents/roomlerd/src/system_context/cross_adapter.rs:507`, from `holds` (`zero_copy_shared.rs:106`) |
+
+R17's route reads its class again at every open, so before #5010 it could claim a session at a
+later open that this form already held (a class read that erred, an NVIDIA adapter that arrived
+mid-session), and the session's missed frames then crossed to NVENC's device. A held frame's
+branch order is one pure function, `route` (`zero_copy_shared.rs:130`, every row tested): a shared
+claim wins, so a claimed session's misses and falls go to the CPU, never across and never on A's
+pool.
+
+**Each frame of a claimed session** (`Home::hand_over`,
+`agents/roomlerd/src/system_context/zero_copy_shared.rs:461`; `SharedSlots::hand_over`,
+`agents/roomlerd/src/capture/gpu_shared.rs:390`). All on the capture thread: A copies the frame
+(the desktop, or the VideoProcessor's scaled output) into one of two keyed-mutex slots, releases
+it with 1 and flushes; B takes it at once, copies it into a texture of B's own pool, releases it
+with 0 and flushes. What goes out is an ordinary pooled frame on B, so the encoder's GPU input,
+a readback, the pump's keepalive clone and the recorder take it as they take a frame today. The
+arm reads `dxgi-direct-shared` while frames go out on B.
+
+- **B never waits.** On WARP an `AcquireSync` that waits holds the device's multithread lock
+  ([FR-167 D29](fr/FR-167-rc-media-pipeline-finished.md#d29-r5s-hand-off-copies-into-device-bs-own-pool-on-the-capture-thread)),
+  and B is the encoder's device. So B's acquire is bounded at 0 ms (`B_SYNC_MS`), right after A's
+  release and flush on the same thread.
+- **A miss costs its frame.** It counts as `sync_timeouts` (or `abandoned`, `sync_failed`), and
+  that frame goes out on the CPU. Three running, or anything B, its pool or the slots cannot
+  make, turn the session's frames to the CPU for 60 s (`VP_RETRY_AFTER`), then it retries; each
+  such move is a ladder entry (`media_plan::capture_step`). A claimed session never hands out a
+  frame of A's own pool, which the encoder would follow to A with a reopen.
+- **What failed is made again.** A fall drops the slots, and so does A's timeout on a slot (A
+  waited `SESSION_SYNC_MS` for a slot B gives back on the same thread, so the slot is at fault) and
+  an abandoned or retired one: the next frame, or the retry after a fall, makes them again
+  (`slots_made`). B's own timeout keeps them: that is a miss of one frame.
+- **A new A** (a lock edge, the re-climb from GDI) makes the slots again on it. **A new LUID, or a
+  removed B,** rebuilds B make-before-break (`keep_b`,
+  `agents/roomlerd/src/system_context/zero_copy_shared.rs:424`), and the encoder follows it once.
+  The rebuild is a ladder entry, `dxgi-direct-shared` to itself with `device_b:rebuilt`.
+- **GPU frames off at a later open** (`zero_copy`, read at each open, a `reset`'s included) turn a
+  claimed session's frames to the CPU, one move on the ladder (`zero_copy_off`), and never to A's
+  pool; an open with them on again sends them out on B.
+- **The capture waits for real.** A session on GPU frames is held to the poll (`dc_held_back`).
+  With `zero_copy_shared` on and this process's proof answered for every cell it was asked, with
+  at least one, the hold is lifted (`shares`, `agents/roomlerd/src/capture/pace.rs:106`): the
+  wait in `AcquireNextFrame` holds only A's lock. That is a read of the proof, never an ask.
+- **`shares=true` beside a claim refusal is a session on the CPU form.** The pace and the claim
+  read two predicates today. The pace asks whether the process's proof answered every cell it was
+  asked; the claim asks whether the proof covers every proven GPU-input cell of THIS panel's
+  vendor. They disagree in the direction that lifts the hold in two cases: an NVIDIA-driven output
+  on a hybrid laptop after an Intel session answered the proof, and a GPU-input cell adopted after
+  the proof (`caps::arm_retry`'s ladder). Such a session waits in the capture but keeps one
+  device, so every frame is read back on the CPU for its life (a capture that waits hands out no
+  GPU frame of its own device). That costs speed and never stalls the session. One predicate
+  with two readers needs the panel's vendor at the pace, which is read before any capture device
+  exists: #5014.
+
+**The counters.** One INFO line every 30 s while the session is claimed, beside the worker's
+`calls` line (`window_line`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:636`):
+
+| Field | What |
+|---|---|
+| `form` | `shared` while frames go out on B, `cpu` after a fall |
+| `frames`, `cpu_frames` | the window's frames on B, and on the CPU |
+| `handoff_p50_us`, `handoff_p90_us` | the whole hand-off on the capture thread: A's side and B's |
+| `a_us_p50` | A's acquire, copy, release and flush |
+| `b_us_p50`, `b_us_p99`, `b_us_max` | B's acquire, copy, release and flush: a lock tail on B shows here |
+| `sync_timeouts`, `abandoned`, `sync_failed` | the misses, by the keyed mutex's answer |
+| `falls`, `b_rebuilds`, `slots_made` | the falls to the CPU, B rebuilt, the slots made again |
+
+R5's pair reads the session form's frame p50 and p90 against the one-device form on the same
+host. The bar is FR-135 §6.3's +0.3-0.5 ms a frame plus B's copy (`b_us_p50`). Where Intel reads
+worse with the copy, R5 stays on one device there, by cell (D29).
 
 ### The device is online while its first probe runs (#3439)
 
@@ -2171,7 +2279,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10662-10695`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10806-10839`):
 
 | Field | Meaning |
 |---|---|
@@ -2226,7 +2334,7 @@ FFmpeg it links cannot disagree. The macOS builder carries no patch today.
 
 | Switch | Default | What it does | Retires when |
 |---|---|---|---|
-| `encoder_inplace_rate` / `ROOMLERD_ENCODER_INPLACE_RATE` (`encode/mod.rs:365`) | off | ON: QSV applies in place (measured broken on Iris Xe) and NVENC sizes its buffer to the open's window (`inplace_rate_bufsize`, `:378`). OFF is the pre-A1 behaviour, pinned by `encode::tests::inplace_rate_off_writes_the_pre_a1_one_times_window` and `encoder::tests::rate_mode_resolves_per_backend_and_flag` | QSV has an in-place path (patch 0004) or the arm is dropped |
+| `encoder_inplace_rate` / `ROOMLERD_ENCODER_INPLACE_RATE` (`encode/mod.rs:380`) | off | ON: QSV applies in place (measured broken on Iris Xe) and NVENC sizes its buffer to the open's window (`inplace_rate_bufsize`, `:393`). OFF is the pre-A1 behaviour, pinned by `encode::tests::inplace_rate_off_writes_the_pre_a1_one_times_window` and `encoder::tests::rate_mode_resolves_per_backend_and_flag` | QSV has an in-place path (patch 0004) or the arm is dropped |
 | `ROOMLERD_ENCODER_NVENC_ASSUME_IDR` (`:371`) | off | reverts NVENC to the IDR-rationing pump path | a release of constrained NVENC heartbeats with `idr_count` flat across `rate_moves` |
 | `bg_rebuild_constrained` (`:515`) | on | a constrained session's rebuild runs off-thread (#1254), adopted at quiet | never while a rebuild backend exists |
 | `qsv_rate_mode` / `ROOMLERD_QSV_RATE_MODE` (`encode/ffmpeg/encoder.rs:3541`) | `cbr` | `qvbr`: an HEVC or H.264 QSV open leaves constant bitrate for QVBR, its target at 0.9 × the cap, and every rebuild follows ([below](#qsv-off-constant-bitrate-fr-148-p2)). `cbr` is today's open, byte for byte | FR-148 P5 deletes the constant-bitrate path, and the switch with it |
@@ -2248,7 +2356,7 @@ constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every fr
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10129`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10273`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
@@ -2341,7 +2449,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8429-8519`) and captures after it (`:8574`), and its
+(`agents/roomlerd/src/peer.rs:8573-8663`) and captures after it (`:8718`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2401-2406`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
@@ -2499,11 +2607,11 @@ flowchart LR
 - **Software paths target 60, paced to what they sustain** (P2). `SoftwarePace` (`encode/encode_pressure.rs:242`)
   runs FR-1's `FpsPace` over its own encode EWMA. It is its own EWMA so that `ROOMLERD_ENCODE_PRESSURE=0`, the
   hardware path's switch, cannot turn the software pace off as a side effect. The pace is never below 30
-  (`SW_PACE_FLOOR_FPS`, `encode/mod.rs:885`), so a host that cannot sustain 30 runs exactly as it did before.
+  (`SW_PACE_FLOOR_FPS`, `encode/mod.rs:900`), so a host that cannot sustain 30 runs exactly as it did before.
   The RTP pump starts at 60 under the tier (`target_fps_with_tier`, `peer.rs:123`). The auto-fps-cap that drops
   a software encoder to 30 applies only where the tier is off: Windows and macOS by default, where the WGC
   readback it was written for lives.
-  - ⚠️ **On by default on Linux only** (`sw_fps_60_enabled`, `encode/mod.rs:869`). On a host whose clock was
+  - ⚠️ **On by default on Linux only** (`sw_fps_60_enabled`, `encode/mod.rs:884`). On a host whose clock was
     never the limit, 60 frames cost twice the CPU of 30, and an attended desktop pays for it. So on P3's numbers
     the operator kept the tier off on Windows and macOS until a live read
     ([below](#what-the-numbers-recommend)): `ROOMLERD_SW_FPS_60=1` opts in, `=0` gives back 30 everywhere.
@@ -2515,7 +2623,7 @@ flowchart LR
     found it, window for window. The hardware pace keeps margin 0 until it is measured on hardware
     ([#2432](https://github.com/gjovanov/roomler-ai/issues/2432)).
 - **The bitrate base follows the rate the pump runs at**, by √(fps/30) (`bitrate_base_for_fps`,
-  `encode/mod.rs:854`): exactly the old figure at 30, ×1.41 at 60. A linear ×2 bought nothing when it was
+  `encode/mod.rs:869`): exactly the old figure at 30, ×1.41 at 60. A linear ×2 bought nothing when it was
   measured.
 
 ### The clock on macOS and Windows (FR-112 P3)
@@ -2839,7 +2947,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
   `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:932`): it refreshes no reference slot and
   stores no probabilities, and its packet is `EncodedPacket::discardable`
-  (`agents/roomlerd/src/encode/mod.rs:1301`). A forced key frame takes the TL0
+  (`agents/roomlerd/src/encode/mod.rs:1316`). A forced key frame takes the TL0
   slot and restarts the pattern, so no key frame is discardable, and a change of
   the switch lands on a key frame (D5, `libvpx.rs:809`). Error resilience goes
   on with the layering and off with it (`set_error_resilient`, `libvpx.rs:424`),

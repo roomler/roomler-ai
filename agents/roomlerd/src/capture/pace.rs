@@ -82,8 +82,55 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
     // R12 (FR-167 #4996): on the `high_refresh` path a Mac's capture waits on its
     // stream's delivery, the event wake the hold below waits for.
     let macos = cfg!(target_os = "macos") && !mac_wakes_on_delivery(paths);
-    let held = dc_held_back(macos, gpu_frames && !lands(paths));
+    // FR-167 R5 PR 2: the proof is read only for a session on GPU frames whose
+    // `zero_copy_shared` is on ([`shares`]).
+    let held = dc_held_back(macos, gpu_frames && !lands(paths) && !shares(paths));
     dc_capture_wait_on(paths, held)
+}
+
+/// FR-167 R5 PR 2 — whether this session's GPU frames go out on device B of
+/// the two-device form (`system_context::zero_copy_shared`): its
+/// `zero_copy_shared` path is on, and this process's `gpu-shared` proof
+/// answered every cell it was asked, with at least one. Such a session is not
+/// held back for `gpu_frames` ([`dc_held_back`]), so its pump waits in the
+/// capture: the wait holds device A's lock, and the encoder reads its frames
+/// on B.
+///
+/// A read, never an ask: the proof is asked only by a session's open in the
+/// SYSTEM worker's DXGI arm, so a User worker, whose capture is WGC or scrap,
+/// reads `not_asked` and keeps the hold, and so does a first session, whose
+/// open starts the child. A wrong answer costs speed (a held session that
+/// could have waited, or a waiting one on CPU frames because its capture
+/// refused the claim), never a stall: the capture-hold rule is unchanged for
+/// every frame on A.
+fn shares(paths: &crate::media_paths::MediaPaths) -> bool {
+    shares_with(paths, crate::encode::caps::shared::current)
+}
+
+fn shares_with(
+    paths: &crate::media_paths::MediaPaths,
+    proof: impl FnOnce() -> crate::encode::caps::shared::Proof,
+) -> bool {
+    if !paths.is_new(crate::media_paths::MediaPath::ZeroCopyShared) {
+        return false;
+    }
+    let proof = proof();
+    let shares = proof_lifts_the_hold(&proof);
+    tracing::info!(
+        shares,
+        proof = %proof,
+        "FR-167 R5: zero_copy_shared is on for this session: its capture hold reads the gpu-shared proof"
+    );
+    shares
+}
+
+/// An answer that proved every cell it was asked, and at least one.
+fn proof_lifts_the_hold(proof: &crate::encode::caps::shared::Proof) -> bool {
+    matches!(
+        proof,
+        crate::encode::caps::shared::Proof::Answered(answer)
+            if !answer.proven.is_empty() && answer.refused.is_empty() && answer.setup.is_none()
+    )
 }
 
 /// FR-135 R17 PR 3 — whether this session's GPU frames land on another
@@ -263,6 +310,12 @@ pub struct Open {
     /// where `gpu-cross` proved the route (`system_context::cross_adapter`).
     /// Off, its worker makes nothing of it. Every other capture ignores it.
     pub cross_adapter: bool,
+    /// FR-167 R5 PR 2's `zero_copy_shared` on for this session: a
+    /// SYSTEM-context capture hands its GPU frames out on device B, made by
+    /// its adapter's LUID, where the `gpu-shared` child proved the form
+    /// (`system_context::zero_copy_shared`). Off, its worker makes nothing of
+    /// it. Every other capture ignores it.
+    pub zero_copy_shared: bool,
     /// FR-135 R12 (FR-167 #4996): `high_refresh` on for a paced open, so the
     /// capture stage's cadence is this capture's one gate
     /// ([`super::gate::Pacer::Stage`]): WGC, scrap and the SYSTEM-context GDI
@@ -301,6 +354,7 @@ pub fn dc_open(
         paced,
         copy_readback: paths.is_new(crate::media_paths::MediaPath::CopyReadback),
         cross_adapter: paths.is_new(crate::media_paths::MediaPath::CrossAdapter),
+        zero_copy_shared: paths.is_new(crate::media_paths::MediaPath::ZeroCopyShared),
         high_refresh: paced && paths.is_new(crate::media_paths::MediaPath::HighRefresh),
         session: Some(session),
     }
@@ -338,9 +392,10 @@ fn mac_wakes_on_delivery(paths: &crate::media_paths::MediaPaths) -> bool {
 /// - `gpu_frames`: its capture delivers frames on the GPU. A capture that waits
 ///   keeps its frames off the GPU, because the wait holds the device's lock and
 ///   the encoder reads a GPU frame on that device (`dxgi_direct.rs`), so
-///   waiting would turn zero-copy off behind the session's back. It waits once
-///   the capture has a device of its own (R5). R17 PR 3: a session whose frames
-///   land on another adapter's device is not this ([`lands`]).
+///   waiting would turn zero-copy off behind the session's back. R17 PR 3: a
+///   session whose frames land on another adapter's device is not this
+///   ([`lands`]), and FR-167 R5 PR 2: nor is one whose frames go out on device
+///   B ([`shares`]).
 fn dc_held_back(macos: bool, gpu_frames: bool) -> Option<&'static str> {
     if macos {
         Some("macos")
@@ -693,6 +748,7 @@ mod tests {
                     paced,
                     copy_readback: false,
                     cross_adapter: false,
+                    zero_copy_shared: false,
                     high_refresh: false,
                     session: None
                 }
@@ -706,6 +762,7 @@ mod tests {
                 paced: true,
                 copy_readback: true,
                 cross_adapter: false,
+                zero_copy_shared: false,
                 high_refresh: false,
                 session: Some(session)
             }
@@ -850,6 +907,79 @@ mod tests {
         assert_eq!(walks.get(), 0, "nor does a worker whose role does not read");
         assert_eq!(walk_in(Ok(true), in_class), Ok(true));
         assert_eq!(walks.get(), 1, "the SYSTEM worker walks them");
+    }
+
+    /// FR-167 R5 PR 2 (the hub's conditions 5 and 6, D6): `zero_copy_shared`
+    /// reaches a capture only through a DataChannel pump's open, from the
+    /// session's own path; off by default, and `rc_media_legacy` beats a
+    /// canary. A `bool` open leaves it off, so such a worker makes nothing of
+    /// it.
+    #[test]
+    fn only_a_dc_pump_s_open_carries_the_shared_form() {
+        for paced in [false, true] {
+            assert!(!Open::from(paced).zero_copy_shared);
+        }
+        assert!(!Open::default().zero_copy_shared);
+        let session = bson::oid::ObjectId::new();
+        let on = dc_open(
+            true,
+            &paths(None, Some("capture_wait,zero_copy_shared")),
+            session,
+        );
+        assert!(on.zero_copy_shared && !on.cross_adapter && !on.copy_readback);
+        for (legacy, canary) in [
+            (None, None),
+            (
+                Some("zero_copy_shared"),
+                Some("capture_wait,zero_copy_shared"),
+            ),
+            (None, Some("cross_adapter")),
+        ] {
+            let open = dc_open(true, &paths(legacy, canary), session);
+            assert!(!open.zero_copy_shared, "{legacy:?} {canary:?}");
+        }
+    }
+
+    /// FR-167 R5 PR 2: with `zero_copy_shared` off, the proof is never read;
+    /// on, only an answer that proved every cell it was asked, and one at
+    /// least, lifts the `gpu_frames` hold. Every other proof keeps it.
+    #[test]
+    fn the_gpu_shared_proof_is_read_only_with_its_path_on() {
+        use crate::encode::caps::shared::Proof;
+        let proven = || {
+            let mut proof = Proof::Answered(Default::default());
+            if let Proof::Answered(answer) = &mut proof {
+                answer.proven.push("h264_qsv".into());
+            }
+            proof
+        };
+        assert!(!shares_with(&paths(None, None), || unreachable!(
+            "not read"
+        )));
+        assert!(!shares_with(
+            &paths(Some("zero_copy_shared"), Some("zero_copy_shared")),
+            || unreachable!("not read")
+        ));
+        let on = paths(None, Some("zero_copy_shared"));
+        assert!(shares_with(&on, proven));
+        assert!(
+            !shares_with(&on, || Proof::NotAsked),
+            "a User worker's read"
+        );
+        assert!(!shares_with(&on, || Proof::Running), "the first session's");
+        assert!(!shares_with(&on, || Proof::Failed("fault".into())));
+        let refused = || {
+            let mut proof = proven();
+            if let Proof::Answered(answer) = &mut proof {
+                answer.refused.insert("hevc_qsv".into(), "open".into());
+            }
+            proof
+        };
+        assert!(!shares_with(&on, refused), "a cell the child refused");
+        assert!(
+            !shares_with(&on, || Proof::Answered(Default::default())),
+            "no cell proven"
+        );
     }
 
     /// FR-135 R17 PR 3: with `cross_adapter` off, the class is never read: a
