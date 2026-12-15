@@ -487,9 +487,12 @@ impl ShellHooks for Vp9Hooks {
         // `encode_stage = true`, so a pair reads both arms alike and takes the
         // arm from this field (`scripts/rc-pair.cjs`); the keepalive frames
         // are the window's, as on part 1's line.
+        // The governor's fields are the old line's too, as on part 1's; the
+        // age split takes no send wait there, so it takes none here.
         self.frames_captured += w.frames_captured;
         self.frames_empty += w.frames_empty;
         let frames_encoded = st.frames_encoded;
+        let avg_scale_ms = (w.phases.scale_us / w.scale_ops.max(1)) as f64 / 1000.0;
         let now = Instant::now();
         let g = &mut st.controller.governor;
         info!(
@@ -515,6 +518,7 @@ impl ShellHooks for Vp9Hooks {
             adopted,
             dims_swaps = w.dims_swaps,
             settle_kf_suppressed = self.settle_kf_suppressed,
+            avg_scale_ms,
             avg_encode_ms,
             send_wait_avg_ms,
             send_wait_max_ms,
@@ -525,11 +529,26 @@ impl ShellHooks for Vp9Hooks {
             max_qp = ?max_qp,
             viewer_age_ms = ?g.viewer_age().map(|(a, _)| a),
             viewer_age_floor_ms = ?g.viewer_age().map(|(_, f)| f),
+            viewer_age_implausible = g.viewer_age_implausible(),
+            age_split = ?g.viewer_age_split(None),
             pipe_state = ?g.pipe_state().map(|s| s.as_str()),
+            pipe_states = ?g.pipe_state_counts(),
+            evidence_rejected = ?g.evidence_rejected(),
+            pipe_belief = ?g.belief_bps(now),
+            pipe_belief_n = ?g.belief_counts(),
+            pipe_gap_stalls = g.pipe_gap_stalls(),
             pipe_measured = ?g.measured_bps(now, constrained),
+            readings_refuted = g.readings_refuted(),
+            link_unoffered = g.link_unoffered(),
             slow_link_floor_bps = ?g.relieved_floor_bps(),
             prior_bps = ?g.prior_bps(),
             link_stats = ?g.link_stats(),
+            shadow_target_bps = ?g.shadow_target_bps(),
+            shadow_state = g.shadow_state(),
+            shadow_measured_bps = ?g.shadow_measured_bps(),
+            shadow_disagree_pct = ?g.shadow_disagree_pct(),
+            shadow_pauses = g.shadow_pauses(),
+            shadow_reason = g.shadow_reason(),
             stalled_passes = w.stalled_passes,
             iter_ms_max = w.iter_us_max as f64 / 1000.0,
             open_ms_max = w.open_us_max as f64 / 1000.0,
@@ -888,8 +907,15 @@ mod tests {
             session_id,
         );
         let opened: Box<dyn ScreenCapture> = Box::new(crate::capture::NoopCapture::new());
-        let (_back, stage) =
-            capture_stage(opened, false, 30, session_id, &control_dc, &pipeline, &paths);
+        let (_back, stage) = capture_stage(
+            opened,
+            false,
+            30,
+            session_id,
+            &control_dc,
+            &pipeline,
+            &paths,
+        );
         assert!(stage.is_none(), "no capture stage: the pump keeps its loop");
 
         let plan = crate::media_plan::m6_probe::take(session_id).expect("a plan");

@@ -945,7 +945,7 @@ flowchart LR
 | The first frame's plan | read inline by the loop's first pass | `ShellState::prime` publishes the controller's first plan before the stage's thread starts, so no pass reads `Plan::placeholder`; the followers' fan-out task (`FanOutTask`) is aborted when the session ends |
 | An odd side | the frame dropped | the encoder opens at the even crop and codes the frame at it (`Vp9Encoder::bgra_to_yuv` takes a frame one pixel over) |
 | The scene change, the motion boost (rc.39/43/45) | INFO lines from the loop | inside `VpxBackend::encode`; counted in `VpxTelemetry` and written by the heartbeat (D28) |
-| The heartbeat | every 30 access units (≈1 s): `VP9-444 DC pump heartbeat (≈1s window)`, its frame counters the session's totals | the stage's 2 s window under the old line's name, `VP9-444 DC pump heartbeat (encode stage, 2s window)`: the same counters as totals, the window's `frames_keepalive`, and part 1's `encode_stage = true`, so a pair reads both arms alike and takes the arm from that field (`scripts/rc-pair.cjs`) |
+| The heartbeat | every 30 access units (≈1 s): `VP9-444 DC pump heartbeat (≈1s window)`, its frame counters the session's totals | the stage's 2 s window under the old line's name, `VP9-444 DC pump heartbeat (encode stage, 2s window)`: every field of the old line (the counters as totals, the governor's, the shadow's), the window's `frames_keepalive`, the stage's own, and part 1's `encode_stage = true`, so a pair reads both arms alike and takes the arm from that field (`scripts/rc-pair.cjs`) |
 | FR-112 P1's clock | asked by FR-70 M1's encoder thread | the stage's, as for every codec (part 1): its thread asks before any open (`EncodeStage::spawn`), by `VpxBackend`'s `HARDWARE`, which is `false`. libvpx's opener asks none of its own, so the ask is one |
 
 What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
@@ -1136,6 +1136,6 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `current`, `Proof`, `admits`, `SettleOnUnwind`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |
 | `agents/roomlerd/src/encode/stage_vp9.rs` | R8 part 2's libvpx on the stage: `VpxBackend`, `VpxOpener`, `VpxSession`, `VpxTelemetry` |
-| `agents/roomlerd/src/peer/vp9_stage.rs` | R8 part 2's VP9 session: `capture_stage`, `refusal`, `run`, `Vp9Hooks`, `LockOverlay` |
+| `agents/roomlerd/src/peer/vp9_stage.rs` | R8 part 2's VP9 session: `capture_stage`, `refusal`, `refused`, `run`, `Vp9Hooks`, `LockOverlay` |
 | `agents/roomlerd/src/session_idle.rs` | FR-101's screen leg in two halves, for the stage's pass, which takes no lock (R8 part 1, every codec): `sample`, `note_sample`, `armed`, `Sample` |
 | `agents/roomlerd/src/encode/controller.rs` | R8 part 2's law: `RateLaw`, `vp9_ceiling_at`, `law_paced_fps`, `unbounded_plan`, `OpenerGrace`, `spent` |

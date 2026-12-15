@@ -727,7 +727,10 @@ pub(crate) fn note_candidate_failed(name: &str, error: &dyn std::fmt::Display) {
 /// see the arm the session runs. Called from the point that decides it
 /// (`peer::encode_stage::refused`; VP9-444's `peer::vp9_stage::refused`,
 /// #5004), beside its line. An RTP session says it in [`on_rtp_track`].
-#[cfg_attr(not(any(feature = "ffmpeg-encoder", feature = "vp9-444")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "ffmpeg-encoder", feature = "vp9-444")),
+    allow(dead_code)
+)]
 pub(crate) fn path_refused(session_id: ObjectId, path: crate::media_paths::MediaPath, why: &str) {
     with(session_id, |p, _| p.refuse_path(path.wire(), why));
 }
