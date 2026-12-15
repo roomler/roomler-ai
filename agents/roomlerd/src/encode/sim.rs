@@ -3365,6 +3365,7 @@ mod tests {
             slow_link_cap: None,
             refined: false,
             refined_cap: None,
+            soft_cap: None,
         };
 
         let (mut total_skips, mut total_moves) = (0u32, 0u32);

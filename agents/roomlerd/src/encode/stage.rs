@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
 //! FR-135 R8 — the encode stage: one session's encoder on an OS thread of its
 //! own, which reads the controller's [`Plan`] at each frame boundary and
 //! decides nothing with it (FR-135 §6, rules 1 and 3).

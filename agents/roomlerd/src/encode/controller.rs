@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
 //! FR-135 R8 — the session controller: the old pump's decisions, moved off the
 //! frame path onto the runtime, deciding from the encode stage's events
 //! (`encode::stage`) and publishing the plan the stage reads (FR-70's M3b,
@@ -1129,6 +1131,7 @@ mod tests {
             slow_link_cap: None,
             refined: false,
             refined_cap: None,
+            soft_cap: None,
         }
     }
 

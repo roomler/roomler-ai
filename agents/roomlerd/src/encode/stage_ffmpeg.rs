@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
 //! FR-135 R8 — the FFmpeg encoder on the encode stage (#5003 §2, A5): the
 //! backend seam over FR-70 M1's [`EncoderOps`], which the FFmpeg encoder
 //! already implements whole, and the session's opener.
