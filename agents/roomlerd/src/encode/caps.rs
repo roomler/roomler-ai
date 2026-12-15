@@ -538,7 +538,7 @@ mod child {
     }
 
     fn names_from_env(var: &str) -> Vec<String> {
-        std::env::var(var)
+        input(var)
             .map(|v| {
                 v.split(',')
                     .map(str::trim)
@@ -547,6 +547,13 @@ mod child {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// What a probe child's parent handed it in `var` ([`child_command`]'s
+    /// `extra`): the `444` and `gpu` phases' cell lists, and the `gpu-cross`
+    /// and `gpu-shared` children's inputs, each read here.
+    pub(super) fn input(var: &str) -> Option<String> {
+        std::env::var(var).ok()
     }
 
     /// What one child run came back with. `stdout` is everything it printed

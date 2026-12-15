@@ -371,7 +371,7 @@ impl Steps {
 /// The child: its steps, said as it goes, then its answer. `caps-probe` exits
 /// 0 after.
 pub(super) fn child_main() {
-    let Input { cells, fault } = Input::parse(std::env::var(INPUT_ENV).ok().as_deref());
+    let Input { cells, fault } = Input::parse(child::input(INPUT_ENV).as_deref());
     let steps = Steps {
         fault: fault.filter(|step| !step.is_empty()),
     };

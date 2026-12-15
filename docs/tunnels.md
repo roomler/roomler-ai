@@ -2777,7 +2777,7 @@ it dialed closes.
   or one already ended, changes nothing (a DEBUG line); one that ends a flow writes an
   INFO line, `rc:tunnel flow ended at the server's word` (`signaling.rs:8339`).
 - **The verb.** Every build advertises `tunnel-flow-end`
-  (`agents/roomlerd/src/encode/caps.rs:5062`), and `ROOMLERD_ACCESS_ENDS=0` withdraws it
+  (`agents/roomlerd/src/encode/caps.rs:5069`), and `ROOMLERD_ACCESS_ENDS=0` withdraws it
   at each announcement (`apply_flow_end_word`, `agents/roomlerd/src/signaling.rs:8946`),
   read as it is for `ssh-revoke`
   ([roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).
