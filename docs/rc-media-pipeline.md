@@ -644,8 +644,9 @@ sequenceDiagram
   new A makes the slots again, and so do a fall and A's timeout on a slot; a new LUID, or a
   removed B, rebuilds B make before break (a ladder entry, `device_b:rebuilt`), and the encoder
   follows it once.
-- **The capture waits for real.** With the proof answered, the session is not held to the poll
-  for GPU frames (`shares`, `capture/pace.rs`).
+- **The capture waits for real, where the claim takes B.** The session is not held to the poll
+  for GPU frames only where its claim will take device B (`shares`, `capture/pace.rs`): the hold
+  and the claim read one predicate, `covers` (`encode/caps/shared.rs`, FR-167 D31, #5014).
 - **The child proves what runs.** Its `handoff:<cell>` step hands each frame over through the same
   `SharedSlots::hand_over` (`capture/gpu_shared.rs`), so the proof's key
   covers the B-side copy.
@@ -670,12 +671,16 @@ encode p90 within ±0.5 ms and no reopen. The session form's frame p50 and p90 a
 device on the same host, with the bar of §6.3's +0.3-0.5 ms plus B's copy (`b_us_p50`). Where
 Intel reads worse with the copy, R5 stays on one device there, by cell.
 
-The pair's run sheet reads the pace's `shares=` beside the claim's info line. **`shares=true`
-beside a claim refusal is a session on the CPU form**: its capture waits and keeps one device, so
-every frame is read back. It is neither side of the pair. The pace asks whether the process's
-proof answered every cell it was asked, and the claim asks about this panel's vendor's cells,
-so the two can disagree (an NVIDIA output on a hybrid laptop after an Intel session, a cell
-adopted after the proof). One predicate for both is #5014.
+The pair's run sheet reads the pace's `shares=` and `why=` beside the claim's info line. They
+read one predicate (FR-167 D31, #5014): the hold reads the proof, then walks to the adapter that
+owns the primary output, the one the capture's device A is made on, and asks what the claim
+asks of that vendor's cells. So `shares=true` comes with a claimed session, and `shares=false`
+with a claim refusal or with no claim read at all (`why=not_asked` before the first session's
+ask). **`shares=true` beside a claim refusal** is now a panel that moved between the pump's open
+and the capture's first open: that session waits and keeps one device, so every frame is read
+back, and it is neither side of the pair. Before #5014 the hold read only whether the proof
+answered every cell it was asked, and a build without it can show that pairing on an NVIDIA
+output after an Intel session, or for a cell adopted after the proof.
 
 > ⚠️ **S13 is not measured on Intel.** Smart App Control on the Intel iGPU host refuses any
 > unsigned program, read again on 2026-12-15 (FR-135 §13), so no bench runs there. R5's canary on
@@ -983,7 +988,7 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
 | `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
 | `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow` |
-| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard`; R5's lifted hold: `shares` |
+| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard`; R5's lifted hold: `shares`, read by D31's one predicate: `shares_with`, `panel_cells` |
 | `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |
@@ -1005,6 +1010,6 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/peer/encode_stage_ffmpeg.rs` | FFmpeg's hooks into the shell: `FfmpegHooks`, `Counts` |
 | `agents/roomlerd/src/media_share.rs` | the followers as the stage reaches them (I6): `FanOutSink`, `desync_followers` |
 | `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `hand_over`, `HandOff`, `B_SYNC_MS`, `SESSION_SYNC_MS`, `MAX_SYNC_MS`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
-| `agents/roomlerd/src/system_context/zero_copy_shared.rs` | R5's session: `home_for`, `claim`, `Home`, `Health`, `MISSES_TO_FALL`, `window_line` |
-| `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `current`, `Proof`, `admits`, `SettleOnUnwind`, `smoke` |
+| `agents/roomlerd/src/system_context/zero_copy_shared.rs` | R5's session: `home_for`, `claim`, `panel_cells_now`, `Home`, `Health`, `MISSES_TO_FALL`, `window_line` |
+| `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `current`, `Proof`, `admits`, `covers` (D31's one predicate), `proves_none`, `SettleOnUnwind`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |

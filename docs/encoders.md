@@ -824,26 +824,26 @@ and `rc_media_legacy=zero_copy_shared` beats a canary. Its first flip's shape is
 and not in the probe: D23 keeps a media path's one read site at a session's open, so a push may
 turn the path on, and a fault comes after the device has connected and can take its next push.
 So the first session whose paths say `zero_copy_shared` asks (`ensure`,
-`agents/roomlerd/src/encode/caps/shared.rs:209`), at its capture's open, with the QSV cells among
+`agents/roomlerd/src/encode/caps/shared.rs:259`), at its capture's open, with the QSV cells among
 the panel vendor's cells whose GPU-input form the `gpu` phase proved. Then:
 
 - **once per process.** The first ask with a cell starts the child; every later ask reads the
-  proof as it stands and starts nothing (`ensure_with`, `agents/roomlerd/src/encode/caps/shared.rs:233`). The proof lives in the process
-  (`PROOF`, `agents/roomlerd/src/encode/caps/shared.rs:165`): no file, no key, no cache. A verdict file that outlives the process is left
+  proof as it stands and starts nothing (`ensure_with`, `agents/roomlerd/src/encode/caps/shared.rs:283`). The proof lives in the process
+  (`PROOF`, `agents/roomlerd/src/encode/caps/shared.rs:215`): no file, no key, no cache. A verdict file that outlives the process is left
   for later;
 - **on a thread of its own** (`gpu-shared-proof`), never the runtime's blocking pool, whose
   shutdown waits on its tasks. The session that asked never waits on it, and stays on one device;
   the sessions after the answer take device B for the cells it proved;
 - **as every probe child runs**: the same signed binary in child mode (`caps-probe` with
   `ROOMLERD_CAPS_PHASE=gpu-shared`), a first probe's bounds (60 s, then 10 s to die), the job
-  tie, and the same spawn and wait (`run`, `agents/roomlerd/src/encode/caps/shared.rs:283`; `child_command`,
+  tie, and the same spawn and wait (`run`, `agents/roomlerd/src/encode/caps/shared.rs:333`; `child_command`,
   `agents/roomlerd/src/encode/caps.rs:1514`). Not while a probe child is stuck in a driver
   (`stuck_children`), and it takes nothing from Media Foundation at a hang, since no first probe
-  waits on it (`try_for`, `agents/roomlerd/src/encode/caps/shared.rs:317`);
+  waits on it (`try_for`, `agents/roomlerd/src/encode/caps/shared.rs:367`);
 - **final for the process.** A crash, a kill or a timeout fails the proof; it is logged once,
-  plainly (`settle`, `agents/roomlerd/src/encode/caps/shared.rs:266`), and never retried, nor the child started again, until the next
+  plainly (`settle`, `agents/roomlerd/src/encode/caps/shared.rs:316`), and never retried, nor the child started again, until the next
   start. A panic on the proof's thread settles it `failed` too, never `running` for good
-  (`SettleOnUnwind`, `agents/roomlerd/src/encode/caps/shared.rs:216`): the release build unwinds.
+  (`SettleOnUnwind`, `agents/roomlerd/src/encode/caps/shared.rs:266`): the release build unwinds.
 
 ```mermaid
 sequenceDiagram
@@ -863,7 +863,7 @@ sequenceDiagram
     P-->>E: a proven cell opens on B, any other takes CPU frames (unproven)
 ```
 
-**The child's steps** (`prove`, `agents/roomlerd/src/encode/caps/shared.rs:461`). Each is
+**The child's steps** (`prove`, `agents/roomlerd/src/encode/caps/shared.rs:511`). Each is
 announced as `ROOMLER_CAPS_PROGRESS:gpu-shared:<step>` before it runs, and ended with
 `ROOMLER_CAPS_PROGRESS:-`, so a death names it.
 
@@ -873,7 +873,7 @@ announced as `ROOMLER_CAPS_PROGRESS:gpu-shared:<step>` before it runs, and ended
 | `devices` | device A on the adapter that owns the primary output, the device the `gpu` phase proves QSV's GPU input on (`primary_output_device`, `agents/roomlerd/src/system_context/dxgi_direct.rs:1760`); device B on A's adapter, found by its LUID (`EnumAdapterByLuid`) and made as the DXGI arm makes its own (`device_on_luid`, `agents/roomlerd/src/capture/gpu_shared.rs:212`) | `setup: devices: …`; no cell tried |
 | `slots` | three 480×270 BGRA textures made on A with `SHARED_KEYEDMUTEX \| SHARED_NTHANDLE`, each opened on B through its NT handle now, never at a first frame, as S13 found; both devices' multithread protection on; B marked (`SharedSlots::new`, `agents/roomlerd/src/capture/gpu_shared.rs:292`) | `setup: slots: …`; no cell tried |
 | `open:<cell>` | the cell opened on B with B as its GPU-input device (`gpu_hint::opening_on`), and it must take GPU frames | that cell refused: `open: it opened on CPU frames (<reason>)`, or the open's error |
-| `handoff:<cell>` | four frames, each in the session's own form (`SharedSlots::hand_over`, `agents/roomlerd/src/capture/gpu_shared.rs:390`, FR-167 D29): written on A into the next slot (A acquires with the slot's key, waiting at most 20 ms, releases with 1 and flushes), taken by B at once (0 ms), copied into a texture of a pool on B, released with 0, and encoded from there as a pooled frame on B. The fourth frame writes the first slot again, with key 0. The frames must encode to bytes (`hand_over`, `agents/roomlerd/src/encode/caps/shared.rs:578`). So the proof covers the B-side copy a session's frame takes | that cell refused: `handoff: slot <n>: on A: A's AcquireSync(<key>) on slot <n>: …`, `handoff: slot <n>: B's AcquireSync(1): timeout` (or `abandoned`, `hr=0x…`), `handoff: slot <n>: B's pool: …`, `handoff: 4 frames across the hand-off encoded to nothing` |
+| `handoff:<cell>` | four frames, each in the session's own form (`SharedSlots::hand_over`, `agents/roomlerd/src/capture/gpu_shared.rs:390`, FR-167 D29): written on A into the next slot (A acquires with the slot's key, waiting at most 20 ms, releases with 1 and flushes), taken by B at once (0 ms), copied into a texture of a pool on B, released with 0, and encoded from there as a pooled frame on B. The fourth frame writes the first slot again, with key 0. The frames must encode to bytes (`hand_over`, `agents/roomlerd/src/encode/caps/shared.rs:628`). So the proof covers the B-side copy a session's frame takes | that cell refused: `handoff: slot <n>: on A: A's AcquireSync(<key>) on slot <n>: …`, `handoff: slot <n>: B's AcquireSync(1): timeout` (or `abandoned`, `hr=0x…`), `handoff: slot <n>: B's pool: …`, `handoff: 4 frames across the hand-off encoded to nothing` |
 | `teardown` | the slots and both devices dropped, as a session's end will drop them | every cell: a death here comes before the answer is printed (below) |
 
 The child's acquires wait as a session's do: A at most 20 ms (`SESSION_SYNC_MS`), B not at all
@@ -884,7 +884,7 @@ clamped to 1 s (`MAX_SYNC_MS`), an `INFINITE` one included. `AcquireSync`'s answ
 mutex. An abandoned slot is retired, since its contents and its mutex are undefined.
 
 **An answer counts only from a child that ended clean** (`proof_of`,
-`agents/roomlerd/src/encode/caps/shared.rs:328`). In the probe's phases a report the child
+`agents/roomlerd/src/encode/caps/shared.rs:378`). In the probe's phases a report the child
 printed stands however it ended afterwards. Here the answer is printed after the teardown, and
 a death after it (a driver's unload at exit) fails the proof too: the daemon tears the same down
 at every session's end.
@@ -923,7 +923,7 @@ own, set when the slots are made (`mark_shared`, `agents/roomlerd/src/capture/gp
 the `gpu` phase's proof and R17's landing: proving the form is its job (`in_probe_child`).
 
 **The planted fault and the diagnostic.** `roomlerd gpu-shared-smoke` runs the parent's real
-path by hand (`smoke`, `agents/roomlerd/src/encode/caps/shared.rs:665`): the same spawn, bounds,
+path by hand (`smoke`, `agents/roomlerd/src/encode/caps/shared.rs:715`): the same spawn, bounds,
 job tie and reading of its end as a session's ask, outside the process's proof. It prints how the
 child ended, its lines, and the proof it leaves (`proof: proven: h264_qsv; hevc_qsv: open: …`),
 and keeps nothing.
@@ -931,7 +931,7 @@ and keeps nothing.
 | Flag | Default | What |
 |---|---|---|
 | `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2192-2194`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
-| `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:699`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1532`), so a service whose environment carries one plants nothing |
+| `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:749`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1532`), so a service whose environment carries one plants nothing |
 
 **S13 on Intel.** FR-135 §8.2's S13 asks whether two devices cost at most 1 ms p50 a frame on an
 Intel iGPU, with encode p90 within ±0.5 ms of one device. No bench answers it: Smart App Control
@@ -943,18 +943,20 @@ canary does, in the signed daemon, with the bench's per-frame counters in PR 2's
 
 **Where it runs.** The SYSTEM worker's DXGI-direct arm, for a session whose `zero_copy_shared`
 path is on. `dc_open` reads the path once, at the pump's open, into
-`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:344`), and the worker
+`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:382`), and the worker
 makes the session's home from it (`home_for`,
-`agents/roomlerd/src/system_context/zero_copy_shared.rs:96`). With the path off the worker makes
+`agents/roomlerd/src/system_context/zero_copy_shared.rs:103`). With the path off the worker makes
 no home, and every new call site is behind it. WGC and scrap sessions, and the User worker, are
 unchanged.
 
-**The claim** (`Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:378`;
-`claim`, `:189`). It is read once, at the session's first open, and held for the session's life,
+**The claim** (`Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:415`;
+`claim`, `:236`). It is read once, at the session's first open, and held for the session's life,
 as R17's is. The capture opens before the codec is known, so a session takes device B only where
 the `gpu-shared` proof covers EVERY proven GPU-input cell of the panel adapter's vendor, and at
 least one: a session whose cell is unproven on B would read every frame back. Only QSV cells are
-asked of the child, so an NVIDIA panel reads `not_proven:<an NVENC cell>` and keeps one device. A
+asked of the child, so an NVIDIA panel reads `not_proven:<an NVENC cell>` and keeps one device.
+That rule is one predicate, `covers` (`agents/roomlerd/src/encode/caps/shared.rs:174`), which the
+capture hold reads too (below, [FR-167 D31](fr/FR-167-rc-media-pipeline-finished.md#d31-the-capture-hold-and-the-claim-read-one-predicate)). A
 refusal keeps today's form, and its word is in the claim's info line:
 
 | Refusal | Means |
@@ -972,18 +974,18 @@ session's life, and the other refuses it, so the two claims never hold together:
 
 | Claimed first | The other refuses, with its word | Read where |
 |---|---|---|
-| R17's route (`cross_adapter`) | this form: `cross_adapter`, at its first open, held for the session | `Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:378` |
-| this form (`zero_copy_shared`) | R17's route: `zero_copy_shared`, at that open and every later one, whatever class a later open reads, said once in its info line | `agents/roomlerd/src/system_context/cross_adapter.rs:507`, from `holds` (`zero_copy_shared.rs:106`) |
+| R17's route (`cross_adapter`) | this form: `cross_adapter`, at its first open, held for the session | `Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:415` |
+| this form (`zero_copy_shared`) | R17's route: `zero_copy_shared`, at that open and every later one, whatever class a later open reads, said once in its info line | `agents/roomlerd/src/system_context/cross_adapter.rs:507`, from `holds` (`zero_copy_shared.rs:113`) |
 
 R17's route reads its class again at every open, so before #5010 it could claim a session at a
 later open that this form already held (a class read that erred, an NVIDIA adapter that arrived
 mid-session), and the session's missed frames then crossed to NVENC's device. A held frame's
-branch order is one pure function, `route` (`zero_copy_shared.rs:130`, every row tested): a shared
+branch order is one pure function, `route` (`zero_copy_shared.rs:137`, every row tested): a shared
 claim wins, so a claimed session's misses and falls go to the CPU, never across and never on A's
 pool.
 
 **Each frame of a claimed session** (`Home::hand_over`,
-`agents/roomlerd/src/system_context/zero_copy_shared.rs:461`; `SharedSlots::hand_over`,
+`agents/roomlerd/src/system_context/zero_copy_shared.rs:498`; `SharedSlots::hand_over`,
 `agents/roomlerd/src/capture/gpu_shared.rs:390`). All on the capture thread: A copies the frame
 (the desktop, or the VideoProcessor's scaled output) into one of two keyed-mutex slots, releases
 it with 1 and flushes; B takes it at once, copies it into a texture of B's own pool, releases it
@@ -1006,28 +1008,42 @@ arm reads `dxgi-direct-shared` while frames go out on B.
   (`slots_made`). B's own timeout keeps them: that is a miss of one frame.
 - **A new A** (a lock edge, the re-climb from GDI) makes the slots again on it. **A new LUID, or a
   removed B,** rebuilds B make-before-break (`keep_b`,
-  `agents/roomlerd/src/system_context/zero_copy_shared.rs:424`), and the encoder follows it once.
+  `agents/roomlerd/src/system_context/zero_copy_shared.rs:461`), and the encoder follows it once.
   The rebuild is a ladder entry, `dxgi-direct-shared` to itself with `device_b:rebuilt`.
 - **GPU frames off at a later open** (`zero_copy`, read at each open, a `reset`'s included) turn a
   claimed session's frames to the CPU, one move on the ladder (`zero_copy_off`), and never to A's
   pool; an open with them on again sends them out on B.
-- **The capture waits for real.** A session on GPU frames is held to the poll (`dc_held_back`).
-  With `zero_copy_shared` on and this process's proof answered for every cell it was asked, with
-  at least one, the hold is lifted (`shares`, `agents/roomlerd/src/capture/pace.rs:106`): the
-  wait in `AcquireNextFrame` holds only A's lock. That is a read of the proof, never an ask.
-- **`shares=true` beside a claim refusal is a session on the CPU form.** The pace and the claim
-  read two predicates today. The pace asks whether the process's proof answered every cell it was
-  asked; the claim asks whether the proof covers every proven GPU-input cell of THIS panel's
-  vendor. They disagree in the direction that lifts the hold in two cases: an NVIDIA-driven output
-  on a hybrid laptop after an Intel session answered the proof, and a GPU-input cell adopted after
-  the proof (`caps::arm_retry`'s ladder). Such a session waits in the capture but keeps one
-  device, so every frame is read back on the CPU for its life (a capture that waits hands out no
-  GPU frame of its own device). That costs speed and never stalls the session. One predicate
-  with two readers needs the panel's vendor at the pace, which is read before any capture device
-  exists: #5014.
+- **The capture waits for real, where the claim takes B** (FR-167 D31, #5014). A session on GPU
+  frames is held to the poll (`dc_held_back`). With `zero_copy_shared` on, the hold lifts only
+  where the session's claim will take device B, and the wait in `AcquireNextFrame` then holds only
+  A's lock. The hold and the claim read ONE predicate, `covers`
+  (`agents/roomlerd/src/encode/caps/shared.rs:174`), of the same cells:
+
+  | Reader | Where, and when | The panel's vendor, from | The proof |
+  |---|---|---|---|
+  | the claim | `claim` (`agents/roomlerd/src/system_context/zero_copy_shared.rs:236`), at the capture's first open, held for the session's life | device A's own adapter (`vendor_cells`, `:176`) | asked: the first ask starts the child (`ensure`) |
+  | the capture hold | `shares` (`agents/roomlerd/src/capture/pace.rs:118`), at the pump's open, before any capture device exists | a walk to the adapter that owns the primary output, the one device A is made on (`panel_cells_now`, `zero_copy_shared.rs:210`) | read, never asked (`current`) |
+
+  The hold reads the proof first. A proof that proved no cell covers no list
+  (`Proof::proves_none`, `agents/roomlerd/src/encode/caps/shared.rs:144`), so a User worker
+  (whose proof is never asked), a first session and a failed child keep the hold and walk no
+  adapter. A walk that fails keeps the hold. The hold's info line, `FR-167 R5: zero_copy_shared is
+  on for this session: its capture hold reads the gpu-shared proof`, carries `shares` and `why`:
+  `covered`, one of the claim's words above, one of the proof's (`not_asked`, `running`,
+  `failed`, `none_proven`), or `walk_failed:<why>`.
+- **What one predicate ended (#5014).** Before it the hold asked whether the process's proof
+  answered every cell it was asked, and it lifted the hold of sessions the claim refused: a panel
+  of another vendor than the proof's (an NVIDIA-driven output on a hybrid laptop after an Intel
+  session answered the proof), and a GPU-input cell adopted after the proof (`caps::arm_retry`'s
+  ladder). Such a session waited in its capture and kept one device, and a capture that waits
+  hands out no GPU frame of its own device, so every frame was read back on the CPU for the
+  session's life. `the_capture_hold_lifts_exactly_where_the_claim_takes_device_b`
+  (`zero_copy_shared.rs`) reads the two readers row by row. What is left is a panel that moves
+  between the pump's open and the capture's first open, milliseconds apart: that session loses
+  speed, and never stalls.
 
 **The counters.** One INFO line every 30 s while the session is claimed, beside the worker's
-`calls` line (`window_line`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:636`):
+`calls` line (`window_line`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:673`):
 
 | Field | What |
 |---|---|
