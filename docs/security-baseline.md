@@ -1660,7 +1660,7 @@ password record have no row there, and `apply` refuses them like any unknown key
 
 #3831 widened the allowlist by one read: `EncoderCaps`, the companion's encoder matrix. The
 daemon answers it from the probe's cached summary alone (`caps::summarize_cached`,
-`agents/roomlerd/src/encode/caps.rs:311`), which starts no probe, runs no vendor code
+`agents/roomlerd/src/encode/caps.rs:326`), which starts no probe, runs no vendor code
 (`not_probed_never_triggers_a_probe`) and changes nothing on the host. Besides what the probe
 found, it carries the denylist and the encoder preference, which the configuration listing
 (`ConfigGet`) already shows. Like `Status` and `Peers`, it has no per-peer gate of its own.

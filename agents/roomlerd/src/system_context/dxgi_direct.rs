@@ -1647,7 +1647,8 @@ impl DxgiCapture for DxgiDirectBackend {
 
 /// FR-118 P2-3 — a D3D11 device on the adapter that owns the primary output, so the
 /// capability probe opens the GPU input form where a session will. `None` when no
-/// adapter owns one or the device would not open. Gated as `probe_gpu`, its one caller.
+/// adapter owns one or the device would not open. Gated as `probe_gpu`, a caller, and
+/// FR-167 R5's `gpu-shared` child, the other: its device A.
 #[cfg(feature = "ffmpeg-encoder")]
 pub(crate) fn primary_output_device() -> Option<ID3D11Device> {
     // SAFETY: DXGI enumeration, then a device on the live adapter it found.

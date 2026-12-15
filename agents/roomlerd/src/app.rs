@@ -456,6 +456,23 @@ enum Command {
         #[arg(long)]
         write: Option<std::path::PathBuf>,
     },
+    /// FR-167 R5 — run the `gpu-shared` probe child by hand, as a session's
+    /// ask would: device B by the capture adapter's LUID, the keyed-mutex
+    /// slots between A and B, then each QSV cell opened on B and fed frames A
+    /// wrote. Prints the child's steps, how it ended and the proof it leaves;
+    /// keeps nothing. Windows, a `system-context` build with FFmpeg. A cell
+    /// takes GPU frames only where `zero_copy` admits it, as in a session.
+    #[command(name = "gpu-shared-smoke")]
+    GpuSharedSmoke {
+        /// The QSV cells to prove, comma-separated, or `none`. Default:
+        /// `h264_qsv,hevc_qsv,av1_qsv`.
+        #[arg(long)]
+        cells: Option<String>,
+        /// Plant a fault: the child aborts as it starts this step (`devices`,
+        /// `slots`, `open:<cell>`, `handoff:<cell>`, `teardown`).
+        #[arg(long)]
+        fault: Option<String>,
+    },
     /// Smoke-test one encoder cell: open it as a session would, encode 10
     /// synthetic frames, and pass only if what opened is what was asked for.
     ///
@@ -2166,6 +2183,9 @@ async fn daemon_main() -> Result<()> {
             cells.as_deref(),
             write.as_deref(),
         ),
+        Command::GpuSharedSmoke { cells, fault } => {
+            roomlerd::encode::caps::gpu_shared_smoke(cells.as_deref(), fault.as_deref())
+        }
         Command::AppsProbe => apps_probe_cmd(&config_path),
         #[cfg(feature = "recording")]
         Command::Record {

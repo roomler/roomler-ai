@@ -1726,7 +1726,7 @@ sequenceDiagram
 - **The deadline.** A granted session's deadline runs from the moment it
   authenticates ([`ssh.rs:1971`](../agents/roomlerd/src/ssh.rs#L1971)).
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
-  ([`caps.rs:4999`](../agents/roomlerd/src/encode/caps.rs#L4999)), and
+  ([`caps.rs:5046`](../agents/roomlerd/src/encode/caps.rs#L5046)), and
   `ROOMLERD_ACCESS_ENDS=0` withdraws it (`access_ends`,
   [`signaling.rs:8888`](../agents/roomlerd/src/signaling.rs#L8888);
   `apply_revoke_word`, [`:8935`](../agents/roomlerd/src/signaling.rs#L8935)).
