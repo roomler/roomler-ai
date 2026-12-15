@@ -249,7 +249,7 @@ same as one object.
 
 | Exit | Means |
 |---|---|
-| 0 | a pair by §14's method (or `--hours`, `--phases`, `--self-test` done) |
+| 0 | a pair by §14's method (or `--hours`, `--connects`, `--phases`, `--self-test` done) |
 | 3 | read, and not a pair: the reasons are printed |
 | 2 | a usage error: an unknown phase, a switch that is not the phase's, a host that is not 24 hex, a window without a date |
 | 1 | a read failed: the sign-in or the logs request answered an error |
@@ -282,6 +282,40 @@ One logs read of the lab's Windows guest after the class sessions (R4a's switch,
 on agent 0.4.248, every one with `capture_wait` off, so one arm, and the harness said NOT a pair, as it
 should. The daemon's real fps p50 per session read 13.1 to 13.5, against the viewer's own 10 s samples of 12
 to 14 in the same sessions: two instruments, one at each end, agree. Encode p50 was about 3 ms.
+
+### 3.8 The first-attempt rate (#5012)
+
+> This section's anchors read at master `1e3bfbc2d` with this lane's files.
+
+In #5012, one Connect to a 0.4.248 agent took two RC sessions and 16.6 s, because its first attempt never
+nominated an ICE pair and the viewer's 15 s bound (`RC_SIGNALING_TIMEOUT_MS`,
+`ui/src/composables/useRemoteControl.ts:305`) gave it up and asked for a new session. How often that happens
+is a count over many Connects, and the rig makes many. So every session the spec runs records, per Connect:
+
+| Field (`connect` in the rig's log) | Read from | Means |
+|---|---|---|
+| `click_to_connected_ms` | the spec's own clock, from the Connect click to the strip's `connected` | what the person waits |
+| `attempts` | the `attempt` of the Connect's record that painted (`rcConnectTiming.ts:93`: 1-based within one Connect) | each attempt asks for an RC session of its own, so 2 = a second session |
+| `attempts_inferred` | set when no painting record arrived: the attempt after the last one given up is taken | a softer count |
+| `sessions_seen` | the distinct session ids on the Connect's records | an attempt that stalled at `requesting` has none |
+| `gave_up` | each earlier attempt's `outcome`, `stalled_at`, `error_code`, session | where the first attempt died (`abandoned` at the 15 s bound, `retried`) |
+| `after_drop_records` | records with `after_drop`: reconnects after a drop | not the Connect's first attempt, kept apart |
+
+`connectOf` (`ui/e2e/rc-browser-class.spec.ts:122`) builds it. A Connect that never reaches `connected`
+(90 s, or a consent prompt) writes its line too, with `connected: null` and `connect_error`
+(`logFailedConnect`, `:358`), so a hard failure is counted rather than lost.
+
+```
+node scripts/rc-pair.cjs --connects DIR/sessions.ndjson [--window FROM..TO] [--json]
+```
+
+reads only the rig's log, with no host and no sign-in, and prints per device, build and browser: the
+Connects, how many connected on the first attempt, how many needed a second session or more, how many never
+connected, and the click-to-connected p50, p90 and max, then each retried or failed Connect with what its
+earlier attempts recorded, and a last line `k of N needed a second session` (`readRigConnects`,
+`scripts/rc-pair.cjs:781`; `connectRate`, `:819`; `printConnects`, `:848`). `--hours … --rig FILE` prints the
+same table for the Connects that started in its window. The rate is data only: what the viewer should do
+instead of a 15 s give-up is #5012's design question, not the rig's.
 
 ## 4. The rig: scheduled moving sessions
 
@@ -397,9 +431,9 @@ pushed `rc_media_legacy` or `rc_media_canary` reaches them. What that takes, fro
 
 | File | What to look for |
 |---|---|
-| `ui/e2e/rc-browser-class.spec.ts` | the session: `UNSET_KEYS`, `signIn`, `deviceRow`, `viewerFps`, `codecPill`, `stoppedEarly`, the summary line (`RC_CLASS_OUT`), the stop (`RC_CLASS_STOP`) |
+| `ui/e2e/rc-browser-class.spec.ts` | the session: `UNSET_KEYS`, `signIn`, `deviceRow`, `viewerFps`, `codecPill`, `connectOf`, `logFailedConnect`, `stoppedEarly`, the summary line (`RC_CLASS_OUT`), the stop (`RC_CLASS_STOP`) |
 | `ui/playwright.browser-class.config.ts` | the four projects: `msedge`, `chrome`, `moz-firefox`, `firefox` |
-| `scripts/rc-pair.cjs` | the instrument lines (`HB_FFMPEG`, `HB_VP9`, `PATHS_LINE`, `CARRIER_LINE`), `METRICS`, `PHASES` (`pairBy`, `meaningChanged`), `fold`, `runsOf`, `windowOf`, `CARRIER_DIRECT`, `CARRIER_RELAYED`, `readPair`, `readHours`, `readRigLog`, `fetchApi`, `readSource`, `selfTest`, `main` |
+| `scripts/rc-pair.cjs` | the instrument lines (`HB_FFMPEG`, `HB_VP9`, `PATHS_LINE`, `CARRIER_LINE`), `METRICS`, `PHASES` (`pairBy`, `meaningChanged`), `fold`, `runsOf`, `windowOf`, `CARRIER_DIRECT`, `CARRIER_RELAYED`, `readPair`, `readHours`, `readRigLog`, `readRigConnects`, `connectRate`, `printConnects`, `fetchApi`, `readSource`, `selfTest`, `main` |
 | `scripts/rc-rig.cjs` | `parseArgs`, `leaseHolder`, `main`, `onSignal` |
 | `ui/e2e/rc-rig-motion.html` | the query (`hz`, `area`, `minutes`), `draw` |
 | `agents/roomlerd/src/peer.rs` | the two heartbeats the harness reads, and `frames_keepalive` on the FFmpeg one |

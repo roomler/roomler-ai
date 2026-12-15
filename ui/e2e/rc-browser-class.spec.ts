@@ -47,7 +47,11 @@
  *                         pins 60, so no stored pick can ask a host above it.
  *   RC_CLASS_OUT          a file the summary is appended to, one JSON line a session:
  *                         the rig's log (`scripts/rc-rig.cjs`); Playwright empties its
- *                         own output folder at every run
+ *                         own output folder at every run. A Connect that never reaches
+ *                         `connected` writes its line too (`connected: null`). Each
+ *                         line's `connect` says how many attempts the Connect took and
+ *                         the time from the click to `connected` (#5012's
+ *                         first-attempt rate, `rc-pair.cjs --connects`)
  *   RC_CLASS_STOP         a file whose appearance ends the session early, with the
  *                         page's own Disconnect (the rig's stop; read every 10 s)
  */
@@ -84,6 +88,10 @@ const say = (s: string) => console.log(`[rc-class] ${new Date().toISOString()} $
 interface ConnectRecord {
   v?: number
   outcome?: string
+  /** 1-based attempt within one Connect: each attempt asks for a session of its own. */
+  attempt?: number
+  /** True when an earlier attempt of the same Connect had painted: a reconnect after a drop. */
+  after_drop?: boolean
   ttff_ms?: number | null
   stalled_at?: string | null
   painted_by?: string
@@ -94,6 +102,47 @@ interface ConnectRecord {
   mobile?: boolean
   build?: string
   error_code?: string
+}
+
+interface SeenRecord {
+  at: string
+  session: string
+  fields: ConnectRecord
+}
+
+/**
+ * One Connect, by its attempts (#5012's first-attempt rate): how many attempts
+ * it took (each asks for an RC session of its own), the time from the click to
+ * the strip's `connected`, and how each attempt it gave up on ended. The
+ * attempt that connected is the first record of this Connect (not a reconnect
+ * after a drop) that painted: `first_frame`, or a `painted_by` (a `<video>`
+ * session's rides the record that closes it). When none arrived, the attempt
+ * after the last one given up is taken, and `attempts_inferred` says so.
+ */
+function connectOf(records: SeenRecord[], clickedAt: Date, connectedAt: Date | null) {
+  const own = records.filter((r) => !r.fields.after_drop)
+  const won = own.find((r) => r.fields.outcome === 'first_frame' || !!r.fields.painted_by)
+  const wonAt = won?.fields.attempt
+  const gaveUp = own.filter(
+    (r) => r !== won && r.fields.outcome !== 'first_frame' && (wonAt === undefined || (r.fields.attempt ?? 0) < wonAt),
+  )
+  const lastGaveUp = Math.max(0, ...gaveUp.map((r) => r.fields.attempt ?? 0))
+  const attempts = connectedAt ? (wonAt ?? lastGaveUp + 1) : lastGaveUp
+  const sessions = new Set(own.filter((r) => r.session && (r.fields.attempt ?? 0) <= attempts).map((r) => r.session))
+  return {
+    click_to_connected_ms: connectedAt ? connectedAt.getTime() - clickedAt.getTime() : null,
+    attempts,
+    attempts_inferred: connectedAt !== null && wonAt === undefined,
+    sessions_seen: sessions.size,
+    gave_up: gaveUp.map((r) => ({
+      attempt: r.fields.attempt ?? null,
+      outcome: r.fields.outcome ?? null,
+      stalled_at: r.fields.stalled_at ?? null,
+      error_code: r.fields.error_code ?? null,
+      session: r.session,
+    })),
+    after_drop_records: records.length - own.length,
+  }
 }
 
 /** This box's CPU busy share over an interval, from the kernel's own counters
@@ -252,7 +301,7 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
     })
     const page = await context.newPage()
 
-    const records: Array<{ at: string; session: string; fields: ConnectRecord }> = []
+    const records: SeenRecord[] = []
     const seenBodies = new Set<string>()
     const takeBody = (raw: string | null) => {
       if (!raw || seenBodies.has(raw)) return
@@ -302,7 +351,18 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
     if (FPS_PICK) expect(fpsStored, 'the pinned frame-rate pick did not hold').toBe(FPS_PICK)
     const connect = page.getByRole('button', { name: /^connect$/i }).first()
     await expect(connect).toBeVisible({ timeout: 30_000 })
+    const clickedAt = new Date()
     await connect.click()
+    // A Connect that never reaches `connected` is a line of the rig's log too,
+    // with what its attempts recorded: the first-attempt rate counts it (#5012).
+    const logFailedConnect = async (why: string) => {
+      await pageBodies()
+      if (OUT)
+        appendFileSync(
+          OUT,
+          `${JSON.stringify({ class: LABEL || project, project, browser: version, device: AGENT_ID.slice(-6), device_version: row!.version, started: started.toISOString(), connected: null, ended: new Date().toISOString(), connect: connectOf(records, clickedAt, null), connect_error: why })}\n`,
+        )
+    }
     // A device that asks its person to accept (`awaitingConsentLabel`, or a
     // locked device) is not a device for an unattended read: cancel within
     // 20 s by closing the page, which ends the request, and say so.
@@ -314,16 +374,23 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
       if (/approve the connection|allow the connection|That device is locked/.test(text)) {
         consentSince ||= Date.now()
         if (Date.now() - consentSince > 20_000) {
+          await logFailedConnect('consent')
           await page.close()
           await context.close()
           throw new Error('the device asks its person to accept the session: cancelled, not a device for an unattended read')
         }
       }
-      if (Date.now() > connectDeadline) throw new Error('not connected within 90 s')
+      if (Date.now() > connectDeadline) {
+        await logFailedConnect('timeout_90s')
+        throw new Error('not connected within 90 s')
+      }
       await page.waitForTimeout(1_000)
     }
     const connectedAt = new Date()
-    say(`${project} connected after ${connectedAt.getTime() - started.getTime()} ms`)
+    // The records of the attempts this Connect gave up on are posted before it
+    // connects; read them now (WebDriver BiDi shows no request body).
+    await pageBodies()
+    say(`${project} connected after ${connectedAt.getTime() - clickedAt.getTime()} ms from the click`)
 
     const fps: number[] = []
     const deadline = Date.now() + SECONDS * 1000
@@ -369,6 +436,7 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
       connected: connectedAt.toISOString(),
       ended: ended.toISOString(),
       session: painted?.session ?? '',
+      connect: connectOf(records, clickedAt, connectedAt),
       record: {
         v: f.v,
         outcome: f.outcome,
