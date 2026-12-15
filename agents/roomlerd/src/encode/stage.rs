@@ -79,7 +79,7 @@ const SINK_PARK_SLICE: Duration = Duration::from_millis(50);
 pub(crate) const WINDOW_EVERY: Duration = Duration::from_secs(2);
 /// FR-119 P2b-2 — after a replacement at a new frame rate failed to open, the
 /// rate is not asked again before this (the old pump's `FPS_SWAP_RETRY`).
-const FPS_SWAP_RETRY: Duration = Duration::from_secs(10);
+pub(crate) const FPS_SWAP_RETRY: Duration = Duration::from_secs(10);
 /// The event channel's bound: two seconds of the fastest pass, a 2 ms gate pass
 /// and a 144 fps frame each sending one (design §9 risk 3).
 pub(crate) const EVENT_DEPTH: usize = 2048;
@@ -218,21 +218,33 @@ pub(crate) struct OpenFault {
 pub(crate) trait Rebuilds: EncoderOps {
     fn open_rebuilt(spec: Self::RebuildSpec) -> anyhow::Result<Self::Rebuilt>;
     fn rebuilt_shape(rebuilt: &Self::Rebuilt) -> ((u32, u32), u32);
-    /// The window's counters, from [`EncoderOps::rate_stats`].
-    fn window_stats(&mut self) -> BackendStats;
+    /// The heartbeat's counters from two [`EncoderOps::rate_stats`] reads: `now`,
+    /// and `base`, the read at the window's start.
+    fn window_stats(now: &Self::Stats, base: &Self::Stats) -> BackendStats;
 }
 
 /// [`StageBackend`] over an [`EncoderOps`] encoder, with the dims and frame
 /// rate it was built for (the trait has neither).
-pub(crate) struct Ops<E> {
+pub(crate) struct Ops<E: EncoderOps> {
     encoder: E,
     dims: (u32, u32),
     fps: u32,
+    /// The rate stats at the last window (the old pump's `stage_base`).
+    stats_base: E::Stats,
 }
 
 impl<E: Rebuilds> Ops<E> {
     pub(crate) fn new(encoder: E, dims: (u32, u32), fps: u32) -> Self {
-        Ops { encoder, dims, fps }
+        Ops {
+            encoder,
+            dims,
+            fps,
+            stats_base: E::Stats::default(),
+        }
+    }
+
+    pub(crate) fn encoder(&self) -> &E {
+        &self.encoder
     }
 }
 
@@ -303,7 +315,10 @@ impl<E: Rebuilds> StageBackend for Ops<E> {
     }
 
     fn stats(&mut self) -> BackendStats {
-        self.encoder.window_stats()
+        let now = self.encoder.rate_stats();
+        let window = E::window_stats(&now, &self.stats_base);
+        self.stats_base = now;
+        window
     }
 }
 
@@ -381,6 +396,11 @@ impl Followers for Alone {
 
 // ─── The events (#5003 §3) ──────────────────────────────────────────────────
 
+/// ⚠️ The stage writes no log line inside its pass (FR-167 D28): a log layer
+/// can take a lock (the console's, the upload's) and wait on another task's
+/// I/O. Every line the old pump wrote from its pass is written by the
+/// controller, from the event that carries its facts ([`StageEvent::Note`],
+/// [`StageEvent::Stall`], the faults and the exit).
 #[derive(Debug)]
 pub(crate) enum StageEvent {
     /// A frame reached the encoder (step 10), and its access units went to the
@@ -389,13 +409,22 @@ pub(crate) enum StageEvent {
     /// One ~2 ms pass with the capacity gate shut (step 3).
     GateSkip(GateSkip),
     /// A pass that took a frame and did not encode it, or encoded it and could
-    /// not hand it over.
+    /// not hand it over. The drain's passes too, which take none (step 4).
     Dropped {
         at: Instant,
         why: DropWhy,
         real: bool,
+        /// The pass's PassWatch verdict, and the watch's monotonic total
+        /// (FR-65: the governor's window reads the total's delta).
         stalled: bool,
+        stalls_total: u64,
     },
+    /// #5003 A8 — `FrameStep::Open` and no answer yet: the frame is dropped,
+    /// and the controller answers in the plan (`open_ask`, `open_for`,
+    /// `open_bps`) by `plan::open_rate` under the ceiling at `dims`, ticking
+    /// first on a rebuild (M3a.4). The stage opens on the answer to its latest
+    /// ask, one pass later.
+    OpenAsked(OpenAsked),
     /// An open landed (inline, or the session's first).
     Built(Box<Built>),
     /// A replacement adopted at a frame boundary (step 1). The send epoch moved.
@@ -405,14 +434,56 @@ pub(crate) enum StageEvent {
         facts: BackendFacts,
         open_us: u64,
         spawned_epoch: u64,
+        /// The stage's encoder count after this adoption (#5003 A7).
+        encoder_seq: u64,
     },
     /// A fault, and what the stage did with it.
     Fault { at: Instant, what: StageFault },
+    /// A fact the old pump logged from its pass, for the controller's line.
+    Note { at: Instant, what: StageNote },
+    /// FR-65 — a pass over the stall bar, when its STALL line is due (one per
+    /// `PassWatch::LOG_EVERY`; every stall is counted in `stalls_total`).
+    Stall(Box<super::stall::PassTiming>),
     /// The stage ended. The controller ends the session's media with the
     /// reason, so it reaches the viewer (`rc:media-plan`, R2).
     Exited { why: ExitWhy },
     /// Every 2 s: the stage's heartbeat counters.
     Window(Box<StageWindow>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OpenAsked {
+    pub at: Instant,
+    /// Monotonic, from 1: the plan's `open_ask` names the ask it answers.
+    pub ask: u64,
+    /// The frame's dims after the scale: what the encoder opens at.
+    pub dims: (u32, u32),
+    pub native: (u32, u32),
+    /// The sink's free places at the ask: the open's own tick's sample (the old
+    /// pump's `send_tx.capacity()` at its inline open).
+    pub capacity: usize,
+    /// The stage had an encoder before (a rebuild), else the session's first.
+    pub rebuild: bool,
+    pub real: bool,
+    pub stalled: bool,
+    pub stalls_total: u64,
+}
+
+/// What the old pump logged from inside its pass, now the controller's line.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StageNote {
+    /// The key frame's backstop engaged: a force unanswered for 4 s.
+    BackstopEngaged,
+    /// FR-70 M2 / FR-119 P2b-2: a replacement opens off the thread, and the
+    /// live encoder serves meanwhile.
+    Replacing {
+        from: (u32, u32),
+        to: (u32, u32),
+        from_fps: u32,
+        to_fps: u32,
+        bps: u32,
+        kind: Replaced,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -470,6 +541,11 @@ pub(crate) struct Encoded {
     pub sink_park: Duration,
     /// The pass's PassWatch verdict (FR-79's `AgentStalled`).
     pub stalled: bool,
+    /// The watch's monotonic stall count (FR-65): a pass that emits nothing
+    /// can close a stall, so the controller reads deltas of this total.
+    pub stalls_total: u64,
+    /// The encoder that coded this frame (#5003 A7).
+    pub encoder_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -489,6 +565,7 @@ pub(crate) struct GateSkip {
     pub measured_wait_ms: f64,
     pub plan_epoch: u64,
     pub stalled: bool,
+    pub stalls_total: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -529,14 +606,24 @@ pub(crate) struct Built {
     pub cq_bias: i32,
     /// The target it was built for (the M2 pin's `built_target`).
     pub target: TargetResolution,
+    /// The stage's encoder count after this open (#5003 A7).
+    pub encoder_seq: u64,
+    /// The ask the open answered ([`OpenAsked::ask`]).
+    pub open_ask: u64,
 }
 
 #[derive(Debug)]
 pub(crate) enum StageFault {
     /// rc.443's ladder: retried, or the encoder dropped for a fresh open.
-    Encode { error: String, rebuild: bool },
-    /// A replacement failed to open: the live encoder stays. `kind` says
-    /// which (an fps one steps FR-119's grant down).
+    /// `consecutive`: the ladder's count, for the old pump's line.
+    Encode {
+        error: String,
+        rebuild: bool,
+        consecutive: u32,
+    },
+    /// A replacement failed to open, or could not be started (no spec, no
+    /// builder thread): the live encoder stays. `kind` says which (an fps one
+    /// steps FR-119's grant down; a rate one ends the controller's swap).
     Replacement { error: String, kind: Replaced },
     /// A replacement refused at adoption (backend or chroma changed).
     Refused { kind: Replaced },
@@ -616,6 +703,27 @@ struct Pending<R> {
     spawned_epoch: u64,
     /// A dims move: the target it serves, for the M2 pin.
     target: Option<TargetResolution>,
+    /// The builder's answer, held once read: a finished RATE replacement may
+    /// wait in it for FR-62's quiet.
+    answer: Option<anyhow::Result<R>>,
+}
+
+impl<R> Pending<R> {
+    /// Whether the builder has answered. A builder that ended with no answer
+    /// (it panicked) answers as a failed open, as the old pump's "background
+    /// open task panicked" did.
+    fn poll(&mut self) -> bool {
+        if self.answer.is_none() {
+            match self.done.try_recv() {
+                Ok(r) => self.answer = Some(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.answer = Some(Err(anyhow::anyhow!("the builder thread ended")));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.answer.is_some()
+    }
 }
 
 /// The encode stage. [`EncodeStage::run`] is its thread's body.
@@ -625,8 +733,19 @@ pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
     encoder_dims: Option<(u32, u32)>,
     encoder_fps: u32,
     built_target: Option<TargetResolution>,
-    /// The rate the stage last applied or asked a replacement for.
-    applied_bps: u32,
+    /// #5003 A7 — the plan rate the stage last acted on (applied in place,
+    /// asked a replacement for, or found already running). The stage acts on a
+    /// plan rate once: a replacement that failed is not asked again until the
+    /// controller moves the plan.
+    asked_bps: Option<u32>,
+    /// #5003 A7 — moved at each open and each adoption; a plan's rate, dims and
+    /// frame-rate moves apply only when the plan names this count.
+    encoder_seq: u64,
+    /// #5003 A8 — the open's last ask, and the dims it asked at.
+    open_ask: u64,
+    asked_dims: Option<(u32, u32)>,
+    /// This pass's stall verdict (the previous pass, closed at this one's top).
+    stalled: bool,
     dims_open: Option<Pending<<O::Backend as StageBackend>::Replacement>>,
     rate_open: Option<Pending<<O::Backend as StageBackend>::Replacement>>,
     fps_retry_at: Option<Instant>,
@@ -683,7 +802,11 @@ where
             encoder_dims: None,
             encoder_fps: 0,
             built_target: None,
-            applied_bps: 0,
+            asked_bps: None,
+            encoder_seq: 0,
+            open_ask: 0,
+            asked_dims: None,
+            stalled: false,
             dims_open: None,
             rate_open: None,
             fps_retry_at: None,
@@ -758,18 +881,26 @@ where
         match self.p.events.try_send(event) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
+                // Counted, and reported as `Fault{EventsLost}` once room
+                // returns: the controller warns then (no log line here, D28).
                 self.events_lost += 1;
                 self.lost_unreported += 1;
-                if self.events_lost == 1 {
-                    tracing::warn!(
-                        session = %self.p.session,
-                        "FR-135 R8: the controller fell behind — a stage event was lost (an AIMD sample); counted as a stage fault"
-                    );
-                }
                 true
             }
             Err(TrySendError::Closed(_)) => false,
         }
+    }
+
+    /// `Dropped`, with this pass's stall facts.
+    fn dropped(&mut self, why: DropWhy, real: bool) -> bool {
+        let ev = StageEvent::Dropped {
+            at: Instant::now(),
+            why,
+            real,
+            stalled: self.stalled,
+            stalls_total: self.watch.stalls_total(),
+        };
+        self.emit(ev)
     }
 
     /// Park until `until`, a sink wake or a stop; never past it.
@@ -796,7 +927,8 @@ where
     /// One pass (module docs, steps 1-11).
     fn pass(&mut self) -> Pass {
         let pass_from = Instant::now();
-        let stalled = self.turn();
+        self.stalled = self.turn();
+        let stalled = self.stalled;
         self.p.followers.beat();
         self.window.passes += 1;
         if std::mem::take(&mut self.rebuild_after_error) {
@@ -869,6 +1001,12 @@ where
         if let Some(until) = plan.stage.drain_until
             && Instant::now() < until
         {
+            // FR-59 P4. The old pump took a frame and then slept; the stage
+            // drains BEFORE its take, so the slot (which keeps only the newest)
+            // hands the freshest frame once the drain ends.
+            if !self.dropped(DropWhy::Drain, false) {
+                return Pass::Exit(ExitWhy::Stopped);
+            }
             self.sleep_until((Instant::now() + DRAIN_PASS).min(until));
             return Pass::Next;
         }
@@ -932,12 +1070,7 @@ where
             &mut self.stale_budget,
         );
         let Some(frame_target) = step.target() else {
-            self.emit(StageEvent::Dropped {
-                at: Instant::now(),
-                why: DropWhy::Stale,
-                real,
-                stalled,
-            });
+            self.dropped(DropWhy::Stale, real);
             return Pass::Next;
         };
         let pre_scale = (frame.width, frame.height);
@@ -952,16 +1085,38 @@ where
         let encoded_packed = pack_dims(dims.0, dims.1);
         self.p.encoded_dims.store(encoded_packed, Ordering::Relaxed);
         if matches!(step, FrameStep::Open(_)) {
-            if plan.dims == (0, 0) || plan.bitrate_bps == 0 {
-                // The controller has not seen this capture yet: it produces
-                // the open's plan from the dims just stored, and the next
-                // pass opens at it.
-                self.emit(StageEvent::Dropped {
-                    at: Instant::now(),
-                    why: DropWhy::NoEncoder,
-                    real,
-                    stalled,
-                });
+            // #5003 A8: the open's rate is the controller's (`plan::open_rate`
+            // under the ceiling at THESE dims, after the open's own tick on a
+            // rebuild). Asked once per dims; the frame is dropped, and the
+            // stage opens on the answer to its latest ask, one pass later
+            // (A15: about one frame interval of time to first frame, at most
+            // the keepalive on a still screen).
+            let answered = self.open_ask != 0
+                && plan.stage.open_ask == self.open_ask
+                && plan.stage.open_for == dims
+                && plan.stage.open_bps > 0;
+            if !answered {
+                let sent = if self.asked_dims == Some(dims) {
+                    self.dropped(DropWhy::NoEncoder, real)
+                } else {
+                    self.open_ask += 1;
+                    self.asked_dims = Some(dims);
+                    let ask = OpenAsked {
+                        at: Instant::now(),
+                        ask: self.open_ask,
+                        dims,
+                        native,
+                        capacity: self.p.sink.capacity(),
+                        rebuild: self.encoder_seq > 0,
+                        real,
+                        stalled,
+                        stalls_total: self.watch.stalls_total(),
+                    };
+                    self.emit(StageEvent::OpenAsked(ask))
+                };
+                if !sent {
+                    return Pass::Exit(ExitWhy::Stopped);
+                }
                 return Pass::Next;
             }
             if let Err(why) = self.open(&plan, &frame, frame_target) {
@@ -977,19 +1132,16 @@ where
         let asked = plan.stage.idr_epoch > self.seen_idr_epoch;
         let backstop = self.encoder.is_some() && self.p.kf_gate.backstop_due(now);
         if backstop && self.p.kf_gate.take_backstop_log() {
-            tracing::info!(
-                session = %self.p.session,
-                "FR-135 R8 stage: keyframe force retry engaged (unanswered for 4s)"
-            );
+            self.emit(StageEvent::Note {
+                at: now,
+                what: StageNote::BackstopEngaged,
+            });
         }
         let forced = self.encoder.is_some() && (asked || backstop);
         self.p.kf_gate.arm_if_forced(forced, now);
         if let RebuildVerdict::Rebuild { pending_ms } = self.p.kf_gate.rebuild_fallback(now) {
-            tracing::warn!(
-                session = %self.p.session,
-                pending_ms,
-                "FR-135 R8 stage: encoder ignored forced keyframe — rebuilding to emit a guaranteed IDR (rc.217)"
-            );
+            // rc.217: the encoder sat on a forced key frame. Dropped for a
+            // fresh open, which guarantees one; the controller logs it.
             self.drop_encoder();
             self.emit(StageEvent::Fault {
                 at: now,
@@ -1000,21 +1152,11 @@ where
         // 9. The viewer-rate skip (rc.188), never on a key frame (#4513).
         let fresh = self.encoder.as_ref().is_some_and(|e| e.facts().fresh);
         if self.skip(plan.stage.skip_divisor, forced || fresh) {
-            self.emit(StageEvent::Dropped {
-                at: Instant::now(),
-                why: DropWhy::ViewerSkip,
-                real,
-                stalled,
-            });
+            self.dropped(DropWhy::ViewerSkip, real);
             return Pass::Next;
         }
         if self.encoder.is_none() {
-            self.emit(StageEvent::Dropped {
-                at: Instant::now(),
-                why: DropWhy::NoEncoder,
-                real,
-                stalled,
-            });
+            self.dropped(DropWhy::NoEncoder, real);
             return Pass::Next;
         }
 
@@ -1036,14 +1178,8 @@ where
                 p
             }
             Err(e) => {
+                // rc.443's ladder; the controller writes its line.
                 let action = self.err_ladder.on_error();
-                tracing::warn!(
-                    session = %self.p.session,
-                    %e,
-                    consecutive = self.err_ladder.consecutive(),
-                    ?action,
-                    "FR-135 R8 stage: encode error (rc.443's ladder)"
-                );
                 return match action {
                     EncodeErrorAction::ExitPump => Pass::Exit(ExitWhy::EncoderFault(e.to_string())),
                     EncodeErrorAction::Rebuild | EncodeErrorAction::Retry => {
@@ -1054,6 +1190,7 @@ where
                             what: StageFault::Encode {
                                 error: e.to_string(),
                                 rebuild,
+                                consecutive: self.err_ladder.consecutive(),
                             },
                         });
                         Pass::Next
@@ -1076,12 +1213,7 @@ where
         // The sink's channel not open: drop it, and the controller asks a key
         // frame (rc.97), as the old pump does.
         if self.p.sink.state() == SinkState::NotOpen {
-            self.emit(StageEvent::Dropped {
-                at: Instant::now(),
-                why: DropWhy::NotOpen,
-                real,
-                stalled,
-            });
+            self.dropped(DropWhy::NotOpen, real);
             return Pass::Next;
         }
 
@@ -1171,14 +1303,11 @@ where
             facts,
             sink_park,
             stalled,
+            stalls_total: self.watch.stalls_total(),
+            encoder_seq: self.encoder_seq,
         };
         if handed == 0 && shed > 0 {
-            self.emit(StageEvent::Dropped {
-                at: Instant::now(),
-                why: DropWhy::SinkFull,
-                real,
-                stalled,
-            });
+            self.dropped(DropWhy::SinkFull, real);
         }
         if !self.emit(StageEvent::Encoded(Box::new(encoded))) {
             return Pass::Exit(ExitWhy::Stopped);
@@ -1187,33 +1316,18 @@ where
         Pass::Next
     }
 
-    /// The pass's stall verdict (FR-79), with the old pump's STALL line.
+    /// The pass's stall verdict (FR-79): the previous pass, closed at this
+    /// one's top. Every stall counts; the watch hands a pass back only when
+    /// its STALL line is due (`PassWatch::LOG_EVERY`), and that goes to the
+    /// controller, which writes the line (D28: no log in the pass).
     fn turn(&mut self) -> bool {
         let phases = self.phases;
-        match self.watch.turn_with(|| phases) {
-            Some(pass) => {
-                tracing::warn!(
-                    session = %self.p.session,
-                    iter_ms = pass.iter_us as f64 / 1000.0,
-                    capture_ms = pass.capture_us as f64 / 1000.0,
-                    scale_ms = pass.scale_us as f64 / 1000.0,
-                    encode_ms = pass.encode_us as f64 / 1000.0,
-                    send_ms = pass.send_us as f64 / 1000.0,
-                    apply_ms = pass.apply_us as f64 / 1000.0,
-                    open_ms = pass.open_us as f64 / 1000.0,
-                    pace_ms = pass.pace_us as f64 / 1000.0,
-                    gate_ms = pass.gate_us as f64 / 1000.0,
-                    sink_ms = pass.sink_us as f64 / 1000.0,
-                    swap_ms = pass.swap_us as f64 / 1000.0,
-                    close_ms = pass.close_us as f64 / 1000.0,
-                    other_ms = pass.other_us() as f64 / 1000.0,
-                    dominant = ?pass.dominant_phase(),
-                    "FR-135 R8 encode stage STALL — one pass exceeded the budget"
-                );
-                true
-            }
-            None => false,
+        let before = self.watch.stalls_total();
+        let due = self.watch.turn_with(|| phases);
+        if let Some(pass) = due {
+            self.emit(StageEvent::Stall(Box::new(pass)));
         }
+        self.watch.stalls_total() > before
     }
 
     /// Every [`WINDOW_EVERY`]: the stage's half of the heartbeat.
@@ -1223,7 +1337,11 @@ where
         }
         self.window_at = now;
         let mut w = std::mem::take(&mut self.window);
+        // FR-65: the open pass was marked against these accumulators; without
+        // the rebase it would lose its phases to `other` (stall.rs `rebase`).
+        let before = self.phases;
         w.phases = std::mem::take(&mut self.phases);
+        self.watch.rebase(before, self.phases);
         w.iter_us_max = self.watch.window_iter_us_max();
         w.stalled_passes = self.watch.window_stalls();
         w.stalls_total = self.watch.stalls_total();
@@ -1246,7 +1364,7 @@ where
         self.encoder_dims = None;
         self.dims_open = None;
         self.rate_open = None;
-        self.applied_bps = 0;
+        self.asked_bps = None;
     }
 
     /// The capacity gate (step 3): `Some` when shut, with what shut it.
@@ -1285,6 +1403,7 @@ where
             measured_wait_ms,
             plan_epoch: plan.epoch,
             stalled,
+            stalls_total: self.watch.stalls_total(),
         })
     }
 
@@ -1302,7 +1421,8 @@ where
         false
     }
 
-    /// An open at the plan's rate and the frame's dims (`FrameStep::Open`).
+    /// An open at the plan's answer (`open_bps`) and the frame's dims
+    /// (`FrameStep::Open`, #5003 A8).
     fn open(
         &mut self,
         plan: &Plan,
@@ -1313,7 +1433,7 @@ where
         let at = OpenAt {
             dims,
             fps: plan.stage.open_fps,
-            bps: plan.bitrate_bps,
+            bps: plan.stage.open_bps,
             chroma: plan.stage.chroma,
             cq_bias: plan.stage.cq_bias,
             constrained: plan.stage.constrained,
@@ -1332,8 +1452,13 @@ where
                 self.encoder_dims = Some(dims);
                 self.encoder_fps = at.fps;
                 self.built_target = Some(frame_target);
+                // An inline open supersedes any replacement still opening:
+                // its result is never adopted (the old pump's).
                 self.dims_open = None;
-                self.applied_bps = at.bps;
+                self.rate_open = None;
+                self.encoder_seq += 1;
+                self.asked_bps = Some(at.bps);
+                self.asked_dims = None;
                 self.emit(StageEvent::Built(Box::new(Built {
                     at: Instant::now(),
                     facts,
@@ -1344,6 +1469,8 @@ where
                     capture_gpu,
                     cq_bias: at.cq_bias,
                     target: frame_target,
+                    encoder_seq: self.encoder_seq,
+                    open_ask: self.open_ask,
                 })));
                 Ok(())
             }
@@ -1354,6 +1481,11 @@ where
     /// FR-70 M2: a dims move, or FR-119 P2b-2's frame-rate move, opens its
     /// replacement off the thread at the plan's rate.
     fn move_dims(&mut self, plan: &Plan, native: (u32, u32)) {
+        // #5003 A7: a plan produced before the controller heard of this
+        // encoder carries a `replace_bps` rated for the one before it.
+        if plan.stage.encoder_seq != self.encoder_seq {
+            return;
+        }
         let (Some(built), None, Some(enc_dims), Some(enc)) = (
             self.built_target,
             self.dims_open.as_ref(),
@@ -1379,6 +1511,9 @@ where
         }
         let spec = enc.spec_for(to_dims.0, to_dims.1, to_fps, plan.stage.replace_bps);
         self.phases.enc_cmd_us += us_since(t);
+        // No spec: this backend has no replacement for the move. The old pump
+        // did nothing then either; the frame takes `FrameStep::Open` once the
+        // capture's cap moves.
         let Some(spec) = spec else {
             return;
         };
@@ -1387,49 +1522,75 @@ where
         } else {
             Replaced::Fps
         };
-        tracing::info!(
-            session = %self.p.session,
-            from = ?enc_dims,
-            to = ?to_dims,
-            from_fps = self.encoder_fps,
-            to_fps,
-            bps = plan.stage.replace_bps,
-            ?kind,
-            "FR-135 R8 stage: opening the replacement off the thread, serving the old one meanwhile (FR-70 M2)"
-        );
-        self.dims_open = self.spawn_build(spec, kind, plan.epoch, Some(to_target));
+        match self.spawn_build(spec, kind, plan.epoch, Some(to_target)) {
+            Ok(pending) => {
+                self.dims_open = Some(pending);
+                self.emit(StageEvent::Note {
+                    at: Instant::now(),
+                    what: StageNote::Replacing {
+                        from: enc_dims,
+                        to: to_dims,
+                        from_fps: self.encoder_fps,
+                        to_fps,
+                        bps: plan.stage.replace_bps,
+                        kind,
+                    },
+                });
+            }
+            Err(error) => self.replacement_failed(kind, error),
+        }
     }
 
-    /// Step 8: the plan's rate, once it moved.
+    /// Step 8: the plan's rate, once per plan rate (#5003 A7).
     fn apply_rate(&mut self, plan: &Plan) {
         let bps = plan.bitrate_bps;
-        if bps == 0 || bps == self.applied_bps {
+        if bps == 0
+            || plan.stage.encoder_seq != self.encoder_seq
+            || self.asked_bps == Some(bps)
+            || self.rate_open.is_some()
+        {
             return;
         }
         let Some(enc) = self.encoder.as_mut() else {
             return;
         };
+        // Already running at it (an open or an adoption landed there): no
+        // call, so no reconfigure and no IDR.
+        if enc.facts().maxrate_bps == bps {
+            self.asked_bps = Some(bps);
+            return;
+        }
         let t = Instant::now();
         let applied = enc.apply_rate(bps);
         let us = us_since(t);
         self.phases.apply_us += us;
         self.window.apply_us_max = self.window.apply_us_max.max(us);
-        match applied {
-            RateApplied::InPlace => self.applied_bps = bps,
-            RateApplied::NeedsReplacement => {
-                if self.rate_open.is_some() {
-                    return;
-                }
-                let (dims, fps) = (self.encoder_dims.unwrap_or((0, 0)), self.encoder_fps);
-                let Some(spec) = enc.spec_for(dims.0, dims.1, fps, bps) else {
-                    return;
-                };
-                self.rate_open = self.spawn_build(spec, Replaced::Rate, plan.epoch, None);
-                if self.rate_open.is_some() {
-                    self.applied_bps = bps;
-                }
-            }
+        self.asked_bps = Some(bps);
+        if applied == RateApplied::InPlace {
+            return;
         }
+        let (dims, fps) = (self.encoder_dims.unwrap_or((0, 0)), self.encoder_fps);
+        let spawned = match enc.spec_for(dims.0, dims.1, fps, bps) {
+            Some(spec) => self.spawn_build(spec, Replaced::Rate, plan.epoch, None),
+            None => Err("the encoder has no replacement for a rate move".to_string()),
+        };
+        match spawned {
+            Ok(pending) => self.rate_open = Some(pending),
+            Err(error) => self.replacement_failed(Replaced::Rate, error),
+        }
+    }
+
+    /// A replacement that could not be started or did not open: the live
+    /// encoder stays. A frame-rate one is not asked again for a while
+    /// (FR-119 P2b-2's `FPS_SWAP_RETRY`).
+    fn replacement_failed(&mut self, kind: Replaced, error: String) {
+        if kind == Replaced::Fps {
+            self.fps_retry_at = Some(Instant::now() + FPS_SWAP_RETRY);
+        }
+        self.emit(StageEvent::Fault {
+            at: Instant::now(),
+            what: StageFault::Replacement { error, kind },
+        });
     }
 
     fn spawn_build(
@@ -1438,52 +1599,40 @@ where
         kind: Replaced,
         spawned_epoch: u64,
         target: Option<TargetResolution>,
-    ) -> Option<Pending<<O::Backend as StageBackend>::Replacement>> {
+    ) -> Result<Pending<<O::Backend as StageBackend>::Replacement>, String> {
         let (tx, done) = std::sync::mpsc::sync_channel(1);
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name(format!("rc-build-{}", self.p.session))
             .spawn(move || {
                 let _ = tx.send(<O::Backend as StageBackend>::build(spec));
-            });
-        match spawned {
-            Ok(_) => Some(Pending {
+            })
+            .map(|_| Pending {
                 done,
                 kind,
                 started: Instant::now(),
                 spawned_epoch,
                 target,
-            }),
-            Err(e) => {
-                tracing::warn!(session = %self.p.session, %e, "FR-135 R8 stage: no builder thread — the change waits");
-                None
-            }
-        }
+                answer: None,
+            })
+            .map_err(|e| format!("no builder thread: {e}"))
     }
 
     /// Step 1's adoption of finished replacements, at a frame boundary.
     fn adopt_finished(&mut self, plan: &Plan) {
         let swap_from = Instant::now();
-        if let Some(done) = self.dims_open.as_ref().and_then(|p| p.done.try_recv().ok()) {
-            let pending = self.dims_open.take().expect("checked above");
+        if let Some(mut pending) = self.dims_open.take_if(|p| p.poll()) {
+            let done = pending.answer.take().expect("poll held an answer");
             self.land(pending, done);
         }
         let quiet = plan
             .stage
             .rate_adopt_after
             .is_none_or(|t| Instant::now() >= t);
-        if quiet && let Some(done) = self.rate_open.as_ref().and_then(|p| p.done.try_recv().ok()) {
-            let pending = self.rate_open.take().expect("checked above");
+        if quiet && let Some(mut pending) = self.rate_open.take_if(|p| p.poll()) {
+            let done = pending.answer.take().expect("poll held an answer");
             self.land(pending, done);
         }
         self.phases.swap_us += us_since(swap_from);
-        if let Some(p) = self.dims_open.as_ref()
-            && matches!(
-                p.done.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Disconnected)
-            )
-        {
-            self.dims_open = None;
-        }
     }
 
     fn land(
@@ -1510,15 +1659,15 @@ where
                 self.phases.apply_us += us;
                 self.window.apply_us_max = self.window.apply_us_max.max(us);
                 if !adopted {
-                    if kind == Replaced::Rate {
-                        self.applied_bps = 0;
-                    }
+                    // The plan's rate is not asked again until the controller
+                    // moves it (#5003 A7): its swap ends on this fault.
                     self.emit(StageEvent::Fault {
                         at: Instant::now(),
                         what: StageFault::Refused { kind },
                     });
                     return;
                 }
+                self.encoder_seq += 1;
                 self.p.send_epoch.fetch_add(1, Ordering::Relaxed);
                 if kind != Replaced::Rate {
                     self.encoder_dims = Some(dims);
@@ -1532,30 +1681,19 @@ where
                     self.window.dims_swaps += 1;
                 }
                 let facts = enc.facts();
-                self.applied_bps = facts.maxrate_bps;
+                // Running at what it was built at; the plan for the new count
+                // moves it from there (A7).
+                self.asked_bps = Some(facts.maxrate_bps);
                 self.emit(StageEvent::Adopted {
                     at: Instant::now(),
                     kind,
                     facts,
                     open_us,
                     spawned_epoch: pending.spawned_epoch,
+                    encoder_seq: self.encoder_seq,
                 });
             }
-            Err(e) => {
-                if kind == Replaced::Fps {
-                    self.fps_retry_at = Some(Instant::now() + FPS_SWAP_RETRY);
-                }
-                if kind == Replaced::Rate {
-                    self.applied_bps = 0;
-                }
-                self.emit(StageEvent::Fault {
-                    at: Instant::now(),
-                    what: StageFault::Replacement {
-                        error: e.to_string(),
-                        kind,
-                    },
-                });
-            }
+            Err(e) => self.replacement_failed(kind, e.to_string()),
         }
     }
 }

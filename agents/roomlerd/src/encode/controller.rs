@@ -31,7 +31,7 @@ use roomler_ai_remote_control::models::ChromaFormat;
 use super::governor::{AppliedBitrate, RateGovernor, WindowSenderStats};
 use super::plan::{Plan, PlanInputs, PlanKnobs, StageFields};
 use super::policy::{self, DimsInputs};
-use super::stage::{BackendFacts, Encoded, GateSkip, RateMoveCost};
+use super::stage::{BackendFacts, Built, Encoded, GateSkip, OpenAsked, RateMoveCost, Replaced};
 
 /// FR-62 — a held rate waits this long after the last frame with motion.
 pub(crate) const DEFER_QUIET: Duration = Duration::from_millis(1200);
@@ -134,7 +134,7 @@ impl RateMove {
         }
     }
 
-    fn supersede(&mut self) {
+    pub(crate) fn supersede(&mut self) {
         self.held = None;
         self.swap_wanted = None;
     }
@@ -427,14 +427,31 @@ pub(crate) struct SessionController {
     pub reopen_epoch: u64,
     pub last_ceiling_bps: u32,
     pub cq_bias: i32,
+    /// #5003 A7 — the stage's encoder count, mirrored from `Built` and
+    /// `Adopted`: the plan names it, and the stage applies a plan's rate,
+    /// dims and frame-rate moves only for the encoder it was produced for.
+    pub encoder_seq: u64,
     /// Counters the heartbeat and `note_window_sender` read.
     pub gate_skips: u64,
     pub shed_total: u64,
     pub send_stalls: u64,
-    pub stalled_passes: u64,
+    /// The stage's monotonic stall count (FR-65), the newest an event carried.
+    pub stalls_total: u64,
     win_skips_last: u64,
     win_sent_last: u64,
     win_stalls_last: u64,
+    /// #5003 A8 — the answer to the stage's latest open ask: (ask, dims, bps).
+    open_answer: Option<(u64, (u32, u32), u32)>,
+    /// The ask whose open ticked the governor (M3a.4): the first frame of the
+    /// encoder it opens skips its own tick, so the governor ticks once a frame,
+    /// as the old pump's `ticked_before_open`.
+    open_ticked_ask: Option<u64>,
+    skip_tick_seq: Option<u64>,
+    /// FR-35 — a persisted transport flip: the next open ticks first.
+    flip_rebuild_pending: bool,
+    /// FR-119 P2b-2 — a replacement at another frame rate did not open: none
+    /// is asked again before this (the stage keeps the same clock).
+    fps_retry_at: Option<Instant>,
     plan: Option<Plan>,
 }
 
@@ -458,13 +475,19 @@ impl SessionController {
             reopen_epoch: 0,
             last_ceiling_bps: 0,
             cq_bias: 0,
+            encoder_seq: 0,
             gate_skips: 0,
             shed_total: 0,
             send_stalls: 0,
-            stalled_passes: 0,
+            stalls_total: 0,
             win_skips_last: 0,
             win_sent_last: 0,
             win_stalls_last: 0,
+            open_answer: None,
+            open_ticked_ask: None,
+            skip_tick_seq: None,
+            flip_rebuild_pending: false,
+            fps_retry_at: None,
             plan: None,
         }
     }
@@ -490,10 +513,17 @@ impl SessionController {
         self.idr_epoch += 1;
     }
 
-    /// Drop the encoder and open afresh (a persisted transport flip, FR-35).
+    /// Drop the encoder and open afresh (a persisted transport flip, FR-35):
+    /// the open that follows ticks first (the old pump's `flip_rebuild_pending`).
     pub(crate) fn reopen(&mut self) {
         self.reopen_epoch += 1;
         self.live = None;
+        self.flip_rebuild_pending = true;
+    }
+
+    /// The stage's monotonic stall count, from any event that carries it.
+    pub(crate) fn note_stalls(&mut self, stalls_total: u64) {
+        self.stalls_total = self.stalls_total.max(stalls_total);
     }
 
     /// The ceiling chain at `dims` and `fps` (`rate_plan` → the learner →
@@ -544,7 +574,7 @@ impl SessionController {
         path: &mut impl Path,
     ) -> Option<GraceEnded> {
         self.gate_skips += 1;
-        self.stalled_passes += u64::from(ev.stalled);
+        self.note_stalls(ev.stalls_total);
         let budget = self.plan.map_or(usize::MAX, |p| p.queue_budget_bytes);
         self.grace.note_ledger(ev.inflight, budget);
         path.gate(&mut self.governor, self.constrained, ev.bytes);
@@ -572,13 +602,13 @@ impl SessionController {
             send_wait_avg_ms: avg_ms,
             frames_sent: u32::try_from(frames_sent.saturating_sub(self.win_sent_last))
                 .unwrap_or(u32::MAX),
-            stalled_passes: u32::try_from(self.stalled_passes.saturating_sub(self.win_stalls_last))
+            stalled_passes: u32::try_from(self.stalls_total.saturating_sub(self.win_stalls_last))
                 .unwrap_or(u32::MAX),
             opening: !self.grace.done(),
         });
         self.win_skips_last = self.gate_skips;
         self.win_sent_last = frames_sent;
-        self.win_stalls_last = self.stalled_passes;
+        self.win_stalls_last = self.stalls_total;
     }
 
     /// `Encoded`, from the opener grace's end to the overflow (the window's
@@ -593,7 +623,7 @@ impl SessionController {
         path: &mut impl Path,
     ) -> Stepped {
         let mut out = Stepped::default();
-        self.stalled_passes += u64::from(ev.stalled);
+        self.note_stalls(ev.stalls_total);
         self.live = Some(ev.facts);
         if ev.key {
             self.grace.on_key(ev.at_gate);
@@ -617,13 +647,23 @@ impl SessionController {
         let (ceiling, floor, rate) = self.ceiling_at(s, ev.dims, s.target_fps, true);
         self.last_ceiling_bps = ceiling;
         self.cq_bias = rate.cq_bias;
-        let applied = self.governor.pre_encode_tick(
-            ceiling,
-            floor,
-            self.constrained,
-            ev.capacity_at_gate,
-            ev.at_gate,
-        );
+        // FR-70 M3a.3/M3a.4: the first frame of an encoder whose open ticked
+        // skips its own tick (the old pump's `ticked_before_open`).
+        let skip_tick = self
+            .skip_tick_seq
+            .take_if(|seq| *seq == ev.encoder_seq)
+            .is_some();
+        let applied = if skip_tick {
+            None
+        } else {
+            self.governor.pre_encode_tick(
+                ceiling,
+                floor,
+                self.constrained,
+                ev.capacity_at_gate,
+                ev.at_gate,
+            )
+        };
         out.moved = applied.filter(|a| a.changed);
         out.ceiling_bps = ceiling;
         let live = Live::of(&ev.facts);
@@ -641,19 +681,41 @@ impl SessionController {
         out
     }
 
-    /// The open's rate at `dims` (the old pump's `open_rate`): the first open
-    /// at the ceiling under the remembered seed; a later one at the standing
-    /// target under the new ceiling (the old pump ticked once there; the
-    /// stage's open uses the last tick's target, one frame staler).
-    fn open_bps(&mut self, s: &SessionFacts, dims: (u32, u32)) -> u32 {
-        let (ceiling, _, rate) = self.ceiling_at(s, dims, s.target_fps, true);
+    /// #5003 A8 — the stage asks for an open at `ev.dims`: the old pump's
+    /// inline open's rate, at the event that carries its facts. The ceiling
+    /// chain at those dims, then `plan::open_rate`: the session's first open
+    /// at the ceiling under the remembered seed (FR-59 P8); a rebuild, or the
+    /// open after a persisted flip, ticks the governor FIRST with the stage's
+    /// sample and opens at what the tick hands out (M3a.4), superseding a
+    /// held target. The answer goes out in the next plan.
+    pub(crate) fn on_open_asked(
+        &mut self,
+        ev: &OpenAsked,
+        s: &SessionFacts,
+    ) -> super::plan::OpenRate {
+        self.note_stalls(ev.stalls_total);
+        let (ceiling, floor, rate) = self.ceiling_at(s, ev.dims, s.target_fps, true);
         self.last_ceiling_bps = ceiling;
         self.cq_bias = rate.cq_bias;
-        let applied = self.governor.applied_bps();
-        super::plan::open_rate(applied, self.governor.open_at_bps(), ceiling, false, || {
-            applied.min(ceiling)
-        })
-        .bps
+        let constrained = self.constrained;
+        let flip = std::mem::take(&mut self.flip_rebuild_pending);
+        let governor = &mut self.governor;
+        let open = super::plan::open_rate(
+            governor.applied_bps(),
+            governor.open_at_bps(),
+            ceiling,
+            flip,
+            || {
+                let _ = governor.pre_encode_tick(ceiling, floor, constrained, ev.capacity, ev.at);
+                governor.applied_bps()
+            },
+        );
+        if open.ticked {
+            self.rate.supersede();
+        }
+        self.open_ticked_ask = open.ticked.then_some(ev.ask);
+        self.open_answer = Some((ev.ask, ev.dims, open.bps));
+        open
     }
 
     /// The plan for the stage now (`produce_staged`), published by the shell
@@ -670,13 +732,20 @@ impl SessionController {
         let target = policy::plan_dims(&dims).effective_target;
         let want_dims = super::resample::target_dims(s.native, target);
         let open = s.native != (0, 0);
-        if self.live.is_none() && open {
-            let bps = self.open_bps(s, want_dims);
-            self.rate.opened(bps);
-        }
+        // The replacement's rate under the ceiling of the dims and frame rate
+        // it opens FOR (FR-70 M3a.2, design §4), as the stage's move will ask
+        // it: the wanted rate only when a frame-rate move is due (its retry
+        // clock passed), else the live encoder's.
         let replace_bps = match self.live {
-            Some(live) if open && (live.dims != want_dims || live.fps != s.want_fps) => {
-                let (ceiling, _, _) = self.ceiling_at(s, want_dims, s.want_fps, false);
+            Some(live)
+                if open
+                    && (live.dims != want_dims
+                        || (live.fps != s.want_fps
+                            && self.fps_retry_at.is_none_or(|t| now >= t))) =>
+            {
+                let fps_move = live.fps != s.want_fps && self.fps_retry_at.is_none_or(|t| now >= t);
+                let to_fps = if fps_move { s.want_fps } else { live.fps };
+                let (ceiling, _, _) = self.ceiling_at(s, want_dims, to_fps, false);
                 policy::replacement_open_bps(
                     ceiling,
                     self.governor.applied_bps(),
@@ -718,6 +787,10 @@ impl SessionController {
             replace_bps,
             cq_bias: self.cq_bias,
             constrained: self.constrained,
+            encoder_seq: self.encoder_seq,
+            open_ask: self.open_answer.map_or(0, |a| a.0),
+            open_for: self.open_answer.map_or((0, 0), |a| a.1),
+            open_bps: self.open_answer.map_or(0, |a| a.2),
         };
         let plan = super::plan::produce_staged(
             &inputs,
@@ -730,31 +803,57 @@ impl SessionController {
         plan
     }
 
-    /// An open landed (`Built`).
-    pub(crate) fn on_built(&mut self, facts: BackendFacts, bps: u32) {
-        self.live = Some(facts);
-        self.rate.opened(bps);
+    /// An open landed (`Built`): the stage runs at its rate, and an encoder
+    /// whose open ticked skips its first frame's tick.
+    pub(crate) fn on_built(&mut self, b: &Built) {
+        self.live = Some(b.facts);
+        self.encoder_seq = b.encoder_seq;
+        self.rate.opened(b.bps);
         self.governor.on_encoder_rebuilt();
+        self.skip_tick_seq = (self.open_ticked_ask == Some(b.open_ask)).then_some(b.encoder_seq);
+        self.open_ticked_ask = None;
+        self.open_answer = None;
     }
 
     /// A replacement adopted (`Adopted`): a dims or frame-rate move runs at
     /// the rate it opened at until the next tick, at the new dims' ceiling;
     /// a rate one ends the swap.
-    pub(crate) fn on_adopted(&mut self, facts: BackendFacts, rate_swap: bool, now: Instant) {
+    pub(crate) fn on_adopted(
+        &mut self,
+        facts: BackendFacts,
+        kind: Replaced,
+        encoder_seq: u64,
+        now: Instant,
+    ) {
+        let from_fps = self.live.map(|l| l.fps);
         self.live = Some(facts);
-        if rate_swap {
+        self.encoder_seq = encoder_seq;
+        if kind == Replaced::Rate {
             self.rate
                 .swap_done(now, Some(facts.maxrate_bps), facts.maxrate_bps);
         } else {
+            if from_fps != Some(facts.fps) {
+                self.fps_retry_at = None;
+            }
             self.rate.opened(facts.maxrate_bps);
             self.governor.on_encoder_rebuilt();
         }
     }
 
-    /// A rate replacement failed or was refused: the encoder stays.
-    pub(crate) fn on_swap_failed(&mut self, now: Instant) {
-        let live_bps = self.live.map_or(0, |l| l.maxrate_bps);
-        self.rate.swap_done(now, None, live_bps);
+    /// A replacement failed, could not start, or was refused: the encoder
+    /// stays. A rate one ends the swap; a frame-rate one that did not OPEN
+    /// (`refused` false) waits out FR-119 P2b-2's retry clock, as the stage does.
+    pub(crate) fn on_replacement_failed(&mut self, kind: Replaced, refused: bool, now: Instant) {
+        match kind {
+            Replaced::Rate => {
+                let live_bps = self.live.map_or(0, |l| l.maxrate_bps);
+                self.rate.swap_done(now, None, live_bps);
+            }
+            Replaced::Fps if !refused => {
+                self.fps_retry_at = Some(now + super::stage::FPS_SWAP_RETRY);
+            }
+            Replaced::Fps | Replaced::Dims => {}
+        }
     }
 
     /// The stage dropped its encoder (rc.443's rebuild, rc.217's fallback).

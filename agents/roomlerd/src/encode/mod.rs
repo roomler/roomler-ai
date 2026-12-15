@@ -140,6 +140,10 @@ pub mod slow_start;
 /// the FFmpeg DC session runs it, and the libvpx loop joins in R8's part 2.
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub(crate) mod stage;
+/// FR-135 R8 — the FFmpeg encoder on the encode stage: the backend seam and
+/// the session's opener (`stage::StageBackend`, `stage::StageOpener`).
+#[cfg(feature = "ffmpeg-encoder")]
+pub(crate) mod stage_ffmpeg;
 /// FR-65 P0 — the pump stall watch's verdict and phase attribution (pure).
 /// Extracted from the pump so it compiles and is tested on the DEFAULT feature
 /// set: the rule deciding whether an operator ever sees a stall used to live

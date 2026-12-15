@@ -266,6 +266,23 @@ pub(crate) struct StageFields {
     pub cq_bias: i32,
     /// The transport profile an open is built for.
     pub constrained: bool,
+    /// The encoder this plan was produced for: the stage counts one at each
+    /// open and each adoption, and the controller mirrors the count from
+    /// `Built` and `Adopted`. The stage applies the plan's rate, dims and
+    /// frame-rate moves only when this is its own count, so a plan produced
+    /// before the controller heard of a new encoder never re-rates it to the
+    /// old dims' rate (FR-70 M3a.4, design §4) nor asks a second replacement.
+    pub encoder_seq: u64,
+    /// The open's answer (#5003 A11): the ask of the stage's it answers
+    /// (`StageEvent::OpenAsked`), 0 for none. The stage opens only on an
+    /// answer to its latest ask, for the dims it asked at.
+    pub open_ask: u64,
+    /// The dims the answer is for: the frame's, as the stage asked.
+    pub open_for: (u32, u32),
+    /// The rate the open is built at: `plan::open_rate` under the ceiling at
+    /// `open_for`, after the open's own tick on a rebuild (the old pump's
+    /// inline open, M3a.4).
+    pub open_bps: u32,
 }
 
 impl StageFields {
@@ -289,6 +306,10 @@ impl StageFields {
             replace_bps: 0,
             cq_bias: 0,
             constrained: false,
+            encoder_seq: 0,
+            open_ask: 0,
+            open_for: (0, 0),
+            open_bps: 0,
         }
     }
 }
@@ -482,7 +503,7 @@ pub(crate) fn produce_staged(
 }
 
 /// How many `u64` words a [`Plan`] takes in a [`PlanCell`].
-const PLAN_WORDS: usize = 15;
+const PLAN_WORDS: usize = 19;
 
 /// A [`TargetResolution`] as one word: 0 is `Native`, else the fixed dims
 /// with the top bit set (a fixed target of 0×0 is still told apart).
@@ -614,6 +635,10 @@ impl PlanCell {
             u64::from(s.open_fps) | (u64::from(s.cq_bias as u32) << 32),
             target_word(s.target),
             u64::from(s.swap_fps) | (u64::from(s.replace_bps) << 32),
+            s.encoder_seq,
+            s.open_ask,
+            u64::from(s.open_for.0) | (u64::from(s.open_for.1) << 32),
+            u64::from(s.open_bps),
         ]
     }
 
@@ -648,6 +673,10 @@ impl PlanCell {
                 swap_fps: lo(w[14]),
                 replace_bps: hi(w[14]),
                 cq_bias: hi(w[12]) as i32,
+                encoder_seq: w[15],
+                open_ask: w[16],
+                open_for: (lo(w[17]), hi(w[17])),
+                open_bps: lo(w[18]),
             },
         }
     }
@@ -3077,6 +3106,10 @@ mod tests {
             replace_bps: 2_500_000,
             cq_bias: -2,
             constrained: true,
+            encoder_seq: 4,
+            open_ask: 5,
+            open_for: (1920, 1080),
+            open_bps: 6_000_000,
         }
     }
 
@@ -3152,6 +3185,10 @@ mod tests {
         stage.skip_divisor = u32::MAX;
         stage.open_fps = u32::MAX;
         stage.swap_fps = u32::MAX - 1;
+        stage.encoder_seq = u64::MAX - 3;
+        stage.open_ask = u64::MAX - 5;
+        stage.open_for = (u32::MAX, u32::MAX - 2);
+        stage.open_bps = u32::MAX - 9;
         let mut p = produce_staged(&constrained(Some(395_000)), &k, u32::MAX, stage, None);
         p.dims = (u32::MAX, 1);
         p.epoch = u64::MAX;
@@ -3226,6 +3263,10 @@ mod tests {
                     replace_bps: n32.wrapping_add(15),
                     cq_bias: n32.wrapping_add(12) as i32,
                     constrained: n % 5 == 0,
+                    encoder_seq: n + 16,
+                    open_ask: n + 17,
+                    open_for: (n32.wrapping_add(18), n32.wrapping_add(19)),
+                    open_bps: n32.wrapping_add(20),
                 },
                 epoch: n,
             }

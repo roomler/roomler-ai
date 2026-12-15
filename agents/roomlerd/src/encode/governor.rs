@@ -743,6 +743,15 @@ impl RateGovernor {
         self.skip_divisor
     }
 
+    /// FR-135 R8 — the encode stage skipped a delta frame under
+    /// [`Self::skip_divisor`]: the count [`Self::should_skip_delta_frame`]
+    /// keeps on the old pump, so the heartbeat's `frames_skipped_decode` reads
+    /// the same on both.
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+    pub fn note_delta_skipped(&mut self) {
+        self.frames_skipped_decode += 1;
+    }
+
     /// FR-59 P4 — is production paused for a queue drain right now?
     ///
     /// Polled by the pump every iteration. Clearing the deadline here
