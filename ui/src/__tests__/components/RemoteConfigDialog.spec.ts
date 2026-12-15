@@ -14,13 +14,33 @@ import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import type { Agent } from '@/stores/agents'
+import { ApiError } from '@/api/client'
+import { DEFAULT_ADMIN } from '@/utils/permissions'
 
-const hoisted = vi.hoisted(() => ({ agent: {} as Record<string, unknown> }))
+const hoisted = vi.hoisted(() => ({
+  agent: {} as Record<string, unknown>,
+  tenant: { myPermissions: null as number | null, isOwner: true },
+}))
 
 vi.mock('@/stores/agents', () => ({ useAgentStore: () => hoisted.agent }))
-// An owner may grant both exec and SSH, so no switch is disabled.
+// The real client imports the app router. The dialog reads only ApiError's
+// status (FR-167 D23: a 409 reloads the device), so a stand-in of its shape.
+vi.mock('@/api/client', () => {
+  class ApiError extends Error {
+    constructor(
+      public status: number,
+      public data: unknown,
+      message?: string,
+    ) {
+      super(message || (data as Record<string, string> | null)?.message || `API error ${status}`)
+    }
+  }
+  return { api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() }, ApiError }
+})
+// An owner may grant both exec and SSH, so no switch is disabled. FR-167 D23's
+// cells set a device admin's mask instead, for one test each.
 vi.mock('@/stores/tenant', () => ({
-  useTenantStore: () => ({ myPermissions: null, isOwner: true }),
+  useTenantStore: () => hoisted.tenant,
 }))
 
 import RemoteConfigDialog from '@/components/admin/RemoteConfigDialog.vue'
@@ -61,6 +81,7 @@ function agentStore() {
     ensureOrgExecEnabled: vi.fn(),
     ensureOrgSshEnabled: vi.fn(),
     updateDesiredConfig: vi.fn().mockResolvedValue({ revision: 4 }),
+    fetchAgent: vi.fn().mockResolvedValue({}),
   }
 }
 
@@ -68,6 +89,7 @@ let store: ReturnType<typeof agentStore>
 beforeEach(() => {
   store = agentStore()
   hoisted.agent = store
+  hoisted.tenant = { myPermissions: null, isOwner: true }
 })
 
 let wrapper: VueWrapper | null = null
@@ -357,3 +379,179 @@ function captionOf(key: string): string {
   )
   return select?.nextElementSibling?.textContent?.replace(/\s+/g, ' ') ?? ''
 }
+
+// FR-167 D23 — the canary list: a field of its own, filled from the request;
+// an ADD is stopped before it is sent where the server would refuse it
+// (ADMINISTRATOR first, then a device whose hello says `media-canary`, matched
+// by equality), a take-away never is; and the crash guard's hold is on screen.
+describe('RemoteConfigDialog pushes the canary list inside D23 (FR-167)', () => {
+  /** A device of a build that takes a pushed canary list, unless `rpc` says
+   *  otherwise. */
+  function canaryAgent(
+    desired: Record<string, unknown>,
+    rpc: string[] = ['config', 'config-report', 'media-plan', 'media-canary'],
+    remote: Record<string, unknown> = {},
+  ): Agent {
+    return {
+      id: AGENT_ID,
+      name: 'build-01',
+      agent_version: '0.4.249',
+      capabilities: { rpc },
+      remote_config: { desired: { revision: 3, ...desired }, state: 'applied', ...remote },
+    } as unknown as Agent
+  }
+
+  async function typeInto(key: string, value: string) {
+    const input = field(key)!
+    input.value = value
+    input.dispatchEvent(new Event('input'))
+    await flushPromises()
+  }
+
+  function canaryWarning(): string | undefined {
+    return alerts().find((t) => t.includes('canary list'))
+  }
+
+  it('fills the field from the request, and an administrator sends an add', async () => {
+    mountOpen(canaryAgent({ rc_media_canary: 'capture_wait' }))
+    await flushPromises()
+    expect(field('rc_media_canary')?.value).toBe('capture_wait')
+    await typeInto('rc_media_canary', 'capture_wait, copy_readback')
+    expect(canaryWarning()).toBeUndefined()
+    button('Request')!.click()
+    await flushPromises()
+    expect(store.updateDesiredConfig).toHaveBeenCalledWith(TID, AGENT_ID, {
+      rc_media_canary: 'capture_wait, copy_readback',
+    })
+  })
+
+  it('stops a device admin below ADMINISTRATOR before an add, and never before a take-away', async () => {
+    hoisted.tenant = { myPermissions: DEFAULT_ADMIN, isOwner: false }
+    mountOpen(canaryAgent({ rc_media_canary: 'capture_wait,copy_readback' }))
+    await flushPromises()
+    // A swap adds a name: refused, Request off, the words say whose call it is.
+    await typeInto('rc_media_canary', 'capture_wait,cross_adapter')
+    expect(canaryWarning()).toContain('cross_adapter')
+    expect(canaryWarning()).toContain('ADMINISTRATOR')
+    expect(button('Request')?.disabled).toBe(true)
+    // The stored names again, in another order: nothing to stop.
+    await typeInto('rc_media_canary', 'copy_readback, capture_wait')
+    expect(canaryWarning()).toBeUndefined()
+    // A shorter list, none, and a blank box (not managed) add nothing, so
+    // nothing stops them (a blank box is no kill: the device keeps its file).
+    for (const v of ['capture_wait', 'none', '']) {
+      await typeInto('rc_media_canary', v)
+      expect(canaryWarning(), v).toBeUndefined()
+      expect(button('Request')?.disabled, v).toBe(false)
+    }
+    button('Request')!.click()
+    await flushPromises()
+    expect(store.updateDesiredConfig).toHaveBeenCalledWith(TID, AGENT_ID, {})
+  })
+
+  it('counts every name as an add when the list was not managed', async () => {
+    hoisted.tenant = { myPermissions: DEFAULT_ADMIN, isOwner: false }
+    mountOpen(canaryAgent({ rc_media_legacy: 'none' }))
+    await flushPromises()
+    await typeInto('rc_media_canary', 'capture_wait')
+    expect(canaryWarning()).toContain('ADMINISTRATOR')
+    await typeInto('rc_media_canary', 'none')
+    expect(canaryWarning()).toBeUndefined()
+  })
+
+  it('stops an add to a device whose hello lacks the verb, or says a longer one', async () => {
+    for (const rpc of [[], ['config', 'media-plan'], ['media-canary-v2']]) {
+      mountOpen(canaryAgent({ rc_media_canary: 'none' }, rpc))
+      await flushPromises()
+      await typeInto('rc_media_canary', 'capture_wait')
+      expect(canaryWarning(), rpc.join()).toContain('Update the device first')
+      expect(button('Request')?.disabled).toBe(true)
+      // A take-away is never stopped, an old device's included: the list does
+      // nothing there either way (the view notes it `ignored`).
+      await typeInto('rc_media_canary', '')
+      expect(canaryWarning()).toBeUndefined()
+      wrapper?.unmount()
+      wrapper = null
+      document.body.innerHTML = ''
+    }
+  })
+
+  it('says what the crash guard holds, and the way back', async () => {
+    mountOpen(
+      canaryAgent(
+        { rc_media_canary: 'capture_wait' },
+        undefined,
+        {
+          state: 'held',
+          report: {
+            revision: 3,
+            outcome: 'applied',
+            live: [],
+            needs_restart: [],
+            held: ['capture_wait:crashed'],
+            reported_at: '2026-12-15T06:00:00Z',
+          },
+        },
+      ),
+    )
+    await flushPromises()
+    const status = alerts().find((t) => t.includes('crash guard holds'))
+    expect(status).toBeDefined()
+    expect(status).toContain("Held by the device's crash guard: capture_wait:crashed")
+    expect(status).toContain('until a pushed canary list stops naming them')
+    expect(status).toContain('does not lift a name a push named')
+    expect(status).toContain('while the device is online')
+  })
+
+  // F3: on a daemon before D23 the stored list does nothing either way, so the
+  // dialog says so beside the state, and names the kill that works there.
+  it('notes a canary list the device cannot read, and names the kill there', async () => {
+    mountOpen(
+      canaryAgent({ rc_media_canary: 'none' }, ['config', 'config-report'], {
+        ignored: ['rc_media_canary'],
+      }),
+    )
+    await flushPromises()
+    const status = alerts().find((t) => t.startsWith('Applied'))
+    expect(status).toBeDefined()
+    expect(status).toContain("This device's roomlerd predates rc_media_canary")
+    expect(status).toContain('ignores the list either way')
+    expect(status).toContain('use rc_media_legacy')
+  })
+
+  it('says nothing of the sort without the note', async () => {
+    mountOpen(canaryAgent({ rc_media_canary: 'capture_wait' }))
+    await flushPromises()
+    const status = alerts().find((t) => t.startsWith('Applied'))
+    expect(status).toBeDefined()
+    expect(status).not.toContain('predates rc_media_canary')
+  })
+
+  // F2: the store is a compare-and-swap, and a lost race answers 409 with
+  // nothing stored. The dialog stays open with the admin's draft, says so, and
+  // reloads the device's row; a 403 reloads nothing.
+  it('reloads the device after a 409 and keeps the draft', async () => {
+    const lost = new ApiError(409, {
+      error: 'conflict',
+      message: "Another change to this device's configuration was stored while yours was on its way",
+    })
+    store.updateDesiredConfig.mockRejectedValueOnce(lost)
+    mountOpen(canaryAgent({ rc_media_canary: 'capture_wait' }))
+    await flushPromises()
+    await typeInto('rc_media_canary', 'none')
+    button('Request')!.click()
+    await flushPromises()
+    expect(alerts().some((t) => t.includes('was stored while yours was on its way'))).toBe(true)
+    expect(store.fetchAgent).toHaveBeenCalledWith(TID, AGENT_ID)
+    expect(field('rc_media_canary')?.value).toBe('none')
+    expect(wrapper?.emitted('saved')).toBeUndefined()
+
+    store.updateDesiredConfig.mockRejectedValueOnce(
+      new ApiError(403, { error: 'forbidden', message: 'requires ADMINISTRATOR' }),
+    )
+    store.fetchAgent.mockClear()
+    button('Request')!.click()
+    await flushPromises()
+    expect(store.fetchAgent).not.toHaveBeenCalled()
+  })
+})
