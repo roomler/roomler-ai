@@ -1071,16 +1071,16 @@ the two reads would still read as a budget divergence: no counter classifies
 the budget fields yet, and none has been seen.
 
 **What a full rebuild is built at (FR-70 M3a.4).** The pump asks
-`encode::plan::frame_step` (`agents/roomlerd/src/encode/plan.rs:1446`) whether a
+`encode::plan::frame_step` (`agents/roomlerd/src/encode/plan.rs:1483`) whether a
 frame is served by the live encoder, dropped, or opened for. An open is for the
 frame resampled to the plan's target, never to M2's pin, and
-`encode::plan::open_rate` (`plan.rs:1502`) ticks the controller first, under the
+`encode::plan::open_rate` (`plan.rs:1539`) ticks the controller first, under the
 ceiling of the dims it opens at, so the encoder opens at the rate the plan
 holds when its first frame encodes; the pass's own tick is then skipped. A
 keepalive of a frame the capture scaled under a cap since raised cannot reach
 the plan's geometry: it waits for a fresh capture out of an allowance of its
 own, 25 keepalives (about 1.5 s) refilled with the three-frame budget at each
-cap change (`encode::plan::StaleBudget`, `plan.rs:1387`), and only then spends
+cap change (`encode::plan::StaleBudget`, `plan.rs:1424`), and only then spends
 that budget and opens at its own size, as before. The AC10 week from
 2026-11-11 found the two shapes this closes: a capture flapping between one
 display and the virtual screen, whose rebuild opened at the virtual screen's
@@ -1099,12 +1099,12 @@ divergence. Design and anchors: FR-70 §"M3a.4".
 
 **Where each build is judged (FR-70 M3a.5).** The shadow judges each encoder
 the loop builds once, against the plan of its own moment. An inline open's
-dims are judged in its own pass (`Shadow::note_built`, `plan.rs:1120`), under
+dims are judged in its own pass (`Shadow::note_built`, `plan.rs:1157`), under
 the lag rule above, and a dims swap's at its adoption, against the plan of the
-inputs M2 decided it from (`Shadow::note_dims_swap_adopted`, `plan.rs:1241`):
-`Shadow::swap_spawn` (`plan.rs:1219`) records that plan's geometry, not the
+inputs M2 decided it from (`Shadow::note_dims_swap_adopted`, `plan.rs:1278`):
+`Shadow::swap_spawn` (`plan.rs:1256`) records that plan's geometry, not the
 snapshot's. Every build's rate is judged at the first tick of a pass that
-encodes a frame with it (`Shadow::after_tick`, `plan.rs:1158`). A pass can end
+encodes a frame with it (`Shadow::after_tick`, `plan.rs:1195`). A pass can end
 before its tick at the drain, and the build's rate then waits for that frame.
 The decode-pressure skip does not end it: since #4513 it passes the first
 frame of an encoder that has taken none since it was opened, adopted or

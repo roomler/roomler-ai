@@ -3093,7 +3093,7 @@ flowchart LR
 |---|---|
 | The encoder's own move, in place or by a rebuild | `set_bitrate` ([`encoder.rs:3086`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L3086)), on `FfmpegEncoder::ladder` ([`encoder.rs:2608`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2608)) |
 | A background replacement, at a new rate or new dims | `rebuild_spec` and `rebuild_spec_at` ([`encoder.rs:2615`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2615), [`:2639`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2639)); `RebuildSpec` carries the switch ([`:2521`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2521)), so the replacement opens as the live encoder did |
-| FR-70's plan, and its shadow's every judgement | `PlanKnobs::high_refresh` and `ladder` ([`plan.rs:379`](../agents/roomlerd/src/encode/plan.rs#L379), [`:408`](../agents/roomlerd/src/encode/plan.rs#L408)); `rung` ([`plan.rs:718`](../agents/roomlerd/src/encode/plan.rs#L718)) |
+| FR-70's plan, and its shadow's every judgement | `PlanKnobs::high_refresh` and `ladder` ([`plan.rs:379`](../agents/roomlerd/src/encode/plan.rs#L379), [`:408`](../agents/roomlerd/src/encode/plan.rs#L408)); `rung` ([`plan.rs:755`](../agents/roomlerd/src/encode/plan.rs#L755)) |
 
 ⚠️ **The switch reaches the encoder through a scope**, a thread-local around the open
 ([`high_refresh.rs:35`](../agents/roomlerd/src/encode/ffmpeg/high_refresh.rs#L35)), as
