@@ -856,7 +856,7 @@ sequenceDiagram
 | The encoder's caps | nothing: read once at the open into `Ops::caps` (#5008 review M3) | `reconfig_forces_idr()` reads the environment (`node_env`), which takes the process's lock: it ran every pass, through `facts()` |
 | GPU frames: `Frame::cpu()`'s readback warning, FR-118's device-move reopen lines in `encode_sync` | a log line | unreachable today: a session with GPU frames is refused `encode_stage:no_capture_stage`. They are D28 rows to answer before GPU frames reach the stage |
 
-**The proofs** (#4984 §8), in the PR:
+**The proofs** (#4984 §8), in the PR. Each test in an M6 row (#5008 review M6) was seen red by its own mutation, which its doc comment names with the CI job that showed it:
 
 | Claim | Test |
 |---|---|
@@ -873,6 +873,14 @@ sequenceDiagram
 | The FFmpeg loop's own code on the pass takes no lock and writes no line | `encode::stage::tests::ffmpegs_code_on_the_pass_takes_no_lock_and_writes_no_line`: its backend over M1's encoder and R4b's reader as its source |
 | FR-101's screen leg on the on arm, for every codec | `encode::stage::tests::the_screen_leg_is_sampled_on_the_pass_once_a_second_while_a_limit_runs`, `…::every_codec_on_the_stage_notes_the_screen_leg_through_the_shell`, and the two halves against `note_frame` (#5008 review P2-2): `session_idle::tests::the_stages_two_halves_read_the_screen_as_note_frame_does` |
 | FR-112 P1: the stage's thread asks for its clock | `encode::stage::tests::the_stage_thread_asks_for_its_clock_first_as_m1s_encoder_thread_does` |
+| The shell's tick: one beat after a slow one, never a burst and no spin; a full channel and a steady stream never starve it; a publish at least every `EVENT_BATCH` events (M6, P1) | `peer::encode_stage::m6_tests::a_slow_tick_is_followed_by_the_next_beat_not_a_burst_and_nothing_spins`, `…::a_full_channel_and_a_steady_stream_never_starve_the_tick`, `…::a_channel_kept_full_still_gets_a_publish_every_batch_and_the_tick` |
+| The stage's end reaches the plan with its reason; a stage that ends without a word is an encoder fault, `STAGE_UNWOUND` (M6, P2, m1) | `peer::encode_stage::m6_tests::the_stages_end_reaches_the_plan_with_its_reason`, `…::a_stage_that_ends_without_a_word_is_an_encoder_fault_in_the_plan` |
+| A hook that panics ends the shell and stops the stage (M6, P3) | `peer::encode_stage::m6_tests::a_hook_that_panics_ends_the_shell_and_stops_the_stage` |
+| Lost samples are counted, and the transitions held ahead of them land: the plan names its encoder, `rc:media-plan` its cell (M6, P5, M2) | `peer::encode_stage::m6_tests::lost_samples_are_counted_and_the_transitions_held_ahead_of_them_land` |
+| Every key-frame source asks one key frame and is consumed (the viewer, the lock edge both ways, a joiner, rc.97's `NotOpen`), and a viewer's ask reaches the stage's plan within a tick (M6, P4) | `peer::encode_stage::m6_tests::each_key_frame_source_asks_one_key_frame_and_is_consumed`, `…::a_viewers_ask_reaches_the_stages_plan_within_a_tick` |
+| A capture that stopped tells the viewers (FR-80) and stops the plan; one stopped at the screen ends the session as `ShareStop` with no fault (FR-93 P6c) (M6, P6) | `peer::encode_stage::m6_tests::a_capture_that_stopped_tells_the_viewers_and_stops_the_plan`, `…::a_capture_stopped_at_the_screen_ends_the_session_and_tells_no_fault` |
+| The FFmpeg hooks' heartbeat takes the old loop's steps in its order (M6, P7) | `peer::encode_stage_ffmpeg::m6_tests::the_ffmpeg_hooks_heartbeat_takes_the_old_loops_steps_in_its_order` |
+| The opener gets the plan's open, its chroma and the session's `high_refresh` scope; a failed open is a fault with every candidate it tried, R2's trail in order (M6, P6) | `encode::stage_ffmpeg::m6_tests::the_cascade_gets_the_plans_open_its_chroma_and_the_sessions_scope`, `…::a_failed_open_is_a_fault_with_every_candidate_it_tried` |
 
 | | |
 |---|---|
