@@ -556,13 +556,18 @@ entries at the next start:
   `not_primary`, since the guard is machine-wide state a secondary org's admin must
   not read), and the server's state is `held`, never `applied`
   (`RemoteConfigState::Held`);
-- the hold lifts only when the list stops naming the entry, and **once a push
-  has carried the key, only a push lifts a hold a push named** (review F4, the
-  hub's ruling A): the guard keeps the names of the last push that carried the
-  key (`CanaryGuard::note_push`), and a local edit or a clear lifts only an entry
-  no push names. Otherwise a local `none` would lift the hold and the standing
-  request, re-sent at every reconnect, would write the entry back with no new
-  add. Naming it again after a lift is a new add, so an `ADMINISTRATOR`'s.
+- the hold lifts only when **nothing names the entry any more**: neither the
+  device's own list nor the last push that carried the key, whose names the
+  guard keeps (`CanaryGuard::note_push`, `Inner::lift_unnamed`). Who lifts which
+  hold is the table below. Naming it again after a lift is a new add, so an
+  `ADMINISTRATOR`'s.
+
+| The held entry is named by | Its hold lifts on | Why |
+|---|---|---|
+| the last push that carried the key, whatever the file says | a push that stops naming it: the kill, a shorter list, `none` | a local `none` would be undone by the standing request, re-sent at every reconnect, which writes the entry back with no new add (review F4, the hub's ruling A) |
+| the device's own list only: no push carried the key, or the last one did not name it | a local edit that stops naming it (`roomler config set`, `roomler config clear`) | a push that once carried the key does not decide an entry it never named. After the opt-in is revoked (gate 4 refuses every later push) or the key goes back to *not managed*, no push may ever come, and a crash under the device's own entry must still hold (the hub's second review, P1) |
+| every name the list held, at a start whose record could not be read or parsed | a push only | what a push named went with the record, so the guard counts the list as pushed: the conservative reading (P3). A device that takes no push gets out by a kill push once it opts in, or by an administrator of the machine deleting `rc-media-canary.json` while the daemon is stopped |
+
 
 ⚠️ **One false hold, on the safe side** (the hub's ruling of 2026-12-15): a removal
 and a re-add the device never saw, because it was offline in between, leave the
@@ -585,7 +590,12 @@ process the OS or a supervisor ends between the two keeps its records, and the
 next start holds them. A false hold costs one
 `ADMINISTRATOR` re-add; a false clear risks a crash loop on a fleet device. A
 record that cannot be read holds every entry beyond the default the list names,
-and one that cannot be written refuses the session's entries as `unguarded`.
+and counts the list as pushed (the table above), and one that cannot be written
+refuses the session's entries as `unguarded`. The guard's lock is held across
+its writes' flushes, so nothing on an org's signalling task waits on it: the
+config report reads the held entries on a blocking thread (`canary_held`), and
+a session's mark copies the grace at its open, so its drop takes no lock (the
+hub's second review, P2).
 
 ⚠️ **`rc_sessions_survive_reattach`, FR-138's switch that keeps a live remote
 session through the loss of the control socket, is not pushable.** It

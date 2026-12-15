@@ -4554,7 +4554,12 @@ pub(crate) async fn answer_config_push(
     drop(parked);
     // FR-167 D23 — read after the apply: the list the report speaks of is
     // the one just written, and a kill push has lifted its holds.
-    report_applied(outbound_tx, revision, applied, remote_cfg.canary_held());
+    report_applied(
+        outbound_tx,
+        revision,
+        applied,
+        remote_cfg.canary_held().await,
+    );
 }
 
 /// FR-155 P3b (W13) — the wait for the one-row lock on behalf of the parked
@@ -4602,7 +4607,7 @@ async fn write_parked_push(remote_cfg: crate::remote_config::RemoteConfigService
                 push.revision,
                 roomler_ai_remote_control::models::ConfigOutcome::NotOptedIn,
                 None,
-                remote_cfg.canary_held(),
+                remote_cfg.canary_held().await,
             );
             return;
         }
@@ -4616,7 +4621,7 @@ async fn write_parked_push(remote_cfg: crate::remote_config::RemoteConfigService
             &push.outbound,
             push.revision,
             applied,
-            remote_cfg.canary_held(),
+            remote_cfg.canary_held().await,
         );
         return;
     }
@@ -7125,14 +7130,14 @@ async fn handle_server_msg(
                 // between "update this device" and "go set one key on it".
                 // FR-167 D23 (review F7) — with what the crash guard holds: the
                 // device's own list still runs at each session's open, so a
-                // held entry matters here too. (A lift it allows writes the
-                // record on this task: rare, and small.)
+                // held entry matters here too. (Read on a blocking thread: a
+                // lift it allows writes the record, review 2 P2.)
                 report_config_status(
                     outbound_tx,
                     revision,
                     ConfigOutcome::NotOptedIn,
                     None,
-                    remote_cfg.canary_held(),
+                    remote_cfg.canary_held().await,
                 );
                 return Ok(());
             }

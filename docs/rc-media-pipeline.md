@@ -168,8 +168,8 @@ session's encoder and capture are released still counts. A clean stop clears it 
 media code can run (`CanaryGuard::finish_clean_stop`, after the runtime's shutdown). A record the
 daemon never closed, whatever ended it, holds its entries at the next start: every session
 refuses them as `<path>:crashed` in its plan's `refused`, and the config report names them in
-`held` until the list stops naming them; once a push named an entry, only a push lifts its hold
-(`CanaryGuard::note_push`).
+`held` until nothing names them any more: a push lifts what the last push named, and the device's
+own list what only it names (`CanaryGuard::note_push`, `Inner::lift_unnamed`).
 
 ```mermaid
 flowchart LR
@@ -178,7 +178,7 @@ flowchart LR
   W -->|"not written"| U["refused unguarded:<br/>the old code"]
   R -->|"the last holder of its paths<br/>drops (+30 s), or a clean stop"| C["the record is cleared"]
   R -->|"a crash, a power loss,<br/>an OS restart"| H["next start: HELD,<br/>refused crashed"]
-  H -->|"a push stops<br/>naming it"| L["the hold lifts"]
+  H -->|"nothing names it: a kill push,<br/>or a local edit for an entry<br/>only the device's list names"| L["the hold lifts"]
   L -->|"named again: a new<br/>ADMINISTRATOR add"| O
 ```
 

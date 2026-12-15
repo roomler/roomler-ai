@@ -39,10 +39,14 @@
 //! ⚠️ **Held, not deleted from the config file**: the standing desired config
 //! is sent again at every reconnect and would write the entry straight back.
 //! A held entry lifts only when the list stops naming it; naming it again is
-//! a new add, which the server asks `ADMINISTRATOR` for. Once a push has
-//! carried the key, the PUSHED list decides ([`CanaryGuard::note_push`]): a
-//! local edit lifts only an entry no push names, or the standing push would
-//! write a lifted entry back with no new add (review F4). One false hold
+//! a new add, which the server asks `ADMINISTRATOR` for. An entry stays held
+//! while the device's own list names it OR the last push that carried the key
+//! named it ([`CanaryGuard::note_push`]): a local edit lifts only an entry no
+//! push names, or the standing push would write a lifted entry back with no
+//! new add (review F4); and an entry only the device's own list names lifts
+//! only when that list stops naming it, whatever a push named (review 2 P1:
+//! a device whose opt-in was revoked after a push, or whose key went back to
+//! not managed, still holds a crash under its own entry). One false hold
 //! follows, on the safe side: a removal and a re-add the device never saw
 //! (it was offline in between) leave the entry held; with the device online,
 //! a removal push lifts it, and the `ADMINISTRATOR`'s add then runs it.
@@ -100,7 +104,10 @@ struct Record {
     /// carry the key leaves this as it is: an older pod relays the frame
     /// without the key during a roll, and the server's "not managed" names
     /// nothing either way. So once a push named an entry, only a push lifts
-    /// its hold.
+    /// its hold. An entry this list does not name is the device's own list's
+    /// to lift (review 2 P1). A record that could not be read or parsed is
+    /// seeded with the local list's names here (review 2 P3): the
+    /// conservative reading, in which only a push lifts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pushed: Option<Vec<String>>,
 }
@@ -160,11 +167,16 @@ struct Inner {
 pub struct CanaryMark {
     guard: CanaryGuard,
     mark: u64,
+    /// The guard's grace, copied at the open (review 2 P2): the drop runs
+    /// wherever the last holder drops (the signalling loop's task, an aborted
+    /// pump's poll) and must not wait on the guard's lock, which a write
+    /// holds across its fsync.
+    grace: Duration,
 }
 
 impl Drop for CanaryMark {
     fn drop(&mut self) {
-        let grace = self.guard.lock().grace;
+        let grace = self.grace;
         if grace.is_zero() {
             self.guard.release(self.mark);
             return;
@@ -220,16 +232,25 @@ fn named(canary: &Entries) -> impl Iterator<Item = &str> {
         .chain(canary.unknown.iter().map(String::as_str))
 }
 
+/// The names a list holds, sorted and once each: [`Record::pushed`]'s form.
+fn sorted_names(canary: &Entries) -> Vec<String> {
+    let mut names: Vec<String> = named(canary).map(str::to_string).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 impl CanaryGuard {
     /// The start's guard, for a daemon running from `config_path` whose
     /// `rc_media_canary` reads `canary` now. Every session the record still
     /// holds open did not end before this run: its entries are held, each
     /// with a WARN. A held entry nothing names any more is lifted
-    /// (`Inner::lift_unnamed`: the pushed list once a push carried the key,
-    /// else `canary`).
+    /// (`Inner::lift_unnamed`: neither `canary` nor the last push that
+    /// carried the key names it).
     ///
     /// A record that cannot be read or parsed tells nothing about the last
-    /// run, so every entry `canary` names is held, as after a crash: the
+    /// run, so every entry `canary` names is held, as after a crash, and
+    /// counts as pushed, so only a push lifts it (review 2 P3): the
     /// conservative reading. Written back at once when anything changed; a
     /// write that fails is said, and the next session's write tries again.
     pub fn start(config_path: &Path, canary: Option<&str>) -> Self {
@@ -280,6 +301,10 @@ impl CanaryGuard {
                 inner.record != had
             }
             None => {
+                // What a push named is lost with the record, so every name the
+                // list holds counts as pushed (review 2 P3): only a push lifts
+                // these holds, never a local edit the standing push might undo.
+                inner.record.pushed = Some(sorted_names(&names));
                 // What a session could have run: the list's paths beyond the
                 // build's default (a name this build does not know runs
                 // nothing, and a default runs anyway).
@@ -352,15 +377,14 @@ impl CanaryGuard {
     /// to an OS crash would give a local edit back the lift of an entry the
     /// standing push still names.
     pub fn note_push(&self, value: &str) {
-        let mut names: Vec<String> = named(&crate::media_paths::parse(Some(value)))
-            .map(str::to_string)
-            .collect();
-        names.sort();
-        names.dedup();
+        let pushed = crate::media_paths::parse(Some(value));
+        let names = sorted_names(&pushed);
         let mut inner = self.lock();
         let changed = inner.record.pushed.as_ref() != Some(&names);
         inner.record.pushed = Some(names);
-        let lifted = inner.lift_unnamed(&Entries::default());
+        // The file was just written to the pushed list (or already held it),
+        // so it is the local list too (review 2 P1).
+        let lifted = inner.lift_unnamed(&pushed);
         if changed || lifted {
             let record = inner.record.clone();
             if let Err(e) = inner.write(&record, Durable::Name) {
@@ -415,10 +439,12 @@ impl CanaryGuard {
         // once an OS crash can no longer take the record back.
         inner.write(&next, Durable::Name)?;
         inner.record = next;
+        let grace = inner.grace;
         drop(inner);
         Ok(CanaryMark {
             guard: self.clone(),
             mark,
+            grace,
         })
     }
 
@@ -513,24 +539,28 @@ impl Inner {
     }
 
     /// Lift each held entry nothing names any more; `true` when one went.
-    /// Once a push has carried the key ([`Record::pushed`]), the pushed list
-    /// decides: an entry it still names stays held whatever `local` says, so
-    /// a local edit cannot lift what the standing push would write back.
-    /// Until then `local`, the list the file holds, decides.
+    /// An entry stays held while `local`, the list the file holds, names it,
+    /// or while the last push that carried the key ([`Record::pushed`])
+    /// names it. So a pushed entry lifts only when a push stops naming it (a
+    /// local edit cannot lift what the standing push would write back), and
+    /// an entry only the device's own list names lifts only when that list
+    /// stops naming it (review 2 P1: a push that carried the key once never
+    /// turns a local entry's hold into no hold).
     fn lift_unnamed(&mut self, local: &Entries) -> bool {
         let before = self.record.held.len();
         let pushed = self.record.pushed.take();
         self.record.held.retain(|h| {
-            let keep = match &pushed {
-                Some(names) => names.contains(&h.entry),
-                None => named(local).any(|n| n == h.entry),
-            };
+            let by_push = pushed
+                .as_ref()
+                .is_some_and(|names| names.contains(&h.entry));
+            let keep = by_push || named(local).any(|n| n == h.entry);
             if !keep {
                 tracing::info!(
                     entry = %h.entry,
-                    by = if pushed.is_some() { "a push" } else { "the device's own list" },
-                    "FR-167 D23: rc_media_canary no longer names a held entry; the hold is lifted \
-                     (naming it again is a new add)"
+                    pushed = pushed.is_some(),
+                    "FR-167 D23: rc_media_canary no longer names a held entry, in the device's \
+                     list or in the last push that carried the key; the hold is lifted (naming it \
+                     again is a new add)"
                 );
             }
             keep
@@ -843,7 +873,7 @@ mod tests {
         );
     }
 
-    /// Review F4: once a push has carried the key, the PUSHED list decides a
+    /// Review F4: once a push has named an entry, only a push lifts its
     /// hold. A local edit lifts no entry a push still names (the standing
     /// push would write it back at the next reconnect and run it with no new
     /// add); a push that stops naming it lifts it; a push naming it again
@@ -899,8 +929,54 @@ mod tests {
         assert!(next.held_named(Some("none")).is_empty());
     }
 
+    /// Review 2 P1: a push that once carried the key does not decide an entry
+    /// it never named. A device whose opt-in was revoked after a push (gate 4
+    /// refuses every later one), or whose key went back to not managed, runs
+    /// an entry of its own list: a crash under it holds across every restart,
+    /// and only the device's own list lifts it.
+    #[test]
+    fn a_hold_only_the_local_list_names_lifts_only_by_the_local_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard_in(dir.path(), None);
+        // A push carried the key and named nothing.
+        guard.note_push("none");
+        assert_eq!(on_disk(dir.path()).pushed, Some(vec![]));
+        // Then the device's own list names capture_wait, and the daemon dies
+        // under a session that ran it.
+        assert!(guard.withheld(&entries("capture_wait")).is_empty());
+        std::mem::forget(
+            guard
+                .open(bson::oid::ObjectId::new(), &[CaptureWait])
+                .unwrap(),
+        );
+        let next = guard_in(dir.path(), Some("capture_wait"));
+        assert_eq!(
+            next.withheld(&entries("capture_wait")),
+            vec![(CaptureWait, Refusal::Crashed)],
+            "held at the start, and at the session's open"
+        );
+        assert_eq!(
+            next.held_named(Some("capture_wait")),
+            vec!["capture_wait:crashed"]
+        );
+        // And across a restart after that one, with the pushed list kept.
+        let third = guard_in(dir.path(), Some("capture_wait"));
+        assert_eq!(
+            third.withheld(&entries("capture_wait")),
+            vec![(CaptureWait, Refusal::Crashed)]
+        );
+        assert_eq!(on_disk(dir.path()).pushed, Some(vec![]));
+        // The device's own `none` lifts it; naming it again is a new add.
+        assert!(third.held_named(Some("none")).is_empty());
+        assert!(on_disk(dir.path()).held.is_empty());
+        assert!(third.withheld(&entries("capture_wait")).is_empty());
+    }
+
     /// A record that does not parse tells nothing about the last run: every
-    /// entry the list names is held, and the file is written fresh.
+    /// entry the list names is held, and the file is written fresh. What a
+    /// push named went with it, so the list's names count as pushed (review 2
+    /// P3): a local edit lifts none of them, and a push that stops naming one
+    /// does.
     #[test]
     fn an_unreadable_record_holds_what_the_list_names() {
         let dir = tempfile::tempdir().unwrap();
@@ -911,6 +987,47 @@ mod tests {
             vec!["capture_wait:crashed"]
         );
         assert_eq!(on_disk(dir.path()).held.len(), 1);
+        assert_eq!(
+            on_disk(dir.path()).pushed,
+            Some(vec!["capture_wait".into()])
+        );
+        // A local `none` lifts nothing; a restart keeps the hold.
+        assert_eq!(guard.held_named(Some("none")), vec!["capture_wait:crashed"]);
+        let next = guard_in(dir.path(), None);
+        assert_eq!(
+            next.held_named(Some("capture_wait")),
+            vec!["capture_wait:crashed"]
+        );
+        // The kill push lifts it.
+        next.note_push("none");
+        assert!(next.held_named(Some("capture_wait")).is_empty());
+        assert!(on_disk(dir.path()).held.is_empty());
+    }
+
+    /// Review 2 P2: a mark's drop takes no lock. It runs wherever the last
+    /// holder of the session's paths drops them (the signalling loop's task,
+    /// an aborted pump's poll), and a write holds the guard's lock across
+    /// its fsync: the grace was copied at the open.
+    #[test]
+    fn a_mark_s_drop_waits_on_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = guard_in(dir.path(), Some("capture_wait"))
+            .with_release_grace(std::time::Duration::from_secs(3600));
+        let mark = guard
+            .open(bson::oid::ObjectId::new(), &[CaptureWait])
+            .unwrap();
+        // The lock held, as a write's fsync holds it.
+        let held = guard.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(mark);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+            "the drop waited on the guard's lock"
+        );
+        drop(held);
     }
 
     /// Where the record cannot be written, the open fails: the caller runs no

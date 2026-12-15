@@ -387,7 +387,7 @@ On 2026-12-15 the operator approved every proposal to bring this FR's end forwar
 
 - `rc_media_canary` becomes pushable to a device that opted in to remote config, so a canary can start without a person at the device and without a release.
 - It overturns FR-135 §7.1's "`rc_media_canary`, local only", and, for this key alone, FR-132's decision 1. `zero_copy` stays local.
-- Until the code of #4991 ships, the server refuses the key by its whole name (`crates/modules/fleet/src/remote_config.rs:380-384`), as it does today.
+- Before the code of #4991, the server refused the key by its whole name (`crates/modules/fleet/src/remote_config.rs:380-384`). This decision's anchors at `50ae77a54`, the master it was decided on, as all of §5.1's; the line as built is anchored in [remote-config.md](../remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23).
 
 **The security line:**
 
@@ -438,7 +438,7 @@ Every push, taken or refused, is audited as every desired-config write is (`conf
 - **No role definition, and no bit, changed.** One audit call site records every arm.
 - **2026-12-15, the review's fixes (#5006), under the hub's ruling on its q2 (A for F4 and F3), with no new decision.**
   - The record's open is durable before the session runs the entry: its rename is flushed, so an OS crash cannot take it back.
-  - Once a push named a held entry, only a push lifts its hold (`CanaryGuard::note_push`); a local edit lifts only an entry no push names.
+  - Once a push named a held entry, only a push lifts its hold (`CanaryGuard::note_push`); a local edit lifts only an entry no push names. The reverse holds too (the hub's second review, P1): an entry only the device's own list names stays held while that list names it, whatever a push once named, and a record that cannot be read counts the list as pushed (P3).
   - **A false hold, on the conservative side:** a removal and a re-add the device never saw, because it was offline in between, leave the entry held. The way out: with the device online, a removal push (the hold lifts), then the `ADMINISTRATOR`'s add.
   - The store is a compare-and-swap on the revision the verdict read (409 on a lost race, audited `stale_revision`).
   - On an agent before #4991 the stored list does nothing either way; the listing notes it (`remote_config.ignored`), and the kill there is `rc_media_legacy`.

@@ -436,17 +436,33 @@ impl RemoteConfigServices {
     /// FR-167 D23 — the `rc_media_canary` entries the crash guard holds that
     /// the list names now, `<entry>:crashed`, for the config report. Empty in
     /// a process with no guard.
-    pub fn canary_held(&self) -> Vec<String> {
-        let Some(guard) = &self.canary_guard else {
+    ///
+    /// Off the async runtime's workers (review 2 P2): the guard's lock is held
+    /// across a write's fsync (a session's open, a release, a lift), and a
+    /// lift this read allows writes the record itself, so an org's control
+    /// loop, whose heartbeats keep the device online, must not wait on either.
+    pub async fn canary_held(&self) -> Vec<String> {
+        let Some(guard) = self.canary_guard.clone() else {
             return Vec::new();
         };
-        let canary = self
-            .media_keys
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .canary
-            .clone();
-        guard.held_named(canary.as_deref())
+        let media_keys = self.media_keys.clone();
+        tokio::task::spawn_blocking(move || {
+            let canary = media_keys
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .canary
+                .clone();
+            guard.held_named(canary.as_deref())
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                error = %e,
+                "FR-167 D23: the rc_media_canary guard's held entries could not be read for the \
+                 config report"
+            );
+            Vec::new()
+        })
     }
 
     /// This process's legacy entries: its key, and R2's env switch folded in
@@ -1749,11 +1765,11 @@ mod tests {
         assert!(!s.is_new(MediaPath::CaptureWait));
         assert_eq!(s.refused_wire(), vec!["capture_wait:crashed"]);
         assert!(!s.is_marked(), "nothing runs, nothing to record");
-        assert_eq!(svc.canary_held(), vec!["capture_wait:crashed"]);
+        assert_eq!(svc.canary_held().await, vec!["capture_wait:crashed"]);
         // The standing push sent again at the reconnect changes nothing.
         let again = svc.apply(&canary_push("capture_wait")).await.unwrap();
         assert!(again.is_noop(), "{again:?}");
-        assert_eq!(svc.canary_held(), vec!["capture_wait:crashed"]);
+        assert_eq!(svc.canary_held().await, vec!["capture_wait:crashed"]);
 
         // Review F4: the owner's local edit (`roomler config set
         // rc_media_canary none`) lifts no hold a push named...
@@ -1764,7 +1780,7 @@ mod tests {
         let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
         assert!(!s.is_new(MediaPath::CaptureWait) && !s.is_marked());
         assert_eq!(
-            svc.canary_held(),
+            svc.canary_held().await,
             vec!["capture_wait:crashed"],
             "a local edit lifts no hold a push named"
         );
@@ -1778,7 +1794,7 @@ mod tests {
 
         // The kill push lifts it.
         svc.apply(&canary_push("none")).await.unwrap();
-        assert!(svc.canary_held().is_empty());
+        assert!(svc.canary_held().await.is_empty());
         // And naming it again runs it.
         svc.apply(&canary_push("capture_wait")).await.unwrap();
         let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
