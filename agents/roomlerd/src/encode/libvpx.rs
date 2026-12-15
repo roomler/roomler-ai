@@ -1087,6 +1087,19 @@ pub(crate) fn vp9_direct_max_q_from_env() -> u32 {
         .unwrap_or(DEFAULT_DIRECT_MAX_Q)
 }
 
+/// rc.234 — `ROOMLERD_SCENE_KF=1` restores the rc.39/43 forced key frame at a
+/// scene change; off by default (the detector stays live for rc.45's boost).
+/// One reader for both of the VP9 loops (the pump's and the stage's, #5004);
+/// the pump reads it where it always did.
+pub(crate) fn scene_kf_from_env() -> bool {
+    scene_kf_of(node_env("SCENE_KF").as_deref())
+}
+
+/// The old pump's parse, as it was: only `1` turns it on.
+fn scene_kf_of(v: Option<&str>) -> bool {
+    v == Some("1")
+}
+
 /// The libvpx default and what constrained (relay) sessions run.
 pub(crate) const VP9_MAX_Q_UNCAPPED: u32 = 63;
 
@@ -1171,6 +1184,35 @@ mod tests {
     // FR-112 P3 — left out of the impl, libvpx would read as hardware, and
     // Windows' request would silently stop reaching its encoder thread.
     const _: () = assert!(!<Vp9Encoder as crate::encode::thread::EncoderOps>::HARDWARE);
+
+    /// #5004 — the one touch to the old VP9 loop (the switch's off arm): its
+    /// `SCENE_KF` read moved into `scene_kf_from_env`, which reads the same
+    /// variable through the same `node_env`, with the same default and parse,
+    /// and the pump calls it at the same point (after rc.234's comment).
+    #[test]
+    fn scene_kf_reads_as_the_old_pump_read_it() {
+        assert!(!scene_kf_of(None), "off by default");
+        assert!(scene_kf_of(Some("1")));
+        for v in ["", "0", "true", "on", "yes", " 1", "1 ", "01"] {
+            assert!(!scene_kf_of(Some(v)), "{v:?}");
+        }
+        // Split, so this cell's own text neither matches nor counts in the
+        // FR-135 ratchet's env reads.
+        let here = include_str!("libvpx.rs").replace("\r\n", "\n");
+        let old_read = ["node_env", "(\"SCENE_KF\")"].concat();
+        let read = ["scene_kf_of(", old_read.as_str(), ".as_deref())"].concat();
+        assert_eq!(here.matches(&read).count(), 1, "{read}");
+        let peer = include_str!("../peer.rs").replace("\r\n", "\n");
+        let head = "async fn media_pump_vp9_444_dc(";
+        let rest = &peer[peer.find(head).expect("the pump")..];
+        let pump = &rest[..rest.find("\n}\n").expect("the pump's end")];
+        assert_eq!(pump.matches("scene_kf_from_env()").count(), 1);
+        assert!(pump.contains(
+            "    // restores the rc.39/43 forcing.\n    \
+             let scene_kf_enabled = crate::encode::libvpx::scene_kf_from_env();\n"
+        ));
+        assert!(!pump.contains(&old_read), "one reader");
+    }
 
     fn synth_bgra(w: u32, h: u32) -> Frame {
         let mut data = vec![0u8; (w * h * 4) as usize];

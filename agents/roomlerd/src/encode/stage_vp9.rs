@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
 //! FR-135 R8 part 2 (FR-167 #5004) — libvpx's VP9 on the encode stage: the
 //! backend seam (`stage::StageBackend`) and the session's opener
 //! (`stage::StageOpener`), so `media_pump_vp9_444_dc`'s loop becomes the same
@@ -87,7 +89,7 @@ impl VpxSession {
             layering,
             base_cpu_used: super::libvpx::cpu_used_from_env(),
             direct_max_q: super::libvpx::vp9_direct_max_q_from_env(),
-            scene_kf: tunnel_core::env::node_env("SCENE_KF").as_deref() == Some("1"),
+            scene_kf: super::libvpx::scene_kf_from_env(),
         }
     }
 
@@ -796,10 +798,10 @@ mod tests {
         let until = Instant::now() + Duration::from_secs(30);
         let mut why = None;
         while why.is_none() && Instant::now() < until {
-            if let Some(ev) = h.next(Duration::from_millis(500)) {
-                if let Some(StageEvent::Exited { why: w }) = h.drive(ev, 2_000_000) {
-                    why = Some(w);
-                }
+            if let Some(ev) = h.next(Duration::from_millis(500))
+                && let Some(StageEvent::Exited { why: w }) = h.drive(ev, 2_000_000)
+            {
+                why = Some(w);
             }
         }
         h.finish();

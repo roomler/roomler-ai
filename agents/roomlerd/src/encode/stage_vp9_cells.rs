@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
 //! FR-135 R8 part 2 (FR-167 #5004, AC3) — the VP9-444 loop's simulator cells
 //! that need no libvpx: its rate law as the controller produces it (the plan
 //! read, the pace, the unbounded triple), the stage's hand-off for a

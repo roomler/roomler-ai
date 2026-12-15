@@ -4245,12 +4245,9 @@ async fn media_pump_vp9_444_dc(
     if let Some(reason) = capturer.unavailable() {
         pipeline.tell_unavailable(reason);
     }
-    // FR-135 R8 part 2 (#5004) — read once, here, after the session's start:
-    // on `encode_stage` the frame path is the encode stage's (`vp9_stage`), its
-    // send side R7's sink, and this pump returns when the stage ends. Off, the
-    // default, or refused for this session (`vp9_stage::capture_stage`: a host
-    // R4a holds back, a capture that is unavailable), everything below runs as
-    // before.
+    // FR-135 R8 part 2 (#5004) — on `encode_stage` the session runs on the
+    // encode stage (`vp9_stage::run`) and this pump returns when it ends. Off,
+    // the default, or refused (`vp9_stage::capture_stage`), all below as before.
     if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {
         let (back, stage) = vp9_stage::capture_stage(
             capturer,
@@ -4406,7 +4403,7 @@ async fn media_pump_vp9_444_dc(
     // intra blocks within the same budget anyway. The DETECTOR stays live —
     // the rc.45 cpu-used motion boost rides it. `ROOMLERD_SCENE_KF=1`
     // restores the rc.39/43 forcing.
-    let scene_kf_enabled = node_env("SCENE_KF").as_deref() == Some("1");
+    let scene_kf_enabled = crate::encode::libvpx::scene_kf_from_env();
 
     // rc.45 — dynamic cpu-used boost during motion. the field-test host field
     // test 2026-05-18 (rc.43) confirmed scene-change keyframe cascade
