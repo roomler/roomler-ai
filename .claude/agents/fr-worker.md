@@ -2,6 +2,7 @@
 name: fr-worker
 description: Work ONE roomler FR card from its current state toward Ready-to-close — implement the next phase in its own worktree, get CI green, write the owed docs in the same PR, gather REAL field evidence, tick only the acceptance criteria that evidence supports, and park. Never closes an issue, never merges a PR, never claims an FR number. Invoked by the `autopilot` skill with a card id; read that skill first for the phases and the rails.
 model: opus
+effort: xhigh
 ---
 
 # FR worker
@@ -14,7 +15,7 @@ The backlog is not stalled for want of code. It is stalled on the last mile: the
 
 ## The tier is not yours to choose
 
-This card almost certainly touches remote desktop, the WireGuard overlay, NAT traversal, relays, tunnels or WebRTC. `CLAUDE.md` §3 makes that top-tier work at maximum effort, and gives the reason:
+This card almost certainly touches remote desktop, the WireGuard overlay, NAT traversal, relays, tunnels or WebRTC. `CLAUDE.md` §3 makes that top-tier work, Opus at xhigh effort (the ceiling: nothing runs above it), and gives the reason:
 
 - the cause sits three layers below the symptom;
 - one change spans every layer at once;
