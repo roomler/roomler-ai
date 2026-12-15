@@ -171,6 +171,13 @@ pub struct Plan {
     /// crash guard: `crashed`, `unguarded`). Absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
+    /// FR-167 #4995 — the media paths this session runs on their NEW code, by
+    /// a canary entry or a built-in default, in FR-135 §7.1's order. The
+    /// viewer's half of a phase follows it: R12's viewer side runs only where
+    /// it names `high_refresh`. Additive: an agent before it sends none, and a
+    /// viewer reads an absent list as nothing on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub new: Vec<&'static str>,
     /// FR-135 R17 — the `gpu-cross` proof's state in this session: before a child,
     /// `waiting:<step>:<why>` (`desktop`, `pair` or `child`); then `running`, `proven`,
     /// `refused:<form>:<why>`, `could_not_try:<step>:<why>` (`pair` with no child),
@@ -213,6 +220,7 @@ impl Plan {
             stopped: None,
             legacy: Vec::new(),
             refused: Vec::new(),
+            new: Vec::new(),
             gpu_cross: None,
         }
     }
@@ -468,6 +476,7 @@ pub fn start(
     let mut first = Plan::new(transport, chosen_codec);
     first.legacy = paths.legacy_wire();
     first.refused = paths.refused_wire();
+    first.new = paths.new_wire();
     let plan = Arc::new(SessionPlan {
         started: Instant::now(),
         plan: Mutex::new(first),
@@ -1276,13 +1285,18 @@ mod tests {
             serde_json::json!(["capture_stage", "encode_stage", "rtp_sink", "high_refresh"])
         );
         assert_eq!(v["refused"], serde_json::json!(["encode_stage:legacy"]));
+        assert_eq!(
+            v["new"],
+            serde_json::json!(["stats", "media_plan"]),
+            "FR-167 #4995: what runs on new code, the defaults here"
+        );
 
         let id = ObjectId::new();
         start(
             id,
             Some("data-channel-h264"),
             "h264",
-            dc,
+            dc.clone(),
             end.clone(),
             &crate::media_paths::MediaPaths::default(),
         );
@@ -1291,6 +1305,37 @@ mod tests {
         assert!(
             v.get("legacy").is_none() && v.get("refused").is_none(),
             "{v}"
+        );
+        assert!(
+            !v["new"]
+                .as_array()
+                .expect("the defaults")
+                .contains(&serde_json::json!("high_refresh")),
+            "{v}"
+        );
+
+        // FR-167 #4995 — a session whose canary turned `high_refresh` on, with
+        // the three paths it stands on, is told so, which is what R12's viewer
+        // half follows.
+        let on = crate::media_paths::resolve(
+            &parse(None),
+            &parse(Some("capture_wait,capture_stage,dc_sink,high_refresh")),
+        );
+        assert!(on.is_new(MediaPath::HighRefresh));
+        let id = ObjectId::new();
+        start(id, Some("data-channel-h264"), "h264", dc, end.clone(), &on);
+        let (_, payload) = registry().get(&id).expect("a plan").snapshot();
+        let v: serde_json::Value = serde_json::from_str(&payload.expect("a payload")).unwrap();
+        assert_eq!(
+            v["new"],
+            serde_json::json!([
+                "stats",
+                "media_plan",
+                "capture_wait",
+                "capture_stage",
+                "dc_sink",
+                "high_refresh"
+            ])
         );
         end.cancel();
     }

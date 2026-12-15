@@ -7503,7 +7503,7 @@ async fn media_pump_ffmpeg_dc(
     // shadow adds no env read to the frame path (FR-70's rule). No kill
     // switch: it changes no decision, takes no await, and this FR exists to
     // delete switches, not add them.
-    let plan_knobs = crate::encode::plan::PlanKnobs::from_env();
+    let plan_knobs = crate::encode::plan::PlanKnobs::for_session(&media_paths);
     let mut plan_shadow = crate::encode::plan::Shadow::default();
     // rc.443 — consecutive-encode-error escalation (retry → rebuild →
     // clean pump exit); see `encode::EncodeErrorLadder`.
@@ -9414,7 +9414,7 @@ async fn media_pump_ffmpeg_dc(
             let trail = open_trail.clone();
             let __opened = match tokio::task::spawn_blocking(move || {
                 let _recording = trail.recording();
-                crate::encode::ffmpeg::gpu_hint::opening_on(gpu_device, || {
+                crate::encode::ffmpeg::opening(gpu_device, plan_knobs.high_refresh, || {
                     codec.open(
                         w,
                         h,

@@ -591,7 +591,7 @@ impl NvencSplit {
 /// one costs only this group: a rejected low-latency tier would also drop
 /// `delay=0`, the typing-latency fix.
 ///
-/// Today that is NVENC's split-frame encoding, above 60 fps, for HEVC and AV1
+/// NVENC's split-frame encoding, above 60 fps, for HEVC and AV1
 /// (`h264_nvenc` has no such mode). One engine encodes a 2560×1600 4:4:4 HEVC
 /// frame in 7.05 ms at the session's settings, measured with the FFmpeg CLI on
 /// neo16's RTX 5090: under the 8.3 ms a 120 fps frame gets, but not with the
@@ -601,8 +601,25 @@ impl NvencSplit {
 /// §4.12). At 60 fps and below nothing is added, so a 60 fps session's
 /// bitstream does not change.
 ///
-/// Pure: the knob is passed in.
-pub(crate) fn throughput_options(name: &str, fps: i32, split: NvencSplit) -> Vec<(String, String)> {
+/// FR-135 R12 (FR-167 #4995) — and above 60 fps on a session whose
+/// `high_refresh` path is on, VideoToolbox's low-delay rate control
+/// (`flags=+low_delay`): one frame in, one frame out, with no reordering.
+/// FFmpeg 9.0.1 applies it to H.264, and to HEVC on arm64 only
+/// (`videotoolboxenc.c` sets
+/// `kVTVideoEncoderSpecification_EnableLowLatencyRateControl`), so it is named
+/// only there: on any other codec it would be a flag the log shows and the
+/// encoder ignores. FFmpeg refuses it without a bit rate, and VideoToolbox
+/// always opens with one (`build_encoder` zeroes it on NVENC only). In this
+/// tier, an OS that refuses it costs the session only this flag, and at 60
+/// fps and below the switch adds nothing either.
+///
+/// Pure: the knobs are passed in.
+pub(crate) fn throughput_options(
+    name: &str,
+    fps: i32,
+    split: NvencSplit,
+    high_refresh: bool,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let splits = matches!(name, "hevc_nvenc" | "av1_nvenc");
     if splits && fps > 60 {
@@ -612,7 +629,16 @@ pub(crate) fn throughput_options(name: &str, fps: i32, split: NvencSplit) -> Vec
             NvencSplit::Off => {}
         }
     }
+    if high_refresh && fps > 60 && vt_low_delay_applies(name, cfg!(target_arch = "aarch64")) {
+        out.push(("flags".into(), "+low_delay".into()));
+    }
     out
+}
+
+/// FR-135 R12 — the VideoToolbox encoders FFmpeg 9.0.1 gives low-delay rate
+/// control: H.264 everywhere, HEVC on arm64 (`TARGET_CPU_ARM64`).
+fn vt_low_delay_applies(name: &str, arm64: bool) -> bool {
+    name == "h264_videotoolbox" || (arm64 && name == "hevc_videotoolbox")
 }
 
 /// Build an ffmpeg option `Dictionary` from owned key/value pairs. `av_dict`
@@ -744,6 +770,15 @@ pub struct FfmpegEncoder {
     /// `set_bitrate` rebuild reuses the same HRD sizing the session opened
     /// with (constrained ⇒ the trimmed `constrained_hrd_pct` window).
     constrained: bool,
+    /// FR-135 R12 (FR-167 #4995) — the session's `high_refresh` media path,
+    /// read from the open's scope (`super::high_refresh::current`) where a
+    /// session's cascade builds this encoder, and kept: the ladder every rate
+    /// move snaps to ([`Self::ladder`]), and VideoToolbox's low-delay rate
+    /// control at the open (`throughput_options`). A background replacement
+    /// (`RebuildSpec`) and a reopen are built with it, so it never changes
+    /// underneath a session. `false` on every probe, every recording, and every
+    /// session until R12's flip: today's encoder.
+    high_refresh: bool,
     /// FR-62 A1 counters (heartbeat): in-place rate writes, encoder rebuilds,
     /// and IDRs emitted — so the before/after of the in-place flag is one grep.
     rate_moves: u32,
@@ -1429,7 +1464,7 @@ impl FfmpegEncoder {
         ffmpeg_next::init().context("ffmpeg_next::init failed")?;
         let cq = ffmpeg_cq();
         let opened = Self::build_encoder(
-            "vp9_qsv", width, height, 30, 3_000_000, cq, low_power, gop, false, false, None,
+            "vp9_qsv", width, height, 30, 3_000_000, cq, low_power, gop, false, false, None, false,
         )?;
         Ok(Self {
             encoder_name: "vp9_qsv",
@@ -1465,6 +1500,7 @@ impl FfmpegEncoder {
             hrd_pct: open_hrd_pct("vp9_qsv", false),
             inplace_rate: crate::encode::encoder_inplace_rate_enabled(),
             constrained: false,
+            high_refresh: false,
             rate_moves: 0,
             rebuilds: 0,
             swaps: 0,
@@ -1670,6 +1706,9 @@ impl FfmpegEncoder {
         // verdict (containment defaults when unprobed); ignored by every
         // other candidate name.
         let (qsv_gop, qsv_low_power) = Self::vp9_qsv_runtime_config();
+        // FR-135 R12 — the session's `high_refresh` path, from the pump's scope
+        // around this open; never a recording's.
+        let high_refresh = recording.is_none() && super::high_refresh::current();
 
         let mut last_err: Option<anyhow::Error> = None;
         for name in names {
@@ -1685,6 +1724,7 @@ impl FfmpegEncoder {
                 chroma444,
                 constrained,
                 recording.map(|r| r.gop),
+                high_refresh,
             ) {
                 Ok(opened) => {
                     tracing::info!(
@@ -1697,6 +1737,7 @@ impl FfmpegEncoder {
                         maxrate_bps,
                         chroma444,
                         recording = recording.is_some(),
+                        high_refresh,
                         input = opened.input.path(),
                         input_reason = opened.input.reason,
                         "ffmpeg encoder opened (constant-quality + maxrate cap)"
@@ -1738,6 +1779,7 @@ impl FfmpegEncoder {
                         hrd_pct: open_hrd_pct(name, constrained),
                         inplace_rate: crate::encode::encoder_inplace_rate_enabled(),
                         constrained,
+                        high_refresh,
                         rate_moves: 0,
                         rebuilds: 0,
                         swaps: 0,
@@ -1783,14 +1825,16 @@ impl FfmpegEncoder {
         chroma444: bool,
         constrained: bool,
         gop_override: Option<i32>,
+        high_refresh: bool,
     ) -> Result<Opened> {
         let codec = codec::encoder::find_by_name(name)
             .ok_or_else(|| anyhow!("ffmpeg encoder not registered: {}", name))?;
 
         let (base, lowlat, opt_summary) =
             encoder_options(name, maxrate_bps, cq, qsv_low_power, chroma444, constrained);
-        // FR-119 P2b-10 — empty except on NVENC HEVC / AV1 above 60 fps.
-        let throughput = throughput_options(name, fps, NvencSplit::from_env());
+        // FR-119 P2b-10 — empty except on NVENC HEVC / AV1 above 60 fps, and
+        // (FR-135 R12) VideoToolbox's low delay on a `high_refresh` session.
+        let throughput = throughput_options(name, fps, NvencSplit::from_env(), high_refresh);
         let rate = QsvRateOpen::plan(name, maxrate_bps, chroma444, qsv_low_power, gop_override);
         // FR-130 P1 — what the bitstream says about the YUV, read once per open
         // (`None` with `color_description` off: the context's fields stay
@@ -2472,6 +2516,9 @@ pub struct RebuildSpec {
     /// FR-118 P2-2 — the capture device the live encoder takes GPU frames
     /// from, so the replacement opens on it too (`None` = CPU frames).
     gpu_device: Option<super::gpu_hint::GpuDevice>,
+    /// FR-135 R12 — the live encoder's `high_refresh`, so the replacement is
+    /// opened as it was (VideoToolbox's low delay) and snaps on its ladder.
+    high_refresh: bool,
 }
 
 /// P3 — a background-opened replacement encoder plus the parameters it
@@ -2555,12 +2602,20 @@ impl FfmpegEncoder {
         self.maxrate_bps.min(u32::MAX as usize) as u32
     }
 
+    /// FR-135 R12 — the ladder this encoder's rate moves snap to: today's, or
+    /// on a `high_refresh` session the one above 25 M. The plan reads the
+    /// session's from the same switch (`PlanKnobs::ladder`), so the two agree.
+    pub(crate) fn ladder(&self) -> crate::encode::aimd::Ladder {
+        crate::encode::aimd::Ladder::of(self.high_refresh)
+    }
+
     /// P3 — capture the parameters a background maxrate rebuild needs.
     /// Mirrors `set_bitrate`'s coarsen + change gate: `None` = the
     /// target coarsens to the CURRENT rung, nothing to do.
     pub(crate) fn rebuild_spec(&self, bps: u32) -> Option<RebuildSpec> {
-        let target = crate::encode::aimd::coarsen_bitrate(bps) as usize;
-        if crate::encode::aimd::coarsen_bitrate(self.maxrate_bps as u32) as usize == target {
+        let ladder = self.ladder();
+        let target = ladder.coarsen(bps) as usize;
+        if ladder.coarsen(self.maxrate_bps as u32) as usize == target {
             return None;
         }
         Some(RebuildSpec {
@@ -2573,6 +2628,7 @@ impl FfmpegEncoder {
             chroma444: self.chroma444,
             constrained: self.constrained,
             gpu_device: self.gpu_device(),
+            high_refresh: self.high_refresh,
         })
     }
 
@@ -2592,11 +2648,12 @@ impl FfmpegEncoder {
             width,
             height,
             fps: fps.clamp(1, i32::MAX as u32) as i32,
-            maxrate_bps: crate::encode::aimd::coarsen_bitrate(bps) as usize,
+            maxrate_bps: self.ladder().coarsen(bps) as usize,
             cq: self.cq,
             chroma444: self.chroma444,
             constrained: self.constrained,
             gpu_device: self.gpu_device(),
+            high_refresh: self.high_refresh,
         }
     }
 
@@ -2624,6 +2681,7 @@ impl FfmpegEncoder {
                 // The background swap serves the live pump only; a recording
                 // encoder is never rebuilt this way.
                 None,
+                spec.high_refresh,
             )
         })?;
         Ok(RebuiltEncoder {
@@ -2665,6 +2723,7 @@ impl FfmpegEncoder {
                 self.chroma444,
                 self.constrained,
                 self.gop_override,
+                self.high_refresh,
             )
         })
     }
@@ -3030,8 +3089,10 @@ impl VideoEncoder for FfmpegEncoder {
         // coarse ladder first so we don't reconfigure/rebuild on every fine
         // step (each change is heavy — see the two branches below). Only ACT
         // when the coarsened target differs from the coarsened current ceiling.
-        let target = crate::encode::aimd::coarsen_bitrate(bps) as usize;
-        if crate::encode::aimd::coarsen_bitrate(self.maxrate_bps as u32) as usize == target {
+        // FR-135 R12 — on the session's ladder: above 25 M only on `high_refresh`.
+        let ladder = self.ladder();
+        let target = ladder.coarsen(bps) as usize;
+        if ladder.coarsen(self.maxrate_bps as u32) as usize == target {
             return;
         }
 
@@ -4494,7 +4555,7 @@ mod tests {
     /// `h264_nvenc` (no such mode) is never handed the option.
     #[test]
     fn throughput_options_split_nvenc_hevc_and_av1_above_60_only() {
-        let split = |name, fps, mode| throughput_options(name, fps, mode);
+        let split = |name, fps, mode| throughput_options(name, fps, mode, false);
         let forced = vec![("split_encode_mode".to_string(), "forced".to_string())];
         assert_eq!(split("hevc_nvenc", 120, NvencSplit::Auto), forced);
         assert_eq!(split("av1_nvenc", 144, NvencSplit::Auto), forced);
@@ -4521,6 +4582,65 @@ mod tests {
         assert_eq!(
             split("hevc_nvenc", 120, NvencSplit::Strips(3)),
             vec![("split_encode_mode".to_string(), "3".to_string())]
+        );
+    }
+
+    /// FR-135 R12 (FR-167 #4995) — VideoToolbox's low delay reaches only a VT
+    /// encoder FFmpeg applies it to, only above 60 fps, and only on a
+    /// `high_refresh` session: off, every name's options are what they were,
+    /// at every rate, and at 60 and below the switch adds nothing. It sits in
+    /// the throughput tier, beside NVENC's split, which it never disturbs.
+    #[test]
+    fn vt_low_delay_rides_the_switch_on_the_codecs_ffmpeg_applies_it_to() {
+        let low_delay = vec![("flags".to_string(), "+low_delay".to_string())];
+        for fps in [120, 144] {
+            assert_eq!(
+                throughput_options("h264_videotoolbox", fps, NvencSplit::Auto, true),
+                low_delay,
+                "{fps}"
+            );
+        }
+        for fps in [30, 60] {
+            for name in ["h264_videotoolbox", "hevc_videotoolbox"] {
+                assert!(
+                    throughput_options(name, fps, NvencSplit::Auto, true).is_empty(),
+                    "{name} at {fps}: the switch adds nothing at 60 and below"
+                );
+            }
+        }
+        for fps in [30, 60, 120, 144] {
+            for name in ["h264_videotoolbox", "hevc_videotoolbox"] {
+                assert!(
+                    throughput_options(name, fps, NvencSplit::Auto, false).is_empty(),
+                    "{name} at {fps}: off is today's"
+                );
+            }
+        }
+        // HEVC only where FFmpeg applies it: arm64.
+        assert!(vt_low_delay_applies("hevc_videotoolbox", true));
+        assert!(!vt_low_delay_applies("hevc_videotoolbox", false));
+        assert!(vt_low_delay_applies("h264_videotoolbox", false));
+        assert_eq!(
+            throughput_options("hevc_videotoolbox", 120, NvencSplit::Auto, true).is_empty(),
+            !cfg!(target_arch = "aarch64")
+        );
+        for name in [
+            "av1_videotoolbox",
+            "prores_videotoolbox",
+            "h264_nvenc",
+            "hevc_qsv",
+            "hevc_amf",
+            "h264_vaapi",
+        ] {
+            assert!(
+                throughput_options(name, 120, NvencSplit::Auto, true).is_empty(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            throughput_options("hevc_nvenc", 120, NvencSplit::Auto, true),
+            vec![("split_encode_mode".to_string(), "forced".to_string())],
+            "the switch adds nothing to NVENC"
         );
     }
 
