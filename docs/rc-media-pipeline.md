@@ -811,7 +811,7 @@ sequenceDiagram
 
   | Kind | Events | On a full channel |
   |---|---|---|
-  | Transitions (`StageEvent::must_deliver`) | `OpenAsked`, `Built`, `Adopted`, and every `Fault` but `EventsLost` | held in order on the stage, sent ahead of anything newer when room returns; never dropped. Past `MUST_DEPTH` (256) held, the stage ends with the reason `MUST_OVERFLOW`, after sending the ones it held |
+  | Transitions (`StageEvent::must_deliver`) | `OpenAsked`, `Built`, `Adopted`, and every `Fault` but `EventsLost` | held in order on the stage, sent ahead of anything newer when room returns; never dropped while the stage runs. The one past `MUST_DEPTH` (256) held is not held: the stage ends at its next pass with the reason `MUST_OVERFLOW`, after sending the ones it held, so nothing runs on the state it carried (#5008 review P2-6) |
   | Samples | `Encoded`, `GateSkip`, `Dropped`, `Note`, `Stall`, `Window`, `Screen` | a counted loss, reported first when room returns (`stage_events_lost`), never silent |
 
   A lost transition would have left the controller on the old encoder: its plans would name an
@@ -819,6 +819,12 @@ sequenceDiagram
   for the rest of the session. The shell takes at most `EVENT_BATCH` (the channel's depth) events
   a wake before the plan's publish and the tick get their turn, so a stage that keeps the
   channel full never starves them; the channel keeps its order across the cap.
+
+  rc.97's key frame does not hang on a sample. A pass that drops its frame because the sink's
+  channel is not open sends `Dropped{NotOpen}`, which asks the controller for a key frame, and
+  also sets the stage's own resync, as a shed does. So the first frame handed over after the
+  channel opens is a key frame even when that event was a lost sample (#5008 review P2-5): the
+  old loop's ask was an atomic, which nothing loses.
 - **The stall verdict rides each event** (`stalls_total`), so FR-79's `AgentStalled` reads the
   stage's passes as it read the pump's.
 - **What the old pump and its M1 thread did beside the encode, the stage does for every codec:**
@@ -862,8 +868,9 @@ sequenceDiagram
 |---|---|
 | The loop decides nothing and takes no lock | `encode::stage::tests::the_stage_loop_decides_nothing_and_takes_no_lock`, `…::the_capture_reader_takes_only_the_named_short_locks` |
 | The same targets, the applied rate one frame later | `encode::sim::tests::the_b0_cells_keep_their_law_through_the_controller_and_the_plan_cell`: the B0 cells' samples through two real governors, the pump's order and its own ceiling chain (`rate_plan`, `effective_ceiling`, the area floor, the split) against the controller and the plan cell, and each plan's frame rate against the pump's pace. Open-loop on purpose: closed, the lag feeds back, which the pair reads |
-| The rate roads on a rebuild-bound encoder (#5008 review M5) | `encode::sim::tests::the_b0_cells_keep_their_rate_roads_on_a_rebuild_bound_encoder`: the same samples, constrained and direct, with motion coming and going, through the controller and a model of the stage's replacement, against `OldRoads`, the old loop's roads transcribed from its text (the loop top's adoption and schedule, the gate arm, the tick's arms, the quiet flush, `rebuild_spec`'s rung). The target, the held target, the swap in flight and the rate the encoder runs at agree after every sample. Its one departure, B3 as one rule, is counted (`--nocapture`). With `encode::stage::tests::a_rate_replacement_starts_and_lands_while_the_gate_is_shut` and the rung's cell in `…::controller::tests::a_held_target_never_survives_a_newer_one` |
+| The rate roads on a rebuild-bound encoder (#5008 review M5) | `encode::sim::tests::the_b0_cells_keep_their_rate_roads_on_a_rebuild_bound_encoder`: the same samples, constrained and direct, with motion coming and going, through the controller and a model of the stage's replacement, against `OldRoads`, the old loop's roads transcribed from its text (the loop top's adoption and schedule, the gate arm, the tick's arms, the quiet flush, `rebuild_spec`'s rung). The target, the held target, the swap in flight and the rate the encoder runs at agree after every sample. It must cross the live rung's road (`no_rung_move > 0`, #5008 review P2-7). Its one departure, B3 as one rule, is counted (`--nocapture`; at R8 part 1's head: 62 swaps, 6,341 held samples, 77 wanted swaps on the live rung, and 0 samples where B3 mattered). With `encode::stage::tests::a_rate_replacement_starts_and_lands_while_the_gate_is_shut` and the rung's cell in `…::controller::tests::a_held_target_never_survives_a_newer_one` |
 | Transitions never drop; samples are a counted loss (#5008 review M2) | `encode::stage::tests::transitions_must_deliver_and_samples_may_be_lost`, `…::a_full_channel_holds_the_transitions_and_the_session_opens_and_moves`, `…::a_backlog_past_its_depth_ends_the_stage_with_a_reason_after_the_held_ones` |
+| A full channel across the channel's open still hands a key frame first (rc.97, #5008 review P2-5) | `encode::stage::tests::a_full_channel_across_the_channels_open_still_hands_a_key_frame_first` |
 | A publish under way costs the pass a bound (#5008 review m3) | `encode::plan::tests::a_publish_under_way_costs_the_stages_read_a_bound_and_the_last_plan` |
 | What the pass calls takes no lock and writes no line (#5008 review M3) | `encode::stage::tests::the_passs_callees_take_no_lock_and_write_no_line` |
 | The gate's cadence | `encode::stage::tests::the_gate_passes_every_two_ms_while_shut_one_skip_a_pass` |

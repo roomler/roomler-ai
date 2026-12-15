@@ -4083,5 +4083,11 @@ mod tests {
             swaps > 0 && held > 0,
             "the replay must cross swaps ({swaps}) and holds ({held})"
         );
+        // ... and the live rung's road it was extended for (#5008 review
+        // P2-7): 77 wanted swaps on the B0 cells at the PR's head.
+        assert!(
+            no_rung_move > 0,
+            "the replay must cross the live rung's road ({no_rung_move})"
+        );
     }
 }

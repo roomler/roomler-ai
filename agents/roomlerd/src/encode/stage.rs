@@ -51,9 +51,11 @@
 //! that does not fit (`Encoded`, `GateSkip`, …) is a lost AIMD sample: counted
 //! as a stage fault and reported when room returns, never dropped silently. A
 //! TRANSITION (`OpenAsked`, `Built`, `Adopted`, a fault that moves the
-//! controller's state) is never dropped: the stage holds it, in order, ahead
-//! of anything newer, and ends as a fault past [`MUST_DEPTH`] held (#5008
-//! review M2, [`StageEvent::must_deliver`]).
+//! controller's state) is never dropped while the stage runs: the stage holds
+//! it, in order, ahead of anything newer. The one past [`MUST_DEPTH`] held is
+//! not held, and the stage ends as a fault at its next pass, so nothing runs
+//! on the state it carried (#5008 review M2 and P2-6,
+//! [`StageEvent::must_deliver`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,7 +97,8 @@ pub(crate) const EVENT_DEPTH: usize = 2048;
 /// ([`MUST_OVERFLOW`]) rather than drop one.
 pub(crate) const MUST_DEPTH: usize = 256;
 /// The exit's reason when the backlog passed [`MUST_DEPTH`]: it reaches the
-/// viewer as `media_plan::encoder_fault`.
+/// viewer as `media_plan::encoder_fault`. Its number is `MUST_DEPTH`'s, which
+/// a cell asserts (#5008 review P2-6).
 pub(crate) const MUST_OVERFLOW: &str =
     "the controller fell 256 transitions behind a full event channel (FR-135 R8, #5008 M2)";
 
@@ -498,7 +501,8 @@ pub(crate) enum StageEvent {
 
 impl StageEvent {
     /// #5008 review M2 — a TRANSITION carries state no later event rebuilds,
-    /// so it is never dropped: a lost `OpenAsked` never opens (the stage asks
+    /// so it is never dropped while the stage runs (past [`MUST_DEPTH`] held,
+    /// the stage ends instead: P2-6): a lost `OpenAsked` never opens (the stage asks
     /// once per dims), a lost `Built` or `Adopted` leaves the plan naming an
     /// encoder that is gone (#5003 A7 refuses every later rate and dims move),
     /// and a lost replacement fault leaves the controller's swap pending or
@@ -901,7 +905,9 @@ where
     pub(crate) fn new(p: Parts<O, S, F, L>) -> Self {
         let watch = PassWatch::new(p.stall_watch.0, p.stall_watch.1);
         let now = Instant::now();
-        let plan = p.cell.load();
+        // One read rule on the stage's thread, its first read included
+        // (#5008 review P2-8): the shell's first publish may be under way.
+        let plan = p.cell.load_or(&Plan::placeholder());
         EncodeStage {
             p,
             plan,
@@ -1428,8 +1434,13 @@ where
         let key = packets.iter().any(|p| p.is_keyframe);
 
         // The sink's channel not open: drop it, and the controller asks a key
-        // frame (rc.97), as the old pump does.
+        // frame (rc.97), as the old pump does. ⚠️ The stage's own resync too,
+        // as a shed sets it: `Dropped` is a sample, lost on a full channel,
+        // and the old loop's ask was an atomic nothing loses. Without it the
+        // first frame handed after the open can be a delta, which the viewer's
+        // decoder refuses until its own probe asks (#5008 review P2-5).
         if self.p.sink.state() == SinkState::NotOpen {
+            self.resync = true;
             self.dropped_taken(DropWhy::NotOpen, real, &frame, &mut motion);
             return Pass::Next;
         }
@@ -2851,6 +2862,49 @@ mod tests {
             panic!("{:?}", seen.last());
         };
         assert_eq!(why, MUST_OVERFLOW);
+        // The reason's number is the depth's (#5008 review P2-6).
+        assert!(
+            MUST_OVERFLOW.contains(&format!(" {MUST_DEPTH} ")),
+            "{MUST_OVERFLOW}"
+        );
+    }
+
+    /// #5008 review P2-5 — rc.97's key frame does not hang on a sample. The
+    /// encoder's first frame is a key frame, but the sink's channel is not
+    /// open yet, so it is dropped; the `Dropped{NotOpen}` that asks the
+    /// controller for a key frame is a SAMPLE, lost while the shell is starved
+    /// and the event channel full. The stage's own resync, set at each
+    /// `NotOpen` drop as a shed sets it, makes the first frame handed over
+    /// after the channel opens a key frame anyway, as the old loop's atomic
+    /// `keyframe_requested` did. Seen red with that line removed: the first
+    /// unit handed was a delta, with no key frame asked in the plan.
+    #[test]
+    fn a_full_channel_across_the_channels_open_still_hands_a_key_frame_first() {
+        const DEPTH: usize = 4;
+        let mut r = Rig::with_depth(true, DEPTH);
+        r.sink.not_open.store(true, Ordering::Relaxed);
+        r.open_at(2_000_000); // its pass encoded the fresh key frame, and dropped it
+        // The shell takes nothing: the channel fills with the asks, and the
+        // ones past it are lost.
+        for _ in 0..DEPTH + 3 {
+            r.pass();
+        }
+        assert!(r.stage.events_lost > 0, "the asks were lost");
+        assert_eq!(
+            r.sink.taken.load(Ordering::Relaxed),
+            0,
+            "nothing is handed while the channel is not open"
+        );
+        // Room returns and the channel opens, with no key frame asked in the
+        // plan: the controller never heard the lost asks.
+        let _ = r.events();
+        r.sink.not_open.store(false, Ordering::Relaxed);
+        r.pass();
+        let ev = r.events();
+        let enc = Rig::encoded(&ev);
+        assert_eq!(enc.len(), 1, "{ev:?}");
+        assert!(enc[0].key, "the first unit handed is a key frame: {ev:?}");
+        assert_eq!(r.sink.taken.load(Ordering::Relaxed), 1);
     }
 
     /// The split the backlog keeps: what a later event cannot rebuild is a

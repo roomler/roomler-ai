@@ -603,8 +603,10 @@ impl PlanCell {
     }
 
     /// A read that retries until it reads one plan whole. Lock-free, and
-    /// unbounded while a publish is under way: the stage's pass reads through
-    /// [`PlanCell::load_or`] instead.
+    /// unbounded while a publish is under way: the stage's thread reads only
+    /// through [`PlanCell::load_or`], its first read included (#5008 review
+    /// P2-8). It stays in #5003's record, and the tests read with it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn load(&self) -> Plan {
         loop {
             if let Some(plan) = self.try_load() {
