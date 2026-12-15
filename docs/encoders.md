@@ -685,7 +685,7 @@ for the panel's adapter, at the first native frame its readback reads (`Path::bu
 `agents/roomlerd/src/system_context/copy_readback.rs:549`,
 [remote-control.md](remote-control.md#the-system-arms-readback-through-the-copy-queue-fr-135-r17)).
 So does one whose session `cross_adapter` claims, at the first frame its route carries once
-proven (`made_for`, `agents/roomlerd/src/system_context/cross_adapter.rs:615`,
+proven (`made_for`, `agents/roomlerd/src/system_context/cross_adapter.rs:637`,
 [remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)).
 The worker reads the key through DXGI alone, so a session with neither switch on, or without
 its proof, never loads it, and the daemon never does.
@@ -870,7 +870,7 @@ announced as `ROOMLER_CAPS_PROGRESS:gpu-shared:<step>` before it runs, and ended
 | Step | What | A failure |
 |---|---|---|
 | (before) | FFmpeg loads in the child | `setup: FFmpeg is not available in this process`; no cell tried |
-| `devices` | device A on the adapter that owns the primary output, the device the `gpu` phase proves QSV's GPU input on (`primary_output_device`, `agents/roomlerd/src/system_context/dxgi_direct.rs:1756`); device B on A's adapter, found by its LUID (`EnumAdapterByLuid`) and made as the DXGI arm makes its own (`device_on_luid`, `agents/roomlerd/src/capture/gpu_shared.rs:212`) | `setup: devices: …`; no cell tried |
+| `devices` | device A on the adapter that owns the primary output, the device the `gpu` phase proves QSV's GPU input on (`primary_output_device`, `agents/roomlerd/src/system_context/dxgi_direct.rs:1760`); device B on A's adapter, found by its LUID (`EnumAdapterByLuid`) and made as the DXGI arm makes its own (`device_on_luid`, `agents/roomlerd/src/capture/gpu_shared.rs:212`) | `setup: devices: …`; no cell tried |
 | `slots` | three 480×270 BGRA textures made on A with `SHARED_KEYEDMUTEX \| SHARED_NTHANDLE`, each opened on B through its NT handle now, never at a first frame, as S13 found; both devices' multithread protection on; B marked (`SharedSlots::new`, `agents/roomlerd/src/capture/gpu_shared.rs:292`) | `setup: slots: …`; no cell tried |
 | `open:<cell>` | the cell opened on B with B as its GPU-input device (`gpu_hint::opening_on`), and it must take GPU frames | that cell refused: `open: it opened on CPU frames (<reason>)`, or the open's error |
 | `handoff:<cell>` | four frames, each in the session's own form (`SharedSlots::hand_over`, `agents/roomlerd/src/capture/gpu_shared.rs:390`, FR-167 D29): written on A into the next slot (A acquires with the slot's key, waiting at most 20 ms, releases with 1 and flushes), taken by B at once (0 ms), copied into a texture of a pool on B, released with 0, and encoded from there as a pooled frame on B. The fourth frame writes the first slot again, with key 0. The frames must encode to bytes (`hand_over`, `agents/roomlerd/src/encode/caps/shared.rs:578`). So the proof covers the B-side copy a session's frame takes | that cell refused: `handoff: slot <n>: on A: A's AcquireSync(<key>) on slot <n>: …`, `handoff: slot <n>: B's AcquireSync(1): timeout` (or `abandoned`, `hr=0x…`), `handoff: slot <n>: B's pool: …`, `handoff: 4 frames across the hand-off encoded to nothing` |
