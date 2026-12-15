@@ -1340,3 +1340,8 @@ mod tests {
         end.cancel();
     }
 }
+
+/// FR-167 R8 part 1 (#5008, M6) — a session's plan for the encode stage's
+/// shell tests.
+#[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+pub(crate) mod m6_probe;

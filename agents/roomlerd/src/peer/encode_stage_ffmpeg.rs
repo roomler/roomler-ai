@@ -847,3 +847,7 @@ impl ShellHooks for FfmpegHooks {
         c.qp = (0, 0, 0);
     }
 }
+
+/// FR-167 R8 part 1 (#5008, M6) — the heartbeat's steps against the old loop's.
+#[cfg(test)]
+mod m6_tests;
