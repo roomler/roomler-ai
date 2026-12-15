@@ -179,32 +179,32 @@ It measures. It decides nothing: a phase's flip and its delete stay with their F
 
 | §14 says | The harness | Where |
 |---|---|---|
-| One host | one agent id; lines of another agent are dropped and counted | `fold`, `scripts/rc-pair.cjs:417` |
-| One build | every heartbeat's `agent_version` is one; two builds in the window is no pair | `readPair`, `:589` |
+| One host | one agent id; lines of another agent are dropped and counted | `fold`, `scripts/rc-pair.cjs:421` |
+| One build | every heartbeat's `agent_version` is one; two builds in the window is no pair | `readPair`, `:594` |
 | One window | `FROM..TO` in UTC with a date; nothing outside it is read | `fold` |
 | One load | invisible in the logs: `--load TEXT` is printed with the result | — |
-| Off and on, alternating, two rounds or more of each | a round is a **run** of consecutive sessions on one arm, so a drop and a reconnect inside a round stay one round; runs alternate by construction | `runsOf`, `:491` |
-| The arm: off by `rc_media_legacy`, on by `rc_media_canary` | the heartbeat's own field (`capture_wait`, `capture_stage`; R8's `encode_stage`, absent = off, `ABSENT_OFF`), or the per-session paths line (`media_paths.rs:345`): a canary entry not refused is on; a legacy entry, listed or implied, is off; no line is the build's default, off for every path not flipped (`new_by_default`, `media_paths.rs:204`) | `fold`; `FIELD_ARMS`, `:686` |
-| The statistic | p50 and p90 for a time; p50 and p5 for a delivered rate; the mean for a rate; freezes per 10 min of moving windows direct and per 5 min relayed; every reading when an arm has fewer than ten | `METRICS`, `:85` |
+| Off and on, alternating, two rounds or more of each | a round is a **run** of consecutive sessions on one arm, so a drop and a reconnect inside a round stay one round; runs alternate by construction | `runsOf`, `:496` |
+| The arm: off by `rc_media_legacy`, on by `rc_media_canary` | the heartbeat's own field (`capture_wait`, `capture_stage`; R8's `encode_stage`, absent = off, `ABSENT_OFF`), or the per-session paths line (`media_paths.rs:345`): a canary entry not refused is on; a legacy entry, listed or implied, is off; no line is the build's default, off for every path not flipped (`new_by_default`, `media_paths.rs:204`) | `fold`; `FIELD_ARMS`, `:691` |
+| The statistic | p50 and p90 for a time; p50 and p5 for a delivered rate; the mean for a rate; freezes per 10 min of moving windows direct and per 5 min relayed; every reading when an arm has fewer than ten | `METRICS`, `:86` |
 | The change | after minus before, and that over before in %; no ratio when before is 0; each metric says which direction is better | `readPair` |
 | The spread | each round's own statistic; a change no larger than the larger arm's round-to-round range is "inside spread: no gain" | `readPair` |
-| Attribution | R17's switch on is not its path taken: where the path logs its own line (with no session id), the lines are counted by form and printed beside the pair | `PHASES`, `:149` (`effects`) |
-| A metric whose meaning changed between its reads is no pair | the metric's change is not read, and says why | `:648` |
+| Attribution | R17's switch on is not its path taken: where the path logs its own line (with no session id), the lines are counted by form and printed beside the pair | `PHASES`, `:151` (`effects`) |
+| A metric whose meaning changed between its reads is no pair | the metric's change is not read, and says why | `:653` |
 
 **A moving window** is one whose real frame rate, (frames encoded − keepalive frames) ÷ the window, is 5
 or more (FR-135 §13's R0 week read, 2026-11-14). `frames_*` and `viewer_freezes` are cumulative within a
 session, so a window is the difference of two consecutive heartbeats of one session, and a session's first
-heartbeat has none (`windowOf`, `:511`).
+heartbeat has none (`windowOf`, `:516`).
 
 **The carrier** comes from the session's carrier line (`session_carrier.rs:947`), by its exact words
 (`as_str`, `session_carrier.rs:177`): `direct` and `overlay_direct` count per 10 min, `turn`, `turn_local`,
-`overlay_turn`, `derp` and `org_relay` per 5 min (`CARRIER_DIRECT`, `:541`). Never a pattern:
+`overlay_turn`, `derp` and `org_relay` per 5 min (`CARRIER_DIRECT`, `:546`). Never a pattern:
 `overlay_direct` holds "direct" and `overlay_turn` holds "turn". The self-test fails on a word the daemon
 logs that is in neither set.
 
 ### 3.2 The phases it reads
 
-`--phases` prints the registry (`PHASES`, `:149`). A phase's `<switch>` must be its own, so a typo never
+`--phases` prints the registry (`PHASES`, `:151`). A phase's `<switch>` must be its own, so a typo never
 reads another path's arm.
 
 | Phase | Switch | Arm from | Metrics | Also owed, off the logs |
@@ -226,7 +226,7 @@ D27 (§5.1) fixed R7's pair before any GREEN: two claims (the share of the sende
 what the user sees (the viewer age corrected by the old arm's mutex wait, delivered fps as a mean, stall
 episodes, `frames_dropped_backpressure`). For R7 the harness prints the rounds, which D27's setup needs
 (off, on, off, on, two or more of each, one host and build), and the real fps; its verdict always says it is
-not R7's pair (`:621`), and the two moved metrics say why (`:648`).
+not R7's pair (`:626`), and the two moved metrics say why (`:653`).
 
 ### 3.3 Where the lines come from
 
@@ -260,8 +260,8 @@ same as one object.
 
 `--hours FROM..TO` sums a window's moving windows by session: each session's moving seconds against its
 session seconds, its build, pump and carrier, its arm of `--switch` where given, and, with `--rig`, the
-`painted_by` and rank from the rig's own log, joined by the session id's last six (`readHours`, `:695`;
-`readRigLog`, `:796`). It prints the moving hours in all, the rig's share, and by arm, each summed by session
+`painted_by` and rank from the rig's own log, joined by the session id's last six (`readHours`, `:702`;
+`readRigLog`, `:803`). It prints the moving hours in all, the rig's share, and by arm, each summed by session
 and on the clock (§4.2).
 
 **A VP9 4:4:4 session's hours are an upper bound.** The FFmpeg DC heartbeat (`peer.rs:10775`) carries
@@ -272,7 +272,7 @@ about 13 fps. The harness says so whenever a VP9 session is in the window.
 
 ### 3.6 The self-test
 
-`node scripts/rc-pair.cjs --self-test` (`:989`) runs every rule above on fixtures: four alternating sessions
+`node scripts/rc-pair.cjs --self-test` (`:996`) runs every rule above on fixtures: four alternating sessions
 read as a pair, two builds and one round of an arm do not, a reconnect stays inside its round, a session
 with no arm is left out with a note, the paths line's arms, R7's verdict, the window's edges, the carrier
 sets, EJSON values and the API's shape. Run from a checkout, it also reads the Rust source: every message
@@ -327,7 +327,7 @@ reads only the rig's log, with no host and no sign-in, and prints per device, bu
 Connects, how many connected on the first attempt, how many needed a second session or more, how many never
 connected, and the click-to-connected p50, p90 and max, then each retried or failed Connect with what its
 earlier attempts recorded, and a last line `k of N needed a second session` (`readRigConnects`,
-`scripts/rc-pair.cjs:816`; `connectRate`, `:867`; `printConnects`, `:897`). The `inferred` count beside a
+`scripts/rc-pair.cjs:823`; `connectRate`, `:874`; `printConnects`, `:904`). The `inferred` count beside a
 second session counts only the retried Connects whose attempts were inferred. Overlapped Connects get rows
 of their own, marked `overlapped`, and stay out of that last line: they met a device that held a live
 session already. `--hours … --rig FILE` prints the
@@ -422,8 +422,8 @@ marks the line `overlapped`, and the first-attempt rate keeps those Connects apa
 | overlapped (`--overlap-s 60 --gap-min 0`) | two side by side for about 60 s | once, when the rig stops | the overlap counted once (below) |
 
 `rc-pair.cjs --hours` prints the moving hours twice: summed by session, and on the clock, where the moving
-windows of overlapping sessions count each instant once (`unionSeconds`, `scripts/rc-pair.cjs:766`;
-`moving_h_wall`, `:755`), and by arm on the clock too (`moving_h_by_arm_wall`, `:757`). An overlapped rig's
+windows of overlapping sessions count each instant once (`unionSeconds`, `scripts/rc-pair.cjs:773`;
+`moving_h_wall`, `:762`), and by arm on the clock too (`moving_h_by_arm_wall`, `:764`). An overlapped rig's
 count is the clock's. The sums count an overlap twice only where both sessions log heartbeats: a `<video>`
 session, or `shared_encoder` off. A DC follower runs no pump of its own and logs none, so with the shared
 encoder on (the default) the two figures differ little.
