@@ -193,12 +193,22 @@ impl Rules {
     /// `rc_media_canary=dc_sink`. It stands on nothing, and `encode_stage` and
     /// `high_refresh` stand on it, so `rc_media_legacy=dc_sink` keeps those on
     /// their old paths too.
+    ///
+    /// R12's `high_refresh` is built and off by default too (FR-167, #4995).
+    /// It stands on `capture_wait`, `capture_stage` and `dc_sink` (§7.1's
+    /// second table), so a device turns it on with
+    /// `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`, and
+    /// its default, once flipped, takes only where the three under it are new:
+    /// R12's flip waits for R7's by construction. Its first part is the ladder
+    /// above 25 M (`encode::aimd::Ladder`) and VideoToolbox's low-delay flag
+    /// above 60 fps.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
             | CaptureWait.bit()
             | CaptureStage.bit()
             | DcSink.bit()
+            | HighRefresh.bit()
             | CrossAdapter.bit()
             | CopyReadback.bit(),
         new_by_default: Stats.bit() | MediaPlan.bit(),
@@ -316,6 +326,18 @@ impl MediaPaths {
             .iter()
             .chain(&self.implied)
             .map(|p| p.wire())
+            .collect()
+    }
+
+    /// The paths this session runs on their NEW code, by a canary entry or a
+    /// built-in default, in [`MediaPath::ALL`]'s order, for `rc:media-plan`'s
+    /// `new` (FR-167 #4995): the word a viewer's half of a phase follows, so
+    /// one switch turns the whole phase on or off, the viewer's side included.
+    pub fn new_wire(&self) -> Vec<&'static str> {
+        MediaPath::ALL
+            .into_iter()
+            .filter(|p| self.is_new(*p))
+            .map(MediaPath::wire)
             .collect()
     }
 
@@ -557,6 +579,27 @@ mod tests {
         }
         assert!(!d.any_key());
         assert!(d.legacy_wire().is_empty() && d.refused_wire().is_empty());
+        assert_eq!(
+            d.new_wire(),
+            MediaPath::ALL
+                .into_iter()
+                .filter(|p| default_new(Rules::THIS_BUILD, *p))
+                .map(MediaPath::wire)
+                .collect::<Vec<_>>(),
+            "a session with no key names its defaults"
+        );
+        assert!(!d.new_wire().contains(&"high_refresh"));
+    }
+
+    /// `new` names what a canary turned on beside the defaults, in ALL's order,
+    /// and never a path a key sent back or a canary entry that was refused.
+    #[test]
+    fn new_names_the_paths_on_their_new_code() {
+        let s = resolve(
+            &entries(&[MediaPlan]),
+            &entries(&[CopyReadback, CaptureWait, EncodeStage]),
+        );
+        assert_eq!(s.new_wire(), vec!["stats", "capture_wait", "copy_readback"]);
     }
 
     /// The push this R0 build exists to carry: `media_plan` off for the next
@@ -643,9 +686,55 @@ mod tests {
         assert!(!s.is_new(CaptureWait));
         assert_eq!(s.refused_wire(), vec!["capture_wait:legacy"]);
 
-        for p in [EncodeStage, HighRefresh] {
-            assert!(!p.built(), "{p}");
+        assert!(!EncodeStage.built());
+    }
+
+    /// FR-135 R12 (FR-167 #4995) — `high_refresh` is built and off by default.
+    /// It stands on the wait, the stage and R7's sink (#4994), so a device's
+    /// canary takes it only with all three, and one left out is the
+    /// requirement its refusal names. A pushed legacy entry for it, or for any
+    /// path under it, sends it back. Its default, once flipped, stands on the
+    /// three as well: it takes only where they are new, so R12's flip waits
+    /// for R7's.
+    #[test]
+    fn high_refresh_is_built_and_off_until_a_canary_asks_with_all_three_below() {
+        assert!(HighRefresh.built());
+        assert!(DcSink.built(), "R7's sink is in this build");
+        assert!(!MediaPaths::default().is_new(HighRefresh));
+
+        let all_below = [CaptureWait, CaptureStage, DcSink, HighRefresh];
+        let s = resolve(&Entries::default(), &entries(&all_below));
+        assert!(s.is_new(HighRefresh), "with all three below it, it takes");
+        assert!(s.refused.is_empty());
+        assert_eq!(s.canary, all_below.to_vec());
+
+        let s = resolve(
+            &Entries::default(),
+            &entries(&[CaptureWait, CaptureStage, HighRefresh]),
+        );
+        assert!(!s.is_new(HighRefresh));
+        assert_eq!(s.refused_wire(), vec!["high_refresh:requires:dc_sink"]);
+
+        for legacy in all_below {
+            let s = resolve(&entries(&[legacy]), &entries(&all_below));
+            assert!(!s.is_new(HighRefresh), "{legacy} sends it back");
         }
+
+        let flipped = Rules {
+            new_by_default: Rules::THIS_BUILD.new_by_default | HighRefresh.bit(),
+            ..Rules::THIS_BUILD
+        };
+        let s = resolve_with(&Entries::default(), &Entries::default(), flipped);
+        assert!(
+            !s.is_new(HighRefresh),
+            "a flipped default waits for the sink's"
+        );
+        let s = resolve_with(
+            &Entries::default(),
+            &entries(&[CaptureWait, CaptureStage, DcSink]),
+            flipped,
+        );
+        assert!(s.is_new(HighRefresh));
     }
 
     /// FR-135 R4b (#4769) — `capture_stage` is built and off by default. It

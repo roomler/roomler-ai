@@ -3078,6 +3078,7 @@ mod tests {
                 direct_hrd_pct: 100,
                 refined_cap: None,
                 priority_caps: super::super::PriorityCaps::default(),
+                high_refresh: false,
             };
             Self {
                 inner,

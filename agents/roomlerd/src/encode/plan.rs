@@ -331,6 +331,13 @@ pub(crate) struct PlanKnobs {
     pub refined_cap: Option<u32>,
     /// The Priority dial's dims-caps (`encode::priority_relay_cap`).
     pub priority_caps: PriorityCaps,
+    /// FR-135 R12 (FR-167 #4995) — the session's `high_refresh` media path.
+    /// It picks the ladder the session's encoder snaps its rate to
+    /// ([`Self::ladder`]), and the pump opens each encoder under it
+    /// (`encode::ffmpeg::opening`), so the plan and the encoder snap on the
+    /// same rungs. Not an env knob: [`Self::from_env`] leaves it off, and
+    /// [`Self::for_session`] reads the session's.
+    pub high_refresh: bool,
 }
 
 impl PlanKnobs {
@@ -343,7 +350,24 @@ impl PlanKnobs {
             direct_hrd_pct: rate_profile::direct_hrd_pct(),
             refined_cap: super::idle_refine_cap_long_edge(),
             priority_caps: PriorityCaps::from_env(),
+            high_refresh: false,
         }
+    }
+
+    /// The knobs of a session on `paths`: [`Self::from_env`]'s, and its
+    /// `high_refresh` path, read once where the pump starts, so the session
+    /// never changes ladder mid-flight.
+    pub(crate) fn for_session(paths: &crate::media_paths::MediaPaths) -> Self {
+        Self {
+            high_refresh: paths.is_new(crate::media_paths::MediaPath::HighRefresh),
+            ..Self::from_env()
+        }
+    }
+
+    /// FR-135 R12 — the ladder the session's encoder snaps its rate to: today's,
+    /// or on `high_refresh` the one above 25 M.
+    pub(crate) fn ladder(&self) -> aimd::Ladder {
+        aimd::Ladder::of(self.high_refresh)
     }
 }
 
@@ -405,7 +429,7 @@ pub(crate) fn produce(inputs: &PlanInputs, knobs: &PlanKnobs, prev: Option<&Plan
     };
     let fps = inputs.paced_fps.unwrap_or(inputs.target_fps);
     let fields = Plan {
-        bitrate_bps: ladder(inputs.target_bps),
+        bitrate_bps: rung(knobs.ladder(), inputs.target_bps),
         dims: geometry(&inputs.dims),
         fps,
         queue_budget_bytes,
@@ -641,13 +665,10 @@ fn geometry(inputs: &DimsInputs) -> (u32, u32) {
     )
 }
 
-/// The controller's target on the ladder the encoder applies; 0 stays 0.
-fn ladder(bps: u32) -> u32 {
-    if bps == 0 {
-        0
-    } else {
-        aimd::coarsen_bitrate(bps)
-    }
+/// The controller's target on the ladder the encoder applies (the session's:
+/// FR-135 R12's `high_refresh` picks it); 0 stays 0.
+fn rung(ladder: aimd::Ladder, bps: u32) -> u32 {
+    if bps == 0 { 0 } else { ladder.coarsen(bps) }
 }
 
 /// Per-field divergence counts for the session, on the heartbeat as
@@ -850,11 +871,16 @@ pub(crate) struct Shadow {
     stale_tick_pending: Option<StaleSwap>,
     /// Whether this session's first stale tick has been handed out.
     stale_tick_reported: bool,
+    /// FR-135 R12 — the session's ladder, the knobs' ([`PlanKnobs::ladder`]),
+    /// taken at each [`Self::produce`]: every rate this shadow judges is read
+    /// on the rung the session's encoder would snap it to.
+    ladder: aimd::Ladder,
 }
 
 impl Shadow {
     /// The pass's plan, from the facts at this instant.
     pub(crate) fn produce(&mut self, inputs: &PlanInputs, knobs: &PlanKnobs) -> Plan {
+        self.ladder = knobs.ladder();
         let plan = produce(inputs, knobs, self.plan.as_ref());
         self.plan = Some(plan);
         self.inputs = Some(inputs.dims);
@@ -1058,7 +1084,7 @@ impl Shadow {
             kind: "open-first-tick",
             rate_bps: open.bps,
             dims: Some(dims),
-            decided_bps: open.consulted.then(|| ladder(open.bps)),
+            decided_bps: open.consulted.then(|| rung(self.ladder, open.bps)),
         });
         out
     }
@@ -1087,17 +1113,17 @@ impl Shadow {
             self.built = None;
             return out;
         };
-        let bitrate = ladder(target_bps);
+        let bitrate = rung(self.ladder, target_bps);
         if bitrate != plan.bitrate_bps {
             plan.bitrate_bps = bitrate;
             plan.epoch += 1;
             self.plan = Some(plan);
         }
         if let Some(built) = self.built.take() {
-            let built_rung = ladder(built.rate_bps);
+            let built_rung = rung(self.ladder, built.rate_bps);
             if built_rung != plan.bitrate_bps {
                 let moved = built.decided_bps.is_some_and(|d| d != plan.bitrate_bps);
-                if moved && built_rung <= ladder(ceiling_bps) {
+                if moved && built_rung <= rung(self.ladder, ceiling_bps) {
                     self.note_stale_tick(&built, &plan);
                 } else {
                     self.diverge(Field::Bitrate, plan.bitrate_bps, built_rung, &mut out);
@@ -1474,7 +1500,13 @@ mod tests {
             direct_hrd_pct: 100,
             refined_cap: None,
             priority_caps: PriorityCaps::default(),
+            high_refresh: false,
         }
+    }
+
+    /// Today's ladder, as the pump's sessions without `high_refresh` snap.
+    fn ladder(bps: u32) -> u32 {
+        rung(aimd::Ladder::Legacy, bps)
     }
 
     fn dims(native_w: u32, native_h: u32) -> DimsInputs {
@@ -1965,6 +1997,67 @@ mod tests {
         assert!(s.after_tick(3_000_000, CEIL).is_empty());
         assert_eq!(s.counts(), PlanDivergences::default());
         assert_eq!(s.stale_swaps(), 0);
+    }
+
+    /// FR-135 R12 (#3050) — a `high_refresh` session's knobs carry the high
+    /// ladder, and the plan and its shadow read every rate on it, as the
+    /// session's encoder snaps it: a direct target of 96.7 M (FR-119 AC5's
+    /// 144 fps ask) is planned at 100 M, an encoder built there agrees, and a
+    /// build at today's top rung is the divergence it now is. Off, the same
+    /// target is planned at 25 M, as before.
+    #[test]
+    fn the_session_s_ladder_is_the_plan_s_and_the_shadow_s() {
+        let ask = PlanInputs {
+            target_bps: 96_700_000,
+            ..direct(160_000_000, 100)
+        };
+        let off = produce(&ask, &knobs(), None);
+        assert_eq!(off.bitrate_bps, 25_000_000);
+        assert_eq!(knobs().ladder(), aimd::Ladder::Legacy);
+        let high = PlanKnobs {
+            high_refresh: true,
+            ..knobs()
+        };
+        assert_eq!(high.ladder(), aimd::Ladder::High);
+        assert_eq!(
+            produce(&ask, &high, None).bitrate_bps,
+            100_000_000,
+            "on the high ladder the plan follows the target past 25 M"
+        );
+
+        let mut s = Shadow::default();
+        s.produce(&ask, &high);
+        assert!(s.note_built(seed(100_000_000), (1920, 1200)).is_empty());
+        assert!(s.after_tick(96_700_000, 160_000_000).is_empty());
+        assert_eq!(s.counts(), PlanDivergences::default());
+
+        // A build on today's top rung in a high-ladder session is late by the
+        // whole climb, and the shadow says so on its next tick.
+        let mut s = Shadow::default();
+        s.produce(&ask, &high);
+        assert!(s.note_built(seed(25_000_000), (1920, 1200)).is_empty());
+        let first = s.after_tick(96_700_000, 160_000_000);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].field, "bitrate");
+        assert_eq!(first[0].plan, "100000000");
+        assert_eq!(first[0].inline, "25000000");
+    }
+
+    /// FR-135 R12 — a session's knobs carry its `high_refresh` path: off by
+    /// default, and on only where the session's canary turned it on, with the
+    /// three paths it stands on.
+    #[test]
+    fn a_session_s_knobs_carry_its_high_refresh_path() {
+        use crate::media_paths::{MediaPaths, parse, resolve};
+        assert!(!PlanKnobs::for_session(&MediaPaths::default()).high_refresh);
+        assert!(!PlanKnobs::from_env().high_refresh);
+        let on = resolve(
+            &parse(None),
+            &parse(Some("capture_wait,capture_stage,dc_sink,high_refresh")),
+        );
+        let knobs = PlanKnobs::for_session(&on);
+        assert!(knobs.high_refresh);
+        assert_eq!(knobs.ladder(), aimd::Ladder::High);
     }
 
     #[test]

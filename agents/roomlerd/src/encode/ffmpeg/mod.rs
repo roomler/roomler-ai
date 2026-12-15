@@ -45,6 +45,9 @@ pub(crate) mod gpu_hint;
     any(feature = "mf-encoder", feature = "wgc-capture")
 ))]
 pub(crate) mod gpu_input;
+/// FR-135 R12 — whether an encoder open is for a session on `high_refresh`.
+#[cfg(feature = "ffmpeg-encoder")]
+pub(crate) mod high_refresh;
 /// FR-77 P4 — the VAAPI device + frame pools (`*_vaapi` encoders only).
 pub(crate) mod hwframes;
 /// FR-118 P5 — VideoToolbox takes the capture's IOSurface (macOS).
@@ -60,6 +63,20 @@ pub use encoder::{FfmpegEncoder, RebuiltEncoder};
 /// FR-70 M1 — the pump's handle: the encoder inline or on its own thread.
 pub mod handle;
 pub use handle::EncoderHandle;
+
+/// Run `open` as a session's encoder open: under FR-118 P2-2's capture device,
+/// which a QSV encoder may take GPU frames from ([`gpu_hint`]), and FR-135 R12's
+/// `high_refresh` path ([`high_refresh`]), each a scope the constructor that
+/// builds the encoder reads. One call, so the pump cannot open under one scope
+/// and not the other.
+#[cfg(feature = "ffmpeg-encoder")]
+pub(crate) fn opening<T>(
+    device: Option<gpu_hint::GpuDevice>,
+    high_refresh_on: bool,
+    open: impl FnOnce() -> T,
+) -> T {
+    gpu_hint::opening_on(device, || high_refresh::opening(high_refresh_on, open))
+}
 
 /// rc.66 link probe. Returns libavcodec's compile-time version (e.g.
 /// `0x3F0000` for libavcodec 63.x = FFmpeg 9.0). Forces the linker to
