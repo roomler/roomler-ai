@@ -5784,7 +5784,7 @@ path too. Before P3-1 the budget made the same read, but only while it existed (
 and an idle one `model_fell=- model_low_bps=- model_high_bps=-`: 79 and 33 bytes more, and the
 line's bound moved from 800 bytes to 900 with them
 ([§ Path numbers and their provenance](#path-numbers-and-their-provenance-fr-148-p0--how-each-was-obtained-and-how-old-it-is)).
-The path timeline reads the line's fields by name (`scripts/rc-path-timeline.cjs:500`) and
+The path timeline reads the line's fields by name (`scripts/rc-path-timeline.cjs:503`) and
 reads neither new one yet.
 
 **The grid's readings, replayed (D44).** The 56 readings of the train's grid cells, from the two
