@@ -103,12 +103,12 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
 /// refused the claim), never a stall: the capture-hold rule is unchanged for
 /// every frame on A.
 fn shares(paths: &crate::media_paths::MediaPaths) -> bool {
-    shares_with(paths, crate::encode::caps::gpu_shared_proof)
+    shares_with(paths, crate::encode::caps::shared::current)
 }
 
 fn shares_with(
     paths: &crate::media_paths::MediaPaths,
-    proof: impl FnOnce() -> crate::encode::caps::GpuSharedProof,
+    proof: impl FnOnce() -> crate::encode::caps::shared::Proof,
 ) -> bool {
     if !paths.is_new(crate::media_paths::MediaPath::ZeroCopyShared) {
         return false;
@@ -124,10 +124,10 @@ fn shares_with(
 }
 
 /// An answer that proved every cell it was asked, and at least one.
-fn proof_lifts_the_hold(proof: &crate::encode::caps::GpuSharedProof) -> bool {
+fn proof_lifts_the_hold(proof: &crate::encode::caps::shared::Proof) -> bool {
     matches!(
         proof,
-        crate::encode::caps::GpuSharedProof::Answered(answer)
+        crate::encode::caps::shared::Proof::Answered(answer)
             if !answer.proven.is_empty() && answer.refused.is_empty() && answer.setup.is_none()
     )
 }
@@ -869,7 +869,7 @@ mod tests {
     /// least, lifts the `gpu_frames` hold. Every other proof keeps it.
     #[test]
     fn the_gpu_shared_proof_is_read_only_with_its_path_on() {
-        use crate::encode::caps::GpuSharedProof as Proof;
+        use crate::encode::caps::shared::Proof;
         let proven = || {
             let mut proof = Proof::Answered(Default::default());
             if let Proof::Answered(answer) = &mut proof {

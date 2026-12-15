@@ -837,7 +837,7 @@ the panel vendor's cells whose GPU-input form the `gpu` phase proved. Then:
 - **as every probe child runs**: the same signed binary in child mode (`caps-probe` with
   `ROOMLERD_CAPS_PHASE=gpu-shared`), a first probe's bounds (60 s, then 10 s to die), the job
   tie, and the same spawn and wait (`run`, `agents/roomlerd/src/encode/caps/shared.rs:283`; `child_command`,
-  `agents/roomlerd/src/encode/caps.rs:1533`). Not while a probe child is stuck in a driver
+  `agents/roomlerd/src/encode/caps.rs:1514`). Not while a probe child is stuck in a driver
   (`stuck_children`), and it takes nothing from Media Foundation at a hang, since no first probe
   waits on it (`try_for`, `agents/roomlerd/src/encode/caps/shared.rs:317`);
 - **final for the process.** A crash, a kill or a timeout fails the proof; it is logged once,
@@ -931,7 +931,7 @@ and keeps nothing.
 | Flag | Default | What |
 |---|---|---|
 | `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2186-2188`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
-| `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:699`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1551`), so a service whose environment carries one plants nothing |
+| `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:699`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1532`), so a service whose environment carries one plants nothing |
 
 **S13 on Intel.** FR-135 §8.2's S13 asks whether two devices cost at most 1 ms p50 a frame on an
 Intel iGPU, with encode p90 within ±0.5 ms of one device. No bench answers it: Smart App Control

@@ -63,7 +63,7 @@ use windows::core::Interface;
 use super::dxgi_direct::VP_RETRY_AFTER;
 use crate::capture::gpu_frame::{GpuFrame, TexturePool, cell_vendor};
 use crate::capture::gpu_shared::{self, HandOff, SESSION_SYNC_MS, SharedSlots, SyncError};
-use crate::encode::caps::GpuSharedProof as Proof;
+use crate::encode::caps::shared::Proof;
 
 /// The rung's name while frames go out on B: the ladder's and the arm's.
 pub(crate) const SHARED: &str = "dxgi-direct-shared";
@@ -108,9 +108,9 @@ impl Seams {
 
 fn live_ask(cells: &[String]) -> Proof {
     if cells.is_empty() {
-        crate::encode::caps::gpu_shared_proof()
+        crate::encode::caps::shared::current()
     } else {
-        crate::encode::caps::gpu_shared_ensure(cells)
+        crate::encode::caps::shared::ensure(cells)
     }
 }
 
@@ -598,7 +598,7 @@ impl Home {
 mod tests {
     use super::*;
     use crate::capture::pace::Open;
-    use crate::encode::caps::GpuSharedAnswer as Answer;
+    use crate::encode::caps::shared::Answer;
     use std::time::Duration;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};

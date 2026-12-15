@@ -2418,8 +2418,7 @@ jobs:
       # FR-85 P1d — the pointer's Windows half sits in code no lane compiled: WGC, the live cursor tracker and scrap's DXGI path are built only by release-agent.yml, at tag time. `wgc-capture`, `mf-encoder` and `scrap-capture` bring them in.
       # The units: a recording's WGC session draws the pointer and the live one does not (unless ROOMLERD_WGC_CURSOR=1), and the pointer's placement. FR-118 P2-1 — and the GPU frame (`capture::gpu_frame`): a texture on a WARP device reads back the bytes it holds, once, on any thread, and goes back to its pool.
       # The same features compile it. #4813 — `system-context` (a marker, no dependencies) adds the SYSTEM service's capture arm, `system_context::dxgi_direct`, which no other PR lane compiles; its one test that needs a desktop is ignored.
-      # FR-167 R5 — the same features compile the two-device hand-off (`capture::gpu_shared`): device B made by device A's adapter LUID, the keyed-mutex slots between them, and a frame written on A read back on B, all on WARP.
-      # FR-167 R5 PR 2 — the session's form (D29) runs in the next step with its output: the home (`system_context::zero_copy_shared`), and the two measurements its PR states (B's 0 ms acquire, and B's lock during a waiting acquire).
+      # FR-167 R5 — the same features compile the two-device hand-off (`capture::gpu_shared`): device B made by device A's adapter LUID, the keyed-mutex slots between them, and a frame written on A read back on B, all on WARP. R5 PR 2's session form (D29) runs in the next step with its output: the home (`system_context::zero_copy_shared`), and the two measurements its PR states (B's 0 ms acquire, and B's lock during a waiting acquire).
       - name: The recorder's pointer — Windows capture compiles, lints, and its units pass
         if: ${{ !cancelled() && matrix.part == 2 }}
         run: |
