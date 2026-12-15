@@ -104,6 +104,15 @@ pub struct Shared {
     /// FR-167 L1's I1 — R8's encode thread, unparked where `woke` is
     /// notified. Locked only to register and to wake, never on a read.
     stage: std::sync::Mutex<Option<std::thread::Thread>>,
+    /// FR-135 R8 part 2 (#5004) — the VP9-444 loop's high watermark over
+    /// `video-bytes`' `buffered_amount`, bytes; 0 sets none (the FFmpeg loop's,
+    /// and the VP9 loop's while FR-148's budget acts).
+    watermark: AtomicU64,
+    /// #5004 — `buffered_amount` as the task last read it: after each send and
+    /// at each poll, and only while a watermark is set.
+    buffered: AtomicU64,
+    /// #5004 — access units [`DcSink::submit`] refused over the watermark.
+    watermark_sheds: AtomicU64,
 }
 
 impl Shared {
@@ -241,6 +250,19 @@ impl SinkFacts {
     pub fn ordered(&self) -> Option<bool> {
         self.shared.ordered()
     }
+
+    /// #5004 — access units refused over the watermark, a total: the VP9
+    /// loop's controller tells them from the channel's own `Full` by this
+    /// (FR-148 D46's `Watermark` and `ChannelFull` bounds).
+    pub fn watermark_sheds(&self) -> u64 {
+        self.shared.watermark_sheds.load(Relaxed)
+    }
+
+    /// #5004 — `video-bytes`' `buffered_amount` as the task last read it (0
+    /// with no watermark set), for the watermark shed's line.
+    pub fn buffered(&self) -> u64 {
+        self.shared.buffered.load(Relaxed)
+    }
 }
 
 /// FR-135 §6.7's `PacketSink`, as R7 builds it on the FFmpeg data-channel
@@ -329,9 +351,28 @@ impl DcSink {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stage);
     }
 
+    /// FR-135 R8 part 2 (#5004) — the VP9-444 loop's high watermark, a fact of
+    /// the sink like the channel's own `Full` (design §6): over it,
+    /// [`Self::submit`] refuses `Full`, which is the old pump's watermark arm
+    /// (`delivery.sheds(buffered > dc_buffered_high)`: the frame shed, the
+    /// AIMD's decrease, a key frame for a referenced frame). Bytes; 0 sets
+    /// none. The VP9 shell sets 256 KiB on a relay and 1 MiB direct, and 0
+    /// while FR-148's budget acts (`DeliverySampler::sheds`' rule).
+    pub fn set_watermark(&self, bytes: u64) {
+        self.facts.shared.watermark.store(bytes, Relaxed);
+    }
+
     /// Hand over one access unit, stamped. Never waits. R7's pump hands over
     /// through the same channel's `try_send`, which this is, at encode end.
+    /// Over a watermark ([`Self::set_watermark`]) it refuses `Full` without
+    /// queueing, and counts it ([`SinkFacts::watermark_sheds`]).
     pub fn submit(&self, item: Item) -> Result<(), Rejected> {
+        let shared = &self.facts.shared;
+        let mark = shared.watermark.load(Relaxed);
+        if mark > 0 && shared.buffered.load(Relaxed) > mark {
+            shared.watermark_sheds.fetch_add(1, Relaxed);
+            return Err(Rejected::Full(item));
+        }
         self.facts.tx.try_send(item).map_err(|e| match e {
             mpsc::error::TrySendError::Full(item) => Rejected::Full(item),
             mpsc::error::TrySendError::Closed(item) => Rejected::Closed(item),
@@ -406,6 +447,24 @@ async fn read_stash(stash: &Stash) -> Option<(bool, bool)> {
     Some((dc.ready_state() == RTCDataChannelState::Open, dc.ordered()))
 }
 
+/// #5004 — `video-bytes`' `buffered_amount` now, 0 with nothing stashed: the
+/// watermark's input, read on the task, only while a watermark is set (the
+/// VP9-444 pump read it under the same stash, once a frame).
+async fn read_buffered(stash: &Stash) -> u64 {
+    let dc = stash.lock().await.clone();
+    match dc {
+        Some(dc) => dc.buffered_amount().await as u64,
+        None => 0,
+    }
+}
+
+/// #5004 — publish `buffered_amount` while a watermark is set.
+async fn note_buffered(shared: &Shared, stash: &Stash) {
+    if shared.watermark.load(Relaxed) > 0 {
+        shared.buffered.store(read_buffered(stash).await, Relaxed);
+    }
+}
+
 /// The sink's task: the old send task's body, one frame at a time, with the
 /// stash polled between frames and each dequeue waking the encode stage.
 async fn run(mut p: Parts, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>) {
@@ -414,6 +473,7 @@ async fn run(mut p: Parts, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>) {
     loop {
         if polled.is_none_or(|at| at.elapsed() >= POLL) {
             shared.publish(read_stash(&p.stash).await);
+            note_buffered(&shared, &p.stash).await;
             polled = Some(Instant::now());
         }
         let (epoch, stamped_at, wire) = match tokio::time::timeout(POLL, rx.recv()).await {
@@ -424,6 +484,7 @@ async fn run(mut p: Parts, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>) {
         let taken_at = Instant::now();
         shared.wake();
         send_one(&mut p, epoch, stamped_at, taken_at, wire).await;
+        note_buffered(&shared, &p.stash).await;
     }
     tracing::debug!(session = %p.session_id, "FFmpeg DC sink task exiting (channel closed)");
 }
@@ -714,5 +775,46 @@ mod tests {
         f.head_stamp_us.store(us, Relaxed);
         let age = f.head_age(stamped + Duration::from_millis(30)).unwrap();
         assert_eq!(age, Duration::from_millis(30));
+    }
+
+    /// FR-135 R8 part 2 (#5004) — the VP9-444 loop's watermark is the sink's
+    /// fact: over it `submit` refuses `Full` without queueing and counts it
+    /// apart from the channel's own `Full`; at or under it, or with none set
+    /// (the FFmpeg loop's 0), the access unit is taken as before.
+    #[test]
+    fn the_watermark_refuses_full_over_it_and_counts_apart() {
+        let (s, mut rx) = sink(4);
+        s.facts.shared.publish(Some((true, true)));
+        // None set: whatever the buffer holds, taken.
+        s.facts.shared.buffered.store(8 << 20, Relaxed);
+        s.submit(item(0)).unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(s.facts().watermark_sheds(), 0);
+        // Set: over it is Full, queued nothing, counted.
+        s.set_watermark(256 * 1024);
+        s.facts.shared.buffered.store(256 * 1024 + 1, Relaxed);
+        assert!(matches!(s.submit(item(0)), Err(Rejected::Full(_))));
+        assert!(rx.try_recv().is_err(), "a watermark shed queues nothing");
+        assert_eq!(s.facts().watermark_sheds(), 1);
+        assert_eq!(s.state(), SinkState::Ready, "the watermark is no park");
+        // At the mark (the old pump's `buffered > dc_buffered_high`): taken.
+        s.facts.shared.buffered.store(256 * 1024, Relaxed);
+        s.submit(item(0)).unwrap();
+        assert!(rx.try_recv().is_ok());
+        // The channel's own Full is not a watermark shed.
+        let (s, _rx) = sink(1);
+        s.facts.shared.publish(Some((true, true)));
+        s.submit(item(0)).unwrap();
+        assert!(matches!(s.submit(item(0)), Err(Rejected::Full(_))));
+        assert_eq!(s.facts().watermark_sheds(), 0);
+        // Cleared (the budget acts): over the old mark, taken.
+        let (s, mut rx) = sink(4);
+        s.facts.shared.publish(Some((true, true)));
+        s.set_watermark(1024);
+        s.facts.shared.buffered.store(4096, Relaxed);
+        assert!(s.submit(item(0)).is_err());
+        s.set_watermark(0);
+        s.submit(item(0)).unwrap();
+        assert!(rx.try_recv().is_ok());
     }
 }

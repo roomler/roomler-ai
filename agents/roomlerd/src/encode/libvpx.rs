@@ -622,6 +622,12 @@ impl Vp9Encoder {
         self.cfg.rc_max_quantizer
     }
 
+    /// The chroma this encoder was opened at (FR-135 R8 part 2: a replacement
+    /// is adopted only at the same chroma).
+    pub(crate) fn chroma(&self) -> Vp9Chroma {
+        self.chroma
+    }
+
     /// Uses `dcv_color_primitives` AVX2 path on x86_64 with SSE2
     /// fallback. In-place into `self.{y,u,v}_plane`.
     ///
@@ -629,8 +635,17 @@ impl Vp9Encoder {
     /// selected by `self.chroma`. Pre-rc.61 this was `bgra_to_i444`;
     /// the I420 path was added in rc.61 to support VP9 profile 0 for
     /// lower-bandwidth sessions.
+    ///
+    /// FR-135 R8 part 2 (FR-167 #5004) — a frame one pixel wider or taller
+    /// than the encoder on an odd side is coded at its even crop: the encode
+    /// stage opens libvpx at the even dims of an odd frame (libvpx takes only
+    /// even ones) and feeds it the frame as captured, where the old pump
+    /// dropped every odd frame before it reached here. The crop reads the
+    /// first `self.width` pixels of the first `self.height` rows at the
+    /// source stride, so it stays inside the frame. The old pump never hands
+    /// this an odd frame, so its path is unchanged.
     fn bgra_to_yuv(&mut self, frame: &Frame) -> Result<()> {
-        if frame.width != self.width || frame.height != self.height {
+        if frame.width & !1 != self.width || frame.height & !1 != self.height {
             bail!(
                 "vp9-444: frame dim mismatch — encoder configured {}x{}, got {}x{}",
                 self.width,

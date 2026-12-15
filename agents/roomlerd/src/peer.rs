@@ -133,7 +133,10 @@ fn target_fps_with_tier(pref: encode::EncoderPreference, sw_tier: bool) -> u32 {
 /// per-frame without locking. Translated to a bitrate clamp on the
 /// active encoder; future revisions may also clamp fps and downscale
 /// when capture-side knobs (1F.1) are wired through.
-mod quality {
+///
+/// FR-135 R8 part 2 (#5004): the crate's, because the VP9 loop's rate law
+/// (`encode::controller::RateLaw::Vp9`) reads [`quality::target_bitrate`].
+pub(crate) mod quality {
     pub(super) const AUTO: u8 = 0;
     pub(super) const LOW: u8 = 1;
     pub(super) const HIGH: u8 = 2;
@@ -169,7 +172,7 @@ mod quality {
     /// High then lands on 50 Mbps after the post-multiply clamp —
     /// generous enough that scene-change frames can splurge without
     /// hitting the rate-control ceiling.
-    pub(super) fn target_bitrate(quality: u8, base_bps: u32) -> u32 {
+    pub(crate) fn target_bitrate(quality: u8, base_bps: u32) -> u32 {
         const MAX_HIGH_BPS: u32 = 50_000_000;
         match quality {
             LOW => (base_bps / 2).max(500_000),

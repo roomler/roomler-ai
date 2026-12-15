@@ -116,6 +116,15 @@ pub(crate) trait StageBackend: Send + 'static {
     fn facts(&self) -> BackendFacts;
     /// The heartbeat's encoder counters for the window since the last call.
     fn stats(&mut self) -> BackendStats;
+    /// FR-135 R8 part 2 (#5004) — the transport profile moved
+    /// (`plan.stage.constrained`), told once per change. A backend whose
+    /// profile is a runtime setting applies it in place, as the old VP9-444
+    /// pump does at a flip (libvpx's worst-quality cap, FR-74 P3: no IDR, no
+    /// reopen). The default does nothing: the FFmpeg flip stays the
+    /// controller's `reopen()` (FR-35), unchanged.
+    fn apply_profile(&mut self, constrained: bool) {
+        let _ = constrained;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -733,6 +742,9 @@ pub(crate) struct EncodeStage<O: StageOpener, S, F, L> {
     encoder_dims: Option<(u32, u32)>,
     encoder_fps: u32,
     built_target: Option<TargetResolution>,
+    /// #5004 — the transport profile the live encoder was opened at or last
+    /// told ([`StageBackend::apply_profile`]); `None` with no encoder.
+    profile: Option<bool>,
     /// #5003 A7 — the plan rate the stage last acted on (applied in place,
     /// asked a replacement for, or found already running). The stage acts on a
     /// plan rate once: a replacement that failed is not asked again until the
@@ -802,6 +814,7 @@ where
             encoder_dims: None,
             encoder_fps: 0,
             built_target: None,
+            profile: None,
             asked_bps: None,
             encoder_seq: 0,
             open_ask: 0,
@@ -1160,7 +1173,9 @@ where
             return Pass::Next;
         }
 
-        // 8. The plan's rate: in place, or a replacement off the thread.
+        // 8. The plan's transport profile (#5004), then its rate: in place, or
+        // a replacement off the thread.
+        self.apply_profile(&plan);
         self.apply_rate(&plan);
 
         // 10. Encode.
@@ -1223,9 +1238,11 @@ where
         let mut key_handed = false;
         let mut handed_at = send_from;
         for pkt in packets {
-            let wire = bytes::Bytes::from(crate::peer::frame_video_bytes(
-                &pkt.data,
-                pkt.is_keyframe,
+            // #5004 — the record carries bit 1 on a discardable frame (FR-148
+            // P4b-6 6d, libvpx's TL1). Every other encoder marks none
+            // discardable, so its record is `frame_video_bytes`' byte for byte.
+            let wire = bytes::Bytes::from(super::layering::record_bytes(
+                &pkt,
                 crate::peer::agent_epoch_us(),
             ));
             self.p
@@ -1253,7 +1270,13 @@ where
                 }
                 Submitted::Full => {
                     shed += 1;
-                    if self.p.kf_gate.on_shed(Instant::now()) {
+                    // #5004 — a shed breaks the chain only when a later frame
+                    // predicts from the frame shed: a discardable one asks no
+                    // key frame (the VP9 pump's `layering::on_shed`). Always
+                    // true off libvpx, so every FFmpeg shed asks one, as today.
+                    if super::layering::shed_asks_key_frame([&pkt])
+                        && self.p.kf_gate.on_shed(Instant::now())
+                    {
                         self.resync = true;
                         resync_asks += 1;
                     }
@@ -1362,9 +1385,28 @@ where
         self.encoder = None;
         self.phases.close_us += us_since(t);
         self.encoder_dims = None;
+        self.profile = None;
         self.dims_open = None;
         self.rate_open = None;
         self.asked_bps = None;
+    }
+
+    /// Step 8's first half (#5004): a transport profile the live encoder was
+    /// not opened at or told, told once ([`StageBackend::apply_profile`]).
+    fn apply_profile(&mut self, plan: &Plan) {
+        let want = plan.stage.constrained;
+        if self.profile == Some(want) {
+            return;
+        }
+        let Some(enc) = self.encoder.as_mut() else {
+            return;
+        };
+        let t = Instant::now();
+        enc.apply_profile(want);
+        let us = us_since(t);
+        self.phases.apply_us += us;
+        self.window.apply_us_max = self.window.apply_us_max.max(us);
+        self.profile = Some(want);
     }
 
     /// The capacity gate (step 3): `Some` when shut, with what shut it.
@@ -1450,6 +1492,7 @@ where
                 self.p.send_epoch.fetch_add(1, Ordering::Relaxed);
                 self.encoder = Some(backend);
                 self.encoder_dims = Some(dims);
+                self.profile = Some(at.constrained);
                 self.encoder_fps = at.fps;
                 self.built_target = Some(frame_target);
                 // An inline open supersedes any replacement still opening:
