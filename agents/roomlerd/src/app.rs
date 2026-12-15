@@ -399,7 +399,7 @@ enum Command {
     /// `roomler-rc-bench=target` moves the remote pointer onto the cells and
     /// times each move to the first painted frame showing it: input to
     /// photon on a release build, injection and the host's compositor
-    /// included. Run it in the signed-in desktop session. Windows only.
+    /// included. Run it in the signed-in session: Windows, macOS, X11 (N17).
     #[command(name = "probe-target")]
     ProbeTarget {
         /// Close after this many seconds (it also closes on a right-click),
