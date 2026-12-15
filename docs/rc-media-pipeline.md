@@ -684,6 +684,19 @@ sequenceDiagram
   reported first when room returns (`stage_events_lost`), never a silent drop.
 - **The stall verdict rides each event** (`stalls_total`), so FR-79's `AgentStalled` reads the
   stage's passes as it read the pump's.
+- **What the old pump and its M1 thread did beside the encode, the stage does for every codec:**
+  - *FR-101's screen leg.* The old pumps call `session_idle::note_frame` on each real capture, which
+    takes the screen's lock and can write a line. The stage's pass takes the sample instead
+    (`EncodeStage::offer_screen`: `session_idle::sample`, at most once a second and only while a
+    live session has an idle limit, `session_idle::armed`) and hands it over as
+    `StageEvent::Screen`; the shell notes it (`session_idle::note_sample`: the claim and the fold
+    under the screen's lock, and the line). Without it, a session whose only activity is the
+    screen would read idle and could be ended while someone watches it.
+  - *FR-112 P1's clock.* The stage's thread asks for its clock first thing, before any open, by what
+    encodes on it (`StageBackend::HARDWARE`, M1's `EncoderOps::HARDWARE`), as M1's encoder thread
+    does (`encode::clock::ask_for_encoder_thread`). On Linux the threads it starts afterwards
+    inherit the clamp: libvpx's workers, an FFmpeg open's own threads, and the builder's, which
+    M1's thread did not start.
 
 > ⚠️ **The locks in the frame path are named** (FR-167 D28): R4b's slot and its `commands`, `facts`,
 > `due` and `stopped`, tokio's `Notify` waiter list, and `OpenTrail` at an open, none held across a
@@ -700,6 +713,9 @@ sequenceDiagram
 | B3, one rule | `encode::controller::tests::a_held_target_never_survives_a_newer_one` |
 | The dims rate (design §4) | `encode::controller::tests::a_dims_replacement_from_the_plan_is_not_re_rated_by_the_next_tick`, and the stage's `a_plan_for_another_encoder_moves_neither_its_rate_nor_its_dims` |
 | The plan cell is read whole | `encode::plan::tests::a_plan_cell_load_is_always_one_plan_whole` |
+| The FFmpeg loop's own code on the pass takes no lock and writes no line | `encode::stage::tests::ffmpegs_code_on_the_pass_takes_no_lock_and_writes_no_line`: its backend over M1's encoder and R4b's reader as its source |
+| FR-101's screen leg on the on arm, for every codec | `encode::stage::tests::the_screen_leg_is_sampled_on_the_pass_once_a_second_while_a_limit_runs`, `…::every_codec_on_the_stage_notes_the_screen_leg_through_the_shell` |
+| FR-112 P1: the stage's thread asks for its clock | `encode::stage::tests::the_stage_thread_asks_for_its_clock_first_as_m1s_encoder_thread_does` |
 
 | | |
 |---|---|

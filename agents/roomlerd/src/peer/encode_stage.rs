@@ -703,6 +703,10 @@ impl ShellState {
                 }
                 hooks.heartbeat(&w, self);
             }
+            // FR-101 P4b-2 — the idle limit's screen leg, for every codec:
+            // the pass sampled a real capture (`EncodeStage::offer_screen`),
+            // and the screen's lock and its line are taken here, off the pass.
+            StageEvent::Screen(sample) => crate::session_idle::note_sample(sample),
             StageEvent::Exited { why } => return Some(why),
         }
         None

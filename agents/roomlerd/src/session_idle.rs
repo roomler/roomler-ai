@@ -274,11 +274,13 @@ pub fn note_frame(frame: &Frame) {
 }
 
 /// [`note_frame`] in two halves, for a frame path that takes no lock and
-/// writes no line (FR-167 D28: the encode stage's pass, `peer::vp9_stage`).
-/// The pass takes the sample ([`sample`]: an atomic load and the grid's reads),
-/// and a task off the pass notes it ([`note_sample`]: the claim and the fold
-/// under the screen's lock, and the line). Together they do what one
-/// `note_frame` does, a sample later than the frame by the hand-off.
+/// writes no line (FR-167 D28: the encode stage's pass, `encode::stage`, for
+/// every codec on it). The pass takes the sample ([`sample`]: the grid's
+/// reads, no lock), and the session shell notes it off the pass
+/// ([`note_sample`]: the claim and the fold under the screen's lock, and the
+/// line). Together they do what one `note_frame` does, a sample later than the
+/// frame by the hand-off.
+#[derive(Debug)]
 pub struct Sample {
     key: SurfaceKey,
     sigs: Vec<u64>,
@@ -286,13 +288,15 @@ pub struct Sample {
 }
 
 /// Whether a live session has an idle limit running: while none does, a
-/// frame's sample is not worth taking.
+/// frame's sample is not worth taking. One atomic load.
 pub fn armed() -> bool {
     ARMED.load(Ordering::Relaxed) != 0
 }
 
 /// A real capture's sample, taken where the frame is (no lock, no line), by a
-/// caller that read [`armed`]. `None` for a frame too small to sample.
+/// caller that read [`armed`]. `None` for a frame too small to sample. A GPU
+/// frame is read back for it, as [`note_frame`] reads one (FR-118's
+/// `Frame::cpu`: the device's own lock, below the crate on both arms).
 pub fn sample(frame: &Frame, at: Instant) -> Option<Sample> {
     Some(Sample {
         key: SurfaceKey::of(frame),
