@@ -65,6 +65,25 @@ pub use shared::smoke as gpu_shared_smoke;
     feature = "ffmpeg-encoder"
 ))]
 pub(crate) use shared::admits as gpu_shared_admits;
+// FR-167 R5 PR 2 — the proof as it stands, which a pump's open reads
+// (`capture::pace`), and the ask at a session's open in the SYSTEM worker's
+// DXGI arm (`system_context::zero_copy_shared`).
+#[cfg(all(
+    test,
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) use shared::Answer as GpuSharedAnswer;
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) use shared::ensure as gpu_shared_ensure;
+pub(crate) use shared::{Proof as GpuSharedProof, current as gpu_shared_proof};
 
 /// #3548 — what the probe has answered, and who hears of it: the first answer, a
 /// later try's, the interim one, the generation and its news. The daemon has one,

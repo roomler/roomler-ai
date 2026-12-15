@@ -2419,6 +2419,7 @@ jobs:
       # The units: a recording's WGC session draws the pointer and the live one does not (unless ROOMLERD_WGC_CURSOR=1), and the pointer's placement. FR-118 P2-1 — and the GPU frame (`capture::gpu_frame`): a texture on a WARP device reads back the bytes it holds, once, on any thread, and goes back to its pool.
       # The same features compile it. #4813 — `system-context` (a marker, no dependencies) adds the SYSTEM service's capture arm, `system_context::dxgi_direct`, which no other PR lane compiles; its one test that needs a desktop is ignored.
       # FR-167 R5 — the same features compile the two-device hand-off (`capture::gpu_shared`): device B made by device A's adapter LUID, the keyed-mutex slots between them, and a frame written on A read back on B, all on WARP.
+      # FR-167 R5 PR 2 — the session's form (D29) runs in the next step with its output: the home (`system_context::zero_copy_shared`), and the two measurements its PR states (B's 0 ms acquire, and B's lock during a waiting acquire).
       - name: The recorder's pointer — Windows capture compiles, lints, and its units pass
         if: ${{ !cancelled() && matrix.part == 2 }}
         run: |
@@ -2427,7 +2428,7 @@ jobs:
       # #4870 — FR-135's capture cells compile only with `system-context`, `mf-encoder` and `scrap-capture`, and the filter above names other modules, so no lane ran them: the same build runs them. One test at a time, with its output, so a cell that finds no D3D12 on WARP says so beside its name.
       - name: FR-135's capture cells — the CPU pool, D3D12, the gpu-cross child's rules and the COPY queue's readback (#4870)
         if: ${{ !cancelled() && matrix.part == 2 }}
-        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context -- capture::cpu_pool system_context::d3d12 system_context::gpu_cross system_context::copy_readback --nocapture --test-threads=1
+        run: cargo test -p roomlerd --lib --features recording,openh264-encoder,wgc-capture,mf-encoder,scrap-capture,system-context -- capture::cpu_pool system_context::d3d12 system_context::gpu_cross system_context::copy_readback system_context::zero_copy_shared capture::gpu_shared::tests::b_takes_at_once_every_frame_a_just_released capture::gpu_shared::tests::how_long_b_s_lock_waits_on_an_acquire_that_waits --nocapture --test-threads=1
       # #4870 — keep busy's Windows host (`keep_busy::host_win`: FR-92, and FR-164's wait on a lock or a secure desktop) compiles only with `enigo-input`, which no other Windows test lane builds: the features above and `enigo-input`, so roomlerd's tests build once more, with enigo and its `windows` crate.
       - name: Keep busy's Windows host — its units, built with enigo-input (#4870)
         if: ${{ !cancelled() && matrix.part == 3 }}

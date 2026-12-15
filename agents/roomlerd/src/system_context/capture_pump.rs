@@ -611,6 +611,7 @@ fn worker_main(
                 backend = backend_name(&backend),
                 "system-context capture: worker-side scrap frame() timing (compare to pump heartbeat avg_capture_ms — the diff is the per-frame async round-trip)"
             );
+            build.window_line();
             worker_capture_us = 0;
             worker_capture_calls = 0;
             worker_timing_logged_at = Instant::now();
@@ -652,6 +653,11 @@ struct Build {
     open: Open,
     #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
     cross: Option<super::cross_adapter::Shared>,
+    /// FR-167 R5 PR 2 — the session's `zero_copy_shared` home
+    /// (`super::zero_copy_shared`): device B and its pool, kept across every
+    /// backend the worker builds.
+    #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+    shared: Option<super::zero_copy_shared::Shared>,
 }
 
 impl Build {
@@ -660,6 +666,17 @@ impl Build {
             open,
             #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
             cross: super::cross_adapter::home_for(&open),
+            #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+            shared: super::zero_copy_shared::home_for(&open),
+        }
+    }
+
+    /// FR-167 R5 PR 2 — the shared form's 30 s line, beside the worker's
+    /// `calls` line: only in a session it claimed.
+    fn window_line(&self) {
+        #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
+        if let Some(shared) = &self.shared {
+            shared.borrow_mut().window_line();
         }
     }
 }
@@ -788,7 +805,7 @@ fn direct_then_scrap<T>(
 /// the gates read.
 #[cfg(all(feature = "mf-encoder", feature = "scrap-capture"))]
 fn build_direct_dxgi(build: &Build) -> Result<Box<dyn DxgiCapture>, BackendBail> {
-    let b = DxgiDirectBackend::primary_with(build.open, build.cross.clone())?;
+    let b = DxgiDirectBackend::primary_with(build.open, build.cross.clone(), build.shared.clone())?;
     tracing::info!("system-context capture: backend=DXGI (direct, adapter-bound)");
     Ok(Box::new(b))
 }
