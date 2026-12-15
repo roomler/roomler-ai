@@ -274,10 +274,6 @@ impl SharedSlots {
         })
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.slots.len()
-    }
-
     pub(crate) fn device_b(&self) -> &ID3D11Device {
         &self.b
     }
@@ -336,7 +332,6 @@ impl SharedSlots {
     /// B's side of slot `i`: acquire it with 1, the key A released it with.
     /// B holds it until the [`HeldOnB`] is dropped, which releases it with 0.
     pub(crate) fn hold_on_b(&mut self, i: usize, ms: u32) -> Result<HeldOnB<'_>, SyncError> {
-        let (width, height) = (self.width, self.height);
         let b = &self.b;
         let Some(slot) = self.slots.get_mut(i) else {
             return Err(SyncError::Failed(
@@ -344,22 +339,16 @@ impl SharedSlots {
             ));
         };
         slot.acquire(true, ms)?;
-        Ok(HeldOnB {
-            slot,
-            b,
-            width,
-            height,
-        })
+        Ok(HeldOnB { slot, b })
     }
 }
 
-/// Slot `i` held by device B: the texture a B-side encoder reads. Dropping it
-/// releases the slot with 0, so A's next acquire of it uses 0.
+/// Slot `i` held by device B: the texture a B-side encoder reads, of the
+/// slots' [`SharedSlots::dims`]. Dropping it releases the slot with 0, so A's
+/// next acquire of it uses 0.
 pub(crate) struct HeldOnB<'a> {
     slot: &'a mut Slot,
     b: &'a ID3D11Device,
-    width: u32,
-    height: u32,
 }
 
 impl HeldOnB<'_> {
@@ -370,10 +359,6 @@ impl HeldOnB<'_> {
 
     pub(crate) fn device(&self) -> &ID3D11Device {
         self.b
-    }
-
-    pub(crate) fn dims(&self) -> (u32, u32) {
-        (self.width, self.height)
     }
 }
 
@@ -560,7 +545,8 @@ mod tests {
         let (a, b) = pair();
         let (w, h) = (37, 21);
         let mut slots = SharedSlots::new(&a, &b, 2, w, h).expect("keyed-mutex slots on WARP");
-        assert_eq!(slots.len(), 2);
+        assert_eq!(slots.slots.len(), 2);
+        assert_eq!(slots.dims(), (w, h));
         assert!(shared_mark(&b), "B is marked");
         assert!(!shared_mark(&a), "A is not");
         for (round, seed) in [(0u8, 0u8), (1, 7)] {
@@ -569,7 +555,6 @@ mod tests {
                 .fill_on_a(0, PROBE_SYNC_MS, write(w, &expected))
                 .unwrap_or_else(|e| panic!("round {round}: {e:#}"));
             let held = slots.hold_on_b(0, PROBE_SYNC_MS).expect("B takes slot 0");
-            assert_eq!(held.dims(), (w, h));
             let read = crate::capture::gpu_frame::read_texture(held.device(), held.texture(), w, h)
                 .expect("a readback on B");
             assert_eq!(read, expected, "round {round}: B reads what A wrote");
