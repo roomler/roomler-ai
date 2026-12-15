@@ -357,9 +357,9 @@ either case: its signalling loop reconnects on its own ladder, and a retry at th
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3596-3602`](../crates/remote_control/src/signaling.rs#L3596-L3602)) goes only to a
+  ([`signaling.rs:3591-3597`](../crates/remote_control/src/signaling.rs#L3591-L3597)) goes only to a
   node whose join set `supports_join_refusal`
-  ([`signaling.rs:1727`](../crates/remote_control/src/signaling.rs#L1727)). An older node keeps the
+  ([`signaling.rs:1722`](../crates/remote_control/src/signaling.rs#L1722)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
   ([`overlay.rs:302-319`](../crates/modules/network/src/overlay.rs#L302-L319)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown

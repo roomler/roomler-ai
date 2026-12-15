@@ -253,7 +253,7 @@ sleep would say hello again and erase the reason.
   the goodbye the device would read online until the receive deadline reaped a
   socket nobody answers.
 - `AgentDao::record_sleep`
-  ([`agent.rs:747`](../crates/services/src/dao/agent.rs#L747)) is keyed by the
+  ([`agent.rs:735`](../crates/services/src/dao/agent.rs#L735)) is keyed by the
   connection's `conn_id`, like `mark_offline_if_conn`: a displaced connection's
   late notice matches nothing, so it can never mark a reconnected device asleep.
 - The offline `device:presence` row carries `sleep`

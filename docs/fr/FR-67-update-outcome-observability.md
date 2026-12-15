@@ -187,8 +187,8 @@ sequenceDiagram
 | Piece | Where |
 |---|---|
 | The word, per connection | `AgentCaps::update_mode` (`crates/remote_control/src/models.rs:471`); `UpdateRefusal` and `update_refusal()` (`:736`, `:1497`) |
-| Computed from the two facts the `UpdateNow` arm checks (`agents/roomlerd/src/signaling.rs:6973`) | `updater::update_mode` (`agents/roomlerd/src/updater.rs:3388`): `primary_org` on a secondary enrollment, `off` when no trigger is installed (`:3359`), else `self` |
-| Stamped at **every** announcement | `stub_caps` (`agents/roomlerd/src/signaling.rs:9320`, `:9336`) |
+| Computed from the two facts the `UpdateNow` arm checks (`agents/roomlerd/src/signaling.rs:7004`) | `updater::update_mode` (`agents/roomlerd/src/updater.rs:3388`): `primary_org` on a secondary enrollment, `off` when no trigger is installed (`:3359`), else `self` |
+| Stamped at **every** announcement | `stub_caps` (`agents/roomlerd/src/signaling.rs:9363`, `:9379`) |
 | Refused up front | `device_refusal` (`crates/modules/fleet/src/agent.rs:2446`): a 409 on one device (`:2573`), a `refused` row with its `refused_code` in a bulk (`:2711`) |
 | Shown before the click | `ui/src/utils/updateRefusal.ts`; `AgentsSection.vue` disables "Update now" with the reason and lists those devices in the Update-all dialog |
 
@@ -354,9 +354,9 @@ flowchart LR
   a message of its own would need a reader, a store and a route for what the
   caps already carry. The caps also give the re-announce a verdict landing
   after the hello needs, with no new code: the beat compares `Announced` whole
-  (`if now == last.0`, `agents/roomlerd/src/signaling.rs:9308`; `Announced`
-  derives `PartialEq`, `:9029`), and `stub_caps` stamps both words at every
-  announcement (`:9349`, `:9350`).
+  (`if now == last.0`, `agents/roomlerd/src/signaling.rs:9351`; `Announced`
+  derives `PartialEq`, `:9072`), and `stub_caps` stamps both words at every
+  announcement (`:9392`, `:9393`).
 - **P6 at all?** Decide from P1's field data, not in the abstract.
 
 ## Field-verification log

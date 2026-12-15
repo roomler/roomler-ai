@@ -175,7 +175,7 @@ and the UI must show "device too old" rather than a spinner.
 is satisfied because the daemon is SYSTEM/root.
 
 On a one-row Mac, root's daemon takes the one-row lock before this save (FR-155
-P3b, `agents/roomlerd/src/signaling.rs:4510-4619`). While a conversion or a
+P3b, `agents/roomlerd/src/signaling.rs:4510-4628`). While a conversion or a
 `--revert` holds it, a push that needs no write to the file is answered at once;
 one that needs a write writes nothing and is not answered yet: the newest such
 push is kept, then written and answered on its connection once the lock is free,
@@ -222,7 +222,7 @@ found the file matching and answered `noop`. A report is last-write-wins, so any
 reconnect turned the row to `applied` while the daemon still ran the old value,
 and a pod roll did that to every such device at once. The server cannot tell a
 reconnect from a restart, so the device does it: the daemon records what it started
-on (`running_on`, `agents/roomlerd/src/remote_config.rs:400`), and a key the pushed
+on (`running_on`, `agents/roomlerd/src/remote_config.rs:506`), and a key the pushed
 document manages stays in `needs_restart` until this process runs it. A reconnect
 still writes nothing to disk. A local edit waiting on a restart is left out,
 because this report is about the push. A save back to the value this process runs
@@ -273,11 +273,11 @@ owner's: gate 3 of cross-org access, and the password record behind it. `Desired
 cannot hold one, under a prefix test, so the key that matters is also the one added
 after the test was written. The route says so instead of answering 200 for a key it
 dropped: a body naming one is refused with a 403 and audited as `device_owned_key`
-(`names_a_device_owned_key`, `crates/modules/fleet/src/remote_config.rs:260`). That
+(`names_a_device_owned_key`, `crates/modules/fleet/src/remote_config.rs:362`). That
 refusal is a courtesy to the admin who asked. What stops a compromised server is the
 device, whose frame type drops the key whatever a frame carries
 (`a_pushed_external_key_never_reaches_the_device`,
-`agents/roomlerd/src/remote_config.rs:1132`).
+`agents/roomlerd/src/remote_config.rs:1265`).
 
 **A non-security key on the same surface (FR-77 P3).** `encoder_cells_deny`
 — the cell matrix's denylist, comma-separated `name:chroma` entries or `none`
@@ -323,13 +323,13 @@ Unlike the two denylists, the server reads the word. It takes the words
 `roomler config set` takes (`true`/`false`, `1`/`0`, `yes`/`no`, in any case),
 stores the spelling above, and refuses anything else with a 400 that names the
 key, recording nothing (`pushed_tribool`,
-`crates/modules/fleet/src/remote_config.rs:271`). A tribool has no entries a
+`crates/modules/fleet/src/remote_config.rs:373`). A tribool has no entries a
 device could skip, so an unreadable word would reach every device as a no-op
 reported as applied. Both ends read the word with one function
 (`parse_pushed_tribool`, `crates/remote_control/src/models.rs:3532`), and a test
 holds it to what `roomler config set` reads. A word that reaches a device anyway,
 from some other server, leaves its key as it is, logged, and never fails the
-keys beside it (`agents/roomlerd/src/remote_config.rs:709`).
+keys beside it (`agents/roomlerd/src/remote_config.rs:806`).
 
 ⚠️ **Not managed is not a revert.** A device keeps what it was pushed last, so
 an `off` is undone by pushing the default, and only then stopping management:
@@ -347,8 +347,8 @@ on the terms of the two other denylists. It needs `MANAGE_AGENTS` alone, because
 it only ever *removes* a GPU form a device would otherwise open. It reports
 `needs_restart`, because the probe reads it once per process and the encoders
 read it through the config fallbacks
-(`agents/roomlerd/src/remote_config.rs:745`). The server passes it on unread
-(`crates/modules/fleet/src/remote_config.rs:384`): an entry the gate cannot read
+(`agents/roomlerd/src/remote_config.rs:842`). The server passes it on unread
+(`crates/modules/fleet/src/remote_config.rs:497`): an entry the gate cannot read
 denies nothing, because `gpu_hint::is_denied` matches only an exact `name:gpu`.
 It exists so that a GPU-input cell can be turned off from the server before any
 cell is on by default ([FR-132](fr/FR-132-zero-copy-by-default.md)). It binds a
@@ -393,10 +393,10 @@ built-in defaults, and never further, because nothing pushed can turn a path's n
 code on ahead of its default. The server checks the value's shape and refuses a
 spelling no device could read with a 400 (`check_media_path_list`,
 `crates/remote_control/src/models.rs:3556`, called at
-`crates/modules/fleet/src/remote_config.rs:359`), so `media-plan` or `Media_Plan`
+`crates/modules/fleet/src/remote_config.rs:461`), so `media-plan` or `Media_Plan`
 never reads as applied while doing nothing. It does not check the names, which
 belong to the device's build: it stores the value as given
-(`crates/modules/fleet/src/remote_config.rs:385`), and a device ignores a name its
+(`crates/modules/fleet/src/remote_config.rs:498`), and a device ignores a name its
 build does not know. A newer phase's name therefore reaches an older agent as
 nothing, and still sits in its file for the release that knows it.
 
@@ -404,7 +404,7 @@ It is **live**, unlike the four before it. Its one read site is each session's
 open (`RemoteConfigServices::media_paths_with`,
 `agents/roomlerd/src/remote_config.rs:360`), so a push applies from the device's
 next session with no restart, and the device reports it under `live`, never
-`needs_restart` (`agents/roomlerd/src/remote_config.rs:772`). A session never
+`needs_restart` (`agents/roomlerd/src/remote_config.rs:869`). A session never
 changes path mid-flight.
 
 | pushed `rc_media_legacy` | what the device's key becomes |
@@ -605,7 +605,7 @@ stays the device's decision, as `ws_flat_redial`, `ws_path_wake` and
 starts (`crates/agent-core/src/config_surface.rs:742`). A body that names it is
 refused, as one naming `rc_media_canary` was before FR-167 D23: a 403 whose message names this key,
 audited as `device_owned_switch`, by whole name, so a key that only starts like it
-is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:122`;
+is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:142`;
 `a_push_naming_the_resume_switch_is_refused_by_its_whole_name`,
 `crates/tests/src/rc_resume_tests.rs:521`). Until FR-138's AC6 it was dropped
 unread with the body's other unknown keys (`rest`,
@@ -625,8 +625,8 @@ such field, and the daemon reads the key when it starts
 same way: a 403 whose message names this key, audited as `device_owned_switch`, by
 whole name, so neither a key that only starts like it nor R3's
 `tunnel_peers_survive_reattach` is it (`DeviceSwitch::TunnelSessionsSurviveReattach`,
-`crates/modules/fleet/src/remote_config.rs:133`;
-`a_device_switch_is_refused_by_its_whole_name`, `:859`;
+`crates/modules/fleet/src/remote_config.rs:150`;
+`a_device_switch_is_refused_by_its_whole_name`, `:1183`;
 `a_push_naming_the_tunnel_resume_switch_is_refused_by_its_whole_name`,
 `crates/tests/src/rc_resume_tests.rs:585`). It is off by default, and on it changes
 nothing until the server announces a window. Turn it on or off on the device
@@ -646,7 +646,7 @@ by default, and the daemon never turns it off by itself, so on a device where
 nobody can run `roomler config set`, such as a GPO-locked desktop, a push is an
 admin's only lever. It rides the same document on `color_description`'s terms. It
 is a tribool carried as a word, which the server reads with `pushed_tribool` and
-keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:350`).
+keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:452`).
 It needs `MANAGE_AGENTS` alone. It reports `needs_restart`, because that read
 reaches it through the config fallbacks, registered once per process
 (`agents/roomlerd/src/app.rs:4369`).
@@ -680,7 +680,7 @@ sends the device back to code it already ran, or clears the key back to the
 built-in default, "and never further" (`rc_media_legacy`, `:3345-3350`). Turning
 new code on ahead of its default stays the device's decision, or a release's
 (`zero_copy`, `:3338-3342`; the device switches,
-`crates/modules/fleet/src/remote_config.rs:118-120`). `ice_host_ipv6` meets each
+`crates/modules/fleet/src/remote_config.rs:134-136`). `ice_host_ipv6` meets each
 part:
 
 - **`off` only removes.** The ICE agent applies the session's IP filter to host
@@ -720,7 +720,7 @@ part:
   tunnel policies and SSH's gates read nothing of it.
 - **It cannot cut the device off.** The control socket is TCP and TLS, with no ICE
   in it (`agents/roomlerd/src/ws_connect.rs:294`), and DERP dials the same way.
-  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7112`), and a
+  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7159`), and a
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
   whose WireGuard carriers gather LAN endpoints on IPv4 only
@@ -738,7 +738,7 @@ part:
   through it.
 
 **What an admin sees.** The dialog offers the colour description's four states
-(`ui/src/components/admin/RemoteConfigDialog.vue:303`), and its caption
+(`ui/src/components/admin/RemoteConfigDialog.vue:253`), and its caption
 says what `off` leaves, that a push cannot take the device offline, and that
 `on` pins the value while the built-in default follows each release (above).
 It says that `on`, or the default, also undoes an `off` set on the device, and
@@ -806,7 +806,7 @@ next start reads either the same way:
 A test follows a pushed `off`, `on` and clear to the value read and the value
 handed on, and holds each to what a local edit gives
 (`a_pushed_ipv6_host_switch_is_written_reaches_the_worker_and_a_blank_clears_it`,
-`agents/roomlerd/src/remote_config.rs:1537`). An environment variable beats
+`agents/roomlerd/src/remote_config.rs:1920`). An environment variable beats
 the file here as it does for the encoder keys (the two limits above), so a device
 that sets `ROOMLERD_ICE_HOST_IPV6` reads `applied` after a restart while the
 environment's value is in force. Pushed and local values share the one key, as

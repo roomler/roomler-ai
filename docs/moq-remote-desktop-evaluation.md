@@ -43,7 +43,7 @@ Everything is **feature-flagged** (`--features moq-broadcast` + `ROOMLERD_MOQ=1`
 
 ### Phase 0 — hard-gate spike (the only thing worth doing first; cheap, reversible, throwaway)
 **Build (minimal):**
-- **Agent probe** (`roomlerd moq-probe`, behind the feature): reuse `capture::open_default` + `encode::open_for_codec` (`encode/mod.rs:406`); wrap each frame with the **existing** `frame_video_bytes` 13-byte header verbatim (`peer.rs:1851`); publish via the kixelated **`moq-lite`** + **`web-transport`** Rust crates (native QUIC) — map one keyframe-led GOP = one MoQ *group*, each frame = one *object*.
+- **Agent probe** (`roomlerd moq-probe`, behind the feature): reuse `capture::open_default` + `encode::open_for_codec` (`encode/mod.rs:406`); wrap each frame with the **existing** `frame_video_bytes` 13-byte header verbatim (`peer.rs:1866`); publish via the kixelated **`moq-lite`** + **`web-transport`** Rust crates (native QUIC) — map one keyframe-led GOP = one MoQ *group*, each frame = one *object*.
 - **Relay**: run kixelated **`moq-relay` as one container on an existing coturn host** (we already operate + monitor these). No new cloud account.
 - **Throwaway browser subscriber** (a static page / hidden route, *not* wired into `RemoteControl.vue`): open a `WebTransport` to the relay, subscribe, and `postMessage({type:'chunk', bytes})` to the **unmodified** data-channel worker (`rc-dc-worker.ts` since FR-135 R3; `rc-vp9-444-worker.ts` / `rc-hevc-worker.ts` when this was written) (the existing transport-agnostic handoff in `useRemoteControl.ts:~1850`). If frames paint, subscriber-reuse is proven.
 
@@ -61,7 +61,7 @@ Everything is **feature-flagged** (`--features moq-broadcast` + `ROOMLERD_MOQ=1`
 - `moq-lite`/`web-transport` **don't build clean against `quinn 0.11 + ring`** (the deliberate no-C-build stance, `tunnel-core/Cargo.toml`) and vendoring exceeds ~3 days.
 
 ### Phase 1 — broadcast feature (only on GO **and** a real multi-viewer need)
-- **Publisher module** in `agents/roomlerd`: clone `media_pump_vp9_444_dc` (`peer.rs:1887`) into `media_pump_moq` — identical capture/keyframe/AIMD/scene-change logic, only the *sink* differs (publish object instead of `dc.send`). Reuse `frame_video_bytes` **verbatim**.
+- **Publisher module** in `agents/roomlerd`: clone `media_pump_vp9_444_dc` (`peer.rs:1902`) into `media_pump_moq` — identical capture/keyframe/AIMD/scene-change logic, only the *sink* differs (publish object instead of `dc.send`). Reuse `frame_video_bytes` **verbatim**.
 - **Wire types** `rc:broadcast.*` in `crates/remote_control/src/signaling.rs` (mirror `SessionRequest`/`Request` `signaling.rs:251/533` + the tunnel additions): `BroadcastStart` → `BroadcastRequest`(agent, via `Hub::send_to_agent`) → `BroadcastReady{relay_url, path}`; `BroadcastJoin` → server tenant/consent gate (mirror cross-tenant check `api/src/ws/tunnel.rs:394`) → `BroadcastJoinGranted{relay_url, path, [sframe_key]}`. **Broadcast triggers the existing consent broker** (a broadcast is a stronger consent event than a 1:1 view).
 - **Caps + version gate**: probe-gated `"moq-broadcast"` in `AgentCaps.transports` (`encode/caps.rs`, default build omits it — lock with a caps regression test); add `MIN_MOQ_AGENT_RC` + `agent_supports_moq()` next to `agent_supports_quic` (`crates/tunnel-core/src/transport/mod.rs:39-85`) so the server won't set up a broadcast for an agent too old to publish.
 - **Relay**: self-hosted `moq-relay` co-located with coturn; hand out the relay address like TURN creds (template: `ice_servers_for`, `turn_creds.rs:54`).
