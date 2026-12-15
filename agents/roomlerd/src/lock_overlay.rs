@@ -156,19 +156,26 @@ fn produce_with(
 
 /// FR-135 R12 N18 — paint the next lock frame's number as the bench marker
 /// (`capture::bench_marker`, bottom-left), and hand back the rect it covers,
-/// or none when the frame has no room for it.
+/// its grey quiet margin included, or none when the frame has no room for it.
 fn paint_marker(data: &mut [u8], width: u32, height: u32, stride: u32) -> Vec<DirtyRect> {
     let seq = bench_marker::seq_of(LOCK_FRAMES.fetch_add(1, Ordering::Relaxed));
     let Some((x, y)) = bench_marker::origin(width, height) else {
         return Vec::new();
     };
     bench_marker::paint_bgra(data, width, height, stride, seq);
-    vec![DirtyRect {
-        x,
-        y,
-        w: bench_marker::W,
-        h: bench_marker::H,
-    }]
+    vec![marker_rect(x, y)]
+}
+
+/// The rect the marker at `(x, y)` paints: its blocks and the quiet margin
+/// around them.
+fn marker_rect(x: u32, y: u32) -> DirtyRect {
+    let m = bench_marker::MARGIN;
+    DirtyRect {
+        x: x - m,
+        y: y - m,
+        w: bench_marker::W + 2 * m,
+        h: bench_marker::H + 2 * m,
+    }
 }
 
 /// Fill `[x, x+w) × [y, y+h)` of `buf` with `color`. Out-of-bounds
@@ -348,10 +355,13 @@ mod tests {
     fn in_bench_mode_the_marker_carries_the_frame_number_and_only_it_changes() {
         let (w, h) = (640, 480);
         let gold = produce_before_r12(w, h, 5, 0);
+        // Only this test paints a marked lock frame, so the count is its own.
+        let before = LOCK_FRAMES.load(Ordering::Relaxed);
         let marked = produce_with(w, h, 5, 0, true);
         let (x, y) = bench_marker::origin(w, h).expect("room for the marker");
+        let rect = marker_rect(x, y);
         let inside = |px: u32, py: u32| {
-            (x..x + bench_marker::W).contains(&px) && (y..y + bench_marker::H).contains(&py)
+            (rect.x..rect.x + rect.w).contains(&px) && (rect.y..rect.y + rect.h).contains(&py)
         };
         let (a, b) = (marked.cpu(), gold.cpu());
         let mut changed = 0;
@@ -365,16 +375,15 @@ mod tests {
             }
         }
         assert!(changed > 0, "the marker painted nothing");
+        // The viewer's decoder reads the frame's number back: the marker's
+        // pixels are grey, so a BGRA pixel's blue byte is its luma.
+        let luma: Vec<u8> = marked.cpu().chunks_exact(4).map(|px| px[0]).collect();
+        assert_eq!(
+            bench_marker::decode_luma(&luma, w, h, w as usize),
+            Some(bench_marker::seq_of(before)),
+        );
         match &marked.damage {
-            Damage::Tracked(r) => assert_eq!(
-                r.as_slice(),
-                [DirtyRect {
-                    x,
-                    y,
-                    w: bench_marker::W,
-                    h: bench_marker::H
-                }]
-            ),
+            Damage::Tracked(r) => assert_eq!(r.as_slice(), [rect]),
             other => panic!("{other:?}"),
         }
         let small = produce_with(3, 2, 5, 0, true);

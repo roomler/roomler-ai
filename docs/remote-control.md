@@ -3026,7 +3026,7 @@ from the top. A proven rate stays proven.
 **What holds the rate up on Windows.** Above 60, the WGC capture session's
 `MinUpdateInterval` is lowered from Windows' 16 ms default
 ([`gate.rs:115`](../agents/roomlerd/src/capture/gate.rs#L115)), without which
-every Windows session ran at about 58 fps. An NVENC session holds the GPU clock
+every Windows session ran at about 58 fps. On the `high_refresh` path a rate move sets it at once ([below](#the-captures-pace-above-60-fr-135-r12-second-part)). An NVENC session holds the GPU clock
 pin, graphics and memory, from the moment the grant wants the rate
 ([`gpu_clock.rs:534`](../agents/roomlerd/src/gpu_clock.rs#L534),
 [`peer.rs:9051`](../agents/roomlerd/src/peer.rs#L9051)). Under an encoder-only
@@ -3132,7 +3132,107 @@ MacBook proves what it buys.
 three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:432`](../agents/roomlerd/src/media_paths.rs#L432)),
 and a flipped default takes only where the three are new (`:444`), so R12's flip waits for R7's.
 The viewer's half, the pointer-move gap per rate tier and the MediaCapabilities query from the
-session's target, is #4995's second PR; the capture's half is #4996, and the bench on macOS #4997.
+session's target, is #4995's second PR; the capture's half is #4996 (below), and the bench on macOS #4997.
+
+#### The capture's pace above 60 (FR-135 R12, second part)
+
+Built and **off**, behind the same `high_refresh` media path (issue #4996, PR #5011, under
+[FR-167](fr/FR-167-rc-media-pipeline-finished.md); FR-135 §6.11). On it, a data-channel
+session's capture is paced by one clock, the capture stage's `FrameCadence`. Each arm drops
+the gate it ran of its own, the stage's last wait before a tick runs on a high-resolution timer,
+and a Mac's capture waits for its stream's delivery instead of polling for it. Off, every
+session is today's, byte for byte.
+
+**Why.** At 120 and 144 a session was paced by two clocks at once, and neither kept a period:
+
+- **Two gates.** Under the stage (R4b), the stage's cadence asked the capture once a tick. Each
+  backend then ran its own gate inside that ask: WGC's legacy period, or slot-first above 60;
+  scrap's bucket, taken at the open; GDI's bucket on a paced command. Two gates at one rate beat
+  against each other.
+- **WGC moved late.** WGC opened at the session's first rate on the legacy gate. It applied a
+  move's `MinUpdateInterval` only on its worker's 100 ms poll, so a session moved to 144 kept
+  Windows' 16 ms default for up to 100 ms.
+- **A coarse wait.** The stage waited on tokio's timer, whose grain is a millisecond. Without the
+  daemon's `timeBeginPeriod(1)` it rounds to the system tick of 15.6 ms: at 144 a period is
+  6.94 ms.
+- **The Mac polled.** It slept 2 ms between asks of an empty stream slot. That is 29 % of a 144
+  fps period, which is why R4a held a Mac back from `capture_wait`.
+
+```mermaid
+flowchart TD
+    OPEN["pace::dc_open<br/>Open.high_refresh = paced AND is_new(HighRefresh)"] --> BE["each backend at its open<br/>gate::Pacer::at_open / gate::pull_gates"]
+    BE -->|"Pacer::Stage"| NOGATE["no gate of its own<br/>paced_by_stage() = true"]
+    BE -->|"Pacer::Own(GateMode)"| OLD["today's gate<br/>ROOMLERD_CAPTURE_GATE read once"]
+    NOGATE --> FACTS["the stage reads it into Facts<br/>(refreshed on every reopen)"]
+    FACTS --> WAIT["the tick's wait:<br/>tokio to tick − 2 ms, then HiResWait"]
+    WAIT --> ASK["one ask a tick"]
+    ASK --> WGC["WGC: the newest frame at once;<br/>a move wakes its worker"]
+    ASK --> SCRAP["scrap: on a Mac, FrameSlot::wait_within<br/>until the stream delivers"]
+    ASK --> GDI["GDI: a blit, no bucket"]
+```
+
+| Arm | On `high_refresh` | Off (today) |
+|---|---|---|
+| Who paces | `gate::Pacer::Stage`: no backend gate, and no environment read ([`gate.rs:97`](../agents/roomlerd/src/capture/gate.rs#L97)) | `Pacer::Own(GateMode)`: `ROOMLERD_CAPTURE_GATE` read once at the open, and `gate_at(fps)` equals `GateMode::at_fps` |
+| WGC | no legacy period and no slot-first bucket; the newest frame at once ([`wgc_backend.rs:441`](../agents/roomlerd/src/capture/wgc_backend.rs#L441)). A move wakes the worker to set `MinUpdateInterval` at once ([`:504`](../agents/roomlerd/src/capture/wgc_backend.rs#L504), [`wait_for_a_move`, `:931`](../agents/roomlerd/src/capture/wgc_backend.rs#L931)) | the worker's literal 100 ms sleep ([`:909`](../agents/roomlerd/src/capture/wgc_backend.rs#L909)) |
+| scrap | a zero period and no bucket, at the open and at every move by one rule ([`gate::pull_gates`, `gate.rs:165`](../agents/roomlerd/src/capture/gate.rs#L165); [`scrap_backend.rs:523`](../agents/roomlerd/src/capture/scrap_backend.rs#L523), [`:711`](../agents/roomlerd/src/capture/scrap_backend.rs#L711)) | the legacy period and, above 60, the bucket, by the same rule |
+| SYSTEM-context GDI | no bucket ([`runs_a_gdi_bucket`, `capture_pump.rs:259`](../agents/roomlerd/src/system_context/capture_pump.rs#L259)); the floor and the DXGI acquire's wait stay, as the contract's | the bucket on a paced command (#3272) |
+| The stage's wait | tokio until 2 ms before the tick, then a high-resolution waitable timer ([`stage.rs:1182`](../agents/roomlerd/src/capture/stage.rs#L1182); [`hires_wait.rs:121`](../agents/roomlerd/src/capture/hires_wait.rs#L121)) | `sleep_until(tick)` on tokio, the same call |
+| A Mac | waits in the stream's slot until its handler delivers, at most the rest of the 100 ms budget ([`scrap_backend.rs:640`](../agents/roomlerd/src/capture/scrap_backend.rs#L640)); R4a no longer holds it back ([`pace.rs:83`](../agents/roomlerd/src/capture/pace.rs#L83)) | the 2 ms poll, and R4a's hold |
+
+**The one read.** `pace::dc_open` sets `Open.high_refresh` only on a data-channel pump's paced
+open, and only where the path is new
+([`pace.rs:303`](../agents/roomlerd/src/capture/pace.rs#L303)). A session R4a holds back is not
+paced and keeps its backend's gate, since nothing else would pace it. Each backend answers
+`ScreenCapture::paced_by_stage()` from its open
+([`capture/mod.rs:734`](../agents/roomlerd/src/capture/mod.rs#L734)), and the stage reads that
+answer into its facts at each open and reopen
+([`stage.rs:669`](../agents/roomlerd/src/capture/stage.rs#L669)). DRM, the portal and mutter have
+no gate to drop, and answer `false`.
+
+**The high-resolution wait.** `HiResWait` is made once a stage, on the stage's own thread (`start`
+spawns `rc-cap-<session>` and runs the stage there under `Handle::block_on`), at the first tick
+that needs it. It is closed when the stage's run ends. Three kinds, the first that opens:
+
+| Kind | Where | What it waits on |
+|---|---|---|
+| `high_resolution` | Windows 10 1803 and later | a waitable timer made with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, whose expiry does not wait for the system tick |
+| `standard` | an older Windows | a waitable timer, on the tick `timeBeginPeriod(1)` sets |
+| `sleep` | every other OS, and a timer that failed | `thread::sleep`, which is fine-grained there |
+
+The wait splits each tick in two ([`split`, `hires_wait.rs:64`](../agents/roomlerd/src/capture/hires_wait.rs#L64)).
+It sleeps on tokio until 2 ms before the tick, where a stop or a command still wakes it, and then
+waits the rest on the timer. Only those ≤ 2 ms block the thread. The daemon's process already
+holds `timeBeginPeriod(1)` from its start (rc.92, [`app.rs:1613`](../agents/roomlerd/src/app.rs#L1613)),
+and this adds none. A timer that fails warns once, and the stage then sleeps for the rest of its
+life. The session's line `FR-135 R12: this session's capture is paced by the stage's cadence
+alone` names the timer's kind.
+
+**The Mac's wake** is a patch to the vendored scrap
+([`scripts/revendor-scrap.sh`](../scripts/revendor-scrap.sh)'s header).
+- The quartz stream's one-frame slot is upstream's mutex and option, with a condvar beside it
+  that the stream's handler signals (`FrameSlot`, `crates/vendored/scrap/src/common/slot.rs`).
+  `Capturer::wait_within(budget)` waits on that condvar.
+- `frame()` is unchanged: it still takes with `try_lock` and answers `WouldBlock` while the slot
+  is empty.
+- The lock is held for a swap only, never across the wait.
+- `FrameSlot` compiles on every OS, so its tests run on Linux, macOS and Windows CI.
+
+**The overlay gate, and N18.** `lock_overlay::over(frame, holds)` is the one place a held lock
+replaces a captured frame ([`lock_overlay.rs:52`](../agents/roomlerd/src/lock_overlay.rs#L52)). The
+pumps move onto it after R8. In bench mode only (`ROOMLERD_BENCH`, read once a process), the lock
+frame carries the frame-number marker bottom-left, as the synthetic source paints it, and its
+blocks are the frame's damage ([`lock_overlay.rs:160`](../agents/roomlerd/src/lock_overlay.rs#L160)).
+
+> ⚠️ **A lock frame's bench reads frame numbers, never input to photon.** It counts the rate a
+> locked screen delivers, with its gaps and repeats; the probe that times a keystroke to its
+> picture is `roomlerd probe-target`'s. One INFO line says so when bench mode is on. Outside bench
+> mode the lock frame is byte-equal to the one before R12, which a golden test holds.
+
+⚠️ **Only a device's canary runs it**, as for the first part: `high_refresh` stands on
+`capture_wait`, `capture_stage` and `dc_sink`. Its pair at 120 and 144, on neo16's WGC and the
+MacBook's scrap, reads the capture's delivered rate and its period's spread off and on. That is
+FR-167 §9's R12 row.
 
 ## 6. Input injection
 

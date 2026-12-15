@@ -1777,6 +1777,7 @@ mod tests {
             target_fps: 30,
             refresh_hz: Some(60),
             rung: "dxgi-direct",
+            paced_by_stage: false,
         };
         assert_eq!(capture.rung(), "dxgi-direct", "the ready ack's");
         assert!(capture.next_frame().await.expect("an answer").is_none());
