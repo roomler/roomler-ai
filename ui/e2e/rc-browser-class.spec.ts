@@ -50,6 +50,14 @@
  *                         own output folder at every run
  *   RC_CLASS_STOP         a file whose appearance ends the session early, with the
  *                         page's own Disconnect (the rig's stop; read every 10 s)
+ *   RC_CLASS_CODEC        a Codec-picker value stored for this device before the page
+ *                         runs (`roomler-rc-codec.v1:<device>`), such as `vp9-444` or
+ *                         `vp9-420`, to read one pump (#5004's RED). Unset leaves the
+ *                         one rank to pick, as gate 1 reads it.
+ *   RC_CLASS_RESIZE       seconds between two viewport sizes, 1600×900 and 1100×620,
+ *                         while the session streams: each moves the viewer's Fit target,
+ *                         so the device re-sizes its encoder (#5004's dims change).
+ *                         Unset or 0: no resize, a fps sample every 10 s
  */
 import { test, expect, type Page, type BrowserContext } from '@playwright/test'
 import { cpus } from 'node:os'
@@ -69,6 +77,17 @@ const FPS_PICK = process.env.RC_CLASS_FPS || ''
 const OUT = process.env.RC_CLASS_OUT || ''
 const STOP = process.env.RC_CLASS_STOP || ''
 const FPS_STORAGE_KEY = 'roomler-rc-fps'
+/** `useRemoteControl.ts`'s `CODEC_STORAGE_PREFIX` and `RC_CODEC_CHOICES`,
+ *  spelled out for the same reason as below. */
+const CODEC_PICK = process.env.RC_CLASS_CODEC || ''
+const CODEC_STORAGE_PREFIX = 'roomler-rc-codec.v1:'
+const CODEC_CHOICES = ['av1', 'hevc', 'hevc-444', 'vp9', 'vp9-444', 'vp9-420', 'h264', 'h264-444', 'auto-444', 'auto-420', 'hevc-420', 'h264-420']
+const RESIZE_S = Number(process.env.RC_CLASS_RESIZE || '0')
+/** The two viewports a resize moves between (`RC_CLASS_RESIZE`). */
+const SIZES = [
+  { width: 1600, height: 900 },
+  { width: 1100, height: 620 },
+]
 
 /** The two per-browser switches gate 1 needs unset (`useRemoteControl.ts`:
  *  `RANK_LEGACY_STORAGE_KEY`, `RENDER_PATH_STORAGE_KEY`). Spelled out, not
@@ -203,6 +222,9 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
   test.setTimeout((SECONDS + 240) * 1000)
   if (FPS_PICK && !['60', '120', '144'].includes(FPS_PICK))
     throw new Error(`RC_CLASS_FPS is 60, 120 or 144 (the picker's rates), not ${FPS_PICK}`)
+  if (CODEC_PICK && !CODEC_CHOICES.includes(CODEC_PICK))
+    throw new Error(`RC_CLASS_CODEC is one of the picker's values (${CODEC_CHOICES.join(', ')}), not ${CODEC_PICK}`)
+  if (!Number.isFinite(RESIZE_S) || RESIZE_S < 0) throw new Error(`RC_CLASS_RESIZE is a number of seconds, not ${RESIZE_S}`)
 
   test('a session with roomler-rc-rank-legacy unset paints, and its record says so', async ({ browser }, testInfo) => {
     const project = testInfo.project.name
@@ -220,16 +242,17 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
     // Analytics never counts a test session (FR-102).
     await context.route('https://purestat.ai/**', (r) => r.abort())
     await context.addInitScript(
-      ([keys, fpsKey, fps]) => {
+      ([keys, fpsKey, fps, codecKey, codec]) => {
         try {
           for (const k of keys) window.localStorage.removeItem(k)
           window.localStorage.setItem('roomler-signed-in', '1')
           if (fps) window.localStorage.setItem(fpsKey, fps)
+          if (codec) window.localStorage.setItem(codecKey, codec)
         } catch {
           /* storage blocked: the cookie still authenticates, and the record says the rank */
         }
       },
-      [UNSET_KEYS, FPS_STORAGE_KEY, FPS_PICK] as [string[], string, string],
+      [UNSET_KEYS, FPS_STORAGE_KEY, FPS_PICK, CODEC_STORAGE_PREFIX + AGENT_ID, CODEC_PICK] as [string[], string, string, string, string],
     )
     // The page's own `rc.connect` POST, read inside the page: WebDriver BiDi
     // (the release Firefox) reports a request without its body, so a
@@ -282,10 +305,21 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
     })
     let consoleErrors = 0
     const rcLines: string[] = []
+    // #5004's RED (b): what an `rc:media-plan` said of the media's end, read
+    // whole, since a plan's line can run past the 240 characters kept above.
+    const mediaStopped: Array<{ at: string; stopped: unknown }> = []
     page.on('console', (msg) => {
       if (msg.type() === 'error') consoleErrors++
       const t = msg.text()
       if (/^\[rc\] (rank|pick|codec|decode|media plan|viewer_hz)/.test(t) && rcLines.length < 40) rcLines.push(t.slice(0, 240))
+      if (t.startsWith('[rc] media plan {')) {
+        try {
+          const plan = JSON.parse(t.slice('[rc] media plan '.length)) as { stopped?: unknown }
+          if (plan.stopped !== undefined && plan.stopped !== null) mediaStopped.push({ at: new Date().toISOString(), stopped: plan.stopped })
+        } catch {
+          /* not a plan this spec reads */
+        }
+      }
     })
 
     const token = await signIn(page)
@@ -326,6 +360,8 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
     say(`${project} connected after ${connectedAt.getTime() - started.getTime()} ms`)
 
     const fps: number[] = []
+    const resizes: Array<{ at: string; width: number; height: number }> = []
+    const step = RESIZE_S > 0 ? RESIZE_S * 1000 : 10_000
     const deadline = Date.now() + SECONDS * 1000
     let stoppedEarly = false
     while (Date.now() < deadline) {
@@ -335,7 +371,15 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
         break
       }
       if (INPUT) await wiggle(page)
-      await page.waitForTimeout(Math.min(10_000, Math.max(0, deadline - Date.now())))
+      if (RESIZE_S > 0) {
+        // #5004's RED (a): a new Fit target, which the device follows by
+        // re-sizing its encoder. The time is when the viewport moved; the
+        // device's own lines say when its encoder did.
+        const size = SIZES[resizes.length % SIZES.length]
+        await page.setViewportSize(size)
+        resizes.push({ at: new Date().toISOString(), ...size })
+      }
+      await page.waitForTimeout(Math.min(step, Math.max(0, deadline - Date.now())))
       fps.push(await viewerFps(page))
     }
     const pill = await codecPill(page)
@@ -385,6 +429,9 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
       },
       records: records.length,
       codec_pill: pill,
+      codec_pick: CODEC_PICK || null,
+      resizes,
+      media_stopped: mediaStopped,
       fps_pick: fpsStored,
       stopped_early: stoppedEarly,
       fps_samples: fps,

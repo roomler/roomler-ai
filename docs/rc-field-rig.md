@@ -117,12 +117,12 @@ sequenceDiagram
 
 | Step | Where | Why it is done this way |
 |---|---|---|
-| The two switches are removed before the app's code runs, then asserted absent | `UNSET_KEYS`, `ui/e2e/rc-browser-class.spec.ts:76`; init script `:222` | gate 1 is a session with the switch unset; a stored switch would read the old rank |
-| Sign-in from inside the page | `signIn`, `:145` | the browser keeps the HttpOnly cookie the same way on every engine |
-| The device must be online, its build recorded | `deviceRow`, `:168` | a session to an offline device reads nothing |
+| The two switches are removed before the app's code runs, then asserted absent | `UNSET_KEYS`, `ui/e2e/rc-browser-class.spec.ts:95`; init script `:244` | gate 1 is a session with the switch unset; a stored switch would read the old rank |
+| Sign-in from inside the page | `signIn`, `:164` | the browser keeps the HttpOnly cookie the same way on every engine |
+| The device must be online, its build recorded | `deviceRow`, `:187` | a session to an offline device reads nothing |
 | A headless Chromium sends the headed user agent | `:211-217` | a headless UA says `HeadlessChrome/`, which `uaFamily` files as `webkit`: the record would name the wrong class |
-| The page's `fetch` is wrapped before the app runs | `:239` | WebDriver BiDi (the release Firefox) reports a request without its body, so a request listener sees no record there |
-| A consent panel or a locked device cancels the run within 20 s | `:314` | a device that asks its person is not one for an unattended read |
+| The page's `fetch` is wrapped before the app runs | `:262` | WebDriver BiDi (the release Firefox) reports a request without its body, so a request listener sees no record there |
+| A consent panel or a locked device cancels the run within 20 s | `:348` | a device that asks its person is not one for an unattended read |
 | The page's own Disconnect ends the session | after the stream | a `<video>` session's `painted_by` rides the record that closes its attempt, and the device closes its peer |
 | No input, no screenshot unless asked | `RC_CLASS_INPUT=1`, `RC_CLASS_SHOT=1` | the device's screen may be somebody's |
 | Analytics requests are aborted | the context's route | a test session is never counted (FR-102) |
@@ -138,8 +138,10 @@ sequenceDiagram
 | `RC_CLASS_LABEL` | the class as the log names it, for example "Edge on Windows" |
 | `RC_CLASS_SECONDS` | how long the session streams; 120 by default |
 | `RC_CLASS_FPS` | 60, 120 or 144: the viewer's stored pick (`roomler-rc-fps`, `ui/src/composables/frameRate.ts:30`) before the page runs; unset leaves the default, 60 |
-| `RC_CLASS_OUT` | a file the summary is appended to, one JSON line a session (`:400`), before the assertions, so a failed session is still counted |
-| `RC_CLASS_STOP` | a file whose appearance ends the session early through the page's own Disconnect, read every 10 s (`:330`) |
+| `RC_CLASS_OUT` | a file the summary is appended to, one JSON line a session (`:447`), before the assertions, so a failed session is still counted |
+| `RC_CLASS_STOP` | a file whose appearance ends the session early through the page's own Disconnect, read every 10 s (`:366`) |
+| `RC_CLASS_CODEC` | a Codec-picker value stored for the device before the page runs (`roomler-rc-codec.v1:<device>`), such as `vp9-444` or `vp9-420`, to read one pump (R8 part 2's RED, #5004); unset leaves the one rank to pick, as gate 1 reads it |
+| `RC_CLASS_RESIZE` | seconds between two viewport sizes, 1600×900 and 1100×620, while the session streams: each moves the viewer's Fit target, so the device re-sizes its encoder (#5004's dims change). The summary lists each move's time (`resizes`) and every `stopped` an `rc:media-plan` carried (`media_stopped`) |
 
 Run one project at a time, under Node (bun trips over a `.ts` config), with Playwright's browsers in a
 folder of their own (`PLAYWRIGHT_BROWSERS_PATH`), so a run never updates another viewer's browsers.
