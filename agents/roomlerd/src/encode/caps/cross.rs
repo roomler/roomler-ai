@@ -168,7 +168,7 @@ pub(super) fn child_main() {
         cells,
         source,
         fault,
-    } = Input::parse(std::env::var(verdict::INPUT_ENV).ok().as_deref());
+    } = Input::parse(child::input(verdict::INPUT_ENV).as_deref());
     let source = source.unwrap_or(Source::Duplicate);
     let out = out(fault.filter(|s| !s.is_empty()));
     #[cfg(all(

@@ -8,7 +8,7 @@
 >
 > This doc is the map. The detail stays where it was written:
 > [`remote-control.md`](remote-control.md) §5.1g, §5.1h and §11 for the agent's pumps and the
-> viewer, [`encoders.md`](encoders.md) for the cell table and the `gpu-cross` proof,
+> viewer, [`encoders.md`](encoders.md) for the cell table and the `gpu-cross` and `gpu-shared` proofs,
 > [`remote-config.md`](remote-config.md) §6 for the pushed switch, and [`testing.md`](testing.md)
 > for the L4 bench. The spec is the record of the decisions and the evidence.
 >
@@ -84,6 +84,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | R17 PR 3 | The SYSTEM arm's frames land on NVENC's adapter | #4851 | agent 0.4.246 | `cross_adapter`, with `zero_copy` on | off |
 | R13 PR 1 | One codec rank over the device's cells, and one `decodes()` | #4901 | viewer, promoted 2026-12-09 | `roomler-rc-rank-legacy=1` brings the old rank back | on |
 | R12 PR 1 (FR-167) | The rate above 25 M on the session's own ladder, VideoToolbox's low delay, and the plan's `new` (§12) | #5001 | the agent release after its merge | `high_refresh`, which stands on `capture_wait`, `capture_stage` and R7's `dc_sink` | off |
+| R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§13) | #5000 | the next agent release | `zero_copy_shared`, not built until PR 2: nothing asks for the proof yet | off |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -242,7 +243,7 @@ one message the agent sends on the session's control channel, again at each chan
 | `stopped` | why there is no video: `no_encoder`, `encoder_fault` or `no_capture`, with the backend's own words |
 | `legacy`, `refused` | what the two switch lists did (§2) |
 | `new` | since R12's first PR: the paths the session runs on their new code, by a canary or a default, in FR-135 §7.1's order (`MediaPaths::new_wire`); a viewer's half of a phase follows it, and an agent before it sends none |
-| `gpu_cross` | the R17 proof's state in this session (§9) |
+| `gpu_cross` | the R17 proof's state in this session (§10) |
 
 The viewer parses it as untrusted (`parseMediaPlan`, `ui/src/composables/mediaPlan.ts:48`),
 words a black page from it ("This device could not open a video encoder. It tried …";
@@ -273,7 +274,7 @@ The data channel itself stays on the page by default, which relays each message 
   that cannot transfer a channel throws `DataCloneError` and keeps the relay. A move the worker
   does not take in time reconnects at once, and that page relays for the rest of its sessions.
 - **Why it is off (S11, D18).** On a fast viewer with a quiet page the move gained nothing
-  outside run-to-run spread (§14). The operator chose on 2026-11-08 to keep it off, and in the
+  outside run-to-run spread (§15). The operator chose on 2026-11-08 to keep it off, and in the
   code, until R13's per-browser reads; R15 deletes it if no browser class gains.
 
 Detail: [remote-control.md §11.14](remote-control.md#1114-one-data-channel-worker-fr-135-r3) and
@@ -521,7 +522,57 @@ and [§5.1h](remote-control.md#51h-a-session-says-what-it-got-fr-135-r2) for `ne
 
 ---
 
-## 13. R8, first part: the encode stage and the session controller (FR-167)
+## 13. R5: two D3D11 devices on one adapter (FR-167)
+
+FR-135 designed R5 (its §6.3) and did not build it; FR-167 builds it (§3.1). A QSV cell's GPU
+input is a pool derived from the capture's own D3D11 device. So a thread waiting in
+`AcquireNextFrame` holds the device's lock in front of every encoder call, and a capture rebuild at
+a lock edge reopens the encoder, 0.6-0.9 s on Iris Xe. R5 gives the encoder a device B of its own,
+made by the capture adapter's LUID, and hands each frame across in a keyed-mutex texture shared by
+NT handle.
+
+**PR 1, the proof** (#5000). A form no child has opened never opens in the daemon, so the first
+PR is the `gpu-shared` child and the process's one proof of it, and nothing a session sends:
+
+| Part | Where | What |
+|---|---|---|
+| The hand-off | `capture/gpu_shared.rs`: `SharedSlots`, `device_on_luid`, `acquire_sync` | device B by A's adapter LUID; the slots made on A and opened on B at setup; `AcquireSync`'s answer read raw, so `WAIT_TIMEOUT` and `WAIT_ABANDONED` are no hold |
+| The child | `encode/caps/shared.rs`: `prove` | the devices, the slots, then each cell opened on B and fed four frames A wrote, then the teardown. Its answer counts only from a child that ended clean |
+| The process's proof | `encode/caps/shared.rs`: `ensure`, `Proof` | asked once per process, on a thread of its own; a crash, a kill or a timeout fails it for the process, logged once and never retried |
+| The gate | `encode/ffmpeg/gpu_input.rs`: `shared_gate` | an encoder on a marked device B takes GPU frames only for a cell the proof admits; any other reads `input_reason=unproven`, `detail=gpu_shared:<why>` |
+| The diagnostic | `roomlerd gpu-shared-smoke` | the child by hand, and a planted fault (`--fault <step>`) |
+
+**When the child runs**, R5's own design under FR-167's D23, taken on 2026-12-15 with no decision
+number of its own. D23 keeps a media path's one read site at a session's open, so
+the child runs neither at the daemon's start nor in the probe, and `zero_copy_shared` stays a key
+a push may turn on:
+
+1. The child is the signed daemon binary in child mode: `roomlerd caps-probe` with
+   `ROOMLERD_CAPS_PHASE=gpu-shared`, spawned from the first session whose paths say
+   `zero_copy_shared`.
+2. Once per process, behind a guard. A crash or a timeout fails the proof for the process: no
+   retry, and no second child.
+3. The session that triggers it never waits on the child, and stays on one device.
+4. The result reaches the gate (PR 1) and the session's counters (PR 2); a failed proof is logged
+   once, plainly.
+
+A verdict file that outlives the process is left for later.
+
+**PR 2, the hand-off** (not built): the trigger at a session's open in the DXGI arm, the two
+devices, the per-frame counters S13 asked for, and `zero_copy_shared`'s bit in `THIS_BUILD`. Its
+pair is FR-167 §9's R5 row: about 15,500 calls per 30 s and a 0.6-0.9 s reopen at a lock edge,
+against at most 2,000 calls, encode p90 within ±0.5 ms and no reopen.
+
+> ⚠️ **S13 is not measured on Intel.** Smart App Control on the Intel iGPU host refuses any
+> unsigned program, read again on 2026-12-15 (FR-135 §13), so no bench runs there. R5's canary on
+> that host answers S13 in the signed daemon, before any QSV cell moves to two devices (D2, D16).
+
+Detail: [encoders.md, the `gpu-shared` phase](encoders.md#the-gpu-shared-phase-a-cells-gpu-input-on-a-second-device-fr-167-r5)
+(the child's steps, the proof, the gate's words, the diagnostic).
+
+---
+
+## 14. R8, first part: the encode stage and the session controller (FR-167)
 
 > R8 came after this doc's pin, so this section names its code by name and never by line. Its
 > design is #4984's (FR-70's M3b, built inside R8 by FR-167 D25); its interface is #5003's.
@@ -599,7 +650,7 @@ flowchart LR
 
 ---
 
-## 14. What it measured
+## 15. What it measured
 
 FR-135 §14 holds each phase's before and after, read on one host, build, load and method, with
 the change in absolute and relative terms. At the close four pairs are measured:
@@ -625,7 +676,7 @@ Every pair, its host, window and evidence, and the rows still owed:
 
 ---
 
-## 15. What is next
+## 16. What is next
 
 FR-135 closed on 2026-12-13 on what it built. [FR-167](fr/FR-167-rc-media-pipeline-finished.md)
 (#4958) carries the rest, on FR-135's design (§6, §7). Its §5.1 records the changes to §7's rules
@@ -646,7 +697,7 @@ What it carries:
   states and the pushed switch). Two fixes they need are queued for 0.4.248: #4923 (#4921, the
   uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
   refuses 120). Their numbers go into FR-135 §14's rows.
-- **The phases FR-135 did not build**: R5 (two D3D11 devices), R7 (`DcSink`, built off by default: §9), R14 (if S5's RED
+- **The phases FR-135 did not build**: R5 (two D3D11 devices; its first PR, the proof, is §13), R7 (`DcSink`, built off by default: §9), R14 (if S5's RED
   reads), R8 (one encode loop, with FR-70's M3b), R10 (readers flip to the cell table), R11 and R11b (the RTP sink,
   or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144; its first PR is
   §12), R13's second PR,
@@ -658,7 +709,7 @@ What it carries:
 
 ---
 
-## 16. Code map
+## 17. Code map
 
 Names, not line numbers: search the file for the name. CI checks that each one is still in its
 file (`scripts/code-map-audit.sh`).
@@ -699,3 +750,6 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/ffmpeg/high_refresh.rs` | the switch at an encoder's open: `opening`, `current`; the pump's one call under both scopes is `opening` in `encode/ffmpeg/mod.rs` |
 | `agents/roomlerd/src/encode/ffmpeg/encoder.rs` | the encoder's side of R12: `throughput_options`, `vt_low_delay_applies`, `RebuildSpec` |
 | `agents/roomlerd/src/encode/plan.rs` | the plan's side of R12: `PlanKnobs`, `for_session`, `Shadow` |
+| `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
+| `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `Proof`, `admits`, `smoke` |
+| `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |

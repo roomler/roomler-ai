@@ -1001,7 +1001,7 @@ crate's in-memory bridge, with a queue of a few KiB, and close the pair at the e
 | `test_pending_queue_a_pop_split_around_a_drop_frees_at_most_its_chunk` (`:820`) | the race that is left: a `pop` on another thread, held between what it pays and the room it gives back while a drop records its debt and reads the room, leaves at most its own chunk free while the rest is owed; a large message that begins on it and is cut adds one rest, within (1 + races) times the largest message; every later `pop` pays first; the queue drains whole, in order, to rest | uses the fix's accessors |
 
 **CI** runs these in the check "Vendored webrtc-sctp tests", the `webrtc-sctp` entry
-(`.github/workflows/ci.yml:3422`) of the `vendored-tests` job (`:3353`), which is not yet one
+(`.github/workflows/ci.yml:3423`) of the `vendored-tests` job (`:3354`), which is not yet one
 of the checks the `rust` aggregator needs. The fork is not a workspace member, so no other
 `cargo test` builds it. The entry seeds the fork's standalone build with the workspace's
 `Cargo.lock`, so the tests run against the tokio the agent ships, and skips the two
@@ -1330,7 +1330,7 @@ by silence. The wait holds where the stop waits for the loop: the primary org's 
 a stop the daemon decided itself (an update, a rollback, a requested restart) and before
 exit 7. ⚠️ A stop from the operating system (a signal, a service stop) waits 200 ms for
 the loops and then goes on to end the runtime, whatever a loop is still doing
-(`agents/roomlerd/src/app.rs:6155` and `:6166`). No wait in the loop extends that. What
+(`agents/roomlerd/src/app.rs:6175` and `:6186`). No wait in the loop extends that. What
 P5-0 changes there: once the sweep is reached every close starts at once, where before
 each stood behind the one before it.
 
@@ -2777,7 +2777,7 @@ it dialed closes.
   or one already ended, changes nothing (a DEBUG line); one that ends a flow writes an
   INFO line, `rc:tunnel flow ended at the server's word` (`signaling.rs:8339`).
 - **The verb.** Every build advertises `tunnel-flow-end`
-  (`agents/roomlerd/src/encode/caps.rs:5022`), and `ROOMLERD_ACCESS_ENDS=0` withdraws it
+  (`agents/roomlerd/src/encode/caps.rs:5069`), and `ROOMLERD_ACCESS_ENDS=0` withdraws it
   at each announcement (`apply_flow_end_word`, `agents/roomlerd/src/signaling.rs:8946`),
   read as it is for `ssh-revoke`
   ([roomler-ssh.md](roomler-ssh.md#a-granted-session-ends-with-its-persons-access-fr-163)).

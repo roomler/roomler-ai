@@ -48,6 +48,8 @@ Before that, a config-only `relay_server_enabled = true` started the relay serve
 | `444` | only the 4:4:4 forms of `candidates_444`, answered as `ROOMLER_CAPS_444:[…]`, folded in by `merge_444` |
 | `gpu` (FR-118 P2-3) | only with `zero_copy` on: the GPU-input forms of `candidates_gpu` (QSV 4:2:0), each opened on the capture adapter's device and fed two GPU frames, answered as `ROOMLER_CAPS_GPU:[…]` |
 | `software` (#3267) | only once `base` has given up: libvpx's cell and nothing else, answered as `base` answers, so the host keeps `data-channel-vp9-444` |
+| `gpu-cross` (FR-135 R17) | not in the probe: the SYSTEM worker's child, at a consented session whose `cross_adapter` or `copy_readback` is on. One real duplicated frame read back by the panel adapter's COPY queue and carried across adapters to each NVENC cell, each compared byte for byte with D3D11's copy; cached in `gpu-cross.json` under a key of stable ids |
+| `gpu-shared` (FR-167 R5) | not in the probe: once per process, from the first session whose paths say `zero_copy_shared` (R5 PR 2's trigger; until then only `roomlerd gpu-shared-smoke`). Each QSV cell opened on a second device B made by the capture adapter's LUID and fed frames device A wrote, across keyed-mutex slots; answered as `ROOMLER_CAPS_GPU_SHARED:{…}` and kept in the process only. The gate at a marked device B reads it (`gpu_input::plan`) |
 
 The 0.4.84 roll found the cost of one child: a laptop's Intel media runtime died with `0xc0000005` on the first `vp9_qsv` 4:4:4 open, and the daemon advertised no hardware at all. A dying 4:4:4 child now costs only the 4:4:4 forms.
 
@@ -56,7 +58,7 @@ The 0.4.84 roll found the cost of one child: a laptop's Intel media runtime died
 - **The same named cell, a fault's status, twice in a row: denied and cached.** The first death adds nothing to the next run, so a transient passes it.
 - **A hang, or any other named death twice: denied for this process only**, and the result is not cached. An OOM kill or an EDR's terminate says nothing about the open it landed in, and proving a hang costs another minute.
 - **No cell to blame: one more run**, then it gives up: no hardware, as before. A last child (`software`) still proves libvpx, which needs no driver. Only if that dies too is the answer `compute_caps(false)`.
-- ⚠️ A report the child printed stands however it ended afterwards, in every phase.
+- ⚠️ A report the child printed stands however it ended afterwards, in every phase but `gpu-shared`. That child's last step tears down its slots and both devices, as a session's end would, so a fault after its answer is the form's fault too: its answer counts only from a child that ended clean (`proof_of`, `encode/caps/shared.rs`).
 - ⚠️ **`windows_fault_code` is a list of what counts**, because an unknown NTSTATUS must not cache a healthy cell out.
   - Don't widen it back to "any error severity": that polarity let `0xffffffff` through until a field kill test found it.
   - 255 stays on the list because the field says so: 2 of 7 AMD deaths read it.
