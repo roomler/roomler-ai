@@ -1174,8 +1174,9 @@ pub(crate) async fn run<H: ShellHooks>(
     mut hooks: H,
     mut events: tokio::sync::mpsc::Receiver<StageEvent>,
 ) -> ExitWhy {
-    // M6 MUTANT 4: the guard holds a flag nobody reads.
-    let _stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
+    // M6 MUTANT 4: the guard holds a fresh flag nobody reads (seeded from the
+    // stage's, so the field is still read and nothing is dead code).
+    let _stop = StopOnDrop(Arc::new(AtomicBool::new(st.stop.load(Ordering::Relaxed))));
     debug_assert_eq!(
         st.codec_label,
         hooks.codec_label(),
