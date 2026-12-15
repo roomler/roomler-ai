@@ -1459,19 +1459,38 @@ mod tests {
     /// the route claims, so a waiting capture still hands out no GPU frame,
     /// and a claimed one none on the panel's adapter. Red: `gpu_frames` true
     /// while waiting, or `panel_gpu` dropping either term.
+    ///
+    /// FR-167 R5 PR 2 (#5010, M1): the branch order is one pure function,
+    /// `zero_copy_shared::route`, whose `PanelGpu` arm is reached only with
+    /// `gpu_frames`. Red: that arm without `gpu_frames`, or `try_gpu_frame`
+    /// off it.
     #[test]
     fn a_wait_keeps_the_frames_off_the_gpu() {
-        let source = include_str!("dxgi_direct.rs");
+        let source = include_str!("dxgi_direct.rs").replace("\r\n", "\n");
         let code = source.split("mod tests {").next().unwrap();
         for link in [
             ".AcquireNextFrame(wait_ms, &mut frame_info, &mut resource)",
             "let gpu_frames = wait_ms == 0;",
             "self.read_acquired(resource, cross_adapter::panel_gpu(gpu_frames, self.claimed))",
-            "if gpu_frames && let Some(f) = self.try_gpu_frame(&src)",
+            "let route = zero_copy_shared::route(self.shared_claimed, self.claimed, gpu_frames);",
+            "} else if route == Route::PanelGpu\n            && let Some(f) = self.try_gpu_frame(&src)",
             // That `if` is the only way to a GPU frame.
             ".try_gpu_frame(",
         ] {
             assert_eq!(code.matches(link).count(), 1, "in dxgi_direct.rs: {link}");
+        }
+        let source = include_str!("zero_copy_shared.rs").replace("\r\n", "\n");
+        let code = source.split("mod tests {").next().unwrap();
+        for link in [
+            "const fn route(shared_claimed: bool, cross_claimed: bool, gpu_frames: bool)",
+            "} else if gpu_frames {\n        Route::PanelGpu",
+            "Route::PanelGpu",
+        ] {
+            assert_eq!(
+                code.matches(link).count(),
+                1,
+                "in zero_copy_shared.rs: {link}"
+            );
         }
         let source = include_str!("cross_adapter.rs");
         let code = source.split("mod tests {").next().unwrap();
