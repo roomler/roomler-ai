@@ -746,7 +746,10 @@ sequenceDiagram
     live session has an idle limit, `session_idle::armed`) and hands it over as
     `StageEvent::Screen`; the shell notes it (`session_idle::note_sample`: the claim and the fold
     under the screen's lock, and the line). Without it, a session whose only activity is the
-    screen would read idle and could be ended while someone watches it.
+    screen would read idle and could be ended while someone watches it. Two costs move, both
+    small against a limit counted in minutes: the claim that keeps a screen to one sample a
+    second now comes after the grid's reads, so a screen two pumps share is read by each; and a
+    drain takes no frame, so it takes no sample.
   - *FR-112 P1's clock.* The stage's thread asks for its clock first thing, before any open, by what
     encodes on it (`StageBackend::HARDWARE`, M1's `EncoderOps::HARDWARE`), as M1's encoder thread
     does (`encode::clock::ask_for_encoder_thread`). On Linux the threads it starts afterwards
@@ -786,7 +789,7 @@ sequenceDiagram
 | The dims rate (design §4) | `encode::controller::tests::a_dims_replacement_from_the_plan_is_not_re_rated_by_the_next_tick`, and the stage's `a_plan_for_another_encoder_moves_neither_its_rate_nor_its_dims` |
 | The plan cell is read whole | `encode::plan::tests::a_plan_cell_load_is_always_one_plan_whole` |
 | The FFmpeg loop's own code on the pass takes no lock and writes no line | `encode::stage::tests::ffmpegs_code_on_the_pass_takes_no_lock_and_writes_no_line`: its backend over M1's encoder and R4b's reader as its source |
-| FR-101's screen leg on the on arm, for every codec | `encode::stage::tests::the_screen_leg_is_sampled_on_the_pass_once_a_second_while_a_limit_runs`, `…::every_codec_on_the_stage_notes_the_screen_leg_through_the_shell` |
+| FR-101's screen leg on the on arm, for every codec | `encode::stage::tests::the_screen_leg_is_sampled_on_the_pass_once_a_second_while_a_limit_runs`, `…::every_codec_on_the_stage_notes_the_screen_leg_through_the_shell`, and the two halves against `note_frame` (#5008 review P2-2): `session_idle::tests::the_stages_two_halves_read_the_screen_as_note_frame_does` |
 | FR-112 P1: the stage's thread asks for its clock | `encode::stage::tests::the_stage_thread_asks_for_its_clock_first_as_m1s_encoder_thread_does` |
 
 | | |
