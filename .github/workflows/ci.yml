@@ -3824,22 +3824,27 @@ jobs:
           key: ${{ steps.seed.outputs.key }}
           exact: ${{ steps.seed.outputs.exact }}
 
-  rc-path-timeline-self-test:
-    # FR-167 (#4958) — scripts/rc-path-timeline.cjs, FR-148's path timeline:
-    # its self-test reads every message, field and premise it parses from the
+  rc-rig-self-tests:
+    # FR-167 lane L6 (#4989, #5018) — the remote-desktop field rig's scripts:
+    # rc-pair.cjs (a phase's pair, the moving hours, the first-attempt rate,
+    # and the Rust log names it reads, which a rename would silence) and
+    # rc-rig.cjs (its arguments, its lease, and a rig of fake runners that a
+    # signal must end in seconds while a successor is pending).
+    # FR-167 (#4958) — and rc-path-timeline.cjs, FR-148's path timeline: its
+    # self-test reads every message, field and premise it parses from the
     # agent's source and the vendored SCTP's, so a rename or a new writer in
     # those files turns it red. No lane ran it, and three of its checks stood
     # red on master behind FR-148 P3-3 (#4873) until a hand run found them.
-    # It needs only Node and the checkout, and takes seconds, so it runs on
-    # every pull request with no `needs`.
+    # All three need only Node and the checkout, and take seconds, so this
+    # runs on every pull request with no `needs`.
     #
     # Appended after the last job, so no line a doc anchors moved.
-    name: The path timeline's self-test (FR-148, FR-167)
+    name: The RC field rig's self-tests (FR-167 L6, FR-148)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: rc-path-timeline.cjs self-test
-        run: node scripts/rc-path-timeline.cjs --self-test
+      - name: rc-pair.cjs, rc-rig.cjs and rc-path-timeline.cjs self-tests
+        run: node scripts/rc-pair.cjs --self-test && node scripts/rc-rig.cjs --self-test && node scripts/rc-path-timeline.cjs --self-test
