@@ -787,7 +787,7 @@ turns `zero_copy` on. The diagnostic loads no config (its dispatch,
 its parent registered (`config_fallbacks_for_child`, `crates/tunnel-core/src/env.rs:70-77`), so
 this child gets none and reads only the environment it inherits from the diagnostic. Without the
 variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
-`agents/roomlerd/src/capture/mod.rs:211-218`; `DEFAULT_CELLS` is empty, `:169`), so every
+`agents/roomlerd/src/capture/mod.rs:215-222`; `DEFAULT_CELLS` is empty, `:173`), so every
 `cross_adapter` form is refused as `default_off`, while `copy_readback` still proves.
 
 The service's own runs are not affected. Its SYSTEM worker starts as `run`
@@ -943,7 +943,7 @@ canary does, in the signed daemon, with the bench's per-frame counters in PR 2's
 
 **Where it runs.** The SYSTEM worker's DXGI-direct arm, for a session whose `zero_copy_shared`
 path is on. `dc_open` reads the path once, at the pump's open, into
-`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:344`), and the worker
+`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:357`), and the worker
 makes the session's home from it (`home_for`,
 `agents/roomlerd/src/system_context/zero_copy_shared.rs:96`). With the path off the worker makes
 no home, and every new call site is behind it. WGC and scrap sessions, and the User worker, are
@@ -2449,7 +2449,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8573-8663`) and captures after it (`:8718`), and its
+(`agents/roomlerd/src/peer.rs:8552-8642`) and captures after it (`:8691`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2401-2406`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
@@ -2463,7 +2463,7 @@ same gap.
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
 (`encoder.rs:5011-5423`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
-`agents/roomlerd/src/peer.rs:5659-5662`; `hevc_nvenc`
+`agents/roomlerd/src/peer.rs:5637-5640`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
 seconds at the frame interval, a 500 ms jump in the pts, three more seconds (`hold`);
 and the same frames with no jump (`interval`). The content is the libvpx cell's, a grey
@@ -2655,7 +2655,7 @@ flowchart LR
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | The request | `uclamp_min` 1024 | the QoS class `QOS_CLASS_USER_INTERACTIVE`, `pthread_set_qos_class_self_np` (`encode/clock.rs:254`) | Microsoft's "HighQoS": `SetThreadInformation(ThreadPowerThrottling)`, `ControlMask` execution speed, `StateMask` 0 (`encode/clock.rs:312`) |
-| Who asks | the encoder thread, OpenH264's worker, the DRM capture worker | the encoder thread, OpenH264's worker, the capture worker (`capture/scrap_backend.rs:156`) | a software encoder's thread (libvpx's encoder thread, OpenH264's worker); **not** a hardware encoder's thread, unless `=1`; **never** Media Foundation's worker (`encode/mf/mod.rs:199`) |
+| Who asks | the encoder thread, OpenH264's worker, the DRM capture worker | the encoder thread, OpenH264's worker, the capture worker (`capture/scrap_backend.rs:170`) | a software encoder's thread (libvpx's encoder thread, OpenH264's worker); **not** a hardware encoder's thread, unless `=1`; **never** Media Foundation's worker (`encode/mf/mod.rs:199`) |
 | Threads it starts | inherit it | **do not** | **do not** |
 | `ROOMLERD_ENCODER_CLOCK` unset | asks | does not ask | a software encoder's thread asks, a hardware encoder's does not |
 | The bench's `clock=` | `clamped` | `qos-user-interactive` | `unthrottled` |

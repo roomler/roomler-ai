@@ -2,7 +2,7 @@
 
 The instrument at the heart of [FR-65](fr/FR-65-blocking-work-on-async-runtimes.md):
 every pass of the FFmpeg DataChannel pump (`media_pump_ffmpeg_dc`,
-`agents/roomlerd/src/peer.rs:6728`) is timed, broken into named phases, and
+`agents/roomlerd/src/peer.rs:6706`) is timed, broken into named phases, and
 judged. A pass whose **work** reaches the bar (100 ms) is a **stall**: it is
 logged once with its breakdown, counted on the heartbeat, and handed to the rate
 governor, whose FR-79 validity gate refuses to learn from a window in which the

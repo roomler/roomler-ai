@@ -1634,8 +1634,8 @@ FR-148 P1 it reads three values, `off`, `shadow` (the default) and `on`
 | the sampler: readings, samples, the line | `agents/roomlerd/src/media_delivery.rs:703` (`DeliverySampler`), `:1019` (`heartbeat`), `:1282` (`on_reading_with`), `:1352` (`take_line`) |
 | the standing queue: the rule, the one take, the reading, the fold | `agents/roomlerd/src/media_delivery.rs:101` (`QUEUED_OVER_MS`), `:123` (`counts`), `:1252-1264` (`DeliverySampler::observe`, the one take), `:1323` (`judge`), `:628` (`Fold::add_queue`) |
 | the gauges | `crates/vendored/webrtc-sctp/src/association/gauges.rs:231` (`Gauges`), `:289` (`take`), `:297` (`peek`); through the transport, `crates/vendored/webrtc/src/sctp_transport/mod.rs:486` (`RTCSctpTransport::gauges`) |
-| the VP9-444 pump | `agents/roomlerd/src/peer.rs:4120` (made), `:5596` (drained, after the heartbeat line) |
-| the FFmpeg pump | `agents/roomlerd/src/peer.rs:6781` (made), `:10943` (drained, after the heartbeat line) |
+| the VP9-444 pump | `agents/roomlerd/src/peer.rs:4109` (made), `:5574` (drained, after the heartbeat line) |
+| the FFmpeg pump | `agents/roomlerd/src/peer.rs:6759` (made), `:10916` (drained, after the heartbeat line) |
 | the clock | `crates/vendored/webrtc-sctp/src/association/delivery.rs:153` (`DeliveryClock`), `:161` (`read`), `:181` (`acks`, 4b-5b) |
 
 **The tests** (`cargo test -p roomlerd --lib -- media_delivery`):
@@ -2230,7 +2230,7 @@ of 1 MiB holds either path under 34 Mbit/s.
 so each data-channel pump writes one line at its first media write:
 `path open (FR-148 P0, O10)` (`OPEN_LINE`, `agents/roomlerd/src/media_delivery.rs:2117`).
 The call sits where the pump hands each media message to its send task
-(`agents/roomlerd/src/peer.rs:5427` in the VP9 4:4:4 pump, `:10465` in the FFmpeg one),
+(`agents/roomlerd/src/peer.rs:5405` in the VP9 4:4:4 pump, `:10438` in the FFmpeg one),
 and only its first call reads anything (`DeliverySampler::on_first_write`,
 `agents/roomlerd/src/media_delivery.rs:1425`). It reads the gauges through
 `RTCSctpTransport::gauges` (`crates/vendored/webrtc/src/sctp_transport/mod.rs:486`),
@@ -3709,7 +3709,7 @@ bytes over 4,800 in flight, room for three packets, and no arm dropped (`off`, `
 `restored` delivered in 639, 683 and 562 ms).
 
 **The frame.** A key frame's worth, 64 KiB, in the FFmpeg pump's message, four of 16 KiB
-(`SCTP_CHUNK_SIZE`, `agents/roomlerd/src/peer.rs:7606`), written in turn at the release on stream
+(`SCTP_CHUNK_SIZE`, `agents/roomlerd/src/peer.rs:7585`), written in turn at the release on stream
 2 of the same association, reliable and ordered as `video-bytes` is, beside `rc-probe`'s stream 1.
 The time to deliver runs from the release until stream 2's buffered amount reads 0: the frame's
 last byte acknowledged. Every run reads the train's end and `reset`, the window at the release
@@ -4306,7 +4306,7 @@ the session.
 
 | Entry point | Where | Under `open` it writes |
 |---|---|---|
-| a session that joins another's FFmpeg pipeline as a follower | `run_ffmpeg_dc_session`, where `try_join` hands it a guard, before the guard's wait (`agents/roomlerd/src/peer.rs:3896`) | one skip line a join, `why=follower`: `entry=open` at the session's first join, and `entry=redispatch` at a join after the pipeline it followed closed (`:3905`) |
+| a session that joins another's FFmpeg pipeline as a follower | `run_ffmpeg_dc_session`, where `try_join` hands it a guard, before the guard's wait (`agents/roomlerd/src/peer.rs:3885`) | one skip line a join, `why=follower`: `entry=open` at the session's first join, and `entry=redispatch` at a join after the pipeline it followed closed (`:3894`) |
 | a VP9 4:4:4 session | `run_vp9_444_dc_session`, once, before its first join or pump (`peer.rs:3981`) | one skip line, `why=vp9_444`, `entry=open`, whichever join or pump the session then enters (D36, ruling Q9) |
 | a session that leads its FFmpeg pipeline, or spills or is re-dispatched into a pump of its own | the leader pump, once, after its lanes' read and before capture's open (`media_probe::start`, `peer.rs:6851`, 4b-8) | the train beside the session's open, whose task writes the train's line once it ends; or the leader's skip line (`spilled`, `redispatch`, `stats_path`, `mesh_relay`, `carrier_unknown`, `budget_on`, `deadline_on` or `path_model_off`): "In the leader pump", below |
 
@@ -4349,7 +4349,7 @@ cargo test -p roomler-ai-mod-fleet --lib desired_config_carries_no_path_probe
 #### In the leader pump
 
 FR-148 P0, step 4b-8 (#3953). The leader pump is the pump of a session that leads its FFmpeg
-data-channel pipeline (`media_pump_ffmpeg_dc`, `agents/roomlerd/src/peer.rs:6728`). Since 4b-8 it
+data-channel pipeline (`media_pump_ffmpeg_dc`, `agents/roomlerd/src/peer.rs:6706`). Since 4b-8 it
 makes one call into the train, `media_probe::start` (`agents/roomlerd/src/media_probe.rs:2565`),
 once: after it read its transport (`peer.rs:6849`) and its lanes read the session's carrier
 (`:6850`), and before capture opens (`:7004`), at `:6851`. Under `ROOMLERD_PATH_PROBE=open` the
@@ -4726,7 +4726,7 @@ geometry changes under `session`. The plan follows the bracket only under `follo
 | Pump | Where the task starts | Its `rc-probe` |
 |---|---|---|
 | FFmpeg | the train's task goes on after the train's line (`train_then_line`, `agents/roomlerd/src/media_probe.rs:2667`); where the budget acting on a relay skipped the train (`budget_on`), the task starts with no train (`agents/roomlerd/src/media_probe.rs:2596`) | the train's, kept (`one_exit::run_keeping`, `agents/roomlerd/src/media_probe.rs:1303`) |
-| VP9 4:4:4 | after the sampler, with no train (D36: `start_session`, `agents/roomlerd/src/media_probe.rs:2696`; `agents/roomlerd/src/peer.rs:4122`) | opened at the first probe (`beside`, `agents/roomlerd/src/media_probe/session.rs:1286`) |
+| VP9 4:4:4 | after the sampler, with no train (D36: `start_session`, `agents/roomlerd/src/media_probe.rs:2696`; `agents/roomlerd/src/peer.rs:4111`) | opened at the first probe (`beside`, `agents/roomlerd/src/media_probe/session.rs:1286`) |
 
 The leader's skips stand for both pumps (D40, D92): a spilled or re-dispatched entry, the legacy
 stats path, the deadline lane `on`, the mesh relay and a carrier the pick cannot read. `budget_on`
@@ -4780,16 +4780,16 @@ a heartbeat's interval still holds a probe out.
 `agents/roomlerd/src/media_delivery.rs:1113`), so W-rate's pinned is two heartbeats in a row with the
 applied rate at 90 % of the resolved ceiling or more (`agents/roomlerd/src/media_probe/session.rs:851`),
 not two of the governor's windows. The VP9 4:4:4 pump beats every 30 encoded frames, about 1 s at
-30 fps (`agents/roomlerd/src/peer.rs:5472`), and the FFmpeg pump every 2 s
-(`HEARTBEAT_INTERVAL`, `agents/roomlerd/src/peer.rs:7310`, read at
-`agents/roomlerd/src/peer.rs:10556`). The governor's viewer window is
+30 fps (`agents/roomlerd/src/peer.rs:5450`), and the FFmpeg pump every 2 s
+(`HEARTBEAT_INTERVAL`, `agents/roomlerd/src/peer.rs:7288`, read at
+`agents/roomlerd/src/peer.rs:10529`). The governor's viewer window is
 1 s (`VIEWER_WINDOW`, `agents/roomlerd/src/encode/governor.rs:558`).
 
 **On a direct path P3-3 probes only for W-open, and never on the VP9 4:4:4 pump's.** The content's
 bound there is the plan's ceiling (`agents/roomlerd/src/media_probe/session.rs:862`),
 so W-rate, which needs the bound 15 % over the ceiling, never stands, and neither does W-stale,
 which needs a high edge under the bound and at the ceiling or over it. The slow-link profile is a
-relay's (`agents/roomlerd/src/peer.rs:6903`). The VP9 4:4:4 pump's direct cap,
+relay's (`agents/roomlerd/src/peer.rs:6881`). The VP9 4:4:4 pump's direct cap,
 `u32::MAX`, is no ceiling, so W-open has no top there (`Plan::of`,
 `agents/roomlerd/src/media_probe/session.rs:793`). W-rate and W-stale come to a
 direct path with the step that makes its plan follow the model (P3-6).
@@ -5611,7 +5611,7 @@ the model reading every push-back as backlogged, both fail.
 
 **The RTP pump writes no `path model` line.** It has no governor, no `Pipe` and no
 delivery sampler. Its heartbeat (`media pump heartbeat (≈1s window)`,
-`agents/roomlerd/src/peer.rs:3671`) carries no path number: `bytes_written` and
+`agents/roomlerd/src/peer.rs:3660`) carries no path number: `bytes_written` and
 `write_errors` are its only transport fields. Its one path number is REMB, the browser's
 estimate (`remb_bps` on the `applying adaptive bitrate` line, `peer.rs:3535`, written
 when the target moves past its 15 % hysteresis): the target is the quality target,
@@ -5623,7 +5623,7 @@ the base (`peer.rs:3504`).
 | the tags and the model | `agents/roomlerd/src/encode/pipe.rs:874` (`Basis`), `:915` (`PathNumber`), `:1022` (`PathModel`), `:1564` (`PathView`); `Pipe` takes the class at `:340` (`observe_delivered`) and `:437` (`observe_capacity`) |
 | the governor's tags and the view | `agents/roomlerd/src/encode/governor.rs:1685` (a delivery, classed), `:1892` (an arrival-rate push-back, classed), `:2365` (`path_view`), `:2690` (`PathTags`) |
 | the line and the seed's age | `agents/roomlerd/src/media_delivery.rs:1384` (`on_view`), `:2060` (`emit_model`), `:2104` (`seed_at_open`) |
-| the pumps | `agents/roomlerd/src/peer.rs:5596` (VP9-444), `:10943` (FFmpeg), `:6868` (the FFmpeg pump's seed and its age) |
+| the pumps | `agents/roomlerd/src/peer.rs:5574` (VP9-444), `:10916` (FFmpeg), `:6846` (the FFmpeg pump's seed and its age) |
 
 **The tests** (`cargo test -p roomlerd --lib -- pipe:: governor:: media_delivery`):
 
@@ -5749,7 +5749,7 @@ train's own stops and outputs are as before.
 
 **The pair watch is the delivery's (R4).** At their 5 s re-check of the transport, both
 data-channel pumps call `DeliverySampler::on_pair_check`
-(`agents/roomlerd/src/media_delivery.rs:1585`; `agents/roomlerd/src/peer.rs:4547`, `:8155`).
+(`agents/roomlerd/src/media_delivery.rs:1585`; `agents/roomlerd/src/peer.rs:4536`, `:8134`).
 It reads the selected candidate pair once, whatever the in-flight budget's mode, and hands it
 to `on_pair` (`media_delivery.rs:1601`), which gives it to two readers:
 - the sampler's own `PairWatch` (`agents/roomlerd/src/media_delivery.rs:771`), whose change
@@ -5815,7 +5815,7 @@ P3-1 does not re-judge AC2.
 | the bracket | `agents/roomlerd/src/encode/pipe.rs:887` (`Basis::Probe`), `:1035` and `:1040` (the edges), `:1046` (`Edge`), `:1068` (`ProbeRow`), `:1083` (`ProbeReading`), `:1429` (`carried`), `:1443` (`refute`), `:1454` (`lowered`), `:1467` (`pushed`), `:1497` (`probed`), `:1540` (`moved`), `:1547` (`low`), `:1553` (`high`); D39's guard: `:1370-1373` (`raise`) |
 | the inputs | `agents/roomlerd/src/encode/pipe.rs:1201` (`delivered`), `:1233` (a sample's push-back), `:1335-1342` (a window's push-back), `:833` (`Pipe::observe_probe`), `:840` (`Pipe::note_moved`); `agents/roomlerd/src/encode/governor.rs:2448` (`on_path_reading`), `:2467` (`note_path_moved`) |
 | the fold | `agents/roomlerd/src/media_delivery.rs:367` (`probe_reading`), `:1162` (`fold_reading`), `:1050` (its call, in `beat`), `:767` (`folded`), `:892` (`hold_probe`); `agents/roomlerd/src/media_probe.rs:854` (`outcome`), `:859` (`reading`), `:864` (`facts`) |
-| the pair watch and the association | `agents/roomlerd/src/media_delivery.rs:1585` (`on_pair_check`), `:1601` (`on_pair`), `:771` (`pair`), `:775` (`moved`), `:1241` (the association's mark, in `observe`), `:1072-1077` (its hand-off); `agents/roomlerd/src/media_inflight.rs:1996` (`Shadow::on_pair`); `agents/roomlerd/src/peer.rs:4547`, `:8155` (the pumps' re-check) |
+| the pair watch and the association | `agents/roomlerd/src/media_delivery.rs:1585` (`on_pair_check`), `:1601` (`on_pair`), `:771` (`pair`), `:775` (`moved`), `:1241` (the association's mark, in `observe`), `:1072-1077` (its hand-off); `agents/roomlerd/src/media_inflight.rs:1996` (`Shadow::on_pair`); `agents/roomlerd/src/peer.rs:4536`, `:8134` (the pumps' re-check) |
 | the pair memory | `agents/roomlerd/src/encode/pair_memory.rs:285` (`FloorBasis::of`), `:957` (`delivered`), `:1000` (`pushed_back_by`) |
 | the line | `agents/roomlerd/src/encode/pipe.rs:1604-1605` (`PathView`); `agents/roomlerd/src/encode/governor.rs:2402-2403` (`path_view`); `agents/roomlerd/src/media_delivery.rs:2046` (`EdgeShown`), `:2095-2096` (the fields) |
 
@@ -6003,7 +6003,7 @@ target lines beside the heartbeats' `target_moves` ([production-mongo-reads.md](
 |---|---|
 | the causes | `agents/roomlerd/src/encode/aimd.rs:108` (`Congestion`), `:140` (`CeilingSource`), `:172` (`FloorSource`), `:193` (`Cause`), `:234` (`Causes`), `:419` (`take_move`) |
 | the `why` and the count | `agents/roomlerd/src/encode/governor.rs:84` (`Why`), `:124` (`Moves`), `:576` (`retag`), `:1677` (the window's R3 verdict), `:2279` (`take_moves`), `:2342` (`record_applied`) |
-| the pumps | `agents/roomlerd/src/peer.rs:5200`, `:5389`, `:5526` (VP9-444); `:10103`, `:10144`, `:10157`, `:10728` (FFmpeg); `:7521` (the held target) |
+| the pumps | `agents/roomlerd/src/peer.rs:5178`, `:5367`, `:5504` (VP9-444); `:10076`, `:10117`, `:10130`, `:10701` (FFmpeg); `:7500` (the held target) |
 
 **The tests** (`cargo test -p roomlerd --lib encode:: -- --skip clipboard::`):
 
@@ -6354,7 +6354,7 @@ of the opening takes it (`OpenPlan`, `pair_memory.rs:601`; `RateGovernor::new_wi
 
 Two lines say "remembered" when the model opened the session (ledger `p1:OPENER-3`): the
 cap detail above, and FR-59 P8's open line, "the pair is remembered slower than the
-nominal floor: opening at the remembered rate" (`agents/roomlerd/src/peer.rs:7480`), which
+nominal floor: opening at the remembered rate" (`agents/roomlerd/src/peer.rs:7459`), which
 under the model fires when its trusted opening is under 1.5 Mbit/s. Its `seed_bps` is then
 `O`, not a remembered rate; the open line's `taken=model` tells them apart. Its words stay
 until P5, since `scripts/rc-path-report.cjs` matches them.
@@ -6365,7 +6365,7 @@ ceiling at the plan's own N. **The opener's grace stays** (D27): 2 s on a constr
 session, 3 s at most, ended at 1.2 s when nothing drains. **Nothing changes for a direct
 path or the VP9 4:4:4 pump**: neither reads either memory. In the pump the change is in
 place: `new_with` with `pair_memory.plan()`, and the two encoder opens read
-`open_at_bps` (`agents/roomlerd/src/peer.rs:7471`, `:9289`, `:9491`).
+`open_at_bps` (`agents/roomlerd/src/peer.rs:7450`, `:9262`, `:9464`).
 
 | Test | Shows |
 |---|---|
@@ -6471,7 +6471,7 @@ in `media_delivery`, so the env-read count of the FR-135 ratchet does not move.
 | the governor's opening | `agents/roomlerd/src/encode/governor.rs:601` (`new_with`), `:715` (`open_at_bps`), `:724` (`opening_of`) |
 | the gate's verdict before the fold | `agents/roomlerd/src/encode/governor.rs:1685`; `Pipe` at `agents/roomlerd/src/encode/pipe.rs:358` (`observe_delivered_in`), `:1423` (`PathModel::offer`) |
 | the samples' push-backs (D46 B2) | `agents/roomlerd/src/encode/governor.rs:1673` (the take they are filed under), `:2413` (`on_sample_push_back`), `:2424` (`note_path_stall`); `agents/roomlerd/src/encode/pipe.rs:557` (`observe_sample_capacity`), `:576` (`note_stall`), `:1213` (`PathModel::sample_pushed_back`); `agents/roomlerd/src/encode/pair_memory.rs:1074` (`sample_pushed_back_in`) |
-| the FFmpeg pump | `agents/roomlerd/src/peer.rs:6858` (open), `:7471` (`new_with`), `:7491` (`at_open`), `:9867` (`window`), `:9958` (`opener_measured`) |
+| the FFmpeg pump | `agents/roomlerd/src/peer.rs:6836` (open), `:7450` (`new_with`), `:7470` (`at_open`), `:9840` (`window`), `:9931` (`opener_measured`) |
 
 **The tests** (`cargo test -p roomlerd --lib -- pair_memory governor:: media_delivery`):
 
@@ -6718,14 +6718,14 @@ hand-off to the moment SCTP took its last chunk, in the delivery sampler's `Send
 (`agents/roomlerd/src/media_inflight.rs:1513`; the sampler's handle,
 `agents/roomlerd/src/media_delivery.rs:1810`), whatever the budget's mode. A frame records
 only once it reached the wire, after its last chunk (the VP9-444 send task,
-`agents/roomlerd/src/peer.rs:4503`; the FFmpeg one, `:7696`): a failed send, a stale frame
+`agents/roomlerd/src/peer.rs:4492`; the FFmpeg one, `:7675`): a failed send, a stale frame
 or one dropped on a closed channel records nothing. Each reader drains its own window. A
 heartbeat takes it whole, and the FFmpeg pump's two readers between heartbeats, FR-74 P1b's
 direct gate (`:8507`) and FR-71 T1a's sender window (`:9801`), each read from where it last
 read (`SendWaitSince`, `agents/roomlerd/src/media_inflight.rs:1577`), as their own cursors
 did. Both heartbeats print `send_wait_avg_ms`, the window's average in whole µs, as ms (0
 with no frame), and `send_wait_max_ms`, its longest: the FFmpeg heartbeat over its 2 s
-(`agents/roomlerd/src/peer.rs:10579`), the VP9-444 heartbeat over its 30 encoded frames
+(`agents/roomlerd/src/peer.rs:10552`), the VP9-444 heartbeat over its 30 encoded frames
 (`:5512`). Only the FFmpeg pump hands the figure to its governor; the VP9-444 governor gets
 nothing new.
 
@@ -8194,7 +8194,7 @@ the lab's 0.84-1.16 MB on TCP; that gap is the harness's, and it does not change
 
 | Step | What changed | Where |
 |---|---|---|
-| B4a-1 | A hold that shut the pass by itself is no AIMD event. The pass hears it (`Pass::hears_hold`), and the governor keeps the hold's capacity facts (the opener's `slow_start_congested`, FR-63's shadow sample) without the full-channel sample. A pass the send channel or a follower shut still decreases. A hold in a still span is neither (D46). | `agents/roomlerd/src/media_inflight.rs:1683` (`Pass::decreases`), `:1695` (`Pass::hears_hold`); `agents/roomlerd/src/media_delivery.rs:1734` (`DeliverySampler::on_skip`); `agents/roomlerd/src/encode/governor.rs:69` (`GateSkip`), `:1086` (`on_gate_skip`), `:1103` (`on_budget_hold`); `agents/roomlerd/src/peer.rs:4676` (the VP9-444 pump), `:8639` (the FFmpeg pump) |
+| B4a-1 | A hold that shut the pass by itself is no AIMD event. The pass hears it (`Pass::hears_hold`), and the governor keeps the hold's capacity facts (the opener's `slow_start_congested`, FR-63's shadow sample) without the full-channel sample. A pass the send channel or a follower shut still decreases. A hold in a still span is neither (D46). | `agents/roomlerd/src/media_inflight.rs:1683` (`Pass::decreases`), `:1695` (`Pass::hears_hold`); `agents/roomlerd/src/media_delivery.rs:1734` (`DeliverySampler::on_skip`); `agents/roomlerd/src/encode/governor.rs:69` (`GateSkip`), `:1086` (`on_gate_skip`), `:1103` (`on_budget_hold`); `agents/roomlerd/src/peer.rs:4665` (the VP9-444 pump), `:8618` (the FFmpeg pump) |
 | B4b | While the budget held a frame in the last second outside a still span (`Budget::held_lately`), its measured rate bounds the target's ceiling, at gain 1.0, in a stage after FR-59 P3's arrival bound. The moves name it `ceiling(budget)`. | `agents/roomlerd/src/media_inflight.rs:861` (`Budget::held_lately`), `:632` (`open_hold`); `agents/roomlerd/src/encode/pipe.rs:227` (`PathRate::acts`), `:232` (`PathRate::held`); `agents/roomlerd/src/media_delivery.rs:1562` (`DeliverySampler::note_path_rate`); `agents/roomlerd/src/encode/governor.rs:2512` (`budget_held_bps`), `:1238` (the stage in `pre_encode_tick`); `agents/roomlerd/src/encode/aimd.rs:152` (`CeilingSource::Budget`) |
 | B4b-2 | The same rate is what the sender measured: `measured_bps` reads it where the blocked-send goodput stood (`sent_bps`). It re-anchors the prior (FR-70), and FR-59's relief and its learner stand on it. While the budget acts and has not held lately, the sender has no reading, and the opening's goodput is never read. | `agents/roomlerd/src/encode/governor.rs:2549` (`sent_bps`), `:2559` (`sent_tagged`), `:913` (`measured_bps`), `:2007` (the prior's reading in `tick_viewer_window`), `:2505` (`budget_acts`) |
 | B4a-2 | The envelope: S + the window's largest frame ÷ the budget's rate, the frame term at most 100 ms, carried on `PathRate::envelope_ms`. Both of the age loop's thresholds and the prior's `age_elevated` move up by it. | `agents/roomlerd/src/media_delivery.rs:427` (`envelope_ms`), `:421` (`ENVELOPE_FRAME_MAX_MS`), `:440` (`Largest`), `:1790` (`on_handed`, which notes each frame); `agents/roomlerd/src/encode/pipe.rs:236` (`PathRate::envelope_ms`); `agents/roomlerd/src/encode/viewer_rate.rs:779` (`AgeLoop::observe_within`); `agents/roomlerd/src/encode/governor.rs:1807` (the envelope in `tick_viewer_window`), `:2522` (`budget_envelope_ms`) |
@@ -8278,7 +8278,7 @@ the hold is the restoring force.
 | the interval | `1/target_fps`, or FR-112's paced rate while `paced_software_fps()` is in force, times the skip divisor (`RateGovernor::charge_most`) |
 | charged | the gap today's pts gives (the capture's time, or #3472's time since the last encode for a frame fed again), at most the interval; a budget hold, a channel-full skip, a drain pause or an idle stretch past it is not charged |
 | elsewhere | `off`, `shadow` and a direct session: no bound, and the pts handed is today's, byte for byte |
-| what stays | the gain (1.0), the encoder's `duration`, and the wire's frame stamp (`agent_epoch_us()` at framing, `agents/roomlerd/src/peer.rs:5417`), which the viewer paints by |
+| what stays | the gain (1.0), the encoder's `duration`, and the wire's frame stamp (`agent_epoch_us()` at framing, `agents/roomlerd/src/peer.rs:5395`), which the viewer paints by |
 
 The encoder keeps today's pts beside the one it was handed (`encode::charge::Stamp`), and
 only the gap is bounded. With no bound the pts handed is today's exactly; after a bounded
@@ -8394,7 +8394,7 @@ and no state the thread shares.
 | the interval | B4f's: `1/target_fps`, or FR-112's paced rate while it is in force, times the skip divisor (`RateGovernor::charge_interval`, B4f's `charge_most` renamed), now the charge's floor |
 | charged | `max(gap - gated, min(gap, interval))`: the gap today's pts gives (the capture's time, or #3472's time since the last encode for a frame fed again), less the time gated, never less than the interval, or than the gap where that is shorter (`encode::charge::charge`) |
 | elsewhere | `off`, `shadow` and a direct session: no gate, and the pts handed is today's, byte for byte. The FFmpeg pump is unchanged |
-| what stays | the gain (1.0), the encoder's `duration`, and the wire's frame stamp (`agent_epoch_us()` at framing, `agents/roomlerd/src/peer.rs:5417`), which the viewer paints by |
+| what stays | the gain (1.0), the encoder's `duration`, and the wire's frame stamp (`agent_epoch_us()` at framing, `agents/roomlerd/src/peer.rs:5395`), which the viewer paints by |
 
 **What the gate does not see.** Two waits B4f bounded are now charged, in whole or in
 part, because the gate did not make them. A third, the drain pause, is gated since FR-148:
@@ -8403,7 +8403,7 @@ part, because the gate did not make them. A third, the drain pause, is gated sin
   pass through, its capture included. The pump's drain arm marks that pass on the gate
   clock as one the gate skipped, from the instant the gate let it through
   (`GateClock::paused`, `agents/roomlerd/src/encode/charge.rs:141`, called at
-  `agents/roomlerd/src/peer.rs:5131`), and the next pass the gate lets through closes the
+  `agents/roomlerd/src/peer.rs:5109`), and the next pass the gate lets through closes the
   span. An encode after a pause with nothing else gated is charged the interval, where B4g
   charged its whole gap (C16, below); a span opened only where the pause sleeps would gate
   10 ms of each paused pass's 33. Where the budget does not act the clock's time is never
@@ -8540,8 +8540,8 @@ encoder is never handed.
 | the stall classifier | `agents/roomlerd/src/media_inflight.rs:115` (`BURST_PERMILLE`), `:121` (`BURST_WITHIN`), `:125` (`HOL_RELEASES`), `:235` (`Classifier`), `:1150` (`read_release`), `:1137` (`through`), `:1127` (`still_age`), `:1118` (`forget_releases`), `:784` (the write-through's verdict in `step`), `:1271` (the rate's start in `rate_at`); its fields: `agents/roomlerd/src/media_delivery.rs:1966` (`budget_released`) |
 | the pump's side | `agents/roomlerd/src/media_inflight.rs:1732` (`Shadow`), `:1764` (`for_pump`), `:1801` (`on_frame`), `:1814` (`on_frame_with`), `:1996` (`on_pair`, fed by the sampler's read); the count: `:1437` (`PumpBytes`), `:1456` (`PumpCount`), `:1476` (`Unsent`) |
 | the sampler and the line | `agents/roomlerd/src/media_delivery.rs:728` (the field), `:1456` (`on_frame`), `:1585` (`on_pair_check`), `:1601` (`on_pair`), `:1617` (`note_gate`), `:1790` (`on_handed`), `:1799` (`pump_count`), `:1370` (`report`), `:1920` (`emit`) |
-| the VP9-444 pump | `agents/roomlerd/src/peer.rs:4450` (the send task's count), `:4464` and `:4492` (each frame taken, each chunk released), `:4547` (the pair), `:4666` (the gate's count), `:4685` (the step), `:5396` (the watermark), `:5431` (`on_handed`), `:5449` (a full channel) |
-| the FFmpeg pump | `agents/roomlerd/src/peer.rs:7574` (the send task's count), `:7624` and `:7679` (each frame taken, each chunk released), `:8155` (the pair), `:8588` (the gate's count, the ledger beside the channel), `:8668` (the step), `:10476` (`on_handed`), `:10494` (a full channel) |
+| the VP9-444 pump | `agents/roomlerd/src/peer.rs:4439` (the send task's count), `:4453` and `:4481` (each frame taken, each chunk released), `:4536` (the pair), `:4655` (the gate's count), `:4674` (the step), `:5374` (the watermark), `:5409` (`on_handed`), `:5427` (a full channel) |
+| the FFmpeg pump | `agents/roomlerd/src/peer.rs:7553` (the send task's count), `:7603` and `:7658` (each frame taken, each chunk released), `:8134` (the pair), `:8567` (the gate's count, the ledger beside the channel), `:8647` (the step), `:10449` (`on_handed`), `:10467` (a full channel) |
 | the config key | `crates/agent-core/src/config.rs:1261` (the field), `:3708` (the env fallback); `crates/agent-core/src/config_surface.rs:1484` (the key), `:2229` (its echo), `:2831` (its check) |
 | the harness's outages and reads | `agents/roomlerd/src/media_delivery.rs:6252` (`Outages`), `:6548` (`out_direction`), `:9281` (`outaged`), `:10431` (`print_releases`), `:10491` (`recoveries`), `:10647` (`stalls_against_today`), `:10876` (`outages_against_today`) |
 | B2's view of the budget | `agents/roomlerd/src/media_inflight.rs:655` (`Over`), `:981` (`over`), `:1038` (`held_each`), `:870` (`still_after`), `:883` (`take_mark`), `:773` (the mark in `step`), `:2017` (`Shadow::take_mark`); the opening: `:674` (`Over::opening`), `:1010` (its reading in `over`), `:769` (the first measured rate, in `step`), `:1295` (the rate's provenance, in `rate_at`), `:1102` (a new association's opening, in `on_new_association`) |
@@ -8550,7 +8550,7 @@ encoder is never handed.
 | the harness's B2 | `agents/roomlerd/src/media_delivery.rs:8254` (`handed`), `:8296` (`model_fold`), `:8571` (`print_b2`); the opening rules: `:8104` (`Open`), `:8122` (`OPENS`), `:8147` (`holds_over`), `:8172` (`opening_of`) |
 | B3's gate | `agents/roomlerd/src/media_inflight.rs:1628` (`Pass`), `:1660` (`Pass::shuts`), `:1683` (`decreases`), `:1707` (`sheds`), `:1872` (`Shadow::gate`), `:1895` (`gate_with`), `:1931` (`acts_on`), `:1938` (`acting`), `:1961` (`shut`), `:1985` (`shed`), `:1764` (`for_pump`, with no warning), `:889` (`Budget::stalled`), `:964` (`note_acted_hold`), `:303` (`WindowReport::acted`) |
 | B3's sampler | `agents/roomlerd/src/media_delivery.rs:1636` (`DeliverySampler::gate`), `:1700` (`gated`: the stall mark and the mode line), `:1720` (`shuts`), `:1734` (`on_skip`), `:1766` (`sheds`), `:1456` (`on_frame`, which reads nothing while the budget acts), `:1617` (`note_gate`), `:1891` (`say_budget_mode`), `:1968` (the fields) |
-| B3 in the pumps | the VP9-444 pump: `agents/roomlerd/src/peer.rs:4662` (the budget's gate), `:4663` (the capacity gate), `:4676` (the decrease), `:4681` (the 2 ms sleep), `:5383` (the watermark arm); the FFmpeg pump: `:8532` (today's byte gate), `:8559` (FR-70's check of it), `:8573` (the budget's gate), `:8574` (the capacity gate), `:8592` (the fps pause), `:8619` (FR-35's stuck timer), `:8637` (the grace), `:8639` (the decrease) |
+| B3 in the pumps | the VP9-444 pump: `agents/roomlerd/src/peer.rs:4651` (the budget's gate), `:4652` (the capacity gate), `:4665` (the decrease), `:4670` (the 2 ms sleep), `:5361` (the watermark arm); the FFmpeg pump: `:8511` (today's byte gate), `:8538` (FR-70's check of it), `:8552` (the budget's gate), `:8553` (the capacity gate), `:8571` (the fps pause), `:8598` (FR-35's stuck timer), `:8616` (the grace), `:8618` (the decrease) |
 | the harness's B3 | `agents/roomlerd/src/media_delivery.rs:7545` (`Budgeted::On`), `:7688` (`Core::On`), `:9492` (its writer), `:9187` (`TcpRun::acted`), `:10592` (`turned_on`), `:11021` (`print_b3`), `:11062` (the cell) |
 | D48's sample rules | `agents/roomlerd/src/media_delivery.rs:510` (`sample_read_of`: rule 1's re-read, rule 4's ramp), `:270` (`SampleRead`), `:480` (`push_back_of`), `:1184` (`due_read`), `:1069` (the heartbeat's hand-off); `agents/roomlerd/src/media_inflight.rs:681` (`Over::ramp`), `:685` (`Over::rate`), `:1068` (`ramp_sized`), `:803` (the mask, in `step`), `:536` (`whole_grains`), `:1038` (`held_each`), `:104` (`HELD_SHARE_PERCENT`); `agents/roomlerd/src/encode/governor.rs:2484` (`on_sample_ruled`) |
 | D48's window rules | `agents/roomlerd/src/media_delivery.rs:348` (`path_rate`), `:1562` (`DeliverySampler::note_path_rate`); `agents/roomlerd/src/media_inflight.rs:1026` (`Budget::loss`), `:1094` (its sum across associations); `agents/roomlerd/src/encode/governor.rs:2497` (`note_path_rate`), `:1892` (the link loop's push-back); `agents/roomlerd/src/encode/pipe.rs:214` (`PathRate`), `:293` (`WindowRule`), `:310` (`HOLE_TENTHS`), `:709` (`close_window`), `:358` (`observe_delivered_in`), `:454` (`observe_capacity_in`), `:472` (`observe_link_capacity_in`) |
@@ -8561,11 +8561,11 @@ encoder is never handed.
 | the harness's D50 | `agents/roomlerd/src/media_delivery.rs:8208` (`Rules::D50`, the product's fold), `:8234` (`Rules::clocked`), `:8348` (the law before D50 for the other folds: `Pipe::set_unclocked`, `agents/roomlerd/src/encode/pipe.rs:683`), `agents/roomlerd/src/media_delivery.rs:8388` and `:8492` (a fall marked at a sample's hand-off and at a window's push-back), `:8089` (`ModelFold::falls`), `:8930` (`print_drop`: the `D50 falls` and `D50 fall` lines) |
 | B4's owners (D51) | `agents/roomlerd/src/media_inflight.rs:1683` (`Pass::decreases`), `:1695` (`Pass::hears_hold`), `:861` (`Budget::held_lately`); `agents/roomlerd/src/media_delivery.rs:1734` (`on_skip`), `:1562` (`note_path_rate`), `:427` (`envelope_ms`), `:440` (`Largest`); `agents/roomlerd/src/encode/governor.rs:69` (`GateSkip`), `:1103` (`on_budget_hold`), `:1238` (the budget's ceiling), `:2549` (`sent_bps`), `:1807` (the envelope); `agents/roomlerd/src/encode/viewer_rate.rs:779` (`observe_within`); `agents/roomlerd/src/encode/aimd.rs:152` (`CeilingSource::Budget`) |
 | the harness's B4c | `agents/roomlerd/src/media_delivery.rs:11101` (`closed_loop`), `:11949` (`run_loop`), `:12060` (`read`), `:12365` (`gate`), `:12624` (`print_gate`), `:12690` (the cell) |
-| B4f's and B4g's charge (D51) | `agents/roomlerd/src/encode/charge.rs:30` (`Stamp`), `:52` (`refed_pts`, #3472's rule, moved from `encode::libvpx`), `:68` (`Gate`), `:82` (`charge`), `:115` (`GateClock`), `:125` (`skipped`), `:130` (`passed`), `:141` (`paused`, FR-148), `:149` (`take`); `agents/roomlerd/src/encode/governor.rs:2534` (`charge_interval`); `agents/roomlerd/src/encode/thread.rs:81` (`EncoderOps::encode_charged`), `:132` (`Cmd::Encode`, which carries the gate), `:267` (`EncoderThread::encode_charged`), `:345` (the encode arm of the thread's `serve`), `:467` (`EncoderHandle::encode_charged`); `agents/roomlerd/src/encode/libvpx.rs:168` (`last_pts`), `:722` (`encode_at`), `:800` (the charge in `encode_at`), `:847` (the stamp kept after an encode), `:959` (`encode_charged`); `agents/roomlerd/src/peer.rs:4184` (`gate_clock`), `:4665` (a pass the gate skipped), `:4684` (the pass it let through), `:5131` (a drain pause, FR-148), `:5211` (the hand-off before the encode), `:5216` (`encode_charged`), `:5417` (the wire's stamp, untouched) |
+| B4f's and B4g's charge (D51) | `agents/roomlerd/src/encode/charge.rs:30` (`Stamp`), `:52` (`refed_pts`, #3472's rule, moved from `encode::libvpx`), `:68` (`Gate`), `:82` (`charge`), `:115` (`GateClock`), `:125` (`skipped`), `:130` (`passed`), `:141` (`paused`, FR-148), `:149` (`take`); `agents/roomlerd/src/encode/governor.rs:2534` (`charge_interval`); `agents/roomlerd/src/encode/thread.rs:81` (`EncoderOps::encode_charged`), `:132` (`Cmd::Encode`, which carries the gate), `:267` (`EncoderThread::encode_charged`), `:345` (the encode arm of the thread's `serve`), `:467` (`EncoderHandle::encode_charged`); `agents/roomlerd/src/encode/libvpx.rs:168` (`last_pts`), `:722` (`encode_at`), `:800` (the charge in `encode_at`), `:847` (the stamp kept after an encode), `:959` (`encode_charged`); `agents/roomlerd/src/peer.rs:4173` (`gate_clock`), `:4654` (a pass the gate skipped), `:4673` (the pass it let through), `:5109` (a drain pause, FR-148), `:5189` (the hand-off before the encode), `:5194` (`encode_charged`), `:5395` (the wire's stamp, untouched) |
 | B4g's source of the measured reading | `agents/roomlerd/src/encode/pipe.rs:1158` (`MeasuredBy`), `:1179` (`word_of`), `:1572` (`PathView::measured_by`); `agents/roomlerd/src/encode/governor.rs:2579` (`measured_tagged`), `:2385` (in `path_view`); `agents/roomlerd/src/media_delivery.rs:2071` (the line's field) |
 | C11's reading | `agents/roomlerd/src/media_inflight.rs:861` (`Budget::held_lately`), `:637` (`own`), `:1110` (`forget_reading`), `:1077` (`reset_least`), `:1086` (`on_new_association`), `:1300` (`own` in `rate_at`), `:385` (`Figure::from`) |
 | the harness's B4f and B4g | `agents/roomlerd/src/media_delivery.rs:11744` (the encoder model's charge), `:11573` (its gate clock), `:11590` and `:11615` (a pass skipped, a pass let through), `:11713` (a drain pause, FR-148), `:11740` (the take), `:11173` (`SLOW_CAPTURE`), `:12726` (C6s), `:11421` (the bar's marks in `Pumped`), `:11428` (each encode's gated and charged time), `:12510` (`Bar`), `:12531` (`settled_from`), `:12535` (`bar`), `:12584` (`bar_words`), `:12624` (`print_gate`, which carries the bar), `:12690` (the cell) |
-| the send wait (FR-148) | `agents/roomlerd/src/media_inflight.rs:1513` (`SendWait`), `:1523` (`sent`), `:1532` (`take`), `:1544` (`max_ms`), `:1552` (`SendWaitWindow`), `:1561` (`ms`), `:1577` (`SendWaitSince`), `:1585` (`avg_ms`); `agents/roomlerd/src/media_delivery.rs:746` (the sampler's field), `:1810` (`send_wait`); the VP9-444 pump: `agents/roomlerd/src/peer.rs:4425` (the channel, each frame with its hand-off instant), `:4451` (the send task's handle), `:4503` (a frame that reached the wire), `:5428` (the hand-off), `:5512` (the heartbeat's take); the FFmpeg pump: `:7374` and `:7401` (the sender window's and the direct gate's places), `:7566` (the send task's handle), `:7696` (a frame that reached the wire), `:8507` (the direct gate's read), `:9801` and `:9806` (the sender window's), `:10579` (the heartbeat's take) |
+| the send wait (FR-148) | `agents/roomlerd/src/media_inflight.rs:1513` (`SendWait`), `:1523` (`sent`), `:1532` (`take`), `:1544` (`max_ms`), `:1552` (`SendWaitWindow`), `:1561` (`ms`), `:1577` (`SendWaitSince`), `:1585` (`avg_ms`); `agents/roomlerd/src/media_delivery.rs:746` (the sampler's field), `:1810` (`send_wait`); the VP9-444 pump: `agents/roomlerd/src/peer.rs:4414` (the channel, each frame with its hand-off instant), `:4440` (the send task's handle), `:4492` (a frame that reached the wire), `:5406` (the hand-off), `:5490` (the heartbeat's take); the FFmpeg pump: `:7352` and `:7379` (the sender window's and the direct gate's places), `:7545` (the send task's handle), `:7675` (a frame that reached the wire), `:8486` (the direct gate's read), `:9774` and `:9779` (the sender window's), `:10552` (the heartbeat's take) |
 | the harness's send wait | `agents/roomlerd/src/media_delivery.rs:11509` (the channel), `:11514` (the send task's handle), `:11547` (a frame that reached the wire), `:11788` (the heartbeat's take, every 30 frames), `:11431` (`Pumped::send_waits`), `:12526` (the bar's figures) |
 
 ### The tests
@@ -8733,7 +8733,7 @@ a referenced frame    written whole on video-bytes, whatever its age
 |---|---|
 | D is 300 ms, a constant (`DEADLINE`, `agents/roomlerd/src/media_deadline.rs:149`) | FR-148's O-b starts it there, counted under `shadow` first |
 | it is read once, at the frame's turn | the road is decided before the first write, so a frame begun is finished: cutting one after its first chunk would cost the viewer the whole frame and the link the chunks already sent |
-| from the hand-off | the instant each frame already carries through the send channel for the send wait ([§ Where it runs](#where-it-runs)): the VP9-444 send task's (`agents/roomlerd/src/peer.rs:4463`) and the FFmpeg one's (`:7622`) |
+| from the hand-off | the instant each frame already carries through the send channel for the send wait ([§ Where it runs](#where-it-runs)): the VP9-444 send task's (`agents/roomlerd/src/peer.rs:4452`) and the FFmpeg one's (`:7601`) |
 | discardable frames alone, on either road | a referenced frame is never dropped for its age: the frames after it predict from it, so losing it would cost the picture until the next key frame. A discardable frame costs only itself, so D drops it on `video-bytes` too, where it would only delay the frames behind it. Until P4b-6, D dropped any frame on `video-deadline`, a key frame too, and none on `video-bytes` |
 | a drop consumes its `frame_seq` | the number is never sent. The viewer's assembler calls a gap only a frame it began and could not finish (`stripChunkPrefix`, `ui/src/workers/rc-chunk-framing.ts:261`), so a number that never came resets nothing and asks for no key frame. The viewer's frame order reads no gap either: its rule 2 admits the referenced frame after the drop, which rides `video-bytes` ([remote-control.md §11.20.1](remote-control.md#11201-the-viewers-half-an-assembler-per-channel-and-the-frame-order-fr-148-p4b-6-step-6a)) |
 | nothing is asked | no frame predicts from a dropped discardable frame, so no chain needs a key frame. Until P4b-6 each frame D dropped asked one through the session's gate (`KeyframeGate`, `media_deadline.rs:620`) |
@@ -8780,7 +8780,7 @@ only frames no frame predicts from, so neither ask has a cause: the viewer is th
 P4b-6's rulings (D76) decide each frame's road by the frame alone. Each send task's lane reads the
 record's flags byte once, before the frame's first write (`FrameKind::of`,
 `agents/roomlerd/src/media_deadline.rs:165`; `video_bytes_is_discardable`,
-`agents/roomlerd/src/peer.rs:3803`, beside `video_bytes_is_keyframe`), and under `on` gives it its road
+`agents/roomlerd/src/peer.rs:3792`, beside `video_bytes_is_keyframe`), and under `on` gives it its road
 (`Lane::on`, `media_deadline.rs:1791`):
 
 | The frame | Its road under `on` |
@@ -8839,10 +8839,10 @@ them there. The class and `tcp_end` stay on the lines as facts.
 ### The chain rule (FR-148 P4b-6 step 6f) — after a shed, no frame until a key frame
 
 The FFmpeg pump hands each encoded packet to its send task with a `try_send` that never waits (rc.106).
-Production waits for room in the queue first (rc.111, `agents/roomlerd/src/peer.rs:8366`), so the queue is
+Production waits for room in the queue first (rc.111, `agents/roomlerd/src/peer.rs:8345`), so the queue is
 full at a hand-off only when one encode drains more packets than the queue has room for, as a hardware
 pipeline can. The packet that finds it full is shed: the `Full` arm counts it in `frames_dropped_backpressure`
-(`:10492`). A shed packet never reaches the lane, so it takes no `frame_seq` and the viewer sees no
+(`:10465`). A shed packet never reaches the lane, so it takes no `frame_seq` and the viewer sees no
 gap, while every delta after it predicts from a frame the viewer never got. Since 6f the owner's send queue
 gets no frame after a shed until a key frame (`KeyframeGate::on_shed`, `KeyframeGate::chain_rule`,
 `agents/roomlerd/src/encode/kf_policy.rs:306`, `:321`):
@@ -8855,11 +8855,11 @@ gets no frame after a shed until a key frame (`KeyframeGate::on_shed`, `Keyframe
 | a key-flagged packet, the chain broken | hands it off as any packet, and the chain is whole again. If the queue sheds it, that is a new shed |
 
 The order in the hand-off loop is the followers' fan-out first (`pipeline.fan_out`,
-`agents/roomlerd/src/peer.rs:10444`), since each follower keeps its own gate; then the rule (`:10452`), whose
-withheld packet goes no further (`:10459`); then the hand-off (`:10465`). The `Full` arm reports the shed to
-the gate and asks there (`:10497`). A cell pins that order on the pump's text, since the pump compiles only
+`agents/roomlerd/src/peer.rs:10417`), since each follower keeps its own gate; then the rule (`:10425`), whose
+withheld packet goes no further (`:10432`); then the hand-off (`:10438`). The `Full` arm reports the shed to
+the gate and asks there (`:10470`). A cell pins that order on the pump's text, since the pump compiles only
 with `ffmpeg-encoder` (`the_ffmpeg_pump_asks_the_chain_rule_after_the_fan_out_and_reports_each_shed`,
-`:16280`).
+`:16253`).
 
 **What ends the withholding** is the packet's own key flag, bit 0 of its record, the bit the viewer's
 leading-delta gate reads. Every FFmpeg backend takes it from the packet's `AV_PKT_FLAG_KEY` in one place,
@@ -8895,7 +8895,7 @@ one queue without it.
 **No switch.** The rule acts in every `video_deadline` mode, `off` included, with no environment read, no
 config key and no viewer key. A shed happens before the lane, under every value of the switch, and a delta
 whose reference never reached the viewer is wrong under each. The heartbeat (`FFmpeg DC pump heartbeat`)
-carries `chain_withheld` (`agents/roomlerd/src/peer.rs:10921`), cumulative from the pump's start as
+carries `chain_withheld` (`agents/roomlerd/src/peer.rs:10894`), cumulative from the pump's start as
 `frames_dropped_backpressure` is, just before `capture_wait` and `capture_stage` (FR-135 R4a, R4b), which stay the line's last two fields. The VP9-444
 pump is not part of this step: its `Full` arm forces the next encode to a key frame, and libvpx encodes
 synchronously.
@@ -9018,8 +9018,8 @@ pending queue holds 128 KiB and a write waits for room in it
 are a write.
 
 ⚠️ **On both data-channel pumps a still screen is not a still stretch.** Each re-encodes its last frame
-every 60 ms that the capture has nothing new (`IDLE_KEEPALIVE`, `agents/roomlerd/src/peer.rs:4202`,
-`:7141`), so the lane writes about 16 times a second on a still screen, and a loss among its last
+every 60 ms that the capture has nothing new (`IDLE_KEEPALIVE`, `agents/roomlerd/src/peer.rs:4191`,
+`:7119`), so the lane writes about 16 times a second on a still screen, and a loss among its last
 packets is reported by the SACKs that the next keepalives draw, well inside the stack's least RTO of
 1 s (`RTO_MIN`, `crates/vendored/webrtc-sctp/src/timer/rtx_timer.rs:10`). A stretch is most often a pump
 that held its frames, at its capacity gate (a full send channel, the byte gate or the budget's hold,
@@ -9145,7 +9145,7 @@ stateDiagram-v2
 |---|---|---|
 | the pump | the VP9 4:4:4 data-channel pump alone. Its lane opens the first window at the first frame after a libvpx encoder took the switch, which says so as it takes it: CBR or not, from the `rc_end_usage` that `rc_mode_from_env` gave the encoder's build, so there is no new environment read. The FFmpeg pump's lane holds a switch no encoder takes: it never runs a verdict and never writes the line, and every FFmpeg frame is referenced | `Lane::layers_at`, `media_deadline.rs:2454`; `Vp9Encoder::with_layering`, `agents/roomlerd/src/encode/libvpx.rs:409`; `Holder`, `layering.rs:47` |
 | who feeds it | the lane, at each frame's turn under `shadow` and `on`, before the frame's road. Both measured inputs are the lane's own: it peeks the gauges at its writes and takes each frame's age at its road. The window is the lane's own state and the outside facts are atomics, so no lock is held across an `.await`, and on a frame's path it only adds to counters: the frame's age step, and its bytes once its send succeeded | `Lane::route_at`, `media_deadline.rs:1708`; `road`, `:1742`; `Lane::written_at`, `:1681` |
-| the follower | the VP9 pump says whether its pipeline has a follower on every pass, from the count it takes under the same lock as its pipeline's key frame requests, before the pass's own request and encode. A new follower turns the switch off there, and the lane reads the fact at each window's close | `Pump::followed`, `media_deadline.rs:1287`, at `agents/roomlerd/src/peer.rs:5056`; `Pipeline::take_keyframe_requested_counted`, `agents/roomlerd/src/media_share.rs:380` |
+| the follower | the VP9 pump says whether its pipeline has a follower on every pass, from the count it takes under the same lock as its pipeline's key frame requests, before the pass's own request and encode. A new follower turns the switch off there, and the lane reads the fact at each window's close | `Pump::followed`, `media_deadline.rs:1287`, at `agents/roomlerd/src/peer.rs:5034`; `Pipeline::take_keyframe_requested_counted`, `agents/roomlerd/src/media_share.rs:380` |
 | a refused error resilience | the encoder drops the switch, keeps its cached config as libvpx holds it, so a later config set carries no refused value, and turns the switch off at the refusal: `why=cell` at the next close, and until a rebuilt encoder takes the switch again | `Vp9Encoder::set_error_resilient`, `libvpx.rs:424`; `Layering::refused`, at `libvpx.rs:817` |
 | what it sets | under `on`, at a change, the switch (`Layering::set`) and nothing else. A turn on is refused while a fact stored since the close is untaken, so a window that closes as a fact is stored cannot turn layering on past it. The encoder lands the change on a key frame of its own (D5, `libvpx.rs:809`), so the verdict asks for none. That key frame is an ordinary key packet: the lane writes it on `video-bytes`, `kf_written` counts it, and the session's gate takes it as a key frame written, which restarts the key frame rule's clock and answers an owed ask (`KeyframeGate::on_frame`, `media_deadline.rs:700`). It is no grant, so neither the 500 ms gap, which counts from grants, nor N12 counts it | |
 | `shadow` | the verdict runs as `on`'s, and its line and state are written, the line with `(shadow)`; it sets nothing, so the stream it measures is the unlayered one | |
