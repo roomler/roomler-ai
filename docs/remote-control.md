@@ -5729,11 +5729,11 @@ code by name; the whole of it is
 
 | Part | Where | What it does |
 |---|---|---|
-| The switch | `media_pump_ffmpeg_dc`, after its setup and before its loop | read once a session; a session it takes never enters the loop, and one it refuses keeps the loop with one line (`encode_stage:no_capture_stage`, `encode_stage:requires:bg_rebuild`, `encode_stage:requires:dc_sink`) |
-| The stage | `EncodeStage::run` (`agents/roomlerd/src/encode/stage.rs`), the thread `rc-enc-<session>` | takes the newest frame, applies the plan, encodes, hands the units to R7's sink and to the followers; never awaits, decides nothing, and takes only the short locks FR-167 D28 names |
+| The switch | `media_pump_ffmpeg_dc`, after its setup and before its loop | read once a session; a session it takes never enters the loop, and one it refuses keeps the loop with one line (`encode_stage:no_capture_stage`, `encode_stage:requires:bg_rebuild`, `encode_stage:requires:dc_sink`), the same reason in `rc:media-plan`'s `refused` (#5008 review M1) |
+| The stage | `EncodeStage::run` (`agents/roomlerd/src/encode/stage.rs`), the thread `rc-enc-<session>` | takes the newest frame, applies the plan, encodes, hands the units to R7's sink and to the followers; never awaits, decides nothing, and takes only the short locks FR-167 D28 names. Its events to the controller: a transition (an open, an adoption, a fault) is never dropped, a sample is a counted loss (#5008 review M2) |
 | The controller | `SessionController` (`agents/roomlerd/src/encode/controller.rs`) | today's `RateGovernor` with its law unchanged, stepped from the stage's events in the old pump's order; `RateMove` is the old pump's four roads of a rate move |
 | The shell | `run` (`agents/roomlerd/src/peer/encode_stage.rs`), the pump's own task | the session's inputs (the viewers' key-frame asks, the lock edge, the transport, the viewer's decode report, the followers), the plan produced and published, every line; FFmpeg's extras are its hooks (`FfmpegHooks`) |
-| The plan | `PlanCell` (`agents/roomlerd/src/encode/plan.rs`) | a seqlock over atomics: the controller publishes, the stage loads it once a pass, wait-free |
+| The plan | `PlanCell` (`agents/roomlerd/src/encode/plan.rs`) | a seqlock over atomics: the controller publishes, the stage loads it once a pass, lock-free and bounded (a publish under way costs it at most 64 spins and 4 yields, then the last plan) |
 
 - ⚠️ **The rate law does not change; its moves land one frame later.** The AIMD samples the same
   facts (the sink's free places, read at the gate, ride the stage's events) at an instant earlier by

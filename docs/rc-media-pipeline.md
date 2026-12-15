@@ -633,7 +633,7 @@ flowchart LR
 | The sink's own `Full` | R7's park | the same park, on I1 (`wake_when_ready`, registered once at the thread's start) |
 | The followers | `fan_out` and `followers_congested` under the pipeline's mutex, every pass | `FanOutSink` (`media_share.rs`): the stage `try_send`s each unit to a task that fans out under the lock, and reads the congestion as an atomic the task keeps. A unit lost to a full queue desyncs the followers, who wait for a key frame (I6) |
 | A rebuild-bound rate move | a background swap, or inline when `bg_rebuild=0` | always a replacement off the thread (`spawn_build`), adopted at a frame boundary (make-before-break, FR-70 M2) |
-| Log lines from the pass | written in the pass | none: the controller writes each from the event that carries its facts (FR-167 D28) |
+| Log lines from the pass | written in the pass | none: the controller writes each from the event that carries its facts (FR-167 D28). The AIMD's move is `FR-135 R8: set_bitrate (AIMD)` at INFO with the old line's fields (`ceiling_bps`, `target_bps`, `why`, `deferred`), and FR-148's timeline reads both (#5008 review m5). The old loop's lines for a held target's landing ("deferred bitrate scheduled", "applied at quiet") have no line on this arm |
 
 - **The plan the stage reads** (`StageFields` in `encode/plan.rs`): the target, the keepalive, the
   chroma, `idr_epoch` and `reopen_epoch` (an ask survives a republish), `skip_divisor`,
@@ -646,7 +646,16 @@ flowchart LR
   controller heard of a new encoder never re-rates it to the old dims' rate (FR-70 M3a.4).
 - **A plan rate is acted on once.** A rate replacement that failed is not asked again until the
   controller moves the plan, and a rate equal to the one the encoder runs at makes no call, so
-  no reconfigure and no key frame.
+  no reconfigure and no key frame. The stage acts on it on a pass the gate shut too, as the old
+  loop started its swap at its top, before its gate (#5008 review M5): a decrease taken in
+  congestion does not wait for the gate to open.
+- **A swap on the rung the encoder runs at is no swap** (`RateMove::schedule`, #5008 review M5).
+  The old pump's tick hands out a target nearly every frame, changed or not, and on a
+  rebuild-bound encoder each one is the wanted swap; its `rebuild_spec` started nothing when the
+  target coarsened to the live rung. The controller keeps that rule by the session's ladder and
+  leaves the run rate where it was. Without it, the stage was asked for the live rate (no call,
+  no `Adopted`, and the swap pending for the rest of the session) or for a rate within the rung
+  (no spec: a failed replacement and its warning every `SWAP_MIN_INTERVAL`).
 - **The open asks first.** At `FrameStep::Open` the stage sends `OpenAsked` once per dims and
   drops the frame; the controller answers in the plan with `plan::open_rate` under the ceiling at
   those dims, ticking first on a rebuild (M3a.4). The stage opens on the answer, one pass later.
@@ -663,7 +672,9 @@ once a session. A session it takes never enters the loop: the pump's task become
 shell (`run` in `peer/encode_stage.rs`), handed the state the setup built (the governor, the pair
 memory, FR-119's grant, the capture stage, the sink), so both arms open a session from the same
 state. Off, the loop runs as it did, the switch's read apart. A session the stage cannot stand on
-keeps the loop and logs one line naming why:
+keeps the loop, logs one line naming why, and says it in `rc:media-plan` (`path_refused`: the
+path leaves `new`, and `refused` gains `encode_stage:<why>`, #5008 review M1), so the viewer's
+half and the pair read the arm the session runs:
 
 | Refusal | When |
 |---|---|
@@ -710,9 +721,22 @@ sequenceDiagram
   no encoder reach `rc:media-plan` as on the old loop. A stopped capture ends through `after_exit`:
   the person's stop at the screen as their Disconnect (FR-93 P6c), any other stop with FR-80's
   notice to every viewer. A stage thread that cannot start is an encoder fault with its reason.
+  The stage's last word is `Exited`, sent blocking; a channel that closes without it is a thread
+  that unwound (a panic in the pass or in the FFI under it), and the shell ends the session's
+  media as an encoder fault (`STAGE_UNWOUND`, #5008 review m1), never as a stop.
 - **The event channel holds `EVENT_DEPTH` (2,048) events**: over four seconds of the shut gate's
-  2 ms passes, and seventeen of frames at 120. A full channel is a stage fault, counted and
-  reported first when room returns (`stage_events_lost`), never a silent drop.
+  2 ms passes, and seventeen of frames at 120. Its events are of two kinds (#5008 review M2):
+
+  | Kind | Events | On a full channel |
+  |---|---|---|
+  | Transitions (`StageEvent::must_deliver`) | `OpenAsked`, `Built`, `Adopted`, and every `Fault` but `EventsLost` | held in order on the stage, sent ahead of anything newer when room returns; never dropped. Past `MUST_DEPTH` (256) held, the stage ends with the reason `MUST_OVERFLOW`, after sending the ones it held |
+  | Samples | `Encoded`, `GateSkip`, `Dropped`, `Note`, `Stall`, `Window`, `Screen` | a counted loss, reported first when room returns (`stage_events_lost`), never silent |
+
+  A lost transition would have left the controller on the old encoder: its plans would name an
+  `encoder_seq` the stage no longer runs, and the stage would refuse every rate and dims move
+  for the rest of the session. The shell takes at most `EVENT_BATCH` (the channel's depth) events
+  a wake before the plan's publish and the tick get their turn, so a stage that keeps the
+  channel full never starves them; the channel keeps its order across the cap.
 - **The stall verdict rides each event** (`stalls_total`), so FR-79's `AgentStalled` reads the
   stage's passes as it read the pump's.
 - **What the old pump and its M1 thread did beside the encode, the stage does for every codec:**
@@ -729,17 +753,34 @@ sequenceDiagram
     inherit the clamp: libvpx's workers, an FFmpeg open's own threads, and the builder's, which
     M1's thread did not start.
 
-> ⚠️ **The locks in the frame path are named** (FR-167 D28): R4b's slot and its `commands`, `facts`,
-> `due` and `stopped`, tokio's `Notify` waiter list, and `OpenTrail` at an open, none held across a
-> wait. `the_stage_loop_decides_nothing_and_takes_no_lock` and
-> `the_capture_reader_takes_only_the_named_short_locks` fail on any other.
+> ⚠️ **The locks in the frame path are named** (FR-167 D28), none held across a wait, and the pass
+> writes no log line. Three source tests fail on any other: `the_stage_loop_decides_nothing_and_takes_no_lock`
+> (the pass), `the_capture_reader_takes_only_the_named_short_locks` (R4b's reader), and
+> `the_passs_callees_take_no_lock_and_write_no_line` (what the pass calls: the sink, the
+> followers, the gate, the opener, the plan cell's read, the screen's sample, and the encoder's
+> code under `Ops`, #5008 review M3).
+
+| On the pass | What it takes | Why it may |
+|---|---|---|
+| R4b's slot and its `commands`, `facts`, `due` and `stopped` | a short mutex each | the capture stage's hand-off (R4b) |
+| The sink's park (R7, I1) | tokio's `Notify` waiter list | the park is the wait; the list is held only to register |
+| An open | `OpenTrail` | at an open only, for `rc:media-plan`'s trail |
+| `PlanCell::load_or` | nothing: a seqlock read, at most 64 spins and 4 yields while a publish is under way, then the last plan (#5008 review m3) | a publish never holds the pass |
+| A `try_send` to the shell or to `FanOutSink` | the channel's atomics; the wake of an idle task from outside the runtime takes tokio's scheduler queue lock | a short lock in tokio, never a wait |
+| `set_bitrate` in place | two `tracing::debug!` lines (the reconfigure and its key frame) | debug only, off on the fleet; its rebuild arm never runs on the pass, as the stage replaces off the thread |
+| The encoder's caps | nothing: read once at the open into `Ops::caps` (#5008 review M3) | `reconfig_forces_idr()` reads the environment (`node_env`), which takes the process's lock: it ran every pass, through `facts()` |
+| GPU frames: `Frame::cpu()`'s readback warning, FR-118's device-move reopen lines in `encode_sync` | a log line | unreachable today: a session with GPU frames is refused `encode_stage:no_capture_stage`. They are D28 rows to answer before GPU frames reach the stage |
 
 **The proofs** (#4984 §8), in the PR:
 
 | Claim | Test |
 |---|---|
 | The loop decides nothing and takes no lock | `encode::stage::tests::the_stage_loop_decides_nothing_and_takes_no_lock`, `…::the_capture_reader_takes_only_the_named_short_locks` |
-| The same targets, the applied rate one frame later | `encode::sim::tests::the_b0_cells_keep_their_law_through_the_controller_and_the_plan_cell`: the B0 cells' samples through two real governors, the pump's order against the controller and the plan cell. Open-loop on purpose: closed, the lag feeds back, which the pair reads |
+| The same targets, the applied rate one frame later | `encode::sim::tests::the_b0_cells_keep_their_law_through_the_controller_and_the_plan_cell`: the B0 cells' samples through two real governors, the pump's order and its own ceiling chain (`rate_plan`, `effective_ceiling`, the area floor, the split) against the controller and the plan cell, and each plan's frame rate against the pump's pace. Open-loop on purpose: closed, the lag feeds back, which the pair reads |
+| The rate roads on a rebuild-bound encoder (#5008 review M5) | `encode::sim::tests::the_b0_cells_keep_their_rate_roads_on_a_rebuild_bound_encoder`: the same samples, constrained and direct, with motion coming and going, through the controller and a model of the stage's replacement, against `OldRoads`, the old loop's roads transcribed from its text (the loop top's adoption and schedule, the gate arm, the tick's arms, the quiet flush, `rebuild_spec`'s rung). The target, the held target, the swap in flight and the rate the encoder runs at agree after every sample. Its one departure, B3 as one rule, is counted (`--nocapture`). With `encode::stage::tests::a_rate_replacement_starts_and_lands_while_the_gate_is_shut` and the rung's cell in `…::controller::tests::a_held_target_never_survives_a_newer_one` |
+| Transitions never drop; samples are a counted loss (#5008 review M2) | `encode::stage::tests::transitions_must_deliver_and_samples_may_be_lost`, `…::a_full_channel_holds_the_transitions_and_the_session_opens_and_moves`, `…::a_backlog_past_its_depth_ends_the_stage_with_a_reason_after_the_held_ones` |
+| A publish under way costs the pass a bound (#5008 review m3) | `encode::plan::tests::a_publish_under_way_costs_the_stages_read_a_bound_and_the_last_plan` |
+| What the pass calls takes no lock and writes no line (#5008 review M3) | `encode::stage::tests::the_passs_callees_take_no_lock_and_write_no_line` |
 | The gate's cadence | `encode::stage::tests::the_gate_passes_every_two_ms_while_shut_one_skip_a_pass` |
 | B3, one rule | `encode::controller::tests::a_held_target_never_survives_a_newer_one` |
 | The dims rate (design §4) | `encode::controller::tests::a_dims_replacement_from_the_plan_is_not_re_rated_by_the_next_tick`, and the stage's `a_plan_for_another_encoder_moves_neither_its_rate_nor_its_dims` |
