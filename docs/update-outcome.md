@@ -360,7 +360,7 @@ sequenceDiagram
     Note over UI: a marker beside presence, never instead of it
 ```
 
-**`last_install`** (`LastInstallWord`, `crates/remote_control/src/models.rs:2219`;
+**`last_install`** (`LastInstallWord`, `crates/remote_control/src/models.rs:2235`;
 the field, `:483`):
 
 | Field | What it says | From |
@@ -371,7 +371,7 @@ the field, `:483`):
 | `new_binary_version` | what the new binary answered, its last word (`0.4.240`) | the record's version probe |
 | `started_unix`, `finished_unix` | unix seconds | the record |
 
-**`crash_health`** (`CrashHealth`, `crates/remote_control/src/models.rs:2289`; the field, `:493`): `crashes`
+**`crash_health`** (`CrashHealth`, `crates/remote_control/src/models.rs:2305`; the field, `:493`): `crashes`
 inside the window (0 once the last crash is older), `window_secs` (600),
 `last_crash_unix` while there are crashes in the window, `accused_version` with
 `rollback_failed`, `last_known_good`. Its `state`, the first that holds
@@ -418,7 +418,7 @@ can name a person.
   settle asks for a read (`refresh_soon`, `app.rs:6090`).
 - ⚠️ **`rolled_back` compares like for like.** `last_known_good_version` is
   written only by the clean-run promotion (`record_clean_run_at`,
-  `crates/agent-core/src/config.rs:2755`), from the running daemon's own
+  `crates/agent-core/src/config.rs:2760`), from the running daemon's own
   `CARGO_PKG_VERSION`, so the raw stored string, trimmed, is compared with the
   running version: never a parsed version, never the shown form. The mark
   alone says nothing, because it is saved before the rollback runs and a
@@ -439,7 +439,7 @@ can name a person.
   heartbeat store the parsed caps (`update_hello`,
   `crates/services/src/dao/agent.rs:683`), and the
   device list serves them as stored (`caps_as_served`,
-  `crates/modules/fleet/src/agent.rs:3085`, which takes out `gui_worker`
+  `crates/modules/fleet/src/agent.rs:3125`, which takes out `gui_worker`
   alone). A word only reaches a row because `AgentCaps` declares it: the parse
   drops a key the struct does not know
   (`the_caps_keep_the_install_verdict_and_the_crash_health`).

@@ -1467,7 +1467,7 @@ exit's QUIC peers (#4721). A terminate the other half sends does not (FR-158 kee
 sessions).
 
 The server says which it is on the frame. `rc:tunnel.terminate` carries an additive
-flag (`crates/remote_control/src/signaling.rs:3348`):
+flag (`crates/remote_control/src/signaling.rs:3353`):
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -1594,7 +1594,7 @@ scope change sets the cell and tells the device again (`reannounce_tunnel`, `res
 `Hub::announce_tunnel_window`, `crates/modules/fleet/src/hub/resume.rs:400`), and a teardown reads its own
 connection's window. The scope's `GET` and `PUT` answer `tunnel_window_secs` beside `window_secs`.
 
-**The record.** `tunnel_sessions` (`TunnelSessionRecord`, `crates/remote_control/src/models.rs:5640`) holds one row
+**The record.** `tunnel_sessions` (`TunnelSessionRecord`, `crates/remote_control/src/models.rs:5756`) holds one row
 per kept session, `_id` the session id, inserted when the exit says ready (`on_quic_ready`, `tunnel_resume.rs:522`,
 from the exit's frame before it is relayed). The insert is spawned, so the relay never waits on MongoDB:
 
@@ -2664,13 +2664,13 @@ The device ends the flow when the frame arrives.
 `crates/modules/fleet/src/hub/access.rs:296`):
 
 1. `rc:tunnel.tcp.end` or `rc:tunnel.udp.end` `{session_id, flow_id}`
-   (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`, `crates/remote_control/src/signaling.rs:3679`,
-   `:3688`) is sent to the flow's exit, and to its origin when the origin is another
+   (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`, `crates/remote_control/src/signaling.rs:3684`,
+   `:3693`) is sent to the flow's exit, and to its origin when the origin is another
    device, each through its connection, to this pod or to another (below).
 2. It goes only to a device of the org whose policies decide the flow, on a connection
    that advertises `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
    `crates/remote_control/src/models.rs:1309`), read at registration and at each caps
-   announcement (`crates/modules/fleet/src/socket.rs:452`, `:1062`) and matched by
+   announcement (`crates/modules/fleet/src/socket.rs:452`, `:1064`) and matched by
    equality. A connection without the verb is sent nothing, with a DEBUG line, and the
    flow goes on there.
 3. Once per connection: the send and the connection's memory of it are one step under
@@ -2790,7 +2790,7 @@ verb answers a claim it settles, and a repeated answer, with `rc:tunnel.flows
 {session_id, flows}`: the flows of that session it carries as its exit and that are
 not ended, each with its flow id, protocol and destination, at most 4096
 (`report_tunnel_flows`, `agents/roomlerd/src/signaling.rs:8347`; `ClientMsg::TunnelFlows`,
-`crates/remote_control/src/signaling.rs:1983`). The server takes the report only to end
+`crates/remote_control/src/signaling.rs:1988`). The server takes the report only to end
 flows (`take_report`, `crates/modules/network/src/flows.rs:1113`, from the device
 socket's arm, `crates/modules/network/src/agent_socket.rs:171`):
 
@@ -2805,7 +2805,7 @@ socket's arm, `crates/modules/network/src/agent_socket.rs:171`):
 - with `rc.device_access_ends` off, nothing is read.
 
 A server that does not know the tag ignores the frame and keeps the connection
-(`crates/modules/fleet/src/socket.rs:1187`).
+(`crates/modules/fleet/src/socket.rs:1189`).
 
 **The lines and the switch.** Each pod writes one INFO line per recorded flow, the
 first time it has that flow's end sent, through its own hub or another pod's,
@@ -2844,7 +2844,7 @@ know. Dropped from the wire, such an open would parse as the device's own and
 reach whatever the device may reach. So:
 
 - `net_grant` stays on `ClientMsg::TunnelOpen`, parse-only
-  (`crates/remote_control/src/signaling.rs:1404`), and no build sends it;
+  (`crates/remote_control/src/signaling.rs:1409`), and no build sends it;
 - the server refuses any open that carries one, at step 3c
   (`crates/modules/network/src/tunnel.rs:1121`), before a tunnel session exists
   (step 4, `:1229`), with `rc:error {code: net_grant_refused}`
@@ -2877,7 +2877,7 @@ enrolled under one name in one org send one hash, and the second lands on the fi
 row (#4479). The `instance_id` is the install's own. A row keeps the `machine_id` it was
 made with for good, because the client's overlay node is keyed by it, and it holds an
 `instance_id` once an FR-159 client has claimed it (`TunnelClient`,
-`crates/remote_control/src/models.rs:3958`). A row an FR-159 client creates takes its
+`crates/remote_control/src/models.rs:4074`). A row an FR-159 client creates takes its
 `instance_id` as its `machine_id` too (`create_row`, `routes/tunnel.rs:490`), so no legacy hash
 ever finds it.
 
@@ -3253,8 +3253,8 @@ which reads the deletion before the status.
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
-  (`crates/modules/fleet/src/socket.rs:2133-2140`), and one whose row is gone is refused
-  401 before the upgrade (`:2056-2064`). No server path quarantines a device's row
+  (`crates/modules/fleet/src/socket.rs:2138-2145`), and one whose row is gone is refused
+  401 before the upgrade (`:2061-2069`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
   (`crates/services/src/dao/agent.rs:389-390`). A temporary device's removal deletes its
@@ -3382,7 +3382,7 @@ it opens once more at the next control socket the daemon is given (`Stop`,
 between its row's write and the daemon's stop on the goodbye
 ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)), and a deleted or
 quarantined device that connects hears `rc:goodbye` at its connect
-(`crates/modules/fleet/src/socket.rs:2133-2140`), on which the daemon exits 7 for its
+(`crates/modules/fleet/src/socket.rs:2138-2145`), on which the daemon exits 7 for its
 primary org, and a secondary org's loop ends. So a re-armed flow serves again only on
 a control socket whose row the server admits. The supervisor's `Err` arm reads the
 classifier (`client_mgr.rs:2110`):
@@ -3448,8 +3448,8 @@ no route writes its `status` after that: only a write to the database sets
 60 s check. Whether the client is connected is derived on
 every read from its live tunnel socket, the way an agent's presence is derived from
 its hub registration (Phase A-1). ONE function does it,
-`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2957`), beside
-`derive_agent_presence` (`:2755`), and every list that shows a tunnel client calls
+`derive_tunnel_client_presence` (`crates/modules/fleet/src/agent.rs:2997`), beside
+`derive_agent_presence` (`:2795`), and every list that shows a tunnel client calls
 it: the unified device list and a device's own listing
 (`crates/api/src/routes/device.rs:226`, `crates/api/src/routes/agent_self.rs`), and
 `GET …/tunnel-client` with the PUT's answer
@@ -3470,8 +3470,8 @@ flowchart TD
 
 | What the read finds | `presence` | `is_online` |
 |---|---|---|
-| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2795`) | `online` | `true` |
-| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2923`) | `online` | `true` |
+| a socket of the client is live on this pod (`TunnelClientSockets`, `agent.rs:2835`) | `online` | `true` |
+| else, a fresh record of it from any pod (`tunnel_client_presence_batch`, `agent.rs:2963`) | `online` | `true` |
 | else, the directory answered | `offline` | `false` |
 | else (no Redis, an error, or the 200 ms budget spent), and `last_seen_at` is fresh | `stale` | `false` |
 | else | `offline` | `false` |
@@ -3485,7 +3485,7 @@ after a clean close, so read on its own it would show every client that just clo
 or just enrolled, as `stale`. A directory that answered knows the sockets; the trail
 stands in only for one that did not, and then it is never green: with Redis down, a
 pod reads a client connected to the other pod as `stale` (`tunnel_client_presence`,
-`agent.rs:2987`, and its table test).
+`agent.rs:3027`, and its table test).
 
 ### The record its sockets write
 
@@ -3504,12 +3504,12 @@ live client nor its trail.
 | pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1049`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
-  one (`TunnelClientSockets::sit`, `agent.rs:2813`). Two `roomler` processes on one
+  one (`TunnelClientSockets::sit`, `agent.rs:2853`). Two `roomler` processes on one
   machine hold two sockets, and the newer one often closes first (a short `roomler
   ssh` beside a long-lived forward). With a token per socket, that close would delete
   the record the other socket stands behind, and every other pod would read the client
   offline until the next refresh, up to 60 s. Shared, the first close releases nothing;
-  the last one releases the record (`leave`, `:2873`).
+  the last one releases the record (`leave`, `:2913`).
 - ⚠️ **The release waits for the check.** `refresh_if_mine` writes a missing key back:
   that is how a record lost to a Redis blip heals within one check. A refresh still in
   flight after the release would bring the record back for its whole TTL, so the

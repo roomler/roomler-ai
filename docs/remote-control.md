@@ -277,7 +277,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 | Server | Agent | Result |
 |---|---|---|
-| Older (no field) | New | Absent reads **off** (`crates/remote_control/src/signaling.rs:2605`, `serde(default)`) |
+| Older (no field) | New | Absent reads **off** (`crates/remote_control/src/signaling.rs:2610`, `serde(default)`) |
 | New | Older | The old agent ignores the field and keeps its old behaviour, except the loopback-TURN relay, which the Hub now withholds |
 | New, policy `auto` (FR-128) | Older than `rc-overlay-auto` | The Hub reads `auto` as `off` for it: no `rc_overlay_auto`, and no relay handed out |
 | Cross-pod | | The relay envelope carries `rc_overlay`; absent reads **off** |
@@ -375,8 +375,8 @@ flowchart TD
 | Input | Where it comes from |
 |---|---|
 | that the agent decides at all | the `rc-overlay-auto` verb in `AgentCaps.rpc` (`crates/remote_control/src/models.rs:1241`), advertised while the kill switch is on (`agents/roomlerd/src/encode/caps.rs:5022`). The Hub sends `auto` to no other agent |
-| that the policy is `auto` | `rc:request`'s `rc_overlay_auto`, sent with `rc_overlay: false`, so an agent older than the field reads off (`crates/remote_control/src/signaling.rs:2613`) |
-| the viewer's devices | `RcOverlayAutoWire.viewers` (`crates/remote_control/src/signaling.rs:3948`): the `overlay_ip` of every loopback relay the Hub hands the browser, at most `LOCAL_RELAYS_MAX`, since FR-121 P3b hands over one relay per agent on the viewer's computer. The Hub fills it from the relays in the overlay range (`rc_overlay_auto_wire`, `crates/modules/fleet/src/hub.rs:146`) |
+| that the policy is `auto` | `rc:request`'s `rc_overlay_auto`, sent with `rc_overlay: false`, so an agent older than the field reads off (`crates/remote_control/src/signaling.rs:2618`) |
+| the viewer's devices | `RcOverlayAutoWire.viewers` (`crates/remote_control/src/signaling.rs:3953`): the `overlay_ip` of every loopback relay the Hub hands the browser, at most `LOCAL_RELAYS_MAX`, since FR-121 P3b hands over one relay per agent on the viewer's computer. The Hub fills it from the relays in the overlay range (`rc_overlay_auto_wire`, `crates/modules/fleet/src/hub.rs:146`) |
 | the far TURN | `RcOverlayAutoWire.far_turn`: the last netcheck (`stun_udp`, since P2b alone) of the target and of the browser's best device, read by the server (below). The target folds its own netcheck in at the offer (D8, `own_far_turn`, `agents/roomlerd/src/rc_overlay.rs:768`). `None` = not measured, read as usable |
 | the carriers | `mesh_carriers_of` (`agents/roomlerd/src/rc_overlay.rs:556`), one LocalAPI `peers` call for every viewer device: `Direct` direct, `Relay`/`Tunnel` relayed, anything else unknown. The best of them decides |
 | the rule | `auto_allows` (`rc_overlay.rs:538`) |
@@ -387,7 +387,7 @@ Notes on the implementation:
 - **It logs one line:** `rc ICE: overlay auto (FR-128) — the session may ride the mesh` (or `stays off`), with `viewers`, `carriers`, `far_turn` (the server's hint), `own_far_turn` (D8), `allow` and `exclude`.
 - **Kill switch:** `ROOMLERD_RC_OVERLAY_AUTO=0` (`rc_overlay.rs:93`) makes `auto` behave as `off`. The device then stops advertising `rc-overlay-auto`, so the Hub reads its policy as `off` too.
 
-**How the server feeds it.** The device row stores `auto` in a field of its own, `AccessPolicy.rc_overlay_auto` (`crates/remote_control/src/models.rs:1667`), beside `rc_overlay`. A pod or a page older than the field therefore reads `off`, never a row it cannot parse. On the **Devices** page it is the middle choice of **Mesh: off / auto / on** (`ui/src/components/admin/devicePolicy.ts:82`).
+**How the server feeds it.** The device row stores `auto` in a field of its own, `AccessPolicy.rc_overlay_auto` (`crates/remote_control/src/models.rs:1683`), beside `rc_overlay`. A pod or a page older than the field therefore reads `off`, never a row it cannot parse. On the **Devices** page it is the middle choice of **Mesh: off / auto / on** (`ui/src/components/admin/devicePolicy.ts:82`).
 
 ```mermaid
 flowchart LR
@@ -401,7 +401,7 @@ flowchart LR
     H -->|"agent does not"| O["read as off: no rc_overlay_auto,<br/>relay refused rc_overlay_off"]
 ```
 
-- **The mode** is `RcOverlayMode` (`models.rs:1697`). `rc_overlay_mode()` (`:1745`) reads `on` first, then `auto`, else `off`, the same order the page uses.
+- **The mode** is `RcOverlayMode` (`models.rs:1713`). `rc_overlay_mode()` (`:1761`) reads `on` first, then `auto`, else `off`, the same order the page uses.
 - **The far-TURN hint** comes from the authz gate (`far_turn_hint`, `crates/modules/remote/src/controller.rs:771`). It asks the hook registry (`far_turn_udp`, `crates/core/src/hooks.rs:189`) about the target and every device the browser runs on. `network` answers from each one's live overlay node, behind the same 60-minute freshness gate every consumer uses (`far_turn_reach`, `crates/modules/network/src/hooks.rs:265`).
   - **The browser's end is its best device** (`browser_reach`, `crates/modules/network/src/hooks.rs:292`). One that measured the far TURN alive decides, because a WSL agent with no UDP out says nothing about the Windows browser beside it. Otherwise one that measured it dead decides, so a device that was not measured cannot hide a dead one.
   - **The rule** is `far_turn_verdict` (`crates/modules/network/src/hooks.rs:306`): either end measured dead is `false`; both measured alive is `true`; anything else is not measured.
@@ -1206,10 +1206,10 @@ caps key `gui_worker` of `rc:agent.hello` and `rc:agent.heartbeat`:
 
 `one_row` is the daemon's `macos_one_row`, left out when false. The
 spellings are `GuiWorkerBrief::STATES` and `::REASONS`
-([`models.rs:2164-2172`](../crates/remote_control/src/models.rs#L2164-L2172)),
+([`models.rs:2180-2188`](../crates/remote_control/src/models.rs#L2180-L2188)),
 locked by `gui_worker_spellings_are_locked` and only ever added to. The daemon
 names each one through the constants beside them
-([`models.rs:2183-2198`](../crates/remote_control/src/models.rs#L2183-L2198)),
+([`models.rs:2199-2214`](../crates/remote_control/src/models.rs#L2199-L2214)),
 never through a literal of its own.
 
 **One function builds it.** `gui_worker_word`
@@ -2320,7 +2320,7 @@ as the thread's name does:
 | `agents/roomlerd/src/peer.rs:8059`, `:8453`, `:8542`, `:8565`, `:8616`, `:8848` | the flip's reopen, the gate's hold, the pace, the paced take's due, the motion replayed on a taken frame, the stop |
 | `agents/roomlerd/src/peer.rs:8165`, `:8207` | the count of the capture's opens, read before the payload's arm, and the staged publish |
 | `agents/roomlerd/src/peer.rs:10523`, `:10528`, `:10787` | the rungs into the window, `rc:video-info` again after a reopen, the heartbeat's `capture_stage` |
-| `agents/roomlerd/src/media_plan.rs:636`, `:643` | the ladder step and `no_capture` |
+| `agents/roomlerd/src/media_plan.rs:637`, `:644` | the ladder step and `no_capture` |
 | `agents/roomlerd/src/media_share.rs:806`, `:828` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
 | `agents/roomlerd/src/media_share.rs:670`, `:685`, `:712` | `Pipeline::opens_epoch`, `publish_staged_video_info`, and `capture_opens_again`, which counts each open: a staged payload stores no capture off X once an open began after its arm was read |
 
@@ -2443,7 +2443,7 @@ learns less, never something wrong.
 
 ⚠️ **The capture's arrows carry `kind: "capture"`, and name no cell** (FR-135 R17). The
 capture writes them, not a pump, through one writer, `Plan::capture_arrow`
-([`media_plan.rs:359-383`](../agents/roomlerd/src/media_plan.rs#L359-L383)), which caps
+([`media_plan.rs:360-384`](../agents/roomlerd/src/media_plan.rs#L360-L384)), which caps
 each kind of move on its own, so neither starves the other. In this build they are the
 SYSTEM arm's readback moving between `map` and `copy_readback`
 ([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)), through
@@ -2625,7 +2625,7 @@ sequenceDiagram
 
 **When it runs.** Each DataChannel pump's capture open carries the session's
 `copy_readback` and the session's id
-([`pace.rs:278-289`](../agents/roomlerd/src/capture/pace.rs#L278-L289), one changed line
+([`pace.rs:279-290`](../agents/roomlerd/src/capture/pace.rs#L279-L290), one changed line
 at each of the five opens). The arm reads the verdict for the adapter its device is on at
 each open, each `reset` included
 ([`copy_readback.rs:344-365`](../agents/roomlerd/src/system_context/copy_readback.rs#L344-L365)),
@@ -2701,7 +2701,7 @@ recorded session's pool then makes a new buffer at a later frame, which is what 
 
 | Where | Says |
 |---|---|
-| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `map` or `copy_readback`, and `why` is `gpu_cross:proven`, `retry`, the step refused, or `gpu_cross:<why not>`. At most 4 a session ([`media_plan.rs:352-383`](../agents/roomlerd/src/media_plan.rs#L352-L383)), so a step refused at every retry, two moves a minute, cannot fill the 24 the session's other steps need. Written by the capture, so a VP9 DataChannel session carries them too ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)) |
+| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `map` or `copy_readback`, and `why` is `gpu_cross:proven`, `retry`, the step refused, or `gpu_cross:<why not>`. At most 4 a session ([`media_plan.rs:353-384`](../agents/roomlerd/src/media_plan.rs#L353-L384)), so a step refused at every retry, two moves a minute, cannot fill the 24 the session's other steps need. Written by the capture, so a VP9 DataChannel session carries them too ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)) |
 | `capture_backend`, the plan's `capture` | `dxgi-direct` and `cpu` on both forms |
 | `avg_readback_ms` (the DataChannel heartbeat) | the same span on both forms: from the readback's start, with the frame held, to its last row in CPU memory. The damage and the release are outside it on both ([`dxgi_direct.rs:1327-1350`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1327-L1350)) |
 | the SYSTEM worker's log | the lines below |
@@ -2793,14 +2793,14 @@ The capture-hold rule stays as it was: a capture that waits hands out no GPU fra
 own device ([`dxgi_direct.rs:1492`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1492)).
 Landed frames are the one exception, because they sit on the NVIDIA device, which the
 waiting capture never locks. So R4a does not hold such a session back
-([`pace.rs:72-123`](../agents/roomlerd/src/capture/pace.rs#L72-L123)): the pump reads the
+([`pace.rs:73-124`](../agents/roomlerd/src/capture/pace.rs#L73-L124)): the pump reads the
 class that the SYSTEM capture's last backend open wrote
-([`pace.rs:148-150`](../agents/roomlerd/src/capture/pace.rs#L148-L150)), or walks the
+([`pace.rs:149-151`](../agents/roomlerd/src/capture/pace.rs#L149-L151)), or walks the
 adapters while nothing has been written, and a walk that fails keeps the hold
-([`pace.rs:152-193`](../agents/roomlerd/src/capture/pace.rs#L152-L193)). Only the SYSTEM
+([`pace.rs:153-194`](../agents/roomlerd/src/capture/pace.rs#L153-L194)). Only the SYSTEM
 worker walks them. A User worker captures through WGC or scrap, whose GPU frames land
 nowhere, so it reads no class, and its session on GPU frames keeps the hold as before R17
-([`pace.rs:195-220`](../agents/roomlerd/src/capture/pace.rs#L195-L220)). A wrong answer
+([`pace.rs:196-221`](../agents/roomlerd/src/capture/pace.rs#L196-L221)). A wrong answer
 there costs speed, never a stall: a held session that could have waited, or a waiting one on
 CPU frames until its route opens.
 
@@ -2898,7 +2898,7 @@ thread, at its first landed frame. A session's before and after on the real desk
 
 | Where | Says |
 |---|---|
-| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `cross_adapter` and the arm's CPU form (`map` or `copy_readback`), and `why` is `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or `gpu_cross:<why not>` ([`cross_adapter.rs:693-709`](../agents/roomlerd/src/system_context/cross_adapter.rs#L693-L709)). At most 4 a session, the readback's moves included ([`media_plan.rs:577-595`](../agents/roomlerd/src/media_plan.rs#L577-L595)) |
+| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `cross_adapter` and the arm's CPU form (`map` or `copy_readback`), and `why` is `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or `gpu_cross:<why not>` ([`cross_adapter.rs:693-709`](../agents/roomlerd/src/system_context/cross_adapter.rs#L693-L709)). At most 4 a session, the readback's moves included ([`media_plan.rs:578-596`](../agents/roomlerd/src/media_plan.rs#L578-L596)) |
 | the encoder's input | `cpu` to `gpu`, why `reopened`, at the move, as FR-118's late reopen writes it |
 | the arm's name | `dxgi-direct-cross` while frames land, and `dxgi-direct` on a claimed session's CPU frames ([`dxgi_direct.rs:1412-1423`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1412-L1423)), in the SYSTEM worker's capture-timing line (`backend=`, 30 s apart at the least, [`capture_pump.rs:604-613`](../agents/roomlerd/src/system_context/capture_pump.rs#L604-L613)). With `capture_stage` on, the stage writes each change as a capture rung of its own, `dxgi-direct` to `dxgi-direct-cross` or back, why `in place`, and the plan's `capture.arm` then reads it ([`stage.rs:1198-1221`](../agents/roomlerd/src/capture/stage.rs#L1198-L1221)). The rung counts against the stage's 4, apart from the route's arrows |
 | the SYSTEM worker's log | the lines below |
@@ -4029,7 +4029,7 @@ live viewer to the consent page, and the device hung its session up.
 - absent for `auto`.
 
 The mapping is `ConsentMode::asks`
-([`models.rs:1590`](../crates/remote_control/src/models.rs#L1590)), sent at
+([`models.rs:1606`](../crates/remote_control/src/models.rs#L1606)), sent at
 [`hub.rs:2261`](../crates/modules/fleet/src/hub.rs#L2261). A duplicate request
 coalesced onto a live session gets the same value (`:1981`).
 
@@ -5513,7 +5513,7 @@ with no grep of `agent_logs`.
 | a failed read | a heartbeat whose `rate_stats` failed reads `InputForm`'s default, CPU with no reason. A real CPU form always names its reason, so this one is dropped and the reading before it stands | `SessionCounters::note_video`, `agents/roomlerd/src/session_telemetry.rs:237` |
 | the early sample | a new reading sends one `rc:session.stats` at once, by the carrier's road (§11.9), so the row has it within a heartbeat and follows a form that moves in the session's first seconds | same |
 | the wire | `video: Option<SessionVideo>` on `rc:session.stats`, absent until the pump's first heartbeat; an older server ignores it | `crates/remote_control/src/signaling.rs:812` |
-| the check | the device is the only writer, so a reading with any field that is not a short lowercase name is dropped whole, and the row keeps its last | `SessionVideo::checked`, `crates/remote_control/src/models.rs:6742` |
+| the check | the device is the only writer, so a reading with any field that is not a short lowercase name is dropped whole, and the row keeps its last | `SessionVideo::checked`, `crates/remote_control/src/models.rs:6858` |
 | the row | `remote_sessions.video`, beside `stats`, so `mark_ended`'s whole-`stats` write cannot reset it | `merge_live_stats`, `crates/services/src/dao/remote_session.rs:182` |
 
 ⚠️ **The reading cannot wait for the session's last sample.** When the viewer hangs up, the server
@@ -5562,7 +5562,7 @@ The VP9 pump now sends P1d's reading too (`vp9_libvpx`, CPU, `no_gpu_cell`,
 `agents/roomlerd/src/peer.rs:4504-4515`), so a VP9 session names its cell as an FFmpeg one does.
 The server checks every count against a bound (30 days, 240 fps, 64 followers, an hour) and drops
 a reading with one out of range whole, as it drops a bad name (`SessionVideo::checked`,
-`crates/remote_control/src/models.rs:6742`). The agent saturates every count at those bounds
+`crates/remote_control/src/models.rs:6858`). The agent saturates every count at those bounds
 (`SessionCounters::video`), so a session past one, an hour's wait for its first frame, keeps its
 cell and loses only that count's precision. The struct defaults field by field, so a later agent
 that drops a field costs that reading and never the rest of the sample.
@@ -5643,7 +5643,7 @@ cumulative for the worker's session.
 | the parse | the viewer is the untrusted side: a histogram must be exactly twelve counts that fit a `u32`, and a count must sit inside the row's bounds, so no viewer can make the agent send a reading the server drops whole | `ViewerReport::parse`, `agents/roomlerd/src/media_window.rs:416` |
 | the gate | kept only with `stats` on the session's new path | `note_viewer_decodestat`, `agents/roomlerd/src/peer.rs:11276` |
 | the tally | windows summed between two heartbeats, and the counts as last reported | `SessionCounters::note_viewer_report` / `take_viewer_window`, `agents/roomlerd/src/session_telemetry.rs:281` |
-| the reading | `frames_painted` beside `frames_encoded`, and `freezes`, bounded by `checked` (30 days at 240 fps; five freezes a second) | `SessionVideo`, `crates/remote_control/src/models.rs:6714` |
+| the reading | `frames_painted` beside `frames_encoded`, and `freezes`, bounded by `checked` (30 days at 240 fps; five freezes a second) | `SessionVideo`, `crates/remote_control/src/models.rs:6830` |
 
 ⚠️ **`frames_painted` and `freezes` are the viewer's word.** They are bounded on intake, never
 checked against what the agent sent. A read that takes painted frames as a cell's proof checks
@@ -6800,12 +6800,12 @@ with an agent release. Every pairing behaves as before FR-138, or ends the sessi
 | Older or off | What a socket loss or a roll does | Proven by |
 |---|---|---|
 | The device says no `rc-resume`: a release before P2a, a release before P4-1 whose switch was never set (off was its default), or its switch turned off | The server announces no window and ends the session at the loss as `agent_disconnect`, as before. With its switch off the device also ignores a window it is told, and every exit closes every peer as `close_all_peers` did | `a_device_without_the_verb_ends_its_session_at_the_socket_loss_as_today` (`crates/tests/src/rc_resume_claim_tests.rs:626`); `with_the_switch_off_every_arm_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2526`); `the_switch_off_at_the_next_connection_closes_what_was_kept` (`:3008`); `the_resume_word_follows_the_switch_by_equality` (`:3075`) |
-| The server's window is 0, its default, or the server predates FR-138 | No window and no `resume_secs`: the device keeps nothing, the page never holds, and a socket loss of either end ends the session as before. At window 0 a claim is refused, a rejoin is dropped, and nothing reads or writes a row no hub holds | `with_the_window_at_zero_a_socket_loss_ends_as_today_and_a_dead_pods_row_stays` (`crates/tests/src/rc_resume_claim_tests.rs:880`); `with_the_window_at_zero_the_viewers_side_is_as_today` (`crates/tests/src/rc_resume_rejoin_tests.rs:841`); `at_window_zero_the_new_wire_changes_nothing` (`crates/tests/src/rc_resume_tests.rs:385`); `with_no_window_every_arm_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2542`); "without resume_secs, the page is today's" (`ui/src/__tests__/composables/useRemoteControl.hold.spec.ts:725`) |
+| The server's window is 0, its default, or the server predates FR-138 | No window and no `resume_secs`: the device keeps nothing, the page never holds, and a socket loss of either end ends the session as before. At window 0 a claim is refused, a rejoin is dropped, and nothing reads or writes a row no hub holds | `with_the_window_at_zero_a_socket_loss_ends_as_today_and_a_dead_pods_row_stays` (`crates/tests/src/rc_resume_claim_tests.rs:880`); `with_the_window_at_zero_the_viewers_side_is_as_today` (`crates/tests/src/rc_resume_rejoin_tests.rs:841`); `at_window_zero_the_new_wire_changes_nothing` (`crates/tests/src/rc_resume_tests.rs:387`); `with_no_window_every_arm_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2542`); "without resume_secs, the page is today's" (`ui/src/__tests__/composables/useRemoteControl.hold.spec.ts:725`) |
 | The device is outside the scope, or taken out of it | As window 0, for that device. Taking it out tells its live connection 0, so its next loss ends its sessions, and a session it had already kept is refused at its claim, or closes at its own deadline. With its switch on it then behaves as with its switch off (P4-0): every exit closes as before, the server's end closes the peer at once, and a supervised Mac makes no record of a delegated session. A scope the server cannot read at the hello announces no window either | `a_device_outside_the_scope_ends_its_session_as_today_and_its_claim_is_refused` (`crates/tests/src/rc_resume_claim_tests.rs:664`); `a_window_withdrawn_keeps_nothing_at_the_next_exit` (`agents/roomlerd/src/session_table.rs:2558`); `a_scope_change_reaches_a_device_on_the_other_pod` (`crates/tests/src/rc_resume_sweep_tests.rs:303`); `p4_0_with_no_window_every_arm_ends_as_with_the_switch_off` (`agents/roomlerd/src/session_table.rs:4641`); `p4_0_with_no_window_the_servers_end_closes_at_once_as_off` (`:4713`); `p4_0_with_no_window_the_delegation_host_is_the_switch_off` (`:4869`); `a_scope_that_cannot_be_read_at_the_hello_announces_no_window` (`crates/tests/src/rc_resume_claim_tests.rs:1373`) |
 | The page predates P1c | It ignores `resume_secs` and `rc:session.detached` and never rejoins. The device's claim resumes the session, which waits the window for a viewer and then ends `controller_hangup`, marked `limit: hold_expired`. The page's own socket loss holds the session the same way, and its next request, which names nothing in `replaces`, reaps the held one as the same person's | `a_resume_its_viewer_never_rejoins_ends_marked_hold_expired` (`crates/tests/src/rc_resume_ends_tests.rs:622`); `a_held_session_never_costs_its_own_viewer_the_slot` (`crates/tests/src/rc_resume_rejoin_tests.rs:407`), its second half |
 | The page predates D5 = A | It hangs up before it redials a session the server called detached, so the row reads `controller_hangup` (§11.18) | `a_controllers_end_during_the_gap_is_enforced_at_the_claim` (`crates/tests/src/rc_resume_rejoin_tests.rs:572`) |
 | A supervised Mac's GUI worker or daemon predates P2b | The delegated session takes the path it took before (§11.16.1's version table). A P2b daemon with an older worker claims nothing for it, and the server ends it at the hello | `p2b_only_a_worker_that_says_keep_delegated_gets_keepable_sessions` (`agents/roomlerd/src/delegate.rs:4230`); `p2b_the_orders_and_both_fields_keep_a_stable_wire_and_older_frames_parse` (`:6056`) |
-| The server is rolled back during a gap, to an image at or above the floor below | The session's audit listing still reads, a kind the image does not know as `unknown`. Whether a kept session resumes is that image's claim to decide; an image that never answers the claim leaves the device to close the peer at its own deadline, so the session ends at the window | `an_audit_listing_holding_the_new_kinds_and_an_unknown_one_still_reads` (`crates/tests/src/rc_resume_tests.rs:260`); `an_audit_page_holding_an_unknown_kind_still_reads` (`crates/remote_control/src/models.rs:12559`); `a_reconnect_does_not_move_the_deadline` (`agents/roomlerd/src/session_table.rs:2649`) |
+| The server is rolled back during a gap, to an image at or above the floor below | The session's audit listing still reads, a kind the image does not know as `unknown`. Whether a kept session resumes is that image's claim to decide; an image that never answers the claim leaves the device to close the peer at its own deadline, so the session ends at the window | `an_audit_listing_holding_the_new_kinds_and_an_unknown_one_still_reads` (`crates/tests/src/rc_resume_tests.rs:262`); `an_audit_page_holding_an_unknown_kind_still_reads` (`crates/remote_control/src/models.rs:12681`); `a_reconnect_does_not_move_the_deadline` (`agents/roomlerd/src/session_table.rs:2649`) |
 
 The integration tests run on every master push that touches the server or the agent (`integration-tests.yml`), the
 agent's unit tests on Linux and on Windows in `ci.yml`, and the page's in the frontend checks.
@@ -6827,13 +6827,13 @@ session not yet live, and an external one, end as before FR-138.
 
 ⚠️ **The rollback floor.** Production has written `session_detached` and `session_resumed` since P3 turned the window
 on, on 2026-11-10, so no server rollback goes to an image built before `79cf1019b` (P1a, #3607). `AuditKind` gained its
-tolerant `Unknown` there (`crates/remote_control/src/models.rs:7546-7547`), and the session's audit listing reads a
+tolerant `Unknown` there (`crates/remote_control/src/models.rs:7662-7663`), and the session's audit listing reads a
 page as one `Vec` (`AuditListResponse`, `crates/modules/remote/src/routes.rs:163-164`; `session_audit`, `:339`): on an older
 image one unknown kind fails the whole page, FR-137 S-B5's class. The row sets no floor. `RemoteSession` denies no
-unknown field (`crates/remote_control/src/models.rs:6770-6771`), so an older image ignores `attach_seq`, `detached_at`,
+unknown field (`crates/remote_control/src/models.rs:6886-6887`), so an older image ignores `attach_seq`, `detached_at`,
 `resume_by`, `stats_at` and `end_source`, and FR-138 added no `EndReason` and no phase. An `end_source` value from a
-later image, such as D5's `redial`, reads as `Unknown` from P1a on (`EndSource`, `:6856`, its `#[serde(other)]` at
-`:6873`).
+later image, such as D5's `redial`, reads as `Unknown` from P1a on (`EndSource`, `:6972`, its `#[serde(other)]` at
+`:6989`).
 
 What a rollback above the floor still costs:
 
@@ -7560,7 +7560,7 @@ sequenceDiagram
 **On the wire** the end is `admin_terminated`, a reason every reader knows, with the
 additive `limit` `access_ended` on `rc:terminate` and in the `session_ended` audit row
 (`LIMIT_ACCESS_ENDED`, `crates/modules/fleet/src/hub/access.rs:53`). `limit` is a
-string on the wire (`crates/remote_control/src/signaling.rs:2731`): a device logs it
+string on the wire (`crates/remote_control/src/signaling.rs:2736`): a device logs it
 and passes it on in `rc:ended`, and the viewer names only the limits it knows, so it
 says the reason's own words and does not retry (`friendlyEndReason`,
 `ui/src/composables/useRemoteControl.ts:971`; `isRetryableTerminateReason`, `:375`).
@@ -7592,7 +7592,7 @@ that nothing reads in production.
 `SSH_DEVICE` and on the device's SSH allow-list, and is decided again at the same
 changes and at each pod's re-check, by the network module's own pass. Its end is a
 server frame, `rc:ssh.revoke {grant_ids}` (`ServerMsg::SshRevoke`,
-`crates/remote_control/src/signaling.rs:3146`), sent only to a connection that
+`crates/remote_control/src/signaling.rs:3151`), sent only to a connection that
 advertises the verb `ssh-revoke` (`RpcCap::SshRevoke`,
 `crates/remote_control/src/models.rs:1301`); a device without it is sent nothing. The
 server matches the verb by equality: `ssh` is its prefix, and says only that the device
@@ -7606,13 +7606,13 @@ membership and roles included when a policy names them. The network module decid
 each flow its pod's gate admitted again through that gate, in the same runs as the SSH
 grants. Its end is a server frame, `rc:tunnel.tcp.end` or `rc:tunnel.udp.end
 {session_id, flow_id}` (`ServerMsg::TcpFlowEnd`, `UdpFlowEnd`,
-`crates/remote_control/src/signaling.rs:3679`, `:3688`), sent to the flow's exit, and
+`crates/remote_control/src/signaling.rs:3684`, `:3693`), sent to the flow's exit, and
 to its origin when the origin is a device, only on a connection that advertises the
 verb `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
 `crates/remote_control/src/models.rs:1309`), matched by equality; a device without it
 is sent nothing. The device ends that one flow, with `server_terminated`, and the
 session goes on. After `rc:tunnel.resumed`, an exit with the verb names the flows it
-carries in `rc:tunnel.flows` (`ClientMsg::TunnelFlows`, `signaling.rs:1983`), which the
+carries in `rc:tunnel.flows` (`ClientMsg::TunnelFlows`, `signaling.rs:1988`), which the
 server records for its next decision and admits nothing on. What ends, where, and
 within what time:
 [tunnels.md](tunnels.md#a-live-flow-ends-when-the-forward-gate-does-not-admit-it-fr-163).
@@ -8370,7 +8370,7 @@ default to `shadow`.
 
 | Side | Its switch | Default | Takes effect |
 |---|---|---|---|
-| the device | its own `control_ws_handover` key (`crates/agent-core/src/config_surface.rs:758`). A word that names no level is `off`, and `act` is the most this build does (`device_level`, `agents/roomlerd/src/handover.rs:85`; `DEVICE_CEILING`, `:80`). The server can never write it, and remote configuration has no field for it (`agents/roomlerd/src/remote_config.rs:229`) | `shadow`, when unset | live, with no restart: `act` after `shadow`, and `off`, at the next network change. Anything after `off` at the next connection, since a hello said with the key at `off` does not ask the server (`Handover::began`, `agents/roomlerd/src/handover.rs:907`) |
+| the device | its own `control_ws_handover` key (`crates/agent-core/src/config_surface.rs:758`). A word that names no level is `off`, and `act` is the most this build does (`device_level`, `agents/roomlerd/src/handover.rs:85`; `DEVICE_CEILING`, `:80`). The server can never write it, and remote configuration has no field for it (`agents/roomlerd/src/remote_config.rs:231`) | `shadow`, when unset | live, with no restart: `act` after `shadow`, and `off`, at the next network change. Anything after `off` at the next connection, since a hello said with the key at `off` does not ask the server (`Handover::began`, `agents/roomlerd/src/handover.rs:907`) |
 | the server | `rc.control_ws_handover`, env `ROOMLER__RC__CONTROL_WS_HANDOVER` (`crates/config/src/settings.rs:1174`). It is told after the hello as `rc:agent.handover {level}`, only to a hello that says the `ws-handover` verb, and not at all at `off` (`announcement`, `crates/modules/fleet/src/handover.rs:48`). The device reads silence, and a word it does not know, as `off` (`Level::heard`, `crates/remote_control/src/handover.rs:56`) | `shadow` (`crates/config/src/settings.rs:1302`) | at each device's next connection |
 
 A race at `act` that hands over, on a path whose way up is gone:
@@ -10517,7 +10517,7 @@ clean, and Windows can end a worker before its service host hears of a
 restart. On released 0.4.197 two `shutdown /r` within five minutes of a
 self-update reached `crash_count=3`, and a healthy device tried to roll
 itself back. `config::previous_run`
-([`crates/agent-core/src/config.rs:2797`](../crates/agent-core/src/config.rs#L2797))
+([`crates/agent-core/src/config.rs:2802`](../crates/agent-core/src/config.rs#L2802))
 is the one table that decides, on every start:
 
 | How the last run ended | Who can say | `PreviousRun` | Counts |
@@ -10579,7 +10579,7 @@ config itself would, and the service starts that worker for such a copy
 restores a config from its last good copy (`config.toml.prev`), the live
 file missing or unreadable, it clears the copy's run marks first:
 `last_run_unhealthy` and `last_run_boot` (`clear_run_marks`,
-[`crates/agent-core/src/config.rs:6208`](../crates/agent-core/src/config.rs#L6208)).
+[`crates/agent-core/src/config.rs:6213`](../crates/agent-core/src/config.rs#L6213)).
 A save kept that copy while its run went on, so its mark says nothing of
 how the run ended. Before #4157 the copy kept the mark, and the start after
 a restore read the run before it as `Crashed` on the same boot, one step
@@ -10622,7 +10622,7 @@ Each one now marks its run clean before it ends, through
   the budget
   ([`run_end.rs:234-264`](../agents/roomlerd/src/run_end.rs#L234-L264)). The
   stop's own mark takes it the same way
-  ([`app.rs:6241-6255`](../agents/roomlerd/src/app.rs#L6241-L6255)). A mark
+  ([`app.rs:6270-6284`](../agents/roomlerd/src/app.rs#L6270-L6284)). A mark
   that cannot have it in time is not written: the next start reads the run as
   ended by its host while the lock is still held, and counts it once the lock
   is free.

@@ -1440,7 +1440,7 @@ Now the window is the TTL from **arrival**, on the device's monotonic clock:
 | side | where | what it does |
 |---|---|---|
 | the device | `record_grant` ([`ssh.rs:3682`](../agents/roomlerd/src/ssh.rs#L3682)) | holds the grant `GRANT_TTL_SECS` (60 s) from the moment it arrives, whatever the timestamp says. It logs the timestamp's reading by its own clock as `server_expiry_in_ms` on `ssh: grant recorded`, and warns when that is already past (`:3714-3723`), so a skewed clock stays visible |
-| the server | `decide` ([`agent_ssh.rs:445`](../crates/modules/network/src/routes/agent_ssh.rs#L445)) | tells the TARGET `expires_at_ms` = mint + 60 s + `DEVICE_EXPIRY_SLACK_SECS` (10 min, [`models.rs:3073`](../crates/remote_control/src/models.rs#L3073)), on `rc:ssh.grant` (`agent_ssh.rs:465`) and in the FR-105 `ssh_pending` row the service claims (`:491`). The caller's copy stays mint + 60 s |
+| the server | `decide` ([`agent_ssh.rs:445`](../crates/modules/network/src/routes/agent_ssh.rs#L445)) | tells the TARGET `expires_at_ms` = mint + 60 s + `DEVICE_EXPIRY_SLACK_SECS` (10 min, [`models.rs:3089`](../crates/remote_control/src/models.rs#L3089)), on `rc:ssh.grant` (`agent_ssh.rs:465`) and in the FR-105 `ssh_pending` row the service claims (`:491`). The caller's copy stays mint + 60 s |
 
 The slack is for agents released before #3511, which still take
 `min(expires_at_ms − now, 60 s)`. From the server release that carries it they
@@ -1458,7 +1458,7 @@ server's. These bounds hold whatever the device's clock says:
 
 1. **FR-83.** The caller is told where to dial only once the target's
    `rc:ssh.grant_ack` is back, within `GRANT_ACK_TIMEOUT_SECS` (10 s,
-   `models.rs:3085`). Later than that the answer is `grant_unconfirmed`
+   `models.rs:3101`). Later than that the answer is `grant_unconfirmed`
    (`agent_ssh.rs:599`), never an address.
 2. **FR-105.** The SYSTEM service can claim a via-service grant only before
    `claim_by`, mint + 10 s on the server's clock (`agent_ssh.rs:496`; the claim
@@ -1726,7 +1726,7 @@ sequenceDiagram
 - **The deadline.** A granted session's deadline runs from the moment it
   authenticates ([`ssh.rs:1971`](../agents/roomlerd/src/ssh.rs#L1971)).
 - **The verb.** A build with the `ssh-server` feature advertises `ssh-revoke`
-  ([`caps.rs:5046`](../agents/roomlerd/src/encode/caps.rs#L5046)), and
+  ([`caps.rs:5051`](../agents/roomlerd/src/encode/caps.rs#L5051)), and
   `ROOMLERD_ACCESS_ENDS=0` withdraws it (`access_ends`,
   [`signaling.rs:8947`](../agents/roomlerd/src/signaling.rs#L8947);
   `apply_revoke_word`, [`:8994`](../agents/roomlerd/src/signaling.rs#L8994)).
@@ -1741,7 +1741,7 @@ sequenceDiagram
   While the switch is off, a frame that still arrives ends nothing. The server
   reads the verb from the live connection, at registration and at each caps
   announcement ([`socket.rs:446`](../crates/modules/fleet/src/socket.rs#L446),
-  [`:1056`](../crates/modules/fleet/src/socket.rs#L1056)), and matches it by
+  [`:1058`](../crates/modules/fleet/src/socket.rs#L1058)), and matches it by
   equality: `ssh` is its prefix, as it is of `ssh-consent` and `ssh-grant-ack`.
 
 **Within what time.** The pod that took a change runs its pass 750 ms after it
@@ -2497,7 +2497,7 @@ stay, each for a reason that outlives it:
 |---|---|---|---|
 | `ssh_ticket` on `ClientMsg::SshRequest`, parse-only, sent by no build | a 0.4.199 agent still sends it, and `ClientMsg` ignores a field it does not know: dropped from the wire, a ticketed request would parse as the device owner's own | `crates/remote_control/src/signaling.rs:899` | no agent at 0.4.199 or older is left (FR-137 D8) |
 | a request that carries one is refused `TicketRefused` and audited, never served as the owner's | the same | bound to a refused caller at `crates/modules/network/src/agent_arms.rs:193`, refused at `crates/modules/network/src/routes/agent_ssh.rs:348`, and recorded by `dispatch` like any refusal | with the field |
-| `SshDenyReason::{TicketRefused, SessionNotAllowed, TargetTooOld}` (`ticket_refused`, `session_not_allowed`, `target_too_old`) | `ssh_audit` keeps its rows for 90 days and the enum is strict, with no `#[serde(other)]`: one unknown word fails a whole listing. No build writes the last two now | `crates/remote_control/src/models.rs:5825-5835` | 90 days after P1's roll of 2026-11-04, so 2027-02-02 at the earliest (FR-137 D7); `ticket_refused` goes with the field |
+| `SshDenyReason::{TicketRefused, SessionNotAllowed, TargetTooOld}` (`ticket_refused`, `session_not_allowed`, `target_too_old`) | `ssh_audit` keeps its rows for 90 days and the enum is strict, with no `#[serde(other)]`: one unknown word fails a whole listing. No build writes the last two now | `crates/remote_control/src/models.rs:5941-5951` | 90 days after P1's roll of 2026-11-04, so 2027-02-02 at the earliest (FR-137 D7); `ticket_refused` goes with the field |
 
 A 0.4.199 SYSTEM service also still claims its grants with `one_command=true`.
 `claim_service_grant` reads no query, so the word is ignored
@@ -2507,7 +2507,7 @@ A 0.4.199 SYSTEM service also still claims its grants with `one_command=true`.
 `a_ticketed_ssh_request_is_refused_and_audited`
 (`crates/tests/src/parked_wire_tests.rs:43`), `ssh_audit_rows_written_before_p2_list`
 (`:118`) and `ssh_audit_rows_written_before_p2_still_load`
-(`crates/remote_control/src/models.rs:10010`) lock it. The other surfaces FR-90
+(`crates/remote_control/src/models.rs:10132`) lock it. The other surfaces FR-90
 left reserved are listed in
 [retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137).
 

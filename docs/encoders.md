@@ -722,14 +722,14 @@ The two counts are kept apart, a key change sets both back to 0, and so does a d
 verdict. Without them a host whose duplication never opens, or whose EDR kills the child,
 would start a child at every consented session, the pattern such products escalate on.
 
-**When it runs** (D19 = C, `trigger::run`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:133`).
+**When it runs** (D19 = C, `trigger::run`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:134`).
 In the SYSTEM worker, at a consented session's start
 (`agents/roomlerd/src/peer.rs:1726`, right after the session's
 `rc:media-plan` starts), and only:
 
 - when the session's `cross_adapter` or `copy_readback` is on, from the device's
   `rc_media_canary`, and a pushed `rc_media_legacy` names neither
-  (`wanted`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:50`);
+  (`wanted`, `agents/roomlerd/src/encode/gpu_cross/trigger.rs:51`);
 - on a thread of its own, which the session never waits for;
 - on `Default`. Once a second it reads the console's lock as every part of the agent reads it
   (`lock_state::console_lock`, FR-164: the session the device shows, its own state through WTS first,
@@ -743,7 +743,7 @@ In the SYSTEM worker, at a consented session's start
   `waiting:desktop:<why>`, once, and again only when the reason changes. If the session ends
   while it waits, nothing happens;
 - there, it reads the key up to ten times, a second apart (`KEY_TRIES`,
-  `agents/roomlerd/src/encode/gpu_cross/trigger.rs:81`), and shows
+  `agents/roomlerd/src/encode/gpu_cross/trigger.rs:82`), and shows
   `waiting:pair:<why>` while a read fails. That comes before the claim, so a session whose
   adapters do not read holds no other back. The read that finds them is logged with its try
   (`gpu-cross: the key read`). After the tenth failure the session shows
@@ -926,7 +926,7 @@ and keeps nothing.
 
 | Flag | Default | What |
 |---|---|---|
-| `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2186-2188`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
+| `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2192-2194`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
 | `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:652`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1532`), so a service whose environment carries one plants nothing |
 
 **S13 on Intel.** FR-135 §8.2's S13 asks whether two devices cost at most 1 ms p50 a frame on an
@@ -1144,7 +1144,7 @@ something holds its pipe is a unit test with a real process on each OS.
   session on that host would run the same vendor's code in-process. With `h264` chosen it
   takes OpenH264 instead. With `av1` chosen it gets no video until #3279 lands: `av1_mf` is
   denied, an FFmpeg AV1 cell that opened still puts `av1` in `codecs`,
-  [`pick_best_codec`](../agents/roomlerd/src/encode/caps.rs#L5252) puts it first, and
+  [`pick_best_codec`](../agents/roomlerd/src/encode/caps.rs#L5257) puts it first, and
   `MfEncoder::new_av1` refuses. A report that came before the stuck child stops offering those
   cells, so the hello does not promise what a session is refused. Only a kill that landed
   within its bound keeps Media Foundation: a later kill on a thrashing host reads as "would
@@ -1288,7 +1288,7 @@ nothing has produced a stuck child in the field.
   child. It is a level, so a child that came back first costs nothing. When the cells go, the answer
   in force stops offering them, as for a fault. A session starting beside a live one, or within that
   minute, can still open them.
-- **An offer reads its picks again** ([`picks_at_the_offer`](../agents/roomlerd/src/encode/caps.rs#L5273)). A session picks its codec and transport
+- **An offer reads its picks again** ([`picks_at_the_offer`](../agents/roomlerd/src/encode/caps.rs#L5278)). A session picks its codec and transport
   at its request, before consent, and a person can take longer than that minute (`prompt_then_email`
   waits minutes). So its offer reads both against the answer in force (`answer_now`, which never
   waits for a probe, #3439): what has gone is picked again by the

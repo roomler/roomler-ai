@@ -131,7 +131,7 @@ What each caller does with the delivery:
 |---|---|---|---|
 | `Resolved` | The answer came from the waiter's target, and its caller has the outcome. | nothing more | `delivered_here: true` |
 | `Unknown` | No caller on this pod waits on the request: it gave up, or it waits on another pod. | a DEBUG line | `delivered_here: false`; the shared row holds the outcome |
-| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2203`](../crates/modules/fleet/src/socket.rs#L2203)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
+| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2208`](../crates/modules/fleet/src/socket.rs#L2208)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
 
 **The prompt names the asking org** (#2815). `rc:rpc.exec` carries the org's
 display name, `tenant_name`, as `rc:request` does for a session. `authorize`
@@ -268,7 +268,7 @@ An end (`end_call`, [`access.rs:356`](../crates/modules/fleet/src/access.rs#L356
    connection on the pod that holds the call, as the caller's own cancel route
    sends it. A device that is away at that moment, or connected to another pod,
    runs the command to its own limit (at most 5 min, `exec_limits::MAX_TIMEOUT_MS`,
-   [`models.rs:1940`](../crates/remote_control/src/models.rs#L1940)), and its
+   [`models.rs:1956`](../crates/remote_control/src/models.rs#L1956)), and its
    late result is dropped. The waiter is parked just before the call is sent
    (`exec_on_agent`, [`hub.rs:3444-3453`](../crates/modules/fleet/src/hub.rs#L3444);
    `start_exec`, [`hub.rs:3494-3501`](../crates/modules/fleet/src/hub.rs#L3494)),
@@ -783,7 +783,7 @@ Exit status mirrors the remote command's, so `roomler exec` composes in a
 script: a refusal or failure is non-zero here too, never a silent 0.
 
 The target is a device name or a hex agent id, resolved by the server within
-the caller's org (`crates/modules/fleet/src/socket.rs:1539` `resolve_exec_target`:
+the caller's org (`crates/modules/fleet/src/socket.rs:1544` `resolve_exec_target`:
 hex id → exact name → case-insensitive name). A dashboard **display name** is
 turned into the hex id by the CLI before the request leaves — only when no
 device name matches it, and refused when two devices share it

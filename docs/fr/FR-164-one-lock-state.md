@@ -239,11 +239,11 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 
 ### The kill switch: `lock_from_session` (D4)
 
-- **The key:** `lock_from_session`, a tribool on `AgentConfig` (`crates/agent-core/src/config.rs:1706`). Unset
+- **The key:** `lock_from_session`, a tribool on `AgentConfig` (`crates/agent-core/src/config.rs:1711`). Unset
   or `true` reads the session's own state first; `false` gives each caller the reading it had before. On the config
   surface: remote desktop, advanced, live (`crates/agent-core/src/config_surface.rs:1918`).
 - **Set at the device, as `lock_on_end` is, never pushed.** It is not on the server's pushable list, and a test pins
-  that (`crates/remote_control/src/models.rs:10938`). It is not on the person socket's list. On the daemon's own
+  that (`crates/remote_control/src/models.rs:11061`). It is not on the person socket's list. On the daemon's own
   endpoint only the console person may set it, as for `lock_on_end` (`crates/localapi/src/lib.rs:3756`).
 - **`ROOMLERD_LOCK_FROM_SESSION` wins when set** (`0`, `false`, `no` or `off` switch it off). One pure function resolves
   the switch: the variable, then the key, then on (`from_session_setting`, `lock_state.rs:473`). The variable

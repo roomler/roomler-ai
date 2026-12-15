@@ -326,7 +326,7 @@ key, recording nothing (`pushed_tribool`,
 `crates/modules/fleet/src/remote_config.rs:271`). A tribool has no entries a
 device could skip, so an unreadable word would reach every device as a no-op
 reported as applied. Both ends read the word with one function
-(`parse_pushed_tribool`, `crates/remote_control/src/models.rs:3466`), and a test
+(`parse_pushed_tribool`, `crates/remote_control/src/models.rs:3532`), and a test
 holds it to what `roomler config set` reads. A word that reaches a device anyway,
 from some other server, leaves its key as it is, logged, and never fails the
 keys beside it (`agents/roomlerd/src/remote_config.rs:693`).
@@ -368,7 +368,7 @@ cell through (FR-132 P2,
 pushable** (FR-132 decision 1). Turning a cell on stays the device's decision,
 or a release's. `zero_copy` is a PREFIX of `zero_copy_deny`, so the test that
 guards it compares whole keys (`the_device_owned_refusals_are_not_pushable`,
-`crates/remote_control/src/models.rs:10859`); a prefix match would refuse the
+`crates/remote_control/src/models.rs:10981`); a prefix match would refuse the
 kill switch along with the switch. `qsv_rate_mode`, FR-148 P2's switch that opens a QSV encoder off constant bitrate ([encoders.md](encoders.md#qsv-off-constant-bitrate-fr-148-p2)), is not pushable for the same reason: `DesiredConfig` has no such field, and it is not one of `DeviceSwitch`'s keys yet, so a push naming it is dropped unread with the body's other unknown keys and answers 200 having changed nothing. `rc_carrier_rank`, FR-148 P4's switch that ranks a session's mesh candidates below every TURN relay ([remote-control.md](remote-control.md#the-carrier-rank-fr-148-p4)), is not pushable the same way, and neither is `path_model`, FR-148 P1's switch that lets the path memory open a relayed session ([rate-control.md](rate-control.md#the-switch-d28)), nor `inflight_budget`, FR-148 D46's switch that computes the in-flight budget on the data-channel pumps and, under `on`, lets it hold a relayed session's frames in place of the relay byte gate and the VP9-444 watermark ([rate-control.md](rate-control.md#the-budgets-switch)), nor `video_deadline`, FR-148 P4b-3's switch for the deadline-limited video channel ([rate-control.md](rate-control.md#the-deadline-channel-fr-148-p4b-3--a-frame-that-cannot-arrive-in-time-is-not-sent)), nor `path_probe`, FR-148 P0's switch for the open-time train ([rate-control.md](rate-control.md#the-switch-and-its-entry-points)), whose `session` (FR-148 P3-3) also probes the path after the first frame on both data-channel pumps ([rate-control.md](rate-control.md#probes-in-a-session-p3-3)); an agent before P3-3 reads `session` as `off`.
 
 ⚠️ **A push reaches a connected device within seconds, and takes effect at the
@@ -392,7 +392,7 @@ sessions back to code the device already ran, or clears the list back to the
 built-in defaults, and never further, because nothing pushed can turn a path's new
 code on ahead of its default. The server checks the value's shape and refuses a
 spelling no device could read with a 400 (`check_media_path_list`,
-`crates/remote_control/src/models.rs:3490`, called at
+`crates/remote_control/src/models.rs:3556`, called at
 `crates/modules/fleet/src/remote_config.rs:359`), so `media-plan` or `Media_Plan`
 never reads as applied while doing nothing. It does not check the names, which
 belong to the device's build: it stores the value as given
@@ -402,7 +402,7 @@ nothing, and still sits in its file for the release that knows it.
 
 It is **live**, unlike the four before it. Its one read site is each session's
 open (`RemoteConfigServices::media_paths_with`,
-`agents/roomlerd/src/remote_config.rs:341`), so a push applies from the device's
+`agents/roomlerd/src/remote_config.rs:360`), so a push applies from the device's
 next session with no restart, and the device reports it under `live`, never
 `needs_restart` (`agents/roomlerd/src/remote_config.rs:756`). A session never
 changes path mid-flight.
@@ -423,7 +423,7 @@ opt-in's bargain (§2), and it is why the owner's lasting remedy is the opt-in.
 which a push to the root's row never reaches. So the daemon sends its entries
 along with each session (`SessionParams::media_legacy`,
 `agents/roomlerd/src/delegate.rs:774`, from `media_legacy_for_delegate`,
-`agents/roomlerd/src/remote_config.rs:373`). The worker adds them to its own
+`agents/roomlerd/src/remote_config.rs:468`). The worker adds them to its own
 before it decides the session's paths. Adding legacy entries can only send a path
 back, so this never turns code on, and a daemon older than the field sends
 nothing.
@@ -591,15 +591,15 @@ and one that cannot be written refuses the session's entries as `unguarded`.
 session through the loss of the control socket, is not pushable.** It
 stays the device's decision, as `ws_flat_redial`, `ws_path_wake` and
 `tunnel_peers_survive_reattach` do: `DesiredConfig` has no such field
-(`crates/remote_control/src/models.rs:3275`), and the daemon reads the key when it
+(`crates/remote_control/src/models.rs:3291`), and the daemon reads the key when it
 starts (`crates/agent-core/src/config_surface.rs:742`). A body that names it is
 refused, as one naming `rc_media_canary` was before FR-167 D23: a 403 whose message names this key,
 audited as `device_owned_switch`, by whole name, so a key that only starts like it
 is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:122`;
 `a_push_naming_the_resume_switch_is_refused_by_its_whole_name`,
-`crates/tests/src/rc_resume_tests.rs:519`). Until FR-138's AC6 it was dropped
+`crates/tests/src/rc_resume_tests.rs:521`). Until FR-138's AC6 it was dropped
 unread with the body's other unknown keys (`rest`,
-`crates/modules/fleet/src/remote_config.rs:63`), and the push answered 200 as if it
+`crates/modules/fleet/src/remote_config.rs:72`), and the push answered 200 as if it
 had taken. It is on by default since FR-138 P4-1, and changes nothing until the server announces a window.
 Turn it off on the device (`roomler config set rc_sessions_survive_reattach off`, then
 `roomler restart`); `roomler config clear` returns it to the default, on.
@@ -618,7 +618,7 @@ whole name, so neither a key that only starts like it nor R3's
 `crates/modules/fleet/src/remote_config.rs:133`;
 `a_device_switch_is_refused_by_its_whole_name`, `:859`;
 `a_push_naming_the_tunnel_resume_switch_is_refused_by_its_whole_name`,
-`crates/tests/src/rc_resume_tests.rs:594`). It is off by default, and on it changes
+`crates/tests/src/rc_resume_tests.rs:585`). It is off by default, and on it changes
 nothing until the server announces a window. Turn it on or off on the device
 (`roomler config set tunnel_sessions_survive_reattach on`, then `roomler restart`);
 `roomler config clear` returns it to the default, off. The fleet is staged
@@ -665,11 +665,11 @@ flowchart LR
 **It meets the rule the five keys above meet.** Each of their reasons in the code
 states it for its own key. A key needs `MANAGE_AGENTS` alone when it is not a gate
 and grants nothing, so a push only ever *removes* what a device would otherwise
-open (`encoder_cells_deny`, `crates/remote_control/src/models.rs:3286-3291`), or
+open (`encoder_cells_deny`, `crates/remote_control/src/models.rs:3302-3307`), or
 sends the device back to code it already ran, or clears the key back to the
-built-in default, "and never further" (`rc_media_legacy`, `:3329-3334`). Turning
+built-in default, "and never further" (`rc_media_legacy`, `:3345-3350`). Turning
 new code on ahead of its default stays the device's decision, or a release's
-(`zero_copy`, `:3322-3326`; the device switches,
+(`zero_copy`, `:3338-3342`; the device switches,
 `crates/modules/fleet/src/remote_config.rs:118-120`). `ice_host_ipv6` meets each
 part:
 
@@ -697,7 +697,7 @@ part:
   turns it back on at the next restart, and nothing at the device says so.
   The allowlist keeps `ssh_exec_streaming` out on exactly that ground: it is the
   owner's kill switch for a data path
-  (`crates/remote_control/src/models.rs:3239-3246`). This key is not one. It
+  (`crates/remote_control/src/models.rs:3255-3262`). This key is not one. It
   chooses which of the device's addresses a session's ICE offers, and the
   session's data flows either way, over its IPv4, server-reflexive and relay
   candidates. The operator kept both directions behind the device's opt-in,
@@ -728,7 +728,7 @@ part:
   through it.
 
 **What an admin sees.** The dialog offers the colour description's four states
-(`ui/src/components/admin/RemoteConfigDialog.vue:253`), and its caption
+(`ui/src/components/admin/RemoteConfigDialog.vue:303`), and its caption
 says what `off` leaves, that a push cannot take the device offline, and that
 `on` pins the value while the built-in default follows each release (above).
 It says that `on`, or the default, also undoes an `off` set on the device, and

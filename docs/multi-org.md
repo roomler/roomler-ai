@@ -181,7 +181,7 @@ it could not keep one.
 ⚠️ **An ephemeral primary is never swapped out** (#4370). While the primary
 enrollment is ephemeral, `set-primary` refuses, whatever label it is given:
 `promote_org_to_primary` checks it before anything else
-(`crates/agent-core/src/config.rs:2448-2461`), and the file stays as it was,
+(`crates/agent-core/src/config.rs:2453-2466`), and the file stays as it was,
 since `org_cmd` saves only after its arm succeeds
 (`agents/roomlerd/src/app.rs:3755-3762`). The swap would put the ephemeral row
 beside another org, which #4352 rules out. An `[[orgs]]` entry has no
@@ -357,9 +357,9 @@ either case: its signalling loop reconnects on its own ladder, and a retry at th
 refusal would race it.
 
 - **The wire.** `rc:overlay.join_refused { reason, detail }`
-  ([`signaling.rs:3591-3597`](../crates/remote_control/src/signaling.rs#L3591-L3597)) goes only to a
+  ([`signaling.rs:3596-3602`](../crates/remote_control/src/signaling.rs#L3596-L3602)) goes only to a
   node whose join set `supports_join_refusal`
-  ([`signaling.rs:1722`](../crates/remote_control/src/signaling.rs#L1722)). An older node keeps the
+  ([`signaling.rs:1727`](../crates/remote_control/src/signaling.rs#L1727)). An older node keeps the
   old silence, and the server's ERROR line, `alert = "overlay_join_refused"`
   ([`overlay.rs:302-319`](../crates/modules/network/src/overlay.rs#L302-L319)), is then the only
   trace. The frame is a new top-level variant, which an old agent drops as an unknown
@@ -999,7 +999,7 @@ too ([fleet-rpc.md](fleet-rpc.md)). An SSH prompt shows no org line yet:
   netstack`. FR-49 had made netstack the default for `enroll --overlay`, which
   made this the common case, and #2493 measured it on 0.4.143: no listener on
   the port, no peers, no log line. Now `for_org` turns a netstack secondary on
-  when it has its own port and key (`crates/agent-core/src/config.rs:2241-2243`),
+  when it has its own port and key (`crates/agent-core/src/config.rs:2246-2248`),
   and `derived_netstack` sends it to its stack rather than to the per-org TUN
   that the device-wide `overlay_multi_org` would pick
   (`agents/roomlerd/src/overlay.rs:328`). A port that is unset is **picked**:

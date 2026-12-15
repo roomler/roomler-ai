@@ -186,10 +186,10 @@ sequenceDiagram
 
 | Piece | Where |
 |---|---|
-| The word, per connection | `AgentCaps::update_mode` (`crates/remote_control/src/models.rs:471`); `UpdateRefusal` and `update_refusal()` (`:736`, `:1481`) |
+| The word, per connection | `AgentCaps::update_mode` (`crates/remote_control/src/models.rs:471`); `UpdateRefusal` and `update_refusal()` (`:736`, `:1497`) |
 | Computed from the two facts the `UpdateNow` arm checks (`agents/roomlerd/src/signaling.rs:6968`) | `updater::update_mode` (`agents/roomlerd/src/updater.rs:3388`): `primary_org` on a secondary enrollment, `off` when no trigger is installed (`:3359`), else `self` |
 | Stamped at **every** announcement | `stub_caps` (`agents/roomlerd/src/signaling.rs:9315`, `:9331`) |
-| Refused up front | `device_refusal` (`crates/modules/fleet/src/agent.rs:2406`): a 409 on one device (`:2533`), a `refused` row with its `refused_code` in a bulk (`:2671`) |
+| Refused up front | `device_refusal` (`crates/modules/fleet/src/agent.rs:2446`): a 409 on one device (`:2573`), a `refused` row with its `refused_code` in a bulk (`:2711`) |
 | Shown before the click | `ui/src/utils/updateRefusal.ts`; `AgentsSection.vue` disables "Update now" with the reason and lists those devices in the Update-all dialog |
 
 > [!WARNING]
@@ -226,7 +226,7 @@ flowchart LR
 
 | Piece | Where |
 |---|---|
-| The two words, additive on `AgentCaps` | `last_install`, `crash_health` (`crates/remote_control/src/models.rs:483`, `:493`); `LastInstallWord` (`:2219`), `CrashHealth` (`:2289`), spellings locked by `the_health_word_spellings_are_locked` |
+| The two words, additive on `AgentCaps` | `last_install`, `crash_health` (`crates/remote_control/src/models.rs:483`, `:493`); `LastInstallWord` (`:2235`), `CrashHealth` (`:2305`), spellings locked by `the_health_word_spellings_are_locked` |
 | Read off the signalling loop, every 30 s and at once after a promotion or a settle | `health_words::start` (`agents/roomlerd/src/health_words.rs:95`), called by `run_cmd` (`agents/roomlerd/src/app.rs:5555`); the ladder read whole from the config (`config::read_crash_ladder`, `crates/agent-core/src/config.rs:2939`), the sentinels from every attention path (`notify::read_all_attention`, `crates/agent-core/src/notify.rs:265`) |
 | Stamped at every announcement, re-announced when a word changes | `stub_caps` (`agents/roomlerd/src/signaling.rs:9387`, `:9388`); the beat compares `Announced` whole (`:9346`) |
 | Stored with the caps and served as stored | `update_hello`, `update_capabilities` (`crates/services/src/dao/agent.rs:683`, `:662`); `caps_as_served` (`crates/modules/fleet/src/agent.rs:3125`) takes out `gui_worker` alone |
