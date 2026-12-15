@@ -584,6 +584,10 @@ pub mod busy;
 /// pinned both ways against the values its registry entry declares.
 #[cfg(test)]
 mod config_enum_pins;
+/// FR-167 — a test that skips says so on CI's run summary (outside the
+/// FR-135 ratchet's media path).
+#[cfg(test)]
+pub(crate) mod ci_skip;
 pub mod daemon_error;
 /// FR-133 P2c — the viewer's sentences, the CLI and LocalAPI output, `--help`.
 #[cfg(test)]
