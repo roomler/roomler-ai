@@ -290,6 +290,32 @@ impl GpuFrame {
         (self.0.width, self.0.height)
     }
 
+    /// FR-167 R5 — `texture` on `device` as a frame of no pool: a keyed-mutex
+    /// slot that device B holds (`capture::gpu_shared::HeldOnB`). The slot
+    /// keeps the texture, so dropping the frame gives it back to nobody, and
+    /// a readback ([`Self::cpu`]) makes a staging texture of its own.
+    #[cfg(all(
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    ))]
+    #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+    pub(crate) fn unpooled(
+        texture: ID3D11Texture2D,
+        device: ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        GpuFrame(Arc::new(Inner {
+            texture,
+            device,
+            width,
+            height,
+            cpu: OnceLock::new(),
+            pool: None,
+        }))
+    }
+
     /// The pixels in CPU memory: BGRA, tightly packed (`width × 4` bytes a
     /// row), read back on the first call and kept.
     ///
@@ -873,6 +899,27 @@ mod tests {
         assert_eq!(landed_mark_with(&up, &device).as_deref(), Some("ab12"));
         assert_eq!(landed_mark(&device).as_deref(), Some("ab12"));
         assert_eq!(landed_mark(&warp()), None, "another device carries none");
+    }
+
+    /// FR-167 R5 — a frame of no pool reads back what its texture holds, and
+    /// dropping it gives the texture to no pool: the slot it came from keeps it.
+    #[cfg(all(
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    ))]
+    #[test]
+    fn an_unpooled_frame_reads_back_its_texture_and_returns_it_to_no_pool() {
+        let device = warp();
+        let pool = TexturePool::new(&device).unwrap();
+        let texture = pool.take(13, 5).unwrap();
+        let expected = pattern(13, 5);
+        fill(&device, &texture, 13, &expected);
+        let frame = GpuFrame::unpooled(texture, device.clone(), 13, 5);
+        assert_eq!(frame.dims(), (13, 5));
+        assert_eq!(frame.cpu(), expected.as_slice());
+        drop(frame);
+        assert_eq!(pool.free_count(), 0, "the texture went back to no pool");
     }
 
     /// FR-135 R17 PR 3 — a cell's vendor, by its backend.

@@ -94,6 +94,17 @@ pub mod pointer;
 ))]
 pub mod gpu_frame;
 
+/// FR-167 R5 — two D3D11 devices on one adapter, and the keyed-mutex slots a
+/// frame crosses between them: the capture writes on one, the encoder reads on
+/// the other. Gated as the SYSTEM-context DXGI arm it serves.
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) mod gpu_shared;
+
 /// FR-135 R17 — the CPU buffers the SYSTEM-context arm's COPY-queue readback
 /// fills, which come back when their frame is dropped.
 #[cfg(all(

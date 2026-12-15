@@ -51,6 +51,21 @@ pub use cross::smoke as gpu_cross_smoke;
 ))]
 pub(crate) use cross::{Knobs as GpuCrossKnobs, run as run_gpu_cross};
 
+/// FR-167 R5 — the `gpu-shared` phase: the child that proves a cell's GPU input
+/// on device B of the two-device hand-off, run once per process when a session
+/// first asks for it, and the proof the gate reads at every open there.
+mod shared;
+pub use shared::smoke as gpu_shared_smoke;
+// Read only by the gate at a GPU-input open on device B (`gpu_input::plan`).
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture",
+    feature = "ffmpeg-encoder"
+))]
+pub(crate) use shared::admits as gpu_shared_admits;
+
 /// #3548 — what the probe has answered, and who hears of it: the first answer, a
 /// later try's, the interim one, the generation and its news. The daemon has one,
 /// [`PROCESS`], and every free function here reads it. A test that asks whether
@@ -497,6 +512,9 @@ mod child {
         /// FR-135 R17 — one duplicated frame through the D3D12 copies
         /// (`super::cross`), and nothing else.
         GpuCross,
+        /// FR-167 R5 — only the two-device form of the cells its input names
+        /// (`super::shared`), and nothing else.
+        GpuShared,
     }
 
     pub(super) fn phase_from_env() -> Phase {
@@ -506,6 +524,7 @@ mod child {
             Ok("gpu") => Phase::OnlyGpu,
             Ok("software") => Phase::Software,
             Ok(crate::encode::gpu_cross::PHASE) => Phase::GpuCross,
+            Ok(super::shared::PHASE) => Phase::GpuShared,
             _ => Phase::Full,
         }
     }
@@ -519,7 +538,7 @@ mod child {
     }
 
     fn names_from_env(var: &str) -> Vec<String> {
-        std::env::var(var)
+        input(var)
             .map(|v| {
                 v.split(',')
                     .map(str::trim)
@@ -528,6 +547,13 @@ mod child {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// What a probe child's parent handed it in `var` ([`child_command`]'s
+    /// `extra`): the `444` and `gpu` phases' cell lists, and the `gpu-cross`
+    /// and `gpu-shared` children's inputs, each read here.
+    pub(super) fn input(var: &str) -> Option<String> {
+        std::env::var(var).ok()
     }
 
     /// What one child run came back with. `stdout` is everything it printed
@@ -1484,6 +1510,7 @@ mod child {
     /// FR-135 R17 — the `gpu-cross` child's inputs (`gpu_cross::INPUT_ENV`) are
     /// removed unless `extra` names them, so a service whose environment
     /// carries them plants nothing: a fault comes from the diagnostic alone.
+    /// FR-167 R5 — the `gpu-shared` child's (`shared::INPUT_ENV`) too.
     pub(super) fn child_command(
         exe: std::path::PathBuf,
         list: &[LearnedDeny],
@@ -1499,8 +1526,10 @@ mod child {
             // #3267 — process-local too, and the deny the next run depends on.
             .envs(cells::list_for_child(list));
         // FR-135 R17 — a `gpu-cross` child's inputs come from `extra` alone,
-        // never from this process's own environment.
+        // never from this process's own environment. FR-167 R5 — and a
+        // `gpu-shared` child's.
         cmd.env_remove(crate::encode::gpu_cross::INPUT_ENV);
+        cmd.env_remove(super::shared::INPUT_ENV);
         cmd.envs(extra.iter().map(|(k, v)| (*k, v.as_str())))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -2157,6 +2186,9 @@ pub fn print_probe_result() {
         // FR-135 R17 — its lines are its own (`gpu_cross::Line`), printed as
         // it goes, so a death names the step it was in.
         child::Phase::GpuCross => cross::child_main(),
+        // FR-167 R5 — its steps and its answer are its own (`shared`), said as
+        // it goes, so a death names the step it was in.
+        child::Phase::GpuShared => shared::child_main(),
         child::Phase::OnlyGpu => {
             let names = child::names_gpu_from_env();
             let proven = probe_gpu(&names);
@@ -2360,13 +2392,7 @@ fn probe_gpu_frame(
 ) -> anyhow::Result<crate::capture::Frame> {
     use crate::capture::{Damage, Frame, FrameData, PixelFormat};
     let (w, h) = (PROBE_WIDTH, PROBE_HEIGHT);
-    let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let v = ((x + y + index as u32 * 16) & 0xff) as u8;
-            bgra.extend_from_slice(&[v, v.wrapping_mul(3), 255 - v, 0xff]);
-        }
-    }
+    let bgra = probe_gradient(w, h, index);
     let texture = pool.take(w, h)?;
     // SAFETY: `bgra` holds `h` rows of `w × 4` bytes, the texture's dims.
     unsafe {
@@ -2386,6 +2412,27 @@ fn probe_gpu_frame(
         damage: Damage::Unknown,
         source: None,
     })
+}
+
+/// The pixels of a probe's GPU frame: BGRA, tightly packed, a gradient that
+/// moves with `index`, so the next frame is not a copy of the last. The `gpu`
+/// phase's frames and the `gpu-shared` phase's (FR-167 R5).
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture",
+    feature = "ffmpeg-encoder"
+))]
+fn probe_gradient(width: u32, height: u32, index: u64) -> Vec<u8> {
+    let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let v = ((x + y + index as u32 * 16) & 0xff) as u8;
+            bgra.extend_from_slice(&[v, v.wrapping_mul(3), 255 - v, 0xff]);
+        }
+    }
+    bgra
 }
 
 /// FR-118 P5 — VideoToolbox's GPU form, proven in the `gpu` child: each cell
@@ -7604,6 +7651,11 @@ mod tests {
         assert_eq!(child::phase_from_env(), child::Phase::Software);
         unsafe { std::env::set_var(child::PHASE_ENV, "444") };
         assert_eq!(child::phase_from_env(), child::Phase::Only444);
+        unsafe { std::env::set_var(child::PHASE_ENV, "gpu-cross") };
+        assert_eq!(child::phase_from_env(), child::Phase::GpuCross);
+        // FR-167 R5.
+        unsafe { std::env::set_var(child::PHASE_ENV, "gpu-shared") };
+        assert_eq!(child::phase_from_env(), child::Phase::GpuShared);
         unsafe { std::env::set_var(child::NAMES_444_ENV, " hevc_nvenc, vp9_qsv ,") };
         assert_eq!(child::names_444_from_env(), vec!["hevc_nvenc", "vp9_qsv"]);
         unsafe {

@@ -168,17 +168,17 @@ the order the probe opens them. A host's probe adds an overlay of proof, and `de
 (`cell_table.rs:982`) writes from the two the six fields a probe answers: `hw_encoders`,
 `codecs`, `transports`, `vp9_chroma`, `hevc_chroma` and `video_cells`.
 
-**It drives nothing.** `compute_caps_with` (`agents/roomlerd/src/encode/caps.rs:4017`)
+**It drives nothing.** `compute_caps_with` (`agents/roomlerd/src/encode/caps.rs:4064`)
 makes every open it made before and records what it found in `ProbeFindings`
-(`cell_table.rs:624`). `assemble` (`caps.rs:4608`) writes the real hello from that, with
+(`cell_table.rs:624`). `assemble` (`caps.rs:4655`) writes the real hello from that, with
 the pushes the probe used to make inline, in the same order and on the same conditions.
-The table derives beside it, and `shadow` (`caps.rs:4428`, `cell_table.rs:1286`) compares
+The table derives beside it, and `shadow` (`caps.rs:4475`, `cell_table.rs:1286`) compares
 the two once per process and touches nothing. **The evidence is the gate**, which proves the
 two byte-identical on every host class below. The shadow's warning is not evidence: on a real
 probe it runs in the caps-probe child, whose stdout the daemon reads only for its report line
-(`caps.rs:1789`) and whose own log is not a service log, so the warning reaches no uploaded
+(`caps.rs:1818`) and whose own log is not a service log, so the warning reaches no uploaded
 log. On a cached probe the daemon's only shadow is its driver-free `compute_caps(false,
-false)` (`caps.rs:3295`), which agrees by construction. No `cell table:` line in
+false)` (`caps.rs:3342`), which agrees by construction. No `cell table:` line in
 `agent_logs` therefore says nothing about a host. That is FR-70 M3a's pattern without its
 count. Readers move onto the rows in
 R10 ([FR-135 §6.5](fr/FR-135-one-rc-media-pipeline.md#65-encoder-and-codec-choice-one-source-of-truth)).
@@ -603,7 +603,7 @@ tell a copy, #4921), each compared byte for byte with D3D11's `CopyResource` and
 | `cross_adapter:<cell>`, one per NVENC cell | the frame crosses a cross-adapter heap to a landing texture on the NVIDIA adapter unchanged, and that cell takes landed frames as its GPU input and encodes two |
 
 The cells are those whose GPU-input form the `gpu` phase proved
-(`proven_nvenc`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:475`), because the
+(`proven_nvenc`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:512`), because the
 route hands an encoder GPU frames. That phase proves a cell only where `zero_copy` admits it,
 and FR-132's default list ships empty, so on a host with the switch unset the child carries
 the frame to no cell and proves `copy_readback` alone. The state then reads `proven` with no
@@ -760,7 +760,7 @@ In the SYSTEM worker, at a consented session's start
 The child is the probe's own: the same signed binary as `caps-probe`, under the SYSTEM
 worker's token, in the console session, with a first probe's bounds (60 s, then 10 s to die)
 and the job tie, through the same spawn and wait as every phase
-(`child_command`, `agents/roomlerd/src/encode/caps.rs:1487`). The cells it is handed go
+(`child_command`, `agents/roomlerd/src/encode/caps.rs:1514`). The cells it is handed go
 through the learned deny list first, and the spawn hands the child that list, as every process
 that opens encoders must read it (`cells_to_prove`,
 `agents/roomlerd/src/encode/gpu_cross.rs:340`). What the session
@@ -781,22 +781,159 @@ would write.
 **`zero_copy` when the diagnostic runs by hand.** Set `ROOMLERD_ZERO_COPY=1` in the
 diagnostic's own environment to prove a `cross_adapter` form, even on a device whose config
 turns `zero_copy` on. The diagnostic loads no config (its dispatch,
-`agents/roomlerd/src/app.rs:2158-2168`), unlike `encoder-smoke`, `capture-smoke` and
+`agents/roomlerd/src/app.rs:2175-2185`), unlike `encoder-smoke`, `capture-smoke` and
 `input-smoke`, which publish the device's config-backed knobs first (`publish_config_for_smoke`,
-`agents/roomlerd/src/app.rs:7561`). A child gets the config's switches only from the fallbacks
+`agents/roomlerd/src/app.rs:7581`). A child gets the config's switches only from the fallbacks
 its parent registered (`config_fallbacks_for_child`, `crates/tunnel-core/src/env.rs:70-77`), so
 this child gets none and reads only the environment it inherits from the diagnostic. Without the
 variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
-`agents/roomlerd/src/capture/mod.rs:200-207`; `DEFAULT_CELLS` is empty, `:158`), so every
+`agents/roomlerd/src/capture/mod.rs:211-218`; `DEFAULT_CELLS` is empty, `:169`), so every
 `cross_adapter` form is refused as `default_off`, while `copy_readback` still proves.
 
 The service's own runs are not affected. Its SYSTEM worker starts as `run`
 (`agents/roomlerd/src/win_service/mod.rs:664-670`), which registers its config's fallbacks at
-start (`agents/roomlerd/src/app.rs:4336-4344`), and the session-start trigger spawns its child
+start (`agents/roomlerd/src/app.rs:4356-4364`), and the session-start trigger spawns its child
 through the same `child_command`, which hands them on as `ROOMLERD_*` variables, an operator's
-variable still winning (`agents/roomlerd/src/encode/caps.rs:1498`). Read on neo16 on 0.4.244:
+variable still winning (`agents/roomlerd/src/encode/caps.rs:1525`). Read on neo16 on 0.4.244:
 without the variable the diagnostic refused all three `cross_adapter` forms as `default_off` and
 proved `copy_readback`; with it, every form proved, as the service's own run had (#4812).
+
+### The `gpu-shared` phase: a cell's GPU input on a second device (FR-167 R5)
+
+A QSV cell's GPU input is a frame pool derived from the capture's own D3D11 device
+(`QsvGpuInput::open`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:334`). A capture rebuild
+(a lock edge, a desktop switch, `ACCESS_LOST`) makes a new device, and the encoder reopens on it
+(`follow_capture_device`, `agents/roomlerd/src/encode/ffmpeg/encoder.rs:2920`), which blocks for
+0.6-0.9 s on Iris Xe. R5 gives the encoder a device of its own
+([FR-135 §6.3](fr/FR-135-one-rc-media-pipeline.md#63-zero-copy-on-each-os-and-backend),
+[FR-167 §3.1](fr/FR-167-rc-media-pipeline-finished.md#31-the-phases-fr-135-did-not-build)). The capture writes on its device A, the encoder reads on a device B made by A's adapter
+LUID, and each frame crosses between them in a keyed-mutex texture shared by NT handle
+(`SharedSlots`, `agents/roomlerd/src/capture/gpu_shared.rs:239`). A rebuild of A on the same
+adapter leaves B, and the encoder, where they are.
+
+A form no child has opened never opens in the daemon. So R5's PR 1 builds a child phase of its
+own, `gpu-shared`, the process's one proof it leaves, and the gate an encoder meets on a device B.
+It builds nothing a session sends. No session asks for the proof yet, no device B is made, and
+`zero_copy_shared` is not built (`media_paths.rs`), so a canary entry naming it is refused as a
+typo is. The trigger at a session's open, the two devices in the DXGI arm and their counters are
+PR 2's. Until then, `roomlerd gpu-shared-smoke` (below) runs the child by hand.
+
+**When it runs**, R5's own design under FR-167's D23, taken on 2026-12-15. Not at the daemon's start
+and not in the probe: D23 keeps a media path's one read site at a session's open, so a push may
+turn the path on, and a fault comes after the device has connected and can take its next push.
+So the first session whose paths say `zero_copy_shared` asks (`ensure`,
+`agents/roomlerd/src/encode/caps/shared.rs:195`), with the cells whose GPU-input form the `gpu`
+phase proved. Then:
+
+- **once per process.** The first ask with a cell starts the child; every later ask reads the
+  proof as it stands and starts nothing (`ensure_with`, `agents/roomlerd/src/encode/caps/shared.rs:200`). The proof lives in the process
+  (`PROOF`, `agents/roomlerd/src/encode/caps/shared.rs:165`): no file, no key, no cache. A verdict file that outlives the process is left
+  for later;
+- **on a thread of its own** (`gpu-shared-proof`), never the runtime's blocking pool, whose
+  shutdown waits on its tasks. The session that asked never waits on it, and stays on one device;
+  the sessions after the answer take device B for the cells it proved;
+- **as every probe child runs**: the same signed binary in child mode (`caps-probe` with
+  `ROOMLERD_CAPS_PHASE=gpu-shared`), a first probe's bounds (60 s, then 10 s to die), the job
+  tie, and the same spawn and wait (`run`, `agents/roomlerd/src/encode/caps/shared.rs:245`; `child_command`,
+  `agents/roomlerd/src/encode/caps.rs:1514`). Not while a probe child is stuck in a driver
+  (`stuck_children`), and it takes nothing from Media Foundation at a hang, since no first probe
+  waits on it (`try_for`, `agents/roomlerd/src/encode/caps/shared.rs:279`);
+- **final for the process.** A crash, a kill or a timeout fails the proof; it is logged once,
+  plainly (`settle`, `agents/roomlerd/src/encode/caps/shared.rs:228`), and never retried, nor the child started again, until the next
+  start.
+
+```mermaid
+sequenceDiagram
+    participant S as first session with zero_copy_shared (PR 2)
+    participant P as the process's proof
+    participant T as gpu-shared-proof thread
+    participant C as gpu-shared child
+    participant E as a later encoder on device B
+    S->>P: ensure(the cells the gpu phase proved)
+    P-->>S: running: the session stays on one device, never waits
+    P->>T: the first ask with a cell, once per process
+    T->>C: caps-probe, ROOMLERD_CAPS_PHASE=gpu-shared
+    C->>C: devices, slots, open:cell, handoff:cell, teardown
+    C-->>T: ROOMLER_CAPS_GPU_SHARED: proven, refused, setup, then exit 0
+    T->>P: answered, or failed: logged once
+    E->>P: gpu_input::plan on a marked device: admits(cell)?
+    P-->>E: a proven cell opens on B, any other takes CPU frames (unproven)
+```
+
+**The child's steps** (`prove`, `agents/roomlerd/src/encode/caps/shared.rs:423`). Each is
+announced as `ROOMLER_CAPS_PROGRESS:gpu-shared:<step>` before it runs, and ended with
+`ROOMLER_CAPS_PROGRESS:-`, so a death names it.
+
+| Step | What | A failure |
+|---|---|---|
+| (before) | FFmpeg loads in the child | `setup: FFmpeg is not available in this process`; no cell tried |
+| `devices` | device A on the adapter that owns the primary output, the device the `gpu` phase proves QSV's GPU input on (`primary_output_device`, `agents/roomlerd/src/system_context/dxgi_direct.rs:1653`); device B on A's adapter, found by its LUID (`EnumAdapterByLuid`) and made as the DXGI arm makes its own (`device_on_luid`, `agents/roomlerd/src/capture/gpu_shared.rs:172`) | `setup: devices: …`; no cell tried |
+| `slots` | three 480×270 BGRA textures made on A with `SHARED_KEYEDMUTEX \| SHARED_NTHANDLE`, each opened on B through its NT handle now, never at a first frame, as S13 found; both devices' multithread protection on; B marked (`SharedSlots::new`, `agents/roomlerd/src/capture/gpu_shared.rs:252`) | `setup: slots: …`; no cell tried |
+| `open:<cell>` | the cell opened on B with B as its GPU-input device (`gpu_hint::opening_on`), and it must take GPU frames | that cell refused: `open: it opened on CPU frames (<reason>)`, or the open's error |
+| `handoff:<cell>` | four frames, each written on A into the next slot and taken on B: A acquires with the slot's key and releases with 1, B acquires with 1, encodes the slot as a frame of no pool (`GpuFrame::unpooled`, `agents/roomlerd/src/capture/gpu_frame.rs:303`) and releases with 0. The fourth frame writes the first slot again, with key 0. The frames must encode to bytes (`hand_over`, `agents/roomlerd/src/encode/caps/shared.rs:539`) | that cell refused: `handoff: A's AcquireSync(<key>) on slot <n>: …`, `handoff: B's AcquireSync(1) on slot <n>: timeout` (or `abandoned`, `hr=0x…`), `handoff: 4 frames across the hand-off encoded to nothing` |
+| `teardown` | the slots and both devices dropped, as a session's end will drop them | every cell: a death here comes before the answer is printed (below) |
+
+Each acquire waits at most 500 ms (`PROBE_SYNC_MS`), far longer than a hand-off takes and short
+enough that a slot nobody releases costs the cell, not the child's whole bound. `AcquireSync`'s
+answer is read raw (`acquire_sync`, `classify`,
+`agents/roomlerd/src/capture/gpu_shared.rs:141-156`): `WAIT_TIMEOUT` (0x102) and `WAIT_ABANDONED`
+(0x80) are codes ≥ 0, which the windows crate's `Result` maps to `Ok`, and only `S_OK` holds the
+mutex. An abandoned slot is retired, since its contents and its mutex are undefined.
+
+**An answer counts only from a child that ended clean** (`proof_of`,
+`agents/roomlerd/src/encode/caps/shared.rs:290`). In the probe's phases a report the child
+printed stands however it ended afterwards. Here the answer is printed after the teardown, and
+a death after it (a driver's unload at exit) fails the proof too: the daemon tears the same down
+at every session's end.
+
+| The child | The proof | Logged once |
+|---|---|---|
+| ended clean, with its answer | `proven: <cells>`, then each other cell with the step it stopped at and why, and `setup: …` when no cell was tried | `info` when a cell is proven ("later sessions take device B for these cells"), else the `warn` below |
+| died of a fault (`is_fault`'s list, the planted fault's `0xC0000409` included) | `failed: fault (<status>) at gpu-shared:<step>` | `warn`: "sessions keep one device until the next start, and the daemon is unaffected (rc_media_legacy=zero_copy_shared turns the path off)" |
+| died any other way (an EDR's terminate, an OOM kill) | `failed: killed (<status>) at …` | `warn` |
+| ran out of time, or ended with its output cut off | `failed: out of time at …`, with `, and it would not die` when the kill failed | `warn` |
+| ended clean with no answer | `failed: it ended with no answer` | `warn` |
+| never started: a probe child stuck in a driver, no path to its own binary, a failed spawn, no thread | `failed: not started: …` | `warn` |
+
+**The gate** (`shared_gate`, `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:201`).
+`gpu_input::plan` reads every gate at an encoder's open
+(`agents/roomlerd/src/encode/ffmpeg/gpu_input.rs:132`). After the probe's proof and R17's landed
+mark, a device that carries R5's mark (`shared_mark`,
+`agents/roomlerd/src/capture/gpu_shared.rs:96`) also needs the cell's `gpu-shared` proof from
+this process. Without it the cell takes CPU frames, `input_reason=unproven`, and the warn line's
+`detail` says why:
+
+| `detail` | The proof | Means |
+|---|---|---|
+| none: GPU input on B | answered, the cell proven | the child opened the cell on B, and frames A wrote encoded there |
+| `gpu_shared:not_asked` | not asked | no session in this process asked |
+| `gpu_shared:running` | running | the child is running |
+| `gpu_shared:not_proven` | answered without the cell | the child ended clean: the cell was refused at a step, or the devices or the slots were not made |
+| `gpu_shared:failed` | failed | the child faulted, was killed, ran out of time, ended with no answer, or never started |
+
+The gate is the floor, not the road: PR 2 is to make a device B only for a cell the proof
+admits, and the gate holds at every open all the same. A device with no mark reads nothing here, and a
+process that never marked one makes no call it did not make before (`SHARED_ANY`,
+`agents/roomlerd/src/capture/gpu_shared.rs:76`). The mark is private data under a GUID of our
+own, set when the slots are made (`mark_shared`, `agents/roomlerd/src/capture/gpu_shared.rs:86`). The probe child is exempt, as it is from
+the `gpu` phase's proof and R17's landing: proving the form is its job (`in_probe_child`).
+
+**The planted fault and the diagnostic.** `roomlerd gpu-shared-smoke` runs the parent's real
+path by hand (`smoke`, `agents/roomlerd/src/encode/caps/shared.rs:618`): the same spawn, bounds,
+job tie and reading of its end as a session's ask, outside the process's proof. It prints how the
+child ended, its lines, and the proof it leaves (`proof: proven: h264_qsv; hevc_qsv: open: …`),
+and keeps nothing.
+
+| Flag | Default | What |
+|---|---|---|
+| `--cells` | `h264_qsv,hevc_qsv,av1_qsv` | the cells to prove, or `none`: then the child makes the devices and the slots, tries no cell, and tears down. A cell takes GPU frames only where `zero_copy` admits it. The diagnostic loads no config (`agents/roomlerd/src/app.rs:2186-2188`), so without `ROOMLERD_ZERO_COPY=1` in its environment each cell opens on CPU frames and is refused (`open: it opened on CPU frames (default_off)`), as `gpu-cross-smoke`'s cells are (above) |
+| `--fault <step>` | none | the child aborts as it announces that step: `0xC0000409`, a fault by `is_fault`'s list. One of `devices`, `slots`, `open:<cell>`, `handoff:<cell>` and `teardown`, with a cell of the run; any other name is refused before the spawn, because it would never fire (`fault_names_a_step`, `agents/roomlerd/src/encode/caps/shared.rs:652`). The child's inputs travel as ONE variable, `ROOMLERD_CAPS_GPU_SHARED_INPUT` (JSON: the cells, the fault), and every spawn removes it unless its caller names it (`agents/roomlerd/src/encode/caps.rs:1532`), so a service whose environment carries one plants nothing |
+
+**S13 on Intel.** FR-135 §8.2's S13 asks whether two devices cost at most 1 ms p50 a frame on an
+Intel iGPU, with encode p90 within ±0.5 ms of one device. No bench answers it: Smart App Control
+on the Intel iGPU host refuses any unsigned program (FR-135 §13, 2026-12-02 and 2026-12-15). R5's
+canary does, in the signed daemon, with the bench's per-frame counters in PR 2. R5's QSV flips
+wait for it, under D2 and D16.
 
 ### The device is online while its first probe runs (#3439)
 
@@ -807,8 +944,8 @@ that missed the cache stayed offline until the load ended: the WS opened 11 ms a
 `caps probe: child reported`, 101–139 s in. Every start that misses the cache pays it, the first
 start of every new build included, which is the start an update ends with.
 
-Now the probe has a thread of its own ([`start_probing`](../agents/roomlerd/src/encode/caps.rs#L2550)),
-and the start waits [`FIRST_ANSWER_WAIT`](../agents/roomlerd/src/encode/caps.rs#L249), 10 s, for its
+Now the probe has a thread of its own ([`start_probing`](../agents/roomlerd/src/encode/caps.rs#L2597)),
+and the start waits [`FIRST_ANSWER_WAIT`](../agents/roomlerd/src/encode/caps.rs#L264), 10 s, for its
 first answer. Every healthy host the field has read probed in 0.05–6.8 s (the `probe_ms` reads in
 this file), so its hello still carries the whole answer. Past the wait, the loop connects with the
 interim answer:
@@ -852,14 +989,14 @@ crash loop in a new place. Why not refused: on a host that is only slow, the ans
 the window, and the session starts a few seconds late.
 
 ⚠️ **Nothing the signalling loop reads of the caps may wait for the probe.** It reads
-[`answer_now`](../agents/roomlerd/src/encode/caps.rs#L235), the answer in force or the
+[`answer_now`](../agents/roomlerd/src/encode/caps.rs#L250), the answer in force or the
 interim one, at the hello, the heartbeat, a request and an offer. A `detect()` there blocks a runtime
 thread on the probe's lock while it runs, and a select loop blocked inside an arm is a pump stall
 that the watchdog ends at 90 s.
 
 ⚠️ **The first answer moves the generation too**, once it is stored
-([`detect`](../agents/roomlerd/src/encode/caps.rs#L2535)), and a watch on it
-([`news`](../agents/roomlerd/src/encode/caps.rs#L222)) wakes every connection, whose heartbeat
+([`detect`](../agents/roomlerd/src/encode/caps.rs#L2582)), and a watch on it
+([`news`](../agents/roomlerd/src/encode/caps.rs#L237)) wakes every connection, whose heartbeat
 then re-announces. Before, only a later try's answer moved it, so a row that said hello with the
 interim answer would have kept it.
 
@@ -883,7 +1020,7 @@ last one cost a Radeon laptop its RTX 5090's three NVENC cells and all four
 DataChannel transports for 4 h 22 min, and the viewer looked healthy throughout.
 So `base` announces every open (`ROOMLER_CAPS_PROGRESS:<name>:<chroma>`, and
 `ROOMLER_CAPS_PROGRESS:-` once it has ended, its teardown included), and the
-parent runs it again ([`run_base`](../agents/roomlerd/src/encode/caps.rs#L954)).
+parent runs it again ([`run_base`](../agents/roomlerd/src/encode/caps.rs#L980)).
 
 ```mermaid
 sequenceDiagram
@@ -917,7 +1054,7 @@ instead of falling to the RTP track, and answers like any host with no hardware
 encoder. It is a child and not an open in the daemon because this is a host whose probes
 have been dying. Only if that child dies as well is the answer the driver-free caps.
 
-A **fault's status** ([`is_fault`](../agents/roomlerd/src/encode/caps.rs#L576)) is
+A **fault's status** ([`is_fault`](../agents/roomlerd/src/encode/caps.rs#L602)) is
 what a driver leaves when it faults, and not what someone else leaves when they end
 the process. On Windows that is a short list of exception codes a thread raises on
 itself: access violation, illegal instruction, the arithmetic traps, stack overflow,
@@ -985,7 +1122,7 @@ acts on the host. A child stuck in a kernel call does not die until that call re
 a GPU driver hung in a kernel wait is the way to get there. Its stdout stays open while it
 or anything it started holds the write end, and that can outlive a child that exited
 cleanly, which `TIMEOUT` never bounded. So
-[`wait_for_child`](../agents/roomlerd/src/encode/caps.rs#L1944) waits for neither past the
+[`wait_for_child`](../agents/roomlerd/src/encode/caps.rs#L1973) waits for neither past the
 bound above and keeps what arrived by then, and the log says at WARN when it stopped reading
 before the pipe ended (`Run::cut_off`). The child stays behind, on a thread that reaps it if
 the call ever returns, and the log says so at ERROR. At most 4 can stay behind per start
@@ -1002,12 +1139,12 @@ something holds its pipe is a unit test with a real process on each OS.
   point.
 - **A child that would not die**, in any phase, a `base` child that reported first included
   (#3280), also takes `h264_mf`, `hevc_mf` and `av1_mf` with it
-  ([`media_foundation_denies`](../agents/roomlerd/src/encode/caps.rs#L665)). `encode::open_default` runs Media
+  ([`media_foundation_denies`](../agents/roomlerd/src/encode/caps.rs#L691)). `encode::open_default` runs Media
   Foundation's cascade in the daemon whatever the caps say, on a wait with no bound, so a
   session on that host would run the same vendor's code in-process. With `h264` chosen it
   takes OpenH264 instead. With `av1` chosen it gets no video until #3279 lands: `av1_mf` is
   denied, an FFmpeg AV1 cell that opened still puts `av1` in `codecs`,
-  [`pick_best_codec`](../agents/roomlerd/src/encode/caps.rs#L5205) puts it first, and
+  [`pick_best_codec`](../agents/roomlerd/src/encode/caps.rs#L5252) puts it first, and
   `MfEncoder::new_av1` refuses. A report that came before the stuck child stops offering those
   cells, so the hello does not promise what a session is refused. Only a kill that landed
   within its bound keeps Media Foundation: a later kill on a thrashing host reads as "would
@@ -1016,7 +1153,7 @@ something holds its pipe is a unit test with a real process on each OS.
   the last minute, and the answer in force stops offering them then.
 - **A `444` or `gpu` child** costs those forms and names no cell. Only a fault's death counts
   as an answer about the host, and stays cached as it always was
-  ([`PhaseGaps::note`](../agents/roomlerd/src/encode/caps.rs#L1159)). Anything else keeps the answer out of the cache
+  ([`PhaseGaps::note`](../agents/roomlerd/src/encode/caps.rs#L1185)). Anything else keeps the answer out of the cache
   (`why_not_cached`), so the next start asks again: a hang, an answer lost to the bound, an OOM
   kill, an EDR's terminate, a child that could not start. An answer it printed stands however
   it ended afterwards, as `base`'s does. A host where the form really hangs pays that child's
@@ -1036,7 +1173,7 @@ thrashing at boot, an EDR scanning a driver DLL on its first load), and it then 
 child would have said until the next start, which on a server can be months away. So a first
 answer that ran short of time arms one thread that tries again by itself, with more time and
 no restart, never blocking the start or a live session
-([`arm_retry`](../agents/roomlerd/src/encode/caps.rs#L3783), #3280). A cache hit or a complete answer arms nothing, so a
+([`arm_retry`](../agents/roomlerd/src/encode/caps.rs#L3830), #3280). A cache hit or a complete answer arms nothing, so a
 healthy host runs none of this. The first probe's own thread arms it once the first answer
 exists (`start_probing`, #3439), once per process however many organizations it serves, and
 `roomlerd caps` never does.
@@ -1060,7 +1197,7 @@ sequenceDiagram
     W->>S: next heartbeat carries the new caps, same connection
 ```
 
-**What counts as out of time** ([`Shortfall`](../agents/roomlerd/src/encode/caps.rs#L1114)):
+**What counts as out of time** ([`Shortfall`](../agents/roomlerd/src/encode/caps.rs#L1140)):
 
 | How the probe ended | Reads as | A try? |
 |---|---|---|
@@ -1075,7 +1212,7 @@ sequenceDiagram
 | A `444` or `gpu` child hung or was cut off | out of time: short by those forms | **yes** |
 | A child that would not die | out of time: short by the Media Foundation cells, whatever else it left | **yes** |
 
-**The table** ([`LADDER`](../agents/roomlerd/src/encode/caps.rs#L3334)). Each try is a whole probe, `base` and then `444`
+**The table** ([`LADDER`](../agents/roomlerd/src/encode/caps.rs#L3381)). Each try is a whole probe, `base` and then `444`
 and `gpu`, because its answer has to stand alone. A later try has an answer in force to fall
 back on, so it runs no software child.
 
@@ -1088,7 +1225,7 @@ back on, so it runs no software child.
 | 4 | 6 h | 8 min | 80 s | 12 min |
 | 5 | 24 h | 8 min | 80 s | 12 min |
 
-**What stops it** ([`weigh`](../agents/roomlerd/src/encode/caps.rs#L3447), [`climb`](../agents/roomlerd/src/encode/caps.rs#L3485)): an answer with no
+**What stops it** ([`weigh`](../agents/roomlerd/src/encode/caps.rs#L3494), [`climb`](../agents/roomlerd/src/encode/caps.rs#L3532)): an answer with no
 shortfall, which is the normal end; a try that ends short for a reason other than time; the
 same named cell running out of time again, which is the signature of a real hang, and another
 try could hold the GPU for minutes on a host someone may be using; the end of the table; the
@@ -1102,16 +1239,16 @@ cut off, twice, which is denied as a death and not for want of time.
 
 **Never stacked, and a learned deny holds.** A child that would not die is counted until the
 call it is stuck in returns, and no try starts while one is, so the table's clock stops
-([`quiet`](../agents/roomlerd/src/encode/caps.rs#L3376)). One that never comes back means no more tries, which is right:
+([`quiet`](../agents/roomlerd/src/encode/caps.rs#L3423)). One that never comes back means no more tries, which is right:
 the driver has not recovered. A try whose own child would not die starts no more children, because
 they could only pile onto the same driver; a first probe has no answer to fall back on, so it goes
 on. Each try hands its children their own list
-([`list_for_a_try`](../agents/roomlerd/src/encode/caps.rs#L3383)): everything learned except what is there only for want of
+([`list_for_a_try`](../agents/roomlerd/src/encode/caps.rs#L3430)): everything learned except what is there only for want of
 time. A fault's deny and a double kill's stay on it. It goes to the child directly, so the
 daemon's list never relaxes while a cell is being tested, and a session keeps honouring the list
 in force. A fault a try confirms joins the daemon's list before that try's next child starts,
 whatever becomes of its answer. The answer in force stops offering that form at the same moment and
-says why, and every row hears of it within a beat ([`withdraw_refused`](../agents/roomlerd/src/encode/caps.rs#L3621)), because a session asking in
+says why, and every row hears of it within a beat ([`withdraw_refused`](../agents/roomlerd/src/encode/caps.rs#L3668)), because a session asking in
 the rest of the probe would otherwise pick a codec its open is refused, and an RTP track binds to
 its codec first. The form a cell opens first takes the cell with it, as the next answer would:
 4:2:0 for an FFmpeg cell, whose 4:4:4 is the `444` child's question, and 4:4:4 for libvpx, whose
@@ -1134,7 +1271,7 @@ nothing has produced a stuck child in the field.
   a minute of a session asking, and the clock stops for that too.
   Whatever held it back, a try then owes a minute with nothing going on (`after_a_look`), however
   long ago that session asked: it may only just have ended, and its viewer may be reloading the page.
-- **A session stops a try.** [`session_asked`](../agents/roomlerd/src/encode/caps.rs#L3359) runs when `rc:session.request`
+- **A session stops a try.** [`session_asked`](../agents/roomlerd/src/encode/caps.rs#L3406) runs when `rc:session.request`
   arrives, before the consent prompt and ahead of the delegation to a Mac's GUI worker, which is
   earlier than the registry can say: a session enters that only after its peer is built and its
   pump has started. It runs again at the session's offer, because a consent wait can outlast the
@@ -1145,13 +1282,13 @@ nothing has produced a stuck child in the field.
   rebuild its encoder under another.
 - **A stuck child does not take Media Foundation from under one.** A first probe's child that would
   not die costs those cells at once, with nothing live to touch. A try's waits until no session is
-  live and none has asked in the last minute ([`hold_media_foundation_back`](../agents/roomlerd/src/encode/caps.rs#L3663)): a live session's encoder
+  live and none has asked in the last minute ([`hold_media_foundation_back`](../agents/roomlerd/src/encode/caps.rs#L3710)): a live session's encoder
   may rebuild at the next change of size, one that just asked may have picked such a cell and be
   about to open it, and a refusal there is no video, where the open has so far been fine beside that
   child. It is a level, so a child that came back first costs nothing. When the cells go, the answer
   in force stops offering them, as for a fault. A session starting beside a live one, or within that
   minute, can still open them.
-- **An offer reads its picks again** ([`picks_at_the_offer`](../agents/roomlerd/src/encode/caps.rs#L5226)). A session picks its codec and transport
+- **An offer reads its picks again** ([`picks_at_the_offer`](../agents/roomlerd/src/encode/caps.rs#L5273)). A session picks its codec and transport
   at its request, before consent, and a person can take longer than that minute (`prompt_then_email`
   waits minutes). So its offer reads both against the answer in force (`answer_now`, which never
   waits for a probe, #3439): what has gone is picked again by the
@@ -1174,7 +1311,7 @@ try when it asks, and a try can start a minute later while it is live. That need
 probe ran out of a minute, on a probe that takes about 120 ms there. The GUI worker climbs too, on
 its own answer and for its own sessions; that answer is not on the wire.
 
-**What adopting changes** ([`adopt`](../agents/roomlerd/src/encode/caps.rs#L3738)). An answer is adopted when it keeps every
+**What adopting changes** ([`adopt`](../agents/roomlerd/src/encode/caps.rs#L3785)). An answer is adopted when it keeps every
 form in force, with hardware still hardware, and has no shortfall or has more forms. So a try
 cannot take a form from a host: what a fault costs has already left the answer in force. A try that
 loses to the answer in force is dropped. It moves the fields a cache hit takes
@@ -1660,7 +1797,7 @@ The session reports which form it opened and why, on the heartbeat as
 | `cpu_frames` | the capture delivered frames in memory: another arm, an FP16 desktop, a rotated output, a fallback. Never on a Mac: VideoToolbox's GPU form takes a frame in memory too, with one copy |
 | `no_gpu_cell` | this encoder or chroma takes no GPU frames yet |
 | `denied` | `zero_copy_deny` names it |
-| `unproven` | the probe's `gpu` child did not prove this form on this host. On a device the SYSTEM arm's route across adapters lands its frames on (FR-135 R17), also when the `gpu-cross` child did not prove this cell's `cross_adapter` under the key that device carries: the warn line's `detail` reads `cross_adapter:<why>`, and the encoder reads that device's frames back for its life ([remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)) |
+| `unproven` | the probe's `gpu` child did not prove this form on this host. On a device the SYSTEM arm's route across adapters lands its frames on (FR-135 R17), also when the `gpu-cross` child did not prove this cell's `cross_adapter` under the key that device carries: the warn line's `detail` reads `cross_adapter:<why>`, and the encoder reads that device's frames back for its life ([remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)). On a device B of FR-167 R5's two-device hand-off, also when this process's `gpu-shared` child did not prove this cell: `detail` reads `gpu_shared:<why>` (`not_asked`, `running`, `not_proven`, `failed`; [the `gpu-shared` phase](#the-gpu-shared-phase-a-cells-gpu-input-on-a-second-device-fr-167-r5)) |
 | `adapter_mismatch` | the capture's device is on an adapter this backend cannot encode from: no QSV behind it, or not NVIDIA's for NVENC |
 | `open_failed` | the GPU form failed to open, and the CPU form took over |
 
@@ -1855,7 +1992,7 @@ colour-manages by primaries and transfer (FR-130 §2.5).
 | openh264, recording | its own VUI and the MP4 `colr` box, unchanged since FR-85 | SMPTE 170M at limited range |
 
 A vendor runtime that refuses the description opens the encoder without it rather than failing the open.
-While the switch is on, the hello says `color-described` (`agents/roomlerd/src/encode/caps.rs:4001`).
+While the switch is on, the hello says `color-described` (`agents/roomlerd/src/encode/caps.rs:4048`).
 
 **Which lever reaches which path:**
 
@@ -2047,7 +2184,7 @@ encoder runs at the maxrate it opened with, and after that at the rung, never at
 | `chain_withheld` | the frames the chain rule withheld from the owner's send queue since the pump started, cumulative as `frames_dropped_backpressure` is: after a shed, every delta until a key frame ([rate-control.md](rate-control.md#the-chain-rule-fr-148-p4b-6-step-6f--after-a-shed-no-frame-until-a-key-frame)). A shed is counted there, never here |
 | `reconfig_forces_idr` | whether the pump rations a move as an IDR: `false` on patched NVENC, `true` for QSV-CBR and every rebuild. `ROOMLERD_ENCODER_NVENC_ASSUME_IDR=1` flips NVENC back |
 
-**The read for any host** — the FR-62 A0 sweep (`app.rs:7106`):
+**The read for any host** — the FR-62 A0 sweep (`app.rs:7126`):
 
 ```
 roomlerd encoder-smoke --reconfigure-sweep --codec hevc --encoder hardware [--constrained] [--json]
@@ -2061,11 +2198,11 @@ bytes-per-frame `ratio` against `target ÷ fps ÷ 8`, `first3_max` and
 reads taught it:
 
 - **The rate change is charged with the keyframe on the rung's first output frame**
-  (`sweep_attribute_idrs`, `app.rs:7367`), not on frame 0. AMF answers the frame that
+  (`sweep_attribute_idrs`, `app.rs:7387`), not on frame 0. AMF answers the frame that
   fed the rebuilt encoder one call later, so the frame-0 rule filed its rebuild IDR as
   "periodic" on all 20 rungs of the Radeon 610M read and reported `total_rate_idr: 0`
   for a backend that rebuilds on every move.
-- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7396`). Every
+- **The verdict's basis is per backend** (`sweep_verdict`, `app.rs:7416`). Every
   backend must show no rate-caused IDR and an apply under 5 ms. Only QSV, which runs
   CBR (`select_rc_mode` takes the CBR branch because the session opens with
   `rc_max_rate == bit_rate`), is also gated on the ratio (±25 %) and the burst
