@@ -283,6 +283,10 @@ async fn ended(shell: tokio::task::JoinHandle<ExitWhy>) -> ExitWhy {
 ///
 /// Red: the `set_missed_tick_behavior(Delay)` line removed (tokio's default is
 /// `Burst`): the missed ticks run at once after the slow one.
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push, every M6 mutation at once): "11 ticks within 100 ms of the slow
+/// one".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_tick_is_followed_by_the_next_beat_not_a_burst_and_nothing_spins() {
     let _serial = crate::media_share::test_serial();
@@ -328,9 +332,9 @@ async fn a_slow_tick_is_followed_by_the_next_beat_not_a_burst_and_nothing_spins(
 /// batch is drained to empty without an await and the loop then goes back to
 /// its `select!`.
 ///
-/// Red: the batch's `try_recv` loop made an awaiting `recv().await` loop: the
-/// loop never leaves the batch while the stage sends, so no tick runs until
-/// the channel closes.
+/// Red: the batch's `try_recv` made an awaiting `recv().await` (inside the
+/// `EVENT_BATCH` cap): the batch waits for the stage's next events, up to the
+/// cap, so no tick runs while they come in one a millisecond.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_channel_and_a_steady_stream_never_starve_the_tick() {
     let _serial = crate::media_share::test_serial();
@@ -387,6 +391,10 @@ async fn a_full_channel_and_a_steady_stream_never_starve_the_tick() {
 /// Red: the cap removed (the batch back to `while let Ok(ev) =
 /// events.try_recv()`): one batch takes every event, so nothing is published
 /// and no tick runs until the stage's end.
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): "51200 events stepped with no publish between them (cap 2048,
+/// 1 publishes)".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_channel_kept_full_still_gets_a_publish_every_batch_and_the_tick() {
     const REFILLS: usize = 24 * EVENT_BATCH;
@@ -452,8 +460,11 @@ async fn exits_with(
 /// every cell the open tried; a plain stop writes no stop. `run` hands the
 /// reason back, and the hooks' `on_exit` hears it once.
 ///
-/// Red: `media_plan::encoder_fault(session_id, e)` removed from `run` (the
-/// first case's plan has no stop).
+/// Red: `media_plan::encoder_fault(session_id, e)` removed from `run`'s arm
+/// for the stage's own `EncoderFault` (the first case's plan has no stop).
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): "the plan says the session's media stopped" failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_stages_end_reaches_the_plan_with_its_reason() {
     let _serial = crate::media_share::test_serial();
@@ -507,6 +518,9 @@ async fn the_stages_end_reaches_the_plan_with_its_reason() {
 ///
 /// Red: `run`'s closed-channel arm handing back `ExitWhy::Stopped`, as before
 /// m1 (`run` returns `Stopped`, and the plan has no stop).
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): `run` handed back `Stopped`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stage_that_ends_without_a_word_is_an_encoder_fault_in_the_plan() {
     let _serial = crate::media_share::test_serial();
@@ -534,8 +548,12 @@ async fn a_stage_that_ends_without_a_word_is_an_encoder_fault_in_the_plan() {
 /// task ends with the panic, and the stage's stop flag is set as it unwinds,
 /// so the stage's thread leaves at its next pass.
 ///
-/// Red: `let _stop = StopOnDrop(..)` removed from `run` (the task still ends,
-/// and the stage's thread is never told to stop).
+/// Red: `run`'s `StopOnDrop` guard holding a fresh flag instead of the
+/// stage's (the task still ends, and the stage's thread is never told to
+/// stop).
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): "the stage's stop is set" failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hook_that_panics_ends_the_shell_and_stops_the_stage() {
     let _serial = crate::media_share::test_serial();
@@ -582,6 +600,10 @@ async fn a_hook_that_panics_ends_the_shell_and_stops_the_stage() {
 /// Red: `self.events_lost += count` removed from `on_fault` (the heartbeat
 /// reads 0, then 0); and `self.controller.on_built(b)` removed from the
 /// shell's `on_built` (the published plan names no encoder: `encoder_seq` 0).
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push, both mutations at once): `(0, Some("h264_m6:yuv420"), [0, 0])`
+/// against `(1, .., [3, 7])`, each fact red by its own mutation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_samples_are_counted_and_the_transitions_held_ahead_of_them_land() {
     let _serial = crate::media_share::test_serial();
@@ -675,6 +697,9 @@ async fn lost_samples_are_counted_and_the_transitions_held_ahead_of_them_land() 
 ///
 /// Red: the follower's source (`pipeline.take_keyframe_requested()`) removed
 /// from `key_frame_sources` (a joiner's ask never moves the epoch).
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): "a follower's", epoch 3 against 4.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_key_frame_source_asks_one_key_frame_and_is_consumed() {
     let _serial = crate::media_share::test_serial();
@@ -753,8 +778,11 @@ async fn each_key_frame_source_asks_one_key_frame_and_is_consumed() {
 /// waits reaches the plan the stage reads (its `idr_epoch`) at the next wake,
 /// a tick at the latest, and is consumed.
 ///
-/// Red: `st.key_frame_sources()` removed from `run`'s loop (the plan's epoch
-/// never moves).
+/// Red: `st.key_frame_sources()` read only when an event wakes the loop, not
+/// after every wake (with no event, the plan's epoch never moves).
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): the plan's epoch 0 against 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_viewers_ask_reaches_the_stages_plan_within_a_tick() {
     let _serial = crate::media_share::test_serial();
@@ -787,6 +815,9 @@ async fn a_viewers_ask_reaches_the_stages_plan_within_a_tick() {
 ///
 /// Red: `pipeline.tell_unavailable(&reason)` removed from `after_exit` (the
 /// pipeline keeps nothing).
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): no FR-80 notice kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_capture_that_stopped_tells_the_viewers_and_stops_the_plan() {
     let _serial = crate::media_share::test_serial();
@@ -823,8 +854,12 @@ async fn a_capture_that_stopped_tells_the_viewers_and_stops_the_plan() {
 /// nothing says the capture is unavailable: no `no_capture` in the plan, no
 /// FR-80 notice kept.
 ///
-/// Red: the `stopped_at_screen` branch removed from `after_exit` (it returns
-/// at once with FR-80's notice, and the session is never ended).
+/// Red: `after_exit`'s `crate::capture::stopped_at_screen(e)` made a check
+/// that never holds (`e.is::<std::io::Error>()`): it returns at once with
+/// FR-80's notice, and the session is never ended.
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): no Disconnect within 5 s (`Elapsed`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_capture_stopped_at_the_screen_ends_the_session_and_tells_no_fault() {
     let _serial = crate::media_share::test_serial();

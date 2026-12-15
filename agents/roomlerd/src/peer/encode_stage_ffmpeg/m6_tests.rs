@@ -51,6 +51,10 @@ fn at_once(code: &str, step: &str, what: &str) -> usize {
 ///
 /// Red: `governor.heartbeat(avg_encode_ms as f32, true, ..)` given `false` in
 /// `encode_stage_ffmpeg.rs` (the hardware relief would be off on the stage).
+///
+/// Seen red: CI run 49608585367, job 152771709236 (mutation vehicle #5016, its
+/// second push): "the hooks' heartbeat: no `governor.heartbeat(avg_encode_ms as
+/// f32, true, target_fps, now)`".
 #[test]
 fn the_ffmpeg_hooks_heartbeat_takes_the_old_loops_steps_in_its_order() {
     let new = code(&body(
