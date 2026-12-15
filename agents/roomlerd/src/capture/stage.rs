@@ -649,6 +649,10 @@ struct Facts {
     waits_for: Option<WaitFor>,
     readback_totals: Option<(u64, u64)>,
     frames_unchanged: u64,
+    /// FR-135 R12 (FR-167 #4996): the capture keeps no gate of its own, and
+    /// the stage's cadence is its one gate: the stage waits the last of each
+    /// tick on a high-resolution timer ([`super::hires_wait`]).
+    paced_by_stage: bool,
 }
 
 impl Facts {
@@ -662,6 +666,7 @@ impl Facts {
             waits_for: None,
             readback_totals: None,
             frames_unchanged: 0,
+            paced_by_stage: capture.paced_by_stage(),
         };
         facts.moved(capture);
         facts
@@ -1124,6 +1129,10 @@ impl Run {
         let mut told_no_frame = false;
         let mut counts = Counts::default();
         let mut line_at = Instant::now();
+        // R12 (FR-167 #4996): the timer for the last of each tick's wait, made
+        // the first time a capture paced by the stage waits for a tick, and
+        // kept until the stage ends: one timer for the stage's life.
+        let mut hires: Option<super::hires_wait::HiResWait> = None;
         loop {
             let commands = std::mem::take(&mut *lock(&self.shared.commands));
             if let Some(fps) = commands.fps {
@@ -1170,11 +1179,35 @@ impl Run {
             if let Some(tick) = self.cadence.next_tick()
                 && tick > Instant::now()
             {
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => return,
-                    _ = self.shared.commanded.notified() => continue,
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(tick)) => {}
+                if self.facts.paced_by_stage {
+                    // R12 (FR-167 #4996): the async wait as below until
+                    // `hires_wait::FINE` before the tick, then the rest on a
+                    // high-resolution timer. This loop runs on the stage's own
+                    // thread (`start`'s `rc-cap-<session>`, under
+                    // `Handle::block_on`), never on a runtime worker, so the
+                    // timer's wait blocks nothing but the stage, for at most
+                    // `FINE`.
+                    let (coarse, fine) = super::hires_wait::split(tick, Instant::now());
+                    if let Some(at) = coarse {
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return,
+                            _ = self.shared.commanded.notified() => continue,
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+                        }
+                    }
+                    if fine && !stop.is_cancelled() {
+                        hires
+                            .get_or_insert_with(|| self.hires_wait(capturer.backend()))
+                            .wait_until(tick);
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return,
+                        _ = self.shared.commanded.notified() => continue,
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(tick)) => {}
+                    }
                 }
             }
             if stop.is_cancelled() {
@@ -1327,6 +1360,22 @@ impl Run {
                 line_at = Instant::now();
             }
         }
+    }
+
+    /// R12 (FR-167 #4996): the stage's timer, and one line that says the
+    /// capture is paced by the stage's cadence alone and which timer it waits
+    /// on (`hires_wait::Kind`).
+    fn hires_wait(&self, backend: &'static str) -> super::hires_wait::HiResWait {
+        let wait = super::hires_wait::HiResWait::new();
+        tracing::info!(
+            session = self.label.as_str(),
+            backend,
+            fps = self.fps,
+            timer = wait.kind().as_str(),
+            "FR-135 R12: this session's capture is paced by the stage's cadence alone; \
+             the last of each tick's wait runs on this timer"
+        );
+        wait
     }
 
     /// Release `old`, then open, then say so once (§6.2, #3272). `None` when
@@ -1932,6 +1981,80 @@ mod tests {
         drop((capture, stage));
     }
 
+    // ── R12: the stage's cadence alone, on a high-resolution timer ─────────
+
+    /// FR-135 R12 (FR-167 #4996) — the stage reads who paces the capture from
+    /// the capture's own open, at the start and again at every reopen (both
+    /// build their facts with `Facts::of`).
+    #[test]
+    fn the_stage_reads_who_paces_the_capture_from_its_open() {
+        let seen = Arc::new(Seen::default());
+        assert!(Facts::of(&*Fake::paced("fake", &[], Ask::Frame, &seen)).paced_by_stage);
+        assert!(!Facts::of(&*Fake::new("fake", &[], Ask::Frame, &seen)).paced_by_stage);
+    }
+
+    /// FR-135 R12 — off the `high_refresh` path the stage's tick wait is
+    /// today's call, and the timer is made in one place only, on the stage's
+    /// path.
+    #[test]
+    fn off_the_high_refresh_path_the_tick_wait_is_today_s_call() {
+        let src = include_str!("stage.rs").replace("\r\n", "\n");
+        let off = [
+            "                } else {",
+            "                    tokio::select! {",
+            "                        biased;",
+            "                        _ = stop.cancelled() => return,",
+            "                        _ = self.shared.commanded.notified() => continue,",
+            "                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(tick)) => {}",
+            "                    }",
+            "                }",
+        ]
+        .join("\n");
+        assert!(src.contains(&off), "the off arm's wait moved");
+        assert!(src.contains("                if self.facts.paced_by_stage {\n"));
+        let made = concat!("HiResWait", "::new()");
+        assert_eq!(
+            src.matches(made).count(),
+            1,
+            "the timer is made in one place"
+        );
+    }
+
+    /// FR-135 R12 — a capture paced by the stage is asked on the cadence's
+    /// grid at 144: never before its tick (`k` intervals after the first ask
+    /// at the soonest), and, on a host that keeps up, close to the rate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_capture_paced_by_the_stage_is_asked_on_the_grid_at_144() {
+        let seen = Arc::new(Seen::default());
+        let first = Fake::paced("fake", &[], Ask::Blocking(ms(1)), &seen);
+        let (mut capture, stage) = start(
+            first,
+            144,
+            "test-r12",
+            opener(&seen, |s| Fake::paced("fake", &[], Ask::Blocking(ms(1)), s)),
+            ladder(&seen),
+        );
+        let _stage = stage.expect("a stage");
+        let from = Instant::now();
+        while from.elapsed() < ms(600) {
+            let _ = capture.next_frame().await;
+        }
+        let asked = lock(&seen.asked_at).clone();
+        let interval = Duration::from_secs(1) / 144;
+        // Loose: a test process holds no `timeBeginPeriod(1)`, so on a Windows
+        // runner the async half of the wait ends on a 15.6 ms tick (about 38
+        // asks in 600 ms); the daemon holds it from its start (rc.92, `win_timer.rs`).
+        assert!(asked.len() >= 20, "{} asks in 600 ms at 144", asked.len());
+        for (k, at) in asked.iter().enumerate() {
+            assert!(
+                *at - asked[0] >= interval * k as u32,
+                "ask {k} came {:?} before its tick",
+                interval * k as u32 - (*at - asked[0])
+            );
+        }
+        drop(capture);
+    }
+
     // ── The slot ────────────────────────────────────────────────────────────
 
     #[test]
@@ -2257,6 +2380,8 @@ mod tests {
         /// The arm it names as its rung, when the test moves it; else its name.
         rung: Option<Arc<Mutex<&'static str>>>,
         arm: Option<CaptureArm>,
+        /// R12: opened to be paced by the stage (`ScreenCapture::paced_by_stage`).
+        paced: bool,
     }
 
     impl Fake {
@@ -2269,7 +2394,15 @@ mod tests {
                 seen: seen.clone(),
                 rung: None,
                 arm: None,
+                paced: false,
             })
+        }
+
+        /// R12: a fake opened on the `high_refresh` path.
+        fn paced(name: &'static str, script: &[Ask], then: Ask, seen: &Arc<Seen>) -> Box<Self> {
+            let mut fake = Self::new(name, script, then, seen);
+            fake.paced = true;
+            fake
         }
 
         /// A fake whose rung the test holds.
@@ -2356,6 +2489,9 @@ mod tests {
         }
         fn set_output_cap(&mut self, target: Option<(u32, u32)>) {
             lock(&self.seen.caps).push(target);
+        }
+        fn paced_by_stage(&self) -> bool {
+            self.paced
         }
     }
 
@@ -3476,6 +3612,7 @@ mod tests {
                 paced: true,
                 copy_readback: true,
                 cross_adapter: false,
+                high_refresh: false,
                 session: Some(session)
             }
         );

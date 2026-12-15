@@ -78,7 +78,10 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
     // R17 PR 3: the class is read only for a session on GPU frames whose
     // `cross_adapter` is on ([`lands`]).
     let gpu_frames = gpu_frames_at_open();
-    let held = dc_held_back(cfg!(target_os = "macos"), gpu_frames && !lands(paths));
+    // R12 (FR-167 #4996): on the `high_refresh` path a Mac's capture waits on its
+    // stream's delivery, the event wake the hold below waits for.
+    let macos = cfg!(target_os = "macos") && !mac_wakes_on_delivery(paths);
+    let held = dc_held_back(macos, gpu_frames && !lands(paths));
     dc_capture_wait_on(paths, held)
 }
 
@@ -259,6 +262,13 @@ pub struct Open {
     /// where `gpu-cross` proved the route (`system_context::cross_adapter`).
     /// Off, its worker makes nothing of it. Every other capture ignores it.
     pub cross_adapter: bool,
+    /// FR-135 R12 (FR-167 #4996): `high_refresh` on for a paced open, so the
+    /// capture stage's cadence is this capture's one gate
+    /// ([`super::gate::Pacer::Stage`]): WGC, scrap and the SYSTEM-context GDI
+    /// arm keep no gate of their own, WGC's update interval moves with the rate
+    /// at once, and a Mac's capture waits on its stream's delivery. Every other
+    /// capture ignores it ([`super::ScreenCapture::paced_by_stage`]).
+    pub high_refresh: bool,
     /// The session whose `rc:media-plan` the capture writes its moves to.
     pub session: Option<bson::oid::ObjectId>,
 }
@@ -273,8 +283,14 @@ impl From<bool> for Open {
 }
 
 /// A DataChannel pump's open: R4a's `paced` ([`dc_capture_wait`]), and this
-/// session's `copy_readback` and `cross_adapter`. Read once per pump, as
-/// `paced` is.
+/// session's `copy_readback`, `cross_adapter` and `high_refresh`. Read once per
+/// pump, as `paced` is.
+///
+/// `high_refresh` asks for the stage's pacer only on a paced open. A session
+/// R4a holds back opens unpaced, never reaches the stage, and so keeps its
+/// backend's own gate whatever its paths say. `high_refresh` stands on
+/// `capture_stage` (`media_paths`), so a paced open with it on is one the pump
+/// puts on a stage (`stage::dc_capture_stage`).
 pub fn dc_open(
     paced: bool,
     paths: &crate::media_paths::MediaPaths,
@@ -284,6 +300,7 @@ pub fn dc_open(
         paced,
         copy_readback: paths.is_new(crate::media_paths::MediaPath::CopyReadback),
         cross_adapter: paths.is_new(crate::media_paths::MediaPath::CrossAdapter),
+        high_refresh: paced && paths.is_new(crate::media_paths::MediaPath::HighRefresh),
         session: Some(session),
     }
 }
@@ -301,10 +318,22 @@ fn dc_capture_wait_on(paths: &crate::media_paths::MediaPaths, held: Option<&'sta
     asked && held.is_none()
 }
 
+/// FR-135 R12 (FR-167 #4996) — whether a Mac's capture on this session waits
+/// on its display stream's delivery instead of polling for it: the
+/// `high_refresh` path, whose paced open gives the scrap backend the vendored
+/// scrap's `frame_within` (`scrap_backend::capture_one_blocking`). Read where
+/// the pump's `capture_wait` is decided, once per pump.
+fn mac_wakes_on_delivery(paths: &crate::media_paths::MediaPaths) -> bool {
+    paths.is_new(crate::media_paths::MediaPath::HighRefresh)
+}
+
 /// Why a session keeps its pump's sleeps whatever the switch says.
 ///
-/// - `macos`: its capture polls for a frame until R12 gives it an event wake,
-///   and nobody has read that arm on this path (FR-135 §7.5).
+/// - `macos`: its capture polls for a frame every 2 ms, and nobody has read
+///   that arm on this path (FR-135 §7.5). On the `high_refresh` path the
+///   capture waits on the stream's delivery instead (R12,
+///   [`mac_wakes_on_delivery`]), and a Mac is not held back there: the R12
+///   canary on a Mac is that arm's first read.
 /// - `gpu_frames`: its capture delivers frames on the GPU. A capture that waits
 ///   keeps its frames off the GPU, because the wait holds the device's lock and
 ///   the encoder reads a GPU frame on that device (`dxgi_direct.rs`), so
@@ -663,6 +692,7 @@ mod tests {
                     paced,
                     copy_readback: false,
                     cross_adapter: false,
+                    high_refresh: false,
                     session: None
                 }
             );
@@ -675,6 +705,7 @@ mod tests {
                 paced: true,
                 copy_readback: true,
                 cross_adapter: false,
+                high_refresh: false,
                 session: Some(session)
             }
         );
@@ -712,6 +743,53 @@ mod tests {
             let open = dc_open(true, &paths(legacy, canary), session);
             assert!(!open.cross_adapter, "{legacy:?} {canary:?}");
         }
+    }
+
+    /// FR-135 R12 (FR-167 #4996): the stage's pacer reaches a capture only
+    /// through a DataChannel pump's PACED open with `high_refresh` on. Off by
+    /// default; `rc_media_legacy` sends it back; an unpaced open (a session R4a
+    /// holds back, which never reaches the stage) keeps its backend's gate; a
+    /// `bool` (the RTP pump's, every open outside a pump) never carries it.
+    #[test]
+    fn only_a_paced_dc_open_on_the_high_refresh_path_hands_the_pace_to_the_stage() {
+        const ON: &str = "capture_wait,capture_stage,dc_sink,high_refresh";
+        for paced in [false, true] {
+            assert!(!Open::from(paced).high_refresh);
+        }
+        assert!(!Open::default().high_refresh);
+        let session = bson::oid::ObjectId::new();
+        let on = dc_open(true, &paths(None, Some(ON)), session);
+        assert!(on.high_refresh && on.paced);
+        assert!(!dc_open(false, &paths(None, Some(ON)), session).high_refresh);
+        for (legacy, canary) in [
+            (None, None),
+            (Some("high_refresh"), Some(ON)),
+            (None, Some("capture_wait,capture_stage,dc_sink")),
+            (None, Some("high_refresh")),
+        ] {
+            let open = dc_open(true, &paths(legacy, canary), session);
+            assert!(!open.high_refresh, "{legacy:?} {canary:?}");
+        }
+    }
+
+    /// FR-135 R12 (FR-167 #4996): a Mac is held back from `capture_wait`
+    /// until its capture waits on the stream's delivery, which is the
+    /// `high_refresh` path; nothing else lifts the hold.
+    #[test]
+    fn a_mac_waits_on_delivery_only_on_the_high_refresh_path() {
+        assert!(!mac_wakes_on_delivery(&paths(None, None)));
+        assert!(!mac_wakes_on_delivery(&paths(
+            None,
+            Some("capture_wait,capture_stage")
+        )));
+        assert!(mac_wakes_on_delivery(&paths(
+            None,
+            Some("capture_wait,capture_stage,dc_sink,high_refresh")
+        )));
+        assert!(!mac_wakes_on_delivery(&paths(
+            Some("high_refresh"),
+            Some("capture_wait,capture_stage,dc_sink,high_refresh")
+        )));
     }
 
     /// FR-135 R17 PR 3, T14, red first: with the class cache empty (no SYSTEM

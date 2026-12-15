@@ -251,6 +251,15 @@ impl CaptureCmd {
 /// it moves. GDI has no "nothing new", so every ask is a whole BitBlt and a
 /// whole encode, and left alone it ran 58-61 frames a second at a 30 target, one
 /// thread fully busy (`SlotFirst`'s period is the target's, to the microsecond).
+/// FR-135 R12 (FR-167 #4996) — whether the worker runs GDI's bucket: on every
+/// open but one on the `high_refresh` path, where the capture stage's cadence
+/// asks at most once a tick and is the one gate, so at a 30 target GDI blits
+/// 30 times a second, as the bucket held it to. The floor and the DXGI
+/// acquire's wait are the contract's, not a gate, and stay on every open.
+fn runs_a_gdi_bucket(open: &Open) -> bool {
+    !open.high_refresh
+}
+
 fn gdi_gate_at(gate: &mut Option<(u32, SlotFirst)>, fps: u32) -> &mut SlotFirst {
     if matches!(gate, Some((at, _)) if *at != fps) {
         *gate = None;
@@ -308,6 +317,9 @@ pub struct SystemContextCapture {
     /// FR-135 R4b — the arm the worker captures on, from its ready ack and
     /// then from each answer: [`ScreenCapture::rung`].
     rung: &'static str,
+    /// FR-135 R12 (FR-167 #4996) — opened on the `high_refresh` path: the
+    /// stage's cadence is the one gate, and the worker runs no GDI bucket.
+    paced_by_stage: bool,
 }
 
 /// What the worker acks once, when its backend is up or has failed to come
@@ -328,6 +340,7 @@ impl SystemContextCapture {
     ) -> Result<Self> {
         let open = open.into();
         let paced = open.paced;
+        let paced_by_stage = open.high_refresh;
         let (ready_tx, ready_rx) = std_mpsc::channel::<WorkerReady>();
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<CaptureCmd>();
         let readback = Arc::new(ReadbackTotals::default());
@@ -360,6 +373,7 @@ impl SystemContextCapture {
             target_fps,
             refresh_hz,
             rung,
+            paced_by_stage,
         })
     }
 
@@ -412,6 +426,12 @@ impl ScreenCapture for SystemContextCapture {
 
     fn backend(&self) -> &'static str {
         "system-context"
+    }
+
+    /// FR-135 R12 — opened on the `high_refresh` path: the stage's cadence is
+    /// this capture's one gate, and the GDI arm runs no bucket of its own.
+    fn paced_by_stage(&self) -> bool {
+        self.paced_by_stage
     }
 
     /// FR-135 R4b (§6.9) — the arm the worker answered on last: `dxgi-direct`
@@ -571,11 +591,13 @@ fn worker_main(
     // #3272 — the GDI arm's bucket; see `gdi_gate_at`. Debited on a delivered
     // frame only, so a BitBlt that failed takes no frame's slot.
     let mut gdi_gate: Option<(u32, SlotFirst)> = None;
+    let gdi_bucket = runs_a_gdi_bucket(&open);
 
     while let Ok(cmd) = cmd_rx.recv() {
         // #3272 — before the clock below starts: the GDI gate and the floor are
         // pace, and `worker_avg_capture_ms` stays the capture and its wait.
         if let Some(pace) = cmd.pace
+            && gdi_bucket
             && matches!(backend, ActiveBackend::Gdi(_))
         {
             let wait = gdi_gate_at(&mut gdi_gate, pace.target_fps).wait(Instant::now());
@@ -619,7 +641,7 @@ fn worker_main(
             match &reply {
                 // The backend AFTER the call, so a frame from a DXGI that just
                 // climbed back takes no slot from a bucket it does not use.
-                Ok(Some(_)) if matches!(backend, ActiveBackend::Gdi(_)) => {
+                Ok(Some(_)) if gdi_bucket && matches!(backend, ActiveBackend::Gdi(_)) => {
                     gdi_gate_at(&mut gdi_gate, pace.target_fps).took(Instant::now());
                 }
                 // Everything that returns an empty at once: the scrap arm, a
@@ -1516,6 +1538,23 @@ mod tests {
         assert!(!gdi_gate_at(&mut gate, 60).wait(t0).is_zero());
         assert_eq!(at(30, &mut gate), Duration::from_micros(33_333));
         assert!(gdi_gate_at(&mut gate, 30).wait(t0).is_zero());
+    }
+
+    /// FR-135 R12 — GDI's bucket runs on every open but one on the
+    /// `high_refresh` path, where the stage's cadence is the one gate: a
+    /// default open, a paced one and a staged one keep it.
+    #[test]
+    fn gdi_keeps_its_bucket_off_the_high_refresh_path_only() {
+        let paced = Open {
+            paced: true,
+            ..Open::default()
+        };
+        assert!(runs_a_gdi_bucket(&Open::default()));
+        assert!(runs_a_gdi_bucket(&paced));
+        assert!(!runs_a_gdi_bucket(&Open {
+            high_refresh: true,
+            ..paced
+        }));
     }
 
     fn hard_error() -> Result<u32, BackendBail> {

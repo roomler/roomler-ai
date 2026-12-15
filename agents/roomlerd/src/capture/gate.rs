@@ -21,8 +21,15 @@
 //! rate at the target. The period is kept in microseconds.
 //!
 //! `ROOMLERD_CAPTURE_GATE=slot_first` selects it, read once per capture
-//! open (FR-70: no per-frame reads in the pump). Anything else keeps the
-//! legacy rule, whose code path in each backend is unchanged.
+//! open (FR-70: no per-frame reads in the pump), and only by WGC, the one
+//! backend with a slot to look at first: scrap runs the bucket above 60
+//! whatever it says ([`pull_gate`]), and the SYSTEM-context GDI arm runs it on
+//! a paced open. Anything else keeps the legacy rule.
+//!
+//! **The stage's cadence** (FR-135 R12, FR-167 #4996): on the `high_refresh`
+//! path the capture stage's `FrameCadence` is the one gate ([`Pacer::Stage`]).
+//! No backend keeps a gate of its own under it, and `ROOMLERD_CAPTURE_GATE` is
+//! not read: [`Pacer::at_open`] reads it only for the old path.
 
 use std::time::{Duration, Instant};
 
@@ -74,6 +81,64 @@ impl GateMode {
 /// FR-119 P2b — above this rate a granted session runs the slot-first gate.
 pub const SLOT_FIRST_ABOVE_FPS: u32 = 60;
 
+/// FR-135 R12 (FR-167 #4996) — who paces a capture's asks: the one rule every
+/// arm's open and every rate move go through.
+///
+/// - `Own`: the backend's own gate, as it always was. The open reads
+///   `ROOMLERD_CAPTURE_GATE` here and nowhere else, and a move runs
+///   [`GateMode::at_fps`]: the old path, byte for byte.
+/// - `Stage`: the capture stage's `FrameCadence` is the gate. It asks the
+///   capture at each tick, so the backend keeps no gate of its own at any rate:
+///   it hands over the frame it holds, or waits a bounded time for one. A
+///   second gate under the cadence would throttle twice and make the cadence's
+///   rate unreadable. Only a DataChannel pump's paced open on the
+///   `high_refresh` path asks for it (`pace::Open::high_refresh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pacer {
+    Own(GateMode),
+    Stage,
+}
+
+impl Pacer {
+    /// The pacer an open runs: the stage's on the `high_refresh` path, which
+    /// reads no environment, and otherwise the backend's own gate with the
+    /// environment's mode ([`GateMode::from_env`]).
+    pub fn at_open(paced_by_stage: bool) -> Self {
+        Self::at_open_with(paced_by_stage, GateMode::from_env)
+    }
+
+    /// [`Self::at_open`] with the environment's read handed in, so a test
+    /// counts it.
+    fn at_open_with(paced_by_stage: bool, env: impl FnOnce() -> GateMode) -> Self {
+        if paced_by_stage {
+            Self::Stage
+        } else {
+            Self::Own(env())
+        }
+    }
+
+    /// The backend's gate at `fps`, `None` for none: the move and the open by
+    /// one rule. `Own` is [`GateMode::at_fps`] as it always was.
+    pub fn gate_at(self, fps: u32) -> Option<GateMode> {
+        match self {
+            Self::Own(mode) => Some(GateMode::at_fps(mode, fps)),
+            Self::Stage => None,
+        }
+    }
+
+    pub fn is_stage(self) -> bool {
+        self == Self::Stage
+    }
+
+    /// The gate's name in a backend's open and move lines.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Own(mode) => mode.as_str(),
+            Self::Stage => "stage",
+        }
+    }
+}
+
 /// The legacy gate's period: whole milliseconds, as every backend has always
 /// computed it. At 120 and 144 fps it is 8 and 6 ms, a little shorter than the
 /// frames' own 8.3 and 6.9, so, as at 30 and 60, the cadence drifts out of the
@@ -91,6 +156,18 @@ pub fn legacy_period(fps: u32) -> Duration {
 /// 8 + 1.4 ms is 106 fps at 120. `None` at 60 and below: the legacy rule stays.
 pub fn pull_gate(fps: u32) -> Option<SlotFirst> {
     (GateMode::at_fps(GateMode::Legacy, fps) == GateMode::SlotFirst).then(|| SlotFirst::new(fps))
+}
+
+/// FR-135 R12 (FR-167 #4996) — a pull backend's two gates at `fps`, its open's
+/// and its move's by one rule: the legacy period and, above 60, the bucket
+/// ([`pull_gate`]). On the stage's path (`paced_by_stage`), neither: a zero
+/// period and no bucket, because the stage's cadence asks at its ticks.
+pub fn pull_gates(paced_by_stage: bool, fps: u32) -> (Duration, Option<SlotFirst>) {
+    if paced_by_stage {
+        (Duration::ZERO, None)
+    } else {
+        (legacy_period(fps), pull_gate(fps))
+    }
 }
 
 /// FR-119 P2b-15 — how far below a whole number of the panel's refreshes the
@@ -456,6 +533,63 @@ mod tests {
             w >= gate.period() * 2 - MS && w <= gate.period() * 2 + MS,
             "{w:?}"
         );
+    }
+
+    /// FR-135 R12 — the old path's pacer is today's gate at every rate, from
+    /// either mode the environment gives, and the open reads the environment
+    /// once.
+    #[test]
+    fn the_own_pacer_is_today_s_gate_at_every_rate() {
+        for mode in [GateMode::Legacy, GateMode::SlotFirst] {
+            let mut reads = 0;
+            let pacer = Pacer::at_open_with(false, || {
+                reads += 1;
+                mode
+            });
+            assert_eq!(reads, 1, "the old path reads the environment once");
+            assert_eq!(pacer, Pacer::Own(mode));
+            assert!(!pacer.is_stage());
+            for fps in 1..=240 {
+                assert_eq!(
+                    pacer.gate_at(fps),
+                    Some(GateMode::at_fps(mode, fps)),
+                    "{fps}"
+                );
+            }
+        }
+        assert_eq!(Pacer::Own(GateMode::Legacy).as_str(), "legacy");
+        assert_eq!(Pacer::Own(GateMode::SlotFirst).as_str(), "slot_first");
+    }
+
+    /// FR-135 R12 — a pull backend off the stage's path keeps today's two
+    /// gates at every rate; on it, neither.
+    #[test]
+    fn a_pull_backend_keeps_today_s_gates_off_the_stage_s_path_and_none_on_it() {
+        for fps in 1..=240 {
+            let (period, bucket) = pull_gates(false, fps);
+            assert_eq!(period, legacy_period(fps), "{fps}");
+            assert_eq!(
+                bucket.map(|b| b.period()),
+                pull_gate(fps).map(|b| b.period()),
+                "{fps}"
+            );
+            let (period, bucket) = pull_gates(true, fps);
+            assert_eq!(period, Duration::ZERO, "{fps}");
+            assert!(bucket.is_none(), "{fps}");
+        }
+    }
+
+    /// FR-135 R12 — the stage's pacer reads no environment, and leaves the
+    /// backend no gate at any rate: the cadence is the one gate.
+    #[test]
+    fn the_stage_s_pacer_reads_no_environment_and_keeps_no_backend_gate() {
+        let pacer = Pacer::at_open_with(true, || panic!("CAPTURE_GATE read on the stage's path"));
+        assert_eq!(pacer, Pacer::Stage);
+        assert!(pacer.is_stage());
+        for fps in 1..=240 {
+            assert_eq!(pacer.gate_at(fps), None, "{fps}");
+        }
+        assert_eq!(pacer.as_str(), "stage");
     }
 
     /// FR-119 P2b-15 — at 60 and below the capture session keeps Windows'

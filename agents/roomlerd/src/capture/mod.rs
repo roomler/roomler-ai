@@ -70,6 +70,10 @@ pub mod pace;
 /// at the cadence and hands the newest frame over a one-frame slot.
 pub mod stage;
 
+/// FR-135 R12 (FR-167 #4996) — the stage's last wait before its tick, on a
+/// high-resolution timer, on the `high_refresh` path.
+pub mod hires_wait;
+
 /// FR-119 P2b-3 — the captured display's refresh rate, per OS.
 pub mod refresh;
 
@@ -717,6 +721,19 @@ pub trait ScreenCapture: Send {
     /// process), and a trial at a higher rate then fails on the frames it
     /// actually delivers: the honest verdict, and the one cached.
     fn set_target_fps(&mut self, _fps: u32) {}
+
+    /// FR-135 R12 (FR-167 #4996) — this capture was opened to be paced by the
+    /// capture stage's [`stage::FrameCadence`], the one gate (`gate::Pacer`):
+    /// it keeps no gate of its own, hands over what it holds when asked, and the
+    /// stage waits for its ticks on a high-resolution timer
+    /// ([`hires_wait`]). Set at the open from [`pace::Open::high_refresh`],
+    /// which only a DataChannel pump's paced open sets, on the `high_refresh`
+    /// path. `false`, the default, is every capture as it was, and every
+    /// backend with no gate of its own to drop (DRM, the portal, mutter) answers
+    /// it: the stage's cadence already paces their asks.
+    fn paced_by_stage(&self) -> bool {
+        false
+    }
 
     /// FR-119 P2b — this backend in a rate class (`frame_rate::ClassKey`): a
     /// rate proven on one backend is no evidence for another.
@@ -3399,7 +3416,13 @@ fn open_with(
     #[cfg(all(target_os = "windows", feature = "wgc-capture"))]
     {
         if !capture_env_prefers_scrap() {
-            match wgc_backend::WgcCapture::primary_with(_target_fps, _downscale, _pointer) {
+            // FR-135 R12 — paced by the capture stage on the `high_refresh` path.
+            match wgc_backend::WgcCapture::primary_paced(
+                _target_fps,
+                _downscale,
+                _pointer,
+                _open.high_refresh,
+            ) {
                 Ok(c) => {
                     tracing::info!(
                         width = c.width(),
@@ -3729,7 +3752,7 @@ fn open_with(
     #[cfg(all(not(target_os = "linux"), feature = "scrap-capture"))]
     let wayland_arm_failure: Option<&str> = None;
     #[cfg(feature = "scrap-capture")]
-    let reason = match scrap_open(_target_fps, _downscale) {
+    let reason = match scrap_open(_target_fps, _downscale, _open.high_refresh) {
         Ok(c) => {
             tracing::info!(
                 width = c.width(),
@@ -5328,7 +5351,11 @@ mod xwayland_probe_tests {
 /// costs no wait at all and says the same `no_display`, with what is true of
 /// this process.
 #[cfg(feature = "scrap-capture")]
-fn scrap_open(target_fps: u32, downscale: DownscalePolicy) -> Result<scrap_backend::ScrapCapture> {
+fn scrap_open(
+    target_fps: u32,
+    downscale: DownscalePolicy,
+    paced_by_stage: bool,
+) -> Result<scrap_backend::ScrapCapture> {
     // Only macOS has a process that can never capture; elsewhere every
     // process opens as before.
     #[cfg(target_os = "macos")]
@@ -5336,7 +5363,7 @@ fn scrap_open(target_fps: u32, downscale: DownscalePolicy) -> Result<scrap_backe
     #[cfg(not(target_os = "macos"))]
     let in_session = || true;
     open_in_session(in_session, || {
-        scrap_backend::ScrapCapture::primary(target_fps, downscale)
+        scrap_backend::ScrapCapture::primary_paced(target_fps, downscale, paced_by_stage)
     })
 }
 

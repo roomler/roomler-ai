@@ -273,13 +273,10 @@ pub fn set_test_gate(gate: Duration) {
     );
 }
 
-/// `ROOMLERD_BENCH` — truthy the way every other agent switch is.
+/// `ROOMLERD_BENCH` — truthy the way every other agent switch is. FR-135 R12
+/// N18: read in `bench_marker`, which the lock frame shares on every build.
 fn bench_enabled() -> bool {
-    matches!(
-        node_env("BENCH").as_deref().map(str::trim),
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-            || v.eq_ignore_ascii_case("on")
-    )
+    super::bench_marker::bench_env()
 }
 
 /// `WxH`, both even and in range, or `None` (the caller keeps the default).

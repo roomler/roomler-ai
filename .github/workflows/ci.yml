@@ -1689,6 +1689,19 @@ jobs:
         run: |
           cargo test -p roomlerd --lib --features clipboard,enigo-input -- macos_supervisor:: input::layout_mac:: apps:: macos_spawn:: thread_dump:: encode::clock:: exec::tests::a_command_keeps_only_its_standard_streams exec::mac_console_lookup_tests companion::tray_start_tests:: power:: consent_relay:: person_socket::machine_reply_tests:: one_row:: one_row_home:: helper_gate:: indicator::panel_gate:: indicator::console_watch:: indicator::exit_net:: daemon_error:: app::no_enrollment_exit_tests:: app::config_at_start:: indicator::session_panel:: delegate::tests::a_panel_question_is_read_on_the_attached_channel_only delegate::tests::the_panel_word_is_kept_by_equality localapi_state::tests::a_session_panel_click_on_the_roots_question_takes_the_apps_road consent::tests:: instance_lock:: credential_rotation:: key_order:: signaling::key_order_tests:: remote_config::tests::a_key_order_changes_an_overlay_off_orgs_entry
 
+      # FR-135 R12 (FR-167 #4996) — the vendored scrap's tests on the Mac, whose
+      # capturer waits in `FrameSlot` for its stream's delivery: the slot's
+      # wait returns within its budget with nothing put, a put wakes it, and
+      # the lock is free while it waits. The `vendored-tests` matrix runs the
+      # same suite on Linux (one entry a fork, its audit's rule 4) and
+      # windows-agent-extras on Windows. Against the workspace's pinned
+      # versions, as the matrix runs a fork.
+      - name: The vendored scrap's tests on a Mac (FR-135 R12)
+        if: matrix.part == 1
+        run: |
+          cp Cargo.lock crates/vendored/scrap/Cargo.lock
+          cargo test --manifest-path crates/vendored/scrap/Cargo.toml --lib
+
       # #3813 — the real clipboard on a Mac. A test that writes it replaces
       # what the person at the Mac had copied, so each such test runs only
       # under ROOMLERD_TEST_REAL_CLIPBOARD=1. In the step above's build:
@@ -3398,10 +3411,11 @@ jobs:
             runner: ubuntu-latest
             timeout: 15
             args: --lib
-          # No tests of its own. The entry builds the X11 arm, patched too, as
-          # a test binary, which links libxcb, and runs none, so a test added
-          # to the fork runs from its first PR. The macOS and DXGI arms
-          # compile in the macOS and Windows jobs.
+          # The X11 arm, patched too, built as a test binary, which links
+          # libxcb. Its tests are FR-135 R12's `FrameSlot` (the Mac's slot
+          # with a wake, compiled on every OS): this entry runs them on Linux,
+          # and the macOS job and windows-agent-extras run the same suite as
+          # steps of their own, since a fork has one entry here.
           - crate: scrap
             runner: ubuntu-latest
             timeout: 15
@@ -3779,6 +3793,19 @@ jobs:
           grep -q "ROOMLERD_TEST_REAL_CLIPBOARD unset: skipping write_then_read_round_trip_and_survives_clone_drop" "$RUNNER_TEMP/clip-plain.log"
           ROOMLERD_TEST_REAL_CLIPBOARD=1 cargo test -p roomlerd --lib --features "$F" -- clipboard::tests::write_then_read_round_trip_and_survives_clone_drop --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/clip-real.log"
           grep -q "real-clipboard: the round trip ran and outlived a clone's drop" "$RUNNER_TEMP/clip-real.log"
+
+      # FR-135 R12 (FR-167 #4996) — the vendored scrap's tests on Windows: the
+      # Mac's `FrameSlot` compiles on every OS so its tests run on every lane
+      # (Linux: the `vendored-tests` matrix; the Mac: its Mac-only step), and
+      # the DXGI arm's test binary links here. Against the workspace's pinned
+      # versions, as the matrix runs a fork. `!cancelled()`, so a red clipboard
+      # step hides nothing.
+      - name: The vendored scrap's tests on Windows (FR-135 R12)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          cp Cargo.lock crates/vendored/scrap/Cargo.lock
+          cargo test --manifest-path crates/vendored/scrap/Cargo.toml --lib
 
       # #4550 — tunnel-core's lib tests and the CLI's tests on Windows, under the
       # bind audit, as windows-agent-sessions runs the agent's suite
