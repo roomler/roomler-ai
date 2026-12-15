@@ -1061,6 +1061,20 @@ mod tests {
         }
     }
 
+    /// FR-167 D31 (#5014), the other way: a cell the child refused that the
+    /// panel's vendor no longer has. The claim takes device B, so the hold now
+    /// lifts with it; the hold that read only whether the proof answered every
+    /// cell it was asked kept it, which cost the session its pump's sleeps.
+    #[test]
+    fn a_refused_cell_the_panel_no_longer_has_lifts_the_hold() {
+        let on = paths(None, Some("capture_wait,zero_copy_shared"));
+        assert!(shares_with(
+            &on,
+            || answered(&["h264_qsv"], &["hevc_qsv"]),
+            panel(&["h264_qsv"])
+        ));
+    }
+
     /// FR-135 R17 PR 3: with `cross_adapter` off, the class is never read: a
     /// stand-in that would lift the hold changes nothing, and no line is
     /// written. On, it decides.

@@ -599,7 +599,8 @@ whose `zero_copy_shared` is on. `dc_open` (`capture/pace.rs`) reads the path onc
 changes behaviour. Its anchors by line are in
 [encoders.md](encoders.md#the-sessions-form-pr-2-fr-167-d29), which reads at master.
 
-- **The claim**, once, at the session's first open, held for its life (`Home::at_open` and
+- **The claim**, once a capture, at its first DXGI-direct open, held for the capture's life, so
+  a pump's reopen of its capture reads it again (`Home::at_open` and
   `claim`, `system_context/zero_copy_shared.rs`). The session takes device B only
   where the proof covers every proven GPU-input cell of the panel adapter's vendor, and at least
   one. Otherwise it keeps one device, and the claim's info line names why: `zero_copy_off`,
@@ -674,11 +675,17 @@ Intel reads worse with the copy, R5 stays on one device there, by cell.
 The pair's run sheet reads the pace's `shares=` and `why=` beside the claim's info line. They
 read one predicate (FR-167 D31, #5014): the hold reads the proof, then walks to the adapter that
 owns the primary output, the one the capture's device A is made on, and asks what the claim
-asks of that vendor's cells. So `shares=true` comes with a claimed session, and `shares=false`
-with a claim refusal or with no claim read at all (`why=not_asked` before the first session's
-ask). **`shares=true` beside a claim refusal** is now a panel that moved between the pump's open
-and the capture's first open: that session waits and keeps one device, so every frame is read
-back, and it is neither side of the pair. Before #5014 the hold read only whether the proof
+asks of that vendor's cells. The hold is read once a pump and the claim once a capture, so
+`shares=` pairs with the claim line of the pump's FIRST capture; a reopen (a capture error, a
+persisted transport flip, R4b's stage) writes a claim line of its own, which may differ
+(#5025 reads the hold again at each open). For that first capture, `shares=true` comes with a
+claimed session, and `shares=false` with a claim refusal, with no claim read at all
+(`why=not_asked` before the first session's ask, or a capture on the scrap rung), or with a
+claimed session where the proof answered between the pump's read and the capture's ask (sleeps
+only). **`shares=true` beside a claim refusal** is now a panel that moved between the pump's
+open and the capture's first DXGI-direct open, about a second at most on a healthy start and a
+re-climb's 5 s or more after a fall to GDI: that session waits and keeps one device, so every
+frame is read back, and it is neither side of the pair. Before #5014 the hold read only whether the proof
 answered every cell it was asked, and a build without it can show that pairing on an NVIDIA
 output after an Intel session, or for a cell adopted after the proof.
 

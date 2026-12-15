@@ -950,8 +950,10 @@ no home, and every new call site is behind it. WGC and scrap sessions, and the U
 unchanged.
 
 **The claim** (`Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:415`;
-`claim`, `:236`). It is read once, at the session's first open, and held for the session's life,
-as R17's is. The capture opens before the codec is known, so a session takes device B only where
+`claim`, `:236`). It is read once a capture, at its first DXGI-direct open, and held for that
+capture's life, its resets' included, as R17's is. A pump that reopens its capture (a capture
+error, a persisted transport flip, R4b's stage) starts a new capture, which reads the claim
+again; the capture hold below is read once a pump. The capture opens before the codec is known, so a session takes device B only where
 the `gpu-shared` proof covers EVERY proven GPU-input cell of the panel adapter's vendor, and at
 least one: a session whose cell is unproven on B would read every frame back. Only QSV cells are
 asked of the child, so an NVIDIA panel reads `not_proven:<an NVENC cell>` and keeps one device.
@@ -969,12 +971,12 @@ refusal keeps today's form, and its word is in the claim's info line:
 | `failed` | the child did not end clean, or never started |
 | `not_proven:<cell>` | the child's answer lacks one of the vendor's cells |
 
-**The exclusion runs both ways (#5010).** Whichever form claims a session first holds it for the
-session's life, and the other refuses it, so the two claims never hold together:
+**The exclusion runs both ways (#5010).** Whichever form claims a capture first holds it for the
+capture's life, and the other refuses it, so the two claims never hold together:
 
 | Claimed first | The other refuses, with its word | Read where |
 |---|---|---|
-| R17's route (`cross_adapter`) | this form: `cross_adapter`, at its first open, held for the session | `Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:415` |
+| R17's route (`cross_adapter`) | this form: `cross_adapter`, at its first open, held for the capture | `Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:415` |
 | this form (`zero_copy_shared`) | R17's route: `zero_copy_shared`, at that open and every later one, whatever class a later open reads, said once in its info line | `agents/roomlerd/src/system_context/cross_adapter.rs:507`, from `holds` (`zero_copy_shared.rs:113`) |
 
 R17's route reads its class again at every open, so before #5010 it could claim a session at a
@@ -1021,8 +1023,8 @@ arm reads `dxgi-direct-shared` while frames go out on B.
 
   | Reader | Where, and when | The panel's vendor, from | The proof |
   |---|---|---|---|
-  | the claim | `claim` (`agents/roomlerd/src/system_context/zero_copy_shared.rs:236`), at the capture's first open, held for the session's life | device A's own adapter (`vendor_cells`, `:176`) | asked: the first ask starts the child (`ensure`) |
-  | the capture hold | `shares` (`agents/roomlerd/src/capture/pace.rs:118`), at the pump's open, before any capture device exists | a walk to the adapter that owns the primary output, the one device A is made on (`panel_cells_now`, `zero_copy_shared.rs:210`) | read, never asked (`current`) |
+  | the claim | `claim` (`agents/roomlerd/src/system_context/zero_copy_shared.rs:236`), at the capture's first DXGI-direct open, held for the capture's life: a reopen reads it again | device A's own adapter (`vendor_cells`, `:176`) | asked: the first ask starts the child (`ensure`) |
+  | the capture hold | `shares` (`agents/roomlerd/src/capture/pace.rs:118`), at the pump's open, before any capture device exists, held for the pump's life, its reopens' included | a walk to the adapter that owns the primary output, the one device A is made on (`panel_cells_now`, `zero_copy_shared.rs:210`) | read, never asked (`current`) |
 
   The hold reads the proof first. A proof that proved no cell covers no list
   (`Proof::proves_none`, `agents/roomlerd/src/encode/caps/shared.rs:144`), so a User worker
@@ -1038,9 +1040,20 @@ arm reads `dxgi-direct-shared` while frames go out on B.
   ladder). Such a session waited in its capture and kept one device, and a capture that waits
   hands out no GPU frame of its own device, so every frame was read back on the CPU for the
   session's life. `the_capture_hold_lifts_exactly_where_the_claim_takes_device_b`
-  (`zero_copy_shared.rs`) reads the two readers row by row. What is left is a panel that moves
-  between the pump's open and the capture's first open, milliseconds apart: that session loses
-  speed, and never stalls.
+  (`zero_copy_shared.rs`) reads the two readers row by row.
+- **What is left** ([FR-167 D31](fr/FR-167-rc-media-pipeline-finished.md#d31-the-capture-hold-and-the-claim-read-one-predicate),
+  taken up by #5025): a panel that moves between the hold's read and a claim's. The session then
+  loses speed, and never stalls.
+  - **Before the first claim.** The claim is read at the capture's first DXGI-direct open: about
+    a second at most after the pump's open on a healthy start (`DXGI_INIT_MAX_ATTEMPTS`, 8 tries
+    120 ms apart), and a re-climb's 5 s or more after a start that fell to GDI
+    (`DXGI_RECLIMB_INTERVAL`). A capture on the scrap rung reads no claim at all; its frames are
+    CPU frames anyway.
+  - **At a reopen.** The hold is read once a pump, and the claim once a capture. A dock
+    mid-session followed by a reopen (a capture error, a persisted transport flip, R4b's stage)
+    reads the new panel in the claim only: on an NVIDIA-driven screen after an Intel open, the
+    pump still waits and every frame is read back on the CPU for the rest of the session. The
+    other way, `shares=false` beside a reopen that claims device B, costs sleeps only.
 
 **The counters.** One INFO line every 30 s while the session is claimed, beside the worker's
 `calls` line (`window_line`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:673`):
