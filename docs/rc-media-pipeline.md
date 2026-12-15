@@ -114,8 +114,8 @@ default. Two keys of the device's config move a session between the two, as list
   `high_refresh`. A canary entry whose requirement is on the old path is refused as
   `requires:<path>` (`media_paths.rs:403`).
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  nine paths built, and only `stats` and `media_plan` new by default. R7's `dc_sink` (§9),
-  R12's `high_refresh` (§12) and R8's `encode_stage` (§14) are three of the seven built and off.
+  ten paths built, and only `stats` and `media_plan` new by default. R7's `dc_sink` (§9), R12's
+  `high_refresh` (§12), R5's `zero_copy_shared` (§13) and R8's `encode_stage` (§14) are four of the eight built and off.
 - **The session says what the keys did**: its `rc:media-plan` lists `legacy` (named or implied)
   and `refused` (`path:why`), so a reader sees it without the device's file. Since R12's first
   PR it also lists `new`: every path the session runs on its new code, the defaults included.
