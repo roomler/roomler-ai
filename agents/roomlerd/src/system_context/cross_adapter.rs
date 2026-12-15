@@ -411,6 +411,9 @@ pub(crate) struct Home<W: Work = Live> {
     /// The route claimed this session: no GPU frame on the panel's adapter,
     /// for its life.
     claimed: bool,
+    /// FR-167 R5 PR 2 — `zero_copy_shared` held this session at an open: the
+    /// route refused it there, said once, and never claims it.
+    yielded: bool,
     /// The size of the frame crossed, until it is landed.
     crossed: Option<(u32, u32)>,
     /// The last frame was dropped with its damage.
@@ -430,6 +433,7 @@ impl<W: Work> Home<W> {
             at: None,
             why_not: None,
             claimed: false,
+            yielded: false,
             crossed: None,
             damage_lost: false,
             opened: Instant::now(),
@@ -451,20 +455,24 @@ impl<W: Work> Home<W> {
 
     /// At each backend open, each `reset`'s included: the class and the
     /// verdict for the adapter `device` is on. Whether the route claims the
-    /// session. `cpu`: the arm's CPU form, for a move's ladder entry.
+    /// session. `shared`: `zero_copy_shared` holds the session
+    /// (`zero_copy_shared::holds`). `cpu`: the arm's CPU form, for a move's
+    /// ladder entry.
     pub(crate) fn at_open(
         &mut self,
         device: &ID3D11Device,
         zero_copy: bool,
+        shared: bool,
         cpu: &'static str,
     ) -> bool {
-        self.at_open_on(luid_of(device), zero_copy, cpu, Instant::now())
+        self.at_open_on(luid_of(device), zero_copy, shared, cpu, Instant::now())
     }
 
     fn at_open_on(
         &mut self,
         panel: Result<i64, String>,
         zero_copy: bool,
+        shared: bool,
         cpu: &'static str,
         now: Instant,
     ) -> bool {
@@ -492,6 +500,20 @@ impl<W: Work> Home<W> {
             Err(why) => Some(format!("no_class:{why}")),
         };
         self.at = class.ok().flatten();
+        // FR-167 R5 PR 2 (#5010, M1) — whichever form claims a session first
+        // holds it for its life: one `zero_copy_shared` holds is never the
+        // route's, at this open or any later one, class or not. Its refusal,
+        // `cross_adapter`, is the mirror.
+        if shared && !self.claimed {
+            if !std::mem::replace(&mut self.yielded, true) {
+                tracing::info!(
+                    why = "zero_copy_shared",
+                    "DXGI-direct: cross_adapter does not claim this session (FR-167 R5): zero_copy_shared holds it"
+                );
+            }
+            self.why_not = Some("zero_copy_shared".into());
+            return false;
+        }
         self.claimed |= self.at.is_some();
         if !self.claimed {
             return false;
@@ -1362,7 +1384,7 @@ mod tests {
         let t0 = Instant::now();
         let mut home = home(None);
         set_proof(Err("no_verdict".into()));
-        assert!(home.at_open_on(Ok(1), true, "map", t0));
+        assert!(home.at_open_on(Ok(1), true, false, "map", t0));
         for s in 0..20 {
             assert_eq!(frame(&mut home, &device, &src, at(t0, s)), Out::Cpu);
         }
@@ -1394,13 +1416,48 @@ mod tests {
         let src = texture(&device);
         let t0 = Instant::now();
         let mut home = home(None);
-        assert!(!home.at_open_on(Ok(1), false, "map", t0));
+        assert!(!home.at_open_on(Ok(1), false, false, "map", t0));
         for s in 0..5 {
             assert_eq!(frame(&mut home, &device, &src, at(t0, s)), Out::Cpu);
         }
         assert_eq!(SEAM_CALLS.with(Cell::get), 0, "zero_copy off reads no seam");
         assert!(home.work.builds().is_empty());
         assert!(!home.lands());
+    }
+
+    /// FR-167 R5 PR 2 (#5010, M1) — the two claims are exclusive by
+    /// construction: the reported sequence. The first open reads no class, so
+    /// the route refuses and `zero_copy_shared` takes the session; a later open
+    /// with a class (an eGPU plugged in mid-session, a class read that erred
+    /// before) still leaves the route unclaimed, because that session is
+    /// `zero_copy_shared`'s for its life. Its frames never cross.
+    #[test]
+    fn a_session_zero_copy_shared_holds_is_never_the_route_s() {
+        let device = warp();
+        let src = texture(&device);
+        let t0 = Instant::now();
+        let mut home = home(None);
+        set_proof(Ok(digest()));
+        NVIDIA_LUID.with(|n| n.set(None));
+        assert!(!home.at_open_on(Ok(1), true, false, "map", t0), "no class");
+        // `zero_copy_shared` claimed at that open; a class from here on.
+        NVIDIA_LUID.with(|n| n.set(Some(2)));
+        for s in 1..4 {
+            assert!(
+                !home.at_open_on(Ok(1), true, true, "map", at(t0, s)),
+                "open {s}: zero_copy_shared holds the session"
+            );
+            assert_eq!(home.why_not.as_deref(), Some("zero_copy_shared"));
+            assert_eq!(frame(&mut home, &device, &src, at(t0, s)), Out::Cpu);
+        }
+        assert!(!home.claimed() && !home.lands());
+        assert!(home.work.builds().is_empty(), "nothing made");
+
+        // The mirror stands as before: a session the route took first stays
+        // the route's (`zero_copy_shared` refuses it at its own first open).
+        let mut home = self::home(None);
+        assert!(home.at_open_on(Ok(1), true, false, "map", t0));
+        assert!(home.claimed());
     }
 
     /// T4, red first: the first landed frame goes out only once the verdict is
@@ -1413,7 +1470,7 @@ mod tests {
         let t0 = Instant::now();
         let mut home = home(None);
         set_proof(Err("no_verdict".into()));
-        assert!(home.at_open_on(Ok(1), true, "map", t0));
+        assert!(home.at_open_on(Ok(1), true, false, "map", t0));
         assert_eq!(frame(&mut home, &device, &src, t0), Out::Cpu);
         // The child's lines say proven, and the file is written, but this
         // process has not counted the store yet: nothing reads it.
@@ -1473,7 +1530,7 @@ mod tests {
                 roomler_log_capture::with_default(subscriber, || {
                     let mut home = home(Some(session));
                     set_proof(Ok(digest()));
-                    assert!(home.at_open_on(Ok(1), true, "map", t0));
+                    assert!(home.at_open_on(Ok(1), true, false, "map", t0));
                     home.work.fail = Some((method, step, submitted));
                     let first = frame(&mut home, &device, &src, t0);
                     let dropped = submitted || method == "land";
@@ -1509,7 +1566,7 @@ mod tests {
                     );
                     // An access lost: the reset's open keeps what is made.
                     home.work.log.clear();
-                    assert!(home.at_open_on(Ok(1), true, "map", at(t0, 61)));
+                    assert!(home.at_open_on(Ok(1), true, false, "map", at(t0, 61)));
                     assert_eq!(
                         frame(&mut home, &device, &src, at(t0, 61)),
                         Out::Landed((8, 8))
@@ -1551,7 +1608,7 @@ mod tests {
         let t0 = Instant::now();
         let mut home = home(None);
         set_proof(Ok(digest()));
-        assert!(home.at_open_on(Ok(1), true, "map", t0));
+        assert!(home.at_open_on(Ok(1), true, false, "map", t0));
         assert_eq!(frame(&mut home, &device, &src, t0), Out::Landed((8, 8)));
         home.work.fail = Some(("cross", Step::FenceLate, true));
         assert_eq!(frame(&mut home, &device, &src, at(t0, 1)), Out::Dropped);
@@ -1611,7 +1668,7 @@ mod tests {
         let mut home = home(None);
         set_proof(Ok(digest()));
         let d = digest();
-        assert!(home.at_open_on(Ok(1), true, "map", t0));
+        assert!(home.at_open_on(Ok(1), true, false, "map", t0));
         assert_eq!(frame(&mut home, &device, &src, t0), Out::Landed((8, 8)));
         assert_eq!(
             home.work.builds(),
@@ -1622,7 +1679,7 @@ mod tests {
             ]
         );
         home.work.log.clear();
-        assert!(home.at_open_on(Ok(3), true, "map", at(t0, 1)));
+        assert!(home.at_open_on(Ok(3), true, false, "map", at(t0, 1)));
         assert_eq!(
             frame(&mut home, &device, &src, at(t0, 1)),
             Out::Landed((8, 8))
@@ -1634,7 +1691,7 @@ mod tests {
         );
         home.work.log.clear();
         NVIDIA_LUID.with(|n| n.set(Some(4)));
-        assert!(home.at_open_on(Ok(3), true, "map", at(t0, 2)));
+        assert!(home.at_open_on(Ok(3), true, false, "map", at(t0, 2)));
         assert_eq!(
             frame(&mut home, &device, &src, at(t0, 2)),
             Out::Landed((8, 8))
@@ -1652,7 +1709,7 @@ mod tests {
         // The class is gone at a reset: CPU frames, and still claimed.
         NVIDIA_LUID.with(|n| n.set(None));
         assert!(
-            home.at_open_on(Ok(3), true, "map", at(t0, 3)),
+            home.at_open_on(Ok(3), true, false, "map", at(t0, 3)),
             "a claim holds"
         );
         assert_eq!(frame(&mut home, &device, &src, at(t0, 3)), Out::Cpu);
@@ -1671,7 +1728,7 @@ mod tests {
             let mut home = home(Some(session));
             let cpu = "copy_readback";
             set_proof(Err("no_verdict".into()));
-            assert!(home.at_open_on(Ok(1), true, cpu, t0));
+            assert!(home.at_open_on(Ok(1), true, false, cpu, t0));
             for s in 0..5 {
                 assert_eq!(frame_as(&mut home, &device, &src, at(t0, s), cpu), Out::Cpu);
             }
