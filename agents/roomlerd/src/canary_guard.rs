@@ -477,7 +477,7 @@ impl Inner {
         let pushed = self.record.pushed.take();
         self.record.held.retain(|h| {
             let keep = match &pushed {
-                Some(names) => names.iter().any(|n| *n == h.entry),
+                Some(names) => names.contains(&h.entry),
                 None => named(local).any(|n| n == h.entry),
             };
             if !keep {

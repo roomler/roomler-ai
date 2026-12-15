@@ -757,6 +757,11 @@ export interface RemoteConfig {
   desired: DesiredConfig
   report?: ConfigReport
   state: RemoteConfigState
+  /** FR-167 D23 — managed keys this device's daemon cannot read, so it does
+   *  nothing with them in either direction (today only `rc_media_canary`, on a
+   *  daemon whose hello lacks `media-canary`). A note beside `state`, never a
+   *  state: the rest of the request did apply. Absent when none. */
+  ignored?: string[]
 }
 
 /** FR-40 — where a device's overlay-key rotation stands. Resolved ONCE on the

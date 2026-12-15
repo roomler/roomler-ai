@@ -450,7 +450,8 @@ describe('RemoteConfigDialog pushes the canary list inside D23 (FR-167)', () => 
       await typeInto('rc_media_canary', 'capture_wait')
       expect(canaryWarning(), rpc.join()).toContain('Update the device first')
       expect(button('Request')?.disabled).toBe(true)
-      // The kill still goes out to an old device.
+      // A take-away is never stopped, an old device's included: the list does
+      // nothing there either way (the view notes it `ignored`).
       await typeInto('rc_media_canary', '')
       expect(canaryWarning()).toBeUndefined()
       wrapper?.unmount()
@@ -481,6 +482,32 @@ describe('RemoteConfigDialog pushes the canary list inside D23 (FR-167)', () => 
     const status = alerts().find((t) => t.includes('crash guard holds'))
     expect(status).toBeDefined()
     expect(status).toContain("Held by the device's crash guard: capture_wait:crashed")
-    expect(status).toContain('until the canary list stops naming them')
+    expect(status).toContain('until a pushed canary list stops naming them')
+    expect(status).toContain('does not lift a name a push named')
+    expect(status).toContain('while the device is online')
+  })
+
+  // F3: on a daemon before D23 the stored list does nothing either way, so the
+  // dialog says so beside the state, and names the kill that works there.
+  it('notes a canary list the device cannot read, and names the kill there', async () => {
+    mountOpen(
+      canaryAgent({ rc_media_canary: 'none' }, ['config', 'config-report'], {
+        ignored: ['rc_media_canary'],
+      }),
+    )
+    await flushPromises()
+    const status = alerts().find((t) => t.startsWith('Applied'))
+    expect(status).toBeDefined()
+    expect(status).toContain("This device's roomlerd predates rc_media_canary")
+    expect(status).toContain('ignores the list either way')
+    expect(status).toContain('use rc_media_legacy')
+  })
+
+  it('says nothing of the sort without the note', async () => {
+    mountOpen(canaryAgent({ rc_media_canary: 'capture_wait' }))
+    await flushPromises()
+    const status = alerts().find((t) => t.startsWith('Applied'))
+    expect(status).toBeDefined()
+    expect(status).not.toContain('predates rc_media_canary')
   })
 })

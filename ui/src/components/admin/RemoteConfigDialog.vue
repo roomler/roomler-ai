@@ -54,6 +54,12 @@
             Held by the device's crash guard:
             <strong>{{ reportedKeys.held.join(', ') }}</strong>
           </div>
+          <div v-if="ignoresCanary" class="text-body-2 mt-1">
+            This device's roomlerd predates <code>rc_media_canary</code> and
+            ignores the list either way: it turns no path on and none off. To
+            send a path back to its old code there, use
+            <code>rc_media_legacy</code>.
+          </div>
           <div v-if="report?.detail" class="text-body-2 mt-2 font-italic">
             {{ report.detail }}
           </div>
@@ -246,15 +252,18 @@
           new code in a SYSTEM or root process before its field proof, so it
           takes an ADMINISTRATOR, and a device whose roomlerd says it takes the
           list; taking names away (a shorter list, or <code>none</code>) is any
-          device admin's, on any roomlerd. Blank = not managed: the device keeps
-          what its file holds, a name pushed earlier included, so the kill is
+          device admin's. Blank = not managed: the device keeps what its file
+          holds, a name pushed earlier included, so the kill is
           <code>none</code>, never a blank box. <code>none</code> = no entries,
           which also clears an entry set on the device itself. It applies from
-          the device's next session, with no restart. A name a session ran when
+          the device's next session, with no restart. A roomlerd that predates
+          the list ignores it either way, so the kill there is
+          <code>rc_media_legacy</code> above. A name a session ran when
           roomlerd last ended without a clean stop (a crash, a power loss, an OS
           restart) is held by the device's crash guard: every session runs that
-          path's old code until this list stops naming it, and naming it again
-          is a new add.
+          path's old code until a push stops naming it (an edit on the device
+          itself lifts only a name no push named), and naming it again is a new
+          add.
         </div>
         <v-alert
           v-if="canaryAddRefusal"
@@ -534,7 +543,7 @@ const status = computed<{ type: 'success' | 'info' | 'warning' | 'error'; icon: 
         icon: 'mdi-shield-alert-outline',
         title: 'Applied — the crash guard holds a canary entry',
         detail:
-          'The device took this configuration, but a session ran the media paths below when roomlerd last ended without a clean stop (a crash, a power loss or an OS restart). Every session runs their old code until the canary list stops naming them. Take them out of the list, or set it to none; naming one again is a new add, and an administrator’s call.',
+          'The device took this configuration, but a session ran the media paths below when roomlerd last ended without a clean stop (a crash, a power loss or an OS restart). Every session runs their old code until a pushed canary list stops naming them; an edit on the device itself does not lift a name a push named. To lift one, take it out of the list (or set it to none) while the device is online. Naming it again is a new add, and an administrator’s call.',
       }
     case 'refused':
       return {
@@ -700,6 +709,12 @@ const mayAddMediaCanary = computed(() =>
 const deviceTakesCanary = computed(
   () => agent.value?.capabilities?.rpc?.includes('media-canary') === true,
 )
+/** The server's note: the stored request manages `rc_media_canary` and this
+ *  device's daemon cannot read it, so the list does nothing there in either
+ *  direction (`remote_config_view`'s `ignored`). */
+const ignoresCanary = computed(
+  () => remoteConfig.value?.ignored?.includes('rc_media_canary') === true,
+)
 /** Why the server would refuse this request's canary add, before it is
  *  sent: the bit first, as the server asks it. `null` when nothing is added,
  *  so a take-away is never stopped here. */
@@ -710,7 +725,7 @@ const canaryAddRefusal = computed<string | null>(() => {
     return `Adding ${added.join(', ')} to the canary list turns new code on early on a SYSTEM or root process, which takes an ADMINISTRATOR. You can take names away, or set it to none.`
   }
   if (!deviceTakesCanary.value) {
-    return `roomlerd ${daemonVersion.value} on this device cannot take a pushed canary list: it would ignore ${added.join(', ')} and report the push applied, with no crash guard. Update the device first; taking names away works on any version.`
+    return `roomlerd ${daemonVersion.value} on this device cannot take a pushed canary list: it would ignore ${added.join(', ')} and report the push applied, with no crash guard. Update the device first. On this version the list does nothing in either direction; rc_media_legacy sends a path back to its old code.`
   }
   return null
 })
