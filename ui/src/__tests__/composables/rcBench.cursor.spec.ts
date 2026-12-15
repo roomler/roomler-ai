@@ -118,7 +118,7 @@ describe('rcBench — N5, the prober times move sent → cursor message', () => 
     r.t.fire() // cell 2
     expect(r.p.onCursor(2, 1_290), 'before the send').toBeNull()
     expect(r.p.onCursor(2, 1_309)).toBe(9)
-    expect(r.p.cursorStats()).toMatchObject({ n: 2, lost: 0, p50: 9 })
+    expect(r.p.cursorStats()).toMatchObject({ n: 2, lost: 0, min: 9, max: 12.5 })
     expect(r.p.stats()).toMatchObject({ n: 1 })
   })
 

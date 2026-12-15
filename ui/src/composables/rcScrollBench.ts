@@ -16,8 +16,8 @@
  * is told to read (`useRemoteControl.ts`, `sessionScroll`). No probe and no
  * input is sent in this mode.
  *
- * ⚠️ 1:1 only. A scaled stream does not read as the page, so its samples
- * count as `unread`, and the record carries the frame's size to say why.
+ * ⚠️ 1:1 only. A scaled stream scores low (its markers may still read), or
+ * not at all (`unread`), and the record carries the frame's size to say why.
  */
 import { lumaFromRgba } from '../workers/rc-bench-marker'
 import {
