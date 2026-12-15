@@ -17,7 +17,17 @@ Both fixes are queued for 0.4.248. The numbers go into FR-135 §14's rows, and t
 
 **Why it matters.** This is where the code shrinks. FR-135 planned the media path to grow by about 1,600 lines before it shrinks, and named stopping at that peak the one bad outcome (FR-135 §7.6). Every delete it planned is here: three pumps to one loop, eight readers to one table, two encoder doors to one, the legacy codec rank, and both temporary configuration keys. By FR-135 §7.4's figures these phases hold about 88 of its 144 engineer-days [reasoned, ±50 %], before field time and soak.
 
-**Open decisions (§5):** FR-135's D2, D3, D4, D7, D12, D14, D16 and D17. One new decision is the operator's. **D20** asks whether neo16 opts in to remote config, so that AC23's pushed switch can be read. neo16 refused that push on 2026-12-09.
+**Decisions (§5):**
+
+- FR-135's D2, D7, D12, D14, D16 and D17 stand as FR-135 §10 left them. D3 is taken now, and D4 is amended.
+- **D20**, taken at A on 2026-12-14: neo16 opts in to remote config for the 0.4.248 sitting, so that AC23's pushed switch can be read. neo16 refused that push on 2026-12-09.
+- **D21 to D26**, taken on 2026-12-15 (§5.1):
+  - the operator's ruling on pace (D21): shorter field times, and R8 no longer waits for B2;
+  - a path may merge on (D22);
+  - a push may turn a path on (D23);
+  - R11 may delete RTP instead of porting it (D24);
+  - R7 lands before FR-70's M3b, and R8 builds M3b (D25);
+  - R7 keeps FR-79's stall proxy, and FR-71 T2's discriminator goes to FR-148 with B2 (D26).
 
 ## 1. Goal
 
@@ -62,28 +72,60 @@ neo16's own logs hold two findings behind the relayed self-session:
 
 ## 3. The phases left
 
-**The design is FR-135's.** FR-135 §6 (the architecture) and §7 (the migration), as they read at FR-135's closing pin, are this FR's design. Its §7.1 binds every phase here unchanged:
+**The design is FR-135's.** FR-135 §6 (the architecture) and §7 (the migration), as they read at FR-135's closing pin, are this FR's design.
 
-- RED first in the field;
-- the three steps for an agent change: merged off, a one-line flip, a delete on the gate;
-- the delete gate: 14 days, 20 moving hours or the forced sessions, no use, and the proof for R8 and R11;
-- the two temporary keys and their precedence;
-- the rollback, the version skew and the ratchet.
+- Its §7.1 binds every phase here, except where a decision in §5 changes it.
+- FR-135 §6.13's invariants bind as well.
+- A change to any of this is a decision, recorded in §5 before the PR that makes it.
+- The order is FR-135 §7.3's graph, with two changes: R8 no longer waits for B2 (D21), and R7 no longer waits for M3b, which R8 builds (D25).
 
-FR-135 §6.13's invariants bind as well. A change to any of this is a decision, recorded in §5 before the PR that makes it. The order is FR-135 §7.3's graph.
+**FR-135 §7.1's rules, as they bind here.** The table gives each rule and what binds here. A row that names no decision binds as FR-135 states it.
+
+- D21 records the operator's ruling of 2026-12-15.
+- D22 and D23 record two of the ways to finish sooner approved with it (§5.1).
+
+| FR-135's rule | As it binds here | By |
+|---|---|---|
+| RED first in the field, on the release then current, before the PR merges | unchanged | — |
+| Three steps for an agent change: (a) merged off, on for canary hosts; (b) a one-line flip once the canary reads clean, arm by arm; (c) a delete on the gate | Unchanged, or two steps. An arm whose lab canary read clean on the PR's own build merges **on**, so its merge is its flip; then (c). An arm no lab host could read merges off and takes all three | D22 |
+| Canary hosts | A lab host may run several phases' canaries at once. Each phase's read still moves only its own switch | D21 |
+| The delete gate, its time: 14 days since the flip | **7 days** since the flip. A flip counts from the publication of the release that carries it, and for an arm merged on, that is the release with its merge | D21, D22 |
+| The delete gate, its traffic: 20 moving hours since the flip, or the forced sessions on a path that never gets there | 20 moving hours, of which forced sessions may supply any part, on every path | D21 |
+| The delete gate's no use, its proof for R8 and R11, and the forced sessions FR-135 names | unchanged | — |
+| R8's field time: 3 weeks, then the delete gate (FR-135 §7.4) | **2 weeks**, then the delete gate | D21 |
+| `rc_media_legacy`, pushable with `MANAGE_AGENTS` | unchanged | — |
+| `rc_media_canary`, local only | Pushable to a device that opted in. An entry added needs `ADMINISTRATOR`, and an entry taken away needs `MANAGE_AGENTS`. Local only until the code of #4991 ships | D23 |
+| The precedence (legacy, then canary, then the built-in default), live from the next session | unchanged | — |
+| The rollback: the switch where it reaches, else a forward release | Unchanged. D21 accepts that a device that has not opted in rolls back only by a forward release | D21 |
+| The version skew, and the ratchet | unchanged | — |
+
+A phase's steps under these rules:
+
+```mermaid
+flowchart TD
+  RED["RED, on the release then current"] --> PR["The phase's PR, with its rc_media_legacy entry"]
+  PR --> Q{"Can a lab host run the PR's own build<br/>on this arm?"}
+  Q -->|"yes, and its canary reads clean,<br/>stacked with others if need be (D21)"| ON["The arm merges ON (D22):<br/>its merge is its flip"]
+  Q -->|"no"| OFF["The arm merges OFF<br/>(FR-135 §7.1, step a)"]
+  OFF --> CAN["Its canary on the release: a local entry,<br/>or a push once D23's code ships"]
+  CAN --> FLIP["A one-line flip in a later release<br/>(step b)"]
+  ON --> GATE["The delete gate (D21): 7 days from the release with the flip,<br/>20 moving hours or forced sessions, no use, R8's and R11's proof"]
+  FLIP --> GATE
+  GATE --> DEL["The delete PR (step c): from here a fault is met<br/>by a forward fix, never by the old path"]
+```
 
 ### 3.1 The phases FR-135 did not build
 
-A phase's kill switch is the `rc_media_legacy` entry FR-135 §7.1 names. A device turns the new path on with the same name in `rc_media_canary`, and a viewer phase's switch is stored per browser. The RED and the GREEN are FR-135 §7.5's row, shown here in short.
+A phase's kill switch is the `rc_media_legacy` entry FR-135 §7.1 names. A device turns the new path on with the same name in `rc_media_canary`, which a push may set once D23's code ships, and a viewer phase's switch is stored per browser. The RED and the GREEN are FR-135 §7.5's row, shown here in short.
 
 | Phase | FR-135 | Kill switch | Gate (FR-135 §7.3) | RED → GREEN, in short |
 |---|---|---|---|---|
 | **R5** `gpu-shared` child, then two D3D11 devices | §6.2, §6.3 | `zero_copy_shared` | S13, unread on Intel: R5's own Intel canary answers it before a QSV cell moves. Its `hevc_qsv` and `h264_qsv` flips wait for D2 and D16 | About 15,500 calls per 30 s and a 0.6-0.9 s reopen at a lock edge → ≤ 2,000 calls, encode p90 within ±0.5 ms, no reopen, a planted fault costing the form and not the daemon |
-| **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink` | R6, FR-70's M3b (D4) | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds; a week's compare |
+| **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink` | R0's first week, met. Not M3b: R7 lands before it, and M3b is built inside R8 (D25) | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds, by its proxy (D26); a week's compare |
 | **R14** SCTP RTO floor, cursor class | §6.8 | `sctp_rto` | R7, and S5's RED. If S5 does not read red, R14 is dropped, and §8 says why | A lost chunk's stall on S5's rig → the freeze SLO, a lower floor only on an arm that reads clean |
-| **R8** `EncodeStage`, one loop | §6.1, §6.4 | `encode_stage` | R4b (built) and R7. B2 is preferred first, but not waited for past four weeks after R7's shadow week (D4) | VP9's rebuild stall and a silent encoder exit → neither; before the delete, each `S` cell on the new loop or the signed list |
-| **R10** readers flip to `CellTable`, MF out if D3 | §6.5 | `cell_table` | R9 (built) and R8 | A session advertises what it cannot open → one row for probe, advertise, pick and open; a fleet week with no refused cell opened |
-| **R11** `RtpSink`, `media_pump` deleted | §6.7, §6.8 | `rtp_sink` | R8, and W-1 (#3272) | REMB reaches no controller, and RTP's counters no store → REMB into the controller, RTP's counters in `rc:session.stats`; L4 within spread on the RTP cell |
+| **R8** `EncodeStage`, one loop | §6.1, §6.4 | `encode_stage` | R4b (built) and R7. B2 is not waited for: it lands on the new loop (D4, as D21 amends it). Field time 2 weeks (D21). R8 also builds FR-70's M3b, a controller off the frame path that publishes the `Plan`, read by the stage. Its first canary waits for FR-70's owed driven reads (D25) | VP9's rebuild stall and a silent encoder exit → neither; before the delete, each `S` cell on the new loop or the signed list; and M3b's proof: the stage's loop decides nothing, and the B0 cells give the old pump's targets, skips and dims frame for frame (D25) |
+| **R10** readers flip to `CellTable`, MF out (D3, taken now) | §6.5 | `cell_table` | R9 (built) and R8 | A session advertises what it cannot open → one row for probe, advertise, pick and open; a fleet week with no refused cell opened |
+| **R11** `RtpSink`, `media_pump` deleted; or RTP deleted outright (D24) | §6.7, §6.8 | `rtp_sink` | R8, and W-1 (#3272). D24's read decides whether RTP is ported or deleted | REMB reaches no controller, and RTP's counters no store → REMB into the controller, RTP's counters in `rc:session.stats`; L4 within spread on the RTP cell. Under D24's delete: no RTP path left, and D24's read in place of the pair |
 | **R11b** one encoder door | §6.4 | `recording_door` | R11 | Recording opens through both doors → one; FR-85's recording read within spread |
 | **R12** high refresh, 120 and 144 | §6.11 | `high_refresh` | R4b (built) and R7; R5 for hosts on the GPU form; S12 | 0.9-42.1 % of windows at 90 % of target → §3.5's delivered rate; L4 at 25 / 35 and 23 / 32 ms on neo16 and the MacBook |
 | **R15** remaining deletions | §4.3, §7.1 | none: it runs only on a counter at zero | R10, R11b, R12, R13 | → the ledger's `delete outright` rows closed, both keys removed, and D18's transfer deleted if no browser class gained |
@@ -143,6 +185,7 @@ The RED for `cross_adapter` is FR-135 §13's of 2026-12-03, on 0.4.243. R4b's be
 **How to read a moved criterion.** Its text is FR-135's, verbatim, except AC18, which is reworded as it says.
 
 - Its §, ACk, Dn, Rn, Sn and Nn are FR-135's, read at FR-135's closing pin, and a bare path is under `agents/roomlerd/src/`.
+- Where it cites FR-135 §7.1's steps or delete gate, as AC8 does, they bind as §3 here states them, with D21's and D22's changes.
 - "The close" and "the closing PR" are this FR's.
 - A line after the text that opens **Read in FR-135** or **Owed here** is added here. It holds what FR-135 read of the criterion, so that nothing measured is lost, or what is still owed.
 
@@ -222,19 +265,248 @@ The RED for `cross_adapter` is FR-135 §13's of 2026-12-03, on 0.4.243. R4b's be
 
 ## 5. Open decisions
 
-FR-135 §10 holds each question, its options, its recommendation and its reasons, and they are not repeated here. The decisions taken there bind here unchanged: D1, D5, D6, D8, D9, D10, D13, D15, D18 and D19. A new decision continues FR-135's numbers from D20, so that a Dn names one decision across both specs.
+FR-135 §10 holds each of its questions, with its options, its recommendation and its reasons, and they are not repeated here.
 
-| # | FR-135 §10's question, in short | State on 2026-12-13 | Waits for; holds |
+- The decisions taken there bind here unchanged: D1, D5, D6, D8, D9, D10, D13, D15, D18 and D19.
+- A new decision continues FR-135's numbers from D20, so that a Dn names one decision across both specs.
+- D21 to D26, taken on 2026-12-15, are written in full in §5.1. A phase PR that relies on one of them cites it.
+
+| # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
 |---|---|---|---|
 | D2 | Do FR-132's flips wait for two devices? | taken at A, by cell: `hevc_qsv` and `h264_qsv` wait | D16, then R5 or a read of the floor; holds those two cells' GPU form, AC1 |
-| D3 | Retire Media Foundation? | taken at A, after the reach read | #3278's RTP reach read, with #3275's handle soak; holds R10's MF delete, AC9 |
-| D4 | The order of M3b, R7 and B2 | taken at A, with R8's four-week date | R6 (FR-70), and FR-148, which owns B2; holds R7, R8 |
+| D3 | Retire Media Foundation? | **Taken at A, now** (2026-12-15, by D21's ruling): R10 retires it without waiting for #3278's reach read. The cost D3 named stands: a host with no FFmpeg hardware cell loses hardware H.264 on RTP, and runs OpenH264 there, or has no RTP at all under D24 | R10's own gate (R9 and R8). It no longer waits for #3278's reach read, nor for the #3275 soak listed with it. Holds R10's MF delete, AC9 |
+| D4 | The order of M3b, R7 and B2 | Taken at A. **Amended 2026-12-15 by D21: R8 does not wait for B2**, which lands on the new loop, **and by D25: R7 does not wait for M3b**, which R8 builds | nothing, for R7. R7's shadow week still comes before B2, which FR-148 owns; holds B2 |
 | D7 | Thread priorities | taken at A: measure first | S4; holds any stage priority |
 | D12 | Grant relays by measured capacity? | A, amended 2026-12-04 to FR-148's path model (its D94) | FR-148 P3-5; holds AC13 |
 | D14 | Who owns the idle cut? | taken at A: FR-38 | FR-38, and the date AC19 asks it to name; holds AC19 |
 | D16 | Do the office desktops flip, and how? | hold, as FR-132's decision 9 proposes | FR-132's decision 9; holds D2, AC1 |
-| D17 | How corporate and office hosts opt in to a push | A where the owner agrees, else a forward release | each owner; holds a flip's rollback on those classes |
-| **D20** | **New.** AC23 asks for a *pushed* `rc_media_legacy=cross_adapter`, and neo16 refused one on 2026-12-09 (`not_opted_in`). Does neo16 opt in to remote config for the 0.4.248 sitting? **A:** yes. `remote_config_enabled` is set at the device for the sitting and set back after, both recorded in §8. **B:** no. The switch is read by a local `rc_media_legacy` entry put in by a restart, and AC23 records that this is not the push it asks for | **the operator's.** Recommend A: the device is his, and opting in delegates gate 4 (`docs/remote-config.md` §2), which D17 leaves to each owner | his word before the sitting; holds AC23's switch |
+| D17 | How corporate and office hosts opt in to a push | A where the owner agrees, else a forward release. D21 asks for more devices opted in, each by its owner | each owner; holds a flip's rollback on those classes |
+| **D20** | AC23 asks for a *pushed* `rc_media_legacy=cross_adapter`, and neo16 refused one on 2026-12-09 (`not_opted_in`). Does neo16 opt in to remote config for the 0.4.248 sitting? **A:** yes. `remote_config_enabled` is set at the device for the sitting and set back after, both recorded in §8. **B:** no. The switch is read by a local `rc_media_legacy` entry put in by a restart, and AC23 records that this is not the push it asks for | **Taken at A on 2026-12-14**, as recommended. Opting in delegates gate 4 (`docs/remote-config.md` §2), which D17 leaves to each owner, and the operator owns the device | the sitting, which reads AC23's pushed switch |
+| **D21** | The pace: how fast may this FR's phases go through FR-135 §7.1? | **taken 2026-12-15**, the operator's ruling (§5.1) | nothing; every phase after it may cite it |
+| **D22** | May a path merge on? | **taken 2026-12-15**, arm by arm, on its conditions (§5.1) | a clean lab canary on the PR's own build, for each arm it turns on |
+| **D23** | May a push turn a path on? | **taken 2026-12-15**, with its security line (§5.1) | the code of #4991; until it ships, `rc_media_canary` stays local |
+| **D24** | Does R11 port RTP, or delete it? | **taken 2026-12-15: delete**, if its read shows that no browser class paints through RTP (§5.1) | its read, before R11's PR; holds R11's shape |
+| **D25** | May R7 land before M3b, and may M3b be built inside R8 instead of on the pump R8 deletes? | **taken 2026-12-15: yes to both** (§5.1), on the design check of #4984 | R7: nothing. R8's first canary: FR-70's owed driven reads. Holds R8's scope, which now carries M3b |
+| **D26** | How does FR-79's stall verdict read a blocked send once R7 takes the DC mutex out? | **taken 2026-12-15 at A: keep FR-79's proxy** (§5.1). T2's discriminator goes to FR-148, with B2 | nothing; holds R7 (#4985), whose PR merges after this record. FR-148 (#3953) carries T2 with B2 |
+
+### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, and R7's stall verdict
+
+On 2026-12-15 the operator approved every proposal to bring this FR's end forward, the looser field rules included, and then six ways to finish sooner, each to go ahead with the operator told as it starts. R7's stall verdict (D26) was decided the same day, with the operator informed. Each is recorded here before the PR that uses it, read with anchors at `50ae77a54`:
+
+| Way | Recorded |
+|---|---|
+| The pace | D21 |
+| A path may merge on | D22 |
+| A push may turn a path on | D23 |
+| RTP deleted, not ported | D24 |
+| Media Foundation retired now | D3's row, taken now |
+| R7 before M3b, or M3b folded into R8 | D25: both. R7 lands first, and R8 builds M3b |
+| A slimmer release lab, for a release whose only change is a default flip | the release owner's, outside this FR |
+
+#### D21: the pace
+
+**The ruling.** This FR goes for its earliest finish. A phase PR cites these as D21's:
+
+| What | The rule here | It changes |
+|---|---|---|
+| R8 and B2 | R8 does not wait for B2 (FR-148's P5). B2 lands on the new loop | D4's four-week date, and FR-135 §7.3's dotted edge from B2 to R8 |
+| Stacked canaries | A lab host may run several phases' canaries at once. Each phase's pair still moves only its own switch, with the others held as they are | FR-135 §7.1's canary hosts |
+| R8's field time | 2 weeks, then the delete gate | FR-135 §7.4's 3 weeks |
+| The delete gate's time | 7 days since the flip | FR-135 §7.1's 14 days |
+| The delete gate's traffic | 20 moving hours on the new path since the flip, of which forced sessions may supply any part, on every path | FR-135 §7.1, which took forced sessions only on a path that never reaches 20 moving hours |
+
+**Why R8 stops waiting for B2.**
+
+- B2 had no date, so D4's wait of up to four weeks after R7's shadow week was likely to run in full.
+- What following B2 bought was attribution: a regression could be told from B2 by its order alone (FR-135 §7.3, point 6).
+- Attribution now rests on R8's own switch, `encode_stage`.
+
+**The cadence that goes with it:**
+
+- **Lanes build ahead.** A phase is built and merged off while the phases before it in FR-135 §7.3 are still in the field, and it flips in the graph's order.
+  - The switches hold that order: a canary entry whose requirement is on the old path is refused (`requires:<path>`, `agents/roomlerd/src/media_paths.rs:403`).
+  - What may merge before what in code stays the graph's.
+- **FR-70's owed driven reads start at once**, beside R7, and its M3b is built inside R8 (D25).
+- **An agent release every 2-3 days.** A flip, or a path merged on, waits at most that long for its release.
+- **A weekly field sitting with the operator**, for the reads only the operator can run.
+- **More devices opt in to remote config**, by D17's rule: each by its owner, at the device.
+- **A forced-load rig of moving sessions on the lab hosts** (#4989). It supplies the forced sessions above and the phases' pairs.
+
+**What it does not change:**
+
+- RED first in the field.
+- A kill switch per phase.
+- At least one stack of lab canaries before any flip.
+- Wire changes stay additive (FR-135 §6.13).
+- The security baseline.
+- FR-148's holds, which bind every phase and every read here.
+- The delete gate's no use, and its proof for R8 and R11.
+
+**The risk accepted, and why.**
+
+- The shorter field times give a fault less time to show before a step that cannot be undone.
+  - After R8's delete, every FFmpeg and libvpx cell runs a new loop and the updater cannot go back (FR-135 §7.1).
+  - So a fault found after a delete is met by a forward fix, never by the old path.
+- A device that has not opted in to remote config rolls back only by a forward release.
+- The operator accepted that because the enrolled fleet is today mostly internal, and its devices can be told to update after a fix. A failure costs a forward fix and a notice.
+
+#### D22: a path may merge on
+
+**What it changes.**
+
+- FR-135 §7.1's steps (a) and (b) may fold into one PR.
+- An arm whose lab canary read clean on the PR's own build merges with its default **on**. Its merge is its flip, and the release that carries the merge dates the flip for the delete gate.
+- Step (c), the delete on D21's gate, is unchanged.
+- This drops the separate flip release per phase.
+- D22 is for an agent path. A viewer phase keeps its per-browser switch, and rolls back by the previous image.
+
+**Its conditions:**
+
+1. **The canary runs before the merge, on the PR's own build, on a lab host for each arm the new default turns on.**
+   - Canaries may stack (D21).
+   - A Windows lab host installs the branch's MSIs. `installer-smoke.yml` builds them unsigned and uploads them on a dispatch (`.github/workflows/installer-smoke.yml:1901-1920`), as FR-133's field cell did on 2026-10-31.
+   - The canary's record names the PR's commit, because such a build reports the version of the newest release (FR-133's field log, 2026-10-31).
+2. **It reads the code that merges.** A later push that changes the path's code reads the canary again.
+3. **An arm no lab host can run merges off**, because its hardware, its OS or its session state is not in the lab.
+   - It takes FR-135 §7.1's three steps.
+   - Its canary runs on the release that carries it, by a local entry or by a push under D23.
+   - Its flip comes in a later release.
+   - That is what stands in for the lab canary where the lab cannot read it.
+   - FR-135 §7.1's per-arm default holds: an arm nobody has read stays on the old path.
+4. **The kill switch is the path's `rc_media_legacy` entry.**
+   - A push sends a device that opted in back from its next session; D17 decides who opts in.
+   - Every other device rolls back by a forward release with the default off, the risk D21 accepts.
+5. **RED first is unchanged.** It is read on the release then current before the merge.
+   - A pair's before is read on the release that carries the merge, through the same entry, while the old code still exists (AC25, AC26).
+
+#### D23: a push may turn a path on
+
+**What it changes.**
+
+- `rc_media_canary` becomes pushable to a device that opted in to remote config, so a canary can start without a person at the device and without a release.
+- It overturns FR-135 §7.1's "`rc_media_canary`, local only", and, for this key alone, FR-132's decision 1. `zero_copy` stays local.
+- Until the code of #4991 ships, the server refuses the key by its whole name (`crates/modules/fleet/src/remote_config.rs:380-384`), as it does today.
+
+**The security line:**
+
+| A push that | Needs | Why |
+|---|---|---|
+| adds an entry to the list, turning a path on | `ADMINISTRATOR` | it puts code not yet proven in the field into a SYSTEM or root process |
+| leaves a shorter list, `none`, or a clear | `MANAGE_AGENTS` alone, as `rc_media_legacy` does | it can only take new code away |
+| leaves the list as it is | nothing beyond the write's own bit | `decide`'s rule for a family left unchanged (`crates/modules/fleet/src/remote_config.rs:206-231`) |
+
+**Why `ADMINISTRATOR`**, bit 23 (`crates/db/src/models/role.rs:56`), the bit every check passes for (`has`, `:246-248`):
+
+- **FR-132's decision 1 has two halves.**
+  - Taking a path away is safe for every `DEFAULT_ADMIN` row, which holds `MANAGE_AGENTS` but not `ADMINISTRATOR` (`role.rs:152-177`).
+  - Turning one on is the half to narrow. Its worst case is a path that crashes a daemon nothing restarts: an orphan `roomlerd run`, a container's PID 1, or a per-user Scheduled Task (`agents/roomlerd/src/supervision.rs:8-22`).
+  - Such a device leaves the control plane. No push, no forward release and no SSH reaches it until a person does, since the updater runs in the daemon.
+  - A supervised daemon comes back, and a kill push stored meanwhile applies from its next session.
+- **Not `MANAGE_AGENTS` alone, as for `ice_host_ipv6` On (2026-12-14).** That push restores a proven default.
+- **Not a new permission bit.**
+  - The key is temporary: AC16 removes it at R15.
+  - A bit stored in role masks is never reused (`role.rs:102-116`), and a new one would ride the additive reconcile of the managed roles.
+  - `ADMINISTRATOR` already sits outside every managed role below it, so the line needs no new bit, no reconcile and no migration.
+
+**What the device keeps**, as the code of #4991 requires:
+
+1. **The gates stay.** Only the primary org's push is taken (`agents/roomlerd/src/signaling.rs:7005-7014`), and only on a device whose opt-in, read live, is on (`:7024-7036`). The server can never set the opt-in.
+2. **The one read site stays a session's open** (`agents/roomlerd/src/remote_config.rs:324-355`).
+   - A path whose new code runs before a session opens, at start, in the probe or in the hello, is not one a push may turn on.
+   - So a fault comes after the device has connected and can take its next push.
+3. **A crash guard.** An entry whose session the daemon did not survive is dropped at its next start and reported, as a probe's fault costs the cell it died in (#3267). A crash then costs the canary, never the device's reach.
+4. **On a one-row Mac**, the root daemon's entries reach the GUI worker only as legacy entries, which can only send a path back (`remote_config.rs:335-341`). A pushed canary is not delegated that way. On a two-row Mac it goes to the worker's own row.
+5. **`zero_copy` stays local** (FR-132's decision 1), so a pushed `zero_copy_shared` turns nothing on where `zero_copy` is off.
+6. **Revoking the opt-in does not undo an entry already written.**
+   - A push is written to the device's file before it is held (`remote_config.rs:746-794`).
+   - The way back is a kill push sent while the opt-in holds, the crash guard, or the owner's `roomler config clear rc_media_canary`.
+
+Every push, taken or refused, is audited as every desired-config write is (`config_audit`, `crates/modules/fleet/src/remote_config.rs:389-403`).
+
+#### D24: RTP deleted in R11, not ported, if no browser class paints through it
+
+**What it changes.**
+
+- R11 deletes the RTP transport, the agent's `media_pump` and the viewer's RTP paint paths, instead of porting it to an `RtpSink` on the new loop (FR-135 §6.7).
+- RTP carries about 0.7 h a week (FR-135 §7.1), so a port earns nothing that the deletion does not.
+
+**The read that decides it.** `rc.connect` v3's records (`ui/src/composables/rcConnectTimingUpload.ts:143-145`), on R13's rank (`rank` = `one`):
+
+- no attempt whose `pick` is `rtp:h264` (`:79-81`), and none whose `painted_by` is `video` or `transform`, RTP's two paint paths (`:92-96`);
+- by browser class, `ua` and `mobile` (`:87-89`, `:102`);
+- over **14 days, ending in the week before R11's PR opens**, which run beside R8's two field weeks and cost the chain nothing;
+- every browser class of FR-135 §12 seen in the window, or read by a field session of its own that paints by `dc`.
+
+**If it holds, R11 deletes RTP.**
+
+- R11 is then a deletion, like R13's second PR. Its §9 row has no pair, with this read in its place.
+- The proof that FR-135 §7.1 asks of R11 names the RTP cell as downgraded, by D24 and its read.
+- FR-135 §7.1's forced RTP sessions, H.264 on `<video>` on each OS, are owed by no gate after it.
+
+**If it does not hold,** R11 ports RTP as FR-135 §6.7 designs it, and the class that painted through RTP is named here.
+
+#### D25: R7 before M3b, and M3b built inside R8
+
+**The decision.** Both halves of the way the table above names. R7 lands without waiting for FR-70's M3b, and M3b is not built on `media_pump_ffmpeg_dc`: R8 builds it. The design check behind it is on #4984, and the operator was told as it started.
+
+**What it changes.**
+
+| What | The rule here | It changes |
+|---|---|---|
+| R7's gate | R7 waits for no M3b. It lands as its own RED, build and lab canary allow | FR-135 §7.3's edge from M3b to R7, and D4's first step |
+| M3b, FR-135's R6 | Not built on `media_pump_ffmpeg_dc`. R8 builds it once: a `SessionController` that holds today's rate governor off the frame path, ticks it once per frame that reaches the encoder and publishes FR-70's `Plan` (`agents/roomlerd/src/encode/plan.rs:142-178`), and an `EncodeStage` that reads the plan and decides nothing | FR-135 §7.4's R6 row, and FR-70's phase line, which now points here |
+| FR-70's owed driven reads | S1 and S2 of FR-70 §"M3a.5", B3's driven green and the two driven moves of §"The restarted week" run beside R7, on lab hosts. S1 and S2 read red first on the release before M3a.5 (0.4.239, by #4984's read), and every read reads green on the release then current. They gate R8's first canary, the first session whose loop reads the plan | FR-70's gate "M3b does not start before the week holds", which now holds R8's canary |
+| R8's proof | Also M3's acceptance (FR-70 §"M3 — the plan handoff, as designed"): a source test that the stage's loop holds no governor tick, budget arithmetic, `merged_target` or lock; the B0 cells give the old pump's targets, skips and dims frame for frame in the simulator; and in the field, R8's pair within spread | FR-70's field gate for M3b, "a session whose heartbeat is indistinguishable from the release before it" |
+| The ledger | R6's three rows, `peer:E37`, `peer:C23` and `enc:I253`, burn in R8's PRs. The 26 rows whose `retire_when` names M3b read it as R8's plan read | `docs/plans/rc-media-debt.tsv`, edited by R8's PRs as they burn |
+
+**Why.**
+
+- **M3b's pump is the one R8 deletes.** M3b replaces the inline arithmetic of `media_pump_ffmpeg_dc` (`agents/roomlerd/src/peer.rs:6715-10741`; the budget and the gate at `:8257-8330`, the governor's ticks at `:9614` and `:9792-9798`). R8's delete PR removes that pump (FR-135 §7.1, the `encode_stage` row). M3b's one lasting part, a controller off the frame path that publishes the `Plan`, is R8's own `SessionController` (FR-135 §6.1).
+- **R7 needs nothing M3b builds.** R7 changes how two facts are measured: the DC wait, and the channel occupancy that the governor samples each frame (`agents/roomlerd/src/peer.rs:9796`, `agents/roomlerd/src/encode/governor.rs:1367-1371`). M3b changes who computes the decisions over them, and FR-70 keeps both inputs with the loop as facts (FR-70 §"M3a — the plan in SHADOW, as built"). The code holds the order R8 needs: `encode_stage` requires `dc_sink`, and no path requires M3b (`agents/roomlerd/src/media_paths.rs:133`).
+- **D4's reason stands.** D4 put R7 before B2, so that B2's signal stops moving under it (FR-135 §6.6). That order is kept: R7, its week's compare, the shadow week, then B2, now FR-148's P5.
+- **The chain gets shorter.** M3b has no estimate (FR-135 §7.4). By §7.4's costs and D21's rules, R8's field time starts 2-3 weeks sooner if M3b also takes the governor's tick off the frame path, as FR-135 §6.6 counted it, and about half a week sooner if M3b were only the plan read. R12, R14 and B2's shadow week hang off R7 and move up with it (FR-135 §7.3). The arithmetic is on #4984.
+
+**What it costs.**
+
+- R8 grows by the controller, about 3-5 engineer-days [reasoned], and becomes the head of the chain. Its design starts from R7's interface (#4985).
+- R8's pair carries M3b's field proof together with R8's other changes, within spread. The frame-for-frame proof is the simulator's. Byte-identity in the field was not available on either path: a controller off the frame path keeps the per-frame cadence and not the instant of each sample [reasoned].
+- The frame path keeps the governor's tick until R8 flips. FR-135 §7.4's R6 row names that move's gain without a number.
+
+**What R7 keeps, so that FR-70's AC10 stays readable.** On the `dc_sink` arm, the sink's own "full" stays out of the byte-budget verdict that M3a's shadow judges, and the inline gate and the shadow read the same wait (`agents/roomlerd/src/peer.rs:8344-8348`, `:8362`). The governor's occupancy sample keeps its meaning: a depth less the free capacity, full at none (`agents/roomlerd/src/encode/governor.rs:1367-1371`).
+
+**If an owed read finds a bug in the plan's producer**, it is fixed in `encode::plan`, which both loops share, before R8's first canary.
+
+#### D26: R7's stall verdict keeps FR-79's proxy
+
+**The question.** How does FR-79's stall verdict read a blocked send once R7 takes the data-channel mutex out?
+
+- Today a send that blocks makes the FFmpeg data-channel pump wait at the `video-bytes` mutex inside its pass (`agents/roomlerd/src/peer.rs:10152`). The pass overruns, and the window is rejected as `AgentStalled` (`agents/roomlerd/src/encode/evidence.rs:66`).
+- That stalled pass is what keeps the cut of 2026-09-08 12:15 away (6.60 → 0.68 Mbit/s in 36 s).
+- FR-135 §6.7 asks R7 for FR-71 T2's real discriminator instead, "next window still blocked" (`docs/fr/FR-135-one-rc-media-pipeline.md:1158`, `docs/fr/FR-71-transport-stall-classification.md:142-188`).
+
+| Option | What it does |
+|---|---|
+| **A, taken** | Keep FR-79's proxy. On the `dc_sink` arm the encode stage waits before capture while the sink is full, and that wait counts in its pass as the mutex wait does. So the 12:15 shape reads `AgentStalled` on both arms, and no rate law changes |
+| B | T2's deferred verdict in the governor, on the `dc_sink` arm only. That is a change to the rate law, which is FR-148's |
+| C | T2 on both arms. It changes the old path, so `dc_sink` would no longer be a kill switch |
+
+**Taken on 2026-12-15 at A**, from R7's design (#4985), with the operator informed. If the operator says wait, D26 reads "the operator's; recommend A", and R7's PR waits for it.
+
+**What it changes.**
+
+- FR-135 §6.7's "a real discriminator in the same phase" no longer binds R7.
+- FR-135 §7.2's "a discriminator and an honest wait" (`docs/fr/FR-135-one-rc-media-pipeline.md:1404`) reads "an honest wait".
+- R7's GREEN for FR-79's replay (AC7) is the replay staying up because the wait makes a stalled pass, as the mutex did.
+
+**Why.**
+
+- FR-148 owns the rate law.
+- The proxy keeps today's verdict on both arms. A send blocked for longer than a pass's budget makes one stalled pass, because the encode stage waits for it once: before capture on the new arm, after encode on the old one. FR-79's evidence gate, FR-35's ×0.5 and the goodput fold see the same facts on both arms.
+- So the week's compare by switch reads only what R7 moves: `send_wait` and the frame's age, which now contain the wait. The inputs of the law that R7 does not mean to move stay as they are on both arms: the blocked-send stall, the opener's probe, goodput and the send queue's occupancy.
+
+**What FR-148 carries:** T2's discriminator, with B2 (its P5) or later, tuned on R7's numbers as D4 orders.
+
+**Scope.** R7 puts the sink in the FFmpeg data-channel pump only, as R4b put the capture stage there. The VP9-444 pump keeps its per-frame take of the mutex (`agents/roomlerd/src/peer.rs:5332`) until R8's loop takes the sink. R7 also keeps what D25 asks of it.
 
 ## 6. Out of scope
 
@@ -253,11 +525,11 @@ FR-135 §11 binds here unchanged:
 | | How it touches this FR |
 |---|---|
 | [FR-135](FR-135-one-rc-media-pipeline.md) (#3293) | Its design, evidence and results are this FR's base. It closes on what it built, its unmet criteria move here, and its owed pairs are still read into its §14 |
-| [FR-70](FR-70-media-pipeline-leaves-the-runtime.md) (#1330) | Its three planes are what this FR finishes. Its M3b is R6, D4's first step and R7's gate |
+| [FR-70](FR-70-media-pipeline-leaves-the-runtime.md) (#1330) | Its three planes are what this FR finishes. Its M3b is built inside R8 (D25), and the driven reads its AC10 still owes gate R8's first canary |
 | [FR-98](FR-98-input-to-photon-budget.md) (#2090) | R4a is its C7 (#3275), whose A/B, flip and delete are left. Its cells 3 and 4 are the L4 cells of R4a's and R4b's pairs and of AC11 |
 | [FR-132](FR-132-zero-copy-by-default.md) (#3141) | D2 and D16 hold its `hevc_qsv` and `h264_qsv` flips, and those flips wait for R5 |
 | [FR-119](FR-119-high-refresh-streaming.md) (#2670) | AC21 needs its 120 trial to conclude `Proven`, and it runs none on a relay. R12's GREEN includes its default-on criteria |
-| [FR-148](FR-148-path-measured-plan-follows.md) (#3953) | It owns the rate-control law: B2 and B3 are its P5, D12's grant is its P3-5, R7 moves what its controller reads, and R12's rungs land on its ceiling. Its holds bind every phase and read here: none turns on a path FR-148 holds off |
+| [FR-148](FR-148-path-measured-plan-follows.md) (#3953) | It owns the rate-control law: B2 and B3 are its P5, FR-71 T2's stall discriminator comes with B2 (D26), D12's grant is its P3-5, R7 moves what its controller reads, and R12's rungs land on its ceiling. Its holds bind every phase and read here: none turns on a path FR-148 holds off |
 | [FR-164](FR-164-one-lock-state.md) (#4853) | One lock state: every part of the agent reads the console's lock from the session's own lock state. AC23's lock and `Winlogon` reads read that state |
 | [FR-108](FR-108-display-follows-the-viewer.md) (#2322) | Display match changes the host's mode, and only on an unattended screen, a locked one among them. A mode change reopens capture, so R4b's reopen rule and AC23's lock reads are read with its decision lines beside them |
 | #4921 | R17's child takes the duplication's first frame, which is uniform on neo16, so the route never proves there. It blocks AC21 and AC23 |
@@ -293,7 +565,7 @@ AC26 closes on this section, in AC25's form. A pair is read by FR-135 §14's "Ho
 | **R14** | Fewer and shorter relay freezes [unmeasured] | `sctp_rto`: freezes per 5 min relayed, on S5's rig | owed, only if its RED reads | owed | — |
 | **R8** | −4,040 lines net; VP9's rebuild stall gone | `encode_stage`: the stall at a dims change on a VP9-only Linux host; N16 on an FFmpeg pair | owed | owed | — |
 | **R10** | The #3245 class unreachable; −2,618 lines with D3 | `cell_table`: sessions advertising what they cannot open | owed | owed | — |
-| **R11** | −978 lines net | `rtp_sink`: L4 on the RTP cell, no worse | owed | owed | — |
+| **R11** | −978 lines net | `rtp_sink`: L4 on the RTP cell, no worse. Under D24's delete, no pair: a deletion, with D24's read in its place | owed | owed | — |
 | **R11b** | One encoder door | `recording_door`: FR-85's recording read, no worse | owed | owed | — |
 | **R12** | §3.5's delivered rate at 120 and 144 | `high_refresh`: the delivered rate at p50 and p5 of moving windows, L4 at 120 and 144, on neo16 and the MacBook | owed | owed | — |
 | **R13** PR 2 | −1,559 lines, with PR 1 | no pair: a deletion. R13's pair is FR-135 §14's, read before #4943 merges | — | — | — |

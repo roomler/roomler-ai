@@ -143,8 +143,10 @@ phases. A canary entry for one of them is refused as `not_built`.
   the legacy entries the daemon hands it with the session to its own. `ROOMLERD_MEDIA_PLAN=0`
   still reads as a `media_plan` entry (`media_plan.rs:78-81`).
 
-> ⚠️ **A canary is never pushed.** Turning a path's new code on stays the device's decision or a
-> release's, as FR-132 decided for `zero_copy`. On 2026-12-09 neo16 refused a pushed
+> ⚠️ **A canary is not pushed today.** Turning a path's new code on is the device's decision or a
+> release's, as FR-132 decided for `zero_copy`. FR-167's D23 (2026-12-15) makes it pushable to a
+> device that opted in, an added entry needing `ADMINISTRATOR`, once the code of #4991 ships; until
+> then the server refuses the key as above. On 2026-12-09 neo16 refused a pushed
 > `rc_media_legacy=cross_adapter` as `not_opted_in`: a device that has not opted in cannot be
 > sent back by a push either, and its real rollback is a forward release (FR-167's D20).
 
@@ -445,7 +447,18 @@ Every pair, its host, window and evidence, and the rows still owed:
 ## 12. What is next
 
 FR-135 closed on 2026-12-13 on what it built. [FR-167](fr/FR-167-rc-media-pipeline-finished.md)
-(#4958) carries the rest, on FR-135's design (§6, §7) unchanged:
+(#4958) carries the rest, on FR-135's design (§6, §7). Its §5.1 records the changes to §7's rules
+taken on 2026-12-15 (D21 to D26), the first of them the operator's ruling on pace:
+
+- shorter field times;
+- R8 no longer waits for B2;
+- a path may merge on;
+- a push may turn a path on;
+- R11 may delete RTP instead of porting it;
+- R7 no longer waits for FR-70's M3b, which R8 builds;
+- R7 keeps FR-79's stall proxy, and FR-71 T2's discriminator goes to FR-148.
+
+What it carries:
 
 - **The owed reads, first**, on agent 0.4.248 in a sitting the operator names: R4b's pair, and R17
   at 120 on neo16 under SYSTEM over a direct path (the route, the COPY-queue readback, the proof's
@@ -453,10 +466,11 @@ FR-135 closed on 2026-12-13 on what it built. [FR-167](fr/FR-167-rc-media-pipeli
   uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
   refuses 120). Their numbers go into FR-135 §14's rows.
 - **The phases FR-135 did not build**: R5 (two D3D11 devices), R7 (`DcSink`), R14 (if S5's RED
-  reads), R8 (one encode loop), R10 (readers flip to the cell table), R11 and R11b (the RTP sink
-  and one encoder door), R12 (120 and 144), R13's second PR, R15 (the deletions), R16 (the docs).
-- **The flips and deletes** of the six paths in §2, each on FR-135 §7.1's delete gate, and then
-  both switch lists, empty and removed.
+  reads), R8 (one encode loop, with FR-70's M3b), R10 (readers flip to the cell table), R11 and R11b (the RTP sink,
+  or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144), R13's second PR,
+  R15 (the deletions), R16 (the docs).
+- **The flips and deletes** of the six paths in §2, each on the delete gate as FR-167 §3 states
+  it (7 days since the flip, by its D21), and then both switch lists, empty and removed.
 - **25 criteria**, moved from FR-135's §9 as open boxes. FR-167's AC18 extends this doc to the end
   state.
 

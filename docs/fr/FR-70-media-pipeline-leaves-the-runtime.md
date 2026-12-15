@@ -72,7 +72,7 @@ overridden.
 
 ## Phases
 
-`M0` measurement → `M1` media thread → `M2` make-before-break → `M3` plan handoff (**designed 2026-09-08**, §"M3 — the plan handoff, as designed"; **M3a — the plan in SHADOW — built 2026-10-18**, §"M3a — as built"; **M3a.1 — stale replacements counted apart, and the shadow's first genuine finding (a dims replacement opened at the old frame's rate), 2026-10-21**, §"M3a.1"; **M3a.2 — that replacement opens at the ceiling of its own dims, 2026-10-21**, §"M3a.2"; **M3a.3 — the week's documented lags and first-tick re-rates counted apart, and two more genuine findings fixed (the flip's open at the old profile's rate, a superseded held target flushed after the controller moved on), 2026-10-28**, §"M3a.3"; **M3a.4: a full rebuild opens at the plan's current size and rate, also while an M2 dims swap is in flight (the 2026-11-18 week's two shapes), 2026-11-19**, §"M3a.4"; **M3a.5: the shadow judges each build once, against the plan of its own moment, so a build carried past a dropped pass or a stale adoption is no longer judged against a later pass's plan (the 2026-11-27 week's two shapes), 2026-11-27**, §"M3a.5"; M3b not built)
+`M0` measurement → `M1` media thread → `M2` make-before-break → `M3` plan handoff (**designed 2026-09-08**, §"M3 — the plan handoff, as designed"; **M3a — the plan in SHADOW — built 2026-10-18**, §"M3a — as built"; **M3a.1 — stale replacements counted apart, and the shadow's first genuine finding (a dims replacement opened at the old frame's rate), 2026-10-21**, §"M3a.1"; **M3a.2 — that replacement opens at the ceiling of its own dims, 2026-10-21**, §"M3a.2"; **M3a.3 — the week's documented lags and first-tick re-rates counted apart, and two more genuine findings fixed (the flip's open at the old profile's rate, a superseded held target flushed after the controller moved on), 2026-10-28**, §"M3a.3"; **M3a.4: a full rebuild opens at the plan's current size and rate, also while an M2 dims swap is in flight (the 2026-11-18 week's two shapes), 2026-11-19**, §"M3a.4"; **M3a.5: the shadow judges each build once, against the plan of its own moment, so a build carried past a dropped pass or a stale adoption is no longer judged against a later pass's plan (the 2026-11-27 week's two shapes), 2026-11-27**, §"M3a.5"; M3b not built on the pump: [FR-167](FR-167-rc-media-pipeline-finished.md)'s D25 builds it inside FR-167's R8, and the driven reads AC10 still owes gate R8's first canary)
 → `M4` one controller (FR-63 B1/B2) → `M5` the deletions (FR-62 A4 + FR-63 B3) ·
 ~~`T1` transport classification~~ (→ **FR-71 #1362**, 2026-09-05) · `P1` priors decay + visible overrides.
 
@@ -1373,7 +1373,7 @@ denominator), the B3 driven green, and two driven moves the window did not
 contain — a geometry dims swap on a QSV host and a Priority move on a relay
 (both need a QSV / relay host that can be driven without interrupting a person at
 it; the headless Linux hosts are `vaapi`). M3b does not start before the week
-holds.
+holds. *(2026-12-15: by [FR-167](FR-167-rc-media-pipeline-finished.md)'s D25, M3b is built inside FR-167's R8, and the reads owed here gate R8's first canary.)*
 
 ## M3a.4: a full rebuild opens at the plan's size and rate (2026-11-19)
 
@@ -1505,7 +1505,7 @@ release after failing on the one before it (S2 is drivable on a DXGI-direct
 host with an idle screen: lift a cap to native, and read for an inline open at
 the old size after the adoption; S1 needs an AMF host at a lock screen with
 nobody at it), and what §"The restarted week" still owes: B3's driven green and
-the two driven moves. M3b does not start before the week holds.
+the two driven moves. M3b does not start before the week holds. *(2026-12-15: by [FR-167](FR-167-rc-media-pipeline-finished.md)'s D25, M3b is built inside FR-167's R8, and the reads owed here gate R8's first canary.)*
 
 ## M3a.5: a build is judged once, against the plan of its own moment (2026-11-27)
 
@@ -1666,7 +1666,7 @@ the last release without it:
 | S1 | a Windows host with DXGI-direct capture and an encoder that re-rates in place (NVENC), with two displays to take S1's path; a session over TURN to a viewer the frame-rate cap holds at a skip divisor above 1 (a slow viewer device). Move the native geometry under the session: change the primary display's resolution, or lock the screen so that capture falls back to GDI's virtual screen, then unlock. The shape needs the open's pass dropped and the next tick to cross a rung, so repeat until it shows | `FFmpeg DC pump: encoder (re)built`, `FFmpeg DC pump: viewer-rate fps cap` lines with `skip_divisor` above 1 and `frames_skipped_decode` rising across the open, then at the next `FFmpeg DC pump set_bitrate (AIMD)` move `FR-70 M3a: the shadow plan diverged ...` with `field="bitrate"`, and `bitrate: 1` from there | `bitrate: 0`, and `plan_stale_ticks` up by one, with the `FR-70 M3a.3: the controller re-rated ...` line naming `kind="open-first-tick"` |
 | S2 | a rebuild-bound host (QSV or AMF), DXGI-direct capture, an idle screen, and the viewer in fit mode on a direct path. Drag the viewer's window through several sizes within about 2 s; repeat until the lag line logs | `FR-70 M3a.3: the plan's geometry lagged ...` with `moved="target"`, then `FR-70 M3a: a replacement was adopted after the plan moved ...` with `kind="dims"`, then `field="dims"` with the plan and inline values swapped against the lag line, and `dims: 1` from there | `dims: 0`; the lag line still logs and `plan_lags` rises, and `plan_stale_swaps` does not count that swap |
 
-M3b does not start before the week holds.
+M3b does not start before the week holds. *(2026-12-15: by [FR-167](FR-167-rc-media-pipeline-finished.md)'s D25, M3b is built inside FR-167's R8, and the reads owed here gate R8's first canary.)*
 
 ## Acceptance criteria
 
@@ -1721,7 +1721,7 @@ M3b does not start before the week holds.
       across the fleet's FFmpeg DC sessions over a week on the release carrying
       M3a, and every driven plan move (resolution, Priority, transport) moves
       `plan_epoch` without a divergence. The retirement gate for the inline
-      arithmetic: M3b does not start until it holds. *(2026-10-21: the fleet
+      arithmetic: no loop reads the plan until it holds, and since FR-167's D25 that loop is FR-167's R8. *(2026-10-21: the fleet
       read had 57 of 58 sessions zero; its one divergence was a stale
       replacement — not a plan bug, counted apart from the release carrying
       M3a.1. A driven session then found the first GENUINE plan bug: a dims
