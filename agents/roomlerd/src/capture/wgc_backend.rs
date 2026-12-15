@@ -1199,8 +1199,9 @@ mod tests {
     /// #3355 — only that failure proves it. An open that gave up waiting for the
     /// ready-ack leaves the worker wherever it was, perhaps still inside the MTA,
     /// and the read below would then pass with the pin or without it. So on the
-    /// ack timeout this test cannot decide, and it SKIPS: it says why on stderr
-    /// and returns before the read, so the timeout never counts as the property
+    /// ack timeout this test cannot decide, and it SKIPS: it says why on stderr,
+    /// and on CI in the run's step summary too, since the lane's capture hides
+    /// a passing test's stderr; then it returns before the read, so the timeout never counts as the property
     /// holding. It does not fail the lane either (FR-167 #4958): a slow Windows
     /// runner hit the 2 s timeout and turned the recorder job red with nothing
     /// broken. Wherever the open fails as this test needs, it still fails when
@@ -1226,6 +1227,27 @@ mod tests {
                  timeout, not by the failed init this test needs, so it cannot tell whether \
                  the MTA outlived the worker (a host this slow cannot run it): {e:#}"
             );
+            // libtest captures a passing test's stderr, and the CI lane runs
+            // this test without `--nocapture`, so there a skip would read as a
+            // bare `ok`: on a runner that is always this slow, the pin's only
+            // test would never test again and nothing would say so. The run's
+            // summary page is a file the job renders as written, out of
+            // capture's reach, so the skip shows there. Best effort: a
+            // summary that cannot be written leaves the stderr line.
+            if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+                use std::io::Write as _;
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(summary)
+                {
+                    let _ = writeln!(
+                        file,
+                        "⚠️ SKIP `the_mta_outlives_a_wgc_worker`: ack timeout (2 s), the \
+                         property was NOT tested on this run"
+                    );
+                }
+            }
             return;
         }
         let apartment = std::thread::spawn(|| {
