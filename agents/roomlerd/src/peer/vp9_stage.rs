@@ -309,20 +309,20 @@ impl ShellHooks for Vp9Hooks {
         self.soft_cap
     }
 
-    fn on_encoded(&mut self, ev: &Encoded, _stepped: &Stepped, st: &mut ShellState) {
-        self.overlay(st);
-        self.mark(st);
-        self.shed_total += u64::from(ev.shed);
-        self.win_encode_us += ev.encode_us;
-        self.win_encode_ops += 1;
-        let (qp_sum, qp_max, qp_n) = ev.qp;
-        self.win_qp.0 += qp_sum;
-        self.win_qp.1 = self.win_qp.1.max(qp_max);
-        self.win_qp.2 += qp_n;
-        // rc.187 — a real frame counts the motion episode; the first
-        // keepalive after a burst asks a key frame (FR-10: not on a thrifty
-        // relay). The stage codes it at its next encode.
-        if ev.real {
+    /// rc.187 — a real frame counts the motion episode; the first keepalive
+    /// after a burst asks a key frame (FR-10: not on a thrifty relay). The old
+    /// pump stepped the gate where it took the frame, upstream of its drops
+    /// (the viewer skip, the unopened channel), so it is stepped here, for a
+    /// frame encoded or dropped after the take, never in `on_encoded`. The
+    /// stage codes the key frame at its next encode.
+    fn on_captured(
+        &mut self,
+        real: bool,
+        _motion: &[crate::capture::stage::Motion],
+        _damage_pm: Option<u32>,
+        st: &mut ShellState,
+    ) {
+        if real {
             self.settle_kf.note_real_frame();
         } else if let Some(burst) = self.settle_kf.should_fire_on_settle(Instant::now()) {
             if st.constrained && self.relay_idr_thrift {
@@ -338,6 +338,18 @@ impl ShellHooks for Vp9Hooks {
                 );
             }
         }
+    }
+
+    fn on_encoded(&mut self, ev: &Encoded, _stepped: &Stepped, st: &mut ShellState) {
+        self.overlay(st);
+        self.mark(st);
+        self.shed_total += u64::from(ev.shed);
+        self.win_encode_us += ev.encode_us;
+        self.win_encode_ops += 1;
+        let (qp_sum, qp_max, qp_n) = ev.qp;
+        self.win_qp.0 += qp_sum;
+        self.win_qp.1 = self.win_qp.1.max(qp_max);
+        self.win_qp.2 += qp_n;
         // FR-112 P2 — the software tier steps once per 30 encoded frames, on
         // windows that encoded something.
         self.pace_frames += 1;
@@ -808,5 +820,34 @@ mod tests {
         assert_eq!((f.width, f.height), (64, 48));
         assert!(matches!(&f.data, FrameData::Cpu(v) if !v.iter().all(|b| *b == 1)));
         assert!(matches!(src.take(Instant::now()), Taken::Empty));
+    }
+
+    /// #5004 — the old pump's law, not FFmpeg's: the libvpx pump never stepped
+    /// the governor's encode pressure (rc.186, `governor.heartbeat`; libvpx
+    /// has its own levers), and its 30-frame block stepped only the software
+    /// pace and FR-148's `note_plan` and `heartbeat`. `Vp9Hooks` calls the
+    /// same and no more, so the stage adds no encode-pressure step to VP9.
+    #[test]
+    fn vp9_takes_no_encode_pressure_step_on_either_arm() {
+        let peer = include_str!("../peer.rs").replace("\r\n", "\n");
+        let head = "async fn media_pump_vp9_444_dc(";
+        assert_eq!(peer.matches(head).count(), 1, "one {head:?} in peer.rs");
+        let rest = &peer[peer.find(head).unwrap()..];
+        let old = &rest[..rest.find("\n}\n").expect("the pump's end")];
+        let here = include_str!("vp9_stage.rs").replace("\r\n", "\n");
+        // Built, so this cell's own text does not match it.
+        let head = ["impl ShellHooks for ", "Vp9Hooks {"].concat();
+        assert_eq!(here.matches(&head).count(), 1, "one {head:?}");
+        let rest = &here[here.find(&head).unwrap()..];
+        let hooks = &rest[..rest.find("\n}\n").expect("the impl's end")];
+        for (arm, body) in [("the old pump", old), ("Vp9Hooks", hooks)] {
+            assert!(
+                !body.contains("governor.heartbeat("),
+                "{arm}: no encode pressure"
+            );
+            assert!(body.contains(".pace_software("), "{arm}: the software pace");
+            assert!(body.contains(".note_plan("), "{arm}: FR-148 P3-3");
+            assert!(body.contains(".heartbeat(&"), "{arm}: FR-148 P0");
+        }
     }
 }
