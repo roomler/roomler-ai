@@ -3823,3 +3823,23 @@ jobs:
           family: windows-agent-extras
           key: ${{ steps.seed.outputs.key }}
           exact: ${{ steps.seed.outputs.exact }}
+
+  rc-path-timeline-self-test:
+    # FR-167 (#4958) — scripts/rc-path-timeline.cjs, FR-148's path timeline:
+    # its self-test reads every message, field and premise it parses from the
+    # agent's source and the vendored SCTP's, so a rename or a new writer in
+    # those files turns it red. No lane ran it, and three of its checks stood
+    # red on master behind FR-148 P3-3 (#4873) until a hand run found them.
+    # It needs only Node and the checkout, and takes seconds, so it runs on
+    # every pull request with no `needs`.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: The path timeline's self-test (FR-148, FR-167)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: rc-path-timeline.cjs self-test
+        run: node scripts/rc-path-timeline.cjs --self-test

@@ -2132,9 +2132,35 @@ function selfTest() {
     // packets at least; a fast retransmit sets it to ssthresh, four packets
     // at least; growth adds; the handle's two writes come from windows.rs
     // alone, each floored at one MTU; and the agent calls the handle from the
-    // open-time train alone (media_probe.rs). A change that writes the window
-    // anywhere else fails here: read t3Of and THE MESH RELAY'S T3 again.
-    const rsOf = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? rsOf(path.join(dir, e.name)) : /\.rs$/.test(e.name) && !/_test\.rs$/.test(e.name) ? [path.join(dir, e.name)] : []));
+    // open-time train (media_probe.rs) and, since FR-148 P3-3 (#4873), from
+    // the session probe's exit (media_probe/session.rs `exit_probe`), which
+    // only lowers: never above the window it finds, so one packet only onto
+    // a one-packet snapshot or a window an expiry left. Both run on agents
+    // that write `loss`, which t3Of reads by its count. A change that writes
+    // the window anywhere else fails here: read t3Of and THE MESH RELAY'S T3
+    // again. A file is read as code unless it is a `_test.rs` or a module
+    // its parent declares under `#[cfg(test)]` (P3-2's `cells.rs` and
+    // `machine.rs`), with every file below such a module.
+    const testOnly = (root) => {
+      const out = [];
+      const walk = (dir) => {
+        for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+          const file = path.join(dir, e.name);
+          if (e.isDirectory()) {
+            walk(file);
+            continue;
+          }
+          if (!/\.rs$/.test(e.name)) continue;
+          const own = /^(?:mod|lib|main)\.rs$/.test(e.name) ? dir : file.slice(0, -3);
+          for (const m of lf(fs.readFileSync(file, 'utf8')).matchAll(/^[ \t]*#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod (\w+);/gm)) out.push(path.join(own, m[1]));
+        }
+      };
+      walk(root);
+      return out;
+    };
+    const tests = testOnly(src).concat(testOnly(path.join(__dirname, '..', 'crates', 'vendored', 'webrtc-sctp', 'src')));
+    const isTest = (file) => tests.some((t) => file === `${t}.rs` || file.startsWith(t + path.sep));
+    const rsOf = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? rsOf(path.join(dir, e.name)) : /\.rs$/.test(e.name) && !/_test\.rs$/.test(e.name) && !isTest(path.join(dir, e.name)) ? [path.join(dir, e.name)] : []));
     const sctpSrc = path.join(__dirname, '..', 'crates', 'vendored', 'webrtc-sctp', 'src');
     const cwndWrites = [];
     const handleWrites = [];
@@ -2149,8 +2175,9 @@ function selfTest() {
     const sets = Array.from(aint.matchAll(/^\s*(.*)\n\s*self\.cwnd = ([^;]+);/gm), (m) => `${m[1]} => ${m[2]}`);
     const wnd = lf(fs.readFileSync(path.join(sctp, 'windows.rs'), 'utf8'));
     const handleCalls = rsOf(src).filter((file) => /\btry_(?:restore|lower)\(/.test(fs.readFileSync(file, 'utf8'))).map((file) => path.relative(src, file).split(path.sep).join('/'));
+    const probeExit = lf(fs.readFileSync(path.join(src, 'media_probe', 'session.rs'), 'utf8'));
     check(
-      'source: one packet comes from a T3 expiry or from the window handle given a one-packet snapshot: the window starts at 4,380, a fast retransmit sets it to ssthresh (four packets at least), growth adds, the handle writes from windows.rs alone and never under one MTU, and the agent calls it from the train alone',
+      'source: one packet comes from a T3 expiry or from the window handle given a one-packet snapshot: the window starts at 4,380, a fast retransmit sets it to ssthresh (four packets at least), growth adds, the handle writes from windows.rs alone and never under one MTU, and the agent calls it from the train and the session probe\'s exit alone, the exit only lowering',
       aint.includes('let cwnd = std::cmp::min(4 * mtu, std::cmp::max(2 * mtu, 4380));') &&
         JSON.stringify(cwndWrites.slice().sort()) ===
           JSON.stringify(
@@ -2172,7 +2199,10 @@ function selfTest() {
         JSON.stringify(handleWrites.slice().sort()) === JSON.stringify(['association/windows.rs: write_cwnd', 'association/windows.rs: write_windows']) &&
         wnd.includes('let cwnd = to.cwnd.max(ai.mtu);\n        ai.write_windows(&Windows { cwnd, ..*to });') &&
         wnd.includes('let after = before.min(to.cwnd.max(in_flight).max(ai.mtu));\n        ai.write_cwnd(after);') &&
-        JSON.stringify(handleCalls) === JSON.stringify(['media_probe.rs']),
+        JSON.stringify(handleCalls.slice().sort()) === JSON.stringify(['media_probe.rs', 'media_probe/session.rs']) &&
+        !/\btry_restore\(/.test(probeExit) &&
+        probeExit.split(/\btry_lower\(/).length === 2 &&
+        probeExit.includes('if let Some(done) = exit.step(t0.elapsed(), |to| windows.try_lower(to)) {'),
       [cwndWrites.join(' | '), sets.join(' | '), handleWrites.join(' | '), handleCalls.join(' | ')].join(' || '),
     );
     // FR-148 AC4 and D52: derp.rs `run` writes the drop line on its keepalive
@@ -2306,8 +2336,8 @@ function selfTest() {
         /pub still: \(u64, u64\),/.test(inflight),
     );
     // Where the span lies (trainSession): the line is written once `run` has
-    // returned; `run` returns once the span and the restore loop have both
-    // ended; the span closes at its reading of the clock or at its bound; the
+    // returned (`run_keeping` since FR-148 P3-3, #4873, which `run` calls);
+    // it returns once the span and the restore loop have both ended; the span closes at its reading of the clock or at its bound; the
     // loop's bound is RESTORE_FOR after the stop, noted at the exit, before
     // the span's wait begins.
     const restoreFor = /pub const RESTORE_FOR: Duration = Duration::from_secs\((\d+)\);/.exec(mp);
@@ -2316,7 +2346,8 @@ function selfTest() {
       restoreFor &&
         Number(restoreFor[1]) * 1000 === RESTORE_FOR_MS &&
         mp.includes("/// The line a task's state gives once [`run`] has returned") &&
-        mp.includes('let end = exit(&state, &life, paced, window.as_ref(), end, reading).await;\n        let followed = settle(&link, &state, &life, probe.as_ref(), window.as_ref(), end).await;\n        state.finish(followed);\n        end\n') &&
+        mp.includes('run_keeping(&link, &state, &life).await.0\n') &&
+        mp.includes('let end = exit(state, life, paced, window.as_ref(), end, reading).await;\n        let followed = settle(link, state, life, probe.as_ref(), window.as_ref(), end).await;\n        state.finish(followed);\n        (end, probe)\n') &&
         mp.includes('state.note_stop();\n        let done = work(state, life, window).await;') &&
         mp.includes('let ((), followed) = tokio::join!(span, restore);') &&
         mp.includes('let at = Instant::now().min(first + SPAN);') &&
@@ -2333,8 +2364,8 @@ function selfTest() {
         mp.includes('first_write_ago: Some(Instant::now().saturating_duration_since(first_write)),') &&
         mp.includes('if let (Some(first), None) = (inner.first_write, inner.span_end) {') &&
         mp.includes('first_write_ago_ms = %OrNone(train.first_write_ago.map(whole_ms)),') &&
-        mp.includes('tokio::spawn(train_then_line(link, Arc::clone(&state), life, ctx));') &&
-        mp.includes('    run(link, Arc::clone(&state), life).await;\n    if let Some(line) = TrainLine::of(ctx, &state) {\n        emit_train(&line);\n    }\n}\n'),
+        mp.replace(/\s+/g, '').includes('tokio::spawn(train_then_line(link,Arc::clone(&state),life,ctx,train,session,));') &&
+        mp.includes('        let (_, kept) = one_exit::run_keeping(&link, &state, &life).await;\n        if let Some(line) = TrainLine::of(ctx, &state) {\n            emit_train(&line);\n        }\n'),
     );
   } catch (e) {
     check('source files readable', false, e.message);
