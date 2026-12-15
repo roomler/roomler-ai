@@ -3823,3 +3823,23 @@ jobs:
           family: windows-agent-extras
           key: ${{ steps.seed.outputs.key }}
           exact: ${{ steps.seed.outputs.exact }}
+
+  rc-rig-self-tests:
+    # FR-167 lane L6 (#4989, #5018) — the remote-desktop field rig's scripts:
+    # rc-pair.cjs (a phase's pair, the moving hours, the first-attempt rate,
+    # and the Rust log names it reads, which a rename would silence) and
+    # rc-rig.cjs (its arguments, its lease, and a rig of fake runners that a
+    # signal must end in seconds while a successor is pending). Both need only
+    # Node and the checkout, and take seconds, so this runs on every pull
+    # request with no `needs`.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: The RC field rig's self-tests (FR-167 L6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: rc-pair.cjs and rc-rig.cjs self-tests
+        run: node scripts/rc-pair.cjs --self-test && node scripts/rc-rig.cjs --self-test
