@@ -521,11 +521,19 @@ The catalogue splits powers that look adjacent, and each split was paid for:
 | `ADMINISTRATOR` under break-glass | recording | break-glass skips the host's consent, so a recording made under it would be covert — the hub strips `RECORD` whatever the mask says |
 | `ADMINISTRATOR` under break-glass | privacy mode | the same session never covers the device's screen: a curtain would hide it from the one person who could object — the hub strips the session's `PRIVACY` bit (FR-99) |
 | any bit below `ADMINISTRATOR` | `MANAGE_TENANT` | configuring the org is the owner's job — nothing in `DEFAULT_ADMIN` reaches it, only the bypass does |
+| any bit below `ADMINISTRATOR`, `MANAGE_AGENTS` with every grant bit included | adding an `rc_media_canary` entry (FR-167 D23) | an added name runs a media path's new code in a SYSTEM or root process before its field proof; the add has no bit of its own, so only the bypass reaches it ([remote-config.md](remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23)) |
 
 And the escalation rule that ties them together: **you cannot grant a permission
 you do not hold** (#600/#605). Enabling exec on a device needs `MANAGE_AGENTS`
 *and* `EXEC_DEVICE`; any `ssh_*` key needs `SSH_DEVICE`. Clearing an approval
-needs only `MANAGE_AGENTS` — revocation is not a grant.
+needs only `MANAGE_AGENTS` — revocation is not a grant. The canary list follows
+the same split (FR-167 D23): an add, counted against the stored list by whole
+names, needs `ADMINISTRATOR` (`cannot_add_media_canary`), and a shorter list,
+`none` or a clear needs only `MANAGE_AGENTS`, because taking new code away is a
+kill, not a grant. ⚠️ Never move the add to `MANAGE_AGENTS` for symmetry with
+`rc_media_legacy`, and never give it a bit of its own: a bit is one a managed
+role could carry, and the reconcile in §3 would hand it to every org at the next
+boot.
 
 ## 7 · Reference
 
@@ -542,4 +550,4 @@ needs only `MANAGE_AGENTS` — revocation is not a grant.
 | error → wire | `crates/core/src/error.rs` |
 | client contract | `ui/src/api/client.ts` |
 | UI mirror + predicates | `ui/src/utils/permissions.ts` |
-| tests | `crates/tests/src/member_role_ids_tests.rs`, `crates/tests/src/role_reconcile_tests.rs`, `crates/tests/src/device_diagnostics_tests.rs`, `crates/tests/src/tunnel_policy_permission_tests.rs`, `crates/tests/src/magic_dns_permission_tests.rs`, `ui/src/__tests__/api/client.spec.ts`, `ui/src/__tests__/stores/agents.spec.ts`, `ui/src/__tests__/stores/tunnelPolicies.spec.ts`, `ui/src/__tests__/stores/overlayRoutes.spec.ts` |
+| tests | `crates/tests/src/member_role_ids_tests.rs`, `crates/tests/src/role_reconcile_tests.rs`, `crates/tests/src/device_diagnostics_tests.rs`, `crates/tests/src/tunnel_policy_permission_tests.rs`, `crates/tests/src/magic_dns_permission_tests.rs`, `crates/tests/src/media_canary_push_tests.rs`, `ui/src/__tests__/api/client.spec.ts`, `ui/src/__tests__/stores/agents.spec.ts`, `ui/src/__tests__/stores/tunnelPolicies.spec.ts`, `ui/src/__tests__/stores/overlayRoutes.spec.ts` |

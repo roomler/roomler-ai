@@ -423,6 +423,20 @@ On 2026-12-15 the operator approved every proposal to bring this FR's end forwar
 
 Every push, taken or refused, is audited as every desired-config write is (`config_audit`, `crates/modules/fleet/src/remote_config.rs:389-403`).
 
+**As built (2026-12-15, #4991).** The hub approved the design with conditions, and the code follows them:
+
+- **"Dropped" is built as HELD, and no new decision number is taken** (D27 is R7's AC5 bar).
+  - An entry the daemon died under is held, never deleted from the file: every session refuses it as `<path>:crashed`, in its plan's `refused`, until the list stops naming it.
+  - The desired config is re-sent at every reconnect, so a deleted entry would come straight back; the hold is what makes the drop stick.
+  - The config report names it in `held`, and the server's state is `held`, never `applied`.
+  - Re-adding it is a new add, so an `ADMINISTRATOR`'s.
+- **The crash verdict is conservative, and deviates from #3289 on purpose.** A record left by a canary session that did not end cleanly holds its entries even across an unclean OS restart (a bugcheck, a power loss, a hard reset). Only a clean stop, a deliberate end, or the session's real end clears it. A GPU path can take the operating system down; a false hold costs one re-add, a false clear risks a crash loop on a fleet device.
+- **An add is a set difference of whole names against the STORED request**, and from not managed every name is one. `none` and not managed stay two requests on the wire, in the store, on the device and in the dialog.
+- **An add also needs the device's last hello to say `media-canary`**, matched by equality only: an agent before #4991 would drop the field unread and report the push applied, with no guard. A take-away needs nothing but `MANAGE_AGENTS`, on any agent.
+- **No role definition, and no bit, changed.** One audit call site records every arm.
+
+The line as built, with its anchors, the version skew and the guard's diagram: [remote-config.md](../remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23) and [rc-media-pipeline.md §2](../rc-media-pipeline.md#2-the-switches-rc_media_legacy-and-rc_media_canary).
+
 #### D24: RTP deleted in R11, not ported, if no browser class paints through it
 
 **What it changes.**

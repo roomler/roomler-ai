@@ -113,10 +113,13 @@ through that door should not be able to open it for others. So:
 |---|---|
 | enable exec on a device | `MANAGE_AGENTS` **and** `EXEC_DEVICE` |
 | enable SSH on a device | `MANAGE_AGENTS` **and** `SSH_DEVICE` |
-| other device config | `MANAGE_AGENTS` |
+| add an `rc_media_canary` entry (FR-167 D23, [below](#the-canary-list-pushable-inside-its-own-line-fr-167-d23)) | `ADMINISTRATOR` |
+| other device config, taking canary entries away included | `MANAGE_AGENTS` |
 
 Device owners (`owner_user_id`) are subject to the same rule. Both bits are
 deliberately absent from `DEFAULT_ADMIN`, which is what makes this meaningful.
+The canary add has no bit of its own: no role below `ADMINISTRATOR` holds it,
+whatever other bits it carries.
 
 ## 6. Shape
 
@@ -236,6 +239,14 @@ for the encoder keys (`crates/tunnel-core/src/env.rs:30`), so a key set in the
 daemon's environment reads `applied` after a restart while the environment's value
 is in force, and no restart changes that. A supervised Mac worker gets the root's
 value that way (`agents/roomlerd/src/macos_supervisor.rs:409`).
+
+⚠️ **`held` (FR-167 D23) is never `applied` either.** The device took the
+document, but its crash guard holds `rc_media_canary` entries a session ran when
+the daemon last ended without a clean stop, and names them in the report's
+`held` (`<path>:crashed`). The state beats `needs_restart` and `applied`
+(`crates/modules/fleet/src/agent.rs`, `remote_config_view`), because the list reads
+in force while those paths run their old code. What lifts it is in
+[the canary's line](#the-canary-list-pushable-inside-its-own-line-fr-167-d23).
 
 ⚠️ **`config-report` is a SEPARATE capability verb from `config`**, and this is
 the `ssh` / `ssh-consent` split recurring exactly as that doc predicted it
@@ -429,31 +440,108 @@ it does any key it predates. Until a device runs a release with R0a, its row rea
 `applied` while its sessions are unchanged. The release that carries R0a is named
 in [FR-135](fr/FR-135-one-rc-media-pipeline.md)'s step log.
 
-⚠️ **`rc_media_canary`, the key that turns a path's new code on before its
-default does, is NOT pushable**, for `zero_copy`'s reason (FR-132 decision 1):
-turning new code on stays the device's decision, or a release's. A body naming it
-is refused with a 403 and audited as `device_owned_switch`, by whole name
-(`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:104`; the refusal, `:380`),
-so a push never answers 200 as if it had taken. It is set on the device
-(`roomler config set rc_media_canary <names>`), is live the same way, and loses to
-`rc_media_legacy`. The model test that guards it compares whole keys
-(`the_device_owned_refusals_are_not_pushable`). A canary entry this build has no
-new code for, or whose requirement is on the old path, is refused and named in
-the plan's `refused`. The first name a build honours is `capture_wait`, from the
-release that carries FR-135 R4a: the two DataChannel pumps wait in the capture
+`rc_media_canary`, the key that turns a path's new code on before its default
+does, is set on the device (`roomler config set rc_media_canary <names>`) or
+pushed inside its own line (below). It is live the same way, and loses to
+`rc_media_legacy`. A canary entry this build has no new code for, or whose
+requirement is on the old path, is refused and named in the plan's `refused`. The
+first name a build honours is `capture_wait`, from the release that carries
+FR-135 R4a: the two DataChannel pumps wait in the capture
 ([remote-control.md §5.1g](remote-control.md#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)).
 The second is `capture_stage`, from the release that carries FR-135 R4b, and it
 stands on the first, so a device names both (`capture_wait,capture_stage`): the
 FFmpeg DataChannel pump captures on a thread of its own
 ([remote-control.md §5.1g](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)).
 
+#### The canary list, pushable inside its own line (FR-167 D23)
+
+Until FR-167 D23 the canary was not pushable, for `zero_copy`'s reason (FR-132
+decision 1), and a body naming it was refused as a `device_owned_switch`. D23 made
+it pushable so that a phase's new path can be turned on for opted-in devices with
+no release ([FR-167](fr/FR-167-rc-media-pipeline-finished.md) §5.1). It stays the
+one media key that turns new code on in a SYSTEM or root process before its field
+proof, so it has a line of its own, decided against the **stored** request:
+
+| the request, against the stored list | needs | refused with |
+|---|---|---|
+| adds a name (from not managed, every name is one) | `ADMINISTRATOR` | 403 `cannot_add_media_canary` |
+| adds a name to a device whose last hello lacks `media-canary` | the verb as well | 403 `media_canary_unsupported` |
+| a shorter list, `none`, `""` (a clear), or not managed | `MANAGE_AGENTS` alone, on an agent of any version | — |
+| the same names, in any order or spacing | nothing extra | — |
+
+- **An add is a set difference of whole names**
+  (`DesiredConfig::adds_media_canary`, `crates/remote_control/src/models.rs:3450`, on
+  `media_path_names`, `:3595`). `none` and blanks name nothing. `none` (managed, no
+  entries) and an absent key (not managed) stay two requests on the wire, in the
+  store, on the device and in the dialog.
+- **The bit** is `decide`'s own arm, after SSH's
+  (`crates/modules/fleet/src/remote_config.rs:271`). ⚠️ It is never `MANAGE_AGENTS` "for
+  symmetry with `rc_media_legacy`": legacy only sends a session back to code it
+  already ran, and the canary runs code no field read has proven yet. No new
+  permission bit either: `ADMINISTRATOR` is the bypass every role below it lacks.
+- **The verb.** A device whose agent predates D23 drops the field unread and
+  reports the push applied, with no crash guard behind it, so an add needs the
+  device's last hello to carry `media-canary` (`media_canary_supported`,
+  `crates/modules/fleet/src/remote_config.rs:291`). ⚠️ The verb is matched by equality,
+  never by prefix: a later `media-canary-v2` is not it
+  (`media_canary_matches_by_equality_only`). The bit is asked first, so a device
+  admin is told about the bit, never about the device's build.
+- **One audit call site** records every arm, the two new refusals included
+  (`route_verdict`, `crates/modules/fleet/src/remote_config.rs:310`).
+
+Version skew, each way:
+
+| server | agent | an add | a take-away |
+|---|---|---|---|
+| before D23 | any | 403 `device_owned_switch`, as before | 403 `device_owned_switch` |
+| D23 | before D23 (no `media-canary`) | 403 `media_canary_unsupported` | 200: the old agent ignores the key, which it never ran from a push |
+| D23 | D23 | 200, and the device's gates decide | 200 |
+
+**The device keeps its gates** (`agents/roomlerd/src/remote_config.rs`): only the
+primary org's push is taken, the opt-in is read live and is never in
+`DesiredConfig`, and the list is read at each session's open, so a session never
+changes path mid-flight. ⚠️ Revoking the opt-in afterwards does not undo an entry
+already written: the way back is a take-away push before the revoke, a local
+`roomler config clear rc_media_canary`, or the crash guard. On a one-row Mac the
+root hands its screen worker its LEGACY entries only (`media_legacy_for_delegate`),
+so a pushed canary entry runs in no delegated session
+(`a_pushed_canary_entry_is_never_handed_to_a_one_row_macs_worker`). `zero_copy`
+stays local: the route still knows no such key.
+
+**The crash guard** (`agents/roomlerd/src/canary_guard.rs`). A session about to run
+a canary entry beyond the build's default writes a record beside the config first
+(`rc-media-canary.json`, through the machine folder's held write on Windows), and
+its peer holds the mark until it drops, which every end of a session goes through.
+A record left open when the daemon ended, however it ended, HOLDS its entries at
+the next start:
+
+- every session refuses a held entry as `<path>:crashed`, and that path runs its
+  old code;
+- the config report names it under `held`, and the server's state is `held`,
+  never `applied` (`RemoteConfigState::Held`);
+- the hold lifts only when the list stops naming the entry: a take-away push, a
+  local edit, or a clear. Naming it again is a new add, so an `ADMINISTRATOR`'s.
+  The desired config is re-sent at every reconnect, and the standing list re-sent
+  changes nothing.
+
+⚠️ **The guard's verdict is conservative, on purpose, and differs from #3289's.**
+The crash bookkeeping reads a run its host ended (an OS restart, a power loss)
+as no crash. The guard does not: a record left by a session that did not end
+cleanly holds its entries even across an unclean OS restart, because a GPU path
+can take the operating system down with it. Only a clean stop (`run`'s graceful
+shutdown, a deliberate end of the daemon's own) or the session's real end clears a
+record. A false hold costs one `ADMINISTRATOR` re-add; a false clear risks a crash
+loop on a fleet device. A record that cannot be read holds every entry beyond the
+default the list names, and one that cannot be written refuses the session's
+entries as `unguarded`.
+
 ⚠️ **`rc_sessions_survive_reattach`, FR-138's switch that keeps a live remote
-session through the loss of the control socket, is not pushable either.** It
+session through the loss of the control socket, is not pushable.** It
 stays the device's decision, as `ws_flat_redial`, `ws_path_wake` and
 `tunnel_peers_survive_reattach` do: `DesiredConfig` has no such field
 (`crates/remote_control/src/models.rs:3275`), and the daemon reads the key when it
 starts (`crates/agent-core/src/config_surface.rs:742`). A body that names it is
-refused as one naming `rc_media_canary` is: a 403 whose message names this key,
+refused, as one naming `rc_media_canary` was before FR-167 D23: a 403 whose message names this key,
 audited as `device_owned_switch`, by whole name, so a key that only starts like it
 is not it (`DeviceSwitch`, `crates/modules/fleet/src/remote_config.rs:104`;
 `a_push_naming_the_resume_switch_is_refused_by_its_whole_name`,

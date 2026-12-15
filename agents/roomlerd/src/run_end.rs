@@ -110,6 +110,9 @@ struct Book {
     lock: OnceLock<WriteLock>,
     /// FR-155 P3b — the run's one-row gate, taken before `lock`.
     gate: OnceLock<Gate>,
+    /// FR-167 D23 — the run's crash guard of `rc_media_canary`: a deliberate
+    /// end is a clean stop for it too.
+    canary: OnceLock<crate::canary_guard::CanaryGuard>,
 }
 
 static BOOK: OnceLock<Book> = OnceLock::new();
@@ -123,7 +126,17 @@ pub fn open(config_path: &Path) {
         path: config_path.to_path_buf(),
         lock: OnceLock::new(),
         gate: OnceLock::new(),
+        canary: OnceLock::new(),
     });
+}
+
+/// FR-167 D23 — the run's crash guard, whose sessions' records a deliberate
+/// end clears as a clean stop does: an end of the daemon's own choosing is
+/// no crash under a canary entry.
+pub fn share_canary_guard(guard: &crate::canary_guard::CanaryGuard) {
+    if let Some(book) = BOOK.get() {
+        let _ = book.canary.set(guard.clone());
+    }
 }
 
 /// The daemon-wide write lock, so that a mark never lands between another
@@ -157,6 +170,11 @@ pub fn mark_deliberate_end(why: &str) -> Marked {
         return Marked::NoRun;
     };
     ENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    // FR-167 D23 — its own small file, so it does not wait on the marks'
+    // locks: the end is deliberate either way.
+    if let Some(guard) = book.canary.get() {
+        guard.clean_stop();
+    }
     let gate = book.gate.get().cloned().unwrap_or_default();
     let marked = mark_within(
         book.path.clone(),

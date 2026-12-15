@@ -1773,6 +1773,13 @@ pub enum RemoteConfigState {
     /// tell an operator SSH is open while the device still refuses every
     /// session.
     NeedsRestart,
+    /// FR-167 D23 — confirmed, but the device HOLDS BACK an `rc_media_canary`
+    /// entry the list names (`report.held`): its daemon did not survive a
+    /// session that ran it, and every session refuses it until the list stops
+    /// naming it. Beats `needs_restart` and `applied`: the entry is managed,
+    /// written and not in force, and the next move is the operator's (take it
+    /// off the list; putting it back is a new add, `ADMINISTRATOR`'s).
+    Held,
     /// The device refused — see `report.outcome` for which refusal. Both of
     /// them have a concrete next action, which is why they are surfaced rather
     /// than folded into "not applied".
@@ -1827,6 +1834,11 @@ pub struct DesiredConfigView {
     /// `""` is a request to clear the device's key. Absent = not managed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rc_media_legacy: Option<String>,
+    /// FR-167 D23 — the media paths turned on early, as pushed; `none` is a
+    /// list with no entries, `""` a request to clear the device's key, and
+    /// absent is not managed: three different requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rc_media_canary: Option<String>,
     /// #4947 — the IPv6 host switch: `on`, `off`, or `""` (a request to clear
     /// the device's key). Absent = not managed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1859,6 +1871,7 @@ impl From<roomler_ai_remote_control::models::DesiredConfig> for DesiredConfigVie
             color_description: d.color_description,
             zero_copy_deny: d.zero_copy_deny,
             rc_media_legacy: d.rc_media_legacy,
+            rc_media_canary: d.rc_media_canary,
             ice_host_ipv6: d.ice_host_ipv6,
             updated_by: d.updated_by.map(|i| i.to_hex()),
             updated_at: d.updated_at.map(fmt_dt),
@@ -1875,6 +1888,10 @@ pub struct ConfigReportView {
     pub outcome: roomler_ai_remote_control::models::ConfigOutcome,
     pub live: Vec<String>,
     pub needs_restart: Vec<String>,
+    /// FR-167 D23 — `rc_media_canary` entries the device holds back,
+    /// `<path>:<why>`. Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub reported_at: String,
@@ -1901,9 +1918,13 @@ fn remote_config_view(
     let current = report.as_ref().filter(|r| r.revision == desired.revision);
     let state = match current.map(|r| r.outcome) {
         Some(ConfigOutcome::Applied | ConfigOutcome::Noop) => {
+            // FR-167 D23 — a held canary entry beats both: it is managed and
+            // refused by every session, and only the operator can lift it.
             // `needs_restart` beats `applied`: the half that is merely written
             // down is the half an operator will otherwise act on wrongly.
-            if current.is_some_and(|r| !r.needs_restart.is_empty()) {
+            if current.is_some_and(|r| !r.held.is_empty()) {
+                RemoteConfigState::Held
+            } else if current.is_some_and(|r| !r.needs_restart.is_empty()) {
                 RemoteConfigState::NeedsRestart
             } else {
                 RemoteConfigState::Applied
@@ -1924,6 +1945,7 @@ fn remote_config_view(
             outcome: r.outcome,
             live: r.live,
             needs_restart: r.needs_restart,
+            held: r.held,
             detail: r.detail,
             reported_at: fmt_dt(r.reported_at),
         }),
@@ -3314,6 +3336,7 @@ mod remote_config_state_tests {
             outcome,
             live: vec![],
             needs_restart: needs_restart.iter().map(|s| s.to_string()).collect(),
+            held: vec![],
             detail: None,
             reported_at: bson::DateTime::now(),
         }
@@ -3422,6 +3445,51 @@ mod remote_config_state_tests {
             state(desired(1), None, &caps(&[RpcCap::Exec])),
             Some(RemoteConfigState::PushUnsupported)
         );
+    }
+
+    /// FR-167 D23 — a held canary entry is never reported as applied, nor
+    /// as a restart away: it beats both, on an `applied` report and a `noop`
+    /// one, and only for the revision the report is about.
+    #[test]
+    fn a_held_canary_entry_is_never_reported_as_applied() {
+        let held = |outcome, needs_restart: &[&str]| {
+            let mut r = report(1, outcome, needs_restart);
+            r.held = vec!["capture_wait:crashed".into()];
+            r
+        };
+        for outcome in [ConfigOutcome::Applied, ConfigOutcome::Noop] {
+            for needs_restart in [&[][..], &["ssh_enabled"][..]] {
+                assert_eq!(
+                    state(desired(1), Some(held(outcome, needs_restart)), &modern()),
+                    Some(RemoteConfigState::Held),
+                    "{outcome:?} {needs_restart:?}"
+                );
+            }
+        }
+        let mut stale = held(ConfigOutcome::Applied, &[]);
+        stale.revision = 0;
+        assert_eq!(
+            state(desired(1), Some(stale), &modern()),
+            Some(RemoteConfigState::Pending),
+            "an older revision's held list decides nothing"
+        );
+        let view = remote_config_view(desired(1), Some(held(ConfigOutcome::Noop, &[])), &modern())
+            .unwrap();
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["state"], "held", "{json}");
+        assert_eq!(
+            json["report"]["held"],
+            serde_json::json!(["capture_wait:crashed"]),
+            "{json}"
+        );
+        let quiet = remote_config_view(
+            desired(1),
+            Some(report(1, ConfigOutcome::Noop, &[])),
+            &modern(),
+        )
+        .unwrap();
+        let json = serde_json::to_value(&quiet).unwrap();
+        assert!(json["report"].get("held").is_none(), "{json}");
     }
 
     /// `config` is a PREFIX of `config-report`. A device advertising only

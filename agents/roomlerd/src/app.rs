@@ -4629,6 +4629,19 @@ async fn run_cmd(
             }
         }
     }
+    // FR-167 D23 — the crash guard of `rc_media_canary`, after the crash
+    // bookkeeping: each session that ran a canary entry and had not ended
+    // when the last run did holds its entries now, whatever ended that run
+    // (a host's end and an OS restart included: the hub's ruling). Never on
+    // a view (FR-43 P3a): that process writes nothing, and runs only its own
+    // file's entries, as before D23. A deliberate end clears its record as a
+    // clean stop does (`run_end`).
+    let canary_guard = (!unenrolled).then(|| {
+        roomlerd::canary_guard::CanaryGuard::start(config_path, cfg.rc_media_canary.as_deref())
+    });
+    if let Some(guard) = &canary_guard {
+        roomlerd::run_end::share_canary_guard(guard);
+    }
 
     // If the crash counter has tripped the rollback threshold AND we
     // have a known-good fallback to roll back TO that isn't this same
@@ -5127,7 +5140,9 @@ async fn run_cmd(
     )
     // FR-132 P1c — what this process runs, for the `needs_restart` it reports.
     .running_on(&cfg)
-    .with_write_gate(write_gate.clone());
+    .with_write_gate(write_gate.clone())
+    // FR-167 D23 — read at each session's open, and by the config report.
+    .with_canary_guard(canary_guard.clone());
     // FR-100 P1c — and every other live key it holds (`peer_auth`), from the
     // same config: a fresh `new` judges offers under `audit` until told.
     remote_cfg.adopt_local(&cfg);
@@ -6213,6 +6228,12 @@ async fn run_cmd(
     // have just promoted the version, in which case the unhealthy
     // flag is already false — load+save is a no-op).
     if graceful_shutdown {
+        // FR-167 D23 — a clean stop: no session's canary entry is left
+        // standing in the crash guard's record. Its own file, so it does not
+        // wait on the one-row lock below: the stop is clean either way.
+        if let Some(guard) = &canary_guard {
+            guard.clean_stop();
+        }
         // FR-155 P3b (W11) — the one-row lock first, for `MARK_BUDGET` at
         // most. Held by another run all that time (a conversion or a
         // `--revert` stopping this daemon inside its hold), the stop reads the

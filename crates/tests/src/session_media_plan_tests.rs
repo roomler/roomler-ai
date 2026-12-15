@@ -481,14 +481,16 @@ async fn a_pushed_media_plan_entry_takes_the_next_sessions_plan_away_with_no_res
     );
 
     // What the door refuses, from the review: a spelling no device can read is
-    // a 400 (it would be written, reported applied, and read as nothing), and
-    // the key that turns new code on is the device's, a 403. Neither moves the
-    // stored revision.
+    // a 400 (it would be written, reported applied, and read as nothing), on
+    // the list that turns new code on as on the one that takes it away. It
+    // does not move the stored revision. (Who may ADD a canary entry is
+    // FR-167 D23's, in `media_canary_push_tests`.)
     for (body, want) in [
         (json!({ "rc_media_legacy": "media-plan" }), 400),
         (json!({ "rc_media_legacy": "Media_Plan" }), 400),
         (json!({ "rc_media_legacy": "media_plan;stats" }), 400),
-        (json!({ "rc_media_canary": "media_plan" }), 403),
+        (json!({ "rc_media_canary": "media-plan" }), 400),
+        (json!({ "rc_media_canary": "capture_wait;stats" }), 400),
     ] {
         let resp = app
             .auth_put(&desired, &seeded.admin.access_token)

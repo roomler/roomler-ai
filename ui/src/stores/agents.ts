@@ -658,6 +658,12 @@ export type RemoteConfigState =
    *  `applied`: doing so tells an operator SSH is open while the device still
    *  refuses every session. */
   | 'needs_restart'
+  /** FR-167 D23 — confirmed, but the device's crash guard holds
+   *  `rc_media_canary` entries (`report.held`): a session ran them when the
+   *  daemon last ended without a clean stop, and every session refuses them
+   *  until the list stops naming them. NEVER merge this into `applied`: the
+   *  list reads in force while those paths run their old code. */
+  | 'held'
   /** The device said no — `report.outcome` says which no. */
   | 'refused'
   /** The device tried and failed; `report.detail` says why. */
@@ -685,6 +691,9 @@ export interface ConfigReport {
   live: string[]
   /** Keys written to disk, waiting on a restart. */
   needs_restart: string[]
+  /** FR-167 D23 — `rc_media_canary` entries the device's crash guard holds,
+   *  `<path>:crashed`. Absent when none, and from a daemon before D23. */
+  held?: string[]
   detail?: string
   reported_at: string
 }
@@ -724,9 +733,16 @@ export interface DesiredConfig {
   /** FR-135 §7.1 — the media paths a session runs on their OLD code (path
    *  names such as `media_plan`, or `none`), every FR-135 phase's kill switch;
    *  MANAGE_AGENTS only, live from the device's next session. `''` is a request
-   *  to clear the device's key. `rc_media_canary`, which turns new code on
-   *  early, is never pushable. */
+   *  to clear the device's key. It beats `rc_media_canary`. */
   rc_media_legacy?: string
+  /** FR-167 D23 — the media paths a session runs on their NEW code before the
+   *  release turns them on (the canary), live from the device's next session.
+   *  A request that ADDS a name to the stored list needs ADMINISTRATOR and a
+   *  device whose hello says `media-canary`; one that takes names away (a
+   *  shorter list, `none`, `''`, or not managed) needs MANAGE_AGENTS alone.
+   *  `none` (managed, no entries) and `undefined` (not managed) stay two
+   *  requests. */
+  rc_media_canary?: string
   /** #4947 — the IPv6 host switch: whether the device's sessions and tunnels
    *  offer host candidates on its IPv6 addresses; MANAGE_AGENTS only. `''` is
    *  a request to CLEAR the device's key (back to its built-in default, on),

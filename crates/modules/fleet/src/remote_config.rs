@@ -15,7 +15,9 @@ use axum::{
 };
 use bson::{DateTime, oid::ObjectId};
 use roomler_ai_db::models::role::permissions;
-use roomler_ai_remote_control::models::{DesiredConfig, parse_pushed_tribool, pushed_tribool_wire};
+use roomler_ai_remote_control::models::{
+    DesiredConfig, RpcCap, parse_pushed_tribool, pushed_tribool_wire,
+};
 use roomler_ai_services::dao::base::DaoError;
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +53,13 @@ pub struct DesiredConfigBody {
     /// denylists are: the device ignores a name its build does not know.
     #[serde(default)]
     pub rc_media_legacy: Option<String>,
+    /// FR-167 D23 — media path names whose new code a session runs early,
+    /// `none`, or blank (clear the device's key), in `rc_media_legacy`'s
+    /// shape. A list that ADDS a name to the stored one needs `ADMINISTRATOR`
+    /// and a device that advertised `media-canary` ([`decide`],
+    /// [`media_canary_supported`]); anything else `MANAGE_AGENTS` alone.
+    #[serde(default)]
+    pub rc_media_canary: Option<String>,
     /// #4947 — the IPv6 host switch: `on`, `off`, or blank (back to the
     /// device's default), read as `color_description` is.
     #[serde(default)]
@@ -95,16 +104,24 @@ pub enum ConfigDenyReason {
     /// FR-135 §7.1, FR-138 — the body names one of the device's own switches,
     /// which no server may push. All share one code; the words name the key.
     DeviceOwnedSwitch(DeviceSwitch),
+    /// FR-167 D23 — asked to ADD an `rc_media_canary` entry without holding
+    /// `ADMINISTRATOR`. Taking entries away needs `MANAGE_AGENTS` alone.
+    CannotAddMediaCanary,
+    /// FR-167 D23 — asked to ADD an `rc_media_canary` entry for a device
+    /// whose last hello did not advertise `media-canary`: its daemon would
+    /// drop the field unread and report the push applied.
+    MediaCanaryUnsupported,
 }
 
 /// A switch that is the device's own: each turns new code on, which is the
 /// device's decision or a release's, so no server may push it. A body naming
 /// one is refused by the switch's WHOLE name ([`DeviceSwitch::named_in`]).
+///
+/// FR-167 D23 took `rc_media_canary` off this list: the body has a field for
+/// it ([`DesiredConfigBody::rc_media_canary`]), and an added entry is
+/// [`decide`]'s, behind `ADMINISTRATOR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceSwitch {
-    /// FR-135 §7.1 — `rc_media_canary`, a media path's new code on early. It
-    /// shares no prefix with the pushable `rc_media_legacy`.
-    MediaCanary,
     /// FR-138 — `rc_sessions_survive_reattach`, a live session kept through
     /// the loss of the control socket. The server stages the fleet through
     /// its resume scope instead.
@@ -116,8 +133,7 @@ pub enum DeviceSwitch {
 }
 
 impl DeviceSwitch {
-    const ALL: [Self; 3] = [
-        Self::MediaCanary,
+    const ALL: [Self; 2] = [
         Self::SessionsSurviveReattach,
         Self::TunnelSessionsSurviveReattach,
     ];
@@ -125,7 +141,6 @@ impl DeviceSwitch {
     /// The switch's key in the device's config.
     pub fn key(self) -> &'static str {
         match self {
-            Self::MediaCanary => "rc_media_canary",
             Self::SessionsSurviveReattach => "rc_sessions_survive_reattach",
             Self::TunnelSessionsSurviveReattach => "tunnel_sessions_survive_reattach",
         }
@@ -146,6 +161,8 @@ impl ConfigDenyReason {
             Self::CannotGrantSsh => "cannot_grant_ssh",
             Self::DeviceOwnedKey => "device_owned_key",
             Self::DeviceOwnedSwitch(_) => "device_owned_switch",
+            Self::CannotAddMediaCanary => "cannot_add_media_canary",
+            Self::MediaCanaryUnsupported => "media_canary_unsupported",
         }
     }
 
@@ -164,10 +181,6 @@ impl ConfigDenyReason {
                 "External access is the device owner's to set, on the device: no server can \
                  push an external_* key"
             }
-            Self::DeviceOwnedSwitch(DeviceSwitch::MediaCanary) => {
-                "rc_media_canary turns a media path's new code on early, which is the \
-                 device's decision or a release's: no server can push it"
-            }
             Self::DeviceOwnedSwitch(DeviceSwitch::SessionsSurviveReattach) => {
                 "rc_sessions_survive_reattach keeps a live remote session through the loss \
                  of the device's control socket, which is the device's decision or a \
@@ -177,6 +190,16 @@ impl ConfigDenyReason {
                 "tunnel_sessions_survive_reattach keeps a device's live tunnel sessions \
                  through the loss of its control socket, which is the device's decision or \
                  a release's: no server can push it"
+            }
+            Self::CannotAddMediaCanary => {
+                "Adding an rc_media_canary entry turns a media path's new code on in a SYSTEM \
+                 or root process before its field proof, and requires ADMINISTRATOR. Taking \
+                 entries away (a shorter list, none, or a clear) needs MANAGE_AGENTS alone"
+            }
+            Self::MediaCanaryUnsupported => {
+                "This device's roomlerd is too old to take a pushed rc_media_canary: it would \
+                 ignore the entry and report the push applied, and it has no crash guard. \
+                 Update the device first; taking entries away works on any version"
             }
         }
     }
@@ -229,7 +252,82 @@ pub fn decide(
     {
         return Err(ConfigDenyReason::CannotGrantSsh);
     }
+    // FR-167 D23 — an ADDED `rc_media_canary` entry turns a media path's new
+    // code on in a SYSTEM or root process before its field proof: the half of
+    // FR-132 decision 1 to narrow, so `ADMINISTRATOR` alone may push it. Its
+    // worst case is a path that crashes a daemon nothing restarts, which then
+    // leaves the control plane until a person reaches it. A shorter list,
+    // `none`, a clear and not managed only take new code away, and the same
+    // names add nothing: `MANAGE_AGENTS` is enough for those, as for
+    // `rc_media_legacy`. Against the STORED list, as sets of whole names
+    // (`DesiredConfig::adds_media_canary`), so from not managed every name is
+    // an add.
+    //
+    // ⚠️ `ADMINISTRATOR`, not a new bit: the key is temporary (FR-167 AC16),
+    // a bit stored in role masks is never reused, and `ADMINISTRATOR` already
+    // sits outside every managed role below it. Never `MANAGE_AGENTS` "for
+    // symmetry" with the legacy list: that would hand code no field has
+    // proven, run as SYSTEM or root, to every `DEFAULT_ADMIN` row.
+    if requested.adds_media_canary(current)
+        && !permissions::has(caller_permissions, permissions::ADMINISTRATOR)
+    {
+        return Err(ConfigDenyReason::CannotAddMediaCanary);
+    }
     Ok(())
+}
+
+/// FR-167 D23 — the device half of an added `rc_media_canary` entry: the
+/// device's last hello must have advertised `media-canary`
+/// (`RpcCap::MediaCanary`), as FR-52's `decide_approval` reads its own verb.
+///
+/// A daemon without the verb drops the unknown field (its `DesiredConfig`
+/// denies no unknown field) and reports the push `applied`: a canary the
+/// dialog shows on and no session runs, on a device with no crash guard. Only
+/// an ADD is refused: taking entries away must always work, or a device that
+/// rolled back to an older agent could never have its list taken away.
+///
+/// Read from the row's last hello, all the server knows: an offline device
+/// that advertised it takes the add at its next connect.
+pub fn media_canary_supported(
+    current: &DesiredConfig,
+    requested: &DesiredConfig,
+    device_advertises: bool,
+) -> Result<(), ConfigDenyReason> {
+    if requested.adds_media_canary(current) && !device_advertises {
+        return Err(ConfigDenyReason::MediaCanaryUnsupported);
+    }
+    Ok(())
+}
+
+/// The route's whole verdict, in the order it asks: the caller's bits
+/// ([`decide`]), then a key or switch the body names that is the device's own,
+/// then the device half of an added canary entry ([`media_canary_supported`]).
+/// One function, so a unit test reads the order the route runs; the route
+/// records whatever it answers at its one audit call site.
+///
+/// The device's build is asked LAST: a caller the bits refuse learns nothing
+/// about it here.
+fn route_verdict(
+    perms: u64,
+    current: &DesiredConfig,
+    requested: &DesiredConfig,
+    rest: &std::collections::BTreeMap<String, serde_json::Value>,
+    device_advertises_media_canary: bool,
+) -> Result<(), ConfigDenyReason> {
+    decide(perms, current, requested)
+        .and_then(|()| {
+            if names_a_device_owned_key(rest) {
+                Err(ConfigDenyReason::DeviceOwnedKey)
+            } else if let Some(switch) = DeviceSwitch::named_in(rest) {
+                // FR-138, FR-158 — by WHOLE name: a key that only starts like
+                // a switch is not it, and a 200 would say a push took that
+                // never will.
+                Err(ConfigDenyReason::DeviceOwnedSwitch(switch))
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| media_canary_supported(current, requested, device_advertises_media_canary))
 }
 
 /// FR-52 — does a desired-config body name an `external_*` key?
@@ -341,6 +439,11 @@ pub async fn set_desired_config(
         roomler_ai_remote_control::models::check_media_path_list(v)
             .map_err(|e| ApiError::BadRequest(format!("rc_media_legacy: {e}")))?;
     }
+    // FR-167 D23 — the canary list takes the same shape, checked the same way.
+    if let Some(v) = body.rc_media_canary.as_deref() {
+        roomler_ai_remote_control::models::check_media_path_list(v)
+            .map_err(|e| ApiError::BadRequest(format!("rc_media_canary: {e}")))?;
+    }
 
     // Membership first: `get_member_permissions` is the membership check too,
     // so a non-member never reaches the policy below.
@@ -365,6 +468,7 @@ pub async fn set_desired_config(
         color_description,
         zero_copy_deny: body.zero_copy_deny,
         rc_media_legacy: body.rc_media_legacy,
+        rc_media_canary: body.rc_media_canary,
         ice_host_ipv6,
         revision: agent.desired_config.revision + 1,
         updated_by: Some(auth.user_id),
@@ -374,18 +478,13 @@ pub async fn set_desired_config(
     // ONE call site records both arms. `decide` returning a Result rather than
     // a bool is what makes "a new refusal that forgets to audit itself"
     // unrepresentable — the same shape as `agent_ssh::dispatch`.
-    let verdict = decide(perms, &agent.desired_config, &requested).and_then(|()| {
-        if names_a_device_owned_key(&body.rest) {
-            Err(ConfigDenyReason::DeviceOwnedKey)
-        } else if let Some(switch) = DeviceSwitch::named_in(&body.rest) {
-            // FR-135 §7.1, FR-138 — by WHOLE name: `rc_media_canary` shares no
-            // prefix with the pushable `rc_media_legacy`, and a 200 would say a
-            // push took that never will.
-            Err(ConfigDenyReason::DeviceOwnedSwitch(switch))
-        } else {
-            Ok(())
-        }
-    });
+    let verdict = route_verdict(
+        perms,
+        &agent.desired_config,
+        &requested,
+        &body.rest,
+        agent.capabilities.has_rpc(RpcCap::MediaCanary),
+    );
     if let Err(e) = state
         .config_audit
         .record(
@@ -780,7 +879,8 @@ mod tests {
     /// FR-135 §7.1 — `rc_media_legacy` is every FR-135 phase's kill switch: it
     /// only ever sends a session back to code the device already ran, so
     /// `MANAGE_AGENTS` alone may push it, a clear included, and nothing less may
-    /// push any of it. `rc_media_canary` has no field to push at all.
+    /// push any of it. `rc_media_canary`'s added entries are `ADMINISTRATOR`'s
+    /// (FR-167 D23, the tests below).
     #[test]
     fn the_media_legacy_list_needs_only_manage_agents() {
         for value in ["media_plan,stats", "none", ""] {
@@ -798,6 +898,226 @@ mod tests {
                     Err(ConfigDenyReason::NotDeviceAdmin),
                     "{value:?}"
                 );
+            }
+        }
+    }
+
+    /// An `rc_media_canary` request, every other key not managed.
+    fn canary(v: Option<&str>) -> DesiredConfig {
+        DesiredConfig {
+            rc_media_canary: v.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    /// Every caller below `ADMINISTRATOR` that holds `MANAGE_AGENTS`: a
+    /// default admin, one given every grant bit, and every bit there is but
+    /// `ADMINISTRATOR`. None of them may add a canary entry.
+    const DEVICE_ADMINS_BELOW_ADMINISTRATOR: [u64; 3] = [
+        DEFAULT_ADMIN,
+        DEFAULT_ADMIN | EXEC_DEVICE | SSH_DEVICE | RECORD_REMOTE_SCREEN,
+        ALL & !ADMINISTRATOR,
+    ];
+
+    /// FR-167 D23, the ADD row — a request that names an entry the STORED
+    /// list lacks needs `ADMINISTRATOR`, and no other bit stands in for it:
+    /// not `MANAGE_AGENTS`, not the exec, SSH or recording grant, not all of
+    /// them at once. An add from not managed (every name), from `none`, from a
+    /// blank, a longer list, a swap, and a name this build may not know (the
+    /// device's build decides what a name is; the server counts names).
+    /// Below `MANAGE_AGENTS` the first refusal is still the first.
+    #[test]
+    fn adding_a_media_canary_entry_needs_administrator() {
+        for (stored, asked) in [
+            (None, "capture_wait"),
+            (None, "capture_wait,stats"),
+            (Some("none"), "capture_wait"),
+            (Some(""), "capture_wait"),
+            (Some("stats"), "stats,capture_wait"),
+            (Some("stats"), "capture_wait"),
+            (Some("stats"), " stats , capture_wait , none "),
+            (Some("capture_wait"), "capture_wait,a_later_phase"),
+        ] {
+            let current = canary(stored);
+            let requested = canary(Some(asked));
+            assert!(
+                requested.adds_media_canary(&current),
+                "{stored:?} -> {asked:?} is an add"
+            );
+            for caller in DEVICE_ADMINS_BELOW_ADMINISTRATOR {
+                assert_eq!(
+                    decide(caller, &current, &requested),
+                    Err(ConfigDenyReason::CannotAddMediaCanary),
+                    "{caller:#x}: {stored:?} -> {asked:?}"
+                );
+            }
+            for caller in [ADMINISTRATOR, ALL] {
+                decide(caller, &current, &requested).unwrap_or_else(|e| {
+                    panic!("{caller:#x} may add: {stored:?} -> {asked:?}: {e:?}")
+                });
+            }
+            for caller in [0, DEFAULT_MEMBER] {
+                assert_eq!(
+                    decide(caller, &current, &requested),
+                    Err(ConfigDenyReason::NotDeviceAdmin),
+                    "{caller:#x}: {stored:?} -> {asked:?}"
+                );
+            }
+        }
+    }
+
+    /// FR-167 D23, the TAKE-AWAY row — a shorter list, `none`, a clear and
+    /// not managed only take new code away, so `MANAGE_AGENTS` alone may push
+    /// them, as it may `rc_media_legacy`, and on a device whose agent is too
+    /// old to take a canary at all. Below `MANAGE_AGENTS`, still refused:
+    /// managing a device's config is a device admin's, the kill included.
+    #[test]
+    fn taking_media_canary_entries_away_needs_only_manage_agents() {
+        let stored = canary(Some("capture_wait,stats"));
+        for asked in [
+            Some("stats"),
+            Some("capture_wait"),
+            Some(" stats , none "),
+            Some("none"),
+            Some(""),
+            None,
+        ] {
+            let requested = canary(asked);
+            assert!(!requested.adds_media_canary(&stored), "{asked:?}");
+            for caller in DEVICE_ADMINS_BELOW_ADMINISTRATOR {
+                route_verdict(caller, &stored, &requested, &Default::default(), false)
+                    .unwrap_or_else(|e| {
+                        panic!("{caller:#x} may take away, on an old agent: {asked:?}: {e:?}")
+                    });
+            }
+            for caller in [0, DEFAULT_MEMBER] {
+                assert_eq!(
+                    decide(caller, &stored, &requested),
+                    Err(ConfigDenyReason::NotDeviceAdmin),
+                    "{caller:#x}: {asked:?}"
+                );
+            }
+        }
+    }
+
+    /// FR-167 D23, the UNCHANGED row — the stored names again, however they
+    /// are spelled (order, spacing, a repeat, a stray `none`), need nothing
+    /// beyond the write's own bit: an admin saving the dialog for another key
+    /// re-sends another admin's list, and it is not theirs to grant.
+    #[test]
+    fn the_stored_media_canary_names_again_need_nothing_extra() {
+        let stored = canary(Some("capture_wait,stats"));
+        for asked in [
+            "capture_wait,stats",
+            "stats,capture_wait",
+            " stats ,  capture_wait ",
+            "stats,stats,capture_wait",
+            "capture_wait,stats,none",
+        ] {
+            let requested = canary(Some(asked));
+            assert!(!requested.adds_media_canary(&stored), "{asked:?}");
+            route_verdict(
+                DEFAULT_ADMIN,
+                &stored,
+                &requested,
+                &Default::default(),
+                false,
+            )
+            .unwrap_or_else(|e| panic!("{asked:?}: {e:?}"));
+        }
+        // …with another key changed in the same save.
+        let mut requested = stored.clone();
+        requested.rc_media_legacy = Some("media_plan".into());
+        decide(DEFAULT_ADMIN, &stored, &requested).unwrap();
+    }
+
+    /// FR-167 D23, the DEVICE row — an add for a device whose last hello did
+    /// not advertise `media-canary` is refused, `ADMINISTRATOR` included: its
+    /// agent would drop the field unread and report the push applied. The
+    /// caller's bits are asked first, so a device admin is told about the
+    /// bit, never about the device's build. A take-away needs no verb.
+    #[test]
+    fn an_added_media_canary_entry_needs_a_device_that_advertised_the_verb() {
+        let rest = std::collections::BTreeMap::new();
+        let unmanaged = DesiredConfig::default();
+        let add = canary(Some("capture_wait"));
+        for caller in [ADMINISTRATOR, ALL] {
+            assert_eq!(
+                route_verdict(caller, &unmanaged, &add, &rest, false),
+                Err(ConfigDenyReason::MediaCanaryUnsupported),
+                "{caller:#x}"
+            );
+            route_verdict(caller, &unmanaged, &add, &rest, true).unwrap();
+        }
+        for caller in DEVICE_ADMINS_BELOW_ADMINISTRATOR {
+            for advertises in [false, true] {
+                assert_eq!(
+                    route_verdict(caller, &unmanaged, &add, &rest, advertises),
+                    Err(ConfigDenyReason::CannotAddMediaCanary),
+                    "{caller:#x} {advertises}"
+                );
+            }
+        }
+        let kill = canary(Some("none"));
+        route_verdict(DEFAULT_ADMIN, &add, &kill, &rest, false).unwrap();
+    }
+
+    /// FR-167 D23 (d) — `none` and not managed are two requests and stay two:
+    /// `none` is managed with no entries, stored and shown and sent as
+    /// `none`; not managed is absent from all three. Neither names an entry,
+    /// so from either every name is an add.
+    #[test]
+    fn none_and_not_managed_stay_two_requests() {
+        let none = canary(Some("none"));
+        let unmanaged = canary(None);
+        assert!(!none.is_empty(), "`none` is a request");
+        assert!(unmanaged.is_empty(), "not managed is no request");
+        let stored = serde_json::to_value(&none).unwrap();
+        assert_eq!(stored["rc_media_canary"], serde_json::json!("none"));
+        assert!(
+            serde_json::to_value(&unmanaged)
+                .unwrap()
+                .get("rc_media_canary")
+                .is_none()
+        );
+        let shown =
+            serde_json::to_value(crate::agent::DesiredConfigView::from(none.clone())).unwrap();
+        assert_eq!(shown["rc_media_canary"], serde_json::json!("none"));
+        let shown =
+            serde_json::to_value(crate::agent::DesiredConfigView::from(unmanaged.clone())).unwrap();
+        assert!(shown.get("rc_media_canary").is_none(), "{shown}");
+        for from in [&none, &unmanaged] {
+            assert!(canary(Some("capture_wait")).adds_media_canary(from));
+        }
+    }
+
+    /// FR-167 D23 — the canary list is a field of the body now, never left in
+    /// its unknown keys, and so never refused as the device's own switch.
+    /// The two refusals it can draw have words of their own, each naming its
+    /// way forward.
+    #[test]
+    fn the_media_canary_list_is_a_field_with_refusals_of_its_own() {
+        let body: DesiredConfigBody =
+            serde_json::from_value(serde_json::json!({ "rc_media_canary": "capture_wait" }))
+                .unwrap();
+        assert_eq!(body.rc_media_canary.as_deref(), Some("capture_wait"));
+        assert!(body.rest.is_empty(), "{:?}", body.rest);
+        let refusals = [
+            (
+                ConfigDenyReason::CannotAddMediaCanary,
+                "cannot_add_media_canary",
+                ["ADMINISTRATOR", "MANAGE_AGENTS"],
+            ),
+            (
+                ConfigDenyReason::MediaCanaryUnsupported,
+                "media_canary_unsupported",
+                ["Update the device", "taking entries away"],
+            ),
+        ];
+        for (reason, wire, words) in refusals {
+            assert_eq!(reason.wire(), wire);
+            for word in words {
+                assert!(reason.message().contains(word), "{wire}: {word}");
             }
         }
     }
@@ -827,6 +1147,8 @@ mod tests {
             "rc_sessions_survive_reattach_v2",
             "rc_sessions_survive",
             "x_rc_sessions_survive_reattach",
+            // FR-167 D23 — no longer a switch: a field of the body.
+            "rc_media_canary",
             "rc_media_canary_x",
             "rc_media",
             "tunnel_sessions_survive_reattach_v2",

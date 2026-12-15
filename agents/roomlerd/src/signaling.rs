@@ -4368,6 +4368,7 @@ fn report_config_status(
     revision: u64,
     outcome: roomler_ai_remote_control::models::ConfigOutcome,
     detail: Option<&str>,
+    held: Vec<String>,
 ) {
     use roomler_ai_remote_control::models::ConfigReport;
 
@@ -4384,6 +4385,7 @@ fn report_config_status(
         outcome,
         live: Vec::new(),
         needs_restart: Vec::new(),
+        held,
         detail,
     };
     if outbound_tx.try_send(msg).is_err() {
@@ -4550,7 +4552,9 @@ pub(crate) async fn answer_config_push(
         },
     };
     drop(parked);
-    report_applied(outbound_tx, revision, applied);
+    // FR-167 D23 — read after the apply: the list the report speaks of is
+    // the one just written, and a kill push has lifted its holds.
+    report_applied(outbound_tx, revision, applied, remote_cfg.canary_held());
 }
 
 /// FR-155 P3b (W13) — the wait for the one-row lock on behalf of the parked
@@ -4588,18 +4592,34 @@ async fn write_parked_push(remote_cfg: crate::remote_config::RemoteConfigService
         );
         let applied = remote_cfg.apply_under(&push.desired, &permit).await;
         drop(permit);
-        report_applied(&push.outbound, push.revision, applied);
+        report_applied(
+            &push.outbound,
+            push.revision,
+            applied,
+            remote_cfg.canary_held(),
+        );
         return;
     }
 }
 
-/// The report of one push's reconcile ([`answer_config_push`]).
+/// The report of one push's reconcile ([`answer_config_push`]). `held` is
+/// FR-167 D23's: the `rc_media_canary` entries the crash guard holds that the
+/// list names, said on an `applied` or a `noop` answer, apart from `live`.
 fn report_applied(
     outbound_tx: &mpsc::Sender<ClientMsg>,
     revision: u64,
     applied: Result<crate::remote_config::Applied, String>,
+    held: Vec<String>,
 ) {
     use roomler_ai_remote_control::models::ConfigOutcome;
+    if !held.is_empty() {
+        warn!(
+            revision,
+            ?held,
+            "rc:agent.config — rc_media_canary names entries the crash guard holds: every \
+             session refuses them until the list stops naming them (FR-167 D23)"
+        );
+    }
     match applied {
         Ok(applied) if applied.is_noop() => {
             debug!(revision, "rc:agent.config — already matches; nothing to do");
@@ -4607,7 +4627,7 @@ fn report_applied(
             // not answered look identical otherwise, and the steady
             // state of this feature is "everything already matches" —
             // so the common case would be the one with no evidence.
-            report_config_status(outbound_tx, revision, ConfigOutcome::Noop, None);
+            report_config_status(outbound_tx, revision, ConfigOutcome::Noop, None, held);
         }
         Ok(applied) => {
             // Two lists, deliberately never one: `exec_enabled` is in
@@ -4637,6 +4657,7 @@ fn report_applied(
                     .iter()
                     .map(|k| k.to_string())
                     .collect(),
+                held,
                 detail: None,
             };
             if outbound_tx.try_send(msg).is_err() {
@@ -4650,6 +4671,7 @@ fn report_applied(
                 revision,
                 ConfigOutcome::Failed,
                 Some(e.as_str()),
+                Vec::new(),
             );
         }
     }
@@ -5980,7 +6002,13 @@ async fn handle_server_msg(
             // the ONE read of `rc_media_legacy` and `rc_media_canary`, so the
             // session never changes path mid-flight and a push applies from the
             // next session. One log line when either key spoke, none otherwise.
-            let media_paths = remote_cfg.media_paths_with(delegated_media_legacy.as_deref());
+            // FR-167 D23 — behind the crash guard: a held entry is refused
+            // `crashed`, and the record of the canary entries this session
+            // runs is written BEFORE the peer is built. The peer holds its
+            // mark: whichever way it ends, its drop releases the record, and
+            // a peer never built drops the mark here.
+            let (media_paths, canary_mark) =
+                remote_cfg.media_paths_for_session(session_id, delegated_media_legacy.as_deref());
             media_paths.log(session_id);
             // FR-138 — a session this connection may keep through its loss
             // holds one sender for everything (its link), which the table
@@ -6035,7 +6063,10 @@ async fn handle_server_msg(
             )
             .await
             {
-                Ok(p) => p,
+                Ok(p) => {
+                    p.hold_canary_mark(canary_mark);
+                    p
+                }
                 Err(e) => {
                     warn!(%session_id, %e, "AgentPeer::new failed; terminating");
                     let _ = reply_for_session(
@@ -7009,7 +7040,13 @@ async fn handle_server_msg(
                     "rc:agent.config ignored — only the primary enrollment may \
                      change machine-wide config"
                 );
-                report_config_status(outbound_tx, revision, ConfigOutcome::NotPrimary, None);
+                report_config_status(
+                    outbound_tx,
+                    revision,
+                    ConfigOutcome::NotPrimary,
+                    None,
+                    Vec::new(),
+                );
                 return Ok(());
             }
             // Gate 4, and the reason this feature does not erode it: the
@@ -7031,7 +7068,13 @@ async fn handle_server_msg(
                 // the server already knows it pushed and got nothing. What it
                 // does not know is WHY, and that difference is the whole gap
                 // between "update this device" and "go set one key on it".
-                report_config_status(outbound_tx, revision, ConfigOutcome::NotOptedIn, None);
+                report_config_status(
+                    outbound_tx,
+                    revision,
+                    ConfigOutcome::NotOptedIn,
+                    None,
+                    Vec::new(),
+                );
                 return Ok(());
             }
             // Opted in and primary: reconcile against the file on DISK.

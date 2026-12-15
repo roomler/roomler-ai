@@ -71,6 +71,11 @@ Full treatment, with the reasoning behind every control: [`docs/security-baselin
   - ⚠️⚠️ `EXEC_DEVICE`/`SSH_DEVICE` are in no row below the `ADMINISTRATOR` bypass. `DEFAULT_ADMIN |= EXEC_DEVICE`, a one-token edit that reads as tidying, would open exec-as-SYSTEM deployment-wide at the next boot, with no migration to review and no admin action to audit.
   - `RECORD_REMOTE_SCREEN` is in none of them either: a recording is a copy that outlives the session (FR-85).
   - `no_managed_role_below_administrator_seeds_a_root_shell` (`crates/db/src/models/role.rs`) checks all three.
+- **An ADDED `rc_media_canary` entry is `ADMINISTRATOR`'s (FR-167 D23).** It runs a media path's new code in a SYSTEM or root process before its field proof.
+  - `decide` counts the add against the STORED list, as sets of whole names. A shorter list, `none` or a clear is any device admin's (`MANAGE_AGENTS`), as `rc_media_legacy` is: taking new code away is a kill, not a grant.
+  - ⚠️ Never move the add to `MANAGE_AGENTS` "for symmetry" with `rc_media_legacy`, and never give it a bit of its own: a bit rides the additive reconcile above into every org.
+  - ⚠️ An add also needs the device's hello to say `media-canary`, matched by equality: an older agent drops the field unread and reports the push applied, with no crash guard.
+  - ⚠️ The device's crash guard holds an entry the daemon died under, an OS restart or a power loss included. Never relax it to #3289's "a host's end is not a crash": a GPU path can take the OS down. `docs/remote-config.md`, the canary's line.
 - **`users.email` holds an address only if that account PROVED it.**
   - It is a UNIQUE index, so it is a reservation, not a contact field, and account-linking keys off it.
   - An unverified provider assertion takes a `.invalid` placeholder.

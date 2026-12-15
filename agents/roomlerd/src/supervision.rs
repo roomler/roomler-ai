@@ -614,20 +614,37 @@ pub fn write_record_in(
     path: &Path,
     rec: &RestartRecord,
 ) -> Result<(), String> {
-    use std::io::Write as _;
     let body = serde_json::to_vec(rec).map_err(|e| format!("encoding the record: {e}"))?;
+    write_whole_in(machine, path, &body, "restart record")
+}
+
+/// A small record beside the config, written WHOLE: below the machine folder
+/// held from `machine` on Windows ([`write_held`]), else a temp file, fsync,
+/// rename, so a crash mid-write leaves the old record or the new one, never
+/// half of either. `site` names the record in the one WARN the held switch's
+/// `0` gives ([`roomler_node_core::machine_tree::held_switch_on`]).
+///
+/// The restart record's ([`write_record_in`]) and FR-167 D23's crash guard's
+/// (`canary_guard`): one by-path branch for both (FR-145 D8).
+pub(crate) fn write_whole_in(
+    machine: Option<&Path>,
+    path: &Path,
+    body: &[u8],
+    site: &'static str,
+) -> Result<(), String> {
+    use std::io::Write as _;
     #[cfg(windows)]
     if let Some(base) = machine
-        && roomler_node_core::machine_tree::held_switch_on("restart record")
+        && roomler_node_core::machine_tree::held_switch_on(site)
     {
-        return write_held(base, path, &body);
+        return write_held(base, path, body);
     }
     #[cfg(not(windows))]
-    let _ = machine;
+    let _ = (machine, site);
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&body)?;
+        f.write_all(body)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
     };
@@ -654,7 +671,7 @@ fn write_held(base: &Path, path: &Path, body: &[u8]) -> Result<(), String> {
 /// The machine's `%PROGRAMDATA%` when `path` is directly in the machine folder
 /// (`appdirs::machine_global_dir`) on Windows: the service's record; `None`
 /// anywhere else.
-fn machine_base_of(path: &Path) -> Option<PathBuf> {
+pub(crate) fn machine_base_of(path: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         use roomler_node_core::appdirs::{in_folder, machine_global_dir, machine_program_data};

@@ -1814,7 +1814,7 @@ const KEYS: &[KeyMeta] = &[
         tier: Tier::Advanced,
         live: true,
         kind: "string",
-        description: "FR-135 - media paths a remote-desktop session runs on their NEW code before the built-in default does: the same names as rc_media_legacy, which beats it. A name this build has no new code for is refused, session by session. Empty or `none` = no entries. This device only: never pushable. Applies from the next session, no restart.",
+        description: "FR-135 - media paths a remote-desktop session runs on their NEW code before the built-in default does: the same names as rc_media_legacy, which beats it. A name this build has no new code for is refused, session by session. Empty or `none` = no entries. Pushable through remote config (FR-167 D23): a push that adds a name needs an ADMINISTRATOR, one that takes names away a device admin. A name a session ran when this daemon did not end cleanly (a crash, a power loss, an OS restart) is held: every session refuses it as crashed until the list stops naming it. Applies from the next session, no restart.",
     },
     KeyMeta {
         key: "nvenc_split",

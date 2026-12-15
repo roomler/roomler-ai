@@ -51,7 +51,7 @@ async fn run_agent_signaling_as(
     cfg: AgentConfig,
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    run_agent_signaling_on(ctx, cfg, None, stop_rx).await
+    run_agent_signaling_on(ctx, cfg, None, stop_rx, None).await
 }
 
 /// FR-103 — like [`spawn_agent_signaling_as`], with the loop's config file
@@ -64,7 +64,23 @@ pub(crate) fn spawn_agent_signaling_on(
     stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let _ = run_agent_signaling_on(ctx, cfg, Some(config_path), stop_rx).await;
+        let _ = run_agent_signaling_on(ctx, cfg, Some(config_path), stop_rx, None).await;
+    })
+}
+
+/// FR-167 D23 — [`spawn_agent_signaling_on`] with the daemon's crash guard of
+/// `rc_media_canary` beside the config, as `run_cmd` starts it: a record
+/// a previous run left there holds its entries from this start.
+pub(crate) fn spawn_agent_signaling_guarded(
+    ctx: signaling::OrgCtx,
+    cfg: AgentConfig,
+    config_path: std::path::PathBuf,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let guard =
+        roomlerd::canary_guard::CanaryGuard::start(&config_path, cfg.rc_media_canary.as_deref());
+    tokio::spawn(async move {
+        let _ = run_agent_signaling_on(ctx, cfg, Some(config_path), stop_rx, Some(guard)).await;
     })
 }
 
@@ -73,6 +89,7 @@ async fn run_agent_signaling_on(
     cfg: AgentConfig,
     config_path: Option<std::path::PathBuf>,
     stop_rx: tokio::sync::watch::Receiver<bool>,
+    canary_guard: Option<roomlerd::canary_guard::CanaryGuard>,
 ) -> anyhow::Result<()> {
     let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Value type (OverlayView) is inferred from `run`'s Sender param. Keep
@@ -95,6 +112,16 @@ async fn run_agent_signaling_on(
         cfg.remote_config_enabled,
     )
     .running_on(&cfg);
+    // FR-167 D23 — the guarded agent is `run_cmd`'s: it seeds every live key
+    // from the config it started on, the media lists a session reads and the
+    // guard judges by included. The other agents keep the harness they had.
+    let remote_cfg = if canary_guard.is_some() {
+        let remote_cfg = remote_cfg.with_canary_guard(canary_guard);
+        remote_cfg.adopt_local(&cfg);
+        remote_cfg
+    } else {
+        remote_cfg
+    };
     signaling::run(
         // #4611 — every session peer this loop builds gathers on loopback.
         ctx.with_rc_gather(Gather::LoopbackOnly),
@@ -1165,13 +1192,13 @@ async fn a_device_that_has_not_opted_in_reports_its_refusal() {
     assert_eq!(rc["desired"]["exec_enabled"].as_bool(), Some(true));
 }
 
-async fn put_json(app: &TestApp, path: &str, token: &str, body: Value) -> (u16, Value) {
+pub(crate) async fn put_json(app: &TestApp, path: &str, token: &str, body: Value) -> (u16, Value) {
     let resp = app.auth_put(path, token).json(&body).send().await.unwrap();
     let status = resp.status().as_u16();
     (status, resp.json().await.unwrap_or(Value::Null))
 }
 
-async fn agent_row(
+pub(crate) async fn agent_row(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     aid: &str,
@@ -1193,7 +1220,7 @@ async fn agent_row(
 /// end proves, so a 200 the member gets afterwards is `MANAGE_AGENTS` alone
 /// and not a caller who holds everything. `desired` is the device's
 /// desired-config route.
-async fn make_member_a_device_admin(
+pub(crate) async fn make_member_a_device_admin(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     desired: &str,

@@ -14,13 +14,18 @@ import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
 import type { Agent } from '@/stores/agents'
+import { DEFAULT_ADMIN } from '@/utils/permissions'
 
-const hoisted = vi.hoisted(() => ({ agent: {} as Record<string, unknown> }))
+const hoisted = vi.hoisted(() => ({
+  agent: {} as Record<string, unknown>,
+  tenant: { myPermissions: null as number | null, isOwner: true },
+}))
 
 vi.mock('@/stores/agents', () => ({ useAgentStore: () => hoisted.agent }))
-// An owner may grant both exec and SSH, so no switch is disabled.
+// An owner may grant both exec and SSH, so no switch is disabled. FR-167 D23's
+// cells set a device admin's mask instead, for one test each.
 vi.mock('@/stores/tenant', () => ({
-  useTenantStore: () => ({ myPermissions: null, isOwner: true }),
+  useTenantStore: () => hoisted.tenant,
 }))
 
 import RemoteConfigDialog from '@/components/admin/RemoteConfigDialog.vue'
@@ -68,6 +73,7 @@ let store: ReturnType<typeof agentStore>
 beforeEach(() => {
   store = agentStore()
   hoisted.agent = store
+  hoisted.tenant = { myPermissions: null, isOwner: true }
 })
 
 let wrapper: VueWrapper | null = null
@@ -357,3 +363,123 @@ function captionOf(key: string): string {
   )
   return select?.nextElementSibling?.textContent?.replace(/\s+/g, ' ') ?? ''
 }
+
+// FR-167 D23 — the canary list: a field of its own, filled from the request;
+// an ADD is stopped before it is sent where the server would refuse it
+// (ADMINISTRATOR first, then a device whose hello says `media-canary`, matched
+// by equality), a take-away never is; and the crash guard's hold is on screen.
+describe('RemoteConfigDialog pushes the canary list inside D23 (FR-167)', () => {
+  /** A device of a build that takes a pushed canary list, unless `rpc` says
+   *  otherwise. */
+  function canaryAgent(
+    desired: Record<string, unknown>,
+    rpc: string[] = ['config', 'config-report', 'media-plan', 'media-canary'],
+    remote: Record<string, unknown> = {},
+  ): Agent {
+    return {
+      id: AGENT_ID,
+      name: 'build-01',
+      agent_version: '0.4.249',
+      capabilities: { rpc },
+      remote_config: { desired: { revision: 3, ...desired }, state: 'applied', ...remote },
+    } as unknown as Agent
+  }
+
+  async function typeInto(key: string, value: string) {
+    const input = field(key)!
+    input.value = value
+    input.dispatchEvent(new Event('input'))
+    await flushPromises()
+  }
+
+  function canaryWarning(): string | undefined {
+    return alerts().find((t) => t.includes('canary list'))
+  }
+
+  it('fills the field from the request, and an administrator sends an add', async () => {
+    mountOpen(canaryAgent({ rc_media_canary: 'capture_wait' }))
+    await flushPromises()
+    expect(field('rc_media_canary')?.value).toBe('capture_wait')
+    await typeInto('rc_media_canary', 'capture_wait, copy_readback')
+    expect(canaryWarning()).toBeUndefined()
+    button('Request')!.click()
+    await flushPromises()
+    expect(store.updateDesiredConfig).toHaveBeenCalledWith(TID, AGENT_ID, {
+      rc_media_canary: 'capture_wait, copy_readback',
+    })
+  })
+
+  it('stops a device admin below ADMINISTRATOR before an add, and never before a take-away', async () => {
+    hoisted.tenant = { myPermissions: DEFAULT_ADMIN, isOwner: false }
+    mountOpen(canaryAgent({ rc_media_canary: 'capture_wait,copy_readback' }))
+    await flushPromises()
+    // A swap adds a name: refused, Request off, the words say whose call it is.
+    await typeInto('rc_media_canary', 'capture_wait,cross_adapter')
+    expect(canaryWarning()).toContain('cross_adapter')
+    expect(canaryWarning()).toContain('ADMINISTRATOR')
+    expect(button('Request')?.disabled).toBe(true)
+    // The stored names again, in another order: nothing to stop.
+    await typeInto('rc_media_canary', 'copy_readback, capture_wait')
+    expect(canaryWarning()).toBeUndefined()
+    // A shorter list, none, and a blank box (not managed) are take-aways.
+    for (const v of ['capture_wait', 'none', '']) {
+      await typeInto('rc_media_canary', v)
+      expect(canaryWarning(), v).toBeUndefined()
+      expect(button('Request')?.disabled, v).toBe(false)
+    }
+    button('Request')!.click()
+    await flushPromises()
+    expect(store.updateDesiredConfig).toHaveBeenCalledWith(TID, AGENT_ID, {})
+  })
+
+  it('counts every name as an add when the list was not managed', async () => {
+    hoisted.tenant = { myPermissions: DEFAULT_ADMIN, isOwner: false }
+    mountOpen(canaryAgent({ rc_media_legacy: 'none' }))
+    await flushPromises()
+    await typeInto('rc_media_canary', 'capture_wait')
+    expect(canaryWarning()).toContain('ADMINISTRATOR')
+    await typeInto('rc_media_canary', 'none')
+    expect(canaryWarning()).toBeUndefined()
+  })
+
+  it('stops an add to a device whose hello lacks the verb, or says a longer one', async () => {
+    for (const rpc of [[], ['config', 'media-plan'], ['media-canary-v2']]) {
+      mountOpen(canaryAgent({ rc_media_canary: 'none' }, rpc))
+      await flushPromises()
+      await typeInto('rc_media_canary', 'capture_wait')
+      expect(canaryWarning(), rpc.join()).toContain('Update the device first')
+      expect(button('Request')?.disabled).toBe(true)
+      // The kill still goes out to an old device.
+      await typeInto('rc_media_canary', '')
+      expect(canaryWarning()).toBeUndefined()
+      wrapper?.unmount()
+      wrapper = null
+      document.body.innerHTML = ''
+    }
+  })
+
+  it('says what the crash guard holds, and the way back', async () => {
+    mountOpen(
+      canaryAgent(
+        { rc_media_canary: 'capture_wait' },
+        undefined,
+        {
+          state: 'held',
+          report: {
+            revision: 3,
+            outcome: 'applied',
+            live: [],
+            needs_restart: [],
+            held: ['capture_wait:crashed'],
+            reported_at: '2026-12-15T06:00:00Z',
+          },
+        },
+      ),
+    )
+    await flushPromises()
+    const status = alerts().find((t) => t.includes('crash guard holds'))
+    expect(status).toBeDefined()
+    expect(status).toContain("Held by the device's crash guard: capture_wait:crashed")
+    expect(status).toContain('until the canary list stops naming them')
+  })
+})

@@ -306,6 +306,12 @@ pub struct AgentPeer {
     /// delegation channel, relayed by the daemon under the DAEMON's identity,
     /// which is the identity the session row carries.
     outbound: mpsc::Sender<ClientMsg>,
+    /// FR-167 D23 — the crash guard's record of the `rc_media_canary` entries
+    /// this session runs ([`crate::canary_guard::CanaryMark`]), held for the
+    /// peer's life: its drop, the one point every end funnels through (see
+    /// `impl Drop`), releases the record. `None` for a session that runs no
+    /// entry beyond the build's default, or in a process with no guard.
+    canary_mark: std::sync::Mutex<Option<crate::canary_guard::CanaryMark>>,
 }
 
 /// FR-16 L0 — the in-process latency harness's one seam into a session.
@@ -1793,7 +1799,14 @@ impl AgentPeer {
             _sleep_notice: sleep_notice,
             carrier,
             outbound,
+            canary_mark: std::sync::Mutex::new(None),
         })
+    }
+
+    /// FR-167 D23 — hold the crash guard's record of this session's canary
+    /// entries for the peer's life (see the field).
+    pub fn hold_canary_mark(&self, mark: Option<crate::canary_guard::CanaryMark>) {
+        *self.canary_mark.lock().unwrap_or_else(|p| p.into_inner()) = mark;
     }
 
     /// FR-43 P2b-2 / FR-102 P9d — the sender this peer was constructed with:

@@ -50,6 +50,10 @@
             Saved on the device, waiting for a restart:
             <strong>{{ reportedKeys.needsRestart.join(', ') }}</strong>
           </div>
+          <div v-if="reportedKeys.held.length" class="text-body-2 mt-1">
+            Held by the device's crash guard:
+            <strong>{{ reportedKeys.held.join(', ') }}</strong>
+          </div>
           <div v-if="report?.detail" class="text-body-2 mt-2 font-italic">
             {{ report.detail }}
           </div>
@@ -222,10 +226,46 @@
           device itself. It can send sessions back to old code or clear the
           list, never turn a new stage on early, so no extra permission bit; it
           applies from the device's next session, with no restart. Turning a new
-          stage on early is the device's own setting, and cannot be pushed. A
+          stage on early is the canary list below, and this list beats it. A
           device whose roomlerd predates this key ignores it and reports the push
           applied.
         </div>
+        <v-text-field
+          v-model="mediaCanaryText"
+          label="Media paths on their new code early (rc_media_canary)"
+          placeholder="capture_wait"
+          density="compact"
+          variant="outlined"
+          hide-details
+          persistent-placeholder
+          class="mb-1"
+        />
+        <div class="text-caption text-medium-emphasis mb-2 ml-1">
+          The canary: comma-separated media path names whose new code the
+          device's sessions run before a release turns it on. Adding a name runs
+          new code in a SYSTEM or root process before its field proof, so it
+          takes an ADMINISTRATOR, and a device whose roomlerd says it takes the
+          list; taking names away (a shorter list, <code>none</code>, or a blank
+          box) is any device admin's, on any roomlerd. Blank = not managed (the
+          device keeps its own); <code>none</code> = no entries, which also
+          clears an entry set on the device itself. It applies from the device's
+          next session, with no restart. A name a session ran when roomlerd last
+          ended without a clean stop (a crash, a power loss, an OS restart) is
+          held by the device's crash guard: every session runs that path's old
+          code until this list stops naming it, and naming it again is a new
+          add.
+        </div>
+        <v-alert
+          v-if="canaryAddRefusal"
+          type="warning"
+          variant="tonal"
+          density="compact"
+          class="mb-4"
+          icon="mdi-shield-lock-outline"
+        >
+          {{ canaryAddRefusal }}
+        </v-alert>
+        <div v-else class="mb-2" />
         <!-- FR-130 P1b — four states, because a tribool key has three and a
              request adds "not managed". Cleared and "default" differ: the
              first leaves the device's value alone, the second clears it. -->
@@ -356,7 +396,12 @@
         </v-btn>
         <v-spacer />
         <v-btn variant="text" @click="close">Cancel</v-btn>
-        <v-btn color="primary" :loading="saving" :disabled="!dirty" @click="save">
+        <v-btn
+          color="primary"
+          :loading="saving"
+          :disabled="!dirty || !!canaryAddRefusal"
+          @click="save"
+        >
           Request
         </v-btn>
       </v-card-actions>
@@ -370,7 +415,7 @@ import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useAgentStore, type Agent, type DesiredConfig } from '@/stores/agents'
 import { useTenantStore } from '@/stores/tenant'
-import { canGrantDeviceExec, canGrantDeviceSsh } from '@/utils/permissions'
+import { canAddMediaCanary, canGrantDeviceExec, canGrantDeviceSsh } from '@/utils/permissions'
 import { triboolChoice, triboolWord } from '@/utils/managedTribool'
 import { VERSION_NOT_REPORTED, reportedVersion } from '@/utils/deviceVersion'
 import ManagedSwitch from './ManagedSwitch.vue'
@@ -457,6 +502,7 @@ const reportedKeys = computed(() => {
   return {
     live: fresh ? r.live : [],
     needsRestart: fresh ? r.needs_restart : [],
+    held: fresh ? (r.held ?? []) : [],
   }
 })
 
@@ -480,6 +526,14 @@ const status = computed<{ type: 'success' | 'info' | 'warning' | 'error'; icon: 
         title: 'Saved on the device — restart required',
         detail:
           'These keys are written to disk but not yet in effect. The SSH server is spliced into the packet path when the daemon starts, so it will not serve sessions until then.',
+      }
+    case 'held':
+      return {
+        type: 'warning',
+        icon: 'mdi-shield-alert-outline',
+        title: 'Applied — the crash guard holds a canary entry',
+        detail:
+          'The device took this configuration, but a session ran the media paths below when roomlerd last ended without a clean stop (a crash, a power loss or an OS restart). Every session runs their old code until the canary list stops naming them. Take them out of the list, or set it to none; naming one again is a new add, and an administrator’s call.',
       }
     case 'refused':
       return {
@@ -611,6 +665,54 @@ const mediaLegacyText = computed({
     draft.value.rc_media_legacy = t === '' ? undefined : t
   },
 })
+/** FR-167 D23 — the canary list, the same shape: a blank box is "not
+ *  managed", and `none` says "no entries". */
+const mediaCanaryText = computed({
+  get: () => draft.value.rc_media_canary ?? '',
+  set: (v: string) => {
+    const t = v.trim()
+    draft.value.rc_media_canary = t === '' ? undefined : t
+  },
+})
+/** The names of a media-path list as the server reads them
+ *  (`models::media_path_names`): whole names, `none` and blanks dropped. */
+function mediaPathNames(v: string | undefined): Set<string> {
+  return new Set(
+    (v ?? '')
+      .split(',')
+      .map((e) => e.trim())
+      .filter((e) => e !== '' && e !== 'none'),
+  )
+}
+/** The names this request ADDS to the stored canary list, the set the server
+ *  asks ADMINISTRATOR for (`DesiredConfig::adds_media_canary`). From not
+ *  managed, every name is one. */
+const canaryAdds = computed(() => {
+  const stored = mediaPathNames(remoteConfig.value?.desired.rc_media_canary)
+  return [...mediaPathNames(draft.value.rc_media_canary)].filter((n) => !stored.has(n))
+})
+const mayAddMediaCanary = computed(() =>
+  canAddMediaCanary(tenantStore.myPermissions, tenantStore.isOwner),
+)
+/** The device's last hello says it takes a pushed canary list. By equality,
+ *  as the server matches it: a longer verb is not this one. */
+const deviceTakesCanary = computed(
+  () => agent.value?.capabilities?.rpc?.includes('media-canary') === true,
+)
+/** Why the server would refuse this request's canary add, before it is
+ *  sent: the bit first, as the server asks it. `null` when nothing is added,
+ *  so a take-away is never stopped here. */
+const canaryAddRefusal = computed<string | null>(() => {
+  const added = canaryAdds.value
+  if (added.length === 0) return null
+  if (!mayAddMediaCanary.value) {
+    return `Adding ${added.join(', ')} to the canary list turns new code on early on a SYSTEM or root process, which takes an ADMINISTRATOR. You can take names away, or set it to none.`
+  }
+  if (!deviceTakesCanary.value) {
+    return `roomlerd ${daemonVersion.value} on this device cannot take a pushed canary list: it would ignore ${added.join(', ')} and report the push applied, with no crash guard. Update the device first; taking names away works on any version.`
+  }
+  return null
+})
 /** FR-130 P1b — the colour-description switch. A cleared select is "not
  *  managed"; "default" sends `''`, which clears the device's key. */
 const colorDescriptionChoice = computed({
@@ -667,6 +769,7 @@ watch(
       color_description: d?.color_description,
       zero_copy_deny: d?.zero_copy_deny,
       rc_media_legacy: d?.rc_media_legacy,
+      rc_media_canary: d?.rc_media_canary,
       ice_host_ipv6: d?.ice_host_ipv6,
     }
     original.value = JSON.stringify(draft.value)
