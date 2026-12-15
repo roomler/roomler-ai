@@ -113,8 +113,8 @@ default. Two keys of the device's config move a session between the two, as list
   `high_refresh`. A canary entry whose requirement is on the old path is refused as
   `requires:<path>` (`media_paths.rs:403`).
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  eight paths built, and only `stats` and `media_plan` new by default. R7's `dc_sink` (§9) and
-  R12's `high_refresh` (§12) are two of the six built and off.
+  nine paths built, and only `stats` and `media_plan` new by default. R7's `dc_sink` (§9),
+  R12's `high_refresh` (§12) and R8's `encode_stage` (§14) are three of the seven built and off.
 - **The session says what the keys did**: its `rc:media-plan` lists `legacy` (named or implied)
   and `refused` (`path:why`), so a reader sees it without the device's file. Since R12's first
   PR it also lists `new`: every path the session runs on its new code, the defaults included.
@@ -129,10 +129,11 @@ default. Two keys of the device's config move a session between the two, as list
 | `copy_readback` | R17 | the COPY-queue readback on the SYSTEM arm | off | D3D11's `CopyResource` and `Map` |
 | `cross_adapter` | R17 | the route across adapters | off | GPU frames on the panel's adapter, which NVENC refuses, so the CPU path |
 | `high_refresh` | R12, first PR (FR-167) | the session's ladder above 25 M; VideoToolbox's low delay | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink` (§12) | today's ladder, topping at 25 M, and VideoToolbox's open as before |
+| `encode_stage` | R8, first part (FR-167) | the FFmpeg data-channel session's frame path on a stage thread, its rate law on the session controller (§14) | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and a session with no capture stage or with a `bg_rebuild` knob at `0` keeps the old loop (§14) | `media_pump_ffmpeg_dc`'s own loop |
 
-The enum names six more (`zero_copy_shared`, `sctp_rto`, `encode_stage`, `cell_table`,
-`rtp_sink`, `recording_door`, `media_paths.rs:37-76`): FR-167's phases. A canary entry for one
-of them is refused as `not_built`.
+The enum names five more (`zero_copy_shared`, `sctp_rto`, `cell_table`, `rtp_sink`,
+`recording_door`, `media_paths.rs:37-76`): FR-167's phases. A canary entry for one of them is
+refused as `not_built`.
 
 **How a device gets them.**
 
@@ -626,6 +627,64 @@ flowchart LR
 - **FR-148's hold** under `path_model on` (lab only) reaches the stage one frame late, through
   `gate_hold`. Under `off`, the fleet's, it is always false.
 
+**The switch** sits in `media_pump_ffmpeg_dc`, after its setup and before its loop, and is read
+once a session. A session it takes never enters the loop: the pump's task becomes the session
+shell (`run` in `peer/encode_stage.rs`), handed the state the setup built (the governor, the pair
+memory, FR-119's grant, the capture stage, the sink), so both arms open a session from the same
+state. Off, the loop runs as it did, the switch's read apart. A session the stage cannot stand on
+keeps the loop and logs one line naming why:
+
+| Refusal | When |
+|---|---|
+| `encode_stage:no_capture_stage` | R4b started no stage for the session (a Mac, GPU frames, a capture that is unavailable) |
+| `encode_stage:requires:bg_rebuild` | `bg_rebuild=0` or `bg_rebuild_constrained=0`: the stage never rebuilds inline, so a device that turned either off keeps the loop that honours it |
+| `encode_stage:requires:dc_sink` | no sink; `media_paths` already refuses the canary without `dc_sink`, so this one is defensive |
+
+```mermaid
+sequenceDiagram
+    participant P as media_pump_ffmpeg_dc
+    participant S as session shell (the pump's task)
+    participant E as stage thread
+    P->>P: its setup, as the loop has it
+    P->>S: ShellState::new, FfmpegHooks (the pump's own state)
+    S->>S: prime: the controller's first plan into the cell
+    P->>E: EncodeStage::spawn
+    loop each event, and each 50 ms tick
+        E-->>S: StageEvent (try_send, bounded)
+        S->>S: the controller's steps in the pump's order, FFmpeg's hooks
+        S-->>E: PlanCell::publish, when the plan's epoch moved
+    end
+    E-->>S: Exited (why)
+    S-->>P: run returns why
+    P->>P: after_exit: a stopped capture ends as the old loop ended it
+```
+
+- **The shell is generic** (`ShellHooks`): the controller's drive, the key-frame sources, the
+  transport recheck, `rc:video-info` and `rc:media-plan` are the shell's, and what one codec keeps
+  beside the law is its hooks. FFmpeg's (`FfmpegHooks`, `peer/encode_stage_ffmpeg.rs`) carry
+  FR-119's grant and its verdicts, idle refine and the settle key frame, the QP fold, FR-35's pair
+  memory and opener line, and the heartbeat. Part 2's VP9 session runs the same shell with its own.
+- **The first plan is the controller's.** The cell is made with `Plan::placeholder`, and the shell
+  publishes the controller's plan (`ShellState::prime`) before the stage's thread starts, so the
+  stage's first pass never runs under budgets that shut nothing.
+- **The heartbeat reads alike on both arms**: the same line, message and fields, from the stage's
+  2 s window. FR-70 M3a's shadow fields (`plan_divergences`, `plan_stale_*`, `plan_lags`) are left
+  out, because the plan is the decision and nothing shadows it; `plan_epoch` stays, and
+  `encode_stage = true` and `stage_events_lost` are added.
+- ⚠️ **Two steps land one step later than on the old loop**, because the stage encodes before the
+  shell hears of the frame: the settle key frame (rc.187) rides the keepalive after the first of a
+  settle, 60 ms on, and idle refine's lift reaches the stage in the next plan, not in the
+  keepalive that decided it. Both re-encode a still screen, so the picture is the same.
+- **A stage that ends says why** (`ExitWhy`). An encoder past its rebuilds and an open that found
+  no encoder reach `rc:media-plan` as on the old loop. A stopped capture ends through `after_exit`:
+  the person's stop at the screen as their Disconnect (FR-93 P6c), any other stop with FR-80's
+  notice to every viewer. A stage thread that cannot start is an encoder fault with its reason.
+- **The event channel holds `EVENT_DEPTH` (2,048) events**: over four seconds of the shut gate's
+  2 ms passes, and seventeen of frames at 120. A full channel is a stage fault, counted and
+  reported first when room returns (`stage_events_lost`), never a silent drop.
+- **The stall verdict rides each event** (`stalls_total`), so FR-79's `AgentStalled` reads the
+  stage's passes as it read the pump's.
+
 > ⚠️ **The locks in the frame path are named** (FR-167 D28): R4b's slot and its `commands`, `facts`,
 > `due` and `stopped`, tokio's `Notify` waiter list, and `OpenTrail` at an open, none held across a
 > wait. `the_stage_loop_decides_nothing_and_takes_no_lock` and
@@ -645,7 +704,7 @@ flowchart LR
 | | |
 |---|---|
 | Pumps | the FFmpeg DC pump; part 2 the VP9 4:4:4 pump |
-| Stands on | `capture_wait`, `capture_stage` and `dc_sink`, refused `encode_stage:requires:<path>` without them; and on both `bg_rebuild` knobs, refused `encode_stage:requires:bg_rebuild` when either is `0` |
+| Stands on | `capture_wait`, `capture_stage` and `dc_sink`, refused `encode_stage:requires:<path>` without them; on both `bg_rebuild` knobs, refused `encode_stage:requires:bg_rebuild` when either is `0`; and on a capture stage the session started, refused `encode_stage:no_capture_stage` without one |
 | Turn it on | `rc_media_canary=capture_wait,capture_stage,dc_sink,encode_stage`; `rc_media_legacy=encode_stage` keeps the old pump |
 
 ---
@@ -698,11 +757,11 @@ What it carries:
   uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
   refuses 120). Their numbers go into FR-135 §14's rows.
 - **The phases FR-135 did not build**: R5 (two D3D11 devices; its first PR, the proof, is §13), R7 (`DcSink`, built off by default: §9), R14 (if S5's RED
-  reads), R8 (one encode loop, with FR-70's M3b), R10 (readers flip to the cell table), R11 and R11b (the RTP sink,
+  reads), R8 (one encode loop, with FR-70's M3b; its first part, the FFmpeg loop, is §14), R10 (readers flip to the cell table), R11 and R11b (the RTP sink,
   or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144; its first PR is
   §12), R13's second PR,
   R15 (the deletions), R16 (the docs).
-- **The flips and deletes** of the seven paths in §2, each on the delete gate as FR-167 §3 states
+- **The flips and deletes** of the paths in §2, each on the delete gate as FR-167 §3 states
   it (7 days since the flip, by its D21), and then both switch lists, empty and removed.
 - **25 criteria**, moved from FR-135's §9 as open boxes. FR-167's AC18 extends this doc to the end
   state.
@@ -749,7 +808,13 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/aimd.rs` | R12's ladder: `Ladder`, `coarsen_bitrate`, `BITRATE_LADDER_HIGH_BPS` |
 | `agents/roomlerd/src/encode/ffmpeg/high_refresh.rs` | the switch at an encoder's open: `opening`, `current`; the pump's one call under both scopes is `opening` in `encode/ffmpeg/mod.rs` |
 | `agents/roomlerd/src/encode/ffmpeg/encoder.rs` | the encoder's side of R12: `throughput_options`, `vt_low_delay_applies`, `RebuildSpec` |
-| `agents/roomlerd/src/encode/plan.rs` | the plan's side of R12: `PlanKnobs`, `for_session`, `Shadow` |
+| `agents/roomlerd/src/encode/plan.rs` | the plan's side of R12: `PlanKnobs`, `for_session`, `Shadow`; and R8's plan: `Plan`, `StageFields`, `PlanCell`, `placeholder` |
+| `agents/roomlerd/src/encode/stage.rs` | R8's encode stage: `EncodeStage`, `StageEvent`, `ExitWhy`, `StageWindow`, `EVENT_DEPTH`; its seams `StageBackend`, `StageOpener`, `FrameSource`, `PacketSink`, `Followers`; R7's sink as it takes it, `DcSinkPort` |
+| `agents/roomlerd/src/encode/controller.rs` | R8's session controller: `SessionController`, `RateMove`, `OpenerGrace`, `SessionFacts`, `Stepped` |
+| `agents/roomlerd/src/encode/stage_ffmpeg.rs` | the FFmpeg encoder on the stage: `FfmpegOpener`, `OpenFn` |
+| `agents/roomlerd/src/peer/encode_stage.rs` | the session shell: `ShellHooks`, `ShellState`, `ShellParts`, `prime`, `run`, `after_exit`, `FanOutTask`, `SHELL_TICK` |
+| `agents/roomlerd/src/peer/encode_stage_ffmpeg.rs` | FFmpeg's hooks into the shell: `FfmpegHooks`, `Counts` |
+| `agents/roomlerd/src/media_share.rs` | the followers as the stage reaches them (I6): `FanOutSink`, `desync_followers` |
 | `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `Proof`, `admits`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |

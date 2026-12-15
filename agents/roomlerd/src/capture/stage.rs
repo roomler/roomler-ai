@@ -3710,7 +3710,7 @@ mod tests {
     #[test]
     fn with_the_switch_off_the_ffmpeg_pump_runs_its_own_clock_as_before() {
         let (code, mentions) = code_and_mentions(&ffmpeg_pump());
-        const FORMS: [&str; 12] = [
+        const FORMS: [&str; 14] = [
             "let mut stage = None;",
             "if capture::stage::dc_capture_stage(&media_paths, pace_capture) \
              && capturer.unavailable().is_none() {",
@@ -3727,6 +3727,11 @@ mod tests {
             // #4782's second review, A3: beside the rungs, with no window.
             "if let Some(s) = stage.as_ref() && s.take_reopens() > 0 \
              { video_info_sent = false; }",
+            // FR-135 R8 (#5003): `encode_stage`'s switch, read once before the
+            // loop. It refuses a session with no stage, and hands the stage to
+            // the encode stage's reader in a branch that never reaches the loop.
+            "let refused = match (&stage, &dc_sink) {",
+            "} else if let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take()) {",
         ];
         // Compared as bytes: a form's offset can land inside a character of
         // the code before it (the pump's strings have dashes in them).

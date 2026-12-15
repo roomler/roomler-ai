@@ -33,7 +33,7 @@ use roomler_ai_remote_control::models::ChromaFormat;
 use super::governor::{AppliedBitrate, RateGovernor, WindowSenderStats};
 use super::plan::{Plan, PlanInputs, PlanKnobs, StageFields};
 use super::policy::{self, DimsInputs};
-use super::stage::{BackendFacts, Built, Encoded, GateSkip, OpenAsked, RateMoveCost, Replaced};
+use super::stage::{BackendFacts, Built, Encoded, GateSkip, OpenAsked, Replaced};
 
 /// FR-62 — a held rate waits this long after the last frame with motion.
 pub(crate) const DEFER_QUIET: Duration = Duration::from_millis(1200);
@@ -111,14 +111,17 @@ impl RateMove {
         self.run_bps
     }
 
+    #[cfg(test)]
     pub(crate) fn held(&self) -> Option<AppliedBitrate> {
         self.held
     }
 
+    #[cfg(test)]
     pub(crate) fn swap_wanted(&self) -> Option<u32> {
         self.swap_wanted
     }
 
+    #[cfg(test)]
     pub(crate) fn swap_pending(&self) -> bool {
         self.swap_pending
     }
@@ -377,10 +380,13 @@ pub(crate) trait Path {
 }
 
 /// Today's pass under FR-148 `off`, the whole fleet: the budget acts on
-/// nothing and each skip outside the opener grace decreases.
+/// nothing and each skip outside the opener grace decreases. The tests' and
+/// the simulator's path; a session drives the shell's own, over its sampler.
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TodayPath;
 
+#[cfg(test)]
 impl Path for TodayPath {
     fn gate(&mut self, _: &mut RateGovernor, _: bool, _: bool) {}
     fn holds(&mut self) -> bool {
@@ -869,12 +875,6 @@ impl SessionController {
     pub(crate) fn on_encoder_dropped(&mut self) {
         self.live = None;
     }
-
-    /// Whether a rate move on this encoder would be a replacement.
-    pub(crate) fn rebuild_bound(&self) -> bool {
-        self.live
-            .is_some_and(|l| matches!(l.rate_move, RateMoveCost::Rebuild))
-    }
 }
 
 #[cfg(test)]
@@ -883,6 +883,7 @@ mod tests {
 
     use super::*;
     use crate::encode::governor::{GovernorFlags, Why};
+    use crate::encode::stage::RateMoveCost;
     use crate::peer::TargetResolution;
 
     const FHD: (u32, u32) = (1920, 1080);

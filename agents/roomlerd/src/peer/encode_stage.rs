@@ -1133,6 +1133,11 @@ pub(crate) async fn run<H: ShellHooks>(
     mut events: tokio::sync::mpsc::Receiver<StageEvent>,
 ) -> ExitWhy {
     let _stop = StopOnDrop(Arc::clone(&st.stop));
+    debug_assert_eq!(
+        st.codec_label,
+        hooks.codec_label(),
+        "the shell and its hooks name one codec"
+    );
     let mut tick = tokio::time::interval(SHELL_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The stage reads a plan from its first pass on.

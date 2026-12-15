@@ -614,6 +614,7 @@ impl PlanCell {
     }
 
     /// The plan's epoch alone, for a reader that only asks whether it moved.
+    #[cfg(test)]
     pub(crate) fn epoch(&self) -> u64 {
         self.load().epoch
     }
