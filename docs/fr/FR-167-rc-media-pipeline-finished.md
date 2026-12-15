@@ -271,6 +271,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 - The decisions taken there bind here unchanged: D1, D5, D6, D8, D9, D10, D13, D15, D18 and D19.
 - A new decision continues FR-135's numbers from D20, so that a Dn names one decision across both specs.
 - D21 to D27, taken on 2026-12-15, are written in full in §5.1. A phase PR that relies on one of them cites it.
+- D29, taken on 2026-12-15 for R5's second PR, is written in full in §5.1 too.
 
 | # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
 |---|---|---|---|
@@ -290,6 +291,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D25** | May R7 land before M3b, and may M3b be built inside R8 instead of on the pump R8 deletes? | **taken 2026-12-15: yes to both** (§5.1), on the design check of #4984 | R7: nothing. R8's first canary: FR-70's owed driven reads. Holds R8's scope, which now carries M3b |
 | **D26** | How does FR-79's stall verdict read a blocked send once R7 takes the DC mutex out? | **taken 2026-12-15 at A: keep FR-79's proxy** (§5.1). T2's discriminator goes to FR-148, with B2 | nothing; holds R7 (#4985), whose PR merges after this record. FR-148 (#3953) carries T2 with B2 |
 | **D27** | What does R7's pair read, now that its RED missed the bar set before the run? | **taken 2026-12-15** (§5.1): R7's two claims, each red at its RED's figure and nothing on the new arm, and four reads of what the user sees, none of which may regress. Set after the RED, before any GREEN | nothing; holds R7's pair (AC5 of #4985), which is read after this record is on master |
+| **D29** | FR-135 §6.3 draws R5's encoder acquiring the shared slot on device B. Does R5 build that, or a copy into B's own pool on the capture thread? | **taken 2026-12-15: the copy** (§5.1). It amends §6.3's diagram. The drawn form is reopened only on the Intel pair's evidence, as a decision of its own | nothing; holds R5's second PR (#4987), which builds it. Its cost is read by R5's pair |
 
 ### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, R7's stall verdict and its pair's bar
 
@@ -565,6 +567,53 @@ Every push, taken or refused, is audited as every desired-config write is (`conf
 - **A self-session's viewer decodes on the same host, so its decode is part of the pipe.** A round in which the viewer's tab stops answering ends there, and is read again.
 
 **Where it is read.** Under D22 the pair may be read on #4994's own build before R7 merges, so D27 is on master first. R7's PR does not carry it.
+
+#### D29: R5's hand-off copies into device B's own pool, on the capture thread
+
+**The question.** FR-135 §6.3 draws R5's hand-off with the encode stage taking the shared slot on device B: it acquires the slot's keyed mutex with key 1, converts and encodes from the slot, and releases it with 0. Building R5's second PR (#4987) showed what that form asks of the frame path: a frame that holds a keyed mutex from the capture stage until its last consumer lets go. Does R5 build the drawn form, or a copy into B's own pool on the capture thread?
+
+**Taken on 2026-12-15** by the hub, on R5 PR 2's plan: **the copy.** Each frame crosses on one thread, the capture's:
+
+1. A copies the frame into a keyed-mutex slot, releases it with key 1 and flushes A's context.
+2. B takes the slot at once, copies it into a texture of B's own pool, releases it with key 0 and flushes B's context.
+3. What leaves the capture stage is an ordinary pooled frame on B. The encoder takes it as it takes a frame on A today.
+
+**It amends FR-135 §6.3's diagram.** FR-135 is pinned, so its §6.3 is not edited. Read its rows `E->>P: AcquireSync(1, timeout) on B` and `E->>P: ReleaseSync(0)` as the capture stage's B-side copy:
+
+```mermaid
+sequenceDiagram
+  participant A as Capture stage, device A
+  participant P as Shared slot, keyed mutex
+  participant B as Capture stage, device B, same thread
+  participant E as Encode stage, device B
+  A->>A: AcquireNextFrame(timeout), a real wait that holds only A's lock
+  A->>P: AcquireSync(slot's key, 20 ms), copy the frame into slot n, ReleaseSync(1), Flush A
+  B->>P: AcquireSync(1, 0 ms), at once or a miss
+  B->>B: copy slot n into a texture of B's own pool, ReleaseSync(0), Flush B
+  B->>E: publish a pooled frame on B
+  E->>E: convert and encode on B, with no keyed mutex
+```
+
+**Why.**
+
+- **D28 and FR-70 M3.** The drawn form puts a keyed-mutex acquire, a lock with a wait, in the path of every consumer of a frame: the encoder's conversion, the CPU read, the pump's keepalive clone and the recorder. It holds the slot across convert and encode. FR-70 M3's acceptance 1, as D28 words it, allows no lock in the frame path that can be held across a wait, an await or another task's I/O. The copy keeps the cross-device protocol in one module (`capture::gpu_shared`) on one thread, and `GpuFrame` stays a plain value on one device.
+- **The blast radius.** The daemon runs as SYSTEM on every enrolled host. A keyed-mutex state machine inside `GpuFrame` (refcounts, timeouts on the encode thread, a slot the keepalive pins) would be a hang surface in every consumer. The copy has one, on the capture thread, and every wait in it is bounded.
+- **The child proves what runs.** The `gpu-shared` child (R5's first PR, #5000) hands a frame over through the function the session runs (`SharedSlots::hand_over`), so the proof's key covers the B-side copy.
+- **The cost is measured, not assumed** (below).
+
+**What it costs, and the bar.** One more GPU copy a frame, on B's queue. R5's pair (S13's bar) reads the session form's frame p50 and p90 against the one-device form on the same host. The bar is §6.3's +0.3-0.5 ms a frame plus the B copy's own GPU time, which the window line reads as `b_us_p50`.
+
+- **On Intel,** QSV's population, which S13 never read, B's copy costs shared memory bandwidth. If the session form reads worse there than one device, R5 stays on one device there, by cell. That is §6.3's own rule, so there is no new switch.
+- **The drawn form is reopened only on that evidence,** as a decision of its own, never inside R5's second PR.
+
+**B's device lock is never held across a wait.** That is the hazard §6.3 removes, and the copy must not bring it back on B, where the encoder lives.
+
+- **Does `IDXGIKeyedMutex::AcquireSync` on a texture opened on B take B's multithread lock while it waits? Yes, on WARP.** The D3D11 and DXGI references say nothing on it, so it was measured (`how_long_b_s_lock_waits_on_an_acquire_that_waits`, #5010's CI on 2026-12-15). An acquire on B waited out its 600 ms bound (611 ms, a timeout). Another thread asked for B's device lock 150 ms into that wait, and got it only 460 ms later, when the acquire ended. So a wait in B's acquire is a wait with the encoder's lock held. A hardware driver is read by the Intel canary.
+- **So B never waits.** B's acquire comes right after A's release and flush on the same thread, so it is bounded at 0 ms (`B_SYNC_MS`). On WARP, B took 200 of 200 frames at 0 ms, and B's side read p50 20 µs, p99 48 µs and max 120 µs (`b_takes_at_once_every_frame_a_just_released`, the same run). The 1 ms fallback the hub allowed was not needed.
+- **A miss costs its frame, never the encoder.** It counts as `sync_timeouts` and that frame goes out on the CPU. Three running turn the session's frames to the CPU for 60 s (`VP_RETRY_AFTER`), then it retries. A claimed session never hands out a frame of A's own pool, which the encoder on B would follow to A with a 0.6-0.9 s reopen.
+- **A lock tail on B shows in the field.** The 30 s window line reads `b_us_p99` and `b_us_max` beside `b_us_p50`.
+
+**Where it is written.** Here, in `docs/rc-media-pipeline.md`'s R5 section, and in the module docs of `capture::gpu_shared` and `system_context::zero_copy_shared`.
 
 ## 6. Out of scope
 
