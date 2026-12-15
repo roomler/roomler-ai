@@ -372,6 +372,25 @@ session) and a log per session into `--log DIR`.
 A stop never kills the viewer first: a viewer killed outright can leave its browser behind and the session
 open on the device. The STOP file then stays, so the rig does not start again until someone removes it.
 
+**Overlapped sessions, for a device that locks** (anchors at master `1e3bfbc2d` with this lane's files). A
+Windows service install is written with `lock_on_end = auto` (`agents/roomlerd/src/lock_on_end.rs:5`), which
+locks the computer when its LAST live session ends if, at that session's start, the screen was locked or
+nobody had touched it for 5 minutes (`wants_lock`, `lock_on_end.rs:56`). On an unattended lab guest that is
+every session, so with gaps each unlock lasts one session, and a locked screen shows no motion. The rig's
+answer changes nothing on the device: `--overlap-s 60 --gap-min 0` starts each session 60 s before the one
+running is due to end (`successor`, `scripts/rc-rig.cjs:197`), so the device always has a live session until
+the rig stops, and locks once, at the end. A session that ends early starts its successor at once
+(`:208`). `--overlap-s` needs `--gap-min 0` and is at most half a session (`parseArgs`, `:71`).
+
+| Mode | Sessions | When the device locks (`auto`, unattended) | Moving hours |
+|---|---|---|---|
+| gaps (`--gap-min 10`) | one at a time | at every session's end | each session's own |
+| overlapped (`--overlap-s 60 --gap-min 0`) | two side by side for about 60 s | once, when the rig stops | the overlap counted once (below) |
+
+`rc-pair.cjs --hours` prints the moving hours twice: summed by session, and on the clock, where the moving
+windows of overlapping sessions count each instant once (`unionSeconds`, `scripts/rc-pair.cjs:760`;
+`moving_h_wall`, `:750`). An overlapped rig's count is the clock's.
+
 **The lease file** holds one claim a line, `<from> – <until> · <who> · <what>` in UTC, and
 `released <UTC> · <who>`. A claim that does not cover the present changes nothing, so a reservation for later
 does not hold the host now. A shared host runs the rig only under it.
@@ -433,8 +452,8 @@ pushed `rc_media_legacy` or `rc_media_canary` reaches them. What that takes, fro
 |---|---|
 | `ui/e2e/rc-browser-class.spec.ts` | the session: `UNSET_KEYS`, `signIn`, `deviceRow`, `viewerFps`, `codecPill`, `connectOf`, `logFailedConnect`, `stoppedEarly`, the summary line (`RC_CLASS_OUT`), the stop (`RC_CLASS_STOP`) |
 | `ui/playwright.browser-class.config.ts` | the four projects: `msedge`, `chrome`, `moz-firefox`, `firefox` |
-| `scripts/rc-pair.cjs` | the instrument lines (`HB_FFMPEG`, `HB_VP9`, `PATHS_LINE`, `CARRIER_LINE`), `METRICS`, `PHASES` (`pairBy`, `meaningChanged`), `fold`, `runsOf`, `windowOf`, `CARRIER_DIRECT`, `CARRIER_RELAYED`, `readPair`, `readHours`, `readRigLog`, `readRigConnects`, `connectRate`, `printConnects`, `fetchApi`, `readSource`, `selfTest`, `main` |
-| `scripts/rc-rig.cjs` | `parseArgs`, `leaseHolder`, `main`, `onSignal` |
+| `scripts/rc-pair.cjs` | the instrument lines (`HB_FFMPEG`, `HB_VP9`, `PATHS_LINE`, `CARRIER_LINE`), `METRICS`, `PHASES` (`pairBy`, `meaningChanged`), `fold`, `runsOf`, `windowOf`, `CARRIER_DIRECT`, `CARRIER_RELAYED`, `readPair`, `readHours`, `unionSeconds`, `readRigLog`, `readRigConnects`, `connectRate`, `printConnects`, `fetchApi`, `readSource`, `selfTest`, `main` |
+| `scripts/rc-rig.cjs` | `parseArgs`, `leaseHolder`, `main`, `onSignal`, `successor` (`--overlap-s`) |
 | `ui/e2e/rc-rig-motion.html` | the query (`hz`, `area`, `minutes`), `draw` |
 | `agents/roomlerd/src/peer.rs` | the two heartbeats the harness reads, and `frames_keepalive` on the FFmpeg one |
 | `agents/roomlerd/src/media_paths.rs` | the per-session paths line; `THIS_BUILD`, `new_by_default` |

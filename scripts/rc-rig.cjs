@@ -9,7 +9,7 @@
 //   set -a; . <key file>; set +a      # the viewer's sign-in, from the environment only (never argv)
 //   node scripts/rc-rig.cjs --agent HEX --project msedge --log DIR [--session-min 50] [--gap-min 10]
 //        [--until 2026-12-16T18:00Z] [--max-sessions N] [--fps 60] [--label TEXT]
-//        [--lease FILE --who W-7]
+//        [--lease FILE --who W-7] [--overlap-s 60 --gap-min 0]
 //
 //   --agent      the device, by its exact id
 //   --project    a project of ui/playwright.browser-class.config.ts: msedge, chrome, moz-firefox or firefox
@@ -18,6 +18,10 @@
 //   --fps        the viewer's pinned pick (roomler-rc-fps), 60 by default: no stored pick can ask a host above it
 //   --lease      a lease file (`<from> – <until> · <who> · <what>`, `released <UTC> · <who>`): a session starts only
 //                while the newest live line is --who's and covers the session's planned end. neo16 runs only so.
+//   --overlap-s  start each session this many seconds before the one running is due to end (with --gap-min 0), so
+//                the device is never without a live session until the rig stops. For a device whose lock_on_end is
+//                `auto`: it locks when its LAST live session ends, and a locked screen shows no motion. The two
+//                sessions run side by side for about that long; `rc-pair.cjs --hours` counts their moving time once.
 //
 // It stops on its own: at --until, after --max-sessions, after two failed sessions in a row (a device that refuses
 // is not asked again and again), when DIR/STOP exists, or on SIGINT/SIGTERM. Each stop ends the running session with
@@ -37,7 +41,7 @@ const PROJECTS = ['msedge', 'chrome', 'moz-firefox', 'firefox'];
 const HEX24 = /^[0-9a-f]{24}$/;
 
 function parseArgs(argv) {
-  const o = { sessionMin: 50, gapMin: 10, fps: '60', maxSessions: Infinity, label: 'rig' };
+  const o = { sessionMin: 50, gapMin: 10, fps: '60', maxSessions: Infinity, label: 'rig', overlapS: 0 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const v = () => argv[++i];
@@ -52,6 +56,7 @@ function parseArgs(argv) {
     else if (a === '--label') o.label = v();
     else if (a === '--lease') o.lease = v();
     else if (a === '--who') o.who = v();
+    else if (a === '--overlap-s') o.overlapS = Number(v());
     else if (a === '--dry-run') o.dryRun = true;
     else throw new Error(`unknown argument ${a}`);
   }
@@ -63,6 +68,9 @@ function parseArgs(argv) {
   if (!['60', '120', '144'].includes(String(o.fps))) throw new Error('--fps is 60, 120 or 144');
   if (o.until !== undefined && !Number.isFinite(o.until)) throw new Error('--until is a UTC time with a date');
   if (o.lease && !o.who) throw new Error('--lease needs --who: whose line holds it');
+  if (!(o.overlapS >= 0 && o.overlapS <= 600)) throw new Error('--overlap-s is 0 to 600');
+  if (o.overlapS > 0 && o.gapMin !== 0) throw new Error('--overlap-s needs --gap-min 0: the sessions overlap, they leave no gap');
+  if (o.overlapS * 2 > o.sessionMin * 60) throw new Error('--overlap-s is at most half a session');
   if (o.dryRun && o.maxSessions === Infinity) o.maxSessions = 3;
   return o;
 }
@@ -113,7 +121,7 @@ function main() {
     );
     if (missing.length) throw new Error(`not in the environment: ${missing.join(', ')} (load the key file with set -a; . FILE; set +a)`);
   }
-  let child = null;
+  const children = new Set();
   let stopping = false;
   // A stop never kills the viewer first: the spec watches the STOP file every 10 s and ends its session with the
   // page's own Disconnect, then closes the browser, so the device closes its peer. A runner killed outright can leave
@@ -126,10 +134,9 @@ function main() {
   // A signal during a session writes the STOP file, which the session's spec reads within 10 s; the file then stays,
   // so the rig does not start again until someone removes it. A stop between sessions has nothing to end.
   const onSignal = (sig) => {
-    if (child && !fs.existsSync(stopFile)) fs.writeFileSync(stopFile, `${iso(Date.now())} ${sig}\n`);
+    if (children.size > 0 && !fs.existsSync(stopFile)) fs.writeFileSync(stopFile, `${iso(Date.now())} ${sig}\n`);
     stop(sig);
-    if (child) {
-      const c = child;
+    for (const c of children) {
       setTimeout(() => {
         if (c.exitCode === null && c.signalCode === null) {
           note('the session had not ended a minute after the stop: its runner is killed');
@@ -145,7 +152,8 @@ function main() {
   let n = 0;
   let failedInARow = 0;
   const sessionMs = o.sessionMin * 60_000;
-  note(`start: device …${o.agent.slice(-6)}, ${o.project}, ${o.sessionMin} min sessions, ${o.gapMin} min gaps, fps ${o.fps}${o.until ? `, until ${iso(o.until)}` : ''}${o.lease ? `, lease ${path.basename(o.lease)} as ${o.who}` : ''}`);
+  const overlapMs = o.overlapS * 1000;
+  note(`start: device …${o.agent.slice(-6)}, ${o.project}, ${o.sessionMin} min sessions, ${overlapMs ? `each starting ${o.overlapS} s before the last ends` : `${o.gapMin} min gaps`}, fps ${o.fps}${o.until ? `, until ${iso(o.until)}` : ''}${o.lease ? `, lease ${path.basename(o.lease)} as ${o.who}` : ''}`);
 
   const next = () => {
     if (stopping) return;
@@ -160,9 +168,10 @@ function main() {
       if (now + sessionMs + 120_000 > h.until) return stop(`the lease ends ${iso(h.until)}, before the next session would`);
     }
     n++;
-    note(`session ${n}: start`);
+    const k = n;
+    note(`session ${k}: start${children.size ? ` (${children.size} still live)` : ''}`);
     if (o.dryRun) {
-      note(`session ${n}: dry run, nothing started`);
+      note(`session ${k}: dry run, nothing started`);
       return setTimeout(next, 10);
     }
     const env = {
@@ -177,17 +186,33 @@ function main() {
     // Playwright's own CLI under this Node, with no shell between: the same on every OS.
     const ui = path.join(ROOT, 'ui');
     const cli = require.resolve('@playwright/test/cli', { paths: [ui] });
-    const fd = fs.openSync(path.join(o.log, `session-${n}.log`), 'a');
-    child = spawn(process.execPath, [cli, 'test', '-c', 'playwright.browser-class.config.ts', `--project=${o.project}`], {
+    const fd = fs.openSync(path.join(o.log, `session-${k}.log`), 'a');
+    const child = spawn(process.execPath, [cli, 'test', '-c', 'playwright.browser-class.config.ts', `--project=${o.project}`], {
       cwd: ui,
       env,
       stdio: ['ignore', fd, fd],
     });
+    children.add(child);
+    // Overlapped: the next session starts before this one is due to end, on a clock of its own.
+    let successor = overlapMs > 0 ? setTimeout(() => {
+      successor = null;
+      next();
+    }, sessionMs - overlapMs) : null;
     child.on('exit', (code) => {
-      child = null;
+      children.delete(child);
+      fs.closeSync(fd);
       failedInARow = code === 0 ? 0 : failedInARow + 1;
-      note(`session ${n}: end, exit ${code}`);
+      note(`session ${k}: end, exit ${code}${children.size ? ` (${children.size} still live)` : ''}`);
       if (stopping) return;
+      if (overlapMs > 0) {
+        // Ended before its successor started (a failure, or a short session): start it now, or the device locks.
+        if (successor) {
+          clearTimeout(successor);
+          successor = null;
+          next();
+        }
+        return;
+      }
       // The gap, watched: a STOP file ends it at once.
       const until = Date.now() + o.gapMin * 60_000;
       const tick = () => {

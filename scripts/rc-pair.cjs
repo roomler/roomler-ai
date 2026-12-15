@@ -701,6 +701,17 @@ function readHours(lines, args) {
   };
   const { sessions, dropped, versions } = fold(lines, spec, args.host, args.window);
   const rig = args.rig || new Map();
+  // Each moving window as a span of time, so overlapping sessions (rc-rig.cjs --overlap-s) count their moving time once.
+  const spans = { all: [], rig: [] };
+  for (const s of sessions.values()) {
+    const inRig = rig.has(last6(s.id));
+    for (const w of s.windows) {
+      if (!w.moving) continue;
+      const span = [w.ts - w.seconds * 1000, w.ts];
+      spans.all.push(span);
+      if (inRig) spans.rig.push(span);
+    }
+  }
   const rows = [...sessions.values()]
     .sort((a, b) => a.start - b.start)
     .map((s) => {
@@ -736,11 +747,28 @@ function readHours(lines, args) {
     moving_h: sum(rows),
     moving_h_by_arm: byArm,
     moving_h_rig: sum(rows.filter((r) => r.rig)),
+    moving_h_wall: round(unionSeconds(spans.all) / 3600, 2),
+    moving_h_rig_wall: round(unionSeconds(spans.rig) / 3600, 2),
     moving_h_vp9_upper_bound: sum(vp9),
     notes: vp9.length
       ? ['the VP9 4:4:4 heartbeat counts no keepalive frames, so a still screen there reads moving: its hours are an upper bound (peer.rs, "VP9-444 DC pump heartbeat")']
       : [],
   };
+}
+
+/** The seconds a set of [from, to] spans covers, each instant once. */
+function unionSeconds(spans) {
+  const xs = spans.filter(([a, b]) => b > a).sort((p, q) => p[0] - q[0]);
+  let total = 0;
+  let cur = null;
+  for (const [a, b] of xs) {
+    if (!cur || a > cur[1]) {
+      if (cur) total += cur[1] - cur[0];
+      cur = [a, b];
+    } else if (b > cur[1]) cur[1] = b;
+  }
+  if (cur) total += cur[1] - cur[0];
+  return total / 1000;
 }
 
 function printHours(h) {
@@ -753,7 +781,7 @@ function printHours(h) {
   for (const r of h.sessions)
     out.push(`| …${r.session} | ${r.from} | ${r.to} | ${r.build ?? '?'} | ${r.pump} | ${r.carrier ?? '?'} | ${r.arm ?? '—'} | ${r.moving_s} / ${r.session_s} | ${r.painted_by ?? '—'} | ${r.rig ? 'yes' : '—'} |`);
   out.push('');
-  out.push(`moving hours: ${h.moving_h} in all, ${h.moving_h_rig} of them the rig's${h.moving_h_by_arm ? `; by arm: on ${h.moving_h_by_arm.on}, off ${h.moving_h_by_arm.off}, no arm ${h.moving_h_by_arm.unknown}` : ''}`);
+  out.push(`moving hours: ${h.moving_h} in all, ${h.moving_h_rig} of them the rig's; on the clock, overlapping sessions counted once: ${h.moving_h_wall} in all, ${h.moving_h_rig_wall} the rig's${h.moving_h_by_arm ? `; by arm: on ${h.moving_h_by_arm.on}, off ${h.moving_h_by_arm.off}, no arm ${h.moving_h_by_arm.unknown}` : ''}`);
   for (const n of h.notes) out.push(`note: ${n}`);
   return out.join('\n');
 }
@@ -1052,6 +1080,8 @@ function selfTest() {
   const hrs = readHours(fixture({}), { host: HOST, window: win, switch: 'capture_stage', rig: new Map([['000000', { painted_by: 'dc', rank: 'one' }]]) });
   ok(hrs.sessions.length === 4 && hrs.sessions.every((s) => s.moving_s === 60) && hrs.moving_h === round(240 / 3600, 2), `--hours: four sessions of 60 moving s each (read ${hrs.sessions.map((s) => s.moving_s).join(', ')}, ${hrs.moving_h} h)`);
   ok(hrs.moving_h_by_arm.on === round(120 / 3600, 2) && hrs.sessions[0].painted_by === 'dc' && hrs.sessions[0].rig && hrs.moving_h_rig === round(60 / 3600, 2), "--hours: by arm, and the rig's log joined by the session's last six");
+  ok(unionSeconds([[0, 10_000], [5_000, 15_000], [20_000, 21_000]]) === 16 && unionSeconds([]) === 0, 'overlapping moving spans count once (16 s of 21)');
+  ok(hrs.moving_h_wall <= hrs.moving_h && hrs.moving_h_wall > 0, `--hours: the clock's moving hours never exceed the sum (${hrs.moving_h_wall} of ${hrs.moving_h})`);
   const still = fixture({}).map((l) => (l.msg.startsWith(HB_FFMPEG) && l.session === `69f00000000000000000000${1}` ? { ...l, f: { ...l.f, frames_keepalive: `Some(${num(l.f.frames_encoded) ? 200 : 0})` } } : l));
   const hs = readHours(still, { host: HOST, window: win });
   ok(hs.sessions[1].moving_s === 0 && hs.moving_h_by_arm === null, '--hours: keepalive frames are not motion (a window of keepalives reads still)');
