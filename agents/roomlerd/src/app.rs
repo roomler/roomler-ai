@@ -399,7 +399,7 @@ enum Command {
     /// `roomler-rc-bench=target` moves the remote pointer onto the cells and
     /// times each move to the first painted frame showing it: input to
     /// photon on a release build, injection and the host's compositor
-    /// included. Run it in the signed-in desktop session. Windows only.
+    /// included. Run it in the signed-in session: Windows, macOS, X11 (N17).
     #[command(name = "probe-target")]
     ProbeTarget {
         /// Close after this many seconds (it also closes on a right-click),
@@ -1398,11 +1398,16 @@ pub fn main() -> Result<()> {
 /// stop's 8 s budget into a terminate, and hung its own restart until the
 /// watchdog forced `exit(2)` (`runtime_exit`'s module docs have both
 /// measurements). Says so when something blocked was left behind.
+///
+/// FR-167 D23 (review F5) — then a stop the graceful door asked for clears
+/// the canary guard's session records, only when nothing was left behind:
+/// a blocking task still running may be a session's media code.
 fn shut_down_runtime(rt: tokio::runtime::Runtime) {
     let budget = roomlerd::runtime_exit::SHUTDOWN_BUDGET;
     let took = roomlerd::runtime_exit::shut_down(rt, budget);
     let elapsed_ms = took.as_millis() as u64;
-    if took >= budget {
+    let ended = took < budget;
+    if !ended {
         tracing::warn!(
             elapsed_ms,
             "runtime shut down at its budget: a blocking task was left behind (#2718)"
@@ -1410,6 +1415,7 @@ fn shut_down_runtime(rt: tokio::runtime::Runtime) {
     } else if elapsed_ms >= 1_000 {
         tracing::info!(elapsed_ms, "runtime shut down");
     }
+    roomlerd::run_end::finish_clean_stop(ended);
 }
 
 /// What `#[tokio::main]` expanded to — a multi-thread runtime with every
@@ -4649,6 +4655,19 @@ async fn run_cmd(
             }
         }
     }
+    // FR-167 D23 — the crash guard of `rc_media_canary`, after the crash
+    // bookkeeping: each session that ran a canary entry and had not ended
+    // when the last run did holds its entries now, whatever ended that run
+    // (a host's end and an OS restart included: the hub's ruling). Never on
+    // a view (FR-43 P3a): that process writes nothing, and runs only its own
+    // file's entries, as before D23. A deliberate end clears its record as a
+    // clean stop does (`run_end`).
+    let canary_guard = (!unenrolled).then(|| {
+        roomlerd::canary_guard::CanaryGuard::start(config_path, cfg.rc_media_canary.as_deref())
+    });
+    if let Some(guard) = &canary_guard {
+        roomlerd::run_end::share_canary_guard(guard);
+    }
 
     // If the crash counter has tripped the rollback threshold AND we
     // have a known-good fallback to roll back TO that isn't this same
@@ -5147,7 +5166,9 @@ async fn run_cmd(
     )
     // FR-132 P1c — what this process runs, for the `needs_restart` it reports.
     .running_on(&cfg)
-    .with_write_gate(write_gate.clone());
+    .with_write_gate(write_gate.clone())
+    // FR-167 D23 — read at each session's open, and by the config report.
+    .with_canary_guard(canary_guard.clone());
     // FR-100 P1c — and every other live key it holds (`peer_auth`), from the
     // same config: a fresh `new` judges offers under `audit` until told.
     remote_cfg.adopt_local(&cfg);
@@ -6233,6 +6254,14 @@ async fn run_cmd(
     // have just promoted the version, in which case the unhealthy
     // flag is already false — load+save is a no-op).
     if graceful_shutdown {
+        // FR-167 D23 — the stop is graceful, but not yet clean for the crash
+        // guard: the sessions' media code winds down as the runtime goes
+        // (review F5). So this only marks it; `main` clears the sessions'
+        // records once the runtime has shut down within its budget
+        // (`run_end::finish_clean_stop`).
+        if let Some(guard) = &canary_guard {
+            guard.ask_clean_stop();
+        }
         // FR-155 P3b (W11) — the one-row lock first, for `MARK_BUDGET` at
         // most. Held by another run all that time (a conversion or a
         // `--revert` stopping this daemon inside its hold), the stop reads the

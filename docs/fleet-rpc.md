@@ -118,7 +118,7 @@ answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
 the command has reached. On an agent from the release that carries this change
 (FR-163 P2), a question still waiting on the device's person is withdrawn and
 its panel taken down, and a command approved and not started does not start
-(`withdraw_exec`, [`signaling.rs:10174`](../agents/roomlerd/src/signaling.rs#L10174)).
+(`withdraw_exec`, [`signaling.rs:10281`](../agents/roomlerd/src/signaling.rs#L10281)).
 Its SYSTEM service keeps each cancel for as long as a request may run, the last
 256 of them, so a command it claims after its cancel does not start either, and
 its result says the caller cancelled it (`cancelled_first`,
@@ -131,7 +131,7 @@ What each caller does with the delivery:
 |---|---|---|---|
 | `Resolved` | The answer came from the waiter's target, and its caller has the outcome. | nothing more | `delivered_here: true` |
 | `Unknown` | No caller on this pod waits on the request: it gave up, or it waits on another pod. | a DEBUG line | `delivered_here: false`; the shared row holds the outcome |
-| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2203`](../crates/modules/fleet/src/socket.rs#L2203)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
+| `NotTheTarget` | A caller waits on the request, and the answer did not come from its target. The waiter stays. | a WARN, once a second at most per connection, with the count since the last (`ResultLines`, [`socket.rs:2208`](../crates/modules/fleet/src/socket.rs#L2208)) | a WARN, and `delivered_here: false`; the shared row holds the outcome |
 
 **The prompt names the asking org** (#2815). `rc:rpc.exec` carries the org's
 display name, `tenant_name`, as `rc:request` does for a session. `authorize`
@@ -223,7 +223,7 @@ each on the primary, whatever the connection string prefers
 `member_live_role_ids_on_the_primary`,
 [`:879`](../crates/services/src/dao/tenant.rs#L879);
 `find_live_in_tenant_on_the_primary`,
-[`agent.rs:550`](../crates/services/src/dao/agent.rs#L550)). A unit cell for
+[`agent.rs:562`](../crates/services/src/dao/agent.rs#L562)). A unit cell for
 each read shows it does not go by a preference the connection string names
 (`dao::tenant::tests::an_access_pass_reads_a_members_permissions_on_the_primary`,
 `an_access_pass_reads_a_members_roles_on_the_primary`,
@@ -268,7 +268,7 @@ An end (`end_call`, [`access.rs:356`](../crates/modules/fleet/src/access.rs#L356
    connection on the pod that holds the call, as the caller's own cancel route
    sends it. A device that is away at that moment, or connected to another pod,
    runs the command to its own limit (at most 5 min, `exec_limits::MAX_TIMEOUT_MS`,
-   [`models.rs:1940`](../crates/remote_control/src/models.rs#L1940)), and its
+   [`models.rs:1956`](../crates/remote_control/src/models.rs#L1956)), and its
    late result is dropped. The waiter is parked just before the call is sent
    (`exec_on_agent`, [`hub.rs:3444-3453`](../crates/modules/fleet/src/hub.rs#L3444);
    `start_exec`, [`hub.rs:3494-3501`](../crates/modules/fleet/src/hub.rs#L3494)),
@@ -694,7 +694,7 @@ run the command as root:
 | The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1013`](../crates/modules/fleet/src/agent_exec.rs#L1013) |
 | Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:374`](../crates/modules/fleet/src/agent_exec.rs#L374) |
 | The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3439`](../crates/modules/fleet/src/hub.rs#L3439) |
-| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7097`](../agents/roomlerd/src/signaling.rs#L7097) |
+| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7204`](../agents/roomlerd/src/signaling.rs#L7204) |
 
 The word is kept per connection, never read from the stored row, for the reason
 `ssh-grant-ack` is: after a rollback the row still promises what the running
@@ -783,7 +783,7 @@ Exit status mirrors the remote command's, so `roomler exec` composes in a
 script: a refusal or failure is non-zero here too, never a silent 0.
 
 The target is a device name or a hex agent id, resolved by the server within
-the caller's org (`crates/modules/fleet/src/socket.rs:1539` `resolve_exec_target`:
+the caller's org (`crates/modules/fleet/src/socket.rs:1544` `resolve_exec_target`:
 hex id → exact name → case-insensitive name). A dashboard **display name** is
 turned into the hex id by the CLI before the request leaves — only when no
 device name matches it, and refused when two devices share it

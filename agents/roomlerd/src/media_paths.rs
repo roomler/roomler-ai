@@ -148,6 +148,13 @@ impl MediaPath {
         Rules::THIS_BUILD.built & self.bit() != 0
     }
 
+    /// FR-167 D23 — whether this build runs the path's new code with no entry
+    /// asking ([`Rules::THIS_BUILD`]): a canary entry for such a path changes
+    /// nothing, and the crash guard does not record it.
+    pub fn new_by_default(self) -> bool {
+        Rules::THIS_BUILD.new_by_default & self.bit() != 0
+    }
+
     const fn bit(self) -> u16 {
         1 << self as u16
     }
@@ -208,11 +215,21 @@ impl Rules {
     /// with the rate law on a controller task. It stands on the same three as
     /// `high_refresh`, so a canary takes it only with all three, and
     /// `rc_media_legacy=encode_stage` sends a session back to the old pump.
+    ///
+    /// R5's `zero_copy_shared` is built and off by default too (FR-167, #4987,
+    /// PR 2). It stands on nothing and nothing stands on it. On, a session's
+    /// open in the SYSTEM worker's DXGI arm asks the `gpu-shared` proof once a
+    /// process, and the sessions after it take device B where the proof covers
+    /// every proven cell of the panel's vendor
+    /// (`system_context::zero_copy_shared`). Its canary is
+    /// `rc_media_canary=capture_wait,zero_copy_shared`: with the wait, such a
+    /// session waits in the capture, since its frames go out on B.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
             | CaptureWait.bit()
             | CaptureStage.bit()
+            | ZeroCopyShared.bit()
             | DcSink.bit()
             | EncodeStage.bit()
             | HighRefresh.bit()
@@ -238,6 +255,14 @@ pub enum Refusal {
     NotBuilt,
     /// A path it stands on is on the old path.
     Requires(MediaPath),
+    /// FR-167 D23 — the crash guard holds the entry: this daemon did not
+    /// survive a session that ran it (`canary_guard`). Every session refuses
+    /// it until `rc_media_canary` stops naming it.
+    Crashed,
+    /// FR-167 D23 — the crash guard could not write this session's record
+    /// before the session ran the entry, so the session does not run it: a
+    /// crash under it would leave nothing to hold it by.
+    Unguarded,
 }
 
 impl fmt::Display for Refusal {
@@ -246,6 +271,8 @@ impl fmt::Display for Refusal {
             Refusal::Legacy => f.write_str("legacy"),
             Refusal::NotBuilt => f.write_str("not_built"),
             Refusal::Requires(p) => write!(f, "requires:{p}"),
+            Refusal::Crashed => f.write_str("crashed"),
+            Refusal::Unguarded => f.write_str("unguarded"),
         }
     }
 }
@@ -299,6 +326,38 @@ pub struct MediaPaths {
     refused: Vec<(MediaPath, Refusal)>,
     /// Entries of either key that name no path in this build.
     unknown: Vec<String>,
+    /// FR-167 D23 (review F6) — the crash guard's record of the canary
+    /// entries this session runs, carried by every clone of the session's
+    /// paths: the peer, the pump and each task or thread it hands them to. The
+    /// record goes [`crate::canary_guard::RELEASE_GRACE`] after the LAST
+    /// holder drops, so a crash anywhere the session's media code still runs
+    /// holds the entries. Not part of what the paths ARE: equality and the
+    /// log ignore it.
+    mark: SessionMark,
+}
+
+/// The session's canary mark, shared by the clones of its [`MediaPaths`].
+/// Every two are equal, and it prints only whether it holds a mark, so the
+/// paths compare and print as the decision they are.
+#[derive(Clone, Default)]
+struct SessionMark(Option<std::sync::Arc<crate::canary_guard::CanaryMark>>);
+
+impl PartialEq for SessionMark {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SessionMark {}
+
+impl std::fmt::Debug for SessionMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "marked"
+        } else {
+            "unmarked"
+        })
+    }
 }
 
 impl Default for MediaPaths {
@@ -334,6 +393,26 @@ impl MediaPaths {
             .chain(&self.implied)
             .map(|p| p.wire())
             .collect()
+    }
+
+    /// FR-167 D23 — `rc_media_canary`'s entries that turned their path on in
+    /// this session: what the crash guard records before the session runs
+    /// them.
+    pub fn canary(&self) -> &[MediaPath] {
+        &self.canary
+    }
+
+    /// FR-167 D23 (review F6) — these paths, carrying the crash guard's
+    /// record of the session's canary entries: every clone keeps the record
+    /// open, and it goes after the last of them drops (see the field).
+    pub fn with_mark(mut self, mark: crate::canary_guard::CanaryMark) -> Self {
+        self.mark = SessionMark(Some(std::sync::Arc::new(mark)));
+        self
+    }
+
+    /// Whether these paths carry a crash guard's mark.
+    pub fn is_marked(&self) -> bool {
+        self.mark.0.is_some()
     }
 
     /// The paths this session runs on their NEW code, by a canary entry or a
@@ -384,6 +463,23 @@ pub fn resolve(legacy: &Entries, canary: &Entries) -> MediaPaths {
 
 /// [`resolve`] under any [`Rules`]. Pure, so every combination is testable.
 pub fn resolve_with(legacy: &Entries, canary: &Entries, rules: Rules) -> MediaPaths {
+    resolve_guarded(legacy, canary, &[], rules)
+}
+
+/// FR-167 D23 — [`resolve_with`], with canary entries the crash guard
+/// withholds, each with its refusal ([`Refusal::Crashed`] or
+/// [`Refusal::Unguarded`]). A withheld entry is refused at its place in the
+/// pass, after `rc_media_legacy` (which still beats it, and names itself) and
+/// after a path with no new code; so a path that stands on it is refused
+/// `requires:` it, as on any path left on its old code. The path itself goes
+/// to its built-in default, as with no entry: the guard takes the ENTRY away,
+/// a flipped default is the release's.
+pub fn resolve_guarded(
+    legacy: &Entries,
+    canary: &Entries,
+    withheld: &[(MediaPath, Refusal)],
+    rules: Rules,
+) -> MediaPaths {
     let built = |p: MediaPath| rules.built & p.bit() != 0;
     let new_by_default = |p: MediaPath| rules.new_by_default & p.bit() != 0;
     // Old because `rc_media_legacy` says so, directly or through a path it
@@ -411,6 +507,7 @@ pub fn resolve_with(legacy: &Entries, canary: &Entries, rules: Rules) -> MediaPa
             .collect(),
         canary: Vec::new(),
         refused: Vec::new(),
+        mark: SessionMark::default(),
         unknown: legacy.unknown.iter().chain(&canary.unknown).fold(
             Vec::new(),
             |mut acc: Vec<String>, u| {
@@ -429,17 +526,28 @@ pub fn resolve_with(legacy: &Entries, canary: &Entries, rules: Rules) -> MediaPa
             }
             false
         } else if asked {
+            let held = withheld.iter().find(|(w, _)| *w == p).map(|(_, why)| *why);
             // A requirement decided earlier in this pass, by any of the three.
-            match (built(p), p.requires().find(|r| out.old & r.bit() != 0)) {
-                (false, _) => {
+            match (
+                built(p),
+                held,
+                p.requires().find(|r| out.old & r.bit() != 0),
+            ) {
+                (false, _, _) => {
                     out.refused.push((p, Refusal::NotBuilt));
                     false
                 }
-                (true, Some(r)) => {
+                // FR-167 D23 — withheld: the built-in default decides, as
+                // with no entry, and the refusal says why.
+                (true, Some(why), _) => {
+                    out.refused.push((p, why));
+                    new_by_default(p) && p.requires().all(|r| out.old & r.bit() == 0)
+                }
+                (true, None, Some(r)) => {
                     out.refused.push((p, Refusal::Requires(r)));
                     false
                 }
-                (true, None) => {
+                (true, None, None) => {
                     out.canary.push(p);
                     true
                 }
@@ -455,6 +563,29 @@ pub fn resolve_with(legacy: &Entries, canary: &Entries, rules: Rules) -> MediaPa
         }
     }
     out
+}
+
+/// FR-135 R8 (#5003, review M1) — why a session its paths put on
+/// `encode_stage` cannot stand on it, from what its FFmpeg data-channel pump
+/// set up, in this order: no capture stage (a Mac, GPU frames, or a capture
+/// the stage cannot take); `bg_rebuild` or `bg_rebuild_constrained` off
+/// (`bg_rebuild` is both), since the stage never rebuilds inline; no R7 sink.
+/// `None`: it stands. The words are `refused`'s `path:why` after the path.
+#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+pub(crate) fn encode_stage_refusal(
+    capture_stage: bool,
+    bg_rebuild: bool,
+    dc_sink: bool,
+) -> Option<&'static str> {
+    if !capture_stage {
+        Some("no_capture_stage")
+    } else if !bg_rebuild {
+        Some("requires:bg_rebuild")
+    } else if !dc_sink {
+        Some("requires:dc_sink")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -664,6 +795,31 @@ mod tests {
             s.legacy_wire(),
             vec!["dc_sink", "encode_stage", "rtp_sink", "high_refresh"]
         );
+    }
+
+    /// FR-167 R5 PR 2 (#4987, the hub's condition 5) — `zero_copy_shared` is
+    /// built and off by default. A device's canary turns it on, alone or with
+    /// the wait its flip is canaried with; a pushed legacy entry wins, and
+    /// sends back nothing else, since nothing stands on it.
+    #[test]
+    fn zero_copy_shared_is_built_and_off_until_a_device_s_canary_asks() {
+        assert!(ZeroCopyShared.built());
+        assert!(!MediaPaths::default().is_new(ZeroCopyShared));
+
+        let s = resolve(&Entries::default(), &entries(&[ZeroCopyShared]));
+        assert!(s.is_new(ZeroCopyShared));
+        assert!(s.refused_wire().is_empty() && s.any_key());
+
+        let canary = [CaptureWait, ZeroCopyShared];
+        let s = resolve(&Entries::default(), &entries(&canary));
+        assert!(s.is_new(ZeroCopyShared) && s.is_new(CaptureWait));
+        assert_eq!(s.canary, canary.to_vec());
+
+        let s = resolve(&entries(&[ZeroCopyShared]), &entries(&canary));
+        assert!(!s.is_new(ZeroCopyShared), "legacy beats a canary");
+        assert!(s.is_new(CaptureWait));
+        assert_eq!(s.refused_wire(), vec!["zero_copy_shared:legacy"]);
+        assert_eq!(s.legacy_wire(), vec!["zero_copy_shared"]);
     }
 
     /// A canary entry for a path this build has no new code for is refused.
@@ -925,6 +1081,119 @@ mod tests {
         }
     }
 
+    /// FR-167 D23 — an entry the crash guard holds is refused `crashed` and
+    /// runs no new code: its path goes to its default, as with no entry, and a
+    /// path that stands on it is refused `requires:` it. A legacy entry still
+    /// beats it and names itself. `unguarded` reads the same way.
+    #[test]
+    fn a_withheld_canary_entry_is_refused_and_its_path_goes_to_its_default() {
+        let none = Entries::default();
+        for why in [Refusal::Crashed, Refusal::Unguarded] {
+            let s = resolve_guarded(
+                &none,
+                &entries(&[CaptureWait]),
+                &[(CaptureWait, why)],
+                Rules::THIS_BUILD,
+            );
+            assert!(!s.is_new(CaptureWait), "{why}");
+            assert!(s.canary().is_empty(), "{why}");
+            assert_eq!(s.refused_wire(), vec![format!("capture_wait:{why}")]);
+            assert!(s.any_key(), "the session's line names it");
+
+            // What stands on it is held back with it.
+            let s = resolve_guarded(
+                &none,
+                &entries(&[CaptureWait, CaptureStage]),
+                &[(CaptureWait, why)],
+                Rules::THIS_BUILD,
+            );
+            assert!(!s.is_new(CaptureWait) && !s.is_new(CaptureStage), "{why}");
+            assert_eq!(
+                s.refused_wire(),
+                vec![
+                    format!("capture_wait:{why}"),
+                    "capture_stage:requires:capture_wait".to_string()
+                ]
+            );
+
+            // Legacy still beats it, and says so in its own word.
+            let s = resolve_guarded(
+                &entries(&[CaptureWait]),
+                &entries(&[CaptureWait]),
+                &[(CaptureWait, why)],
+                Rules::THIS_BUILD,
+            );
+            assert_eq!(s.refused_wire(), vec!["capture_wait:legacy"]);
+
+            // An entry the guard holds that the list does not name is nothing.
+            let s = resolve_guarded(
+                &none,
+                &entries(&[CopyReadback]),
+                &[(CaptureWait, why)],
+                Rules::THIS_BUILD,
+            );
+            assert!(s.is_new(CopyReadback) && s.refused_wire().is_empty());
+
+            // R12's `high_refresh` stands on `dc_sink` (and the two capture
+            // paths): a held sink holds it back, and a held `high_refresh`
+            // leaves the three under it running.
+            let all_four = entries(&[CaptureWait, CaptureStage, DcSink, HighRefresh]);
+            let s = resolve_guarded(&none, &all_four, &[(DcSink, why)], Rules::THIS_BUILD);
+            assert!(!s.is_new(DcSink) && !s.is_new(HighRefresh), "{why}");
+            assert!(s.is_new(CaptureWait) && s.is_new(CaptureStage), "{why}");
+            assert_eq!(
+                s.refused_wire(),
+                vec![
+                    format!("dc_sink:{why}"),
+                    "high_refresh:requires:dc_sink".to_string()
+                ]
+            );
+            let s = resolve_guarded(&none, &all_four, &[(HighRefresh, why)], Rules::THIS_BUILD);
+            assert!(!s.is_new(HighRefresh), "{why}");
+            assert_eq!(s.canary(), &[CaptureWait, CaptureStage, DcSink]);
+            assert_eq!(s.refused_wire(), vec![format!("high_refresh:{why}")]);
+        }
+        // A path new by default stays on its default: the guard takes the
+        // entry away, never the release's flip.
+        let s = resolve_guarded(
+            &none,
+            &entries(&[MediaPlan]),
+            &[(MediaPlan, Refusal::Crashed)],
+            Rules::THIS_BUILD,
+        );
+        assert!(MediaPlan.new_by_default() && s.is_new(MediaPlan));
+        assert_eq!(s.refused_wire(), vec!["media_plan:crashed"]);
+    }
+
+    /// FR-167 D23 — with nothing withheld the guarded resolve IS the old one,
+    /// for every single entry of either key; and a withheld entry never takes,
+    /// is refused once, and leaves its path where the default does.
+    #[test]
+    fn nothing_withheld_resolves_as_before_and_a_withheld_entry_never_takes() {
+        let rules = Rules {
+            built: EVERY,
+            new_by_default: EncodeStage.bit() | RtpSink.bit() | MediaPlan.bit(),
+        };
+        for l in MediaPath::ALL {
+            for c in MediaPath::ALL {
+                let (legacy, canary) = (entries(&[l]), entries(&[c]));
+                assert_eq!(
+                    resolve_guarded(&legacy, &canary, &[], rules),
+                    resolve_with(&legacy, &canary, rules)
+                );
+                let s = resolve_guarded(&legacy, &canary, &[(c, Refusal::Crashed)], rules);
+                assert!(!s.canary().contains(&c), "{l} {c}");
+                assert_eq!(
+                    s.refused.iter().filter(|(q, _)| *q == c).count(),
+                    1,
+                    "{l} {c}"
+                );
+                let alone = resolve_with(&legacy, &Entries::default(), rules);
+                assert_eq!(s.is_new(c), alone.is_new(c), "{l} {c}");
+            }
+        }
+    }
+
     fn check_all(rules: Rules) {
         let check = |legacy: &[MediaPath], canary: &[MediaPath]| {
             let s = resolve_with(&entries(legacy), &entries(canary), rules);
@@ -975,5 +1244,26 @@ mod tests {
             }
             check(&[], &legacy);
         }
+    }
+
+    /// FR-135 R8 (#5003, review M1) — the refusals in their order, each with
+    /// its word, and none when the session stands on all three.
+    #[test]
+    fn encode_stage_is_refused_in_order_with_its_reason() {
+        assert_eq!(encode_stage_refusal(true, true, true), None);
+        assert_eq!(
+            encode_stage_refusal(false, false, false),
+            Some("no_capture_stage"),
+            "no capture stage comes first"
+        );
+        assert_eq!(
+            encode_stage_refusal(true, false, false),
+            Some("requires:bg_rebuild"),
+            "then a `bg_rebuild` knob off, ahead of the sink"
+        );
+        assert_eq!(
+            encode_stage_refusal(true, true, false),
+            Some("requires:dc_sink")
+        );
     }
 }

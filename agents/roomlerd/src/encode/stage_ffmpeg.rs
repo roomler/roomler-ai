@@ -124,3 +124,7 @@ impl StageOpener for FfmpegOpener {
         }
     }
 }
+
+/// FR-167 R8 part 1 (#5008, M6) — the opener's proofs.
+#[cfg(test)]
+mod m6_tests;

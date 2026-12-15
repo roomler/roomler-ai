@@ -3623,6 +3623,7 @@ mod tests {
                 paced: true,
                 copy_readback: true,
                 cross_adapter: false,
+                zero_copy_shared: false,
                 session: Some(session)
             }
         );
@@ -3727,11 +3728,11 @@ mod tests {
             // #4782's second review, A3: beside the rungs, with no window.
             "if let Some(s) = stage.as_ref() && s.take_reopens() > 0 \
              { video_info_sent = false; }",
-            // FR-135 R8 (#5003): `encode_stage`'s switch, read once before the
-            // loop. It refuses a session with no stage, and hands the stage to
-            // the encode stage's reader in a branch that never reaches the loop.
-            "let refused = match (&stage, &dc_sink) {",
-            "} else if let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take()) {",
+            // FR-135 R8 (#5003, #5008 M1): `encode_stage`'s switch, read once
+            // before the loop; the stage is taken only in the branch it stands.
+            "let stands = (stage.is_some(), bg_rebuild_both, dc_sink.is_some());",
+            "if !encode_stage::refused(session_id, codec_label, stands) \
+             && let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take()) {",
         ];
         // Compared as bytes: a form's offset can land inside a character of
         // the code before it (the pump's strings have dashes in them).

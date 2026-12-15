@@ -17,10 +17,10 @@
 //! | `Built`, `Adopted` | `on_encoder_rebuilt`, the live encoder's facts, the swap's end |
 //! | a timer | the drain's deadline, the viewer window and the heartbeat; never `pre_encode_tick`, one a frame by definition |
 //!
-//! **What moves is the application, not the sample.** The AIMD samples the
-//! sink's free places at the stage's gate, carried in `Encoded`, so its target
-//! sequence is the pump's for the same samples; the rate lands one frame later
-//! (FR-70 M3a.3/M3a.5 measure that lag in the field as `plan_stale_ticks`).
+//! **What moves is the application, not the sample's fact.** The AIMD samples
+//! the sink's free places at the stage's gate (`Encoded`): the old pump's fact,
+//! at an instant earlier by the pace and the take (≤ `TAKE_WAIT`, #5008 m2);
+//! the rate lands one frame later (FR-70 M3a.3/M3a.5: `plan_stale_ticks`).
 //!
 //! ⚠️ [`RateMove`] holds state the M3a shadow never compared: the plan's rate
 //! is the rate to RUN at, after any hold, not the AIMD's standing target. So
@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use roomler_ai_remote_control::models::ChromaFormat;
 
+use super::aimd::Ladder;
 use super::governor::{AppliedBitrate, RateGovernor, WindowSenderStats};
 use super::plan::{Plan, PlanInputs, PlanKnobs, StageFields};
 use super::policy::{self, DimsInputs};
@@ -244,12 +245,23 @@ impl RateMove {
     /// The swap road's schedule: the wanted rate becomes the run rate (the
     /// stage then opens its replacement) once none is in flight and
     /// [`SWAP_MIN_INTERVAL`] passed since the last one was taken.
-    pub(crate) fn schedule(&mut self, now: Instant) {
+    ///
+    /// #5008 review M5: a wanted rate on the ladder's rung the encoder runs at
+    /// (`live_bps`) is no swap, and the run rate stays. The old pump's
+    /// `rebuild_spec` answered `None` there and started nothing. Scheduled,
+    /// the stage would ask for it: at the very rate it runs at, no call and no
+    /// `Adopted`, so the swap stayed pending and held every later move for
+    /// the session; within the rung, a replacement with no spec, a fault and a
+    /// warning every `SWAP_MIN_INTERVAL`.
+    pub(crate) fn schedule(&mut self, now: Instant, live_bps: Option<u32>, ladder: Ladder) {
         if !self.swap_pending
             && let Some(bps) = self.swap_wanted
             && gap_passed(self.last_swap_at, SWAP_MIN_INTERVAL, now)
         {
             self.swap_wanted = None;
+            if live_bps.is_some_and(|live| ladder.coarsen(live) == ladder.coarsen(bps)) {
+                return;
+            }
             self.swap_pending = true;
             self.run_bps = bps;
         }
@@ -485,6 +497,10 @@ pub(crate) struct Stepped {
     pub grace_ended: Option<GraceEnded>,
     /// The tick moved the target: the shell's "set_bitrate (AIMD)" line.
     pub moved: Option<AppliedBitrate>,
+    /// The tick's target is held (the old pump's `deferred_bps.is_some()`,
+    /// read where its line read it: after the tick's road, before the
+    /// overflows), for that line's `deferred` (#5008 review m5).
+    pub deferred: bool,
     pub ceiling_bps: u32,
     pub send_stall: bool,
 }
@@ -504,7 +520,8 @@ pub(crate) struct SessionController {
     pub last_ceiling_bps: u32,
     pub cq_bias: i32,
     /// #5003 A7 — the stage's encoder count, mirrored from `Built` and
-    /// `Adopted`: the plan names it, and the stage applies a plan's rate,
+    /// `Adopted` (and, as #5008 M2's defence, raised to each `Encoded`'s
+    /// count): the plan names it, and the stage applies a plan's rate,
     /// dims and frame-rate moves only for the encoder it was produced for.
     pub encoder_seq: u64,
     /// Counters the heartbeat and `note_window_sender` read.
@@ -784,6 +801,10 @@ impl SessionController {
         let mut out = Stepped::default();
         self.note_stalls(ev.stalls_total);
         self.live = Some(ev.facts);
+        // #5008 review M2's defence: the encoder that coded this frame is the
+        // live one. The stage never drops its `Built` or `Adopted` (they go
+        // ahead of this frame), so this only holds if that ever breaks.
+        self.encoder_seq = self.encoder_seq.max(ev.encoder_seq);
         if ev.key {
             self.grace.on_key(ev.at_gate);
         }
@@ -828,6 +849,7 @@ impl SessionController {
         let live = Live::of(&ev.facts);
         self.rate
             .on_tick(applied, live, self.constrained, ev.at_gate);
+        out.deferred = self.rate.held.is_some();
         self.rate.note_frame(ev.real, ev.bytes, ev.handed_at);
         path.on_handed(ev.handed as u64, ev.key_handed);
         for _ in 0..ev.shed {
@@ -886,7 +908,8 @@ impl SessionController {
         gate_hold: bool,
         now: Instant,
     ) -> Plan {
-        self.rate.schedule(now);
+        self.rate
+            .schedule(now, self.live.map(|l| l.maxrate_bps), self.knobs.ladder());
         let draining = self.governor.draining(now);
         let target = policy::plan_dims(&dims).effective_target;
         let want_dims = super::resample::target_dims(s.native, target);
@@ -1082,8 +1105,8 @@ mod tests {
         assert_eq!(m.held().map(|a| a.bps), Some(1_500_000));
 
         // And at the tick.
-        m.on_tick(Some(applied(2_500_000)), live, true, t0 + FRAME);
-        assert_eq!(m.held().map(|a| a.bps), Some(2_500_000));
+        m.on_tick(Some(applied(4_500_000)), live, true, t0 + FRAME);
+        assert_eq!(m.held().map(|a| a.bps), Some(4_500_000));
         assert_eq!(m.swap_wanted(), None);
 
         // The escape: the quiet passed with no motion, and a tick that moved
@@ -1091,10 +1114,28 @@ mod tests {
         let quiet = t0 + DEFER_QUIET + FRAME;
         m.on_tick(None, live, true, quiet);
         assert_eq!(m.held(), None);
-        assert_eq!(m.swap_wanted(), Some(2_500_000));
-        m.schedule(quiet);
+        assert_eq!(m.swap_wanted(), Some(4_500_000));
+        m.schedule(quiet, Some(live.maxrate_bps), Ladder::Legacy);
         assert!(m.swap_pending());
-        assert_eq!(m.run_bps(), 2_500_000);
+        assert_eq!(m.run_bps(), 4_500_000);
+
+        // #5008 review M5: a wanted rate on the rung the encoder runs at is no
+        // swap (the old pump's `rebuild_spec` answered `None`), and the run
+        // rate stays; the next rung is one.
+        m.swap_done(quiet, Some(3_000_000), 3_000_000);
+        let at3 = rebuild_bound(3_000_000);
+        let later = quiet + SWAP_MIN_INTERVAL;
+        for bps in [3_000_000, 3_100_000] {
+            m.on_tick(Some(applied(bps)), at3, false, later);
+            assert_eq!(m.swap_wanted(), Some(bps));
+            m.schedule(later, Some(3_000_000), Ladder::Legacy);
+            assert!(!m.swap_pending(), "{bps} is 3 M's rung");
+            assert_eq!((m.swap_wanted(), m.run_bps()), (None, 3_000_000));
+        }
+        m.on_tick(Some(applied(4_400_000)), at3, false, later);
+        m.schedule(later, Some(3_000_000), Ladder::Legacy);
+        assert!(m.swap_pending());
+        assert_eq!(m.run_bps(), 4_400_000);
 
         // A held relay increase that would cost an IDR (FR-62 A2) is cleared by
         // the next decrease too, which runs at once on an in-place cell.

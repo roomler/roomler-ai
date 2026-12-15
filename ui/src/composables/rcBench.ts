@@ -70,8 +70,8 @@ export type BenchPath = 'video' | 'webcodecs' | 'hevc' | 'vp9-444'
  *    build with bench mode on can, and it advertises `bench`.
  *  - `target`: `roomlerd probe-target` paints it, a window on the host whose
  *    marker changes when a real pointer move reaches one of its cells. Any
- *    build, Windows hosts. The probe is a pointer move, so the round trip
- *    also counts injection and the host's compositor. */
+ *    build; Windows, macOS and X11 hosts (N17). The probe is a pointer move,
+ *    so the round trip also counts injection and the host's compositor. */
 export type BenchMode = 'probe' | 'target'
 
 /** `roomler-rc-bench`: `1` → `probe`, `target` → `target`, anything else off.

@@ -346,7 +346,7 @@ and the probe says whether it must.
 "this line is absent" check. So a test that asserts an absence first asserts a line its own thread
 logged on the same path (`saw`, or a count), then reads the absence from that same text: the
 media-plan test asserts `heard` before `!hz=5000`
-([`session_media_plan_tests.rs:358`](../crates/tests/src/session_media_plan_tests.rs#L358)), and the
+([`session_media_plan_tests.rs:381`](../crates/tests/src/session_media_plan_tests.rs#L381)), and the
 agent-socket test asserts one line found before it reads the absent fields from it
 ([`agent_socket_end_tests.rs:66`](../crates/tests/src/agent_socket_end_tests.rs#L66)).
 
@@ -467,7 +467,7 @@ that a test builds gathers loopback candidates only.
 | a webrtc-rs peer of its own in an integration test: the DataChannel harnesses `file_dc`, `privacy_dc` and `control_dc_record` in `agents/roomlerd/tests/` (#4598); `dc_throughput`'s pair, `dc_track_codec`'s browser and the browsers of `crates/tests` (#4611) | `confine_to_loopback` on each peer's engine, called directly, since `test_net` is out of an integration test's reach (below) | [`file_dc.rs:325`](../agents/roomlerd/tests/file_dc.rs#L325), [`privacy_dc.rs:464`](../agents/roomlerd/tests/privacy_dc.rs#L464), [`control_dc_record.rs:778`](../agents/roomlerd/tests/control_dc_record.rs#L778), [`dc_throughput.rs:53`](../agents/roomlerd/tests/dc_throughput.rs#L53), [`dc_track_codec.rs:59`](../agents/roomlerd/tests/dc_track_codec.rs#L59), [`session_carrier_tests.rs:432`](../crates/tests/src/session_carrier_tests.rs#L432) |
 | a peer on a vnet in an integration test: `l4_latency`'s controller, and its session through the L0 hook (#4611) | `set_vnet` with mDNS `Disabled` on each engine; the session peer is passed `Gather::AllInterfaces`, since a loopback filter would leave the vnet no address | [`l4_latency.rs:690`](../agents/roomlerd/tests/l4_latency.rs#L690), [`l4_latency.rs:724`](../agents/roomlerd/tests/l4_latency.rs#L724) |
 | production code: the relay probe, the local TURN host, the exit's UDP dial (a forward's UDP flow, on either transport) | a switch that is the identity outside the lib's own tests (`cfg!(test)`): `any_v4`, and `any_v6` for an IPv6 target | [`relay_probe.rs:90`](../agents/roomlerd/src/relay_probe.rs#L90), [`rc_local_turn.rs:205`](../agents/roomlerd/src/rc_local_turn.rs#L205), [`dialer.rs:88`](../agents/roomlerd/src/tunnel/dialer.rs#L88) |
-| production's session peer (#4611) | `rc_engine(setting, gather)`: where the session's loop says, through its `OrgCtx`. `OrgCtx::primary` and `secondary` write `Gather::AllInterfaces`, for which `rc_engine` returns the engine as it came; in the lib's own tests it confines whatever it is passed. It confines through `confine_to_loopback`, so a confined session peer also asks a STUN or TURN server from a socket on loopback (#4549). A test in another crate asks for loopback with `OrgCtx::with_rc_gather(Gather::LoopbackOnly)`, or passes `Gather::LoopbackOnly` as the last argument of `AgentPeer::new` for a session peer it builds itself | [`peer.rs:528`](../agents/roomlerd/src/peer.rs#L528), [`test_net.rs:51`](../agents/roomlerd/src/test_net.rs#L51), [`signaling.rs:971`](../agents/roomlerd/src/signaling.rs#L971) |
+| production's session peer (#4611) | `rc_engine(setting, gather)`: where the session's loop says, through its `OrgCtx`. `OrgCtx::primary` and `secondary` write `Gather::AllInterfaces`, for which `rc_engine` returns the engine as it came; in the lib's own tests it confines whatever it is passed. It confines through `confine_to_loopback`, so a confined session peer also asks a STUN or TURN server from a socket on loopback (#4549). A test in another crate asks for loopback with `OrgCtx::with_rc_gather(Gather::LoopbackOnly)`, or passes `Gather::LoopbackOnly` as the last argument of `AgentPeer::new` for a session peer it builds itself | [`peer.rs:537`](../agents/roomlerd/src/peer.rs#L537), [`test_net.rs:51`](../agents/roomlerd/src/test_net.rs#L51), [`signaling.rs:971`](../agents/roomlerd/src/signaling.rs#L971) |
 | production's tunnel peers (#4631) | `test_net::gather(asked)`: where the caller says, and loopback in the lib's own tests whatever it says. The answerer is asked by its loop, through the same `OrgCtx` field as the session peers; a flow's offerer by its hub, through `SessionParams::gather` into tunnel-core's driver, which confines the peer in tunnel-core's own tests as `TunnelPeer::new` does. `TunnelPeer::new_with` confines either peer through `confine_to_loopback`, so a confined tunnel peer also asks a STUN or TURN server from a socket on loopback (#4549). `OrgCtx::primary`, `OrgCtx::secondary` and `TunnelClientHub::new` write `Gather::AllInterfaces`, and so does the CLI's own `SessionParams`. A test in another crate asks for loopback with `OrgCtx::with_rc_gather(Gather::LoopbackOnly)` for the answerers and `TunnelClientHub::new_with(.., Gather::LoopbackOnly)` for the offerers | [`tunnel/peer.rs:105`](../agents/roomlerd/src/tunnel/peer.rs#L105), [`client_mgr.rs:420`](../agents/roomlerd/src/tunnel/client_mgr.rs#L420), [`driver.rs:1145`](../crates/tunnel-core/src/driver.rs#L1145), [`test_net.rs:72`](../agents/roomlerd/src/test_net.rs#L72), [`forward.rs:449`](../agents/roomler-cli/src/forward.rs#L449) |
 | tunnel-core's `TunnelPeer` | `TunnelPeer::new` reads `cfg!(test)`, which holds only in tunnel-core's own tests; a test in another crate calls `new_with(.., Gather::LoopbackOnly)` | [`webrtc_dc.rs:114`](../crates/tunnel-core/src/transport/webrtc_dc.rs#L114) |
 | a QUIC endpoint: tunnel-core's `QuicPeer`, the agent's `AgentQuicPeer` (#4548) | the test passes `QuicSocket::Loopback` to `server_with`, `client_with` or `setup_with`, in either crate (no `cfg!(test)`). quinn then gets a loopback socket as an `AsyncUdpSocket` of tunnel-core's own, which quinn-udp never sees, so its GSO probe never binds `[::]:0`. A bind off loopback is refused. Production's `server`, `client` and `setup` pass `QuicSocket::Quinn`, quinn's own socket | [`quic.rs:392`](../crates/tunnel-core/src/transport/quic.rs#L392), [`quic_peer.rs:418`](../agents/roomlerd/src/tunnel/quic_peer.rs#L418) |
@@ -490,7 +490,7 @@ Production builds every `OrgCtx` through `primary` or `secondary`, which write
 `Gather::AllInterfaces`, and calls `with_rc_gather` nowhere, so a daemon's sessions and tunnel
 answerers gather on every interface, as before
 (`a_daemons_session_peers_gather_on_every_interface` pins it,
-[`signaling.rs:11097`](../agents/roomlerd/src/signaling.rs#L11097)). It builds its hubs with
+[`signaling.rs:11204`](../agents/roomlerd/src/signaling.rs#L11204)). It builds its hubs with
 `TunnelClientHub::new`, which writes `Gather::AllInterfaces`, and never with `new_with`, so a
 daemon's flows gather on every interface too (`a_daemons_tunnel_flows_gather_on_every_interface`
 pins it, [`client_mgr.rs:2940`](../agents/roomlerd/src/tunnel/client_mgr.rs#L2940)). The CLI writes
@@ -647,8 +647,8 @@ directly, outside cargo, the binary needs `CARGO_MANIFEST_DIR`.
 | **The Windows jobs' shell** (#3352, [`scripts/windows-shell-guard.sh`](../scripts/windows-shell-guard.sh)) | Every `ci.yml` job on a Windows runner runs its `run:` steps in bash, which GitHub starts with `-eo pipefail`, so a step stops at its first failing command. Under the runner's default pwsh the LAST native command decided a step: six steps ran `cargo clippy … -D warnings` and then `cargo test`, and a lint was printed while the step passed with the tests. The default is set per job, because a workflow-wide bash would add `pipefail` to every Linux step. A guard in `rust-lint` fails a Windows job that leaves it out, after it has refused a planted workflow. A step that needs PowerShell says `shell: pwsh` and checks `$LASTEXITCODE` after each native command, which is also the rule in the release and installer workflows, whose Windows steps are PowerShell by design |
 | **The vendored forks' own tests** (#4503, `ci.yml` jobs `vendored-tests` and `vendored-lanes-audit`, [`ci.yml:3354`](../.github/workflows/ci.yml#L3354)) | Each crate under `crates/vendored/` that has a `Cargo.toml`, seven forks, runs its own tests in an entry of one matrix job, against the workspace's `Cargo.lock`, and each entry is a check of its own, `Vendored <fork> tests`. It runs on every push to master and every PR that is not docs-only. An audit on every PR fails a fork with no entry and an entry that names no fork. Not yet in the `rust` aggregator's needs. The `webrtc` fork's tests also run on Windows, under the bind audit, in `test-binds.yml` (#4500) — [below](#the-tests-of-the-vendored-forks-4503) |
 | **A test sets a scoped default only through the capture helper** (#4696, `ci.yml` job `scoped-default-audit`, [`ci.yml:3526`](../.github/workflows/ci.yml#L3526)) | On every PR and master push, docs-only ones too, in seconds and with no `needs`: the audit's self-test on planted calls, then [`scripts/scoped-default-audit.cjs`](../scripts/scoped-default-audit.cjs) over every workspace source. It fails any of #3403's six scoped-default paths outside the capture helper and the production callers it lists, in every form clippy would see, whatever `#[expect]` or `#[allow]` covers the call, which clippy cannot do, because its six entries are one lint with every other `disallowed-methods` entry ([above](#reading-a-tests-own-log-lines-3403)) |
-| **The SYSTEM service's capture arm on every PR** (#4813, `ci.yml` job `windows-recorder`, step "The recorder's pointer — Windows capture compiles, lints, and its units pass") | `system_context::dxgi_direct` is the SYSTEM service's capture on every Windows SCM install. It compiles only with `system-context`, `mf-encoder` and `scrap-capture` all on (`agents/roomlerd/src/lib.rs:323-324`, `agents/roomlerd/src/system_context/mod.rs:72-73`), and this step is the one PR lane that turns on all three. Its `cargo clippy … --tests -- -D warnings` lints the arm, and its `cargo test` runs the arm's units that need no desktop (`system_context::dxgi_direct`). Before #4813 no PR lane built the arm, so a compile error or a new lint there merged green and surfaced first in `installer-smoke.yml` after the merge, or at the tag. The lane has no `ffmpeg-encoder`, so code that only an FFmpeg caller uses carries that gate too (`primary_output_device`). |
-| **FR-135's capture cells and keep busy's Windows host on every PR** (#4870, `ci.yml` job `windows-recorder`, steps "FR-135's capture cells — the CPU pool, D3D12, the gpu-cross child's rules and the COPY queue's readback (#4870)" and "Keep busy's Windows host — its units, built with enigo-input (#4870)") | `capture::cpu_pool`, `system_context::d3d12`, `system_context::gpu_cross` and `system_context::copy_readback` (FR-135 R17's CPU pool, D3D12 copies, `gpu-cross` child and COPY-queue readback) compile only with `system-context`, `mf-encoder` and `scrap-capture` all on (`agents/roomlerd/src/capture/mod.rs`, `agents/roomlerd/src/system_context/mod.rs:77-84`). The one step built with those, "The recorder's pointer" (#4813's row), filters for other modules, so the first step runs their 30 cells from that step's test binary, one at a time with `--nocapture`: three `copy_readback` cells return early when WARP refuses D3D12 or a step of the copy, and print a line ending `skipped`, which then sits beside the cell's name. `keep_busy::host_win` (FR-92, and FR-164's wait on a lock or a secure desktop) compiles only on Windows with `enigo-input` (`agents/roomlerd/src/keep_busy/mod.rs:59-60`), which no other Windows test lane builds. The second step adds `enigo-input` to the same features and runs its 2 cells, for one more build of roomlerd's tests (2 min 17 s on the runner). In the PR's run 47474807405 all 30 cells passed (that step's 28 then, and keep busy's 2), none ignored and none skipped: the runner's WARP device did the three cells' D3D12 work. Before #4870 no lane ran any of them: the pointer step's clippy linted the four modules' cells without running them, and no Windows lane compiled keep busy's two. |
+| **The SYSTEM service's capture arm on every PR** (#4813, `ci.yml` job `windows-recorder`, step "The recorder's pointer — Windows capture compiles, lints, and its units pass") | `system_context::dxgi_direct` is the SYSTEM service's capture on every Windows SCM install. It compiles only with `system-context`, `mf-encoder` and `scrap-capture` all on (`agents/roomlerd/src/lib.rs:327-328`, `agents/roomlerd/src/system_context/mod.rs:72-73`), and this step is the one PR lane that turns on all three. Its `cargo clippy … --tests -- -D warnings` lints the arm, and its `cargo test` runs the arm's units that need no desktop (`system_context::dxgi_direct`). Before #4813 no PR lane built the arm, so a compile error or a new lint there merged green and surfaced first in `installer-smoke.yml` after the merge, or at the tag. The lane has no `ffmpeg-encoder`, so code that only an FFmpeg caller uses carries that gate too (`primary_output_device`). |
+| **FR-135's capture cells and keep busy's Windows host on every PR** (#4870, `ci.yml` job `windows-recorder`, steps "FR-135's capture cells — the CPU pool, D3D12, the gpu-cross child's rules, the cross-adapter route and the COPY queue's readback (#4870)" and "Keep busy's Windows host — its units, built with enigo-input (#4870)") | `capture::cpu_pool`, `system_context::d3d12`, `system_context::gpu_cross`, `system_context::cross_adapter`, `system_context::copy_readback` and `system_context::zero_copy_shared` (FR-135 R17's CPU pool, D3D12 copies, `gpu-cross` child, cross-adapter route and COPY-queue readback, and FR-167 R5's session form) compile only with `system-context`, `mf-encoder` and `scrap-capture` all on (`agents/roomlerd/src/capture/mod.rs`, `agents/roomlerd/src/system_context/mod.rs:77-94`). The one step built with those, "The recorder's pointer" (#4813's row), filters for other modules, so the first step runs their 30 cells from that step's test binary, one at a time with `--nocapture`: three `copy_readback` cells return early when WARP refuses D3D12 or a step of the copy, and print a line ending `skipped`, which then sits beside the cell's name. `keep_busy::host_win` (FR-92, and FR-164's wait on a lock or a secure desktop) compiles only on Windows with `enigo-input` (`agents/roomlerd/src/keep_busy/mod.rs:59-60`), which no other Windows test lane builds. The second step adds `enigo-input` to the same features and runs its 2 cells, for one more build of roomlerd's tests (2 min 17 s on the runner). In the PR's run 47474807405 all 30 cells passed (that step's 28 then, and keep busy's 2), none ignored and none skipped: the runner's WARP device did the three cells' D3D12 work. Before #4870 no lane ran any of them: the pointer step's clippy linted the four modules' cells without running them, and no Windows lane compiled keep busy's two. FR-167 R5 added `system_context::zero_copy_shared` to the first step, with two `capture::gpu_shared` measurements whose lines it prints (#5010). `system_context::cross_adapter` (FR-135 R17 PR 3's route) was compiled and linted there but named by no filter, so its cells never ran on CI until R5's follow-up added it (#4987): 11 cells on WARP, R17's half of R5's exclusion among them (`a_session_zero_copy_shared_holds_is_never_the_route_s`); its two D3D12 cells return early with a line ending `skipped` where WARP refuses D3D12 or a step of the route, and its cell on the real pair is ignored. |
 | **The desktop-handle cells measured, not skipped** (#4858, `ci.yml` jobs `windows-agent-sessions` (its shard 2, since FR-166) and `windows-recorder`, steps "The desktop-handle cells measured, none skipped (#4858)" and "The layout thread's desktop-handle cell measured, not skipped (#4858)") | The cells that count the handles a SYSTEM-context worker's desktop threads leave behind ([remote-control.md](remote-control.md) §18.2): `desktop threads`, `WinSta0 attaches`, `capture threads` and `cursor threads`, which the whole suite builds, and `layout threads`, which builds only with `enigo-input` and `system-context`, so among the Windows test lanes only keep busy's build has it (#4870's row). A cell counts only where the test's user opens the input desktop. Elsewhere it prints a `skipped:` line and passes. Each cell counts in a process of its own (`handle_cell::alone`) and echoes that process's output, which libtest keeps unless the run has `--nocapture`, so in the whole suite a cell's `ok` says that it built and did not fail, not that it counted. Each step runs its cells again from a build its job already has (the same features, so nothing builds), `--exact --nocapture --test-threads=1`, and tees their output to a log under `$RUNNER_TEMP`. [`scripts/handle-cells-measured.sh`](../scripts/handle-cells-measured.sh) then reads that log: a `skipped:` line fails the step, and so does a label with no line `<label>: 32 runs: the handle count grew by <n>`. A leak is still the cell's own assert's to fail, and the step ends there, before the check. Both steps run with `!cancelled()` after the step whose build they use, so a red in one never hides another's evidence |
 
 Known environmental failures (conference specs without forwarded RTC ports,
@@ -1197,9 +1197,10 @@ its records counts each run without it.
 ### L4 on a release build: `roomlerd probe-target`
 
 The probe above needs an agent built with the synthetic source, and no release profile has
-it. `roomlerd probe-target` brings L4 to any Windows host. It opens a small topmost window
-flush in the primary monitor's bottom-right corner. Its marker changes when a **real pointer
-move** reaches one of the 16 cells across its pad. The probe is therefore an ordinary
+it. `roomlerd probe-target` brings L4 to a Windows, macOS or X11 host (X11 and macOS since
+FR-167 R12 part 3, N17, #4997). It opens a small window that stays on top, flush in the
+bottom-right corner of the monitor the capture streams. Its marker changes when a **real
+pointer move** reaches one of the 16 cells across its pad. The probe is therefore an ordinary
 `mouse_move`, and a round trip also counts what the in-process probe cannot: injection, the
 host's compositor and the capture.
 
@@ -1210,34 +1211,77 @@ sequenceDiagram
     participant T as probe-target window
     participant S as painter: decode worker or <video>
     V->>A: mouse_move onto cell N (aimed with rc:video-info's native size)
-    A->>T: injects it like any move (SendInput)
-    Note over T: WM_MOUSEMOVE in the pad → paints N into its marker
+    A->>T: injects it like any move (SendInput, CGEventPost, XTest)
+    Note over T: its pointer event in the pad → repaint_for → paints N into its marker
     T-->>S: the next captured, encoded frames carry N bottom-right
     S->>V: bench-probe {seq: N, paintedAt}: round trip = paintedAt − sent
 ```
 
 | | |
 |---|---|
-| Layout (`agents/roomlerd/src/probe_target.rs`) | 144 × 80 physical px: a 32 px pad of 16 cells × 9 px above the 48 px marker area. The marker area is exactly the region the viewer's bottom-right decoder reads, at native size or a 2× or 4× downscale |
-| Aiming | The viewer aims at a cell's centre, `x = w − 144 + (cell − 1)·9 + 4`, `y = h − 64`, sent as `x / (w − 1)`, `y / (h − 1)`. That is the agent's own mapping (`map_normalised_to_virtual` rounds `x·(w − 1)`), so the move lands on that pixel exactly. Both suites pin the same vectors |
+| Layout (`agents/roomlerd/src/probe_target.rs:75-86`) | 144 × 80 physical px: a 32 px pad of 16 cells × 9 px above the 48 px marker area. The marker area is exactly the region the viewer's bottom-right decoder reads, at native size or a 2× or 4× downscale |
+| Aiming | The viewer aims at a cell's centre, `x = w − 144 + (cell − 1)·9 + 4`, `y = h − 64`, sent as `x / (w − 1)`, `y / (h − 1)`. That is the agent's own mapping (`map_normalised_to_virtual` rounds `x·(w − 1)`), so the move lands on that pixel exactly. On a 2× Mac the pointer moves in whole points, so the move lands one pixel off the centre at most, inside the same cell (`a_centre_a_point_off_still_lands_in_its_cell`) |
 | Numbers | Probe numbers are the cells, 1..16. At ~4 probes a second, a number comes round again only after its last probe has expired (2 s) |
 
-**Run it.**
-1. On the host, start it in the signed-in desktop session: `roomlerd probe-target` from a
-   terminal there. It prints its placement, and closes after `--seconds` (default 600) or
-   on a right-click.
+#### One contract, three windows (N17)
+
+Everything a viewer depends on lives in one file, and each OS's module only makes the window,
+places it, keeps it on top, reads its pointer and blits the contract's pixels. So the viewer's
+decoder, its aim and its prober are the same for every host.
+
+```mermaid
+flowchart TD
+  CMD["roomlerd probe-target --seconds N"] --> OS{"the build"}
+  OS -->|Windows| WIN["win::run<br/>WS_POPUP + WS_EX_TOPMOST, per-monitor DPI aware"]
+  OS -->|"macOS + viewer-indicator-macos"| MAC["mac::run<br/>a main-thread job opens an NSWindow<br/>at the screen-saver level"]
+  OS -->|"Linux + scrap-capture"| SESS{"linux_session_refusal"}
+  SESS -->|"XDG_SESSION_TYPE=wayland,<br/>or a Wayland socket"| WREF["refused with the reason,<br/>before anything opens"]
+  SESS -->|"no DISPLAY"| DREF["refused: run it in the X11 session"]
+  SESS -->|X11| X11["x11::run<br/>override-redirect on the RandR primary monitor"]
+  OS -->|"any other build"| BREF["refused: not in this build"]
+  WIN & MAC & X11 --> C["the contract: window_rect · cell_at → repaint_for · render (bench_marker) · close_after · placement_line"]
+```
+
+| Piece | Where | What it fixes |
+|---|---|---|
+| The contract | `agents/roomlerd/src/probe_target.rs:75-222` | `window_rect`, `cell_at`, `cell_centre`, `repaint_for` (a move repaints only on reaching another cell), `close_after` (1 s to a day), `placement_line`, `render` (BGRA, the marker through `capture::bench_marker`), and `pad_cursor`, the cursor a window shows where the capture draws the pointer into its frames |
+| Windows | `agents/roomlerd/src/probe_target/win.rs:49`, `:123` | a `WS_POPUP` on the primary monitor, `WM_MOUSEMOVE`, topmost re-asserted every 500 ms (the taskbar is topmost too), `SetDIBitsToDevice` |
+| macOS | `agents/roomlerd/src/probe_target/mac.rs:265`, `:357` | the primary screen (`NSScreen.screens[0]`, the display `CGDisplayStream` streams). The window is `144/scale × 80/scale` points, so its backing holds exactly 144 × 80 pixels; a device-RGB bitmap drawn 1:1, no colour matching or interpolation (`:207`); `mouseMoved:` through an always-active tracking area; the screen-saver level, above the Dock and the menu bar. A non-activating panel that becomes key (`:91`), so its pad shows `pad_cursor` (`:243`) without activating this process: the Mac capture draws the pointer into its frames, and the system arrow parked on the pad would cover the marker. Its second line says whether it became key. `roomlerd` hands its main thread to AppKit (`app::main`), so the window is opened and closed by main-loop jobs (`indicator::mac::on_main`) |
+| X11 | `agents/roomlerd/src/probe_target/x11.rs:47`, `:88`, `:212` | the monitor the X11 capture takes (`scrap::Display::primary`: RandR's primary, else its first; the root without RandR), override-redirect, restacked above every 500 ms, `MotionNotify` read through a `poll` on the connection, `put_image` of the contract's bytes. A screen that is not 32-bit BGRX is refused rather than painted wrong |
+| Wayland | `linux_session_refusal`, `probe_target.rs:242-265` | refused before anything opens. A Wayland client cannot choose where its window goes or keep it above others, and an Xwayland window is placed and stacked by the compositor, so the marker would not sit in the corner the viewer reads. Bench such a host from an Xorg session, or with a synthetic-source build |
+| The pin | `probe_target.rs:536`, `the_viewers_mirror_carries_this_geometry` | reads `ui/src/composables/rcBench.ts`'s `PROBE_TARGET` and its cell-centre formula, and `ui/src/workers/rc-bench-marker.ts`'s block, grid and margin, so the viewer cannot aim at or decode a geometry the window no longer has |
+
+**Where its tests run.**
+
+| Test | Lane |
+|---|---|
+| The contract (`probe_target::tests`, every OS's cases, the Wayland refusal, the pad cursor clear of the marker (`:418`) and the pin included) | every lane that runs the agent's lib tests: the Windows unit shards, the Linux agent lane, the Mac-only units step (named `probe_target::`), the X11 step |
+| The X11 window against a real X server (`x11_real_a_move_onto_a_cell_paints_its_number_in_the_capture_corner`, `x11.rs:340`): a warped pointer onto cells 7, 12, 1 and 16 paints each where the capture reads it, and a move off the pad keeps the number | the Xvfb step of `ci.yml`, which greps its `x11-real:` line |
+| The AppKit window | compiled by the macOS `viewer-indicator-macos` check; it needs the main thread a test does not have, so it is proven in the field |
+
+**Run it.** Nothing starts it but a person: it needs no switch, adds no setting and is gated as
+before (the viewer's `target` mode is the operator's knob).
+1. On the host, start it in the signed-in desktop session, from a terminal there:
+   - Windows: `roomlerd probe-target`;
+   - macOS: `/usr/local/bin/roomlerd probe-target` (the bundle's binary,
+     `/Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd`), as the person signed in;
+   - Linux: `roomlerd probe-target` in an Xorg session. On Wayland it says why it cannot run.
+
+   It prints its placement, in the capture's pixels, and closes after `--seconds` (default 600,
+   at most a day) or on a right-click.
 2. In the viewer, set `localStorage['roomler-rc-bench'] = 'target'`, reload, and connect with
-   input. Keep the session on the **primary** monitor, at native resolution or an exact 2× or
-   4× downscale.
+   input. Keep the session on the **primary** monitor (the Mac's menu-bar screen; on X11 the
+   RandR primary), at native resolution or an exact 2× or 4× downscale.
 3. Don't touch the mouse while it runs: a person's own move across the pad paints a number
    too.
 
 The console and `rc.l4` records then read as they do for the probe.
 
-⚠️ It covers the screen's corner, on Windows the taskbar clock, and re-asserts topmost every
-500 ms to stay above the taskbar. It reads nothing but the pointer over its own pad: no hook,
-no key reading (FR-92). It is Windows-only for now; a Linux or macOS host is benched with a
-synthetic-source build.
+⚠️ It covers the screen's corner (on Windows the taskbar clock, on a Mac the Dock's end when the
+Dock sits at the bottom). It reads nothing but the pointer over its own pad: no hook, no key
+reading (FR-92). On a Mac it takes the keyboard focus from the app in front, without activating
+itself, because only a key window sets the cursor: keys typed then go nowhere. Keep the Mac's
+pointer size at its default, or the pad's cursor grows into the marker area.
 
 #### A field run that holds up
 
@@ -1310,7 +1354,7 @@ roomlerd encoder-smoke --bench --name hevc_vaapi                 # one FFmpeg en
 
 | Flag | Default | |
 |---|---|---|
-| `--bench` | off | The bench instead of the 10-frame smoke. It conflicts with `--reconfigure-sweep`, `--dump` and `--json`, and every `--bench-*` flag requires it, so none of them reaches the smoke the release lane runs (`release-agent.yml:1850`, `encoder-smoke --name h264_mf`; pinned by `the_release_lanes_encoder_smoke_is_still_the_plain_smoke`, `app.rs:8582`) |
+| `--bench` | off | The bench instead of the 10-frame smoke. It conflicts with `--reconfigure-sweep`, `--dump` and `--json`, and every `--bench-*` flag requires it, so none of them reaches the smoke the release lane runs (`release-agent.yml:1850`, `encoder-smoke --name h264_mf`; pinned by `the_release_lanes_encoder_smoke_is_still_the_plain_smoke`, `app.rs:8611`) |
 | `--bench-full` | off | Every chroma a path takes, 10 cells less what the build cannot open, × 3 sizes (720p, 1080p, 1440p) × 2 rates (`auto`, 1.5 Mbps) × 3 motions: up to 180 rows, a 280 s budget. Pair it with `roomler exec --timeout 300` |
 | `--bench-cells` | every cell the build can open | `path:codec[:chroma]`: path `rtp` or `dc`, codec `h264`, `h265`, `av1` or `vp9`, chroma `420` or `444`. A cell no session opens (`rtp:vp9`, `rtp:h264:444`, `dc:av1:444`) is refused before anything opens |
 | `--bench-sizes` | `1280x720` | `WxH`, even sides |
@@ -1333,7 +1377,7 @@ VP9 DataChannel is 4:4:4 by default), less what the build cannot open (`BuildCap
 | `rtp:h264` | `encode::open_for_codec`: Media Foundation's cascade on Windows, then OpenH264 | `mf-encoder` (Windows) |
 | `rtp:h265` | FFmpeg's HEVC cascade, then MF's | FFmpeg or MF |
 | `rtp:av1` | MF's AV1 | MF |
-| `dc:h264`, `dc:h265` (`:444` too), `dc:av1` | `FfmpegEncoder::new_*_adaptive`, as the pump's `FfmpegDcCodec::open` (`peer.rs:5634`) opens it first: no remembered backend, no quality bias, a direct transport | FFmpeg |
+| `dc:h264`, `dc:h265` (`:444` too), `dc:av1` | `FfmpegEncoder::new_*_adaptive`, as the pump's `FfmpegDcCodec::open` (`peer.rs:5647`) opens it first: no remembered backend, no quality bias, a direct transport | FFmpeg |
 | `dc:vp9`, `dc:vp9:444` | the session's quick probe at 480×270, then FFmpeg's VP9 if it opened, else libvpx | FFmpeg |
 | `named` | `encode::open_named`: an FFmpeg name past every cascade and the denylist; an MF cell's name, that MF cascade alone (MF still refuses a denied MF cell) | FFmpeg; an MF name asks for MF, not hardware |
 

@@ -184,16 +184,49 @@ pub(crate) fn admits(name: &str) -> Result<(), &'static str> {
     lock(&PROOF).admits(name)
 }
 
+/// The proof as it stands, asking nothing: what a pump's open reads
+/// (`capture::pace::dc_capture_wait`), never starting the child.
+pub(crate) fn current() -> Proof {
+    lock(&PROOF).clone()
+}
+
 /// Ask for the proof, for the QSV `cells` whose GPU-input form the probe
 /// proved: once per process. The first ask with a cell starts the child on a
 /// thread of its own and answers [`Proof::Running`]: the session that asked
 /// never waits on it, and stays on one device. Every later ask answers the
 /// proof as it stands, and starts nothing. An ask with no cell asks nothing.
-// FR-167 R5 PR 2's trigger, at a session's open in the DXGI arm, is its
-// caller in the daemon; until then the smoke runs the child by hand.
-#[allow(dead_code)]
+/// The caller in the daemon is a session's open in the SYSTEM worker's DXGI
+/// arm (`system_context::zero_copy_shared`, R5 PR 2).
+#[cfg_attr(
+    not(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn ensure(cells: &[String]) -> Proof {
     ensure_with(&PROOF, cells, |cells| proof_of(&run(&cells, None)))
+}
+
+/// Settles the proof as [`Proof::Failed`] if the proof's thread unwinds
+/// before it settled (#4987, the review of R5 PR 1, note 2): the proof never
+/// stays [`Proof::Running`] for good, and the failure is logged once.
+struct SettleOnUnwind {
+    state: &'static Mutex<Proof>,
+    armed: bool,
+}
+
+impl Drop for SettleOnUnwind {
+    fn drop(&mut self) {
+        if self.armed {
+            settle(
+                self.state,
+                Proof::Failed("the proof's thread panicked".into()),
+            );
+        }
+    }
 }
 
 /// [`ensure`] on `state`, with `prove` as the child's run.
@@ -213,7 +246,12 @@ fn ensure_with(
     // shutdown waits on those (`encoder-cells` §1).
     let spawned = std::thread::Builder::new()
         .name("gpu-shared-proof".into())
-        .spawn(move || settle(state, prove(cells)));
+        .spawn(move || {
+            let mut guard = SettleOnUnwind { state, armed: true };
+            let proof = prove(cells);
+            guard.armed = false;
+            settle(state, proof);
+        });
     match spawned {
         Ok(_) => Proof::Running,
         Err(e) => {
@@ -526,9 +564,10 @@ fn prove_cell(
     encoded.map_err(|e| e.context("handoff"))
 }
 
-/// [`FRAMES`] probe frames written on A, each taken by B and encoded there.
-/// The frame and B's hold go before the next frame: B lets a slot go only
-/// once the encoder's read of it is queued.
+/// [`FRAMES`] probe frames across, each in the session's own form (FR-167
+/// D29, `SharedSlots::hand_over`): written on A, copied by B into a texture of
+/// a pool on B with B's own bound, and encoded from there as a pooled frame
+/// on B. So the proof covers the B-side copy a session's frame takes.
 #[cfg(all(
     target_os = "windows",
     feature = "system-context",
@@ -540,36 +579,45 @@ fn hand_over(
     slots: &mut crate::capture::gpu_shared::SharedSlots,
     encoder: &mut crate::encode::ffmpeg::FfmpegEncoder,
 ) -> anyhow::Result<usize> {
-    use crate::capture::gpu_frame::GpuFrame;
-    use crate::capture::gpu_shared::PROBE_SYNC_MS;
+    use crate::capture::gpu_frame::TexturePool;
+    use crate::capture::gpu_shared::SESSION_SYNC_MS;
     use crate::capture::{Damage, Frame, FrameData, PixelFormat};
     let (width, height) = slots.dims();
+    let pool = TexturePool::new(slots.device_b())?;
     let mut bytes = 0usize;
     for i in 0..FRAMES {
         let slot = (i % SLOTS as u64) as usize;
         let bgra = super::probe_gradient(width, height, i);
-        slots.fill_on_a(slot, PROBE_SYNC_MS, |context, texture| {
-            // SAFETY: `bgra` holds the texture's `height` rows of `width × 4`
-            // bytes.
-            unsafe {
-                context.UpdateSubresource(texture, 0, None, bgra.as_ptr().cast(), width * 4, 0)
-            };
-            Ok(())
-        })?;
-        let held = slots
-            .hold_on_b(slot, PROBE_SYNC_MS)
-            .map_err(|e| anyhow::anyhow!("B's AcquireSync(1) on slot {slot}: {e}"))?;
+        let handed = slots
+            .hand_over(
+                slot,
+                SESSION_SYNC_MS,
+                |context, texture| {
+                    // SAFETY: `bgra` holds the texture's `height` rows of
+                    // `width × 4` bytes.
+                    unsafe {
+                        context.UpdateSubresource(
+                            texture,
+                            0,
+                            None,
+                            bgra.as_ptr().cast(),
+                            width * 4,
+                            0,
+                        )
+                    };
+                    Ok(())
+                },
+                &pool,
+                width,
+                height,
+            )
+            .map_err(|e| anyhow::anyhow!("slot {slot}: {e}"))?;
         let frame = Frame {
             width,
             height,
             stride: width * 4,
             pixel_format: PixelFormat::Bgra,
-            data: FrameData::Gpu(GpuFrame::unpooled(
-                held.texture().clone(),
-                held.device().clone(),
-                width,
-                height,
-            )),
+            data: FrameData::Gpu(handed.frame),
             monotonic_us: i * 16_667,
             monitor: 0,
             damage: Damage::Unknown,
@@ -577,7 +625,6 @@ fn hand_over(
         };
         let encoded = encoder.encode_sync(&frame);
         drop(frame);
-        drop(held);
         bytes += encoded?.iter().map(|p| p.data.len()).sum::<usize>();
     }
     if bytes == 0 {
@@ -1039,5 +1086,28 @@ mod tests {
         );
         assert_eq!(proof.admits("h264_qsv"), Ok(()));
         assert_eq!(proof.admits("hevc_qsv"), Err("not_proven"));
+    }
+
+    /// #4987, the review of R5 PR 1, note 2: a run that panics on the proof's
+    /// thread settles the proof as failed, never leaving it running for good,
+    /// and the gate refuses with `failed`. Red first: without the guard the
+    /// proof stays `Running`.
+    #[test]
+    fn a_proof_whose_thread_panics_is_failed_not_running_for_good() {
+        let state = fresh();
+        assert_eq!(
+            ensure_with(state, &cells(), |_| panic!(
+                "a planted panic in the proof's run"
+            )),
+            Proof::Running
+        );
+        let proof = settled(state);
+        assert_eq!(proof, Proof::Failed("the proof's thread panicked".into()));
+        assert_eq!(proof.admits("h264_qsv"), Err("failed"));
+        assert_eq!(
+            ensure_with(state, &cells(), |_| unreachable!("a second child")),
+            proof,
+            "final for the process"
+        );
     }
 }

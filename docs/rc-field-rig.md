@@ -184,7 +184,7 @@ It measures. It decides nothing: a phase's flip and its delete stay with their F
 | One window | `FROM..TO` in UTC with a date; nothing outside it is read | `fold` |
 | One load | invisible in the logs: `--load TEXT` is printed with the result | — |
 | Off and on, alternating, two rounds or more of each | a round is a **run** of consecutive sessions on one arm, so a drop and a reconnect inside a round stay one round; runs alternate by construction | `runsOf`, `:491` |
-| The arm: off by `rc_media_legacy`, on by `rc_media_canary` | the heartbeat's own field (`capture_wait`, `capture_stage`), or the per-session paths line (`media_paths.rs:345`): a canary entry not refused is on; a legacy entry, listed or implied, is off; no line is the build's default, off for every path not flipped (`new_by_default`, `media_paths.rs:204`) | `fold`; `FIELD_ARMS`, `:686` |
+| The arm: off by `rc_media_legacy`, on by `rc_media_canary` | the heartbeat's own field (`capture_wait`, `capture_stage`; R8's `encode_stage`, absent = off, `ABSENT_OFF`), or the per-session paths line (`media_paths.rs:345`): a canary entry not refused is on; a legacy entry, listed or implied, is off; no line is the build's default, off for every path not flipped (`new_by_default`, `media_paths.rs:204`) | `fold`; `FIELD_ARMS`, `:686` |
 | The statistic | p50 and p90 for a time; p50 and p5 for a delivered rate; the mean for a rate; freezes per 10 min of moving windows direct and per 5 min relayed; every reading when an arm has fewer than ten | `METRICS`, `:85` |
 | The change | after minus before, and that over before in %; no ratio when before is 0; each metric says which direction is better | `readPair` |
 | The spread | each round's own statistic; a change no larger than the larger arm's round-to-round range is "inside spread: no gain" | `readPair` |
@@ -215,7 +215,7 @@ reads another path's arm.
 | R17 PR 3 (#4851) | `cross_adapter` | the paths line | real fps, encode ms, freezes; its lines counted by `class` and `form` | roomlerd's share of the panel GPU's 3D engine; the NVIDIA card's P-state and link |
 | R5 (not built) | `zero_copy_shared` | the paths line | capture asks, encode ms, real fps | a reopen across a lock edge |
 | **R7, DcSink (#4994)** | `dc_sink` | the paths line | real fps, and `send_wait` and the viewer age **flagged, not read** | **its pair is FR-167 D27's**, below |
-| R8 (not built) | `encode_stage` | the paths line | encode ms, real fps, freezes | VP9's rebuild stall at a dims change; N16's summary |
+| R8 part 1 (#5003, built, off) | `encode_stage` | the heartbeat's own `encode_stage`; a heartbeat without it is off (the old loop, and a session refused at its start under a canary entry: review M1) | encode ms, real fps, freezes | VP9's rebuild stall at a dims change; N16's summary |
 | R12 (not built) | `high_refresh` | the paths line | real fps, encode ms | L4 at 120 and 144; the delivered rate against the granted |
 
 **R7 is read by D27, not by this harness.** R7 moves the frame's stamp on purpose: on `dc_sink`,

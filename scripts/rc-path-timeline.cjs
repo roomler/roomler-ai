@@ -26,6 +26,7 @@
 //   |            | (peer.rs): bytes_written and frames_sent are CUMULATIVE per pump         |
 //   | target     | `VP9-444 set_bitrate (AIMD)`, `VP9-444 AIMD decrease (DC buffer over     |
 //   |            | high watermark)` and `FFmpeg DC pump set_bitrate (AIMD)`, each a move    |
+//   |            | (`FR-135 R8: set_bitrate (AIMD)` on the encode stage, peer/encode_stage.rs) |
 //   |            | handed out, and `FFmpeg DC pump: deferred bitrate …`, a held target      |
 //   |            | landing (peer.rs). From 0.4.230 (FR-148 P0, #4161) each carries `why`,   |
 //   |            | and each heartbeat `target_moves`: the moves since the one before it     |
@@ -361,6 +362,8 @@ const KINDS = [
   { k: 'heartbeat', re: /^(FFmpeg|VP9-444) DC pump heartbeat/, src: ['peer.rs', 'FFmpeg DC pump heartbeat (≈2s window)', 'VP9-444 DC pump heartbeat (≈1s window)'] },
   // FR-148 P0: the lines that hand a move of the target out, and a held one landing.
   { k: 'target', re: /^(VP9-444 set_bitrate \(AIMD\)|VP9-444 AIMD decrease \(DC buffer over high watermark\)|FFmpeg DC pump set_bitrate \(AIMD\))/, src: ['peer.rs', 'VP9-444 set_bitrate (AIMD)', 'VP9-444 AIMD decrease (DC buffer over high watermark)', 'FFmpeg DC pump set_bitrate (AIMD)'] },
+  // FR-135 R8 (#5008 m5): the FFmpeg loop's move on the encode stage (`encode_stage`), the old line's fields.
+  { k: 'target', re: /^FR-135 R8: set_bitrate \(AIMD\)/, src: ['peer/encode_stage.rs', 'FR-135 R8: set_bitrate (AIMD)'] },
   { k: 'landed', re: /^FFmpeg DC pump: deferred bitrate (scheduled|applied at quiet)/, src: ['peer.rs', 'FFmpeg DC pump: deferred bitrate scheduled (background rebuild)', 'FFmpeg DC pump: deferred bitrate applied at quiet'] },
   { k: 'carrier', re: /^session carrier recorded/, src: ['session_carrier.rs', 'session carrier recorded (FR-102 P9c)'] },
   // FR-148 AC33: the record reconciled with the viewer's own leg; the same pair, no path change.
@@ -2259,8 +2262,8 @@ function selfTest() {
       }
     }
     check(
-      "source: the lines read that write why: the five target lines, the close line and the train's skip line",
-      whyRead.length === 7 && whyRead.filter((x) => x.startsWith('peer.rs: ')).length === 5 && whyRead.filter((x) => x === 'media_probe.rs: %why.word()').length === 1,
+      "source: the lines read that write why: the five target lines, the encode stage's, the close line and the train's skip line",
+      whyRead.length === 8 && whyRead.filter((x) => x.startsWith('peer.rs: ')).length === 5 && whyRead.filter((x) => x === 'peer/encode_stage.rs: %applied.why').length === 1 && whyRead.filter((x) => x === 'media_probe.rs: %why.word()').length === 1,
       whyRead.join('; '),
     );
     // FR-148 P0 step 4b: the train's line as `emit_train` writes it, each

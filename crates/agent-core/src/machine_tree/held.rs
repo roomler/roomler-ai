@@ -669,6 +669,28 @@ impl HeldPath {
     /// written through; a folder or a junction there fails the rename, and
     /// the temp file is deleted by its handle.
     pub fn write_file(&self, name: &str, bytes: &[u8], seal: Seal) -> Result<(), Refusal> {
+        self.write_file_as(name, bytes, seal, false)
+    }
+
+    /// [`HeldPath::write_file`], with the rename itself made durable before
+    /// it returns: the renamed file's own handle is flushed
+    /// (`FlushFileBuffers`), which on NTFS writes the volume's log through the
+    /// rename's record. For a record an OS crash must not take back (FR-167
+    /// D23's crash guard, where a lost rename is a false clear: #4991, review
+    /// F1); the other writes keep [`HeldPath::write_file`] and skip the flush.
+    /// A flush that fails is a refusal, with the file already at `name`, which
+    /// stays: the caller reads it as not written.
+    pub fn write_file_durable(&self, name: &str, bytes: &[u8], seal: Seal) -> Result<(), Refusal> {
+        self.write_file_as(name, bytes, seal, true)
+    }
+
+    fn write_file_as(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        seal: Seal,
+        durable: bool,
+    ) -> Result<(), Refusal> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let temp = format!(
             "{name}.{}-{}.tmp",
@@ -692,8 +714,16 @@ impl HeldPath {
             });
         if written.is_err() {
             let _ = dispose(&file);
+            return written;
         }
-        written
+        if durable {
+            // The handle names `name` now: a failed flush leaves the file
+            // there, never disposed of.
+            return file
+                .sync_all()
+                .map_err(|e| self.refuse_at(name, Why::Io(e)));
+        }
+        Ok(())
     }
 
     /// FR-145 P3a — the first half of [`HeldPath::write_file`], under a temp

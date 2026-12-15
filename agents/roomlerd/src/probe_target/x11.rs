@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
+//! `roomlerd probe-target` on X11 (FR-167 R12 part 3, N17): the window only.
+//! The geometry, the pixels and what a move repaints are the contract's
+//! (`super`).
+//!
+//! - **Where.** The monitor the X11 capture reads: `scrap::Display::primary`
+//!   takes RandR's primary monitor, else its first active one
+//!   ([`capture_monitor`]), and so does this window. Without RandR it is the
+//!   root window, as the capture's would be.
+//! - **Above.** An override-redirect window, so no window manager decorates,
+//!   moves or stacks it, restacked above every 500 ms, as Windows re-asserts
+//!   topmost: a window raised later would otherwise cover the corner.
+//! - **The pixels.** [`super::render`]'s BGRA bytes are a 24- or 32-bit
+//!   TrueColor screen's own Z-pixmap bytes, least significant byte first, so
+//!   they go out as they are. Any other screen is refused ([`bgra_pixels`])
+//!   rather than painted with colours the marker's decoder cannot read.
+//! - **The pointer.** `MotionNotify` on the window, read through
+//!   [`super::repaint_for`]. The wait between events is a `poll` on the
+//!   connection, so a move paints as soon as it arrives.
+
+use super::{HEIGHT, WIDTH, close_after, placement_line, render, repaint_for, window_rect};
+use anyhow::{Context, Result, anyhow, bail};
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::Event;
+use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xproto::{
+    ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
+    ImageFormat, ImageOrder, StackMode, VisualClass, Window, WindowClass,
+};
+
+/// Restack above this often, as the Windows window re-asserts topmost.
+const TOPMOST: Duration = Duration::from_millis(500);
+/// X11's right button.
+const RIGHT_BUTTON: u8 = 3;
+/// The window's background before its first paint: the marker area's grey.
+const GREY: u32 = 0x0080_8080;
+
+/// A monitor as RandR reports it: `(primary, x, y, width, height)`.
+type Monitor = (bool, i16, i16, u16, u16);
+
+/// The monitor the X11 capture reads (`scrap::Display::primary`): RandR's
+/// primary, else its first active monitor. `None` without one.
+fn capture_monitor(monitors: &[Monitor]) -> Option<(i32, i32, u32, u32)> {
+    let m = monitors.iter().find(|m| m.0).or_else(|| monitors.first())?;
+    (m.3 > 0 && m.4 > 0).then(|| {
+        (
+            i32::from(m.1),
+            i32::from(m.2),
+            u32::from(m.3),
+            u32::from(m.4),
+        )
+    })
+}
+
+/// Whether [`super::render`]'s BGRA bytes are this screen's pixels as they
+/// stand: a 24- or 32-bit TrueColor root visual with red in the third byte,
+/// 32 bits a pixel, least significant byte first.
+fn bgra_pixels(
+    depth: u8,
+    bits_per_pixel: Option<u8>,
+    lsb_first: bool,
+    true_color: bool,
+    masks: (u32, u32, u32),
+) -> bool {
+    matches!(depth, 24 | 32)
+        && bits_per_pixel == Some(32)
+        && lsb_first
+        && true_color
+        && masks == (0x00FF_0000, 0x0000_FF00, 0x0000_00FF)
+}
+
+/// The window, open and mapped.
+struct Target {
+    win: Window,
+    gc: Gcontext,
+    depth: u8,
+    /// `(x, y, w, h)` on the root, from [`window_rect`].
+    rect: (i32, i32, u32, u32),
+    /// The capture monitor's size.
+    mon: (u32, u32),
+}
+
+impl Target {
+    fn open<C: Connection>(conn: &C, screen_num: usize) -> Result<Self> {
+        let setup = conn.setup();
+        let screen = setup
+            .roots
+            .get(screen_num)
+            .ok_or_else(|| anyhow!("the X display has no screen {screen_num}"))?;
+        let depth = screen.root_depth;
+        let bpp = setup
+            .pixmap_formats
+            .iter()
+            .find(|f| f.depth == depth)
+            .map(|f| f.bits_per_pixel);
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .flat_map(|d| &d.visuals)
+            .find(|v| v.visual_id == screen.root_visual);
+        if !bgra_pixels(
+            depth,
+            bpp,
+            setup.image_byte_order == ImageOrder::LSB_FIRST,
+            visual.map(|v| v.class) == Some(VisualClass::TRUE_COLOR),
+            visual.map_or((0, 0, 0), |v| (v.red_mask, v.green_mask, v.blue_mask)),
+        ) {
+            bail!(
+                "this X screen's pixels are not 32-bit BGRX (depth {depth}, {bpp:?} bits a \
+                 pixel): probe-target paints BGRX, and the viewer could not read its marker"
+            );
+        }
+        // The capture's monitor. A server without RandR 1.5 answers an error
+        // here, and the capture then reads the root, as the window does.
+        let monitors: Vec<Monitor> = conn
+            .randr_get_monitors(screen.root, true)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| {
+                r.monitors
+                    .iter()
+                    .map(|m| (m.primary, m.x, m.y, m.width, m.height))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (left, top, mon_w, mon_h) = capture_monitor(&monitors).unwrap_or((
+            0,
+            0,
+            u32::from(screen.width_in_pixels),
+            u32::from(screen.height_in_pixels),
+        ));
+        if mon_w < WIDTH || mon_h < HEIGHT {
+            bail!("the monitor is {mon_w}x{mon_h}: too small for the {WIDTH}x{HEIGHT} window");
+        }
+        let rect = window_rect(left, top, mon_w, mon_h);
+        let (x, y, w, h) = rect;
+        let win = conn.generate_id()?;
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            screen.root,
+            x as i16,
+            y as i16,
+            w as u16,
+            h as u16,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new()
+                .background_pixel(GREY)
+                .override_redirect(1)
+                // The press too: the right-click's release comes to the
+                // client that took the press's implicit grab.
+                .event_mask(
+                    EventMask::POINTER_MOTION
+                        | EventMask::EXPOSURE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE,
+                ),
+        )?;
+        let gc = conn.generate_id()?;
+        conn.create_gc(gc, win, &CreateGCAux::new())?;
+        conn.map_window(win)?;
+        conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+        conn.flush()?;
+        Ok(Self {
+            win,
+            gc,
+            depth,
+            rect,
+            mon: (mon_w, mon_h),
+        })
+    }
+
+    fn paint<C: Connection>(&self, conn: &C, value: Option<u16>) -> Result<()> {
+        conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            self.win,
+            self.gc,
+            WIDTH as u16,
+            HEIGHT as u16,
+            0,
+            0,
+            0,
+            self.depth,
+            &render(value),
+        )?;
+        conn.flush()?;
+        Ok(())
+    }
+
+    /// Serve the window until `deadline`, a right-click on it, or `stop`,
+    /// then take it down. `fd` is the connection's socket.
+    fn serve<C: Connection>(
+        self,
+        conn: &C,
+        fd: RawFd,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        let served = self.serve_until(conn, fd, deadline, stop);
+        let _ = conn.destroy_window(self.win);
+        let _ = conn.free_gc(self.gc);
+        let _ = conn.flush();
+        served
+    }
+
+    fn serve_until<C: Connection>(
+        &self,
+        conn: &C,
+        fd: RawFd,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        let mut painted: Option<u16> = None;
+        let mut restack_at = Instant::now() + TOPMOST;
+        loop {
+            // Every event already read, before the next wait.
+            while let Some(ev) = conn.poll_for_event()? {
+                match ev {
+                    Event::MotionNotify(e) if e.event == self.win => {
+                        if let Some(cell) =
+                            repaint_for(painted, i32::from(e.event_x), i32::from(e.event_y))
+                        {
+                            painted = Some(cell);
+                            self.paint(conn, painted)?;
+                        }
+                    }
+                    Event::Expose(e) if e.window == self.win && e.count == 0 => {
+                        self.paint(conn, painted)?;
+                    }
+                    Event::ButtonRelease(e) if e.event == self.win && e.detail == RIGHT_BUTTON => {
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline || stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if now >= restack_at {
+                conn.configure_window(
+                    self.win,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )?;
+                conn.flush()?;
+                restack_at = now + TOPMOST;
+            }
+            wait_readable(fd, deadline.min(restack_at).saturating_duration_since(now))?;
+        }
+    }
+}
+
+/// Wait for the X connection to have something to read, at most `wait`.
+fn wait_readable(fd: RawFd, wait: Duration) -> Result<()> {
+    let ms = i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd`, for the call's length.
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if rc < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e).context("waiting on the X connection");
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn run(seconds: u64) -> Result<()> {
+    let (conn, screen_num) = x11rb::connect(None)
+        .context("connecting to the X display (run probe-target in the signed-in X11 session)")?;
+    let deadline = Instant::now() + close_after(seconds);
+    let target = Target::open(&conn, screen_num)?;
+    println!(
+        "{}",
+        placement_line(target.rect, target.mon, "X11 capture monitor", seconds)
+    );
+    let fd = conn.stream().as_raw_fd();
+    target.serve(&conn, fd, deadline, &AtomicBool::new(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe_target::cell_centre;
+
+    #[test]
+    fn the_window_goes_on_the_monitor_the_capture_reads() {
+        // RandR's primary, wherever it is in the list.
+        let two = [(false, 0, 0, 1920, 1080), (true, 1920, 0, 2560, 1440)];
+        assert_eq!(capture_monitor(&two), Some((1920, 0, 2560, 1440)));
+        // No primary: the first, as `scrap::Display::primary` takes it.
+        let none = [(false, 0, 0, 1280, 1024), (false, 1280, 0, 1920, 1080)];
+        assert_eq!(capture_monitor(&none), Some((0, 0, 1280, 1024)));
+        // Nothing usable: the caller falls back to the root.
+        assert_eq!(capture_monitor(&[]), None);
+        assert_eq!(capture_monitor(&[(true, 0, 0, 0, 0)]), None);
+    }
+
+    #[test]
+    fn only_a_bgrx_screen_is_painted() {
+        let rgb = (0x00FF_0000, 0x0000_FF00, 0x0000_00FF);
+        assert!(bgra_pixels(24, Some(32), true, true, rgb));
+        assert!(bgra_pixels(32, Some(32), true, true, rgb));
+        // 16-bit, packed 24-bit, big-endian, a palette, swapped masks: no.
+        assert!(!bgra_pixels(
+            16,
+            Some(16),
+            true,
+            true,
+            (0xF800, 0x07E0, 0x001F)
+        ));
+        assert!(!bgra_pixels(24, Some(24), true, true, rgb));
+        assert!(!bgra_pixels(24, Some(32), false, true, rgb));
+        assert!(!bgra_pixels(8, Some(8), true, false, (0, 0, 0)));
+        assert!(!bgra_pixels(
+            24,
+            Some(32),
+            true,
+            true,
+            (0xFF, 0xFF00, 0x00FF_0000)
+        ));
+        assert!(!bgra_pixels(24, None, true, true, rgb));
+    }
+
+    /// N17 — against a REAL X server (the Xvfb lane sets `ROOMLERD_TEST_X11=1`,
+    /// which makes a missing server a failure): a pointer move onto a cell
+    /// paints that cell's number where the capture reads it, the bottom-right
+    /// corner of its monitor, and the decoder the viewer mirrors reads it back.
+    #[test]
+    fn x11_real_a_move_onto_a_cell_paints_its_number_in_the_capture_corner() {
+        if std::env::var("ROOMLERD_TEST_X11").as_deref() != Ok("1") {
+            eprintln!("ROOMLERD_TEST_X11 unset — skipping (the Xvfb lane sets it)");
+            return;
+        }
+        let (conn, screen_num) = x11rb::connect(None).expect("the lane's X server");
+        let target = Target::open(&conn, screen_num).expect("the window opens");
+        let (x, y, _, _) = target.rect;
+        let (mon_w, mon_h) = target.mon;
+        let (left, top) = (
+            x + WIDTH as i32 - mon_w as i32,
+            y + HEIGHT as i32 - mon_h as i32,
+        );
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_for_window = stop.clone();
+        let fd = conn.stream().as_raw_fd();
+        let window = std::thread::spawn(move || {
+            target.serve(
+                &conn,
+                fd,
+                Instant::now() + Duration::from_secs(60),
+                &stop_for_window,
+            )
+        });
+
+        // A second client, as the capture and the injector are.
+        let (c2, s2) = x11rb::connect(None).expect("a second X connection");
+        let root = c2.setup().roots[s2].root;
+        // The monitor's bottom-right corner, wide enough for the decoder's
+        // bottom-right grid: what a frame of that monitor carries there.
+        let (rw, rh) = (2 * WIDTH, HEIGHT);
+        let read = || -> Option<u16> {
+            let img = c2
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    root,
+                    (left + mon_w as i32 - rw as i32) as i16,
+                    (top + mon_h as i32 - rh as i32) as i16,
+                    rw as u16,
+                    rh as u16,
+                    !0,
+                )
+                .ok()?
+                .reply()
+                .ok()?;
+            crate::probe_target::tests::decode_bgra(&img.data, rw, rh)
+        };
+        let reads = |want: Option<u16>| -> bool {
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until {
+                if read() == want {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        };
+        let warp = |px: u32, py: u32| {
+            c2.warp_pointer(
+                x11rb::NONE,
+                root,
+                0,
+                0,
+                0,
+                0,
+                (left + px as i32) as i16,
+                (top + py as i32) as i16,
+            )
+            .expect("warp");
+            c2.flush().expect("flush");
+        };
+
+        for cell in [7u16, 12, 1, 16] {
+            let (cx, cy) = cell_centre(mon_w, mon_h, cell).expect("centre");
+            warp(cx, cy);
+            assert!(
+                reads(Some(cell)),
+                "a move onto cell {cell} never painted it: the corner reads {:?}",
+                read()
+            );
+        }
+        // Onto the marker area: no cell, so the number shown stays.
+        warp(mon_w - WIDTH / 2, mon_h - 20);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(read(), Some(16), "a move off the pad repainted the marker");
+
+        stop.store(true, Ordering::Release);
+        window
+            .join()
+            .expect("the window's thread")
+            .expect("the window served without an error");
+        println!(
+            "x11-real: probe-target painted cells 7, 12, 1 and 16 where the capture reads them"
+        );
+    }
+}

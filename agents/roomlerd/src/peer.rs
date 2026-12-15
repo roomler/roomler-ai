@@ -309,6 +309,15 @@ pub struct AgentPeer {
     /// delegation channel, relayed by the daemon under the DAEMON's identity,
     /// which is the identity the session row carries.
     outbound: mpsc::Sender<ClientMsg>,
+    /// FR-167 D23 — this session's media paths, kept for the peer's life for
+    /// the crash guard's record they carry
+    /// ([`crate::media_paths::MediaPaths::with_mark`]): the pump, the capture
+    /// stage and the peer each hold a clone, and the record goes the
+    /// teardown's grace (`canary_guard::RELEASE_GRACE`) after the LAST of
+    /// them drops (review F6), whichever way the session ends. Unmarked for a
+    /// session that runs no entry beyond the build's default, or in a
+    /// process with no guard.
+    _media_paths: crate::media_paths::MediaPaths,
 }
 
 /// FR-16 L0 — the in-process latency harness's one seam into a session.
@@ -1738,6 +1747,9 @@ impl AgentPeer {
         // VP9 4:4:4 frames over the DC instead of the track when the
         // session negotiated `data-channel-vp9-444`.
         let no_video = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // FR-167 D23 — the peer's own clone, for the crash guard's record
+        // (the field `_media_paths`).
+        let peer_paths = media_paths.clone();
         let pump = tokio::spawn(media_pump(
             session_id,
             video_track,
@@ -1796,6 +1808,7 @@ impl AgentPeer {
             _sleep_notice: sleep_notice,
             carrier,
             outbound,
+            _media_paths: peer_paths,
         })
     }
 
@@ -7770,15 +7783,15 @@ async fn media_pump_ffmpeg_dc(
     // the loop below and says why, once. ⚠️ `bg_rebuild=0` and
     // `bg_rebuild_constrained=0` refuse it: the stage never rebuilds inline.
     if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {
-        let refused = match (&stage, &dc_sink) {
-            (None, _) => Some("encode_stage:no_capture_stage"),
-            _ if !bg_rebuild || !bg_rebuild_constrained => Some("encode_stage:requires:bg_rebuild"),
-            (_, None) => Some("encode_stage:requires:dc_sink"),
-            _ => None,
-        };
-        if let Some(why) = refused {
-            info!(%session_id, codec_label, why, "FR-135 R8: encode_stage refused — the FFmpeg DC pump's own loop runs");
-        } else if let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take()) {
+        // Review M1: one call decides, says why at INFO and tells the plan
+        // (`encode_stage:<why>` in `refused`, out of `new`); a refused session's
+        // heartbeat has no `encode_stage`, and the loop below runs it. The two
+        // `take()`s run only when it stands, so both are `Some` there.
+        let bg_rebuild_both = bg_rebuild && bg_rebuild_constrained;
+        let stands = (stage.is_some(), bg_rebuild_both, dc_sink.is_some());
+        if !encode_stage::refused(session_id, codec_label, stands)
+            && let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take())
+        {
             let high_refresh = plan_knobs.high_refresh;
             let capture_backend = capturer.backend();
             let sink_facts = sink.facts().clone();

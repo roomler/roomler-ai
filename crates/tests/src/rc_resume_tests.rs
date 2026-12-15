@@ -15,7 +15,9 @@
 //!   what it replaces is answered as before, without `resume_secs`; a rejoin
 //!   is dropped unanswered; and a stats sample stamps the row's `stats_at`;
 //! * the device's switch is the device's: a desired-config push naming it is
-//!   refused 403 by its whole name, as `rc_media_canary` is.
+//!   refused 403 by its whole name, as `tunnel_sessions_survive_reattach` is.
+//!   (`rc_media_canary` was the first such switch; FR-167 D23 made it a field
+//!   whose added entries are `ADMINISTRATOR`'s, `media_canary_push_tests`.)
 
 use bson::{Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
@@ -509,12 +511,12 @@ async fn at_window_zero_the_new_wire_changes_nothing() {
 }
 
 /// `rc_sessions_survive_reattach` is the device's switch, so a desired-config
-/// push naming it is refused 403 by its whole name, as `rc_media_canary` is:
-/// dropped unread, it answered 200 as if a push had taken that no device reads.
-/// The refusal names the key, is on the record under the canary's code
-/// `device_owned_switch`, and stores nothing, the push's other keys included.
-/// A key that only starts like the switch, or that the switch starts like, is
-/// not it, and is dropped unread as before.
+/// push naming it is refused 403 by its whole name: dropped unread, it
+/// answered 200 as if a push had taken that no device reads. The refusal names
+/// the key, is on the record under `device_owned_switch`, and stores nothing,
+/// the push's other keys included. A key that only starts like the switch, or
+/// that the switch starts like, is not it, and is dropped unread as before.
+/// (`rc_media_canary` shared the code until FR-167 D23 made it a field.)
 #[tokio::test]
 async fn a_push_naming_the_resume_switch_is_refused_by_its_whole_name() {
     let app = TestApp::spawn().await;
@@ -537,21 +539,10 @@ async fn a_push_naming_the_resume_switch_is_refused_by_its_whole_name() {
         let message = body["message"].as_str().unwrap_or_default();
         assert!(
             message.contains("rc_sessions_survive_reattach")
-                && !message.contains("rc_media_canary"),
+                && !message.contains("tunnel_sessions_survive_reattach"),
             "the refusal names its own key: {body}"
         );
     }
-    // The canary's refusal keeps its own words.
-    let resp = put(json!({ "rc_media_canary": "media_plan" }))
-        .await
-        .unwrap();
-    assert_eq!(resp.status().as_u16(), 403);
-    let body: Value = resp.json().await.unwrap();
-    let message = body["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("rc_media_canary") && !message.contains("rc_sessions_survive_reattach"),
-        "{body}"
-    );
 
     let refused = app
         .db
@@ -559,7 +550,7 @@ async fn a_push_naming_the_resume_switch_is_refused_by_its_whole_name() {
         .count_documents(doc! { "agent_id": aid, "denied": "device_owned_switch" })
         .await
         .unwrap();
-    assert_eq!(refused, 4, "every refusal is on the record, under one code");
+    assert_eq!(refused, 3, "every refusal is on the record, under one code");
     let row = app
         .db
         .collection::<Document>("agents")
@@ -612,8 +603,7 @@ async fn a_push_naming_the_tunnel_resume_switch_is_refused_by_its_whole_name() {
         let message = body["message"].as_str().unwrap_or_default();
         assert!(
             message.contains("tunnel_sessions_survive_reattach")
-                && !message.contains("rc_sessions_survive_reattach")
-                && !message.contains("rc_media_canary"),
+                && !message.contains("rc_sessions_survive_reattach"),
             "the refusal names its own key: {body}"
         );
     }

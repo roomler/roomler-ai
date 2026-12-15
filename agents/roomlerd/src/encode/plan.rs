@@ -561,9 +561,16 @@ fn word_target(w: u64) -> TargetResolution {
 ///   again; the same even number twice means one plan whole. A reader retries
 ///   only across a concurrent publish, which the controller makes at most once
 ///   per stage event.
+/// - **`load_or`, bounded** (the stage's pass): as `load`, for at most
+///   [`LOAD_SPINS`] spins and [`LOAD_YIELDS`] yields, then the caller's last
+///   plan (#5008 review m3).
 ///
 /// ⚠️ One writer. Two publishers could interleave their words under one even
 /// sequence; the controller is the only one, and it is a single task.
+/// [`PlanCell::load_or`]'s bound: spins, then yields, then the last plan.
+pub(crate) const LOAD_SPINS: u32 = 64;
+pub(crate) const LOAD_YIELDS: u32 = 4;
+
 pub(crate) struct PlanCell {
     seq: AtomicU64,
     words: [AtomicU64; PLAN_WORDS],
@@ -595,22 +602,54 @@ impl PlanCell {
         self.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
-    /// A stage's read, once per pass. Lock-free.
+    /// A read that retries until it reads one plan whole. Lock-free, and
+    /// unbounded while a publish is under way: the stage's thread reads only
+    /// through [`PlanCell::load_or`], its first read included (#5008 review
+    /// P2-8). It stays in #5003's record, and the tests read with it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn load(&self) -> Plan {
         loop {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if s1 & 1 == 1 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let words: [u64; PLAN_WORDS] =
-                std::array::from_fn(|i| self.words[i].load(Ordering::Relaxed));
-            fence(Ordering::Acquire);
-            if self.seq.load(Ordering::Relaxed) == s1 {
-                return self.decode(&words);
+            if let Some(plan) = self.try_load() {
+                return plan;
             }
             std::hint::spin_loop();
         }
+    }
+
+    /// The stage's read, once per pass, with a bound (#5008 review m3). A read
+    /// that meets a publish under way (the sequence odd, or moved under it)
+    /// spins [`LOAD_SPINS`] times, then yields its core [`LOAD_YIELDS`] times,
+    /// then returns `last`, the plan the stage acted on at its previous pass.
+    /// A controller descheduled between its first and last store therefore
+    /// never holds the stage's thread for its time off the CPU, which would be
+    /// a lock in all but name (FR-167 D28); the publish is read at the next
+    /// pass, as if this one had come a moment earlier.
+    pub(crate) fn load_or(&self, last: &Plan) -> Plan {
+        for i in 0..LOAD_SPINS + LOAD_YIELDS {
+            if let Some(plan) = self.try_load() {
+                return plan;
+            }
+            if i < LOAD_SPINS {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        *last
+    }
+
+    /// One try: the sequence with acquire (odd: a publish is under way),
+    /// every word, an acquire fence, the sequence again; the same even number
+    /// twice means one plan whole.
+    fn try_load(&self) -> Option<Plan> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 == 1 {
+            return None;
+        }
+        let words: [u64; PLAN_WORDS] =
+            std::array::from_fn(|i| self.words[i].load(Ordering::Relaxed));
+        fence(Ordering::Acquire);
+        (self.seq.load(Ordering::Relaxed) == s1).then(|| self.decode(&words))
     }
 
     /// The plan's epoch alone, for a reader that only asks whether it moved.
@@ -3293,13 +3332,21 @@ mod tests {
         let cell = Arc::new(PlanCell::new(plan_of(0)));
         let done = Arc::new(AtomicBool::new(false));
         let readers: Vec<_> = (0..4)
-            .map(|_| {
+            .map(|reader| {
                 let (cell, done) = (cell.clone(), done.clone());
                 std::thread::spawn(move || {
                     let mut last = 0u64;
                     let mut loads = 0u64;
+                    // Two readers read as the stage does (#5008 m3): a plan
+                    // whole, or the last one they read, never older.
+                    let mut held = plan_of(0);
                     while !done.load(Ordering::Relaxed) || loads < 10_000 {
-                        let p = cell.load();
+                        let p = if reader % 2 == 0 {
+                            cell.load()
+                        } else {
+                            cell.load_or(&held)
+                        };
+                        held = p;
                         assert_eq!(p, plan_of(p.epoch), "a torn plan at epoch {}", p.epoch);
                         assert!(p.epoch >= last, "went back from {last} to {}", p.epoch);
                         last = p.epoch;
@@ -3317,5 +3364,28 @@ mod tests {
             assert!(r.join().expect("a reader panicked") >= 10_000);
         }
         assert_eq!(cell.load(), plan_of(200_000));
+    }
+
+    /// #5008 review m3 — a publish that never ends (the writer descheduled
+    /// between its first store and its last, held here by an odd sequence)
+    /// costs the stage's read a bounded time, and the read keeps the plan the
+    /// stage last acted on; once the publish ends, the next read takes it.
+    #[test]
+    fn a_publish_under_way_costs_the_stages_read_a_bound_and_the_last_plan() {
+        let k = knobs();
+        let last = produce(&direct(4_000_000, 10), &k, None);
+        let next = produce(&direct(8_000_000, 10), &k, None);
+        let cell = PlanCell::new(next);
+        let even = cell.seq.load(Ordering::Relaxed);
+        cell.seq.store(even + 1, Ordering::Relaxed);
+        let from = Instant::now();
+        assert_eq!(cell.load_or(&last), last, "the last plan, not a torn one");
+        assert!(
+            from.elapsed() < Duration::from_secs(1),
+            "bounded: {:?}",
+            from.elapsed()
+        );
+        cell.seq.store(even, Ordering::Release);
+        assert_eq!(cell.load_or(&last), next);
     }
 }

@@ -1307,6 +1307,20 @@ pub enum RpcCap {
     /// while the device's own switch is on (`ROOMLERD_ACCESS_ENDS`, default
     /// on). Equality-matched, locked by test.
     TunnelFlowEnd,
+    /// FR-167 D23 — this device takes a pushed `rc_media_canary`
+    /// (`DesiredConfig::rc_media_canary`) behind its gates, and keeps the
+    /// crash guard that holds back an entry its daemon did not survive.
+    /// Advertised by every build that has both. The server refuses a push
+    /// that ADDS an entry for a device whose last hello did not advertise it
+    /// (`media_canary_unsupported`): a daemon without it drops the field
+    /// unread and would report the push applied. A push that only takes
+    /// entries away needs no verb, so a device that rolled back to an older
+    /// agent can still have its list taken away.
+    ///
+    /// ⚠️ Equality-matched like every verb here. `media-plan` shares its
+    /// `media-` start, and neither is a prefix of the other; a longer verb
+    /// that starts with `media-canary` is not it. Locked by test.
+    MediaCanary,
 }
 
 impl RpcCap {
@@ -1347,11 +1361,12 @@ impl RpcCap {
             Self::UpdateWait => "update-wait",
             Self::SshRevoke => "ssh-revoke",
             Self::TunnelFlowEnd => "tunnel-flow-end",
+            Self::MediaCanary => "media-canary",
         }
     }
 
     /// Every verb THIS build knows about.
-    pub const ALL: [RpcCap; 29] = [
+    pub const ALL: [RpcCap; 30] = [
         Self::Exec,
         Self::Originate,
         Self::Ssh,
@@ -1381,6 +1396,7 @@ impl RpcCap {
         Self::UpdateWait,
         Self::SshRevoke,
         Self::TunnelFlowEnd,
+        Self::MediaCanary,
     ];
 
     /// Parse a wire verb. `None` for anything unrecognised — see
@@ -3340,11 +3356,40 @@ pub struct DesiredConfig {
     /// each session's open, so it applies from the next session with no
     /// restart.
     ///
-    /// ⚠️ `rc_media_canary`, the key that turns a path's new code ON early, is
-    /// ABSENT and stays absent: turning a path on is a decision made on the
-    /// device or by a release, as `zero_copy` is (FR-132 decision 1).
+    /// `rc_media_canary`, the key that turns a path's new code ON early, is
+    /// the field below, and an entry it ADDS needs `ADMINISTRATOR` (FR-167
+    /// D23), not `MANAGE_AGENTS` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rc_media_legacy: Option<String>,
+    /// FR-167 D23 — the media paths whose NEW code a session runs before the
+    /// path's built-in default does (`rc_media_canary`): comma-separated path
+    /// names, or `none`, in `rc_media_legacy`'s shape and checked the same way
+    /// (`check_media_path_list`). `rc_media_legacy` beats it on the device.
+    ///
+    /// ⚠️ Unlike every key above, this one turns code ON: code not yet proven
+    /// in the field, in a SYSTEM or root process. So the push is split in two
+    /// (`remote_config::decide` in the fleet module), FR-132 decision 1's two
+    /// halves:
+    /// - a request that ADDS a name the stored list lacks ([`Self::adds_media_canary`])
+    ///   needs `ADMINISTRATOR`, and a device whose last hello advertised
+    ///   [`RpcCap::MediaCanary`]: a daemon without the verb drops the field
+    ///   unread and would report the push applied;
+    /// - a shorter list, `none`, a clear or unmanaged needs `MANAGE_AGENTS`
+    ///   alone, as `rc_media_legacy` does: it can only take new code away;
+    /// - the same names need nothing beyond the write's own bit.
+    ///
+    /// ⚠️ `None` and `none` are different requests, everywhere: `None` is not
+    /// managed (the device keeps its own value), `none` is managed with no
+    /// entries (no canaries, whatever the device's owner set). Blank clears
+    /// the device's key.
+    ///
+    /// LIVE on the device, read at each session's open, behind the device's
+    /// own gates (the primary org, `remote_config_enabled`). An entry whose
+    /// session the daemon did not survive is held back by the device's crash
+    /// guard until the list stops naming it (`docs/remote-config.md`).
+    /// Temporary: FR-167's AC16 removes the key at R15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rc_media_canary: Option<String>,
     /// #4947 — the IPv6 host switch (`ice_host_ipv6`): whether the device's
     /// sessions and data-channel tunnels offer ICE host candidates on its IPv6
     /// addresses. A tribool pushed as a word, as `color_description` is: `on`
@@ -3388,7 +3433,25 @@ impl DesiredConfig {
             && self.color_description.is_none()
             && self.zero_copy_deny.is_none()
             && self.rc_media_legacy.is_none()
+            && self.rc_media_canary.is_none()
             && self.ice_host_ipv6.is_none()
+    }
+
+    /// FR-167 D23 — does this request ADD an `rc_media_canary` entry to the
+    /// list `current` (the stored request) holds? A name the request lists
+    /// and the stored list does not, compared as sets of whole names read as
+    /// the device reads them ([`media_path_names`]), so order, spacing and a
+    /// repeat change nothing, and `a` → `b` adds `b`.
+    ///
+    /// From not managed (`None`) to a list adds every name in it: the server
+    /// does not know what the device's own file holds, so it never counts a
+    /// name as already on. A shorter list, `none`, a clear and not managed add
+    /// nothing.
+    pub fn adds_media_canary(&self, current: &Self) -> bool {
+        let stored = media_path_names(current.rc_media_canary.as_deref());
+        media_path_names(self.rc_media_canary.as_deref())
+            .iter()
+            .any(|name| !stored.contains(name))
     }
 
     /// Whether this request touches the Fleet-RPC grant. Drives the
@@ -3441,6 +3504,9 @@ impl DesiredConfig {
             zero_copy_deny: _,
             // FR-135 — neither: it only sends a session back to old code.
             rc_media_legacy: _,
+            // FR-167 D23 — neither: an added entry is `decide`'s own arm,
+            // which asks `ADMINISTRATOR` ([`Self::adds_media_canary`]).
+            rc_media_canary: _,
             // #4947 — neither: the IPv6 host switch only chooses whether a
             // session offers host candidates on IPv6 addresses.
             ice_host_ipv6: _,
@@ -3518,6 +3584,20 @@ pub fn check_media_path_list(v: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// FR-167 D23 — the whole names a media-path list holds, read as the device
+/// reads one (`roomlerd`'s `media_paths::parse`): comma-separated, each entry
+/// trimmed, blank entries and `none` skipped, matched later by equality. Not
+/// managed (`None`), blank and `none` all hold no name; the request still tells
+/// them apart, this set does not. Names, not paths: whether a name is a path is
+/// the device build's to say.
+pub fn media_path_names(v: Option<&str>) -> std::collections::BTreeSet<&str> {
+    v.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && *entry != "none")
+        .collect()
 }
 
 /// The spelling the server stores and pushes for what [`parse_pushed_tribool`]
@@ -3598,6 +3678,18 @@ pub struct ConfigReport {
     /// while the UI insisted it was open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs_restart: Vec<String>,
+    /// FR-167 D23 — `rc_media_canary` entries the device HOLDS BACK, each as
+    /// `<path>:<why>` (`capture_wait:crashed`): named by the list, and turned
+    /// on by no session. `crashed` is the crash guard's: the daemon did not
+    /// survive a session that ran the entry, and every session refuses it
+    /// until the list stops naming it.
+    ///
+    /// ⚠️ Kept apart from `live` for the reason `needs_restart` is: a held
+    /// entry is written, managed and not in force, and a dialog that showed
+    /// the push applied would hide the one thing its operator has to act on.
+    /// Capped on the device and re-clamped on receipt ([`Self::MAX_HELD`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
     /// Why, for [`ConfigOutcome::Failed`]. Capped — see [`Self::MAX_DETAIL`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -3610,6 +3702,30 @@ impl ConfigReport {
     /// Bound on `detail`, applied on the device AND re-clamped on receipt — a
     /// limit that exists only on the reporting side is not a limit.
     pub const MAX_DETAIL: usize = 400;
+    /// Bound on `held`'s entries: a list holds at most 32 path names
+    /// ([`check_media_path_list`]).
+    pub const MAX_HELD: usize = 32;
+    /// Bound on one `held` entry, in characters: a path name of at most 32
+    /// and its reason.
+    pub const MAX_HELD_ENTRY: usize = 64;
+
+    /// FR-167 D23 — `held` as the server keeps it: at most [`Self::MAX_HELD`]
+    /// entries of at most [`Self::MAX_HELD_ENTRY`] characters each, with no
+    /// control character (a newline would forge a log line wherever an entry
+    /// is printed). The device is the untrusted side, so its own cap does not
+    /// count.
+    pub fn clamp_held(held: Vec<String>) -> Vec<String> {
+        held.into_iter()
+            .take(Self::MAX_HELD)
+            .map(|entry| {
+                entry
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(Self::MAX_HELD_ENTRY)
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 /// FR-40 — an operator's standing request that a device retire its overlay
@@ -8796,6 +8912,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
             ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
@@ -8845,6 +8962,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
             ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
@@ -8878,6 +8996,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
             ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
@@ -8931,6 +9050,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
             ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
@@ -8977,6 +9097,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
             ice_host_ipv6: Some("off".into()),
             revision: 7,
             updated_by: None,
@@ -9329,6 +9450,7 @@ mod tests {
         assert_eq!(RpcCap::LocalRelay.wire(), "local-relay");
         assert_eq!(RpcCap::RcOverlayAuto.wire(), "rc-overlay-auto");
         assert_eq!(RpcCap::MediaPlan.wire(), "media-plan");
+        assert_eq!(RpcCap::MediaCanary.wire(), "media-canary");
     }
 
     /// FR-137 S-B4 — FR-90's 21 verbs are retired and RESERVED. A 0.4.199
@@ -10870,6 +10992,7 @@ mod tests {
             color_description: Some("off".into()),
             zero_copy_deny: Some("hevc_qsv:gpu".into()),
             rc_media_legacy: Some("media_plan".into()),
+            rc_media_canary: Some("capture_wait".into()),
             ice_host_ipv6: Some("off".into()),
             revision: 1,
             updated_by: Some(ObjectId::new()),
@@ -10958,14 +11081,13 @@ mod tests {
              is the device's decision, or a release's. Got keys: {keys:?}"
         );
         assert!(keys.contains(&"zero_copy_deny"), "{keys:?}");
-        // FR-135 §7.1 — the same split for the media paths: the key that sends
-        // a session back to old code is pushable, and the key that turns new
-        // code on early is not. Whole keys again, never a prefix.
-        assert!(
-            !keys.contains(&"rc_media_canary"),
-            "rc_media_canary must never be pushable by the server: turning a media path's \
-             new code on is the device's decision, or a release's. Got keys: {keys:?}"
-        );
+        // FR-135 §7.1 — the key that sends a session back to old code is
+        // pushable. FR-167 D23 — and since then the key that turns new code
+        // on early is too, inside its own line rather than `zero_copy`'s: an
+        // ADDED entry is ADMINISTRATOR's (`adds_media_canary`, the fleet's
+        // `decide`), the device keeps its gates, and its crash guard holds an
+        // entry the daemon died under. Whole keys again, never a prefix.
+        assert!(keys.contains(&"rc_media_canary"), "{keys:?}");
         assert!(keys.contains(&"rc_media_legacy"), "{keys:?}");
         assert!(
             !keys.iter().any(|k| k.contains("restart")),
@@ -12867,5 +12989,59 @@ mod fr163_ssh_revoke_tests {
             );
         }
         assert!(end.has_rpc(RpcCap::TunnelFlowEnd));
+    }
+
+    /// FR-167 D23 (the hub's condition c) — `media-canary` is matched by
+    /// EQUALITY only. Its absence is what refuses an added `rc_media_canary`
+    /// entry (`media_canary_unsupported`): a device whose agent drops the
+    /// field unread would report the push applied, with no crash guard. So a
+    /// LONGER verb that starts with it (a later agent's `media-canary-v2`)
+    /// does not count, `media-plan` (which shares `media-`) is neither it nor
+    /// it, and no other verb reads as it.
+    #[test]
+    fn media_canary_matches_by_equality_only() {
+        assert_eq!(RpcCap::MediaCanary.wire(), "media-canary");
+        assert_eq!(RpcCap::from_wire("media-canary"), Some(RpcCap::MediaCanary));
+        assert!(!RETIRED_RPC_VERBS.contains(&"media-canary"));
+
+        let canary = caps(&["media-canary"]);
+        for other in RpcCap::ALL {
+            if other == RpcCap::MediaCanary {
+                continue;
+            }
+            assert!(
+                !canary.has_rpc(other),
+                "`media-canary` must not read as {}",
+                other.wire()
+            );
+            assert!(
+                !caps(&[other.wire()]).has_rpc(RpcCap::MediaCanary),
+                "`{}` must not read as media-canary",
+                other.wire()
+            );
+        }
+        for near in [
+            "media-canary-v2",
+            "media-canary2",
+            "media-canary ",
+            " media-canary",
+            "media-canaryx",
+            "MEDIA-CANARY",
+            "media-canar",
+            "media-",
+            "media",
+            "canary",
+            "media_canary",
+            "rc_media_canary",
+        ] {
+            assert!(
+                !caps(&[near]).has_rpc(RpcCap::MediaCanary),
+                "{near:?} must not read as media-canary"
+            );
+            assert_eq!(RpcCap::from_wire(near), None, "{near:?}");
+        }
+        assert!(caps(&["media-plan", "media-canary-v2"]).has_rpc(RpcCap::MediaPlan));
+        assert!(!caps(&["media-plan", "media-canary-v2"]).has_rpc(RpcCap::MediaCanary));
+        assert!(canary.has_rpc(RpcCap::MediaCanary));
     }
 }

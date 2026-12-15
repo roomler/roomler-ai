@@ -38,6 +38,10 @@ pub mod artifact_version;
 pub mod audio;
 /// FR-97 P3c — what "computer audio" may open, and why it opened nothing.
 pub mod audio_source;
+/// FR-167 D23 — the crash guard of `rc_media_canary`: an entry whose session
+/// the daemon did not survive is held at the next start until the list stops
+/// naming it.
+pub mod canary_guard;
 pub mod capture;
 /// FR-148 P4 — the carrier rank inside a session: the candidate lines and
 /// the opening's wait for the move off a ranked-last pair.
@@ -235,8 +239,8 @@ pub mod presence;
 pub mod privacy;
 /// FR-16 L4 — `roomlerd probe-target`: a corner window whose marker changes
 /// on real pointer moves, so a bench viewer times input to photon on a
-/// release build. The layout is pure and tested everywhere; the window is
-/// Windows-only.
+/// release build. The contract is pure and tested everywhere; the window is
+/// per OS: Windows, macOS, X11, and a stated refusal on Wayland (N17).
 pub mod probe_target;
 /// Pseudo-terminals for Roomler SSH interactive sessions (P4a, Unix only —
 /// the module gates itself, so the `cfg` here would be redundant).

@@ -291,6 +291,11 @@ mod key_rotation_tests;
 /// decided before the body is read, and read by any member.
 #[cfg(test)]
 mod magic_dns_permission_tests;
+/// FR-167 D23 — who may push `rc_media_canary`: an added entry is
+/// `ADMINISTRATOR`'s and needs a device that advertised `media-canary`, a
+/// take-away is `MANAGE_AGENTS`', through the real route, roles and audit.
+#[cfg(test)]
+mod media_canary_push_tests;
 /// FR-115 P5 — the meeting-length cap: warned at 55, ended at 60, once.
 #[cfg(test)]
 mod meeting_cap_tests;

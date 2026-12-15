@@ -859,6 +859,7 @@ pub async fn handle_agent_socket(
                                     outcome,
                                     live,
                                     needs_restart,
+                                    held,
                                     detail,
                                 } => {
                                     let state = state.clone();
@@ -871,6 +872,7 @@ pub async fn handle_agent_socket(
                                             outcome,
                                             live,
                                             needs_restart,
+                                            held,
                                             detail,
                                         )
                                         .await;
@@ -1504,6 +1506,7 @@ async fn record_config_report(
     outcome: roomler_ai_remote_control::models::ConfigOutcome,
     live: Vec<String>,
     needs_restart: Vec<String>,
+    held: Vec<String>,
     detail: Option<String>,
 ) {
     use roomler_ai_remote_control::models::ConfigReport;
@@ -1522,6 +1525,8 @@ async fn record_config_report(
         outcome,
         live,
         needs_restart,
+        // FR-167 D23 — the crash guard's held entries, clamped the same way.
+        held: ConfigReport::clamp_held(held),
         detail,
         reported_at: bson::DateTime::now(),
     };
