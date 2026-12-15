@@ -324,6 +324,9 @@ and [R4b](remote-control.md#the-ffmpeg-datachannel-pump-captures-on-a-stage-behi
 
 ## 9. R7: the data-channel sink takes the mutex out of the encode path
 
+> R7 came after this doc's pin, so this section names its code by name and never by line. It reads
+> at the master that carries R7 (#4994).
+
 On the old path the FFmpeg DC pump's send task holds the `video-bytes` mutex through a frame's whole
 chunked send (its lane's `Routed` keeps the guard), and the pump takes the same mutex after every
 encode. So an encoded frame waits out the previous frame's send at the mutex, before it is stamped
