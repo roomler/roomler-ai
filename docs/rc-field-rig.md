@@ -16,8 +16,9 @@
 > The method stays where it was decided: FR-135 §12 (the field route) and §14 (how a pair is read), and
 > FR-167 §3 and §5.1. This doc says how the tools apply it, and where they stop.
 >
-> Anchors read at master `29c45a1dd` with this lane's files. A `.rs` path with no directory is under
-> `agents/roomlerd/src/`.
+> Anchors read at master `29c45a1dd`, except those into this lane's own files (`scripts/rc-pair.cjs`,
+> `scripts/rc-rig.cjs`, `ui/e2e/rc-browser-class.spec.ts`), which read them as #5018 leaves them. A `.rs`
+> path with no directory is under `agents/roomlerd/src/`.
 
 ---
 
@@ -117,12 +118,12 @@ sequenceDiagram
 
 | Step | Where | Why it is done this way |
 |---|---|---|
-| The two switches are removed before the app's code runs, then asserted absent | `UNSET_KEYS`, `ui/e2e/rc-browser-class.spec.ts:76`; init script `:222` | gate 1 is a session with the switch unset; a stored switch would read the old rank |
-| Sign-in from inside the page | `signIn`, `:145` | the browser keeps the HttpOnly cookie the same way on every engine |
-| The device must be online, its build recorded | `deviceRow`, `:168` | a session to an offline device reads nothing |
-| A headless Chromium sends the headed user agent | `:211-217` | a headless UA says `HeadlessChrome/`, which `uaFamily` files as `webkit`: the record would name the wrong class |
-| The page's `fetch` is wrapped before the app runs | `:239` | WebDriver BiDi (the release Firefox) reports a request without its body, so a request listener sees no record there |
-| A consent panel or a locked device cancels the run within 20 s | `:314` | a device that asks its person is not one for an unattended read |
+| The two switches are removed before the app's code runs, then asserted absent | `UNSET_KEYS`, `ui/e2e/rc-browser-class.spec.ts:87`; init script `:290` | gate 1 is a session with the switch unset; a stored switch would read the old rank |
+| Sign-in from inside the page | `signIn`, `:213` | the browser keeps the HttpOnly cookie the same way on every engine |
+| The device must be online, its build recorded | `deviceRow`, `:236` | a session to an offline device reads nothing |
+| A headless Chromium sends the headed user agent | `:279-285` | a headless UA says `HeadlessChrome/`, which `uaFamily` files as `webkit`: the record would name the wrong class |
+| The page's `fetch` is wrapped before the app runs | `:307` | WebDriver BiDi (the release Firefox) reports a request without its body, so a request listener sees no record there |
+| A consent panel or a locked device cancels the run within 20 s | `:403` | a device that asks its person is not one for an unattended read |
 | The page's own Disconnect ends the session | after the stream | a `<video>` session's `painted_by` rides the record that closes its attempt, and the device closes its peer |
 | No input, no screenshot unless asked | `RC_CLASS_INPUT=1`, `RC_CLASS_SHOT=1` | the device's screen may be somebody's |
 | Analytics requests are aborted | the context's route | a test session is never counted (FR-102) |
@@ -138,8 +139,9 @@ sequenceDiagram
 | `RC_CLASS_LABEL` | the class as the log names it, for example "Edge on Windows" |
 | `RC_CLASS_SECONDS` | how long the session streams; 120 by default |
 | `RC_CLASS_FPS` | 60, 120 or 144: the viewer's stored pick (`roomler-rc-fps`, `ui/src/composables/frameRate.ts:30`) before the page runs; unset leaves the default, 60 |
-| `RC_CLASS_OUT` | a file the summary is appended to, one JSON line a session (`:400`), before the assertions, so a failed session is still counted |
-| `RC_CLASS_STOP` | a file whose appearance ends the session early through the page's own Disconnect, read every 10 s (`:330`) |
+| `RC_CLASS_OUT` | a file the summary is appended to, one JSON line a session (`:498`), before the assertions, so a failed session is still counted |
+| `RC_CLASS_STOP` | a file whose appearance ends the session early through the page's own Disconnect, read every 10 s while it streams (`:428`) and every second while it connects (`:395`): a session still connecting closes its page, writes `connect_error: 'stopped'` and ends |
+| `RC_CLASS_LIVE` | how many of the rig's sessions were still live on the device when this one started (`rc-rig.cjs --overlap-s`); above 0, the line says `overlapped: true` (`:81`) |
 
 Run one project at a time, under Node (bun trips over a `.ts` config), with Playwright's browsers in a
 folder of their own (`PLAYWRIGHT_BROWSERS_PATH`), so a run never updates another viewer's browsers.
@@ -259,7 +261,8 @@ same as one object.
 `--hours FROM..TO` sums a window's moving windows by session: each session's moving seconds against its
 session seconds, its build, pump and carrier, its arm of `--switch` where given, and, with `--rig`, the
 `painted_by` and rank from the rig's own log, joined by the session id's last six (`readHours`, `:695`;
-`readRigLog`, `:762`). It prints the moving hours in all, the rig's share, and by arm.
+`readRigLog`, `:796`). It prints the moving hours in all, the rig's share, and by arm, each summed by session
+and on the clock (§4.2).
 
 **A VP9 4:4:4 session's hours are an upper bound.** The FFmpeg DC heartbeat (`peer.rs:10775`) carries
 `frames_keepalive` (`peer.rs:10734`), so its real fps leaves out the frames a still screen re-sends. The
@@ -269,12 +272,16 @@ about 13 fps. The harness says so whenever a VP9 session is in the window.
 
 ### 3.6 The self-test
 
-`node scripts/rc-pair.cjs --self-test` (`:849`) runs every rule above on fixtures: four alternating sessions
+`node scripts/rc-pair.cjs --self-test` (`:989`) runs every rule above on fixtures: four alternating sessions
 read as a pair, two builds and one round of an arm do not, a reconnect stays inside its round, a session
 with no arm is left out with a note, the paths line's arms, R7's verdict, the window's edges, the carrier
 sets, EJSON values and the API's shape. Run from a checkout, it also reads the Rust source: every message
 and field the harness reads must still be logged there, or a rename would read as "no reading", silently.
-It ends `self-test: all ok`, or names each failure and exits 1.
+It ends `self-test: all ok`, or names each failure and exits 1. `node scripts/rc-rig.cjs --self-test`
+(`scripts/rc-rig.cjs:302`) checks the rig's arguments and its lease, then runs a rig of fake runners
+(`fakeRunner`, `:273`) on a schedule of seconds and signals it while a successor is pending: it must exit in
+seconds, with no third session. CI runs both self-tests on every PR (job `rc-rig-self-tests` of
+`.github/workflows/ci.yml`).
 
 ### 3.7 Its first real read, 2026-12-15
 
@@ -285,7 +292,7 @@ to 14 in the same sessions: two instruments, one at each end, agree. Encode p50 
 
 ### 3.8 The first-attempt rate (#5012)
 
-> This section's anchors read at master `1e3bfbc2d` with this lane's files.
+> This section's anchors read at master `1e3bfbc2d`, and this lane's files as #5018 leaves them.
 
 In #5012, one Connect to a 0.4.248 agent took two RC sessions and 16.6 s, because its first attempt never
 nominated an ICE pair and the viewer's 15 s bound (`RC_SIGNALING_TIMEOUT_MS`,
@@ -294,26 +301,36 @@ is a count over many Connects, and the rig makes many. So every session the spec
 
 | Field (`connect` in the rig's log) | Read from | Means |
 |---|---|---|
-| `click_to_connected_ms` | the spec's own clock, from the Connect click to the strip's `connected` | what the person waits |
-| `attempts` | the `attempt` of the Connect's record that painted (`rcConnectTiming.ts:93`: 1-based within one Connect) | each attempt asks for an RC session of its own, so 2 = a second session |
+| `click_to_connected_ms` | the spec's own clock, from the Connect click to the strip's `connected`, which is the peer connection's `connected` (ICE and DTLS, `useRemoteControl.ts:10886`), before the first frame | what the person waits for the link; the picture can come later |
+| `attempts` | the `attempt` of the Connect's record that painted (`rcConnectTiming.ts:93`: 1-based within one Connect), and never fewer than the distinct sessions given up before it plus one: the page renumbers from 1 when it resets its counter inside a Connect (media waiting, a capture notice) | each attempt asks for an RC session of its own, so 2 = a second session |
 | `attempts_inferred` | set when no painting record arrived: the attempt after the last one given up is taken | a softer count |
 | `sessions_seen` | the distinct session ids on the Connect's records | an attempt that stalled at `requesting` has none |
-| `gave_up` | each earlier attempt's `outcome`, `stalled_at`, `error_code`, session | where the first attempt died (`abandoned` at the 15 s bound, `retried`) |
+| `gave_up` | each earlier attempt's `outcome`, `stalled_at`, `error_code`, session: a record of another session that arrived before the painting one, or numbered below it | where the first attempt died (`abandoned` at the 15 s bound, `retried`); printed `outcome:error_code@stalled_at`, so an `agent_busy` shows |
 | `after_drop_records` | records with `after_drop`: reconnects after a drop | not the Connect's first attempt, kept apart |
+| `overlapped` (on the line, beside `connect`) | `RC_CLASS_LIVE` above 0: the rig started this session while another was live (§4.2) | a warm device: a row of its own, never the rate |
 
-`connectOf` (`ui/e2e/rc-browser-class.spec.ts:122`) builds it. A Connect that never reaches `connected`
+`connectOf` (`ui/e2e/rc-browser-class.spec.ts:134`) builds it. A Connect that never reaches `connected`
 (90 s, or a consent prompt) writes its line too, with `connected: null` and `connect_error`
-(`logFailedConnect`, `:358`), so a hard failure is counted rather than lost.
+(`logFailedConnect`, `:377`), so a hard failure is counted rather than lost. One the rig's own stop ended
+while it connected says `connect_error: 'stopped'`; it tells nothing of the device, so the rate leaves it
+out and counts it. The loop does not read the page's error text, so a refusal (`agent_busy`,
+`consent_denied`) waits out the 90 s; its code is in `gave_up`.
 
 ```
 node scripts/rc-pair.cjs --connects DIR/sessions.ndjson [--window FROM..TO] [--json]
 ```
 
+`--connects` takes every argument up to the next option as a file, so the window is given only as
+`--window`.
+
 reads only the rig's log, with no host and no sign-in, and prints per device, build and browser: the
 Connects, how many connected on the first attempt, how many needed a second session or more, how many never
 connected, and the click-to-connected p50, p90 and max, then each retried or failed Connect with what its
 earlier attempts recorded, and a last line `k of N needed a second session` (`readRigConnects`,
-`scripts/rc-pair.cjs:781`; `connectRate`, `:819`; `printConnects`, `:848`). `--hours … --rig FILE` prints the
+`scripts/rc-pair.cjs:816`; `connectRate`, `:867`; `printConnects`, `:897`). The `inferred` count beside a
+second session counts only the retried Connects whose attempts were inferred. Overlapped Connects get rows
+of their own, marked `overlapped`, and stay out of that last line: they met a device that held a live
+session already. `--hours … --rig FILE` prints the
 same table for the Connects that started in its window. The rate is data only: what the viewer should do
 instead of a 15 s give-up is #5012's design question, not the rig's.
 
@@ -349,9 +366,10 @@ stateDiagram-v2
     Check --> Stopped: STOP file, max sessions, --until, two failures in a row, lease not ours
     Check --> Session: all clear
     Session --> Gap: the spec ends (its exit code counted)
+    Session --> Session: overlapped, the successor starts --overlap-s before the end
     Gap --> Check: gap over (STOP read every 10 s)
     Gap --> Stopped: STOP file
-    Session --> Stopped: SIGINT / SIGTERM writes STOP, the spec disconnects within 10 s
+    Session --> Stopped: SIGINT / SIGTERM writes STOP, the spec disconnects within 10 s, a pending successor is dropped
     Stopped --> [*]
 ```
 
@@ -362,25 +380,41 @@ session) and a log per session into `--log DIR`.
 
 | Stop | How | Where |
 |---|---|---|
-| `DIR/STOP` exists | read before each session and every 10 s of a gap; inside a session the spec reads it (`RC_CLASS_STOP`) and ends with the page's Disconnect | `scripts/rc-rig.cjs:175` |
-| `--until` | no session starts that would end after it | `main`, `:98` |
+| `DIR/STOP` exists | read before each session and every 10 s of a gap; inside a session the spec reads it (`RC_CLASS_STOP`) and ends with the page's Disconnect | `scripts/rc-rig.cjs:210` |
+| `--until` | no session starts that would end after it | `main`, `:122` |
 | `--max-sessions N` | after N sessions | `main` |
-| Two failed sessions in a row | a device that refuses is not asked again and again | `:156` |
-| The lease | a session starts only while the newest live claim is `--who`'s and covers the session's planned end, with 2 minutes to spare | `leaseHolder`, `:74` |
-| SIGINT or SIGTERM | writes the STOP file, so the running session ends by its own Disconnect; only a runner still alive a minute later is killed | `onSignal`, `:128` |
+| Two failed sessions in a row | a device that refuses is not asked again and again | `:189` |
+| The lease | a session starts only while the newest live claim is `--who`'s and covers the session's planned end, with 2 minutes to spare | `leaseHolder`, `:94` |
+| SIGINT or SIGTERM | writes the STOP file, so the running session ends by its own Disconnect, and drops a pending successor (`stop`, `:150`), so the rig exits when its runners do; only a runner still alive a minute later is killed | `onSignal`, `:156` |
+| A second SIGINT or SIGTERM | kills the runners at once | `onSignal`, `:158` |
 
 A stop never kills the viewer first: a viewer killed outright can leave its browser behind and the session
 open on the device. The STOP file then stays, so the rig does not start again until someone removes it.
 
-**Overlapped sessions, for a device that locks** (anchors at master `1e3bfbc2d` with this lane's files). A
-Windows service install is written with `lock_on_end = auto` (`agents/roomlerd/src/lock_on_end.rs:5`), which
-locks the computer when its LAST live session ends if, at that session's start, the screen was locked or
-nobody had touched it for 5 minutes (`wants_lock`, `lock_on_end.rs:56`). On an unattended lab guest that is
+**Overlapped sessions, for a device that locks** (anchors at master `1e3bfbc2d`, and this lane's files as
+#5018 leaves them). A Windows service install is written with `lock_on_end = auto`
+(`agents/roomlerd/src/lock_on_end.rs:5`), which locks the computer when its LAST live session ends if any
+session since the last lock started on a locked screen or one nobody had touched for 5 minutes (`wants_lock`,
+`lock_on_end.rs:56`; the decisions are OR-ed, `ended`, `:378`). On an unattended lab guest that is
 every session, so with gaps each unlock lasts one session, and a locked screen shows no motion. The rig's
 answer changes nothing on the device: `--overlap-s 60 --gap-min 0` starts each session 60 s before the one
-running is due to end (`successor`, `scripts/rc-rig.cjs:197`), so the device always has a live session until
+running is due to end (`successor`, `scripts/rc-rig.cjs:219`), so the device always has a live session until
 the rig stops, and locks once, at the end. A session that ends early starts its successor at once
-(`:208`). `--overlap-s` needs `--gap-min 0` and is at most half a session (`parseArgs`, `:71`).
+(`:240`). The successor's timer is unref'd and a stop drops it, so it never holds the rig alive.
+
+The overlap's conditions, checked where the rig can check them (`parseArgs`, `:80-85`):
+
+| Condition | Why |
+|---|---|
+| `--gap-min 0` | the sessions overlap, they leave no gap |
+| `--overlap-s` 30 s or more, and more than the successor's sign-in-to-live time plus one 15 s retry | a successor not yet live when its predecessor ends leaves the device without a session: it locks, and the next Connect meets "That device is locked" |
+| a session at least `2 × overlap + 300 s` | a runner lives its session plus up to 2 minutes to connect and 15 s to end: a shorter session puts three on the device at once |
+| the device's `rc_max_sessions` at 2 or more (2 by default, `crates/agent-core/src/config.rs:1784-1791`), and no org sessions-at-once cap | two sessions are live at every boundary: at a cap of 1 every successor reads as never connected. The rig cannot read either, so it is the operator's to know |
+
+An overlapped session runs on a warm device. A DC successor joins the live session's capture and encoder as
+a follower (`media_share.rs:13-16`), and a retry inside its Connect can meet `agent_busy` while an abandoned
+attempt still holds the second slot. So the rig passes `RC_CLASS_LIVE` (`scripts/rc-rig.cjs:204`), the spec
+marks the line `overlapped`, and the first-attempt rate keeps those Connects apart (§3.8).
 
 | Mode | Sessions | When the device locks (`auto`, unattended) | Moving hours |
 |---|---|---|---|
@@ -388,8 +422,11 @@ the rig stops, and locks once, at the end. A session that ends early starts its 
 | overlapped (`--overlap-s 60 --gap-min 0`) | two side by side for about 60 s | once, when the rig stops | the overlap counted once (below) |
 
 `rc-pair.cjs --hours` prints the moving hours twice: summed by session, and on the clock, where the moving
-windows of overlapping sessions count each instant once (`unionSeconds`, `scripts/rc-pair.cjs:760`;
-`moving_h_wall`, `:750`). An overlapped rig's count is the clock's.
+windows of overlapping sessions count each instant once (`unionSeconds`, `scripts/rc-pair.cjs:766`;
+`moving_h_wall`, `:755`), and by arm on the clock too (`moving_h_by_arm_wall`, `:757`). An overlapped rig's
+count is the clock's. The sums count an overlap twice only where both sessions log heartbeats: a `<video>`
+session, or `shared_encoder` off. A DC follower runs no pump of its own and logs none, so with the shared
+encoder on (the default) the two figures differ little.
 
 **The lease file** holds one claim a line, `<from> – <until> · <who> · <what>` in UTC, and
 `released <UTC> · <who>`. A claim that does not cover the present changes nothing, so a reservation for later
@@ -416,7 +453,7 @@ that, to run on the lab hosts once the release lab has them free:
 | Hosts | the lab's Windows and Linux guests | lab hosts, no person's screen |
 | The viewer | on the device itself where it can be (a self-session), else a viewer box that is not the operator's | no viewer loads a daily driver |
 | The motion | the motion page full screen in the device's session: on Windows by a scheduled task in the user's session, on Linux inside the session; `?hz=30&area=0.5` on a host with no GPU | the capture must see motion; a software encoder must keep up |
-| Sessions | 50 minutes, a 10-minute gap | about 20 hours a day per host when the whole session moves |
+| Sessions | 50 minutes; on a host whose `lock_on_end` is `auto` (the lab's Windows guest), overlapped by 60 s with no gap (`--overlap-s 60 --gap-min 0`, its conditions in §4.2), elsewhere a 10-minute gap | about 20 hours a day per host when the whole session moves; an unattended Windows guest locks at every session's end otherwise |
 | Rate | `--fps 60` | no session above 60 fps where a lane's read needs the host's first higher-rate session |
 | Yielding | `DIR/STOP`, or the lease | the release lab and the sittings come first |
 | The count | `rc-pair --hours` with `--rig`, read by the server's own path | the daemon's moving windows, not the rig's clock |
@@ -450,10 +487,10 @@ pushed `rc_media_legacy` or `rc_media_canary` reaches them. What that takes, fro
 
 | File | What to look for |
 |---|---|
-| `ui/e2e/rc-browser-class.spec.ts` | the session: `UNSET_KEYS`, `signIn`, `deviceRow`, `viewerFps`, `codecPill`, `connectOf`, `logFailedConnect`, `stoppedEarly`, the summary line (`RC_CLASS_OUT`), the stop (`RC_CLASS_STOP`) |
+| `ui/e2e/rc-browser-class.spec.ts` | the session: `UNSET_KEYS`, `signIn`, `deviceRow`, `viewerFps`, `codecPill`, `connectOf`, `logFailedConnect`, `stoppedEarly`, the summary line (`RC_CLASS_OUT`), the stop (`RC_CLASS_STOP`), `OVERLAPPED` (`RC_CLASS_LIVE`) |
 | `ui/playwright.browser-class.config.ts` | the four projects: `msedge`, `chrome`, `moz-firefox`, `firefox` |
 | `scripts/rc-pair.cjs` | the instrument lines (`HB_FFMPEG`, `HB_VP9`, `PATHS_LINE`, `CARRIER_LINE`), `METRICS`, `PHASES` (`pairBy`, `meaningChanged`), `fold`, `runsOf`, `windowOf`, `CARRIER_DIRECT`, `CARRIER_RELAYED`, `readPair`, `readHours`, `unionSeconds`, `readRigLog`, `readRigConnects`, `connectRate`, `printConnects`, `fetchApi`, `readSource`, `selfTest`, `main` |
-| `scripts/rc-rig.cjs` | `parseArgs`, `leaseHolder`, `main`, `onSignal`, `successor` (`--overlap-s`) |
+| `scripts/rc-rig.cjs` | `parseArgs` (the overlap's conditions), `leaseHolder`, `main`, `stop` (drops a pending successor), `onSignal`, `successor` (`--overlap-s`), `RC_CLASS_LIVE`, `playwrightRunner`, `selfTest` and `fakeRunner` |
 | `ui/e2e/rc-rig-motion.html` | the query (`hz`, `area`, `minutes`), `draw` |
 | `agents/roomlerd/src/peer.rs` | the two heartbeats the harness reads, and `frames_keepalive` on the FFmpeg one |
 | `agents/roomlerd/src/media_paths.rs` | the per-session paths line; `THIS_BUILD`, `new_by_default` |

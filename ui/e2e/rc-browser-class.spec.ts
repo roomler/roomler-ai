@@ -53,7 +53,13 @@
  *                         the time from the click to `connected` (#5012's
  *                         first-attempt rate, `rc-pair.cjs --connects`)
  *   RC_CLASS_STOP         a file whose appearance ends the session early, with the
- *                         page's own Disconnect (the rig's stop; read every 10 s)
+ *                         page's own Disconnect (the rig's stop; read every second
+ *                         while it connects, every 10 s while it streams)
+ *   RC_CLASS_LIVE         how many of the rig's sessions were still live on the
+ *                         device when this one started (`scripts/rc-rig.cjs`'s
+ *                         `--overlap-s`). Above 0 writes `overlapped: true`: the
+ *                         Connect met a warm device holding a session already, so
+ *                         the first-attempt rate keeps it apart
  */
 import { test, expect, type Page, type BrowserContext } from '@playwright/test'
 import { cpus } from 'node:os'
@@ -72,6 +78,7 @@ const SHOT = process.env.RC_CLASS_SHOT === '1'
 const FPS_PICK = process.env.RC_CLASS_FPS || ''
 const OUT = process.env.RC_CLASS_OUT || ''
 const STOP = process.env.RC_CLASS_STOP || ''
+const OVERLAPPED = Number(process.env.RC_CLASS_LIVE || '0') > 0
 const FPS_STORAGE_KEY = 'roomler-rc-fps'
 
 /** The two per-browser switches gate 1 needs unset (`useRemoteControl.ts`:
@@ -118,17 +125,29 @@ interface SeenRecord {
  * after a drop) that painted: `first_frame`, or a `painted_by` (a `<video>`
  * session's rides the record that closes it). When none arrived, the attempt
  * after the last one given up is taken, and `attempts_inferred` says so.
+ * The page renumbers its attempts from 1 when it resets its counter inside a
+ * Connect (media waiting, a capture notice), so an attempt's number alone can
+ * undercount: an earlier session's record counts as an attempt given up by its
+ * arrival before the one that painted, and the count is never below the
+ * sessions those records name.
  */
 function connectOf(records: SeenRecord[], clickedAt: Date, connectedAt: Date | null) {
   const own = records.filter((r) => !r.fields.after_drop)
   const won = own.find((r) => r.fields.outcome === 'first_frame' || !!r.fields.painted_by)
   const wonAt = won?.fields.attempt
+  const wonIdx = won ? own.indexOf(won) : -1
   const gaveUp = own.filter(
-    (r) => r !== won && r.fields.outcome !== 'first_frame' && (wonAt === undefined || (r.fields.attempt ?? 0) < wonAt),
+    (r, i) =>
+      r !== won &&
+      r.fields.outcome !== 'first_frame' &&
+      (won === undefined || (r.session !== won.session && ((r.fields.attempt ?? 0) < (wonAt ?? 0) || i < wonIdx))),
   )
   const lastGaveUp = Math.max(0, ...gaveUp.map((r) => r.fields.attempt ?? 0))
-  const attempts = connectedAt ? (wonAt ?? lastGaveUp + 1) : lastGaveUp
-  const sessions = new Set(own.filter((r) => r.session && (r.fields.attempt ?? 0) <= attempts).map((r) => r.session))
+  const gaveUpSessions = new Set(gaveUp.map((r) => r.session).filter(Boolean)).size
+  const attempts = connectedAt
+    ? Math.max(wonAt ?? lastGaveUp + 1, gaveUpSessions + 1)
+    : Math.max(lastGaveUp, gaveUpSessions)
+  const sessions = new Set([...gaveUp, ...(won ? [won] : [])].map((r) => r.session).filter(Boolean))
   return {
     click_to_connected_ms: connectedAt ? connectedAt.getTime() - clickedAt.getTime() : null,
     attempts,
@@ -360,7 +379,7 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
       if (OUT)
         appendFileSync(
           OUT,
-          `${JSON.stringify({ class: LABEL || project, project, browser: version, device: AGENT_ID.slice(-6), device_version: row!.version, started: started.toISOString(), connected: null, ended: new Date().toISOString(), connect: connectOf(records, clickedAt, null), connect_error: why })}\n`,
+          `${JSON.stringify({ class: LABEL || project, project, browser: version, device: AGENT_ID.slice(-6), device_version: row!.version, overlapped: OVERLAPPED, started: started.toISOString(), connected: null, ended: new Date().toISOString(), connect: connectOf(records, clickedAt, null), connect_error: why })}\n`,
         )
     }
     // A device that asks its person to accept (`awaitingConsentLabel`, or a
@@ -370,6 +389,16 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
     let consentSince = 0
     for (;;) {
       if (await page.locator('text=/^connected( ·.*)?$/i').first().isVisible().catch(() => false)) break
+      // The rig's stop reaches a session that is still connecting too: close
+      // the page, which ends the request, so no browser is left behind for the
+      // rig's kill a minute later. `rc-pair --connects` skips this line.
+      if (STOP && existsSync(STOP)) {
+        await logFailedConnect('stopped')
+        await page.close()
+        await context.close()
+        say(`${project} the stop file appeared while connecting: request ended`)
+        return
+      }
       const text = await page.evaluate(() => document.body.innerText || '').catch(() => '')
       if (/approve the connection|allow the connection|That device is locked/.test(text)) {
         consentSince ||= Date.now()
@@ -432,6 +461,7 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
       browser: version,
       device: AGENT_ID.slice(-6),
       device_version: row!.version,
+      overlapped: OVERLAPPED,
       started: started.toISOString(),
       connected: connectedAt.toISOString(),
       ended: ended.toISOString(),

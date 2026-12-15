@@ -702,16 +702,21 @@ function readHours(lines, args) {
   const { sessions, dropped, versions } = fold(lines, spec, args.host, args.window);
   const rig = args.rig || new Map();
   // Each moving window as a span of time, so overlapping sessions (rc-rig.cjs --overlap-s) count their moving time once.
-  const spans = { all: [], rig: [] };
+  // A DC follower (a second session on a shared encoder, media_share.rs) runs no pump of its own and logs no heartbeat,
+  // so only a `<video>` session or one with shared_encoder off is counted twice by the sums; the clock's figures never.
+  const spans = { all: [], rig: [], on: [], off: [], unknown: [] };
   for (const s of sessions.values()) {
     const inRig = rig.has(last6(s.id));
+    const arm = sw ? ({ on: 'on', off: 'off' }[s.arm] ?? 'unknown') : null;
     for (const w of s.windows) {
       if (!w.moving) continue;
       const span = [w.ts - w.seconds * 1000, w.ts];
       spans.all.push(span);
       if (inRig) spans.rig.push(span);
+      if (arm) spans[arm].push(span);
     }
   }
+  const wallH = (xs) => round(unionSeconds(xs) / 3600, 2);
   const rows = [...sessions.values()]
     .sort((a, b) => a.start - b.start)
     .map((s) => {
@@ -747,8 +752,9 @@ function readHours(lines, args) {
     moving_h: sum(rows),
     moving_h_by_arm: byArm,
     moving_h_rig: sum(rows.filter((r) => r.rig)),
-    moving_h_wall: round(unionSeconds(spans.all) / 3600, 2),
-    moving_h_rig_wall: round(unionSeconds(spans.rig) / 3600, 2),
+    moving_h_wall: wallH(spans.all),
+    moving_h_rig_wall: wallH(spans.rig),
+    moving_h_by_arm_wall: sw ? { on: wallH(spans.on), off: wallH(spans.off), unknown: wallH(spans.unknown) } : null,
     moving_h_vp9_upper_bound: sum(vp9),
     notes: vp9.length
       ? ['the VP9 4:4:4 heartbeat counts no keepalive frames, so a still screen there reads moving: its hours are an upper bound (peer.rs, "VP9-444 DC pump heartbeat")']
@@ -781,7 +787,7 @@ function printHours(h) {
   for (const r of h.sessions)
     out.push(`| …${r.session} | ${r.from} | ${r.to} | ${r.build ?? '?'} | ${r.pump} | ${r.carrier ?? '?'} | ${r.arm ?? '—'} | ${r.moving_s} / ${r.session_s} | ${r.painted_by ?? '—'} | ${r.rig ? 'yes' : '—'} |`);
   out.push('');
-  out.push(`moving hours: ${h.moving_h} in all, ${h.moving_h_rig} of them the rig's; on the clock, overlapping sessions counted once: ${h.moving_h_wall} in all, ${h.moving_h_rig_wall} the rig's${h.moving_h_by_arm ? `; by arm: on ${h.moving_h_by_arm.on}, off ${h.moving_h_by_arm.off}, no arm ${h.moving_h_by_arm.unknown}` : ''}`);
+  out.push(`moving hours: ${h.moving_h} in all, ${h.moving_h_rig} of them the rig's; on the clock, overlapping sessions counted once: ${h.moving_h_wall} in all, ${h.moving_h_rig_wall} the rig's${h.moving_h_by_arm ? `; by arm: on ${h.moving_h_by_arm.on}, off ${h.moving_h_by_arm.off}, no arm ${h.moving_h_by_arm.unknown}; by arm on the clock: on ${h.moving_h_by_arm_wall.on}, off ${h.moving_h_by_arm_wall.off}, no arm ${h.moving_h_by_arm_wall.unknown}` : ''}`);
   for (const n of h.notes) out.push(`note: ${n}`);
   return out.join('\n');
 }
@@ -804,11 +810,13 @@ function readRigLog(file) {
 
 /**
  * The rig's log as Connects (#5012's first-attempt rate): one per line with a `connect` block (the spec writes it for a
- * Connect that never connected, too). A line from before the block existed is skipped and counted.
+ * Connect that never connected, too). A line from before the block existed is skipped and counted, and so is a Connect
+ * the rig's own stop ended before it connected (`connect_error: 'stopped'`): neither says how the device answers.
  */
 function readRigConnects(text) {
   const connects = [];
   let older = 0;
+  let stopped = 0;
   for (const raw of text.split(/\r?\n/)) {
     const s = raw.trim();
     if (!s) continue;
@@ -823,7 +831,14 @@ function readRigConnects(text) {
       older++;
       continue;
     }
+    if (o.connect_error === 'stopped') {
+      stopped++;
+      continue;
+    }
     const c = o.connect;
+    // The page renumbers its attempts when it resets its counter inside a Connect; a line written before the spec
+    // counted by session too is read at least at the sessions it saw.
+    const attempts = Number.isFinite(c.attempts) ? Math.max(c.attempts, Number.isFinite(c.sessions_seen) ? c.sessions_seen : 0) : null;
     connects.push({
       started: o.started ?? null,
       device: o.device ?? '?',
@@ -831,24 +846,29 @@ function readRigConnects(text) {
       browser: o.project ?? '?',
       connected: !!o.connected,
       ms: Number.isFinite(c.click_to_connected_ms) ? c.click_to_connected_ms : null,
-      attempts: Number.isFinite(c.attempts) ? c.attempts : null,
+      attempts,
       inferred: !!c.attempts_inferred,
-      gave_up: Array.isArray(c.gave_up) ? c.gave_up.map((g) => `${g.outcome ?? '?'}${g.stalled_at ? `@${g.stalled_at}` : ''}`) : [],
+      overlapped: o.overlapped === true,
+      gave_up: Array.isArray(c.gave_up)
+        ? c.gave_up.map((g) => `${g.outcome ?? '?'}${g.error_code ? `:${g.error_code}` : ''}${g.stalled_at ? `@${g.stalled_at}` : ''}`)
+        : [],
       error: o.connect_error ?? null,
     });
   }
-  return { connects, older };
+  return { connects, older, stopped };
 }
 
 /**
  * The first-attempt rate, per device and build: of N Connects, how many connected on their first attempt, how many
  * needed a second session or more, how many never connected, and the click-to-connected time of those that did.
+ * An overlapped Connect (the rig's `--overlap-s`: the device held a live session already, a warm device whose second
+ * slot may still be held by an abandoned attempt) gets a row of its own and never counts toward the rate.
  */
 function connectRate(connects, window) {
   const inWin = window ? connects.filter((c) => c.started && Date.parse(c.started) >= window.from && Date.parse(c.started) < window.to) : connects;
   const groups = new Map();
   for (const c of inWin) {
-    const k = `…${c.device} ${c.device_version} ${c.browser}`;
+    const k = `…${c.device} ${c.device_version} ${c.browser}${c.overlapped ? ' overlapped' : ''}`;
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(c);
   }
@@ -858,11 +878,12 @@ function connectRate(connects, window) {
     const retried = ok.filter((c) => (c.attempts ?? 1) > 1);
     return {
       key,
+      overlapped: cs[0].overlapped,
       n: cs.length,
       first: ok.length - retried.length,
       second_or_more: retried.length,
       never: cs.length - ok.length,
-      inferred: ok.filter((c) => c.inferred).length,
+      inferred: retried.filter((c) => c.inferred).length,
       ms_p50: ms.length ? pct(ms, 50) : null,
       ms_p90: ms.length ? pct(ms, 90) : null,
       ms_max: ms.length ? ms[ms.length - 1] : null,
@@ -873,9 +894,9 @@ function connectRate(connects, window) {
   return { window: window ? `${iso(window.from)}..${iso(window.to)}` : 'all', rows };
 }
 
-function printConnects(r, older) {
+function printConnects(r, older, stopped = 0) {
   const out = [];
-  out.push(`first-attempt rate (#5012), Connects started in ${r.window}${older ? `; ${older} older log line(s) without a connect block left out` : ''}`);
+  out.push(`first-attempt rate (#5012), Connects started in ${r.window}${older ? `; ${older} older log line(s) without a connect block left out` : ''}${stopped ? `; ${stopped} Connect(s) the rig's stop ended left out` : ''}`);
   out.push('');
   out.push('| Device, build, browser | Connects | First attempt | Second session or more | Never connected | Click to connected ms p50 / p90 / max |');
   out.push('|---|---|---|---|---|---|');
@@ -887,7 +908,9 @@ function printConnects(r, older) {
   }
   if (r.rows.length === 0) out.push('(no Connect in the window)');
   out.push('');
-  out.push(`so: ${r.rows.map((x) => `${x.key}: ${x.second_or_more} of ${x.n} needed a second session, ${x.never} never connected`).join('; ') || 'nothing to say'}`);
+  const cold = r.rows.filter((x) => !x.overlapped);
+  out.push(`so: ${cold.map((x) => `${x.key}: ${x.second_or_more} of ${x.n} needed a second session, ${x.never} never connected`).join('; ') || 'nothing to say'}`);
+  if (cold.length < r.rows.length) out.push('the overlapped rows met a device holding a live session already (a warm device): not the first-attempt rate');
   return out.join('\n');
 }
 
@@ -1082,6 +1105,7 @@ function selfTest() {
   ok(hrs.moving_h_by_arm.on === round(120 / 3600, 2) && hrs.sessions[0].painted_by === 'dc' && hrs.sessions[0].rig && hrs.moving_h_rig === round(60 / 3600, 2), "--hours: by arm, and the rig's log joined by the session's last six");
   ok(unionSeconds([[0, 10_000], [5_000, 15_000], [20_000, 21_000]]) === 16 && unionSeconds([]) === 0, 'overlapping moving spans count once (16 s of 21)');
   ok(hrs.moving_h_wall <= hrs.moving_h && hrs.moving_h_wall > 0, `--hours: the clock's moving hours never exceed the sum (${hrs.moving_h_wall} of ${hrs.moving_h})`);
+  ok(hrs.moving_h_by_arm_wall.on > 0 && hrs.moving_h_by_arm_wall.on <= hrs.moving_h_by_arm.on && hrs.moving_h_by_arm_wall.off <= hrs.moving_h_by_arm.off, `--hours: by arm on the clock too, never above the arm's sum (on ${hrs.moving_h_by_arm_wall.on} of ${hrs.moving_h_by_arm.on})`);
   const still = fixture({}).map((l) => (l.msg.startsWith(HB_FFMPEG) && l.session === `69f00000000000000000000${1}` ? { ...l, f: { ...l.f, frames_keepalive: `Some(${num(l.f.frames_encoded) ? 200 : 0})` } } : l));
   const hs = readHours(still, { host: HOST, window: win });
   ok(hs.sessions[1].moving_s === 0 && hs.moving_h_by_arm === null, '--hours: keepalive frames are not motion (a window of keepalives reads still)');
@@ -1095,17 +1119,27 @@ function selfTest() {
   const rigText = [
     JSON.stringify({ device: 'aaaaaa', device_version: '0.4.248', project: 'msedge', started: '2026-12-15T21:00:00.000Z', connected: '2026-12-15T21:00:02.000Z', connect: { click_to_connected_ms: 1500, attempts: 1, attempts_inferred: false, gave_up: [] } }),
     JSON.stringify({ device: 'aaaaaa', device_version: '0.4.248', project: 'msedge', started: '2026-12-15T22:00:00.000Z', connected: '2026-12-15T22:00:17.000Z', connect: { click_to_connected_ms: 16600, attempts: 2, attempts_inferred: false, gave_up: [{ attempt: 1, outcome: 'abandoned', stalled_at: 'ice_connected' }] } }),
-    JSON.stringify({ device: 'aaaaaa', device_version: '0.4.248', project: 'msedge', started: '2026-12-15T23:00:00.000Z', connected: null, connect: { click_to_connected_ms: null, attempts: 3, gave_up: [] }, connect_error: 'timeout_90s' }),
+    JSON.stringify({ device: 'aaaaaa', device_version: '0.4.248', project: 'msedge', started: '2026-12-15T23:00:00.000Z', connected: null, connect: { click_to_connected_ms: null, attempts: 3, gave_up: [{ attempt: 1, outcome: 'abandoned', error_code: null }, { attempt: 2, outcome: 'abandoned', error_code: null }, { attempt: 3, outcome: 'failed', error_code: 'agent_busy' }] }, connect_error: 'timeout_90s' }),
     JSON.stringify({ device: 'aaaaaa', device_version: '0.4.247', project: 'msedge', started: '2026-12-15T21:30:00.000Z', connected: '2026-12-15T21:30:01.000Z', connect: { click_to_connected_ms: 900, attempts: 1, gave_up: [] } }),
     JSON.stringify({ device: 'aaaaaa', session: 'oldone', record: {} }),
     'not json',
+    // An overlapped Connect (the rig's --overlap-s): a warm device, a row of its own, never the rate.
+    JSON.stringify({ device: 'aaaaaa', device_version: '0.4.248', project: 'msedge', overlapped: true, started: '2026-12-15T23:30:00.000Z', connected: '2026-12-15T23:30:20.000Z', connect: { click_to_connected_ms: 19000, attempts: 2, gave_up: [{ attempt: 1, outcome: 'failed', error_code: 'agent_busy' }] } }),
+    // A Connect the rig's own stop ended: left out, and counted.
+    JSON.stringify({ device: 'aaaaaa', device_version: '0.4.248', project: 'msedge', started: '2026-12-15T23:40:00.000Z', connected: null, connect: { click_to_connected_ms: null, attempts: 0, gave_up: [] }, connect_error: 'stopped' }),
   ].join('\n');
   const rcs = readRigConnects(rigText);
-  ok(rcs.connects.length === 4 && rcs.older === 1, `the rig's log reads as Connects, an older line counted apart (${rcs.connects.length}, ${rcs.older})`);
+  ok(rcs.connects.length === 5 && rcs.older === 1 && rcs.stopped === 1, `the rig's log reads as Connects, an older line and a stopped Connect counted apart (${rcs.connects.length}, ${rcs.older}, ${rcs.stopped})`);
+  const ov = connectRate(rcs.connects, null).rows.find((x) => x.overlapped);
+  const ovText = printConnects(connectRate(rcs.connects, null), 1, 1);
+  ok(ov && ov.n === 1 && / overlapped$/.test(ov.key) && !/overlapped: 1 of 1/.test(ovText.split('\n').find((l) => l.startsWith('so:'))) && /not the first-attempt rate/.test(ovText), 'an overlapped Connect: a row of its own, out of the "so" line');
+  ok(/failed:agent_busy/.test(ovText) && /1 Connect\(s\) the rig's stop ended left out/.test(ovText), "a gave-up attempt prints its error code, and the stop's Connects are counted");
+  const renum = readRigConnects(JSON.stringify({ device: 'b', device_version: 'v', project: 'p', started: 's', connected: 'c', connect: { click_to_connected_ms: 5, attempts: 1, sessions_seen: 2, gave_up: [] } }));
+  ok(renum.connects[0].attempts === 2, 'a Connect whose attempts were renumbered reads at least at the sessions it saw');
   const rate = connectRate(rcs.connects, null);
   const r48 = rate.rows.find((x) => x.key.includes('0.4.248'));
   ok(r48 && r48.n === 3 && r48.first === 1 && r48.second_or_more === 1 && r48.never === 1 && r48.ms_max === 16600, 'first-attempt rate: of 3 Connects on 0.4.248, 1 first, 1 a second session, 1 never');
-  ok(rate.rows.length === 2 && /1 of 3 needed a second session, 1 never connected/.test(printConnects(rate, 0)), 'first-attempt rate: one row a build, and the "k of N" line');
+  ok(rate.rows.length === 3 && /0\.4\.248 msedge: 1 of 3 needed a second session, 1 never connected/.test(printConnects(rate, 0)), 'first-attempt rate: one row a build (and one for the overlapped), and the "k of N" line');
   const rateWin = connectRate(rcs.connects, { from: Date.parse('2026-12-15T21:15:00Z'), to: Date.parse('2026-12-15T22:30:00Z') });
   ok(rateWin.rows.reduce((a, x) => a + x.n, 0) === 2, 'first-attempt rate: a window counts the Connects started in it');
   // The Rust source: every name this reads must still be logged, or a rename reads as "no reading", silently.
@@ -1159,7 +1193,7 @@ function usage() {
   return [
     'usage: node scripts/rc-pair.cjs <phase> <switch> <window FROM..TO> --host HEX SOURCE [--load TEXT] [--json]',
     '       node scripts/rc-pair.cjs --hours <window FROM..TO> --host HEX SOURCE [--switch NAME] [--rig FILE] [--json]',
-    '       node scripts/rc-pair.cjs --connects FILE... [--window FROM..TO] [--json]   (the rig\'s log: the first-attempt rate)',
+    '       node scripts/rc-pair.cjs --connects FILE... [--window FROM..TO] [--json]   (the rig\'s log: the first-attempt rate; the window only by --window)',
     '       node scripts/rc-pair.cjs --phases | --self-test',
     '  SOURCE: --api ORIGIN|env [--tenant HEX] [--save FILE]  or  --rows FILE...',
   ].join('\n');
@@ -1223,6 +1257,7 @@ async function main(argv) {
     else if (a === '--window') opt.window = argv[++i];
     else if (a === '--connects') {
       opt.connects = [];
+      // Every following argument up to the next option is a file: a window is given only as --window FROM..TO.
       while (argv[i + 1] && !argv[i + 1].startsWith('--')) opt.connects.push(argv[++i]);
     } else pos.push(a);
   }
@@ -1233,14 +1268,15 @@ async function main(argv) {
       console.error(usage());
       return 2;
     }
-    const all = { connects: [], older: 0 };
+    const all = { connects: [], older: 0, stopped: 0 };
     for (const f of opt.connects) {
       const r = readRigConnects(fs.readFileSync(f, 'utf8'));
       all.connects.push(...r.connects);
       all.older += r.older;
+      all.stopped += r.stopped;
     }
     const r = connectRate(all.connects, win);
-    console.log(opt.json ? JSON.stringify(r, null, 2) : printConnects(r, all.older));
+    console.log(opt.json ? JSON.stringify(r, null, 2) : printConnects(r, all.older, all.stopped));
     return 0;
   }
   if (!/^[0-9a-f]{24}$/.test(opt.host || '')) {
@@ -1267,8 +1303,9 @@ async function main(argv) {
         const rc = readRigConnects(fs.readFileSync(opt.rig, 'utf8'));
         h.first_attempt = connectRate(rc.connects, window);
         h.first_attempt_older_lines = rc.older;
+        h.first_attempt_stopped = rc.stopped;
       }
-      console.log(opt.json ? JSON.stringify(h, null, 2) : printHours(h) + (h.first_attempt ? `\n\n${printConnects(h.first_attempt, h.first_attempt_older_lines)}` : ''));
+      console.log(opt.json ? JSON.stringify(h, null, 2) : printHours(h) + (h.first_attempt ? `\n\n${printConnects(h.first_attempt, h.first_attempt_older_lines, h.first_attempt_stopped)}` : ''));
       return 0;
     }
     const [phase, sw] = pos;
