@@ -17,7 +17,6 @@
 /// Appends one `⚠️ SKIP` line naming `test` and `why` to the run's step
 /// summary, when CI set one. Best effort: a summary that cannot be written
 /// leaves the caller's own stderr line as the only record.
-#[cfg_attr(not(windows), allow(dead_code))] // its only caller today is a Windows test
 pub(crate) fn ci_skip_note(test: &str, why: &str) {
     use std::io::Write as _;
     let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") else {
