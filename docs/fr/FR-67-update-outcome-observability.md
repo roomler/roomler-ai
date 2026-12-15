@@ -92,7 +92,7 @@ It was the first design, and it was refuted:
   file — see 3), and `.output()` with no timeout on the daemon's exit path is a
   genuine fleet-freeze mode.
 - **The config kill switch is inert against that mode**: config changes are
-  `restart_required` (`docs/remote-config.md:737-760`), and the failure being
+  `restart_required` (`docs/remote-config.md:747-770`), and the failure being
   guarded blocks the very exit a restart needs.
 - **It would create a failure mode that cannot exist today**: with the watcher
   surviving, PID reuse on the daemon's freed pid makes `kill(pid,0)` keep
@@ -187,8 +187,8 @@ sequenceDiagram
 | Piece | Where |
 |---|---|
 | The word, per connection | `AgentCaps::update_mode` (`crates/remote_control/src/models.rs:471`); `UpdateRefusal` and `update_refusal()` (`:736`, `:1497`) |
-| Computed from the two facts the `UpdateNow` arm checks (`agents/roomlerd/src/signaling.rs:6968`) | `updater::update_mode` (`agents/roomlerd/src/updater.rs:3388`): `primary_org` on a secondary enrollment, `off` when no trigger is installed (`:3359`), else `self` |
-| Stamped at **every** announcement | `stub_caps` (`agents/roomlerd/src/signaling.rs:9315`, `:9331`) |
+| Computed from the two facts the `UpdateNow` arm checks (`agents/roomlerd/src/signaling.rs:6973`) | `updater::update_mode` (`agents/roomlerd/src/updater.rs:3388`): `primary_org` on a secondary enrollment, `off` when no trigger is installed (`:3359`), else `self` |
+| Stamped at **every** announcement | `stub_caps` (`agents/roomlerd/src/signaling.rs:9320`, `:9336`) |
 | Refused up front | `device_refusal` (`crates/modules/fleet/src/agent.rs:2446`): a 409 on one device (`:2573`), a `refused` row with its `refused_code` in a bulk (`:2711`) |
 | Shown before the click | `ui/src/utils/updateRefusal.ts`; `AgentsSection.vue` disables "Update now" with the reason and lists those devices in the Update-all dialog |
 
@@ -228,7 +228,7 @@ flowchart LR
 |---|---|
 | The two words, additive on `AgentCaps` | `last_install`, `crash_health` (`crates/remote_control/src/models.rs:483`, `:493`); `LastInstallWord` (`:2235`), `CrashHealth` (`:2305`), spellings locked by `the_health_word_spellings_are_locked` |
 | Read off the signalling loop, every 30 s and at once after a promotion or a settle | `health_words::start` (`agents/roomlerd/src/health_words.rs:95`), called by `run_cmd` (`agents/roomlerd/src/app.rs:5555`); the ladder read whole from the config (`config::read_crash_ladder`, `crates/agent-core/src/config.rs:2939`), the sentinels from every attention path (`notify::read_all_attention`, `crates/agent-core/src/notify.rs:265`) |
-| Stamped at every announcement, re-announced when a word changes | `stub_caps` (`agents/roomlerd/src/signaling.rs:9387`, `:9388`); the beat compares `Announced` whole (`:9346`) |
+| Stamped at every announcement, re-announced when a word changes | `stub_caps` (`agents/roomlerd/src/signaling.rs:9392`, `:9393`); the beat compares `Announced` whole (`:9351`) |
 | Stored with the caps and served as stored | `update_hello`, `update_capabilities` (`crates/services/src/dao/agent.rs:683`, `:662`); `caps_as_served` (`crates/modules/fleet/src/agent.rs:3125`) takes out `gui_worker` alone |
 | Shown beside presence, never instead of it | `ui/src/utils/deviceHealth.ts`; `ui/src/components/admin/AgentsSection.vue` (the table `:306`, `:321`; the cards `:728`, `:739`); the crash marker opens `AgentCrashesDialog.vue` |
 
@@ -354,9 +354,9 @@ flowchart LR
   a message of its own would need a reader, a store and a route for what the
   caps already carry. The caps also give the re-announce a verdict landing
   after the hello needs, with no new code: the beat compares `Announced` whole
-  (`if now == last.0`, `agents/roomlerd/src/signaling.rs:9303`; `Announced`
-  derives `PartialEq`, `:9024`), and `stub_caps` stamps both words at every
-  announcement (`:9344`, `:9345`).
+  (`if now == last.0`, `agents/roomlerd/src/signaling.rs:9308`; `Announced`
+  derives `PartialEq`, `:9029`), and `stub_caps` stamps both words at every
+  announcement (`:9349`, `:9350`).
 - **P6 at all?** Decide from P1's field data, not in the abstract.
 
 ## Field-verification log

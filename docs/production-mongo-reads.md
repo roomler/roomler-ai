@@ -823,11 +823,11 @@ its queue, is missing altogether. So every count is a floor.
 **Held to the daemon by three tests.** The census finds a line by the start of its message,
 reads a sweep by its fields' names, and tells a wait by design by the `exit` its line names. A
 change in the daemon alone would leave it counting nothing, or counting on the wrong side.
-Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:13373`):
+Three tests read this script (`census_names`, `agents/roomlerd/src/signaling.rs:13378`):
 
 | Test | It fails unless |
 |---|---|
-| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:7984`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
+| `the_census_names_the_exits_whose_sweep_waits_by_design` | the census's waits by design are the exits whose closes `tunnel_sweep_at` (`agents/roomlerd/src/signaling.rs:7989`) does not send off together, and the word of the net's own sweep (`connection_ended`) is none of them |
 | `the_census_looks_for_lines_the_daemon_writes` | each of its ten phrases starts a message the daemon writes |
 | `the_census_reads_a_sweep_by_the_fields_its_lines_carry` | a sweep that met a slow close writes both of its lines with the reason and the fields the census reads them by, and the net's line carries its two counts |
 
@@ -1127,7 +1127,7 @@ an employer, so no name leaves, and the summary itself is never printed.
 and fail when a word moves on one side alone: the race's and the hold's lines, the race's fields
 and the rule's times it times a race by (`agents/roomlerd/src/handover.rs:2562`, `:2614`),
 the probe's line, its `change` and the arm that starts the race
-(`agents/roomlerd/src/signaling.rs:13514`), the drop note
+(`agents/roomlerd/src/signaling.rs:13519`), the drop note
 (`crates/agent-core/src/logs_upload.rs:621`), and netstate's two lines
 (`crates/tunnel-core/src/overlay/netstate.rs:4439`). netstate's test runs the monitor through
 three changes and reads each line as the uploader stores it: its message, each field the read
