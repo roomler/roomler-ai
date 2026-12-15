@@ -648,6 +648,88 @@ flowchart LR
 | Stands on | `capture_wait`, `capture_stage` and `dc_sink`, refused `encode_stage:requires:<path>` without them; and on both `bg_rebuild` knobs, refused `encode_stage:requires:bg_rebuild` when either is `0` |
 | Turn it on | `rc_media_canary=capture_wait,capture_stage,dc_sink,encode_stage`; `rc_media_legacy=encode_stage` keeps the old pump |
 
+### Part 2: the VP9 4:4:4 loop on the same stage (#5004)
+
+> Part 2 came after this doc's pin too: its code is named by function, never by line.
+
+The libvpx pump (`media_pump_vp9_444_dc`) reads `encode_stage` once, after its start has run
+(the capture opened, the notices sent, the pipeline registered, the transport read). On, it
+hands the session to `peer::vp9_stage::run` and returns when the stage ends. Off, or refused for
+the session by `vp9_stage::capture_stage` (R4a holds the host back, the capture is unavailable,
+or R4b's stage did not start), its own loop runs: the switch read is the only change to it.
+
+```mermaid
+flowchart LR
+    P["media_pump_vp9_444_dc<br/>its start, then the switch"] -- "encode_stage on" --> R["vp9_stage::run"]
+    P -- "off, or refused" --> OLD["the old loop, unchanged"]
+    R --> CAP["capture stage (R4b)<br/>LockOverlay around its reader"]
+    R --> ST["encode stage<br/>VpxOpener, VpxBackend (libvpx)"]
+    R --> SH["session shell<br/>Vp9Hooks: RateLaw::Vp9"]
+    ST -- "submit" --> SK["DcSink (R7)<br/>the watermark as a fact"]
+```
+
+| | The old VP9 pump | On the stage |
+|---|---|---|
+| A dims change | `Vp9Encoder::new_with_fps_chroma` inline, the frame waiting out the open (R8's RED, FR-135 §7.5) | `VpxBackend::spec_for` always answers, so the replacement opens on the builder thread at the new dims and `VpxBackend::adopt` takes it at a frame boundary (make-before-break) |
+| An open that fails | `Vp9Encoder::new failed — pump exits`, nothing to the viewer | `VpxOpener::open`'s `OpenFault`, its trail naming `libvpx-vp9` (`media_plan::note_candidate_failed`): `ExitWhy::NoEncoder`, and `rc:media-plan`'s `no_encoder` |
+| An encode error | `VP9-444 encode error — pump exits`, nothing to the viewer | rc.443's ladder on the stage (retry, then a fresh open); past it `ExitWhy::EncoderFault`, and `rc:media-plan`'s `encoder_fault` |
+| A rate move | `set_bitrate` in place | the same: `RateMoveCost::InPlace { idr: false }` |
+| The ceiling | the pump's block before its tick | `RateLaw::Vp9` (`SessionController::vp9_ceiling_at`): the base by the area and the rate the encoder runs at, ×1.5 at 4:4:4, the quality pick's curve floor-merged across the pipeline, the relay cap, the area floor, the shared split; no learner, no deep-rung bias |
+| The pace | `pace_software` at each heartbeat (30 access units) | the same step every 30 encoded frames (`Vp9Hooks::on_encoded`); the plan carries `paced_software_fps` (`law_paced_fps`) |
+| The byte gate | none (`byte_gate` false): the channel's capacity and the followers only | the plan's triple unbounded (`unbounded_plan`), so only the capacity, the followers and FR-148's hold shut the gate |
+| A transport flip | the cap, the watermark and the worst quality (`set_max_quantizer`, FR-74 P3) moved in place | the controller's `constrained`, the watermark on the shell's tick, and `StageBackend::apply_profile` told once per change of `plan.stage.constrained`: in place, no reopen |
+| The send | the `video-bytes` mutex per frame (D26's scope) | R7's `DcSink` at the old depths (2 on a relay, 8 direct); the followers through `FanOutSink` |
+| The watermark shed | `buffered_amount() > dc_buffered_high` → the frame shed, the AIMD's cut, a key frame for a referenced frame | `DcSink::set_watermark`: over it `submit` refuses `Full`, which is the stage's existing shed. 256 KiB on a relay, 1 MiB direct, none while FR-148's budget acts (`DeliverySampler::budget_acts`); counted apart (`SinkFacts::watermark_sheds`) |
+| The lock overlay (rc.26) | substituted after the resample | `LockOverlay`, a `FrameSource` around R4b's reader; the shell stores the lock watch into an atomic at each event and tick |
+| An odd side | the frame dropped | the encoder opens at the even crop and codes the frame at it (`Vp9Encoder::bgra_to_yuv` takes a frame one pixel over) |
+| The scene change, the motion boost (rc.39/43/45) | INFO lines from the loop | inside `VpxBackend::encode`; counted in `VpxTelemetry` and written by the heartbeat (D28) |
+| The heartbeat | every 30 access units (≈1 s) | the stage's 2 s window: `FR-135 R8: VP9-444 heartbeat (encode stage, 2s window)` |
+| FR-112 P1's clock | asked by FR-70 M1's encoder thread | asked once on the stage's thread, at the first open (`VpxOpener::open`) |
+
+What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
+
+| Shared part | What | FFmpeg's arm |
+|---|---|---|
+| `encode/controller.rs` | `RateLaw` in `SessionFacts` (#5004 Q-A): the ceiling, the pace, the triple; `OpenerGrace::spent` | `RateLaw::Ffmpeg`: unchanged |
+| `peer/encode_stage.rs` | `ShellHooks::law` and `ShellHooks::soft_cap` (the old pump's software cap, `sw_res_cap_long_edge`, in the dims plan's soft slot) | the defaults: FFmpeg's law, the governor's `auto_res_cap` |
+| `encode/stage.rs` | `StageBackend::apply_profile` (Q-B); the hand-off records with `layering::record_bytes` and asks a key frame only for a shed of a referenced frame (Q-F) | a no-op; byte-identical off libvpx (`the_record_and_the_shed_ask_are_the_ffmpeg_pumps_off_libvpx`) |
+| `media_sink.rs` | the watermark | 0: none |
+
+- ⚠️ **The settle key frame (rc.187) lands one keepalive later.** The shell sees the keepalive
+  after it was coded, so the key frame it asks is the next one (about 60 ms), where the old pump
+  forced the keepalive itself.
+- ⚠️ **FR-148 D51 B4g's charge is not on the stage** (#5004 Q-D). The old pump encodes through
+  `encode_charged` where the budget acts (`path_model on`, lab only, held); everywhere else that
+  is `encode_sync`, which the stage calls.
+- ⚠️ **Under FR-148's budget the watermark is off**, so a frame over it is no longer counted as
+  the watermark's firing in the budget's bounds; a shed over a set watermark counts as the
+  channel's `Full` there.
+- ⚠️ **The open asks first** (part 1): the session's first frame and a fresh open after an
+  encoder fault each cost one frame. A dims change is not an open: it is a replacement.
+
+**The proofs** (#5004 AC3):
+
+| Claim | Test |
+|---|---|
+| A dims change opens off the stage, never inline: one ask, one `Built`, no frame dropped | `encode::stage_vp9::tests::a_dims_change_opens_off_the_stage_and_never_inline` |
+| A failed open ends the stage with its reason, and the trail names libvpx | `…::a_failed_open_ends_the_stage_with_its_reason`, `…::an_open_that_fails_names_libvpx_and_why` |
+| The worst-quality cap follows the profile in place and across a replacement | `…::the_cap_follows_the_profile_in_place_and_across_a_replacement` |
+| The boost rides the scene change and expires | `…::the_boost_rides_the_scene_change_and_expires` |
+| An odd frame opens and codes at its even crop | `…::an_odd_frame_opens_and_codes_at_its_even_crop` |
+| VP9's ceiling is the old pump's block | `encode::stage_vp9_cells::vp9s_ceiling_is_the_old_pumps_block` |
+| The plan paces at the software pace, unbounded, its epoch held | `…::vp9s_plan_paces_at_the_software_pace`, `…::vp9s_plan_is_unbounded_and_its_epoch_holds` |
+| A flip is told once, in place | `…::a_profile_flip_is_told_once_and_in_place` |
+| The shed asks a key frame only for a referenced frame | `…::a_shed_asks_a_key_frame_only_for_a_referenced_frame` |
+| The watermark refuses `Full` over it and counts apart | `media_sink::tests::the_watermark_refuses_full_over_it_and_counts_apart` |
+| The switch's off arm: off by default, refused without the capture stage | `peer::vp9_stage::tests::off_by_default_and_refused_without_the_capture_stage` |
+| The lock overlay replaces the frame only while the lock holds | `peer::vp9_stage::tests::the_lock_overlay_replaces_the_frame_only_while_the_lock_holds` |
+
+| | |
+|---|---|
+| Pumps | the libvpx VP9 4:4:4 pump. A VP9 session whose `vp9_qsv` opens runs on the FFmpeg pump, and part 1's switch |
+| Stands on | the same paths as part 1's, read through the same entry; refused for a session (the old loop runs) where R4b's capture stage cannot run |
+| Turn it on | the same canary as part 1's; `rc_media_legacy=encode_stage` keeps both old pumps |
+
 ---
 
 ## 15. What it measured
@@ -753,3 +835,6 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `Proof`, `admits`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |
+| `agents/roomlerd/src/encode/stage_vp9.rs` | R8 part 2's libvpx on the stage: `VpxBackend`, `VpxOpener`, `VpxSession`, `VpxTelemetry` |
+| `agents/roomlerd/src/peer/vp9_stage.rs` | R8 part 2's VP9 session: `capture_stage`, `run`, `Vp9Hooks`, `LockOverlay` |
+| `agents/roomlerd/src/encode/controller.rs` | R8 part 2's law: `RateLaw`, `vp9_ceiling_at`, `law_paced_fps`, `unbounded_plan`, `OpenerGrace`, `spent` |

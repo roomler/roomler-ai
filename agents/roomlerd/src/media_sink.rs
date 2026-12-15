@@ -35,7 +35,9 @@
 //!
 //! ⚠️ **No lock on the encode path, and no new one here.** The task polls the
 //! stash between frames ([`POLL`]); the pump reads [`SinkFacts`], never the
-//! mutex. The VP9-444 pump keeps its per-frame take until R8 (D26's scope).
+//! mutex. The VP9-444 pump keeps its per-frame take on its old loop (D26's
+//! scope); on `encode_stage` it submits here too (R8 part 2, #5004), its
+//! buffered-amount watermark a fact of this sink ([`DcSink::set_watermark`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};

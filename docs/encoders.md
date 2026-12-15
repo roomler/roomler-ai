@@ -2873,5 +2873,19 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   Until the verdict turns the switch on, every frame is TL0 and nothing is
   marked.
 
+- **On the encode stage (FR-135 R8 part 2, #5004, behind `encode_stage`, off by
+  default).** The same `Vp9Encoder` serves the stage through `encode/stage_vp9.rs`:
+  `VpxOpener` opens it at the plan's dims, rate and chroma, and `VpxBackend` keeps
+  the layering, the motion boost and FR-74 P3's worst-quality cap. A dims change
+  opens its replacement on the builder thread and is adopted at a frame boundary,
+  where the old pump opened it inline and the frame waited out the open; an open
+  that fails names `libvpx-vp9` in `rc:media-plan`'s trail instead of ending the
+  pump in silence. The rate move stays in place (`set_bitrate`, no key frame), and
+  an odd side opens at its even crop rather than dropping the frame. The cell
+  itself does not change: `libvpx-vp9:yuv444` and `:yuv420` are the same cells,
+  and `encoder_cells_deny` refuses them in `Vp9Encoder::new_with_fps_chroma`,
+  which both paths open through
+  ([rc-media-pipeline.md §14](rc-media-pipeline.md#part-2-the-vp9-444-loop-on-the-same-stage-5004)).
+
 Bindgen (`vp9-444-bindgen` feature) generates bindings against system headers on
 Linux/macOS; Windows links the vendored prebuilt libvpx.

@@ -2439,7 +2439,11 @@ that reports the same input form costs nothing.
 the only one instrumented. An RTP or VP9 session carries the plan's start and nothing
 its pump writes after it, on purpose: FR-135's ratchet stops those pumps growing, and
 their fault ladders arrive with their stages (R8, R11). So a viewer on one of them
-learns less, never something wrong.
+learns less, never something wrong. On `encode_stage` (R8 part 2, #5004) the libvpx VP9
+session writes them too, from the session shell: `encoder_opened` at each open,
+`no_encoder` with a trail naming `libvpx-vp9` where the old pump left with
+"Vp9Encoder::new failed — pump exits", and `encoder_fault` past rc.443's ladder
+([rc-media-pipeline.md §14](rc-media-pipeline.md#part-2-the-vp9-444-loop-on-the-same-stage-5004)).
 
 ⚠️ **The capture's arrows carry `kind: "capture"`, and name no cell** (FR-135 R17). The
 capture writes them, not a pump, through one writer, `Plan::capture_arrow`
@@ -5672,7 +5676,9 @@ rate the encoder opened at without `fps-high`, and the grant's answer with it (t
 only with `fps-high` on, from the `rc:video-info` it mirrors, because its own plan carries the
 start only. The libvpx VP9 pump and the RTP pump write no `fps` to the plan or to
 `rc:video-info`, so their records have none until R8 and R11. A VP9 session on a host whose
-`vp9_qsv` opens runs on the FFmpeg pump, and has one.
+`vp9_qsv` opens runs on the FFmpeg pump, and has one. On `encode_stage` (R8 part 2) the
+libvpx session's plan records the rate it opened at (`ShellHooks::opened_fps`'s default), and
+its `rc:video-info` still carries no `fps`.
 
 ⚠️ **Skew, both ways.** A new viewer on an older agent: the older arm reads only its own keys, so
 the new ones cost a few hundred bytes a second and nothing else. An older viewer on a new agent: no
@@ -5716,8 +5722,10 @@ the wait `dc_lock_ms` shows and `send_wait` and the age miss (FR-135 §2.5). Und
   pre-encode tick because the park ran first (FR-167 D25's conditions).
 - ⚠️ **The heartbeat takes no lock either**: `video_dc_ordered` comes from the sink's published
   state (`peer.rs:10428`).
-- The VP9 4:4:4 pump keeps its per-frame take of the mutex, and a follower's congestion check
-  still takes the pipeline's mutex: both move in R8.
+- The VP9 4:4:4 pump keeps its per-frame take of the mutex on its old loop, and a follower's
+  congestion check still takes the pipeline's mutex there. On `encode_stage` both moved (R8
+  part 2, #5004): the libvpx session submits to this sink, its buffered-amount watermark a
+  fact of the sink (`DcSink::set_watermark`), and its followers go through `FanOutSink`.
 
 ### 11.14 One data-channel worker (FR-135 R3)
 

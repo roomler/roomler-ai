@@ -730,3 +730,83 @@ pub(super) async fn run(s: Session) {
     // however the shell ends; its thread is not joined here.
     let _ = super::encode_stage::run(st, hooks, events_rx).await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::{Frame, FrameData};
+
+    /// A source that hands one frame, then nothing.
+    struct One(Option<Frame>);
+
+    impl FrameSource for One {
+        fn take(&mut self, _deadline: Instant) -> Taken {
+            match self.0.take() {
+                Some(f) => Taken::Frame(f, None, Vec::new()),
+                None => Taken::Empty,
+            }
+        }
+        fn set_output_cap(&mut self, _cap: Option<(u32, u32)>) {}
+        fn waiting(&self) -> bool {
+            false
+        }
+        fn hold(&self) {}
+        fn pace(&self, _paced: Option<u32>) {}
+        fn due(&self, _due: Option<Instant>) {}
+    }
+
+    fn ones(w: u32, h: u32) -> Frame {
+        let mut f = (*crate::lock_overlay::produce(w, h, 7, 0)).clone();
+        f.data = FrameData::Cpu(vec![1u8; (w * h * 4) as usize]);
+        f
+    }
+
+    /// #5004 AC2 — the switch's off arm: `encode_stage` is off by default, and
+    /// a session whose capture stage cannot run (here: no `capture_stage`)
+    /// gets its capture back and no stage, so `media_pump_vp9_444_dc` runs
+    /// its own loop with the capture it opened.
+    #[test]
+    fn off_by_default_and_refused_without_the_capture_stage() {
+        let paths = crate::media_paths::MediaPaths::default();
+        assert!(!paths.is_new(crate::media_paths::MediaPath::EncodeStage));
+        let session_id = ObjectId::new();
+        let pipeline = crate::media_share::Pipeline::register(
+            crate::media_share::PipelineKey::Vp9Dc { chroma_444: true },
+            session_id,
+        );
+        let control_dc = Arc::new(tokio::sync::Mutex::new(None));
+        let opened: Box<dyn ScreenCapture> = Box::new(crate::capture::NoopCapture::new());
+        let backend = opened.backend();
+        let (back, stage) =
+            capture_stage(opened, true, 30, session_id, &control_dc, &pipeline, &paths);
+        assert!(stage.is_none(), "no capture stage: the pump keeps its loop");
+        assert_eq!(back.backend(), backend, "the capture it opened comes back");
+    }
+
+    /// #5004 (H9) — the lock overlay as the stage's source: the overlay at
+    /// the frame's dims while the lock holds, the frame itself otherwise.
+    #[test]
+    fn the_lock_overlay_replaces_the_frame_only_while_the_lock_holds() {
+        let holds = Arc::new(AtomicBool::new(false));
+        let mut src = LockOverlay {
+            inner: One(Some(ones(64, 48))),
+            holds: Arc::clone(&holds),
+        };
+        let Taken::Frame(f, ..) = src.take(Instant::now()) else {
+            panic!("a frame");
+        };
+        assert!(matches!(&f.data, FrameData::Cpu(v) if v.iter().all(|b| *b == 1)));
+
+        holds.store(true, Relaxed);
+        let mut src = LockOverlay {
+            inner: One(Some(ones(64, 48))),
+            holds,
+        };
+        let Taken::Frame(f, ..) = src.take(Instant::now()) else {
+            panic!("a frame");
+        };
+        assert_eq!((f.width, f.height), (64, 48));
+        assert!(matches!(&f.data, FrameData::Cpu(v) if !v.iter().all(|b| *b == 1)));
+        assert!(matches!(src.take(Instant::now()), Taken::Empty));
+    }
+}
