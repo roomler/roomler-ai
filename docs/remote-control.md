@@ -2314,7 +2314,7 @@ as the thread's name does:
 | `agents/roomlerd/src/capture/stage.rs:483`, `:506`, `:658` | `Staged::absorb`, `replay_motion`, and `Took::judge`, the pump's staged branch |
 | `agents/roomlerd/src/capture/stage.rs:836`, `:844`, `:862`, `:879` | `Stage::take_reopens`, `Stage::due`, `Stage::pace` and `Stage::hold`: a reopen landed, the paced take's due, the pump's pace and its gate |
 | `agents/roomlerd/src/capture/stage.rs:996`, `:1089` | `StagedCapture`, the pump's end, and its `Drop` |
-| `agents/roomlerd/src/capture/stage.rs:1110`, `:1271`, `:1532` | `start`, the stage's loop, and its reopen |
+| `agents/roomlerd/src/capture/stage.rs:1112`, `:1273`, `:1534` | `start`, the stage's loop, and its reopen |
 | `agents/roomlerd/src/capture/mod.rs:752`, `agents/roomlerd/src/system_context/capture_pump.rs:440` | `ScreenCapture::rung`, and the SYSTEM-context capture's: the arm its worker answered on |
 | `agents/roomlerd/src/peer.rs:7062` | the pump moves its capture onto the stage, with the opener and the ladder it builds |
 | `agents/roomlerd/src/peer.rs:8235`, `:8629`, `:8718`, `:8735`, `:8786`, `:9018` | the flip's reopen, the gate's hold, the pace, the paced take's due, the motion replayed on a taken frame, the stop |
@@ -2904,7 +2904,7 @@ thread, at its first landed frame. A session's before and after on the real desk
 |---|---|
 | `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `cross_adapter` and the arm's CPU form (`map` or `copy_readback`), and `why` is `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or `gpu_cross:<why not>` ([`cross_adapter.rs:715-731`](../agents/roomlerd/src/system_context/cross_adapter.rs#L715-L731)). At most 4 a session, the readback's moves included ([`media_plan.rs:598-616`](../agents/roomlerd/src/media_plan.rs#L598-L616)) |
 | the encoder's input | `cpu` to `gpu`, why `reopened`, at the move, as FR-118's late reopen writes it |
-| the arm's name | `dxgi-direct-cross` while frames land, and `dxgi-direct` on a claimed session's CPU frames ([`dxgi_direct.rs:1500-1513`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1500-L1513)), in the SYSTEM worker's capture-timing line (`backend=`, 30 s apart at the least, [`capture_pump.rs:626-635`](../agents/roomlerd/src/system_context/capture_pump.rs#L626-L635)). With `capture_stage` on, the stage writes each change as a capture rung of its own, `dxgi-direct` to `dxgi-direct-cross` or back, why `in place`, and the plan's `capture.arm` then reads it ([`stage.rs:1378-1401`](../agents/roomlerd/src/capture/stage.rs#L1378-L1401)). The rung counts against the stage's 4, apart from the route's arrows |
+| the arm's name | `dxgi-direct-cross` while frames land, and `dxgi-direct` on a claimed session's CPU frames ([`dxgi_direct.rs:1500-1513`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1500-L1513)), in the SYSTEM worker's capture-timing line (`backend=`, 30 s apart at the least, [`capture_pump.rs:626-635`](../agents/roomlerd/src/system_context/capture_pump.rs#L626-L635)). With `capture_stage` on, the stage writes each change as a capture rung of its own, `dxgi-direct` to `dxgi-direct-cross` or back, why `in place`, and the plan's `capture.arm` then reads it ([`stage.rs:1380-1403`](../agents/roomlerd/src/capture/stage.rs#L1380-L1403)). The rung counts against the stage's 4, apart from the route's arrows |
 | the SYSTEM worker's log | the lines below |
 
 | Line | When | Fields |
@@ -3146,7 +3146,8 @@ session whose capture runs on a capture stage (the FFmpeg pump's, R4b) is paced 
 the stage's `FrameCadence`. Each arm drops the gate it ran of its own, the stage's last wait
 before a tick runs on a high-resolution timer, and a Mac's capture waits for its stream's
 delivery instead of polling for it. A capture that no stage paces keeps its own gate: the
-VP9-444 pump's, which has no stage, and the FFmpeg pump's when it runs none. Off, every session
+VP9-444 pump's, and the FFmpeg pump's when it runs none. So does a VP9-444 session's on R8's
+encode stage (`encode_stage`, #5009), which R12 does not reach yet (below). Off, every session
 is today's, byte for byte, but for one call: a Mac's stream handler now signals the slot's
 condvar on each delivery, with nobody waiting (`FrameSlot::put`, below).
 
@@ -3184,7 +3185,7 @@ flowchart TD
 | WGC | no legacy period and no slot-first bucket; the newest frame at once ([`wgc_backend.rs:441`](../agents/roomlerd/src/capture/wgc_backend.rs#L441)). A move wakes the worker to set `MinUpdateInterval` at once ([`:504`](../agents/roomlerd/src/capture/wgc_backend.rs#L504), [`wait_for_a_move`, `:931`](../agents/roomlerd/src/capture/wgc_backend.rs#L931)) | the worker's literal 100 ms sleep ([`:909`](../agents/roomlerd/src/capture/wgc_backend.rs#L909)) |
 | scrap | a zero period and no bucket, at the open and at every move by one rule ([`gate::pull_gates`, `gate.rs:165`](../agents/roomlerd/src/capture/gate.rs#L165); [`scrap_backend.rs:523`](../agents/roomlerd/src/capture/scrap_backend.rs#L523), [`:711`](../agents/roomlerd/src/capture/scrap_backend.rs#L711)) | the legacy period and, above 60, the bucket, by the same rule |
 | SYSTEM-context GDI | no bucket ([`runs_a_gdi_bucket`, `capture_pump.rs:259`](../agents/roomlerd/src/system_context/capture_pump.rs#L259)); the floor and the DXGI acquire's wait stay, as the contract's | the bucket on a paced command (#3272) |
-| The stage's wait | tokio until 2 ms before the tick, then a high-resolution waitable timer ([`stage.rs:1398`](../agents/roomlerd/src/capture/stage.rs#L1398); [`hires_wait.rs:121`](../agents/roomlerd/src/capture/hires_wait.rs#L121)) | `sleep_until(tick)` on tokio, the same call |
+| The stage's wait | tokio until 2 ms before the tick, then a high-resolution waitable timer ([`stage.rs:1400`](../agents/roomlerd/src/capture/stage.rs#L1400); [`hires_wait.rs:121`](../agents/roomlerd/src/capture/hires_wait.rs#L121)) | `sleep_until(tick)` on tokio, the same call |
 | A Mac | in a pump with a stage, waits in the stream's slot until its handler delivers, at most the rest of the 100 ms budget ([`scrap_backend.rs:640`](../agents/roomlerd/src/capture/scrap_backend.rs#L640)); R4a no longer holds it back there ([`pace.rs:459`](../agents/roomlerd/src/capture/pace.rs#L459)). The VP9-444 pump's Mac keeps the hold | the 2 ms poll, and R4a's hold. The slot's `put` signals its condvar on each delivery, with no waiter: the one call the Off arm adds |
 
 **The one read: who paces this capture.** `pace::dc_open` sets `Open.high_refresh` only on an
@@ -3194,10 +3195,10 @@ say whether a stage will run, so the pump says it (#5011's review, M1):
 
 | Caller | `staged` | Why |
 |---|---|---|
-| The FFmpeg pump's first open | its stage decision, `stage::dc_capture_stage`, read before the open ([`peer.rs:6982`](../agents/roomlerd/src/peer.rs#L6982)) | the capture goes on the stage just after it opens |
+| The FFmpeg pump's first open | its stage decision, `stage::dc_capture_stage`, read before the open ([`peer.rs:7035`](../agents/roomlerd/src/peer.rs#L7035)) | the capture goes on the stage just after it opens |
 | The stage's own opener (a reopen on its thread) | `true` | the stage paces what it opens |
-| The FFmpeg pump's reopens (a rate flip, a capture error) | `false`, one `unstaged` open read with the rest ([`peer.rs:6983`](../agents/roomlerd/src/peer.rs#L6983)) | they run only with no stage |
-| The VP9-444 pump, both opens | `false` ([`peer.rs:4143`](../agents/roomlerd/src/peer.rs#L4143)) | it has no stage |
+| The FFmpeg pump's reopens (a rate flip, a capture error) | `false`, one `unstaged` open read with the rest ([`peer.rs:7036`](../agents/roomlerd/src/peer.rs#L7036)) | they run only with no stage |
+| The VP9-444 pump, both opens, and on `encode_stage` its stage's reopen | `false` ([`peer.rs:4146`](../agents/roomlerd/src/peer.rs#L4146); [`vp9_stage.rs:188`](../agents/roomlerd/src/peer/vp9_stage.rs#L188)) | R12's one gate is not yet its own: on `encode_stage` (R8's second part, #5009) the capture keeps its backend's gate under R4b's stage, as before R12, and a Mac keeps R4a's hold. All three alike, so a reopen never gates otherwise than the first open |
 | The RTP pump, and every open outside a pump | none: a `bool` open (`Open::from`) never carries `high_refresh` | they run no stage |
 
 `dc_capture_wait` takes the same `staged`, so R4a lifts a Mac's hold only in a pump with a stage
@@ -3208,7 +3209,11 @@ target, one core busy, #3272), and a Mac would take its stream's every frame. A 
 back is not paced and keeps its backend's gate too. Where a stage cannot start (its thread does
 not spawn), `stage::start` lets a capture opened for its pace go and hands the pump one whose
 first ask errs, so the pump's capture-error arm reopens it `unstaged`
-([`no_stage`, `stage.rs:1207`](../agents/roomlerd/src/capture/stage.rs#L1207)). Each backend
+([`no_stage`, `stage.rs:1209`](../agents/roomlerd/src/capture/stage.rs#L1209)). On a Mac that session
+runs without R4a's hold: the FFmpeg pump asks `dc_capture_wait(…, true)` before its stage
+decision ([`peer.rs:7033`](../agents/roomlerd/src/peer.rs#L7033)), which lifts the hold by intent
+for the stage it expects, so a stage thread that fails to spawn leaves the session on the 2 ms
+poll arm, its backend's gate kept. Each backend
 answers `ScreenCapture::paced_by_stage()` from its open
 ([`capture/mod.rs:736`](../agents/roomlerd/src/capture/mod.rs#L736)), and the stage reads that
 answer into its facts at each open and reopen
@@ -3249,14 +3254,16 @@ alone` names the timer's kind.
 replaces a captured frame ([`lock_overlay.rs:52`](../agents/roomlerd/src/lock_overlay.rs#L52)). The
 RTP and VP9-444 pumps, which each carried a copy (CPY-16), run it through `lock_overlay::gate`,
 which first asks a keyframe at an edge of either lock reading (FR-164 D1)
-([`lock_overlay.rs:65`](../agents/roomlerd/src/lock_overlay.rs#L65); [`peer.rs:3145`](../agents/roomlerd/src/peer.rs#L3145),
-[`:4919`](../agents/roomlerd/src/peer.rs#L4919)). The pump reads the lock's watch on a line of its
+([`lock_overlay.rs:65`](../agents/roomlerd/src/lock_overlay.rs#L65); [`peer.rs:3148`](../agents/roomlerd/src/peer.rs#L3148),
+[`:4972`](../agents/roomlerd/src/peer.rs#L4972)). The pump reads the lock's watch on a line of its
 own, so no borrow of it is held while the keyframe is asked. R8's VP9-444 loop (#5009) cannot
-take `gate` as it stands: its lock edge runs on the shell's side and its overlay on the capture
-reader's. It takes `over` for the overlay and keeps its edge on the shell's `lock_gate`; what that
-fold must keep is listed in [`rc-media-pipeline.md` §12](rc-media-pipeline.md#the-second-part-the-captures-pace-above-60-4996). In bench mode only (`ROOMLERD_BENCH`, read once a process), the lock
+take `gate`: its lock edge runs on the shell's side and its overlay on the capture reader's. Its
+stage's frame source takes `over`, at the take and at the keepalive, and its edge is the shell's
+`lock_gate`; its hooks count the edge's key frame as `gate` does (`LockEdge`), and
+`lock_overlay::warm` reads bench mode before the stage's thread starts. Each of the eight things
+`gate` does, and how the fold kept it, is listed in [`rc-media-pipeline.md` §12](rc-media-pipeline.md#the-second-part-the-captures-pace-above-60-4996). In bench mode only (`ROOMLERD_BENCH`, read once a process), the lock
 frame carries the frame-number marker bottom-left, as the synthetic source paints it, and its
-blocks are the frame's damage ([`lock_overlay.rs:151`](../agents/roomlerd/src/lock_overlay.rs#L151)).
+blocks are the frame's damage ([`lock_overlay.rs:159`](../agents/roomlerd/src/lock_overlay.rs#L159)).
 
 > ⚠️ **A lock frame's bench reads frame numbers, never input to photon.** It counts the rate a
 > locked screen delivers, with its gaps and repeats; the probe that times a keystroke to its
@@ -3278,10 +3285,10 @@ to wait for, `took(paced, now)` sets the next, and `due()` is what the capture s
 
 | Caller | Its wait, as before | Where |
 |---|---|---|
-| The RTP pump, software tier only | a tokio sleep | [`peer.rs:2946`](../agents/roomlerd/src/peer.rs#L2946) |
-| The VP9-444 pump, software tier | a tokio sleep | [`peer.rs:4684`](../agents/roomlerd/src/peer.rs#L4684) |
-| The FFmpeg data-channel pump | a tokio sleep, timed into `pace_us` and kept out of `work_us` (FR-65) | [`peer.rs:8669`](../agents/roomlerd/src/peer.rs#L8669) |
-| R8's encode stage | the stage's own `sleep_until` on its thread | [`encode/stage.rs:1207`](../agents/roomlerd/src/encode/stage.rs#L1207) |
+| The RTP pump, software tier only | a tokio sleep | [`peer.rs:2949`](../agents/roomlerd/src/peer.rs#L2949) |
+| The VP9-444 pump, software tier | a tokio sleep | [`peer.rs:4737`](../agents/roomlerd/src/peer.rs#L4737) |
+| The FFmpeg data-channel pump | a tokio sleep, timed into `pace_us` and kept out of `work_us` (FR-65) | [`peer.rs:8722`](../agents/roomlerd/src/peer.rs#L8722) |
+| R8's encode stage | the stage's own `sleep_until` on its thread | [`encode/stage.rs:1228`](../agents/roomlerd/src/encode/stage.rs#L1228) |
 
 It has no switch: it is a refactor. `the_grid_waits_and_slots_as_the_pumps_copy_did` holds it to
 the old copy, the same wait and the same next slot, at every rate from unpaced to 240 fps.

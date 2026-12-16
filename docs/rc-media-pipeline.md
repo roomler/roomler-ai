@@ -562,9 +562,10 @@ session whose capture runs on a stage (the FFmpeg pump's, §8) is paced by one c
 `FrameCadence`. Each backend's own gate goes, and so do the two waits that could not hold a
 period of 6.94 ms. A capture that no stage paces keeps its own gate, because nothing else would
 pace it: the pump states `staged` at each open (`pace::dc_open`), `false` in the VP9-444 pump
-and at the FFmpeg pump's stage-less reopens, and a stage that cannot start lets a capture opened
-for its pace go (`stage::no_stage`), so the pump reopens it with its gate. A Mac's hold lifts only
-in a pump with a stage.
+(its stage's reopen on R8's `encode_stage` too, so that session keeps its backend's gate under
+the stage: R12 for VP9-444 is a follow-up, §14) and at the FFmpeg pump's stage-less reopens,
+and a stage that cannot start lets a capture opened for its pace go (`stage::no_stage`), so the
+pump reopens it with its gate. A Mac's hold lifts only in a pump with a stage.
 
 | What | Off: every session today | On: `high_refresh` |
 |---|---|---|
@@ -589,37 +590,33 @@ Two refactors ride with it, with no switch, since R8's first part (#5008) is on 
 
 | Copy | Was | Now |
 |---|---|---|
-| The overlay gate (CPY-16) | the lock's keyframe edge and its frame swap, copied in the RTP and VP9-444 pumps | `lock_overlay::gate`, which calls `lock_overlay::over`; R8's VP9-444 loop (#5009) takes `over` for its overlay and keeps its edge on the shell's `lock_gate` (below) |
+| The overlay gate (CPY-16) | the lock's keyframe edge and its frame swap, copied in the RTP and VP9-444 pumps | `lock_overlay::gate`, which calls `lock_overlay::over`; R8's VP9-444 loop (#5009) takes `over` for its overlay and keeps its edge on the shell's `lock_gate` (below, as folded) |
 | The cadence grid (C14) | the paced slot's arithmetic, copied in the RTP, VP9-444 and FFmpeg pumps and R8's encode stage | `capture::pace::PaceGrid`; each caller keeps its own wait, and a test holds the grid to the old copy at every rate to 240 |
 
 The pumps' lines fell with them (`scripts/rc-media-ratchet.baseline`).
 
-**What the CPY-16 fold must keep.** R8's VP9-444 loop (#5009) runs its lock edge on the shell's
-side and its overlay on the capture reader's, so it cannot take `gate`, which does both on one
-thread in one call. Whichever of #5009 and #5011 merges second folds #5009's `LockOverlay` onto
-`lock_overlay::over`, and keeps:
+**The CPY-16 fold, as #5009 made it (after #5011).** R8's VP9-444 loop runs its lock edge on
+the shell's side and its overlay on the capture reader's, so it cannot take `gate`, which does
+both on one thread in one call: the stage takes `over`; its edge is the shell's (#5009's review
+m1). `LockOverlay` hands the stage's pass `lock_overlay::over`'s answer, at the take and at the
+keepalive, and `lock_overlay::warm` reads the bench switch before the stage's thread starts, so
+the switch's first read and its line stay off the pass (FR-167 D28; the D28 scan cell reads
+`over` and `produce_with` too). What the pumps' gate did, point by point:
 
-1. **The edge:** a key frame at both edges of either reading (desktop or console,
-   `Observed::keyframe_edge` against the previous reading), and the previous reading replaced on
-   every pass, not only on an edge.
-2. **Both side effects of an edge:** the key-frame ask (`keyframe_requested`, or #5009's
-   `IdrCause::Lock`) and `session_telemetry::counters(session_id).note_keyframe()`; #5009's
-   `ask_key_frame` path still counts it.
-3. **The order:** the edge before the overlay, in the same pass.
-4. **The overlay's geometry and clock:** `produce` with the width, height, `monotonic_us` and
-   monitor of the frame it replaces. The pumps overlay the native frame before the resample and
-   the even-dimensions crop, and #5009 after the resample; either holds if the overlay takes the
-   dimensions of the frame it replaces.
-5. **When "holds" is read:** the pumps read the watch in the same pass as the take; #5009 reads it
-   on the shell's side into an `AtomicBool`, so at most one frame crosses an edge un-overlaid or
-   overlaid.
-6. **None under SystemContext** (FR-164 D1).
-7. **N18:** `produce` carries the marker and `Tracked([rect])` damage in bench mode, so #5009's
-   `offer_screen` and idle rule see a locked bench session as changing, and it never idles in
-   bench mode. That is expected.
-8. **The type:** `over` takes and returns `Arc<Frame>`, and #5009's `Taken::Frame` holds a
-   `Frame`. No copy on the pass-through arm: `Arc::new(frame)` then `Arc::try_unwrap` costs
-   nothing, a clone does.
+| What the pumps' `gate` does | On the stage |
+|---|---|
+| 1. **The edge:** a key frame at both edges of either reading (desktop or console, `Observed::keyframe_edge` against the previous reading), the previous reading replaced on every pass | kept: the shell's `lock_gate` compares both readings with the last at every wake, each stage event and the 50 ms tick (`ShellState::key_frame_sources`) |
+| 2. **Both side effects of an edge:** the key-frame ask and `session_telemetry::counters(session_id).note_keyframe()` | kept, from two places: the ask is the shell's (`IdrCause::Lock`), which counts nothing, as the FFmpeg pump never counted the lock edge; VP9's hooks count it (`LockEdge`, the same comparison at each overlay store, its first reading taken at the session's start, as the old pump's) |
+| 3. **The order:** the edge before the overlay, in the same pass | differs, by design: in one wake the shell stores the reading (its hooks), then asks (`key_frame_sources`), then publishes the plan's `idr_epoch`, and the stage's pass reads the two apart. A pass that falls between them codes the first overlaid frame as a delta frame, and the key frame comes at the next pass |
+| 4. **The overlay's geometry and clock:** `produce` with the width, height, `monotonic_us` and monitor of the frame it replaces | kept: `over` on the frame the reader took, before the stage's resample, as the pumps overlay before theirs; at the keepalive, the kept frame's |
+| 5. **When "holds" is read:** in the same pass as the take | one frame off at most: the shell stores it into an `AtomicBool` at each stage event and each tick, so at most one frame crosses an edge un-overlaid or overlaid while frames flow, and the keepalive reads the store at most one tick (50 ms) after the watch |
+| 6. **None under SystemContext** (FR-164 D1) | kept: `Observed::holds` answers false there |
+| 7. **N18:** the marker and `Tracked([rect])` damage in bench mode | kept, so `offer_screen` and the idle rule see a locked bench session as changing: on the stage, a locked bench session never idles. That is expected |
+| 8. **No copy on the pass-through arm** | kept: `Arc::new(frame)`, `over`, `Arc::try_unwrap`. `over` hands back the same `Arc` when the lock does not hold, and a fresh one when it does, while the capture beneath it is kept by its own `Arc`: the source holds the only reference either way |
+
+The cells: `peer::vp9_stage::tests::a_lock_edge_counts_its_key_frame_once` (2), the three
+overlay cells of §14 (4, 5, 8), and `vp9s_code_on_the_pass_takes_no_lock_and_writes_no_line` (the
+warm-up before `EncodeStage::spawn`).
 
 The pair at 120 and 144 on neo16's WGC and the MacBook's scrap reads the capture's delivered
 rate and its period's spread, off and on.
@@ -1014,6 +1011,14 @@ whose own keys left the stage out, of a leader that runs it, is left as it is. O
 sessions share their keys, so only a configuration change between the two sessions' starts can
 part them, and it is the same change that `leader_off` covers.
 
+The capture moves onto R4b's stage as it was opened, with its backend's own gate: R12's second
+part (#5011) drops that gate only where the pump states `staged` before its first open, as
+FFmpeg's does, and the VP9-444 pump states `false` at all three of its opens, its stage's reopen
+included (`vp9_stage::capture_stage`), so a reopen never gates otherwise than the first open. On
+`high_refresh` that session is paced by its stage and by its backend's gate, as every staged
+capture was before R12. R12 for VP9-444, the stage decision read before the first open, is a
+follow-up; a Mac keeps R4a's hold, so it never reaches the stage.
+
 ```mermaid
 flowchart LR
     P["media_pump_vp9_444_dc<br/>its start, then the switch"] -- "encode_stage on" --> R["vp9_stage::run"]
@@ -1036,7 +1041,7 @@ flowchart LR
 | A transport flip | the cap, the watermark and the worst quality (`set_max_quantizer`, FR-74 P3) moved in place | the controller's `constrained`, the watermark on the shell's tick, and `StageBackend::apply_profile` told once per change of `plan.stage.constrained`: in place, no reopen |
 | The send | the `video-bytes` mutex per frame (D26's scope) | R7's `DcSink` at the old depths (2 on a relay, 8 direct); the followers through `FanOutSink` |
 | The watermark shed | `buffered_amount() > dc_buffered_high` → the frame shed, the AIMD's cut, a key frame for a referenced frame | `DcSink::set_watermark`: over it `submit` refuses `Full`, which is the stage's existing shed. 256 KiB on a relay, 1 MiB direct, none while FR-148's budget acts (`DeliverySampler::budget_acts`); counted apart (`SinkFacts::watermark_sheds`) |
-| The lock overlay (rc.26) | substituted after the resample, on every frame it coded, the keepalive's re-encode included | `LockOverlay`, a `FrameSource` around R4b's reader, which decides the stage's keepalive too (`FrameSource::keepalive`, #5009 review M1): a lock with no new frame codes the overlay at the next keepalive, and an unlock onto a still screen codes the desktop beneath it, kept from the last frame taken under the lock. The shell stores the lock watch into an atomic at each event and at its tick (`SHELL_TICK`, 50 ms), so an edge reaches the pass at most one tick after the watch, against the lock's 2 s poll |
+| The lock overlay (rc.26) | substituted after the resample, on every frame it coded, the keepalive's re-encode included | `LockOverlay`, a `FrameSource` around R4b's reader, which decides the stage's keepalive too (`FrameSource::keepalive`, #5009 review M1): a lock with no new frame codes the overlay at the next keepalive, and an unlock onto a still screen codes the desktop beneath it, kept from the last frame taken under the lock. The shell stores the lock watch into an atomic at each event and at its tick (`SHELL_TICK`, 50 ms), so an edge reaches the pass at most one tick after the watch, against the lock's 2 s poll. The substitution is `lock_overlay::over`, the pumps' one gate (CPY-16, #5011; §12 lists what it keeps), and the edge's key frame is counted in the session's telemetry as the old pump counted it (`LockEdge`) |
 | The idle limit's screen leg (FR-101 P4b-2) | `session_idle::note_frame` on each real capture: the screen's lock, and a line when the screen turns active | the stage's, as for every codec (part 1, FR-167 D28): the pass samples at most once a second while a limit runs (`EncodeStage::offer_screen`, `session_idle::sample`: the grid's reads, no lock) and hands the sample over as `StageEvent::Screen`; the shell notes it (`session_idle::note_sample`: the claim and the fold under the screen's lock, the line). VP9's hooks note nothing themselves. The pass samples what `LockOverlay` hands it: while the lock holds, the overlay |
 | The capture-time steps | where the pump took the frame, upstream of its drops: the media window's real and keepalive counts, the settle gate's episode (rc.187) | the shell's `captured` for a frame encoded or dropped after the take: the window's counts in the shell, the settle gate in `Vp9Hooks::on_captured` |
 | A capture error | stopped at the screen ends the session (FR-93 P6c); any other reopens the capture after a backoff, without end | R4b's stage reopens a lost capture through the pump's own open; when the stage ends, `encode_stage::after_exit`: stopped at the screen ends the session, a capture the stage stopped tells the viewers its reason (the unavailable notice, `rc:media-plan`'s `capture_stopped`) |
@@ -1114,6 +1119,7 @@ What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
 | An RTP session's plan never names `encode_stage` in `new`, and a session its keys left off it gains no `refused` entry (P2-9) | `media_plan::tests::an_rtp_session_does_not_name_encode_stage_in_new` |
 | The lock overlay replaces the frame only while the lock holds | `peer::vp9_stage::tests::the_lock_overlay_replaces_the_frame_only_while_the_lock_holds` |
 | The lock overlay decides the keepalive too, from the frame kept beneath it (#5009 review M1) | `…::the_lock_overlay_decides_the_keepalive_too` |
+| The lock edge's key frame counts in the session's telemetry once an edge, as the old pump's `gate` counted it (CPY-16, #5011) | `…::a_lock_edge_counts_its_key_frame_once` |
 | On the stage, a lock with no new frame codes the overlay at the next keepalive, and an unlock onto a still screen codes the desktop (M1; each fails with the stage's keepalive taken off `FrameSource::keepalive`) | `…::a_lock_with_no_new_frame_shows_the_overlay_at_the_keepalive`, `…::an_unlock_onto_a_still_screen_shows_the_desktop_at_the_keepalive` |
 | A follower's plan names what its leader runs: the leader refused before the join or after it, a leader whose plan never named the stage, a leader on it (m3; fails without `follow_leader`'s two calls) | `media_share::tests::a_followers_plan_names_what_its_leader_runs` |
 | The B0 cells, recorded at the old loop's depths (2 on a relay, 8 direct), keep its law through `RateLaw::Vp9`'s controller and the plan cell: the target identical after every sample, the ceiling its block's, the open where its first tick put the encoder, each later frame at its rate of the sample before (part 1's one-frame lag) (m4) | `encode::sim::tests::the_b0_cells_keep_the_vp9_loops_law_through_the_stage` |
