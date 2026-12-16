@@ -771,7 +771,10 @@ describe('#5043 — a ban-driven redial is not dead air; the legacy rank still b
     r.rc.codecChoice.value = 'vp9-420'
     await r.rc.connect(AGENT, PERMS, false, TENANT)
     await up(r, S1)
-    // No bytes at all: the watchdog re-creates it, one cycle of dead air.
+    // No frame out and no bytes: the watchdog re-creates it, one cycle of dead
+    // air. The fake worker starts with one frame out, which would read as
+    // media and reset the streak, so this session has none.
+    r.w().frames = 0
     await stall(r, 12, false)
     await nextRequest(r)
     const ran = await failEveryDcRow(r, 1)
