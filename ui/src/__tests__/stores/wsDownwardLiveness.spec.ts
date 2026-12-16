@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+/**
+ * #5041 — the page holds its signalling socket's DOWNWARD leg to a deadline.
+ *
+ * The server ends a browser socket that has sent it no frame for 90 s
+ * (`USER_SOCKET_SILENT_PERIODS`, `crates/core/src/ws/writer.rs`), and the page
+ * sends its own `ping` every 30 s, so the server always hears the page. Until
+ * #5041 nothing held the other direction: a socket that carried the page's
+ * frames up and delivered none down stayed open for as long as the page
+ * pinged. On 2026-12-14 a phone sent 18 remote-control requests up one such
+ * socket in three minutes; the server made each session and answered into it,
+ * and no answer arrived.
+ *
+ * The rule: every `ping` the page sends while it is in view must be followed by
+ * a frame from the server (the `pong`, or anything else) within one ping
+ * period. If none comes, the page ends the socket and dials again at once, and
+ * the next `connected` frame is a reconnect for the shell (`ws:reconnected`).
+ * A hidden page is never judged: a backgrounded phone throttles its timers.
+ * Coming back into view it asks at once. A feature that waited on the server
+ * in vain can ask at once too (`checkDownward`).
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { setActivePinia, createPinia } from 'pinia'
+
+vi.mock('@/plugins/router', () => ({
+  default: { push: vi.fn() },
+}))
+
+vi.mock('@/composables/usePush', () => ({
+  subscribePush: vi.fn(() => Promise.resolve()),
+  unsubscribePush: vi.fn(() => Promise.resolve()),
+}))
+
+vi.mock('@/api/client', () => ({
+  api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() },
+}))
+
+vi.mock('@/stores/conference', () => ({
+  useConferenceStore: vi.fn(() => ({ isInCall: false, roomId: null, leaveRoom: vi.fn() })),
+}))
+
+/** Every socket the store made, oldest first. */
+const dials: FakeSocket[] = []
+
+/**
+ * A browser WebSocket as the store sees it, driven by the test the way the
+ * server drives a real one. `send` always takes the frame (the upward leg
+ * works); a frame reaches the page only when the test says so (`says`).
+ */
+class FakeSocket {
+  static readonly CONNECTING = 0
+  static readonly OPEN = 1
+  static readonly CLOSING = 2
+  static readonly CLOSED = 3
+
+  readonly url: string
+  readyState = FakeSocket.CONNECTING
+  onopen: ((ev: Event) => void) | null = null
+  onmessage: ((ev: { data: string }) => void) | null = null
+  onclose: ((ev: { code: number; reason: string; wasClean: boolean }) => void) | null = null
+  onerror: ((ev: Event) => void) | null = null
+  readonly sent: string[] = []
+  closedByPage = false
+
+  constructor(url: string) {
+    this.url = url
+    dials.push(this)
+  }
+
+  send(data: string) {
+    this.sent.push(data)
+  }
+
+  close() {
+    this.closedByPage = true
+    if (this.readyState < FakeSocket.CLOSING) this.readyState = FakeSocket.CLOSING
+  }
+
+  opens() {
+    this.readyState = FakeSocket.OPEN
+    this.onopen?.(new Event('open'))
+  }
+
+  /** The server writes a text frame, and it reaches the page. */
+  says(frame: unknown) {
+    if (this.readyState !== FakeSocket.OPEN) return
+    this.onmessage?.({ data: JSON.stringify(frame) })
+  }
+
+  ends(code: number, reason = '') {
+    this.readyState = FakeSocket.CLOSED
+    this.onclose?.({ code, reason, wasClean: code !== 1006 })
+  }
+}
+
+vi.stubGlobal('WebSocket', FakeSocket)
+
+import { useWsStore, WS_DOWNWARD_DEADLINE_MS, WS_PING_EVERY_MS } from '@/stores/ws'
+
+/** The numbers this spec holds the store to: one period of 30 s for both. */
+const PERIOD = 30_000
+
+function connectedFrame(connectionId: string) {
+  return { type: 'connected', user_id: '65aaaaaaaaaaaaaaaaaaaaaa', connection_id: connectionId }
+}
+
+function last(): FakeSocket {
+  const s = dials[dials.length - 1]
+  if (!s) throw new Error('no dial was made')
+  return s
+}
+
+function pings(s: FakeSocket): number {
+  return s.sent.filter((m) => (JSON.parse(m) as { type?: string }).type === 'ping').length
+}
+
+let visibility: DocumentVisibilityState = 'visible'
+
+/** The page is shown or hidden, and the document says so. */
+function showPage(state: DocumentVisibilityState) {
+  visibility = state
+  document.dispatchEvent(new Event('visibilitychange'))
+}
+
+let reconnected = 0
+const onReconnected = () => {
+  reconnected += 1
+}
+
+function memoryStorage() {
+  const items = new Map<string, string>()
+  return {
+    get length() {
+      return items.size
+    },
+    key: (i: number) => [...items.keys()][i] ?? null,
+    getItem: (k: string) => items.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      items.set(k, String(v))
+    },
+    removeItem: (k: string) => {
+      items.delete(k)
+    },
+    clear: () => items.clear(),
+  }
+}
+
+let local = memoryStorage()
+
+/** A store whose first socket is open and has had its `connected` frame. */
+function connectedStore() {
+  const ws = useWsStore()
+  ws.connect()
+  const s = last()
+  s.opens()
+  s.says(connectedFrame('c-1'))
+  return { ws, s }
+}
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  vi.useFakeTimers()
+  dials.length = 0
+  reconnected = 0
+  visibility = 'visible'
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility })
+  local = memoryStorage()
+  vi.stubGlobal('localStorage', local)
+  vi.stubGlobal('sessionStorage', memoryStorage())
+  vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5000', pathname: '/' })
+  window.addEventListener('ws:reconnected', onReconnected)
+})
+
+afterEach(() => {
+  useWsStore().disconnect()
+  window.removeEventListener('ws:reconnected', onReconnected)
+  delete (document as unknown as Record<string, unknown>).visibilityState
+  vi.useRealTimers()
+})
+
+describe('#5041: the numbers', () => {
+  it('pings every 30 s, and gives each ping one period for an answer', () => {
+    expect(WS_PING_EVERY_MS).toBe(PERIOD)
+    expect(WS_DOWNWARD_DEADLINE_MS).toBe(PERIOD)
+  })
+})
+
+describe('#5041: a socket that delivers nothing down is ended and dialed again', () => {
+  it('ends a socket whose ping no frame follows within the deadline, and dials again at once', () => {
+    const { ws, s } = connectedStore()
+    vi.advanceTimersByTime(PERIOD)
+    expect(pings(s)).toBe(1)
+    // The ping went up; nothing comes down.
+    vi.advanceTimersByTime(PERIOD - 1)
+    expect(dials).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+    expect(dials).toHaveLength(2)
+    expect(ws.status).toBe('connecting')
+    expect(ws.connectionId).toBeNull()
+  })
+
+  it('the new socket is the page connected again, and the shell resyncs as after any reconnect', () => {
+    connectedStore()
+    vi.advanceTimersByTime(2 * PERIOD)
+    expect(dials).toHaveLength(2)
+    const next = last()
+    next.opens()
+    next.says(connectedFrame('c-2'))
+    const ws = useWsStore()
+    expect(ws.status).toBe('connected')
+    expect(ws.connectionId).toBe('c-2')
+    expect(reconnected).toBe(1)
+  })
+
+  it('carries the same tenant key and page id on the redial', () => {
+    const ws = useWsStore()
+    ws.setTenantAffinity('0123456789abcdef01234567')
+    ws.connect()
+    const s = last()
+    s.opens()
+    s.says(connectedFrame('c-1'))
+    vi.advanceTimersByTime(2 * PERIOD)
+    expect(dials).toHaveLength(2)
+    expect(last().url).toBe(s.url)
+  })
+
+  it('a dead socket says nothing more to the page once it is ended', () => {
+    const { s } = connectedStore()
+    const handler = vi.fn()
+    useWsStore().onRcMessage('rc:session.created', handler)
+    vi.advanceTimersByTime(2 * PERIOD)
+    expect(dials).toHaveLength(2)
+    s.says({ t: 'rc:session.created', session_id: 'x', agent_id: 'y' })
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it('a socket the server answers is kept, however long the page stays', () => {
+    const { s } = connectedStore()
+    for (let i = 1; i <= 20; i += 1) {
+      vi.advanceTimersByTime(PERIOD)
+      expect(pings(s)).toBe(i)
+      vi.advanceTimersByTime(800)
+      s.says({ type: 'pong' })
+    }
+    expect(dials).toHaveLength(1)
+    expect(s.closedByPage).toBe(false)
+  })
+
+  it('any frame from the server answers a ping, not only the pong', () => {
+    const { s } = connectedStore()
+    vi.advanceTimersByTime(PERIOD)
+    vi.advanceTimersByTime(PERIOD - 5_000)
+    s.says({ type: 'device:presence', data: [] })
+    vi.advanceTimersByTime(PERIOD)
+    // The second ping is out and its answer not yet due.
+    expect(dials).toHaveLength(1)
+  })
+})
+
+describe('#5041: a hidden page is never judged', () => {
+  it('a hidden page keeps pinging and never ends its socket, however long the server is silent', () => {
+    const { s } = connectedStore()
+    showPage('hidden')
+    vi.advanceTimersByTime(20 * PERIOD)
+    expect(pings(s)).toBe(20)
+    expect(dials).toHaveLength(1)
+    expect(s.closedByPage).toBe(false)
+  })
+
+  it('a ping whose deadline passes while the page is hidden ends nothing', () => {
+    const { s } = connectedStore()
+    vi.advanceTimersByTime(PERIOD)
+    expect(pings(s)).toBe(1)
+    vi.advanceTimersByTime(10_000)
+    showPage('hidden')
+    vi.advanceTimersByTime(5 * PERIOD)
+    expect(dials).toHaveLength(1)
+  })
+
+  it('back in view, the page asks at once, and a socket that answers nothing is ended within the deadline', () => {
+    const { s } = connectedStore()
+    showPage('hidden')
+    vi.advanceTimersByTime(3 * PERIOD + 7_000)
+    const before = pings(s)
+    showPage('visible')
+    expect(pings(s)).toBe(before + 1)
+    vi.advanceTimersByTime(WS_DOWNWARD_DEADLINE_MS)
+    expect(s.closedByPage).toBe(true)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('back in view with a socket that answers, the page keeps it', () => {
+    const { s } = connectedStore()
+    showPage('hidden')
+    vi.advanceTimersByTime(3 * PERIOD)
+    showPage('visible')
+    vi.advanceTimersByTime(1_200)
+    s.says({ type: 'pong' })
+    vi.advanceTimersByTime(3 * PERIOD)
+    expect(dials).toHaveLength(1)
+  })
+})
+
+describe('#5041: a feature that waited in vain asks at once', () => {
+  it('checkDownward pings at once and holds that ping to the deadline', () => {
+    const { ws, s } = connectedStore()
+    vi.advanceTimersByTime(5_000)
+    ws.checkDownward()
+    expect(pings(s)).toBe(1)
+    vi.advanceTimersByTime(WS_DOWNWARD_DEADLINE_MS)
+    // Decided 35 s in, not at the 60 s the period's own ping would have taken.
+    expect(s.closedByPage).toBe(true)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('a question already out is not asked twice: the oldest decides', () => {
+    const { ws, s } = connectedStore()
+    vi.advanceTimersByTime(PERIOD)
+    expect(pings(s)).toBe(1)
+    vi.advanceTimersByTime(10_000)
+    ws.checkDownward()
+    expect(pings(s)).toBe(1)
+    vi.advanceTimersByTime(PERIOD - 10_000)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('does nothing on a socket that is not connected', () => {
+    const ws = useWsStore()
+    ws.connect()
+    const s = last()
+    ws.checkDownward()
+    expect(s.sent).toEqual([])
+    vi.advanceTimersByTime(2 * WS_DOWNWARD_DEADLINE_MS)
+    expect(dials).toHaveLength(1)
+  })
+})
+
+describe('#5041: the kill switch', () => {
+  it('roomler-ws-downward-liveness=0 keeps today\'s socket: pings, and no deadline', () => {
+    local.setItem('roomler-ws-downward-liveness', '0')
+    const { ws, s } = connectedStore()
+    ws.checkDownward()
+    vi.advanceTimersByTime(20 * PERIOD)
+    expect(pings(s)).toBeGreaterThanOrEqual(20)
+    expect(dials).toHaveLength(1)
+    expect(s.closedByPage).toBe(false)
+  })
+
+  it('anything else, or no value, leaves the rule on', () => {
+    local.setItem('roomler-ws-downward-liveness', 'off')
+    const { s } = connectedStore()
+    vi.advanceTimersByTime(2 * PERIOD)
+    expect(s.closedByPage).toBe(true)
+  })
+})
