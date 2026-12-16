@@ -407,7 +407,7 @@ and a frame count, so no two frames share their content.
 |---|---|---|
 | `?hz=N` | every frame the browser draws | repaint at most N times a second |
 | `?area=F` | 1 | animate this fraction of the screen's height, 0.1 to 1 |
-| `?minutes=M` | 60 | stop after M minutes, so a forgotten window does not keep a host busy |
+| `?minutes=M` | 60 | stop after M minutes, so a forgotten window does not keep a host busy. A run longer than an hour passes it (at most 1440), or its screen goes still after the first hour |
 
 The title shows the paint rate reached, every 2 s. On the viewer box, headless, it painted about 219 Hz
 uncapped and 29.7 Hz under `?hz=30`.
@@ -506,11 +506,11 @@ that, to run on the lab hosts once the release lab has them free:
 |---|---|---|
 | Hosts | the lab's Windows and Linux guests | lab hosts, no person's screen |
 | The viewer | on the device itself where it can be (a self-session), else a viewer box that is not the operator's | no viewer loads a daily driver |
-| The motion | the motion page full screen in the device's session: on Windows by a scheduled task in the user's session, on Linux inside the session; `?hz=30&area=0.5` on a host with no GPU | the capture must see motion; a software encoder must keep up |
+| The motion | the motion page full screen in the device's session: on Windows by a scheduled task in the user's session, on Linux inside the session; `?hz=30&area=0.5` on a host with no GPU; always `&minutes=1440`, since the page stops itself after 60 minutes (on 2026-12-16 both lab hosts went still an hour into the run) | the capture must see motion; a software encoder must keep up |
 | Sessions | 50 minutes; on a host whose `lock_on_end` is `auto` (the lab's Windows guest), overlapped by 60 s with no gap (`--overlap-s 60 --gap-min 0`, its conditions in §4.2), elsewhere a 10-minute gap | about 20 hours a day per host when the whole session moves; an unattended Windows guest locks at every session's end otherwise |
 | Rate | `--fps 60` | no session above 60 fps where a lane's read needs the host's first higher-rate session |
 | Yielding | `DIR/STOP`, or the lease | the release lab and the sittings come first |
-| The count | `rc-pair --hours` with `--rig`, read by the server's own path | the daemon's moving windows, not the rig's clock |
+| The count | `rc-pair --hours` with `--rig`, read by the server's own path, beside each session's `fps_samples` in `sessions.ndjson` (one every 10 s) | the daemon's moving windows, not the rig's clock; the viewer's samples show the screen really moved, since a VP9 4:4:4 session can read a still screen as moving (`rc-pair`'s note) |
 
 ## 5. The remote-config opt-in (D17)
 
