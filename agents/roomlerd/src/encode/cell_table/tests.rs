@@ -1347,7 +1347,7 @@ fn an_unsaid_vp9_ask_binds_what_the_off_dispatcher_opens() {
     use roomler_ai_remote_control::models::VideoCodec;
     let file = load();
     let path = SessionPath::Dc(DC_VP9_444);
-    let default = unsaid_chroma(path);
+    let default = unsaid_chroma(path, Family::Libvpx);
     let mut wrong: Vec<String> = Vec::new();
     let mut hardware = 0usize;
     for f in &file.fixtures {
@@ -1392,6 +1392,82 @@ fn an_unsaid_vp9_ask_binds_what_the_off_dispatcher_opens() {
     assert!(
         wrong.is_empty(),
         "{} unsaid VP9 asks bind other than OFF opens:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The hub's pin of R10b's finding (FR-167 D33): with `cell_table` on, R10a
+/// bound a VP9 session that states no chroma to libvpx 4:4:4 alone, so an
+/// Intel (QSV) or VA-API host lost its hardware VP9. On every recorded host
+/// whose answer proves FFmpeg's VP9 at 4:2:0, an unsaid VP9 ask binds that
+/// row FIRST, `vp9_qsv` before `vp9_vaapi` as `FfmpegEncoder::new_vp9` walks
+/// them (the OFF dispatcher's open, at `wants_444 = false`), and libvpx after
+/// it, the arm OFF falls to when that open fails.
+#[test]
+fn an_unsaid_vp9_ask_on_a_qsv_or_vaapi_host_binds_its_ffmpeg_420_row_first() {
+    use roomler_ai_remote_control::models::{VideoBackend, VideoCodec};
+    let file = load();
+    let path = SessionPath::Dc(DC_VP9_444);
+    let mut wrong: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        if !caps.transports.iter().any(|t| t == DC_VP9_444) {
+            continue;
+        }
+        let Some(hardware) = [VideoBackend::Qsv, VideoBackend::Vaapi]
+            .iter()
+            .find_map(|backend| {
+                CELLS.iter().find(|r| {
+                    r.codec == VideoCodec::Vp9
+                        && r.family == Family::Ffmpeg
+                        && r.backend == *backend
+                        && r.chroma == ChromaFormat::Yuv420
+                        && r.has_path(MediaPath::Dc)
+                        && proven_here(r, &caps)
+                })
+            })
+        else {
+            continue;
+        };
+        seen.insert(hardware.backend.wire());
+        for preference in [
+            crate::encode::EncoderPreference::Auto,
+            crate::encode::EncoderPreference::Hardware,
+        ] {
+            let at = format!("{} under {preference:?}", f.name);
+            let Ok(b) = pick(path, &[], preference, None, &caps) else {
+                wrong.push(format!("{at}: an unsaid VP9 ask binds nothing"));
+                continue;
+            };
+            let rows: Vec<&str> = b.rows.iter().map(|r| r.id.wire()).collect();
+            if b.rows.first().map(|r| r.id) != Some(hardware.id) {
+                wrong.push(format!(
+                    "{at}: binds {rows:?}, its first row is not {}",
+                    hardware.id.wire()
+                ));
+            }
+            if !b.rows.iter().skip(1).any(|r| r.family == Family::Libvpx) {
+                wrong.push(format!(
+                    "{at}: binds {rows:?}, with no libvpx row after the hardware one"
+                ));
+            }
+            if b.chroma.is_some() {
+                wrong.push(format!(
+                    "{at}: an unsaid ask's binding claims a chroma ({:?})",
+                    b.chroma
+                ));
+            }
+        }
+    }
+    assert!(
+        seen.contains(VideoBackend::Qsv.wire()) && seen.contains(VideoBackend::Vaapi.wire()),
+        "the recorded hosts must hold both a QSV and a VA-API VP9 4:2:0 row; read {seen:?}"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} unsaid VP9 asks lose the host's FFmpeg VP9:\n{}",
         wrong.len(),
         wrong.join("\n")
     );

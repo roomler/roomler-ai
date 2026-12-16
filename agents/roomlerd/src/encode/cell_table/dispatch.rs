@@ -73,26 +73,32 @@ pub fn dispatch(
     binding: &Binding,
     pre_open: impl FnOnce(&'static CellSpec) -> Attempt,
 ) -> Option<Dispatched> {
-    // RED stub (R10b's first commit): the OFF dispatcher's rule, by transport.
     let first = *binding.rows.first()?;
-    if binding.codec == roomler_ai_remote_control::models::VideoCodec::Vp9 {
-        let attempt = pre_open(first);
-        let arm = if matches!(attempt, Attempt::Opened { .. }) {
-            DcArm::Ffmpeg
-        } else {
-            DcArm::Libvpx
-        };
+    let arm = DcArm::of(first.family)?;
+    if !mixes_families(binding) {
         return Some(Dispatched {
             arm,
-            pre_open: Some(Tried {
-                cell: first.id.wire(),
-                attempt,
-            }),
+            pre_open: None,
         });
     }
+    let attempt = pre_open(first);
+    let arm = if matches!(attempt, Attempt::Opened { .. }) {
+        arm
+    } else {
+        // The next family's run: what OFF's libvpx arm was after a failed
+        // `vp9_qsv` open.
+        binding
+            .rows
+            .iter()
+            .find(|r| r.family != first.family)
+            .and_then(|r| DcArm::of(r.family))?
+    };
     Some(Dispatched {
-        arm: DcArm::Ffmpeg,
-        pre_open: None,
+        arm,
+        pre_open: Some(Tried {
+            cell: first.id.wire(),
+            attempt,
+        }),
     })
 }
 
