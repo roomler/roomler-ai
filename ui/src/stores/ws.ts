@@ -96,19 +96,50 @@ export const WS_DOWNWARD_ASKED_DEADLINE_MS = WS_PING_EVERY_MS
  * frame the server writes one analytics row (`open_session`, when stats are on),
  * and the frame is the first on the writer's queue, under the server's 30 s
  * send deadline (`crates/api/src/ws/handler.rs`). The row takes milliseconds,
- * and a primary election seconds. Only a database with no primary for 30 s
- * holds it to the driver's server selection, 30 s, and then the frame and this
- * deadline land together: the page may dial again as the frame would have come,
- * in an outage where no write of its own succeeds.
+ * and a primary election seconds. A database with no primary holds the row to
+ * the driver's server selection, 30 s (the connection string sets none), so
+ * the frame then comes just after this wait, every time. Reads a secondary
+ * serves may still work in that spell. A write the database takes and never
+ * answers holds the frame for as long as that lasts. So the wait grows: each
+ * socket in a row that missed its frame makes the next wait twice as long, up
+ * to {@link WS_CONNECTED_DEADLINE_MAX_MS} ({@link connectedDeadlineMs}), and
+ * any `connected` frame starts the count again. #5053 takes the row off this
+ * path.
  *
  * One period, as for a ping someone waits on: a person waits on this frame
  * (the page shows itself connecting, and a remote-control request waits for
  * it), and no ask can come due sooner, so `checkDownward` has nothing to
  * tighten before it. It is the same redial rate as an asked ping's, so the
- * pages of a pod that opens sockets and answers none dial once a period each,
- * never faster.
+ * pages of a pod that opens sockets and answers none dial once a period each
+ * at first, and less often for every frame they miss, never faster.
  */
 export const WS_CONNECTED_DEADLINE_MS = WS_PING_EVERY_MS
+
+/**
+ * #5049 — the longest an open socket waits for its `connected` frame: four
+ * periods, the wait once two sockets in a row have missed theirs.
+ *
+ * Above every bound the server has on the frame, with room to spare. Server
+ * selection is 30 s, and a write the driver retries makes two selections, so
+ * about 60 s and the row's own time. The second wait (60 s) already leaves a
+ * frame held by one selection 30 s in hand. The cap is twice the retried
+ * write's bound, so no server bound lands on it.
+ *
+ * Kept this low because a page whose frame will never come on this socket (a
+ * write that is never answered) is ended only at the cap: back from the fault,
+ * a page dials again within the cap and the jitter.
+ */
+export const WS_CONNECTED_DEADLINE_MAX_MS = 4 * WS_CONNECTED_DEADLINE_MS
+
+/**
+ * #5049 — how long a socket waits for its `connected` frame after `misses`
+ * sockets in a row ended without one: {@link WS_CONNECTED_DEADLINE_MS}, then
+ * twice the last, up to {@link WS_CONNECTED_DEADLINE_MAX_MS}. 30 s, 60 s,
+ * 120 s, 120 s, …
+ */
+export function connectedDeadlineMs(misses: number): number {
+  return Math.min(WS_CONNECTED_DEADLINE_MS * 2 ** Math.max(0, misses), WS_CONNECTED_DEADLINE_MAX_MS)
+}
 
 /**
  * #5041 — the redial after a dead downward leg waits a random 0 to this long.
@@ -170,6 +201,10 @@ export const useWsStore = defineStore('ws', () => {
   // view before the frame), cleared by the frame, by the page leaving view, and
   // with the socket.
   let connectedDeadline: ReturnType<typeof setTimeout> | null = null
+  // #5049 — the sockets in a row the page ended for no `connected` frame: the
+  // next one waits `connectedDeadlineMs(connectedMisses)`. Any `connected`
+  // frame sets it back to 0.
+  let connectedMisses = 0
   // #5041 — the kill switch, as read at this socket's dial.
   let downwardOn = true
   // #5041 — the page's visibility listener, while a socket is live.
@@ -389,8 +424,10 @@ export const useWsStore = defineStore('ws', () => {
    * connected from here. Once per socket, so the ping runs once.
    */
   function markConnected() {
-    // #5049 — the frame the open was waiting for.
+    // #5049 — the frame the open was waiting for: the next socket waits one
+    // period again.
     stopAwaitingConnected()
+    connectedMisses = 0
     if (status.value === 'connected') return
     status.value = 'connected'
     // Anything that arrived while the socket was down is lost — let the
@@ -489,17 +526,20 @@ export const useWsStore = defineStore('ws', () => {
 
   /**
    * #5049 — `sock` has opened: hold it to its `connected` frame for
-   * {@link WS_CONNECTED_DEADLINE_MS}. Only the socket the store holds, only
-   * while the page is in view (a hidden page's timers are throttled, as for a
-   * ping), only under the switch, and once: a wait already out decides.
+   * {@link WS_CONNECTED_DEADLINE_MS}, or longer after sockets in a row that
+   * missed theirs ({@link connectedDeadlineMs}). Only the socket the store
+   * holds, only while the page is in view (a hidden page's timers are
+   * throttled, as for a ping), only under the switch, and once: a wait already
+   * out decides.
    */
   function awaitConnected(sock: WebSocket) {
     if (!downwardOn || !pageInView() || connectedDeadline !== null) return
     if (socket !== sock || sock.readyState !== WebSocket.OPEN || status.value === 'connected') return
+    const waitMs = connectedDeadlineMs(connectedMisses)
     connectedDeadline = setTimeout(() => {
       connectedDeadline = null
-      connectedLate(sock)
-    }, WS_CONNECTED_DEADLINE_MS)
+      connectedLate(sock, waitMs)
+    }, waitMs)
   }
 
   /** #5049 — the `connected` frame came, the page left view, or the socket
@@ -512,19 +552,23 @@ export const useWsStore = defineStore('ws', () => {
   }
 
   /**
-   * #5049 — `sock` opened and brought no `connected` frame within
-   * {@link WS_CONNECTED_DEADLINE_MS}: the server took the dial, and nothing of
-   * what it writes reaches the page (a pod that stalls behind its open, a leg
-   * that delivers nothing down from the start). The page is not connected on
-   * it, so nothing on the page waits on it but the page's own connection. End
-   * it and dial again as {@link downwardDead} does, after the same jitter. The
+   * #5049 — `sock` opened and brought no `connected` frame within its wait,
+   * `waitMs`: the server took the dial, and nothing of what it writes reaches
+   * the page (a pod that stalls behind its open, a leg that delivers nothing
+   * down from the start, a database that holds the server's row ahead of the
+   * frame). The page is not connected on it, so nothing on the page waits on it
+   * but the page's own connection. End it and dial again as
+   * {@link downwardDead} does, after the same jitter, and give the next socket
+   * twice the wait, up to {@link WS_CONNECTED_DEADLINE_MAX_MS}: a frame the
+   * server holds for as long as this wait then still reaches the page. The
    * socket that connects next is a re-connect for the shell only if the page
    * had been connected before. Never for a page out of view.
    */
-  function connectedLate(sock: WebSocket) {
+  function connectedLate(sock: WebSocket, waitMs: number) {
     if (socket !== sock || parked.value || !pageInView()) return
+    connectedMisses += 1
     console.warn(
-      `[WS] no \`connected\` frame from the server within ${WS_CONNECTED_DEADLINE_MS / 1000} s of the socket's open: this socket delivers nothing to the page (#5049). Ending it and dialing again`,
+      `[WS] no \`connected\` frame from the server within ${waitMs / 1000} s of the socket's open: this socket delivers nothing to the page (#5049). Ending it and dialing again; the next socket waits ${connectedDeadlineMs(connectedMisses) / 1000} s`,
     )
     redialDead(sock)
   }
@@ -536,9 +580,11 @@ export const useWsStore = defineStore('ws', () => {
    * that is due by then decides, and nothing more is sent; a periodic ping's
    * question due later is tightened to it. Nothing on a socket that is not
    * connected, on a page out of view, or under the kill switch. #5049: before
-   * its `connected` frame a socket is already waiting on the server, from its
-   * open and for no longer than this question would ({@link awaitConnected}),
-   * so the ask adds nothing.
+   * its `connected` frame a socket is already waiting on the server from its
+   * open ({@link awaitConnected}). That wait is one period, as long as this
+   * question, so the ask adds nothing. After sockets in a row that missed their
+   * frame it is longer, and a new socket would meet the same held server, so
+   * the ask still adds nothing.
    */
   function checkDownward() {
     if (!downwardOn || status.value !== 'connected') return
@@ -553,7 +599,7 @@ export const useWsStore = defineStore('ws', () => {
    * view it asks at once: a phone that comes back from the background with a
    * dead socket dials again within one deadline, not when its TCP gives up.
    * #5049: a socket still waiting for its `connected` frame drops that wait
-   * too, and back in view waits a full period from then.
+   * too, and back in view waits its whole wait again from then.
    */
   function onVisibility() {
     if (!pageInView()) {
