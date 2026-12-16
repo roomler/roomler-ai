@@ -101,6 +101,14 @@ fn bench_mode() -> bool {
     })
 }
 
+/// #5009 review m1 — [`bench_mode`]'s first read, made off the encode stage's
+/// pass: that read takes the environment and may write a line, which FR-167
+/// D28 keeps off the pass. `peer::vp9_stage::run` calls it before the stage's
+/// thread starts; after it, [`produce`] on the pass reads a set `OnceLock`.
+pub fn warm() {
+    let _ = bench_mode();
+}
+
 /// The lock frames painted in this process, whose count is the marker's
 /// number: one sequence for every session's lock frames.
 static LOCK_FRAMES: AtomicU64 = AtomicU64::new(0);

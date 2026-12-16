@@ -228,11 +228,31 @@ impl Plan {
     /// The session ends up on the RTP track. A session that negotiated it reads
     /// so already; one that negotiated a data channel its pump is not in this
     /// build fell here, and a page decoding that channel would stay black.
+    ///
+    /// FR-135 R8 part 2 (#5004, #5008 review P2-9) — the encode stage runs
+    /// only the data-channel pumps, so a session its keys put on
+    /// `encode_stage` does not keep it in `new` here: `encode_stage:rtp_track`
+    /// goes into `refused`, as a refused data-channel session's reason does.
     fn on_rtp_track(&mut self, chosen_codec: &str, at_ms: u64) {
         if self.transport != "webrtc" {
             let from = std::mem::replace(&mut self.transport, "webrtc".to_string());
             self.step(&from, "webrtc", "no pump for it on this device", at_ms);
             self.codec = chosen_codec.to_string();
+        }
+        let stage = crate::media_paths::MediaPath::EncodeStage.wire();
+        if self.new.contains(&stage) {
+            self.refuse_path(stage, RTP_TRACK);
+        }
+    }
+
+    /// The session's keys put the path `wire` on its new code and the session
+    /// does not run it: `wire` leaves `new` and `refused` gains `wire:why`,
+    /// once.
+    fn refuse_path(&mut self, wire: &'static str, why: &str) {
+        self.new.retain(|n| *n != wire);
+        let entry = format!("{wire}:{why}");
+        if !self.refused.contains(&entry) {
+            self.refused.push(entry);
         }
     }
 
@@ -705,18 +725,68 @@ pub(crate) fn note_candidate_failed(name: &str, error: &dyn std::fmt::Display) {
 /// code, and the session could not stand on it at its start: the path leaves
 /// `new` and `refused` gains `path:why`, so the viewer's half and a field read
 /// see the arm the session runs. Called from the point that decides it
-/// (`peer::encode_stage::refused`), beside its line.
-#[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
+/// (`peer::encode_stage::refused`; VP9-444's `peer::vp9_stage::refused`,
+/// #5004), beside its line. An RTP session says it in [`on_rtp_track`].
+#[cfg_attr(
+    not(any(feature = "ffmpeg-encoder", feature = "vp9-444")),
+    allow(dead_code)
+)]
 pub(crate) fn path_refused(session_id: ObjectId, path: crate::media_paths::MediaPath, why: &str) {
-    with(session_id, |p, _| {
-        let wire = path.wire();
-        p.new.retain(|n| *n != wire);
-        let entry = format!("{wire}:{why}");
-        if !p.refused.contains(&entry) {
-            p.refused.push(entry);
+    with(session_id, |p, _| p.refuse_path(path.wire(), why));
+    // #5009 review m3 — and the followers that joined this session's pipeline
+    // before its switch refused it (FFmpeg's switch comes well after the
+    // pipeline's registration).
+    if path == crate::media_paths::MediaPath::EncodeStage {
+        for follower in crate::media_share::followers_of(session_id) {
+            follow_leader(follower, session_id);
+        }
+    }
+}
+
+/// #5009 review m3 — a follower's plan names what its leader runs. A session
+/// that joins a shared pipeline reaches no switch of its own, so its keys can
+/// leave `encode_stage` in its `new` while its leader runs the old loop. At
+/// the join (`media_share::try_join`), and again when the leader is refused
+/// after it (`path_refused`), such a follower takes the leader's verdict:
+/// `encode_stage` out of `new`, and `encode_stage:<the leader's why>` into
+/// `refused`, or `encode_stage:leader_off` for a leader whose plan never named
+/// it. A leader that names it runs the stage, or has not reached its switch
+/// yet, and the follower is left as it is; so is a follower whose own keys
+/// leave it out.
+pub(crate) fn follow_leader(follower: ObjectId, leader: ObjectId) {
+    let wire = crate::media_paths::MediaPath::EncodeStage.wire();
+    let Some(why) = leader_off_stage(leader, wire) else {
+        return;
+    };
+    with(follower, |p, _| {
+        if p.new.contains(&wire) {
+            p.refuse_path(wire, &why);
         }
     });
 }
+
+/// The leader's word for not running `wire`: its own reason when it was
+/// refused, [`LEADER_OFF`] when its plan never named it. `None` while it
+/// names it, or with no plan of its own.
+fn leader_off_stage(leader: ObjectId, wire: &str) -> Option<String> {
+    let plan = registry().get(&leader).map(|p| p.clone())?;
+    let plan = plan.plan.lock().unwrap_or_else(|e| e.into_inner());
+    let prefix = format!("{wire}:");
+    if let Some(why) = plan.refused.iter().find_map(|r| r.strip_prefix(&prefix)) {
+        return Some(why.to_string());
+    }
+    (!plan.new.contains(&wire)).then(|| LEADER_OFF.to_string())
+}
+
+/// #5009 review m3 — `refused`'s reason for a follower whose leader's plan
+/// never named `encode_stage` (its keys did not, as a config change between
+/// the two sessions' starts can leave them).
+const LEADER_OFF: &str = "leader_off";
+
+/// FR-135 R8 part 2 (#5004, #5008 review P2-9) — `refused`'s reason for an
+/// RTP session that its keys put on `encode_stage`: the stage runs only the
+/// data-channel pumps.
+const RTP_TRACK: &str = "rtp_track";
 
 #[cfg(test)]
 mod tests {
@@ -1418,12 +1488,17 @@ mod tests {
         assert_eq!(registry().get(&id).unwrap().snapshot().0, epoch);
         end.cancel();
 
-        // The switch: the one call, with both knobs, and the loop after it.
+        // The switch: the one call, with both knobs, and the loop after it. It
+        // is read in FFmpeg's pump: R8 part 2 (#5004) gives the VP9-444 pump,
+        // above it in peer.rs, a switch of the same words.
         let peer = include_str!("peer.rs").replace("\r\n", "\n");
-        let at = peer
+        let pump = &peer[peer
+            .find("\nasync fn media_pump_ffmpeg_dc(")
+            .expect("the FFmpeg pump")..];
+        let at = pump
             .find("if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {")
             .expect("the switch");
-        let switch = &peer[at..];
+        let switch = &pump[at..];
         let call = switch
             .find("if !encode_stage::refused(session_id, codec_label, stands)")
             .expect("the one call");
@@ -1448,9 +1523,55 @@ mod tests {
             assert!(refused.contains(step), "{step}");
         }
     }
+
+    /// FR-135 R8 part 2 (#5004, #5008 review P2-9) — the encode stage runs
+    /// only the data-channel pumps. An RTP session its keys put on
+    /// `encode_stage` reads no `encode_stage` in `new` once it is on the
+    /// track, and `encode_stage:rtp_track` in `refused`, once; a session its
+    /// keys left off it gains no such entry. Before it, the plan of every RTP
+    /// session under the canary named a stage it never ran.
+    #[tokio::test]
+    async fn an_rtp_session_does_not_name_encode_stage_in_new() {
+        use crate::media_paths::{parse, resolve};
+        let read = |id| {
+            let (epoch, payload) = registry().get(&id).expect("a plan").snapshot();
+            let v: serde_json::Value = serde_json::from_str(&payload.expect("a payload")).unwrap();
+            (epoch, v)
+        };
+        let new_has = |v: &serde_json::Value, path: &str| {
+            v["new"]
+                .as_array()
+                .is_some_and(|a| a.contains(&serde_json::json!(path)))
+        };
+        let on = resolve(
+            &parse(None),
+            &parse(Some("capture_wait,capture_stage,dc_sink,encode_stage")),
+        );
+        for (paths, canary) in [(on, true), (resolve(&parse(None), &parse(None)), false)] {
+            let id = ObjectId::new();
+            let end = CancellationToken::new();
+            let dc = Arc::new(tokio::sync::Mutex::new(None));
+            start(id, Some("webrtc"), "h264", dc, end.clone(), &paths);
+            assert_eq!(new_has(&read(id).1, "encode_stage"), canary);
+
+            on_rtp_track(id, "h264");
+            let (epoch, v) = read(id);
+            assert!(!new_has(&v, "encode_stage"), "canary={canary}: {v}");
+            if canary {
+                assert_eq!(v["refused"], serde_json::json!(["encode_stage:rtp_track"]));
+                assert!(new_has(&v, "dc_sink"), "only encode_stage leaves");
+            } else {
+                assert!(v.get("refused").is_none(), "{v}");
+            }
+            // Said again, nothing changes.
+            on_rtp_track(id, "h264");
+            assert_eq!(read(id).0, epoch);
+            end.cancel();
+        }
+    }
 }
 
 /// FR-167 R8 part 1 (#5008, M6) — a session's plan for the encode stage's
 /// shell tests.
-#[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+#[cfg(test)]
 pub(crate) mod m6_probe;

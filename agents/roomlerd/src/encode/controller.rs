@@ -53,6 +53,28 @@ fn gap_passed(last: Option<Instant>, gap: Duration, now: Instant) -> bool {
     last.is_none_or(|t| now.saturating_duration_since(t) >= gap)
 }
 
+/// #5004 — [`RateLaw::Vp9`]'s plan: `fresh` (produced with no previous plan)
+/// with its byte budget unbounded, so the stage's byte gate never trips
+/// (`direct_gate_trips` and the constrained `inflight >= budget` both read
+/// `usize::MAX` as no bound), and its epoch decided after that, by
+/// `plan::with_epoch`'s rule: kept when no field moved, else one on. Deciding
+/// it before would see M3a's bounded triple against the previous plan's
+/// unbounded one, and move the epoch at every produce.
+fn unbounded_plan(fresh: Plan, prev: Option<&Plan>) -> Plan {
+    let fields = Plan {
+        queue_budget_bytes: usize::MAX,
+        queue_hard_budget_bytes: usize::MAX,
+        epoch: 0,
+        ..fresh
+    };
+    let epoch = match prev {
+        Some(p) if Plan { epoch: 0, ..*p } == fields => p.epoch,
+        Some(p) => p.epoch + 1,
+        None => 1,
+    };
+    Plan { epoch, ..fields }
+}
+
 /// The live encoder as [`RateMove`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Live {
@@ -282,6 +304,17 @@ pub(crate) struct GraceEnded {
 }
 
 impl OpenerGrace {
+    /// #5004 — a grace already over: the VP9-444 loop never had one (its pump
+    /// cut on every gate skip from the first frame; FR-35 P3 is the FFmpeg
+    /// pump's), so its controller starts with this.
+    #[cfg_attr(not(any(test, feature = "vp9-444")), allow(dead_code))]
+    pub(crate) fn spent() -> Self {
+        OpenerGrace {
+            done: true,
+            ..OpenerGrace::default()
+        }
+    }
+
     pub(crate) fn done(&self) -> bool {
         self.done
     }
@@ -365,6 +398,41 @@ pub(crate) struct SessionFacts {
     /// FR-119's grant (`want`), else `target_fps`.
     pub want_fps: u32,
     pub native: (u32, u32),
+    /// #5004 — the codec's rate law (design §6: "`produce` takes the codec").
+    pub law: RateLaw,
+}
+
+/// FR-135 R8 part 2 (#5004, Q-A) — the codec's rate law, in the three places
+/// the controller's law is the codec's: the ceiling chain, the pace the plan
+/// carries, and the plan's queue triple. Everything else (the AIMD, `RateMove`,
+/// the open's answer, the drain, the skip) is one law for both loops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RateLaw {
+    /// The FFmpeg data-channel loop's, as before part 2: `policy::rate_plan` →
+    /// the learner → the area floor → the shared split; the HW pace
+    /// (`paced_fps`); M3a's triple.
+    Ffmpeg,
+    /// The VP9-444 loop's, as `media_pump_vp9_444_dc` computes it before each
+    /// tick ("VP9-444 set_bitrate (AIMD)"): the base by the area and the rate
+    /// it runs at, ×1.5 at 4:4:4 (rc.185), the quality pick's curve, the relay
+    /// cap; the area floor and the shared split as FFmpeg's; no learner and no
+    /// deep-rung bias. The pace is FR-112 P2's software pace
+    /// (`paced_software_fps`), and the triple is unbounded: the old pump gates
+    /// on the send channel's capacity and its followers only (`byte_gate`
+    /// false), never on bytes in flight.
+    /// Built only by the VP9-444 session (`peer::vp9_stage`, `vp9-444`).
+    #[cfg_attr(not(any(test, feature = "vp9-444")), allow(dead_code))]
+    Vp9 {
+        /// rc.33 — the quality pick, floor-merged across the shared
+        /// pipeline's viewers (`Pipeline::min_quality`), kept current by the
+        /// shell.
+        quality: u8,
+        /// FR-112 P2 — `sw_fps_60_enabled`: the base follows the paced rate by
+        /// √(fps/30); off, 0.4.141's linear base at the target.
+        sw_tier: bool,
+        /// The encoder's chroma is 4:4:4 (profile 1).
+        chroma444: bool,
+    },
 }
 
 /// FR-148's sampler as the controller drives it (the shell wraps the
@@ -567,6 +635,14 @@ impl SessionController {
         fps: u32,
         learned: bool,
     ) -> (u32, u32, policy::RatePlan) {
+        if let RateLaw::Vp9 {
+            quality,
+            sw_tier,
+            chroma444,
+        } = s.law
+        {
+            return self.vp9_ceiling_at(s, dims, fps, quality, sw_tier, chroma444);
+        }
         let rate = policy::rate_plan(
             dims.0,
             dims.1,
@@ -596,6 +672,74 @@ impl SessionController {
             s.shared_split,
         );
         (ceiling, floor, rate)
+    }
+
+    /// #5004 — [`RateLaw::Vp9`]'s ceiling chain at `dims` and `fps` (the
+    /// session's target; FR-119 never moves VP9's), the old VP9-444 pump's
+    /// block before its tick, verbatim in its arithmetic:
+    /// - the base: with FR-112 P2's tier, `bitrate_base_for_fps` at the rate
+    ///   the encoder runs at (the software pace, else `fps`); without it,
+    ///   0.4.141's `initial_bitrate_for_fps` at `fps`;
+    /// - ×1.5 at 4:4:4 (rc.185: its full chroma planes need the headroom);
+    /// - the quality pick's curve (`quality::target_bitrate`), under the relay
+    ///   cap on a constrained path (`relay_max_bps`, else none);
+    /// - the area floor and the shared split, as FFmpeg's.
+    ///
+    /// No learner (the pump's governor has none) and no deep-rung bias.
+    fn vp9_ceiling_at(
+        &self,
+        s: &SessionFacts,
+        dims: (u32, u32),
+        fps: u32,
+        quality: u8,
+        sw_tier: bool,
+        chroma444: bool,
+    ) -> (u32, u32, policy::RatePlan) {
+        let (w, h) = dims;
+        let base = if sw_tier {
+            let runs_at = self.governor.paced_software_fps().unwrap_or(fps);
+            super::bitrate_base_for_fps(w, h, runs_at)
+        } else {
+            super::initial_bitrate_for_fps(w, h, fps)
+        };
+        let base = if chroma444 {
+            base.saturating_mul(3) / 2
+        } else {
+            base
+        };
+        let cap = if self.constrained {
+            self.knobs.relay_max_bps
+        } else {
+            u32::MAX
+        };
+        let ceiling = crate::peer::quality::target_bitrate(quality, base).min(cap);
+        let floor = super::area_min_bitrate_bps(w, h, self.constrained);
+        let ceiling = super::shared_split_ceiling_bps(
+            ceiling,
+            s.viewers,
+            floor,
+            self.constrained,
+            s.shared_split,
+        );
+        (
+            ceiling,
+            floor,
+            policy::RatePlan {
+                ceiling_bps: ceiling,
+                cq_bias: 0,
+            },
+        )
+    }
+
+    /// #5004 — the pace the plan carries: the HW pace (FR-1 P5) on FFmpeg's
+    /// law, FR-112 P2's software pace on VP9's. The shell steps the software
+    /// pace itself, once per 30 access units as the old pump did
+    /// (`RateGovernor::pace_software`).
+    fn law_paced_fps(&self, s: &SessionFacts) -> Option<u32> {
+        match s.law {
+            RateLaw::Ffmpeg => self.governor.paced_fps(),
+            RateLaw::Vp9 { .. } => self.governor.paced_software_fps(),
+        }
     }
 
     /// `GateSkip`: the stuck rule → FR-148 → the decrease at the pass's
@@ -798,7 +942,7 @@ impl SessionController {
         let inputs = PlanInputs {
             constrained: self.constrained,
             target_fps: s.target_fps,
-            paced_fps: self.governor.paced_fps(),
+            paced_fps: self.law_paced_fps(s),
             pipe_bps: self.governor.pipe_bps(now, self.constrained),
             ceiling_reference_bps: self.last_ceiling_bps,
             hrd_pct,
@@ -819,7 +963,7 @@ impl SessionController {
             drain_until: draining.then(|| self.governor.drain_until()).flatten(),
             rate_adopt_after: self.rate.adopt_after(self.constrained),
             gate_hold,
-            paced: self.governor.paced_fps().is_some(),
+            paced: self.law_paced_fps(s).is_some(),
             open_fps: s.target_fps,
             swap_fps: s.want_fps,
             replace_bps,
@@ -830,13 +974,20 @@ impl SessionController {
             open_for: self.open_answer.map_or((0, 0), |a| a.1),
             open_bps: self.open_answer.map_or(0, |a| a.2),
         };
-        let plan = super::plan::produce_staged(
-            &inputs,
-            &self.knobs,
-            if open { self.rate.run_bps() } else { 0 },
-            stage,
-            self.plan.as_ref(),
-        );
+        let run_bps = if open { self.rate.run_bps() } else { 0 };
+        let plan = match s.law {
+            RateLaw::Ffmpeg => super::plan::produce_staged(
+                &inputs,
+                &self.knobs,
+                run_bps,
+                stage,
+                self.plan.as_ref(),
+            ),
+            RateLaw::Vp9 { .. } => unbounded_plan(
+                super::plan::produce_staged(&inputs, &self.knobs, run_bps, stage, None),
+                self.plan.as_ref(),
+            ),
+        };
         self.plan = Some(plan);
         plan
     }
@@ -1026,6 +1177,7 @@ mod tests {
             target_fps: 30,
             want_fps: 30,
             native: FHD,
+            law: RateLaw::Ffmpeg,
         }
     }
 
