@@ -120,8 +120,8 @@ other pod) · cluster · stats · relay-region · remote-control · agent
   character, so the `input` event the soft keyboard types through never fires
   and a key's second owner is invisible. `softkbd.html` mounts the real
   `MobileKeyboard.vue` and a window-level capture listener running the real
-  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:16055`,
-  `:16145`), both recording what the host would get and WHO sent it.
+  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:16129`,
+  `:16219`), both recording what the host would get and WHO sent it.
   `softkbd.spec.ts` presses hardware keys (`page.keyboard.press`), types as the
   OS keyboard does (`insertText`: an `input` event and no keydown), composes
   through the IME (CDP `Input.imeSetComposition`), pastes, and asserts one
@@ -1157,7 +1157,7 @@ what it measured (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`,
 - ⚠️ **A run's records are filed under the names it started with** (#4664). A run is one input
   channel, which opens only once its session was created. When it opens, the viewer reads the org
   the records go under (the page's, else the device's), the device and the session
-  (`benchRun`, `ui/src/composables/useRemoteControl.ts:7973`, which `startBench` and N15's `startScroll` call). Every end clears one of them
+  (`benchRun`, `ui/src/composables/useRemoteControl.ts:8023`, which `startBench` and N15's `startScroll` call). Every end clears one of them
   before `teardown()` stops the bench: Disconnect, a failure and a final `rc:terminate` or
   `rc:ended` drop the device, the ladder drops the session id, and a view that unmounts on its
   way off the org's routes no longer has the org in its URL. Read at the flush, a run's last batch
@@ -1223,7 +1223,7 @@ sequenceDiagram
 | Layout (`agents/roomlerd/src/probe_target.rs:79-90`) | 144 × 80 physical px: a 32 px pad of 16 cells × 9 px above the 48 px marker area. The marker area is exactly the region the viewer's bottom-right decoder reads, at native size or a 2× or 4× downscale |
 | Aiming | The viewer aims at a cell's centre, `x = w − 144 + (cell − 1)·9 + 4`, `y = h − 64`, sent as `x / (w − 1)`, `y / (h − 1)`. That is the agent's own mapping (`map_normalised_to_virtual` rounds `x·(w − 1)`), so the move lands on that pixel exactly. On a 2× Mac the pointer moves in whole points, so the move lands one pixel off the centre at most, inside the same cell (`a_centre_a_point_off_still_lands_in_its_cell`) |
 | Numbers | Probe numbers are the cells, 1..16. At ~4 probes a second, a number comes round again only after its last probe has expired (2 s) |
-| Cursor (N5) | Each cell shows its own cursor (`cell_cursor`, `agents/roomlerd/src/probe_target.rs:246`): a 32 px opaque square, a 4 × 4 grid of black and white blocks carrying the cell's marker word (the cell and its CRC-4). A move onto a cell changes the cursor as it changes the marker, so the host's cursor channel sends the new shape. The viewer reads the cell back out of it (`probeCursorCell`, `ui/src/composables/rcBench.ts:154`; `onBenchCursor`, `ui/src/composables/useRemoteControl.ts:7892`) and times **move sent → cursor message**: the cursor's own path, beside the picture's. A Mac sends no cursor messages (its capture draws the pointer into the frames), so a Mac run has no cursor numbers, rather than every move lost |
+| Cursor (N5) | Each cell shows its own cursor (`cell_cursor`, `agents/roomlerd/src/probe_target.rs:246`): a 32 px opaque square, a 4 × 4 grid of black and white blocks carrying the cell's marker word (the cell and its CRC-4). A move onto a cell changes the cursor as it changes the marker, so the host's cursor channel sends the new shape. The viewer reads the cell back out of it (`probeCursorCell`, `ui/src/composables/rcBench.ts:154`; `onBenchCursor`, `ui/src/composables/useRemoteControl.ts:7942`) and times **move sent → cursor message**: the cursor's own path, beside the picture's. A Mac sends no cursor messages (its capture draws the pointer into the frames), so a Mac run has no cursor numbers, rather than every move lost |
 
 #### One contract, three windows (N17)
 
@@ -1354,13 +1354,13 @@ sequenceDiagram
 | The page | `scripts/rc-bench/scroll.html` | A canvas at the display's own pixels; a 1024-line document of 5 × 7 px glyphs drawn from a hash (no font, no rasterizer), ink 16 on paper 235, scrolled `speed` whole pixels a frame (`?speed=`, 1–64, default 4). Its markers are painted by the model's own `paintMarkerLuma`. It starts only when it is the whole screen, and stops if it no longer is (`fillRefusal`, `scroll.html:98`; #5017's review, m1). No network, no dependencies |
 | The model and the score | `ui/src/workers/rc-scroll-page.ts:28-220` | The page's pure functions line for line (`docLuma`, `scrollOffset`, `referenceLuma`, `paintMarkerLuma`), and the score: SSIM of luma over 8 × 8 blocks (`blockLumaSsim`, `:133`; K1 0.01, K2 0.03), its mean and its 5th percentile, the worst text on screen. `rcScrollPage.spec.ts` evaluates the page's own `<script id="scroll-model">` and pins it against this copy |
 | The read | `rc-scroll-page.ts:232`, `:280`, `:295` | `readScrollFrame` decodes both markers and scores the 256 × 256 region at (32, 32) against the frame they name. `scrollPieces` and `composeScrollLuma` lay only those three pieces into a 320 × 336 plane, so a read scores that, not a whole frame |
-| Worker sampler | `ui/src/workers/rc-scroll-sampler.ts:45`, `:94` | Made only when the worker's `init-canvas` says `scroll: true` (`ui/src/workers/rc-dc-worker.ts:597`, `ui/src/workers/rc-webcodecs-worker.ts:153`). One clone at a time, at most every 500 ms, copied out whole after the paint. A YUV frame's Y plane is read against a limited-range reference (16 + v · 219 / 255), RGBA and BGRA are converted (BT.601); a frame that says it is full range is read against a full-range reference (n2). A 10-bit, unknown or format-less frame posts a sample with no read, so it counts as `unread` (n1) |
+| Worker sampler | `ui/src/workers/rc-scroll-sampler.ts:45`, `:94` | Made only when the worker's `init-canvas` says `scroll: true` (`ui/src/workers/rc-dc-worker.ts:615`, `ui/src/workers/rc-webcodecs-worker.ts:153`). One clone at a time, at most every 500 ms, copied out whole after the paint. A YUV frame's Y plane is read against a limited-range reference (16 + v · 219 / 255), RGBA and BGRA are converted (BT.601); a frame that says it is full range is read against a full-range reference (n2). A 10-bit, unknown or format-less frame posts a sample with no read, so it counts as `unread` (n1) |
 | `<video>` reader | `ui/src/composables/rcScrollBench.ts:300`, `:357` | On the plain `<video>` path the same three pieces go through a 320 × 336 canvas on a presented frame (`requestVideoFrameCallback`). A data-channel session's `<video>` never presents, so it reads nothing there |
 | Batches and upload | `rcScrollBench.ts:57`, `:172`, `:241` | 20 samples a batch (about ten seconds), printed as `[rc] bench N15 n=… unread=… ssim mean=… p5=… worst=… speed=… path=… WxH` and filed as one `rc.ssim` line through FR-22's route, under `rc.l4`'s caps: 6 full batches a minute and, apart from them, 6 runs' last batches |
-| Wiring | `ui/src/composables/useRemoteControl.ts:7986`, `:8002` | `startScroll` starts the collector and the `<video>` reader when the input channel opens, as a probe run starts, and `stopBench` flushes the rest; `onBenchSsim` takes a worker's read |
+| Wiring | `ui/src/composables/useRemoteControl.ts:8036`, `:8052` | `startScroll` starts the collector and the `<video>` reader when the input channel opens, as a probe run starts, and `stopBench` flushes the rest; `onBenchSsim` takes a worker's read |
 
 - **Off is nothing.** `sessionScroll` is true only when the knob says `scroll`
-  (`ui/src/composables/useRemoteControl.ts:12329`). Otherwise no worker is told, no sampler is
+  (`ui/src/composables/useRemoteControl.ts:12403`). Otherwise no worker is told, no sampler is
   made, and the paint path is a null check. `rcScrollWorkers.spec.ts` pins that on both workers:
   ten seconds of frames, no clone and no `bench-ssim`. Scroll mode sends no probe and no input
   (`sessionBench` means the probe modes only), and like `target` it is honoured on any build,
@@ -1408,7 +1408,7 @@ sequenceDiagram
 | `agent_id`, `agent_org_id`, `width`, `height`, `target_fps`, `codec`, `chroma`, `carrier`, `render`, `decoder_hw` | the device and what was measured, as on `rc.l4`; each absent when the page did not know it |
 
 The server parses it like any browser line (`browser_ssim_scroll_record_parses`,
-`crates/modules/fleet/src/agent_log.rs:643`). Mining it:
+`crates/modules/fleet/src/agent_log.rs:706`). Mining it:
 
 ```js
 // N15 per device, codec and speed: the typical frame's worst text, and the worst frame.

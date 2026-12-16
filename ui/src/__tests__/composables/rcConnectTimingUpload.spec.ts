@@ -11,6 +11,7 @@ import {
   RC_CONNECT_RECORD_VERSION,
   RC_CONNECT_UPLOAD_MAX_PER_MIN,
   RC_CONNECT_UPLOAD_PATH,
+  RC_RECREATE_REASONS,
   type RcConnectUploadContext,
 } from '@/composables/rcConnectTimingUpload'
 
@@ -80,8 +81,9 @@ describe('FR-22 part 4 — the connect record', () => {
   it('carries the attempt, afterDrop, the outcome, the hidden flag, the ttff and every mark reached', () => {
     const f = buildConnectTimingUpload(painted, ctx(), 0)!.lines[0].fields
     expect(f.v).toBe(RC_CONNECT_RECORD_VERSION)
-    // 3 since FR-135 R13 (`painted_by`, `pick`, `rank`, `decodes`, `ua`, `mobile`).
-    expect(RC_CONNECT_RECORD_VERSION).toBe(3)
+    // 3 since FR-135 R13 (`painted_by`, `pick`, `rank`, `decodes`, `ua`, `mobile`);
+    // 4 since #5043 (`stall`, `recreate`, `dc_bytes`, `dc_kf`).
+    expect(RC_CONNECT_RECORD_VERSION).toBe(4)
     expect(f.outcome).toBe('first_frame')
     expect(f.attempt).toBe(1)
     expect(f.after_drop).toBe(false)
@@ -428,5 +430,89 @@ describe('FR-135 R13 — v3: who painted, what ran, which rank, what this browse
     expect(mobileBrowser(SAFARI_MAC, undefined, undefined, 1)).toBe(false)
     expect(mobileBrowser(CHROME_WIN, false, 'Windows', 0)).toBe(false)
     expect(mobileBrowser(CHROME_WIN, false, 'Windows', 10)).toBe(false)
+  })
+})
+
+// #5043 — v3 could not tell a decode stall from a transport stall after the
+// data channel opened: no stall class, no reason for the re-create, and no
+// count of what reached the decode worker. v4 adds the four, each by shape.
+describe('#5043 — v4: why an attempt ended, and what its data channel carried', () => {
+  /** #5043's attempt 4: the channel opened, nothing painted, re-created at the watchdog's 10th second. */
+  const retried: RcConnectTiming = {
+    attempt: 4,
+    afterDrop: false,
+    hidden: false,
+    marks: {
+      ws_ready: 12,
+      turn_ready: 76,
+      probes_ready: 104,
+      request_sent: 107,
+      session_created: 150,
+      ready: 203,
+      offer_sent: 212,
+      answer: 426,
+      pc_connected: 9569,
+      dc_open: 10445,
+    },
+  }
+
+  it('is version 4', () => {
+    expect(RC_CONNECT_RECORD_VERSION).toBe(4)
+  })
+
+  it('carries the stall class, the re-create reason, and the bytes and whole key frames the data channel delivered', () => {
+    const f = buildConnectTimingUpload(
+      retried,
+      ctx({ outcome: 'retried', stallClass: 'transport', recreate: 'stall', dcBytes: 79_835, dcKf: 0 }),
+      0,
+    )!.lines[0].fields
+    expect([f.v, f.stalled_at, f.stall, f.recreate, f.dc_bytes, f.dc_kf]).toEqual([4, 'first_frame', 'transport', 'stall', 79_835, 0])
+  })
+
+  it('a painted attempt carries what reached the decoder before its first frame, and no stall or reason', () => {
+    const f = buildConnectTimingUpload(painted, ctx({ dcBytes: 412_000, dcKf: 1 }), 0)!.lines[0].fields
+    expect([f.dc_bytes, f.dc_kf, 'stall' in f, 'recreate' in f]).toEqual([412_000, 1, false, false])
+  })
+
+  it('omits each one it does not have: absent, never a guess (an RTP attempt has no data-channel count)', () => {
+    const f = buildConnectTimingUpload(
+      retried,
+      ctx({ outcome: 'retried', stallClass: null, recreate: null, dcBytes: null, dcKf: null }),
+      0,
+    )!.lines[0].fields
+    for (const k of ['stall', 'recreate', 'dc_bytes', 'dc_kf']) expect(k in f).toBe(false)
+  })
+
+  it('takes each by shape: a class or a reason outside its list, or a count that is not a whole number from 0, is dropped', () => {
+    const odd: [Partial<RcConnectUploadContext>, string][] = [
+      [{ stallClass: 'decoder' as never }, 'stall'],
+      [{ recreate: 'the peer went away at 10.0.0.1' as never }, 'recreate'],
+      [{ dcBytes: -1 }, 'dc_bytes'],
+      [{ dcBytes: 1.5 }, 'dc_bytes'],
+      [{ dcBytes: Number.NaN }, 'dc_bytes'],
+      [{ dcKf: Number.POSITIVE_INFINITY }, 'dc_kf'],
+    ]
+    for (const [over, k] of odd) {
+      const f = buildConnectTimingUpload(retried, ctx({ outcome: 'retried', ...over }), 0)!.lines[0].fields
+      expect(k in f, JSON.stringify(over)).toBe(false)
+    }
+    // Every reason the page can give is one of the list's words.
+    for (const recreate of RC_RECREATE_REASONS) {
+      const f = buildConnectTimingUpload(retried, ctx({ outcome: 'retried', recreate }), 0)!.lines[0].fields
+      expect(f.recreate).toBe(recreate)
+    }
+  })
+
+  it('keeps every v3 field as it was, so a reader of v3 reads a v4 record unchanged', () => {
+    const base = { outcome: 'retried' as const, pick: 'dc:vp9:yuv420', rank: 'one' as const }
+    const v4 = buildConnectTimingUpload(
+      retried,
+      ctx({ ...base, stallClass: 'transport', recreate: 'stall', dcBytes: 1, dcKf: 0 }),
+      0,
+    )!.lines[0].fields as unknown as Record<string, unknown>
+    const v3 = buildConnectTimingUpload(retried, ctx(base), 0)!.lines[0].fields as unknown as Record<string, unknown>
+    const { stall, recreate, dc_bytes, dc_kf, ...rest } = v4
+    expect([stall, recreate, dc_bytes, dc_kf]).toEqual(['transport', 'stall', 1, 0])
+    expect(rest).toEqual(v3)
   })
 })
