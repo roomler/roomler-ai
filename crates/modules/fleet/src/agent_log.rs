@@ -585,6 +585,69 @@ mod tests {
         assert!(matches!(line.fields.get("ttff_ms"), Some(bson::Bson::Null)));
     }
 
+    /// #5043 — the v4 record: an attempt whose data channel opened and never
+    /// painted, re-created at the watchdog's 10th second, says how the stall
+    /// was classed (`stall`), why the attempt ended (`recreate`), and what
+    /// reached the decode worker (`dc_bytes`, `dc_kf`), beside every v3 field
+    /// unchanged. The route keeps `fields` as the document it was sent, so a
+    /// v3 reader and a v4 reader each find their fields; this locks that a v4
+    /// record parses and keeps its counts as integers.
+    #[test]
+    fn browser_connect_timing_v4_record_parses() {
+        let raw = r#"{
+            "tenant_id": "69f0000000000000000000a1",
+            "source": "browser",
+            "session_id": "69f0000000000000000000b2",
+            "lines": [{
+                "ts": {"$date": {"$numberLong": "1765648922000"}},
+                "level": "WARN",
+                "target": "rc.connect",
+                "msg": "attempt 4 INCOMPLETE (stalled waiting for first_frame) — ws_ready:+12 turn_ready:+64 probes_ready:+28 request_sent:+3 session_created:+43 ready:+53 offer_sent:+9 answer:+214 pc_connected:+9143 dc_open:+876 first_frame:—",
+                "fields": {
+                    "v": 4,
+                    "outcome": "retried",
+                    "attempt": 4,
+                    "after_drop": false,
+                    "hidden": false,
+                    "stalled_at": "first_frame",
+                    "ttff_ms": null,
+                    "agent_id": "69f0000000000000000000c3",
+                    "pick": "dc:vp9:yuv420",
+                    "rank": "one",
+                    "decodes": "YYNNYYYNNNNY",
+                    "ua": "chromium",
+                    "mobile": true,
+                    "stall": "transport",
+                    "recreate": "stall",
+                    "dc_bytes": 79835,
+                    "dc_kf": 0,
+                    "marks": {"ws_ready": 12, "pc_connected": 9569, "dc_open": 10445}
+                }
+            }]
+        }"#;
+        let payload: BrowserLogBatchPayload = serde_json::from_str(raw).expect("parse");
+        let tid = ObjectId::parse_str(&payload.tenant_id).expect("tenant hex");
+        let batch =
+            build_batch(tid, None, Some(ObjectId::new()), payload.inner).expect("build_batch");
+        let line = &batch.lines[0];
+        assert_eq!(line.level, LogLevel::Warn);
+        // v3's fields read as they always have.
+        assert_eq!(line.fields.get_str("outcome"), Ok("retried"));
+        assert_eq!(line.fields.get_str("stalled_at"), Ok("first_frame"));
+        assert_eq!(line.fields.get_str("pick"), Ok("dc:vp9:yuv420"));
+        // v4's four.
+        assert_eq!(line.fields.get_str("stall"), Ok("transport"));
+        assert_eq!(line.fields.get_str("recreate"), Ok("stall"));
+        let int = |k: &str| match line.fields.get(k) {
+            Some(bson::Bson::Int32(v)) => i64::from(*v),
+            Some(bson::Bson::Int64(v)) => *v,
+            other => panic!("{k} should be an integer, got {other:?}"),
+        };
+        assert_eq!(int("v"), 4);
+        assert_eq!(int("dc_bytes"), 79_835);
+        assert_eq!(int("dc_kf"), 0);
+    }
+
     /// FR-16 L4 — the bench viewer's input-to-photon record, in exactly the
     /// shape `buildL4Upload` in `ui/src/composables/rcBench.ts` emits (its
     /// spec builds the same body from the same numbers). Round trips are

@@ -114,6 +114,8 @@ import {
   type RcConnectOutcome,
   type RcPaintedBy,
   type RcRankArm,
+  type RcRecreateReason,
+  type RcStallClass,
 } from './rcConnectTimingUpload'
 import { bytesMoving, classifyStall, createDecodeRestartLadder, kfWholeSum, type DecodeRestartStep, type StallClass } from './rcDecodeRestart'
 import { createResumeRecordUploader } from './rcResumeRecord'
@@ -5568,6 +5570,34 @@ export function useRemoteControl(
    *  one did. In the marks a refusal and a silence stop at the same missing
    *  step; this is what tells them apart in the record. Cleared per attempt. */
   let attemptErrorCode: string | null = null
+  /** #5043 (`rc.connect` v4) — why the page ended this attempt
+   *  (`scheduleReconnect`'s `why`), and how the media watchdog classed its
+   *  stall at its last stalled tick. Cleared per attempt. */
+  let attemptRecreate: RcRecreateReason | null = null
+  let attemptStall: RcStallClass | null = null
+  /** #5043 (v4) — the high-water of what this attempt's decode worker counted:
+   *  the video bytes and the whole key frames. The attempt keeps its own,
+   *  because a stopped path zeroes `dcStats`, and a decoder that fails before
+   *  its first frame stops its path before it re-creates. Cleared per attempt,
+   *  and 0 once `startDcPath` has set up a data-channel path, past every
+   *  setup failure: `null` is an attempt with no such path, and 0 one that
+   *  counted nothing. The key frames stay `null` on an unframed session. */
+  let attemptDcBytes: number | null = null
+  let attemptDcKf: number | null = null
+  /** #5043 (v4) — raise the attempt's high-water to what its decode worker
+   *  says it counted, from each message that carries a count: `stats` (at most
+   *  once a second, on a chunk or a frame), `dc-counts` (before the first
+   *  frame, at each whole key frame and in answer to the watchdog's ask),
+   *  `first-frame`, and a restart's `kfWhole`. Each is the count as the worker
+   *  posted it. The record alone reads it: the watchdog's readings stay on
+   *  `stats`, as FR-148 P4b-6 step 6b wrote them. */
+  function noteAttemptDcCounts(bytes: unknown, kf: unknown) {
+    if (typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= 0) {
+      attemptDcBytes = Math.max(attemptDcBytes ?? 0, bytes)
+    }
+    const kfWhole = kfWholeSum(kf)
+    if (kfWhole !== null) attemptDcKf = Math.max(attemptDcKf ?? 0, kfWhole)
+  }
 
   /** Emit the current attempt's timing once, then release it. `reason`
    *  distinguishes the success line from the abandonment line, because
@@ -5631,6 +5661,12 @@ export function useRemoteControl(
       // Android tablet's Chrome and an iPad's desktop-class Safari apart;
       // only the boolean is recorded.
       mobile: mobileBrowser(ua, nav?.userAgentData?.mobile, nav?.userAgentData?.platform, nav?.maxTouchPoints),
+      // #5043 (v4) — how the attempt's stall was classed, why it ended when it
+      // did not paint, and what its decode worker had counted.
+      stallClass: outcome === 'first_frame' ? null : attemptStall,
+      recreate: outcome === 'retried' || outcome === 'abandoned' ? attemptRecreate : null,
+      dcBytes: attemptDcBytes,
+      dcKf: attemptDcKf,
     })
     // FR-22 - tell the OPERATOR, not just the console. A devtools line
     // is invisible during exactly the sessions this exists to explain,
@@ -5763,7 +5799,7 @@ export function useRemoteControl(
     onExpired: (s) => {
       console.warn('[rc] FR-138: no answer by the held session\'s deadline - closing the peer and redialing', s.sessionId)
       onHoldEnd(s)
-      scheduleReconnect()
+      scheduleReconnect({ why: 'held_expired' })
     },
   })
 
@@ -5873,7 +5909,7 @@ export function useRemoteControl(
     })
     if (action === 'reconnect') {
       console.info('[rc] FR-138: the device ended the session (rc:ended', reason, ') - auto-reconnecting')
-      scheduleReconnect({ notifyServer: false })
+      scheduleReconnect({ why: 'device_ended', notifyServer: false })
       return
     }
     console.info('[rc] FR-138: the device ended the session (rc:ended', reason, ') - not reconnecting')
@@ -5907,8 +5943,9 @@ export function useRemoteControl(
       // FR-22 - an abandoned attempt is the informative one: its MISSING
       // mark names the exact step that never completed, which is what
       // distinguishes a half-open agent WS from a cross-pod split.
+      attemptRecreate = 'signalling_bound'
       logConnectTiming('abandoned')
-      if (lastConnectArgs) scheduleReconnect()
+      if (lastConnectArgs) scheduleReconnect({ why: 'signalling_bound' })
       else failWith('connection timed out')
     }, bound)
   }
@@ -5943,6 +5980,11 @@ export function useRemoteControl(
       const intervalFromMs = tickFromMs
       tickFromMs = Date.now()
       if (phase.value !== 'connected') return
+      // #5043 (`rc.connect` v4) — before the first frame, ask the decode
+      // worker for its counts: its `stats` go out only on a chunk or a frame,
+      // so the tail of a burst that stops would reach no record. One written
+      // at a later tick reads them as they stood a tick before.
+      if (dcWorker && dcFramesDecoded.value === 0) dcWorker.postMessage({ type: 'counts' })
       const cur = {
         rtpBytes: statsPrevBytes,
         dcFrames: dcFramesDecoded.value,
@@ -6003,13 +6045,21 @@ export function useRemoteControl(
           controlOpen: channels.control?.readyState === 'open',
           agentSaidNoPixels,
         })
+        // #5043 (`rc.connect` v4) — set before the step, which may end the attempt.
+        attemptStall = stallTicks > 0 && cls !== 'none' ? cls : null
         onDecodeRestartStep(decodeRestart.tick(nowMs, cls, action), cls)
-      } else if (action === 'probe') {
-        console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
-        requestKeyframe()
-      } else if (action === 'reconnect') {
-        console.warn('[rc] media stalled', stallTicks, 's, keyframe probe unanswered — re-creating session')
-        scheduleReconnect()
+      } else {
+        // #5043 (v4) — no class where the classifier does not run (the RTP
+        // track, the switch off, or a data-channel path stopped mid-attempt),
+        // so a re-create here cannot carry one from an earlier tick.
+        attemptStall = null
+        if (action === 'probe') {
+          console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
+          requestKeyframe()
+        } else if (action === 'reconnect') {
+          console.warn('[rc] media stalled', stallTicks, 's, keyframe probe unanswered — re-creating session')
+          scheduleReconnect({ why: 'stall' })
+        }
       }
     }, RC_WATCHDOG_TICK_MS)
   }
@@ -6046,7 +6096,7 @@ export function useRemoteControl(
           `[rc] media stalled ${stallTicks} s, ${step.restarts} restarts in place, ${step.fed} fed a whole key frame — re-creating session`,
         )
       }
-      scheduleReconnect()
+      scheduleReconnect({ why: 'stall' })
     } else if (step.do === 'verdict') {
       const transport = dcPathTransport ?? 'the data channel'
       const codec = cellCodecOfTransport(transport)
@@ -6057,7 +6107,7 @@ export function useRemoteControl(
         `[rc] ${dcPathLabel ?? 'dc'} decoder cannot take this stream (${cell}, ${dcDecoderCodec.value ?? 'codec unknown'})`
         + ` - ${banned} banned for this page, renegotiating`,
       )
-      scheduleReconnect({ cellBanned: rankArm.value === 'one' })
+      scheduleReconnect({ why: 'codec_verdict' })
     }
   }
   /**
@@ -9256,6 +9306,11 @@ export function useRemoteControl(
     dcPathLabel = label
     dcPathTransport = transport
     dcActive.value = true
+    // #5043 (v4) — past every failure exit above, the attempt has a
+    // data-channel path, so its record counts from 0: a path that counted
+    // nothing is not "no path", and a setup that failed is no path.
+    attemptDcBytes ??= 0
+    if (sessionChunkFraming) attemptDcKf ??= 0
     // FR-1 P7 — the clock offset may already be locked (probe started with
     // the control DC); hand it to the fresh worker.
     pushClockOffset()
@@ -9295,6 +9350,11 @@ export function useRemoteControl(
       onViewerHz(msg.hz)
       return
     }
+    // #5043 (`rc.connect` v4) — the worker's counts, for this attempt's record.
+    if (msg.type === 'dc-counts') {
+      noteAttemptDcCounts(msg.bytes, msg.kf)
+      return
+    }
     if (msg.type === 'request-keyframe') {
       // rc.130 - worker dropped deltas on a decode backlog; ask the agent
       // for a fresh IDR so it can resync.
@@ -9329,6 +9389,8 @@ export function useRemoteControl(
       mediaIntrinsicH.value = msg.height
       dcFramesDecoded.value = Math.max(dcFramesDecoded.value, 1)
       sessionPaintedBy ??= 'dc'
+      // #5043 (v4) — the counts at the first frame, before its record.
+      noteAttemptDcCounts(msg.bytes, msg.kf)
       markConnect('first_frame')
       logConnectTiming('first-frame')
       // rc.100 - the worker reports the size it paints as width/height and
@@ -9391,7 +9453,7 @@ export function useRemoteControl(
       if (neverDecoded && failedTransport && failedTransport !== 'auto' && failedTransport !== 'webrtc') {
         const banned = banDcTransport(failedTransport)
         console.warn(`[rc] ${banned} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`)
-        if (lastConnectArgs) scheduleReconnect({ cellBanned: rankArm.value === 'one' })
+        if (lastConnectArgs) scheduleReconnect({ why: 'decoder_failed' })
       }
     } else if (msg.type === 'decode-restarted') {
       // FR-148 P4b-6 step 6b — the worker restarted its decode path in place
@@ -9399,6 +9461,7 @@ export function useRemoteControl(
       // base for whether this restart is fed one; the agent counts it as a
       // stage of its own (`restart`).
       const why = decodeRestart.restarted(kfWholeSum(msg.kfWhole)) ?? 'stall'
+      noteAttemptDcCounts(undefined, msg.kfWhole)
       if (typeof msg.framesDecoded === 'number') {
         dcFramesDecoded.value = Math.max(dcFramesDecoded.value, msg.framesDecoded)
       }
@@ -9484,7 +9547,10 @@ export function useRemoteControl(
       // FR-148 P4b-6 step 6b — what the watchdog reads as bytes moving, and
       // whether the restart in flight was fed a whole key frame.
       if (dcStats.value.bytesReceivedTotal > prevBytes) dcBytesGrewAtMs = Date.now()
-      decodeRestart.noteKf(kfWholeSum(m.kf))
+      const kfWhole = kfWholeSum(m.kf)
+      decodeRestart.noteKf(kfWhole)
+      // #5043 (`rc.connect` v4) — the attempt's own high-water.
+      noteAttemptDcCounts(dcStats.value.bytesReceivedTotal, m.kf)
       // P1 - the per-frame `frame-decoded` message is off by default; keep
       // the diagnostics counter monotonic from the 1 s window total.
       if (typeof m.framesDecodedTotal === 'number') {
@@ -9554,7 +9620,7 @@ export function useRemoteControl(
     dcWorkerMoveFailed = true
     console.warn(`[rc] ${label} video channel moved into the decode worker, but ${why} - relaying it on the page from now on, and reconnecting`)
     stopDcPath()
-    if (lastConnectArgs) scheduleReconnect()
+    if (lastConnectArgs) scheduleReconnect({ why: 'channel_move_failed' })
   }
 
   /** When the view mounts a real `<canvas>`, swap it in for the
@@ -9834,7 +9900,7 @@ export function useRemoteControl(
       }
       if (action === 'reschedule') {
         console.warn('[rc] rc:ready arrived with no PeerConnection - retrying the attempt')
-        scheduleReconnect()
+        scheduleReconnect({ why: 'ready_without_peer' })
         return
       }
       if (action === 'fail') {
@@ -10060,7 +10126,7 @@ export function useRemoteControl(
         console.info('[rc] session ended (', msg.reason, ') — auto-reconnecting')
         // Server already ended the session — don't send a redundant
         // terminate for it.
-        scheduleReconnect({ notifyServer: false })
+        scheduleReconnect({ why: 'session_ended', notifyServer: false })
         return
       }
       phase.value = 'closed'
@@ -10120,7 +10186,7 @@ export function useRemoteControl(
           )
           notice.value = 'Still reaching your device through the cluster. Retrying automatically...'
         }
-        scheduleReconnect({ notifyServer: false })
+        scheduleReconnect({ why: 'rc_error', notifyServer: false })
         return
       }
       // Ladder pending → errors are stale fallout from the abandoned
@@ -10135,7 +10201,7 @@ export function useRemoteControl(
         const code = typeof msg.code === 'string' ? msg.code : 'unknown'
         console.warn('[rc] FR-138: rc:error (', code, ') while the session is held - redialing')
         endHold(code)
-        scheduleReconnect({ notifyServer: false })
+        scheduleReconnect({ why: 'rc_error', notifyServer: false })
         return
       }
       // #2251 - and once the server has ENDED this session, an error scoped to
@@ -10172,7 +10238,7 @@ export function useRemoteControl(
       // un-scoped transient code.
       if (!msg.session_id && sessionId.value && isRetryableRcErrorCode(msg.code) && lastConnectArgs) {
         console.info('[rc] un-scoped transient rc:error (', msg.code, ') during an active attempt - retrying')
-        scheduleReconnect({ notifyServer: false })
+        scheduleReconnect({ why: 'rc_error', notifyServer: false })
         return
       }
       // Mid-ladder transients (agent_busy while the old slot frees,
@@ -10181,7 +10247,7 @@ export function useRemoteControl(
       // fast — reconnectAttempt is 0 outside a reconnect cycle.
       if (isRetryableRcErrorCode(msg.code) && reconnectAttempt.value > 0 && lastConnectArgs) {
         console.info('[rc] transient signalling error (', msg.code, ') — retrying')
-        scheduleReconnect({ notifyServer: false })
+        scheduleReconnect({ why: 'rc_error', notifyServer: false })
         return
       }
       failWith(friendlyRcError(msg.code, msg.message))
@@ -10243,7 +10309,7 @@ export function useRemoteControl(
    * lingering ICE / track listeners don't fire on the dead PC while
    * the timer is pending.
    */
-  function scheduleReconnect(opts?: { notifyServer?: boolean; cellBanned?: boolean }) {
+  function scheduleReconnect(opts: { why: RcRecreateReason; notifyServer?: boolean }) {
     // Replace any prior schedule.
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer)
@@ -10255,7 +10321,7 @@ export function useRemoteControl(
     // request the server would refuse (spec, open decision 10). The server is
     // still told, so the device's slot frees.
     if (externalMode) {
-      if (opts?.notifyServer !== false && sessionId.value) {
+      if (opts.notifyServer !== false && sessionId.value) {
         ws.sendRaw({
           t: 'rc:terminate',
           session_id: sessionId.value,
@@ -10276,6 +10342,8 @@ export function useRemoteControl(
     // was replaced by the next beginAttempt(). Report it FIRST, while the
     // session id is still known. A recorder that already painted is a
     // drop, reported at first paint; logConnectTiming just releases it.
+    // #5043 (`rc.connect` v4) — the record says why. Every caller names it.
+    attemptRecreate = opts.why
     if (connectTiming) logConnectTiming('retried')
     // Free the agent's session slot BEFORE retrying: a device allows two
     // sessions unless set to fewer (`rc_max_sessions`), and the agent only notices a
@@ -10291,7 +10359,7 @@ export function useRemoteControl(
     // back before the request's gate. A hangup would free nothing the device
     // can hear, and wrote `controller_hangup` for a session nobody hung up
     // (#3604, AC4 cell (d)). A person's Disconnect still says it (`disconnect`).
-    if (opts?.notifyServer !== false && sessionId.value && !hold.deviceDetached(sessionId.value)) {
+    if (opts.notifyServer !== false && sessionId.value && !hold.deviceDetached(sessionId.value)) {
       ws.sendRaw({
         t: 'rc:terminate',
         session_id: sessionId.value,
@@ -10325,8 +10393,9 @@ export function useRemoteControl(
     // (every data-channel cell failing: about 510 s, where master's
     // transport bans waited about 90 s). Such a redial neither raises the
     // streak nor waits on its floor. The legacy rank, the rollback, counts
-    // it as before.
-    const afterCellBan = opts?.cellBanned === true
+    // it as before. The two ban sites are the only callers that name these
+    // two reasons (`rc.connect` v4), so the reason says it.
+    const afterCellBan = rankArm.value === 'one' && (opts.why === 'codec_verdict' || opts.why === 'decoder_failed')
     if (
       !afterCellBan &&
       isDeadAir({
@@ -10387,7 +10456,7 @@ export function useRemoteControl(
       // request (sendRaw only warns) and costs the full signalling
       // timeout. Re-arm instead; the ws.status watcher fast-paths the
       // retry the moment the socket opens.
-      scheduleReconnect({ notifyServer: false })
+      scheduleReconnect({ why: 'ws_down', notifyServer: false })
       return
     }
     // `connect()` resets phase / sessionId on entry; the early-
@@ -10397,7 +10466,7 @@ export function useRemoteControl(
     // chains into another reconnect attempt instead of bubbling
     // unhandled.
     void connect(args.agentId, args.permissions, /* isReconnect */ true).catch(() => {
-      scheduleReconnect()
+      scheduleReconnect({ why: 'connect_failed' })
     })
   }
 
@@ -10452,7 +10521,7 @@ export function useRemoteControl(
     releaseRedial: () => {
       if (!redialHeldForReload) return
       redialHeldForReload = false
-      if (phase.value === 'reconnecting' && reconnectTimer === null && lastConnectArgs) scheduleReconnect({ notifyServer: false })
+      if (phase.value === 'reconnecting' && reconnectTimer === null && lastConnectArgs) scheduleReconnect({ why: 'redial_released', notifyServer: false })
     },
   }
 
@@ -10692,6 +10761,11 @@ export function useRemoteControl(
     // exactly the case that reproduced with no snackbar.
     connectTiming = beginAttempt(reconnectAttempt.value + 1, sessionEverPainted)
     attemptErrorCode = null
+    // #5043 (v4) — each attempt says its own end, stall and counts.
+    attemptRecreate = null
+    attemptStall = null
+    attemptDcBytes = null
+    attemptDcKf = null
     // FR-135 R13 (v3) — each attempt says its own row and its own painter.
     sessionPaintedBy = null
     sessionPick = null
@@ -11040,7 +11114,7 @@ export function useRemoteControl(
             pcDisconnectedTimer = null
             if (pc?.connectionState === 'disconnected') {
               console.warn('[rc] peer sat in \'disconnected\' past grace — re-creating session')
-              scheduleReconnect()
+              scheduleReconnect({ why: 'peer_disconnected' })
             }
           }, RC_PC_DISCONNECTED_GRACE_MS)
         }
@@ -11049,7 +11123,7 @@ export function useRemoteControl(
         // the previous immediate-failWith with the auto-reconnect
         // ladder so the operator doesn't have to F5 + reconnect
         // every time the host briefly goes dark.
-        scheduleReconnect()
+        scheduleReconnect({ why: 'peer_failed' })
       } else if (state === 'closed' && phase.value !== 'error' && phase.value !== 'closed' && phase.value !== 'reconnecting') {
         // Clean up the data channels + stream too; otherwise they leak
         // when the PC closes without a prior disconnect() (e.g. the
@@ -11743,7 +11817,7 @@ export function useRemoteControl(
     channels.control.onclose = () => {
       if (phase.value === 'connected') {
         console.warn('[rc] control channel closed mid-session — re-creating session')
-        scheduleReconnect()
+        scheduleReconnect({ why: 'control_closed' })
       }
     }
     // Agent → browser control messages. Recognised:
