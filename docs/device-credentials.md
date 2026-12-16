@@ -71,7 +71,7 @@ sequenceDiagram
   - never before the first connect, so a device that cannot reach its server asks it nothing;
   - a random 0–60 s delay spreads a fleet that reconnected at once;
   - after a failure that may pass, it waits a full hour, and reconnects meanwhile do not trigger another try.
-- **Saving** (`RemoteConfigServices::persist_agent_token`, `agents/roomlerd/src/remote_config.rs:1046`). A compare-and-swap under the daemon's config lock, finding the enrollment by `(server_url, tenant_id)` wherever it now lives (scalar or `[[orgs]]`).
+- **Saving** (`RemoteConfigServices::persist_agent_token`, `agents/roomlerd/src/remote_config.rs:1055`). A compare-and-swap under the daemon's config lock, finding the enrollment by `(server_url, tenant_id)` wherever it now lives (scalar or `[[orgs]]`).
   - A file holding a *different* token was re-enrolled meanwhile, and that token wins.
   - A file naming another device for the enrollment is refused, with nothing written.
   - A save that fails still puts the renewed token in use: the file's token stays valid, so nothing is lost.
@@ -150,7 +150,7 @@ The server logs each revive: `enroll: a removed device enrolled again and starts
 
 ### A connected device is told at once, and its socket ends within 5 s (#2267, #4670)
 
-A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:121`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1394`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, closes its control socket with a close frame (#4774, `end_on_goodbye`, `agents/roomlerd/src/signaling.rs:10327`), raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1904`).
+A removal ends with a **kick**, run on the pod the request landed on and, through the control channel, on the pod that holds the device's socket (`kick`, `crates/modules/fleet/src/removal.rs:121`). It takes the device out of the hub and queues `rc:goodbye AgentDeleted` on its socket (`Hub::kick_removed_agent`, `crates/modules/fleet/src/hub.rs:1394`). The daemon stops on it exactly as it does when a connection is refused: it closes its peers, closes its control socket with a close frame (#4774, `end_on_goodbye`, `agents/roomlerd/src/signaling.rs:10345`), raises the needs-attention sentinel, drops any exit-node routes and exits 7 (`agents/roomlerd/src/signaling.rs:1904`).
 
 Before #2267 the kick took the device out of the hub, with no goodbye.
 
@@ -355,7 +355,7 @@ A module that fails is logged, counted (`credential_rotation_hook_failed_total` 
 
 | The answer (`agents/roomlerd/src/credential_rotation.rs:701-814`) | The entry | The next look |
 |---|---|---|
-| 200 with a token above `from_gen` | the token saved, comparing generations and never bytes, since a renewal changes the bytes at the same generation (`persist_rotated_token`, `agents/roomlerd/src/remote_config.rs:1179`); then `done`, and the slot takes it | — |
+| 200 with a token above `from_gen` | the token saved, comparing generations and never bytes, since a renewal changes the bytes at the same generation (`persist_rotated_token`, `agents/roomlerd/src/remote_config.rs:1188`); then `done`, and the slot takes it | — |
 | 401 | `refused` | — |
 | 404 to a first request | back to `pending`, the key dropped | after the renewal's interval, 12 h, as the renewal reads its own 404 (`agents/roomlerd/src/token_renewal.rs:57`) |
 | 429 or 400 to a first request | back to `pending`, the key dropped | after the retry period, 1 h (`agents/roomlerd/src/token_renewal.rs:60`) |
