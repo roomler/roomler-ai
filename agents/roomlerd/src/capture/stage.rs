@@ -4039,7 +4039,7 @@ mod tests {
              pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, true); \
              if pace_capture { drop(old.take()); } empty_guard.arm(pace_capture); \
              capturer = capture::open_async(target_fps, downscale, \
-             capture::pace::dc_open(pace_capture, false, &media_paths, session_id),",
+             capture::pace::dc_open(pace_capture, false, &media_paths, session_id",
             "} else if let Some(area_pm) = arc.damage.area_permille(arc.width as u64 * arc.height as u64) \
              { area_judged = true; if idle_refine.area_major(area_pm) {",
             "return; } tracing::warn!(%session_id, codec_label, %e, \
@@ -4068,8 +4068,8 @@ mod tests {
         // would hold stays paced and says so (`capture::pace::dc_restage`).
         let reopen = "Box::pin(capture::open_async(fps, downscale, \
                       capture::pace::dc_open(\
-                      capture::pace::dc_restage(pace_capture, &paths, session_id), \
-                      true, &paths, session_id), \
+                      capture::pace::dc_restage(pace_capture, &paths, true, session_id), \
+                      true, &paths, session_id,), \
                       shared_media_waiting_hook(session_id, cdc.clone(), &opens),))";
         assert_eq!(code.matches(&code_of(reopen)).count(), 1, "{reopen}");
     }

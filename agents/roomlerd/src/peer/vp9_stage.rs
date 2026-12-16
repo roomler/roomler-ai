@@ -157,6 +157,11 @@ fn refused(session_id: ObjectId, why: &'static str) {
 /// FFmpeg's stage's, whose first open reads its stage decision before it
 /// opens; R12 for VP9-444 is a follow-up. A mix (`true` here alone) would
 /// gate a session's first capture otherwise than its reopened one.
+///
+/// FR-167 D32 (#5025, q1 = A): the stage's reopen reads the capture hold
+/// again, as the FFmpeg pump's stage does (`capture::pace::dc_restage`, with
+/// this pump's `false`). Where it would now hold the session, the capture
+/// stays paced and says so.
 pub(super) fn capture_stage(
     capturer: Box<dyn ScreenCapture>,
     pace_capture: bool,
@@ -185,7 +190,12 @@ pub(super) fn capture_stage(
             Box::pin(crate::capture::open_async(
                 fps,
                 crate::capture::DownscalePolicy::Never,
-                crate::capture::pace::dc_open(pace_capture, false, &paths, session_id),
+                crate::capture::pace::dc_open(
+                    crate::capture::pace::dc_restage(pace_capture, &paths, false, session_id),
+                    false,
+                    &paths,
+                    session_id,
+                ),
                 super::shared_media_waiting_hook(session_id, cdc.clone(), &opens),
             ))
         }),

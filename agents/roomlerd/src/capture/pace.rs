@@ -247,8 +247,10 @@ pub(crate) fn reopen_with(
 
 /// FR-167 D32 (#5025, the hub's q1 = A) — the hold at the capture stage's
 /// reopen (`capture::stage`, FR-135 R4b): a lost capture, or the transport
-/// flip's `reopen_at`. `paced` is `true` there, because a session R4a holds
-/// back never enters the stage.
+/// flip's `reopen_at`. Either DataChannel pump's stage: the FFmpeg pump's,
+/// and the VP9-444 pump's on `encode_stage` (FR-135 R8 part 2, #5009).
+/// `paced` is `true` there, because a session R4a holds back never enters
+/// the stage.
 ///
 /// The hold is read by the same walk as at the pump's open (with
 /// `zero_copy_shared` or `cross_adapter` on). Where it would now hold the
@@ -259,17 +261,20 @@ pub(crate) fn reopen_with(
 /// the hold lifts. That residual is said once per reopen, as a line and as one
 /// `rc:media-plan` ladder entry with its own reason, [`HELD_AT_STAGE_REOPEN`],
 /// so R8's canary can count it; where it ends is a row of its own in
-/// `docs/plans/rc-media-debt.tsv`. A stage is a staged pump's by definition, so
-/// the hold is read as the FFmpeg pump reads it at its open (`staged`).
+/// `docs/plans/rc-media-debt.tsv`. `staged` is what the pump passed
+/// [`dc_capture_wait`] at its open, so the hold is read as it was there:
+/// `true` for the FFmpeg pump's stage, `false` for the VP9-444 pump's, whose
+/// capture keeps its backend's gate under the stage (R12 is not yet its own).
 pub fn dc_restage(
     paced: bool,
     paths: &crate::media_paths::MediaPaths,
+    staged: bool,
     session: bson::oid::ObjectId,
 ) -> bool {
     restage_with(
         paced,
         paths,
-        || dc_capture_wait(paths, true),
+        || dc_capture_wait(paths, staged),
         |why| held_at_stage_reopen(session, why),
     )
 }
@@ -2222,9 +2227,11 @@ mod tests {
         const OPEN_FFMPEG: &str = "capture::open_async(target_fps, downscale, \
             capture::pace::dc_open(pace_capture, staged, &media_paths, session_id),";
         // FR-167 D32 (#5025): a reopen opens on the hold it read again, so its
-        // `Open` is made there, never kept from the pump's first read.
+        // `Open` is made there, never kept from the pump's first read. It ends
+        // before the call's `),`: rustfmt splits the transport flip's over lines,
+        // with a comma after `session_id`.
         const REOPEN_FFMPEG: &str = "capture::open_async(target_fps, downscale, \
-            capture::pace::dc_open(pace_capture, false, &media_paths, session_id),";
+            capture::pace::dc_open(pace_capture, false, &media_paths, session_id";
         // FR-167 D32 (#5025): the old capture is held aside, let go of first
         // where the capture waits, and the hold read again before the open.
         const LET_GO: &str = "let mut old = Some(capturer); if pace_capture { drop(old.take()); }";
@@ -2396,9 +2403,9 @@ mod tests {
             if pace_capture { drop(old.take()); } \
             empty_guard.arm(pace_capture); \
             capturer = capture::open_async(target_fps, downscale, \
-            capture::pace::dc_open(pace_capture, false, &media_paths, session_id),";
+            capture::pace::dc_open(pace_capture, false, &media_paths, session_id";
         const RESTAGE: &str = "capture::pace::dc_open(\
-            capture::pace::dc_restage(pace_capture, &paths, session_id), true, &paths, session_id),";
+            capture::pace::dc_restage(pace_capture, &paths, true, session_id), true, &paths, session_id,),";
         let mut misses = Vec::new();
         for (pump, reopens, stages, staged) in [
             ("media_pump_vp9_444_dc", 1, 0, false),
@@ -2454,7 +2461,7 @@ mod tests {
         let restage = code_of(
             "crate::capture::pace::dc_open(\
              crate::capture::pace::dc_restage(pace_capture, &paths, false, session_id), \
-             false, &paths, session_id),",
+             false, &paths, session_id,),",
         );
         assert_eq!(body.matches(&restage).count(), 1, "{restage}");
         assert_eq!(

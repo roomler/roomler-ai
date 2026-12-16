@@ -7089,7 +7089,7 @@ async fn media_pump_ffmpeg_dc(
                     fps,
                     downscale,
                     capture::pace::dc_open(
-                        capture::pace::dc_restage(pace_capture, &paths, session_id),
+                        capture::pace::dc_restage(pace_capture, &paths, true, session_id),
                         true,
                         &paths,
                         session_id,
