@@ -1033,9 +1033,9 @@ knobs (`vp9_stage::Staging`).
 
 | Open | What it opens | On `high_refresh`, staged |
 |---|---|---|
-| The first | `Opens::first`: `staged` from the decision | the stage's cadence alone |
-| The stage's reopen (`vp9_stage::capture_stage`'s opener) | the first open's `Open`, so a reopen never gates otherwise than the first | the stage's cadence alone |
-| The pump's own reopen, its capture-error arm's | `Opens::unstaged`: it runs only with no stage | the backend's gate |
+| The first | `Opens::first`: `staged` from the decision, on the hold read at that open (FR-167 D32's walk) | the stage's cadence alone |
+| The stage's reopen (`vp9_stage::capture_stage`'s opener) | `Opens::restage`: the hold read again by that reopen's walk (`dc_restage`, FR-167 D32), then the first open's `Open`, so a reopen never gates otherwise than the first | the stage's cadence alone |
+| The pump's own reopen, its capture-error arm's | `dc_open(<the hold read again>, false, ..)`, made at the reopen on the hold `dc_reopen` read (FR-167 D32): it runs only with no stage | the backend's gate |
 | Any, with `encode_stage` or `high_refresh` off | master's open (`staged: false`), the OFF arm unchanged | the stage's cadence and the backend's gate, as before R12 |
 
 A capture that opens unavailable keeps the pump's loop (`capture_unavailable`, read after the
@@ -1388,7 +1388,7 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `current`, `Proof`, `admits`, `covers` (D31's one predicate), `proves_none`, `SettleOnUnwind`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |
 | `agents/roomlerd/src/encode/stage_vp9.rs` | R8 part 2's libvpx on the stage: `VpxBackend`, `VpxOpener`, `VpxSession`, `VpxTelemetry` |
-| `agents/roomlerd/src/peer/vp9_stage.rs` | R8 part 2's VP9 session: `capture_stage`, `refusal`, `refused`, `run`, `Vp9Hooks`, `LockOverlay`, `LockEdge`, `KeyframeAsks` |
+| `agents/roomlerd/src/peer/vp9_stage.rs` | R8 part 2's VP9 session: `capture_stage`, `refusal`, `refused`, `run`, `Vp9Hooks`, `LockOverlay`, `LockEdge`, `KeyframeAsks`; R12's one stage decision before the first open, `Staging` and `Opens` (#5033), whose stage reopen reads FR-167 D32's walk again (`Opens::restage`) |
 | `agents/roomlerd/src/session_idle.rs` | FR-101's screen leg in two halves, for the stage's pass, which takes no lock (R8 part 1, every codec): `sample`, `note_sample`, `armed`, `Sample` |
 | `agents/roomlerd/src/encode/controller.rs` | R8 part 2's law: `RateLaw`, `vp9_ceiling_at`, `law_paced_fps`, `unbounded_plan`, `OpenerGrace`, `spent` |
 | `agents/roomlerd/src/capture/gate.rs` | R12's one rule for who paces a capture: `Pacer`, `pull_gates` |

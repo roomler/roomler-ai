@@ -111,9 +111,9 @@ the cross-adapter child's own bind, and the capture smoke test. Off Windows the 
 
 | Row | Reads | User worker | SystemContext arm | Where |
 |---|---|---|---|---|
-| 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:901`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3147`, `:4983` |
-| 7b the input hold | `holds` | the same | never: its input follows the input desktop | `peer.rs:11305`; its first line names `source=` (`:11318`) |
-| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:933`) | an edge of either reading | an edge of either reading | `peer.rs:3147`, `:4983`, `:9771` (`encode/kf_policy.rs:233`) |
+| 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:901`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3147`, `:4986` |
+| 7b the input hold | `holds` | the same | never: its input follows the input desktop | `peer.rs:11308`; its first line names `source=` (`:11321`) |
+| 7c keyframe edges | `keyframe_edge` (`lock_state.rs:933`) | an edge of either reading | an edge of either reading | `peer.rs:3147`, `:4986`, `:9774` (`encode/kf_policy.rs:233`) |
 | 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:908`) | what holds it | the console's lock alone | `peer.rs:1496`, `:1500` |
 | 7e display match's re-decision | `presence_released_since` (`lock_state.rs:960`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1508`, `display_match.rs:1619` |
 
@@ -424,8 +424,8 @@ The reads a WTS that does not answer leaves parked, for P2 (AC8). Before P2a not
 starts: while WTS did not answer, each session's start could leave up to three threads of the blocking pool parked
 (the monitor's first read past its bound, the poll's read after it, which the session's end left in flight, and
 `auto`'s read past its bound), and display match's presence reads (`display_match.rs:1701`) parked threads the same
-way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1616`) and a viewer's request's (`peer.rs:11985`,
-`:11741`). P2a gives each kind of lock read one read in flight in the process, which every caller of that kind joins
+way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1616`) and a viewer's request's (`peer.rs:11988`,
+`:11744`). P2a gives each kind of lock read one read in flight in the process, which every caller of that kind joins
 and waits for its own bound at most, with a ceiling for a read that never returns and a cap on the parked ones (the
 design's bound paragraph, D6). A WTS that never answers so leaves at most 1 + `STALE_CAP` reads in flight per kind,
 whatever the number of sessions, and display match's `spawn_blocking` threads (the mode switch) each wait the bound
