@@ -1701,17 +1701,30 @@ mod tests {
     }
 
     /// The SYSTEM worker's open of a capture on GPU frames, with `proof` and
-    /// the panel `panel`, in a build that is not a Mac's: a Mac's hold is
-    /// R12's ([`mac_wakes_on_delivery`]), and the macOS lane runs these cells
-    /// too (#5011).
+    /// the panel `panel`, in a build that is not a Mac's.
     fn opens(
         paths: &MediaPaths,
         proof: crate::encode::caps::shared::Proof,
         panel: &Result<Panel, String>,
         walks: &std::cell::Cell<u32>,
     ) -> bool {
+        opens_in(false, paths, proof, panel, walks)
+    }
+
+    /// The same open in a Mac's build (`macos_build`), whose hold is
+    /// [`held_for`]'s Mac arm: R4a's, lifted only where a stage paces the
+    /// capture on `high_refresh` (R12, [`mac_wakes_on_delivery`]), never by a
+    /// walk. Each of D32's cells reads both builds, on every lane: the macOS
+    /// lane runs them too (#5011).
+    fn opens_in(
+        macos_build: bool,
+        paths: &MediaPaths,
+        proof: crate::encode::caps::shared::Proof,
+        panel: &Result<Panel, String>,
+        walks: &std::cell::Cell<u32>,
+    ) -> bool {
         hold_at_open(
-            false,
+            macos_build,
             paths,
             false,
             || true,
@@ -1741,6 +1754,12 @@ mod tests {
             reopen_with(docked, &on, || opens(&on, proof(), &intel(), &walks)),
             "undocked again: the next reopen lifts it"
         );
+        for panel in [intel(), nvidia()] {
+            assert!(
+                !opens_in(true, &on, proof(), &panel, &walks),
+                "a Mac's build keeps the hold whatever the walk reads"
+            );
+        }
     }
 
     /// FR-167 D32 (#5025), red first: the same for R17's route, whose claim is
@@ -1763,6 +1782,12 @@ mod tests {
             )),
             "out of the class at the reopen: held"
         );
+        for panel in [in_class(), nvidia()] {
+            assert!(
+                !opens_in(true, &on, Proof::NotAsked, &panel, &walks),
+                "a Mac's build keeps the hold whatever the walk reads"
+            );
+        }
     }
 
     /// FR-167 D32 (#5025), red first: ONE walk at an open answers R17's class
@@ -1784,6 +1809,12 @@ mod tests {
             "the next open reads the panel as it is now"
         );
         assert_eq!(walks.get(), 2, "and walked once more for it");
+        for panel in [intel(), nvidia()] {
+            assert!(
+                !opens_in(true, &on, proof(), &panel, &walks),
+                "a Mac's build keeps the hold whatever the walk reads"
+            );
+        }
     }
 
     /// FR-167 D32 (#5025): both gates stand in front of the one walk. A User
