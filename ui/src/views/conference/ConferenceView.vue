@@ -253,7 +253,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useRoomStore } from '@/stores/rooms'
 import { useMessageStore } from '@/stores/messages'
 import { useWsStore } from '@/stores/ws'
-import { useConferenceStore } from '@/stores/conference'
+import { useConferenceStore, type RoomClosed } from '@/stores/conference'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useAudioPlayback } from '@/composables/useAudioPlayback'
 import { useConferenceLayout } from '@/composables/useConferenceLayout'
@@ -574,7 +574,7 @@ async function handleJoin() {
     window.addEventListener('beforeunload', warnBeforeLeave)
     conferenceStore.startActiveSpeaker()
     wsStore.onMediaMessage('media:audio_playback', audioPlayback.handlePlaybackMessage)
-    wsStore.onMediaMessage('media:room_closed', handleMediaRoomClosed)
+    conferenceStore.setRehomedWhenOff(handleMediaRoomClosed)
     await messageStore.fetchMessages(tenantId.value, roomId.value).catch(() => {})
     await roomStore.fetchParticipants(tenantId.value, roomId.value)
     await nextTick()
@@ -590,8 +590,15 @@ async function handleJoin() {
 // reason "rehomed": rejoin transparently — the fresh join lands on the
 // surviving owner pod. Other reasons (call actually ended) keep today's
 // behavior (room:call_ended drives the teardown).
+//
+// #5041 — the store holds the call, so it takes that message itself while in
+// a call (`stores/conference.ts` `handleRoomClosed`), from this page and the
+// mini view alike, and rejoins in its one rejoin: a pod roll can fold the
+// room and end the socket at once, and one rejoin in flight is the only safe
+// number. With '0' in `roomler-call-rejoin` it hands the message here, to
+// the page's own rejoin below, which is master's.
 let rehomeRejoining = false
-async function handleMediaRoomClosed(data: { room_id?: string; reason?: string }) {
+async function handleMediaRoomClosed(data: RoomClosed) {
   if (data.reason !== 'rehomed' || data.room_id !== roomId.value) return
   if (rehomeRejoining || !joined.value) return
   rehomeRejoining = true
@@ -633,7 +640,7 @@ async function doJoin() {
 
     conferenceStore.startActiveSpeaker()
     wsStore.onMediaMessage('media:audio_playback', audioPlayback.handlePlaybackMessage)
-    wsStore.onMediaMessage('media:room_closed', handleMediaRoomClosed)
+    conferenceStore.setRehomedWhenOff(handleMediaRoomClosed)
   } catch (err: unknown) {
     const error = err as Error
     if (error.name === 'NotAllowedError') {
@@ -664,7 +671,7 @@ async function leaveThisCall() {
   // Clean up audio playback
   audioPlayback.stopCurrentPlayback()
   wsStore.offMediaMessage('media:audio_playback')
-  wsStore.offMediaMessage('media:room_closed')
+  conferenceStore.clearRehomedWhenOff(handleMediaRoomClosed)
 
   // Leave via conference store (tears down mediasoup)
   conferenceStore.leaveRoom()
@@ -805,6 +812,7 @@ onMounted(async () => {
     window.addEventListener('beforeunload', warnBeforeLeave)
     conferenceStore.startActiveSpeaker()
     wsStore.onMediaMessage('media:audio_playback', audioPlayback.handlePlaybackMessage)
+    conferenceStore.setRehomedWhenOff(handleMediaRoomClosed)
     await roomStore.fetchParticipants(tenantId.value, roomId.value)
   } else if (joinOnArrival && !conferenceStore.isInCall) {
     // The previous room's page left its call for this one (Switch Call).
@@ -814,6 +822,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   releaseShownRoom()
+  conferenceStore.clearRehomedWhenOff(handleMediaRoomClosed)
   window.removeEventListener('beforeunload', warnBeforeLeave)
   if (readAllTimer) clearTimeout(readAllTimer)
 })

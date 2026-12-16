@@ -38,7 +38,8 @@ pub async fn call_start(
     // call/start (retry, second pod, second user) neither resets
     // actual_start_time nor creates a duplicate call_sessions doc.
     let call_id = ObjectId::new();
-    if let Some(started_at) = state.rooms.start_call(rid, call_id).await?
+    let began = state.rooms.start_call(rid, call_id).await?;
+    if let Some(started_at) = began
         && state.settings.stats.enabled
         && let Err(e) = state
             .stats
@@ -84,12 +85,22 @@ pub async fn call_start(
         }
     };
 
-    // Notify all room members about the call
-    let member_ids = state
-        .rooms
-        .find_member_user_ids(rid)
-        .await
-        .unwrap_or_default();
+    // Notify all room members about the call: only the start that began it
+    // (#5041). A start of a call already in progress, which a page rejoining
+    // after its socket came back sends, and so does every person's own Join,
+    // still claims or routes the media room above, which a roll needs: the
+    // room is pod-local, and a new pod's boot ends every call. But it is no
+    // call starting, and it must not give every member's page a "Call
+    // started" snackbar, a bell row, and the offline ones a web push.
+    let member_ids = if began.is_some() {
+        state
+            .rooms
+            .find_member_user_ids(rid)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if !member_ids.is_empty() {
         let room = state.rooms.base.find_by_id_in_tenant(tid, rid).await.ok();
         let room_name = room.map(|r| r.name).unwrap_or_default();

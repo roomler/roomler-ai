@@ -388,7 +388,7 @@ permissions (24-bit bitfield — see [use-cases.md](use-cases.md#permission-syst
 | GET/PUT/DELETE | `…/room/{rid}` | Room CRUD |
 | POST | `…/room/{rid}/join` · `/leave` | Membership |
 | GET | `…/room/{rid}/member` | Room members |
-| POST | `…/room/{rid}/call/start` · `/join` · `/leave` · `/end` | Call lifecycle (mediasoup) |
+| POST | `…/room/{rid}/call/start` · `/join` · `/leave` · `/end` | Call lifecycle (mediasoup). `start` tells the room's members (`room:call_started`, a bell row, a web push to the ones offline) only when it begins the call; a start of a call in progress claims or routes the media room and tells no one (#5041) |
 | GET | `…/room/{rid}/call/participant` | Live participants |
 | GET/POST | `…/room/{rid}/message` | Paginated history / send |
 | GET | `…/message/pin` | Pinned messages |
