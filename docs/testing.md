@@ -490,7 +490,7 @@ Production builds every `OrgCtx` through `primary` or `secondary`, which write
 `Gather::AllInterfaces`, and calls `with_rc_gather` nowhere, so a daemon's sessions and tunnel
 answerers gather on every interface, as before
 (`a_daemons_session_peers_gather_on_every_interface` pins it,
-[`signaling.rs:11204`](../agents/roomlerd/src/signaling.rs#L11204)). It builds its hubs with
+[`signaling.rs:11404`](../agents/roomlerd/src/signaling.rs#L11404)). It builds its hubs with
 `TunnelClientHub::new`, which writes `Gather::AllInterfaces`, and never with `new_with`, so a
 daemon's flows gather on every interface too (`a_daemons_tunnel_flows_gather_on_every_interface`
 pins it, [`client_mgr.rs:2940`](../agents/roomlerd/src/tunnel/client_mgr.rs#L2940)). The CLI writes
@@ -1479,7 +1479,7 @@ VP9 DataChannel is 4:4:4 by default), less what the build cannot open (`BuildCap
 | `rtp:h264` | `encode::open_for_codec`: Media Foundation's cascade on Windows, then OpenH264 | `mf-encoder` (Windows) |
 | `rtp:h265` | FFmpeg's HEVC cascade, then MF's | FFmpeg or MF |
 | `rtp:av1` | MF's AV1 | MF |
-| `dc:h264`, `dc:h265` (`:444` too), `dc:av1` | `FfmpegEncoder::new_*_adaptive`, as the pump's `FfmpegDcCodec::open` (`peer.rs:5678`) opens it first: no remembered backend, no quality bias, a direct transport | FFmpeg |
+| `dc:h264`, `dc:h265` (`:444` too), `dc:av1` | `FfmpegEncoder::new_*_adaptive`, as the pump's `FfmpegDcCodec::open` (`peer.rs:5695`) opens it first: no remembered backend, no quality bias, a direct transport | FFmpeg |
 | `dc:vp9`, `dc:vp9:444` | the session's quick probe at 480×270, then FFmpeg's VP9 if it opened, else libvpx | FFmpeg |
 | `named` | `encode::open_named`: an FFmpeg name past every cascade and the denylist; an MF cell's name, that MF cascade alone (MF still refuses a denied MF cell) | FFmpeg; an MF name asks for MF, not hardware |
 
