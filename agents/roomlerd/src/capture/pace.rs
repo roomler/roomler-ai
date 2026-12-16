@@ -2438,6 +2438,32 @@ mod tests {
         );
     }
 
+    /// FR-167 D32 after #5009 (R8 part 2), red first: the VP9-444 pump's
+    /// capture stage (`peer/vp9_stage.rs`, on `encode_stage`) reopens its
+    /// capture on its own thread, as the FFmpeg pump's stage does. So its
+    /// opener reads the hold again too ([`dc_restage`]), with the `staged`
+    /// that pump passed at its open: `false`, as R12 is not yet its own
+    /// there. Red: the opener opened on the pump's first answer.
+    #[test]
+    fn the_vp9_stage_s_reopen_reads_the_hold_again() {
+        let src = include_str!("../peer/vp9_stage.rs").replace("\r\n", "\n");
+        let head = "pub(super) fn capture_stage(";
+        assert_eq!(src.matches(head).count(), 1, "one {head:?} in vp9_stage.rs");
+        let rest = &src[src.find(head).unwrap()..];
+        let body = code_of(&rest[..rest.find("\n}\n").expect("the fn's end")]);
+        let restage = code_of(
+            "crate::capture::pace::dc_open(\
+             crate::capture::pace::dc_restage(pace_capture, &paths, false, session_id), \
+             false, &paths, session_id),",
+        );
+        assert_eq!(body.matches(&restage).count(), 1, "{restage}");
+        assert_eq!(
+            body.matches("crate::capture::open_async(").count(),
+            body.matches("crate::capture::pace::dc_restage(").count(),
+            "every open the VP9-444 stage makes reads the hold again"
+        );
+    }
+
     /// `rest` is `on_empty` and the sleep it owes, in one call: nothing after an
     /// empty that waited, the floor after one that came straight back, and
     /// nothing at all from a guard that is not armed.
