@@ -1781,6 +1781,69 @@ mod tests {
         }
     }
 
+    /// FR-167 D33 (R10b) with R12 for VP9-444 (#5033) — the binding is read
+    /// only by the stage's openers, so a DataChannel session whose stage was
+    /// refused opens by its cascade, and its plan must not name `cell_table`
+    /// in `new`. Each word a refused stage gives (VP9's `Staging::Refused`,
+    /// decided before the first open, and its two after-open words; FFmpeg's
+    /// `encode_stage::refused`) takes `cell_table` out with it, once; a path
+    /// refused that is not the stage leaves it.
+    #[tokio::test]
+    async fn a_refused_stage_takes_cell_table_out_of_new() {
+        use crate::media_paths::{MediaPath, parse, resolve};
+        let paths = resolve(
+            &parse(None),
+            &parse(Some(
+                "capture_wait,capture_stage,dc_sink,encode_stage,cell_table",
+            )),
+        );
+        assert!(paths.is_new(MediaPath::CellTable), "this build has it");
+        let read = |id| {
+            let (_, payload) = registry().get(&id).expect("a plan").snapshot();
+            serde_json::from_str::<serde_json::Value>(&payload.expect("a payload")).unwrap()
+        };
+        let new_has = |v: &serde_json::Value, wire: &str| {
+            v["new"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(wire))
+        };
+        for (transport, codec, why) in [
+            ("data-channel-vp9-444", "vp9", "no_capture_stage"),
+            ("data-channel-vp9-444", "vp9", "requires:bg_rebuild"),
+            ("data-channel-vp9-444", "vp9", "capture_unavailable"),
+            ("data-channel-vp9-444", "vp9", "capture_stage_not_started"),
+            ("data-channel-h264", "h264", "requires:bg_rebuild"),
+        ] {
+            let case = format!("{transport} {why}");
+            let id = ObjectId::new();
+            let end = CancellationToken::new();
+            let dc = Arc::new(tokio::sync::Mutex::new(None));
+            start(id, Some(transport), codec, dc, end.clone(), &paths);
+            assert!(new_has(&read(id), "cell_table"), "{case}: before");
+
+            // Not the stage: `cell_table` stays.
+            path_refused(id, MediaPath::DcSink, "test");
+            assert!(new_has(&read(id), "cell_table"), "{case}: not the stage");
+
+            path_refused(id, MediaPath::EncodeStage, why);
+            path_refused(id, MediaPath::EncodeStage, why);
+            let v = read(id);
+            assert!(!new_has(&v, "encode_stage"), "{case}");
+            assert!(!new_has(&v, "cell_table"), "{case}");
+            assert_eq!(
+                v["refused"],
+                serde_json::json!([
+                    "dc_sink:test",
+                    format!("encode_stage:{why}"),
+                    "cell_table:requires:encode_stage"
+                ]),
+                "{case}: once each"
+            );
+            end.cancel();
+        }
+    }
+
     /// FR-135 R8 part 2 (#5004, #5008 review P2-9) — the encode stage runs
     /// only the data-channel pumps. An RTP session its keys put on
     /// `encode_stage` reads no `encode_stage` in `new` once it is on the

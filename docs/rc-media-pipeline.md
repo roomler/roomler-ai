@@ -1324,8 +1324,11 @@ the openers read the binding where the stage builds them.
   the live encoder as before.
 - A session whose stage was refused (`encode_stage:<why>`) runs the old loop, whose open is the
   cascade: `cell_table` leaves `new` with it, as `cell_table:requires:encode_stage`
-  (`media_plan::path_refused`). A follower of a shared pipeline opens nothing: it runs its
-  leader's encoder, as under OFF.
+  (`media_plan::path_refused`). VP9-444's stage is decided before its first open since R12
+  (`vp9_stage::Staging`, #5033), and every arm of it but `Staged` reaches that refusal
+  (`vp9_stage::capture_stage`), so the binding is never read by a loop that did not build
+  `VpxOpener`. A follower of a shared pipeline opens nothing: it runs its leader's encoder, as
+  under OFF.
 
 **The ladder's kinds (the #5029 review's n4).** An arrow whose `from` is a cell-table row, noted with
 its attempt's words, carries `kind`: `refused`, `denied` or `unproven` (`cell_table::note_kind`),
@@ -1352,6 +1355,7 @@ hello for that beat.
 | `the_four_dc_arms_stand_verbatim_on_the_off_branch` | D33's source cell: `media_pump`'s four arms, from the AV1 arm's first line to `on_rtp_track`, by length and FNV-1a hash |
 | `a_held_binding_is_read_by_its_session_alone_until_the_hold_drops`, `an_ffmpeg_open_walks_the_cascades_order_by_rows`, `a_dc_open_notes_each_row_it_tried_once_by_its_cell` (`encode/cell_table/bound.rs`) | the registry, the FFmpeg order, and one note a row, by its cell |
 | `a_trail_entry_names_its_kind_only_for_a_cell_table_row` (`open.rs`), `a_pre_open_and_a_rows_kind_reach_the_plan`, `an_unrecorded_note_is_set_aside_and_the_recording_goes_on` (`media_plan.rs`) | n4's kinds, the plan's `pre_open`, and the dispatch's own note set aside |
+| `a_refused_stage_takes_cell_table_out_of_new` (`media_plan.rs`) | every word a refused stage gives (VP9's four, R12's `Staging` among them, and FFmpeg's) takes `cell_table` out of `new`, once; a path refused that is not the stage leaves it |
 | `the_hello_s_read_holds_what_a_session_s_does_and_never_waits` (`canary_guard.rs`), `the_hello_s_arm_reads_the_crash_guard` (`remote_config.rs`) | n2: the hello's read of the guard, with no wait and no write |
 
 `encoder-smoke`'s mirror of the binding (D33 row 5) moves to R10c: a CLI process holds no probe
