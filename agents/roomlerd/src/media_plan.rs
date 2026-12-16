@@ -694,14 +694,9 @@ pub(crate) fn stage_held(session_id: ObjectId, why: &str) {
 }
 
 /// The ladder `f` leaves in a plan registered for `session_id` with no
-/// emitter: for the tests of a writer's callers, which are the arm's.
-#[cfg(all(
-    test,
-    target_os = "windows",
-    feature = "system-context",
-    feature = "mf-encoder",
-    feature = "scrap-capture"
-))]
+/// emitter: for the tests of a writer's callers (the arm's, and FR-167 D34's
+/// let-go at a pump's own loop, on every build).
+#[cfg(test)]
 pub(crate) fn test_ladder(session_id: ObjectId, f: impl FnOnce()) -> Vec<Step> {
     let plan = Arc::new(SessionPlan {
         started: Instant::now(),
@@ -1732,7 +1727,7 @@ mod tests {
         // loop's let-go of a capture opened for a stage's pace.
         let arm_end = switch
             .find(
-                "\n    }\n    capturer = capture::stage::at_own_loop(capturer, \"FFmpeg DC\");\n    loop {\n",
+                "\n    }\n    capturer = capture::stage::at_own_loop(capturer, \"FFmpeg DC\", session_id);\n    loop {\n",
             )
             .expect("the loop follows the switch");
         assert!(call < arm_end);

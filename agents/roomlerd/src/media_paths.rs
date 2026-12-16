@@ -253,10 +253,12 @@ impl Rules {
     /// stands on `capture_wait` and `capture_stage`, and `high_refresh`
     /// stands on it, so its canary is
     /// `rc_media_canary=capture_wait,capture_stage,one_clock`, and
-    /// `rc_media_legacy=one_clock` sends `high_refresh` back with it. A
-    /// canary that names `high_refresh` and not `one_clock` brings it, when
-    /// `high_refresh` takes only with it ([`resolve_guarded`]): R12's canary
-    /// strings keep working as they are.
+    /// `rc_media_legacy=one_clock` sends `high_refresh` back with it. Where
+    /// `high_refresh` takes only with `one_clock`, it brings it unless the
+    /// canary names it, whether by its canary entry or by a flipped default
+    /// ([`resolve_guarded`]): R12's canary strings keep working as they are,
+    /// and a release that flips `high_refresh`'s default alone takes it where
+    /// the three under it are new (#5040's review, m1).
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -363,10 +365,10 @@ pub struct MediaPaths {
     /// `rc_media_canary`'s entries that turned their path on.
     canary: Vec<MediaPath>,
     /// FR-167 D34 — paths on their new code that no entry named: brought by
-    /// an entry that takes only with them (`high_refresh` brings
-    /// `one_clock`, [`resolve_guarded`]). Not in `canary`, so the crash
-    /// guard records the entry that brought them, and a held entry brings
-    /// nothing.
+    /// a path that takes only with them, by its canary entry or its flipped
+    /// default (`high_refresh` brings `one_clock`, [`resolve_guarded`]). Not
+    /// in `canary`, so the crash guard records the entry that brought them,
+    /// and a held entry brings nothing while its path's default is off.
     brought: Vec<MediaPath>,
     /// `rc_media_canary`'s entries that did not, and why.
     refused: Vec<(MediaPath, Refusal)>,
@@ -539,14 +541,18 @@ pub fn resolve_with(legacy: &Entries, canary: &Entries, rules: Rules) -> MediaPa
 /// to its built-in default, as with no entry: the guard takes the ENTRY away,
 /// a flipped default is the release's.
 ///
-/// FR-167 D34 (#5035, n3) — a canary entry `high_refresh` brings `one_clock`,
-/// which it stands on, when the list does not name it and `high_refresh`
-/// takes only with it: the paths resolve again with `one_clock` added, and
-/// that answer stands only if `high_refresh` is new in it. The brought path
-/// is `brought`, never `canary`, so the crash guard records only the entries
-/// the list names (`high_refresh`), and a held `high_refresh` brings nothing.
-/// So R12's canary strings keep working as they are. A list that names
-/// neither resolves as before `one_clock` existed, apart from `one_clock`
+/// FR-167 D34 (#5035, n3) — `high_refresh` brings `one_clock`, which it
+/// stands on, when the canary does not name it and `high_refresh` takes only
+/// with it, whether a canary entry asks for `high_refresh` or a release has
+/// flipped its default (#5040's review, m1): the paths resolve again with
+/// `one_clock` added, and that answer stands only if `high_refresh` is new in
+/// it. The brought path is `brought`, never `canary`, so the crash guard
+/// records only the entries the list names (`high_refresh`), and a held
+/// `high_refresh` entry brings nothing while its default is off. So R12's
+/// canary strings keep working as they are, and a release that flips
+/// `high_refresh`'s default alone takes where the three under it are new, as
+/// it did before `one_clock` existed. A list that names neither, under this
+/// build, resolves as before `one_clock` existed, apart from `one_clock`
 /// itself among the paths a legacy entry for `capture_wait` or
 /// `capture_stage` implies: `one_clock` comes last of `high_refresh`'s
 /// requirements in [`MediaPath::ALL`]'s order, and stands on a subset of
@@ -558,10 +564,9 @@ pub fn resolve_guarded(
     rules: Rules,
 ) -> MediaPaths {
     let plain = resolve_pass(legacy, canary, withheld, rules);
-    if !canary.paths.contains(&HighRefresh)
-        || canary.paths.contains(&OneClock)
-        || plain.is_new(HighRefresh)
-    {
+    let asks_high_refresh =
+        canary.paths.contains(&HighRefresh) || rules.new_by_default & HighRefresh.bit() != 0;
+    if !asks_high_refresh || canary.paths.contains(&OneClock) || plain.is_new(HighRefresh) {
         return plain;
     }
     let mut brings = canary.clone();
@@ -1093,7 +1098,8 @@ mod tests {
     /// three as well: it takes only where they are new, so R12's flip waits
     /// for R7's. FR-167 D34: it stands on `one_clock` too, which its canary
     /// entry brings (`r12_s_canary_strings_resolve_as_before_and_bring_one_clock`),
-    /// and a flipped default waits for `one_clock`'s as well.
+    /// and so does its flipped default
+    /// (`a_flipped_high_refresh_default_brings_one_clock_where_the_three_under_it_are_new`).
     #[test]
     fn high_refresh_is_built_and_off_until_a_canary_asks_with_all_three_below() {
         assert!(HighRefresh.built());
@@ -1132,13 +1138,95 @@ mod tests {
             &entries(&[CaptureWait, CaptureStage, DcSink]),
             flipped,
         );
-        assert!(!s.is_new(HighRefresh), "and for one_clock's (D34)");
+        assert!(
+            s.is_new(HighRefresh),
+            "with the three, it takes (D34: bringing one_clock)"
+        );
         let s = resolve_with(
             &Entries::default(),
             &entries(&[CaptureWait, CaptureStage, DcSink, OneClock]),
             flipped,
         );
         assert!(s.is_new(HighRefresh));
+    }
+
+    /// FR-167 D34 (#5040's review, m1), red without the default's bring: a
+    /// release that flips `high_refresh`'s default alone, with `one_clock`'s
+    /// still off, takes it where the three under it are new, as before
+    /// `one_clock` existed, and brings `one_clock` there (`brought`, never
+    /// `canary`). Everything that held the default back holds it still: a
+    /// sink still off, a legacy entry for `one_clock`, `high_refresh` or a
+    /// path under them, and a crash guard's hold on a `one_clock` entry. A
+    /// held `high_refresh` entry falls to its default, which brings, as any
+    /// withheld entry's path goes to its default (D23).
+    #[test]
+    fn a_flipped_high_refresh_default_brings_one_clock_where_the_three_under_it_are_new() {
+        let none = Entries::default();
+        let three = [CaptureWait, CaptureStage, DcSink];
+        let flipped = Rules {
+            new_by_default: Rules::THIS_BUILD.new_by_default | HighRefresh.bit(),
+            ..Rules::THIS_BUILD
+        };
+        let all_four = Rules {
+            new_by_default: flipped.new_by_default | three.iter().fold(0, |a, p| a | p.bit()),
+            ..Rules::THIS_BUILD
+        };
+        assert_eq!(all_four.new_by_default & OneClock.bit(), 0);
+
+        // The three under it off: nothing takes, nothing is brought.
+        let s = resolve_with(&none, &none, flipped);
+        assert!(!s.is_new(HighRefresh) && !s.is_new(OneClock));
+        assert!(s.brought.is_empty() && s.refused.is_empty());
+
+        // The three by a canary, or by their own flipped defaults: it takes,
+        // and brings `one_clock`.
+        for (rules, canary) in [(flipped, entries(&three)), (all_four, none.clone())] {
+            let s = resolve_with(&none, &canary, rules);
+            assert!(s.is_new(HighRefresh) && s.is_new(OneClock), "{rules:?}");
+            assert_eq!(s.brought, vec![OneClock], "{rules:?}");
+            assert_eq!(
+                s.canary(),
+                &canary.paths[..],
+                "{rules:?}: one_clock is no entry"
+            );
+            assert!(
+                s.refused.is_empty() && s.legacy_wire().is_empty(),
+                "{rules:?}"
+            );
+        }
+
+        // What holds the default back holds it still, and brings nothing.
+        for legacy in [OneClock, HighRefresh, DcSink, CaptureStage, CaptureWait] {
+            let s = resolve_with(&entries(&[legacy]), &none, all_four);
+            assert!(!s.is_new(HighRefresh) && !s.is_new(OneClock), "{legacy}");
+            assert!(s.brought.is_empty() && s.refused.is_empty(), "{legacy}");
+        }
+        let s = resolve_with(&parse(Some("one_clock")), &none, all_four);
+        assert_eq!(s.legacy_wire(), vec!["one_clock", "high_refresh"]);
+
+        // A list that names `one_clock` resolves it as an entry.
+        let s = resolve_with(&none, &entries(&[OneClock]), all_four);
+        assert!(s.is_new(HighRefresh) && s.canary() == [OneClock]);
+        assert!(s.brought.is_empty());
+
+        // A crash guard's hold: on `one_clock`, the default waits for it; on
+        // `high_refresh`, the entry is refused and its default brings.
+        for why in [Refusal::Crashed, Refusal::Unguarded] {
+            let s = resolve_guarded(&none, &entries(&[OneClock]), &[(OneClock, why)], all_four);
+            assert!(!s.is_new(OneClock) && !s.is_new(HighRefresh), "{why}");
+            assert_eq!(s.refused_wire(), vec![format!("one_clock:{why}")]);
+            assert!(s.brought.is_empty(), "{why}");
+
+            let s = resolve_guarded(
+                &none,
+                &entries(&[HighRefresh]),
+                &[(HighRefresh, why)],
+                all_four,
+            );
+            assert!(s.is_new(HighRefresh) && s.is_new(OneClock), "{why}");
+            assert_eq!(s.refused_wire(), vec![format!("high_refresh:{why}")]);
+            assert!(s.canary().is_empty() && s.brought == [OneClock], "{why}");
+        }
     }
 
     /// FR-167 D34 (#5035) — `one_clock` is built and off by default. It
@@ -1252,10 +1340,10 @@ mod tests {
     /// the same pass with no `one_clock` (no path, no requirement). The new
     /// paths as a mask, the refusals in order, and the implied paths.
     fn before_d34(
+        rules: Rules,
         legacy: &[MediaPath],
         canary: &[MediaPath],
     ) -> (u16, Vec<(MediaPath, Refusal)>, Vec<MediaPath>) {
-        let rules = Rules::THIS_BUILD;
         let req = |p: MediaPath| p.requires().filter(|r| *r != OneClock).collect::<Vec<_>>();
         let all = || MediaPath::ALL.into_iter().filter(|p| *p != OneClock);
         let mut forced = 0u16;
@@ -1305,13 +1393,22 @@ mod tests {
     /// R12's canary) resolves every other path as it did before D34, with the
     /// same refusals, the same canary entries taken and the same implied paths
     /// apart from `one_clock`. `one_clock` itself is new exactly where it was
-    /// brought, which is exactly where `high_refresh` is new.
+    /// brought, which is exactly where `high_refresh` is new. And so under two
+    /// builds that flip `high_refresh`'s default with `one_clock`'s still off
+    /// (#5040's review, m1): alone, and with the three under it.
     #[test]
     fn every_list_without_one_clock_resolves_as_before_d34() {
         let r12 = [CaptureWait, CaptureStage, DcSink, HighRefresh];
-        let check = |legacy: &[MediaPath], canary: &[MediaPath]| {
-            let s = resolve(&entries(legacy), &entries(canary));
-            let (new, refused, implied) = before_d34(legacy, canary);
+        let flip = |paths: &[MediaPath]| Rules {
+            new_by_default: paths
+                .iter()
+                .fold(Rules::THIS_BUILD.new_by_default, |a, p| a | p.bit()),
+            ..Rules::THIS_BUILD
+        };
+        let flipped = [flip(&[HighRefresh]), flip(&r12)];
+        let check = |rules: Rules, legacy: &[MediaPath], canary: &[MediaPath]| {
+            let s = resolve_with(&entries(legacy), &entries(canary), rules);
+            let (new, refused, implied) = before_d34(rules, legacy, canary);
             for p in MediaPath::ALL.into_iter().filter(|p| *p != OneClock) {
                 assert_eq!(
                     s.is_new(p),
@@ -1350,9 +1447,13 @@ mod tests {
                 continue;
             }
             let paths = subset(mask);
-            check(&[], &paths);
-            check(&paths, &[]);
-            check(&paths, &r12);
+            check(Rules::THIS_BUILD, &[], &paths);
+            check(Rules::THIS_BUILD, &paths, &[]);
+            check(Rules::THIS_BUILD, &paths, &r12);
+            for rules in flipped {
+                check(rules, &[], &paths);
+                check(rules, &paths, &[]);
+            }
         }
     }
 
@@ -1477,9 +1578,11 @@ mod tests {
     }
 
     /// §7.1: "A unit test walks every combination." Under this build's rules and
-    /// under three builds that do not exist yet (every path built and none on,
-    /// every path built and on, and one where a path flips before the paths it
-    /// stands on): every legacy subset of the fifteen, against no canary, each
+    /// under four builds that do not exist yet (every path built and none on,
+    /// every path built and on, one where a path flips before the paths it
+    /// stands on, and one where `high_refresh` flips with the three under it
+    /// and `one_clock` does not, so it brings `one_clock` by its default,
+    /// FR-167 D34): every legacy subset of the fifteen, against no canary, each
     /// single canary entry, and every canary subset against no legacy. About a
     /// million sessions, each held to the rules.
     #[test]
@@ -1497,6 +1600,13 @@ mod tests {
             Rules {
                 built: EVERY,
                 new_by_default: EncodeStage.bit() | RtpSink.bit() | MediaPlan.bit(),
+            },
+            Rules {
+                built: EVERY,
+                new_by_default: CaptureWait.bit()
+                    | CaptureStage.bit()
+                    | DcSink.bit()
+                    | HighRefresh.bit(),
             },
         ];
         for rules in builds {
@@ -1640,14 +1750,16 @@ mod tests {
                     }
                 }
                 // 3. New code needs either the default or a canary that took,
-                // or an entry that took only with it (FR-167 D34: `one_clock`,
-                // brought by `high_refresh`).
+                // or a path that took only with it, by its entry or its
+                // default (FR-167 D34: `one_clock`, brought by `high_refresh`).
                 if s.is_new(p) {
+                    let brought_by = s.canary.contains(&HighRefresh)
+                        || (default_new(rules, HighRefresh) && s.is_new(HighRefresh));
                     assert!(
                         default_new(rules, p)
                             || s.canary.contains(&p)
-                            || (s.brought.contains(&p) && s.canary.contains(&HighRefresh)),
-                        "{legacy:?} {canary:?}: {p} new for no reason"
+                            || (s.brought.contains(&p) && brought_by),
+                        "{rules:?} {legacy:?} {canary:?}: {p} new for no reason"
                     );
                 }
                 // 7. Only `one_clock` is ever brought, and never beside its

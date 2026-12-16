@@ -114,8 +114,9 @@ default. Two keys of the device's config move a session between the two, as list
 - **An old path forces the paths that stand on it** (`needed_by`, `media_paths.rs:129-137`):
   `capture_wait` in `rc_media_legacy` also sends back `capture_stage`, `encode_stage`,
   `one_clock` and `high_refresh`. A canary entry whose requirement is on the old path is refused as
-  `requires:<path>` (`media_paths.rs:403`). One entry brings a path it stands on: `high_refresh`
-  brings `one_clock` when it takes only with it (FR-167 D34, §12), listed `brought`, not `canary`.
+  `requires:<path>` (`media_paths.rs:655`). One path brings a path it stands on: `high_refresh`,
+  by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
+  §12), listed `brought`, not `canary`.
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
   twelve paths built, and only `stats` and `media_plan` new by default. R7's `dc_sink` (§9), R12's
   `high_refresh` and D34's `one_clock` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage`
@@ -650,20 +651,22 @@ wait on delivery, and stands on `one_clock`.
 |---|---|---|
 | Stands on | `capture_wait`, `capture_stage` | `capture_wait`, `capture_stage`, `dc_sink`, `one_clock` |
 | Its canary | `capture_wait,capture_stage,one_clock` | `capture_wait,capture_stage,dc_sink,high_refresh`, as before: the entry brings `one_clock` |
-| Its kill switch | `rc_media_legacy=one_clock`, which sends `high_refresh` back too | `rc_media_legacy=high_refresh`, which leaves `one_clock` as its own entry says |
+| Its kill switch | `rc_media_legacy=one_clock`, which sends `high_refresh` back too; across a mixed fleet `one_clock,high_refresh`, since an agent older than D34 reads `one_clock` as an unknown entry and hands the pace over on `high_refresh` (R12) | `rc_media_legacy=high_refresh`, which leaves `one_clock` as its own entry says |
 | What it turns on | the capture paced by the stage's cadence alone, and the stage's fine wait (`capture::hires_wait`) | the ladder above 25 M, VideoToolbox's low delay, and a Mac's wait on delivery |
 | A Mac | still held back by R4a (`mac_wakes_on_delivery` reads `high_refresh`): it opens unpaced, and hands nothing over | woken by its stream, in a pump that states its stage |
 
 **How `high_refresh` brings it** (`media_paths::resolve_guarded`, #5034's review n3). A path
 whose prerequisite is old is refused, so `high_refresh` standing on `one_clock` would have
-refused every R12 canary as `requires:one_clock`. Instead a canary entry `high_refresh`, where
-the list does not name `one_clock`, resolves a second time with `one_clock` added, and that answer
-stands only if `high_refresh` is new in it.
+refused every R12 canary as `requires:one_clock`, and a release that flipped `high_refresh`'s
+default alone would never have taken it. Instead, where `high_refresh` is asked, by a canary entry
+or by its flipped default (#5040's review, m1), and the list does not name `one_clock`, the lists
+resolve a second time with `one_clock` added, and that answer stands only if `high_refresh` is new
+in it.
 
 ```mermaid
 flowchart TD
     L["rc_media_legacy, rc_media_canary<br/>and the crash guard's holds"] --> P1["resolve_pass on the lists as they are"]
-    P1 --> Q{"the canary names high_refresh,<br/>not one_clock, and<br/>high_refresh did not take?"}
+    P1 --> Q{"high_refresh asked, by its entry<br/>or its flipped default, one_clock<br/>not named, and high_refresh did not take?"}
     Q -- "no" --> A1["that answer"]
     Q -- "yes" --> P2["resolve_pass again,<br/>one_clock added"]
     P2 --> R{"high_refresh new in it?"}
@@ -672,12 +675,20 @@ flowchart TD
 ```
 
 - `brought` is never `canary`, so the crash guard records only the entries the list names, and a
-  held `high_refresh` brings nothing. The session's media-paths line names it last.
+  held `high_refresh` entry brings nothing while its default is off (with the default on, the held
+  entry's path goes to that default, which brings, as D23's guard does with any path). The
+  session's media-paths line names it last.
+- A release that flips `high_refresh`'s default with `one_clock`'s still off takes it where the
+  three under it are new, as before D34, and brings `one_clock` there
+  (`a_flipped_high_refresh_default_brings_one_clock_where_the_three_under_it_are_new`); what held
+  the default back holds it still: a sink still off, a legacy `one_clock`, `high_refresh` or a path
+  under them, and the crash guard's hold on a `one_clock` entry.
 - `one_clock` comes last of `high_refresh`'s requirements in `MediaPath::ALL`'s order and stands
   on a subset of them, so a list that names neither resolves as before D34, its refusals
   included; the one difference is `one_clock` among the paths a legacy `capture_wait` or
   `capture_stage` implies. The cell `every_list_without_one_clock_resolves_as_before_d34` holds
-  every subset of the other fourteen names to a model of the old resolve.
+  every subset of the other fourteen names to a model of the old resolve, under this build and
+  under two that flip `high_refresh`'s default (alone, and with the three under it).
 
 **A capture with no clock never reaches a pump's own loop** (#5034's review m2). Before D34 only a
 `high_refresh` canary could open a capture with no gate of its own; under D34 every staged session
@@ -688,6 +699,29 @@ stage's pace is let go there with a warning (`FR-167 D34: a capture opened for a
 reached the pump's own loop`), and the loop's error arm reopens it stage-less, on the hold it read
 again (FR-167 D32), with its gate. A
 `StagedCapture`, the R4b stage that FFmpeg's loop reads, answers `false` and passes as it was.
+
+- **The let-go is counted** (#5040's review, n2): `at_own_loop` takes the pump's session and
+  writes a capture rung into its `rc:media-plan`, `<backend> -> <backend>` marked `capture` with
+  the reason `d34:let_go_at_own_loop` (`stage::LET_GO_AT_OWN_LOOP`), as D32's stage-held reopen
+  writes `d32:held_at_stage_reopen`. A capture kept writes nothing.
+- **What the let-go trusts is held** (#5040's review, m4). The let-go and `no_stage` read each
+  capture's own `paced_by_stage()`; a capture that dropped its gate on `Open::paced_by_stage` and
+  kept the trait's `false` would pass both with no clock. `pace`'s
+  `every_capture_that_drops_its_gate_for_a_stage_answers_paced_by_stage_itself` reads every `.rs`
+  file under `src`: each `impl ScreenCapture for` is in one of its two lists (scrap, WGC and the
+  SYSTEM context's drop their gate; DRM, the portal, the synthetic, `NoopCapture`,
+  `StagedCapture` and `Unstaged` keep `false`), and a new one fails until it is listed; each
+  that drops its gate overrides `paced_by_stage`; one that takes its frames from another capture
+  delegates it; and the product's reads of an `Open`'s `paced_by_stage` are the four it names.
+- **The fine wait's cost and its timer's life** (#5035's risk 2, #5040's review m2), now that
+  every staged session waits on it: `stage`'s
+  `a_staged_session_at_30_makes_one_timer_waits_once_a_tick_and_does_not_spin` runs a stage at 30
+  for a second, and reads a test-only ledger that `capture::hires_wait` keeps per thread. A stage
+  that paces its capture makes ONE timer, on its own thread at its first fine wait, and drops it
+  with its run; it waits at most once a tick, each wait within `FINE` and the timer's slack; and
+  its thread is on the CPU for under a quarter of the time it ran, so it sleeps and never spins.
+  A stage that does not pace its capture makes none. The cost on a real Windows timer is still the
+  pair's to read (#5035's AC4).
 
 **The GREEN** (`peer::vp9_stage::two_clocks::with_one_clock_every_staged_arm_reads_its_target`,
 ignored, about three minutes). Each backend's gate is the product's own decision,

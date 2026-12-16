@@ -1244,20 +1244,36 @@ fn no_stage(
 /// [`StagedCapture`] (the R4b stage the FFmpeg pump's loop reads) answers
 /// `false`, as every capture opened with its own gate does, and comes back as
 /// it was.
-pub fn at_own_loop(capturer: Box<dyn ScreenCapture>, pump: &'static str) -> Box<dyn ScreenCapture> {
+///
+/// The let-go is a capture rung in `session`'s `rc:media-plan` as well
+/// (#5040's review, n2): `<backend> -> <backend>`, marked `capture`, with
+/// [`LET_GO_AT_OWN_LOOP`] as its reason, so a reader counts it from the
+/// session's ladder as D32's stage-held reopen is counted.
+pub fn at_own_loop(
+    capturer: Box<dyn ScreenCapture>,
+    pump: &'static str,
+    session: bson::oid::ObjectId,
+) -> Box<dyn ScreenCapture> {
     if !capturer.paced_by_stage() {
         return capturer;
     }
+    let backend = capturer.backend();
     tracing::warn!(
         pump,
-        backend = capturer.backend(),
+        backend,
+        why = LET_GO_AT_OWN_LOOP,
         "FR-167 D34: a capture opened for a stage's pace reached the pump's own loop; it is let go, and the pump reopens it with its own gate"
     );
+    crate::media_plan::capture_rung(session, backend, backend, LET_GO_AT_OWN_LOOP);
     Box::new(Unstaged::of(
         &*capturer,
         "this capture was opened for a stage's pace and reached the pump's own loop",
     ))
 }
+
+/// The ladder's reason for [`at_own_loop`]'s let-go: one string, so the field
+/// counts it.
+pub(crate) const LET_GO_AT_OWN_LOOP: &str = "d34:let_go_at_own_loop";
 
 /// FR-135 R12 (#5011's review, M1) — what [`no_stage`] and [`at_own_loop`]
 /// hand a pump for a capture they let go: the capture's facts, and an error
@@ -2302,7 +2318,9 @@ mod tests {
     /// opened for a stage's pace that reaches a pump's own loop is let go
     /// there, and the loop's first ask errs, so its capture-error arm reopens
     /// the capture with its own gate. One with its own gate comes back as it
-    /// was.
+    /// was. The let-go is one capture rung in the session's ladder,
+    /// `fake -> fake` with its reason (#5040's review, n2); a capture kept
+    /// writes none.
     #[test]
     fn at_a_pump_s_own_loop_a_capture_opened_for_a_stage_s_pace_is_let_go() {
         let seen = Arc::new(Seen::default());
@@ -2310,8 +2328,24 @@ mod tests {
             .enable_time()
             .build()
             .expect("a runtime to ask in");
-        let mut capture = at_own_loop(Fake::paced("fake", &[], Ask::Frame, &seen), "test");
+        let session = bson::oid::ObjectId::new();
+        let mut let_go = None;
+        let ladder = crate::media_plan::test_ladder(session, || {
+            let_go = Some(at_own_loop(
+                Fake::paced("fake", &[], Ask::Frame, &seen),
+                "test",
+                session,
+            ));
+        });
+        let mut capture = let_go.expect("the let-go's capture");
         assert_eq!(seen.live.load(Ordering::SeqCst), 0, "the capture is let go");
+        assert_eq!(ladder.len(), 1, "one rung: {ladder:?}");
+        assert_eq!(
+            (ladder[0].from.as_str(), ladder[0].to.as_str()),
+            ("fake", "fake")
+        );
+        assert_eq!(ladder[0].why, LET_GO_AT_OWN_LOOP);
+        assert_eq!(ladder[0].kind, Some("capture"));
         assert!(!capture.paced_by_stage());
         assert_eq!(
             (capture.backend(), capture.refresh_hz()),
@@ -2323,8 +2357,17 @@ mod tests {
         );
         assert_eq!(seen.asks.load(Ordering::SeqCst), 0, "and asks no capture");
 
-        let mut capture = at_own_loop(Fake::new("fake", &[], Ask::Frame, &seen), "test");
+        let mut kept = None;
+        let ladder = crate::media_plan::test_ladder(session, || {
+            kept = Some(at_own_loop(
+                Fake::new("fake", &[], Ask::Frame, &seen),
+                "test",
+                session,
+            ));
+        });
+        let mut capture = kept.expect("the kept capture");
         assert_eq!(seen.live.load(Ordering::SeqCst), 1, "kept");
+        assert!(ladder.is_empty(), "and no rung: {ladder:?}");
         assert!(matches!(time.block_on(capture.next_frame()), Ok(Some(_))));
     }
 
@@ -2342,7 +2385,7 @@ mod tests {
             ladder(&seen),
         );
         let _stage = stage.expect("on a runtime, the capture moves onto a stage");
-        let mut capture = at_own_loop(capture, "test");
+        let mut capture = at_own_loop(capture, "test", bson::oid::ObjectId::new());
         let got = ask_until(&mut capture, ms(2000), is_frame).await;
         assert!(is_frame(&got), "a frame through the stage");
         assert_eq!(seen.live.load(Ordering::SeqCst), 1, "the stage's capture");
@@ -2410,6 +2453,71 @@ mod tests {
             );
         }
         drop(capture);
+    }
+
+    /// FR-167 D34 (#5035's risk 2; #5040's review, m2) — the fine wait's cost
+    /// and its timer's life on a staged session at 30, now that `one_clock`
+    /// puts the fine wait on every staged session, not only on R12's. A
+    /// stage that paces its capture makes ONE timer, on its own thread at its
+    /// first fine wait, and drops it with its run. It waits on it at most once
+    /// a tick, each wait at most `FINE` and the timer's slack, and its thread
+    /// is on the CPU for a small share of the time it ran: it sleeps, and
+    /// never spins. A stage that does not pace its capture makes no timer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_staged_session_at_30_makes_one_timer_waits_once_a_tick_and_does_not_spin() {
+        use super::super::hires_wait::{FINE, ledger};
+        for (label, paced) in [("test-m2-paced", true), ("test-m2-own", false)] {
+            let seen = Arc::new(Seen::default());
+            let make = move |s: &Arc<Seen>| -> Box<dyn ScreenCapture> {
+                if paced {
+                    Fake::paced("fake", &[], Ask::Frame, s)
+                } else {
+                    Fake::new("fake", &[], Ask::Frame, s)
+                }
+            };
+            let (mut capture, stage) =
+                start(make(&seen), 30, label, opener(&seen, make), ladder(&seen));
+            let stage = stage.expect("a stage");
+            let from = Instant::now();
+            while from.elapsed() < ms(1000) {
+                let _ = capture.next_frame().await;
+            }
+            drop(capture);
+            drop(stage);
+            let ran = from.elapsed();
+            let thread = format!("rc-cap-{label}");
+            // The capture's drop joins the stage's thread; this only bounds a
+            // thread that is still in its capture's call.
+            let until = Instant::now() + ms(3000);
+            while paced && ledger::of(&thread).dropped == 0 && Instant::now() < until {
+                tokio::time::sleep(ms(10)).await;
+            }
+            let book = ledger::of(&thread);
+            let asks = lock(&seen.asked_at).len() as u32;
+            if !paced {
+                assert_eq!((book.made, book.waits), (0, 0), "no timer: {book:?}");
+                continue;
+            }
+            assert_eq!(
+                (book.made, book.dropped),
+                (1, 1),
+                "one timer, dropped with the run: {book:?}"
+            );
+            assert!(
+                book.waits >= 10 && book.waits <= asks + 2,
+                "{} fine waits for {asks} asks: {book:?}",
+                book.waits
+            );
+            assert!(
+                book.waited <= (FINE + ms(4)) * book.waits,
+                "a fine wait is FINE and the timer's slack: {book:?}"
+            );
+            let cpu = book.cpu_at_drop.expect("the thread's CPU time");
+            assert!(
+                cpu < ran / 4,
+                "the stage's thread was on the CPU {cpu:?} of {ran:?}: {book:?}"
+            );
+        }
     }
 
     // ── The slot ────────────────────────────────────────────────────────────

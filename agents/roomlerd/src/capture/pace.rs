@@ -2562,8 +2562,9 @@ mod tests {
             let body = pump_body(pump);
             const LOOP: &str = "\n    loop {\n";
             assert_eq!(body.matches(LOOP).count(), 1, "{pump}: one loop of its own");
-            let call =
-                format!("\n    capturer = capture::stage::at_own_loop(capturer, \"{label}\");");
+            let call = format!(
+                "\n    capturer = capture::stage::at_own_loop(capturer, \"{label}\", session_id);"
+            );
             assert_eq!(
                 body.matches(&format!("{call}{LOOP}")).count(),
                 1,
@@ -2576,6 +2577,160 @@ mod tests {
                 "{pump}: and nowhere else"
             );
         }
+    }
+
+    /// FR-167 D34 (#5040's review, m4), red when one override goes: the
+    /// let-go at a pump's own loop (`stage::at_own_loop`) and `stage::no_stage`
+    /// trust each capture's own `paced_by_stage()`. A capture that drops its
+    /// gate on `Open::paced_by_stage` and keeps the trait's `false` would pass
+    /// both, and run with no clock (#5011's M1). So, read from the source
+    /// (every `.rs` file under `src`, each without its test modules):
+    /// - every `impl ScreenCapture for` is in one of the two lists below, and a
+    ///   new one fails until it is;
+    /// - each capture that drops its gate for a stage overrides
+    ///   `paced_by_stage`;
+    /// - a capture that takes its frames from another hands the question on;
+    /// - the reads of an `Open`'s `paced_by_stage` are the ones named here, so
+    ///   a new reader names the capture it builds.
+    #[test]
+    fn every_capture_that_drops_its_gate_for_a_stage_answers_paced_by_stage_itself() {
+        // Built from `Open::paced_by_stage` to drop the backend's own gate.
+        const DROPS: &[(&str, &str)] = &[
+            ("capture/scrap_backend.rs", "ScrapCapture"),
+            ("capture/wgc_backend.rs", "WgcCapture"),
+            ("system_context/capture_pump.rs", "SystemContextCapture"),
+        ];
+        // The trait's `false`, each for its reason.
+        const KEEPS: &[(&str, &str)] = &[
+            // Read no `Open`: a clock of their own, or none.
+            ("capture/drm_backend.rs", "DrmCapture"),
+            ("capture/portal/backend.rs", "PortalCapture"),
+            ("capture/synthetic_backend.rs", "SyntheticCapture"),
+            ("capture/mod.rs", "NoopCapture"),
+            // The stage itself, which a pump's loop reads as it is.
+            ("capture/stage.rs", "StagedCapture"),
+            // Holds nothing of the capture it stands for.
+            ("capture/stage.rs", "Unstaged"),
+        ];
+        // The product's reads of an `Open`'s `paced_by_stage`, by file: the
+        // opener's two (WGC's `primary_paced`, `scrap_open`), and the
+        // SYSTEM-context worker's two (its GDI bucket rule, its capture).
+        const READS: &[(&str, usize)] =
+            &[("capture/mod.rs", 2), ("system_context/capture_pump.rs", 2)];
+        // A file that is a test module of its own.
+        const TEST_FILES: &[(&str, &str, &str)] = &[(
+            "peer/vp9_stage/two_clocks.rs",
+            "peer/vp9_stage.rs",
+            "mod two_clocks;",
+        )];
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("a source folder") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let rel = path.strip_prefix(&root).expect("under src");
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    files.push((rel, std::fs::read_to_string(&path).expect("readable")));
+                }
+            }
+        }
+        assert!(files.len() > 100, "the walk found the sources");
+        for (test_file, parent, decl) in TEST_FILES {
+            let (_, src) = files.iter().find(|(f, _)| f == parent).expect("its parent");
+            let lines: Vec<&str> = src.lines().collect();
+            let at = lines
+                .iter()
+                .position(|l| l == decl)
+                .expect("its declaration");
+            assert_eq!(lines[at - 1], "#[cfg(test)]", "{test_file} is tests only");
+        }
+        // A file without its test modules: a `mod … {` at the top level under
+        // a `#[cfg(…test…)]`, to its closing brace at the top level.
+        let product = |src: &str| {
+            let (mut out, mut armed, mut skip) = (String::new(), false, false);
+            for line in src.lines() {
+                if skip {
+                    skip = line != "}";
+                    continue;
+                }
+                if armed && line.starts_with("mod ") && line.ends_with('{') {
+                    (armed, skip) = (false, true);
+                    continue;
+                }
+                let gate = line.starts_with("#[cfg(") && line.contains("test");
+                armed = (gate && !line.contains("not(test")) || (armed && line.starts_with("#["));
+                out.push_str(line);
+                out.push('\n');
+            }
+            out
+        };
+        let mut found = Vec::new();
+        let mut reads = Vec::new();
+        for (rel, src) in &files {
+            if TEST_FILES.iter().any(|(f, _, _)| f == rel) {
+                continue;
+            }
+            let code = product(src);
+            let n = code.matches("open.paced_by_stage").count();
+            if n > 0 {
+                reads.push((rel.clone(), n));
+            }
+            let mut lines = code.lines();
+            while let Some(line) = lines.next() {
+                if !(line.starts_with("impl") && line.contains("ScreenCapture for ")) {
+                    continue;
+                }
+                let ty = line.split("ScreenCapture for ").nth(1).unwrap_or("");
+                let ty = ty.split([' ', '<']).next().unwrap_or("").to_string();
+                let block: Vec<&str> = lines.by_ref().take_while(|l| *l != "}").collect();
+                found.push((rel.clone(), ty, block.join("\n")));
+            }
+        }
+        let listed = DROPS.iter().chain(KEEPS);
+        for (rel, ty, _) in &found {
+            assert!(
+                listed.clone().any(|(f, t)| f == rel && t == ty),
+                "{rel}: `impl ScreenCapture for {ty}` is in neither list. If it drops its \
+                 gate on `Open::paced_by_stage`, it overrides `paced_by_stage`, in DROPS"
+            );
+        }
+        for (rel, ty) in listed {
+            assert!(
+                found.iter().any(|(f, t, _)| f == rel && t == ty),
+                "{rel}: no `impl ScreenCapture for {ty}`: the list is stale"
+            );
+        }
+        const OVERRIDE: &str = "    fn paced_by_stage(&self) -> bool {";
+        for (rel, ty) in DROPS {
+            let (_, _, block) = found
+                .iter()
+                .find(|(f, t, _)| f == rel && t == ty)
+                .expect(ty);
+            assert!(
+                block.contains(OVERRIDE),
+                "{rel}: {ty} drops its gate for a stage, so it says so: override `paced_by_stage`"
+            );
+        }
+        for (rel, ty, block) in &found {
+            if block.contains(".next_frame(") {
+                assert!(
+                    block.contains(OVERRIDE) && block.contains(".paced_by_stage()"),
+                    "{rel}: {ty} takes its frames from another capture: it delegates `paced_by_stage`"
+                );
+            }
+        }
+        reads.sort();
+        let mut want: Vec<_> = READS.iter().map(|(f, n)| (f.to_string(), *n)).collect();
+        want.sort();
+        assert_eq!(
+            reads, want,
+            "the reads of an `Open`'s `paced_by_stage`: a new one names the capture it builds"
+        );
     }
 
     /// FR-167 D32 (#5025), red first — the pumps, read from `peer.rs` as

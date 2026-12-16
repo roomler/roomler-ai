@@ -2320,7 +2320,7 @@ as the thread's name does:
 | `agents/roomlerd/src/peer.rs:8258`, `:8667`, `:8756`, `:8773`, `:8824`, `:9056` | the flip's reopen, the gate's hold, the pace, the paced take's due, the motion replayed on a taken frame, the stop |
 | `agents/roomlerd/src/peer.rs:8379`, `:8421` | the count of the capture's opens, read before the payload's arm, and the staged publish |
 | `agents/roomlerd/src/peer.rs:10741`, `:10746`, `:11005` | the rungs into the window, `rc:video-info` again after a reopen, the heartbeat's `capture_stage` |
-| `agents/roomlerd/src/media_plan.rs:758`, `:765` | the ladder step and `no_capture` |
+| `agents/roomlerd/src/media_plan.rs:753`, `:760` | the ladder step and `no_capture` |
 | `agents/roomlerd/src/media_share.rs:821`, `:994` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
 | `agents/roomlerd/src/media_share.rs:685`, `:700`, `:727` | `Pipeline::opens_epoch`, `publish_staged_video_info`, and `capture_opens_again`, which counts each open: a staged payload stores no capture off X once an open began after its arm was read |
 
@@ -3136,11 +3136,15 @@ MacBook proves what it buys.
 ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)), and the line `ffmpeg encoder opened
 (constant-quality + maxrate cap)` carries `high_refresh=true`.
 
-⚠️ **Only a device's canary runs it, by construction.** `high_refresh` stands on `capture_wait`,
-`capture_stage` and R7's `dc_sink` (FR-135 §7.1), so a device turns it on with
-`rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`. A canary that leaves one of the
-three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:650`](../agents/roomlerd/src/media_paths.rs#L650)),
-and a flipped default takes only where the three are new (`:662`), so R12's flip waits for R7's.
+⚠️ **Only a device's canary runs it, by construction.** `high_refresh` stands on four paths:
+`capture_wait`, `capture_stage`, R7's `dc_sink` (FR-135 §7.1) and D34's `one_clock` (FR-167 D34).
+A device turns it on with `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`, and
+the entry brings `one_clock` (`media_paths::resolve_guarded`, below). A canary that leaves one of
+the first three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:655`](../agents/roomlerd/src/media_paths.rs#L655)).
+A flipped default takes only where the first three are new (`:667`), so R12's flip waits for
+R7's, and there it brings `one_clock` as a canary entry does (#5040's review, m1). So a release
+that flips `high_refresh`'s default takes it with `one_clock`'s default still off, and it can never
+run new code over an old `one_clock`.
 The viewer's half, the pointer-move gap per rate tier and the MediaCapabilities query from the
 session's target, is #4995's second PR; the capture's half is #4996 (below), and the bench on macOS #4997.
 
@@ -3163,8 +3167,11 @@ condvar on each delivery, with nobody waiting (`FrameSlot::put`, below).
 > `one_clock` stands on `capture_wait` and `capture_stage`; `high_refresh` stands on it, and its
 > canary entry brings it, so `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`
 > reads as before. `rc_media_canary=capture_wait,capture_stage,one_clock` turns on the handover
-> alone, and `rc_media_legacy=one_clock` sends it back, `high_refresh` with it. In the tables below
-> every row but the Mac's follows `one_clock`; a Mac still lifts its hold only on `high_refresh`.
+> alone, and `rc_media_legacy=one_clock` sends it back, `high_refresh` with it. Across a mixed
+> fleet the key is `rc_media_legacy=one_clock,high_refresh`: an agent older than D34 reads
+> `one_clock` as an unknown entry and hands the pace over on `high_refresh`, as R12 did
+> (#5040's review, n3). In the tables below every row but the Mac's follows `one_clock`; a Mac
+> still lifts its hold only on `high_refresh`.
 > [rc-media-pipeline.md §12](rc-media-pipeline.md#one-clock-at-every-rate-one_clock-fr-167-d34-5035)
 > has the migration and the GREEN.
 
@@ -3234,10 +3241,17 @@ for the stage it expects, so a stage thread that fails to spawn leaves the sessi
 poll arm, its backend's gate kept. Since FR-167 D34 each data-channel pump's own loop applies the
 same rule at its entry, on the line before it (`stage::at_own_loop`, #5034's review m2): a capture
 opened for a stage's pace that reached the loop by any road is let go there, with a warning, and
-the error arm reopens it stage-less, on the hold it read again (D32). A `StagedCapture` answers
-`false` and passes. Each backend
+the error arm reopens it stage-less, on the hold it read again (D32). The let-go is a capture rung
+in the session's `rc:media-plan` too, `<backend> -> <backend>` with the reason
+`d34:let_go_at_own_loop`, so the field counts it as it counts D32's stage-held reopen (#5040's
+review, n2). A `StagedCapture` answers `false` and passes. Each backend
 answers `ScreenCapture::paced_by_stage()` from its open
-([`capture/mod.rs:739`](../agents/roomlerd/src/capture/mod.rs#L739)), and the stage reads that
+([`capture/mod.rs:739`](../agents/roomlerd/src/capture/mod.rs#L739)). A source cell holds every
+`impl ScreenCapture` to one of two lists, and each that drops its gate on `Open::paced_by_stage`
+(scrap, WGC, the SYSTEM context's) to an override of its own, so the let-go and `no_stage` never
+trust a default `false` (`pace`'s
+`every_capture_that_drops_its_gate_for_a_stage_answers_paced_by_stage_itself`, #5040's review,
+m4). The stage reads that
 answer into its facts at each open and reopen
 ([`stage.rs:714`](../agents/roomlerd/src/capture/stage.rs#L714)). DRM, the portal and mutter have
 no gate to drop, and answer `false`. The hold's every case is a table test: all 32 rows of what

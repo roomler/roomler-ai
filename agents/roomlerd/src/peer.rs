@@ -4553,7 +4553,7 @@ async fn media_pump_vp9_444_dc(
             tracing::debug!(session = %task_session, "VP9-444 DC send task exiting (channel closed)");
         });
     }
-    capturer = capture::stage::at_own_loop(capturer, "VP9-444 DC");
+    capturer = capture::stage::at_own_loop(capturer, "VP9-444 DC", session_id);
     loop {
         // rc.443 — owner-liveness beat, FIRST statement of the loop: a
         // joiner finding this stale evicts the pipeline (a wedged encode
@@ -7919,7 +7919,7 @@ async fn media_pump_ffmpeg_dc(
             return;
         }
     }
-    capturer = capture::stage::at_own_loop(capturer, "FFmpeg DC");
+    capturer = capture::stage::at_own_loop(capturer, "FFmpeg DC", session_id);
     loop {
         // FR-65 P0 — close the PREVIOUS pass and open this one. At the top
         // rather than the tail, so every `continue` path in this loop counts.

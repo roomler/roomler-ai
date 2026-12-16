@@ -87,6 +87,13 @@ impl Default for HiResWait {
 impl HiResWait {
     /// The best timer this host gives ([`Kind`]).
     pub fn new() -> Self {
+        let wait = Self::best();
+        #[cfg(test)]
+        ledger::note(|e| e.made += 1);
+        wait
+    }
+
+    fn best() -> Self {
         #[cfg(target_os = "windows")]
         {
             if let Some(timer) = win::Timer::new(true) {
@@ -120,6 +127,17 @@ impl HiResWait {
     /// passed. A timer that refuses to be set or waited on falls to a sleep for
     /// this wait and every one after it.
     pub fn wait_until(&mut self, deadline: Instant) {
+        #[cfg(test)]
+        let began = Instant::now();
+        self.wait(deadline);
+        #[cfg(test)]
+        ledger::note(|e| {
+            e.waits += 1;
+            e.waited += began.elapsed();
+        });
+    }
+
+    fn wait(&mut self, deadline: Instant) {
         let now = Instant::now();
         if deadline <= now {
             return;
@@ -152,6 +170,98 @@ impl HiResWait {
             return;
         }
         std::thread::sleep(rest);
+    }
+}
+
+/// FR-167 D34 (#5035's risk 2; #5040's review, m2) — what each thread's
+/// timers did, for the cells: how many were made and dropped, the fine waits
+/// and the time in them, and the thread's CPU time when its last timer
+/// dropped. Keyed by the thread's name, so a cell reads its own stage
+/// (`rc-cap-<label>`) while other cells run.
+#[cfg(test)]
+pub(crate) mod ledger {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Entry {
+        pub(crate) made: u32,
+        pub(crate) dropped: u32,
+        pub(crate) waits: u32,
+        pub(crate) waited: Duration,
+        pub(crate) cpu_at_drop: Option<Duration>,
+    }
+
+    static BOOK: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
+
+    /// This thread's entry, changed by `f`.
+    pub(super) fn note(f: impl FnOnce(&mut Entry)) {
+        let name = std::thread::current().name().unwrap_or("").to_string();
+        let mut book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+        f(book
+            .get_or_insert_with(HashMap::new)
+            .entry(name)
+            .or_default());
+    }
+
+    /// The entry of the thread named `thread`.
+    pub(crate) fn of(thread: &str) -> Entry {
+        let book = BOOK.lock().unwrap_or_else(|e| e.into_inner());
+        book.as_ref()
+            .and_then(|b| b.get(thread).cloned())
+            .unwrap_or_default()
+    }
+
+    /// The CPU time this thread has used.
+    pub(super) fn thread_cpu() -> Option<Duration> {
+        #[cfg(unix)]
+        {
+            // SAFETY: a timespec is plain data, and all zeroes is a valid one.
+            let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid clock id and a timespec on the stack.
+            let ok = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0;
+            ok.then(|| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+            let zero = || FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+            // SAFETY: the pseudo-handle of this thread and four FILETIMEs on the
+            // stack.
+            let ok = unsafe {
+                GetThreadTimes(
+                    GetCurrentThread(),
+                    &mut created,
+                    &mut exited,
+                    &mut kernel,
+                    &mut user,
+                )
+            } != 0;
+            let units =
+                |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            ok.then(|| Duration::from_nanos((units(kernel) + units(user)) * 100))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HiResWait {
+    fn drop(&mut self) {
+        let cpu = ledger::thread_cpu();
+        ledger::note(|e| {
+            e.dropped += 1;
+            e.cpu_at_drop = cpu;
+        });
     }
 }
 
