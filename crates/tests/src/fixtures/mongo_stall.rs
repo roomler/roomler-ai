@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+//! #5053 — a TCP forwarder in front of the test MongoDB that holds the
+//! commands a test names: the stand-in for a primary that answers its
+//! heartbeats and takes a write, and never acknowledges it (a database under
+//! memory pressure stalls its writes before it refuses them).
+//!
+//! - **pass**: every message flows both ways, as it is.
+//! - **hold**: [`MongoStall::hold`] names a command and the collection it
+//!   targets (`insert` on `ws_sessions`, `find` on `users`). A client message
+//!   whose command document starts with that pair is read whole and not
+//!   forwarded, and its connection forwards nothing more from the client
+//!   until [`MongoStall::release`]. The socket stays open both ways, so the
+//!   driver sees an operation in flight with no answer and no error. Every
+//!   other connection, the driver's monitors among them, keeps passing: the
+//!   server still answers its heartbeats, and the driver still selects it.
+//! - **release**: every held message goes on to the server, late, and the
+//!   connection passes again. What the server answers reaches the client if
+//!   the client is still there.
+//!
+//! The forwarder runs on a runtime of its own, on a thread of its own. A
+//! `TestApp`'s teardown blocks the test's thread while it drops its database
+//! through the URL the app was given, so a forwarder driven by the test's
+//! runtime would not forward that drop, and the database would leak.
+//!
+//! Dropping the forwarder stops its runtime, which closes its sockets.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+/// `OP_MSG`, the opcode every command of a current driver travels in.
+const OP_MSG: i32 = 2013;
+/// The `OP_MSG` flag saying a CRC-32C checksum ends the message.
+const CHECKSUM_PRESENT: u32 = 1;
+/// The largest message a server accepts (`maxMessageSizeBytes`); a length
+/// past it is not a MongoDB message.
+const MAX_MESSAGE: usize = 48_000_000;
+
+#[derive(Default)]
+struct Shared {
+    /// The `(command, collection)` pairs held now.
+    holds: Mutex<Vec<(String, String)>>,
+    /// Messages held so far, released or not.
+    held: AtomicU64,
+    /// Messages held now, not yet released.
+    waiting: AtomicU64,
+}
+
+impl Shared {
+    fn holds(&self, command: &str, collection: &str) -> bool {
+        // A std mutex, held for the read only, never across an await.
+        self.holds
+            .lock()
+            .expect("holds")
+            .iter()
+            .any(|(c, n)| c == command && n == collection)
+    }
+}
+
+/// The forwarder. Start it with [`MongoStall::start`], point a server at
+/// [`MongoStall::url_for`], then name what to hold.
+pub struct MongoStall {
+    addr: SocketAddr,
+    shared: Arc<Shared>,
+    /// Bumped by every release; a held message waits for a bump.
+    released: watch::Sender<u64>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl MongoStall {
+    /// Listen on a free loopback port and forward every connection to the
+    /// MongoDB that `upstream_url` names (its first host).
+    pub fn start(upstream_url: &str) -> Self {
+        let upstream = host_port(upstream_url);
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind the Mongo forwarder");
+        let addr = listener.local_addr().expect("the forwarder's address");
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking listener");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("mongo-stall")
+            .enable_all()
+            .build()
+            .expect("the forwarder's runtime");
+        let shared = Arc::new(Shared::default());
+        let (released, _) = watch::channel(0u64);
+        runtime.spawn(accept_loop(
+            listener,
+            upstream,
+            shared.clone(),
+            released.clone(),
+        ));
+        Self {
+            addr,
+            shared,
+            released,
+            runtime: Some(runtime),
+        }
+    }
+
+    /// The URL to give a server: `original` with its hosts replaced by the
+    /// forwarder's address (credentials, path and options kept), and
+    /// `directConnection=true`, so that the driver talks to the forwarder
+    /// alone and never to a member the server names.
+    pub fn url_for(&self, original: &str) -> String {
+        let (scheme, rest) = original.split_once("://").unwrap_or(("mongodb", original));
+        assert_eq!(scheme, "mongodb", "the forwarder takes a mongodb:// URL");
+        let (authority, tail) = match rest.find(['/', '?']) {
+            Some(at) => (&rest[..at], &rest[at..]),
+            None => (rest, ""),
+        };
+        let userinfo = authority
+            .rsplit_once('@')
+            .map(|(u, _)| format!("{u}@"))
+            .unwrap_or_default();
+        let (path, query) = match tail.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (tail, None),
+        };
+        let path = if path.is_empty() { "/" } else { path };
+        let query = match query {
+            Some(q) if !q.is_empty() => format!("{q}&directConnection=true"),
+            _ => "directConnection=true".to_string(),
+        };
+        format!("mongodb://{userinfo}{}{path}?{query}", self.addr)
+    }
+
+    /// Hold every message, from now on, whose command is `command` on
+    /// `collection`: `hold("insert", "ws_sessions")`.
+    pub fn hold(&self, command: &str, collection: &str) {
+        self.shared
+            .holds
+            .lock()
+            .expect("holds")
+            .push((command.to_string(), collection.to_string()));
+    }
+
+    /// Forward every held message, late, and hold nothing more.
+    pub fn release(&self) {
+        self.shared.holds.lock().expect("holds").clear();
+        self.released.send_modify(|n| *n += 1);
+    }
+
+    /// How many messages have been held, released or not: proof that the
+    /// command a test names was sent.
+    pub fn held(&self) -> u64 {
+        self.shared.held.load(Ordering::SeqCst)
+    }
+
+    /// How many held messages wait for a release now.
+    pub fn waiting(&self) -> u64 {
+        self.shared.waiting.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for MongoStall {
+    fn drop(&mut self) {
+        // Not a plain drop: a runtime dropped inside the test's own runtime
+        // panics. This one stops its tasks, and with them their sockets.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// `host:port` of the first host of a `mongodb://[user:pass@]host[:port][,…][/db][?opts]`
+/// URL.
+fn host_port(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    let hosts = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let first = hosts.split(',').next().unwrap_or(hosts);
+    if first.contains(':') {
+        first.to_string()
+    } else {
+        format!("{first}:27017")
+    }
+}
+
+/// Accept connections and forward each to `upstream`.
+async fn accept_loop(
+    listener: std::net::TcpListener,
+    upstream: String,
+    shared: Arc<Shared>,
+    released: watch::Sender<u64>,
+) {
+    let listener = TcpListener::from_std(listener).expect("the forwarder's listener");
+    loop {
+        let Ok((client, _)) = listener.accept().await else {
+            continue;
+        };
+        let Ok(server) = TcpStream::connect(&upstream).await else {
+            // No upstream: close the client, as a refused server would.
+            drop(client);
+            continue;
+        };
+        let _ = client.set_nodelay(true);
+        let _ = server.set_nodelay(true);
+        let (client_rx, client_tx) = client.into_split();
+        let (server_rx, server_tx) = server.into_split();
+        tokio::spawn(up(
+            client_rx,
+            server_tx,
+            shared.clone(),
+            released.subscribe(),
+        ));
+        tokio::spawn(down(server_rx, client_tx));
+    }
+}
+
+/// The client-to-server side of one connection: whole messages, each looked
+/// at before it goes on.
+async fn up(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    shared: Arc<Shared>,
+    mut released: watch::Receiver<u64>,
+) {
+    loop {
+        let mut message = vec![0u8; 16];
+        if from.read_exact(&mut message).await.is_err() {
+            let _ = to.shutdown().await;
+            return;
+        }
+        let length = i32::from_le_bytes(message[..4].try_into().expect("four bytes"));
+        let Ok(length) = usize::try_from(length) else {
+            return;
+        };
+        if !(16..=MAX_MESSAGE).contains(&length) {
+            return;
+        }
+        message.resize(length, 0);
+        if from.read_exact(&mut message[16..]).await.is_err() {
+            let _ = to.shutdown().await;
+            return;
+        }
+        if let Some((command, collection)) = command_of(&message)
+            && shared.holds(&command, &collection)
+        {
+            shared.held.fetch_add(1, Ordering::SeqCst);
+            shared.waiting.fetch_add(1, Ordering::SeqCst);
+            // Marked seen first, so a release from here on is not missed.
+            released.borrow_and_update();
+            while shared.holds(&command, &collection) {
+                if released.changed().await.is_err() {
+                    return;
+                }
+            }
+            shared.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        if to.write_all(&message).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The server-to-client side of one connection: bytes, as they come.
+async fn down(mut from: OwnedReadHalf, mut to: OwnedWriteHalf) {
+    let _ = tokio::io::copy(&mut from, &mut to).await;
+    let _ = to.shutdown().await;
+}
+
+/// The command a client message carries, and the collection it targets: the
+/// first element of an `OP_MSG`'s body, when that element is a string
+/// (`{insert: "ws_sessions", …}` → `("insert", "ws_sessions")`). `None` for
+/// any other message: a legacy opcode, a body that starts otherwise.
+fn command_of(message: &[u8]) -> Option<(String, String)> {
+    let int = |at: usize| -> Option<i32> {
+        Some(i32::from_le_bytes(
+            message.get(at..at + 4)?.try_into().ok()?,
+        ))
+    };
+    if int(12)? != OP_MSG {
+        return None;
+    }
+    let flags = int(16)? as u32;
+    let end = if flags & CHECKSUM_PRESENT != 0 {
+        message.len().checked_sub(4)?
+    } else {
+        message.len()
+    };
+    let mut at = 20;
+    while at < end {
+        let kind = *message.get(at)?;
+        at += 1;
+        let size = usize::try_from(int(at)?).ok()?;
+        match kind {
+            // The body: one document, the command.
+            0 => return first_string(message.get(at..at + size)?),
+            // A document sequence (an insert's documents): skipped whole.
+            1 => at += size,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The key and the value of a BSON document's first element, when that
+/// element is a string.
+fn first_string(document: &[u8]) -> Option<(String, String)> {
+    const STRING: u8 = 0x02;
+    if *document.get(4)? != STRING {
+        return None;
+    }
+    let key_end = 5 + document.get(5..)?.iter().position(|b| *b == 0)?;
+    let key = std::str::from_utf8(document.get(5..key_end)?).ok()?;
+    let len_at = key_end + 1;
+    let len = i32::from_le_bytes(document.get(len_at..len_at + 4)?.try_into().ok()?);
+    // The length counts the string's closing NUL.
+    let len = usize::try_from(len).ok()?.checked_sub(1)?;
+    let value = std::str::from_utf8(document.get(len_at + 4..len_at + 4 + len)?).ok()?;
+    Some((key.to_string(), value.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHECKSUM_PRESENT, OP_MSG, command_of, host_port};
+
+    /// An `OP_MSG` as a driver frames one: the header, the flags, a document
+    /// sequence named `documents` when given, and the command body.
+    fn op_msg(body: &bson::Document, documents: &[bson::Document], flags: u32) -> Vec<u8> {
+        let mut sections = Vec::new();
+        if !documents.is_empty() {
+            let mut sequence = b"documents\0".to_vec();
+            for d in documents {
+                sequence.extend(bson::to_vec(d).expect("a document"));
+            }
+            sections.push(1u8);
+            sections.extend(((sequence.len() + 4) as i32).to_le_bytes());
+            sections.extend(sequence);
+        }
+        sections.push(0u8);
+        sections.extend(bson::to_vec(body).expect("the body"));
+        let checksum = if flags & CHECKSUM_PRESENT != 0 { 4 } else { 0 };
+        let length = 16 + 4 + sections.len() + checksum;
+        let mut message = Vec::new();
+        message.extend((length as i32).to_le_bytes());
+        message.extend(7i32.to_le_bytes());
+        message.extend(0i32.to_le_bytes());
+        message.extend(OP_MSG.to_le_bytes());
+        message.extend(flags.to_le_bytes());
+        message.extend(sections);
+        message.extend(vec![0u8; checksum]);
+        message
+    }
+
+    #[test]
+    fn reads_the_command_and_its_collection_past_a_document_sequence() {
+        let insert = bson::doc! { "insert": "ws_sessions", "ordered": true, "$db": "t" };
+        let row = bson::doc! { "_id": 1, "ended_at": bson::Bson::Null };
+        assert_eq!(
+            command_of(&op_msg(&insert, &[row], 0)),
+            Some(("insert".into(), "ws_sessions".into()))
+        );
+        let find = bson::doc! { "find": "users", "filter": { "_id": 1 }, "limit": 1 };
+        assert_eq!(
+            command_of(&op_msg(&find, &[], CHECKSUM_PRESENT)),
+            Some(("find".into(), "users".into()))
+        );
+        // A command whose first element is no string (a heartbeat).
+        let hello = bson::doc! { "hello": 1, "$db": "admin" };
+        assert_eq!(command_of(&op_msg(&hello, &[], 0)), None);
+        // A legacy opcode, and a message cut short.
+        let mut legacy = op_msg(&find, &[], 0);
+        legacy[12..16].copy_from_slice(&2004i32.to_le_bytes());
+        assert_eq!(command_of(&legacy), None);
+        let cut = op_msg(&find, &[], 0);
+        assert_eq!(command_of(&cut[..cut.len() - 8]), None);
+    }
+
+    #[test]
+    fn host_port_reads_the_first_host_of_every_url_shape() {
+        assert_eq!(host_port("mongodb://localhost:27019"), "localhost:27019");
+        assert_eq!(
+            host_port("mongodb://u:p@127.0.0.1:27019/?authSource=admin"),
+            "127.0.0.1:27019"
+        );
+        assert_eq!(host_port("mongodb://db?x=1"), "db:27017");
+        assert_eq!(host_port("mongodb://a:1,b:2/db"), "a:1");
+    }
+}
