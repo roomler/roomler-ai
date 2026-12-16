@@ -22,7 +22,7 @@ import { createPinia, setActivePinia } from 'pinia'
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(async () => ({ ice_servers: [] })) } }))
 
 import { decodeErrorStage, decodeErrorWireMessage, useRemoteControl } from '@/composables/useRemoteControl'
-import { rememberedCellFailures } from '@/composables/videoCells'
+import { rememberCellFailure, rememberedCellFailures } from '@/composables/videoCells'
 import type { Agent, AgentCapabilities } from '@/stores/agents'
 import { useWsStore } from '@/stores/ws'
 
@@ -461,12 +461,15 @@ describe.each([RELAYED, MOVED])('FR-148 P4b-6 step 6b — the decode path restar
     expect(FakePc.all[0]!.closed).toBe(true)
     expect(w.terminated).toBe(true)
     // And renegotiates: every request after the verdict asks for another
-    // transport (with no answer from a server, the page asks again at 4 s).
+    // cell (with no answer from a server, the page asks again at 4 s). The
+    // verdict covers its own cell only (#5043): the codec's other chroma is
+    // another decoder path, so the redial runs it.
     await flush(5_000)
     const requests = r.sentOf('rc:session.request')
     expect(requests.length).toBeGreaterThanOrEqual(2)
-    expect(requests[0]!.preferred_transport).toBe(DC)
-    expect(requests.slice(1).map((q) => q.preferred_transport)).not.toContain(DC)
+    expect([requests[0]!.preferred_transport, requests[0]!.chroma_pref]).toEqual([DC, 'yuv444'])
+    expect(cell).toBe('vp9:yuv444')
+    for (const q of requests.slice(1)) expect([q.preferred_transport, q.chroma_pref]).toEqual([DC, 'yuv420'])
   })
 
   it('cell 7: restarts whose key frames never land whole hand over to the re-create after 3', async () => {
@@ -622,5 +625,55 @@ describe.each([RELAYED, MOVED])('FR-148 P4b-6 step 6b — the decode path restar
     expect(w.terminated).toBe(true)
     expect(r.rc.dcActive.value).toBe(false)
     expect(r.sentOf('rc:terminate')).toEqual([])
+  })
+})
+
+// #5043 — a failed cell is that cell, on this page and across page loads. The
+// device above is the issue's host class: VP9 (libvpx, both chromas) is its
+// only data-channel codec, and OpenH264 serves the RTP track. Each chroma of a
+// codec is its own decoder path (Android's Chrome: VP9 profile 0 on the
+// platform's decoder, profile 1 in software), so a 4:2:0 failure must not take
+// 4:4:4 with it, and a 4:4:4 failure must not take 4:2:0 (cell 6 above).
+describe('#5043 — a failure covers its own cell, remembered or banned on this page', () => {
+  /** Connect and bring the session up to its data channel, before any frame. */
+  async function upTo(r: Rig) {
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    r.deliver({ t: 'rc:session.created', session_id: S1, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: S1 })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: S1, sdp: 'v=0\r\n' })
+    await flush()
+    r.pc().setState('connected')
+    r.ch('control').open()
+    r.ch('input').open()
+    await flush(1_000)
+    expect(r.rc.dcActive.value).toBe(true)
+  }
+
+  it('a VP9 4:2:0 failure remembered on an earlier visit: connect runs VP9 4:4:4, and the picker greys 4:2:0 only', async () => {
+    rememberCellFailure(AGENT, 'vp9', 'yuv420', navigator.userAgent)
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    const [q] = r.sentOf('rc:session.request')
+    expect([q!.preferred_transport, q!.chroma_pref]).toEqual([DC, 'yuv444'])
+    expect(r.rc.cellVerdicts.value.vp9.yuv420).toMatchObject({ ok: false, reason: 'failedBefore' })
+    expect(r.rc.cellVerdicts.value.vp9.yuv444.ok).toBe(true)
+  })
+
+  it('a VP9 4:2:0 decoder that fails before its first frame: the redial runs VP9 4:4:4, and says why', async () => {
+    const r = makeRig()
+    r.rc.codecChoice.value = 'vp9-420'
+    await upTo(r)
+    const first = r.sentOf('rc:session.request')
+    expect(first.map((q) => [q.preferred_transport, q.chroma_pref])).toEqual([[DC, 'yuv420']])
+    r.w().say({ type: 'decoder-error', error: 'Unsupported configuration' })
+    await flush(5_000)
+    expect(cellOf()).toEqual(['vp9:yuv420'])
+    const later = r.sentOf('rc:session.request').slice(1)
+    expect(later.length).toBeGreaterThanOrEqual(1)
+    for (const q of later) expect([q.preferred_transport, q.chroma_pref]).toEqual([DC, 'yuv444'])
+    expect(r.rc.rankNote.value).toMatchObject({ codec: 'vp9', chroma: 'yuv444', reason: 'failedBefore' })
+    expect(r.rc.cellVerdicts.value.vp9.yuv420).toMatchObject({ ok: false, reason: 'failedBefore' })
+    expect(r.rc.cellVerdicts.value.vp9.yuv444.ok).toBe(true)
   })
 })
