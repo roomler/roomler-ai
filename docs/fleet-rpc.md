@@ -118,7 +118,7 @@ answers `rc:rpc.cancel` with an `rc:rpc.result` carrying `error`
 the command has reached. On an agent from the release that carries this change
 (FR-163 P2), a question still waiting on the device's person is withdrawn and
 its panel taken down, and a command approved and not started does not start
-(`withdraw_exec`, [`signaling.rs:10393`](../agents/roomlerd/src/signaling.rs#L10393)).
+(`withdraw_exec`, [`signaling.rs:10281`](../agents/roomlerd/src/signaling.rs#L10281)).
 Its SYSTEM service keeps each cancel for as long as a request may run, the last
 256 of them, so a command it claims after its cancel does not start either, and
 its result says the caller cancelled it (`cancelled_first`,
@@ -694,7 +694,7 @@ run the command as root:
 | The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1013`](../crates/modules/fleet/src/agent_exec.rs#L1013) |
 | Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:374`](../crates/modules/fleet/src/agent_exec.rs#L374) |
 | The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3439`](../crates/modules/fleet/src/hub.rs#L3439) |
-| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7293`](../agents/roomlerd/src/signaling.rs#L7293) |
+| The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7204`](../agents/roomlerd/src/signaling.rs#L7204) |
 
 The word is kept per connection, never read from the stored row, for the reason
 `ssh-grant-ack` is: after a rollback the row still promises what the running
