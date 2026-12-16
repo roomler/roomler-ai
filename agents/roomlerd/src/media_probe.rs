@@ -9672,7 +9672,9 @@ mod leader {
     /// parameter, through no map and no task-local: the spawn hands it to
     /// `media_pump`, the dispatcher to each of its four FFmpeg calls, the
     /// wrapper to the leader in its `Entry`, and `start` makes the task's
-    /// lifetime a child of it. On a connected pair the session's end ends
+    /// lifetime a child of it. FR-167 D33 (R10b): the spawn has a second arm,
+    /// the ON dispatcher (`peer::dc_on::run`), which hands it to its one
+    /// FFmpeg call, the same wrapper. On a connected pair the session's end ends
     /// the task `session_end`, and the pump's end `pump_ended`; and the task
     /// writes its line once `run` has returned (D72).
     /// It takes 4a's turn: no timed cell may run beside its peers.
@@ -9717,12 +9719,35 @@ mod leader {
         );
         assert_eq!(the_line(&out), want);
         close(viewer, device).await;
+        // The pump's spawn: two arms, by the session's DataChannel binding.
+        // OFF's `media_pump` and the ON dispatcher each take the session's end.
         let src = squeezed(&include_str!("peer.rs").replace("\r\n", "\n"));
         let spawn = &src[src
-            .find("letpump=tokio::spawn(media_pump(")
+            .find("letpump=matchdc_binding{")
             .expect("the pump's spawn")..];
-        let spawn = &spawn[..spawn.find("));").expect("its end")];
-        assert!(spawn.ends_with("session_end.clone()"), "{spawn}");
+        let spawn = &spawn[..spawn.find("};").expect("its end")];
+        assert_eq!(spawn.matches("tokio::spawn(").count(), 2, "{spawn}");
+        let off = &spawn[spawn
+            .find("None=>tokio::spawn(media_pump(")
+            .expect("the OFF arm")..];
+        let off = &off[..off.find(")),").expect("its end")];
+        assert!(off.ends_with("session_end.clone()"), "{off}");
+        let on = &spawn[spawn
+            .find("Some(binding)=>tokio::spawn(dc_on::run(binding,dc_on::DcParts{")
+            .expect("the ON arm")..];
+        let on = &on[..on.find("})),").expect("its end")];
+        assert!(on.ends_with("session_end:session_end.clone(),"), "{on}");
+        let dc_on = squeezed(&include_str!("peer/dc_on.rs").replace("\r\n", "\n"));
+        let run = &dc_on[dc_on
+            .find("pub(super)asyncfnrun(binding:Binding,parts:DcParts){")
+            .expect("the ON dispatcher")..];
+        let run = &run[..run.find("asyncfnno_pump(").expect("run's end")];
+        assert!(run.contains("session_end,}=parts;"), "the dispatcher's own");
+        let ffmpeg = "returnsuper::run_ffmpeg_dc_session(";
+        assert_eq!(run.matches(ffmpeg).count(), 1, "its one FFmpeg call");
+        let call = &run[run.find(ffmpeg).unwrap()..];
+        let call = &call[..call.find(".await;").expect("its end")];
+        assert!(call.ends_with("media_paths,session_end)"), "{call}");
         let dispatcher = squeezed(&peer_fn("media_pump"));
         assert!(dispatcher.contains(
             "media_paths:crate::media_paths::MediaPaths,\

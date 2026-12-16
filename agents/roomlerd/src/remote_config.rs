@@ -396,17 +396,19 @@ impl RemoteConfigServices {
     ///
     /// ⚠️ Blocking: the record's write flushes the file and its name. Call it
     /// off the async runtime's workers (`spawn_blocking`, review F8).
+    ///
+    /// FR-167 D33 — `hello` is the hello's arm for this session
+    /// (`signaling`'s offer reads it once): `cell_table` runs only where it is
+    /// on, and is held back before the guard's record, so a session that
+    /// cannot run it records nothing for it.
     pub fn media_paths_for_session(
         &self,
         session_id: bson::oid::ObjectId,
         delegated: Option<&str>,
+        hello: bool,
     ) -> crate::media_paths::MediaPaths {
         use crate::media_paths::{Refusal, Rules, resolve_guarded};
         let (legacy, canary) = self.media_entries(delegated);
-        // FR-167 D33 — `cell_table` runs only where the last hello was
-        // rendered from the rows too; held back before the guard's record,
-        // so a session that cannot run it records nothing for it.
-        let hello = crate::encode::cell_table::arm::hello();
         let Some(guard) = &self.canary_guard else {
             return crate::media_paths::resolve(&legacy, &canary).with_hello_arm(hello);
         };
@@ -444,9 +446,24 @@ impl RemoteConfigServices {
     /// session runs the rows only where this arm rendered the hello it was
     /// offered (`encode::cell_table::arm`); one whose own entry the guard
     /// holds runs the old readers whatever the hello says.
+    ///
+    /// R10b (the #5029 review's n2): behind the crash guard, read without a
+    /// wait or a write (`CanaryGuard::held_now`), so a held `cell_table`, or a
+    /// held path it stands on, renders the OFF hello as it runs OFF sessions.
+    /// A guard busy writing a session's record keeps the arm the last hello
+    /// was rendered with (the #5038 review's n3).
     pub fn cell_table_hello(&self) -> bool {
-        self.media_paths()
-            .is_new(crate::media_paths::MediaPath::CellTable)
+        let (legacy, canary) = self.media_entries(None);
+        let held = match &self.canary_guard {
+            None => Some(Vec::new()),
+            Some(guard) => guard.held_now(&canary),
+        };
+        cell_table_hello_of(
+            &legacy,
+            &canary,
+            held,
+            crate::encode::cell_table::arm::hello(),
+        )
     }
 
     /// FR-167 D23 — the `rc_media_canary` entries the crash guard holds that
@@ -1248,9 +1265,69 @@ impl std::fmt::Debug for TokenWrite {
     }
 }
 
+/// [`RemoteConfigServices::cell_table_hello`], pure: `held` is what the guard
+/// holds of `canary`, `None` while its record is being written. Then this
+/// beat keeps `last`, the arm the last hello was rendered with, and the next
+/// beat reads the guard again. The #5038 review's n3: rendering OFF there
+/// flapped the hello for one beat whenever a session's open or release met
+/// the beat, and each flap re-sent both hellos.
+fn cell_table_hello_of(
+    legacy: &crate::media_paths::Entries,
+    canary: &crate::media_paths::Entries,
+    held: Option<Vec<(crate::media_paths::MediaPath, crate::media_paths::Refusal)>>,
+    last: bool,
+) -> bool {
+    use crate::media_paths::{MediaPath, Rules, resolve_guarded};
+    let Some(held) = held else {
+        return last;
+    };
+    resolve_guarded(legacy, canary, &held, Rules::THIS_BUILD).is_new(MediaPath::CellTable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-167 D33 (R10b, the #5029 review's n2) — the hello's arm of
+    /// `cell_table` reads the crash guard: a held `cell_table`, or a held path
+    /// it stands on, renders the OFF hello; nothing held renders what the lists
+    /// say; and a guard whose record is being written keeps the arm the last
+    /// hello was rendered with (the #5038 review's n3), never a flap to OFF.
+    #[test]
+    fn the_hello_s_arm_reads_the_crash_guard() {
+        use crate::media_paths::{MediaPath::*, Refusal, parse};
+        let legacy = parse(None);
+        // The list that turns it on: the stage and the three it stands on.
+        let canary = parse(Some(
+            "capture_wait,capture_stage,dc_sink,encode_stage,cell_table",
+        ));
+        for last in [false, true] {
+            assert!(cell_table_hello_of(&legacy, &canary, Some(vec![]), last));
+            assert!(!cell_table_hello_of(
+                &legacy,
+                &canary,
+                Some(vec![(CellTable, Refusal::Crashed)]),
+                last
+            ));
+            assert!(!cell_table_hello_of(
+                &legacy,
+                &canary,
+                Some(vec![(EncodeStage, Refusal::Crashed)]),
+                last
+            ));
+            assert!(!cell_table_hello_of(
+                &parse(Some("cell_table")),
+                &canary,
+                Some(vec![]),
+                last
+            ));
+            assert_eq!(
+                cell_table_hello_of(&legacy, &canary, None, last),
+                last,
+                "a busy guard keeps the last arm"
+            );
+        }
+    }
 
     /// A permit of no lock, for the writers' cells that are not about it.
     fn no_lock() -> crate::one_row::WritePermit {
@@ -1711,7 +1788,8 @@ mod tests {
             false,
         );
         let carried = root.media_legacy_for_delegate();
-        let s = worker.media_paths_for_session(bson::oid::ObjectId::new(), carried.as_deref());
+        let s =
+            worker.media_paths_for_session(bson::oid::ObjectId::new(), carried.as_deref(), false);
         assert!(!s.is_new(MediaPath::CaptureWait), "the delegated session");
         assert!(!s.is_marked());
     }
@@ -1730,7 +1808,7 @@ mod tests {
         svc.apply(&canary_push("capture_wait")).await.unwrap();
 
         let session = bson::oid::ObjectId::new();
-        let s = svc.media_paths_for_session(session, None);
+        let s = svc.media_paths_for_session(session, None, false);
         assert!(s.is_new(MediaPath::CaptureWait) && s.is_marked());
         let written = std::fs::read_to_string(&record).unwrap();
         assert!(written.contains(&session.to_hex()), "{written}");
@@ -1749,7 +1827,7 @@ mod tests {
         assert!(!written.contains(&session.to_hex()), "{written}");
 
         svc.apply(&canary_push("media_plan")).await.unwrap();
-        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
         assert!(s.is_new(MediaPath::MediaPlan));
         assert!(!s.is_marked(), "on by default: nothing to guard");
     }
@@ -1769,7 +1847,7 @@ mod tests {
         {
             let (svc, _, _) = canary_daemon(dir.path(), true);
             svc.apply(&canary_push("capture_wait")).await.unwrap();
-            let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+            let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
             assert!(s.is_new(MediaPath::CaptureWait));
             // The crash: the process goes with the session live.
             std::mem::forget(s);
@@ -1777,7 +1855,7 @@ mod tests {
         // The next start, on the same file.
         let (svc, path, started) = canary_daemon(dir.path(), true);
         assert_eq!(started.rc_media_canary.as_deref(), Some("capture_wait"));
-        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
         assert!(!s.is_new(MediaPath::CaptureWait));
         assert_eq!(s.refused_wire(), vec!["capture_wait:crashed"]);
         assert!(!s.is_marked(), "nothing runs, nothing to record");
@@ -1793,7 +1871,7 @@ mod tests {
         cfg.rc_media_canary = Some("none".into());
         crate::config::save(&path, &cfg).unwrap();
         svc.adopt_local(&cfg);
-        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
         assert!(!s.is_new(MediaPath::CaptureWait) && !s.is_marked());
         assert_eq!(
             svc.canary_held().await,
@@ -1804,7 +1882,7 @@ mod tests {
         // reconnect, finds it held: no run without a new add.
         let back = svc.apply(&canary_push("capture_wait")).await.unwrap();
         assert_eq!(back.live, vec!["rc_media_canary"], "written back");
-        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
         assert!(!s.is_new(MediaPath::CaptureWait) && !s.is_marked());
         assert_eq!(s.refused_wire(), vec!["capture_wait:crashed"]);
 
@@ -1813,7 +1891,7 @@ mod tests {
         assert!(svc.canary_held().await.is_empty());
         // And naming it again runs it.
         svc.apply(&canary_push("capture_wait")).await.unwrap();
-        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
         assert!(s.is_new(MediaPath::CaptureWait) && s.is_marked());
     }
 
@@ -1833,7 +1911,7 @@ mod tests {
         svc.apply(&canary_push("capture_wait,copy_readback"))
             .await
             .unwrap();
-        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None);
+        let s = svc.media_paths_for_session(bson::oid::ObjectId::new(), None, false);
         assert!(!s.is_marked());
         assert!(!s.is_new(MediaPath::CaptureWait) && !s.is_new(MediaPath::CopyReadback));
         assert_eq!(

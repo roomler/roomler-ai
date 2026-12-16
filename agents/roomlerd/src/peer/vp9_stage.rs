@@ -1028,7 +1028,13 @@ pub(super) async fn run(s: Session) {
         session: session_id.to_hex()[18..].to_string(),
         cell,
         events: events_tx,
-        opener: VpxOpener::new(VpxSession::from_env(layering), tele),
+        // FR-167 D33 row 5 (R10b) — with `cell_table` on, the session's libvpx row.
+        opener: VpxOpener::new(VpxSession::from_env(layering), tele).bound(
+            crate::encode::cell_table::bound::rows(
+                session_id,
+                crate::encode::cell_table::Family::Libvpx,
+            ),
+        ),
         sink: DcSinkPort { sink, inflight },
         source: LockOverlay {
             inner: reader,

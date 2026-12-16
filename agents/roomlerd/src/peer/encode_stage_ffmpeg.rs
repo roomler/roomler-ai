@@ -848,6 +848,48 @@ impl ShellHooks for FfmpegHooks {
     }
 }
 
+/// FR-167 D33 row 5 (R10b) — the stage's open for this session. With
+/// `cell_table` on, the session's binding holds its FFmpeg rows
+/// (`cell_table::bound`), and each open walks them in the cascades' order
+/// (`bound::ffmpeg_order`), one named open a row; off, or for a session that
+/// holds none, `codec`'s cascade as before. Built where the pump builds the
+/// stage's opener, so the pump reads one call either way.
+pub(super) fn open_fn(
+    session_id: ObjectId,
+    codec: FfmpegDcCodec,
+) -> crate::encode::stage_ffmpeg::OpenFn {
+    use crate::encode::cell_table::{self, Attempt, Family};
+    let Some(rows) = cell_table::bound::rows(session_id, Family::Ffmpeg) else {
+        return Box::new(move |w, h, fps, bps, cq, c444, constr, pref| {
+            codec.open(w, h, fps, bps, cq, c444, constr, pref)
+        });
+    };
+    info!(
+        %session_id,
+        rows = ?rows.iter().map(|r| r.id.wire()).collect::<Vec<_>>(),
+        "FR-167 D33: the encode stage opens the session's binding, by rows"
+    );
+    Box::new(move |w, h, fps, bps, cq, c444, constr, pref| {
+        let order = cell_table::bound::ffmpeg_order(&rows, c444, pref);
+        cell_table::bound::open_rows(&order, |row| {
+            let Some(name) = row.ffmpeg_name else {
+                return Err(Attempt::Refused {
+                    error: format!("{} names no FFmpeg encoder", row.id.wire()),
+                });
+            };
+            let chroma444 = row.chroma == roomler_ai_remote_control::models::ChromaFormat::Yuv444;
+            crate::encode::ffmpeg::FfmpegEncoder::open_row(
+                name, w, h, fps, bps, cq, chroma444, constr,
+            )
+            .map_err(|e| Attempt::Refused {
+                error: format!("{e:#}"),
+            })
+        })
+        .map(|opened| opened.encoder)
+        .map_err(anyhow::Error::msg)
+    })
+}
+
 /// FR-167 R8 part 1 (#5008, M6) — the heartbeat's steps against the old loop's.
 #[cfg(test)]
 mod m6_tests;

@@ -885,6 +885,33 @@ R10's delete PR comes after the flip and D21's gate: the old readers, `pick_best
   - Why: R10a's ON hello applies no preference, and its DataChannel still opens through the old pumps, which never read one. Every FFmpeg row is hardware, so under `software` a DataChannel filter refused each FFmpeg transport the hello advertised, as `no_common_codec`, where the OFF arm serves it.
   - `every_advertised_transport_binds_under_every_preference` holds the rule for every preference and every recorded hello, with the RTP track's H.264 for a browser that lists it. R10's RED runs every preference too. R10b keeps both green.
 - **R10b item (#5029's review n1): the hello's arm is per process,** set when the caps are built, not when a viewer read them. A secondary org's session can run ON before that org's own beat re-sent an ON hello, and a viewer page opened on the OFF hello can start a session after the ON beat. That is safe only while the ON hello is a strict subset of the OFF one (`the_on_hello_is_the_off_hello_less_media_foundation`), which `arm.rs` states as its precondition. R10b, or any later reader, makes the arm per connection before an ON hello advertises what the OFF one lacks.
+- **R10b's reading (2026-12-16, the DataChannel's dispatcher and open, #5028).**
+  - **The dispatcher** runs at the pump's spawn (`peer::dc_on::run`), never inside `media_pump`, whose four DataChannel arms stay the OFF branch byte for byte (`the_four_dc_arms_stand_verbatim_on_the_off_branch` pins the span's length and its FNV-1a hash). One arm, by the family of the binding's first row.
+  - **q10b1, the hub's ruling (a):** a binding that mixes families (VP9's: FFmpeg's `vp9_qsv` or `vp9_vaapi`, then libvpx) pre-opens its first row, under the walk's gates, at the probe's 480×270, and a failed pre-open runs the next family. That is OFF's `vp9_qsv` probe open, by rows.
+    - The pre-open is the plan's `pre_open` (`<kind>:<cell>`) whichever way it ends, and an arrow to the next family's first row when it falls through, so the field can count both.
+    - The ruling's three conditions hold: an ON = OFF cell for both outcomes (`a_dc_session_runs_the_family_of_its_bindings_first_row`), the pre-open countable on `rc:media-plan`, and the invariant cell green at every commit.
+    - The residual: a host whose answer proves two FFmpeg VP9 rows pre-opens only the first, where OFF's `new_vp9` tries both. None of the 17 recorded hosts does.
+    - One open that walks a binding across families is R11's, ledger row `r10b:PREOPEN-1`. Its trigger is the first field case where an in-session FFmpeg open fails after the pre-open passed.
+  - **The unsaid VP9 ask, found here** (R10a's pick, live only once the DataChannel's open reads the binding): R10a bound a VP9 session that states no chroma to libvpx's default, 4:4:4, for every family, so with `cell_table` on an Intel or VA-API host lost its hardware VP9.
+    - The binding is now each family's rows at the chroma its pump reads no word as (`pick::unsaid_chroma`): FFmpeg's 4:2:0 rows, then libvpx's at its default.
+    - `an_unsaid_vp9_ask_on_a_qsv_or_vaapi_host_binds_its_ffmpeg_420_row_first` pins it. Until R10b merges, the hub holds every `cell_table` canary.
+  - **The open.** The binding is held by the session's id for its pump's life (`cell_table::bound`), and the stage's openers read it where they are built:
+    - FFmpeg's (`encode_stage_ffmpeg::open_fn`) walks the binding's FFmpeg rows in the cascades' order: at 4:4:4 the binding's own, with HEVC's and H.264's 4:2:0 fallback after; at 4:2:0 its 4:2:0 rows, rc.445's last backend first.
+    - libvpx's (`VpxOpener::bound`) walks its row at the plan's chroma.
+    - Each row reads the denylist, then `Unproven` against the answer in force, then one named open. A row that did not open is on the open's trail by its `CellId`, and its arrow carries the attempt's kind (n4 below).
+    - A session whose stage was refused (`encode_stage:<why>`) opens by its cascade, and `cell_table:requires:encode_stage` says so. A follower of a shared pipeline opens nothing, as under OFF.
+  - **The review's four items.**
+    - n1: the arm stays per process. R10b's hello only drops, and `the_on_hello_never_offers_what_the_off_one_lacks` holds the precondition under every preference.
+    - n2: the hello's arm reads the crash guard, with no wait and no write (`CanaryGuard::held_now`). A held `cell_table`, or a held path under it, renders the OFF hello.
+    - n3: an ON DataChannel session never falls through to the RTP track. A family with no pump in the build, unreachable from a row this build proved, ends by name, `no_common_codec`.
+    - n4: each cell-table row's arrow carries `kind`, `refused`, `denied` or `unproven` (`cell_table::note_kind`). A cascade's arrow carries none, so OFF's wire is unchanged.
+  - **The bench's mirror moves to R10c.** `encoder-smoke` walks the binding once the probe reads the rows (row 7). A CLI process holds no probe answer to bind from before that.
+  - **The #5038 review, folded in before the merge.**
+    - M1: "advertised" is what the viewer reads. Its `agentOffersDcTransport` offers `data-channel-hevc` for an `ffmpeg-hevc_*` encoder name, and `-av1` for `ffmpeg-av1_*`, whatever `transports` says, so the ON hello drops those names with their transport (`viewer_reads_as`), and the invariant cell reads the hello through a port of the viewer's code, pinned to its source.
+    - M1 (c) and m2: the hello's arm for a session is read once at its offer, and needs the ON hello for the process's preference to carry its transport (`hello_on_carries`). A DataChannel it lacks was asked by a viewer of the OFF hello, and that session runs OFF (`cell_table:hello`), served as the OFF hello promised. The per-process arm is then safe in both directions, and `arm`'s doc names both.
+    - m1: a follower's plan names `cell_table` only beside a leader that runs both (`Plan::refuse_stage`, `follow_leader`).
+    - m3: the ON dispatcher's wiring is held over `run`'s source, one cell for each regression the review named.
+    - n2: a hold removes only its own binding. n3: a guard busy with a write keeps the hello's last arm. n4: under `software` a VA-API host keeps `vp9_vaapi`, which Dv6 calls software, as OFF does.
 - The fleet week's bar (FR-135 §7.5) reads these: no `Opened` of a row the hello did not advertise, and none after a `Denied` or an `Unproven` of the same row.
 
 **D3's cost, named.** With `cell_table` on, no Media Foundation row is in the hello, the pick or an open:

@@ -77,15 +77,15 @@ Three independent levers, each hatched (`agents/roomlerd/src/encode/`):
 
 1. **Parallel convert** (`par_convert`, default on). Frames ≥ 2 MPix run the
    BGRA→NV12/I444 conversion in row bands, since FR-119 P2b-11 on a pool that
-   stays up (`encoder.rs:3484` `convert_pool`) — byte-identical output (even-row
+   stays up (`encoder.rs:3513` `convert_pool`) — byte-identical output (even-row
    cuts, chroma pairs never straddle a band boundary). Band count is
-   `min(4, cores)`; under 2 MPix the single call wins (`encoder.rs:2380`
-   `convert_bands`, `:2388` `band_cuts`; `mod.rs:694` `par_convert_enabled`).
+   `min(4, cores)`; under 2 MPix the single call wins (`encoder.rs:2409`
+   `convert_bands`, `:2417` `band_cuts`; `mod.rs:694` `par_convert_enabled`).
 2. **Off-runtime encode.** The 20–30 ms HW encode no longer stalls the async
    runtime the DataChannel send task shares. P5 did it with `block_in_place`;
    since FR-70 M1 (default on since 0.4.70) the encoder lives on its own thread per
    session and the pump awaits the packets (`thread.rs:457` `encode`, called at
-   `peer.rs:10258`). `block_in_place` remains the inline path, `media_thread = false`.
+   `peer.rs:10293`). `block_in_place` remains the inline path, `media_thread = false`.
 3. **fps-first shedding** (`fps_pace`, default on). When the encoder can't hold
    the target frame rate, frames are consumed on an **even grid** at the
    sustainable rate — instead of WGC dropping ~33 % of frames at *random* phases,
@@ -107,7 +107,7 @@ a resolution tier, not more pacing). While paced, the exposed `encode_factor` is
 masked at 1.0 (`governor.rs:2225`): the pixels-bound HW encode time never
 responded to the bitrate factor, so resolution stays the second lever. The pump
 reads `governor.paced_fps()` each loop (`governor.rs:2237`; consumed at
-`peer.rs:8760`, logged at `:10695`). FR-112 gave a software encoder a pace of its
+`peer.rs:8791`, logged at `:10729`). FR-112 gave a software encoder a pace of its
 own, `SoftwarePace`, which holds its steps up by a margin and never goes below 30.
 
 > ⚠️ **The pace keys on encode time, not full-pipeline time.** `FpsPace` derives
@@ -148,11 +148,11 @@ built **without a wire-format change**: the 13-byte video header already carried
 µs timestamp.
 
 - **One process clock.** Both DataChannel pumps stamp the header from a single
-  process-wide epoch (`peer.rs:3716` `agent_epoch_us`). Stamped at framing, so the
+  process-wide epoch (`peer.rs:3751` `agent_epoch_us`). Stamped at framing, so the
   send-queue wait is *inside* the measured age.
 - **An echo on the same clock.** A new `rc:clock` control verb echoes `t0`
-  verbatim plus the agent's epoch µs (`peer.rs:3723` `clock_echo_json`, handled at
-  `:12041`). The browser probes it every stats tick and keeps the **lowest-RTT**
+  verbatim plus the agent's epoch µs (`peer.rs:3758` `clock_echo_json`, handled at
+  `:12070`). The browser probes it every stats tick and keeps the **lowest-RTT**
   sample of the last 8 (`useRemoteControl.ts:7572` `CLOCK_RING`, `:7576`
   `sendClockProbe`): both clocks are fixed-origin, so the offset is a constant and
   min-RTT bounds the asymmetry error to RTT/2 of the best probe.

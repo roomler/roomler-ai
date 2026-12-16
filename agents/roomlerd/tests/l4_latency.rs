@@ -758,6 +758,8 @@ async fn run_cell(cell: Cell) -> Result<Run> {
         mpsc::channel(1).0,
         // FR-135 §7.1 — neither key set: every built-in default.
         roomlerd::media_paths::MediaPaths::default(),
+        // FR-167 D33 (R10b) — `cell_table` off: no binding.
+        None,
         // #4611 — the session is on the L0 hook's vnet, with mDNS off: a
         // loopback filter would leave the vnet no address.
         Gather::AllInterfaces,
