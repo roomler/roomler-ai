@@ -4142,8 +4142,8 @@ async fn media_pump_vp9_444_dc(
     // on, the capture keeps `next_frame`'s contract (a paced open, an empty
     // rests in the guard, a reopen lets go first); off, all below as before.
     // `false`: a Mac keeps R4a's hold. R12 (#5033): the stage decided before
-    // the first open, which the stage's reopen opens too; this pump's own
-    // reopen runs `unstaged`.
+    // the first open, on this answer; the stage's reopen opens the first open
+    // on the hold it read again (`Opens::restage`), as this pump's own does.
     let mut pace_capture = capture::pace::dc_capture_wait(&media_paths, false);
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
     let opens = vp9_stage::Opens::decide(&media_paths, pace_capture, session_id);
@@ -4260,6 +4260,7 @@ async fn media_pump_vp9_444_dc(
             session_id,
             &control_dc,
             &pipeline,
+            &media_paths,
         );
         capturer = back;
         if let Some(capture) = stage {
@@ -4860,7 +4861,9 @@ async fn media_pump_vp9_444_dc(
                 tokio::time::sleep(reopen_backoff.delay()).await;
                 // FR-167 D32 (#5025) — the new capture's claims are read anew,
                 // so the hold is too, right before its open; a capture that
-                // waits now lets go of the old one first as well.
+                // waits now lets go of the old one first as well. Its `Open`
+                // is made here on that answer, stage-less (#5033: this reopen
+                // runs only with no stage), never kept from the first read.
                 pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, false);
                 if pace_capture {
                     drop(old.take());
@@ -4869,7 +4872,7 @@ async fn media_pump_vp9_444_dc(
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    opens.unstaged,
+                    capture::pace::dc_open(pace_capture, false, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;

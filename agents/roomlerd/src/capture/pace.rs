@@ -268,8 +268,8 @@ pub(crate) fn reopen_with(
 /// on a cap of their own, so R8's canary can count it; where it ends is a row in
 /// `docs/plans/rc-media-debt.tsv`. `staged` is what the pump passed
 /// [`dc_capture_wait`] at its open, so the hold is read as it was there:
-/// `true` for the FFmpeg pump's stage, `false` for the VP9-444 pump's, whose
-/// capture keeps its backend's gate under the stage (R12 is not yet its own).
+/// `true` for the FFmpeg pump's stage, `false` for the VP9-444 pump's, which
+/// reads its stage after R4a's answer (#5033, `vp9_stage::Opens::restage`).
 pub fn dc_restage(
     paced: bool,
     paths: &crate::media_paths::MediaPaths,
