@@ -3189,8 +3189,8 @@ the stricter of the person's and its own.
 Each org's row says what the worker has told the daemon from the connection's first
 message on (#3992). The hello and the heartbeat announce one snapshot: the worker's
 permissions, what it can record, its Remote Apps words and its audio, and the stricter
-`rc_*` floor ([`signaling.rs:9291`](../agents/roomlerd/src/signaling.rs#L9291)), built
-into the caps by one function ([`:9361`](../agents/roomlerd/src/signaling.rs#L9361)).
+`rc_*` floor ([`signaling.rs:9295`](../agents/roomlerd/src/signaling.rs#L9295)), built
+into the caps by one function ([`:9365`](../agents/roomlerd/src/signaling.rs#L9365)).
 So a worker that has spoken before the hello, as it had 0.1 to 0.4 s before it on both
 restarts of the daemon measured in #3992, is on the row at once, rather than the root's
 own `no-gui-session` for the 30 s until the first heartbeat. A word the worker says after
@@ -4629,14 +4629,14 @@ what `Busy` reads at that look:
 
 | What | Where |
 |---|---|
-| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:7093`; `Push`, `agents/roomlerd/src/updater.rs:4440`, `from_frame_at`, `:4470` |
+| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:7097`; `Push`, `agents/roomlerd/src/updater.rs:4440`, `from_frame_at`, `:4470` |
 | the push's arm, chosen per cycle | `cycle_arm_with`, `agents/roomlerd/src/updater.rs:4344` |
 | one look, the download, the gate again, the install | `look_at_push`, `:3953`; `push_ends`, `:4093`; `keep_waiting`, `:4117` |
 | the periodic gate and its cap | `periodic_gate_with`, `:4207`; `decide_defer`, `:187` |
 | D6's backstop | `WedgeClock::due`, `:4673`; the quiet control path, `moved_within`, `:6296` |
-| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9509` |
+| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9519` |
 | the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4809`; `done_word`, `:4865` |
-| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9495` |
+| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9505` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:341` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:
