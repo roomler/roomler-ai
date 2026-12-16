@@ -252,12 +252,13 @@ impl CaptureCmd {
 /// whole encode, and left alone it ran 58-61 frames a second at a 30 target, one
 /// thread fully busy (`SlotFirst`'s period is the target's, to the microsecond).
 /// FR-135 R12 (FR-167 #4996) — whether the worker runs GDI's bucket: on every
-/// open but one on the `high_refresh` path, where the capture stage's cadence
-/// asks at most once a tick and is the one gate, so at a 30 target GDI blits
-/// 30 times a second, as the bucket held it to. The floor and the DXGI
-/// acquire's wait are the contract's, not a gate, and stay on every open.
+/// open but one a stage paces (`Open::paced_by_stage`, the `one_clock` path,
+/// FR-167 D34, which `high_refresh` stands on), where the capture stage's
+/// cadence asks at most once a tick and is the one gate, so at a 30 target
+/// GDI blits 30 times a second, as the bucket held it to. The floor and the
+/// DXGI acquire's wait are the contract's, not a gate, and stay on every open.
 fn runs_a_gdi_bucket(open: &Open) -> bool {
-    !open.high_refresh
+    !open.paced_by_stage
 }
 
 fn gdi_gate_at(gate: &mut Option<(u32, SlotFirst)>, fps: u32) -> &mut SlotFirst {
@@ -317,8 +318,9 @@ pub struct SystemContextCapture {
     /// FR-135 R4b — the arm the worker captures on, from its ready ack and
     /// then from each answer: [`ScreenCapture::rung`].
     rung: &'static str,
-    /// FR-135 R12 (FR-167 #4996) — opened on the `high_refresh` path: the
-    /// stage's cadence is the one gate, and the worker runs no GDI bucket.
+    /// FR-135 R12 (FR-167 #4996) — opened for a stage's pace (`one_clock`,
+    /// FR-167 D34): the stage's cadence is the one gate, and the worker runs
+    /// no GDI bucket.
     paced_by_stage: bool,
 }
 
@@ -340,7 +342,7 @@ impl SystemContextCapture {
     ) -> Result<Self> {
         let open = open.into();
         let paced = open.paced;
-        let paced_by_stage = open.high_refresh;
+        let paced_by_stage = open.paced_by_stage;
         let (ready_tx, ready_rx) = std_mpsc::channel::<WorkerReady>();
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<CaptureCmd>();
         let readback = Arc::new(ReadbackTotals::default());
@@ -428,8 +430,9 @@ impl ScreenCapture for SystemContextCapture {
         "system-context"
     }
 
-    /// FR-135 R12 — opened on the `high_refresh` path: the stage's cadence is
-    /// this capture's one gate, and the GDI arm runs no bucket of its own.
+    /// FR-135 R12 — opened for a stage's pace (`one_clock`, FR-167 D34): the
+    /// stage's cadence is this capture's one gate, and the GDI arm runs no
+    /// bucket of its own.
     fn paced_by_stage(&self) -> bool {
         self.paced_by_stage
     }
@@ -1588,11 +1591,11 @@ mod tests {
         assert!(gdi_gate_at(&mut gate, 30).wait(t0).is_zero());
     }
 
-    /// FR-135 R12 — GDI's bucket runs on every open but one on the
-    /// `high_refresh` path, where the stage's cadence is the one gate: a
-    /// default open, a paced one and a staged one keep it.
+    /// FR-135 R12 — GDI's bucket runs on every open but one a stage paces
+    /// (the `one_clock` path, FR-167 D34), where the stage's cadence is the
+    /// one gate: a default open and a paced one keep it.
     #[test]
-    fn gdi_keeps_its_bucket_off_the_high_refresh_path_only() {
+    fn gdi_keeps_its_bucket_unless_a_stage_paces_the_open() {
         let paced = Open {
             paced: true,
             ..Open::default()
@@ -1600,7 +1603,7 @@ mod tests {
         assert!(runs_a_gdi_bucket(&Open::default()));
         assert!(runs_a_gdi_bucket(&paced));
         assert!(!runs_a_gdi_bucket(&Open {
-            high_refresh: true,
+            paced_by_stage: true,
             ..paced
         }));
     }

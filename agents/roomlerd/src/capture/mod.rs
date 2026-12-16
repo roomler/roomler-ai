@@ -71,7 +71,8 @@ pub mod pace;
 pub mod stage;
 
 /// FR-135 R12 (FR-167 #4996) — the stage's last wait before its tick, on a
-/// high-resolution timer, on the `high_refresh` path.
+/// high-resolution timer, where the stage paces the capture (`one_clock`,
+/// which `high_refresh` stands on: FR-167 D34).
 pub mod hires_wait;
 
 /// FR-119 P2b-3 — the captured display's refresh rate, per OS.
@@ -726,10 +727,12 @@ pub trait ScreenCapture: Send {
     /// capture stage's [`stage::FrameCadence`], the one gate (`gate::Pacer`):
     /// it keeps no gate of its own, hands over what it holds when asked, and the
     /// stage waits for its ticks on a high-resolution timer
-    /// ([`hires_wait`]). Set at the open from [`pace::Open::high_refresh`],
+    /// ([`hires_wait`]). Set at the open from [`pace::Open::paced_by_stage`],
     /// which only a DataChannel pump's paced open that a stage paces sets, on
-    /// the `high_refresh` path (`pace::dc_open`'s `staged`); a stage that could
-    /// not start lets such a capture go (`stage::start`). `false`, the default,
+    /// the `one_clock` path (FR-167 D34, which `high_refresh` stands on;
+    /// `pace::dc_open`'s `staged`); a stage that could not start lets such a
+    /// capture go (`stage::start`), and so does a pump's own loop
+    /// (`stage::at_own_loop`). `false`, the default,
     /// is every capture as it was, and every
     /// backend with no gate of its own to drop (DRM, the portal, mutter) answers
     /// it: the stage's cadence already paces their asks.
@@ -3418,12 +3421,13 @@ fn open_with(
     #[cfg(all(target_os = "windows", feature = "wgc-capture"))]
     {
         if !capture_env_prefers_scrap() {
-            // FR-135 R12 — paced by the capture stage on the `high_refresh` path.
+            // FR-135 R12 — paced by the capture stage where one paces it
+            // (`one_clock`, which `high_refresh` stands on: FR-167 D34).
             match wgc_backend::WgcCapture::primary_paced(
                 _target_fps,
                 _downscale,
                 _pointer,
-                _open.high_refresh,
+                _open.paced_by_stage,
             ) {
                 Ok(c) => {
                     tracing::info!(
@@ -3754,7 +3758,7 @@ fn open_with(
     #[cfg(all(not(target_os = "linux"), feature = "scrap-capture"))]
     let wayland_arm_failure: Option<&str> = None;
     #[cfg(feature = "scrap-capture")]
-    let reason = match scrap_open(_target_fps, _downscale, _open.high_refresh) {
+    let reason = match scrap_open(_target_fps, _downscale, _open.paced_by_stage) {
         Ok(c) => {
             tracing::info!(
                 width = c.width(),

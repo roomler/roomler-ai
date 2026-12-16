@@ -87,6 +87,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§13) | #5000 | the next agent release | `zero_copy_shared`: the first session with it on asks for the proof (PR 2) | off |
 | R5 PR 2 (FR-167) | A session's frames cross to device B on the capture thread, copied into B's own pool (D29), where the proof covers every proven cell of the panel's vendor (§13) | #5010 | the agent release after its merge | `zero_copy_shared`; its canary is `rc_media_canary=capture_wait,zero_copy_shared` | off |
 | R12 PR 2 (FR-167) | The capture's pace above 60: the stage's cadence is the capture's one gate, its last 2 ms on a high-resolution timer, a Mac woken by its stream's delivery, and N18's marker in the lock frame in bench mode (§12) | #5011 | the agent release after its merge | `high_refresh`, as its first PR | off |
+| D34 (FR-167) | One clock wherever a stage paces the capture, at every rate: R12's handover moves to a path of its own, which `high_refresh` stands on and brings; a capture opened for a stage's pace that reaches a pump's own loop is let go there (§12) | #5040 | the agent release after its merge | `one_clock`, which stands on `capture_wait` and `capture_stage` | off |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -111,13 +112,15 @@ default. Two keys of the device's config move a session between the two, as list
   does not know is ignored and logged once, so a newer phase's name reaches an older agent as
   nothing (`parse`, `media_paths.rs:243-257`).
 - **An old path forces the paths that stand on it** (`needed_by`, `media_paths.rs:129-137`):
-  `capture_wait` in `rc_media_legacy` also sends back `capture_stage`, `encode_stage` and
-  `high_refresh`. A canary entry whose requirement is on the old path is refused as
-  `requires:<path>` (`media_paths.rs:403`).
+  `capture_wait` in `rc_media_legacy` also sends back `capture_stage`, `encode_stage`,
+  `one_clock` and `high_refresh`. A canary entry whose requirement is on the old path is refused as
+  `requires:<path>` (`resolve_pass`). One path brings a path it stands on: `high_refresh`,
+  by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
+  §12), listed `brought`, not `canary`.
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  eleven paths built, and only `stats` and `media_plan` new by default. R7's `dc_sink` (§9), R12's
-  `high_refresh` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage` (§14) and R10's
-  `cell_table` (§15) are five of the nine built and off.
+  twelve paths built, and only `stats` and `media_plan` new by default. R7's `dc_sink` (§9), R12's
+  `high_refresh` and D34's `one_clock` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage`
+  (§14) and R10's `cell_table` (§15) are six of the ten built and off.
 - **The session says what the keys did**: its `rc:media-plan` lists `legacy` (named or implied)
   and `refused` (`path:why`), so a reader sees it without the device's file. Since R12's first
   PR it also lists `new`: every path the session runs on its new code, the defaults included.
@@ -131,7 +134,8 @@ default. Two keys of the device's config move a session between the two, as list
 | `dc_sink` | R7 | the data-channel sink: no mutex on the encode path, the stamp at encode end (§9) | off | the mutex after encode, and the stamp after it |
 | `copy_readback` | R17 | the COPY-queue readback on the SYSTEM arm | off | D3D11's `CopyResource` and `Map` |
 | `cross_adapter` | R17 | the route across adapters | off | GPU frames on the panel's adapter, which NVENC refuses, so the CPU path |
-| `high_refresh` | R12, first and second PRs (FR-167) | the session's ladder above 25 M; VideoToolbox's low delay; the capture paced by the stage's cadence alone, on a high-resolution wait, and a Mac woken by its stream | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink` (§12) | today's ladder, topping at 25 M, VideoToolbox's open as before, and each backend's own gate |
+| `one_clock` | FR-167 D34 | a capture a stage paces is paced by the stage's cadence alone, at every rate, on a high-resolution wait (§12) | off; a canary takes it only with `capture_wait` and `capture_stage`, and `high_refresh`'s entry brings it | the stage's cadence and, inside each ask, each backend's own gate: two clocks |
+| `high_refresh` | R12, first and second PRs (FR-167) | the session's ladder above 25 M; VideoToolbox's low delay; a Mac woken by its stream; and, through `one_clock`, the capture paced by the stage's cadence alone | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and brings `one_clock` (§12) | today's ladder, topping at 25 M, VideoToolbox's open as before, and each backend's own gate |
 | `zero_copy_shared` | R5 (FR-167) | on the SYSTEM arm's DXGI-direct capture, a session's frames go out on device B, copied into B's own pool on the capture thread (§13) | off; its canary is `capture_wait,zero_copy_shared`, so such a session waits in the capture | one device: the capture's, which the encoder follows at every rebuild |
 | `encode_stage` | R8, first part (FR-167) | the FFmpeg data-channel session's frame path on a stage thread, its rate law on the session controller (§14) | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and a session with no capture stage or with a `bg_rebuild` knob at `0` keeps the old loop (§14) | `media_pump_ffmpeg_dc`'s own loop |
 | `cell_table` | R10, first part (FR-167 D33) | the hello, the pick, the RTP bind and the RTP open read the cell table's rows, with no Media Foundation row (§15) | off; it stands on `encode_stage`, so a canary takes it only with the stage and the three under it; and a session runs it only when the last hello was rendered from the rows too, else `refused` names `cell_table:hello` | the request's pick, `rtp_track_codec`'s patch and `open_for_codec`'s cascades, Media Foundation included |
@@ -552,7 +556,8 @@ flowchart LR
 > and R7's `dc_sink` (FR-135 §7.1, §9 here), so a device turns it on with
 > `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`. A canary that leaves one of
 > the three out is refused `high_refresh:requires:<path>`, and `rc_media_legacy` naming any of the
-> four sends it back. Its RED is read on 0.4.248 (the heartbeat's `maxrate_bps` holds 25 M at 120
+> four sends it back. Since FR-167 D34 it stands on `one_clock` too, which its entry brings (below),
+> so the same canary string keeps working. Its RED is read on 0.4.248 (the heartbeat's `maxrate_bps` holds 25 M at 120
 > and 144). Its pair, on neo16's NVENC and the MacBook's VideoToolbox, is read off and on through
 > those two entries, once R12's capture half (#4996) and viewer half are in.
 
@@ -572,6 +577,9 @@ before its first open: the FFmpeg pump's `stage::dc_capture_stage`, and the VP9-
 (`stage::no_stage`), so the pump reopens it with its gate. A Mac's hold lifts only in the FFmpeg
 pump, which states its stage to R4a; the VP9-444 pump reads its stage after R4a's answer.
 
+Since FR-167 D34 (below) the first four rows follow `one_clock`, at every rate, and `high_refresh`
+brings it; the Mac's row stays on `high_refresh`.
+
 | What | Off: every session today | On: `high_refresh` |
 |---|---|---|
 | Who paces the capture | the stage's cadence, and inside each ask the backend's own gate: WGC's legacy period or slot-first, scrap's bucket, GDI's bucket | the stage's cadence alone (`gate::Pacer::Stage`; `gate::pull_gates` for scrap's open and move) |
@@ -584,7 +592,7 @@ pump, which states its stage to R4a; the VP9-444 pump reads its stage after R4a'
 ```mermaid
 flowchart LR
     ST["the pump states staged<br/>its stage decision, or false"] --> OP
-    OP["pace::dc_open<br/>Open.high_refresh = paced AND staged AND the path"] --> PA["gate::Pacer::at_open<br/>Stage: no gate, no env read"]
+    OP["pace::dc_open<br/>Open.paced_by_stage = paced AND staged AND one_clock"] --> PA["gate::Pacer::at_open<br/>Stage: no gate, no env read"]
     PA --> PB["ScreenCapture::paced_by_stage"]
     PB --> FA["the stage's Facts"]
     FA --> HW["HiResWait::wait_until<br/>the last 2 ms"]
@@ -628,6 +636,124 @@ rate and its period's spread, off and on.
 
 Detail: [remote-control.md §5.4, the capture's pace above 60](remote-control.md#the-captures-pace-above-60-fr-135-r12-second-part)
 (each arm, the timer's three kinds, the scrap patch, and N18).
+
+### One clock at every rate: `one_clock` (FR-167 D34, #5035)
+
+The second part handed the pace over only on `high_refresh`, so every other staged capture ran
+two clocks: the stage's cadence and, inside each ask, its backend's own gate. #5033's reading
+(§14) measured what that costs at 30 and 60, where R4b's FFmpeg sessions and every VP9-444 one
+run. D34 (taken 2026-12-16) moves the handover to a media path of its own, `one_clock`, at every
+rate: `pace::dc_open` sets `Open::paced_by_stage` (renamed from `high_refresh`) on a paced open
+that a stage paces, where `one_clock` is new. `high_refresh` keeps the rate above 60 and a Mac's
+wait on delivery, and stands on `one_clock`.
+
+| | `one_clock` | `high_refresh` |
+|---|---|---|
+| Stands on | `capture_wait`, `capture_stage` | `capture_wait`, `capture_stage`, `dc_sink`, `one_clock` |
+| Its canary | `capture_wait,capture_stage,one_clock` | `capture_wait,capture_stage,dc_sink,high_refresh`, as before: the entry brings `one_clock` |
+| Its kill switch | `rc_media_legacy=one_clock`, which sends `high_refresh` back too; across a mixed fleet `one_clock,high_refresh`, since an agent older than D34 reads `one_clock` as an unknown entry and hands the pace over on `high_refresh` (R12) | `rc_media_legacy=high_refresh`, which leaves `one_clock` as its own entry says |
+| What it turns on | the capture paced by the stage's cadence alone, and the stage's fine wait (`capture::hires_wait`) | the ladder above 25 M, VideoToolbox's low delay, and a Mac's wait on delivery |
+| A Mac | still held back by R4a (`mac_wakes_on_delivery` reads `high_refresh`): it opens unpaced, and hands nothing over | woken by its stream, in a pump that states its stage |
+
+**How `high_refresh` brings it** (`media_paths::resolve_guarded`, #5034's review n3). A path
+whose prerequisite is old is refused, so `high_refresh` standing on `one_clock` would have
+refused every R12 canary as `requires:one_clock`, and a release that flipped `high_refresh`'s
+default alone would never have taken it. Instead, where `high_refresh` is asked, by a canary entry
+or by its flipped default (#5040's review, m1), and the list does not name `one_clock`, the lists
+resolve a second time with `one_clock` added, and that answer stands only if `high_refresh` is new
+in it.
+
+```mermaid
+flowchart TD
+    L["rc_media_legacy, rc_media_canary<br/>and the crash guard's holds"] --> P1["resolve_pass on the lists as they are"]
+    P1 --> Q{"high_refresh asked, by its entry<br/>or its flipped default, one_clock<br/>not named, and high_refresh did not take?"}
+    Q -- "no" --> A1["that answer"]
+    Q -- "yes" --> P2["resolve_pass again,<br/>one_clock added"]
+    P2 --> R{"high_refresh new in it?"}
+    R -- "yes" --> A2["that answer: one_clock moves<br/>from canary to brought"]
+    R -- "no" --> A1
+```
+
+- `brought` is never `canary`, so the crash guard records only the entries the list names, and a
+  held `high_refresh` entry brings nothing while its default is off (with the default on, the held
+  entry's path goes to that default, which brings, as D23's guard does with any path). The
+  session's media-paths line names it last.
+- A release that flips `high_refresh`'s default with `one_clock`'s still off takes it where the
+  three under it are new, as before D34, and brings `one_clock` there
+  (`a_flipped_high_refresh_default_brings_one_clock_where_the_three_under_it_are_new`); what held
+  the default back holds it still: a sink still off, a legacy `one_clock`, `high_refresh` or a path
+  under them, and the crash guard's hold on a `one_clock` entry. That last is the one exception
+  to D23's "as with no entry", and it errs to the old code (#5040's review, n5): a held `one_clock`
+  entry holds the flip back, where no entry would bring `one_clock` and run it.
+- `one_clock` comes last of `high_refresh`'s requirements in `MediaPath::ALL`'s order and stands
+  on a subset of them, so a list that names neither resolves as before D34, its refusals
+  included; the one difference is `one_clock` among the paths a legacy `capture_wait` or
+  `capture_stage` implies. The cell `every_list_without_one_clock_resolves_as_before_d34` holds
+  every subset of the other fourteen names to a model of the old resolve, under this build and
+  under two that flip `high_refresh`'s default (alone, and with the three under it).
+
+**A capture with no clock never reaches a pump's own loop** (#5034's review m2). Before D34 only a
+`high_refresh` canary could open a capture with no gate of its own; under D34 every staged session
+can, once the path is on. That "a capture that no stage paces keeps its gate" rested on the shape
+of each pump between its first open and its loop. Each data-channel pump now hands its own loop
+what `capture::stage::at_own_loop` gives back, on the line before the loop: a capture opened for a
+stage's pace is let go there with a warning (`FR-167 D34: a capture opened for a stage's pace
+reached the pump's own loop`), and the loop's error arm reopens it stage-less, on the hold it read
+again (FR-167 D32), with its gate. A
+`StagedCapture`, the R4b stage that FFmpeg's loop reads, answers `false` and passes as it was.
+
+- **The let-go is counted** (#5040's review, n2): `at_own_loop` takes the pump's session and
+  writes a capture rung into its `rc:media-plan`, `<backend> -> <backend>` marked `capture` with
+  the reason `d34:let_go_at_own_loop` (`stage::LET_GO_AT_OWN_LOOP`), as D32's stage-held reopen
+  writes `d32:held_at_stage_reopen`. A capture kept writes nothing.
+- **What the let-go trusts is held** (#5040's review, m4). The let-go and `no_stage` read each
+  capture's own `paced_by_stage()`; a capture that dropped its gate on `Open::paced_by_stage` and
+  kept the trait's `false` would pass both with no clock. `pace`'s
+  `every_capture_that_drops_its_gate_for_a_stage_answers_paced_by_stage_itself` reads every `.rs`
+  file under `src`: each `impl ScreenCapture for` is in one of its two lists (scrap, WGC and the
+  SYSTEM context's drop their gate; DRM, the portal, the synthetic, `NoopCapture`,
+  `StagedCapture` and `Unstaged` keep `false`), and a new one fails until it is listed; each
+  that drops its gate overrides `paced_by_stage`; one that takes its frames from another capture
+  delegates it; and the product's reads of an `Open`'s `paced_by_stage` are the four it names.
+- **The fine wait's cost and its timer's life** (#5035's risk 2, #5040's review m2), now that
+  every staged session waits on it: `stage`'s
+  `a_staged_session_at_30_makes_one_timer_waits_once_a_tick_and_does_not_spin` runs a stage at 30
+  for a second, and reads a test-only ledger that `capture::hires_wait` keeps per thread. A stage
+  that paces its capture makes ONE timer, on its own thread at its first fine wait, and drops it
+  with its run; it waits at most once a tick, each wait within `FINE` and the timer's slack; and
+  its thread is on the CPU for under a quarter of the time it ran, so it sleeps and never spins.
+  A stage that does not pace its capture makes none. The cost on a real Windows timer is still the
+  pair's to read (#5035's AC4).
+
+**The GREEN** (`peer::vp9_stage::two_clocks::with_one_clock_every_staged_arm_reads_its_target`,
+ignored, about three minutes). Each backend's gate is the product's own decision,
+`pace::dc_open(true, true, ..)` under each canary. On master's code `one_clock` was an unknown
+entry, so both arms ran their backend's gate, and the cell failed on all twelve: at 30 / 60 a
+second, WGC's legacy gate handed 29.17 / 57.67-57.83, scrap on X11 29.00 / 57.67, scrap on DXGI
+27.33-27.50 / 51.50-51.83, and SYSTEM GDI's bucket 30.00 / 60.00 on a second clock. On this
+build (frames handed to the stage a second, and their interval's p90; a range spans the 60 and
+144 Hz panels):
+
+| Arm | 30 fps, off | 30 fps, `one_clock` | 60 fps, off | 60 fps, `one_clock` |
+|---|---|---|---|---|
+| WGC (off: the legacy gate) | 29.00-29.33, 34.8-35.0 ms | **30.00**, 33.4 ms | 57.67-57.83, 17.6-17.7 ms | **60.00**, 16.7 ms |
+| scrap on X11, a 3 ms grab (off: the period from the ask) | 29.17, 35.0 ms | **30.00**, 33.4 ms | 57.67, 17.8 ms | **60.00**, 16.7 ms |
+| scrap on DXGI, a 2 ms grab (off: the period from the arrival) | 27.50, 37.0 ms | **30.00**, 33.4 ms | 51.33-51.83, 19.6-19.7 ms | **60.00**, 16.7 ms |
+| SYSTEM GDI, an 8 ms blit (off: its bucket) | 30.00, 34.2 ms | **30.00**, 33.4 ms | 60.00, 17.7 ms | **60.00**, 16.7 ms |
+
+On `one_clock` every arm is on the stage's cadence alone (`Gate::Stage`), and the stage took
+every frame it was handed. GDI's bucket already kept the rate; what it gains is the p90, part of
+which is the fine wait's, not the clock's (§14's third caveat).
+
+The cells: `media_paths`'s `one_clock_is_built_and_off_until_a_canary_asks_with_the_wait_and_the_stage`,
+`r12_s_canary_strings_resolve_as_before_and_bring_one_clock` and the model above; `pace`'s
+`only_a_paced_dc_open_that_a_stage_paces_hands_the_pace_to_the_stage`,
+`with_one_clock_on_an_open_no_stage_paces_keeps_each_backend_s_gate`,
+`with_one_clock_unnamed_every_open_hands_over_where_r12_s_did` and
+`each_dc_pump_lets_a_capture_opened_for_a_stage_s_pace_go_at_its_own_loop`; `stage`'s two
+`at_a_pump_s_own_loop_…` cells; and `vp9_stage`'s
+`each_open_states_staged_from_one_decision_read_before_the_first` over `one_clock`. The pair, at
+30 and 60 on the FFmpeg arms, is `scripts/rc-pair.cjs`'s `D34`; the reading's caveats are §14's.
 
 ### The counter: every frame captured and not encoded (#5036)
 
@@ -1065,17 +1191,18 @@ clock** (#5033). R12's second part (#5011) drops the backend's gate only where t
 (`vp9_stage::Opens::decide`): the switch first, then the capture stage and both `bg_rebuild`
 knobs (`vp9_stage::Staging`).
 
-| Open | What it opens | On `high_refresh`, staged |
+| Open | What it opens | On `one_clock` (`high_refresh` brings it), staged |
 |---|---|---|
 | The first | `Opens::first`: `staged` from the decision, on the hold read at that open (FR-167 D32's walk) | the stage's cadence alone |
 | The stage's reopen (`vp9_stage::capture_stage`'s opener) | `Opens::restage`: the hold read again by that reopen's walk (`dc_restage`, FR-167 D32), then the first open's `Open`, so a reopen never gates otherwise than the first | the stage's cadence alone |
 | The pump's own reopen, its capture-error arm's | `dc_open(<the hold read again>, false, ..)`, made at the reopen on the hold `dc_reopen` read (FR-167 D32): it runs only with no stage | the backend's gate |
-| Any, with `encode_stage` or `high_refresh` off | master's open (`staged: false`), the OFF arm unchanged | the stage's cadence and the backend's gate, as before R12 |
+| Any, with `encode_stage` or `one_clock` off | master's open (`staged: false`), the OFF arm unchanged | the stage's cadence and the backend's gate, as before R12 |
 
 A capture that opens unavailable keeps the pump's loop (`capture_unavailable`, read after the
 open), and so does a stage that does not start (`capture_stage_not_started`); `stage::no_stage`
 lets a capture opened for the stage's pace go, and the pump's error arm reopens it with its
-gate. A Mac keeps R4a's hold, so it never reaches the stage.
+gate. Since FR-167 D34 the pump's own loop does the same at its entry (`stage::at_own_loop`,
+§12), whatever road reached it. A Mac keeps R4a's hold, so it never reaches the stage.
 
 **Why one clock (#5033's reading).** Each backend's `next_frame` was copied with its gate, put on
 R4b's real stage and fed to libvpx at 30 and 60. The ignored cell is
@@ -1089,11 +1216,20 @@ R4b's real stage and fed to libvpx at 30 and 60. The ignored cell is
 | scrap on X11, the period from the ask | 29.17 | 57.2-58.0 |
 | scrap on DXGI, the period from the arrival | 27.2-27.5 | 51.3-51.5 |
 
-A gate's whole-millisecond period has 0.33 ms of slack under the cadence. Its sleep overshoots by
-about 1.5 ms and is stamped after the overshoot, so the lateness builds until `FrameCadence::admit`
-resets the grid, and from then on the gate is the clock. With `high_refresh` off every staged
-capture, FFmpeg's included, still runs the two clocks: FR-167 D34 (open) proposes one clock
-wherever a stage paces.
+A gate's whole-millisecond period (33 ms at 30, 16 ms at 60) has 0.33 ms of slack under the
+cadence at 30 and 0.67 ms at 60. Its sleep overshoots by about 1.5 ms, more than either, and is
+stamped after the overshoot, so the lateness builds until `FrameCadence::admit` resets the grid,
+and from then on the gate is the clock. With `high_refresh` off every staged capture, FFmpeg's
+included, ran the two clocks; FR-167 D34 (taken 2026-12-16) gives one clock wherever a stage
+paces, at every rate, behind `one_clock` (§12).
+
+The reading has three caveats (#5034's review, n2):
+
+- every arm ran in WSL, so the 1.5 ms overshoot is Linux tokio's timer, not Windows';
+- WGC's own 16 ms `MinUpdateInterval` floor was left out of the model, and it is not neutral at
+  144 Hz;
+- the one-clock arm also turns on the stage's fine wait (`capture::hires_wait`), so part of its
+  p90 gain is the timer's, not the clock's.
 
 ```mermaid
 flowchart LR
@@ -1484,7 +1620,7 @@ file (`scripts/code-map-audit.sh`).
 
 | File | Owns |
 |---|---|
-| `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with` and `resolve_guarded`, `MediaPaths`, `Refusal`, `new_wire`; R10's hold to the hello's arm, `with_hello_arm` |
+| `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with` and `resolve_guarded`, `MediaPaths`, `Refusal`, `new_wire`; R10's hold to the hello's arm, `with_hello_arm`; D34's `brought` path, in `resolve_guarded` over `resolve_pass` |
 | `agents/roomlerd/src/canary_guard.rs` | FR-167 D23, the crash guard of `rc_media_canary`: the write-ahead record (flushed before the session runs), `CanaryMark` and its `RELEASE_GRACE`, the hold at start, `note_push`, `ask_clean_stop` and `finish_clean_stop`; the hello's read, `held_now` (R10b) |
 | `agents/roomlerd/src/remote_config.rs` | the keys' live read at a session's open: `RemoteConfigServices`, `media_paths_with`, `media_paths_for_session` (behind the crash guard), `canary_held`, `adopt_local`; the hello's arm of `cell_table`, `cell_table_hello` |
 | `crates/agent-core/src/config_surface.rs` | the local keys and their shape check: `validate_media_path_list` |
@@ -1511,8 +1647,8 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/peer/dc_on.rs` | R10b's ON dispatch at the pump's spawn: `run`, `DcParts`, `pre_open`, `no_pump` |
 | `agents/roomlerd/src/encode/cell_table/arm.rs` | the hello's arm the sessions follow: `announced`, `hello` |
 | `agents/roomlerd/src/signaling.rs` | R10's offer and hello: `binding_at_the_offer`, `picks_for_the_offer`, `Announcer`, `Announced` |
-| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold, read by D31's one predicate: `shares_with`; FR-167 D32's hold at every capture (re)open: `hold_at_open`, `OneWalk`, `dc_reopen`, `dc_restage`, `Panel`; R17's: `lands_with`; R12's cadence grid: `PaceGrid` |
-| `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture`; the frames a take replaced and a reopen drained (#5036): `Staged`, `Took`, `Stage::take_drained` |
+| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`; D34: `Open::paced_by_stage` on `one_clock`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold, read by D31's one predicate: `shares_with`; FR-167 D32's hold at every capture (re)open: `hold_at_open`, `OneWalk`, `dc_reopen`, `dc_restage`, `Panel`; R17's: `lands_with`; R12's cadence grid: `PaceGrid` |
+| `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture`; R12's let-go where no stage runs, `no_stage`, and D34's at a pump's own loop, `at_own_loop`; the frames a take replaced and a reopen drained (#5036): `Staged`, `Took`, `Stage::take_drained` |
 | `agents/roomlerd/src/media_window.rs` | R0's window: `MediaWindow`, `WindowReport`; the frames captured and not encoded (#5036): `Unencoded`, `unencoded`, `dropped`, `avg_ms` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |

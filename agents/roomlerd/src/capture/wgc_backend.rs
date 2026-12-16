@@ -89,8 +89,9 @@ const FRAME_POOL_BUFFERS: i32 = 2;
 /// 100 ms scrap's grab gives the compositor. It paces nothing, and the
 /// backends' empty waits differ (X11 follows its gate, the SYSTEM DXGI
 /// acquire waits 0 or its paced wait, DRM and the portal 250 ms): a
-/// pace is the gate's (`capture::gate`), and on the `high_refresh` path
-/// the capture stage's cadence (`gate::Pacer::Stage`, FR-135 R12).
+/// pace is the gate's (`capture::gate`), and where a stage paces the
+/// capture (`one_clock`, FR-167 D34) the stage's cadence
+/// (`gate::Pacer::Stage`, FR-135 R12).
 const NEXT_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Shared state between the async `next_frame` caller and the WinRT
@@ -230,7 +231,7 @@ impl WgcCapture {
     }
 
     /// [`Self::primary_with`], opened to be paced by the capture stage when
-    /// `paced_by_stage` (FR-135 R12, `capture::pace::Open::high_refresh`).
+    /// `paced_by_stage` (FR-135 R12, `capture::pace::Open::paced_by_stage`).
     pub fn primary_paced(
         target_fps: u32,
         downscale: DownscalePolicy,
@@ -515,8 +516,8 @@ impl ScreenCapture for WgcCapture {
         "wgc"
     }
 
-    /// FR-135 R12 — opened on the `high_refresh` path: the stage's cadence is
-    /// this capture's one gate.
+    /// FR-135 R12 — opened for a stage's pace (`one_clock`, FR-167 D34): the
+    /// stage's cadence is this capture's one gate.
     fn paced_by_stage(&self) -> bool {
         self.pacer.is_stage()
     }

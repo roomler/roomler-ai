@@ -275,7 +275,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 - D31, taken on 2026-12-15 for #5014 (R5's capture hold and its claim), is written in full in §5.1 too.
 - D32, taken on 2026-12-16 for #5025 (the capture hold at every capture (re)open, by one walk), is written in full in §5.1 too.
 - D33, taken on 2026-12-16 for R10 (#5028: its readers' order, its PRs, what one `open` reports, D3's cost and the OFF arm), is written in full in §5.1 too.
-- D34, proposed on 2026-12-16 from #5033's reading, is **open, not taken**: written in §5.1 for the operator's ruling, since it changes R4b's and R12's shipped semantics.
+- D34, proposed on 2026-12-16 from #5033's reading, was **taken on 2026-12-16 at B** by the hub under D21 (the operator was told and may veto), and is built behind `one_clock` (#5035). It is written in full in §5.1 too.
 - D35, from R12's RED at 120 on the MacBook (#4986), is written in §5.1 in two parts: **D35a is proposed** (2026-12-16: the hub's recommendation, the operator's to confirm, since by D34's rule a change to R4b's or R12's shipped semantics is the operator's) and **D35b is open** for the operator. #5036 counts the frames that RED lost, and lands first.
 
 | # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
@@ -300,7 +300,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D31** | R5's capture hold and its claim read one predicate. The hold is read before any capture device exists: where does it learn the panel's vendor? | **taken 2026-12-15: a walk at the pump's open** (§5.1), by the rule the capture binds device A by, never a cache the claim writes | nothing; holds #5014's PR, which builds it. R5's pair reads `shares=` with the claim of the pump's first capture: a reopen reads the claim again and the hold not, until D32 |
 | **D32** | The hold is read once a pump and the claims once a capture, and R17's class cache is never cleared. Which rule names the panel, do both gates stay, and does the cache stay as a fallback? | **taken 2026-12-16** (§5.1): one walk at every capture (re)open, by `find_primary_output`'s rule, both gates in front of it, the cache dropped. A capture stage's reopen the hold would hold stays paced and says so | nothing; holds #5025's PR, which builds it. The stage's residual (`d32:STAGE-HELD-1`) retires only when the stage runs a held session, proven by a lab cell; R8's canary counts `d32:held_at_stage_reopen` with its denominator |
 | **D33** | R10 moves FR-135 §6.5's readers onto the cell table and retires Media Foundation (D3). In what order, in how many PRs, what does one `open` report per attempt, and how do the OFF arm and the hello stay byte-identical? | **taken 2026-12-16** (§5.1): hello, pick, RTP bind and RTP open in R10a; the DataChannel's dispatcher and its open through one `open(binding, …)` on R8's opener in R10b; the GPU plan and the probe in R10c; the hybrid rule in R10d. Each attempt ends `Opened`, `Refused`, `Denied` or `Unproven`. The ON hello is recorded beside the OFF one and differs only by Media Foundation's part | nothing for R10a. R10b waits for #5009's merge. R10d's RED waits for the field week |
-| **D34** | Without `high_refresh`, every staged capture runs two clocks: the stage's cadence and its backend's own gate. Does `staged` alone hand the pace to the stage, at every rate, with `high_refresh` lifting only the rate cap above 60? | **open** (proposed 2026-12-16, §5.1): #5033's reading is RED for two clocks on FFmpeg's staged path at 30 and 60 (scrap on DXGI 85-92 %, X11 94 % at 60 in one round, WGC's default gate 96-98 %), and the operator rules | the operator's ruling. Then its own switch, its cells and a pair at 30 and 60. Holds nothing: #5033 lands VP9-444's part on the current rule |
+| **D34** | Without `high_refresh`, every staged capture runs two clocks: the stage's cadence and its backend's own gate. Does `staged` alone hand the pace to the stage, at every rate, with `high_refresh` lifting only the rate cap above 60? | **taken 2026-12-16 at B** (§5.1), by the hub under D21, the operator told: #5033's reading is RED for two clocks on FFmpeg's staged path at 30 and 60 (scrap on DXGI 85-92 %, X11 94 % at 60 in one round, WGC's default gate 96-98 %). Built behind `one_clock`, off (#5035): `high_refresh` stands on it, and its canary entry brings it | a pair at 30 and 60 on the FFmpeg arms before `one_clock` merges on. Holds nothing |
 | **D35** | R12's RED at 120 lost a quarter of its captured frames (19,302 of 76,776), nearly all to rc.188's viewer-rate skip, whose integer divisor sends 60 for every viewer cap from 61 to 119. **a:** how does the viewer's cap reach the rate? **b:** does a 120 session hold its rate by sizing the stream to the viewer's decoder? | **a proposed 2026-12-16** (§5.1), the hub's recommendation and the operator's to confirm: the viewer's cap is an input to the capture clock's rate, with no divisor and no skip after the capture. **b open** (§5.1): the operator's, since it trades resolution for rate | a: #5036's counter first, then its own issue and switch, red first. b: the operator's ruling; holds any sizing to the viewer's decoder |
 
 ### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, R7's stall verdict and its pair's bar
@@ -940,11 +940,11 @@ R10's delete PR comes after the flip and D21's gate: the old readers, `pick_best
 - `divergences` still reads Dv4 on the guest class: `mf-h264-hw` over Microsoft's software MFT, #3256's class, which the ON hello no longer carries.
 - With `pick` the cell is green, and the OFF arm still reads every recorded divergence.
 
-#### D34 (open): one clock wherever a stage paces the capture
+#### D34: one clock wherever a stage paces the capture
 
-> **Open, not taken.** Proposed from #5033's reading for the operator's ruling, since it changes R4b's and R12's shipped semantics. Nothing here is built. #5033 (VP9-444's part) lands on the current rule.
+**Taken on 2026-12-16 at B**, by the hub under D21's inform-only ruling: the operator was told, and may veto. It was proposed from #5033's reading, since it changes R4b's and R12's shipped semantics, and is built behind a media path of its own, `one_clock`, off (#5035). #5033 (VP9-444's part) landed on the rule before it.
 
-**The question.** R12's second part (#5011) hands a staged capture's pace to its stage only on `high_refresh` (`pace::dc_open`: `paced && staged && high_refresh`). Every other staged capture runs **two clocks**: the stage's `FrameCadence`, and inside each ask its backend's own gate (`gate::Pacer::Own`):
+**The question.** R12's second part (#5011) handed a staged capture's pace to its stage only on `high_refresh` (`pace::dc_open`: `paced && staged && high_refresh`). Every other staged capture ran **two clocks**: the stage's `FrameCadence`, and inside each ask its backend's own gate (`gate::Pacer::Own`):
 - WGC's legacy period or slot-first gate;
 - scrap's period, timed from the ask on Linux and macOS and from the arrival on Windows;
 - the SYSTEM-context GDI bucket.
@@ -964,20 +964,47 @@ That covers R4b's FFmpeg sessions at 30 and 60, and a VP9-444 session's on `enco
 
 The pump took what the capture handed it, to within 0.2 a second. Two rounds ran, the second in reverse order: the ignored cell `peer::vp9_stage::two_clocks::two_clocks_against_one_on_ffmpegs_staged_path`, posted on #5033. VP9-444's reading on the encode stage agrees to within about half a frame a second, because the clocks sit upstream of either encoder.
 
-**Why.** A gate's whole-millisecond period (33 at 30, 16 at 60) has 0.33 ms of slack under the cadence. Its sleep overshoots by about 1.5 ms and is stamped after the overshoot, so the lateness builds until `FrameCadence::admit` resets the grid (a frame two intervals late), and from then on the gate is the clock. For scrap on Windows, whose period runs from the frame's arrival (FR-107 P2b), the grab comes on top as well. The buckets have two frames of credit and never bind at the target, so they cost about a millisecond of p90 and no frames.
+**Why.** A gate's whole-millisecond period (33 ms at 30, 16 ms at 60) sits under the cadence's (33.33 ms, 16.67 ms) by 0.33 ms at 30 and 0.67 ms at 60: that is all its slack. Its sleep overshoots by about 1.5 ms, more than either, and is stamped after the overshoot, so at both rates the lateness builds until `FrameCadence::admit` resets the grid (a frame two intervals late), and from then on the gate is the clock. For scrap on Windows, whose period runs from the frame's arrival (FR-107 P2b), the grab comes on top as well. The buckets have two frames of credit and never bind at the target, so they cost about a millisecond of p90 and no frames.
 
 This may be part of R12's own RED, "0.9-42.1 % of windows at 90 % of target" (§3.1), on the sessions R4b stages. The model cannot say how much. That is the pair's read.
 
 | Option | What hands the pace to the stage | `high_refresh` |
 |---|---|---|
-| A (today, #5011) | `paced && staged && high_refresh` | the pace and the rate above 60 |
-| **B (proposed)** | `paced && staged`, under a switch of its own | the rate above 60 only (`aimd::Ladder::of`, `PlanKnobs`), and a Mac's wait on delivery |
+| A (#5011, before D34) | `paced && staged && high_refresh` | the pace and the rate above 60 |
+| **B (taken)** | `paced && staged && one_clock`, a switch of its own | the rate above 60 only (`aimd::Ladder::of`, `PlanKnobs`), and a Mac's wait on delivery; it stands on `one_clock`, which its canary entry or its flipped default brings |
 
-**Its switch.** A media path of its own, say `one_clock`: off by default, turned on by `rc_media_canary` and sent back by `rc_media_legacy`, standing on `capture_wait` and `capture_stage` (FR-135 §7.1's second table), with `high_refresh` standing on it.
-- `pace::dc_open` would read `paced && staged && one_clock` for the handover (`Open::high_refresh`, renamed to what it then means: `paced_by_stage`).
-- The stage's fine wait (`capture::hires_wait`) would follow the handover, as it does now.
-- A Mac's hold would stay on `high_refresh` (`mac_wakes_on_delivery`), so with `one_clock` alone a Mac is still held back and never staged.
-- The OFF arm would be today's, byte for byte.
+**As built (#5035).** A media path of its own, `one_clock`: off by default, turned on by `rc_media_canary` and sent back by `rc_media_legacy`, standing on `capture_wait` and `capture_stage` (FR-135 §7.1's second table), with `high_refresh` standing on it. Its canary is `rc_media_canary=capture_wait,capture_stage,one_clock`; `rc_media_legacy=one_clock` sends `high_refresh` back with it. Across a mixed fleet the kill switch is `rc_media_legacy=one_clock,high_refresh`: an agent older than D34 reads `one_clock` as an unknown entry and hands the pace over on `high_refresh`, as R12 did (#5040's review, n3).
+- `pace::dc_open` reads `paced && staged && one_clock` for the handover, in `Open::paced_by_stage` (renamed from `high_refresh`, to what it now means).
+- The stage's fine wait (`capture::hires_wait`) follows the handover, as it did.
+- A Mac's hold stays on `high_refresh` (`mac_wakes_on_delivery`), so with `one_clock` alone a Mac is still held back, opens unpaced and hands no pace over.
+- The OFF arm is the one before D34: with `one_clock` unnamed, every open hands the pace over exactly where R12's did (`pace`'s `with_one_clock_unnamed_every_open_hands_over_where_r12_s_did`, over 128 canary lists × four legacy entries × paced × staged).
+
+**R12's canary strings keep working (#5034's review, n3).** `media_paths` refuses a path whose prerequisite is old, so once `high_refresh` stands on `one_clock` a canary that names `high_refresh` and not `one_clock` would lose R12, refused `requires:one_clock`. So an entry `high_refresh` **brings** `one_clock` (`media_paths::resolve_guarded`): the lists resolve again with `one_clock` added, and that answer stands only if `high_refresh` is new in it.
+- The brought path is listed `brought` (the session's media-paths line, its last field), never `canary`, so the crash guard records only the entries the list names: a held `high_refresh` entry brings nothing while its default is off.
+- **A flipped default brings it too** (#5040's review, m1). Without that, a release that flipped `high_refresh`'s default alone would never take it, since `one_clock`'s default is off. So `resolve_guarded` resolves again wherever `high_refresh` is asked, by its canary entry or by its default: a release that flips `high_refresh`'s default takes it where the three under it are new, as before D34, and brings `one_clock` there. What held the default back holds it still: a sink still off, a legacy `one_clock`, `high_refresh` or a path under them, and the crash guard's hold on a `one_clock` entry. A held `high_refresh` entry goes to its default, as D23's guard sends any withheld path, and that default brings. Its cell is `a_flipped_high_refresh_default_brings_one_clock_where_the_three_under_it_are_new`, and the model cell below runs under two flipped builds as well.
+- `one_clock` comes last of `high_refresh`'s requirements in `MediaPath::ALL`'s order, and stands on a subset of them, so a list that names neither resolves as it did, its refusals included. The one difference: `one_clock` is among the paths a legacy `capture_wait` or `capture_stage` implies.
+- `media_paths`'s `every_list_without_one_clock_resolves_as_before_d34` holds every subset of the other fourteen names, as the canary against no legacy and as the legacy against none and against R12's canary, to a model of the resolve before D34; and the first two under two builds that flip `high_refresh`'s default with `one_clock`'s off (alone, and with the three under it). `every_combination_keeps_the_rules` walks a fifth build, the second of those with every path built.
+
+| `rc_media_canary` (no legacy) | `high_refresh` | `one_clock` | `refused` |
+|---|---|---|---|
+| `capture_wait,capture_stage,dc_sink,high_refresh` (R12's) | new | new, `brought` | none |
+| `capture_wait,capture_stage,high_refresh` | old | old | `high_refresh:requires:dc_sink`, as before |
+| the same as R12's, with `high_refresh` held by the crash guard | old | old | `high_refresh:crashed` |
+| `capture_wait,capture_stage,one_clock` | old | new, `canary` | none |
+| none, on a build that flips the defaults of `high_refresh` and the three under it, `one_clock`'s off (m1) | new | new, `brought` | none |
+
+**A capture with no clock never reaches a pump's own loop (#5034's review, m2).** Under B the handover reaches every staged session once the path is on. That "a capture no stage paces keeps its gate" rested on the shape of the code between a pump's first open and its loop, pinned by source-text counts. So each data-channel pump now hands its own loop what `capture::stage::at_own_loop` gives back, on the line before the loop: a capture opened for a stage's pace is let go there, with a warning, and the loop's error arm reopens it stage-less, on the hold it read again (D32), with its gate. A `StagedCapture` (the R4b stage FFmpeg's loop reads) answers `false` and passes as it was. It was built before the handover, in the same PR. The let-go is a capture rung in the session's `rc:media-plan` too, `<backend> -> <backend>` with the reason `d34:let_go_at_own_loop`, counted from the ladder as D32's stage-held reopen is (#5040's review, n2).
+
+**The GREEN (the stage harness, `one_clock` on beside off).** The arm is the product's own decision, `pace::dc_open(true, true, ..)` under each canary, never one picked by hand: `peer::vp9_stage::two_clocks::with_one_clock_every_staged_arm_reads_its_target`, ignored, about three minutes. Its RED on master's code ran every arm on its own gate, because `one_clock` was an unknown entry there, and failed on all twelve. Its GREEN, on #5035's build (frames handed to the stage a second, and their interval's p90; a range spans the 60 and 144 Hz panels):
+
+| Arm | 30 fps, off | 30 fps, `one_clock` | 60 fps, off | 60 fps, `one_clock` |
+|---|---|---|---|---|
+| WGC (off: the legacy gate) | 29.00-29.33, 34.8-35.0 ms | **30.00**, 33.4 ms | 57.67-57.83, 17.6-17.7 ms | **60.00**, 16.7 ms |
+| scrap on X11, a 3 ms grab (off: the period from the ask) | 29.17, 35.0 ms | **30.00**, 33.4 ms | 57.67, 17.8 ms | **60.00**, 16.7 ms |
+| scrap on DXGI, a 2 ms grab (off: the period from the arrival) | 27.50, 37.0 ms | **30.00**, 33.4 ms | 51.33-51.83, 19.6-19.7 ms | **60.00**, 16.7 ms |
+| SYSTEM GDI, an 8 ms blit (off: its bucket) | 30.00, 34.2 ms | **30.00**, 33.4 ms | 60.00, 17.7 ms | **60.00**, 16.7 ms |
+
+On `one_clock` every arm is on `Gate::Stage`, and the stage took every frame it was handed. It is the model's GREEN, not the field's: the caveats below hold for it.
 
 **Its risk.**
 - **A capture with no clock at all**, if `staged` is ever stated wrongly. That is #5011's M1:
@@ -985,17 +1012,22 @@ This may be part of R12's own RED, "0.9-42.1 % of windows at 90 % of target" (§
   - scrap grabs at every ask;
   - SYSTEM GDI blits with no bucket (it ran 58-61 frames a second at a 30 target, #3272).
 
-  Today only a `high_refresh` canary can reach it. Under B every staged session can, once the path is on. Its guards stand: `stage::no_stage` lets go of a capture opened for a stage that did not start; each pump's stage-less reopen states `false` (made at the reopen, on the hold it read again: D32); and each pump's cells pin every open kind.
-- **The stage's fine wait on every staged session**, not just on a `high_refresh` canary. That is a high-resolution waitable timer on Windows for the last 2 ms before each tick: one more wake a frame, at 30 and 60 as well. Its cost is read on the pair, on the GDI and WGC arms.
-- **What else moves with the handover** (§12's table, today's `high_refresh` arm):
+  Before D34 only a `high_refresh` canary could reach it. Under B every staged session can, once the path is on. Its guards: `stage::no_stage` lets go of a capture opened for a stage that did not start; `stage::at_own_loop` lets go of one that reaches a pump's own loop (m2); each pump's stage-less reopen states `false` (made at the reopen, on the hold it read again: D32); and each pump's cells pin every open kind. The let-go and `no_stage` trust each capture's own `paced_by_stage()`, so a source cell (`pace`'s `every_capture_that_drops_its_gate_for_a_stage_answers_paced_by_stage_itself`, #5040's review m4) holds every `impl ScreenCapture` under `src` to one of two lists: the three that drop their gate on `Open::paced_by_stage` (scrap, WGC, the SYSTEM context's) override it; a capture that takes its frames from another delegates it; a new one fails until listed; and the product reads an `Open`'s `paced_by_stage` in the four places it names.
+- **The stage's fine wait on every staged session**, not just on a `high_refresh` canary. That is a high-resolution waitable timer on Windows for the last 2 ms before each tick: one more wake a frame, at 30 and 60 as well. Its timer's life and its cost on Linux are a cell (#5040's review, m2): `stage`'s `a_staged_session_at_30_makes_one_timer_waits_once_a_tick_and_does_not_spin` reads a test-only ledger that `capture::hires_wait` keeps per thread. ONE timer a stage run, made on its thread at its first fine wait and dropped with the run; at most one fine wait a tick, each within `FINE` and the timer's slack; the stage's thread on the CPU for under a quarter of the second it ran; and no timer on a stage that does not pace its capture. Its cost on Windows' timer is read on the pair, on the GDI and WGC arms (#5035's AC4).
+- **What else moves with the handover** (`docs/rc-media-pipeline.md` §12's table):
   - WGC's `MinUpdateInterval` after a move is set at once, not on the worker's 100 ms poll;
   - `ROOMLERD_CAPTURE_GATE` is no longer read;
   - scrap's period goes (it runs no bucket at 60 and under), and a capture slower than the cadence is asked again at once by the cadence (`FrameCadence::admit`, a frame two intervals late), as #5011's cells read above 60.
 
   Each is on every staged session under B, and it was read only on R12's canary.
-- **The reading is a model.** It uses a synthetic panel and assumed grab costs (XShm 3 ms, DXGI 2 ms, GDI 8 ms). A field pair reads B's gain before it merges on: R12's pair, at 30 and 60, on the FFmpeg arms.
+- **The reading is a model**, with three caveats (#5034's review, n2):
+  - it uses a synthetic panel and assumed grab costs (XShm 3 ms, DXGI 2 ms, GDI 8 ms), and every arm ran in WSL, so the 1.5 ms overshoot is Linux tokio's timer, not Windows';
+  - WGC's own 16 ms `MinUpdateInterval` floor was left out of the model, and it is not neutral at 144 Hz;
+  - the one-clock arm also turns on the stage's fine wait, so part of its p90 gain is the timer's, not the clock's.
 
-**Where it would be written.** Here, in `docs/rc-media-pipeline.md` §12, and in `docs/remote-control.md`'s R12 section and its `staged` table.
+  A field pair reads B's gain before it merges on: R12's pair, at 30 and 60, on the FFmpeg arms (`scripts/rc-pair.cjs`'s `D34`).
+
+**Where it is written.** Here, in `docs/rc-media-pipeline.md` §2, §12 and §14, and in `docs/remote-control.md`'s R12 section and its `staged` table.
 
 #### D35: the viewer's cap at 120 (a proposed, b open)
 

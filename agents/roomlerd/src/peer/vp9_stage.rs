@@ -137,10 +137,11 @@ const STAGE_NOT_STARTED: &str = "capture_stage_not_started";
 /// states `staged` at each open (`pace::dc_open`): the first open and the
 /// stage's reopen state it, and the pump's own reopen, which runs only with no
 /// stage, states `false`. FFmpeg's pump reads its own the same way
-/// (`stage::dc_capture_stage`). On `high_refresh` a staged capture is then
-/// paced by the stage's cadence alone, and every other keeps its backend's
-/// gate: two clocks cost a staged capture frames (#5033's reading: scrap on
-/// DXGI 86-91 % of the target, WGC's legacy gate 96-97 %), and one costs none.
+/// (`stage::dc_capture_stage`). On `one_clock` (FR-167 D34; `high_refresh`
+/// brings it) a staged capture is then paced by the stage's cadence alone,
+/// and every other keeps its backend's gate: two clocks cost a staged capture
+/// frames (#5033's reading: scrap on DXGI 86-91 % of the target, WGC's legacy
+/// gate 96-97 %), and one costs none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Staging {
     /// `encode_stage` is off: the pump's own loop, and nothing more is read.
@@ -265,10 +266,11 @@ fn refused(session_id: ObjectId, why: &'static str) {
 ///
 /// R12 for VP9-444 (#5033): the stage's reopen opens the pump's first open,
 /// so a reopen on the stage never gates otherwise than the first open: on
-/// `high_refresh` the stage's cadence alone, and otherwise the backend's gate
-/// under it, as before R12 (`pace::dc_open`). FR-167 D32 (#5025, q1 = A): it
-/// reads the capture hold again first ([`Opens::restage`]), as the FFmpeg
-/// pump's stage does, by `media_paths`.
+/// `one_clock` (FR-167 D34; `high_refresh` brings it) the stage's cadence
+/// alone, and otherwise the backend's gate under it, as before R12
+/// (`pace::dc_open`). FR-167 D32 (#5025, q1 = A): it reads the capture hold
+/// again first ([`Opens::restage`]), as the FFmpeg pump's stage does, by
+/// `media_paths`.
 pub(super) fn capture_stage(
     capturer: Box<dyn ScreenCapture>,
     decided: Opens,
@@ -1147,13 +1149,19 @@ mod tests {
     }
 
     /// The paths of a device whose canary names `capture_wait`,
-    /// `capture_stage` and `dc_sink`, and `encode_stage` and `high_refresh`
-    /// as asked.
-    fn r12_paths(encode_stage: bool, high_refresh: bool) -> crate::media_paths::MediaPaths {
+    /// `capture_stage` and `dc_sink`, and `encode_stage`, `one_clock` and
+    /// `high_refresh` as asked (`high_refresh` brings `one_clock`, FR-167
+    /// D34).
+    fn r12_paths(
+        encode_stage: bool,
+        one_clock: bool,
+        high_refresh: bool,
+    ) -> crate::media_paths::MediaPaths {
         use crate::media_paths::{MediaPath, parse, resolve};
         let mut canary = String::from("capture_wait,capture_stage,dc_sink");
         for (on, path) in [
             (encode_stage, "encode_stage"),
+            (one_clock, "one_clock"),
             (high_refresh, "high_refresh"),
         ] {
             if on {
@@ -1165,6 +1173,11 @@ mod tests {
         assert_eq!(
             paths.is_new(MediaPath::EncodeStage),
             encode_stage,
+            "{canary}"
+        );
+        assert_eq!(
+            paths.is_new(MediaPath::OneClock),
+            one_clock || high_refresh,
             "{canary}"
         );
         assert_eq!(
@@ -1181,10 +1194,11 @@ mod tests {
     /// `capture_stage`'s opener opens by `Opens::restage`: its form cell
     /// below) and its own reopen, which runs only with no stage
     /// (`dc_open(<the hold read again>, false, ..)`, FR-167 D32). With
-    /// `encode_stage` and `high_refresh` on, an open the stage paces hands the
-    /// pace to it (`Pacer::Stage`, no period, no bucket, no GDI bucket), and
-    /// every open no stage paces keeps its backend's gate at 30 and 60, the
-    /// only rates VP9-444 runs. With either off, all three opens are master's
+    /// `encode_stage` and `one_clock` on (named, or brought by `high_refresh`:
+    /// FR-167 D34), an open the stage paces hands the pace to it
+    /// (`Pacer::Stage`, no period, no bucket, no GDI bucket), and every open
+    /// no stage paces keeps its backend's gate at 30 and 60, the only rates
+    /// VP9-444 runs. With either off, all three opens are master's
     /// (`dc_open(paced, false, ..)`): the OFF arm is identical.
     #[test]
     fn each_open_states_staged_from_one_decision_read_before_the_first() {
@@ -1192,22 +1206,26 @@ mod tests {
         use crate::capture::pace::{Open, dc_open};
         let session = ObjectId::new();
         // A stage-less open keeps every backend's gate: WGC's, scrap's period
-        // (no bucket at 60 or under), SYSTEM GDI's bucket (`!high_refresh`).
+        // (no bucket at 60 or under), SYSTEM GDI's bucket (`!paced_by_stage`).
         let gated = |open: Open, what: &str| {
-            assert!(!open.high_refresh, "{what}: GDI keeps its bucket");
-            assert!(!Pacer::at_open(open.high_refresh).is_stage(), "{what}: WGC");
+            assert!(!open.paced_by_stage, "{what}: GDI keeps its bucket");
+            assert!(
+                !Pacer::at_open(open.paced_by_stage).is_stage(),
+                "{what}: WGC"
+            );
             for fps in [30, 60] {
-                let (period, bucket) = pull_gates(open.high_refresh, fps);
+                let (period, bucket) = pull_gates(open.paced_by_stage, fps);
                 assert_eq!(period, legacy_period(fps), "{what}: scrap at {fps}");
                 assert!(bucket.is_none(), "{what}: no bucket at {fps}");
             }
         };
         for encode_stage in [false, true] {
-            for high_refresh in [false, true] {
-                let paths = r12_paths(encode_stage, high_refresh);
+            for (one_clock, high_refresh) in [(false, false), (true, false), (false, true)] {
+                let paths = r12_paths(encode_stage, one_clock, high_refresh);
                 for paced in [false, true] {
                     let case = format!(
-                        "encode_stage {encode_stage}, high_refresh {high_refresh}, paced {paced}"
+                        "encode_stage {encode_stage}, one_clock {one_clock}, \
+                         high_refresh {high_refresh}, paced {paced}"
                     );
                     let master = dc_open(paced, false, &paths, session);
                     // `decide` past the switch reads the environment's
@@ -1245,8 +1263,10 @@ mod tests {
                             opens.first,
                             "{case}: the stage's reopen"
                         );
-                        let to_stage = staging == Staging::Staged && high_refresh;
-                        assert_eq!(opens.first.high_refresh, to_stage, "{case}: the first");
+                        // FR-167 D34: the handover follows `one_clock`, named
+                        // or brought by `high_refresh`.
+                        let to_stage = staging == Staging::Staged && (one_clock || high_refresh);
+                        assert_eq!(opens.first.paced_by_stage, to_stage, "{case}: the first");
                         if to_stage {
                             assert!(Pacer::at_open(true).is_stage(), "{case}");
                             for fps in [30, 60] {
@@ -1256,7 +1276,7 @@ mod tests {
                             }
                             assert_eq!(
                                 Open {
-                                    high_refresh: false,
+                                    paced_by_stage: false,
                                     ..opens.first
                                 },
                                 master,
