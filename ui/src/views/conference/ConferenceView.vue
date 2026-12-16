@@ -253,7 +253,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useRoomStore } from '@/stores/rooms'
 import { useMessageStore } from '@/stores/messages'
 import { useWsStore } from '@/stores/ws'
-import { useConferenceStore } from '@/stores/conference'
+import { callRejoinOn, useConferenceStore } from '@/stores/conference'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useAudioPlayback } from '@/composables/useAudioPlayback'
 import { useConferenceLayout } from '@/composables/useConferenceLayout'
@@ -593,6 +593,14 @@ async function handleJoin() {
 let rehomeRejoining = false
 async function handleMediaRoomClosed(data: { room_id?: string; reason?: string }) {
   if (data.reason !== 'rehomed' || data.room_id !== roomId.value) return
+  // #5041 — the store holds the call and rejoins it, for this and for a
+  // socket that came back. A pod roll can fold the room and end the socket at
+  // once, and one rejoin in flight is the only safe number. '0' in
+  // `roomler-call-rejoin` keeps the page's own rejoin below.
+  if (callRejoinOn()) {
+    if (joined.value) await conferenceStore.rejoin('rehomed')
+    return
+  }
   if (rehomeRejoining || !joined.value) return
   rehomeRejoining = true
   try {
