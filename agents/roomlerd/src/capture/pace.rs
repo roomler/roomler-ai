@@ -2333,7 +2333,12 @@ mod tests {
         // again (`vp9_stage::Opens::restage`, its cell and D32's below).
         want(pump, &code, 2, "capture::open_async(");
         want(pump, &code, 1, "capture::pace::dc_open(");
-        want(pump, &code, 1, "capture::pace::dc_open(pace_capture, false,");
+        want(
+            pump,
+            &code,
+            1,
+            "capture::pace::dc_open(pace_capture, false,",
+        );
         want(
             pump,
             &code,
@@ -2498,9 +2503,10 @@ mod tests {
     /// FR-167 D32 after #5009 (R8 part 2), red first: the VP9-444 pump's
     /// capture stage (`peer/vp9_stage.rs`, on `encode_stage`) reopens its
     /// capture on its own thread, as the FFmpeg pump's stage does. So its
-    /// opener reads the hold again too ([`dc_restage`]), with the `staged`
-    /// that pump passed at its open: `false`, as R12 is not yet its own
-    /// there. Red: the opener opened on the pump's first answer.
+    /// opener reads the hold again too ([`dc_restage`], by `Opens::restage`
+    /// since #5033), with the `staged` that pump passed [`dc_capture_wait`]
+    /// at its open: `false`. Red: the opener opened on the pump's first
+    /// answer (#5009's, and #5033's `first`).
     #[test]
     fn the_vp9_stage_s_reopen_reads_the_hold_again() {
         let src = include_str!("../peer/vp9_stage.rs").replace("\r\n", "\n");
@@ -2509,14 +2515,13 @@ mod tests {
         let rest = &src[src.find(head).unwrap()..];
         let body = code_of(&rest[..rest.find("\n}\n").expect("the fn's end")]);
         let restage = code_of(
-            "crate::capture::pace::dc_open(\
-             crate::capture::pace::dc_restage(pace_capture, &paths, false, session_id), \
-             false, &paths, session_id,),",
+            "crate::capture::open_async(fps, crate::capture::DownscalePolicy::Never, \
+             decided.restage(&paths, session_id),",
         );
         assert_eq!(body.matches(&restage).count(), 1, "{restage}");
         assert_eq!(
             body.matches("crate::capture::open_async(").count(),
-            body.matches("crate::capture::pace::dc_restage(").count(),
+            body.matches("decided.restage(").count(),
             "every open the VP9-444 stage makes reads the hold again"
         );
     }
@@ -2618,5 +2623,123 @@ mod tests {
         );
         assert_eq!(ladder[0].why, HELD_AT_STAGE_REOPEN);
         assert_eq!(ladder[0].kind, Some("capture"));
+    }
+
+    /// FR-167 D32 after #5033 (R12 for VP9-444), red first on the merge with
+    /// it: the VP9-444 pump's opens come from one decision read before its
+    /// first (`vp9_stage::Opens`), and EACH reads D32's walk where its capture
+    /// opens, so none opens on an answer the hold gave another capture:
+    ///
+    /// - the first open (`opens.first`), on [`dc_capture_wait`]'s answer at
+    ///   the pump's open: read, then decided, then opened;
+    /// - the pump's own reopen (its capture-error arm), on [`dc_reopen`]'s
+    ///   answer after the backoff, its `Open` made there;
+    /// - the stage's reopen (`capture_stage`'s opener), on `Opens::restage`,
+    ///   which reads [`dc_restage`] with the pump's `false`.
+    ///
+    /// `Opens` keeps the first open only, so a reopen's `Open` kept beside it
+    /// fails here, as does an opener that opens the first read's answer. Red
+    /// on the merge's text: the error arm opened `opens.unstaged`, and the
+    /// stage's opener `first`.
+    #[test]
+    fn each_vp9_444_open_from_one_decision_reads_the_walk() {
+        let src = include_str!("../peer/vp9_stage.rs").replace("\r\n", "\n");
+        let item = |head: &str| -> String {
+            assert_eq!(src.matches(head).count(), 1, "one {head:?} in vp9_stage.rs");
+            let rest = &src[src.find(head).unwrap()..];
+            code_of(&rest[..rest.find("\n}\n").expect("its end")])
+        };
+        let (made, stage) = (item("impl Opens {"), item("pub(super) fn capture_stage("));
+        let pump = code_of(&pump_body("media_pump_vp9_444_dc"));
+        let mut misses = Vec::new();
+
+        // `Opens` keeps the decision and the first open, nothing else.
+        let opens = item("pub(super) struct Opens {");
+        let kept = code_of(
+            "pub(super) struct Opens { pub staging: Staging, pub first: crate::capture::pace::Open,",
+        );
+        if opens != kept {
+            misses.push(format!("Opens: `{opens}`, want `{kept}`"));
+        }
+        // 1. The first open: the walk's answer, then the decision, then the open.
+        let at = |what: &str| pump.find(&code_of(what));
+        let order = [
+            at("let mut pace_capture = capture::pace::dc_capture_wait(&media_paths, false);"),
+            at("let opens = vp9_stage::Opens::decide(&media_paths, pace_capture, session_id);"),
+            at("let mut capturer = capture::open_async(target_fps, downscale, opens.first,"),
+        ];
+        if !matches!(order, [Some(r), Some(d), Some(o)] if r < d && d < o) {
+            misses.push(format!(
+                "the first open: the read, the decision and the open at {order:?}, want them in that order"
+            ));
+        }
+
+        let mut want = |site: &str, hay: &str, n: usize, what: &str| {
+            let found = hay.matches(&code_of(what)).count();
+            if found != n {
+                misses.push(format!("{site}: {found} of `{what}`, want {n}"));
+            }
+        };
+        want(
+            "Opens::of",
+            &made,
+            1,
+            "first: dc_open(pace_capture, staging.staged(), media_paths, session_id),",
+        );
+        want(
+            "Opens::restage",
+            &made,
+            1,
+            "dc_open(dc_restage(self.first.paced, media_paths, false, session_id), \
+             self.staging.staged(), media_paths, session_id",
+        );
+        want("impl Opens", &made, 2, "dc_open(");
+        want("impl Opens", &made, 1, "dc_restage(");
+
+        // 2. The pump's own reopen: the hold read again, an open made there.
+        want(
+            "the pump's reopen",
+            &pump,
+            1,
+            "pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, false); \
+             if pace_capture { drop(old.take()); } empty_guard.arm(pace_capture); \
+             capturer = capture::open_async(target_fps, downscale, \
+             capture::pace::dc_open(pace_capture, false, &media_paths, session_id),",
+        );
+        // Of the decision, the pump reads its switch and its first open, once
+        // each, and hands the stage the paths its reopen reads the hold by.
+        want("the pump", &pump, 1, "opens.staging");
+        want("the pump", &pump, 1, "opens.first");
+        want("the pump", &pump, 2, "opens.");
+        want("the pump", &pump, 2, "capture::open_async(");
+        want(
+            "the pump",
+            &pump,
+            1,
+            "vp9_stage::capture_stage(capturer, opens, target_fps, session_id, \
+             &control_dc, &pipeline, &media_paths",
+        );
+
+        // 3. The stage's reopen: `restage`, nothing kept from the first read.
+        want(
+            "the stage's reopen",
+            &stage,
+            1,
+            "crate::capture::open_async(fps, crate::capture::DownscalePolicy::Never, \
+             decided.restage(&paths, session_id),",
+        );
+        want(
+            "the stage's reopen",
+            &stage,
+            1,
+            "crate::capture::open_async(",
+        );
+        want("the stage's reopen", &stage, 0, "first");
+
+        assert!(
+            misses.is_empty(),
+            "a VP9-444 open does not read D32's walk where its capture opens:\n{}",
+            misses.join("\n")
+        );
     }
 }
