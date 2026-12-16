@@ -190,7 +190,7 @@ class FakeOffscreenCanvas {
   ) {}
 }
 
-function makeRig() {
+function makeRig(c: AgentCapabilities = caps()) {
   setActivePinia(createPinia())
   const ws = useWsStore()
   const sent: Msg[] = []
@@ -214,7 +214,7 @@ function makeRig() {
   ws.getDialedTid = () => TENANT
   ws.status = 'connected'
   globalThis.fetch = vi.fn(async () => ({})) as unknown as typeof fetch
-  const agent = ref({ id: AGENT, capabilities: caps() } as unknown as Agent)
+  const agent = ref({ id: AGENT, capabilities: c } as unknown as Agent)
   const rc = useRemoteControl(agent, { userId: () => null })
   const pc = () => FakePc.all[FakePc.all.length - 1]!
   const ch = (label: string) => pc().channels.find((c) => c.label === label)!
@@ -676,5 +676,122 @@ describe('#5043 — a failure covers its own cell, remembered or banned on this 
     expect(r.rc.rankNote.value).toMatchObject({ codec: 'vp9', chroma: 'yuv444', reason: 'failedBefore' })
     expect(r.rc.cellVerdicts.value.vp9.yuv420).toMatchObject({ ok: false, reason: 'failedBefore' })
     expect(r.rc.cellVerdicts.value.vp9.yuv444.ok).toBe(true)
+  })
+})
+
+describe('#5043 — a ban-driven redial is not dead air; the legacy rank still bans the transport', () => {
+  /** A host with every data-channel cell an NVENC box and libvpx give: HEVC
+   *  4:2:0 and 4:4:4, AV1, H.264 and VP9 4:2:0 and 4:4:4, beside the RTP track. */
+  function everyCell(): AgentCapabilities {
+    return {
+      codecs: ['h264', 'hevc', 'av1', 'vp9'],
+      has_input_permission: true,
+      supports_clipboard: true,
+      supports_file_transfer: true,
+      max_simultaneous_sessions: 2,
+      hw_encoders: ['openh264-sw', 'ffmpeg-h264_nvenc', 'ffmpeg-hevc_nvenc', 'ffmpeg-av1_nvenc', 'libvpx-vp9-444-sw'],
+      transports: ['webrtc', 'data-channel-h264', 'data-channel-hevc', 'data-channel-av1', DC],
+      video_cells: [
+        { codec: 'h264', backend: 'openh264', chroma: ['yuv420'], hw: false },
+        { codec: 'h264', backend: 'nvenc', chroma: ['yuv420'], hw: true },
+        { codec: 'hevc', backend: 'nvenc', chroma: ['yuv420', 'yuv444'], hw: true },
+        { codec: 'av1', backend: 'nvenc', chroma: ['yuv420'], hw: true },
+        { codec: 'vp9', backend: 'libvpx', chroma: ['yuv420', 'yuv444'], hw: false },
+      ],
+      video: ['chunk-framing'],
+    } as unknown as AgentCapabilities
+  }
+  const sid = (i: number) => (i === 0 ? S1 : `69f00000000000000000${(0xe0 + i).toString(16)}00`)
+  /** Bring the session the last request asked for up to its data channel, before any frame. */
+  async function up(r: Rig, id: string) {
+    r.deliver({ t: 'rc:session.created', session_id: id, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: id })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: id, sdp: 'v=0\r\n' })
+    await flush()
+    r.pc().setState('connected')
+    r.ch('control').open()
+    r.ch('input').open()
+    await flush(1_000)
+  }
+  /** Wait, in 250 ms steps up to `maxMs`, for the next session request. */
+  async function nextRequest(r: Rig, maxMs = 600_000) {
+    const before = r.sentOf('rc:session.request').length
+    let waited = 0
+    while (r.sentOf('rc:session.request').length === before && waited < maxMs) {
+      await flush(250)
+      waited += 250
+    }
+    expect(r.sentOf('rc:session.request').length, `a request within ${maxMs} ms`).toBe(before + 1)
+    return { q: r.sentOf('rc:session.request').at(-1)!, waited }
+  }
+  /** Fail each data-channel session before its first frame, from the request
+   *  in flight, until the page asks for the RTP track. The rows it ran, in order. */
+  async function failEveryDcRow(r: Rig, first = 0) {
+    const ran: string[] = []
+    let q = r.sentOf('rc:session.request').at(-1)!
+    for (let i = first; i < first + 12 && q.preferred_transport; i++) {
+      ran.push(`${q.preferred_transport}/${q.chroma_pref ?? '-'}`)
+      await up(r, sid(i))
+      r.w().say({ type: 'decoder-error', error: 'Unsupported configuration' })
+      await flush()
+      q = (await nextRequest(r)).q
+    }
+    expect(q.preferred_transport, 'the last request is the RTP track').toBeUndefined()
+    return ran
+  }
+  const backingOff = () => lines().filter((l) => l.includes('backing off'))
+
+  // Master's transport bans on this host, read on a1733ddf4a: four rows (HEVC
+  // 4:4:4, AV1, H.264, VP9 4:4:4), their redials on the dead-air ladder's floors
+  // 0, 0, 30 and 60 s, and the RTP request 94.75 s after connect. The one rank's
+  // six rows at the head before this fix waited 510 s of floors.
+  const MASTER_MS = 94_750
+
+  it('every data-channel cell fails before its first frame: the RTP attempt comes no later than on master, and no ban waits on the dead-air ladder', async () => {
+    const r = makeRig(everyCell())
+    const t0 = Date.now()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    const ran = await failEveryDcRow(r)
+    const elapsed = Date.now() - t0
+    expect(ran).toEqual([
+      'data-channel-hevc/yuv444',
+      'data-channel-av1/-',
+      'data-channel-hevc/-',
+      'data-channel-h264/-',
+      `${DC}/yuv444`,
+      `${DC}/yuv420`,
+    ])
+    expect(backingOff()).toEqual([])
+    expect(elapsed).toBeLessThanOrEqual(MASTER_MS)
+  })
+
+  it("#5043's host class: after a frameless re-create, VP9 4:2:0 and then 4:4:4 fail before their first frames, and the RTP redial waits on no floor", async () => {
+    const r = makeRig()
+    r.rc.codecChoice.value = 'vp9-420'
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    await up(r, S1)
+    // No bytes at all: the watchdog re-creates it, one cycle of dead air.
+    await stall(r, 12, false)
+    await nextRequest(r)
+    const ran = await failEveryDcRow(r, 1)
+    expect(ran).toEqual([`${DC}/yuv420`, `${DC}/yuv444`])
+    expect(backingOff()).toEqual([])
+  })
+
+  it('the legacy rank (roomler-rc-rank-legacy=1): a VP9 decoder that fails before its first frame bans the transport, and every later request is the RTP track', async () => {
+    localStorage.setItem('roomler-rc-rank-legacy', '1')
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    expect(r.sentOf('rc:session.request')[0]!.preferred_transport).toBe(DC)
+    await up(r, S1)
+    r.w().say({ type: 'decoder-error', error: 'Unsupported configuration' })
+    await flush(5_000)
+    expect(lines()).toContain(
+      `[rc] ${DC} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`,
+    )
+    const later = r.sentOf('rc:session.request').slice(1)
+    expect(later.length).toBeGreaterThanOrEqual(1)
+    for (const q of later) expect(q.preferred_transport).toBeUndefined()
   })
 })
