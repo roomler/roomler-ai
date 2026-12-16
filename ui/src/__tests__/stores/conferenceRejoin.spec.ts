@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+//
+// #5041 — a call follows its page's socket. The server ends a connection's
+// part of a call when its socket closes (`ws_media.rs` `on_closed`: the
+// media, the session, the count, and the call itself when it was the last
+// one). So a page whose socket redialled mid-call held nothing under its new
+// connection: its tiles froze, its transports only logged `failed`, and
+// nothing joined again (`docs/real-time.md`, "What it does not heal", case 3).
+// Any redial does it: a pod roll, a network blip, and #5046's redial of a
+// socket that delivers nothing down.
+//
+// Now the store, which holds the call while the page moves between the call
+// page and the mini view, enters the call again on the socket that came back:
+// the session and the media on the new connection, the person's microphone
+// and camera as they left them, one rejoin at a time, and never after the
+// person's own leave. `localStorage['roomler-call-rejoin'] = '0'` is master's
+// behaviour.
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { setActivePinia, createPinia } from 'pinia'
+
+// The page's socket as the store sees it: its connection id and status, every
+// `send` recorded, the media handlers kept, and `waitForMessage` answered at
+// once with the canned frame for its type.
+const wire = vi.hoisted(() => ({
+  connectionId: 'c1' as string | null,
+  status: 'connected',
+  sent: [] as { type: string; data: Record<string, unknown>; on: string | null }[],
+  handlers: new Map<string, (data: Record<string, unknown>) => void>(),
+  answers: new Map<string, Record<string, unknown>>(),
+}))
+vi.mock('@/stores/ws', () => ({
+  useWsStore: () => ({
+    get status() {
+      return wire.status
+    },
+    get connectionId() {
+      return wire.connectionId
+    },
+    send: (type: string, data: Record<string, unknown>) => {
+      wire.sent.push({ type, data, on: wire.connectionId })
+    },
+    onMediaMessage: (type: string, handler: (data: Record<string, unknown>) => void) => {
+      wire.handlers.set(type, handler)
+    },
+    offMediaMessage: (type: string) => {
+      wire.handlers.delete(type)
+    },
+    waitForMessage: (type: string) =>
+      wire.answers.has(type)
+        ? Promise.resolve(wire.answers.get(type))
+        : Promise.reject(new Error(`no canned ${type}`)),
+  }),
+}))
+
+// The call's REST half, each call recorded with the connection it names. A
+// test may hold the join (`gate`) to see what happens while it is in flight,
+// or make it fail.
+const rest = vi.hoisted(() => ({
+  calls: [] as string[],
+  gate: null as Promise<void> | null,
+  joinFails: null as Error | null,
+}))
+vi.mock('@/stores/rooms', () => ({
+  useRoomStore: () => ({
+    callConnectionId: async () => {
+      if (!wire.connectionId) throw new Error('Not connected to the server.')
+      return wire.connectionId
+    },
+    startCall: async (_t: string, rid: string) => {
+      rest.calls.push(`start ${rid} on ${wire.connectionId}`)
+    },
+    joinCall: async (_t: string, rid: string) => {
+      rest.calls.push(`join ${rid} on ${wire.connectionId}`)
+      if (rest.gate) await rest.gate
+      if (rest.joinFails) throw rest.joinFails
+    },
+    leaveCall: async (_t: string, rid: string) => {
+      rest.calls.push(`leave ${rid} on ${wire.connectionId}`)
+    },
+    fetchParticipants: async () => {},
+  }),
+}))
+
+const shown = vi.hoisted(() => ({ errors: [] as string[] }))
+vi.mock('@/composables/useSnackbar', () => ({
+  useSnackbar: () => ({
+    showError: (text: string) => shown.errors.push(text),
+    showSnackbar: (text: string) => shown.errors.push(text),
+  }),
+}))
+
+// mediasoup-client, as far as the store drives it: every transport recorded
+// with whether it was closed, and every produce with the track's `enabled` at
+// that moment and whether the producer was paused afterwards.
+const media = vi.hoisted(() => ({
+  transports: [] as { id: string; closed: boolean }[],
+  produced: [] as { id: string; kind: string; enabledAtProduce: boolean; paused: boolean; transport: string }[],
+}))
+vi.mock('mediasoup-client', () => {
+  const transport = (dir: string) => {
+    const rec = { id: `${dir}-${media.transports.length + 1}`, closed: false }
+    media.transports.push(rec)
+    return {
+      id: rec.id,
+      on: () => {},
+      close: () => {
+        rec.closed = true
+      },
+      produce: async (opts: { track: { kind: string; enabled: boolean } }) => {
+        const p = {
+          id: `prod-${opts.track.kind}-${media.produced.length + 1}`,
+          kind: opts.track.kind,
+          enabledAtProduce: opts.track.enabled,
+          paused: false,
+          transport: rec.id,
+        }
+        media.produced.push(p)
+        return {
+          id: p.id,
+          kind: p.kind,
+          pause: () => {
+            p.paused = true
+          },
+          resume: () => {
+            p.paused = false
+          },
+          close: () => {},
+        }
+      },
+      consume: async () => {
+        throw new Error('no consume in these cells')
+      },
+    }
+  }
+  return {
+    Device: class {
+      rtpCapabilities = {}
+      async load() {}
+      createSendTransport() {
+        return transport('send')
+      }
+      createRecvTransport() {
+        return transport('recv')
+      }
+    },
+  }
+})
+
+import { useConferenceStore } from '@/stores/conference'
+
+const REJOIN_KEY = 'roomler-call-rejoin'
+
+/** A camera and a microphone, as `getUserMedia` hands them out. */
+function fakeTrack(kind: 'audio' | 'video') {
+  return {
+    kind,
+    enabled: true,
+    stopped: false,
+    stop() {
+      this.stopped = true
+    },
+  }
+}
+class FakeMediaStream {
+  tracks: ReturnType<typeof fakeTrack>[]
+  constructor(tracks: ReturnType<typeof fakeTrack>[] = []) {
+    this.tracks = tracks
+  }
+  getTracks() {
+    return this.tracks
+  }
+  getAudioTracks() {
+    return this.tracks.filter((t) => t.kind === 'audio')
+  }
+  getVideoTracks() {
+    return this.tracks.filter((t) => t.kind === 'video')
+  }
+}
+const streams: FakeMediaStream[] = []
+
+const transportCreated = () => ({
+  send_transport: { id: 'send', ice_parameters: {}, ice_candidates: [], dtls_parameters: {} },
+  recv_transport: { id: 'recv', ice_parameters: {}, ice_candidates: [], dtls_parameters: {} },
+  ice_servers: [],
+  force_relay: false,
+})
+
+/** The view's join, as `ConferenceView.doJoin` runs it, on the socket `c1`. */
+async function inCall() {
+  const store = useConferenceStore()
+  rest.calls.push(`start r1 on ${wire.connectionId}`, `join r1 on ${wire.connectionId}`)
+  await store.joinRoom('t1', 'r1', 'Room')
+  await store.produceLocalMedia()
+  rest.calls.length = 0
+  wire.sent.length = 0
+  return store
+}
+
+/** The page's socket came back under a new connection id (`ws.ts` `markConnected`). */
+function socketBack(id: string) {
+  wire.connectionId = id
+  wire.status = 'connected'
+  window.dispatchEvent(new CustomEvent('ws:reconnected'))
+}
+
+const sentTypes = () => wire.sent.map((m) => `${m.type} on ${m.on}`)
+const settle = () => vi.waitFor(() => expect(media.produced.length).toBeGreaterThanOrEqual(4))
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  wire.connectionId = 'c1'
+  wire.status = 'connected'
+  wire.sent.length = 0
+  wire.handlers.clear()
+  wire.answers.clear()
+  wire.answers.set('media:router_capabilities', { rtp_capabilities: {} })
+  wire.answers.set('media:transport_created', transportCreated())
+  wire.answers.set('media:produce_result', { id: 'srv-prod' })
+  rest.calls.length = 0
+  rest.gate = null
+  rest.joinFails = null
+  shown.errors.length = 0
+  media.transports.length = 0
+  media.produced.length = 0
+  streams.length = 0
+  localStorage.removeItem(REJOIN_KEY)
+  vi.stubGlobal('MediaStream', FakeMediaStream)
+  Object.defineProperty(navigator, 'mediaDevices', {
+    value: {
+      getUserMedia: async () => {
+        const s = new FakeMediaStream([fakeTrack('audio'), fakeTrack('video')])
+        streams.push(s)
+        return s
+      },
+    },
+    writable: true,
+    configurable: true,
+  })
+  vi.spyOn(console, 'log').mockImplementation(() => {})
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+})
+
+afterEach(() => {
+  useConferenceStore().leaveRoom()
+  localStorage.removeItem(REJOIN_KEY)
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('#5041: a call follows its page\'s socket', () => {
+  it('enters the call again on the socket that came back: the session, the media join and new transports', async () => {
+    const store = await inCall()
+    expect(media.transports.map((t) => t.id)).toEqual(['send-1', 'recv-2'])
+
+    socketBack('c2')
+    await settle()
+
+    // The REST half names the new connection: a call the person was alone in
+    // ended with the old socket, so it is started again before the join.
+    expect(rest.calls).toEqual(['start r1 on c2', 'join r1 on c2'])
+    // The media half joins on the new socket, and only there: the media a
+    // `media:leave` would name went with the old connection.
+    expect(sentTypes()).toContain('media:join on c2')
+    expect(sentTypes()).not.toContain('media:leave on c2')
+    // The old transports are closed, the new ones carry the producers.
+    expect(media.transports.map((t) => [t.id, t.closed])).toEqual([
+      ['send-1', true],
+      ['recv-2', true],
+      ['send-3', false],
+      ['recv-4', false],
+    ])
+    expect(media.produced.slice(2).map((p) => `${p.kind} on ${p.transport}`)).toEqual([
+      'audio on send-3',
+      'video on send-3',
+    ])
+    // The old camera and microphone were let go; the new ones are live.
+    expect(streams[0].tracks.every((t) => t.stopped)).toBe(true)
+    expect(streams[1].tracks.some((t) => t.stopped)).toBe(false)
+    // The page never left the call while it rejoined.
+    expect(store.isInCall).toBe(true)
+    expect(store.roomId).toBe('r1')
+  })
+
+  it('keeps the person muted with the camera off: the new tracks are off before they are produced, then paused and announced', async () => {
+    const store = await inCall()
+    store.toggleMute()
+    store.toggleVideo()
+    wire.sent.length = 0
+
+    socketBack('c2')
+    await settle()
+
+    const fresh = media.produced.slice(2)
+    expect(fresh.map((p) => [p.kind, p.enabledAtProduce, p.paused])).toEqual([
+      ['audio', false, true],
+      ['video', false, true],
+    ])
+    expect(store.isMuted).toBe(true)
+    expect(store.isVideoOn).toBe(false)
+    const announced = wire.sent
+      .filter((m) => m.type === 'media:producer_pause')
+      .map((m) => [m.data.producer_id, m.data.paused, m.on])
+    expect(announced).toEqual([
+      [fresh[0].id, true, 'c2'],
+      [fresh[1].id, true, 'c2'],
+    ])
+  })
+
+  it('rejoins one at a time: a socket that comes back during a rejoin gets one more, on the newest socket', async () => {
+    await inCall()
+    let open!: () => void
+    rest.gate = new Promise<void>((r) => (open = r))
+
+    socketBack('c2')
+    await vi.waitFor(() => expect(rest.calls).toContain('join r1 on c2'))
+    socketBack('c3')
+    // The second socket does not start a second rejoin beside the first.
+    await new Promise((r) => setTimeout(r, 20))
+    expect(rest.calls.filter((c) => c.startsWith('join'))).toHaveLength(1)
+
+    rest.gate = null
+    open()
+    await vi.waitFor(() => expect(media.produced.length).toBe(6))
+
+    expect(rest.calls).toEqual(['start r1 on c2', 'join r1 on c2', 'start r1 on c3', 'join r1 on c3'])
+    expect(sentTypes().filter((t) => t.startsWith('media:join'))).toEqual(['media:join on c3', 'media:join on c3'])
+    // Only the last transports are open.
+    expect(media.transports.filter((t) => !t.closed).map((t) => t.id)).toEqual(['send-5', 'recv-6'])
+  })
+
+  it('never takes the person back into a call they left while it rejoined', async () => {
+    const store = await inCall()
+    let open!: () => void
+    rest.gate = new Promise<void>((r) => (open = r))
+
+    socketBack('c2')
+    await vi.waitFor(() => expect(rest.calls).toContain('join r1 on c2'))
+    // Leave, as the page's Leave runs it: the store first, then the REST leave.
+    store.leaveRoom()
+    rest.gate = null
+    open()
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(store.isInCall).toBe(false)
+    expect(sentTypes()).not.toContain('media:join on c2')
+    expect(media.produced).toHaveLength(2)
+    expect(streams).toHaveLength(1)
+    // The session the rejoin opened on c2 is closed again.
+    expect(rest.calls).toEqual(['start r1 on c2', 'join r1 on c2', 'leave r1 on c2'])
+  })
+
+  it('leaves the call cleanly, and says so, when the rejoin fails', async () => {
+    const store = await inCall()
+    rest.joinFails = new Error('Forbidden')
+
+    socketBack('c2')
+    await vi.waitFor(() => expect(shown.errors).toHaveLength(1))
+
+    expect(shown.errors[0]).toMatch(/Forbidden/)
+    expect(store.isInCall).toBe(false)
+    expect(store.roomId).toBeNull()
+    expect(media.transports.every((t) => t.closed)).toBe(true)
+    expect(streams[0].tracks.every((t) => t.stopped)).toBe(true)
+  })
+
+  it('a socket that comes back under the connection the call already rides is not rejoined', async () => {
+    await inCall()
+    socketBack('c1')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(rest.calls).toEqual([])
+    expect(wire.sent).toEqual([])
+  })
+
+  it('does nothing on a page in no call, nor after the person left the call', async () => {
+    socketBack('c2')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(rest.calls).toEqual([])
+
+    const store = await inCall()
+    store.leaveRoom()
+    wire.sent.length = 0
+    socketBack('c3')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(rest.calls).toEqual([])
+    expect(wire.sent).toEqual([])
+  })
+
+  it(`'0' in ${REJOIN_KEY} is master's behaviour: the call stays as it was`, async () => {
+    localStorage.setItem(REJOIN_KEY, '0')
+    const store = await inCall()
+    socketBack('c2')
+    await new Promise((r) => setTimeout(r, 20))
+    expect(rest.calls).toEqual([])
+    expect(wire.sent).toEqual([])
+    expect(media.transports.some((t) => t.closed)).toBe(false)
+    expect(store.isInCall).toBe(true)
+  })
+})

@@ -26,10 +26,16 @@ import * as directives from 'vuetify/directives'
 import { createMemoryHistory, createRouter, type RouteRecordRaw, type Router } from 'vue-router'
 
 const hoisted = vi.hoisted(() => ({
+  /** The media handlers the page registers, so a test can deliver a frame (#5041). */
+  handlers: new Map<string, (data: Record<string, unknown>) => unknown>(),
   ws: {
     send: () => {},
-    onMediaMessage: () => {},
-    offMediaMessage: () => {},
+    onMediaMessage: (type: string, handler: (data: Record<string, unknown>) => unknown) => {
+      hoisted.handlers.set(type, handler)
+    },
+    offMediaMessage: (type: string) => {
+      hoisted.handlers.delete(type)
+    },
     waitForMessage: () => Promise.resolve(),
     // The page's socket already has its id, so a join is not held (#3416).
     waitForConnectionId: () => Promise.resolve('conn-1'),
@@ -178,6 +184,8 @@ afterEach(() => {
   wrapper?.unmount()
   wrapper = null
   document.body.innerHTML = ''
+  hoisted.handlers.clear()
+  localStorage.removeItem('roomler-call-rejoin')
   vi.restoreAllMocks()
 })
 
@@ -287,6 +295,43 @@ describe('#4395: the call page shows its room while mounted', () => {
     await flushPromises()
     expect(rooms.shownRoomId).toBeNull()
     expect(rooms.current?.id, 'the last opened room is kept').toBe('B')
+  })
+})
+
+// #5041 — the store holds the call and rejoins it when the page's socket comes
+// back. A pod roll can fold the call's media room (`media:room_closed`,
+// `rehomed`) and end the socket together, so the page's own rehome rejoin
+// goes through the same store rejoin: one rejoin in flight, never two joins.
+describe('#5041: a folded media room rejoins through the store', () => {
+  /** The page of room A, joined by its own Join (the hand-off), as a person in the call. */
+  async function joinedCallPage() {
+    handOffJoin('A')
+    await openCallPage('A', false)
+    expect(rooms.joinCall).toHaveBeenCalledTimes(1)
+    expect(hoisted.handlers.has('media:room_closed')).toBe(true)
+  }
+
+  it('hands the rejoin to the store, and does not join again itself', async () => {
+    await joinedCallPage()
+    const rejoin = vi.spyOn(conference, 'rejoin').mockResolvedValue(undefined as never)
+
+    await hoisted.handlers.get('media:room_closed')!({ room_id: 'A', reason: 'rehomed' })
+    await flushPromises()
+
+    expect(rejoin).toHaveBeenCalledWith('rehomed')
+    expect(conference.leaveRoom).not.toHaveBeenCalled()
+    expect(rooms.joinCall).toHaveBeenCalledTimes(1)
+  })
+
+  it("'0' in roomler-call-rejoin keeps the page's own rejoin, as on master", async () => {
+    localStorage.setItem('roomler-call-rejoin', '0')
+    await joinedCallPage()
+
+    await hoisted.handlers.get('media:room_closed')!({ room_id: 'A', reason: 'rehomed' })
+    await flushPromises()
+
+    expect(conference.leaveRoom).toHaveBeenCalledTimes(1)
+    expect(rooms.joinCall).toHaveBeenCalledTimes(2)
   })
 })
 
