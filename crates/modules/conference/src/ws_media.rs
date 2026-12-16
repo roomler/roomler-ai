@@ -646,6 +646,30 @@ pub(crate) async fn handle_media_join(
     )
     .await;
 
+    // #5041 — a page whose socket came back under a new connection names the
+    // connection it was in the call on before (`replaces`). That connection's
+    // media ends now, as its own `media:leave` would end it, and not when its
+    // socket's close reaches this server, which on a half-open socket is the
+    // 90 s receive deadline. Until then the others saw a frozen tile of this
+    // person beside the live one, and this page was sent its own old
+    // producers below. Only the caller's own seat in this room is ended: the
+    // seat is read as this user's (`media_gate::seat`), so another person's
+    // connection, the caller's seat in another room, an id that names no one
+    // and the joining connection itself are left as they are. Here, after the
+    // new seat exists, so a person at the plan's participant limit still
+    // counts as present when the check above runs.
+    if let Some(old) = data.get("replaces").and_then(|v| v.as_str())
+        && old != connection_id
+        && let Some(seat) = media_gate::seat(state, user_id, old, rid)
+    {
+        info!(%user_id, %connection_id, replaced = %old, room = %rid, "media:join ends the connection it replaces");
+        handle_media_leave(state, &seat).await;
+        // FR-162 P2 — and its call's mark, as its leave would take it, where
+        // its socket is on this pod: the socket budget may end that one now.
+        let gone = state.call_marks.remove_if(old, |_, (room, _)| *room == rid);
+        drop(gone);
+    }
+
     let producers = state.room_manager.get_producer_ids(&rid, connection_id);
     for (uid, conn_id, pid, kind, source) in producers {
         let msg = serde_json::json!({
