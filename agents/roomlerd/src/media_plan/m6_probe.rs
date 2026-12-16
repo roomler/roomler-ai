@@ -10,6 +10,10 @@
 use super::*;
 
 /// Register `session_id`'s plan, as a data-channel H.264 session's start does.
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
 pub(crate) fn register(session_id: ObjectId) {
     let plan = Arc::new(SessionPlan {
         started: Instant::now(),

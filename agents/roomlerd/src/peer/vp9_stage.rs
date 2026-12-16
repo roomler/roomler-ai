@@ -1,0 +1,1397 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
+//! FR-135 R8 part 2 (FR-167 #5004) — the VP9-444 session on the encode stage.
+//!
+//! On `encode_stage`, `media_pump_vp9_444_dc` hands its session here once its
+//! start has run (the capture opened, the notices sent, the pipeline
+//! registered, the transport read): the capture moves onto R4b's stage, the
+//! send side onto R7's [`DcSink`], the frame path onto the encode stage with
+//! libvpx's backend (`encode::stage_vp9`), and the decisions onto the session
+//! shell (`peer::encode_stage`) with this codec's [`ShellHooks`]. Off, the
+//! default, the pump runs its own loop as before: the switch read is the only
+//! change to it.
+//!
+//! | The old pump | Here |
+//! |---|---|
+//! | `Vp9Encoder::new_with_fps_chroma` inline at a dims change (R8's RED) | the stage's make-before-break (`VpxBackend::spec_for` / `build` / `adopt`) |
+//! | `Vp9Encoder::new failed — pump exits`, silent | `ExitWhy::NoEncoder` → `rc:media-plan` `no_encoder`, its trail naming `libvpx-vp9` |
+//! | `VP9-444 encode error — pump exits`, silent | rc.443's ladder on the stage; past it `ExitWhy::EncoderFault` → `rc:media-plan` `encoder_fault` |
+//! | the DC mutex per frame (D26) | R7's sink: no lock on the frame path |
+//! | `dc.buffered_amount() > dc_buffered_high` → shed | the sink's watermark ([`DcSink::set_watermark`]), set here by transport, none while FR-148's budget acts |
+//! | the lock overlay substituted after the resample, on every frame it encoded, keepalives included | [`LockOverlay`], a `FrameSource` around R4b's reader, which decides the stage's keepalive too (`FrameSource::keepalive`) |
+//! | `pace_software` every 30 access units, at the heartbeat | [`Vp9Hooks::on_encoded`], every 30 encoded frames |
+//! | the heartbeat every 30 access units (≈1 s) | the stage's window (2 s), [`Vp9Hooks::heartbeat`] |
+//! | the scene change and the boost as INFO lines in the loop | counts in `VpxTelemetry`, on the heartbeat (D28) |
+//!
+//! ⚠️ Every hook runs on the shell's task between two events and never waits
+//! (`ShellHooks`' contract): the watermark and the overlay are atomic stores.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use bson::oid::ObjectId;
+use tracing::{info, warn};
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::peer_connection::RTCPeerConnection;
+
+use super::TargetResolution;
+use super::encode_stage::{ShellHooks, ShellParts, ShellState};
+use crate::capture::ScreenCapture;
+use crate::encode::controller::{OpenerGrace, RateLaw, SessionController, Stepped};
+use crate::encode::plan::{Plan, PlanCell, PlanKnobs};
+use crate::encode::stage::{
+    DcSinkPort, DropWhy, EVENT_DEPTH, EncodeStage, Encoded, FrameSource, GateSkip, Parts,
+    StageWindow, Taken, WINDOW_EVERY,
+};
+use crate::encode::stage_vp9::{VpxOpener, VpxSession, VpxTelemetry};
+use crate::media_sink::DcSink;
+
+/// The codec's label in the shell's lines and `rc:media-plan`.
+const CODEC_LABEL: &str = "VP9-444";
+
+/// rc.166 Change D — the watermark on a constrained (relay) path: shed before
+/// the relay's small pipe backs up seconds deep.
+const RELAY_WATERMARK: u64 = 256 * 1024;
+/// The watermark on a direct path (the old pump's `DC_BUFFERED_HIGH_BYTES`).
+const DIRECT_WATERMARK: u64 = 1_048_576;
+/// rc.166 — the send queue's depth on a relay: VP9-444 frames are large, so a
+/// shallow queue keeps input's head-of-line delay low.
+const RELAY_SEND_DEPTH: usize = 2;
+/// The send queue's depth on a direct path: a deeper queue absorbs a
+/// high-motion burst instead of shedding it (the "movement stutter").
+const DIRECT_SEND_DEPTH: usize = 8;
+/// FR-112 P2 — the software pace steps once per this many encoded frames, as
+/// the old pump stepped it at its heartbeat.
+const PACE_EVERY_FRAMES: u64 = 30;
+
+/// What `media_pump_vp9_444_dc` hands over once its start has run.
+pub(super) struct Session {
+    pub session_id: ObjectId,
+    pub video_bytes_dc: crate::media_sink::Stash,
+    pub keyframe_requested: Arc<AtomicBool>,
+    pub target_resolution: Arc<std::sync::Mutex<TargetResolution>>,
+    pub lock_state_rx: tokio::sync::watch::Receiver<crate::lock_state::Observed>,
+    pub quality_state: Arc<AtomicU8>,
+    /// The chroma the session resolved (`vp9_chroma_is_444`: the session's
+    /// pick, else `ROOMLERD_VP9_CHROMA`, else 4:4:4), as the pipeline's key.
+    pub chroma_444: bool,
+    pub control_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+    pub pc: Arc<RTCPeerConnection>,
+    pub capture_native_dims: Arc<AtomicU64>,
+    pub encoded_dims: Arc<AtomicU64>,
+    pub viewer_report: Arc<crate::encode::viewer_rate::ViewerFeedback>,
+    pub priority: Arc<AtomicU8>,
+    pub chunk_framing: bool,
+    pub stats_now: tokio::sync::mpsc::Sender<ObjectId>,
+    pub media_paths: crate::media_paths::MediaPaths,
+    pub media_window: Option<crate::media_window::MediaWindow>,
+    pub delivery: crate::media_delivery::DeliverySampler,
+    pub lanes: crate::media_deadline::Pump,
+    pub pipeline: crate::media_share::Pipeline,
+    pub capturer: Box<dyn ScreenCapture>,
+    pub capture: crate::capture::stage::Stage,
+    pub constrained: bool,
+    pub target_fps: u32,
+    /// FR-112 P2 — `sw_fps_60_enabled`.
+    pub sw_tier: bool,
+    pub relay_idr_thrift: bool,
+    pub pump_started: Instant,
+    /// R4a's switch, for the heartbeat's `capture_wait`.
+    pub pace_capture: bool,
+    /// FR-93 P6c — a capture stopped at the screen ends the session, as the
+    /// old pump's capture error did (`encode_stage::after_exit`).
+    pub rc_sessions: crate::rc_sessions::RcSessionRegistry,
+}
+
+/// Why `encode_stage` is refused for this session, in the words of the FFmpeg
+/// pump's switch: no capture stage (R4a holds the host back: a Mac, GPU frames
+/// that do not land), `bg_rebuild=0` or `bg_rebuild_constrained=0` (the stage
+/// never rebuilds inline, so a device that turned either off keeps the loop),
+/// or a capture that is unavailable. Pure, so a cell reads it without the
+/// environment. The words are `refused`'s `path:why` after the path, as
+/// `media_paths::encode_stage_refusal`'s are.
+fn refusal(
+    capture_stage: bool,
+    bg_rebuild: bool,
+    bg_rebuild_constrained: bool,
+    unavailable: bool,
+) -> Option<&'static str> {
+    if !capture_stage {
+        Some("no_capture_stage")
+    } else if !bg_rebuild || !bg_rebuild_constrained {
+        Some("requires:bg_rebuild")
+    } else if unavailable {
+        Some("capture_unavailable")
+    } else {
+        None
+    }
+}
+
+/// R4b's stage thread did not start: `refused`'s reason.
+const STAGE_NOT_STARTED: &str = "capture_stage_not_started";
+
+/// #5008 review P2-9 — the session its keys put on `encode_stage` keeps the
+/// old loop: once at INFO, and in its `rc:media-plan` (`encode_stage` out of
+/// `new`, `encode_stage:<why>` into `refused`), so the viewer and a field
+/// read see the loop the session runs, as on FFmpeg's switch
+/// (`encode_stage::refused`). Called only under `encode_stage`.
+fn refused(session_id: ObjectId, why: &'static str) {
+    info!(
+        %session_id,
+        codec_label = CODEC_LABEL,
+        why,
+        "FR-135 R8: encode_stage refused for this session — the VP9-444 pump keeps its own loop"
+    );
+    crate::media_plan::path_refused(session_id, crate::media_paths::MediaPath::EncodeStage, why);
+}
+
+/// R4b's stage for this session's capture, which `encode_stage` stands on.
+/// The capture comes back with `None` where the stage cannot run, and the pump
+/// keeps its own loop: a reason of [`refusal`]'s, or a stage thread that did
+/// not start.
+///
+/// R12's `staged` (#5011): `false` in the stage's reopen, as in the pump's
+/// own two opens, so this session's capture keeps its backend's gate under the
+/// stage, as it did before R12. The one gate where a stage paces (`true`) is
+/// FFmpeg's stage's, whose first open reads its stage decision before it
+/// opens; R12 for VP9-444 is a follow-up. A mix (`true` here alone) would
+/// gate a session's first capture otherwise than its reopened one.
+pub(super) fn capture_stage(
+    capturer: Box<dyn ScreenCapture>,
+    pace_capture: bool,
+    target_fps: u32,
+    session_id: ObjectId,
+    control_dc: &Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+    pipeline: &crate::media_share::Pipeline,
+    media_paths: &crate::media_paths::MediaPaths,
+) -> (Box<dyn ScreenCapture>, Option<crate::capture::stage::Stage>) {
+    let refused = refusal(
+        crate::capture::stage::dc_capture_stage(media_paths, pace_capture),
+        crate::encode::bg_rebuild_enabled(),
+        crate::encode::bg_rebuild_constrained_enabled(),
+        capturer.unavailable().is_some(),
+    );
+    if let Some(why) = refused {
+        self::refused(session_id, why);
+        return (capturer, None);
+    }
+    let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
+    let (capturer, stage) = crate::capture::stage::start(
+        capturer,
+        target_fps,
+        &session_id.to_hex()[18..],
+        Box::new(move |fps| {
+            Box::pin(crate::capture::open_async(
+                fps,
+                crate::capture::DownscalePolicy::Never,
+                crate::capture::pace::dc_open(pace_capture, false, &paths, session_id),
+                super::shared_media_waiting_hook(session_id, cdc.clone(), &opens),
+            ))
+        }),
+        Box::new(move |from, to, why| crate::media_plan::capture_rung(session_id, from, to, why)),
+    );
+    if stage.is_none() {
+        self::refused(session_id, STAGE_NOT_STARTED);
+    }
+    (capturer, stage)
+}
+
+/// The lock overlay (rc.26) as the stage's frame source: while the host's
+/// screen is locked, the viewer gets the overlay in place of what the capture
+/// took. The old pump substituted it after its resample; here the stage
+/// resamples it like any frame. `holds` is the shell's (an atomic store from
+/// the lock watch at every event and tick), so the stage's pass takes no lock.
+/// A SystemContext worker's capture IS the Winlogon screen, and
+/// `Observed::holds` answers false there, as the old pump's gate did.
+///
+/// ⚠️ FR-101 P4b-2's screen leg is the stage's, for every codec
+/// (`EncodeStage::offer_screen`, FR-167 D28): its pass samples what this
+/// source hands it. While the lock holds that is the overlay, the screen the
+/// viewer sees, where the old pump's `note_frame` read the capture beneath it.
+/// A change behind the lock is not one a watcher is watching
+/// (`session_idle`'s rule), so it no longer keeps a locked session from idling.
+///
+/// ⚠️ #5009 review M1 — the overlay covers what the stage ENCODES, keepalives
+/// included, as the old pump's did: it re-fed its last real frame at the
+/// keepalive and substituted after it. A lock with no new frame (a still
+/// screen, or a user-context capture that cannot see Winlogon and answers
+/// empty) shows the overlay at the next keepalive, and an unlock onto a still
+/// screen shows the desktop again at the next keepalive ([`Self::keepalive`]).
+/// Before it, the overlay followed the last real take: the pre-lock desktop
+/// stayed up, re-encoded every keepalive, and "Host is locked" never showed.
+///
+/// CPY-16 (#5011, folded here by #5009 review m1): the substitution is
+/// `lock_overlay::over`, the RTP and old VP9-444 pumps' one gate, at the
+/// frame's own dims, clock and monitor. Never `lock_overlay::gate`: the lock
+/// edge's key frame is the shell's (`ShellState::key_frame_sources`), so
+/// `gate`'s ask would be a second one, and it needs a last reading the pass
+/// does not own. `lock_overlay::warm` reads its bench switch before the
+/// stage's thread starts, so its first read and its line stay off the pass.
+struct LockOverlay<F> {
+    inner: F,
+    holds: Arc<AtomicBool>,
+    /// The capture the overlay stands in for, while the overlay is what this
+    /// source last handed: an unlock onto a still screen re-feeds it. `None`
+    /// once a capture is handed as it is. Moved here, never copied.
+    beneath: Option<Arc<crate::capture::Frame>>,
+}
+
+impl<F: FrameSource> FrameSource for LockOverlay<F> {
+    fn take(&mut self, deadline: Instant) -> Taken {
+        match self.inner.take(deadline) {
+            Taken::Frame(frame, at, motion) => {
+                let holds = self.holds.load(Relaxed);
+                let frame = Arc::new(frame);
+                self.beneath = holds.then(|| Arc::clone(&frame));
+                // CPY-16 (#5011): the one overlay gate. `over` hands back the
+                // same `Arc` when the lock does not hold and a fresh one when
+                // it does, this source's only reference either way, so the
+                // unwrap never copies.
+                let frame = crate::lock_overlay::over(frame, holds);
+                let frame = Arc::try_unwrap(frame).unwrap_or_else(|a| (*a).clone());
+                Taken::Frame(frame, at, motion)
+            }
+            other => other,
+        }
+    }
+    /// The lock decides the keepalive too. `kept` is the overlay while
+    /// `beneath` holds the capture under it, else the capture itself.
+    fn keepalive(&mut self, kept: Arc<crate::capture::Frame>) -> Arc<crate::capture::Frame> {
+        let holds = self.holds.load(Relaxed);
+        match (holds, self.beneath.take()) {
+            // Locked, the overlay already up: the same overlay again.
+            (true, Some(beneath)) => {
+                self.beneath = Some(beneath);
+                kept
+            }
+            // A lock with no new frame: the overlay, at the kept frame's dims.
+            (true, None) => {
+                let overlay = crate::lock_overlay::over(Arc::clone(&kept), true);
+                self.beneath = Some(kept);
+                overlay
+            }
+            // An unlock onto a still screen: the capture under the overlay.
+            (false, Some(beneath)) => beneath,
+            (false, None) => kept,
+        }
+    }
+    fn set_output_cap(&mut self, cap: Option<(u32, u32)>) {
+        self.inner.set_output_cap(cap);
+    }
+    fn waiting(&self) -> bool {
+        self.inner.waiting()
+    }
+    fn hold(&self) {
+        self.inner.hold();
+    }
+    fn pace(&self, paced: Option<u32>) {
+        self.inner.pace(paced);
+    }
+    fn due(&self, due: Option<Instant>) {
+        self.inner.due(due);
+    }
+}
+
+/// The telemetry's totals at the last heartbeat: the line carries deltas.
+#[derive(Debug, Default)]
+struct Seen {
+    scene_changes: u64,
+    scene_keyframes: u64,
+    boosts: u64,
+    boost_ends: u64,
+    adopted: u64,
+    watermark_sheds: u64,
+}
+
+/// What the VP9-444 loop adds to the shell.
+struct Vp9Hooks {
+    target_fps: u32,
+    sw_tier: bool,
+    /// `sw_res_cap_long_edge`, resolved once where the session starts.
+    soft_cap: Option<u32>,
+    quality_state: Arc<AtomicU8>,
+    /// The watermark's handle (a clone of the stage's sink).
+    sink: DcSink,
+    tele: Arc<VpxTelemetry>,
+    overlay: Arc<AtomicBool>,
+    stats_now: tokio::sync::mpsc::Sender<ObjectId>,
+    send_errors: Arc<AtomicU64>,
+    pace_capture: bool,
+    relay_idr_thrift: bool,
+    /// rc.187 — the burst-gated settle key frame.
+    settle_kf: crate::encode::rate_profile::SettleKeyframeGate,
+    settle_kf_suppressed: u64,
+    /// FR-112 P2's window.
+    pace_frames: u64,
+    pace_us: u64,
+    pace_ops: u64,
+    /// The heartbeat's window.
+    win_encode_us: u64,
+    win_encode_ops: u64,
+    win_qp: (u64, i32, u64),
+    /// Totals, as the old pump's heartbeat carried them.
+    shed_total: u64,
+    /// The gate's skips: the old line's `frames_skipped_backpressure` counted
+    /// each one with the sheds (#5009 review m2).
+    gate_skips: u64,
+    /// The dims swaps summed over the stage's windows, as FFmpeg's stage line
+    /// totals them: `fr65-stall-census` differences the field (review m2).
+    dims_swaps: u64,
+    dc_unopen_drops: u64,
+    /// The session's captured and empty takes, summed over the stage's
+    /// windows: the old line's counters are totals, which the pair's readers
+    /// difference from line to line (`scripts/rc-pair.cjs`).
+    frames_captured: u64,
+    frames_empty: u64,
+    seen: Seen,
+    lock_edge: LockEdge,
+}
+
+/// CPY-16 (#5011's review, point 2) — the lock edge as the old VP9-444 pump
+/// counted it in the session's telemetry (`lock_overlay::gate`'s `on_edge`):
+/// an edge of either reading (FR-164 D1), from a first reading taken at the
+/// session's start. The ask is the shell's (`ShellState::key_frame_sources`),
+/// which FFmpeg's pump never counted, so VP9's hooks count it here.
+struct LockEdge(crate::lock_state::Observed);
+
+impl LockEdge {
+    /// This reading's overlay answer; an edge since the last one counts once.
+    fn read(&mut self, seen: crate::lock_state::Observed, session_id: ObjectId) -> bool {
+        if seen.keyframe_edge(std::mem::replace(&mut self.0, seen)) {
+            crate::session_telemetry::counters(session_id).note_keyframe();
+        }
+        seen.holds()
+    }
+}
+
+impl Vp9Hooks {
+    /// The watermark the transport and FR-148's budget call for now
+    /// (`DeliverySampler::sheds`' rule, as the sink's fact).
+    fn mark(&self, st: &ShellState) {
+        let mark = if st.delivery.budget_acts() {
+            0
+        } else if st.constrained {
+            RELAY_WATERMARK
+        } else {
+            DIRECT_WATERMARK
+        };
+        self.sink.set_watermark(mark);
+    }
+
+    /// The lock watch, read on the shell's side for the stage's overlay, at
+    /// each encoded frame and each tick: the pass that follows reads it, so
+    /// the overlay crosses an edge one frame late at most while frames flow.
+    fn overlay(&mut self, st: &ShellState) {
+        let seen = *st.lock_state_rx.borrow();
+        let holds = self.lock_edge.read(seen, st.session_id);
+        self.overlay.store(holds, Relaxed);
+    }
+}
+
+impl ShellHooks for Vp9Hooks {
+    fn codec_label(&self) -> &'static str {
+        CODEC_LABEL
+    }
+
+    fn wire_codec(&self) -> &'static str {
+        "vp9"
+    }
+
+    fn wire_chroma(&self) -> &'static str {
+        "yuv420"
+    }
+
+    fn delivery_pump(&self) -> crate::media_delivery::Pump {
+        crate::media_delivery::Pump::Vp9444Dc
+    }
+
+    /// The VP9-444 loop runs at `ROOMLERD_VP9_FPS` on either transport.
+    fn profile_fps(&self, _constrained: bool) -> u32 {
+        self.target_fps
+    }
+
+    fn law(&self, st: &ShellState) -> RateLaw {
+        RateLaw::Vp9 {
+            // P5 — the quality floor-merges across the shared pipeline.
+            quality: st.pipeline.min_quality(self.quality_state.load(Relaxed)),
+            sw_tier: self.sw_tier,
+            chroma444: st.cell_444,
+        }
+    }
+
+    fn soft_cap(&self, _governor_cap: Option<u32>) -> Option<u32> {
+        // B2's soft cap: libvpx is always software.
+        self.soft_cap
+    }
+
+    /// rc.187 — a real frame counts the motion episode; the first keepalive
+    /// after a burst asks a key frame (FR-10: not on a thrifty relay). The old
+    /// pump stepped the gate where it took the frame, upstream of its drops
+    /// (the viewer skip, the unopened channel), so it is stepped here, for a
+    /// frame encoded or dropped after the take, never in `on_encoded`. The
+    /// stage codes the key frame at its next encode.
+    fn on_captured(
+        &mut self,
+        real: bool,
+        _motion: &[crate::capture::stage::Motion],
+        _damage_pm: Option<u32>,
+        st: &mut ShellState,
+    ) {
+        if real {
+            self.settle_kf.note_real_frame();
+        } else if let Some(burst) = self.settle_kf.should_fire_on_settle(Instant::now()) {
+            if st.constrained && self.relay_idr_thrift {
+                self.settle_kf_suppressed += 1;
+            } else {
+                st.controller.ask_key_frame();
+                crate::session_telemetry::counters(st.session_id).note_keyframe();
+                info!(
+                    session_id = %st.session_id,
+                    codec_label = CODEC_LABEL,
+                    burst,
+                    "FR-135 R8: idle-settle keyframe (motion burst ended)"
+                );
+            }
+        }
+    }
+
+    fn on_encoded(&mut self, ev: &Encoded, _stepped: &Stepped, st: &mut ShellState) {
+        self.overlay(st);
+        self.mark(st);
+        self.shed_total += u64::from(ev.shed);
+        self.win_encode_us += ev.encode_us;
+        self.win_encode_ops += 1;
+        let (qp_sum, qp_max, qp_n) = ev.qp;
+        self.win_qp.0 += qp_sum;
+        self.win_qp.1 = self.win_qp.1.max(qp_max);
+        self.win_qp.2 += qp_n;
+        // FR-112 P2 — the software tier steps once per 30 encoded frames, on
+        // windows that encoded something.
+        self.pace_frames += 1;
+        self.pace_us += ev.encode_us;
+        self.pace_ops += 1;
+        if self.pace_frames.is_multiple_of(PACE_EVERY_FRAMES) {
+            if self.sw_tier && self.pace_ops > 0 {
+                let avg_ms = (self.pace_us / self.pace_ops) as f64 / 1000.0;
+                st.controller
+                    .governor
+                    .pace_software(avg_ms as f32, self.target_fps);
+            }
+            self.pace_us = 0;
+            self.pace_ops = 0;
+        }
+    }
+
+    /// The old pump counted a gate skip in `frames_skipped_backpressure`.
+    fn on_gate_skip(&mut self, _ev: &GateSkip, _st: &mut ShellState) {
+        self.gate_skips += 1;
+    }
+
+    fn on_dropped(&mut self, why: DropWhy, _st: &mut ShellState) {
+        if why == DropWhy::NotOpen {
+            self.dc_unopen_drops += 1;
+        }
+    }
+
+    fn on_tick(&mut self, st: &mut ShellState) {
+        self.overlay(st);
+        self.mark(st);
+    }
+
+    fn heartbeat(&mut self, w: &StageWindow, st: &mut ShellState) {
+        let session_id = st.session_id;
+        let t = &self.tele;
+        let delta = |total: &AtomicU64, seen: &mut u64| {
+            let now = total.load(Relaxed);
+            let d = now.saturating_sub(*seen);
+            *seen = now;
+            d
+        };
+        let scene_changes = delta(&t.scene_changes, &mut self.seen.scene_changes);
+        let scene_keyframes = delta(&t.scene_keyframes, &mut self.seen.scene_keyframes);
+        let boosts = delta(&t.boosts, &mut self.seen.boosts);
+        let boost_ends = delta(&t.boost_ends, &mut self.seen.boost_ends);
+        let adopted = delta(&t.adopted, &mut self.seen.adopted);
+        let watermark_sheds = {
+            let now = self.sink.facts().watermark_sheds();
+            let d = now.saturating_sub(self.seen.watermark_sheds);
+            self.seen.watermark_sheds = now;
+            d
+        };
+        let avg_encode_ms = (self.win_encode_us / self.win_encode_ops.max(1)) as f64 / 1000.0;
+        let avg_qp = (self.win_qp.2 > 0).then(|| (self.win_qp.0 / self.win_qp.2) as u32);
+        let max_qp = (self.win_qp.2 > 0).then_some(self.win_qp.1);
+        self.win_encode_us = 0;
+        self.win_encode_ops = 0;
+        self.win_qp = (0, 0, 0);
+        // P8 Phase 4 — shared / mixed-dial pipeline seconds.
+        if st.pipeline.follower_count() > 0 {
+            let own_target = *st
+                .target_resolution
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mixed = st
+                .pipeline
+                .dials_mixed(st.priority.load(Relaxed), own_target);
+            crate::session_telemetry::counters(session_id)
+                .note_shared_window(WINDOW_EVERY.as_secs(), mixed);
+        }
+        // FR-132 P1d — libvpx has no GPU form: CPU, `no_gpu_cell`.
+        let chroma = if st.cell_444 { "yuv444" } else { "yuv420" };
+        if st.media_window.is_some()
+            && crate::session_telemetry::counters(session_id).note_video(
+                crate::session_telemetry::VideoForm {
+                    encoder: crate::encode::cells::LIBVPX_VP9,
+                    capture: st.capturer.backend(),
+                    input_path: "cpu",
+                    input_reason: "no_gpu_cell",
+                    chroma,
+                },
+            )
+        {
+            let _ = self.stats_now.try_send(session_id);
+        }
+        let frames_sent = st.frames_sent.load(Relaxed);
+        let bytes_written = st.bytes_written.load(Relaxed);
+        let send_errors = self.send_errors.load(Relaxed);
+        let (send_wait_avg_ms, send_wait_max_ms) = st.delivery.send_wait().take().ms();
+        let constrained = st.constrained;
+        let bitrate_cap = if constrained {
+            st.controller.knobs.relay_max_bps
+        } else {
+            u32::MAX
+        };
+        // The old line's name and its counters as totals, with part 1's
+        // `encode_stage = true`, so a pair reads both arms alike and takes the
+        // arm from this field (`scripts/rc-pair.cjs`); the keepalive frames
+        // are the window's, as on part 1's line.
+        // The governor's fields are the old line's too, as on part 1's; the
+        // age split takes no send wait there, so it takes none here.
+        self.frames_captured += w.frames_captured;
+        self.frames_empty += w.frames_empty;
+        self.dims_swaps += u64::from(w.dims_swaps);
+        let frames_encoded = st.frames_encoded;
+        let avg_scale_ms = (w.phases.scale_us / w.scale_ops.max(1)) as f64 / 1000.0;
+        let now = Instant::now();
+        let g = &mut st.controller.governor;
+        info!(
+            %session_id,
+            codec_label = CODEC_LABEL,
+            target_fps = self.target_fps,
+            cpu_used = t.cpu_used.load(Relaxed),
+            max_q = t.max_q.load(Relaxed),
+            frames_captured = self.frames_captured,
+            frames_encoded,
+            frames_empty = self.frames_empty,
+            frames_keepalive = w.frames_keepalive,
+            frames_sent,
+            bytes_written,
+            send_errors,
+            dc_unopen_drops = self.dc_unopen_drops,
+            // #5009 review m2: the old line's meanings, as session totals
+            // (every gate skip with the sheds; the scene-change key frames),
+            // and the stage's own figures beside them under names of their own.
+            frames_skipped_backpressure = self.gate_skips + self.shed_total,
+            frames_shed = self.shed_total,
+            watermark_sheds,
+            scene_changes,
+            scene_change_keyframes = self.seen.scene_keyframes,
+            scene_keyframes,
+            motion_boosts = boosts,
+            motion_boost_ends = boost_ends,
+            adopted,
+            dims_swaps = self.dims_swaps,
+            dims_swaps_window = w.dims_swaps,
+            settle_kf_suppressed = self.settle_kf_suppressed,
+            avg_scale_ms,
+            avg_encode_ms,
+            send_wait_avg_ms,
+            send_wait_max_ms,
+            paced_fps = ?g.paced_software_fps(),
+            target_bps = g.applied_bps(),
+            target_moves = %g.take_moves(),
+            avg_qp = ?avg_qp,
+            max_qp = ?max_qp,
+            viewer_age_ms = ?g.viewer_age().map(|(a, _)| a),
+            viewer_age_floor_ms = ?g.viewer_age().map(|(_, f)| f),
+            viewer_age_implausible = g.viewer_age_implausible(),
+            age_split = ?g.viewer_age_split(None),
+            pipe_state = ?g.pipe_state().map(|s| s.as_str()),
+            pipe_states = ?g.pipe_state_counts(),
+            evidence_rejected = ?g.evidence_rejected(),
+            pipe_belief = ?g.belief_bps(now),
+            pipe_belief_n = ?g.belief_counts(),
+            pipe_gap_stalls = g.pipe_gap_stalls(),
+            pipe_measured = ?g.measured_bps(now, constrained),
+            readings_refuted = g.readings_refuted(),
+            link_unoffered = g.link_unoffered(),
+            slow_link_floor_bps = ?g.relieved_floor_bps(),
+            prior_bps = ?g.prior_bps(),
+            link_stats = ?g.link_stats(),
+            shadow_target_bps = ?g.shadow_target_bps(),
+            shadow_state = g.shadow_state(),
+            shadow_measured_bps = ?g.shadow_measured_bps(),
+            shadow_disagree_pct = ?g.shadow_disagree_pct(),
+            shadow_pauses = g.shadow_pauses(),
+            shadow_reason = g.shadow_reason(),
+            pump_stalls = w.stalled_passes,
+            iter_ms_max = w.iter_us_max as f64 / 1000.0,
+            open_ms_max = w.open_us_max as f64 / 1000.0,
+            stage_events_lost = st.events_lost,
+            capture_wait = self.pace_capture,
+            encode_stage = true,
+            "VP9-444 DC pump heartbeat (encode stage, 2s window)"
+        );
+        let pending = st.keyframe_requested.load(Relaxed);
+        st.delivery.note_plan(crate::media_probe::session::Plan::of(
+            constrained,
+            bitrate_cap,
+            false,
+            pending,
+            false,
+        )); // FR-148 P3-3
+        st.delivery
+            .heartbeat(&st.pc, session_id, &mut st.controller.governor, None); // FR-148 P0
+    }
+}
+
+/// The session on the stage, until the stage ends. `media_pump_vp9_444_dc`
+/// returns when this does.
+pub(super) async fn run(s: Session) {
+    let Session {
+        session_id,
+        video_bytes_dc,
+        keyframe_requested,
+        target_resolution,
+        lock_state_rx,
+        quality_state,
+        chroma_444,
+        control_dc,
+        pc,
+        capture_native_dims,
+        encoded_dims,
+        viewer_report,
+        priority,
+        chunk_framing,
+        stats_now,
+        media_paths,
+        media_window,
+        delivery,
+        lanes,
+        pipeline,
+        capturer,
+        capture,
+        constrained,
+        target_fps,
+        sw_tier,
+        relay_idr_thrift,
+        pump_started,
+        pace_capture,
+        rc_sessions,
+    } = s;
+    let pipeline = Arc::new(pipeline);
+    // rc.166 — the send queue at the old pump's depths.
+    let send_depth = if constrained {
+        RELAY_SEND_DEPTH
+    } else {
+        DIRECT_SEND_DEPTH
+    };
+    let (send_tx, send_rx) = tokio::sync::mpsc::channel::<crate::media_sink::Item>(send_depth);
+    // P8c — the old pump's governor: no ceiling learner (FR-35 is the FFmpeg
+    // pump's), driven off the send channel's occupancy.
+    let governor = crate::encode::governor::RateGovernor::new(
+        target_fps,
+        send_depth,
+        crate::encode::governor::GovernorFlags::from_env(),
+        0,
+        None,
+        Instant::now(),
+    );
+    let frames_sent = Arc::new(AtomicU64::new(0));
+    let bytes_written = Arc::new(AtomicU64::new(0));
+    let send_errors = Arc::new(AtomicU64::new(0));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let send_epoch = Arc::new(AtomicU64::new(0));
+    let send_stall_us = Arc::new(AtomicU64::new(0));
+    // The old pump had no opener grace: nothing to measure the opener by.
+    let in_opener_grace = Arc::new(AtomicBool::new(false));
+    // FR-135 R7 — the sink's task is the send task: the same lane and
+    // framing, no mutex on the frame path.
+    let sink = DcSink::start(
+        &send_tx,
+        send_rx,
+        crate::media_sink::Parts {
+            session_id,
+            lane: lanes.lane(&video_bytes_dc, &pc, chunk_framing), // FR-148 P4b-3
+            stash: video_bytes_dc.clone(),
+            chunk_framing,
+            frames_sent: Arc::clone(&frames_sent),
+            bytes_written: Arc::clone(&bytes_written),
+            send_errors: Arc::clone(&send_errors),
+            inflight_bytes: Arc::clone(&inflight),
+            send_epoch: Arc::clone(&send_epoch),
+            send_wait: Arc::clone(delivery.send_wait()), // FR-148
+            send_stall_us: Arc::clone(&send_stall_us),
+            send_head_enqueued_us: Arc::new(AtomicU64::new(0)),
+            head_wait_epoch: Instant::now(),
+            opener_wait_us_max: Arc::new(AtomicU64::new(0)),
+            opener_bytes: Arc::new(AtomicU64::new(0)),
+            in_opener_grace: Arc::clone(&in_opener_grace),
+            goodput: governor.goodput_sink(),
+            budget_bytes: delivery.pump_count(), // FR-148 D46
+        },
+    );
+    // The sink's facts keep the channel's sender; the session holds none.
+    drop(send_tx);
+    sink.set_watermark(if constrained {
+        RELAY_WATERMARK
+    } else {
+        DIRECT_WATERMARK
+    });
+    let mut controller = SessionController::new(
+        governor,
+        PlanKnobs::for_session(&media_paths),
+        constrained,
+        relay_idr_thrift,
+        // The old pump had no send-stall decrease (FR-74 is the FFmpeg pump's).
+        None,
+    );
+    controller.grace = OpenerGrace::spent();
+    // P5 — the followers, fanned out on a task of their own (I6), aborted
+    // when the session ends (`FanOutTask`'s drop).
+    let (fan_out, fan_task) = crate::media_share::FanOutSink::start(Arc::clone(&pipeline));
+    let fan_task = super::encode_stage::FanOutTask(tokio::spawn(fan_task));
+    let tele = Arc::new(VpxTelemetry::default());
+    let overlay = Arc::new(AtomicBool::new(lock_state_rx.borrow().holds()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = capture.reader();
+    let capture_backend = capturer.backend();
+    let layering = lanes.layering();
+    let hooks = Vp9Hooks {
+        target_fps,
+        sw_tier,
+        soft_cap: crate::encode::sw_res_cap_long_edge(),
+        quality_state,
+        sink: sink.clone(),
+        tele: Arc::clone(&tele),
+        overlay: Arc::clone(&overlay),
+        stats_now,
+        send_errors,
+        pace_capture,
+        relay_idr_thrift,
+        settle_kf: crate::encode::rate_profile::SettleKeyframeGate::from_env(),
+        settle_kf_suppressed: 0,
+        pace_frames: 0,
+        pace_us: 0,
+        pace_ops: 0,
+        win_encode_us: 0,
+        win_encode_ops: 0,
+        win_qp: (0, 0, 0),
+        shed_total: 0,
+        gate_skips: 0,
+        dims_swaps: 0,
+        dc_unopen_drops: 0,
+        frames_captured: 0,
+        frames_empty: 0,
+        seen: Seen::default(),
+        lock_edge: LockEdge(*lock_state_rx.borrow()),
+    };
+    // A placeholder the first plan replaces before the stage starts (`prime`).
+    let cell = Arc::new(PlanCell::new(Plan::placeholder()));
+    // `after_exit`'s, past the shell's end.
+    let (exit_dc, exit_pipeline) = (Arc::clone(&control_dc), Arc::clone(&pipeline));
+    let mut st = ShellState::new(ShellParts {
+        session_id,
+        codec_label: CODEC_LABEL,
+        controller,
+        cell: Arc::clone(&cell),
+        pc,
+        control_dc,
+        keyframe_requested,
+        target_resolution,
+        priority,
+        viewer_report,
+        lock_state_rx,
+        capture_native_dims: Arc::clone(&capture_native_dims),
+        pipeline,
+        delivery,
+        lanes,
+        capturer,
+        capture,
+        media_window,
+        constrained,
+        target_fps,
+        base_fps: target_fps,
+        flip_tracker: crate::encode::rate_profile::FlipTracker::new(constrained),
+        // The VP9-444 loop's rate does not follow the transport: a flip moves
+        // its cap and its worst quality in place, never a reopen.
+        rate_profile_rebuild: false,
+        shared_split: crate::encode::shared_rate_split_enabled(),
+        // The VP9-444 pump has no slow-link profile (FR-59 P5 is FFmpeg's).
+        slow_link_cap: None,
+        frames_sent,
+        bytes_written,
+        inflight: Arc::clone(&inflight),
+        send_stall_us,
+        in_opener_grace,
+        pump_started,
+        stop: Arc::clone(&stop),
+        cell_444: chroma_444,
+    });
+    // The stage's first pass reads the controller's first plan, never the
+    // placeholder (`ShellState::prime`).
+    st.prime(&hooks);
+    let (events_tx, events_rx) = tokio::sync::mpsc::channel(EVENT_DEPTH);
+    // #5009 review m1: `lock_overlay`'s bench switch, read here, never first
+    // on the pass.
+    crate::lock_overlay::warm();
+    let started = EncodeStage::spawn(Parts {
+        session: session_id.to_hex()[18..].to_string(),
+        cell,
+        events: events_tx,
+        opener: VpxOpener::new(VpxSession::from_env(layering), tele),
+        sink: DcSinkPort { sink, inflight },
+        source: LockOverlay {
+            inner: reader,
+            holds: overlay,
+            beneath: None,
+        },
+        followers: fan_out,
+        stop: Arc::clone(&stop),
+        native_dims: capture_native_dims,
+        encoded_dims,
+        send_epoch,
+        // rc.97's resync and rc.217's fallback; the lock edge is the shell's.
+        kf_gate: crate::encode::kf_policy::KeyframeGate::new(false),
+        stall_watch: (
+            crate::encode::pump_stall_watch_enabled(),
+            Duration::from_millis(crate::encode::pump_stall_warn_ms()),
+        ),
+        capture_backend,
+    });
+    if started.is_none() {
+        warn!(
+            %session_id,
+            codec_label = CODEC_LABEL,
+            "FR-135 R8: the encode stage's thread did not start — ending the session's media"
+        );
+        crate::media_plan::encoder_fault(session_id, "the encode stage's thread did not start");
+        return;
+    }
+    info!(
+        %session_id,
+        codec_label = CODEC_LABEL,
+        target_fps,
+        constrained,
+        chroma444 = chroma_444,
+        "FR-135 R8: the VP9-444 session runs on the encode stage"
+    );
+    // The stage leaves at its next pass once the shell sets its stop flag,
+    // however the shell ends; its thread is not joined here.
+    let why = super::encode_stage::run(st, hooks, events_rx).await;
+    drop(fan_task);
+    // FR-93 P6c — a capture stopped at the screen ends the session, as the old
+    // pump's capture error did; a capture the stage could not reopen tells the
+    // viewers why (the old pump reopened its own, without end).
+    super::encode_stage::after_exit(&why, session_id, &exit_dc, &exit_pipeline, &rc_sessions).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::{Frame, FrameData};
+
+    /// A source that hands one frame, then nothing.
+    struct One(Option<Frame>);
+
+    impl FrameSource for One {
+        fn take(&mut self, _deadline: Instant) -> Taken {
+            match self.0.take() {
+                Some(f) => Taken::Frame(f, None, Vec::new()),
+                None => Taken::Empty,
+            }
+        }
+        fn set_output_cap(&mut self, _cap: Option<(u32, u32)>) {}
+        fn waiting(&self) -> bool {
+            false
+        }
+        fn hold(&self) {}
+        fn pace(&self, _paced: Option<u32>) {}
+        fn due(&self, _due: Option<Instant>) {}
+    }
+
+    fn ones(w: u32, h: u32) -> Frame {
+        let mut f = (*crate::lock_overlay::produce(w, h, 7, 0)).clone();
+        f.data = FrameData::Cpu(vec![1u8; (w * h * 4) as usize]);
+        f
+    }
+
+    /// #5004 AC2 — the switch's off arm: `encode_stage` is off by default, and
+    /// a session whose capture stage cannot run (here: no `capture_stage`)
+    /// gets its capture back and no stage, so `media_pump_vp9_444_dc` runs
+    /// its own loop with the capture it opened.
+    #[test]
+    fn off_by_default_and_refused_without_the_capture_stage() {
+        let paths = crate::media_paths::MediaPaths::default();
+        assert!(!paths.is_new(crate::media_paths::MediaPath::EncodeStage));
+        let session_id = ObjectId::new();
+        let pipeline = crate::media_share::Pipeline::register(
+            crate::media_share::PipelineKey::Vp9Dc { chroma_444: true },
+            session_id,
+        );
+        let control_dc = Arc::new(tokio::sync::Mutex::new(None));
+        let opened: Box<dyn ScreenCapture> = Box::new(crate::capture::NoopCapture::new());
+        let backend = opened.backend();
+        let (back, stage) =
+            capture_stage(opened, true, 30, session_id, &control_dc, &pipeline, &paths);
+        assert!(stage.is_none(), "no capture stage: the pump keeps its loop");
+        assert_eq!(back.backend(), backend, "the capture it opened comes back");
+    }
+
+    /// The hub's R8 checklist — `encode_stage` is refused, with a reason the
+    /// log names, without a capture stage, under `bg_rebuild=0` or
+    /// `bg_rebuild_constrained=0` (the stage never rebuilds inline), and for a
+    /// capture that is unavailable: the FFmpeg switch's words.
+    #[test]
+    fn refused_without_a_capture_stage_under_either_bg_rebuild_or_unavailable() {
+        assert_eq!(refusal(true, true, true, false), None);
+        assert_eq!(refusal(false, true, true, false), Some("no_capture_stage"));
+        for (bg, bg_constrained) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(
+                refusal(true, bg, bg_constrained, false),
+                Some("requires:bg_rebuild"),
+                "bg_rebuild={bg} bg_rebuild_constrained={bg_constrained}"
+            );
+        }
+        assert_eq!(refusal(true, true, true, true), Some("capture_unavailable"));
+    }
+
+    /// #5008 review P2-9 — a session its keys put on `encode_stage` that the
+    /// stage does not run (here R4a holds the host back, so no capture stage)
+    /// says so in its `rc:media-plan`: `encode_stage` leaves `new` and
+    /// `encode_stage:no_capture_stage` joins `refused`, the words FFmpeg's
+    /// switch uses. Before it, the refused arm only logged, and the plan named
+    /// a stage the session never ran.
+    #[tokio::test]
+    async fn a_refused_session_takes_encode_stage_out_of_its_plan() {
+        use crate::media_paths::{MediaPath, parse, resolve};
+        let paths = resolve(
+            &parse(None),
+            &parse(Some("capture_wait,capture_stage,dc_sink,encode_stage")),
+        );
+        assert!(paths.is_new(MediaPath::EncodeStage), "this build has it");
+        let session_id = ObjectId::new();
+        let end = tokio_util::sync::CancellationToken::new();
+        let control_dc = Arc::new(tokio::sync::Mutex::new(None));
+        crate::media_plan::start(
+            session_id,
+            Some("data-channel-vp9-444"),
+            "vp9",
+            control_dc.clone(),
+            end.clone(),
+            &paths,
+        );
+        let plan = crate::media_plan::m6_probe::read(session_id).expect("a plan");
+        assert!(plan.new.contains(&"encode_stage"), "{:?}", plan.new);
+
+        let pipeline = crate::media_share::Pipeline::register(
+            crate::media_share::PipelineKey::Vp9Dc { chroma_444: true },
+            session_id,
+        );
+        let opened: Box<dyn ScreenCapture> = Box::new(crate::capture::NoopCapture::new());
+        let (_back, stage) = capture_stage(
+            opened,
+            false,
+            30,
+            session_id,
+            &control_dc,
+            &pipeline,
+            &paths,
+        );
+        assert!(stage.is_none(), "no capture stage: the pump keeps its loop");
+
+        let plan = crate::media_plan::m6_probe::take(session_id).expect("a plan");
+        assert!(!plan.new.contains(&"encode_stage"), "{:?}", plan.new);
+        assert!(plan.new.contains(&"dc_sink"), "only encode_stage leaves");
+        assert_eq!(plan.refused, ["encode_stage:no_capture_stage"]);
+        end.cancel();
+    }
+
+    /// #5004 (H9) — the lock overlay as the stage's source: the overlay at
+    /// the frame's dims while the lock holds, the frame itself otherwise.
+    #[test]
+    fn the_lock_overlay_replaces_the_frame_only_while_the_lock_holds() {
+        let holds = Arc::new(AtomicBool::new(false));
+        let mut src = LockOverlay {
+            inner: One(Some(ones(64, 48))),
+            holds: Arc::clone(&holds),
+            beneath: None,
+        };
+        let Taken::Frame(f, ..) = src.take(Instant::now()) else {
+            panic!("a frame");
+        };
+        assert!(matches!(&f.data, FrameData::Cpu(v) if v.iter().all(|b| *b == 1)));
+
+        holds.store(true, Relaxed);
+        let mut src = LockOverlay {
+            inner: One(Some(ones(64, 48))),
+            holds,
+            beneath: None,
+        };
+        let Taken::Frame(f, ..) = src.take(Instant::now()) else {
+            panic!("a frame");
+        };
+        assert_eq!((f.width, f.height), (64, 48));
+        assert!(matches!(&f.data, FrameData::Cpu(v) if !v.iter().all(|b| *b == 1)));
+        assert!(matches!(src.take(Instant::now()), Taken::Empty));
+    }
+
+    /// The desktop (every byte 1, [`ones`]), as against the overlay.
+    fn desktop(f: &Frame) -> bool {
+        matches!(&f.data, FrameData::Cpu(v) if v.iter().all(|b| *b == 1))
+    }
+
+    /// #5009 review M1 — the source decides the keepalive as it decides a
+    /// take: the overlay on a lock with no new frame, the same overlay while
+    /// the lock holds, and the capture under it again on an unlock.
+    #[test]
+    fn the_lock_overlay_decides_the_keepalive_too() {
+        let holds = Arc::new(AtomicBool::new(false));
+        let mut src = LockOverlay {
+            inner: One(None),
+            holds: Arc::clone(&holds),
+            beneath: None,
+        };
+        let shown = Arc::new(ones(64, 48));
+        let same = src.keepalive(Arc::clone(&shown));
+        assert!(
+            Arc::ptr_eq(&same, &shown),
+            "unlocked: the kept frame as it is"
+        );
+
+        holds.store(true, Relaxed);
+        let locked = src.keepalive(Arc::clone(&shown));
+        assert_eq!((locked.width, locked.height), (64, 48));
+        assert!(!desktop(&locked), "a lock with no new frame: the overlay");
+        let again = src.keepalive(Arc::clone(&locked));
+        assert!(
+            Arc::ptr_eq(&again, &locked),
+            "still locked: the same overlay"
+        );
+
+        holds.store(false, Relaxed);
+        let back = src.keepalive(again);
+        assert!(
+            Arc::ptr_eq(&back, &shown),
+            "an unlock: the capture under it"
+        );
+        let after = src.keepalive(Arc::clone(&back));
+        assert!(Arc::ptr_eq(&after, &shown));
+    }
+
+    /// One frame, then a still screen: every later take waits out its
+    /// deadline (5 ms at most) and hands nothing.
+    struct Still(Option<Frame>);
+
+    impl FrameSource for Still {
+        fn take(&mut self, deadline: Instant) -> Taken {
+            match self.0.take() {
+                Some(f) => Taken::Frame(f, Some(Instant::now()), Vec::new()),
+                None => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(left.min(Duration::from_millis(5)));
+                    Taken::Empty
+                }
+            }
+        }
+        fn set_output_cap(&mut self, _cap: Option<(u32, u32)>) {}
+        fn waiting(&self) -> bool {
+            false
+        }
+        fn hold(&self) {}
+        fn pace(&self, _paced: Option<u32>) {}
+        fn due(&self, _due: Option<Instant>) {}
+    }
+
+    /// What each encode was handed: the desktop (`true`) or the overlay.
+    type Coded = Arc<std::sync::Mutex<Vec<bool>>>;
+
+    /// A backend that codes nothing and records what it was handed.
+    struct Recorder {
+        dims: (u32, u32),
+        coded: Coded,
+    }
+
+    impl crate::encode::stage::StageBackend for Recorder {
+        type Replacement = ();
+        type Spec = ();
+        const HARDWARE: bool = false;
+
+        fn encode(
+            &mut self,
+            frame: &Frame,
+            force_idr: bool,
+        ) -> anyhow::Result<Vec<crate::encode::EncodedPacket>> {
+            let mut coded = self.coded.lock().unwrap();
+            let key = force_idr || coded.is_empty();
+            coded.push(desktop(frame));
+            Ok(vec![crate::encode::EncodedPacket {
+                data: vec![0xAB; 64],
+                is_keyframe: key,
+                duration_us: 33_333,
+                qp: None,
+                discardable: false,
+            }])
+        }
+        fn apply_rate(&mut self, _: u32) -> crate::encode::stage::RateApplied {
+            crate::encode::stage::RateApplied::InPlace
+        }
+        fn spec_for(&self, _: u32, _: u32, _: u32, _: u32) -> Option<()> {
+            None
+        }
+        fn build(_: ()) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn replacement_shape(_: &()) -> ((u32, u32), u32) {
+            ((0, 0), 0)
+        }
+        fn adopt(&mut self, _: ()) -> bool {
+            false
+        }
+        fn facts(&self) -> crate::encode::stage::BackendFacts {
+            crate::encode::stage::BackendFacts {
+                name: "recorder",
+                hw: false,
+                chroma444: false,
+                rate_move: crate::encode::stage::RateMoveCost::InPlace { idr: false },
+                maxrate_bps: 2_000_000,
+                fresh: self.coded.lock().unwrap().is_empty(),
+                dims: self.dims,
+                fps: 30,
+            }
+        }
+        fn stats(&mut self) -> crate::encode::stage::BackendStats {
+            crate::encode::stage::BackendStats::default()
+        }
+    }
+
+    struct RecorderOpener(Coded);
+
+    impl crate::encode::stage::StageOpener for RecorderOpener {
+        type Backend = Recorder;
+        fn open(
+            &mut self,
+            at: &crate::encode::stage::OpenAt,
+            _: &Frame,
+        ) -> Result<(Recorder, crate::media_plan::OpenTrail), crate::encode::stage::OpenFault>
+        {
+            Ok((
+                Recorder {
+                    dims: at.dims,
+                    coded: Arc::clone(&self.0),
+                },
+                crate::media_plan::OpenTrail::default(),
+            ))
+        }
+    }
+
+    /// The stage on its thread over the lock overlay and a still screen, the
+    /// lock at `locked`: once three frames are coded the lock flips, as the
+    /// shell's store would. Hands back what was coded before the flip and the
+    /// three after the first one past it (that one may have been taken before
+    /// the store). Every frame after the first is the stage's keepalive.
+    fn a_still_screen_across_a_lock_flip(locked: bool) -> (Vec<bool>, Vec<bool>) {
+        use crate::encode::stage_vp9_cells::{Harness, plan};
+        let holds = Arc::new(AtomicBool::new(locked));
+        let coded = Coded::default();
+        let mut h = Harness::start(
+            RecorderOpener(Arc::clone(&coded)),
+            LockOverlay {
+                inner: Still(Some(ones(320, 180))),
+                holds: Arc::clone(&holds),
+                beneath: None,
+            },
+            plan((320, 180), 1),
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut flipped_at = None;
+        while Instant::now() < until {
+            let n = coded.lock().unwrap().len();
+            if flipped_at.is_none() && n >= 3 {
+                holds.store(!locked, Relaxed);
+                flipped_at = Some(n);
+            }
+            if flipped_at.is_some_and(|f| n >= f + 4) {
+                break;
+            }
+            if let Some(ev) = h.next(Duration::from_millis(20)) {
+                let _ = h.drive(ev, 2_000_000);
+            }
+        }
+        h.finish();
+        let coded = coded.lock().unwrap().clone();
+        let f = flipped_at.expect("three frames coded before the flip");
+        assert!(coded.len() >= f + 4, "the keepalive stopped: {coded:?}");
+        (coded[..f].to_vec(), coded[f + 1..f + 4].to_vec())
+    }
+
+    /// #5009 review M1, the lock's edge — the host locks and the capture hands
+    /// no frame after it (a still screen; a user-context capture that cannot
+    /// see Winlogon and answers empty). The stage's keepalive is the overlay,
+    /// as the old pump's was, never the pre-lock desktop again.
+    #[test]
+    fn a_lock_with_no_new_frame_shows_the_overlay_at_the_keepalive() {
+        let (before, after) = a_still_screen_across_a_lock_flip(false);
+        assert!(
+            before.iter().all(|d| *d),
+            "unlocked: the desktop {before:?}"
+        );
+        assert!(
+            after.iter().all(|d| !*d),
+            "locked with no new frame: the overlay {after:?}"
+        );
+    }
+
+    /// #5009 review M1, the unlock's edge — the host unlocks onto a still
+    /// screen after the overlay was coded: the stage's keepalive is the desktop
+    /// the overlay stood in for, never the overlay again.
+    #[test]
+    fn an_unlock_onto_a_still_screen_shows_the_desktop_at_the_keepalive() {
+        let (before, after) = a_still_screen_across_a_lock_flip(true);
+        assert!(before.iter().all(|d| !*d), "locked: the overlay {before:?}");
+        assert!(
+            after.iter().all(|d| *d),
+            "unlocked onto a still screen: the desktop {after:?}"
+        );
+    }
+
+    /// #5004 — the old pump's law, not FFmpeg's: the libvpx pump never stepped
+    /// the governor's encode pressure (rc.186, `governor.heartbeat`; libvpx
+    /// has its own levers), and its 30-frame block stepped only the software
+    /// pace and FR-148's `note_plan` and `heartbeat`. `Vp9Hooks` calls the
+    /// same and no more, so the stage adds no encode-pressure step to VP9.
+    #[test]
+    fn vp9_takes_no_encode_pressure_step_on_either_arm() {
+        let peer = include_str!("../peer.rs").replace("\r\n", "\n");
+        let head = "async fn media_pump_vp9_444_dc(";
+        assert_eq!(peer.matches(head).count(), 1, "one {head:?} in peer.rs");
+        let rest = &peer[peer.find(head).unwrap()..];
+        let old = &rest[..rest.find("\n}\n").expect("the pump's end")];
+        let here = include_str!("vp9_stage.rs").replace("\r\n", "\n");
+        // Built, so this cell's own text does not match it.
+        let head = ["impl ShellHooks for ", "Vp9Hooks {"].concat();
+        assert_eq!(here.matches(&head).count(), 1, "one {head:?}");
+        let rest = &here[here.find(&head).unwrap()..];
+        let hooks = &rest[..rest.find("\n}\n").expect("the impl's end")];
+        for (arm, body) in [("the old pump", old), ("Vp9Hooks", hooks)] {
+            assert!(
+                !body.contains("governor.heartbeat("),
+                "{arm}: no encode pressure"
+            );
+            assert!(body.contains(".pace_software("), "{arm}: the software pace");
+            assert!(body.contains(".note_plan("), "{arm}: FR-148 P3-3");
+            assert!(body.contains(".heartbeat(&"), "{arm}: FR-148 P0");
+        }
+    }
+
+    /// CPY-16 (#5011's review, point 2): the lock edge's key frame counts in
+    /// the session's telemetry once an edge, as the old pump's `gate` counted
+    /// it, and the overlay's answer is `holds`.
+    #[test]
+    fn a_lock_edge_counts_its_key_frame_once() {
+        use crate::lock_state::{LockState, Observed};
+        let id = ObjectId::new();
+        let asked = || {
+            crate::session_telemetry::counters(id)
+                .keyframe_requests
+                .load(Relaxed)
+        };
+        let unlocked = Observed::user_desktop(LockState::Unlocked);
+        let locked = Observed::user_desktop(LockState::Locked);
+        let mut edge = LockEdge(unlocked);
+        assert!(!edge.read(unlocked, id), "no lock, no overlay");
+        assert_eq!(asked(), 0, "no edge, no count");
+        assert!(edge.read(locked, id), "the lock holds");
+        assert_eq!(asked(), 1, "the lock's edge");
+        assert!(edge.read(locked, id));
+        assert_eq!(asked(), 1, "a held lock is not an edge");
+        assert!(!edge.read(unlocked, id), "the unlock");
+        assert_eq!(asked(), 2, "the unlock's edge");
+        crate::session_telemetry::forget(id);
+    }
+
+    /// FR-167 D28 — VP9's own code on the stage's pass (its frame source and
+    /// its backend) takes no lock, awaits nothing and writes no line; the
+    /// idle limit's screen leg is the stage's (`EncodeStage::offer_screen`,
+    /// every codec's) and is noted by the shell, never here. The encoder's
+    /// own lines below the backend (a failed control, the worst-quality cap at
+    /// a flip) are libvpx's, as an FFmpeg open's are FFmpeg's.
+    #[test]
+    fn vp9s_code_on_the_pass_takes_no_lock_and_writes_no_line() {
+        fn block<'a>(src: &'a str, head: &str) -> &'a str {
+            assert_eq!(src.matches(head).count(), 1, "one {head:?}");
+            let rest = &src[src.find(head).unwrap()..];
+            &rest[..rest.find("\n}\n").expect("the block's end")]
+        }
+        let here = include_str!("vp9_stage.rs").replace("\r\n", "\n");
+        let backend = include_str!("../encode/stage_vp9.rs").replace("\r\n", "\n");
+        // #5009 review m1 (CPY-16): `LockOverlay` runs `lock_overlay::over`
+        // and `produce_with` on the pass. The padlock's painter is pixels;
+        // its name holds `lock(&`, so it is renamed before the scan.
+        let overlay = include_str!("../lock_overlay.rs")
+            .replace("\r\n", "\n")
+            .replace(["paint_pad", "lock("].concat().as_str(), "paint_shape(");
+        // Built, so this cell's own text does not match them.
+        let blocks = [
+            (
+                &here,
+                ["impl<F: FrameSource> FrameSource for ", "LockOverlay<F> {"].concat(),
+            ),
+            (
+                &backend,
+                ["impl StageBackend for ", "VpxBackend {"].concat(),
+            ),
+            (&backend, ["impl ", "Motion {"].concat()),
+            (&overlay, ["pub fn ", "over("].concat()),
+            (&overlay, ["fn ", "produce_with("].concat()),
+        ];
+        let banned = [
+            ".lock()",
+            "lock(&",
+            "Mutex",
+            "RwLock",
+            ".await",
+            "tracing::",
+            "info!(",
+            "warn!(",
+            "debug!(",
+            "note_frame(",
+            "note_sample(",
+            "blocking_send",
+            "std::env",
+            "node_env(",
+        ];
+        for (src, head) in blocks {
+            let body = block(src, &head);
+            for word in banned {
+                assert!(!body.contains(word), "`{word}` in {head:?}: D28");
+            }
+        }
+        // `produce`'s bench switch is a `OnceLock` whose first read takes the
+        // environment and may write a line: `run` reads it before the stage's
+        // thread starts.
+        let warm = here.find(["lock_overlay::", "warm();"].concat().as_str());
+        let spawn = here.find(["EncodeStage::", "spawn(Parts {"].concat().as_str());
+        assert!(
+            matches!((warm, spawn), (Some(w), Some(s)) if w < s),
+            "#5009 review m1: lock_overlay::warm before the stage's spawn"
+        );
+        // FR-112 P1 — one ask, the stage thread's (`EncodeStage::spawn`, by
+        // `VpxBackend`'s `HARDWARE`): libvpx's opener asks none of its own.
+        assert!(
+            !backend.contains("clock::ask_"),
+            "FR-112 P1: the stage's thread asks, the opener does not"
+        );
+    }
+}

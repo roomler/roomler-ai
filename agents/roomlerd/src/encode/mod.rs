@@ -144,6 +144,16 @@ pub(crate) mod stage;
 /// the session's opener (`stage::StageBackend`, `stage::StageOpener`).
 #[cfg(feature = "ffmpeg-encoder")]
 pub(crate) mod stage_ffmpeg;
+/// FR-135 R8 part 2 (FR-167 #5004) — libvpx's VP9 on the encode stage: the
+/// backend seam and the session's opener, so the VP9-444 loop's dims change
+/// opens its replacement off the frame path (make-before-break).
+#[cfg(feature = "vp9-444")]
+pub(crate) mod stage_vp9;
+/// FR-135 R8 part 2 (#5004, AC3) — the VP9-444 loop's simulator cells that
+/// need no libvpx (its law, the plan's pace and triple, the hand-off, the
+/// profile), and the harness `stage_vp9`'s and `peer::vp9_stage`'s cells share.
+#[cfg(test)]
+pub(crate) mod stage_vp9_cells;
 /// FR-65 P0 — the pump stall watch's verdict and phase attribution (pure).
 /// Extracted from the pump so it compiles and is tested on the DEFAULT feature
 /// set: the rule deciding whether an operator ever sees a stall used to live

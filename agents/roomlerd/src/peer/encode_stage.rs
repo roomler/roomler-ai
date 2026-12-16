@@ -107,6 +107,18 @@ pub(crate) trait ShellHooks: Send + 'static {
     fn refined(&self) -> bool {
         false
     }
+    /// #5004 (Q-A) — the codec's rate law, read where the session's facts are
+    /// built ([`ShellState::session_facts`]). FFmpeg's by default.
+    fn law(&self, st: &ShellState) -> crate::encode::controller::RateLaw {
+        let _ = st;
+        crate::encode::controller::RateLaw::Ffmpeg
+    }
+    /// #5004 — the dims plan's soft slot: the governor's encode-bound tier
+    /// (`auto_res_cap`) by default; the libvpx loop puts its software cap there
+    /// (`sw_res_cap_long_edge`, the old pump's `soft_cap`).
+    fn soft_cap(&self, governor_cap: Option<u32>) -> Option<u32> {
+        governor_cap
+    }
     /// A frame the stage took, before anything else is stepped for it, whether
     /// it was encoded or dropped after the take: the old pump's capture-time
     /// steps (idle refine's area leg, the settle gate's count), which ran
@@ -379,12 +391,14 @@ impl ShellState {
             target_fps: self.target_fps,
             want_fps: hooks.want_fps(self.target_fps),
             native: self.native(),
+            law: hooks.law(self),
         }
     }
 
     /// The facts now, with the dims plan they were read beside.
     fn facts_now(&self, hooks: &impl ShellHooks) -> (SessionFacts, DimsInputs, policy::DimsPlan) {
-        let dims = self.dims_inputs(hooks.refined());
+        let mut dims = self.dims_inputs(hooks.refined());
+        dims.soft_cap = hooks.soft_cap(dims.soft_cap);
         let plan = policy::plan_dims(&dims);
         let user_pick = matches!(plan.reason, RungReason::UserPick);
         (self.session_facts(hooks, user_pick), dims, plan)
