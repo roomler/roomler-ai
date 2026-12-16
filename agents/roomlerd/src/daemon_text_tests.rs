@@ -78,10 +78,13 @@ const VIEWER: [(&str, &str); 12] = [
 /// What the CLI and LocalAPI print, and the refusals a tunnel client prints:
 /// `roomlerd`'s files, the `roomler` CLI's, and the node-core ACL whose
 /// reasons the daemon's tunnel acceptor sends.
-const OUTPUT: [(&str, &str); 11] = [
+const OUTPUT: [(&str, &str); 14] = [
     ("service.rs", include_str!("service.rs")),
     ("app.rs", include_str!("app.rs")),
     ("probe_target.rs", include_str!("probe_target.rs")),
+    ("probe_target/win.rs", include_str!("probe_target/win.rs")),
+    ("probe_target/mac.rs", include_str!("probe_target/mac.rs")),
+    ("probe_target/x11.rs", include_str!("probe_target/x11.rs")),
     ("tunnel/acceptor.rs", include_str!("tunnel/acceptor.rs")),
     ("tunnel/client_mgr.rs", include_str!("tunnel/client_mgr.rs")),
     ("one_row.rs", include_str!("one_row.rs")),

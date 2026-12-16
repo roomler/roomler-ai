@@ -21,10 +21,11 @@ import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('@/api/client', () => ({ api: { get: vi.fn(async () => ({ ice_servers: [] })) } }))
 
-import { BENCH_STORAGE_KEY, BENCH_UPLOAD_EVERY, BENCH_UPLOAD_MAX_PER_MIN } from '@/composables/rcBench'
+import { BENCH_STORAGE_KEY, BENCH_UPLOAD_EVERY, BENCH_UPLOAD_MAX_PER_MIN, PROBE_CURSOR } from '@/composables/rcBench'
 import { useRemoteControl } from '@/composables/useRemoteControl'
 import type { Agent, AgentCapabilities } from '@/stores/agents'
 import { useWsStore } from '@/stores/ws'
+import { word } from '@/workers/rc-bench-marker'
 
 const AGENT = '69f0000000000000000000c3'
 const TENANT = '69f0000000000000000000a1'
@@ -379,5 +380,56 @@ describe('#4664 — the L4 bench files its last batch under the session it measu
       { n: 5, tenant_id: TENANT, agent_id: AGENT, session_id: S1 },
       { n: 3, tenant_id: TENANT, agent_id: AGENT, session_id: S2 },
     ])
+  })
+})
+
+/** FR-167 R12 part 3 (N5) — `probe_target::cell_cursor` as the host's
+ *  cursor channel sends it: BGRA, base64. */
+function cellCursorB64(cell: number): string {
+  const { side, grid } = PROBE_CURSOR
+  const block = side / grid
+  let bin = ''
+  for (let y = 0; y < side; y++) {
+    for (let x = 0; x < side; x++) {
+      const bit = Math.floor(y / block) * grid + Math.floor(x / block)
+      const v = (word(cell) >> (15 - bit)) & 1 ? 0 : 255
+      bin += String.fromCharCode(v, v, v, 255)
+    }
+  }
+  return btoa(bin)
+}
+
+describe('FR-167 R12 part 3 (N5) — target mode times the cursor message beside the paint', () => {
+  it("a cell's cursor on the cursor channel answers the move sent to that cell, and the record carries it", async () => {
+    localStorage.setItem(BENCH_STORAGE_KEY, 'target')
+    const r = makeRig()
+    await live(r)
+    const moves = () =>
+      r
+        .ch('input')
+        .sent.map((d) => JSON.parse(String(d)) as Msg)
+        .filter((m) => m.t === 'mouse_move')
+    const cursor = r.ch('cursor')
+    for (let cell = 1; cell <= 3; cell++) {
+      for (let i = 0; i < 20 && moves().length < cell; i++) await flush(50)
+      expect(moves()).toHaveLength(cell)
+      // The shape first, as the device sends a new image before its place;
+      // then the place again, which must not count twice.
+      const id = 900 + cell
+      cursor.onmessage?.({
+        data: JSON.stringify({ t: 'cursor:shape', id, w: 32, h: 32, hx: 16, hy: 16, bgra: cellCursorB64(cell), css: null }),
+      })
+      cursor.onmessage?.({ data: JSON.stringify({ t: 'cursor:pos', id, x: 1800, y: 1016 }) })
+      r.w().say({ type: 'bench-probe', seq: cell, paintedAt: performance.timeOrigin + performance.now() + 30 })
+    }
+    // A cursor that is not a cell's (the arrow, say) answers nothing.
+    cursor.onmessage?.({
+      data: JSON.stringify({ t: 'cursor:shape', id: 5, w: 32, h: 32, hx: 0, hy: 0, bgra: btoa('\xff'.repeat(4096)), css: null }),
+    })
+    r.rc.disconnect()
+    const recs = r.l4()
+    expect(recs).toHaveLength(1)
+    expect(recs[0]).toMatchObject({ n: 3, cursor_n: 3, cursor_lost: 0 })
+    for (const ms of recs[0]!.cursor_rtt_ms as number[]) expect(ms).toBeGreaterThanOrEqual(0)
   })
 })
