@@ -275,6 +275,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 - D31, taken on 2026-12-15 for #5014 (R5's capture hold and its claim), is written in full in §5.1 too.
 - D33, taken on 2026-12-16 for R10 (#5028: its readers' order, its PRs, what one `open` reports, D3's cost and the OFF arm), is written in full in §5.1 too.
 - D34, proposed on 2026-12-16 from #5033's reading, is **open, not taken**: written in §5.1 for the operator's ruling, since it changes R4b's and R12's shipped semantics.
+- D35, from R12's RED at 120 on the MacBook (#4986), is written in §5.1 in two parts: **D35a is taken** (2026-12-16, by the hub that runs FR-167's lanes) and **D35b is open** for the operator. #5036 counts the frames that RED lost, and lands first.
 
 | # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
 |---|---|---|---|
@@ -298,6 +299,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D31** | R5's capture hold and its claim read one predicate. The hold is read before any capture device exists: where does it learn the panel's vendor? | **taken 2026-12-15: a walk at the pump's open** (§5.1), by the rule the capture binds device A by, never a cache the claim writes | nothing; holds #5014's PR, which builds it. R5's pair reads `shares=` with the claim of the pump's first capture: a reopen reads the claim again and the hold not, until #5025 |
 | **D33** | R10 moves FR-135 §6.5's readers onto the cell table and retires Media Foundation (D3). In what order, in how many PRs, what does one `open` report per attempt, and how do the OFF arm and the hello stay byte-identical? | **taken 2026-12-16** (§5.1): hello, pick, RTP bind and RTP open in R10a; the DataChannel's dispatcher and its open through one `open(binding, …)` on R8's opener in R10b; the GPU plan and the probe in R10c; the hybrid rule in R10d. Each attempt ends `Opened`, `Refused`, `Denied` or `Unproven`. The ON hello is recorded beside the OFF one and differs only by Media Foundation's part | nothing for R10a. R10b waits for #5009's merge. R10d's RED waits for the field week |
 | **D34** | Without `high_refresh`, every staged capture runs two clocks: the stage's cadence and its backend's own gate. Does `staged` alone hand the pace to the stage, at every rate, with `high_refresh` lifting only the rate cap above 60? | **open** (proposed 2026-12-16, §5.1): #5033's reading is RED for two clocks on FFmpeg's staged path at 30 and 60 (scrap on DXGI 85-92 %, X11 94 % at 60 in one round, WGC's default gate 96-98 %), and the operator rules | the operator's ruling. Then its own switch, its cells and a pair at 30 and 60. Holds nothing: #5033 lands VP9-444's part on the current rule |
+| **D35** | R12's RED at 120 lost a quarter of its captured frames (19,302 of 76,776), nearly all to rc.188's viewer-rate skip, whose integer divisor sends 60 for every viewer cap from 61 to 119. **a:** how does the viewer's cap reach the rate? **b:** does a 120 session hold its rate by sizing the stream to the viewer's decoder? | **a taken 2026-12-16** (§5.1): the viewer's cap is an input to the capture clock's rate, with no divisor and no skip after the capture. **b open** (§5.1): the operator's, since it trades resolution for rate | a: #5036's counter first, then its own issue and switch, red first. b: the operator's ruling; holds any sizing to the viewer's decoder |
 
 ### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, R7's stall verdict and its pair's bar
 
@@ -854,6 +856,41 @@ This may be part of R12's own RED, "0.9-42.1 % of windows at 90 % of target" (§
 - **The reading is a model.** It uses a synthetic panel and assumed grab costs (XShm 3 ms, DXGI 2 ms, GDI 8 ms). A field pair reads B's gain before it merges on: R12's pair, at 30 and 60, on the FFmpeg arms.
 
 **Where it would be written.** Here, in `docs/rc-media-pipeline.md` §12, and in `docs/remote-control.md`'s R12 section and its `staged` table.
+
+#### D35: the viewer's cap at 120 (a taken, b open)
+
+> **D35a is taken** (2026-12-16, by the hub that runs this FR's lanes, in D34's direction). **D35b is open**, for the operator. Nothing of either is built: #5036, which counts the frames the RED lost, lands first. Anchors at `9320126025`.
+
+**The RED.** R12's RED at 120 on the MacBook (#4986, agent 0.4.249, R12's OFF arm: 3024×1964, `hevc_videotoolbox` over the DataChannel, scrap, direct) captured 120 frames a second and encoded about 104 at p50. Over the session the pump captured 76,776 frames and encoded 57,474. The governor's own count of the frames it skipped for the viewer, `frames_skipped_decode`, read 19,176, two seconds before the last heartbeat: 99.3 % of the gap.
+
+| Step | Code | What it does |
+|---|---|---|
+| The viewer's report | `ui/src/composables/useRemoteControl.ts`, `rc:decodestat` | two bad windows in a row (frames dropped to a decode backlog, or a backlog that stayed deep) send `struggling` |
+| The cap | `encode/viewer_rate.rs:165-175` | struggling clamps the cap to what the viewer decoded, less a step |
+| The divisor | `encode/viewer_rate.rs:209-212` | `ceil(capture_fps / cap_fps)`: at a 120 capture, **every cap from 61 to 119 sends 60** |
+| The skip | `encode/governor.rs:2169-2179` | the pump drops every delta frame but one in `divisor`, after it captured it |
+
+67 of the session's 147 cap lines say `struggling`, and none says age or link: the driver is the viewer's decoder in this pair. The skip counted its frames, but only on the "viewer-rate fps cap" line, which prints only on a window that moved the cap. #5036 puts them on the heartbeat.
+
+**D35a, taken: the viewer's cap is an input to the capture clock's rate.**
+- No integer divisor, and no second skip after the capture.
+- Where a stage paces the capture, its cadence runs at the smaller of the target and the viewer's cap. Where the backend's own gate is the clock, the gate takes that rate.
+- It buys at 60 as well: there, every cap from 31 to 59 sends 30 today.
+- Its upper bound on this session: the mean rate from 89.9 to about 96.4 a second. The cap is already the viewer's figure less a step, so the gain is the quantisation, not the cause.
+- A paced capture also stops copying and converting the frames the skip would throw away: about 23.8 MB a frame copied, and about 2.5 ms of conversion, at this size.
+- Built behind its own switch, off by default, red first, with its own issue (part of #4958, `Refs #4986`), after #5036. Its issue says how it composes with D34's `one_clock` (#5035): where no stage paces the capture, the backend's gate takes the rate either way.
+- Its risk: rc.188 settles on the quantised rate by design, so the change moves its climb and settle, and FR-119's trial stretch (`TrialMeter::pause`, which the skip ends).
+
+**D35b, open: does a 120 session size the stream to the viewer's decode budget?**
+
+3024 × 1964 × 120 = 712.7 M luma samples a second. HEVC level 5.1, the 4K60 class, guarantees 534.8 M, and this size at 90 fps is 534.5 M. A decoder held to level 5.1 has no headroom at 120 at this size. This is a hypothesis: the viewer's host and its load were not recorded, so the read cannot split the decoder's ceiling from its host's load.
+
+| Option | At 120 on this pair | At 60 | Cost |
+|---|---|---|---|
+| **A** keep the resolution: the rate falls to what the viewer decodes, delivered without the divisor's loss by D35a | about 96 a second at 3024×1964 | unchanged (356 M samples a second is inside 5.1) | nothing beyond D35a |
+| **B** size the stream to the viewer's decode budget: a pixel-rate check before the viewer struggles (the MediaCapabilities query R12's first part plans, `view:S33`) | 120 at fewer pixels | unchanged | the viewer and the plan; MediaCapabilities' "smooth" is a browser's claim, not a measurement |
+
+It trades sharpness for rate, a product choice, so it is the operator's. D21 rules the pace of rollout, not this. B is the lever on the cause if a second viewer shows that the decoder, not its host, is the limit.
 
 ## 6. Out of scope
 

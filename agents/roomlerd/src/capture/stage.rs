@@ -455,6 +455,10 @@ pub struct Staged {
     /// Every capture this frame stands for, oldest first: the frames it
     /// replaced on the slot, then its own.
     pub motion: Vec<Motion>,
+    /// FR-167 #5036 — how many frames it replaced on the slot, the ones they
+    /// replaced included: the captures the pump never takes. Counted apart
+    /// from `motion`, which keeps at most [`MAX_MOTION`].
+    pub replaced: u32,
 }
 
 impl Staged {
@@ -472,6 +476,7 @@ impl Staged {
                 at: captured_at,
                 area_pm,
             }],
+            replaced: 0,
         }
     }
 
@@ -482,6 +487,10 @@ impl Staged {
     /// branch judges the motion ([`Took::judge`]), and the encoders read none.
     pub fn absorb(&mut self, older: &mut Staged) {
         self.frame.damage = Damage::Unknown;
+        self.replaced = self
+            .replaced
+            .saturating_add(older.replaced)
+            .saturating_add(1);
         let mut motion = std::mem::take(&mut older.motion);
         motion.append(&mut self.motion);
         if motion.len() > MAX_MOTION {
@@ -642,6 +651,10 @@ pub type Ladder = Box<dyn Fn(&'static str, &'static str, &str) + Send>;
 pub struct Took {
     pub captured_at: Instant,
     pub motion: Vec<Motion>,
+    /// FR-167 #5036 — the frames it replaced on the slot
+    /// ([`Staged::replaced`]): the FFmpeg pump counts them as
+    /// `frames_unencoded`'s `replaced`.
+    pub replaced: u32,
 }
 
 impl Took {
@@ -927,6 +940,7 @@ impl StageReader {
                 Took {
                     captured_at: staged.captured_at,
                     motion: staged.motion,
+                    replaced: staged.replaced,
                 },
             ))),
             None if self.shared.slot.is_closed() => Err(self.stopped()),
@@ -1031,6 +1045,7 @@ impl ScreenCapture for StagedCapture {
                 *lock(&self.shared.took) = Some(Took {
                     captured_at: staged.captured_at,
                     motion: staged.motion,
+                    replaced: staged.replaced,
                 });
                 Ok(Some(staged.frame))
             }
@@ -2420,6 +2435,35 @@ mod tests {
         assert_eq!(taken.captured_at, t0 + ms(33));
     }
 
+    /// FR-167 #5036 — a staged frame counts every frame it replaced on the
+    /// slot, the ones they replaced included, for the pump's
+    /// `frames_unencoded`: past [`MAX_MOTION`] too, where its motion stops
+    /// growing. A frame that replaced none counts none.
+    #[test]
+    fn a_staged_frame_counts_every_frame_it_replaced_past_the_motion_s_cap() {
+        let slot = LatestSlot::new();
+        let t0 = Instant::now();
+        let fold = |new: &mut Staged, mut old: Staged| {
+            new.absorb(&mut old);
+            old
+        };
+        slot.publish_with(Staged::new(frame_moving(100), t0), fold);
+        assert_eq!(slot.try_take().expect("a frame").replaced, 0, "none");
+        let n = MAX_MOTION as u64 + 60;
+        for i in 0..n {
+            slot.publish_with(Staged::new(frame_moving(100), t0 + ms(i)), fold);
+        }
+        let taken = slot.try_take().expect("a frame");
+        assert_eq!(
+            taken.motion.len(),
+            MAX_MOTION,
+            "the motion stops at its cap"
+        );
+        assert_eq!(u64::from(taken.replaced), n - 1, "the count does not");
+        slot.publish_with(Staged::new(frame_moving(100), t0 + ms(n)), fold);
+        assert_eq!(slot.try_take().expect("a frame").replaced, 0, "a new count");
+    }
+
     // ── Motion ──────────────────────────────────────────────────────────────
 
     /// An `idle_refine` at the cap's lifted rung, so that motion restores it
@@ -2452,6 +2496,7 @@ mod tests {
         let took = |s: &Staged| Took {
             captured_at: s.captured_at,
             motion: s.motion.clone(),
+            replaced: s.replaced,
         };
         let mut fast = lifted(t0);
         let mut fast_flips = Vec::new();
@@ -2519,6 +2564,7 @@ mod tests {
         let took = |s: &Staged| Took {
             captured_at: s.captured_at,
             motion: s.motion.clone(),
+            replaced: s.replaced,
         };
         let mut newer = half(1000, 1000, t0 + ms(16));
         newer.absorb(&mut half(800, 600, t0));
@@ -2876,6 +2922,9 @@ mod tests {
             "it stands for {} captures",
             took.motion.len()
         );
+        // FR-167 #5036 — and the take hands over how many it replaced: the
+        // captures the pump never took, under the motion's cap here.
+        assert_eq!(took.replaced as usize + 1, took.motion.len());
 
         // The pump's setters reach the capture on the stage.
         capture.set_target_fps(30);

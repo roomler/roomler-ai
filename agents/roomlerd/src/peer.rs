@@ -6797,10 +6797,12 @@ async fn media_pump_ffmpeg_dc(
     entry: crate::media_probe::Entry,
 ) {
     use crate::encode::VideoEncoder;
+    use crate::media_window::{Unencoded, unencoded};
 
     // FR-135 R0 — this pump's window of media numbers (`crate::media_window`):
     // the heartbeat's new fields and the session's summary (N16). `None` with
     // `stats` on the session's old path: today's heartbeat, and no summary.
+    // FR-167 #5036 — each way out between the capture and the encode counts.
     let mut media_window = media_paths
         .is_new(crate::media_paths::MediaPath::Stats)
         .then(|| crate::media_window::MediaWindow::new(std::time::Instant::now()));
@@ -7331,6 +7333,7 @@ async fn media_pump_ffmpeg_dc(
     // key frame is required", the encoder isn't flagging IDRs.
     let mut first_keyframe_logged = false;
     let mut heartbeat_frames_base: u64 = 0;
+    let mut heartbeat_captured_base: u64 = 0; // FR-167 #5036
     // FR-118 P0 — the encoder's stage totals and the capture backend's
     // readback totals at the last heartbeat, so each heartbeat reports its own
     // window.
@@ -8783,6 +8786,7 @@ async fn media_pump_ffmpeg_dc(
                 // instant, on the stage's count (§6.2: damage is judged on the
                 // stage), so a slow encode reads the motion a fast one does.
                 if let Some(took) = stage.as_ref().and_then(|s| s.took()) {
+                    unencoded(&mut media_window, Unencoded::Replaced, took.replaced);
                     (frame_captured_at, area_judged, frame_significant) =
                         took.judge(&mut idle_refine, |flip, area_pm| {
                             info!(
@@ -9427,6 +9431,7 @@ async fn media_pump_ffmpeg_dc(
             if let Some(state) = fps_state.as_mut() {
                 state.pause();
             }
+            unencoded(&mut media_window, Unencoded::Stale, 1);
             continue;
         };
         // P7 — snapshot the native dims before the downscale shadows `frame`;
@@ -9930,16 +9935,19 @@ async fn media_pump_ffmpeg_dc(
                 state.pause();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
+            unencoded(&mut media_window, Unencoded::Drain, 1);
             continue;
         }
         if governor.should_skip_frame(force_keyframe_this_iter, encoder.as_ref()) {
             if let Some(state) = fps_state.as_mut() {
                 state.pause();
             }
+            unencoded(&mut media_window, Unencoded::Viewer, 1);
             continue;
         }
 
         let Some(enc) = encoder.as_mut() else {
+            unencoded(&mut media_window, Unencoded::NoEncoder, 1);
             continue;
         };
 
@@ -10242,6 +10250,7 @@ async fn media_pump_ffmpeg_dc(
                         return;
                     }
                 }
+                unencoded(&mut media_window, Unencoded::EncodeError, 1);
                 continue;
             }
         };
@@ -10944,6 +10953,11 @@ async fn media_pump_ffmpeg_dc(
                 // FR-148 P4b-6 6f: the frames the chain rule withheld, cumulative as
                 // `frames_dropped_backpressure` is; `capture_wait` and `capture_stage` stay last.
                 chain_withheld = kf_gate.chain_withheld(),
+                // FR-167 #5036, appended: this window's frames captured and not
+                // encoded, by `media_window::Unencoded` slot (`None` with `stats`
+                // old), and the capture's time per frame captured, not encoded.
+                frames_unencoded = ?media.as_ref().map(|m| m.frames_unencoded),
+                avg_capture_per_captured_ms = crate::media_window::avg_ms(capture_us, frames_captured.saturating_sub(heartbeat_captured_base)),
                 // FR-135 R4a (#3275), appended: whether this session waits in
                 // the capture (`capture_wait`) or sleeps here on an empty. With
                 // it, `frames_captured` + `frames_empty` is the asks a read
@@ -10976,6 +10990,7 @@ async fn media_pump_ffmpeg_dc(
             // `encode::stall`, "A window reset inside a pass").
             let before = watch.enabled().then_some(phase_accum!());
             heartbeat_frames_base = frames_encoded;
+            heartbeat_captured_base = frames_captured;
             capture_us = 0;
             scale_us = 0;
             scale_ops = 0;
