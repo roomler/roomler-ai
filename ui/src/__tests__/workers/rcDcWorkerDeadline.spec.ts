@@ -840,3 +840,63 @@ describe.each(MODES)('FR-148 P4b-6 step 6b — the decode path restarts in place
     expect(ofType('decode-restarted')).toEqual([{ type: 'decode-restarted', attempt: 1, framesDecoded: 4, kfWhole: [5, 0] }])
   })
 })
+
+// ── #5043 (`rc.connect` v4): the counts reach the page before the first frame ──
+
+/** The page's record of an attempt reads what this worker counted. Its `stats`
+ *  go out at most once a second, and only on a chunk or a frame, so they alone
+ *  left a painted record reading the first 16 KiB message and no key frame, and
+ *  lost the last second of a burst that stopped (#5045's review, M1). The
+ *  page's half is in `composables/useRemoteControl.decodeRestart.spec.ts`. */
+describe.each(MODES)('#5043 — the counts the page records reach it before the first frame, and at it, %s', (mode) => {
+  const keyFrame = (seq: number, size = 40_000) => agentChunks(seq, wireFrame(true, seq * 1_000, size))
+  const delta = (seq: number, size = 900) => agentChunks(seq, wireFrame(false, seq * 1_000, size))
+  const sum = (bufs: ArrayBuffer[]) => bufs.reduce((n, b) => n + b.byteLength, 0)
+  const page = (msg: Record<string, unknown>) => scope.onmessage!({ data: msg })
+
+  it('a key frame whole before the first frame posts the counts at once, between two stats windows', async () => {
+    const s = await session(mode, {}, false)
+    // The first chunk comes more than a second after the worker's start, so it
+    // emits a stats window at once: one message's bytes, no key frame yet.
+    clock += 1_500
+    const key = keyFrame(1)
+    for (const m of key) s.bytes(m)
+    expect(ofType('stats')).toHaveLength(1)
+    expect(ofType('stats')[0]!.kf).toEqual([0, 0])
+    expect(ofType('dc-counts').at(-1)).toEqual({ type: 'dc-counts', bytes: sum(key), kf: [1, 0] })
+  })
+
+  it("the page's ask is answered with the counts as they stand: a burst that stops keeps its last bytes", async () => {
+    const s = await session(mode, {}, false)
+    clock += 1_500
+    const burst = [...keyFrame(1), ...delta(2), ...delta(3, 20_000)]
+    for (const m of burst) s.bytes(m)
+    // Nothing more comes, so no stats window carries the burst's tail.
+    expect(ofType('stats').at(-1)!.bytesReceivedTotal).toBeLessThan(sum(burst))
+    page({ type: 'counts' })
+    expect(ofType('dc-counts').at(-1)).toEqual({ type: 'dc-counts', bytes: sum(burst), kf: [1, 0] })
+  })
+
+  it('the first frame carries the counts, and from it on a key frame posts none', async () => {
+    const s = await session(mode)
+    clock += 1_500
+    const key = keyFrame(1)
+    for (const m of key) s.bytes(m)
+    expect(ofType('first-frame')).toHaveLength(1)
+    expect(ofType('first-frame')[0]).toMatchObject({ bytes: sum(key), kf: [1, 0] })
+    const posted = ofType('dc-counts').length
+    for (const m of keyFrame(2, 900)) s.bytes(m)
+    expect(ofType('dc-counts')).toHaveLength(posted)
+  })
+})
+
+describe('#5043 — an unframed session counts bytes and no key frame', () => {
+  it("the page's ask is answered with the bytes alone", async () => {
+    const send = await boot({ chunkFraming: false, decodeRecover: true })
+    clock += 1_500
+    const buf = wireFrame(true, 1_000, 900).buffer as ArrayBuffer
+    send({ type: 'chunk', bytes: buf, sentAt: performance.timeOrigin + clock })
+    send({ type: 'counts' })
+    expect(ofType('dc-counts').at(-1)).toEqual({ type: 'dc-counts', bytes: buf.byteLength })
+  })
+})

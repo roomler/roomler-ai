@@ -156,6 +156,8 @@ class FakeWorker {
     const later = (m: Msg) => setTimeout(() => this.say(m), 0)
     if (msg.type === 'init-canvas') later({ type: 'decoder-configured', codec: msg.codec, pref: 'no-preference', colorSpace: null })
     if (msg.type === 'video-channel') later({ type: 'video-channel-attached' })
+    // #5043 (`rc.connect` v4) — the page's ask for the counts, answered as they stand.
+    if (msg.type === 'counts') later({ type: 'dc-counts', bytes: this.bytes, kf: [...this.kf] })
     if (msg.type === 'restart-decode') {
       this.restarts++
       later({ type: 'request-keyframe' })
@@ -689,6 +691,70 @@ describe('#5043 — rc.connect v4 says why an attempt that never painted ended',
     expect(f).toBeDefined()
     expect([f!.outcome, f!.stall, f!.recreate, f!.dc_kf]).toEqual(['retried', 'decode', 'codec_verdict', 3])
     expect(f!.dc_bytes).toBeGreaterThan(0)
+  })
+  // #5045's review, M1: the counts come from more than the worker's stats,
+  // which go out at most once a second and only on a chunk or a frame.
+  it('a painted attempt: the record carries the counts its first frame says, a whole key frame among them', async () => {
+    const r = await live(false)
+    r.w().say({ type: 'first-frame', width: 1920, height: 1080, bytes: 52_000, kf: [1, 0] })
+    await flush()
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.outcome, f!.dc_bytes, f!.dc_kf]).toEqual(['first_frame', 52_000, 1])
+  })
+
+  it("bytes that stop between two stats windows: the record carries the burst's tail, by the page's ask", async () => {
+    const r = await live(false)
+    const w = r.w()
+    w.frames = 0
+    // The worker's one stats window, then the rest of the burst, a key frame
+    // whole among it, and nothing after it: the real worker posts no stats
+    // without a chunk or a frame, so only the page's ask can hear the tail.
+    w.stats()
+    await flush(1)
+    w.bytes += 6_500
+    w.kf = [1, 0]
+    for (let i = 0; i < 14 && records().length === 0; i++) await flush(1_000)
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.outcome, f!.stall, f!.recreate, f!.dc_bytes, f!.dc_kf]).toEqual(['retried', 'transport', 'stall', 16_500, 1])
+  })
+
+  it('a data-channel path that counted nothing reads 0; absent is an attempt with no such path', async () => {
+    const r = await live(false)
+    r.w().frames = 0
+    for (let i = 0; i < 14 && records().length === 0; i++) await flush(1_000)
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.outcome, f!.recreate, f!.dc_bytes, f!.dc_kf]).toEqual(['retried', 'stall', 0, 0])
+  })
+
+  // #5045's review, m2: each attempt says its own, and a painted one says no class.
+  it('each attempt says its own: a stalled one with bytes, then one its signalling bound abandons', async () => {
+    const r = await live(false)
+    r.w().frames = 0
+    r.w().stats()
+    for (let i = 0; i < 14 && records().length === 0; i++) await stall(r, 1, false)
+    expect(records()[0]).toMatchObject({ outcome: 'retried', recreate: 'stall', stall: 'transport', dc_bytes: 10_000 })
+    // The redial's request goes out, and nothing answers it.
+    for (let i = 0; i < 180 && records().length < 2; i++) await flush(1_000)
+    const f = records()[1]
+    expect(f).toBeDefined()
+    expect(f).toMatchObject({ outcome: 'abandoned', recreate: 'signalling_bound', dc_bytes: 0 })
+    expect(f).not.toHaveProperty('stall')
+  })
+
+  it('an attempt that paints after stalled ticks records neither a class nor a reason', async () => {
+    const r = await live(false)
+    r.w().frames = 0
+    await stall(r, 2)
+    r.w().say({ type: 'first-frame', width: 1920, height: 1080 })
+    await flush()
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect(f!.outcome).toBe('first_frame')
+    expect(f).not.toHaveProperty('stall')
+    expect(f).not.toHaveProperty('recreate')
   })
 })
 
