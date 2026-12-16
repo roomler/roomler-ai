@@ -49,7 +49,7 @@ use windows::core::Interface;
 use super::d3d12::{
     self, CopyQueue, D3d11Signal, Fence, Layout, NotLanded, Readback, Refusal, Route, Step,
 };
-use crate::capture::pace::Panel;
+use crate::capture::pace::Panel as HoldPanel;
 use crate::encode::gpu_cross::trigger::{self, Host};
 use crate::encode::gpu_cross::{
     self as verdict, ChildRun, CrossFile, CrossKey, Form, Line, Out, Pair, Seen, Source, pick,
@@ -124,11 +124,11 @@ pub(crate) fn adapters() -> Result<Adapters, String> {
 /// A's vendor (`zero_copy_shared::cells_of_vendor`), and R17 the route's class,
 /// which its route reads off device A's LUID (`cross_adapter::class_in`).
 /// `cells` are the proven GPU-input cells, every vendor's.
-pub(crate) fn panel_in(seen: &[Seen], cells: &[String]) -> Result<Panel, String> {
+pub(crate) fn panel_in(seen: &[Seen], cells: &[String]) -> Result<HoldPanel, String> {
     let (at, _) =
         verdict::pair_at(seen).ok_or_else(|| "no hardware adapter owns the panel".to_string())?;
     let panel = &seen[at];
-    Ok(Panel {
+    Ok(HoldPanel {
         vendor: panel.vendor,
         cells: super::zero_copy_shared::cells_of_vendor(panel.vendor, cells),
         class: super::cross_adapter::class_in(seen, panel.luid, cells).is_some(),
@@ -138,7 +138,7 @@ pub(crate) fn panel_in(seen: &[Seen], cells: &[String]) -> Result<Panel, String>
 /// [`panel_in`] now: one factory and one enumeration, no device and no
 /// duplication, so a pump's thread, bound to no desktop, reads it as the
 /// capture's thread would. `Err` when the walk failed.
-pub(crate) fn panel_now() -> Result<Panel, String> {
+pub(crate) fn panel_now() -> Result<HoldPanel, String> {
     panel_in(&adapters()?.seen, &crate::capture::gpu_input_cells())
 }
 
