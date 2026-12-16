@@ -1375,6 +1375,7 @@ mod tests {
     #[test]
     fn a_panel_that_moved_between_sessions_is_read_as_it_is_now() {
         use crate::capture::pace::{Panel, hold_at_open};
+        // A Windows build (this module is Windows only): `macos_build` is `false`.
         use crate::encode::caps::shared::Proof;
         let on = crate::media_paths::resolve(
             &crate::media_paths::parse(None),
@@ -1396,6 +1397,7 @@ mod tests {
         drop(first);
         assert!(
             !hold_at_open(
+                false,
                 &on,
                 false,
                 || true,
@@ -1412,6 +1414,7 @@ mod tests {
         drop(first);
         assert!(
             hold_at_open(
+                false,
                 &on,
                 false,
                 || true,
