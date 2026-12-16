@@ -7,7 +7,7 @@
 // On 2026-12-14 a phone's socket carried 18 `rc:session.request`s up in three
 // minutes and brought none of the answers down; the ladder re-sent each retry
 // into it. The rule that ends such a socket is the WS store's
-// (`WS_DOWNWARD_DEADLINE_MS`, `wsDownwardLiveness.spec.ts`). The viewer's part
+// (`WS_DOWNWARD_ASKED_DEADLINE_MS`, `wsDownwardLiveness.spec.ts`). The viewer's part
 // is to ask for that check the moment its 4 s request bound fires, instead of
 // waiting for the socket's next ping. Only the request bound asks: the 15 s
 // `negotiating` bound waits on ICE, not on the socket.

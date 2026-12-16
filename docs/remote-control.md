@@ -8921,13 +8921,14 @@ fires on a request that is never answered.
 
 **What changed.** The page holds its socket's downward leg itself, for every
 feature on it: a `ping` it sends in view must be followed by some frame from the
-server within 30 s, or the store ends the socket and dials again
+server within 60 s, or 30 s for a ping someone waits on, or the store ends the
+socket and dials again within 2 s
 ([real-time.md](real-time.md#a-socket-that-delivers-nothing-to-the-page-5041)).
 The viewer's part is one line: when the 4 s request bound fires it calls
-`ws.checkDownward()` (`useRemoteControl.ts:5916`), so the store asks now instead
-of at its next ping. The ladder runs as before. A dead socket is ended within
-34 s of the first unanswered request; the attempt in flight then rides the
-ladder onto the new socket. Only the `requesting` bound asks: the 15 s
+`ws.checkDownward()` (`useRemoteControl.ts:5916`), so the store asks now, held to
+30 s, instead of at its next ping. The ladder runs as before. A dead socket is
+ended within 34 s of the first unanswered request; the attempt in flight then
+rides the ladder onto the new socket. Only the `requesting` bound asks: the 15 s
 `negotiating` bound waits on ICE, not on the socket.
 
 A retry on the new socket cannot join the dead socket's session: the hub
@@ -8936,11 +8937,23 @@ coalesces a duplicate request only from the same connection's sender
 or, if it does not, at the create-time orphan reap (`hub.rs:1868-1889`) or by
 its own timers (the consent window, the 30 s negotiation reaper).
 
-**Still open.** What stopped the downward leg is not known: the phone's network
-path (that page's TURN credentials took 20 s against well under 3 s elsewhere),
-or a reply lost between pods. The redial helps under both. The kill switch is
-the store's, `localStorage['roomler-ws-downward-liveness'] = '0'`. Locked by
-`ui/src/__tests__/stores/wsDownwardLiveness.spec.ts` and
+**Still open.** What stopped the downward leg is not known. Two hypotheses remain:
+- A, the phone's network path (that page's TURN credentials took 20 s against well
+  under 3 s elsewhere);
+- B, a reply lost between pods.
+
+The rule ends A only. The `pong` is the socket's own pod answering, so a socket whose
+replies are lost before they reach its pod answers every ping, and a redial would land
+on the same pod anyway, because the dial's `tid=` picks it
+([real-time.md](real-time.md#a-socket-that-delivers-nothing-to-the-page-5041), "What
+the rule sees"). That makes the next occurrence a read of which it was:
+- a run of `abandoned` requests with a `[WS] no frame from the server …` line in the
+  page's console is A, ended by the rule;
+- a run with no such line, its pings answered, is B, and B needs a fix on the server's
+  reply path.
+
+The kill switch is the store's, `localStorage['roomler-ws-downward-liveness'] = '0'`.
+Locked by `ui/src/__tests__/stores/wsDownwardLiveness.spec.ts` and
 `ui/src/__tests__/composables/useRemoteControl.unansweredRequest.spec.ts`.
 
 ### 12.2 Memory after a session ends (#2024)

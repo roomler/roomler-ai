@@ -5912,7 +5912,7 @@ export function useRemoteControl(
       // see of a signalling socket that takes frames up and delivers none
       // down: ask the store to check that socket now, rather than at its next
       // ping. The ladder still retries on it; the store ends it and dials
-      // again if the check goes unanswered (`WS_DOWNWARD_DEADLINE_MS`).
+      // again if the check goes unanswered (`WS_DOWNWARD_ASKED_DEADLINE_MS`).
       if (stuckIn === 'requesting') ws.checkDownward()
       if (lastConnectArgs) scheduleReconnect()
       else failWith('connection timed out')

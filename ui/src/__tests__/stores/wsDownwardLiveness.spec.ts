@@ -13,12 +13,13 @@
  * and no answer arrived.
  *
  * The rule: every `ping` the page sends while it is in view must be followed by
- * a frame from the server (the `pong`, or anything else) within one ping
- * period. If none comes, the page ends the socket and dials again at once, and
- * the next `connected` frame is a reconnect for the shell (`ws:reconnected`).
- * A hidden page is never judged: a backgrounded phone throttles its timers.
- * Coming back into view it asks at once. A feature that waited on the server
- * in vain can ask at once too (`checkDownward`).
+ * a frame from the server (the `pong`, or anything else): within two ping
+ * periods for the page's own periodic ping, within one for a ping someone waits
+ * on. If none comes, the page ends the socket and dials again after a random
+ * wait of up to 2 s, and the next `connected` frame is a reconnect for the
+ * shell (`ws:reconnected`). A hidden page is never judged: a backgrounded phone
+ * throttles its timers. Coming back into view it asks at once, as a feature
+ * that waited on the server in vain can (`checkDownward`).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
@@ -96,10 +97,24 @@ class FakeSocket {
 
 vi.stubGlobal('WebSocket', FakeSocket)
 
-import { useWsStore, WS_DOWNWARD_DEADLINE_MS, WS_PING_EVERY_MS } from '@/stores/ws'
+import {
+  useWsStore,
+  WS_DOWNWARD_ASKED_DEADLINE_MS,
+  WS_DOWNWARD_DEADLINE_MS,
+  WS_DOWNWARD_REDIAL_JITTER_MS,
+  WS_PING_EVERY_MS,
+} from '@/stores/ws'
 
-/** The numbers this spec holds the store to: one period of 30 s for both. */
+/** The numbers this spec holds the store to. */
 const PERIOD = 30_000
+/** The periodic ping's deadline: two periods. */
+const STEADY = 2 * PERIOD
+/** A ping someone waits on: one period. */
+const ASKED = PERIOD
+/** The redial's random wait, at most. */
+const JITTER = 2_000
+/** Where the redial lands inside the jitter in these cells, unless one says otherwise. */
+let draw = 0.5
 
 function connectedFrame(connectionId: string) {
   return { type: 'connected', user_id: '65aaaaaaaaaaaaaaaaaaaaaa', connection_id: connectionId }
@@ -170,40 +185,67 @@ beforeEach(() => {
   vi.stubGlobal('sessionStorage', memoryStorage())
   vi.stubGlobal('location', { protocol: 'http:', host: 'localhost:5000', pathname: '/' })
   window.addEventListener('ws:reconnected', onReconnected)
+  draw = 0.5
+  vi.spyOn(Math, 'random').mockImplementation(() => draw)
 })
 
 afterEach(() => {
   useWsStore().disconnect()
   window.removeEventListener('ws:reconnected', onReconnected)
   delete (document as unknown as Record<string, unknown>).visibilityState
+  vi.restoreAllMocks()
   vi.useRealTimers()
 })
 
 describe('#5041: the numbers', () => {
-  it('pings every 30 s, and gives each ping one period for an answer', () => {
+  it('pings every 30 s, gives its own ping two periods and an asked one one period, and spreads the redial over 2 s', () => {
     expect(WS_PING_EVERY_MS).toBe(PERIOD)
-    expect(WS_DOWNWARD_DEADLINE_MS).toBe(PERIOD)
+    expect(WS_DOWNWARD_DEADLINE_MS).toBe(STEADY)
+    expect(WS_DOWNWARD_ASKED_DEADLINE_MS).toBe(ASKED)
+    expect(WS_DOWNWARD_REDIAL_JITTER_MS).toBe(JITTER)
   })
 })
 
 describe('#5041: a socket that delivers nothing down is ended and dialed again', () => {
-  it('ends a socket whose ping no frame follows within the deadline, and dials again at once', () => {
+  it('ends a socket whose ping no frame follows within two periods, and dials again within the jitter', () => {
     const { ws, s } = connectedStore()
     vi.advanceTimersByTime(PERIOD)
     expect(pings(s)).toBe(1)
-    // The ping went up; nothing comes down.
-    vi.advanceTimersByTime(PERIOD - 1)
-    expect(dials).toHaveLength(1)
+    // The ping went up; nothing comes down. The next one asks nothing new.
+    vi.advanceTimersByTime(STEADY - 1)
+    expect(pings(s)).toBe(2)
+    expect(s.closedByPage).toBe(false)
     vi.advanceTimersByTime(1)
     expect(s.closedByPage).toBe(true)
-    expect(dials).toHaveLength(2)
     expect(ws.status).toBe('connecting')
     expect(ws.connectionId).toBeNull()
+    expect(dials).toHaveLength(1)
+    vi.advanceTimersByTime(JITTER)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('spreads the redial over up to 2 s, so the pages of a stalled pod do not dial in one wave', () => {
+    draw = 0.999
+    connectedStore()
+    vi.advanceTimersByTime(PERIOD + STEADY)
+    vi.advanceTimersByTime(Math.floor(0.999 * JITTER) - 1)
+    expect(dials).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('a sign-out during the wait dials nothing', () => {
+    const { ws } = connectedStore()
+    vi.advanceTimersByTime(PERIOD + STEADY)
+    ws.disconnect()
+    vi.advanceTimersByTime(JITTER)
+    expect(dials).toHaveLength(1)
+    expect(ws.status).toBe('disconnected')
   })
 
   it('the new socket is the page connected again, and the shell resyncs as after any reconnect', () => {
     connectedStore()
-    vi.advanceTimersByTime(2 * PERIOD)
+    vi.advanceTimersByTime(PERIOD + STEADY + JITTER)
     expect(dials).toHaveLength(2)
     const next = last()
     next.opens()
@@ -214,6 +256,22 @@ describe('#5041: a socket that delivers nothing down is ended and dialed again',
     expect(reconnected).toBe(1)
   })
 
+  it('the old socket\'s late close touches nothing of the new one', () => {
+    const { s } = connectedStore()
+    vi.advanceTimersByTime(PERIOD + STEADY + JITTER)
+    const next = last()
+    next.opens()
+    next.says(connectedFrame('c-2'))
+    // The browser reports the dead socket's close only now.
+    s.ends(1006)
+    const ws = useWsStore()
+    expect(ws.status).toBe('connected')
+    expect(ws.connectionId).toBe('c-2')
+    vi.advanceTimersByTime(PERIOD)
+    expect(pings(next)).toBe(1)
+    expect(dials).toHaveLength(2)
+  })
+
   it('carries the same tenant key and page id on the redial', () => {
     const ws = useWsStore()
     ws.setTenantAffinity('0123456789abcdef01234567')
@@ -221,7 +279,7 @@ describe('#5041: a socket that delivers nothing down is ended and dialed again',
     const s = last()
     s.opens()
     s.says(connectedFrame('c-1'))
-    vi.advanceTimersByTime(2 * PERIOD)
+    vi.advanceTimersByTime(PERIOD + STEADY + JITTER)
     expect(dials).toHaveLength(2)
     expect(last().url).toBe(s.url)
   })
@@ -230,7 +288,7 @@ describe('#5041: a socket that delivers nothing down is ended and dialed again',
     const { s } = connectedStore()
     const handler = vi.fn()
     useWsStore().onRcMessage('rc:session.created', handler)
-    vi.advanceTimersByTime(2 * PERIOD)
+    vi.advanceTimersByTime(PERIOD + STEADY + JITTER)
     expect(dials).toHaveLength(2)
     s.says({ t: 'rc:session.created', session_id: 'x', agent_id: 'y' })
     expect(handler).not.toHaveBeenCalled()
@@ -251,10 +309,10 @@ describe('#5041: a socket that delivers nothing down is ended and dialed again',
   it('any frame from the server answers a ping, not only the pong', () => {
     const { s } = connectedStore()
     vi.advanceTimersByTime(PERIOD)
-    vi.advanceTimersByTime(PERIOD - 5_000)
+    vi.advanceTimersByTime(STEADY - 5_000)
     s.says({ type: 'device:presence', data: [] })
-    vi.advanceTimersByTime(PERIOD)
-    // The second ping is out and its answer not yet due.
+    vi.advanceTimersByTime(STEADY)
+    // The next pings are out and their answer not yet due.
     expect(dials).toHaveLength(1)
   })
 })
@@ -279,15 +337,18 @@ describe('#5041: a hidden page is never judged', () => {
     expect(dials).toHaveLength(1)
   })
 
-  it('back in view, the page asks at once, and a socket that answers nothing is ended within the deadline', () => {
+  it('back in view, the page asks at once, and a socket that answers nothing is ended within one period', () => {
     const { s } = connectedStore()
     showPage('hidden')
     vi.advanceTimersByTime(3 * PERIOD + 7_000)
     const before = pings(s)
     showPage('visible')
     expect(pings(s)).toBe(before + 1)
-    vi.advanceTimersByTime(WS_DOWNWARD_DEADLINE_MS)
+    vi.advanceTimersByTime(ASKED - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
     expect(s.closedByPage).toBe(true)
+    vi.advanceTimersByTime(JITTER)
     expect(dials).toHaveLength(2)
   })
 
@@ -306,26 +367,43 @@ describe('#5041: a hidden page is never judged', () => {
 })
 
 describe('#5041: a feature that waited in vain asks at once', () => {
-  it('checkDownward pings at once and holds that ping to the deadline', () => {
+  it('checkDownward pings at once and holds that ping to one period', () => {
     const { ws, s } = connectedStore()
     vi.advanceTimersByTime(5_000)
     ws.checkDownward()
     expect(pings(s)).toBe(1)
-    vi.advanceTimersByTime(WS_DOWNWARD_DEADLINE_MS)
-    // Decided 35 s in, not at the 60 s the period's own ping would have taken.
+    vi.advanceTimersByTime(ASKED - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    // Decided 35 s in, not at the 90 s the period's own ping would have taken.
     expect(s.closedByPage).toBe(true)
+    vi.advanceTimersByTime(JITTER)
     expect(dials).toHaveLength(2)
   })
 
-  it('a question already out is not asked twice: the oldest decides', () => {
+  it('tightens a periodic ping\'s question to one period from the ask, with a ping of its own', () => {
     const { ws, s } = connectedStore()
     vi.advanceTimersByTime(PERIOD)
     expect(pings(s)).toBe(1)
     vi.advanceTimersByTime(10_000)
     ws.checkDownward()
+    expect(pings(s)).toBe(2)
+    vi.advanceTimersByTime(ASKED - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    // 70 s in: one period after the ask, not the 90 s of the periodic ping's.
+    expect(s.closedByPage).toBe(true)
+  })
+
+  it('a question already due within one period is not asked twice: it decides', () => {
+    const { ws, s } = connectedStore()
+    vi.advanceTimersByTime(5_000)
+    ws.checkDownward()
+    vi.advanceTimersByTime(10_000)
+    ws.checkDownward()
     expect(pings(s)).toBe(1)
-    vi.advanceTimersByTime(PERIOD - 10_000)
-    expect(dials).toHaveLength(2)
+    vi.advanceTimersByTime(ASKED - 10_000)
+    expect(s.closedByPage).toBe(true)
   })
 
   it('does nothing on a socket that is not connected', () => {
@@ -334,7 +412,7 @@ describe('#5041: a feature that waited in vain asks at once', () => {
     const s = last()
     ws.checkDownward()
     expect(s.sent).toEqual([])
-    vi.advanceTimersByTime(2 * WS_DOWNWARD_DEADLINE_MS)
+    vi.advanceTimersByTime(2 * STEADY)
     expect(dials).toHaveLength(1)
   })
 })
@@ -353,7 +431,7 @@ describe('#5041: the kill switch', () => {
   it('anything else, or no value, leaves the rule on', () => {
     local.setItem('roomler-ws-downward-liveness', 'off')
     const { s } = connectedStore()
-    vi.advanceTimersByTime(2 * PERIOD)
+    vi.advanceTimersByTime(PERIOD + STEADY)
     expect(s.closedByPage).toBe(true)
   })
 })
