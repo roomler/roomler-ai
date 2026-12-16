@@ -35,6 +35,17 @@
 # changing: a frozen picture at full rate. The capture worker asks after each
 # grab and stops there.
 #
+# FR-135 R12 (FR-167 #4996) gives the quartz stream's one-frame slot a wake:
+# `common/slot.rs`'s `FrameSlot`, the same mutex and option upstream kept,
+# with a condvar the stream's handler signals, and the quartz
+# `Capturer::wait_within(budget)`, which waits for that delivery. Upstream's
+# `frame()` takes with `try_lock` and answers `WouldBlock` while the slot is
+# empty, so a caller could only poll: roomlerd slept 2 ms between asks, 29 %
+# of a 144 fps period. `frame()` itself is unchanged. The lock is held for a
+# swap only, never across the condvar's wait. `FrameSlot` compiles on every
+# OS, so its tests run on every CI lane (the vendored matrix on Linux, the
+# macOS job and windows-agent-extras).
+#
 # The build script declares `rerun-if-changed=build.rs` (FR-6 wave 29). With
 # no `rerun-if` line at all, cargo fingerprints a path crate's build script by
 # the crate's NEWEST file mtime. A fresh checkout therefore re-ran it and

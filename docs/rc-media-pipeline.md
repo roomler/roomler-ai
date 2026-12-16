@@ -86,6 +86,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | R12 PR 1 (FR-167) | The rate above 25 M on the session's own ladder, VideoToolbox's low delay, and the plan's `new` (§12) | #5001 | the agent release after its merge | `high_refresh`, which stands on `capture_wait`, `capture_stage` and R7's `dc_sink` | off |
 | R5 PR 1 (FR-167) | The `gpu-shared` proof: a child proves each cell's GPU input on a second device, once per process, and an encoder on that device needs it (§13) | #5000 | the next agent release | `zero_copy_shared`: the first session with it on asks for the proof (PR 2) | off |
 | R5 PR 2 (FR-167) | A session's frames cross to device B on the capture thread, copied into B's own pool (D29), where the proof covers every proven cell of the panel's vendor (§13) | #5010 | the agent release after its merge | `zero_copy_shared`; its canary is `rc_media_canary=capture_wait,zero_copy_shared` | off |
+| R12 PR 2 (FR-167) | The capture's pace above 60: the stage's cadence is the capture's one gate, its last 2 ms on a high-resolution timer, a Mac woken by its stream's delivery, and N18's marker in the lock frame in bench mode (§12) | #5011 | the agent release after its merge | `high_refresh`, as its first PR | off |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -129,7 +130,7 @@ default. Two keys of the device's config move a session between the two, as list
 | `dc_sink` | R7 | the data-channel sink: no mutex on the encode path, the stamp at encode end (§9) | off | the mutex after encode, and the stamp after it |
 | `copy_readback` | R17 | the COPY-queue readback on the SYSTEM arm | off | D3D11's `CopyResource` and `Map` |
 | `cross_adapter` | R17 | the route across adapters | off | GPU frames on the panel's adapter, which NVENC refuses, so the CPU path |
-| `high_refresh` | R12, first PR (FR-167) | the session's ladder above 25 M; VideoToolbox's low delay | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink` (§12) | today's ladder, topping at 25 M, and VideoToolbox's open as before |
+| `high_refresh` | R12, first and second PRs (FR-167) | the session's ladder above 25 M; VideoToolbox's low delay; the capture paced by the stage's cadence alone, on a high-resolution wait, and a Mac woken by its stream | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink` (§12) | today's ladder, topping at 25 M, VideoToolbox's open as before, and each backend's own gate |
 | `zero_copy_shared` | R5 (FR-167) | on the SYSTEM arm's DXGI-direct capture, a session's frames go out on device B, copied into B's own pool on the capture thread (§13) | off; its canary is `capture_wait,zero_copy_shared`, so such a session waits in the capture | one device: the capture's, which the encoder follows at every rebuild |
 | `encode_stage` | R8, first part (FR-167) | the FFmpeg data-channel session's frame path on a stage thread, its rate law on the session controller (§14) | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and a session with no capture stage or with a `bg_rebuild` knob at `0` keeps the old loop (§14) | `media_pump_ffmpeg_dc`'s own loop |
 
@@ -519,7 +520,7 @@ zero for 7 days, and R13's before and after in FR-135 §14. Detail:
 
 ---
 
-## 12. R12, first part: the rate above 25 M (FR-167)
+## 12. R12: the rate above 25 M, and the capture's pace above 60 (FR-167)
 
 R12 makes 120 and 144 hold (FR-135 §6.11). FR-167 splits it in three (#4986): the switch, the
 rate and the viewer's half (#4995), the capture's half (#4996), and the bench on macOS (#4997).
@@ -553,6 +554,78 @@ flowchart LR
 
 Detail: [remote-control.md §5.4, the rate above 25 M](remote-control.md#the-rate-above-25-m-and-videotoolboxs-low-delay-fr-135-r12),
 and [§5.1h](remote-control.md#51h-a-session-says-what-it-got-fr-135-r2) for `new`.
+
+### The second part: the capture's pace above 60 (#4996)
+
+The second PR (#5011) puts the capture under the same switch. On `high_refresh`, a data-channel
+session whose capture runs on a stage (the FFmpeg pump's, §8) is paced by one clock, the stage's
+`FrameCadence`. Each backend's own gate goes, and so do the two waits that could not hold a
+period of 6.94 ms. A capture that no stage paces keeps its own gate, because nothing else would
+pace it: the pump states `staged` at each open (`pace::dc_open`), `false` in the VP9-444 pump
+and at the FFmpeg pump's stage-less reopens, and a stage that cannot start lets a capture opened
+for its pace go (`stage::no_stage`), so the pump reopens it with its gate. A Mac's hold lifts only
+in a pump with a stage.
+
+| What | Off: every session today | On: `high_refresh` |
+|---|---|---|
+| Who paces the capture | the stage's cadence, and inside each ask the backend's own gate: WGC's legacy period or slot-first, scrap's bucket, GDI's bucket | the stage's cadence alone (`gate::Pacer::Stage`; `gate::pull_gates` for scrap's open and move) |
+| `ROOMLERD_CAPTURE_GATE` | read once at WGC's open | not read |
+| WGC's `MinUpdateInterval` after a move | set on the worker's 100 ms poll | set at once: the move wakes the worker |
+| The stage's wait for a tick | tokio's timer, at a millisecond's grain | tokio to 2 ms before the tick, then a high-resolution waitable timer (`capture::hires_wait`) |
+| A Mac with an empty stream slot | a 2 ms poll, and R4a holds it back; the slot's `put` signals a condvar nobody waits on, the one call the Off arm adds | in a pump with a stage, waits for the stream's delivery (the vendored scrap's `FrameSlot`), and R4a lets it through; the VP9-444 pump's Mac keeps the hold |
+| The lock frame in bench mode | no marker | the frame-number marker bottom-left (N18), read as frame numbers only |
+
+```mermaid
+flowchart LR
+    ST["the pump states staged<br/>its stage decision, or false"] --> OP
+    OP["pace::dc_open<br/>Open.high_refresh = paced AND staged AND the path"] --> PA["gate::Pacer::at_open<br/>Stage: no gate, no env read"]
+    PA --> PB["ScreenCapture::paced_by_stage"]
+    PB --> FA["the stage's Facts"]
+    FA --> HW["HiResWait::wait_until<br/>the last 2 ms"]
+    OP --> MAC["a Mac: FrameSlot::wait_within"]
+```
+
+Two refactors ride with it, with no switch, since R8's first part (#5008) is on master:
+
+| Copy | Was | Now |
+|---|---|---|
+| The overlay gate (CPY-16) | the lock's keyframe edge and its frame swap, copied in the RTP and VP9-444 pumps | `lock_overlay::gate`, which calls `lock_overlay::over`; R8's VP9-444 loop (#5009) takes `over` for its overlay and keeps its edge on the shell's `lock_gate` (below) |
+| The cadence grid (C14) | the paced slot's arithmetic, copied in the RTP, VP9-444 and FFmpeg pumps and R8's encode stage | `capture::pace::PaceGrid`; each caller keeps its own wait, and a test holds the grid to the old copy at every rate to 240 |
+
+The pumps' lines fell with them (`scripts/rc-media-ratchet.baseline`).
+
+**What the CPY-16 fold must keep.** R8's VP9-444 loop (#5009) runs its lock edge on the shell's
+side and its overlay on the capture reader's, so it cannot take `gate`, which does both on one
+thread in one call. Whichever of #5009 and #5011 merges second folds #5009's `LockOverlay` onto
+`lock_overlay::over`, and keeps:
+
+1. **The edge:** a key frame at both edges of either reading (desktop or console,
+   `Observed::keyframe_edge` against the previous reading), and the previous reading replaced on
+   every pass, not only on an edge.
+2. **Both side effects of an edge:** the key-frame ask (`keyframe_requested`, or #5009's
+   `IdrCause::Lock`) and `session_telemetry::counters(session_id).note_keyframe()`; #5009's
+   `ask_key_frame` path still counts it.
+3. **The order:** the edge before the overlay, in the same pass.
+4. **The overlay's geometry and clock:** `produce` with the width, height, `monotonic_us` and
+   monitor of the frame it replaces. The pumps overlay the native frame before the resample and
+   the even-dimensions crop, and #5009 after the resample; either holds if the overlay takes the
+   dimensions of the frame it replaces.
+5. **When "holds" is read:** the pumps read the watch in the same pass as the take; #5009 reads it
+   on the shell's side into an `AtomicBool`, so at most one frame crosses an edge un-overlaid or
+   overlaid.
+6. **None under SystemContext** (FR-164 D1).
+7. **N18:** `produce` carries the marker and `Tracked([rect])` damage in bench mode, so #5009's
+   `offer_screen` and idle rule see a locked bench session as changing, and it never idles in
+   bench mode. That is expected.
+8. **The type:** `over` takes and returns `Arc<Frame>`, and #5009's `Taken::Frame` holds a
+   `Frame`. No copy on the pass-through arm: `Arc::new(frame)` then `Arc::try_unwrap` costs
+   nothing, a clone does.
+
+The pair at 120 and 144 on neo16's WGC and the MacBook's scrap reads the capture's delivered
+rate and its period's spread, off and on.
+
+Detail: [remote-control.md §5.4, the capture's pace above 60](remote-control.md#the-captures-pace-above-60-fr-135-r12-second-part)
+(each arm, the timer's three kinds, the scrap patch, and N18).
 
 ---
 
@@ -958,7 +1031,7 @@ What it carries:
   refuses 120). Their numbers go into FR-135 §14's rows.
 - **The phases FR-135 did not build**: R5 (two D3D11 devices; its two PRs, the proof and the hand-off, are §13), R7 (`DcSink`, built off by default: §9), R14 (if S5's RED
   reads), R8 (one encode loop, with FR-70's M3b; its first part, the FFmpeg loop, is §14), R10 (readers flip to the cell table), R11 and R11b (the RTP sink,
-  or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144; its first PR is
+  or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144; its first two PRs are
   §12), R13's second PR,
   R15 (the deletions), R16 (the docs).
 - **The flips and deletes** of the paths in §2, each on the delete gate as FR-167 §3 states
@@ -995,7 +1068,7 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
 | `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
 | `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow` |
-| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard`; R5's lifted hold: `shares`, read by D31's one predicate: `shares_with`, `panel_cells` |
+| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold: `shares`, read by D31's one predicate: `shares_with`, `panel_cells`; R12's cadence grid: `PaceGrid` |
 | `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |
@@ -1020,3 +1093,11 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/system_context/zero_copy_shared.rs` | R5's session: `home_for`, `claim`, `panel_cells_now`, `Home`, `Health`, `MISSES_TO_FALL`, `window_line` |
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `current`, `Proof`, `admits`, `covers` (D31's one predicate), `proves_none`, `SettleOnUnwind`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |
+| `agents/roomlerd/src/capture/gate.rs` | R12's one rule for who paces a capture: `Pacer`, `pull_gates` |
+| `agents/roomlerd/src/capture/hires_wait.rs` | the stage's last wait before a tick: `HiResWait`, `Kind`, `split`, `FINE` |
+| `agents/roomlerd/src/capture/wgc_backend.rs` | WGC under the stage: `primary_paced`, `for_monitor_paced`, `wait_for_a_move` |
+| `agents/roomlerd/src/capture/scrap_backend.rs` | scrap under the stage: `primary_paced`, `capture_one_blocking` |
+| `agents/roomlerd/src/system_context/capture_pump.rs` | GDI under the stage: `runs_a_gdi_bucket` |
+| `crates/vendored/scrap/src/common/slot.rs` | the Mac's stream slot with a wake: `FrameSlot`, `wait_within` |
+| `agents/roomlerd/src/lock_overlay.rs` | the one overlay gate and N18: `over`, `gate`, `produce`, `bench_mode` |
+| `agents/roomlerd/src/capture/bench_marker.rs` | bench mode's one read: `bench_env` |
