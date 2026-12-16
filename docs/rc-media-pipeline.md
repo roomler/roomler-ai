@@ -916,6 +916,19 @@ stage runs. The reasons (`vp9_stage::refusal`):
 | `encode_stage:capture_stage_not_started` | R4b's stage thread did not start |
 | `encode_stage:rtp_track` | the session is on the RTP track, which the stage never runs: written where every RTP session's plan says so (`media_plan::on_rtp_track`), only when its keys named `encode_stage` |
 
+A session that follows another's pipeline (`media_share::try_join`) reaches no switch of its own,
+so its plan names what its leader runs (#5009 review m3, `media_plan::follow_leader`). At the join,
+and again when the leader is refused after it, a follower whose keys named `encode_stage` drops it
+from `new` and gains the leader's reason in `refused`: `encode_stage:<the leader's why>`, or
+`encode_stage:leader_off` for a leader whose plan never named the stage. The second road is
+`path_refused`, which reaches the leader's followers through `media_share::followers_of`, because
+FFmpeg's switch comes well after its pipeline's registration. A follower of a leader on the stage
+keeps it, and so does one that joined a leader still before its switch, until that switch refuses
+it. The rule is the same on FFmpeg's pipelines. Its one named gap is the reverse case: a follower
+whose own keys left the stage out, of a leader that runs it, is left as it is. One daemon's
+sessions share their keys, so only a configuration change between the two sessions' starts can
+part them, and it is the same change that `leader_off` covers.
+
 ```mermaid
 flowchart LR
     P["media_pump_vp9_444_dc<br/>its start, then the switch"] -- "encode_stage on" --> R["vp9_stage::run"]
@@ -938,14 +951,14 @@ flowchart LR
 | A transport flip | the cap, the watermark and the worst quality (`set_max_quantizer`, FR-74 P3) moved in place | the controller's `constrained`, the watermark on the shell's tick, and `StageBackend::apply_profile` told once per change of `plan.stage.constrained`: in place, no reopen |
 | The send | the `video-bytes` mutex per frame (D26's scope) | R7's `DcSink` at the old depths (2 on a relay, 8 direct); the followers through `FanOutSink` |
 | The watermark shed | `buffered_amount() > dc_buffered_high` → the frame shed, the AIMD's cut, a key frame for a referenced frame | `DcSink::set_watermark`: over it `submit` refuses `Full`, which is the stage's existing shed. 256 KiB on a relay, 1 MiB direct, none while FR-148's budget acts (`DeliverySampler::budget_acts`); counted apart (`SinkFacts::watermark_sheds`) |
-| The lock overlay (rc.26) | substituted after the resample | `LockOverlay`, a `FrameSource` around R4b's reader; the shell stores the lock watch into an atomic at each event and tick |
+| The lock overlay (rc.26) | substituted after the resample, on every frame it coded, the keepalive's re-encode included | `LockOverlay`, a `FrameSource` around R4b's reader, which decides the stage's keepalive too (`FrameSource::keepalive`, #5009 review M1): a lock with no new frame codes the overlay at the next keepalive, and an unlock onto a still screen codes the desktop beneath it, kept from the last frame taken under the lock. The shell stores the lock watch into an atomic at each event and at its tick (`SHELL_TICK`, 50 ms), so an edge reaches the pass at most one tick after the watch, against the lock's 2 s poll |
 | The idle limit's screen leg (FR-101 P4b-2) | `session_idle::note_frame` on each real capture: the screen's lock, and a line when the screen turns active | the stage's, as for every codec (part 1, FR-167 D28): the pass samples at most once a second while a limit runs (`EncodeStage::offer_screen`, `session_idle::sample`: the grid's reads, no lock) and hands the sample over as `StageEvent::Screen`; the shell notes it (`session_idle::note_sample`: the claim and the fold under the screen's lock, the line). VP9's hooks note nothing themselves. The pass samples what `LockOverlay` hands it: while the lock holds, the overlay |
 | The capture-time steps | where the pump took the frame, upstream of its drops: the media window's real and keepalive counts, the settle gate's episode (rc.187) | the shell's `captured` for a frame encoded or dropped after the take: the window's counts in the shell, the settle gate in `Vp9Hooks::on_captured` |
 | A capture error | stopped at the screen ends the session (FR-93 P6c); any other reopens the capture after a backoff, without end | R4b's stage reopens a lost capture through the pump's own open; when the stage ends, `encode_stage::after_exit`: stopped at the screen ends the session, a capture the stage stopped tells the viewers its reason (the unavailable notice, `rc:media-plan`'s `capture_stopped`) |
 | The first frame's plan | read inline by the loop's first pass | `ShellState::prime` publishes the controller's first plan before the stage's thread starts, so no pass reads `Plan::placeholder`; the followers' fan-out task (`FanOutTask`) is aborted when the session ends |
 | An odd side | the frame dropped | the encoder opens at the even crop and codes the frame at it (`Vp9Encoder::bgra_to_yuv` takes a frame one pixel over) |
 | The scene change, the motion boost (rc.39/43/45) | INFO lines from the loop | inside `VpxBackend::encode`; counted in `VpxTelemetry` and written by the heartbeat (D28) |
-| The heartbeat | every 30 access units (≈1 s): `VP9-444 DC pump heartbeat (≈1s window)`, its frame counters the session's totals | the stage's 2 s window under the old line's name, `VP9-444 DC pump heartbeat (encode stage, 2s window)`: every field of the old line (the counters as totals, the governor's, the shadow's), the window's `frames_keepalive`, the stage's own, and part 1's `encode_stage = true`, so a pair reads both arms alike and takes the arm from that field (`scripts/rc-pair.cjs`) |
+| The heartbeat | every 30 access units (≈1 s): `VP9-444 DC pump heartbeat (≈1s window)`, its frame counters the session's totals | the stage's 2 s window under the old line's name, `VP9-444 DC pump heartbeat (encode stage, 2s window)`: every field of the old line with its old meaning (#5009 review m2): the counters as the session's totals, `frames_skipped_backpressure` every gate skip with the sheds, `scene_change_keyframes` and `dims_swaps` the session's; the governor's and the shadow's fields. The window's own numbers take new names (`frames_keepalive`, `scene_keyframes`, `dims_swaps_window`), the sheds count apart (`frames_shed`, `watermark_sheds`), the stage's stalled passes read `pump_stalls` as on FFmpeg's line, and its own `stage_events_lost`, with part 1's `encode_stage = true`, so a pair reads both arms alike and takes the arm from that field (`scripts/rc-pair.cjs`, whose self-test checks these fields) |
 | FR-112 P1's clock | asked by FR-70 M1's encoder thread | the stage's, as for every codec (part 1): its thread asks before any open (`EncodeStage::spawn`), by `VpxBackend`'s `HARDWARE`, which is `false`. libvpx's opener asks none of its own, so the ask is one |
 
 What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
@@ -956,6 +969,9 @@ What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
 | `peer/encode_stage.rs` | `ShellHooks::law` and `ShellHooks::soft_cap` (the old pump's software cap, `sw_res_cap_long_edge`, in the dims plan's soft slot) | the defaults: FFmpeg's law, the governor's `auto_res_cap` |
 | `encode/stage.rs` | `StageBackend::apply_profile` (Q-B); the hand-off records with `layering::record_bytes` and asks a key frame only for a shed of a referenced frame (Q-F) | a no-op; byte-identical off libvpx (`the_record_and_the_shed_ask_are_the_ffmpeg_pumps_off_libvpx`) |
 | `media_sink.rs` | the watermark | 0: none |
+| `encode/stage.rs` | `FrameSource::keepalive` (#5009 review M1): the source's say on what a keepalive codes, kept as the next keepalive's start | the default: R4b's reader hands the kept frame back, as before |
+| `media_plan.rs`, `media_share.rs` | `follow_leader`, `followers_of` (#5009 review m3) | the same rule: a follower of a refused FFmpeg leader no longer names `encode_stage` either. The plan's words only; no road changes |
+| `encode/sim.rs` (tests) | `SimOptions::depth` (#5009 review m4) | `None`: `CONSTRAINED_DEPTH`, as before |
 
 - ⚠️ **The settle key frame (rc.187) lands one keepalive later.** The shell sees the keepalive
   after it was coded, so the key frame it asks is the next one (about 60 ms), where the old pump
@@ -1012,6 +1028,10 @@ What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
 | A refused session's plan drops `encode_stage` from `new` and names why in `refused` (#5008 review P2-9) | `…::a_refused_session_takes_encode_stage_out_of_its_plan` |
 | An RTP session's plan never names `encode_stage` in `new`, and a session its keys left off it gains no `refused` entry (P2-9) | `media_plan::tests::an_rtp_session_does_not_name_encode_stage_in_new` |
 | The lock overlay replaces the frame only while the lock holds | `peer::vp9_stage::tests::the_lock_overlay_replaces_the_frame_only_while_the_lock_holds` |
+| The lock overlay decides the keepalive too, from the frame kept beneath it (#5009 review M1) | `…::the_lock_overlay_decides_the_keepalive_too` |
+| On the stage, a lock with no new frame codes the overlay at the next keepalive, and an unlock onto a still screen codes the desktop (M1; each fails with the stage's keepalive taken off `FrameSource::keepalive`) | `…::a_lock_with_no_new_frame_shows_the_overlay_at_the_keepalive`, `…::an_unlock_onto_a_still_screen_shows_the_desktop_at_the_keepalive` |
+| A follower's plan names what its leader runs: the leader refused before the join or after it, a leader whose plan never named the stage, a leader on it (m3; fails without `follow_leader`'s two calls) | `media_share::tests::a_followers_plan_names_what_its_leader_runs` |
+| The B0 cells, recorded at the old loop's depths (2 on a relay, 8 direct), keep its law through `RateLaw::Vp9`'s controller and the plan cell: the target identical after every sample, the ceiling its block's, the open where its first tick put the encoder, each later frame at its rate of the sample before (part 1's one-frame lag) (m4) | `encode::sim::tests::the_b0_cells_keep_the_vp9_loops_law_through_the_stage` |
 | VP9's own code on the pass takes no lock, writes no line and notes no screen sample (D28); libvpx's opener asks no clock: FR-101's screen leg and FR-112 P1's clock are the stage's (part 1's proofs above) | `…::vp9s_code_on_the_pass_takes_no_lock_and_writes_no_line` |
 | The heartbeat's law is the old pump's: the software pace, FR-148's `note_plan` and `heartbeat`, no encode-pressure step | `…::vp9_takes_no_encode_pressure_step_on_either_arm` |
 | The off arm's one shared touch: one `SCENE_KF` reader, read as the old pump read it | `encode::libvpx::tests::scene_kf_reads_as_the_old_pump_read_it` |
@@ -1104,7 +1124,7 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/workers/rc-decode-recovery.ts` | R1's budget: `DECODE_RECOVER_MAX_ATTEMPTS`, `createDecodeRecovery` |
 | `ui/src/workers/rc-frame-order.ts` | FR-148's frame order, which holds R1's gap rule: `createFrameOrder` |
 | `ui/src/composables/rcDecodeRestart.ts` | the restart in place: `classifyStall`, `DECODE_RESTART_WAITS_MS`, `createDecodeRestartLadder` |
-| `agents/roomlerd/src/media_plan.rs` | `rc:media-plan`: `Plan`, `Step`, `Stopped`, `start`, `gpu_cross`, `new` |
+| `agents/roomlerd/src/media_plan.rs` | `rc:media-plan`: `Plan`, `Step`, `Stopped`, `start`, `gpu_cross`, `new`; a refused path, `path_refused`, and a follower's word from its leader, `follow_leader` (#5009 review m3) |
 | `ui/src/composables/mediaPlan.ts` | the viewer's reading of the plan: `RcMediaPlan`, `parseMediaPlan`, `noPictureWords`, `mediaLadderLabel`, `viewerHzWireMessage` |
 | `ui/src/workers/rc-dc-worker.ts` | the one data-channel worker: `attachVideoChannel`, `onDecoderFailure`, `restartDecode`, `orderFrame` |
 | `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
@@ -1125,12 +1145,12 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/ffmpeg/high_refresh.rs` | the switch at an encoder's open: `opening`, `current`; the pump's one call under both scopes is `opening` in `encode/ffmpeg/mod.rs` |
 | `agents/roomlerd/src/encode/ffmpeg/encoder.rs` | the encoder's side of R12: `throughput_options`, `vt_low_delay_applies`, `RebuildSpec` |
 | `agents/roomlerd/src/encode/plan.rs` | the plan's side of R12: `PlanKnobs`, `for_session`, `Shadow`; and R8's plan: `Plan`, `StageFields`, `PlanCell`, `placeholder` |
-| `agents/roomlerd/src/encode/stage.rs` | R8's encode stage: `EncodeStage`, `StageEvent`, `ExitWhy`, `StageWindow`, `EVENT_DEPTH`; its seams `StageBackend`, `StageOpener`, `FrameSource`, `PacketSink`, `Followers`; R7's sink as it takes it, `DcSinkPort` |
+| `agents/roomlerd/src/encode/stage.rs` | R8's encode stage: `EncodeStage`, `StageEvent`, `ExitWhy`, `StageWindow`, `EVENT_DEPTH`; its seams `StageBackend`, `StageOpener`, `FrameSource` (with `keepalive`, #5009 review M1), `PacketSink`, `Followers`; R7's sink as it takes it, `DcSinkPort` |
 | `agents/roomlerd/src/encode/controller.rs` | R8's session controller: `SessionController`, `RateMove`, `OpenerGrace`, `SessionFacts`, `Stepped` |
 | `agents/roomlerd/src/encode/stage_ffmpeg.rs` | the FFmpeg encoder on the stage: `FfmpegOpener`, `OpenFn` |
 | `agents/roomlerd/src/peer/encode_stage.rs` | the session shell: `ShellHooks`, `ShellState`, `ShellParts`, `prime`, `run`, `after_exit`, `FanOutTask`, `SHELL_TICK` |
 | `agents/roomlerd/src/peer/encode_stage_ffmpeg.rs` | FFmpeg's hooks into the shell: `FfmpegHooks`, `Counts` |
-| `agents/roomlerd/src/media_share.rs` | the followers as the stage reaches them (I6): `FanOutSink`, `desync_followers` |
+| `agents/roomlerd/src/media_share.rs` | the followers as the stage reaches them (I6): `FanOutSink`, `desync_followers`; an owner's followers for its plan, `followers_of` (#5009 review m3) |
 | `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `hand_over`, `HandOff`, `B_SYNC_MS`, `SESSION_SYNC_MS`, `MAX_SYNC_MS`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
 | `agents/roomlerd/src/system_context/zero_copy_shared.rs` | R5's session: `home_for`, `claim`, `Home`, `Health`, `MISSES_TO_FALL`, `window_line` |
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `current`, `Proof`, `admits`, `SettleOnUnwind`, `smoke` |
