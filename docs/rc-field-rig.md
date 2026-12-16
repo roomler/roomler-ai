@@ -164,6 +164,56 @@ only, so every class got VP9 4:4:4 over the data channel and the rank's real cho
 H.264, Edge to HEVC or AV1) were not exercised; a host with hardware cells would. The viewer box ran busy
 with other work, so the ttff column carries that load.
 
+### 2.4 A viewer that sets the device's rate
+
+> This section's anchors read at master `a3a98fc04e`.
+
+> [!WARNING]
+> An automated viewer can be the slowest stage of the session. When it is, the device paces itself to the
+> viewer's decode, and nothing upstream of it, the data channel included, is ever loaded. A sender-side pair
+> read through such a viewer measures the viewer, not the arm.
+
+**Where it was seen.** R7's D27 pair on the lab Mac, 2026-12-16 (FR-167 §8, #4985). One headless Edge on the dev
+box, driven by Playwright with no extra switches (Playwright adds `--enable-unsafe-swiftshader` and no
+`--disable-gpu`), watched VideoToolbox H.264 over the data channel through the control's relay:
+
+| Read, per 10 min round | R2 (on) | R3 (off) | R4 (on) |
+|---|---|---|---|
+| The viewer box's load, mean | 68 % | 80 % | 57 % |
+| The viewer's decode-time histogram (`viewer_dec_ms`) | all in 512-1023 ms | all in 512-1023 ms | all in 512-1023 ms |
+| Windows the device classed `viewer-late` | 97 % | 98 % | 96 % |
+| The viewer's DC arrival gaps over 200 ms, share of the round | 2.0 % | 2.1 % | 1.7 % |
+| Frames sent per second, against a 30 fps target | 10.65 | 10.59 | 10.66 |
+| Σ`send_wait` | 286 ms | 334 ms | 284 ms |
+
+- The bytes arrived on time. The time went to decode, and it did not move with the box's load.
+- `struggling` held in 1,925 of the 1,926 reports across the three rounds.
+- The device's `viewer-late` class means the browser's own share is at least `VIEWER_SLACK_MS` (100 ms) over its floor, or that it reports `struggling` (`agents/roomlerd/src/encode/pipe_state.rs:35`, `:65`, `:214`).
+- `viewer_dec_ms` is a log-2 ms histogram, so bucket 10 is 512-1023 ms (`agents/roomlerd/src/media_window.rs:77`). The device logs it from the viewer's report (`agents/roomlerd/src/peer.rs:10882`).
+
+**What `viewer_decoder_hw = true` does not prove.** The flag is `VideoDecoder.isConfigSupported` asked with
+`hardwareAcceleration: 'prefer-hardware'` (`decoderIsHardware`, `ui/src/workers/rc-media-window.ts:97-111`): the
+browser says it could decode in hardware, not that it did. A headless browser's launch flags cannot settle
+that either. Only the decode times can.
+
+**The bar a viewer meets before a sender-side pair counts.** Checked in the smoke round, before any round is read:
+
+| Gate | Bar | Read from |
+|---|---|---|
+| Decode keeps up | `viewer_dec_ms` counts in buckets of 32 ms or less, under the frame interval at 30 fps | the device's heartbeat lines |
+| The viewer is not the limiter | `viewer-late` under 10 % of moving windows | the heartbeat's `pipe` |
+| The device runs at its target | frames sent per second at the session's target rate | the heartbeat's `frames_sent` |
+
+A headless Edge that fails it is not a valid viewer for that read, whatever its load. Whether hardware decode
+in headless Edge can pass is unknown from its flags; a headed Chrome on a GPU box did keep up in R7's RED, whose
+windows read `overproduced`, the pump and not the viewer setting the pace. A viewer that passes is necessary, not
+sufficient: a pair that needs the pipe loaded also needs a cell whose pump outruns its drain (FR-167 §8).
+
+A harness trap from the same night: the viewer harness's consent check matched the page's transient
+"allow the connection" label (`ui/src/composables/useRemoteControl.ts:932`), which a slow box shows for a moment
+while the device's grant is in flight, and aborted a round the device had already allowed. Match the consent
+phase, not the label's text.
+
 ## 3. The pair harness: `scripts/rc-pair.cjs`
 
 ```
