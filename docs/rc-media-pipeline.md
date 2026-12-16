@@ -115,8 +115,9 @@ default. Two keys of the device's config move a session between the two, as list
   `high_refresh`. A canary entry whose requirement is on the old path is refused as
   `requires:<path>` (`media_paths.rs:403`).
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  ten paths built, and only `stats` and `media_plan` new by default. R7's `dc_sink` (§9), R12's
-  `high_refresh` (§12), R5's `zero_copy_shared` (§13) and R8's `encode_stage` (§14) are four of the eight built and off.
+  eleven paths built, and only `stats` and `media_plan` new by default. R7's `dc_sink` (§9), R12's
+  `high_refresh` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage` (§14) and R10's
+  `cell_table` (§15) are five of the nine built and off.
 - **The session says what the keys did**: its `rc:media-plan` lists `legacy` (named or implied)
   and `refused` (`path:why`), so a reader sees it without the device's file. Since R12's first
   PR it also lists `new`: every path the session runs on its new code, the defaults included.
@@ -133,8 +134,9 @@ default. Two keys of the device's config move a session between the two, as list
 | `high_refresh` | R12, first and second PRs (FR-167) | the session's ladder above 25 M; VideoToolbox's low delay; the capture paced by the stage's cadence alone, on a high-resolution wait, and a Mac woken by its stream | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink` (§12) | today's ladder, topping at 25 M, VideoToolbox's open as before, and each backend's own gate |
 | `zero_copy_shared` | R5 (FR-167) | on the SYSTEM arm's DXGI-direct capture, a session's frames go out on device B, copied into B's own pool on the capture thread (§13) | off; its canary is `capture_wait,zero_copy_shared`, so such a session waits in the capture | one device: the capture's, which the encoder follows at every rebuild |
 | `encode_stage` | R8, first part (FR-167) | the FFmpeg data-channel session's frame path on a stage thread, its rate law on the session controller (§14) | off; a canary takes it only with `capture_wait`, `capture_stage` and `dc_sink`, and a session with no capture stage or with a `bg_rebuild` knob at `0` keeps the old loop (§14) | `media_pump_ffmpeg_dc`'s own loop |
+| `cell_table` | R10, first part (FR-167 D33) | the hello, the pick, the RTP bind and the RTP open read the cell table's rows, with no Media Foundation row (§15) | off; it stands on `encode_stage`, so a canary takes it only with the stage and the three under it; and a session runs it only when the last hello was rendered from the rows too, else `refused` names `cell_table:hello` | the request's pick, `rtp_track_codec`'s patch and `open_for_codec`'s cascades, Media Foundation included |
 
-The enum names four more (`sctp_rto`, `cell_table`, `rtp_sink`, `recording_door`,
+The enum names three more (`sctp_rto`, `rtp_sink`, `recording_door`,
 `media_paths.rs:37-76`): FR-167's phases. A canary entry for one of them is refused as
 `not_built`.
 
@@ -151,7 +153,8 @@ The enum names four more (`sctp_rto`, `cell_table`, `rtp_sink`, `recording_door`
   [`remote-config.md` §6](remote-config.md#the-canary-list-pushable-inside-its-own-line-fr-167-d23).
 - **The one read** is each session's open (`media_paths_with`, `remote_config.rs:332`, called at
   `signaling.rs:5983`; since FR-167 D23 the open calls `media_paths_for_session` in the same file,
-  which puts the crash guard in front of it), so a session never changes path mid-flight. A
+  which puts the crash guard in front of it; since FR-167 D33 it runs before the session's pick,
+  which with `cell_table` on is the cell table's, §15), so a session never changes path mid-flight. A
   supervised Mac's worker adds the legacy entries the daemon hands it with the session to its own,
   and never a canary entry. `ROOMLERD_MEDIA_PLAN=0` still reads as a `media_plan` entry
   (`media_plan.rs:78-81`).
@@ -309,7 +312,7 @@ The data channel itself stays on the page by default, which relays each message 
   that cannot transfer a channel throws `DataCloneError` and keeps the relay. A move the worker
   does not take in time reconnects at once, and that page relays for the rest of its sessions.
 - **Why it is off (S11, D18).** On a fast viewer with a quiet page the move gained nothing
-  outside run-to-run spread (§15). The operator chose on 2026-11-08 to keep it off, and in the
+  outside run-to-run spread (§16). The operator chose on 2026-11-08 to keep it off, and in the
   code, until R13's per-browser reads; R15 deletes it if no browser class gains.
 
 Detail: [remote-control.md §11.14](remote-control.md#1114-one-data-channel-worker-fr-135-r3) and
@@ -322,9 +325,10 @@ Detail: [remote-control.md §11.14](remote-control.md#1114-one-data-channel-work
 
 `encode/cell_table.rs` holds one row per cell the agent can advertise (`CellSpec`, `CELLS`,
 `:223`, `:313`), and a pure derive turns the table and a host's probe findings into the hello's
-probed fields (`derive`, `:983`). **It drives nothing yet**: the hello is still assembled as
-before, and a log-only shadow compares the two once per process (`shadow`, `:1287`, called in the
-probe child, `encode/caps.rs:4428`).
+probed fields (`derive`, `:983`). **With `cell_table` off, its default, it drives nothing**: the
+hello is still assembled as before, and a log-only shadow compares the two once per process
+(`shadow`, `:1287`, called in the probe child, `encode/caps.rs:4428`). With it on, R10's first
+part makes the hello, the pick, the RTP bind and the RTP open read the rows (§15).
 
 The gate is its proof: the hellos of 17 host classes, written from fleet records or modelled,
 held byte for byte against the derive
@@ -982,7 +986,92 @@ sequenceDiagram
 
 ---
 
-## 15. What it measured
+## 15. R10, first part: the hello, the pick and the RTP track read the cell table (FR-167)
+
+FR-135 §6.5 has one table of cells, and R9 built it beside the code (§7). R10 moves its readers
+onto the rows in the order of [FR-167's D33](fr/FR-167-rc-media-pipeline-finished.md#d33-r10s-readers-in-the-order-they-flip-and-what-one-open-reports),
+and retires Media Foundation under D3. Its first PR (#5029, #5028) flips the hello, the pick, the
+RTP bind and the RTP open, behind `cell_table`, off by default. The DataChannel's dispatcher and
+open (R10b, after R8's second part), the GPU plan and the probe (R10c) and the hybrid rule (R10d)
+come after it.
+
+**What a session reads, by arm.**
+
+| Reader | Off (the code as it was) | On |
+|---|---|---|
+| The hello's six probed fields | `caps::assemble` | `cell_table::hello_on`: `derive` over `rows_on` (every row but Media Foundation's) and the answer in force (`proofs_of_answer`, `knobs_of_answer`), written over the caps by `ProbedFields::write_into` in `Announcer::caps` |
+| The pick | the request's (`peer::session_codec`: `pick_best_codec`'s union on a DataChannel, Dv1), read again at the offer by `picks_for_the_offer` | `cell_table::pick` at the offer, in `binding_at_the_offer`: a DataChannel binds its transport's codec, the RTP track H.264 first, then AV1 and HEVC, each only with a proven row the path opens, `encoder_preference` applied on both paths (Dv14) |
+| The RTP bind | `rtp_track_codec`, then `rtp_track_unanswerable` refuses an offer without it | the same two, on the binding's codec; no row is the refusal `no_common_codec`, on both paths |
+| The RTP open | `encode::open_for_codec`: Media Foundation's H.264 first, FFmpeg's HEVC cascade then Media Foundation's, AV1 on Media Foundation alone | `cell_table::open_rtp_rows`: the binding's rows in order, each one `Attempt` |
+
+**When a session runs ON.** Its own arm, decided at its offer with its other paths
+(`media_paths_for_session`), and the arm of the last hello the process sent
+(`cell_table::arm::hello`), both on. The offer now decides the paths BEFORE the pick, since the
+pick is the arm's. The hello's arm is read from the same two keys at each send, with no session's
+mark (`RemoteConfigServices::cell_table_hello`), and a pushed change is news on the next beat. A
+session the hello held back keeps the old readers, and `rc:media-plan` says so in `refused`
+(`cell_table:hello`, `MediaPaths::with_hello_arm`), so a session never binds from rows no hello it
+was offered rendered. A delegated GUI worker sends no hello of its own, so its sessions run the old
+readers.
+
+```mermaid
+flowchart LR
+  K["rc_media_canary names<br/>cell_table with the stage<br/>and the three under it"] --> H["the next hello or beat:<br/>rendered from the rows,<br/>no Media Foundation cell"]
+  H --> A["arm::announced(on)"]
+  O["a session's offer"] --> P["media_paths_for_session<br/>(own arm, crash guard)"]
+  A --> P
+  P -->|"both on"| B["cell_table::pick<br/>(the binding)"]
+  P -->|"either off"| L["the request's pick,<br/>as before"]
+  B -->|"no row"| R["refused:<br/>no_common_codec"]
+  B -->|"RTP"| T["open_rtp_rows:<br/>the binding's rows in order"]
+  T -->|"none opened"| N["a Noop: end_no_video<br/>ends it by name"]
+```
+
+**What one open reports.** Each row of the RTP binding ends in one `Attempt`: `Opened { hw }`
+(the winner and the last attempt), `Refused { error }` (the backend's open failed) or
+`Denied { list }` (`encoder_cells_deny` with the learned list refused it before any open, the one
+predicate every entry point reads). Each is logged with its cell, and the walk goes to the
+session's `rc:media-plan` (`media_plan::rtp_rows_tried`): each failed row an arrow by its cell's
+name, to the cell that opened, or to `none` with `stopped`. With no row opened the pump gets a
+Noop, and `end_no_video` ends the session before it paints (#3245), by the one name the wire
+carries from a device for it, `no_common_codec`. D33 calls this end `no_cell`: a name of its own
+needs the hub to forward it (`device_end_limit`) and the viewer to word it, a server and viewer
+change outside R10a. A reopen that finds no row after the session painted keeps #3245's rule, the
+viewer's stall watchdog, since that name tells the viewer its browser cannot decode. The binding is read again at each open from the session's codec and the answer
+in force, so a row a later caps try withdrew is not an attempt; D33's `Unproven` comes with R10b,
+whose opener carries the offer's binding.
+
+**D3's cost, with it on.** No Media Foundation row is in the hello, the pick or an open. The
+probe keeps opening Media Foundation in both arms until R10's delete PR, so an OFF session keeps
+it exactly as before.
+
+| Host | Loses | Runs instead |
+|---|---|---|
+| Windows, on the RTP track | hardware H.264 (Media Foundation's) | OpenH264 on RTP, proven at L4 37 ms. The DataChannel's `data-channel-h264` is FFmpeg's, and unchanged |
+| HEVC only through Media Foundation (`ROOMLERD_USE_FFMPEG=0`, or FFmpeg's HEVC denied) | `h265` in `codecs`, and HEVC on RTP | H.264 |
+| any host, on RTP (AV1 opened through Media Foundation alone) | AV1 on RTP | a browser with neither H.264 nor HEVC is refused by name (`no_common_codec`) |
+
+**How it is held.**
+
+| Cell | Holds |
+|---|---|
+| `a_session_binds_only_a_row_its_path_opens` (`encode/cell_table/tests.rs`) | R10a's RED, read in CI on #5029 with the pick wired to the old readers: 509 bindings on all 17 recorded hosts held a row their path does not open (437 Dv1 DataChannel binds, 64 RTP binds of Media Foundation's H.264, 8 with no row). Green on `pick` |
+| `the_on_hello_is_recorded_and_rendered_byte_for_byte` | the fixtures' second column, `hello_cell_table`: the daemon's rendering from the answer and the table's from the findings, byte for byte, beside R9's gate over the OFF hello, whose column does not change |
+| `the_on_hello_is_the_off_hello_less_media_foundation` | the ON hello is the OFF one less exactly Media Foundation's part (its `video_cells`, its `mf-*-hw` labels, a codec only it gave), and the same bytes on a host without it |
+| `the_rtp_walk_reads_the_denylist_before_any_open_and_takes_the_first_that_opens`, `a_row_the_rtp_track_does_not_open_is_refused_by_name` (`encode/cell_table/open.rs`) | the RTP open's walk: a denied row is never opened, a refused one is an attempt, the first that opens wins; a family the track does not open is refused by name |
+| `an_rtp_open_of_the_binding_names_each_row_it_tried` (`media_plan.rs`) | the RTP open's rows on the plan's ladder: each failed row an arrow by its cell, a later row a rebuild, none opened `stopped` |
+| `an_on_offer_binds_the_rows_of_its_path` (`signaling.rs`) | the offer's binding: Dv1 closed, no Media Foundation row, `software` on both paths, a dropped transport, a GUI worker's session |
+| `cell_table_waits_for_a_hello_rendered_from_the_rows`, `cell_table_is_built_and_off_until_a_canary_asks_with_the_stage_below` (`media_paths.rs`) | the switch: built, off, standing on `encode_stage`, and held to the hello's arm |
+
+| | |
+|---|---|
+| Entry | `cell_table` |
+| Stands on | `encode_stage`, and through it `capture_wait`, `capture_stage` and `dc_sink`; refused `cell_table:requires:<path>` without them, and `cell_table:hello` while the hello's arm is off |
+| Turn it on | `rc_media_canary=capture_wait,capture_stage,dc_sink,encode_stage,cell_table`; `rc_media_legacy=cell_table`, or `encode_stage`, keeps the old readers |
+
+---
+
+## 16. What it measured
 
 FR-135 §14 holds each phase's before and after, read on one host, build, load and method, with
 the change in absolute and relative terms. At the close four pairs are measured:
@@ -1008,7 +1097,7 @@ Every pair, its host, window and evidence, and the rows still owed:
 
 ---
 
-## 16. What is next
+## 17. What is next
 
 FR-135 closed on 2026-12-13 on what it built. [FR-167](fr/FR-167-rc-media-pipeline-finished.md)
 (#4958) carries the rest, on FR-135's design (§6, §7). Its §5.1 records the changes to §7's rules
@@ -1030,7 +1119,7 @@ What it carries:
   uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
   refuses 120). Their numbers go into FR-135 §14's rows.
 - **The phases FR-135 did not build**: R5 (two D3D11 devices; its two PRs, the proof and the hand-off, are §13), R7 (`DcSink`, built off by default: §9), R14 (if S5's RED
-  reads), R8 (one encode loop, with FR-70's M3b; its first part, the FFmpeg loop, is §14), R10 (readers flip to the cell table), R11 and R11b (the RTP sink,
+  reads), R8 (one encode loop, with FR-70's M3b; its first part, the FFmpeg loop, is §14), R10 (readers flip to the cell table; its first part, the hello, the pick and the RTP track, is §15), R11 and R11b (the RTP sink,
   or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144; its first two PRs are
   §12), R13's second PR,
   R15 (the deletions), R16 (the docs).
@@ -1041,16 +1130,16 @@ What it carries:
 
 ---
 
-## 17. Code map
+## 18. Code map
 
 Names, not line numbers: search the file for the name. CI checks that each one is still in its
 file (`scripts/code-map-audit.sh`).
 
 | File | Owns |
 |---|---|
-| `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with` and `resolve_guarded`, `MediaPaths`, `Refusal`, `new_wire` |
+| `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with` and `resolve_guarded`, `MediaPaths`, `Refusal`, `new_wire`; R10's hold to the hello's arm, `with_hello_arm` |
 | `agents/roomlerd/src/canary_guard.rs` | FR-167 D23, the crash guard of `rc_media_canary`: the write-ahead record (flushed before the session runs), `CanaryMark` and its `RELEASE_GRACE`, the hold at start, `note_push`, `ask_clean_stop` and `finish_clean_stop` |
-| `agents/roomlerd/src/remote_config.rs` | the keys' live read at a session's open: `RemoteConfigServices`, `media_paths_with`, `media_paths_for_session` (behind the crash guard), `canary_held`, `adopt_local` |
+| `agents/roomlerd/src/remote_config.rs` | the keys' live read at a session's open: `RemoteConfigServices`, `media_paths_with`, `media_paths_for_session` (behind the crash guard), `canary_held`, `adopt_local`; the hello's arm of `cell_table`, `cell_table_hello` |
 | `crates/agent-core/src/config_surface.rs` | the local keys and their shape check: `validate_media_path_list` |
 | `crates/remote_control/src/models.rs` | the pushed key and its shape: `DesiredConfig`, `check_media_path_list`; the summary, `SessionVideo` |
 | `crates/modules/fleet/src/remote_config.rs` | the push's door, and the switches a push may not name: `DeviceSwitch`; FR-167 D23, the canary add in `decide` and `media_canary_supported` |
@@ -1062,12 +1151,16 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/workers/rc-decode-recovery.ts` | R1's budget: `DECODE_RECOVER_MAX_ATTEMPTS`, `createDecodeRecovery` |
 | `ui/src/workers/rc-frame-order.ts` | FR-148's frame order, which holds R1's gap rule: `createFrameOrder` |
 | `ui/src/composables/rcDecodeRestart.ts` | the restart in place: `classifyStall`, `DECODE_RESTART_WAITS_MS`, `createDecodeRestartLadder` |
-| `agents/roomlerd/src/media_plan.rs` | `rc:media-plan`: `Plan`, `Step`, `Stopped`, `start`, `gpu_cross`, `new` |
+| `agents/roomlerd/src/media_plan.rs` | `rc:media-plan`: `Plan`, `Step`, `Stopped`, `start`, `gpu_cross`, `new`; R10's RTP open, `rtp_rows_tried` |
 | `ui/src/composables/mediaPlan.ts` | the viewer's reading of the plan: `RcMediaPlan`, `parseMediaPlan`, `noPictureWords`, `mediaLadderLabel`, `viewerHzWireMessage` |
 | `ui/src/workers/rc-dc-worker.ts` | the one data-channel worker: `attachVideoChannel`, `onDecoderFailure`, `restartDecode`, `orderFrame` |
 | `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
 | `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
-| `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow` |
+| `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow`; R10's ON hello: `rows_on`, `proofs_of_answer`, `knobs_of_answer`, `hello_on`, `write_into` |
+| `agents/roomlerd/src/encode/cell_table/pick.rs` | R10's pick: `pick`, `Binding`, `SessionPath`, `NoCell`, `session_chroma`, `proven_here` |
+| `agents/roomlerd/src/encode/cell_table/open.rs` | R10's RTP open: `open_rtp_rows`, `Attempt` |
+| `agents/roomlerd/src/encode/cell_table/arm.rs` | the hello's arm the sessions follow: `announced`, `hello` |
+| `agents/roomlerd/src/signaling.rs` | R10's offer and hello: `binding_at_the_offer`, `picks_for_the_offer`, `Announcer`, `Announced` |
 | `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold: `shares`, read by D31's one predicate: `shares_with`, `panel_cells`; R12's cadence grid: `PaceGrid` |
 | `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |

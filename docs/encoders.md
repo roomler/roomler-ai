@@ -168,7 +168,9 @@ the order the probe opens them. A host's probe adds an overlay of proof, and `de
 (`cell_table.rs:982`) writes from the two the six fields a probe answers: `hw_encoders`,
 `codecs`, `transports`, `vp9_chroma`, `hevc_chroma` and `video_cells`.
 
-**It drives nothing.** `compute_caps_with` (`agents/roomlerd/src/encode/caps.rs:4064`)
+**With `cell_table` off, its default, it drives nothing** (with it on, R10's first part:
+[below](#with-cell_table-on-the-hello-the-pick-and-the-rtp-track-read-the-rows-fr-167-r10a)).
+`compute_caps_with` (`agents/roomlerd/src/encode/caps.rs:4064`)
 makes every open it made before and records what it found in `ProbeFindings`
 (`cell_table.rs:624`). `assemble` (`caps.rs:4655`) writes the real hello from that, with
 the pushes the probe used to make inline, in the same order and on the same conditions.
@@ -283,6 +285,43 @@ tests that read the code against a column.
 | Dv14 | not here: `encoder_preference` filters at a session's open | R10 |
 | Dv17 | not here: a supervised Mac's worker probe never reaches the root | no source yet |
 | Dv18 | in part: a learned deny's fault rides `unavailable["encoder-cells"]` since #3271; a per-row last open has no source | R10 |
+
+With `cell_table` on, Dv1 is closed (a DataChannel binds its transport's codec), Dv14 is
+applied on both paths, and Dv4's `mf-*-hw` labels and Dv7's cell leave the hello with Media
+Foundation. The OFF arm still reads every row above, and the gate holds it so.
+
+### With `cell_table` on: the hello, the pick and the RTP track read the rows (FR-167 R10a)
+
+[FR-167's D33](fr/FR-167-rc-media-pipeline-finished.md#d33-r10s-readers-in-the-order-they-flip-and-what-one-open-reports)
+moves the table's readers onto its rows in order, behind the media path `cell_table` (off by
+default; it stands on `encode_stage`). Its first PR flips four, and retires Media Foundation
+from each under D3:
+
+| Reader | With it on | Code |
+|---|---|---|
+| The hello | the six probed fields rendered by `derive` from every row but Media Foundation's and the answer in force: the daemon holds the answer, never the findings, so its proof is `video_cells` | `cell_table::hello_on`, `proofs_of_answer`, `knobs_of_answer`; written in `Announcer::caps` |
+| The pick | at the offer, once the transport is known: a DataChannel binds its transport's codec; the RTP track H.264 first, then AV1 and HEVC, each only with a proven row its open walks; `encoder_preference` filters both | `cell_table::pick`, `binding_at_the_offer` |
+| The RTP bind | the binding's codec; no row is the refusal `no_common_codec` on both paths | `binding_at_the_offer`, `rtp_track_unanswerable` |
+| The RTP open | the binding's rows in order: OpenH264 for H.264, FFmpeg's HEVC rows by name for HEVC; each `Opened`, `Refused` or `Denied` (the denylist with the learned list, read at the open); none opened is a Noop that `end_no_video` ends by name | `cell_table::open_rtp_rows`, `FfmpegEncoder::new_rtp_named` |
+
+> ⚠️ **D3's cost is the RTP track's hardware.** With it on, no Media Foundation row is in the
+> hello, the pick or an open: a Windows host's RTP H.264 is OpenH264's, a host whose HEVC was
+> Media Foundation's alone loses `h265`, and AV1 on RTP is gone, so a browser with neither H.264
+> nor HEVC is refused by name. The DataChannel's cells are FFmpeg's and libvpx's, and unchanged.
+> The probe keeps opening Media Foundation in both arms until R10's delete PR, so an OFF session
+> keeps it exactly as before.
+
+The ON hello is recorded beside the OFF one: `tests/fixtures/cell-table.hellos.json` carries a
+second column per host, `hello_cell_table`, recorded only by intent (`CELL_TABLE_UPDATE=1`, D3 as
+the reason). `the_on_hello_is_recorded_and_rendered_byte_for_byte` holds the daemon's rendering
+and the table's to it, and `the_on_hello_is_the_off_hello_less_media_foundation` holds it to the
+OFF hello less exactly Media Foundation's part: its `video_cells`, its `mf-*-hw` labels and a codec
+only it gave. On a host with no Media Foundation cell the two are the same bytes, and
+`data-channel-vp9-444` stays on the wire in both.
+
+A session runs the rows only when its own arm and the arm of the last hello the process sent are
+both on (`cell_table::arm`), so it never binds from rows no hello it was offered rendered. The
+whole path, with its RED and its cells: [rc-media-pipeline.md §15](rc-media-pipeline.md#15-r10-first-part-the-hello-the-pick-and-the-rtp-track-read-the-cell-table-fr-167).
 
 ## The cell resolution — from the matrix to a session
 
@@ -1583,6 +1622,12 @@ Key properties:
   session the same drop runs in the daemon.
 
 ### What a session's RTP track is bound to (#3245)
+
+> With `cell_table` on (FR-167 R10a) the track is bound to the cell table's pick, made at
+> the offer from the rows its open walks, and opened by `cell_table::open_rtp_rows`: no
+> Media Foundation row, so no AV1 on this track
+> ([above](#with-cell_table-on-the-hello-the-pick-and-the-rtp-track-read-the-rows-fr-167-r10a)).
+> What follows is the OFF arm, the default.
 
 The RTP track is created with its codec before any encoder opens, and it cannot
 take another codec's bitstream afterwards. Its opener, `open_for_codec`, knows

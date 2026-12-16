@@ -761,6 +761,7 @@ R10's delete PR comes after the flip and D21's gate: the old readers, `pick_best
 
 - The attempts are R2's trail (`media_plan::OpenTrail`), named by `CellId`, so `rc:media-plan`'s ladder shows them. The session's summary names the cell that opened (N16).
 - With no row opened, the session ends by name (`no_cell`) on both paths, never on a `NoopEncoder` (#3256's class).
+  - **R10a's reading (2026-12-16, the RTP open):** the attempts go to the plan through `media_plan::rtp_rows_tried`, since the RTP pump records no `OpenTrail`. No row opened is a Noop that `end_no_video` ends before it paints (#3245), under the one name the wire carries from a device for it, `no_common_codec`: `no_cell` needs the hub to forward it (`device_end_limit`) and the viewer to word it, a server and viewer change that comes with its own PR. A reopen with no row after the session painted keeps #3245's rule (the viewer's stall watchdog), because that name tells the viewer its browser cannot decode.
 - What `pick` filtered out (browser, chroma, preference, path) is not an attempt: the binding names it once.
 - The fleet week's bar (FR-135 §7.5) reads these: no `Opened` of a row the hello did not advertise, and none after a `Denied` or an `Unproven` of the same row.
 

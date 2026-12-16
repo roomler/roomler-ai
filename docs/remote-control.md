@@ -2548,12 +2548,12 @@ flowchart LR
 | `media_plan` | R2 | yes | new |
 | `capture_wait` | R4a | yes | old. On with `rc_media_canary=capture_wait` ([§5.1g](#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)) |
 | `capture_stage` | R4b | yes, the FFmpeg DC pump only | old. On with `rc_media_canary=capture_wait,capture_stage` ([§5.1g](#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)) |
-| `dc_sink`, `high_refresh`, `zero_copy_shared`, `encode_stage`; `sctp_rto`, `cell_table`, `rtp_sink`, `recording_door` | R5 to R14 | the first four (R7, R12, R5, R8) yes, each behind a device's canary that names what it stands on ([rc-media-pipeline.md §2](rc-media-pipeline.md)); the other four not yet | old |
+| `dc_sink`, `high_refresh`, `zero_copy_shared`, `encode_stage`, `cell_table`; `sctp_rto`, `rtp_sink`, `recording_door` | R5 to R14 | the first five (R7, R12, R5, R8, R10) yes, each behind a device's canary that names what it stands on ([rc-media-pipeline.md §2](rc-media-pipeline.md)); `cell_table` also waits for a hello rendered from the rows ([rc-media-pipeline.md §15](rc-media-pipeline.md#15-r10-first-part-the-hello-the-pick-and-the-rtp-track-read-the-cell-table-fr-167)); the other three not yet | old |
 | `cross_adapter` | R17 | the proof, and the SYSTEM arm's route across adapters on a host in its class ([below](#the-system-arms-route-across-adapters-fr-135-r17)) | old. In `rc_media_canary` it runs the proof ([below](#the-cross-adapter-proof-fr-135-r17)), and the route where the proof passed and `zero_copy` is on. A pushed `rc_media_legacy` naming it sends the device's next session back |
 | `copy_readback` | R17 | the proof, and the SYSTEM arm's readback through the COPY queue ([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)) | old. In `rc_media_canary` it runs the proof, and the readback where the proof passed |
 
 Some paths stand on others (`capture_wait` under `capture_stage`, both and `dc_sink`
-under `encode_stage` and `high_refresh`, `encode_stage` under `rtp_sink`), so an old
+under `encode_stage` and `high_refresh`, `encode_stage` under `cell_table` and `rtp_sink`), so an old
 path forces what stands on it onto the old path, and a canary entry whose requirement
 is old is refused. The two R17 names stand on nothing and carry nothing.
 `media_paths::tests::every_combination_keeps_the_rules` walks about 262,000
@@ -5320,7 +5320,7 @@ sequenceDiagram
 
 | | |
 |---|---|
-| Decided by | the **agent**, the one party holding both halves: the codec its RTP track sends and the offer (`rtp_track_unanswerable`, `agents/roomlerd/src/peer.rs:15346`). A DataChannel transport is never refused: its track is a placeholder and takes VP8 instead (#2231, `rtp_track_codec`, `:15324`). An offer with no `m=video` is answered without the track |
+| Decided by | the **agent**, the one party holding both halves: the codec its RTP track sends and the offer (`rtp_track_unanswerable`, `agents/roomlerd/src/peer.rs:15346`). A DataChannel transport is never refused: its track is a placeholder and takes VP8 instead (#2231, `rtp_track_codec`, `:15324`). An offer with no `m=video` is answered without the track. With `cell_table` on (FR-167 R10a) the codec is the cell table's binding, made at the offer, and a session of either path with no row its path opens is refused by the same name ([rc-media-pipeline.md §15](rc-media-pipeline.md#15-r10-first-part-the-hello-the-pick-and-the-rtp-track-read-the-cell-table-fr-167)) |
 | Refused at | `rc:sdp.offer`, before the peer is built (`agents/roomlerd/src/signaling.rs:6000`). The warning names what the browser offered (`offered_video_codecs`, `peer.rs:15355`) |
 | Wire | the existing `error` plus `limit: "no_common_codec"` (`LIMIT_NO_COMMON_CODEC`, `crates/remote_control/src/signaling.rs:135`). No new `EndReason`: an older server drops a frame that carries one it does not know (the FR-27 P10 lesson) |
 | Hub | names it only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:743`), on both ends' `rc:terminate` and in the `session_ended` audit row |
