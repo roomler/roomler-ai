@@ -1181,6 +1181,10 @@ function selfTest() {
     // `encode_stage = true`, so the pair reads VP9's arms as it reads FFmpeg's.
     const vp9Hb = src('agents/roomlerd/src/peer/vp9_stage.rs');
     ok(vp9Hb.includes('encode_stage = true,') && vp9Hb.includes(`"${HB_VP9} (encode stage, 2s window)"`) && vp9Hb.includes('frames_captured = self.frames_captured,') && peer.includes(`"${HB_VP9} (≈1s window)"`), "R8 part 2's arm: the VP9-444 stage's heartbeat is the old line's, with `encode_stage` and the counters as totals");
+    // #5009 review m2: the fields whose meaning moved are the old line's again (session totals; every gate skip with
+    // the sheds), and the stalls carry FFmpeg's stage line's names, which fr65-stall-census folds.
+    for (const k of ['frames_skipped_backpressure = self.gate_skips + self.shed_total,', 'scene_change_keyframes = self.seen.scene_keyframes,', 'dims_swaps = self.dims_swaps,', 'pump_stalls = w.stalled_passes,', 'stage_events_lost = st.events_lost,'])
+      ok(vp9Hb.includes(k), `R8 part 2's arm: the VP9-444 stage's heartbeat carries \`${k}\``);
     for (const k of ['legacy = ?names(&self.legacy)', 'canary = ?names(&self.canary)', 'refused = ?self.refused_wire()', 'implied = ?names(&self.implied)'])
       ok(paths.includes(k), `the paths line still carries \`${k}\``);
     for (const p of Object.values(PHASES)) {

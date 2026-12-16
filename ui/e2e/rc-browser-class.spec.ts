@@ -55,15 +55,25 @@
  *   RC_CLASS_STOP         a file whose appearance ends the session early, with the
  *                         page's own Disconnect (the rig's stop; read every second
  *                         while it connects, every 10 s while it streams)
- *   RC_CLASS_CODEC       a Codec-picker value stored for this device before the page
+ *   RC_CLASS_CODEC        a Codec-picker value stored for this device before the page
  *                         runs (`roomler-rc-codec.v1:<device>`), such as `vp9-444` or
  *                         `vp9-420`, to read one pump (#5004's RED). Unset leaves the
  *                         one rank to pick, as gate 1 reads it.
  *   RC_CLASS_RESIZE       seconds between two viewport sizes, 1600×900 and 1100×620,
  *                         while the session streams: each moves the viewer's Fit target,
  *                         so the device re-sizes its encoder (#5004's dims change).
- *                         Unset or 0: no resize, a fps sample every 10 s
- *   RC_CLASS_LIVE        how many of the rig's sessions were still live on the
+ *                         A resize stores Fit for the device and display-match off
+ *                         first (the viewer's default is `original`, which no
+ *                         viewport moves). Unset or 0: no resize, a fps sample
+ *                         every 10 s
+ *   RC_CLASS_FIT          1: Fit and display-match off, as under a resize, without
+ *                         one
+ *   RC_CLASS_FORCE_CHROMA `yuv420` or `yuv444`: this viewer's VP9 4:4:4
+ *                         `rc:session.request` asks that chroma (`chroma_pref`)
+ *                         whatever the hello lists, to reach a cell the page's own
+ *                         rank never asks (#5004's RED). The summary lists each
+ *                         rewrite (`forced_chroma`) and the page's text
+ *   RC_CLASS_LIVE         how many of the rig's sessions were still live on the
  *                         device when this one started (`scripts/rc-rig.cjs`'s
  *                         `--overlap-s`). Above 0 writes `overlapped: true`: the
  *                         Connect met a warm device holding a session already, so
@@ -99,6 +109,21 @@ const SIZES = [
   { width: 1600, height: 900 },
   { width: 1100, height: 620 },
 ]
+/** The viewer's resolution default is `original`, so a viewport move alone
+ *  never moves the device's encoder (R8's RED, #5004). Under a resize, or
+ *  `RC_CLASS_FIT=1`, Fit is stored for the device and display-match off, so
+ *  the device's display mode stays as found and only its encoder follows the
+ *  viewport (`useRemoteControl.ts`'s `RESOLUTION_STORAGE_PREFIX`,
+ *  `RemoteControl.vue`'s `DISPLAY_MATCH_STORAGE_PREFIX`). */
+const FIT = RESIZE_S > 0 || process.env.RC_CLASS_FIT === '1'
+const RESOLUTION_STORAGE_PREFIX = 'roomler-rc-resolution.v2:'
+const DISPLAY_MATCH_STORAGE_PREFIX = 'roomler-rc-display-match.v2:'
+/** A chroma this viewer asks for in its VP9 4:4:4 `rc:session.request`
+ *  (`chroma_pref`), whatever the hello lists: the page's own rank never asks
+ *  a cell the device does not advertise, so a denied cell is reached only by
+ *  rewriting the outgoing request (R8's RED (b), #5004). Opt-in, this test
+ *  viewer's only; each rewrite is in the summary (`forced_chroma`). */
+const FORCE_CHROMA = process.env.RC_CLASS_FORCE_CHROMA || ''
 
 /** The two per-browser switches gate 1 needs unset (`useRemoteControl.ts`:
  *  `RANK_LEGACY_STORAGE_KEY`, `RENDER_PATH_STORAGE_KEY`). Spelled out, not
@@ -293,6 +318,8 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
   if (CODEC_PICK && !CODEC_CHOICES.includes(CODEC_PICK))
     throw new Error(`RC_CLASS_CODEC is one of the picker's values (${CODEC_CHOICES.join(', ')}), not ${CODEC_PICK}`)
   if (!Number.isFinite(RESIZE_S) || RESIZE_S < 0) throw new Error(`RC_CLASS_RESIZE is a number of seconds, not ${RESIZE_S}`)
+  if (FORCE_CHROMA && !['yuv420', 'yuv444'].includes(FORCE_CHROMA))
+    throw new Error(`RC_CLASS_FORCE_CHROMA is yuv420 or yuv444 (a chroma_pref), not ${FORCE_CHROMA}`)
 
   test('a session with roomler-rc-rank-legacy unset paints, and its record says so', async ({ browser }, testInfo) => {
     const project = testInfo.project.name
@@ -310,18 +337,53 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
     // Analytics never counts a test session (FR-102).
     await context.route('https://purestat.ai/**', (r) => r.abort())
     await context.addInitScript(
-      ([keys, fpsKey, fps, codecKey, codec]) => {
+      ([keys, fpsKey, fps, codecKey, codec, resKey, matchKey, fit]) => {
         try {
           for (const k of keys) window.localStorage.removeItem(k)
           window.localStorage.setItem('roomler-signed-in', '1')
           if (fps) window.localStorage.setItem(fpsKey, fps)
           if (codec) window.localStorage.setItem(codecKey, codec)
+          if (fit === '1') {
+            window.localStorage.setItem(resKey, JSON.stringify({ mode: 'fit' }))
+            window.localStorage.setItem(matchKey, '0')
+          }
         } catch {
           /* storage blocked: the cookie still authenticates, and the record says the rank */
         }
       },
-      [UNSET_KEYS, FPS_STORAGE_KEY, FPS_PICK, CODEC_STORAGE_PREFIX + AGENT_ID, CODEC_PICK] as [string[], string, string, string, string],
+      [
+        UNSET_KEYS,
+        FPS_STORAGE_KEY,
+        FPS_PICK,
+        CODEC_STORAGE_PREFIX + AGENT_ID,
+        CODEC_PICK,
+        RESOLUTION_STORAGE_PREFIX + AGENT_ID,
+        DISPLAY_MATCH_STORAGE_PREFIX + AGENT_ID,
+        FIT ? '1' : '0',
+      ] as [string[], string, string, string, string, string, string, string],
     )
+    if (FORCE_CHROMA) {
+      await context.addInitScript((chroma) => {
+        const w = window as unknown as { __rcClassForced?: Array<{ at: string; from: unknown; to: string }> }
+        w.__rcClassForced = []
+        const send = WebSocket.prototype.send
+        WebSocket.prototype.send = function (data: string | ArrayBufferLike | Blob | ArrayBufferView) {
+          if (typeof data === 'string' && data.includes('rc:session.request')) {
+            try {
+              const m = JSON.parse(data) as { t?: string; preferred_transport?: string; chroma_pref?: unknown }
+              if (m.t === 'rc:session.request' && m.preferred_transport === 'data-channel-vp9-444') {
+                w.__rcClassForced!.push({ at: new Date().toISOString(), from: m.chroma_pref ?? null, to: chroma })
+                m.chroma_pref = chroma
+                return send.call(this, JSON.stringify(m))
+              }
+            } catch {
+              /* not JSON: sent as it is */
+            }
+          }
+          return send.call(this, data)
+        }
+      }, FORCE_CHROMA)
+    }
     // The page's own `rc.connect` POST, read inside the page: WebDriver BiDi
     // (the release Firefox) reports a request without its body, so a
     // `request` listener alone sees no record there. The uploader calls the
@@ -491,6 +553,14 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
       if (records.some((r) => r.fields.painted_by) || Date.now() > recDeadline) break
       await page.waitForTimeout(500)
     }
+    // Under a forced chroma, what the page says to its user, as text (never a
+    // screenshot of the device's screen), and each request it rewrote.
+    const pageText = FORCE_CHROMA
+      ? ((await page.locator('body').innerText().catch(() => '')) || '').replace(/\s+/g, ' ').slice(0, 1500)
+      : ''
+    const forced = FORCE_CHROMA
+      ? await page.evaluate(() => (window as unknown as { __rcClassForced?: unknown[] }).__rcClassForced ?? null).catch(() => null)
+      : null
     const ended = new Date()
     const cpu1 = cpuTimes()
     await page.close()
@@ -528,6 +598,9 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
       records: records.length,
       codec_pill: pill,
       codec_pick: CODEC_PICK || null,
+      fit: FIT,
+      forced_chroma: forced,
+      page_text: pageText || null,
       resizes,
       media_stopped: mediaStopped,
       fps_pick: fpsStored,

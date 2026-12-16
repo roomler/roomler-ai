@@ -39,7 +39,7 @@ use crate::peer::TargetResolution;
 // ─── The harness: a stage on its thread, fed and drained by the test ───────
 
 /// A BGRA frame of `w`×`h`, its pixels moved by `t` so each frame differs.
-pub(super) fn frame(w: u32, h: u32, t: u64) -> Frame {
+pub(crate) fn frame(w: u32, h: u32, t: u64) -> Frame {
     let mut data = vec![0u8; (w * h * 4) as usize];
     for (i, px) in data.chunks_exact_mut(4).enumerate() {
         let v = (i as u64).wrapping_mul(31).wrapping_add(t) as u8;
@@ -62,7 +62,7 @@ pub(super) fn frame(w: u32, h: u32, t: u64) -> Frame {
 }
 
 /// A capture of `native` dims, a frame every `every`.
-pub(super) struct TestSource {
+pub(crate) struct TestSource {
     pub native: (u32, u32),
     pub every: Duration,
     next: Instant,
@@ -70,7 +70,7 @@ pub(super) struct TestSource {
 }
 
 impl TestSource {
-    pub(super) fn new(native: (u32, u32), every: Duration) -> Self {
+    pub(crate) fn new(native: (u32, u32), every: Duration) -> Self {
         TestSource {
             native,
             every,
@@ -108,7 +108,7 @@ impl FrameSource for TestSource {
 
 /// What the test sink saw, shared with the test.
 #[derive(Default)]
-pub(super) struct SinkSeen {
+pub(crate) struct SinkSeen {
     /// While set, every submit is refused `Full` (a watermark or the channel's).
     pub full: AtomicBool,
     pub taken: AtomicU64,
@@ -118,7 +118,7 @@ pub(super) struct SinkSeen {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct TestSink(pub Arc<SinkSeen>);
+pub(crate) struct TestSink(pub Arc<SinkSeen>);
 
 impl PacketSink for TestSink {
     fn state(&self) -> SinkState {
@@ -153,7 +153,7 @@ impl PacketSink for TestSink {
 
 /// A plan the stage acts on at `target`, as a controller would publish it
 /// before the first open: unbounded (VP9's), 30 fps, direct.
-pub(super) fn plan(target: (u32, u32), epoch: u64) -> Plan {
+pub(crate) fn plan(target: (u32, u32), epoch: u64) -> Plan {
     Plan {
         bitrate_bps: 2_000_000,
         dims: target,
@@ -178,7 +178,7 @@ pub(super) fn plan(target: (u32, u32), epoch: u64) -> Plan {
 }
 
 /// A stage on its thread, the test as its controller.
-pub(super) struct Harness {
+pub(crate) struct Harness {
     pub cell: Arc<PlanCell>,
     pub events: tokio::sync::mpsc::Receiver<StageEvent>,
     pub stop: Arc<AtomicBool>,
@@ -188,7 +188,7 @@ pub(super) struct Harness {
 }
 
 impl Harness {
-    pub(super) fn start<O: StageOpener>(opener: O, source: TestSource, first: Plan) -> Self {
+    pub(crate) fn start<O: StageOpener, F: FrameSource>(opener: O, source: F, first: Plan) -> Self {
         let cell = Arc::new(PlanCell::new(first));
         let (tx, events) = tokio::sync::mpsc::channel(super::stage::EVENT_DEPTH);
         let stop = Arc::new(AtomicBool::new(false));
@@ -221,7 +221,7 @@ impl Harness {
     }
 
     /// The next event within `within`, `None` past it.
-    pub(super) fn next(&mut self, within: Duration) -> Option<StageEvent> {
+    pub(crate) fn next(&mut self, within: Duration) -> Option<StageEvent> {
         let until = Instant::now() + within;
         loop {
             match self.events.try_recv() {
@@ -238,7 +238,7 @@ impl Harness {
     }
 
     /// Publish `f(plan)` with the epoch one on.
-    pub(super) fn publish(&mut self, f: impl FnOnce(&mut Plan)) {
+    pub(crate) fn publish(&mut self, f: impl FnOnce(&mut Plan)) {
         let mut p = self.plan;
         f(&mut p);
         p.epoch = self.plan.epoch + 1;
@@ -249,7 +249,7 @@ impl Harness {
     /// The controller's half of the open protocol (#5003 A8): answer an ask
     /// at `bps`, and follow `Built` and `Adopted` with the encoder count (A7).
     /// Hands back every other event.
-    pub(super) fn drive(&mut self, ev: StageEvent, bps: u32) -> Option<StageEvent> {
+    pub(crate) fn drive(&mut self, ev: StageEvent, bps: u32) -> Option<StageEvent> {
         match ev {
             StageEvent::OpenAsked(a) => {
                 self.publish(|p| {
@@ -289,7 +289,7 @@ impl Harness {
         }
     }
 
-    pub(super) fn finish(mut self) {
+    pub(crate) fn finish(mut self) {
         self.stop.store(true, Ordering::Release);
         while self.next(Duration::from_secs(5)).is_some() {}
         if let Some(j) = self.join.take() {

@@ -18,7 +18,7 @@
 //! | `VP9-444 encode error — pump exits`, silent | rc.443's ladder on the stage; past it `ExitWhy::EncoderFault` → `rc:media-plan` `encoder_fault` |
 //! | the DC mutex per frame (D26) | R7's sink: no lock on the frame path |
 //! | `dc.buffered_amount() > dc_buffered_high` → shed | the sink's watermark ([`DcSink::set_watermark`]), set here by transport, none while FR-148's budget acts |
-//! | the lock overlay substituted after the resample | [`LockOverlay`], a `FrameSource` around R4b's reader |
+//! | the lock overlay substituted after the resample, on every frame it encoded, keepalives included | [`LockOverlay`], a `FrameSource` around R4b's reader, which decides the stage's keepalive too (`FrameSource::keepalive`) |
 //! | `pace_software` every 30 access units, at the heartbeat | [`Vp9Hooks::on_encoded`], every 30 encoded frames |
 //! | the heartbeat every 30 access units (≈1 s) | the stage's window (2 s), [`Vp9Hooks::heartbeat`] |
 //! | the scene change and the boost as INFO lines in the loop | counts in `VpxTelemetry`, on the heartbeat (D28) |
@@ -41,8 +41,8 @@ use crate::capture::ScreenCapture;
 use crate::encode::controller::{OpenerGrace, RateLaw, SessionController, Stepped};
 use crate::encode::plan::{Plan, PlanCell, PlanKnobs};
 use crate::encode::stage::{
-    DcSinkPort, DropWhy, EVENT_DEPTH, EncodeStage, Encoded, FrameSource, Parts, StageWindow, Taken,
-    WINDOW_EVERY,
+    DcSinkPort, DropWhy, EVENT_DEPTH, EncodeStage, Encoded, FrameSource, GateSkip, Parts,
+    StageWindow, Taken, WINDOW_EVERY,
 };
 use crate::encode::stage_vp9::{VpxOpener, VpxSession, VpxTelemetry};
 use crate::media_sink::DcSink;
@@ -204,9 +204,22 @@ pub(super) fn capture_stage(
 /// viewer sees, where the old pump's `note_frame` read the capture beneath it.
 /// A change behind the lock is not one a watcher is watching
 /// (`session_idle`'s rule), so it no longer keeps a locked session from idling.
+///
+/// ⚠️ #5009 review M1 — the overlay covers what the stage ENCODES, keepalives
+/// included, as the old pump's did: it re-fed its last real frame at the
+/// keepalive and substituted after it. A lock with no new frame (a still
+/// screen, or a user-context capture that cannot see Winlogon and answers
+/// empty) shows the overlay at the next keepalive, and an unlock onto a still
+/// screen shows the desktop again at the next keepalive ([`Self::keepalive`]).
+/// Before it, the overlay followed the last real take: the pre-lock desktop
+/// stayed up, re-encoded every keepalive, and "Host is locked" never showed.
 struct LockOverlay<F> {
     inner: F,
     holds: Arc<AtomicBool>,
+    /// The capture the overlay stands in for, while the overlay is what this
+    /// source last handed: an unlock onto a still screen re-feeds it. `None`
+    /// once a capture is handed as it is. Moved here, never copied.
+    beneath: Option<Arc<crate::capture::Frame>>,
 }
 
 impl<F: FrameSource> FrameSource for LockOverlay<F> {
@@ -220,13 +233,41 @@ impl<F: FrameSource> FrameSource for LockOverlay<F> {
                         frame.monotonic_us,
                         frame.monitor,
                     );
+                    self.beneath = Some(Arc::new(frame));
                     let overlay = Arc::try_unwrap(overlay).unwrap_or_else(|a| (*a).clone());
                     Taken::Frame(overlay, at, motion)
                 } else {
+                    self.beneath = None;
                     Taken::Frame(frame, at, motion)
                 }
             }
             other => other,
+        }
+    }
+    /// The lock decides the keepalive too. `kept` is the overlay while
+    /// `beneath` holds the capture under it, else the capture itself.
+    fn keepalive(&mut self, kept: Arc<crate::capture::Frame>) -> Arc<crate::capture::Frame> {
+        let holds = self.holds.load(Relaxed);
+        match (holds, self.beneath.take()) {
+            // Locked, the overlay already up: the same overlay again.
+            (true, Some(beneath)) => {
+                self.beneath = Some(beneath);
+                kept
+            }
+            // A lock with no new frame: the overlay, at the kept frame's dims.
+            (true, None) => {
+                let overlay = crate::lock_overlay::produce(
+                    kept.width,
+                    kept.height,
+                    kept.monotonic_us,
+                    kept.monitor,
+                );
+                self.beneath = Some(kept);
+                overlay
+            }
+            // An unlock onto a still screen: the capture under the overlay.
+            (false, Some(beneath)) => beneath,
+            (false, None) => kept,
         }
     }
     fn set_output_cap(&mut self, cap: Option<(u32, u32)>) {
@@ -285,6 +326,12 @@ struct Vp9Hooks {
     win_qp: (u64, i32, u64),
     /// Totals, as the old pump's heartbeat carried them.
     shed_total: u64,
+    /// The gate's skips: the old line's `frames_skipped_backpressure` counted
+    /// each one with the sheds (#5009 review m2).
+    gate_skips: u64,
+    /// The dims swaps summed over the stage's windows, as FFmpeg's stage line
+    /// totals them: `fr65-stall-census` differences the field (review m2).
+    dims_swaps: u64,
     dc_unopen_drops: u64,
     /// The session's captured and empty takes, summed over the stage's
     /// windows: the old line's counters are totals, which the pair's readers
@@ -409,6 +456,11 @@ impl ShellHooks for Vp9Hooks {
         }
     }
 
+    /// The old pump counted a gate skip in `frames_skipped_backpressure`.
+    fn on_gate_skip(&mut self, _ev: &GateSkip, _st: &mut ShellState) {
+        self.gate_skips += 1;
+    }
+
     fn on_dropped(&mut self, why: DropWhy, _st: &mut ShellState) {
         if why == DropWhy::NotOpen {
             self.dc_unopen_drops += 1;
@@ -491,6 +543,7 @@ impl ShellHooks for Vp9Hooks {
         // age split takes no send wait there, so it takes none here.
         self.frames_captured += w.frames_captured;
         self.frames_empty += w.frames_empty;
+        self.dims_swaps += u64::from(w.dims_swaps);
         let frames_encoded = st.frames_encoded;
         let avg_scale_ms = (w.phases.scale_us / w.scale_ops.max(1)) as f64 / 1000.0;
         let now = Instant::now();
@@ -509,14 +562,20 @@ impl ShellHooks for Vp9Hooks {
             bytes_written,
             send_errors,
             dc_unopen_drops = self.dc_unopen_drops,
-            frames_skipped_backpressure = self.shed_total,
+            // #5009 review m2: the old line's meanings, as session totals
+            // (every gate skip with the sheds; the scene-change key frames),
+            // and the stage's own figures beside them under names of their own.
+            frames_skipped_backpressure = self.gate_skips + self.shed_total,
+            frames_shed = self.shed_total,
             watermark_sheds,
             scene_changes,
-            scene_change_keyframes = scene_keyframes,
+            scene_change_keyframes = self.seen.scene_keyframes,
+            scene_keyframes,
             motion_boosts = boosts,
             motion_boost_ends = boost_ends,
             adopted,
-            dims_swaps = w.dims_swaps,
+            dims_swaps = self.dims_swaps,
+            dims_swaps_window = w.dims_swaps,
             settle_kf_suppressed = self.settle_kf_suppressed,
             avg_scale_ms,
             avg_encode_ms,
@@ -549,10 +608,10 @@ impl ShellHooks for Vp9Hooks {
             shadow_disagree_pct = ?g.shadow_disagree_pct(),
             shadow_pauses = g.shadow_pauses(),
             shadow_reason = g.shadow_reason(),
-            stalled_passes = w.stalled_passes,
+            pump_stalls = w.stalled_passes,
             iter_ms_max = w.iter_us_max as f64 / 1000.0,
             open_ms_max = w.open_us_max as f64 / 1000.0,
-            events_lost = w.events_lost,
+            stage_events_lost = st.events_lost,
             capture_wait = self.pace_capture,
             encode_stage = true,
             "VP9-444 DC pump heartbeat (encode stage, 2s window)"
@@ -703,6 +762,8 @@ pub(super) async fn run(s: Session) {
         win_encode_ops: 0,
         win_qp: (0, 0, 0),
         shed_total: 0,
+        gate_skips: 0,
+        dims_swaps: 0,
         dc_unopen_drops: 0,
         frames_captured: 0,
         frames_empty: 0,
@@ -763,6 +824,7 @@ pub(super) async fn run(s: Session) {
         source: LockOverlay {
             inner: reader,
             holds: overlay,
+            beneath: None,
         },
         followers: fan_out,
         stop: Arc::clone(&stop),
@@ -933,6 +995,7 @@ mod tests {
         let mut src = LockOverlay {
             inner: One(Some(ones(64, 48))),
             holds: Arc::clone(&holds),
+            beneath: None,
         };
         let Taken::Frame(f, ..) = src.take(Instant::now()) else {
             panic!("a frame");
@@ -943,6 +1006,7 @@ mod tests {
         let mut src = LockOverlay {
             inner: One(Some(ones(64, 48))),
             holds,
+            beneath: None,
         };
         let Taken::Frame(f, ..) = src.take(Instant::now()) else {
             panic!("a frame");
@@ -950,6 +1014,225 @@ mod tests {
         assert_eq!((f.width, f.height), (64, 48));
         assert!(matches!(&f.data, FrameData::Cpu(v) if !v.iter().all(|b| *b == 1)));
         assert!(matches!(src.take(Instant::now()), Taken::Empty));
+    }
+
+    /// The desktop (every byte 1, [`ones`]), as against the overlay.
+    fn desktop(f: &Frame) -> bool {
+        matches!(&f.data, FrameData::Cpu(v) if v.iter().all(|b| *b == 1))
+    }
+
+    /// #5009 review M1 — the source decides the keepalive as it decides a
+    /// take: the overlay on a lock with no new frame, the same overlay while
+    /// the lock holds, and the capture under it again on an unlock.
+    #[test]
+    fn the_lock_overlay_decides_the_keepalive_too() {
+        let holds = Arc::new(AtomicBool::new(false));
+        let mut src = LockOverlay {
+            inner: One(None),
+            holds: Arc::clone(&holds),
+            beneath: None,
+        };
+        let shown = Arc::new(ones(64, 48));
+        let same = src.keepalive(Arc::clone(&shown));
+        assert!(
+            Arc::ptr_eq(&same, &shown),
+            "unlocked: the kept frame as it is"
+        );
+
+        holds.store(true, Relaxed);
+        let locked = src.keepalive(Arc::clone(&shown));
+        assert_eq!((locked.width, locked.height), (64, 48));
+        assert!(!desktop(&locked), "a lock with no new frame: the overlay");
+        let again = src.keepalive(Arc::clone(&locked));
+        assert!(
+            Arc::ptr_eq(&again, &locked),
+            "still locked: the same overlay"
+        );
+
+        holds.store(false, Relaxed);
+        let back = src.keepalive(again);
+        assert!(
+            Arc::ptr_eq(&back, &shown),
+            "an unlock: the capture under it"
+        );
+        let after = src.keepalive(Arc::clone(&back));
+        assert!(Arc::ptr_eq(&after, &shown));
+    }
+
+    /// One frame, then a still screen: every later take waits out its
+    /// deadline (5 ms at most) and hands nothing.
+    struct Still(Option<Frame>);
+
+    impl FrameSource for Still {
+        fn take(&mut self, deadline: Instant) -> Taken {
+            match self.0.take() {
+                Some(f) => Taken::Frame(f, Some(Instant::now()), Vec::new()),
+                None => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(left.min(Duration::from_millis(5)));
+                    Taken::Empty
+                }
+            }
+        }
+        fn set_output_cap(&mut self, _cap: Option<(u32, u32)>) {}
+        fn waiting(&self) -> bool {
+            false
+        }
+        fn hold(&self) {}
+        fn pace(&self, _paced: Option<u32>) {}
+        fn due(&self, _due: Option<Instant>) {}
+    }
+
+    /// What each encode was handed: the desktop (`true`) or the overlay.
+    type Coded = Arc<std::sync::Mutex<Vec<bool>>>;
+
+    /// A backend that codes nothing and records what it was handed.
+    struct Recorder {
+        dims: (u32, u32),
+        coded: Coded,
+    }
+
+    impl crate::encode::stage::StageBackend for Recorder {
+        type Replacement = ();
+        type Spec = ();
+        const HARDWARE: bool = false;
+
+        fn encode(
+            &mut self,
+            frame: &Frame,
+            force_idr: bool,
+        ) -> anyhow::Result<Vec<crate::encode::EncodedPacket>> {
+            let mut coded = self.coded.lock().unwrap();
+            let key = force_idr || coded.is_empty();
+            coded.push(desktop(frame));
+            Ok(vec![crate::encode::EncodedPacket {
+                data: vec![0xAB; 64],
+                is_keyframe: key,
+                duration_us: 33_333,
+                qp: None,
+                discardable: false,
+            }])
+        }
+        fn apply_rate(&mut self, _: u32) -> crate::encode::stage::RateApplied {
+            crate::encode::stage::RateApplied::InPlace
+        }
+        fn spec_for(&self, _: u32, _: u32, _: u32, _: u32) -> Option<()> {
+            None
+        }
+        fn build(_: ()) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn replacement_shape(_: &()) -> ((u32, u32), u32) {
+            ((0, 0), 0)
+        }
+        fn adopt(&mut self, _: ()) -> bool {
+            false
+        }
+        fn facts(&self) -> crate::encode::stage::BackendFacts {
+            crate::encode::stage::BackendFacts {
+                name: "recorder",
+                hw: false,
+                chroma444: false,
+                rate_move: crate::encode::stage::RateMoveCost::InPlace { idr: false },
+                maxrate_bps: 2_000_000,
+                fresh: self.coded.lock().unwrap().is_empty(),
+                dims: self.dims,
+                fps: 30,
+            }
+        }
+        fn stats(&mut self) -> crate::encode::stage::BackendStats {
+            crate::encode::stage::BackendStats::default()
+        }
+    }
+
+    struct RecorderOpener(Coded);
+
+    impl crate::encode::stage::StageOpener for RecorderOpener {
+        type Backend = Recorder;
+        fn open(
+            &mut self,
+            at: &crate::encode::stage::OpenAt,
+            _: &Frame,
+        ) -> Result<(Recorder, crate::media_plan::OpenTrail), crate::encode::stage::OpenFault>
+        {
+            Ok((
+                Recorder {
+                    dims: at.dims,
+                    coded: Arc::clone(&self.0),
+                },
+                crate::media_plan::OpenTrail::default(),
+            ))
+        }
+    }
+
+    /// The stage on its thread over the lock overlay and a still screen, the
+    /// lock at `locked`: once three frames are coded the lock flips, as the
+    /// shell's store would. Hands back what was coded before the flip and the
+    /// three after the first one past it (that one may have been taken before
+    /// the store). Every frame after the first is the stage's keepalive.
+    fn a_still_screen_across_a_lock_flip(locked: bool) -> (Vec<bool>, Vec<bool>) {
+        use crate::encode::stage_vp9_cells::{Harness, plan};
+        let holds = Arc::new(AtomicBool::new(locked));
+        let coded = Coded::default();
+        let mut h = Harness::start(
+            RecorderOpener(Arc::clone(&coded)),
+            LockOverlay {
+                inner: Still(Some(ones(320, 180))),
+                holds: Arc::clone(&holds),
+                beneath: None,
+            },
+            plan((320, 180), 1),
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut flipped_at = None;
+        while Instant::now() < until {
+            let n = coded.lock().unwrap().len();
+            if flipped_at.is_none() && n >= 3 {
+                holds.store(!locked, Relaxed);
+                flipped_at = Some(n);
+            }
+            if flipped_at.is_some_and(|f| n >= f + 4) {
+                break;
+            }
+            if let Some(ev) = h.next(Duration::from_millis(20)) {
+                let _ = h.drive(ev, 2_000_000);
+            }
+        }
+        h.finish();
+        let coded = coded.lock().unwrap().clone();
+        let f = flipped_at.expect("three frames coded before the flip");
+        assert!(coded.len() >= f + 4, "the keepalive stopped: {coded:?}");
+        (coded[..f].to_vec(), coded[f + 1..f + 4].to_vec())
+    }
+
+    /// #5009 review M1, the lock's edge — the host locks and the capture hands
+    /// no frame after it (a still screen; a user-context capture that cannot
+    /// see Winlogon and answers empty). The stage's keepalive is the overlay,
+    /// as the old pump's was, never the pre-lock desktop again.
+    #[test]
+    fn a_lock_with_no_new_frame_shows_the_overlay_at_the_keepalive() {
+        let (before, after) = a_still_screen_across_a_lock_flip(false);
+        assert!(
+            before.iter().all(|d| *d),
+            "unlocked: the desktop {before:?}"
+        );
+        assert!(
+            after.iter().all(|d| !*d),
+            "locked with no new frame: the overlay {after:?}"
+        );
+    }
+
+    /// #5009 review M1, the unlock's edge — the host unlocks onto a still
+    /// screen after the overlay was coded: the stage's keepalive is the desktop
+    /// the overlay stood in for, never the overlay again.
+    #[test]
+    fn an_unlock_onto_a_still_screen_shows_the_desktop_at_the_keepalive() {
+        let (before, after) = a_still_screen_across_a_lock_flip(true);
+        assert!(before.iter().all(|d| !*d), "locked: the overlay {before:?}");
+        assert!(
+            after.iter().all(|d| *d),
+            "unlocked onto a still screen: the desktop {after:?}"
+        );
     }
 
     /// #5004 — the old pump's law, not FFmpeg's: the libvpx pump never stepped

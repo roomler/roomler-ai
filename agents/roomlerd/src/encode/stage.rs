@@ -374,6 +374,14 @@ pub(crate) trait FrameSource: Send + 'static {
     fn pace(&self, paced: Option<u32>);
     /// R4b's paced take.
     fn due(&self, due: Option<Instant>);
+    /// What a keepalive re-feeds, given the frame the stage kept: the last one
+    /// this source handed, or the last keepalive. R4b's reader hands it back
+    /// as it is. A source that substitutes what the viewer sees (VP9's lock
+    /// overlay) decides it again, so a keepalive follows the lock as the old
+    /// VP9 pump's did: it substituted after its keepalive (#5009 review M1).
+    fn keepalive(&mut self, kept: Arc<Frame>) -> Arc<Frame> {
+        kept
+    }
 }
 
 pub(crate) enum Taken {
@@ -1268,6 +1276,11 @@ where
                     Some(f) if self.last_capture_at.elapsed() >= plan.stage.keepalive => {
                         self.last_capture_at = Instant::now();
                         self.window.frames_keepalive += 1;
+                        // The source's say on what a keepalive shows (the
+                        // lock overlay's, #5009 review M1); kept, so the next
+                        // keepalive starts from what this one encoded.
+                        let f = self.p.source.keepalive(f);
+                        self.last_good = Some(f.clone());
                         (f, false, None, Vec::new())
                     }
                     _ => return Pass::Next,
