@@ -140,7 +140,7 @@ impl Proof {
     /// `None` when it proved a cell. A proof that proved none admits no cell,
     /// so [`covers`] refuses every list against it, the empty one included,
     /// and a reader may stop here: the capture hold reads it before it walks
-    /// the adapters (`capture::pace::shares`).
+    /// the adapters (`capture::pace::shares_with`).
     pub(crate) fn proves_none(&self) -> Option<&'static str> {
         match self {
             Proof::NotAsked => Some("not_asked"),
@@ -160,7 +160,7 @@ impl Proof {
 /// | Reader | Where | The panel's vendor from |
 /// |---|---|---|
 /// | the claim | `system_context::zero_copy_shared::claim`, at the capture's first open | the capture's device A |
-/// | the capture hold | `capture::pace::shares`, at the pump's open | the adapter that owns the primary output, which device A is made on |
+/// | the capture hold | `capture::pace::shares_with`, at each capture open (FR-167 D32) | the adapter that owns the primary output, which device A is made on |
 ///
 /// Before #5014 the hold asked whether the proof answered every cell it was
 /// asked, and the two disagreed in the direction that lifts the hold: on an

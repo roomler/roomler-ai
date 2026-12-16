@@ -30,7 +30,7 @@
 //! `encode::caps::shared::covers`. This claim reads it of device A's adapter;
 //! the pump's capture hold reads it at the pump's open, before any device
 //! exists, of the adapter that owns the primary output, the one device A is
-//! made on ([`panel_cells_now`]), so a session that waits in its capture is one
+//! made on (`gpu_cross::panel_now`, FR-167 D32), so a session that waits in its capture is one
 //! this claim takes.
 //!
 //! | Refusal | Why |
@@ -70,7 +70,7 @@ use std::time::Instant;
 
 use bson::oid::ObjectId;
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11Texture2D};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::Interface;
 
 use super::dxgi_direct::VP_RETRY_AFTER;
@@ -181,8 +181,9 @@ fn vendor_cells(device: &ID3D11Device) -> Vec<String> {
 }
 
 /// The cells of `cells` whose GPU input takes frames on `vendor`'s adapters:
-/// both readers' filter (FR-167 D31).
-fn cells_of_vendor(vendor: u32, cells: &[String]) -> Vec<String> {
+/// both readers' filter (FR-167 D31), the hold's through FR-167 D32's one walk
+/// (`gpu_cross::panel_in`).
+pub(super) fn cells_of_vendor(vendor: u32, cells: &[String]) -> Vec<String> {
     cells
         .iter()
         .filter(|c| cell_vendor(c) == Some(vendor))
@@ -196,37 +197,6 @@ fn vendor_of(device: &ID3D11Device) -> Option<u32> {
     unsafe { dxgi.GetAdapter().and_then(|a| a.GetDesc()) }
         .ok()
         .map(|d| d.VendorId)
-}
-
-/// FR-167 D31 (#5014) — the panel vendor's proven GPU-input cells now, for
-/// the pump's capture hold (`capture::pace::shares`), which is read before any
-/// capture device exists. The vendor is the adapter's that owns the primary
-/// output, found by the rule the capture's own open binds device A by
-/// (`dxgi_direct::find_primary_output`), so the hold and the claim read the
-/// same cells. A walk, read at each pump's open, never a cache: a panel that
-/// moved between two sessions with none live (a hybrid laptop docked to an
-/// NVIDIA-driven screen) is read as it is now. `Err` when the walk failed:
-/// the hold then stays.
-pub(crate) fn panel_cells_now() -> Result<Vec<String>, String> {
-    panel_vendor_now().map(|vendor| cells_of_vendor(vendor, &crate::capture::gpu_input_cells()))
-}
-
-/// The vendor of the adapter that owns the primary output: a factory and an
-/// enumeration, no device and no duplication, so a thread bound to no desktop
-/// reads it as the capture thread would.
-fn panel_vendor_now() -> Result<u32, String> {
-    // SAFETY: DXGI's factory and enumeration, then a plain query on the
-    // adapter it returned; every out-value is owned by the interfaces.
-    unsafe {
-        let factory: IDXGIFactory1 =
-            CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
-        let (adapter, _output, _name) = super::dxgi_direct::find_primary_output(&factory)
-            .ok_or_else(|| "no hardware adapter owns the primary output".to_string())?;
-        adapter
-            .GetDesc1()
-            .map(|d| d.VendorId)
-            .map_err(|e| format!("GetDesc1: {e}"))
-    }
 }
 
 /// The claim rule ([module docs](self)): `Ok` takes device B; `Err` names why
@@ -1284,10 +1254,12 @@ mod tests {
     /// that of the adapter owning the primary output, which device A is made
     /// on (`dxgi_direct::find_primary_output`, then `create_device_on`).
     /// Where no device is made there (a runner with no hardware output),
-    /// there is nothing to compare.
+    /// there is nothing to compare. FR-167 D32: the walk is the one both holds
+    /// read (`gpu_cross::panel_now`).
     #[test]
     fn the_hold_s_walk_reads_the_vendor_of_the_device_the_capture_makes() {
-        let walked = panel_vendor_now();
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+        let walked = super::super::gpu_cross::panel_now().map(|p| p.vendor);
         // SAFETY: DXGI's factory and enumeration, then a device on the live
         // adapter it found, as the capture's own open makes device A.
         let made = unsafe {

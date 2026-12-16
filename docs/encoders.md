@@ -689,7 +689,7 @@ sequenceDiagram
     end
 ```
 
-**The child's steps** (`prove`, `agents/roomlerd/src/system_context/gpu_cross.rs:160`). Each
+**The child's steps** (`prove`, `agents/roomlerd/src/system_context/gpu_cross.rs:188`). Each
 is announced as `ROOMLER_CAPS_PROGRESS:gpu-cross:<step>` before it runs, so a death names it.
 
 | Step | What | A failure |
@@ -698,22 +698,22 @@ is announced as `ROOMLER_CAPS_PROGRESS:gpu-cross:<step>` before it runs, so a de
 | `duplicate` | a D3D11 device on the panel's adapter (the DXGI-direct arm's rule, `find_primary_output`), `DuplicateOutput`, and a first BGRA8 frame within 5 s | `could_not_try:duplicate:<HRESULT> (<call>)` before the first frame; `could_not_try:duplicate:no frame in 5 s` when none came |
 | `reference` | from the first frame on, within the same 5 s, frames until one can tell a copy (#4921, `pick`, `agents/roomlerd/src/encode/gpu_cross/pick.rs:192`). The frame kept, read with D3D11's copy and `Map`, must hold two colours: a frame of one reads the same whether a copy moved its rows or, on a black frame, never ran (`tells_a_copy`, `agents/roomlerd/src/encode/gpu_cross.rs:315`). The first frame is read whatever its `DXGI_OUTDUPL_FRAME_INFO` says, as the session's capture reads it: a duplication's first acquire can say `LastPresentTime` 0 and still carry the image. A later frame whose `LastPresentTime` and `AccumulatedFrames` are both 0 (only the pointer moved) goes back unread. A frame of one colour goes back, and the next is taken 100 ms later (`READ_GAP`), so the readbacks beside the live session stay at ten a second at most. The child says the frames it took as its `frames` line, which the trigger's `gpu-cross: the proof ran` log line carries (`frames=…`) | `could_not_try:reference:no frame in 5 s could tell a copy: <n> seen, <n> pointer-only, <n> uniform; last: LastPresentTime=0, AccumulatedFrames=0`, which a still desktop of one colour (a blank lock screen) reads too; `could_not_try:reference:<HRESULT> (D3D11's readback)`; `could_not_try:reference:<HRESULT> (AcquireNextFrame)` when the duplication is lost after its first frame (a lock, a UAC prompt, a mode change), with a `frames` line that says how many came first |
 | `readback` | `copy_readback`: the panel's COPY queue waits on the D3D11 context's fence, copies to a READBACK buffer, and the rows are compared without their padding | `copy_readback` refused, naming the D3D12 step (`panel_device`, `surface_open`, `fence_late`, `bytes`, …) |
-| `carry` | the panel's COPY queue copies the frame into a buffer in a cross-adapter heap and signals a shared cross-adapter fence; the frame goes back to the duplication once the CPU sees it; the NVIDIA adapter's COPY queue copies the buffer into a landing texture (`carry`, `agents/roomlerd/src/system_context/gpu_cross.rs:831`) | every cell's `cross_adapter` refused, naming the step. After the readback's `fence` or `fence_late` it does not run, and every cell takes the readback's refusal (below) |
-| `encode:<cell>` | that cell, opened on the landing texture's device with its GPU input at even sides, an odd side less one (NVENC's GPU input refuses an odd side; the encoder reads the frame's top left), encodes two landed frames to something (`feed`, `agents/roomlerd/src/system_context/gpu_cross.rs:927`) | that cell's `cross_adapter` refused |
+| `carry` | the panel's COPY queue copies the frame into a buffer in a cross-adapter heap and signals a shared cross-adapter fence; the frame goes back to the duplication once the CPU sees it; the NVIDIA adapter's COPY queue copies the buffer into a landing texture (`carry`, `agents/roomlerd/src/system_context/gpu_cross.rs:859`) | every cell's `cross_adapter` refused, naming the step. After the readback's `fence` or `fence_late` it does not run, and every cell takes the readback's refusal (below) |
+| `encode:<cell>` | that cell, opened on the landing texture's device with its GPU input at even sides, an odd side less one (NVENC's GPU input refuses an odd side; the encoder reads the frame's top left), encodes two landed frames to something (`feed`, `agents/roomlerd/src/system_context/gpu_cross.rs:955`) | that cell's `cross_adapter` refused |
 
 **`carry` is the session's route** (R17 PR 3): the same `d3d12::Route` and `Landed::land`, a
 landing texture from a pool made by the session's `landing_maker` on the device the `gpu`
 phase proved NVENC on, and that device's `released` signal at the take (`carry`,
-`agents/roomlerd/src/system_context/gpu_cross.rs:831`). So the proof covers the code a session's
+`agents/roomlerd/src/system_context/gpu_cross.rs:859`). So the proof covers the code a session's
 frames take ([remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)).
 
 **A copy that may still run is kept until the child exits.** After a fence refused or late
 (`fence`, `fence_late`), the readback's copy or `carry`'s may still run on the GPU, and D3D12
 leaves the lifetime of what a copy uses to the application: freed under a running copy, it can
 fault the device. So the child keeps those objects until it exits, a deliberate leak in a
-process about to end (`keep_until_exit`, `agents/roomlerd/src/system_context/gpu_cross.rs:308`),
+process about to end (`keep_until_exit`, `agents/roomlerd/src/system_context/gpu_cross.rs:336`),
 and nothing more goes on that device: after the readback's, `carry` does not run, and each cell
-takes that refusal (`carry_after`, `agents/roomlerd/src/system_context/gpu_cross.rs:296`).
+takes that refusal (`carry_after`, `agents/roomlerd/src/system_context/gpu_cross.rs:324`).
 Whether the copy was submitted is the refusal's own bit (`Refusal::in_flight`,
 `agents/roomlerd/src/system_context/d3d12.rs:201`): `fence_late`, or a `fence` at `done`'s signal
 or its wait, skips `carry`; a `fence` refused before the submission (the D3D11 signal, the queue's
@@ -728,7 +728,7 @@ for the panel's adapter, at the first native frame its readback reads (`Path::bu
 `agents/roomlerd/src/system_context/copy_readback.rs:549`,
 [remote-control.md](remote-control.md#the-system-arms-readback-through-the-copy-queue-fr-135-r17)).
 So does one whose session `cross_adapter` claims, at the first frame its route carries once
-proven (`made_for`, `agents/roomlerd/src/system_context/cross_adapter.rs:637`,
+proven (`made_for`, `agents/roomlerd/src/system_context/cross_adapter.rs:631`,
 [remote-control.md](remote-control.md#the-system-arms-route-across-adapters-fr-135-r17)).
 The worker reads the key through DXGI alone, so a session with neither switch on, or without
 its proof, never loads it, and the daemon never does.
@@ -779,7 +779,7 @@ In the SYSTEM worker, at a consented session's start
   the input desktop's name only where WTS cannot answer), then the input desktop's name
   (`OpenInputDesktop` with `GENERIC_READ`, then its name and `CloseDesktop`, nothing bound), and
   waits while either says otherwise or neither can read the lock (`console_on_default`,
-  `agents/roomlerd/src/system_context/gpu_cross.rs:423`).
+  `agents/roomlerd/src/system_context/gpu_cross.rs:451`).
   WTS is there because, until the session's capture attaches the worker to `WinSta0`, the
   worker's own station is the service's, whose `Default` reads unlocked whatever the console
   shows (`lock_state.rs`, FR-34 P3b). While it waits the session shows
@@ -986,14 +986,14 @@ canary does, in the signed daemon, with the bench's per-frame counters in PR 2's
 
 **Where it runs.** The SYSTEM worker's DXGI-direct arm, for a session whose `zero_copy_shared`
 path is on. `dc_open` reads the path once, at the pump's open, into
-`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:434`), and the worker
+`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:630`), and the worker
 makes the session's home from it (`home_for`,
 `agents/roomlerd/src/system_context/zero_copy_shared.rs:103`). With the path off the worker makes
 no home, and every new call site is behind it. WGC and scrap sessions, and the User worker, are
 unchanged.
 
-**The claim** (`Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:415`;
-`claim`, `:236`). It is read once a capture, at its first DXGI-direct open, and held for that
+**The claim** (`Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:385`;
+`claim`, `:206`). It is read once a capture, at its first DXGI-direct open, and held for that
 capture's life, its resets' included, as R17's is. A pump that reopens its capture (a capture
 error, a persisted transport flip, R4b's stage) starts a new capture, which reads the claim
 again; the capture hold below is read once a pump. The capture opens before the codec is known, so a session takes device B only where
@@ -1019,8 +1019,8 @@ capture's life, and the other refuses it, so the two claims never hold together:
 
 | Claimed first | The other refuses, with its word | Read where |
 |---|---|---|
-| R17's route (`cross_adapter`) | this form: `cross_adapter`, at its first open, held for the capture | `Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:415` |
-| this form (`zero_copy_shared`) | R17's route: `zero_copy_shared`, at that open and every later one, whatever class a later open reads, said once in its info line | `agents/roomlerd/src/system_context/cross_adapter.rs:507`, from `holds` (`zero_copy_shared.rs:113`) |
+| R17's route (`cross_adapter`) | this form: `cross_adapter`, at its first open, held for the capture | `Home::at_open`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:385` |
+| this form (`zero_copy_shared`) | R17's route: `zero_copy_shared`, at that open and every later one, whatever class a later open reads, said once in its info line | `agents/roomlerd/src/system_context/cross_adapter.rs:501`, from `holds` (`zero_copy_shared.rs:113`) |
 
 R17's route reads its class again at every open, so before #5010 it could claim a session at a
 later open that this form already held (a class read that erred, an NVIDIA adapter that arrived
@@ -1030,7 +1030,7 @@ claim wins, so a claimed session's misses and falls go to the CPU, never across 
 pool.
 
 **Each frame of a claimed session** (`Home::hand_over`,
-`agents/roomlerd/src/system_context/zero_copy_shared.rs:498`; `SharedSlots::hand_over`,
+`agents/roomlerd/src/system_context/zero_copy_shared.rs:468`; `SharedSlots::hand_over`,
 `agents/roomlerd/src/capture/gpu_shared.rs:390`). All on the capture thread: A copies the frame
 (the desktop, or the VideoProcessor's scaled output) into one of two keyed-mutex slots, releases
 it with 1 and flushes; B takes it at once, copies it into a texture of B's own pool, releases it
@@ -1053,7 +1053,7 @@ arm reads `dxgi-direct-shared` while frames go out on B.
   (`slots_made`). B's own timeout keeps them: that is a miss of one frame.
 - **A new A** (a lock edge, the re-climb from GDI) makes the slots again on it. **A new LUID, or a
   removed B,** rebuilds B make-before-break (`keep_b`,
-  `agents/roomlerd/src/system_context/zero_copy_shared.rs:461`), and the encoder follows it once.
+  `agents/roomlerd/src/system_context/zero_copy_shared.rs:431`), and the encoder follows it once.
   The rebuild is a ladder entry, `dxgi-direct-shared` to itself with `device_b:rebuilt`.
 - **GPU frames off at a later open** (`zero_copy`, read at each open, a `reset`'s included) turn a
   claimed session's frames to the CPU, one move on the ladder (`zero_copy_off`), and never to A's
@@ -1066,8 +1066,8 @@ arm reads `dxgi-direct-shared` while frames go out on B.
 
   | Reader | Where, and when | The panel's vendor, from | The proof |
   |---|---|---|---|
-  | the claim | `claim` (`agents/roomlerd/src/system_context/zero_copy_shared.rs:236`), at the capture's first DXGI-direct open, held for the capture's life: a reopen reads it again | device A's own adapter (`vendor_cells`, `:176`) | asked: the first ask starts the child (`ensure`) |
-  | the capture hold | `shares` (`agents/roomlerd/src/capture/pace.rs:148`), at the pump's open, before any capture device exists, held for the pump's life, its reopens' included | a walk to the adapter that owns the primary output, the one device A is made on (`panel_cells_now`, `zero_copy_shared.rs:210`) | read, never asked (`current`) |
+  | the claim | `claim` (`agents/roomlerd/src/system_context/zero_copy_shared.rs:206`), at the capture's first DXGI-direct open, held for the capture's life: a reopen reads it again | device A's own adapter (`vendor_cells`, `:176`) | asked: the first ask starts the child (`ensure`) |
+  | the capture hold | `shares_with` (`agents/roomlerd/src/capture/pace.rs:446`), at every capture (re)open (FR-167 D32, #5025): the pump's first open (`hold_at_open`, `:105`), each inline reopen with `zero_copy_shared` or `cross_adapter` on (`dc_reopen`, `:229`), and a capture stage's reopen (`dc_restage`, `:273`). It is read before the capture's device exists | ONE walk per open to the adapter that owns the primary output, the one device A is made on (`gpu_cross::panel_now`, `agents/roomlerd/src/system_context/gpu_cross.rs:141`). R17's hold reads the same walk | read, never asked (`current`) |
 
   The hold reads the proof first. A proof that proved no cell covers no list
   (`Proof::proves_none`, `agents/roomlerd/src/encode/caps/shared.rs:144`), so a User worker
@@ -1084,22 +1084,32 @@ arm reads `dxgi-direct-shared` while frames go out on B.
   hands out no GPU frame of its own device, so every frame was read back on the CPU for the
   session's life. `the_capture_hold_lifts_exactly_where_the_claim_takes_device_b`
   (`zero_copy_shared.rs`) reads the two readers row by row.
-- **What is left** ([FR-167 D31](fr/FR-167-rc-media-pipeline-finished.md#d31-the-capture-hold-and-the-claim-read-one-predicate),
-  taken up by #5025): a panel that moves between the hold's read and a claim's. The session then
-  loses speed, and never stalls.
-  - **Before the first claim.** The claim is read at the capture's first DXGI-direct open: about
-    a second at most after the pump's open on a healthy start (`DXGI_INIT_MAX_ATTEMPTS`, 8 tries
-    120 ms apart), and a re-climb's 5 s or more after a start that fell to GDI
-    (`DXGI_RECLIMB_INTERVAL`). A capture on the scrap rung reads no claim at all; its frames are
-    CPU frames anyway.
-  - **At a reopen.** The hold is read once a pump, and the claim once a capture. A dock
-    mid-session followed by a reopen (a capture error, a persisted transport flip, R4b's stage)
-    reads the new panel in the claim only: on an NVIDIA-driven screen after an Intel open, the
-    pump still waits and every frame is read back on the CPU for the rest of the session. The
-    other way, `shares=false` beside a reopen that claims device B, costs sleeps only.
+- **What reading at every open ended** ([FR-167 D32](fr/FR-167-rc-media-pipeline-finished.md#d32-the-capture-hold-is-read-at-every-capture-reopen-by-one-walk),
+  #5025). Before it the hold was read once a pump and the claim once a capture, so a dock
+  mid-session followed by a reopen (a capture error, a persisted transport flip, R4b's stage)
+  read the new panel in the claim only: on an NVIDIA-driven screen after an Intel open, the pump
+  still waited and every frame was read back on the CPU for the rest of the session. Now:
+  - **An inline reopen** reads the hold again after its backoff, right before the open, and
+    lets go of the old capture first where either capture waits. With both claims' switches
+    off it reads nothing new.
+  - **A capture stage's reopen** reads it too: the FFmpeg pump's stage, and the VP9-444 pump's on
+    `encode_stage` (#5009), each with the `staged` its pump passed at its open. Where the hold
+    would now hold, the stage keeps its
+    capture paced, because R4b runs no held session, and says so: the info line always, and one
+    `rc:media-plan` ladder entry a reopen with the reason `d32:held_at_stage_reopen`, up to four a
+    session on a cap of its own (R17's moves never starve it, a full ladder never drops it). That capture reads
+    its frames on the CPU until a later reopen the hold lifts (FR-167 D32's residual, ledger
+    row `d32:STAGE-HELD-1`).
+  - **Between the pump's open and the first claim**, about a second at most on a healthy start
+    (`DXGI_INIT_MAX_ATTEMPTS`, 8 tries 120 ms apart), and a re-climb's 5 s or more after a start
+    that fell to GDI (`DXGI_RECLIMB_INTERVAL`), the two can still read two panels: speed lost,
+    never a stall. A capture on the scrap rung reads no claim at all; its frames are CPU frames
+    anyway.
+  - **The walk's cost** is `walk_us` on the open's line, `FR-167 D32: one walk at this capture
+    open read the panel's adapter for both holds` (`OneWalk::said`, `pace.rs:184`).
 
 **The counters.** One INFO line every 30 s while the session is claimed, beside the worker's
-`calls` line (`window_line`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:673`):
+`calls` line (`window_line`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:643`):
 
 | Field | What |
 |---|---|
@@ -2357,7 +2367,7 @@ direct `av1_nvenc` session at 144 fps on the dev box (0.4.186, 2026-10-29) climb
 coarsened to the top rung and `set_bitrate` returned. Until its first rung crossing the
 encoder runs at the maxrate it opened with, and after that at the rung, never at the target.
 
-**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10840-10873`):
+**What the heartbeat says** (`FFmpeg DC pump heartbeat`, `peer.rs:10880-10913`):
 
 | Field | Meaning |
 |---|---|
@@ -2434,7 +2444,7 @@ constant bitrate (`libavcodec/qsvenc.c:628-631`). The runtime then pads every fr
 and `global_quality` is never read. [FR-148](fr/FR-148-path-measured-plan-follows.md)
 measured what follows on CORPLAP-1: a still screen spends the cap (about 0.9 Mbit/s of
 keepalive filler in a 1.64 Mbit/s session), and every real frame, a caret blink's too,
-is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10307`), so
+is over the pump's 4 KB motion threshold (`DEFER_MOTION_MIN_BYTES`, `peer.rs:10347`), so
 a rebuild-bound rate apply that waits for quiet waits for good: 0 rate moves in 16,719 s.
 
 `qsv_rate_mode = qvbr` (`ROOMLERD_QSV_RATE_MODE`) opens HEVC and H.264 QSV off that
@@ -2527,7 +2537,7 @@ read on silicon.
 Under `inflight_budget = on` the in-flight budget holds frames on a relayed session
 ([FR-148](fr/FR-148-path-measured-plan-follows.md) D51, B4). Both data-channel pumps run
 that gate before they capture: the FFmpeg pump re-polls it every 2 ms
-(`agents/roomlerd/src/peer.rs:8607-8697`) and captures after it (`:8746`), and its
+(`agents/roomlerd/src/peer.rs:8643-8733`) and captures after it (`:8782`), and its
 encoder stamps each frame with the capture's time (`encoder.rs:96-99`, `:2420-2425`), so
 a hold of H ms reaches the encoder as a pts gap of one interval plus H. libvpx, the
 VP9-444 pump's encoder, grants that gap: after a 500 ms hold its next three seconds
@@ -2541,7 +2551,7 @@ same gap.
 **Every NVENC and AMF encoder holds, to the byte.** `o18_spend_after_a_hold`
 (`encoder.rs:5030-5442`) opens each encoder as a relayed session does (`new_preferred`
 with `constrained`, as `FfmpegDcCodec::open` does at
-`agents/roomlerd/src/peer.rs:5689-5692`; `hevc_nvenc`
+`agents/roomlerd/src/peer.rs:5704-5707`; `hevc_nvenc`
 4:4:4 through `new_hevc_adaptive`) and feeds it two arms, a fresh encoder each: three
 seconds at the frame interval, a 500 ms jump in the pts, three more seconds (`hold`);
 and the same frames with no jump (`interval`). The content is the libvpx cell's, a grey
@@ -3003,7 +3013,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
 - **#3472 — a frame fed again carries its own time.** libvpx's one-pass CBR
   reads its frame rate off the gaps between timestamps and grants each encode
   `target ÷ that rate`. The VP9 4:4:4 data-channel pump's idle keepalive
-  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4194`): the same
+  re-encodes its last frame 60 ms after it (`IDLE_KEEPALIVE`, `peer.rs:4196`): the same
   `Arc<Frame>`, so the same `monotonic_us`. That repeated pts added no time
   and still took a grant, so a damage-gated screen spent about twice its
   target: 2.0–2.4× in the field, 1.76× at 800×600 and 2.05× at 1920×1080
@@ -3020,7 +3030,7 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   made; `media_deadline::Pump::layering`,
   `agents/roomlerd/src/media_deadline.rs:1276`), and the pump hands it to every
   encoder it builds (`Vp9Encoder::with_layering`,
-  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:5008`), so a rebuilt
+  `agents/roomlerd/src/encode/libvpx.rs:409`, at `peer.rs:5023`), so a rebuilt
   encoder keeps it. While it is on, frames alternate TL0 and TL1 from a key
   frame. A TL1 frame is asked with `VP8_EFLAG_NO_UPD_LAST`, `_GF`, `_ARF` and
   `_ENTROPY` (`TL1_FLAGS`, `libvpx.rs:947`): it refreshes no reference slot and
@@ -3038,9 +3048,9 @@ first encode. `encode/libvpx.rs` therefore binds `env-libvpx-sys` directly:
   every TL0 frame decodes byte for byte the same with TL1 dropped, in both
   chroma forms (`tl0_decodes_the_same_without_tl1`, `libvpx.rs:2802`). The
   pump's `video-bytes` record sets bit 1 on a discardable packet
-  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5448`), and
+  (`encode::layering::record_bytes`, `layering.rs:263`, at `peer.rs:5463`), and
   its four shed arms ask a key frame only when a frame they shed is referenced
-  (`layering.rs:274`; `peer.rs:5393`, `:5399`, `:5428`, `:5481`). The layers
+  (`layering.rs:274`; `peer.rs:5408`, `:5414`, `:5443`, `:5496`). The layers
   cost bytes: at equal quantizer the layered stream spends 1.72–2.46× the
   unlayered stream's bytes per frame on the clip's scroll, 1.41–1.47× on the
   dragged window alone and up to 4.33× on a full-frame pan; error resilience
