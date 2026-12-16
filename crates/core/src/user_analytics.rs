@@ -184,51 +184,83 @@ fn is_id_like(seg: &str) -> bool {
     hex24 || uuid || numeric
 }
 
-/// Open a WS session row and return its id (for the close update).
-#[allow(clippy::too_many_arguments)]
-pub async fn open_session(
-    state: &crate::Core,
-    user_id: ObjectId,
-    tenant_id: Option<ObjectId>,
-    ua: &str,
-    ip: Option<IpAddr>,
-) -> Option<ObjectId> {
-    if !state.settings.stats.enabled {
-        return None;
-    }
-    let info = parse_ua(ua);
-    // The IP is resolved and DROPPED here — it is never written.
-    let country = ip
-        .and_then(|ip| state.geoip.country(ip))
-        .unwrap_or_else(|| "unknown".to_string());
-    let id = ObjectId::new();
-    let doc = doc! {
-        "_id": id,
-        "user_id": user_id,
-        "tenant_id": tenant_id,
-        "started_at": DateTime::now(),
-        "ended_at": bson::Bson::Null,
-        "browser": info.browser,
-        "platform": info.platform,
-        "country": country,
-        "pod": state.pod.pod_id.clone(),
-    };
-    match state
-        .db
-        .collection::<bson::Document>(WS_SESSIONS)
-        .insert_one(doc)
-        .await
-    {
-        Ok(_) => Some(id),
-        Err(e) => {
-            tracing::debug!(%e, "ws session open persist failed");
-            None
+/// #5053 — a user socket's analytics row, written off the socket's path.
+///
+/// [`SessionRow::open`] builds the row at once, its `started_at` the socket's
+/// start, and hands its write to a task of its own: the socket goes on to its
+/// `connected` frame without waiting on the database. The guard stands for
+/// the socket. Dropping it, at the socket's end, has the task close the row
+/// ([`close_row`]), once the write has returned: a row that lands after its
+/// socket ended is closed too, never left open.
+///
+/// Until #5053 the socket's task awaited the write ahead of `connected`, with
+/// no bound of its own. A database that took the write and never answered
+/// held the first frame of every new socket on its pod, while each page
+/// waited on its socket and dialled again into the same write.
+///
+/// ⚠️ The write has no bound here either, on purpose. A timeout that drops an
+/// insert the server has already taken lets the row land later with nothing
+/// left to close it, and the analytics reads an open row as connected until
+/// now (`$ifNull: [$ended_at, $$NOW]`, `crates/api/src/routes/stats.rs`). A
+/// stalled write now costs one parked task, not a socket.
+#[must_use = "dropping the guard closes the row: hold it for the socket's life"]
+pub struct SessionRow {
+    /// Dropped at the socket's end: the task's signal to close the row.
+    /// `None` with stats off: no row, no task.
+    _ends: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl SessionRow {
+    /// Start the socket's row: built now, written by a task of its own, and
+    /// closed by that task once the write has returned and the guard is
+    /// gone. With `stats.enabled` off there is no row.
+    pub fn open(
+        state: &crate::Core,
+        user_id: ObjectId,
+        tenant_id: Option<ObjectId>,
+        ua: &str,
+        ip: Option<IpAddr>,
+    ) -> Self {
+        if !state.settings.stats.enabled {
+            return Self { _ends: None };
         }
+        let info = parse_ua(ua);
+        // The IP is resolved and DROPPED here — it is never written.
+        let country = ip
+            .and_then(|ip| state.geoip.country(ip))
+            .unwrap_or_else(|| "unknown".to_string());
+        let id = ObjectId::new();
+        let doc = doc! {
+            "_id": id,
+            "user_id": user_id,
+            "tenant_id": tenant_id,
+            "started_at": DateTime::now(),
+            "ended_at": bson::Bson::Null,
+            "browser": info.browser,
+            "platform": info.platform,
+            "country": country,
+            "pod": state.pod.pod_id.clone(),
+        };
+        let rows = state.db.collection::<bson::Document>(WS_SESSIONS);
+        let (ends, ended) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Err(e) = rows.insert_one(doc).await {
+                // Closed below all the same: an insert whose answer was lost
+                // may have landed, and a close that finds no row is a no-op.
+                tracing::debug!(%e, "ws session open persist failed");
+            }
+            // The guard goes at the socket's end, or went while the write
+            // was out.
+            let _ = ended.await;
+            close_row(&rows, id).await;
+        });
+        Self { _ends: Some(ends) }
     }
 }
 
-/// Close a WS session row, stamping its duration.
-pub async fn close_session(state: &crate::Core, id: ObjectId) {
+/// Close a WS session row, stamping its duration. Only an open row: a second
+/// close moves nothing.
+async fn close_row(rows: &mongodb::Collection<bson::Document>, id: ObjectId) {
     let now = DateTime::now();
     let update = vec![doc! { "$set": {
         "ended_at": bson::Bson::DateTime(now),
@@ -237,9 +269,7 @@ pub async fn close_session(state: &crate::Core, id: ObjectId) {
             1000,
         ]},
     }}];
-    if let Err(e) = state
-        .db
-        .collection::<bson::Document>(WS_SESSIONS)
+    if let Err(e) = rows
         .update_one(doc! { "_id": id, "ended_at": bson::Bson::Null }, update)
         .await
     {
