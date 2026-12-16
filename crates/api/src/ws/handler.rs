@@ -1514,8 +1514,9 @@ mod tests {
 
     /// A read the database never answers: the first frame that needs the name
     /// waits [`NAME_WITHIN`] and no longer, gets the username, and the read is
-    /// aborted; the next frame waits for nothing.
-    #[tokio::test]
+    /// aborted; the next frame waits for nothing. On a paused clock, so the
+    /// wait reads the bound itself, whatever the runner's load.
+    #[tokio::test(start_paused = true)]
     async fn a_read_that_never_answers_names_the_controller_by_its_username_within_the_bound() {
         let (alive, gone) = tokio::sync::oneshot::channel::<()>();
         let read = tokio::spawn(async move {
@@ -1528,7 +1529,7 @@ mod tests {
         assert_eq!(name.get().await, "carol");
         let waited = started.elapsed();
         assert!(
-            waited >= NAME_WITHIN && waited < NAME_WITHIN + Duration::from_secs(1),
+            waited >= NAME_WITHIN && waited <= NAME_WITHIN + Duration::from_millis(1),
             "it waits the bound, no longer: {waited:?}"
         );
         assert!(

@@ -126,3 +126,6 @@ roomler-log-capture = { path = "../log-capture" }
 # core and every module) to keep gated writes reading their body after the
 # gate.
 syn = { version = "2", features = ["full", "visit"] }
+# #5053: the display name's wait is read on a paused clock
+# (`#[tokio::test(start_paused = true)]` needs `test-util`).
+tokio = { workspace = true, features = ["test-util"] }

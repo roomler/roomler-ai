@@ -92,19 +92,19 @@ export const WS_DOWNWARD_ASKED_DEADLINE_MS = WS_PING_EVERY_MS
  * connection lived.
  *
  * Counted from the open, because everything before it (the session check, the
- * tenant pick, the socket budget) is the handshake's. Between the open and the
- * frame the server writes one analytics row (`open_session`, when stats are on),
- * and the frame is the first on the writer's queue, under the server's 30 s
- * send deadline (`crates/api/src/ws/handler.rs`). The row takes milliseconds,
- * and a primary election seconds. A database with no primary holds the row to
- * the driver's server selection, 30 s (the connection string sets none), so
- * the frame then comes just after this wait, every time. Reads a secondary
- * serves may still work in that spell. A write the database takes and never
- * answers holds the frame for as long as that lasts. So the wait grows: each
- * socket in a row that missed its frame makes the next wait twice as long, up
- * to {@link WS_CONNECTED_DEADLINE_MAX_MS} ({@link connectedDeadlineMs}), and
- * any `connected` frame starts the count again. #5053 takes the row off this
- * path.
+ * tenant pick, the socket budget) is the handshake's. Since #5053 nothing
+ * between the open and the frame waits on the database: the analytics row and
+ * the display-name read run beside the socket, and the frame is the first on
+ * the writer's queue, under the server's 30 s send deadline
+ * (`crates/api/src/ws/handler.rs`). A server from before #5053 wrote the row
+ * ahead of the frame. A database with no primary held it to the driver's
+ * server selection, 30 s (the connection string sets none), so the frame came
+ * just after this wait, every time, and a write the database took and never
+ * answered held the frame for as long as that lasted. So the wait grows, for
+ * such a server and for whatever else holds a frame: each socket in a row
+ * that missed its frame makes the next wait twice as long, up to
+ * {@link WS_CONNECTED_DEADLINE_MAX_MS} ({@link connectedDeadlineMs}), and any
+ * `connected` frame starts the count again.
  *
  * One period, as for a ping someone waits on: a person waits on this frame
  * (the page shows itself connecting, and a remote-control request waits for
@@ -119,7 +119,8 @@ export const WS_CONNECTED_DEADLINE_MS = WS_PING_EVERY_MS
  * #5049 — the longest an open socket waits for its `connected` frame: four
  * periods, the wait once two sockets in a row have missed theirs.
  *
- * Above every bound the server has on the frame, with room to spare. Server
+ * Above every bound a server from before #5053 has on the frame, with room to
+ * spare. Server
  * selection is 30 s, and a write the driver retries makes two selections, so
  * about 60 s and the row's own time. The second wait (60 s) already leaves a
  * frame held by one selection 30 s in hand. The cap is twice the retried

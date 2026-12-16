@@ -276,7 +276,7 @@ so until it ships a roll still ends a session at its client.
 
 The platform user analytics records the **country** a browser session came from: the server
 resolves the client's address once, at the `/ws` upgrade, and then drops it, so no IP is ever
-stored (`crates/core/src/user_analytics.rs:217`). That lookup needs a MaxMind-format database.
+stored (`crates/core/src/user_analytics.rs:224`). That lookup needs a MaxMind-format database.
 While the build host built the image, it dropped MaxMind's GeoLite2 into `files/geoip/` by hand
 before each `docker build`. The GitHub lane that replaced it on 2026-09-05 (FR-73) never did, so
 every image it built read every country as `unknown` (`geoip: false`), which nobody noticed until

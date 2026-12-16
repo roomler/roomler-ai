@@ -313,7 +313,8 @@ async fn a_healthy_sockets_row_is_written_and_closed_at_its_end() {
 }
 
 /// A socket that ends while its row's write is held: once the database
-/// answers, the row lands and is closed. No socket leaves an open row behind,
+/// answers, the row lands and is closed, at the socket's end. Here no socket
+/// leaves an open row behind,
 /// which the dashboard would count as connected until now (`$ifNull:
 /// [$ended_at, $$NOW]`). The write stays held [`HELD_PAST_THE_END`] after the
 /// socket ended: a close that ran without waiting for the write, or after
@@ -341,6 +342,8 @@ async fn a_socket_that_ends_before_its_row_lands_leaves_no_open_row() {
         within(BOUND, || !storage.is_connected(&user)).await,
         "the socket has ended"
     );
+    // The server is this process: its clock is the cell's.
+    let ended_by = bson::DateTime::now();
     tokio::time::sleep(HELD_PAST_THE_END).await;
     assert!(
         rows_of(&rows, user).await.is_empty(),
@@ -352,5 +355,17 @@ async fn a_socket_that_ends_before_its_row_lands_leaves_no_open_row() {
     assert!(
         closed,
         "the row lands once the database answers, and is closed: {now:?}"
+    );
+    // Closed at the socket's end, not when the write returned, at least
+    // [`HELD_PAST_THE_END`] later: a row stamped then would carry the stall
+    // in its `duration_s`.
+    let ended_at = now[0]
+        .get_datetime("ended_at")
+        .copied()
+        .expect("a closed row's end");
+    let grace = bson::DateTime::from_millis(ended_by.timestamp_millis() + 1_000);
+    assert!(
+        ended_at <= grace,
+        "the row's end is the socket's ({ended_by}), not the write's return: {ended_at}"
     );
 }
