@@ -81,8 +81,9 @@ describe('FR-22 part 4 — the connect record', () => {
   it('carries the attempt, afterDrop, the outcome, the hidden flag, the ttff and every mark reached', () => {
     const f = buildConnectTimingUpload(painted, ctx(), 0)!.lines[0].fields
     expect(f.v).toBe(RC_CONNECT_RECORD_VERSION)
-    // 3 since FR-135 R13 (`painted_by`, `pick`, `rank`, `decodes`, `ua`, `mobile`).
-    expect(RC_CONNECT_RECORD_VERSION).toBe(3)
+    // 3 since FR-135 R13 (`painted_by`, `pick`, `rank`, `decodes`, `ua`, `mobile`);
+    // 4 since #5043 (`stall`, `recreate`, `dc_bytes`, `dc_kf`).
+    expect(RC_CONNECT_RECORD_VERSION).toBe(4)
     expect(f.outcome).toBe('first_frame')
     expect(f.attempt).toBe(1)
     expect(f.after_drop).toBe(false)

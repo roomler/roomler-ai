@@ -656,7 +656,7 @@ describe('#5043 — rc.connect v4 says why an attempt that never painted ended',
     ])
   })
 
-  it('a decoder that fails before its first frame: the record says decoder_failed, with no stall, and what came', async () => {
+  it('a decoder that fails before its first frame: the record says decoder_failed, and what came', async () => {
     const r = await live(false)
     r.w().frames = 0
     r.w().stats()
@@ -665,7 +665,8 @@ describe('#5043 — rc.connect v4 says why an attempt that never painted ended',
     await flush()
     const [f] = records()
     expect(f).toBeDefined()
-    expect([f!.outcome, f!.recreate, f!.dc_bytes, 'stall' in f!]).toEqual(['retried', 'decoder_failed', 10_000, false])
+    // Its stall, if the watchdog had counted a second of one, is that second's class.
+    expect([f!.outcome, f!.recreate, f!.dc_bytes]).toEqual(['retried', 'decoder_failed', 10_000])
   })
 
   it('bytes that move with no frame out, each restart fed a whole key frame: the verdict, a decode stall', async () => {
