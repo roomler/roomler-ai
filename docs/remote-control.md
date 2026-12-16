@@ -2629,7 +2629,7 @@ sequenceDiagram
 
 **When it runs.** Each DataChannel pump's capture open carries the session's
 `copy_readback` and the session's id
-([`pace.rs:335-347`](../agents/roomlerd/src/capture/pace.rs#L335-L347), one changed line
+([`pace.rs:373-385`](../agents/roomlerd/src/capture/pace.rs#L373-L385), one changed line
 at each of the five opens). The arm reads the verdict for the adapter its device is on at
 each open, each `reset` included
 ([`copy_readback.rs:344-365`](../agents/roomlerd/src/system_context/copy_readback.rs#L344-L365)),
@@ -2797,14 +2797,14 @@ The capture-hold rule stays as it was: a capture that waits hands out no GPU fra
 own device ([`dxgi_direct.rs:1582`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1582)).
 Landed frames are the one exception, because they sit on the NVIDIA device, which the
 waiting capture never locks. So R4a does not hold such a session back
-([`pace.rs:73-174`](../agents/roomlerd/src/capture/pace.rs#L73-L174)): the pump reads the
+([`pace.rs:73-212`](../agents/roomlerd/src/capture/pace.rs#L73-L212)): the pump reads the
 class that the SYSTEM capture's last backend open wrote
-([`pace.rs:199-201`](../agents/roomlerd/src/capture/pace.rs#L199-L201)), or walks the
+([`pace.rs:237-239`](../agents/roomlerd/src/capture/pace.rs#L237-L239)), or walks the
 adapters while nothing has been written, and a walk that fails keeps the hold
-([`pace.rs:203-244`](../agents/roomlerd/src/capture/pace.rs#L203-L244)). Only the SYSTEM
+([`pace.rs:241-282`](../agents/roomlerd/src/capture/pace.rs#L241-L282)). Only the SYSTEM
 worker walks them. A User worker captures through WGC or scrap, whose GPU frames land
 nowhere, so it reads no class, and its session on GPU frames keeps the hold as before R17
-([`pace.rs:246-271`](../agents/roomlerd/src/capture/pace.rs#L246-L271)). A wrong answer
+([`pace.rs:284-309`](../agents/roomlerd/src/capture/pace.rs#L284-L309)). A wrong answer
 there costs speed, never a stall: a held session that could have waited, or a waiting one on
 CPU frames until its route opens.
 

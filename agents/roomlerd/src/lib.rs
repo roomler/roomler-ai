@@ -580,6 +580,11 @@ pub fn note_stopping() {
 /// #3429 — what a restart would cut or wedge, now: the one model the periodic
 /// update check and the replaced-binary restart both read.
 pub mod busy;
+/// FR-167 — a test that skips says so on CI's run summary (outside the
+/// FR-135 ratchet's media path). Gated as its one caller is
+/// (`capture::wgc_backend`'s tests), so no other build compiles it unused.
+#[cfg(all(test, target_os = "windows", feature = "wgc-capture"))]
+pub(crate) mod ci_skip;
 /// FR-148 — each `enum:` config key read by a parser in this crate,
 /// pinned both ways against the values its registry entry declares.
 #[cfg(test)]

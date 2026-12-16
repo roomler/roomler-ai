@@ -90,47 +90,85 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
 
 /// FR-167 R5 PR 2 — whether this session's GPU frames go out on device B of
 /// the two-device form (`system_context::zero_copy_shared`): its
-/// `zero_copy_shared` path is on, and this process's `gpu-shared` proof
-/// answered every cell it was asked, with at least one. Such a session is not
-/// held back for `gpu_frames` ([`dc_held_back`]), so its pump waits in the
-/// capture: the wait holds device A's lock, and the encoder reads its frames
-/// on B.
+/// `zero_copy_shared` path is on, and the session's claim will take device B.
+/// Such a session is not held back for `gpu_frames` ([`dc_held_back`]), so its
+/// pump waits in the capture: the wait holds device A's lock, and the encoder
+/// reads its frames on B.
 ///
-/// A read, never an ask: the proof is asked only by a session's open in the
-/// SYSTEM worker's DXGI arm, so a User worker, whose capture is WGC or scrap,
-/// reads `not_asked` and keeps the hold, and so does a first session, whose
-/// open starts the child. A wrong answer costs speed (a held session that
-/// could have waited, or a waiting one on CPU frames because its capture
-/// refused the claim), never a stall: the capture-hold rule is unchanged for
-/// every frame on A.
+/// FR-167 D31 (#5014): the hold and the claim read ONE predicate,
+/// `encode::caps::shared::covers`: does the proof cover every proven GPU-input
+/// cell of the panel's vendor, and at least one. The claim reads the vendor
+/// off its capture's device A; this read comes before any device exists, so
+/// it walks to the adapter that owns the primary output, the one device A is
+/// made on (`system_context::zero_copy_shared::panel_cells_now`). Before #5014
+/// it asked only whether the proof answered every cell it was asked, which
+/// lifted the hold of a session the claim then refused (an NVIDIA-driven
+/// panel after an Intel session's proof; a cell adopted after the proof), and
+/// such a session read every frame back on the CPU for its life.
+///
+/// A read, never an ask, and the proof first: the proof is asked only by a
+/// session's open in the SYSTEM worker's DXGI arm, so a User worker, whose
+/// capture is WGC or scrap, reads `not_asked`, and so does a first session,
+/// whose open starts the child. A proof that proved no cell covers no list
+/// (`Proof::proves_none`), so such a session keeps the hold and walks no
+/// adapter. A walk that fails keeps the hold. A wrong answer costs speed (a
+/// held session that could have waited, or, should the panel move between
+/// this read and the capture's open, a waiting one on CPU frames), never a
+/// stall: the capture-hold rule is unchanged for every frame on A.
 fn shares(paths: &crate::media_paths::MediaPaths) -> bool {
-    shares_with(paths, crate::encode::caps::shared::current)
+    shares_with(paths, crate::encode::caps::shared::current, panel_cells)
 }
 
-fn shares_with(
+/// [`shares`], with the proof and the walk passed in: `panel_cells` is the
+/// panel vendor's proven GPU-input cells now, or why the walk failed.
+pub(crate) fn shares_with(
     paths: &crate::media_paths::MediaPaths,
     proof: impl FnOnce() -> crate::encode::caps::shared::Proof,
+    panel_cells: impl FnOnce() -> Result<Vec<String>, String>,
 ) -> bool {
     if !paths.is_new(crate::media_paths::MediaPath::ZeroCopyShared) {
         return false;
     }
     let proof = proof();
-    let shares = proof_lifts_the_hold(&proof);
+    let verdict = match proof.proves_none() {
+        Some(why) => Err(why.to_string()),
+        None => match panel_cells() {
+            Ok(cells) => crate::encode::caps::shared::covers(&cells, &proof),
+            Err(why) => Err(format!("walk_failed:{why}")),
+        },
+    };
+    let shares = verdict.is_ok();
     tracing::info!(
         shares,
+        why = verdict.as_ref().err().map_or("covered", String::as_str),
         proof = %proof,
         "FR-167 R5: zero_copy_shared is on for this session: its capture hold reads the gpu-shared proof"
     );
     shares
 }
 
-/// An answer that proved every cell it was asked, and at least one.
-fn proof_lifts_the_hold(proof: &crate::encode::caps::shared::Proof) -> bool {
-    matches!(
-        proof,
-        crate::encode::caps::shared::Proof::Answered(answer)
-            if !answer.proven.is_empty() && answer.refused.is_empty() && answer.setup.is_none()
-    )
+/// The panel vendor's proven GPU-input cells now, on a build with the
+/// SYSTEM-context DXGI arm (`system_context::zero_copy_shared::panel_cells_now`).
+/// No other build claims a session for device B.
+fn panel_cells() -> Result<Vec<String>, String> {
+    #[cfg(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    ))]
+    {
+        crate::system_context::zero_copy_shared::panel_cells_now()
+    }
+    #[cfg(not(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )))]
+    {
+        Err("this build has no SYSTEM-context DXGI arm".into())
+    }
 }
 
 /// FR-135 R17 PR 3 — whether this session's GPU frames land on another
@@ -865,46 +903,176 @@ mod tests {
         }
     }
 
-    /// FR-167 R5 PR 2: with `zero_copy_shared` off, the proof is never read;
-    /// on, only an answer that proved every cell it was asked, and one at
-    /// least, lifts the `gpu_frames` hold. Every other proof keeps it.
+    /// A `gpu-shared` answer: these cells proven, these refused.
+    fn answered(proven: &[&str], refused: &[&str]) -> crate::encode::caps::shared::Proof {
+        crate::encode::caps::shared::Proof::Answered(crate::encode::caps::shared::Answer {
+            proven: proven.iter().map(|c| c.to_string()).collect(),
+            refused: refused
+                .iter()
+                .map(|c| (c.to_string(), "open: refused".to_string()))
+                .collect(),
+            setup: None,
+        })
+    }
+
+    /// A walk that finds a panel whose vendor's proven GPU-input cells are
+    /// `cells`.
+    fn panel(cells: &[&str]) -> impl FnOnce() -> Result<Vec<String>, String> {
+        let cells: Vec<String> = cells.iter().map(|c| c.to_string()).collect();
+        move || Ok(cells)
+    }
+
+    /// FR-167 R5 PR 2: with `zero_copy_shared` off, neither the proof nor the
+    /// adapters are read; on, the hold lifts only where the proof covers every
+    /// proven GPU-input cell of the panel's vendor, and one at least (D31,
+    /// #5014). Every other proof keeps it.
     #[test]
     fn the_gpu_shared_proof_is_read_only_with_its_path_on() {
-        use crate::encode::caps::shared::Proof;
-        let proven = || {
-            let mut proof = Proof::Answered(Default::default());
-            if let Proof::Answered(answer) = &mut proof {
-                answer.proven.push("h264_qsv".into());
-            }
-            proof
-        };
-        assert!(!shares_with(&paths(None, None), || unreachable!(
-            "not read"
-        )));
+        let intel = ["h264_qsv"];
+        assert!(!shares_with(
+            &paths(None, None),
+            || unreachable!("not read"),
+            || unreachable!("not walked")
+        ));
         assert!(!shares_with(
             &paths(Some("zero_copy_shared"), Some("zero_copy_shared")),
-            || unreachable!("not read")
+            || unreachable!("not read"),
+            || unreachable!("not walked")
         ));
         let on = paths(None, Some("zero_copy_shared"));
-        assert!(shares_with(&on, proven));
+        assert!(shares_with(&on, || answered(&intel, &[]), panel(&intel)));
         assert!(
-            !shares_with(&on, || Proof::NotAsked),
-            "a User worker's read"
+            !shares_with(
+                &on,
+                || answered(&intel, &["hevc_qsv"]),
+                panel(&["h264_qsv", "hevc_qsv"])
+            ),
+            "a cell of the panel's vendor that the child refused"
         );
-        assert!(!shares_with(&on, || Proof::Running), "the first session's");
-        assert!(!shares_with(&on, || Proof::Failed("fault".into())));
-        let refused = || {
-            let mut proof = proven();
-            if let Proof::Answered(answer) = &mut proof {
-                answer.refused.insert("hevc_qsv".into(), "open".into());
-            }
-            proof
-        };
-        assert!(!shares_with(&on, refused), "a cell the child refused");
         assert!(
-            !shares_with(&on, || Proof::Answered(Default::default())),
-            "no cell proven"
+            !shares_with(&on, || answered(&intel, &[]), panel(&[])),
+            "a panel whose vendor has no proven cell"
         );
+    }
+
+    /// FR-167 D31 (#5014), case 1, red first: an Intel session answered the
+    /// proof, and the next session's panel is driven by NVIDIA (a hybrid
+    /// laptop docked to a screen on the discrete GPU). The claim reads the
+    /// NVIDIA vendor's cells, which the QSV-only proof never covers, so it
+    /// keeps one device; the hold must stay, or the session waits in its
+    /// capture and reads every frame back on the CPU. Red: the hold that read
+    /// only whether the proof answered every cell it was asked lifted it.
+    #[test]
+    fn an_intel_proof_keeps_the_hold_of_a_session_on_an_nvidia_panel() {
+        let on = paths(None, Some("capture_wait,zero_copy_shared"));
+        let intel_proof = || answered(&["h264_qsv", "hevc_qsv"], &[]);
+        assert!(
+            !shares_with(&on, intel_proof, panel(&["h264_nvenc", "hevc_nvenc"])),
+            "an NVIDIA panel after an Intel session's proof"
+        );
+        assert!(
+            shares_with(&on, intel_proof, panel(&["h264_qsv", "hevc_qsv"])),
+            "the same proof, the Intel panel again"
+        );
+    }
+
+    /// FR-167 D31 (#5014), case 2, red first: a GPU-input cell adopted after
+    /// the proof (`caps::arm_retry`'s ladder). The proof is asked once per
+    /// process and never covers it, so the claim refuses it
+    /// (`not_proven:<cell>`); the hold must stay. Red: the hold that read only
+    /// the cells the proof was asked lifted it.
+    #[test]
+    fn a_cell_adopted_after_the_proof_keeps_the_hold() {
+        let on = paths(None, Some("capture_wait,zero_copy_shared"));
+        let asked_for_one = || answered(&["h264_qsv"], &[]);
+        assert!(
+            !shares_with(&on, asked_for_one, panel(&["h264_qsv", "hevc_qsv"])),
+            "hevc_qsv adopted after a proof asked for h264_qsv alone"
+        );
+        assert!(shares_with(&on, asked_for_one, panel(&["h264_qsv"])));
+    }
+
+    /// FR-167 D31 (#5014): a proof that proved no cell covers no list, so the
+    /// hold stays with no walk at all: a User worker's read (`not_asked`, its
+    /// proof is never asked), the first session's (`running`), a child that
+    /// failed, an answer with none proven. A walk that fails keeps the hold.
+    #[test]
+    fn a_proof_that_proved_no_cell_walks_nothing_and_a_failed_walk_keeps_the_hold() {
+        use crate::encode::caps::shared::Proof;
+        let on = paths(None, Some("zero_copy_shared"));
+        for proof in [
+            Proof::NotAsked,
+            Proof::Running,
+            Proof::Failed("fault".into()),
+            answered(&[], &["h264_qsv"]),
+            Proof::Answered(Default::default()),
+        ] {
+            let read = proof.clone();
+            assert!(
+                !shares_with(&on, move || read, || unreachable!("no walk")),
+                "{proof}"
+            );
+        }
+        assert!(!shares_with(
+            &on,
+            || answered(&["h264_qsv"], &[]),
+            || Err("CreateDXGIFactory1: 0x80004005".into())
+        ));
+    }
+
+    /// FR-167 D31 (#5014): where the hold and the claim agreed before the one
+    /// predicate, the hold reads as it did. Each row is a session the claim
+    /// reads the same way on both sides of #5014.
+    #[test]
+    fn where_the_hold_and_the_claim_agreed_the_hold_is_unchanged() {
+        use crate::encode::caps::shared::Proof;
+        let on = paths(None, Some("capture_wait,zero_copy_shared"));
+        let both = ["h264_qsv", "hevc_qsv"];
+        let rows: [(&str, Proof, &[&str], bool); 6] = [
+            (
+                "an Intel panel, every cell proven",
+                answered(&both, &[]),
+                &both,
+                true,
+            ),
+            (
+                "an Intel panel, a cell refused",
+                answered(&["h264_qsv"], &["hevc_qsv"]),
+                &both,
+                false,
+            ),
+            ("the first session", Proof::Running, &both, false),
+            ("a User worker", Proof::NotAsked, &both, false),
+            (
+                "a child that failed",
+                Proof::Failed("fault".into()),
+                &both,
+                false,
+            ),
+            (
+                "an NVIDIA panel, no proof asked",
+                Proof::NotAsked,
+                &["h264_nvenc"],
+                false,
+            ),
+        ];
+        for (row, proof, cells, master) in rows {
+            assert_eq!(shares_with(&on, || proof, panel(cells)), master, "{row}");
+        }
+    }
+
+    /// FR-167 D31 (#5014), the other way: a cell the child refused that the
+    /// panel's vendor no longer has. The claim takes device B, so the hold now
+    /// lifts with it; the hold that read only whether the proof answered every
+    /// cell it was asked kept it, which cost the session its pump's sleeps.
+    #[test]
+    fn a_refused_cell_the_panel_no_longer_has_lifts_the_hold() {
+        let on = paths(None, Some("capture_wait,zero_copy_shared"));
+        assert!(shares_with(
+            &on,
+            || answered(&["h264_qsv"], &["hevc_qsv"]),
+            panel(&["h264_qsv"])
+        ));
     }
 
     /// FR-135 R17 PR 3: with `cross_adapter` off, the class is never read: a

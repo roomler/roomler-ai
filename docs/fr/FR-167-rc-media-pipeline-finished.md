@@ -272,6 +272,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 - A new decision continues FR-135's numbers from D20, so that a Dn names one decision across both specs.
 - D21 to D27, taken on 2026-12-15, are written in full in §5.1. A phase PR that relies on one of them cites it.
 - D29, taken on 2026-12-15 for R5's second PR, is written in full in §5.1 too.
+- D31, taken on 2026-12-15 for #5014 (R5's capture hold and its claim), is written in full in §5.1 too.
 
 | # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
 |---|---|---|---|
@@ -292,6 +293,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D26** | How does FR-79's stall verdict read a blocked send once R7 takes the DC mutex out? | **taken 2026-12-15 at A: keep FR-79's proxy** (§5.1). T2's discriminator goes to FR-148, with B2 | nothing; holds R7 (#4985), whose PR merges after this record. FR-148 (#3953) carries T2 with B2 |
 | **D27** | What does R7's pair read, now that its RED missed the bar set before the run? | **taken 2026-12-15** (§5.1): R7's two claims, each red at its RED's figure and nothing on the new arm, and four reads of what the user sees, none of which may regress. Set after the RED, before any GREEN | nothing; holds R7's pair (AC5 of #4985), which is read after this record is on master |
 | **D29** | FR-135 §6.3 draws R5's encoder acquiring the shared slot on device B. Does R5 build that, or a copy into B's own pool on the capture thread? | **taken 2026-12-15: the copy** (§5.1). It amends §6.3's diagram. The drawn form is reopened only on the Intel pair's evidence, as a decision of its own | nothing; holds R5's second PR (#4987), which builds it. Its cost is read by R5's pair |
+| **D31** | R5's capture hold and its claim read one predicate. The hold is read before any capture device exists: where does it learn the panel's vendor? | **taken 2026-12-15: a walk at the pump's open** (§5.1), by the rule the capture binds device A by, never a cache the claim writes | nothing; holds #5014's PR, which builds it. R5's pair reads `shares=` with the claim of the pump's first capture: a reopen reads the claim again and the hold not, until #5025 |
 
 ### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, R7's stall verdict and its pair's bar
 
@@ -662,6 +664,60 @@ sequenceDiagram
 - **A lock tail on B shows in the field.** The 30 s window line reads `b_us_p99` and `b_us_max` beside `b_us_p50`.
 
 **Where it is written.** Here, in `docs/rc-media-pipeline.md`'s R5 section, and in the module docs of `capture::gpu_shared` and `system_context::zero_copy_shared`.
+
+#### D31: the capture hold and the claim read one predicate
+
+**The question.** R5's session form has two readers of the `gpu-shared` proof (#5014, from the review of #5010):
+
+| Reader | Where, and when | Asked before #5014 |
+|---|---|---|
+| the capture hold | `capture::pace::shares`, at the pump's open | did this process's proof answer every cell it was asked, with at least one? |
+| the claim | `system_context::zero_copy_shared::claim`, at the capture's first open | does the proof cover every proven GPU-input cell of this panel's vendor, with at least one? |
+
+They disagreed in the direction that lifts the hold: on a panel of another vendor than the proof's (an NVIDIA-driven output on a hybrid laptop after an Intel session answered the proof), and for a GPU-input cell adopted after the proof (`caps::arm_retry`'s ladder). Such a session waited in its capture and kept one device. A capture that waits hands out no GPU frame of its own device, so every frame was read back on the CPU for the session's life, the cost the claim exists to avoid. One predicate needs the panel's vendor at the pump's open, before any capture device exists. Where does the hold learn it?
+
+| Option | How the hold learns the panel's vendor |
+|---|---|
+| A | from a cache the claim writes at the capture's first open, as R17's class cache does (`pace::note_class`), with a walk while it is empty |
+| B | from a walk at the pump's open, to the adapter that owns the primary output, by the rule the capture's own open binds device A by (`dxgi_direct::find_primary_output`) |
+
+**Taken on 2026-12-15** for the hub, on #5014's PR: **B, the walk**, and ONE predicate, `encode::caps::shared::covers`, which both readers call. The claim reads the vendor off device A's adapter; the hold walks to the adapter device A is made on.
+
+```mermaid
+flowchart TD
+  O["a pump's open: zero_copy_shared on, GPU frames at the open, R17's route not landing"] --> P{"the proof, read and never asked: did it prove a cell?"}
+  P -->|"no: not_asked, running, failed, none_proven"| H["the hold stays: the pump keeps its sleeps, and walks no adapter"]
+  P -->|"yes"| W{"walk to the adapter that owns the primary output"}
+  W -->|"the walk failed"| H
+  W -->|"its vendor"| C{"covers: the proof admits every proven GPU-input cell of that vendor, and one at least"}
+  C -->|"no"| H
+  C -->|"yes"| L["the hold lifts: the capture waits, and the claim takes device B"]
+```
+
+**Why B.**
+
+| Case | A, a cache | B, a walk |
+|---|---|---|
+| A hybrid laptop docked, or a screen plugged in, between two sessions with none live | the cache holds the last capture's vendor until the next capture opens, so the next session's hold reads the old panel: #5014's first case again, with CPU frames for the session's life | reads the panel as it is at the pump's open |
+| The first session after a start | no cache yet, so it walks anyway | the same walk. Its proof reads `not_asked` (its own open starts the child), which covers nothing, so it walks nothing |
+| The SYSTEM worker | the claim's write, on the capture thread | a DXGI factory and an output enumeration on the pump's thread: no device, no duplication and no desktop to bind, as R17's `class_now` already walks at a pump's open |
+| A User worker | never written | its proof is never asked (only the SYSTEM worker's DXGI arm asks it), so it walks nothing |
+| A display change during a session | the hold is read once a pump and the claim once a capture, and a pump reopens its capture with the hold it read at its open (a capture error, a persisted transport flip, R4b's stage). So the two can drift apart mid-session: a panel that moved before such a reopen is #5014's first case again, with CPU frames for the rest of the session | the same: B changes only where the hold learns the vendor, not when it is read. #5025 reads the hold again at every capture (re)open |
+
+**What it costs.** One factory and one enumeration of adapters and outputs at a pump's open, and only with `zero_copy_shared` on, GPU frames at the open, R17's route not landing, and a proof that proved a cell. A walk that fails keeps the hold.
+
+**What is left.** A panel that moves between the hold's read and a claim's: the two then read two panels, and the session loses speed. Never a stall. #5025 takes it up: the hold read again at every capture (re)open, by one walk that answers R5's and R17's questions alike.
+
+| Window | How long | What the pair reads |
+|---|---|---|
+| The pump's open to its capture's first claim | The claim is read at the capture's first DXGI-direct open: about a second at most on a healthy start (`DXGI_INIT_MAX_ATTEMPTS`, 8 tries 120 ms apart), and a re-climb's 5 s or more after a start that fell to GDI (`DXGI_RECLIMB_INTERVAL`). A capture on the scrap rung reads no claim at all, and its frames are CPU frames anyway | `shares=true` beside a claim refusal, or beside no claim line |
+| The pump's open to any reopen of its capture | Each `capture::open_async` starts a new capture worker, with a new home and a new claim, while the pump keeps the hold it read at its open. A pump reopens at a capture error, at a persisted transport flip (or its stage's `reopen_at`), and in R4b's stage on a capture error. A hybrid laptop docked to a screen on its NVIDIA GPU, then a flip: the new claim reads `not_proven:<an NVENC cell>` while the pump still waits, so every frame is read back on the CPU for the rest of the session | a later claim line that differs from the first. The other way, a hold that read `not_asked` beside a reopen that claims device B, costs sleeps only |
+
+**The other way.** The one predicate also lifts the hold where the old one kept it while the claim took device B: a refused cell the panel no longer has. That cost the session only its pump's sleeps.
+
+**How it is kept.** `the_capture_hold_lifts_exactly_where_the_claim_takes_device_b` (`system_context::zero_copy_shared`) reads both readers on the same cells and proof, row by row, and was red on the old hold. `capture::pace` holds a cell for each of #5014's two cases, the rows where the two already agreed (unchanged), the other way (the hold now lifts), and the walk's rules. With `zero_copy_shared` off neither the proof nor the adapters are read.
+
+**Where it is written.** Here, in `docs/encoders.md`'s session form, in `docs/rc-media-pipeline.md`'s R5 section, and in the docs of `covers`, `capture::pace::shares` and `system_context::zero_copy_shared`.
 
 ## 6. Out of scope
 
