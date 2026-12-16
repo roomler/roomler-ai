@@ -2512,7 +2512,7 @@ pub(crate) mod stand_in {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4934,8 +4934,8 @@ mod tests {
     /// Each line of a Rust source with its comments left out: `//` to the end
     /// of the line, and `/* */` (nested, across lines), but only outside a
     /// string, a raw string or a character literal, which are kept as code
-    /// is. A lifetime or a label is code.
-    fn code_lines(text: &str) -> Vec<String> {
+    /// is. A lifetime or a label is code. (`peer.rs`'s exit cell reads it too.)
+    pub(crate) fn code_lines(text: &str) -> Vec<String> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum In {
             Code,
