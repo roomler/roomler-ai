@@ -203,7 +203,7 @@ export const useWsStore = defineStore('ws', () => {
   let connectedDeadline: ReturnType<typeof setTimeout> | null = null
   // #5049 — the sockets in a row the page ended for no `connected` frame: the
   // next one waits `connectedDeadlineMs(connectedMisses)`. Any `connected`
-  // frame sets it back to 0.
+  // frame, and a sign-out, set it back to 0.
   let connectedMisses = 0
   // #5041 — the kill switch, as read at this socket's dial.
   let downwardOn = true
@@ -962,8 +962,9 @@ export const useWsStore = defineStore('ws', () => {
     cleanup()
     unwatchVisibility()
     // FR-162 P2 — a sign-out ends the parked state: the next sign-in dials
-    // as a page's first dial does.
+    // as a page's first dial does, and (#5049) waits one period for its frame.
     unpark()
+    connectedMisses = 0
     socket?.close()
     socket = null
     status.value = 'disconnected'

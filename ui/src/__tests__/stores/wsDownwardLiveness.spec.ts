@@ -671,6 +671,55 @@ describe('#5049: a frame the server holds past the first wait still reaches the 
     expect(third.closedByPage).toBe(true)
   })
 
+  it('a re-connect sets the wait back too, not only a page\'s first connect', () => {
+    // Connected, then its pod goes; the close's own redial comes 3 s later.
+    const { s } = connectedStore()
+    s.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(2)
+    // That socket misses its frame: one miss in a row.
+    const missed = last()
+    missed.opens()
+    vi.advanceTimersByTime(CONNECT)
+    expect(missed.closedByPage).toBe(true)
+    vi.advanceTimersByTime(JITTER / 2)
+    expect(dials).toHaveLength(3)
+    // The next one connects, a re-connect for the shell: the count is set back.
+    const back = last()
+    back.opens()
+    back.says(connectedFrame('c-3'))
+    expect(useWsStore().status).toBe('connected')
+    expect(reconnected).toBe(1)
+    // Its pod goes too, and the socket after it misses: ended at one period, not two.
+    back.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(4)
+    const next = last()
+    next.opens()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(next.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(next.closedByPage).toBe(true)
+  })
+
+  it('a sign-out sets the wait back: the next sign-in\'s first socket waits one period', () => {
+    const { ws } = openStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    expect(dials).toHaveLength(2)
+    // One miss in a row: this socket waits 60 s. The person signs out during it.
+    last().opens()
+    vi.advanceTimersByTime(10_000)
+    ws.disconnect()
+    ws.connect()
+    expect(dials).toHaveLength(3)
+    const first = last()
+    first.opens()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(first.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(first.closedByPage).toBe(true)
+  })
+
   it('a socket that closes before its frame keeps the count: it is no miss, and sets nothing back', () => {
     openStore()
     vi.advanceTimersByTime(CONNECT + JITTER / 2)
