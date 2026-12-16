@@ -12,6 +12,7 @@
 //!   that connection is the caller's own seat in this room.
 
 use crate::fixtures::test_app::TestApp;
+use bson::{Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
@@ -315,4 +316,336 @@ async fn a_join_ends_no_connection_but_the_callers_own_in_this_room() {
     assert!(seated(&mut b, room).await);
     assert!(seated(&mut c, room).await);
     assert!(seated(&mut e, elsewhere).await);
+}
+
+// ── #5048: a call left in progress with nobody in it ────────────
+//
+// A start that finds the room's call in progress, held by nobody for a minute
+// (`call::ORPHANED_AFTER`), ends it and begins a new one, so the room hears
+// "a call started" once. A pod roll's rejoin must never be taken for that:
+// its pages come back within seconds, and the guard is the three roll cases.
+
+/// The conference module, as the pod serving the call holds it.
+fn conference(app: &TestApp) -> &roomler_ai_mod_conference::ConferenceState {
+    app.state
+        .modules
+        .conference
+        .as_ref()
+        .expect("the conference module is mounted in tests")
+}
+
+fn oid(hex: &str) -> ObjectId {
+    ObjectId::parse_str(hex).expect("an object id")
+}
+
+/// `ms` milliseconds ago, as the store keeps a time.
+fn ago(ms: i64) -> bson::DateTime {
+    bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() - ms)
+}
+
+const AN_HOUR: i64 = 3_600_000;
+
+/// The person joins the room, so its call's notices are theirs.
+async fn room_join(app: &TestApp, tenant_id: &str, room_id: &str, token: &str) {
+    let resp = app
+        .auth_post(
+            &format!("/api/tenant/{tenant_id}/room/{room_id}/join"),
+            token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200, "room join");
+}
+
+async fn room_doc(app: &TestApp, room_id: &str) -> Document {
+    app.state
+        .db
+        .collection::<Document>("rooms")
+        .find_one(doc! { "_id": oid(room_id) })
+        .await
+        .unwrap()
+        .expect("the room")
+}
+
+async fn call_record(app: &TestApp, call_id: ObjectId) -> Document {
+    app.state
+        .db
+        .collection::<Document>("call_sessions")
+        .find_one(doc! { "_id": call_id })
+        .await
+        .unwrap()
+        .expect("the call's stats record")
+}
+
+/// The room's call began an hour ago.
+async fn began_an_hour_ago(app: &TestApp, room_id: &str) {
+    app.state
+        .db
+        .collection::<Document>("rooms")
+        .update_one(
+            doc! { "_id": oid(room_id) },
+            doc! { "$set": { "actual_start_time": ago(AN_HOUR) } },
+        )
+        .await
+        .unwrap();
+}
+
+/// How many `room:call_started` this socket hears up to its `updates`-th
+/// `room:call_updated`. A join's count update marks the end: what a start
+/// before it sent, the socket has by then (one socket delivers in order).
+async fn starts_heard(ws: &mut WsStream, updates: usize) -> usize {
+    let mut started = 0;
+    for _ in 0..updates {
+        started += frames_until(ws, "room:call_updated", 5)
+            .await
+            .iter()
+            .filter(|f| f["type"] == "room:call_started")
+            .count();
+    }
+    started
+}
+
+/// AC1 — a start whose join never came leaves the call in progress with
+/// nobody in it. An hour later, the next start ends that call and begins a
+/// new one: the room hears "a call started" once, and every member but the
+/// one starting gets one bell. Before #5048 the start found the call in
+/// progress and began it again in silence (#5047 tells the room only on the
+/// transition). The orphan's records close: its stats record as `orphaned`,
+/// and the room holds the new call.
+#[tokio::test]
+async fn a_start_ends_a_call_nobody_joined_and_tells_the_room_once() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("orphan1").await;
+    let tid = &tenant.tenant_id;
+    let rid = &tenant.rooms[0].id;
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    room_join(&app, tid, rid, member).await;
+    let (mut page, _) = connect(&app, admin).await;
+
+    // The admin starts a call, and their join never comes.
+    call(&app, tid, rid, admin, "start", None).await;
+    next_of(&mut page, "room:call_started", 5).await;
+    let orphan = room_doc(&app, rid)
+        .await
+        .get_object_id("current_call_id")
+        .expect("the call's id");
+    began_an_hour_ago(&app, rid).await;
+
+    // An hour later the member joins: a start, then the join. The admin
+    // follows, starting the call again first as every Join does.
+    call(&app, tid, rid, member, "start", None).await;
+    call(&app, tid, rid, member, "join", None).await;
+    call(&app, tid, rid, admin, "start", None).await;
+    call(&app, tid, rid, admin, "join", None).await;
+
+    assert_eq!(
+        starts_heard(&mut page, 2).await,
+        1,
+        "the room heard the call that replaced the orphan start once"
+    );
+    assert_eq!(call_bells(&app, admin).await, 1, "the admin's call bells");
+    assert_eq!(call_bells(&app, member).await, 1, "the member's call bells");
+
+    let room = room_doc(&app, rid).await;
+    assert_eq!(room.get_str("conference_status").unwrap(), "in_progress");
+    let current = room.get_object_id("current_call_id").expect("a call");
+    assert_ne!(current, orphan, "the new call kept the orphan's id");
+    let ended = call_record(&app, orphan).await;
+    assert_eq!(ended.get_str("end_reason").unwrap(), "orphaned", "{ended}");
+    assert!(ended.get_datetime("ended_at").is_ok(), "{ended}");
+    let live = call_record(&app, current).await;
+    assert_eq!(live.get("ended_at"), Some(&bson::Bson::Null), "{live}");
+}
+
+/// AC1 — the same for a call whose last person left an hour ago while the
+/// server could not end it: the leave closed their session and the count
+/// (`RoomDao::leave_participant`), and the end after it never ran (the pod
+/// went between the two). The next start ends it and tells the room once.
+#[tokio::test]
+async fn a_start_ends_a_call_its_last_person_left_long_ago_and_tells_the_room_once() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("orphan2").await;
+    let tid = &tenant.tenant_id;
+    let rid = &tenant.rooms[0].id;
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    room_join(&app, tid, rid, member).await;
+    let (mut page, _) = connect(&app, member).await;
+
+    call(&app, tid, rid, admin, "start", None).await;
+    next_of(&mut page, "room:call_started", 5).await;
+    call(&app, tid, rid, admin, "join", None).await;
+    next_of(&mut page, "room:call_updated", 5).await;
+    // The leave runs, the end does not.
+    let left = conference(&app)
+        .rooms
+        .leave_participant(oid(rid), oid(&tenant.admin.id), None)
+        .await
+        .unwrap();
+    assert!(left.was_last_session);
+    // All of it an hour ago: the start, and the session's close.
+    began_an_hour_ago(&app, rid).await;
+    app.state
+        .db
+        .collection::<Document>("room_members")
+        .update_many(
+            doc! { "room_id": oid(rid), "sessions.0": { "$exists": true } },
+            doc! { "$set": {
+                "sessions.$[].joined_at": ago(2 * AN_HOUR),
+                "sessions.$[].left_at": ago(AN_HOUR),
+            } },
+        )
+        .await
+        .unwrap();
+    let room = room_doc(&app, rid).await;
+    assert_eq!(room.get_str("conference_status").unwrap(), "in_progress");
+
+    call(&app, tid, rid, member, "start", None).await;
+    call(&app, tid, rid, member, "join", None).await;
+
+    assert_eq!(
+        starts_heard(&mut page, 1).await,
+        1,
+        "the room heard it once"
+    );
+    assert_eq!(call_bells(&app, admin).await, 1, "the admin's call bells");
+    assert_eq!(call_bells(&app, member).await, 1, "the member's call bells");
+}
+
+/// A call in progress that began an hour ago, with the admin and the member
+/// in it, each on a page whose socket is open: the sockets, and their
+/// connection ids.
+async fn an_hour_long_call(
+    app: &TestApp,
+    tid: &str,
+    rid: &str,
+    admin: &str,
+    member: &str,
+) -> ((WsStream, String), (WsStream, String)) {
+    room_join(app, tid, rid, member).await;
+    let (a, ca) = connect(app, admin).await;
+    let (mut m, cm) = connect(app, member).await;
+    call(app, tid, rid, admin, "start", None).await;
+    next_of(&mut m, "room:call_started", 5).await;
+    call(app, tid, rid, admin, "join", Some(&ca)).await;
+    call(app, tid, rid, member, "join", Some(&cm)).await;
+    began_an_hour_ago(app, rid).await;
+    ((a, ca), (m, cm))
+}
+
+/// Both pages come back on new sockets and join again, at once: each page's
+/// `call/start` goes out before either page's `call/join`
+/// (`ui/src/stores/conference.ts` `rejoinOnce`). Answers how many
+/// `room:call_started` each new socket heard.
+async fn both_pages_rejoin(
+    app: &TestApp,
+    tid: &str,
+    rid: &str,
+    admin: &str,
+    member: &str,
+) -> (usize, usize) {
+    let (mut a, ca) = connect(app, admin).await;
+    let (mut m, cm) = connect(app, member).await;
+    call(app, tid, rid, admin, "start", None).await;
+    call(app, tid, rid, member, "start", None).await;
+    call(app, tid, rid, admin, "join", Some(&ca)).await;
+    call(app, tid, rid, member, "join", Some(&cm)).await;
+    (starts_heard(&mut a, 2).await, starts_heard(&mut m, 2).await)
+}
+
+/// AC2 — a pod roll as the dying pod leaves it. It exits without ending its
+/// user sockets (`crates/api/src/main.rs`, the graceful shutdown), so the
+/// server never runs their close: every session stays open, the count stays
+/// up and the call in progress. Both pages come back and join again: no one
+/// hears a call start, and no one gets a bell.
+#[tokio::test]
+async fn a_roll_that_left_the_sessions_open_tells_no_one() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("orphan3").await;
+    let tid = &tenant.tenant_id;
+    let rid = &tenant.rooms[0].id;
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    // The old sockets stay open here: the server never saw them close.
+    let (old_a, old_m) = an_hour_long_call(&app, tid, rid, admin, member).await;
+
+    let heard = both_pages_rejoin(&app, tid, rid, admin, member).await;
+    assert_eq!(
+        heard,
+        (0, 0),
+        "a roll's rejoin told the room a call started"
+    );
+    assert_eq!(call_bells(&app, member).await, 1, "the member's call bells");
+    assert_eq!(call_bells(&app, admin).await, 0, "the admin's call bells");
+    drop((old_a, old_m));
+}
+
+/// AC2 — a pod roll once a new pod has booted. Its startup reset ended every
+/// call in progress and closed their sessions (`maintenance::
+/// stale_call_reset`). The first page back starts the call again and tells
+/// the room, as since #5047. The second page's start finds that call just
+/// begun, nobody joined yet: no orphan, so it tells no one. One "call
+/// started" for the whole roll. A window of 0 would end the call there and
+/// tell the room twice.
+#[tokio::test]
+async fn a_roll_after_the_boot_reset_tells_the_room_once() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("orphan4").await;
+    let tid = &tenant.tenant_id;
+    let rid = &tenant.rooms[0].id;
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    let (old_a, old_m) = an_hour_long_call(&app, tid, rid, admin, member).await;
+    roomler_ai_mod_conference::maintenance::stale_call_reset(conference(&app))
+        .await
+        .unwrap();
+    assert_eq!(
+        room_doc(&app, rid)
+            .await
+            .get_str("conference_status")
+            .unwrap(),
+        "ended"
+    );
+
+    let heard = both_pages_rejoin(&app, tid, rid, admin, member).await;
+    assert_eq!(heard, (1, 1), "the roll told the room other than once");
+    assert_eq!(call_bells(&app, member).await, 2, "the member's call bells");
+    assert_eq!(call_bells(&app, admin).await, 0, "the admin's call bells");
+    drop((old_a, old_m));
+}
+
+/// AC2 — a roll whose sessions closed while the call stayed in progress: the
+/// leaves ran and the end did not (a pod gone between
+/// `RoomDao::leave_participant` and `settle_call_after_departure`). The call
+/// began an hour ago, but the room went empty only now. The pages come back
+/// within the window: no one hears a call start. A window measured from the
+/// call's start would end it here, and ring the whole room on a roll.
+#[tokio::test]
+async fn a_rejoin_within_the_window_of_the_last_leave_tells_no_one() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("orphan5").await;
+    let tid = &tenant.tenant_id;
+    let rid = &tenant.rooms[0].id;
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    let ((old_a, ca), (old_m, cm)) = an_hour_long_call(&app, tid, rid, admin, member).await;
+    let rooms = &conference(&app).rooms;
+    rooms
+        .leave_participant(oid(rid), oid(&tenant.admin.id), Some(&ca))
+        .await
+        .unwrap();
+    rooms
+        .leave_participant(oid(rid), oid(&tenant.member.id), Some(&cm))
+        .await
+        .unwrap();
+    let room = room_doc(&app, rid).await;
+    assert_eq!(room.get_str("conference_status").unwrap(), "in_progress");
+    assert_eq!(room.get("participant_count"), Some(&bson::Bson::Int32(0)));
+
+    let heard = both_pages_rejoin(&app, tid, rid, admin, member).await;
+    assert_eq!(
+        heard,
+        (0, 0),
+        "a roll's rejoin told the room a call started"
+    );
+    assert_eq!(call_bells(&app, member).await, 1, "the member's call bells");
+    assert_eq!(call_bells(&app, admin).await, 0, "the admin's call bells");
+    drop((old_a, old_m));
 }
