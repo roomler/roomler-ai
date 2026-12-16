@@ -89,6 +89,42 @@ pub enum NoCell {
     NoRow { transport: &'static str },
 }
 
+/// The chroma a session's binding asks for, read as its pump reads
+/// `chroma_pref`: the RTP track carries 4:2:0 alone; VP9 takes the session's
+/// word, then `ROOMLERD_VP9_CHROMA`, then 4:4:4 (`peer::vp9_chroma_is_444`);
+/// HEVC, AV1 and H.264 go 4:4:4 only when the session says `yuv444`.
+pub fn session_chroma(path: SessionPath, chroma_pref: Option<&str>) -> ChromaFormat {
+    match path {
+        SessionPath::Rtp => ChromaFormat::Yuv420,
+        SessionPath::Dc(DC_VP9_444) => {
+            let said = chroma_pref.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "yuv420" | "420" => Some(ChromaFormat::Yuv420),
+                "yuv444" | "444" => Some(ChromaFormat::Yuv444),
+                _ => None,
+            });
+            said.unwrap_or_else(vp9_chroma_default)
+        }
+        SessionPath::Dc(_) if chroma_pref == Some("yuv444") => ChromaFormat::Yuv444,
+        SessionPath::Dc(_) => ChromaFormat::Yuv420,
+    }
+}
+
+/// `ROOMLERD_VP9_CHROMA`, as libvpx's pump reads it.
+#[cfg(feature = "vp9-444")]
+fn vp9_chroma_default() -> ChromaFormat {
+    match crate::encode::libvpx::vp9_chroma_from_env() {
+        crate::encode::libvpx::Vp9Chroma::Yuv444 => ChromaFormat::Yuv444,
+        crate::encode::libvpx::Vp9Chroma::Yuv420 => ChromaFormat::Yuv420,
+    }
+}
+
+/// A build with no libvpx carries no `data-channel-vp9-444`, so nothing
+/// reads this; 4:4:4 is the pump's own default.
+#[cfg(not(feature = "vp9-444"))]
+fn vp9_chroma_default() -> ChromaFormat {
+    ChromaFormat::Yuv444
+}
+
 /// The codec of a `chosen_codec` spelling.
 pub fn codec_of_name(name: &str) -> Option<VideoCodec> {
     match name.to_ascii_lowercase().as_str() {

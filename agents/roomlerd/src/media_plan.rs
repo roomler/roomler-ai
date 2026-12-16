@@ -327,6 +327,20 @@ impl Plan {
         });
     }
 
+    /// FR-167 D33 (R10a) — the RTP track's open walked the session's binding
+    /// and `cell` opened: each row that failed before it is an arrow to the
+    /// next, the last to `cell`. The RTP pump names no capture and no rate, so
+    /// neither is said here.
+    fn rtp_row_opened(&mut self, cell: &str, failed: &[(String, String)], at_ms: u64) {
+        if let Some(previous) = self.cell.take().filter(|c| c != cell) {
+            self.step(&previous, cell, "rebuild", at_ms);
+        }
+        self.failed_steps(failed, cell, at_ms);
+        self.chroma = Some("yuv420");
+        self.cell = Some(cell.to_string());
+        self.stopped = None;
+    }
+
     fn no_encoder(&mut self, error: &str, failed: &[(String, String)], at_ms: u64) {
         self.failed_steps(failed, "none", at_ms);
         self.cell = None;
@@ -623,6 +637,22 @@ pub(crate) fn no_encoder(session_id: ObjectId, error: &str, failed: &[(String, S
     with(session_id, |p, at| p.no_encoder(error, failed, at));
 }
 
+/// FR-167 D33 (R10a) — what the RTP track's open of the session's binding
+/// tried: the cell that opened, or none, and each row that did not, by its
+/// cell's name, in order. The rows are the attempts of R2's ladder. Called from
+/// the open's blocking thread, which records no `OpenTrail`: the walk holds the
+/// attempts itself.
+pub(crate) fn rtp_rows_tried(
+    session_id: ObjectId,
+    opened: Option<&str>,
+    failed: &[(String, String)],
+) {
+    with(session_id, |p, at| match opened {
+        Some(cell) => p.rtp_row_opened(cell, failed, at),
+        None => p.no_encoder("no row of the session's binding opened", failed, at),
+    });
+}
+
 /// The running encoder failed past its rebuilds, and the pump is exiting.
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub(crate) fn encoder_fault(session_id: ObjectId, error: &str) {
@@ -833,6 +863,53 @@ mod tests {
             json.contains(r#""stopped":{"why":"no_encoder","detail":"#),
             "{json}"
         );
+    }
+
+    /// FR-167 D33 (R10a) — an RTP session with `cell_table` on: the rows its
+    /// open walked are the ladder's arrows, by cell, to the one that opened; a
+    /// later open of another row is a rebuild; none opened says `stopped`.
+    #[test]
+    fn an_rtp_open_of_the_binding_names_each_row_it_tried() {
+        let mut p = Plan::new(None, "h265");
+        p.rtp_row_opened(
+            "hevc_nvenc:yuv420",
+            &failed(&["hevc_qsv:yuv420", "hevc_amf:yuv420"]),
+            3,
+        );
+        let arrows: Vec<_> = p
+            .ladder
+            .iter()
+            .map(|s| (s.from.as_str(), s.to.as_str()))
+            .collect();
+        assert_eq!(
+            arrows,
+            [
+                ("hevc_qsv:yuv420", "hevc_amf:yuv420"),
+                ("hevc_amf:yuv420", "hevc_nvenc:yuv420"),
+            ]
+        );
+        assert_eq!(p.cell.as_deref(), Some("hevc_nvenc:yuv420"));
+        assert_eq!(p.chroma, Some("yuv420"));
+        assert!(
+            p.capture.is_none() && p.fps.is_none(),
+            "the RTP pump names neither"
+        );
+
+        p.rtp_row_opened("hevc_vaapi:yuv420", &[], 9);
+        let last = p.ladder.last().unwrap();
+        assert_eq!(
+            (last.from.as_str(), last.to.as_str(), last.why.as_str()),
+            ("hevc_nvenc:yuv420", "hevc_vaapi:yuv420", "rebuild")
+        );
+
+        let mut none = Plan::new(None, "h264");
+        none.no_encoder(
+            "no row of the session's binding opened",
+            &failed(&["h264_openh264:yuv420"]),
+            4,
+        );
+        assert_eq!(none.stopped.as_ref().map(|s| s.why), Some("no_encoder"));
+        assert_eq!(none.ladder[0].to, "none");
     }
 
     /// An exit after frames names the cell it left.
@@ -1299,7 +1376,13 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&payload.expect("a payload")).unwrap();
         assert_eq!(
             v["legacy"],
-            serde_json::json!(["capture_stage", "encode_stage", "rtp_sink", "high_refresh"])
+            serde_json::json!([
+                "capture_stage",
+                "encode_stage",
+                "cell_table",
+                "rtp_sink",
+                "high_refresh"
+            ])
         );
         assert_eq!(v["refused"], serde_json::json!(["encode_stage:legacy"]));
         assert_eq!(

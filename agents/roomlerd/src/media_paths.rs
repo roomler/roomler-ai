@@ -131,7 +131,9 @@ impl MediaPath {
             CaptureWait => &[CaptureStage, EncodeStage, HighRefresh],
             CaptureStage => &[EncodeStage, HighRefresh],
             DcSink => &[EncodeStage, HighRefresh],
-            EncodeStage => &[RtpSink],
+            // FR-167 D33: the cell table's DataChannel open is the stage's
+            // opener, so `cell_table` stands on `encode_stage`.
+            EncodeStage => &[CellTable, RtpSink],
             _ => &[],
         }
     }
@@ -224,6 +226,15 @@ impl Rules {
     /// (`system_context::zero_copy_shared`). Its canary is
     /// `rc_media_canary=capture_wait,zero_copy_shared`: with the wait, such a
     /// session waits in the capture, since its frames go out on B.
+    ///
+    /// FR-135 R10 (#5028, FR-167 D33) — `cell_table` is built and off by
+    /// default: the hello, the pick, the RTP bind and the RTP open read the
+    /// cell table's rows, with no Media Foundation row (D3). It stands on
+    /// `encode_stage`, so its canary is
+    /// `rc_media_canary=capture_wait,capture_stage,dc_sink,encode_stage,cell_table`,
+    /// and `rc_media_legacy=encode_stage` sends it back too. A session runs it
+    /// only when the hello in force was rendered from the rows as well
+    /// (`encode::cell_table::arm`).
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -232,6 +243,7 @@ impl Rules {
             | ZeroCopyShared.bit()
             | DcSink.bit()
             | EncodeStage.bit()
+            | CellTable.bit()
             | HighRefresh.bit()
             | CrossAdapter.bit()
             | CopyReadback.bit(),
@@ -263,6 +275,10 @@ pub enum Refusal {
     /// before the session ran the entry, so the session does not run it: a
     /// crash under it would leave nothing to hold it by.
     Unguarded,
+    /// FR-167 D33 — `cell_table` only: the last hello this process sent was
+    /// not rendered from the rows (`encode::cell_table::arm`), so the session
+    /// keeps the old readers rather than bind from rows no hello offered.
+    Hello,
 }
 
 impl fmt::Display for Refusal {
@@ -273,6 +289,7 @@ impl fmt::Display for Refusal {
             Refusal::Requires(p) => write!(f, "requires:{p}"),
             Refusal::Crashed => f.write_str("crashed"),
             Refusal::Unguarded => f.write_str("unguarded"),
+            Refusal::Hello => f.write_str("hello"),
         }
     }
 }
@@ -413,6 +430,22 @@ impl MediaPaths {
     /// Whether these paths carry a crash guard's mark.
     pub fn is_marked(&self) -> bool {
         self.mark.0.is_some()
+    }
+
+    /// FR-167 D33 — these paths, with `cell_table` held to the hello's arm:
+    /// a session runs it only when its own arm and `hello`, the arm of the
+    /// last hello this process sent, are both on. Held back, it runs the old
+    /// readers, leaves `new`, and `refused` names it `cell_table:hello`. No
+    /// path stands on `cell_table`, so nothing else moves.
+    pub fn with_hello_arm(mut self, hello: bool) -> Self {
+        if hello || !self.is_new(CellTable) {
+            return self;
+        }
+        debug_assert!(CellTable.needed_by().is_empty());
+        self.old |= CellTable.bit();
+        self.canary.retain(|p| *p != CellTable);
+        self.refused.push((CellTable, Refusal::Hello));
+        self
     }
 
     /// The paths this session runs on their NEW code, by a canary entry or a
@@ -674,6 +707,7 @@ mod tests {
         assert_eq!(need(EncodeStage), vec![CaptureWait, CaptureStage, DcSink]);
         assert_eq!(need(HighRefresh), vec![CaptureWait, CaptureStage, DcSink]);
         assert_eq!(need(RtpSink), vec![EncodeStage]);
+        assert_eq!(need(CellTable), vec![EncodeStage], "FR-167 D33");
         for p in [
             Stats,
             MediaPlan,
@@ -681,7 +715,6 @@ mod tests {
             ZeroCopyShared,
             DcSink,
             SctpRto,
-            CellTable,
             RecordingDoor,
             CrossAdapter,
             CopyReadback,
@@ -766,13 +799,23 @@ mod tests {
         assert_eq!(s.legacy, vec![CaptureWait]);
         assert_eq!(
             s.implied,
-            vec![CaptureStage, EncodeStage, RtpSink, HighRefresh]
+            vec![CaptureStage, EncodeStage, CellTable, RtpSink, HighRefresh]
         );
-        for p in [CaptureWait, CaptureStage, EncodeStage, RtpSink, HighRefresh] {
+        for p in [
+            CaptureWait,
+            CaptureStage,
+            EncodeStage,
+            CellTable,
+            RtpSink,
+            HighRefresh,
+        ] {
             assert!(!s.is_new(p), "{p}");
         }
         let s = resolve(&entries(&[DcSink]), &Entries::default());
-        assert_eq!(s.implied, vec![EncodeStage, RtpSink, HighRefresh]);
+        assert_eq!(
+            s.implied,
+            vec![EncodeStage, CellTable, RtpSink, HighRefresh]
+        );
     }
 
     /// FR-135 R7 (#4985) — `dc_sink` is built and off by default. A device's
@@ -793,7 +836,13 @@ mod tests {
         assert_eq!(s.refused_wire(), vec!["dc_sink:legacy"]);
         assert_eq!(
             s.legacy_wire(),
-            vec!["dc_sink", "encode_stage", "rtp_sink", "high_refresh"]
+            vec![
+                "dc_sink",
+                "encode_stage",
+                "cell_table",
+                "rtp_sink",
+                "high_refresh"
+            ]
         );
     }
 
@@ -852,6 +901,70 @@ mod tests {
         assert_eq!(s.refused_wire(), vec!["capture_wait:legacy"]);
 
         assert!(EncodeStage.built() && HighRefresh.built() && !RtpSink.built());
+        assert!(CellTable.built(), "R10 (FR-167 D33), above encode_stage");
+    }
+
+    /// FR-135 R10 (#5028, FR-167 D33) — `cell_table` is built and off by
+    /// default. It stands on `encode_stage`, so a device's canary takes it
+    /// only with the stage and the three under it, and
+    /// `rc_media_legacy=cell_table`, `encode_stage` or any path under them
+    /// sends a session back to the old readers.
+    #[test]
+    fn cell_table_is_built_and_off_until_a_canary_asks_with_the_stage_below() {
+        assert!(CellTable.built());
+        assert!(!MediaPaths::default().is_new(CellTable));
+
+        let all = [CaptureWait, CaptureStage, DcSink, EncodeStage, CellTable];
+        let s = resolve(&Entries::default(), &entries(&all));
+        assert!(s.is_new(CellTable), "with the stage below it, it takes");
+        assert!(s.refused.is_empty());
+
+        let s = resolve(
+            &Entries::default(),
+            &entries(&[CaptureWait, CaptureStage, DcSink, CellTable]),
+        );
+        assert!(!s.is_new(CellTable));
+        assert_eq!(s.refused_wire(), vec!["cell_table:requires:encode_stage"]);
+
+        for legacy in all {
+            let s = resolve(&entries(&[legacy]), &entries(&all));
+            assert!(!s.is_new(CellTable), "{legacy} sends it back");
+        }
+        let s = resolve(&entries(&[EncodeStage]), &Entries::default());
+        assert_eq!(
+            s.legacy_wire(),
+            vec!["encode_stage", "cell_table", "rtp_sink"]
+        );
+    }
+
+    /// FR-167 D33 — a session runs `cell_table` only when the last hello was
+    /// rendered from the rows too. Held back by the hello, it leaves `new` and
+    /// the canary list, `refused` names `cell_table:hello`, and nothing else
+    /// moves, since no path stands on it. A session that was not running it
+    /// is left exactly as it was.
+    #[test]
+    fn cell_table_waits_for_a_hello_rendered_from_the_rows() {
+        assert!(CellTable.needed_by().is_empty());
+        let all = [CaptureWait, CaptureStage, DcSink, EncodeStage, CellTable];
+        let on = resolve(&Entries::default(), &entries(&all));
+        assert_eq!(on.clone().with_hello_arm(true), on);
+
+        let held = on.clone().with_hello_arm(false);
+        assert!(!held.is_new(CellTable));
+        for p in [CaptureWait, CaptureStage, DcSink, EncodeStage] {
+            assert!(held.is_new(p), "{p} keeps its own arm");
+        }
+        assert_eq!(
+            held.canary(),
+            &[CaptureWait, CaptureStage, DcSink, EncodeStage]
+        );
+        assert_eq!(held.refused_wire(), vec!["cell_table:hello"]);
+        assert!(!held.new_wire().contains(&"cell_table"));
+
+        let off = MediaPaths::default();
+        assert_eq!(off.clone().with_hello_arm(false), off);
+        let legacy = resolve(&entries(&[CellTable]), &entries(&all));
+        assert_eq!(legacy.clone().with_hello_arm(false), legacy);
     }
 
     /// FR-135 R8 (FR-167 #5003) — `encode_stage` is built and off by default.
