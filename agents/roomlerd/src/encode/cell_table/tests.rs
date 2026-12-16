@@ -870,3 +870,81 @@ fn the_shadow_takes_a_host_outside_the_table() {
         ProbedFields::default()
     );
 }
+
+// ── R10 (FR-167 D33): a session binds one row ─────────────────────────────
+
+/// The browser classes a session's request can carry, by the codecs its offer
+/// lists: one that decodes every codec, Firefox without OpenH264, one that
+/// lists only the VP codecs, and a controller from before the list.
+const BROWSERS: &[(&str, &[&str])] = &[
+    ("every codec", &["av1", "h265", "vp9", "h264", "vp8"]),
+    ("no H.264", &["vp8", "vp9", "av1"]),
+    ("VP only", &["vp9", "vp8"]),
+    ("lists nothing", &[]),
+];
+
+/// R10's RED (FR-167 D33): every recorded host × every path its hello offers
+/// (each transport, and the RTP track) × every browser class × both chroma
+/// requests, through `pick`. A session's binding holds rows its path opens on
+/// that host, proven by the hello, none of them Media Foundation's (D3), and
+/// every one of them of the codec the session binds. A refusal by name is not
+/// a wrong binding.
+#[test]
+fn a_session_binds_only_a_row_its_path_opens() {
+    let file = load();
+    let mut wrong: Vec<String> = Vec::new();
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        let paths: Vec<SessionPath> = std::iter::once(SessionPath::Rtp)
+            .chain(
+                caps.transports
+                    .iter()
+                    .map(|t| SessionPath::of(Some(t.as_str()))),
+            )
+            .collect();
+        for path in paths {
+            for (class, list) in BROWSERS {
+                let browser: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+                for chroma in ChromaFormat::ALL {
+                    let at = format!("{}, {path:?}, {class}, {}", f.name, chroma.wire());
+                    let Ok(b) = pick(
+                        path,
+                        &browser,
+                        crate::encode::EncoderPreference::Auto,
+                        chroma,
+                        &caps,
+                    ) else {
+                        continue;
+                    };
+                    if b.rows.is_empty() {
+                        wrong.push(format!("{at}: binds {} and opens no row", b.codec_name()));
+                    }
+                    for r in &b.rows {
+                        if r.codec != b.codec {
+                            wrong.push(format!(
+                                "{at}: binds {} and opens {}",
+                                b.codec_name(),
+                                r.id.wire()
+                            ));
+                        }
+                        if !r.has_path(path.media_path()) || !proven_here(r, &caps) {
+                            wrong.push(format!(
+                                "{at}: {} is not a row this path opens here",
+                                r.id.wire()
+                            ));
+                        }
+                        if r.family == Family::MediaFoundation {
+                            wrong.push(format!("{at}: {} is retired by D3", r.id.wire()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} bindings hold what their path does not open:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}

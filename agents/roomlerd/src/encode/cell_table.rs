@@ -33,8 +33,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use roomler_ai_remote_control::models::{ChromaFormat, VideoBackend, VideoCell, VideoCodec};
 use serde::{Deserialize, Serialize};
 
+mod pick;
 #[cfg(test)]
 mod tests;
+
+pub use pick::{Binding, NoCell, SessionPath, codec_of_name, pick, proven_here};
 
 // ── The columns ──────────────────────────────────────────────────────────
 
