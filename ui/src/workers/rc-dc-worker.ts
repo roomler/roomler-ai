@@ -1037,7 +1037,8 @@ function initDecoder() {
   // throws on it goes again without it (`rc-decoder-config.ts`). Every other
   // field is the worker's own, unchanged. A codec this browser cannot decode
   // after all shows up in the error callback above, and before the first
-  // frame the composable bans the transport and renegotiates.
+  // frame the composable bans the cell (the transport, under the legacy rank)
+  // and renegotiates.
   try {
     const applied = decoderColorSpace.configure(decoder, (colorSpace) => rcDecoderConfig({
       codec: activeCodec,

@@ -117,6 +117,9 @@ const DEVICES: Record<string, Device> = {
   vaapiVp9: { cells: [OPENH264, cell('vp9', 'vaapi', ['yuv420'], true), LIBVPX], dc: ['h264', 'vp9'] },
   qsvVp9: { cells: [OPENH264, cell('vp9', 'qsv', ['yuv420', 'yuv444'], true), LIBVPX], dc: ['h264', 'vp9'] },
   libvpx: { cells: [OPENH264, LIBVPX], dc: ['h264', 'vp9'] },
+  // #5043's host class: a Windows host whose only data-channel transport is
+  // VP9 (libvpx, both chromas), with OpenH264 on the RTP track.
+  libvpxOnly: { cells: [OPENH264, LIBVPX], dc: ['vp9'] },
   h264NoHevc: { cells: [OPENH264, cell('h264', 'nvenc', ['yuv420', 'yuv444'], true), LIBVPX], dc: ['h264', 'vp9'] },
   // A Media Foundation HEVC: a cell with no data channel.
   mfHevc: { cells: [cell('h264', 'mf', ['yuv420'], true), cell('hevc', 'mf', ['yuv420'], true)], dc: [] },
@@ -690,11 +693,32 @@ describe('FR-135 R13 — the device and the failures the rows read', () => {
     expect(rtpTrackEncodeHw(DEVICES.nvenc!.cells, '')).toBe(false)
   })
 
-  it('failedCellKeys: a 4:2:0 failure and a ban cover the codec, a 4:4:4 failure its cell only', () => {
-    expect([...failedCellKeys(new Set(['hevc:yuv420']), [])].sort()).toEqual(['hevc:yuv420', 'hevc:yuv444'])
+  it('failedCellKeys: each failure covers its own cell, remembered or banned on this page (#5043)', () => {
+    // Each chroma of a codec is its own decoder path: Android's Chrome decodes
+    // VP9 profile 0 on the platform's decoder and profile 1 in software, and an
+    // HEVC Rext failure says nothing of HEVC Main.
+    expect([...failedCellKeys(new Set(['hevc:yuv420']), [])]).toEqual(['hevc:yuv420'])
     expect([...failedCellKeys(new Set(['vp9:yuv444']), [])]).toEqual(['vp9:yuv444'])
-    expect([...failedCellKeys(new Set(), ['data-channel-av1', 'webrtc'])].sort()).toEqual(['av1:yuv420', 'av1:yuv444'])
+    expect([...failedCellKeys(new Set(), ['vp9:yuv420'])]).toEqual(['vp9:yuv420'])
+    expect([...failedCellKeys(new Set(['av1:yuv420']), ['vp9:yuv444'])].sort()).toEqual(['av1:yuv420', 'vp9:yuv444'])
     expect([...failedCellKeys(new Set(['nonsense']), [])]).toEqual(['nonsense'])
+  })
+
+  it('#5043: a VP9 4:2:0 failure, remembered or banned on this page, leaves VP9 4:4:4 where libvpx is the only data-channel codec', () => {
+    const remembered = failedCellKeys(new Set(['vp9:yuv420']), [])
+    const banned = failedCellKeys(new Set(), ['vp9:yuv420'])
+    for (const [how, failed] of [['remembered', remembered], ['banned', banned]] as const) {
+      const r = rows(DEVICES.libvpxOnly!, CHROME, { failed: [...failed] })
+      // Codec Auto on the default dial: VP9 4:4:4 at rung 9, not the track.
+      const auto = pick(r, 'auto', 'auto')
+      expect([ran(auto), auto.rung.slice(0, 2)], how).toEqual(['vp9:yuv444', '9:'])
+      // An explicit VP9 at 4:2:0 runs its other chroma, and the page says why.
+      const vp9 = pick(r, 'vp9', 'yuv420')
+      expect([ran(vp9), vp9.reason, vp9.row.string], how).toEqual(['vp9:yuv444', 'failedBefore', 'vp09.01.10.08'])
+      // The picker greys the failed cell, and only it.
+      const a = availabilityFromRows(r)
+      expect([a.vp9.yuv420.ok, a.vp9.yuv420.reason, a.vp9.yuv444.ok], how).toEqual([false, 'failedBefore', true])
+    }
   })
 })
 

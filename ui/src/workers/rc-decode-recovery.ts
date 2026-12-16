@@ -26,14 +26,16 @@
  * ⚠️ Three failures are not this module's to answer, and `onFailure` returns
  * false for them so the worker reports the error as before:
  * - Before the first frame. There it means the browser's probe was wrong for
- *   this stream, and the composable bans the transport and renegotiates. A new
- *   decoder would hide that and leave a black page.
+ *   this stream, and the composable bans the cell (the transport, under the
+ *   legacy rank) and renegotiates. A new decoder would hide that and leave a
+ *   black page.
  * - With the per-browser kill switch set (`roomler-rc-decode-recover=0`).
  * - Past the budget. A stream this decoder cannot take fails again on every key
  *   frame. The worker reports the error once, and the page restarts the decode
  *   path in place (FR-148 P4b-6 step 6b, `composables/rcDecodeRestart.ts`),
  *   which uses none of this budget; three restarts each fed a whole key frame
- *   with no frame out are its codec verdict, which bans the transport.
+ *   with no frame out are its codec verdict, which bans the cell (the transport,
+ *   under the legacy rank).
  *
  * What a chunk gap does to the gate was this module's too, until FR-148 P4b-6:
  * close it on `video-bytes`, never on `video-deadline`, where a gap was

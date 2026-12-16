@@ -372,7 +372,7 @@ read the same functions.
 
 ⚠️ **Since FR-135 R13** the picker's verdicts and connect's pick come from one rank
 over these cells and one table of what the browser decodes (`rankRows`,
-`ui/src/composables/videoCells.ts:916`), described in
+`ui/src/composables/videoCells.ts:909`), described in
 [remote-control.md §11.23](remote-control.md#1123-one-codec-rank-over-the-devices-cells-fr-135-r13).
 The diagram and the auto-rank below are the rank before it (`cellAvailability` and its
 probes, `pickAutoTransport`), which `roomler-rc-rank-legacy=1` brings back for one
@@ -385,7 +385,7 @@ every other device, and a per-device override outlives an agent losing a cell. T
 agent answers a `preferred_transport` it does not offer by dropping to the RTP track
 and telling nobody (`agents/roomlerd/src/signaling.rs:5336`), and the viewer ignores
 that track while it holds a DataChannel transport
-(`ui/src/composables/useRemoteControl.ts:10913`). The session reads connected, with a
+(`ui/src/composables/useRemoteControl.ts:10938`). The session reads connected, with a
 hidden `<video>` playing and a black canvas, and a healthy track keeps the stall
 watchdog quiet. So `transportForSession` (`ui/src/composables/videoCells.ts:474`)
 runs the auto rank for that session and leaves the pick stored (#3167). H.264 keeps
@@ -488,8 +488,8 @@ Two stores hold the choice:
 
 | Store | What it holds | Written | Read |
 |---|---|---|---|
-| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2542`; `persistCodecChoice`, `:2526`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2514`; `applyCodecChoiceSettings`, `:8703`); a value not in the list reads as no override |
-| per browser, the default of a device with no override of its own | the settings, in four keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec`, `roomler-rc-render-path` | by the picker's setter (`codecChoice`, `useRemoteControl.ts:8675`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:4069`), which reads an explicit chroma back on every transport that can carry it |
+| per device | `roomler-rc-codec.v1:<agent id>` = the value | at connect, for a pick made on this page (`codecConnectAction`, `useRemoteControl.ts:2542`; `persistCodecChoice`, `:2526`) | at connect, through the persist-free apply path (`readStoredCodecChoice`, `:2514`; `applyCodecChoiceSettings`, `:8712`); a value not in the list reads as no override |
+| per browser, the default of a device with no override of its own | the settings, in four keys: `roomler-rc-video-transport.v2`, `roomler-rc-vp9-chroma`, `roomler-rc-preferred-codec`, `roomler-rc-render-path` | by the picker's setter (`codecChoice`, `useRemoteControl.ts:8684`) | at page load: the dropdowns show `settingsToCodecChoice(transport, chroma)` (`:4069`), which reads an explicit chroma back on every transport that can carry it |
 
 The transport key's reader, `readStoredVideoTransport`
 (`ui/src/composables/useRemoteControl.ts:3174`), checks the stored value against the one
@@ -514,7 +514,7 @@ A page from before #3651 that reads what a newer page stored (a tab in a session
 not reload, and a roll can go back) stays safe. The per-device `hevc-420` / `h264-420`
 read as no override there and stay stored. The per-browser keys hold only values that
 page knows: `hevc-420` shows as HEVC × Auto and still asks for 4:2:0, because connect
-reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:12237` for HEVC, `:12133` for H.264),
+reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:12264` for HEVC, `:12160` for H.264),
 and `h264-420` shows as Auto × Standard (4:2:0) and runs the auto rank at 4:2:0. A page
 from before #4101 still reads a stored `data-channel-h264` as `auto`, as it always did.
 
