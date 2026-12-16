@@ -129,23 +129,16 @@ pub(crate) fn class(panel_vendor: u32, cells: &[String]) -> bool {
 /// NVIDIA adapter's LUID when the host is in class. That adapter is the first
 /// hardware NVIDIA one, the one the `gpu` phase proves NVENC on and the key's
 /// pair names (`encode::gpu_cross::pair_at`), and it must not be the panel's.
-fn class_in(seen: &[Seen], panel: i64, cells: &[String]) -> Option<i64> {
+/// The route reads it off device A's LUID at each backend open ([`class_at`]);
+/// the capture hold reads it off the panel one walk names, before the capture
+/// opens (`gpu_cross::panel_in`, FR-167 D32).
+pub(super) fn class_in(seen: &[Seen], panel: i64, cells: &[String]) -> Option<i64> {
     let panel = seen.iter().find(|s| s.luid == panel && !s.software)?;
     let nvidia = seen
         .iter()
         .find(|s| s.vendor == NVIDIA && !s.software)
         .filter(|s| s.luid != panel.luid)?;
     class(panel.vendor, cells).then_some(nvidia.luid)
-}
-
-/// The class now, by a walk of the adapters, for a session's pace before its
-/// capture opens (`capture::pace::lands`). `Err` when the walk failed.
-pub(crate) fn class_now() -> Result<bool, String> {
-    let adapters = super::gpu_cross::adapters()?;
-    let (panel, _) = verdict::pair_at(&adapters.seen)
-        .ok_or_else(|| "no hardware adapter owns the panel".to_string())?;
-    let cells = crate::capture::gpu_input_cells();
-    Ok(class_in(&adapters.seen, adapters.seen[panel].luid, &cells).is_some())
 }
 
 /// The class seam's live form: walk the adapters now.
@@ -1366,6 +1359,130 @@ mod tests {
             "no NVENC cell, and the panel's own"
         );
         assert_eq!(class_in(&[amd, nvidia], 1, &[]), None, "no proven cell");
+    }
+
+    // ── FR-167 D32 (#5025): one walk, at every capture (re)open ────────────
+
+    /// FR-167 D32 (#5025), red first: a panel that moved between two sessions
+    /// in one process is read as it is at the second. The first session's
+    /// capture opens in the route's class and claims it, as a backend open
+    /// does (R17 PR 3 kept what such an open read for the process: the class
+    /// cache). The second session's panel has moved (a laptop docked to a
+    /// screen on the NVIDIA adapter, then undocked): its hold reads the walk
+    /// of its own open. Red: the next session read the first one's cache, in
+    /// both directions.
+    #[test]
+    fn a_panel_that_moved_between_sessions_is_read_as_it_is_now() {
+        use crate::capture::pace::{Panel, hold_at_open};
+        use crate::encode::caps::shared::Proof;
+        let on = crate::media_paths::resolve(
+            &crate::media_paths::parse(None),
+            &crate::media_paths::parse(Some("capture_wait,cross_adapter")),
+        );
+        let walked = |class: bool| {
+            move || -> Result<Panel, String> {
+                Ok(Panel {
+                    vendor: if class { 0x8086 } else { NVIDIA },
+                    cells: Vec::new(),
+                    class,
+                })
+            }
+        };
+        let t0 = Instant::now();
+
+        let mut first = home(None);
+        assert!(first.at_open_on(Ok(1), true, false, "map", t0), "in class");
+        drop(first);
+        assert!(
+            !hold_at_open(&on, || true, || Ok(true), || Proof::NotAsked, walked(false)),
+            "the next session's panel is out of the class: held"
+        );
+
+        let mut first = home(None);
+        NVIDIA_LUID.with(|n| n.set(None));
+        assert!(!first.at_open_on(Ok(1), true, false, "map", t0), "no class");
+        drop(first);
+        assert!(
+            hold_at_open(&on, || true, || Ok(true), || Proof::NotAsked, walked(true)),
+            "the next session's panel is in the class: the hold lifts"
+        );
+    }
+
+    /// FR-167 D32 (#5025): the one walk names the panel by ONE rule, the
+    /// capture's (`dxgi_direct::find_primary_output`, which `gpu_cross::
+    /// adapters` marks as `owns_panel`), and both holds read that one panel:
+    /// R5 its vendor's proven cells, R17 the route's class beside it. A hybrid
+    /// laptop whose primary output is on the NVIDIA adapter names that adapter
+    /// for both, so it is out of R17's class (its NVIDIA adapter is the
+    /// panel's). A software adapter owns no panel, and with none the walk
+    /// fails, which holds.
+    #[test]
+    fn the_one_walk_names_the_panel_the_capture_binds() {
+        use super::super::gpu_cross::panel_in;
+        let adapter = |vendor: u32, luid: i64, owns_panel: bool, software: bool| Seen {
+            vendor,
+            device: 1,
+            subsys: 1,
+            driver: 1,
+            luid,
+            software,
+            owns_panel,
+        };
+        let cells = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let proven = cells(&["h264_qsv", "hevc_nvenc", "h264_nvenc"]);
+        let intel_panel = [
+            adapter(0x8086, 1, true, false),
+            adapter(NVIDIA, 2, false, false),
+        ];
+        let panel = panel_in(&intel_panel, &proven).expect("a panel");
+        assert_eq!(panel.vendor, 0x8086);
+        assert_eq!(panel.cells, cells(&["h264_qsv"]), "R5: the panel vendor's");
+        assert!(!panel.class, "R17: Intel with its own QSV cell");
+        let panel = panel_in(&intel_panel, &cells(&["hevc_nvenc"])).expect("a panel");
+        assert!(panel.cells.is_empty() && panel.class, "Intel without one");
+
+        let docked = [
+            adapter(0x8086, 1, false, false),
+            adapter(NVIDIA, 2, true, false),
+        ];
+        let panel = panel_in(&docked, &proven).expect("a panel");
+        assert_eq!(panel.vendor, NVIDIA, "the primary output's adapter");
+        assert_eq!(panel.cells, cells(&["hevc_nvenc", "h264_nvenc"]));
+        assert!(!panel.class, "NVIDIA's own panel is not the route's class");
+
+        let soft = [
+            adapter(0x1414, 9, true, true),
+            adapter(NVIDIA, 2, false, false),
+        ];
+        assert_eq!(
+            panel_in(&soft, &proven),
+            Err("no hardware adapter owns the panel".to_string())
+        );
+        assert!(panel_in(&[], &proven).is_err());
+    }
+
+    /// FR-167 D32 (#5025, #5022's review n3): the walk's cost at an open, on
+    /// this host: one factory and one enumeration, the hold's whole read of
+    /// the adapters (`gpu_cross::panel_now`). A walk that finds no hardware
+    /// panel (a runner's WARP) still costs the factory and the enumeration.
+    /// The field reads it on the hold's line (`walk_us`).
+    #[test]
+    fn the_one_walk_is_cheap_at_an_open() {
+        const WALKS: usize = 32;
+        let mut us: Vec<u128> = (0..WALKS)
+            .map(|_| {
+                let t = Instant::now();
+                let _ = super::super::gpu_cross::panel_now();
+                t.elapsed().as_micros()
+            })
+            .collect();
+        us.sort_unstable();
+        let (p50, p90, max) = (us[WALKS / 2], us[WALKS * 9 / 10], us[WALKS - 1]);
+        eprintln!("FR-167 D32: walk_us over {WALKS} walks: p50 {p50}, p90 {p90}, max {max}");
+        assert!(
+            p90 < 50_000 && max < 500_000,
+            "a walk at each capture open is not cheap here: p50 {p50} us, p90 {p90} us, max {max} us"
+        );
     }
 
     /// T1, red first, the pure half: a claimed session's frames never go out

@@ -1578,7 +1578,7 @@ impl DxgiCapture for DxgiDirectBackend {
         // R4a, `capture::pace::dc_capture_wait`). FR-135 R17 PR 3: a session
         // `cross_adapter` claims hands out none on this device at all
         // (`cross_adapter::panel_gpu`); the frames it lands are on NVENC's
-        // device, which this wait does not lock (`capture::pace::lands`).
+        // device, which this wait does not lock (`capture::pace::lands_with`).
         let gpu_frames = wait_ms == 0;
         // SAFETY: out-params are valid; duplication is live.
         unsafe {

@@ -18,6 +18,7 @@
 //!
 //! [`ScreenCapture::next_frame`]: super::ScreenCapture::next_frame
 
+#[cfg_attr(test, allow(unused_imports))]
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -58,11 +59,13 @@ pub fn rtp_capture_wait_enabled() -> bool {
 }
 
 /// FR-135 R4a (#3275) — does this session's DataChannel pump take
-/// [`ScreenCapture::next_frame`]'s contract? Read once per pump, where its
-/// capture opens (FR-70: no per-frame reads). `true` opens the capture paced,
-/// arms the pump's [`EmptyGuard`], runs [`EmptyGuard::rest`] where the pump
-/// slept on an empty, and lets go of the capture before each reopen. `false` is
-/// the pump as it has always run, its own sleep on every empty included.
+/// [`ScreenCapture::next_frame`]'s contract? Read where its capture opens
+/// (FR-70: no per-frame reads): at the pump's first open, and again at each
+/// reopen of a session whose `zero_copy_shared` or `cross_adapter` is on
+/// ([`dc_reopen`], FR-167 D32). `true` opens the capture paced, arms the pump's
+/// [`EmptyGuard`], runs [`EmptyGuard::rest`] where the pump slept on an empty,
+/// and lets go of the capture before each reopen. `false` is the pump as it has
+/// always run, its own sleep on every empty included.
 ///
 /// The switch is the `capture_wait` media path (`crate::media_paths`): off by
 /// default, on from `rc_media_canary` (the device's own, or pushed: FR-167
@@ -71,21 +74,211 @@ pub fn rtp_capture_wait_enabled() -> bool {
 ///
 /// [`ScreenCapture::next_frame`]: super::ScreenCapture::next_frame
 pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
+    hold_at_open(
+        paths,
+        gpu_frames_at_open,
+        system_worker,
+        crate::encode::caps::shared::current,
+        panel_now,
+    )
+}
+
+/// FR-167 D32 (#5025) — [`dc_capture_wait`] at one capture open, with its
+/// reads passed in so a test reads its own: whether the capture opening now
+/// delivers GPU frames, whether this worker is the SYSTEM one (R17's gate,
+/// [`walk_in`]), the `gpu-shared` proof (R5's gate, [`shares_with`]), and the
+/// walk to the panel's adapter ([`Panel`]).
+///
+/// The walk is made at most ONCE per open and read by both holds: R17's class
+/// ([`lands_with`]) and R5's cells ([`shares_with`]). It is the open's own and
+/// is never kept past it, so a panel that moved between two opens, of one
+/// session or of two, is read as it is at each.
+pub(crate) fn hold_at_open(
+    paths: &crate::media_paths::MediaPaths,
+    gpu_frames: impl FnOnce() -> bool,
+    system_worker: impl FnOnce() -> Result<bool, String>,
+    proof: impl FnOnce() -> crate::encode::caps::shared::Proof,
+    walk: impl Fn() -> Result<Panel, String>,
+) -> bool {
     // Off, the default: the hold is not read either, so such a pump starts
     // with no read it did not make before.
     if !paths.is_new(crate::media_paths::MediaPath::CaptureWait) {
         return false;
     }
     // R17 PR 3: the class is read only for a session on GPU frames whose
-    // `cross_adapter` is on ([`lands`]).
-    let gpu_frames = gpu_frames_at_open();
+    // `cross_adapter` is on ([`lands_with`]).
+    let gpu_frames = gpu_frames();
     // FR-167 R5 PR 2: the proof is read only for a session on GPU frames whose
-    // `zero_copy_shared` is on ([`shares`]).
+    // `zero_copy_shared` is on ([`shares_with`]).
     let held = dc_held_back(
         cfg!(target_os = "macos"),
-        gpu_frames && !lands(paths) && !shares(paths),
+        gpu_frames
+            && !lands_with(paths, || {
+                walk_in(system_worker(), || walk().map(|p| p.class))
+            })
+            && !shares_with(paths, proof, || walk().map(|p| p.cells)),
     );
     dc_capture_wait_on(paths, held)
+}
+
+/// FR-167 D32 (#5025) — the hold at a DataChannel pump's capture REOPEN (its
+/// error arm, and the FFmpeg pump's transport flip): `paced` is the answer the
+/// capture before it opened with.
+///
+/// Each reopen makes a new capture, whose claims are read anew at its first
+/// open: R5's (`system_context::zero_copy_shared::home_for`, one home per
+/// capture) and R17's route (`system_context::cross_adapter`). A hold read once
+/// per pump could then lift where the new capture's claim refuses (a laptop
+/// docked mid-session to a screen on another vendor's adapter), and that
+/// capture waits on the panel's device, which reads every frame back on the
+/// CPU for its life. So with `zero_copy_shared` or `cross_adapter` on, the hold
+/// is read again here by the same walk and predicate as at the first open.
+/// With both off, nothing new is read: `paced` stands, as it did.
+pub fn dc_reopen(paced: bool, paths: &crate::media_paths::MediaPaths) -> bool {
+    reopen_with(paced, paths, || dc_capture_wait(paths))
+}
+
+/// [`dc_reopen`], with the hold passed in.
+pub(crate) fn reopen_with(
+    paced: bool,
+    paths: &crate::media_paths::MediaPaths,
+    hold: impl FnOnce() -> bool,
+) -> bool {
+    // Master's: read once per pump. The red cells of #5025.
+    let _ = (paths, hold);
+    paced
+}
+
+/// FR-167 D32 (#5025, the hub's q1 = A) — the hold at the capture stage's
+/// reopen (`capture::stage`, FR-135 R4b): a lost capture, or the transport
+/// flip's `reopen_at`. `paced` is `true` there, because a session R4a holds
+/// back never enters the stage.
+///
+/// The hold is read by the same walk as at the pump's open (with
+/// `zero_copy_shared` or `cross_adapter` on). Where it would now hold the
+/// session, the stage's capture still opens paced: R4b runs no held session (a
+/// held capture's GPU frames are its panel device's, and no stage has carried
+/// them), and with `encode_stage` on the stage is the session's only frame
+/// source. So such a capture reads its frames on the CPU until a later reopen
+/// the hold lifts. That residual is said once per reopen, as a line and as one
+/// `rc:media-plan` ladder entry with its own reason, [`HELD_AT_STAGE_REOPEN`],
+/// so R8's canary can count it; where it ends is a row of its own in
+/// `docs/plans/rc-media-debt.tsv`.
+pub fn dc_restage(
+    paced: bool,
+    paths: &crate::media_paths::MediaPaths,
+    session: bson::oid::ObjectId,
+) -> bool {
+    restage_with(
+        paced,
+        paths,
+        || dc_capture_wait(paths),
+        |why| held_at_stage_reopen(session, why),
+    )
+}
+
+/// The ladder's reason for a stage reopen the hold would hold ([`dc_restage`]):
+/// one string, so the field counts it.
+pub(crate) const HELD_AT_STAGE_REOPEN: &str = "d32:held_at_stage_reopen";
+
+/// [`dc_restage`], with the hold and the ladder passed in: `said` is told the
+/// reason when the hold would hold the session.
+pub(crate) fn restage_with(
+    paced: bool,
+    paths: &crate::media_paths::MediaPaths,
+    hold: impl FnOnce() -> bool,
+    said: impl FnOnce(&'static str),
+) -> bool {
+    // Master's: the stage's opener reads nothing. The red cells of #5025.
+    let _ = (paths, hold, said);
+    paced
+}
+
+/// The ladder entry of [`dc_restage`]'s residual, on a build whose capture can
+/// be claimed (the SYSTEM-context DXGI arm). No other build reads a hold that
+/// moves.
+fn held_at_stage_reopen(session: bson::oid::ObjectId, why: &'static str) {
+    #[cfg(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    ))]
+    crate::media_plan::capture_step(session, "capture_stage", "capture_stage", why);
+    #[cfg(not(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )))]
+    let _ = (session, why);
+}
+
+/// FR-167 D32 (#5025) — the panel as ONE walk at a capture's open reads it:
+/// the adapter that owns the primary output, found by the rule the capture's
+/// own open binds device A by (`dxgi_direct::find_primary_output`), in one
+/// enumeration (`system_context::gpu_cross::panel_now`). It answers both
+/// holds' questions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Panel {
+    /// The panel adapter's PCI vendor id.
+    pub(crate) vendor: u32,
+    /// The panel vendor's proven GPU-input cells: R5's question
+    /// ([`shares_with`]).
+    pub(crate) cells: Vec<String>,
+    /// The host is in R17's class with this panel: the panel's vendor has no
+    /// proven GPU-input cell, NVENC has one, on a hardware NVIDIA adapter that
+    /// is not the panel's (`system_context::cross_adapter::class_in`): R17's
+    /// question ([`lands_with`]).
+    pub(crate) class: bool,
+}
+
+/// The walk to the panel's adapter now, on a build with the SYSTEM-context
+/// DXGI arm. No other build claims a session for device B or lands a frame.
+fn panel_now() -> Result<Panel, String> {
+    #[cfg(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    ))]
+    {
+        crate::system_context::gpu_cross::panel_now()
+    }
+    #[cfg(not(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )))]
+    {
+        Err("this build has no SYSTEM-context DXGI arm".into())
+    }
+}
+
+/// Whether this worker is the SYSTEM one, whose DXGI arm alone lands a frame
+/// ([`walk_in`]), on a build with that arm.
+fn system_worker() -> Result<bool, String> {
+    #[cfg(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    ))]
+    {
+        crate::system_context::worker_role::probe_self()
+            .map(|role| role.is_system_context())
+            .map_err(|e| format!("worker_role:{e:#}"))
+    }
+    #[cfg(not(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )))]
+    {
+        Err("this build has no SYSTEM-context DXGI arm".into())
+    }
 }
 
 /// FR-167 R5 PR 2 — whether this session's GPU frames go out on device B of
@@ -100,7 +293,7 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
 /// cell of the panel's vendor, and at least one. The claim reads the vendor
 /// off its capture's device A; this read comes before any device exists, so
 /// it walks to the adapter that owns the primary output, the one device A is
-/// made on (`system_context::zero_copy_shared::panel_cells_now`). Before #5014
+/// made on (`system_context::gpu_cross::panel_now`, FR-167 D32). Before #5014
 /// it asked only whether the proof answered every cell it was asked, which
 /// lifted the hold of a session the claim then refused (an NVIDIA-driven
 /// panel after an Intel session's proof; a cell adopted after the proof), and
@@ -115,12 +308,10 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
 /// held session that could have waited, or, should the panel move between
 /// this read and the capture's open, a waiting one on CPU frames), never a
 /// stall: the capture-hold rule is unchanged for every frame on A.
-fn shares(paths: &crate::media_paths::MediaPaths) -> bool {
-    shares_with(paths, crate::encode::caps::shared::current, panel_cells)
-}
-
-/// [`shares`], with the proof and the walk passed in: `panel_cells` is the
-/// panel vendor's proven GPU-input cells now, or why the walk failed.
+///
+/// The proof and the walk are passed in: `panel_cells` is the panel vendor's
+/// proven GPU-input cells now ([`Panel::cells`], FR-167 D32's one walk), or
+/// why the walk failed.
 pub(crate) fn shares_with(
     paths: &crate::media_paths::MediaPaths,
     proof: impl FnOnce() -> crate::encode::caps::shared::Proof,
@@ -147,30 +338,6 @@ pub(crate) fn shares_with(
     shares
 }
 
-/// The panel vendor's proven GPU-input cells now, on a build with the
-/// SYSTEM-context DXGI arm (`system_context::zero_copy_shared::panel_cells_now`).
-/// No other build claims a session for device B.
-fn panel_cells() -> Result<Vec<String>, String> {
-    #[cfg(all(
-        target_os = "windows",
-        feature = "system-context",
-        feature = "mf-encoder",
-        feature = "scrap-capture"
-    ))]
-    {
-        crate::system_context::zero_copy_shared::panel_cells_now()
-    }
-    #[cfg(not(all(
-        target_os = "windows",
-        feature = "system-context",
-        feature = "mf-encoder",
-        feature = "scrap-capture"
-    )))]
-    {
-        Err("this build has no SYSTEM-context DXGI arm".into())
-    }
-}
-
 /// FR-135 R17 PR 3 — whether this session's GPU frames land on another
 /// adapter's device (`system_context::cross_adapter`): its `cross_adapter` path
 /// is on, and this host is in the route's class. Such a session is not held back
@@ -186,15 +353,15 @@ fn panel_cells() -> Result<Vec<String>, String> {
 /// held session that could have waited, or a waiting one on CPU frames until
 /// its route opens), never a stall.
 ///
-/// The class comes from the class cache that the SYSTEM capture's thread writes
-/// at every backend open, from the duplication's own adapter ([`note_class`]).
-/// While the cache is empty, as on a worker's first session, whose pump asks
-/// before any capture thread has bound to `WinSta0`, the adapters are walked; a
-/// walk that fails keeps the hold. One line says which: `cache`, `walk` or
-/// `walk_failed`. Only the SYSTEM worker's capture lands a frame, because
-/// `capture::open_with` gives the DXGI arm to that worker alone, so in a User
-/// worker, whose capture is WGC or scrap, the walk reads no class ([`walk_in`]).
-fn lands(paths: &crate::media_paths::MediaPaths) -> bool {
+/// `class` is the class this open reads: the walk in this worker ([`walk_in`],
+/// over [`Panel::class`]), or why it failed. Only the SYSTEM worker's capture
+/// lands a frame, because `capture::open_with` gives the DXGI arm to that worker
+/// alone, so in a User worker, whose capture is WGC or scrap, the walk reads no
+/// class. One line says where the class came from.
+fn lands_with(
+    paths: &crate::media_paths::MediaPaths,
+    class: impl FnOnce() -> Result<bool, String>,
+) -> bool {
     if !paths.is_new(crate::media_paths::MediaPath::CrossAdapter) {
         return false;
     }
@@ -202,7 +369,7 @@ fn lands(paths: &crate::media_paths::MediaPaths) -> bool {
     if let Some(class) = CLASS_STAND_IN.with(std::cell::Cell::get) {
         return class;
     }
-    let (class, source) = class_from(CLASS.load(Ordering::Acquire), class_walk);
+    let (class, source) = class_from(class_cache(), class);
     tracing::info!(
         class,
         source,
@@ -212,8 +379,13 @@ fn lands(paths: &crate::media_paths::MediaPaths) -> bool {
 }
 
 /// R17 PR 3 — the class cache: [`CLASS_UNREAD`] until a SYSTEM capture's backend
-/// opens, then what that open read.
+/// opens, then what that open read. A test's cache is its thread's own.
+#[cfg(not(test))]
 static CLASS: AtomicU8 = AtomicU8::new(CLASS_UNREAD);
+#[cfg(test)]
+thread_local! {
+    static CLASS: std::cell::Cell<u8> = const { std::cell::Cell::new(CLASS_UNREAD) };
+}
 const CLASS_UNREAD: u8 = 0;
 const NOT_IN_CLASS: u8 = 1;
 const IN_CLASS: u8 = 2;
@@ -222,8 +394,19 @@ fn class_cell(class: bool) -> u8 {
     if class { IN_CLASS } else { NOT_IN_CLASS }
 }
 
+fn class_cache() -> u8 {
+    #[cfg(not(test))]
+    {
+        CLASS.load(Ordering::Acquire)
+    }
+    #[cfg(test)]
+    {
+        CLASS.with(std::cell::Cell::get)
+    }
+}
+
 /// R17 PR 3 — what a SYSTEM capture's backend open read of the route's class,
-/// from the duplication's own adapter: the truth [`lands`] reads first. A
+/// from the duplication's own adapter: the truth [`lands_with`] reads first. A
 /// re-climb, a `reset` and a display change write it again.
 #[cfg_attr(
     not(all(
@@ -235,7 +418,10 @@ fn class_cell(class: bool) -> u8 {
     allow(dead_code)
 )]
 pub(crate) fn note_class(class: bool) {
+    #[cfg(not(test))]
     CLASS.store(class_cell(class), Ordering::Release);
+    #[cfg(test)]
+    CLASS.with(|c| c.set(class_cell(class)));
 }
 
 /// The class from the cache's `cell`, or from `walk` while the cache is empty:
@@ -251,36 +437,6 @@ fn class_from(cell: u8, walk: impl FnOnce() -> Result<bool, String>) -> (bool, &
     }
 }
 
-/// The adapters walked now, on a build with the SYSTEM-context DXGI arm
-/// (`system_context::cross_adapter::class_now`), in the SYSTEM worker alone
-/// ([`walk_in`]). No other build lands a frame.
-fn class_walk() -> Result<bool, String> {
-    #[cfg(all(
-        target_os = "windows",
-        feature = "system-context",
-        feature = "mf-encoder",
-        feature = "scrap-capture"
-    ))]
-    {
-        let system_worker = crate::system_context::worker_role::probe_self()
-            .map(|role| role.is_system_context())
-            .map_err(|e| format!("worker_role:{e:#}"));
-        walk_in(
-            system_worker,
-            crate::system_context::cross_adapter::class_now,
-        )
-    }
-    #[cfg(not(all(
-        target_os = "windows",
-        feature = "system-context",
-        feature = "mf-encoder",
-        feature = "scrap-capture"
-    )))]
-    {
-        Err("this build has no SYSTEM-context DXGI arm".into())
-    }
-}
-
 /// The walk in this worker. Only the SYSTEM worker's DXGI arm lands a frame:
 /// `capture::open_with` gives that arm to `WorkerRole::SystemContext` alone,
 /// and a User worker, or one whose role does not read, takes the WGC or scrap
@@ -288,15 +444,6 @@ fn class_walk() -> Result<bool, String> {
 /// worker walks no adapter and reads no class, and its session on GPU frames
 /// keeps the hold, as before R17. A role that does not read fails the walk,
 /// which keeps the hold too.
-#[cfg_attr(
-    not(all(
-        target_os = "windows",
-        feature = "system-context",
-        feature = "mf-encoder",
-        feature = "scrap-capture"
-    )),
-    allow(dead_code)
-)]
 fn walk_in(
     system_worker: Result<bool, String>,
     class_now: impl FnOnce() -> Result<bool, String>,
@@ -406,8 +553,8 @@ fn dc_capture_wait_on(paths: &crate::media_paths::MediaPaths, held: Option<&'sta
 ///   the encoder reads a GPU frame on that device (`dxgi_direct.rs`), so
 ///   waiting would turn zero-copy off behind the session's back. R17 PR 3: a
 ///   session whose frames land on another adapter's device is not this
-///   ([`lands`]), and FR-167 R5 PR 2: nor is one whose frames go out on device
-///   B ([`shares`]).
+///   ([`lands_with`]), and FR-167 R5 PR 2: nor is one whose frames go out on device
+///   B ([`shares_with`]).
 fn dc_held_back(macos: bool, gpu_frames: bool) -> Option<&'static str> {
     if macos {
         Some("macos")
@@ -1080,14 +1227,231 @@ mod tests {
     /// written. On, it decides.
     #[test]
     fn the_route_s_class_is_read_only_with_its_path_on() {
+        let unread = || -> Result<bool, String> { unreachable!("a stand-in reads no class") };
         with_class(true, || {
-            assert!(!lands(&paths(None, None)));
-            assert!(!lands(&paths(Some("cross_adapter"), Some("cross_adapter"))));
-            assert!(lands(&paths(None, Some("cross_adapter"))));
+            assert!(!lands_with(&paths(None, None), unread));
+            assert!(!lands_with(
+                &paths(Some("cross_adapter"), Some("cross_adapter")),
+                unread
+            ));
+            assert!(lands_with(&paths(None, Some("cross_adapter")), unread));
         });
         with_class(false, || {
-            assert!(!lands(&paths(None, Some("cross_adapter"))))
+            assert!(!lands_with(&paths(None, Some("cross_adapter")), unread))
         });
+    }
+
+    // ── FR-167 D32 (#5025): one walk at every capture (re)open ─────────────
+
+    /// An Intel panel whose QSV cells are proven: out of R17's class.
+    fn intel() -> Result<Panel, String> {
+        Ok(Panel {
+            vendor: 0x8086,
+            cells: vec!["h264_qsv".into(), "hevc_qsv".into()],
+            class: false,
+        })
+    }
+
+    /// A screen on the NVIDIA adapter (a hybrid laptop docked to it): NVENC's
+    /// cells, which a QSV proof never covers, and out of R17's class, whose
+    /// NVIDIA adapter must not be the panel's.
+    fn nvidia() -> Result<Panel, String> {
+        Ok(Panel {
+            vendor: 0x10de,
+            cells: vec!["h264_nvenc".into(), "hevc_nvenc".into()],
+            class: false,
+        })
+    }
+
+    /// A panel whose vendor has no proven cell, beside a proven NVENC: in
+    /// R17's class.
+    fn in_class() -> Result<Panel, String> {
+        Ok(Panel {
+            vendor: 0x8086,
+            cells: Vec::new(),
+            class: true,
+        })
+    }
+
+    /// A walk that finds `panel`, counted in `walks`.
+    fn counted<'a>(
+        walks: &'a std::cell::Cell<u32>,
+        panel: &'a Result<Panel, String>,
+    ) -> impl Fn() -> Result<Panel, String> + 'a {
+        move || {
+            walks.set(walks.get() + 1);
+            panel.clone()
+        }
+    }
+
+    /// The SYSTEM worker's open of a capture on GPU frames, with `proof` and
+    /// the panel `panel`.
+    fn opens(
+        paths: &MediaPaths,
+        proof: crate::encode::caps::shared::Proof,
+        panel: &Result<Panel, String>,
+        walks: &std::cell::Cell<u32>,
+    ) -> bool {
+        hold_at_open(
+            paths,
+            || true,
+            || Ok(true),
+            move || proof,
+            counted(walks, panel),
+        )
+    }
+
+    /// FR-167 D32 (#5025, #5022's review m1), red first: R5's claim is read per
+    /// capture, so a reopen's capture reads the panel as it is then. A laptop
+    /// docked mid-session to a screen on the NVIDIA adapter, and the capture
+    /// reopened (its error arm, a transport flip): the new claim keeps one
+    /// device, so the hold must hold, or the capture waits on the panel's
+    /// device and reads every frame back on the CPU for its life. Red: the
+    /// hold was read once per pump.
+    #[test]
+    fn a_reopen_after_the_panel_moved_reads_the_hold_again() {
+        let on = paths(None, Some("capture_wait,zero_copy_shared"));
+        let proof = || answered(&["h264_qsv", "hevc_qsv"], &[]);
+        let walks = std::cell::Cell::new(0);
+        let paced = opens(&on, proof(), &intel(), &walks);
+        assert!(paced, "an Intel panel the proof covers: the claim takes B");
+        let docked = reopen_with(paced, &on, || opens(&on, proof(), &nvidia(), &walks));
+        assert!(!docked, "docked to an NVIDIA screen: the reopen is held");
+        assert!(
+            reopen_with(docked, &on, || opens(&on, proof(), &intel(), &walks)),
+            "undocked again: the next reopen lifts it"
+        );
+    }
+
+    /// FR-167 D32 (#5025), red first: the same for R17's route, whose claim is
+    /// read per capture too. In the class at the first open; out of it at the
+    /// reopen (the panel moved onto the NVIDIA adapter). Red: read once per
+    /// pump.
+    #[test]
+    fn a_reopen_after_the_route_s_class_went_reads_the_hold_again() {
+        use crate::encode::caps::shared::Proof;
+        let on = paths(None, Some("capture_wait,cross_adapter"));
+        let walks = std::cell::Cell::new(0);
+        let paced = opens(&on, Proof::NotAsked, &in_class(), &walks);
+        assert!(paced, "in the route's class: the hold lifts");
+        assert!(
+            !reopen_with(paced, &on, || opens(
+                &on,
+                Proof::NotAsked,
+                &nvidia(),
+                &walks
+            )),
+            "out of the class at the reopen: held"
+        );
+    }
+
+    /// FR-167 D32 (#5025), red first: ONE walk at an open answers R17's class
+    /// and R5's cells, and the next open walks again, keeping nothing of the
+    /// last (the hub's condition 3: never a cache for the process). Red: each
+    /// hold walked on its own.
+    #[test]
+    fn one_walk_at_an_open_answers_both_holds_and_the_next_open_walks_again() {
+        let on = paths(None, Some("capture_wait,cross_adapter,zero_copy_shared"));
+        let proof = || answered(&["h264_qsv", "hevc_qsv"], &[]);
+        let walks = std::cell::Cell::new(0);
+        assert!(
+            opens(&on, proof(), &intel(), &walks),
+            "out of R17's class, and R5's claim covers the panel"
+        );
+        assert_eq!(walks.get(), 1, "one walk answered both holds");
+        assert!(
+            !opens(&on, proof(), &nvidia(), &walks),
+            "the next open reads the panel as it is now"
+        );
+        assert_eq!(walks.get(), 2, "and walked once more for it");
+    }
+
+    /// FR-167 D32 (#5025): both gates stand in front of the one walk. A User
+    /// worker reads no class (R17's role gate, [`walk_in`]), and a proof that
+    /// proved no cell covers nothing (R5's proof gate), so neither walks; a
+    /// role that does not read holds, and a walk that fails holds both.
+    #[test]
+    fn both_gates_stand_in_front_of_the_one_walk() {
+        use crate::encode::caps::shared::Proof;
+        let both = paths(None, Some("capture_wait,cross_adapter,zero_copy_shared"));
+        let walks = std::cell::Cell::new(0);
+        let panel = in_class();
+        for role in [Ok(false), Err("worker_role:x".to_string())] {
+            let held = !hold_at_open(
+                &both,
+                || true,
+                move || role,
+                || Proof::NotAsked,
+                counted(&walks, &panel),
+            );
+            assert!(held, "a User worker, or one whose role does not read");
+        }
+        assert_eq!(walks.get(), 0, "neither gate let a walk through");
+        let failed = Err("CreateDXGIFactory1: 0x80004005".to_string());
+        assert!(!opens(&both, answered(&["h264_qsv"], &[]), &failed, &walks));
+        assert!(walks.get() >= 1, "a walk that fails holds");
+    }
+
+    /// FR-167 D32 (#5025, the hub's q1 = A), red first: a capture stage's
+    /// reopen that the hold would now hold keeps its capture paced (R4b runs
+    /// no held session) and says so with its own reason, which R8's canary
+    /// counts. One the hold still lifts says nothing. Red: the stage's opener
+    /// read nothing.
+    #[test]
+    fn a_stage_reopen_the_hold_would_hold_stays_paced_and_says_so() {
+        let on = paths(None, Some("capture_wait,capture_stage,zero_copy_shared"));
+        let said = std::cell::RefCell::new(Vec::new());
+        assert!(restage_with(
+            true,
+            &on,
+            || false,
+            |why| said.borrow_mut().push(why)
+        ));
+        assert_eq!(*said.borrow(), [HELD_AT_STAGE_REOPEN]);
+        said.borrow_mut().clear();
+        assert!(restage_with(
+            true,
+            &on,
+            || true,
+            |why| said.borrow_mut().push(why)
+        ));
+        assert!(said.borrow().is_empty(), "a hold that lifts says nothing");
+    }
+
+    /// FR-167 D32 (#5025): with `zero_copy_shared` and `cross_adapter` both
+    /// off, or sent back by `rc_media_legacy`, a reopen reads nothing new and
+    /// says nothing: the pump's first answer stands, as before D32. Green on
+    /// both sides of the fix.
+    #[test]
+    fn with_both_claims_off_a_reopen_reads_nothing_new() {
+        for (legacy, canary) in [
+            (None, None),
+            (None, Some("capture_wait")),
+            (None, Some("capture_wait,capture_stage,copy_readback")),
+            (
+                Some("zero_copy_shared,cross_adapter"),
+                Some("capture_wait,capture_stage,zero_copy_shared,cross_adapter"),
+            ),
+        ] {
+            let off = paths(legacy, canary);
+            for paced in [false, true] {
+                assert_eq!(
+                    reopen_with(paced, &off, || unreachable!("no read")),
+                    paced,
+                    "{legacy:?} {canary:?}"
+                );
+                assert_eq!(
+                    restage_with(
+                        paced,
+                        &off,
+                        || unreachable!("no read"),
+                        |_| unreachable!("nothing said")
+                    ),
+                    paced,
+                    "{legacy:?} {canary:?}"
+                );
+            }
+        }
     }
 
     /// The model runs in slow motion, 1000 to 1: the test clock's timers tick in
@@ -1570,6 +1934,60 @@ mod tests {
         assert!(
             misses.is_empty(),
             "peer.rs is not the model this file measures:\n{}",
+            misses.join("\n")
+        );
+    }
+
+    /// FR-167 D32 (#5025), red first — the pumps, read from `peer.rs` as
+    /// compiled: every capture a DataChannel pump opens after its first reads
+    /// the hold again. Each inline reopen (the VP9 pump's error arm; the FFmpeg
+    /// pump's error arm and transport flip) reads [`dc_reopen`] after its
+    /// backoff and before its open, lets go of the old capture first when the
+    /// new one waits too, and re-arms the guard; the capture stage's reopen
+    /// reads [`dc_restage`]. Red: the hold was read once per pump.
+    #[test]
+    fn every_dc_pump_reopen_reads_the_hold_again() {
+        const REREAD: &str = "pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths); \
+            if pace_capture { drop(old.take()); } \
+            empty_guard.arm(pace_capture); \
+            capturer = capture::open_async(target_fps, downscale, \
+            capture::pace::dc_open(pace_capture, &media_paths, session_id),";
+        const RESTAGE: &str = "capture::pace::dc_open(\
+            capture::pace::dc_restage(pace_capture, &paths, session_id), &paths, session_id),";
+        let mut misses = Vec::new();
+        for (pump, reopens, staged) in [
+            ("media_pump_vp9_444_dc", 1, 0),
+            ("media_pump_ffmpeg_dc", 2, 1),
+        ] {
+            let code = code_of(&pump_body(pump));
+            for (what, want) in [
+                (REREAD, reopens),
+                ("let mut old = Some(capturer);", reopens),
+                ("drop(old);", reopens),
+                (RESTAGE, staged),
+                (
+                    "let mut pace_capture = capture::pace::dc_capture_wait(&media_paths);",
+                    1,
+                ),
+            ] {
+                let found = code.matches(&code_of(what)).count();
+                if found != want {
+                    misses.push(format!("{pump}: {found} of `{what}`, want {want}"));
+                }
+            }
+            // Every open but the first reads the hold again.
+            let opens = code.matches("capture::open_async(").count();
+            let reads = code.matches("capture::pace::dc_reopen(").count()
+                + code.matches("capture::pace::dc_restage(").count();
+            if reads + 1 != opens {
+                misses.push(format!(
+                    "{pump}: {opens} opens, {reads} reads of the hold after the first"
+                ));
+            }
+        }
+        assert!(
+            misses.is_empty(),
+            "a pump's reopen does not read the hold again:\n{}",
             misses.join("\n")
         );
     }

@@ -49,6 +49,7 @@ use windows::core::Interface;
 use super::d3d12::{
     self, CopyQueue, D3d11Signal, Fence, Layout, NotLanded, Readback, Refusal, Route, Step,
 };
+use crate::capture::pace::Panel;
 use crate::encode::gpu_cross::trigger::{self, Host};
 use crate::encode::gpu_cross::{
     self as verdict, ChildRun, CrossFile, CrossKey, Form, Line, Out, Pair, Seen, Source, pick,
@@ -112,6 +113,33 @@ pub(crate) fn adapters() -> Result<Adapters, String> {
             panel_output: panel.map(|(_, output, _)| output),
         })
     }
+}
+
+/// FR-167 D32 (#5025) — the panel as one enumeration reads it, for the
+/// capture hold at a capture's open (`capture::pace::hold_at_open`): the
+/// hardware adapter that owns the primary output ([`verdict::pair_at`], whose
+/// `owns_panel` is [`adapters`]' mark from `dxgi_direct::find_primary_output`,
+/// the rule the capture's own open binds device A by). Both holds read it: R5
+/// the panel vendor's proven GPU-input cells, which its claim reads off device
+/// A's vendor (`zero_copy_shared::cells_of_vendor`), and R17 the route's class,
+/// which its route reads off device A's LUID (`cross_adapter::class_in`).
+/// `cells` are the proven GPU-input cells, every vendor's.
+pub(crate) fn panel_in(seen: &[Seen], cells: &[String]) -> Result<Panel, String> {
+    let (at, _) =
+        verdict::pair_at(seen).ok_or_else(|| "no hardware adapter owns the panel".to_string())?;
+    let panel = &seen[at];
+    Ok(Panel {
+        vendor: panel.vendor,
+        cells: super::zero_copy_shared::cells_of_vendor(panel.vendor, cells),
+        class: super::cross_adapter::class_in(seen, panel.luid, cells).is_some(),
+    })
+}
+
+/// [`panel_in`] now: one factory and one enumeration, no device and no
+/// duplication, so a pump's thread, bound to no desktop, reads it as the
+/// capture's thread would. `Err` when the walk failed.
+pub(crate) fn panel_now() -> Result<Panel, String> {
+    panel_in(&adapters()?.seen, &crate::capture::gpu_input_cells())
 }
 
 /// The key this boot: `None` when no hardware adapter owns the panel.

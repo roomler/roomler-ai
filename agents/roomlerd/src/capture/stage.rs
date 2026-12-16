@@ -87,7 +87,7 @@ const MAX_MOTION: usize = 240;
 /// `pace_capture` is R4a's switch for the same session
 /// ([`super::pace::dc_capture_wait`]): the stage stands on it (`capture_stage`
 /// requires `capture_wait`). It is false for a session R4a holds back, a Mac or
-/// one on GPU frames that do not land (`pace::lands`): these keep the pump's clock.
+/// one on GPU frames that do not land (`pace::lands_with`): these keep the pump's clock.
 pub fn dc_capture_stage(paths: &MediaPaths, pace_capture: bool) -> bool {
     pace_capture && paths.is_new(MediaPath::CaptureStage)
 }
@@ -3568,7 +3568,7 @@ mod tests {
     /// NVENC's adapter (`zero_copy` on, `cross_adapter` on, the SYSTEM worker
     /// on a host in the route's class) waits in its capture and enters the
     /// stage. Its capture hands out no GPU frame on the panel's device, the
-    /// one its wait locks (`pace::lands`).
+    /// one its wait locks (`pace::lands_with`).
     #[cfg(all(
         target_os = "windows",
         any(feature = "mf-encoder", feature = "wgc-capture")
