@@ -385,7 +385,7 @@ every other device, and a per-device override outlives an agent losing a cell. T
 agent answers a `preferred_transport` it does not offer by dropping to the RTP track
 and telling nobody (`agents/roomlerd/src/signaling.rs:5336`), and the viewer ignores
 that track while it holds a DataChannel transport
-(`ui/src/composables/useRemoteControl.ts:11005`). The session reads connected, with a
+(`ui/src/composables/useRemoteControl.ts:11006`). The session reads connected, with a
 hidden `<video>` playing and a black canvas, and a healthy track keeps the stall
 watchdog quiet. So `transportForSession` (`ui/src/composables/videoCells.ts:474`)
 runs the auto rank for that session and leaves the pick stored (#3167). H.264 keeps
@@ -514,7 +514,7 @@ A page from before #3651 that reads what a newer page stored (a tab in a session
 not reload, and a roll can go back) stays safe. The per-device `hevc-420` / `h264-420`
 read as no override there and stay stored. The per-browser keys hold only values that
 page knows: `hevc-420` shows as HEVC × Auto and still asks for 4:2:0, because connect
-reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:12331` for HEVC, `:12227` for H.264),
+reads the chroma key directly (`resolveChroma`, `useRemoteControl.ts:12332` for HEVC, `:12228` for H.264),
 and `h264-420` shows as Auto × Standard (4:2:0) and runs the auto rank at 4:2:0. A page
 from before #4101 still reads a stored `data-channel-h264` as `auto`, as it always did.
 

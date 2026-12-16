@@ -120,8 +120,8 @@ other pod) · cluster · stats · relay-region · remote-control · agent
   character, so the `input` event the soft keyboard types through never fires
   and a key's second owner is invisible. `softkbd.html` mounts the real
   `MobileKeyboard.vue` and a window-level capture listener running the real
-  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:16122`,
-  `:16212`), both recording what the host would get and WHO sent it.
+  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:16123`,
+  `:16213`), both recording what the host would get and WHO sent it.
   `softkbd.spec.ts` presses hardware keys (`page.keyboard.press`), types as the
   OS keyboard does (`insertText`: an `input` event and no keydown), composes
   through the IME (CDP `Input.imeSetComposition`), pastes, and asserts one
@@ -1360,7 +1360,7 @@ sequenceDiagram
 | Wiring | `ui/src/composables/useRemoteControl.ts:8030`, `:8046` | `startScroll` starts the collector and the `<video>` reader when the input channel opens, as a probe run starts, and `stopBench` flushes the rest; `onBenchSsim` takes a worker's read |
 
 - **Off is nothing.** `sessionScroll` is true only when the knob says `scroll`
-  (`ui/src/composables/useRemoteControl.ts:12396`). Otherwise no worker is told, no sampler is
+  (`ui/src/composables/useRemoteControl.ts:12397`). Otherwise no worker is told, no sampler is
   made, and the paint path is a null check. `rcScrollWorkers.spec.ts` pins that on both workers:
   ten seconds of frames, no clone and no `bench-ssim`. Scroll mode sends no probe and no input
   (`sessionBench` means the probe modes only), and like `target` it is honoured on any build,
