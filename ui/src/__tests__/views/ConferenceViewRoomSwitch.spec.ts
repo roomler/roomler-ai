@@ -26,10 +26,16 @@ import * as directives from 'vuetify/directives'
 import { createMemoryHistory, createRouter, type RouteRecordRaw, type Router } from 'vue-router'
 
 const hoisted = vi.hoisted(() => ({
+  /** The media handlers the page registers, so a test can deliver a frame (#5041). */
+  handlers: new Map<string, (data: Record<string, unknown>) => unknown>(),
   ws: {
     send: () => {},
-    onMediaMessage: () => {},
-    offMediaMessage: () => {},
+    onMediaMessage: (type: string, handler: (data: Record<string, unknown>) => unknown) => {
+      hoisted.handlers.set(type, handler)
+    },
+    offMediaMessage: (type: string) => {
+      hoisted.handlers.delete(type)
+    },
     waitForMessage: () => Promise.resolve(),
     // The page's socket already has its id, so a join is not held (#3416).
     waitForConnectionId: () => Promise.resolve('conn-1'),
@@ -69,7 +75,7 @@ import i18n from '@/plugins/i18n'
 import KeyedRouterView from '@/components/layout/KeyedRouterView.vue'
 import { CALL_SWITCH_HANDOFF_MS, handOffJoin, takeJoin } from '@/composables/callSwitch'
 import ConferenceView from '@/views/conference/ConferenceView.vue'
-import { useConferenceStore } from '@/stores/conference'
+import { useConferenceStore, type RoomClosed } from '@/stores/conference'
 import { useRoomStore } from '@/stores/rooms'
 import { useMessageStore } from '@/stores/messages'
 import { useAuthStore } from '@/stores/auth'
@@ -178,6 +184,8 @@ afterEach(() => {
   wrapper?.unmount()
   wrapper = null
   document.body.innerHTML = ''
+  hoisted.handlers.clear()
+  localStorage.removeItem('roomler-call-rejoin')
   vi.restoreAllMocks()
 })
 
@@ -287,6 +295,60 @@ describe('#4395: the call page shows its room while mounted', () => {
     await flushPromises()
     expect(rooms.shownRoomId).toBeNull()
     expect(rooms.current?.id, 'the last opened room is kept').toBe('B')
+  })
+})
+
+// #5041 — the store holds the call and rejoins it when the page's socket comes
+// back, and it takes a folded media room's `media:room_closed` itself while in
+// a call (its cells: `conferenceRejoin.spec.ts`), so the mini view rejoins a
+// folded room too. A pod roll can fold the room and end the socket together,
+// and one rejoin in flight is the only safe number. The page registers no
+// handler of its own for that message, which would take it from the store
+// while the page is up: it hands the store only its own rejoin, master's, for
+// '0' in `roomler-call-rejoin`.
+describe("#5041: a folded media room is the store's", () => {
+  /** The page's own rejoin, as the store holds it. */
+  let held: ((data: RoomClosed) => unknown) | null = null
+
+  /** The page of room A, joined by its own Join (the hand-off), as a person in the call. */
+  async function joinedCallPage() {
+    held = null
+    vi.spyOn(conference, 'setRehomedWhenOff').mockImplementation((fn) => {
+      held = fn
+    })
+    vi.spyOn(conference, 'clearRehomedWhenOff').mockImplementation((fn) => {
+      if (held === fn) held = null
+    })
+    handOffJoin('A')
+    await openCallPage('A', false)
+    expect(rooms.joinCall).toHaveBeenCalledTimes(1)
+  }
+
+  it('registers no media:room_closed of its own, and hands the store its own rejoin', async () => {
+    await joinedCallPage()
+
+    expect(hoisted.handlers.has('media:room_closed')).toBe(false)
+    expect(held).toBeTypeOf('function')
+  })
+
+  it("'0' in roomler-call-rejoin: the page's own rejoin, which the store hands the message, is master's", async () => {
+    localStorage.setItem('roomler-call-rejoin', '0')
+    await joinedCallPage()
+
+    await held!({ room_id: 'A', reason: 'rehomed' })
+    await flushPromises()
+
+    expect(conference.leaveRoom).toHaveBeenCalledTimes(1)
+    expect(rooms.joinCall).toHaveBeenCalledTimes(2)
+  })
+
+  it('lets go of its rejoin when it unmounts, so the store never calls a page that is gone', async () => {
+    await joinedCallPage()
+
+    wrapper!.unmount()
+    wrapper = null
+
+    expect(held).toBeNull()
   })
 })
 

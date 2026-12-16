@@ -596,7 +596,7 @@ elements are muted.
 - **Dev proxy**: Vite proxies `/api` + `/ws` to `http://localhost:5001`.
 - ⚠️ **The ws store holds ONE handler per frame type** (`onMediaMessage` is a `Map.set`,
   `stores/ws.ts:756`): a second registration of a type takes the first's frames away. Conference
-  registers its `media:*` types through it (`stores/conference.ts:146-151`).
+  registers its `media:*` types through it (`stores/conference.ts:201-206`).
 
 ## Conventions
 
@@ -690,7 +690,7 @@ room B's URL: a message typed there went to B, and Leave left B, a call it was n
 while the server still listed the person in A. A remount alone would leave A's call
 running with nothing on the page to say so, because the mini-call widget hides on every
 call page. So the page settles its own call first, in `onBeforeRouteUpdate`
-(`views/conference/ConferenceView.vue:699`), with the question the Join button asks:
+(`views/conference/ConferenceView.vue:706`), with the question the Join button asks:
 
 | The page, when another room's call is pushed onto it | What happens |
 |---|---|
@@ -699,7 +699,7 @@ call page. So the page settles its own call first, in `onBeforeRouteUpdate`
 | in no call here | it remounts for the other room with no question, and joins nothing |
 
 The join crosses the remount as a one-shot hand-off (`composables/callSwitch.ts:22`,
-taken at `ConferenceView.vue:782`). It is for that one room, spent by the next mount
+taken at `ConferenceView.vue:789`). It is for that one room, spent by the next mount
 whatever its room, and void after 10 s. It is never a query or `history.state`, so a reload
 or a back-and-forward cannot put a camera into a call nobody just asked to join.
 `ConferenceViewRoomSwitch.spec.ts` runs the real page against the real route record.
