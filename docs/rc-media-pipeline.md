@@ -646,8 +646,10 @@ sequenceDiagram
   removed B, rebuilds B make before break (a ladder entry, `device_b:rebuilt`), and the encoder
   follows it once.
 - **The capture waits for real, where the claim takes B.** The session is not held to the poll
-  for GPU frames only where its claim will take device B (`shares`, `capture/pace.rs`): the hold
-  and the claim read one predicate, `covers` (`encode/caps/shared.rs`, FR-167 D31, #5014).
+  for GPU frames only where its claim will take device B (`shares_with`, `capture/pace.rs`): the
+  hold and the claim read one predicate, `covers` (`encode/caps/shared.rs`, FR-167 D31, #5014),
+  and the hold is read at every capture (re)open, by one walk that R17's hold reads too (FR-167
+  D32, #5025).
 - **The child proves what runs.** Its `handoff:<cell>` step hands each frame over through the same
   `SharedSlots::hand_over` (`capture/gpu_shared.rs`), so the proof's key
   covers the B-side copy.
@@ -675,15 +677,17 @@ Intel reads worse with the copy, R5 stays on one device there, by cell.
 The pair's run sheet reads the pace's `shares=` and `why=` beside the claim's info line. They
 read one predicate (FR-167 D31, #5014): the hold reads the proof, then walks to the adapter that
 owns the primary output, the one the capture's device A is made on, and asks what the claim
-asks of that vendor's cells. The hold is read once a pump and the claim once a capture, so
-`shares=` pairs with the claim line of the pump's FIRST capture; a reopen (a capture error, a
-persisted transport flip, R4b's stage) writes a claim line of its own, which may differ
-(#5025 reads the hold again at each open). For that first capture, `shares=true` comes with a
+asks of that vendor's cells. Since FR-167 D32 (#5025) the hold is read again at each reopen of
+the capture (a capture error, a persisted transport flip, R4b's stage), so each claim line
+pairs with the `shares=` read just before its capture opened. The one exception is a capture
+stage's reopen that the hold would now hold: it stays paced and says so
+(`d32:held_at_stage_reopen` on the plan's ladder), and that capture is neither side of the pair.
+For each capture, `shares=true` comes with a
 claimed session, and `shares=false` with a claim refusal, with no claim read at all
 (`why=not_asked` before the first session's ask, or a capture on the scrap rung), or with a
 claimed session where the proof answered between the pump's read and the capture's ask (sleeps
-only). **`shares=true` beside a claim refusal** is now a panel that moved between the pump's
-open and the capture's first DXGI-direct open, about a second at most on a healthy start and a
+only). **`shares=true` beside a claim refusal** is now a panel that moved between the hold's
+read and the capture's first DXGI-direct open, about a second at most on a healthy start and a
 re-climb's 5 s or more after a fall to GDI: that session waits and keeps one device, so every
 frame is read back, and it is neither side of the pair. Before #5014 the hold read only whether the proof
 answered every cell it was asked, and a build without it can show that pairing on an NVIDIA
@@ -995,11 +999,11 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
 | `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
 | `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow` |
-| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard`; R5's lifted hold: `shares`, read by D31's one predicate: `shares_with`, `panel_cells` |
+| `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open`, `EmptyGuard`; R5's lifted hold, read by D31's one predicate: `shares_with`; FR-167 D32's hold at every capture (re)open: `hold_at_open`, `OneWalk`, `dc_reopen`, `dc_restage`, `Panel`; R17's: `lands_with` |
 | `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |
-| `agents/roomlerd/src/system_context/gpu_cross.rs` | the `gpu-cross` child: `prove`, `key_now`, `at_session_start` |
+| `agents/roomlerd/src/system_context/gpu_cross.rs` | the `gpu-cross` child: `prove`, `key_now`, `at_session_start`; FR-167 D32's one walk for the capture hold: `panel_in`, `panel_now` |
 | `agents/roomlerd/src/encode/gpu_cross.rs` | its key and verdicts: `CrossKey`, `cached_state` |
 | `agents/roomlerd/src/encode/gpu_cross/trigger.rs` | when the child runs: `wanted` |
 | `agents/roomlerd/src/system_context/copy_readback.rs` | the COPY-queue readback: `Form`, `Gate` |
@@ -1017,6 +1021,6 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/peer/encode_stage_ffmpeg.rs` | FFmpeg's hooks into the shell: `FfmpegHooks`, `Counts` |
 | `agents/roomlerd/src/media_share.rs` | the followers as the stage reaches them (I6): `FanOutSink`, `desync_followers` |
 | `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `hand_over`, `HandOff`, `B_SYNC_MS`, `SESSION_SYNC_MS`, `MAX_SYNC_MS`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
-| `agents/roomlerd/src/system_context/zero_copy_shared.rs` | R5's session: `home_for`, `claim`, `panel_cells_now`, `Home`, `Health`, `MISSES_TO_FALL`, `window_line` |
+| `agents/roomlerd/src/system_context/zero_copy_shared.rs` | R5's session: `home_for`, `claim`, `Home`, `Health`, `MISSES_TO_FALL`, `window_line` |
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `current`, `Proof`, `admits`, `covers` (D31's one predicate), `proves_none`, `SettleOnUnwind`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |
