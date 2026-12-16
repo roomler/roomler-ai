@@ -160,7 +160,10 @@ fn the_table_derives_every_recorded_hello_byte_for_byte() {
         let mut out = file.clone();
         for f in &mut out.fixtures {
             f.hello = assemble(&f.probe);
-            f.hello_cell_table = Some(hello_on(&caps_of(&f.hello)));
+            f.hello_cell_table = Some(hello_on(
+                &caps_of(&f.hello),
+                crate::encode::EncoderPreference::Auto,
+            ));
             f.divergences = f.read_divergences(CELLS);
         }
         let rendered = serde_json::to_string_pretty(&out).expect("plain data") + "\n";
@@ -931,7 +934,10 @@ fn the_on_hello_is_recorded_and_rendered_byte_for_byte() {
             continue;
         };
         let recorded = json(recorded);
-        let daemon = json(&hello_on(&caps_of(&f.hello)));
+        let daemon = json(&hello_on(
+            &caps_of(&f.hello),
+            crate::encode::EncoderPreference::Auto,
+        ));
         if daemon != recorded {
             wrong.push(format!(
                 "{}: the daemon renders {daemon}\n    recorded {recorded}",
@@ -963,7 +969,7 @@ fn the_on_hello_is_the_off_hello_less_media_foundation() {
     let mut same = 0;
     let mut less = 0;
     for f in &file.fixtures {
-        let on = hello_on(&caps_of(&f.hello));
+        let on = hello_on(&caps_of(&f.hello), crate::encode::EncoderPreference::Auto);
         assert_eq!(
             json(&on),
             json(&less_media_foundation(&f.hello)),
@@ -1001,7 +1007,7 @@ fn an_on_hello_writes_the_six_fields_and_nothing_else() {
     caps.record = vec!["record".to_string()];
     caps.input = vec!["keep-busy".to_string()];
     let before = caps.clone();
-    hello_on(&caps).write_into(&mut caps);
+    hello_on(&caps, crate::encode::EncoderPreference::Auto).write_into(&mut caps);
     assert_eq!(
         ProbedFields::of(&caps),
         less_media_foundation(&f.hello),
@@ -1141,16 +1147,16 @@ fn every_advertised_transport_binds_under_every_preference() {
     let mut checked = 0usize;
     for f in &file.fixtures {
         let caps = caps_of(&f.hello);
-        let on = hello_on(&caps);
-        for transport in &on.transports {
-            let path = SessionPath::of(Some(transport.as_str()));
-            let Some(codec) = path.dc_codec() else {
-                refused.push(format!("{}: {transport} is no DataChannel path", f.name));
-                continue;
-            };
-            let browser = vec![negotiation_name(codec).to_string()];
-            let chroma = session_chroma(path, None);
-            for preference in PREFERENCES {
+        for preference in PREFERENCES {
+            let on = hello_on(&caps, preference);
+            for transport in &on.transports {
+                let path = SessionPath::of(Some(transport.as_str()));
+                let Some(codec) = path.dc_codec() else {
+                    refused.push(format!("{}: {transport} is no DataChannel path", f.name));
+                    continue;
+                };
+                let browser = vec![negotiation_name(codec).to_string()];
+                let chroma = session_chroma(path, None);
                 checked += 1;
                 if let Err(no) = pick(path, &browser, preference, chroma, &caps) {
                     refused.push(format!(
@@ -1163,7 +1169,9 @@ fn every_advertised_transport_binds_under_every_preference() {
         }
         // The RTP track, for a browser that lists H.264 among others: H.264,
         // when the ON hello lists it, under every preference.
-        if on.codecs.iter().any(|c| c == "h264") {
+        // `codecs` is the RTP track's, which no preference drops from the hello.
+        let codecs = hello_on(&caps, crate::encode::EncoderPreference::Auto).codecs;
+        if codecs.iter().any(|c| c == "h264") {
             let browser: Vec<String> = ["av1", "h265", "vp9", "h264", "vp8"]
                 .map(String::from)
                 .to_vec();

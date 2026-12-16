@@ -1128,8 +1128,26 @@ pub fn knobs_of_answer(caps: &roomler_ai_remote_control::models::AgentCaps) -> P
 /// gave), which `the_on_hello_is_the_off_hello_less_media_foundation` holds
 /// on every recorded host; on a host with no Media Foundation row the two are
 /// the same bytes.
-pub fn hello_on(caps: &roomler_ai_remote_control::models::AgentCaps) -> ProbedFields {
-    derive(&rows_on(), &proofs_of_answer(caps), &knobs_of_answer(caps))
+///
+/// `preference` is the one `run` resolved, which every session's pick reads
+/// (Dv14). Under it the hello keeps only the DataChannel transports the pick
+/// binds (R10b, FR-167 D33's amendment): under `software` FFmpeg's, all
+/// hardware, go, and `data-channel-vp9-444` stays on libvpx's rows. Under
+/// `auto` and `hardware` nothing goes, so the recorded column is `auto`'s.
+/// It only ever drops, so the ON hello stays a subset of the OFF one, which is
+/// `arm`'s precondition.
+pub fn hello_on(
+    caps: &roomler_ai_remote_control::models::AgentCaps,
+    preference: crate::encode::EncoderPreference,
+) -> ProbedFields {
+    let mut fields = derive(&rows_on(), &proofs_of_answer(caps), &knobs_of_answer(caps));
+    fields
+        .transports
+        .retain(|t| match SessionPath::of(Some(t)) {
+            SessionPath::Rtp => true,
+            path => pick(path, &[], preference, None, caps).is_ok(),
+        });
+    fields
 }
 
 // ── The divergences ──────────────────────────────────────────────────────

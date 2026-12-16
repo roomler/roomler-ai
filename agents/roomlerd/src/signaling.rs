@@ -9381,7 +9381,13 @@ impl Announcer<'_> {
         // rows' (`cell_table::hello_on`), and the arm of what is about to be
         // sent is kept for the sessions that follow it.
         if words.cell_table {
-            crate::encode::cell_table::hello_on(&caps).write_into(&mut caps);
+            // R10b — under the preference `run` resolved, the one every
+            // session's pick reads (Dv14's DataChannel half).
+            crate::encode::cell_table::hello_on(
+                &caps,
+                crate::encode::resolved_preference().unwrap_or_default(),
+            )
+            .write_into(&mut caps);
         }
         if self.media.is_some() {
             crate::encode::cell_table::arm::announced(words.cell_table);
