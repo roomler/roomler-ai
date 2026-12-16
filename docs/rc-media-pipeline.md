@@ -755,7 +755,11 @@ asks of that vendor's cells. Since FR-167 D32 (#5025) the hold is read again at 
 the capture (a capture error, a persisted transport flip, R4b's stage), so each claim line
 pairs with the `shares=` read just before its capture opened. The one exception is a capture
 stage's reopen that the hold would now hold: it stays paced and says so
-(`d32:held_at_stage_reopen` on the plan's ladder), and that capture is neither side of the pair.
+(`d32:held_at_stage_reopen` on the plan's ladder, one entry a reopen, up to four a session on a
+cap of its own), and that capture is neither side of the pair. At such a reopen the hold's read
+writes R4a's line first, `capture_wait is on, and this session's pump keeps its own sleeps`
+(`dc_capture_wait_on`), and D32's line right after it, `the stage keeps its capture paced`: read
+D32's. It overrides R4a's, and that capture waits paced, on CPU frames.
 For each capture, `shares=true` comes with a
 claimed session, and `shares=false` with a claim refusal, with no claim read at all
 (`why=not_asked` before the first session's ask, or a capture on the scrap rung), or with a

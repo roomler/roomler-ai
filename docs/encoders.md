@@ -1095,8 +1095,9 @@ arm reads `dxgi-direct-shared` while frames go out on B.
   - **A capture stage's reopen** reads it too: the FFmpeg pump's stage, and the VP9-444 pump's on
     `encode_stage` (#5009), each with the `staged` its pump passed at its open. Where the hold
     would now hold, the stage keeps its
-    capture paced, because R4b runs no held session, and says so: one info line and one
-    `rc:media-plan` ladder entry with the reason `d32:held_at_stage_reopen`. That capture reads
+    capture paced, because R4b runs no held session, and says so: the info line always, and one
+    `rc:media-plan` ladder entry a reopen with the reason `d32:held_at_stage_reopen`, up to four a
+    session on a cap of its own (R17's moves never starve it, a full ladder never drops it). That capture reads
     its frames on the CPU until a later reopen the hold lifts (FR-167 D32's residual, ledger
     row `d32:STAGE-HELD-1`).
   - **Between the pump's open and the first claim**, about a second at most on a healthy start

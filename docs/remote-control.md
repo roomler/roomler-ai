@@ -2320,7 +2320,7 @@ as the thread's name does:
 | `agents/roomlerd/src/peer.rs:8255`, `:8664`, `:8753`, `:8770`, `:8821`, `:9053` | the flip's reopen, the gate's hold, the pace, the paced take's due, the motion replayed on a taken frame, the stop |
 | `agents/roomlerd/src/peer.rs:8376`, `:8418` | the count of the capture's opens, read before the payload's arm, and the staged publish |
 | `agents/roomlerd/src/peer.rs:10738`, `:10743`, `:11002` | the rungs into the window, `rc:video-info` again after a reopen, the heartbeat's `capture_stage` |
-| `agents/roomlerd/src/media_plan.rs:694`, `:701` | the ladder step and `no_capture` |
+| `agents/roomlerd/src/media_plan.rs:758`, `:765` | the ladder step and `no_capture` |
 | `agents/roomlerd/src/media_share.rs:821`, `:994` | `CaptureOpens`: the pipeline's hook for an open that outlives the pump's borrow |
 | `agents/roomlerd/src/media_share.rs:685`, `:700`, `:727` | `Pipeline::opens_epoch`, `publish_staged_video_info`, and `capture_opens_again`, which counts each open: a staged payload stores no capture off X once an open began after its arm was read |
 
@@ -2447,7 +2447,7 @@ session writes them too, from the session shell: `encoder_opened` at each open,
 
 ⚠️ **The capture's arrows carry `kind: "capture"`, and name no cell** (FR-135 R17). The
 capture writes them, not a pump, through one writer, `Plan::capture_arrow`
-([`media_plan.rs:394-418`](../agents/roomlerd/src/media_plan.rs#L394-L418)), which caps
+([`media_plan.rs:414-439`](../agents/roomlerd/src/media_plan.rs#L414-L439)), which caps
 each kind of move on its own, so neither starves the other. In this build they are the
 SYSTEM arm's readback moving between `map` and `copy_readback`
 ([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)), through
@@ -2705,7 +2705,7 @@ recorded session's pool then makes a new buffer at a later frame, which is what 
 
 | Where | Says |
 |---|---|
-| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `map` or `copy_readback`, and `why` is `gpu_cross:proven`, `retry`, the step refused, or `gpu_cross:<why not>`. At most 4 a session ([`media_plan.rs:387-418`](../agents/roomlerd/src/media_plan.rs#L387-L418)), so a step refused at every retry, two moves a minute, cannot fill the 24 the session's other steps need. Written by the capture, so a VP9 DataChannel session carries them too ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)) |
+| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `map` or `copy_readback`, and `why` is `gpu_cross:proven`, `retry`, the step refused, or `gpu_cross:<why not>`. At most 4 a session ([`media_plan.rs:407-439`](../agents/roomlerd/src/media_plan.rs#L407-L439)), so a step refused at every retry, two moves a minute, cannot fill the 24 the session's other steps need. Written by the capture, so a VP9 DataChannel session carries them too ([§5.1h](#51h-a-session-says-what-it-got-fr-135-r2)) |
 | `capture_backend`, the plan's `capture` | `dxgi-direct` and `cpu` on both forms |
 | `avg_readback_ms` (the DataChannel heartbeat) | the same span on both forms: from the readback's start, with the frame held, to its last row in CPU memory. The damage and the release are outside it on both ([`dxgi_direct.rs:1414-1437`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1414-L1437)) |
 | the SYSTEM worker's log | the lines below |
@@ -2904,7 +2904,7 @@ thread, at its first landed frame. A session's before and after on the real desk
 
 | Where | Says |
 |---|---|
-| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `cross_adapter` and the arm's CPU form (`map` or `copy_readback`), and `why` is `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or `gpu_cross:<why not>` ([`cross_adapter.rs:709-725`](../agents/roomlerd/src/system_context/cross_adapter.rs#L709-L725)). At most 4 a session, the readback's moves included ([`media_plan.rs:612-630`](../agents/roomlerd/src/media_plan.rs#L612-L630)) |
+| `rc:media-plan` `ladder` | each move as a capture arrow, `{from, to, why, at_ms}` with `kind: "capture"`: `from` and `to` are `cross_adapter` and the arm's CPU form (`map` or `copy_readback`), and `why` is `gpu_cross:proven`, `retry`, `cross_adapter:<step>`, or `gpu_cross:<why not>` ([`cross_adapter.rs:709-725`](../agents/roomlerd/src/system_context/cross_adapter.rs#L709-L725)). At most 4 a session, the readback's moves included ([`media_plan.rs:661-679`](../agents/roomlerd/src/media_plan.rs#L661-L679)) |
 | the encoder's input | `cpu` to `gpu`, why `reopened`, at the move, as FR-118's late reopen writes it |
 | the arm's name | `dxgi-direct-cross` while frames land, and `dxgi-direct` on a claimed session's CPU frames ([`dxgi_direct.rs:1500-1513`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1500-L1513)), in the SYSTEM worker's capture-timing line (`backend=`, 30 s apart at the least, [`capture_pump.rs:626-635`](../agents/roomlerd/src/system_context/capture_pump.rs#L626-L635)). With `capture_stage` on, the stage writes each change as a capture rung of its own, `dxgi-direct` to `dxgi-direct-cross` or back, why `in place`, and the plan's `capture.arm` then reads it ([`stage.rs:1380-1403`](../agents/roomlerd/src/capture/stage.rs#L1380-L1403)). The rung counts against the stage's 4, apart from the route's arrows |
 | the SYSTEM worker's log | the lines below |
@@ -2916,7 +2916,7 @@ thread, at its first landed frame. A session's before and after on the real desk
 | `FR-167 D32: one walk at this capture open read the panel's adapter for both holds` | a capture (re)open whose hold walked: once, however many holds read it | `walk_us`, `vendor`, `cells`, `class` |
 | `FR-167 D32: the walk at this capture open failed, so both holds hold` | the same, where the walk failed | `walk_us`, `why` |
 | `FR-167 D32: the capture hold moved at this reopen: the new capture's claims read the panel as it is now` | an inline reopen (a capture error, the FFmpeg pump's transport flip) whose hold differs from the capture's before it | `was`, `now` |
-| `FR-167 D32: the hold would hold this session at its capture stage's reopen; …` | a capture stage's reopen the hold would now hold: the capture stays paced, with a ladder entry `d32:held_at_stage_reopen` | `why` |
+| `FR-167 D32: the hold would hold this session at its capture stage's reopen; …` | a capture stage's reopen the hold would now hold: the capture stays paced, with a ladder entry `d32:held_at_stage_reopen` (one a reopen, up to four a session on a cap of its own). It overrides R4a's `keeps its own sleeps` line written just before it | `why` |
 | `DXGI-direct: cross_adapter made its landing device on NVENC's adapter, marked with the route's key` | each time the landing half is made | |
 | `DXGI-direct: cross_adapter moved this session's frames` | each move | `from`, `to`, `why`, `after_ms` |
 | `DXGI-direct: cross_adapter refused at a step: CPU frames until the retry` (warn) | each refusal, those past the ladder's 4 included | `step`, `refusal`, `in_flight`, `retry_s` |
