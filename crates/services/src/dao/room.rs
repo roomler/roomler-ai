@@ -1252,6 +1252,64 @@ impl RoomDao {
             )
             .await
     }
+
+    // ── #5048: a call left in progress with nobody in it ────────
+
+    /// End the room's call when it is in progress and has held nobody since
+    /// `empty_since`: begun at or before it, its count 0, no session of the
+    /// room open and none closed after it. `Some` only for the caller whose
+    /// write ended it, with the call it ended.
+    ///
+    /// The sessions are read first and the room is written second, with all
+    /// the write depends on in its filter. So of two starts racing, one ends
+    /// the call. A join between the two pushes its session before it bumps
+    /// the count: its session is then the next call's, the one the start
+    /// that ended this one begins.
+    pub async fn end_orphaned_call(
+        &self,
+        room_id: ObjectId,
+        empty_since: DateTime,
+    ) -> DaoResult<Option<OrphanedCall>> {
+        let held = self
+            .members
+            .collection()
+            .find_one(doc! {
+                "room_id": room_id,
+                "sessions": { "$elemMatch": { "$or": [
+                    { "left_at": null },
+                    { "left_at": { "$gt": empty_since } },
+                ] } },
+            })
+            .await
+            .map_err(DaoError::Mongo)?;
+        if held.is_some() {
+            return Ok(None);
+        }
+        let pre = self
+            .base
+            .collection()
+            .find_one_and_update(
+                doc! {
+                    "_id": room_id,
+                    "conference_status": "in_progress",
+                    "participant_count": 0,
+                    "actual_start_time": { "$lte": empty_since },
+                },
+                doc! {
+                    "$set": {
+                        "conference_status": "ended",
+                        "actual_end_time": DateTime::now(),
+                    },
+                    "$unset": { "current_call_id": "" },
+                },
+            )
+            .await
+            .map_err(DaoError::Mongo)?;
+        Ok(pre.map(|room| OrphanedCall {
+            call_id: room.current_call_id,
+            started_at: room.actual_start_time,
+        }))
+    }
 }
 
 fn generate_meeting_code() -> String {
@@ -1263,4 +1321,14 @@ fn generate_meeting_code() -> String {
         })
         .collect();
     parts.join("-")
+}
+
+/// #5048 — a call [`RoomDao::end_orphaned_call`] ended: in progress, with
+/// nobody in it.
+#[derive(Debug, Clone, Copy)]
+pub struct OrphanedCall {
+    /// Its instance (`current_call_id`), for the stats record to close.
+    pub call_id: Option<ObjectId>,
+    /// When it began.
+    pub started_at: Option<DateTime>,
 }
