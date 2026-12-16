@@ -51,6 +51,11 @@ mod conference_message_tests;
 /// the socket stays.
 #[cfg(test)]
 mod conference_rate_tests;
+/// #5041 — a call follows its page's socket: a start of a call in progress
+/// tells no one, and a rejoin's `media:join` ends the connection it replaces,
+/// only when that is the caller's own seat in the room.
+#[cfg(test)]
+mod conference_rejoin_tests;
 #[cfg(test)]
 mod conference_tests;
 /// FR-127 P1 — receive what is visible: `caps: ["view"]`, `media:view`, the
