@@ -726,7 +726,7 @@ flowchart TD
 
 #### D32: the capture hold is read at every capture (re)open, by one walk
 
-Taken on 2026-12-16 for #5025, read with anchors at `d6ec4aaa6c`, the PR's code.
+Taken on 2026-12-16 for #5025, read with anchors at `80bc691ead`, the PR's code.
 
 **The question** (#5025, with #5022's review m1). Two claims are read once per capture. Each capture open makes a new capture worker, with a new home for each claim (`agents/roomlerd/src/system_context/capture_pump.rs:690-692`):
 
