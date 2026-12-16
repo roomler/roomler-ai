@@ -298,8 +298,10 @@ describe('#5041: a hidden page is never judged', () => {
     showPage('visible')
     vi.advanceTimersByTime(1_200)
     s.says({ type: 'pong' })
-    vi.advanceTimersByTime(3 * PERIOD)
+    // Past the asked ping's deadline, and short of the next period's.
+    vi.advanceTimersByTime(PERIOD + 10_000)
     expect(dials).toHaveLength(1)
+    expect(s.closedByPage).toBe(false)
   })
 })
 
