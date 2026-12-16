@@ -467,7 +467,7 @@ The line as built, with its anchors, the version skew and the guard's diagram: [
 - R11 deletes the RTP transport, the agent's `media_pump` and the viewer's RTP paint paths, instead of porting it to an `RtpSink` on the new loop (FR-135 §6.7).
 - RTP carries about 0.7 h a week (FR-135 §7.1), so a port earns nothing that the deletion does not.
 
-**The read that decides it.** `rc.connect` v3's records (`ui/src/composables/rcConnectTimingUpload.ts:143-145`), on R13's rank (`rank` = `one`):
+**The read that decides it.** `rc.connect` v3's records and every later version's (`ui/src/composables/rcConnectTimingUpload.ts:143-145`; select `v` ≥ 3, since v4, #5043, is v3 plus four optional fields and a match on `v` = 3 drops it), on R13's rank (`rank` = `one`):
 
 - no attempt whose `pick` is `rtp:h264` (`:79-81`), and none whose `painted_by` is `video` or `transform`, RTP's two paint paths (`:92-96`);
 - by browser class, `ua` and `mobile` (`:87-89`, `:102`);
