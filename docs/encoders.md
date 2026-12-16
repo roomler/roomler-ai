@@ -830,7 +830,7 @@ turns `zero_copy` on. The diagnostic loads no config (its dispatch,
 its parent registered (`config_fallbacks_for_child`, `crates/tunnel-core/src/env.rs:70-77`), so
 this child gets none and reads only the environment it inherits from the diagnostic. Without the
 variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
-`agents/roomlerd/src/capture/mod.rs:215-222`; `DEFAULT_CELLS` is empty, `:173`), so every
+`agents/roomlerd/src/capture/mod.rs:216-223`; `DEFAULT_CELLS` is empty, `:174`), so every
 `cross_adapter` form is refused as `default_off`, while `copy_readback` still proves.
 
 The service's own runs are not affected. Its SYSTEM worker starts as `run`
@@ -986,7 +986,7 @@ canary does, in the signed daemon, with the bench's per-frame counters in PR 2's
 
 **Where it runs.** The SYSTEM worker's DXGI-direct arm, for a session whose `zero_copy_shared`
 path is on. `dc_open` reads the path once, at the pump's open, into
-`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:630`), and the worker
+`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:634`), and the worker
 makes the session's home from it (`home_for`,
 `agents/roomlerd/src/system_context/zero_copy_shared.rs:103`). With the path off the worker makes
 no home, and every new call site is behind it. WGC and scrap sessions, and the User worker, are
@@ -2743,7 +2743,7 @@ flowchart LR
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | The request | `uclamp_min` 1024 | the QoS class `QOS_CLASS_USER_INTERACTIVE`, `pthread_set_qos_class_self_np` (`encode/clock.rs:254`) | Microsoft's "HighQoS": `SetThreadInformation(ThreadPowerThrottling)`, `ControlMask` execution speed, `StateMask` 0 (`encode/clock.rs:312`) |
-| Who asks | the encoder thread, OpenH264's worker, the DRM capture worker | the encoder thread, OpenH264's worker, the capture worker (`capture/scrap_backend.rs:170`) | a software encoder's thread (libvpx's encoder thread, OpenH264's worker); **not** a hardware encoder's thread, unless `=1`; **never** Media Foundation's worker (`encode/mf/mod.rs:199`) |
+| Who asks | the encoder thread, OpenH264's worker, the DRM capture worker | the encoder thread, OpenH264's worker, the capture worker (`capture/scrap_backend.rs:171`) | a software encoder's thread (libvpx's encoder thread, OpenH264's worker); **not** a hardware encoder's thread, unless `=1`; **never** Media Foundation's worker (`encode/mf/mod.rs:199`) |
 | Threads it starts | inherit it | **do not** | **do not** |
 | `ROOMLERD_ENCODER_CLOCK` unset | asks | does not ask | a software encoder's thread asks, a hardware encoder's does not |
 | The bench's `clock=` | `clamped` | `qos-user-interactive` | `unthrottled` |

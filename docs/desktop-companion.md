@@ -1584,7 +1584,7 @@ What a viewer notices:
 - **A session whose offer the root daemon answered before the person signed in** keeps its declined
   channel until it ends.
 - **The no-screen sentence** that daemon sends (`no_display`, `mac_no_display_hint`,
-  `agents/roomlerd/src/capture/mod.rs:1028`) ends "Remote shell works here.", where it said file
+  `agents/roomlerd/src/capture/mod.rs:1031`) ends "Remote shell works here.", where it said file
   transfer worked there too. On a one-row Mac it names no row since #4543: "This roomlerd runs as a
   system daemon, which has no desktop session and therefore no screen to capture. On this Mac the
   screen is captured by the screen worker of the person signed in at it, and none served this
@@ -3424,7 +3424,7 @@ companion process after a resolution change. At each read the frame runs round t
 current screen. Which screen it marks is #4392's, below.
 
 ⚠️ **The frame marks the screen the viewer sees** (#4392). The capture shares the main display,
-the menu bar's: scrap's `Display::primary()` (`agents/roomlerd/src/capture/scrap_backend.rs:184`)
+the menu bar's: scrap's `Display::primary()` (`agents/roomlerd/src/capture/scrap_backend.rs:185`)
 is `CGMainDisplayID()` (`crates/vendored/scrap/src/quartz/display.rs:9-11`). Until #4392 the
 frame ran round `NSScreen::mainScreen`, which AppKit documents as the screen of the window with
 the keyboard focus, "not necessarily the same screen that contains the menu bar". On a Mac with
@@ -3453,9 +3453,9 @@ frame on the menu bar's screen both times, and a one-screen Mac, unchanged.
 
 One case stays open. If the main display changes during a session (the menu bar moved to another
 display in System Settings), the frame moves to the new main display at that screen change, but
-the capture keeps the display it opened (`agents/roomlerd/src/capture/scrap_backend.rs:184`,
+the capture keeps the display it opened (`agents/roomlerd/src/capture/scrap_backend.rs:185`,
 `crates/vendored/scrap/src/quartz/capturer.rs:54-55`) until it opens again: at an encode-box
-change (`scrap_backend.rs:351-353`) or at the next session. Until then the viewer sees the old
+change (`scrap_backend.rs:352-354`) or at the next session. Until then the viewer sees the old
 main display while the frame marks the new one.
 
 Kill switches, each on its own: `ROOMLER_DESKTOP_BANNER_AUTOHIDE=0` (the banner stays, as
