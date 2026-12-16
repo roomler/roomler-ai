@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all fourteen names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all fifteen names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -57,6 +57,12 @@ pub enum MediaPath {
     RtpSink,
     /// R11b — recording through the one encoder door.
     RecordingDoor,
+    /// FR-167 D34 — one clock wherever a stage paces the capture, at every
+    /// rate: a data-channel pump's paced open that a stage paces drops the
+    /// capture's own gate and hands its pace to the stage
+    /// (`capture::pace::Open::paced_by_stage`). Old code: each backend keeps
+    /// its own gate behind the stage's cadence, two clocks.
+    OneClock,
     /// R12 — the high-refresh ladder and gate.
     HighRefresh,
     /// R17 — the frame carried across adapters to NVENC's (PR 3): the
@@ -81,7 +87,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 14] = [
+    pub const ALL: [MediaPath; 15] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -93,6 +99,7 @@ impl MediaPath {
         CellTable,
         RtpSink,
         RecordingDoor,
+        OneClock,
         HighRefresh,
         CrossAdapter,
         CopyReadback,
@@ -112,6 +119,7 @@ impl MediaPath {
             CellTable => "cell_table",
             RtpSink => "rtp_sink",
             RecordingDoor => "recording_door",
+            OneClock => "one_clock",
             HighRefresh => "high_refresh",
             CrossAdapter => "cross_adapter",
             CopyReadback => "copy_readback",
@@ -128,9 +136,12 @@ impl MediaPath {
     /// old-path entry for `self` forces each of them onto the old path.
     const fn needed_by(self) -> &'static [MediaPath] {
         match self {
-            CaptureWait => &[CaptureStage, EncodeStage, HighRefresh],
-            CaptureStage => &[EncodeStage, HighRefresh],
+            CaptureWait => &[CaptureStage, EncodeStage, OneClock, HighRefresh],
+            CaptureStage => &[EncodeStage, OneClock, HighRefresh],
             DcSink => &[EncodeStage, HighRefresh],
+            // FR-167 D34: `high_refresh` lifts the rate where one clock paces
+            // the capture, so it stands on `one_clock`.
+            OneClock => &[HighRefresh],
             // FR-167 D33: the cell table's DataChannel open is the stage's
             // opener, so `cell_table` stands on `encode_stage`.
             EncodeStage => &[CellTable, RtpSink],
@@ -235,6 +246,17 @@ impl Rules {
     /// and `rc_media_legacy=encode_stage` sends it back too. A session runs it
     /// only when the hello in force was rendered from the rows as well
     /// (`encode::cell_table::arm`).
+    ///
+    /// FR-167 D34 (#5035) — `one_clock` is built and off by default: a
+    /// data-channel pump's paced open that a stage paces hands its pace to
+    /// the stage at every rate, one clock (`capture::pace::dc_open`). It
+    /// stands on `capture_wait` and `capture_stage`, and `high_refresh`
+    /// stands on it, so its canary is
+    /// `rc_media_canary=capture_wait,capture_stage,one_clock`, and
+    /// `rc_media_legacy=one_clock` sends `high_refresh` back with it. A
+    /// canary that names `high_refresh` and not `one_clock` brings it, when
+    /// `high_refresh` takes only with it ([`resolve_guarded`]): R12's canary
+    /// strings keep working as they are.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -244,6 +266,7 @@ impl Rules {
             | DcSink.bit()
             | EncodeStage.bit()
             | CellTable.bit()
+            | OneClock.bit()
             | HighRefresh.bit()
             | CrossAdapter.bit()
             | CopyReadback.bit(),
@@ -339,6 +362,12 @@ pub struct MediaPaths {
     implied: Vec<MediaPath>,
     /// `rc_media_canary`'s entries that turned their path on.
     canary: Vec<MediaPath>,
+    /// FR-167 D34 — paths on their new code that no entry named: brought by
+    /// an entry that takes only with them (`high_refresh` brings
+    /// `one_clock`, [`resolve_guarded`]). Not in `canary`, so the crash
+    /// guard records the entry that brought them, and a held entry brings
+    /// nothing.
+    brought: Vec<MediaPath>,
     /// `rc_media_canary`'s entries that did not, and why.
     refused: Vec<(MediaPath, Refusal)>,
     /// Entries of either key that name no path in this build.
@@ -483,6 +512,8 @@ impl MediaPaths {
             canary = ?names(&self.canary),
             refused = ?self.refused_wire(),
             unknown = ?self.unknown,
+            // FR-167 D34, appended after the fields a reader already parses.
+            brought = ?names(&self.brought),
             "FR-135 media paths: rc_media_legacy and rc_media_canary decided this session"
         );
     }
@@ -507,7 +538,45 @@ pub fn resolve_with(legacy: &Entries, canary: &Entries, rules: Rules) -> MediaPa
 /// `requires:` it, as on any path left on its old code. The path itself goes
 /// to its built-in default, as with no entry: the guard takes the ENTRY away,
 /// a flipped default is the release's.
+///
+/// FR-167 D34 (#5035, n3) — a canary entry `high_refresh` brings `one_clock`,
+/// which it stands on, when the list does not name it and `high_refresh`
+/// takes only with it: the paths resolve again with `one_clock` added, and
+/// that answer stands only if `high_refresh` is new in it. The brought path
+/// is `brought`, never `canary`, so the crash guard records only the entries
+/// the list names (`high_refresh`), and a held `high_refresh` brings nothing.
+/// So R12's canary strings keep working as they are. A list that names
+/// neither resolves as before `one_clock` existed, apart from `one_clock`
+/// itself among the paths a legacy entry for `capture_wait` or
+/// `capture_stage` implies: `one_clock` comes last of `high_refresh`'s
+/// requirements in [`MediaPath::ALL`]'s order, and stands on a subset of
+/// them, so an older refusal is named first and unchanged.
 pub fn resolve_guarded(
+    legacy: &Entries,
+    canary: &Entries,
+    withheld: &[(MediaPath, Refusal)],
+    rules: Rules,
+) -> MediaPaths {
+    let plain = resolve_pass(legacy, canary, withheld, rules);
+    if !canary.paths.contains(&HighRefresh)
+        || canary.paths.contains(&OneClock)
+        || plain.is_new(HighRefresh)
+    {
+        return plain;
+    }
+    let mut brings = canary.clone();
+    brings.paths.push(OneClock);
+    let mut out = resolve_pass(legacy, &brings, withheld, rules);
+    if !out.is_new(HighRefresh) {
+        return plain;
+    }
+    out.canary.retain(|p| *p != OneClock);
+    out.brought.push(OneClock);
+    out
+}
+
+/// One pass of [`resolve_guarded`] over the lists as they are.
+fn resolve_pass(
     legacy: &Entries,
     canary: &Entries,
     withheld: &[(MediaPath, Refusal)],
@@ -539,6 +608,7 @@ pub fn resolve_guarded(
             .filter(|p| forced & p.bit() != 0 && !legacy.paths.contains(p))
             .collect(),
         canary: Vec::new(),
+        brought: Vec::new(),
         refused: Vec::new(),
         mark: SessionMark::default(),
         unknown: legacy.unknown.iter().chain(&canary.unknown).fold(
@@ -655,7 +725,7 @@ mod tests {
         }
     }
 
-    const EVERY: u16 = (1 << 14) - 1;
+    const EVERY: u16 = (1 << 15) - 1;
 
     fn subset(mask: u16) -> Vec<MediaPath> {
         MediaPath::ALL
@@ -664,7 +734,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is fourteen whole names, each one way round, and none is a
+    /// The vocabulary is fifteen whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -705,7 +775,16 @@ mod tests {
         let need = |p: MediaPath| p.requires().collect::<Vec<_>>();
         assert_eq!(need(CaptureStage), vec![CaptureWait]);
         assert_eq!(need(EncodeStage), vec![CaptureWait, CaptureStage, DcSink]);
-        assert_eq!(need(HighRefresh), vec![CaptureWait, CaptureStage, DcSink]);
+        assert_eq!(
+            need(HighRefresh),
+            vec![CaptureWait, CaptureStage, DcSink, OneClock],
+            "FR-167 D34: last, so an older refusal is named first"
+        );
+        assert_eq!(
+            need(OneClock),
+            vec![CaptureWait, CaptureStage],
+            "FR-167 D34"
+        );
         assert_eq!(need(RtpSink), vec![EncodeStage]);
         assert_eq!(need(CellTable), vec![EncodeStage], "FR-167 D33");
         for p in [
@@ -799,7 +878,14 @@ mod tests {
         assert_eq!(s.legacy, vec![CaptureWait]);
         assert_eq!(
             s.implied,
-            vec![CaptureStage, EncodeStage, CellTable, RtpSink, HighRefresh]
+            vec![
+                CaptureStage,
+                EncodeStage,
+                CellTable,
+                RtpSink,
+                OneClock,
+                HighRefresh
+            ]
         );
         for p in [
             CaptureWait,
@@ -807,6 +893,7 @@ mod tests {
             EncodeStage,
             CellTable,
             RtpSink,
+            OneClock,
             HighRefresh,
         ] {
             assert!(!s.is_new(p), "{p}");
@@ -1004,7 +1091,9 @@ mod tests {
     /// requirement its refusal names. A pushed legacy entry for it, or for any
     /// path under it, sends it back. Its default, once flipped, stands on the
     /// three as well: it takes only where they are new, so R12's flip waits
-    /// for R7's.
+    /// for R7's. FR-167 D34: it stands on `one_clock` too, which its canary
+    /// entry brings (`r12_s_canary_strings_resolve_as_before_and_bring_one_clock`),
+    /// and a flipped default waits for `one_clock`'s as well.
     #[test]
     fn high_refresh_is_built_and_off_until_a_canary_asks_with_all_three_below() {
         assert!(HighRefresh.built());
@@ -1024,7 +1113,7 @@ mod tests {
         assert!(!s.is_new(HighRefresh));
         assert_eq!(s.refused_wire(), vec!["high_refresh:requires:dc_sink"]);
 
-        for legacy in all_below {
+        for legacy in all_below.into_iter().chain([OneClock]) {
             let s = resolve(&entries(&[legacy]), &entries(&all_below));
             assert!(!s.is_new(HighRefresh), "{legacy} sends it back");
         }
@@ -1043,7 +1132,228 @@ mod tests {
             &entries(&[CaptureWait, CaptureStage, DcSink]),
             flipped,
         );
+        assert!(!s.is_new(HighRefresh), "and for one_clock's (D34)");
+        let s = resolve_with(
+            &Entries::default(),
+            &entries(&[CaptureWait, CaptureStage, DcSink, OneClock]),
+            flipped,
+        );
         assert!(s.is_new(HighRefresh));
+    }
+
+    /// FR-167 D34 (#5035) — `one_clock` is built and off by default. It
+    /// stands on the wait and the stage alone, so its canary is the three,
+    /// with no sink; `high_refresh` stays off with it. A pushed legacy entry
+    /// for it, or for either path under it, sends it back, and
+    /// `rc_media_legacy=one_clock` sends `high_refresh` back with it, named
+    /// among the paths it implies.
+    #[test]
+    fn one_clock_is_built_and_off_until_a_canary_asks_with_the_wait_and_the_stage() {
+        assert!(OneClock.built());
+        assert!(!OneClock.new_by_default());
+        assert!(!MediaPaths::default().is_new(OneClock));
+
+        let three = [CaptureWait, CaptureStage, OneClock];
+        let s = resolve(
+            &Entries::default(),
+            &parse(Some("capture_wait,capture_stage,one_clock")),
+        );
+        assert!(s.is_new(OneClock) && !s.is_new(HighRefresh) && !s.is_new(DcSink));
+        assert_eq!(s.canary(), &three);
+        assert!(s.brought.is_empty() && s.refused.is_empty());
+        assert!(s.new_wire().contains(&"one_clock"));
+
+        let s = resolve(&Entries::default(), &entries(&[CaptureWait, OneClock]));
+        assert!(!s.is_new(OneClock));
+        assert_eq!(s.refused_wire(), vec!["one_clock:requires:capture_stage"]);
+
+        for legacy in three {
+            let s = resolve(&entries(&[legacy]), &entries(&three));
+            assert!(!s.is_new(OneClock), "{legacy} sends it back");
+        }
+
+        let r12 = parse(Some("capture_wait,capture_stage,dc_sink,high_refresh"));
+        let s = resolve(&entries(&[OneClock]), &r12);
+        assert!(!s.is_new(OneClock) && !s.is_new(HighRefresh));
+        assert!(s.is_new(DcSink) && s.is_new(CaptureStage));
+        assert_eq!(s.legacy_wire(), vec!["one_clock", "high_refresh"]);
+        assert_eq!(s.refused_wire(), vec!["high_refresh:legacy"]);
+        assert!(s.brought.is_empty());
+    }
+
+    /// FR-167 D34 (#5035, #5034's review n3), red without the migration: R12's
+    /// canary strings, which name `high_refresh` and not `one_clock`, keep
+    /// working as they are. Where `high_refresh` takes only with `one_clock`,
+    /// its entry brings it: `one_clock` is new, named `brought` and never
+    /// `canary`, so the crash guard records `high_refresh` alone. Every other
+    /// string resolves as it did before, its refusals included: one missing
+    /// the sink, one a legacy entry sends back, one the crash guard holds.
+    #[test]
+    fn r12_s_canary_strings_resolve_as_before_and_bring_one_clock() {
+        let none = Entries::default();
+        let r12 = parse(Some("capture_wait,capture_stage,dc_sink,high_refresh"));
+        let s = resolve(&none, &r12);
+        assert!(s.is_new(HighRefresh) && s.is_new(OneClock));
+        assert_eq!(
+            s.canary(),
+            &[CaptureWait, CaptureStage, DcSink, HighRefresh]
+        );
+        assert_eq!(s.brought, vec![OneClock]);
+        assert!(s.refused.is_empty() && s.legacy_wire().is_empty());
+        assert_eq!(
+            s.new_wire(),
+            vec![
+                "stats",
+                "media_plan",
+                "capture_wait",
+                "capture_stage",
+                "dc_sink",
+                "one_clock",
+                "high_refresh"
+            ]
+        );
+
+        let no_sink = parse(Some("capture_wait,capture_stage,high_refresh"));
+        let s = resolve(&none, &no_sink);
+        assert!(!s.is_new(HighRefresh) && !s.is_new(OneClock));
+        assert_eq!(s.refused_wire(), vec!["high_refresh:requires:dc_sink"]);
+        assert!(s.brought.is_empty());
+
+        let s = resolve(&none, &parse(Some("high_refresh")));
+        assert_eq!(s.refused_wire(), vec!["high_refresh:requires:capture_wait"]);
+        assert!(s.brought.is_empty() && !s.is_new(OneClock));
+
+        let s = resolve(&parse(Some("high_refresh")), &r12);
+        assert!(!s.is_new(HighRefresh) && !s.is_new(OneClock));
+        assert_eq!(s.refused_wire(), vec!["high_refresh:legacy"]);
+        assert_eq!(s.legacy_wire(), vec!["high_refresh"]);
+        assert!(s.brought.is_empty());
+
+        for why in [Refusal::Crashed, Refusal::Unguarded] {
+            let s = resolve_guarded(&none, &r12, &[(HighRefresh, why)], Rules::THIS_BUILD);
+            assert!(!s.is_new(HighRefresh) && !s.is_new(OneClock), "{why}");
+            assert_eq!(s.refused_wire(), vec![format!("high_refresh:{why}")]);
+            assert_eq!(s.canary(), &[CaptureWait, CaptureStage, DcSink], "{why}");
+            assert!(s.brought.is_empty(), "a held entry brings nothing");
+        }
+
+        // A list that names `one_clock` itself resolves it as an entry.
+        let s = resolve(
+            &none,
+            &parse(Some(
+                "capture_wait,capture_stage,dc_sink,one_clock,high_refresh",
+            )),
+        );
+        assert!(s.is_new(HighRefresh) && s.canary().contains(&OneClock));
+        assert!(s.brought.is_empty());
+    }
+
+    /// FR-135 §7.1 before FR-167 D34, as a model apart from [`resolve_pass`]:
+    /// the same pass with no `one_clock` (no path, no requirement). The new
+    /// paths as a mask, the refusals in order, and the implied paths.
+    fn before_d34(
+        legacy: &[MediaPath],
+        canary: &[MediaPath],
+    ) -> (u16, Vec<(MediaPath, Refusal)>, Vec<MediaPath>) {
+        let rules = Rules::THIS_BUILD;
+        let req = |p: MediaPath| p.requires().filter(|r| *r != OneClock).collect::<Vec<_>>();
+        let all = || MediaPath::ALL.into_iter().filter(|p| *p != OneClock);
+        let mut forced = 0u16;
+        for p in all() {
+            if legacy.contains(&p) || req(p).iter().any(|r| forced & r.bit() != 0) {
+                forced |= p.bit();
+            }
+        }
+        let (mut old, mut refused) = (0u16, Vec::new());
+        for p in all() {
+            let asked = canary.contains(&p);
+            let new = if forced & p.bit() != 0 {
+                if asked {
+                    refused.push((p, Refusal::Legacy));
+                }
+                false
+            } else if asked {
+                if rules.built & p.bit() == 0 {
+                    refused.push((p, Refusal::NotBuilt));
+                    false
+                } else if let Some(r) = req(p).into_iter().find(|r| old & r.bit() != 0) {
+                    refused.push((p, Refusal::Requires(r)));
+                    false
+                } else {
+                    true
+                }
+            } else {
+                rules.new_by_default & p.bit() != 0 && req(p).iter().all(|r| old & r.bit() == 0)
+            };
+            if !new {
+                old |= p.bit();
+            }
+        }
+        let implied = all()
+            .filter(|p| forced & p.bit() != 0 && !legacy.contains(p))
+            .collect();
+        let new = all().fold(
+            0u16,
+            |a, p| if old & p.bit() == 0 { a | p.bit() } else { a },
+        );
+        (new, refused, implied)
+    }
+
+    /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
+    /// names no `one_clock` (every subset of the other fourteen as the canary
+    /// against no legacy, and as the legacy against no canary and against
+    /// R12's canary) resolves every other path as it did before D34, with the
+    /// same refusals, the same canary entries taken and the same implied paths
+    /// apart from `one_clock`. `one_clock` itself is new exactly where it was
+    /// brought, which is exactly where `high_refresh` is new.
+    #[test]
+    fn every_list_without_one_clock_resolves_as_before_d34() {
+        let r12 = [CaptureWait, CaptureStage, DcSink, HighRefresh];
+        let check = |legacy: &[MediaPath], canary: &[MediaPath]| {
+            let s = resolve(&entries(legacy), &entries(canary));
+            let (new, refused, implied) = before_d34(legacy, canary);
+            for p in MediaPath::ALL.into_iter().filter(|p| *p != OneClock) {
+                assert_eq!(
+                    s.is_new(p),
+                    new & p.bit() != 0,
+                    "{legacy:?} {canary:?}: {p}"
+                );
+            }
+            assert_eq!(s.refused, refused, "{legacy:?} {canary:?}");
+            let implied_now: Vec<_> = s
+                .implied
+                .iter()
+                .copied()
+                .filter(|p| *p != OneClock)
+                .collect();
+            assert_eq!(implied_now, implied, "{legacy:?} {canary:?}");
+            let taken: Vec<_> = MediaPath::ALL
+                .into_iter()
+                .filter(|p| canary.contains(p) && new & p.bit() != 0)
+                .collect();
+            assert_eq!(s.canary(), &taken[..], "{legacy:?} {canary:?}");
+            assert_eq!(
+                s.is_new(OneClock),
+                s.is_new(HighRefresh),
+                "{legacy:?} {canary:?}"
+            );
+            assert_eq!(
+                s.brought,
+                s.is_new(OneClock)
+                    .then_some(OneClock)
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+        };
+        for mask in 0u16..(1 << 15) {
+            if mask & OneClock.bit() != 0 {
+                continue;
+            }
+            let paths = subset(mask);
+            check(&[], &paths);
+            check(&paths, &[]);
+            check(&paths, &r12);
+        }
     }
 
     /// FR-135 R4b (#4769) — `capture_stage` is built and off by default. It
@@ -1169,7 +1479,7 @@ mod tests {
     /// §7.1: "A unit test walks every combination." Under this build's rules and
     /// under three builds that do not exist yet (every path built and none on,
     /// every path built and on, and one where a path flips before the paths it
-    /// stands on): every legacy subset of the fourteen, against no canary, each
+    /// stands on): every legacy subset of the fifteen, against no canary, each
     /// single canary entry, and every canary subset against no legacy. About a
     /// million sessions, each held to the rules.
     #[test]
@@ -1329,12 +1639,21 @@ mod tests {
                         assert!(s.is_new(r), "{legacy:?} {canary:?}: {p} over old {r}");
                     }
                 }
-                // 3. New code needs either the default or a canary that took.
+                // 3. New code needs either the default or a canary that took,
+                // or an entry that took only with it (FR-167 D34: `one_clock`,
+                // brought by `high_refresh`).
                 if s.is_new(p) {
                     assert!(
-                        default_new(rules, p) || s.canary.contains(&p),
+                        default_new(rules, p)
+                            || s.canary.contains(&p)
+                            || (s.brought.contains(&p) && s.canary.contains(&HighRefresh)),
                         "{legacy:?} {canary:?}: {p} new for no reason"
                     );
+                }
+                // 7. Only `one_clock` is ever brought, and never beside its
+                // own entry.
+                if s.brought.contains(&p) {
+                    assert!(p == OneClock && !canary.contains(&p) && s.is_new(p));
                 }
                 // 4. A canary entry either took or says why not, never both.
                 if canary.contains(&p) {
@@ -1349,7 +1668,7 @@ mod tests {
                 }
             }
         };
-        for mask in 0u16..(1 << 14) {
+        for mask in 0u16..(1 << 15) {
             let legacy = subset(mask);
             check(&legacy, &[]);
             for c in MediaPath::ALL {

@@ -384,14 +384,17 @@ pub struct Open {
     /// (`system_context::zero_copy_shared`). Off, its worker makes nothing of
     /// it. Every other capture ignores it.
     pub zero_copy_shared: bool,
-    /// FR-135 R12 (FR-167 #4996): `high_refresh` on for a paced open that a
-    /// capture stage paces ([`dc_open`]'s `staged`), so the stage's cadence is
-    /// this capture's one gate ([`super::gate::Pacer::Stage`]): WGC, scrap and
-    /// the SYSTEM-context GDI arm keep no gate of their own, WGC's update
-    /// interval moves with the rate at once, and a Mac's capture waits on its
-    /// stream's delivery. Every other capture ignores it
+    /// FR-167 D34 (#5035; R12's handover, #4996): `one_clock` on for a paced
+    /// open that a capture stage paces ([`dc_open`]'s `staged`), at every
+    /// rate, so the stage's cadence is this capture's one gate
+    /// ([`super::gate::Pacer::Stage`]): WGC, scrap and the SYSTEM-context GDI
+    /// arm keep no gate of their own, WGC's update interval moves with the
+    /// rate at once, and a Mac's capture waits on its stream's delivery (a
+    /// Mac opens paced only on `high_refresh`, [`mac_wakes_on_delivery`]).
+    /// `high_refresh` stands on `one_clock`, so its sessions hand over as
+    /// they did. Every other capture ignores it
     /// ([`super::ScreenCapture::paced_by_stage`]).
-    pub high_refresh: bool,
+    pub paced_by_stage: bool,
     /// The session whose `rc:media-plan` the capture writes its moves to.
     pub session: Option<bson::oid::ObjectId>,
 }
@@ -406,10 +409,11 @@ impl From<bool> for Open {
 }
 
 /// A DataChannel pump's open: R4a's `paced` ([`dc_capture_wait`]), and this
-/// session's `copy_readback`, `cross_adapter` and `high_refresh`. Read once per
-/// pump, as `paced` is.
+/// session's `copy_readback`, `cross_adapter`, `zero_copy_shared` and
+/// `one_clock`. Read once per pump, as `paced` is.
 ///
-/// `high_refresh` hands the capture's pace to a stage only on an open that a
+/// `one_clock` (FR-167 D34, which `high_refresh` stands on) hands the
+/// capture's pace to a stage only on an open that a
 /// stage paces: `paced`, and `staged`, which the pump states, since no path
 /// can say whether a stage will run. The FFmpeg pump passes its stage's
 /// decision at its first open (`stage::dc_capture_stage`), `true` in the
@@ -432,7 +436,7 @@ pub fn dc_open(
         copy_readback: paths.is_new(crate::media_paths::MediaPath::CopyReadback),
         cross_adapter: paths.is_new(crate::media_paths::MediaPath::CrossAdapter),
         zero_copy_shared: paths.is_new(crate::media_paths::MediaPath::ZeroCopyShared),
-        high_refresh: paced && staged && paths.is_new(crate::media_paths::MediaPath::HighRefresh),
+        paced_by_stage: paced && staged && paths.is_new(crate::media_paths::MediaPath::OneClock),
         session: Some(session),
     }
 }
@@ -457,7 +461,9 @@ fn dc_capture_wait_on(paths: &crate::media_paths::MediaPaths, held: Option<&'sta
 /// `frame_within` (`scrap_backend::capture_one_blocking`). A pump with no
 /// stage keeps the hold: its capture would open with no gate and nothing to
 /// pace it ([`dc_open`]). Read where the pump's `capture_wait` is decided,
-/// once per pump.
+/// once per pump. FR-167 D34: it stays on `high_refresh`, not `one_clock`:
+/// with `one_clock` alone a Mac keeps R4a's hold, opens unpaced, and hands no
+/// pace to its stage, as before D34.
 fn mac_wakes_on_delivery(paths: &crate::media_paths::MediaPaths, staged: bool) -> bool {
     staged && paths.is_new(crate::media_paths::MediaPath::HighRefresh)
 }
@@ -932,7 +938,7 @@ mod tests {
                     copy_readback: false,
                     cross_adapter: false,
                     zero_copy_shared: false,
-                    high_refresh: false,
+                    paced_by_stage: false,
                     session: None
                 }
             );
@@ -946,7 +952,7 @@ mod tests {
                 copy_readback: true,
                 cross_adapter: false,
                 zero_copy_shared: false,
-                high_refresh: false,
+                paced_by_stage: false,
                 session: Some(session)
             }
         );
@@ -986,104 +992,199 @@ mod tests {
         }
     }
 
-    /// FR-135 R12 (FR-167 #4996): the stage's pacer reaches a capture only
-    /// through a DataChannel pump's PACED open that a STAGE paces, with
-    /// `high_refresh` on. Off by default; `rc_media_legacy` sends it back; an
-    /// unpaced open (a session R4a holds back, which never reaches the stage)
-    /// and an open no stage paces (#5011's review, M1: each pump's own
-    /// reopens, and a VP9-444 open its stage does not take, #5033) keep their
-    /// backend's gate; a `bool` (the RTP
-    /// pump's, every open outside a pump) never carries it.
+    /// FR-167 D34 (#5035; R12's handover, FR-167 #4996): the stage's pacer
+    /// reaches a capture only through a DataChannel pump's PACED open that a
+    /// STAGE paces, with `one_clock` on, at every rate: named itself, or
+    /// brought by `high_refresh`. Off by default; `rc_media_legacy` sends it
+    /// back; an unpaced open (a session R4a holds back, which never reaches
+    /// the stage) and an open no stage paces (#5011's review, M1: each pump's
+    /// own reopens, and a VP9-444 open its stage does not take, #5033) keep
+    /// their backend's gate; a `bool` (the RTP pump's, every open outside a
+    /// pump) never carries it.
     #[test]
     fn only_a_paced_dc_open_that_a_stage_paces_hands_the_pace_to_the_stage() {
         for paced in [false, true] {
-            assert!(!Open::from(paced).high_refresh);
+            assert!(!Open::from(paced).paced_by_stage);
         }
-        assert!(!Open::default().high_refresh);
+        assert!(!Open::default().paced_by_stage);
         let session = bson::oid::ObjectId::new();
-        let on = paths(None, Some(HIGH_REFRESH));
-        for paced in [false, true] {
-            for staged in [false, true] {
-                let open = dc_open(paced, staged, &on, session);
-                assert_eq!(open.paced, paced);
-                assert_eq!(
-                    open.high_refresh,
-                    paced && staged,
-                    "paced {paced}, staged {staged}"
-                );
+        for canary in [ONE_CLOCK, HIGH_REFRESH] {
+            let on = paths(None, Some(canary));
+            assert!(on.is_new(MediaPath::OneClock), "{canary}");
+            for paced in [false, true] {
+                for staged in [false, true] {
+                    let open = dc_open(paced, staged, &on, session);
+                    assert_eq!(open.paced, paced);
+                    assert_eq!(
+                        open.paced_by_stage,
+                        paced && staged,
+                        "{canary}: paced {paced}, staged {staged}"
+                    );
+                }
             }
         }
         for (legacy, canary) in [
             (None, None),
+            (Some("one_clock"), Some(ONE_CLOCK)),
+            (Some("one_clock"), Some(HIGH_REFRESH)),
             (Some("high_refresh"), Some(HIGH_REFRESH)),
+            (None, Some("capture_wait,capture_stage")),
             (None, Some("capture_wait,capture_stage,dc_sink")),
             (None, Some("high_refresh")),
+            (None, Some("one_clock")),
+            (None, Some("capture_wait,one_clock")),
         ] {
             for staged in [false, true] {
                 let open = dc_open(true, staged, &paths(legacy, canary), session);
-                assert!(!open.high_refresh, "{legacy:?} {canary:?} {staged}");
+                assert!(!open.paced_by_stage, "{legacy:?} {canary:?} {staged}");
             }
         }
     }
 
-    /// The `high_refresh` path with the three paths it stands on.
+    /// The `one_clock` path with the two paths it stands on (FR-167 D34).
+    const ONE_CLOCK: &str = "capture_wait,capture_stage,one_clock";
+
+    /// The `high_refresh` path with the three paths it names; it brings
+    /// `one_clock` (FR-167 D34).
     const HIGH_REFRESH: &str = "capture_wait,capture_stage,dc_sink,high_refresh";
 
-    /// #5011's review, M1, red without the fix: on the `high_refresh` path an
-    /// open that no stage paces keeps each backend's own gate, at every rate,
-    /// and a Mac in a pump with no stage keeps R4a's hold. Every caller kind
-    /// that states `staged: false` reads this: each pump's own reopens
-    /// (`unstaged`), a VP9-444 open its stage does not take (#5033), and the
-    /// reopen after a stage that
-    /// did not start (`stage::no_stage`). The SYSTEM-context GDI arm runs its
-    /// bucket on `!open.high_refresh` (`capture_pump::runs_a_gdi_bucket`, its
-    /// own cell), so `high_refresh` false is its gate kept.
+    /// FR-167 D34 (#5035) — the off arm is the open master made: for every
+    /// list that does not name `one_clock`, each paced and staged open hands
+    /// the pace over exactly where R12's did (`paced && staged &&
+    /// high_refresh`), and every other field reads its own path as before. So
+    /// with `one_clock` off the gate of every capture is the one it was; a
+    /// list that names `one_clock` without `high_refresh` is the one change.
     #[test]
-    fn with_high_refresh_on_an_open_no_stage_paces_keeps_each_backend_s_gate() {
-        use super::super::gate::{Pacer, legacy_period, pull_gates};
-        let on = paths(None, Some(HIGH_REFRESH));
+    fn with_one_clock_unnamed_every_open_hands_over_where_r12_s_did() {
+        const NAMES: [&str; 7] = [
+            "capture_wait",
+            "capture_stage",
+            "dc_sink",
+            "encode_stage",
+            "high_refresh",
+            "copy_readback",
+            "zero_copy_shared",
+        ];
         let session = bson::oid::ObjectId::new();
-        let own = dc_open(true, false, &on, session);
-        assert!(!own.high_refresh, "GDI keeps its bucket");
-        let wgc = Pacer::at_open(own.high_refresh);
-        assert!(!wgc.is_stage(), "WGC keeps its gate");
-        for fps in [30, 60, 120, 144] {
-            assert!(wgc.gate_at(fps).is_some(), "WGC at {fps}");
-            let (period, bucket) = pull_gates(own.high_refresh, fps);
-            assert_eq!(period, legacy_period(fps), "scrap's period at {fps}");
-            assert_eq!(bucket.is_some(), fps > 60, "scrap's bucket at {fps}");
+        for mask in 0u32..(1 << NAMES.len()) {
+            let canary: Vec<_> = (0..NAMES.len())
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| NAMES[i])
+                .collect();
+            let canary = canary.join(",");
+            for legacy in [
+                None,
+                Some("high_refresh"),
+                Some("capture_stage"),
+                Some("dc_sink"),
+            ] {
+                let p = paths(legacy, Some(canary.as_str()));
+                for paced in [false, true] {
+                    for staged in [false, true] {
+                        let open = dc_open(paced, staged, &p, session);
+                        let r12 = paced && staged && p.is_new(MediaPath::HighRefresh);
+                        let case = format!("{legacy:?} {canary:?}: paced {paced}, staged {staged}");
+                        assert_eq!(
+                            open,
+                            Open {
+                                paced,
+                                copy_readback: p.is_new(MediaPath::CopyReadback),
+                                cross_adapter: p.is_new(MediaPath::CrossAdapter),
+                                zero_copy_shared: p.is_new(MediaPath::ZeroCopyShared),
+                                paced_by_stage: r12,
+                                session: Some(session),
+                            },
+                            "{case}"
+                        );
+                    }
+                }
+            }
         }
-        let mac = |staged| {
-            held_for(
-                true,
-                mac_wakes_on_delivery(&on, staged),
-                false,
-                || unreachable!("no GPU frames on a Mac"),
-                || unreachable!("no GPU frames on a Mac"),
-            )
-        };
-        assert_eq!(mac(false), Some("macos"), "the Mac keeps the hold");
+    }
 
-        // And an open a stage paces hands each over to it.
-        let staged = dc_open(true, true, &on, session);
-        assert!(staged.high_refresh);
-        assert!(Pacer::at_open(staged.high_refresh).is_stage());
-        let (period, bucket) = pull_gates(staged.high_refresh, 120);
-        assert_eq!(period, Duration::ZERO);
-        assert!(bucket.is_none());
-        assert_eq!(mac(true), None, "a staged Mac waits on delivery");
+    /// #5011's review, M1, red without the fix: on the `one_clock` path (named
+    /// itself, or brought by `high_refresh`) an open that no stage paces keeps
+    /// each backend's own gate, at every rate, and a Mac in a pump with no
+    /// stage keeps R4a's hold. Every caller kind that states `staged: false`
+    /// reads this: each pump's own reopens (`unstaged`), a VP9-444 open its
+    /// stage does not take (#5033), the reopen after a stage that did not
+    /// start (`stage::no_stage`), and the reopen after a capture let go at a
+    /// pump's own loop (`stage::at_own_loop`, FR-167 D34). The SYSTEM-context
+    /// GDI arm runs its bucket on `!open.paced_by_stage`
+    /// (`capture_pump::runs_a_gdi_bucket`, its own cell), so `paced_by_stage`
+    /// false is its gate kept. A Mac opens paced only on `high_refresh`
+    /// (`mac_wakes_on_delivery`): with `one_clock` alone it keeps the hold.
+    #[test]
+    fn with_one_clock_on_an_open_no_stage_paces_keeps_each_backend_s_gate() {
+        use super::super::gate::{Pacer, legacy_period, pull_gates};
+        for canary in [ONE_CLOCK, HIGH_REFRESH] {
+            let on = paths(None, Some(canary));
+            let session = bson::oid::ObjectId::new();
+            let own = dc_open(true, false, &on, session);
+            assert!(!own.paced_by_stage, "{canary}: GDI keeps its bucket");
+            let wgc = Pacer::at_open(own.paced_by_stage);
+            assert!(!wgc.is_stage(), "{canary}: WGC keeps its gate");
+            for fps in [30, 60, 120, 144] {
+                assert!(wgc.gate_at(fps).is_some(), "{canary}: WGC at {fps}");
+                let (period, bucket) = pull_gates(own.paced_by_stage, fps);
+                assert_eq!(
+                    period,
+                    legacy_period(fps),
+                    "{canary}: scrap's period at {fps}"
+                );
+                assert_eq!(
+                    bucket.is_some(),
+                    fps > 60,
+                    "{canary}: scrap's bucket at {fps}"
+                );
+            }
+            let mac = |staged| {
+                held_for(
+                    true,
+                    mac_wakes_on_delivery(&on, staged),
+                    false,
+                    || unreachable!("no GPU frames on a Mac"),
+                    || unreachable!("no GPU frames on a Mac"),
+                )
+            };
+            assert_eq!(
+                mac(false),
+                Some("macos"),
+                "{canary}: the Mac keeps the hold"
+            );
+
+            // And an open a stage paces hands each over to it, at every rate.
+            let staged = dc_open(true, true, &on, session);
+            assert!(staged.paced_by_stage, "{canary}");
+            assert!(Pacer::at_open(staged.paced_by_stage).is_stage());
+            for fps in [30, 60, 120] {
+                let (period, bucket) = pull_gates(staged.paced_by_stage, fps);
+                assert_eq!(period, Duration::ZERO, "{canary}: at {fps}");
+                assert!(bucket.is_none(), "{canary}: at {fps}");
+            }
+            let wakes = canary == HIGH_REFRESH;
+            assert_eq!(
+                mac(true),
+                (!wakes).then_some("macos"),
+                "{canary}: a staged Mac waits on delivery only on high_refresh"
+            );
+        }
     }
 
     /// FR-135 R12 (FR-167 #4996): a Mac is held back from `capture_wait`
     /// until its capture waits on the stream's delivery, which is the
     /// `high_refresh` path in a pump that puts the capture on a stage; nothing
-    /// else lifts the hold.
+    /// else lifts the hold, `one_clock` alone included (FR-167 D34).
     #[test]
     fn a_mac_waits_on_delivery_only_on_the_high_refresh_path_with_a_stage() {
         for staged in [false, true] {
             assert!(!mac_wakes_on_delivery(&paths(None, None), staged));
             assert!(!mac_wakes_on_delivery(
                 &paths(None, Some("capture_wait,capture_stage")),
+                staged
+            ));
+            assert!(!mac_wakes_on_delivery(
+                &paths(None, Some(ONE_CLOCK)),
                 staged
             ));
             assert_eq!(
@@ -1981,6 +2082,38 @@ mod tests {
             "peer.rs is not the model this file measures:\n{}",
             misses.join("\n")
         );
+    }
+
+    /// FR-167 D34 (#5035; #5034's review, m2), red without the call: each
+    /// data-channel pump hands its own loop what `stage::at_own_loop` gives
+    /// back, on the line right before that loop, the one loop at the pump's
+    /// top level. So a capture opened for a stage's pace that reached the
+    /// loop by any road is let go there, and the loop's error arm reopens it
+    /// with its own gate (`unstaged`), whatever the code between the open and
+    /// the loop becomes.
+    #[test]
+    fn each_dc_pump_lets_a_capture_opened_for_a_stage_s_pace_go_at_its_own_loop() {
+        for (pump, label) in [
+            ("media_pump_vp9_444_dc", "VP9-444 DC"),
+            ("media_pump_ffmpeg_dc", "FFmpeg DC"),
+        ] {
+            let body = pump_body(pump);
+            const LOOP: &str = "\n    loop {\n";
+            assert_eq!(body.matches(LOOP).count(), 1, "{pump}: one loop of its own");
+            let call =
+                format!("\n    capturer = capture::stage::at_own_loop(capturer, \"{label}\");");
+            assert_eq!(
+                body.matches(&format!("{call}{LOOP}")).count(),
+                1,
+                "{pump}: `{}` on the line before its own loop",
+                call.trim()
+            );
+            assert_eq!(
+                code_of(&body).matches("at_own_loop(").count(),
+                1,
+                "{pump}: and nowhere else"
+            );
+        }
     }
 
     /// `rest` is `on_empty` and the sleep it owes, in one call: nothing after an

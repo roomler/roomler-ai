@@ -610,6 +610,113 @@ fn two_clocks_against_one_on_ffmpegs_staged_path() {
     read(Consumer::FfmpegPump);
 }
 
+/// FR-167 D34 (#5035) — each backend's gate as the product decides it for a
+/// staged, paced open under the session's `rc_media_canary`
+/// (`pace::dc_open`), never an arm picked by hand: the stage alone where the
+/// open hands the pace over, and otherwise the gate the backend opens with
+/// (WGC's `Pacer::at_open`, scrap's `pull_gates`, the GDI arm's bucket).
+fn decided(backend: Backend, fps: u32, canary: &str) -> Arm {
+    use crate::capture::gate::{GateMode, Pacer, pull_gates};
+    let paths = crate::media_paths::resolve(
+        &crate::media_paths::parse(None),
+        &crate::media_paths::parse(Some(canary)),
+    );
+    let open = crate::capture::pace::dc_open(true, true, &paths, bson::oid::ObjectId::new());
+    let handed = open.paced_by_stage;
+    let gate = match backend {
+        Backend::Wgc => match Pacer::at_open(handed) {
+            Pacer::Stage => Gate::Stage,
+            Pacer::Own(GateMode::Legacy) => Gate::Period,
+            Pacer::Own(GateMode::SlotFirst) => Gate::Bucket,
+        },
+        Backend::ScrapX11 | Backend::ScrapDxgi => {
+            if pull_gates(handed, fps).0.is_zero() {
+                Gate::Stage
+            } else {
+                Gate::Period
+            }
+        }
+        // `capture_pump::runs_a_gdi_bucket`: the bucket on every open the
+        // stage does not pace.
+        Backend::Gdi if handed => Gate::Stage,
+        Backend::Gdi => Gate::Bucket,
+    };
+    Arm { backend, gate }
+}
+
+/// FR-167 D34 (#5035), red before `one_clock` and green after: with
+/// `rc_media_canary=capture_wait,capture_stage,one_clock` a staged capture on
+/// the FFmpeg pump's path is paced by its stage alone, so every backend hands
+/// the stage its target, 30 and 60 a second, to within 1 %: the two-clock
+/// arms of #5033's reading lost 2-15 % (WGC's legacy gate 96-98 %, scrap on
+/// DXGI 85-92 %). Without `one_clock` each keeps its own gate, read beside it
+/// for the gain and not asserted: that is the off arm, the decision of which
+/// `pace`'s cells pin.
+#[test]
+#[ignore = "measures time for about three minutes: D34's one-clock reading"]
+fn with_one_clock_every_staged_arm_reads_its_target() {
+    const ON: &str = "capture_wait,capture_stage,one_clock";
+    const OFF: &str = "capture_wait,capture_stage";
+    let ring: Arc<Vec<Frame>> = Arc::new((0..4).map(|t| frame(DIMS.0, DIMS.1, t * 7919)).collect());
+    let (mut rows, mut misses) = (Vec::new(), Vec::new());
+    for fps in [30, 60] {
+        for backend in [
+            Backend::Wgc,
+            Backend::ScrapX11,
+            Backend::ScrapDxgi,
+            Backend::Gdi,
+        ] {
+            for hz in [60, 144] {
+                for (keys, canary) in [("one_clock", ON), ("off", OFF)] {
+                    let arm = decided(backend, fps, canary);
+                    if hz != 60 && !arm.reads_the_panel() {
+                        continue;
+                    }
+                    let r = run(arm, fps, hz, &ring, Consumer::FfmpegPump);
+                    let row = format!(
+                        "| {keys} | {} | {fps} | {hz} | {:.2} | {:.1} / {:.1} | {:.2} | {:.1} |",
+                        arm.name(),
+                        r.handed.rate,
+                        r.handed.p50,
+                        r.handed.p90,
+                        r.took.rate,
+                        r.took.p90,
+                    );
+                    eprintln!("one-clock: {row}");
+                    rows.push(row);
+                    let floor = 0.99 * f64::from(fps);
+                    if keys == "one_clock"
+                        && (arm.gate != Gate::Stage
+                            || r.handed.rate < floor
+                            || r.took.rate < floor
+                            || r.handed.fails(fps))
+                    {
+                        misses.push(format!(
+                            "{} at {fps} on {hz} Hz: {:?} gate, {:.2} handed, {:.2} taken, p90 {:.1} ms",
+                            arm.name(),
+                            arm.gate,
+                            r.handed.rate,
+                            r.took.rate,
+                            r.handed.p90
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "\n| Keys | Arm | Target | Panel Hz | Captured /s | Captured p50 / p90, ms | The pump took /s | Took p90, ms |\n|---|---|---|---|---|---|---|---|"
+    );
+    for row in &rows {
+        eprintln!("{row}");
+    }
+    assert!(
+        misses.is_empty(),
+        "with one_clock, each arm under its target or on a gate of its own:\n{}",
+        misses.join("\n")
+    );
+}
+
 fn read(consumer: Consumer) {
     let ring: Arc<Vec<Frame>> = Arc::new((0..4).map(|t| frame(DIMS.0, DIMS.1, t * 7919)).collect());
     let mut arms = Vec::new();

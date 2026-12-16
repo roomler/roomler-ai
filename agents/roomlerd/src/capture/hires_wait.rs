@@ -12,7 +12,8 @@
 //! late, which is 29 % of a 144 fps period (6.94 ms) and a quarter of a 120 fps
 //! one (FR-135 §6.11, "High-resolution timer on the capture stage").
 //!
-//! So on the `high_refresh` path the stage splits its wait in two:
+//! So where the stage paces the capture (the `one_clock` path, FR-167 D34,
+//! which `high_refresh` stands on) the stage splits its wait in two:
 //!
 //! 1. The async wait, as today, with the stop and the pump's commands beside
 //!    it, until [`FINE`] before the tick ([`split`]).
@@ -30,7 +31,7 @@
 //! | `standard` | an older Windows, or a refusal of the flag | a plain waitable timer, at the `timeBeginPeriod(1)` the process holds |
 //! | `sleep` | off Windows, or no timer at all | `std::thread::sleep`: `nanosleep` on Linux and `mach_wait_until` on macOS already wake within tens of microseconds |
 //!
-//! Off `high_refresh` the stage's wait is today's `sleep_until(tick)`, and
+//! Off `one_clock` the stage's wait is today's `sleep_until(tick)`, and
 //! nothing here runs.
 
 use std::time::{Duration, Instant};

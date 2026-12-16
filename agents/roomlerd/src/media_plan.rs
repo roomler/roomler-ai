@@ -1458,6 +1458,7 @@ mod tests {
                 "encode_stage",
                 "cell_table",
                 "rtp_sink",
+                "one_clock",
                 "high_refresh"
             ])
         );
@@ -1493,7 +1494,8 @@ mod tests {
 
         // FR-167 #4995 — a session whose canary turned `high_refresh` on, with
         // the three paths it stands on, is told so, which is what R12's viewer
-        // half follows.
+        // half follows. FR-167 D34: the entry brought `one_clock`, which `new`
+        // names too.
         let on = crate::media_paths::resolve(
             &parse(None),
             &parse(Some("capture_wait,capture_stage,dc_sink,high_refresh")),
@@ -1511,6 +1513,7 @@ mod tests {
                 "capture_wait",
                 "capture_stage",
                 "dc_sink",
+                "one_clock",
                 "high_refresh"
             ])
         );
@@ -1601,8 +1604,12 @@ mod tests {
                 ),
             "both bg_rebuild knobs, the stage and the sink"
         );
+        // FR-167 D34 (#5035, m2): the line between the switch's arm and the loop is the
+        // loop's let-go of a capture opened for a stage's pace.
         let arm_end = switch
-            .find("\n    }\n\n    loop {\n")
+            .find(
+                "\n    }\n    capturer = capture::stage::at_own_loop(capturer, \"FFmpeg DC\");\n    loop {\n",
+            )
             .expect("the loop follows the switch");
         assert!(call < arm_end);
         let shell = include_str!("peer/encode_stage.rs").replace("\r\n", "\n");

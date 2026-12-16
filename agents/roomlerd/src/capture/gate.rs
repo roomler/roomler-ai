@@ -26,8 +26,9 @@
 //! whatever it says ([`pull_gate`]), and the SYSTEM-context GDI arm runs it on
 //! a paced open. Anything else keeps the legacy rule.
 //!
-//! **The stage's cadence** (FR-135 R12, FR-167 #4996): on the `high_refresh`
-//! path the capture stage's `FrameCadence` is the one gate ([`Pacer::Stage`]).
+//! **The stage's cadence** (FR-135 R12, FR-167 #4996): where a stage paces the
+//! capture (the `one_clock` path, FR-167 D34, which `high_refresh` stands on)
+//! the capture stage's `FrameCadence` is the one gate ([`Pacer::Stage`]).
 //! No backend keeps a gate of its own under it, and `ROOMLERD_CAPTURE_GATE` is
 //! not read: [`Pacer::at_open`] reads it only for the old path.
 
@@ -91,8 +92,9 @@ pub const SLOT_FIRST_ABOVE_FPS: u32 = 60;
 ///   capture at each tick, so the backend keeps no gate of its own at any rate:
 ///   it hands over the frame it holds, or waits a bounded time for one. A
 ///   second gate under the cadence would throttle twice and make the cadence's
-///   rate unreadable. Only a DataChannel pump's paced open on the
-///   `high_refresh` path asks for it (`pace::Open::high_refresh`).
+///   rate unreadable. Only a DataChannel pump's paced open that a stage
+///   paces, on the `one_clock` path (FR-167 D34), asks for it
+///   (`pace::Open::paced_by_stage`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pacer {
     Own(GateMode),
@@ -100,8 +102,9 @@ pub enum Pacer {
 }
 
 impl Pacer {
-    /// The pacer an open runs: the stage's on the `high_refresh` path, which
-    /// reads no environment, and otherwise the backend's own gate with the
+    /// The pacer an open runs: the stage's where a stage paces it (the
+    /// `one_clock` path), which reads no environment, and otherwise the
+    /// backend's own gate with the
     /// environment's mode ([`GateMode::from_env`]).
     pub fn at_open(paced_by_stage: bool) -> Self {
         Self::at_open_with(paced_by_stage, GateMode::from_env)

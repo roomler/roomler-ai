@@ -230,6 +230,16 @@ const PHASES = {
     metrics: ['fps_moving', 'encode_ms'],
     external: ['L4 at 120 and 144 on neo16 and the MacBook', "§3.5's delivered rate against the granted"],
   },
+  D34: {
+    title: 'FR-167 D34, one clock wherever a stage paces the capture (built off: one_clock)',
+    switch: 'one_clock',
+    // #5035: on where the paths line names `one_clock` as a canary entry that took, or as brought by a
+    // `high_refresh` entry (`brought`); the pair reads it at 30 and 60 on the FFmpeg pump's staged sessions.
+    arm: { paths: true },
+    lines: [HB_FFMPEG],
+    metrics: ['fps_moving', 'encode_ms', 'freezes'],
+    external: ["the capture's delivered rate at 30 and 60 on each FFmpeg arm (WGC, scrap on DXGI, SYSTEM GDI)", "the stage's fine wait's cost on the GDI and WGC arms"],
+  },
 };
 
 // ---------------------------------------------------------------- values
@@ -449,7 +459,8 @@ function fold(lines, phase, host, win) {
     if (l.msg.startsWith(PATHS_LINE)) {
       const s = get(l.session);
       if (spec.arm && spec.arm.paths) {
-        const canary = names(l.f.canary);
+        // FR-167 D34: a path an entry brought (`one_clock`, by `high_refresh`) ran its new code as a canary's does.
+        const canary = names(l.f.canary).concat(names(l.f.brought));
         const legacy = names(l.f.legacy).concat(names(l.f.implied));
         const refused = names(l.f.refused).map((r) => r.split(':')[0]);
         const on = canary.includes(spec.switch) && !refused.includes(spec.switch) && !legacy.includes(spec.switch);
@@ -1094,6 +1105,16 @@ function selfTest() {
   }
   const r8 = readPair(r8rows, { phase: 'R8', host: HOST, window: win });
   ok(r8.sequence === 'off on off on off' && r8.rounds[4].sessions[0].armFrom === 'heartbeat without encode_stage', `R8: the arm is the heartbeat's encode_stage, and a refused session reads off under its canary (read ${r8.sequence})`);
+  // FR-167 D34 (#5035): R12's canary string names `high_refresh`, and its entry brings `one_clock`, listed `brought`,
+  // never `canary`; such a session ran one clock, so D34's pair reads it on, as it reads a session that names it.
+  const d34rows = fixture({ paths: true, pathSwitch: 'one_clock' });
+  for (const l of d34rows)
+    if (l.msg.startsWith(PATHS_LINE) && l.session === `69f00000000000000000000${3}`) {
+      l.f.canary = '["capture_wait", "capture_stage", "dc_sink", "high_refresh"]';
+      l.f.brought = '["one_clock"]';
+    }
+  const d34 = readPair(d34rows, { phase: 'D34', host: HOST, window: win });
+  ok(d34.sequence === 'off on off on' && d34.pair === true, `D34: a session whose high_refresh entry brought one_clock reads on (read ${d34.sequence})`);
   ok(r7.metrics.find((m) => m.metric === 'fps_moving').verdict === 'better, outside spread', "R7: a metric whose meaning holds still reads its change");
   const narrow = readPair(fixture({}), { phase: 'R4b', host: HOST, window: { from: t0 + 6 * 60_000, to: t0 + 60 * 60_000 } });
   ok(narrow.rounds.length === 3 && narrow.dropped.outside > 0, 'lines outside the window are not read');
@@ -1185,7 +1206,7 @@ function selfTest() {
     // the sheds), and the stalls carry FFmpeg's stage line's names, which fr65-stall-census folds.
     for (const k of ['frames_skipped_backpressure = self.gate_skips + self.shed_total,', 'scene_change_keyframes = self.seen.scene_keyframes,', 'dims_swaps = self.dims_swaps,', 'pump_stalls = w.stalled_passes,', 'stage_events_lost = st.events_lost,'])
       ok(vp9Hb.includes(k), `R8 part 2's arm: the VP9-444 stage's heartbeat carries \`${k}\``);
-    for (const k of ['legacy = ?names(&self.legacy)', 'canary = ?names(&self.canary)', 'refused = ?self.refused_wire()', 'implied = ?names(&self.implied)'])
+    for (const k of ['legacy = ?names(&self.legacy)', 'canary = ?names(&self.canary)', 'refused = ?self.refused_wire()', 'implied = ?names(&self.implied)', 'brought = ?names(&self.brought)'])
       ok(paths.includes(k), `the paths line still carries \`${k}\``);
     for (const p of Object.values(PHASES)) {
       const wire = new RegExp(`=> "${p.switch}"`);

@@ -84,9 +84,10 @@ pub struct ScrapCapture {
     origin: (i32, i32),
     /// FR-119 P2b-3 — the captured display's refresh rate, read at the open.
     refresh_hz: Option<u16>,
-    /// FR-135 R12 (FR-167 #4996) — opened on the `high_refresh` path: no gate
-    /// of its own (`gate::pull_gates`), and on macOS the worker waits on the
-    /// stream's delivery instead of polling for it.
+    /// FR-135 R12 (FR-167 #4996) — opened for a stage's pace (the `one_clock`
+    /// path, FR-167 D34): no gate of its own (`gate::pull_gates`), and on
+    /// macOS, which opens paced only on `high_refresh`, the worker waits on
+    /// the stream's delivery instead of polling for it.
     paced_by_stage: bool,
 }
 
@@ -111,7 +112,7 @@ impl ScrapCapture {
     }
 
     /// [`Self::primary`], opened to be paced by the capture stage when
-    /// `paced_by_stage` (FR-135 R12, `capture::pace::Open::high_refresh`).
+    /// `paced_by_stage` (FR-135 R12, `capture::pace::Open::paced_by_stage`).
     pub fn primary_paced(
         target_fps: u32,
         downscale: DownscalePolicy,
@@ -715,8 +716,8 @@ impl ScreenCapture for ScrapCapture {
         "scrap"
     }
 
-    /// FR-135 R12 — opened on the `high_refresh` path: the stage's cadence is
-    /// this capture's one gate.
+    /// FR-135 R12 — opened for a stage's pace (`one_clock`, FR-167 D34): the
+    /// stage's cadence is this capture's one gate.
     fn paced_by_stage(&self) -> bool {
         self.paced_by_stage
     }
