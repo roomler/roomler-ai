@@ -28,16 +28,61 @@ pub enum Attempt {
     /// The one predicate refused it before any open: `encoder_cells_deny`
     /// with the learned list (`cells::denied_cells`).
     Denied { list: &'static str },
+    /// FR-167 D33 (R10b) — the answer in force no longer proves the row: a
+    /// later caps try withdrew it after the offer bound it. Never opened.
+    Unproven,
 }
+
+impl Attempt {
+    /// The attempt's fixed word, the `kind` of its arrow on `rc:media-plan`
+    /// (the #5029 review's n4): a reader counts each kind without parsing the
+    /// backend's text.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Opened { .. } => "opened",
+            Self::Refused { .. } => "refused",
+            Self::Denied { .. } => "denied",
+            Self::Unproven => "unproven",
+        }
+    }
+}
+
+/// The words each attempt that did not open begins with, in its
+/// [`fmt::Display`] and so in a trail's entry: [`note_kind`] reads them back.
+const REFUSED: &str = "refused: ";
+const DENIED: &str = "denied by ";
+const UNPROVEN: &str = "not proven by the answer in force";
 
 impl fmt::Display for Attempt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Opened { hw: true } => f.write_str("opened (hardware)"),
             Self::Opened { hw: false } => f.write_str("opened (software)"),
-            Self::Refused { error } => write!(f, "refused: {error}"),
-            Self::Denied { list } => write!(f, "denied by {list}"),
+            Self::Refused { error } => write!(f, "{REFUSED}{error}"),
+            Self::Denied { list } => write!(f, "{DENIED}{list}"),
+            Self::Unproven => f.write_str(UNPROVEN),
         }
+    }
+}
+
+/// FR-167 D33 (R10b, the #5029 review's n4) — the kind word of one entry of an
+/// open's trail, for its arrow on `rc:media-plan`: `Some` only for a row of the
+/// table named by its cell, noted with its [`Attempt`]'s words, which is how a
+/// cell-table open notes (the RTP walk's `media_plan::rtp_rows_tried`, the
+/// DataChannel's `bound::open_rows`). A cascade's candidate is named by its
+/// encoder, so an OFF session's arrows carry no kind and its wire is as it was.
+pub fn note_kind(name: &str, why: &str) -> Option<&'static str> {
+    if !super::CELLS.iter().any(|r| r.id.wire() == name) {
+        return None;
+    }
+    if why.starts_with(REFUSED) {
+        Some("refused")
+    } else if why.starts_with(DENIED) {
+        Some("denied")
+    } else if why == UNPROVEN {
+        Some("unproven")
+    } else {
+        None
     }
 }
 
@@ -93,7 +138,7 @@ pub fn open_rtp_rows(
         SessionPath::Rtp,
         &[wire.to_string()],
         preference,
-        ChromaFormat::Yuv420,
+        Some(ChromaFormat::Yuv420),
         &caps,
     ) {
         Ok(b) if b.codec_name() == wire => b,
@@ -145,7 +190,7 @@ pub fn open_rtp_rows(
 /// open (a gate applies at every entry point, or it is a courtesy), and the
 /// first row that opens is the winner. Every row before it is one [`Tried`].
 /// Pure over its two seams, so a cell holds it.
-fn walk<E>(
+pub(super) fn walk<E>(
     rows: &[&'static CellSpec],
     denied: impl Fn(&CellSpec) -> bool,
     mut open: impl FnMut(&CellSpec) -> Result<E, Attempt>,
@@ -336,6 +381,31 @@ mod tests {
             |_| -> Result<(), Attempt> { panic!("a denied row was opened") },
         );
         assert_eq!(none.err().map(|all| all.len()), Some(rows.len()));
+    }
+
+    /// FR-167 D33 (R10b, n4) — every attempt that did not open reads back as
+    /// its own kind from a trail entry named by its cell; a cascade's
+    /// candidate, named by its encoder, carries none, so OFF's arrows stay.
+    #[test]
+    fn a_trail_entry_names_its_kind_only_for_a_cell_table_row() {
+        for attempt in [
+            Attempt::Refused {
+                error: "no device".into(),
+            },
+            Attempt::Denied {
+                list: "encoder_cells_deny",
+            },
+            Attempt::Unproven,
+        ] {
+            let why = attempt.to_string();
+            assert_eq!(
+                note_kind("hevc_qsv:yuv420", &why),
+                Some(attempt.kind()),
+                "{why}"
+            );
+            assert_eq!(note_kind("hevc_qsv", &why), None, "{why}");
+        }
+        assert_eq!(note_kind("hevc_qsv:yuv420", "no device"), None);
     }
 
     /// A family the RTP track does not open is refused by name, never opened.

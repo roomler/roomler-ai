@@ -204,6 +204,12 @@ pub struct Plan {
     /// the session asked for no proof (`encode::gpu_cross::trigger`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_cross: Option<String>,
+    /// FR-167 D33 row 4 (R10b, the hub's q10b1 ruling (a)) — the DataChannel
+    /// dispatcher's pre-open of a binding that mixes families, `<kind>:<cell>`
+    /// (`opened:vp9_qsv:yuv420`, `refused:vp9_qsv:yuv420`): a field read counts
+    /// how often it falls through. Absent everywhere else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_open: Option<String>,
 }
 
 /// What a backend's error text may put on a page: one line, bounded.
@@ -241,6 +247,7 @@ impl Plan {
             refused: Vec::new(),
             new: Vec::new(),
             gpu_cross: None,
+            pre_open: None,
         }
     }
 
@@ -275,14 +282,35 @@ impl Plan {
         }
     }
 
+    /// A DataChannel session does not run the encode stage: `encode_stage`
+    /// leaves `new` with `encode_stage:why`, and FR-167 D33 (R10b)
+    /// `cell_table` with it, `cell_table:requires:encode_stage`, because its
+    /// DataChannel open is the stage's opener: a session whose stage was
+    /// refused opens by its cascade, and a follower opens nothing (the #5038
+    /// review's m1). Its pump was still the binding's. Every refusal of a
+    /// session's stage goes through here (`path_refused`, `follow_leader`),
+    /// apart from the RTP track's ([`Self::on_rtp_track`]), whose rows are
+    /// walked by its own open, never the stage's.
+    fn refuse_stage(&mut self, why: &str) {
+        self.refuse_path(crate::media_paths::MediaPath::EncodeStage.wire(), why);
+        let cell_table = crate::media_paths::MediaPath::CellTable.wire();
+        if self.new.contains(&cell_table) {
+            self.refuse_path(cell_table, REQUIRES_STAGE);
+        }
+    }
+
     fn step(&mut self, from: &str, to: &str, why: &str, at_ms: u64) {
+        self.step_of(from, to, why, None, at_ms);
+    }
+
+    fn step_of(&mut self, from: &str, to: &str, why: &str, kind: Option<&'static str>, at_ms: u64) {
         if self.ladder.len() < MAX_LADDER {
             self.ladder.push(Step {
                 from: from.to_string(),
                 to: to.to_string(),
                 why: bounded(why),
                 at_ms,
-                kind: None,
+                kind,
                 rung: false,
                 held: false,
             });
@@ -290,11 +318,32 @@ impl Plan {
     }
 
     /// The candidates that failed before the next one was tried, as arrows:
-    /// each to the one after it, the last to `end`.
+    /// each to the one after it, the last to `end`. FR-167 D33 (R10b, n4): a
+    /// row of the cell table, named by its cell, carries its attempt's kind
+    /// (`refused`, `denied`, `unproven`); a cascade's candidate carries none.
     fn failed_steps(&mut self, failed: &[(String, String)], end: &str, at_ms: u64) {
         for (i, (name, why)) in failed.iter().enumerate() {
             let to = failed.get(i + 1).map_or(end, |(next, _)| next.as_str());
-            self.step(name, to, why, at_ms);
+            let kind = crate::encode::cell_table::note_kind(name, why);
+            self.step_of(name, to, why, kind, at_ms);
+        }
+    }
+
+    /// FR-167 D33 row 4 (R10b) — the dispatcher pre-opened `tried`'s row of a
+    /// binding that mixes families. It is the plan's `pre_open` either way; one
+    /// that did not open is also an arrow to `next`, the first row of the
+    /// family the session runs instead, marked with the attempt's kind.
+    fn pre_opened(
+        &mut self,
+        tried: &crate::encode::cell_table::Tried,
+        next: Option<&str>,
+        at_ms: u64,
+    ) {
+        let kind = tried.attempt.kind();
+        self.pre_open = Some(format!("{kind}:{}", tried.cell));
+        if let (false, Some(next)) = (kind == "opened", next) {
+            let why = format!("pre-open {}", tried.attempt);
+            self.step_of(tried.cell, next, &why, Some(kind), at_ms);
         }
     }
 
@@ -744,6 +793,17 @@ pub(crate) fn rtp_rows_tried(
     });
 }
 
+/// FR-167 D33 row 4 (R10b) — the DataChannel dispatcher's pre-open of a
+/// binding that mixes families ([`Plan::pre_open`]): `next` is the first row
+/// of the family the session runs when it did not open.
+pub(crate) fn pre_open(
+    session_id: ObjectId,
+    tried: &crate::encode::cell_table::Tried,
+    next: Option<&str>,
+) {
+    with(session_id, |p, at| p.pre_opened(tried, next, at));
+}
+
 /// The running encoder failed past its rebuilds, and the pump is exiting.
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub(crate) fn encoder_fault(session_id: ObjectId, error: &str) {
@@ -811,6 +871,27 @@ impl Drop for Recording<'_> {
     }
 }
 
+/// FR-167 D33 (R10b) — run `f` with this thread's recording set aside, and
+/// put it back after, on a panic too. A cell-table open notes each row it
+/// tried by its cell and its attempt (`cell_table::bound::open_rows`), so the
+/// FFmpeg dispatch's own note of the same failure, by encoder name, would say
+/// it twice.
+#[cfg_attr(
+    not(any(feature = "ffmpeg-encoder", feature = "vp9-444")),
+    allow(dead_code)
+)]
+pub(crate) fn unrecorded<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Vec<(String, String)>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let held = self.0.take();
+            RECORDING.with(|r| *r.borrow_mut() = held);
+        }
+    }
+    let _back = Back(RECORDING.with(|r| r.borrow_mut().take()));
+    f()
+}
+
 /// A candidate failed to open. Does nothing unless a pump is listening, so the
 /// probe's opens and a recording's cost one thread-local read.
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
@@ -833,7 +914,14 @@ pub(crate) fn note_candidate_failed(name: &str, error: &dyn std::fmt::Display) {
     allow(dead_code)
 )]
 pub(crate) fn path_refused(session_id: ObjectId, path: crate::media_paths::MediaPath, why: &str) {
-    with(session_id, |p, _| p.refuse_path(path.wire(), why));
+    with(session_id, |p, _| {
+        // FR-167 D33 (R10b) — a refused stage takes `cell_table` with it.
+        if path == crate::media_paths::MediaPath::EncodeStage {
+            p.refuse_stage(why);
+        } else {
+            p.refuse_path(path.wire(), why);
+        }
+    });
     // #5009 review m3 — and the followers that joined this session's pipeline
     // before its switch refused it (FFmpeg's switch comes well after the
     // pipeline's registration).
@@ -854,14 +942,31 @@ pub(crate) fn path_refused(session_id: ObjectId, path: crate::media_paths::Media
 /// it. A leader that names it runs the stage, or has not reached its switch
 /// yet, and the follower is left as it is; so is a follower whose own keys
 /// leave it out.
+///
+/// FR-167 D33 (R10b, the #5038 review's m1) — `cell_table` follows too. A
+/// follower opens nothing of its own binding: it runs its leader's encoder.
+/// So a follower refused the stage loses `cell_table` with it
+/// (`cell_table:requires:encode_stage`, [`Plan::refuse_stage`]), and one whose
+/// leader runs the stage without `cell_table` takes the leader's word for it
+/// (`cell_table:<the leader's why>`, or `cell_table:leader_off`).
 pub(crate) fn follow_leader(follower: ObjectId, leader: ObjectId) {
-    let wire = crate::media_paths::MediaPath::EncodeStage.wire();
-    let Some(why) = leader_off_stage(leader, wire) else {
+    let stage = crate::media_paths::MediaPath::EncodeStage.wire();
+    let cell_table = crate::media_paths::MediaPath::CellTable.wire();
+    let stage_off = leader_off_stage(leader, stage);
+    let table_off = leader_off_stage(leader, cell_table);
+    if stage_off.is_none() && table_off.is_none() {
         return;
-    };
+    }
     with(follower, |p, _| {
-        if p.new.contains(&wire) {
-            p.refuse_path(wire, &why);
+        if let Some(why) = &stage_off
+            && p.new.contains(&stage)
+        {
+            p.refuse_stage(why);
+        }
+        if let Some(why) = &table_off
+            && p.new.contains(&cell_table)
+        {
+            p.refuse_path(cell_table, why);
         }
     });
 }
@@ -883,6 +988,11 @@ fn leader_off_stage(leader: ObjectId, wire: &str) -> Option<String> {
 /// never named `encode_stage` (its keys did not, as a config change between
 /// the two sessions' starts can leave them).
 const LEADER_OFF: &str = "leader_off";
+
+/// FR-167 D33 (R10b) — `refused`'s reason for `cell_table` on a DataChannel
+/// session that does not run the encode stage, whose opener is the binding's
+/// one open.
+const REQUIRES_STAGE: &str = "requires:encode_stage";
 
 /// FR-135 R8 part 2 (#5004, #5008 review P2-9) — `refused`'s reason for an
 /// RTP session that its keys put on `encode_stage`: the stage runs only the
@@ -1051,6 +1161,98 @@ mod tests {
         );
         assert_eq!(none.stopped.as_ref().map(|s| s.why), Some("no_encoder"));
         assert_eq!(none.ladder[0].to, "none");
+    }
+
+    /// FR-167 D33 (R10b) — a note made under `unrecorded` is set aside, and
+    /// the recording goes on after it, as it was.
+    #[test]
+    fn an_unrecorded_note_is_set_aside_and_the_recording_goes_on() {
+        let trail = OpenTrail::default();
+        {
+            let _recording = trail.recording();
+            note_candidate_failed("hevc_qsv:yuv420", &"refused: first");
+            unrecorded(|| note_candidate_failed("hevc_qsv", &"the dispatch's own"));
+            note_candidate_failed("hevc_nvenc:yuv420", &"refused: second");
+        }
+        let names: Vec<String> = trail.take().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["hevc_qsv:yuv420", "hevc_nvenc:yuv420"]);
+    }
+
+    /// FR-167 D33 (R10b) — the dispatcher's pre-open is the plan's `pre_open`
+    /// either way, and an arrow to the family the session runs only when it did
+    /// not open. A cell-table row's arrow carries its attempt's kind (n4); a
+    /// cascade's candidate, named by its encoder, carries none, as before.
+    #[test]
+    fn a_pre_open_and_a_rows_kind_reach_the_plan() {
+        use crate::encode::cell_table::{Attempt, Tried};
+        let mut opened = Plan::new(Some("data-channel-vp9-444"), "vp9");
+        opened.pre_opened(
+            &Tried {
+                cell: "vp9_qsv:yuv420",
+                attempt: Attempt::Opened { hw: true },
+            },
+            Some("vp9_libvpx:yuv444"),
+            1,
+        );
+        assert_eq!(opened.pre_open.as_deref(), Some("opened:vp9_qsv:yuv420"));
+        assert!(
+            opened.ladder.is_empty(),
+            "a pre-open that opened moves nothing"
+        );
+
+        let mut fell = Plan::new(Some("data-channel-vp9-444"), "vp9");
+        fell.pre_opened(
+            &Tried {
+                cell: "vp9_qsv:yuv420",
+                attempt: Attempt::Refused {
+                    error: "no device".into(),
+                },
+            },
+            Some("vp9_libvpx:yuv444"),
+            2,
+        );
+        assert_eq!(fell.pre_open.as_deref(), Some("refused:vp9_qsv:yuv420"));
+        let s = &fell.ladder[0];
+        assert_eq!(
+            (s.from.as_str(), s.to.as_str(), s.kind),
+            ("vp9_qsv:yuv420", "vp9_libvpx:yuv444", Some("refused"))
+        );
+        assert_eq!(s.why, "pre-open refused: no device");
+        let json = serde_json::to_string(&fell).unwrap();
+        assert!(
+            json.contains(r#""pre_open":"refused:vp9_qsv:yuv420""#),
+            "{json}"
+        );
+        let plain = serde_json::to_string(&Plan::new(None, "h264")).unwrap();
+        assert!(!plain.contains("pre_open"), "{plain}");
+
+        let mut rows = Plan::new(Some("data-channel-hevc"), "h265");
+        rows.encoder_opened(
+            "hevc_amf",
+            false,
+            None,
+            cap(),
+            &[
+                (
+                    "hevc_qsv:yuv420".to_string(),
+                    Attempt::Denied {
+                        list: "encoder_cells_deny",
+                    }
+                    .to_string(),
+                ),
+                (
+                    "hevc_nvenc:yuv420".to_string(),
+                    Attempt::Unproven.to_string(),
+                ),
+                (
+                    "hevc_vaapi".to_string(),
+                    "refused: a cascade's own words".to_string(),
+                ),
+            ],
+            3,
+        );
+        let kinds: Vec<_> = rows.ladder.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, [Some("denied"), Some("unproven"), None]);
     }
 
     /// An exit after frames names the cell it left.
@@ -1738,6 +1940,167 @@ mod tests {
         ] {
             assert!(refused.contains(step), "{step}");
         }
+    }
+
+    /// FR-167 D33 (R10b) with R12 for VP9-444 (#5033) — the binding is read
+    /// only by the stage's openers, so a DataChannel session whose stage was
+    /// refused opens by its cascade, and its plan must not name `cell_table`
+    /// in `new`. Each word a refused stage gives (VP9's `Staging::Refused`,
+    /// decided before the first open, and its two after-open words; FFmpeg's
+    /// `encode_stage::refused`) takes `cell_table` out with it, once; a path
+    /// refused that is not the stage leaves it.
+    #[tokio::test]
+    async fn a_refused_stage_takes_cell_table_out_of_new() {
+        use crate::media_paths::{MediaPath, parse, resolve};
+        let paths = resolve(
+            &parse(None),
+            &parse(Some(
+                "capture_wait,capture_stage,dc_sink,encode_stage,cell_table",
+            )),
+        );
+        assert!(paths.is_new(MediaPath::CellTable), "this build has it");
+        let read = |id| {
+            let (_, payload) = registry().get(&id).expect("a plan").snapshot();
+            serde_json::from_str::<serde_json::Value>(&payload.expect("a payload")).unwrap()
+        };
+        let new_has = |v: &serde_json::Value, wire: &str| {
+            v["new"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(wire))
+        };
+        for (transport, codec, why) in [
+            ("data-channel-vp9-444", "vp9", "no_capture_stage"),
+            ("data-channel-vp9-444", "vp9", "requires:bg_rebuild"),
+            ("data-channel-vp9-444", "vp9", "capture_unavailable"),
+            ("data-channel-vp9-444", "vp9", "capture_stage_not_started"),
+            ("data-channel-h264", "h264", "requires:bg_rebuild"),
+        ] {
+            let case = format!("{transport} {why}");
+            let id = ObjectId::new();
+            let end = CancellationToken::new();
+            let dc = Arc::new(tokio::sync::Mutex::new(None));
+            start(id, Some(transport), codec, dc, end.clone(), &paths);
+            assert!(new_has(&read(id), "cell_table"), "{case}: before");
+
+            // Not the stage: `cell_table` stays.
+            path_refused(id, MediaPath::DcSink, "test");
+            assert!(new_has(&read(id), "cell_table"), "{case}: not the stage");
+
+            path_refused(id, MediaPath::EncodeStage, why);
+            path_refused(id, MediaPath::EncodeStage, why);
+            let v = read(id);
+            assert!(!new_has(&v, "encode_stage"), "{case}");
+            assert!(!new_has(&v, "cell_table"), "{case}");
+            assert_eq!(
+                v["refused"],
+                serde_json::json!([
+                    "dc_sink:test",
+                    format!("encode_stage:{why}"),
+                    "cell_table:requires:encode_stage"
+                ]),
+                "{case}: once each"
+            );
+            end.cancel();
+        }
+    }
+
+    /// FR-167 D33 (R10b, the #5038 review's m1) — a follower opens nothing of
+    /// its own binding: it runs its leader's encoder. So its plan names
+    /// `cell_table` only beside a leader that runs both. A leader refused the
+    /// stage takes the follower's `cell_table` out with its `encode_stage`,
+    /// once each; a leader on the stage without `cell_table` gives the
+    /// follower its word for it; a leader on both leaves the follower as it
+    /// is. Red before: `follow_leader` refused `encode_stage` alone, and only
+    /// `path_refused` took `cell_table` with it.
+    #[tokio::test]
+    async fn a_follower_names_cell_table_only_beside_a_leader_that_runs_it() {
+        use crate::media_paths::{MediaPath, parse, resolve};
+        let both = resolve(
+            &parse(None),
+            &parse(Some(
+                "capture_wait,capture_stage,dc_sink,encode_stage,cell_table",
+            )),
+        );
+        let stage_alone = resolve(
+            &parse(None),
+            &parse(Some("capture_wait,capture_stage,dc_sink,encode_stage")),
+        );
+        assert!(both.is_new(MediaPath::CellTable));
+        assert!(stage_alone.is_new(MediaPath::EncodeStage));
+        assert!(!stage_alone.is_new(MediaPath::CellTable));
+        let end = CancellationToken::new();
+        let plan = |paths: &crate::media_paths::MediaPaths| {
+            let id = ObjectId::new();
+            let dc = Arc::new(tokio::sync::Mutex::new(None));
+            start(
+                id,
+                Some("data-channel-h264"),
+                "h264",
+                dc,
+                end.clone(),
+                paths,
+            );
+            id
+        };
+        // What the plan says of the two: which are in `new`, and `refused`.
+        let names = |id| {
+            let (_, payload) = registry().get(&id).expect("a plan").snapshot();
+            let v: serde_json::Value = serde_json::from_str(&payload.expect("a payload")).unwrap();
+            let new: Vec<String> = v["new"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|w| w.as_str())
+                .filter(|w| ["encode_stage", "cell_table"].contains(w))
+                .map(String::from)
+                .collect();
+            // An empty `refused` is left off the wire.
+            let refused = match &v["refused"] {
+                serde_json::Value::Null => serde_json::json!([]),
+                r => r.clone(),
+            };
+            (new, refused)
+        };
+        let new = |wires: &[&str]| wires.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+
+        // The leader refused the stage: at the join, and again after it.
+        let (leader, follower) = (plan(&both), plan(&both));
+        path_refused(leader, MediaPath::EncodeStage, "requires:bg_rebuild");
+        follow_leader(follower, leader);
+        follow_leader(follower, leader);
+        assert_eq!(
+            names(follower),
+            (
+                new(&[]),
+                serde_json::json!([
+                    "encode_stage:requires:bg_rebuild",
+                    "cell_table:requires:encode_stage"
+                ])
+            ),
+            "a follower of a refused leader, once each"
+        );
+
+        // The leader runs the stage without `cell_table`.
+        let (leader, follower) = (plan(&stage_alone), plan(&both));
+        follow_leader(follower, leader);
+        assert_eq!(
+            names(follower),
+            (
+                new(&["encode_stage"]),
+                serde_json::json!(["cell_table:leader_off"])
+            ),
+            "a follower of a leader on the stage alone"
+        );
+
+        // The leader runs both: the follower keeps both.
+        let (leader, follower) = (plan(&both), plan(&both));
+        follow_leader(follower, leader);
+        assert_eq!(
+            names(follower),
+            (new(&["encode_stage", "cell_table"]), serde_json::json!([]))
+        );
+        end.cancel();
     }
 
     /// FR-135 R8 part 2 (#5004, #5008 review P2-9) — the encode stage runs

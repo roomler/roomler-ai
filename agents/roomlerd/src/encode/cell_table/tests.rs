@@ -160,7 +160,10 @@ fn the_table_derives_every_recorded_hello_byte_for_byte() {
         let mut out = file.clone();
         for f in &mut out.fixtures {
             f.hello = assemble(&f.probe);
-            f.hello_cell_table = Some(hello_on(&caps_of(&f.hello)));
+            f.hello_cell_table = Some(hello_on(
+                &caps_of(&f.hello),
+                crate::encode::EncoderPreference::Auto,
+            ));
             f.divergences = f.read_divergences(CELLS);
         }
         let rendered = serde_json::to_string_pretty(&out).expect("plain data") + "\n";
@@ -931,7 +934,10 @@ fn the_on_hello_is_recorded_and_rendered_byte_for_byte() {
             continue;
         };
         let recorded = json(recorded);
-        let daemon = json(&hello_on(&caps_of(&f.hello)));
+        let daemon = json(&hello_on(
+            &caps_of(&f.hello),
+            crate::encode::EncoderPreference::Auto,
+        ));
         if daemon != recorded {
             wrong.push(format!(
                 "{}: the daemon renders {daemon}\n    recorded {recorded}",
@@ -963,7 +969,7 @@ fn the_on_hello_is_the_off_hello_less_media_foundation() {
     let mut same = 0;
     let mut less = 0;
     for f in &file.fixtures {
-        let on = hello_on(&caps_of(&f.hello));
+        let on = hello_on(&caps_of(&f.hello), crate::encode::EncoderPreference::Auto);
         assert_eq!(
             json(&on),
             json(&less_media_foundation(&f.hello)),
@@ -992,6 +998,57 @@ fn the_on_hello_is_the_off_hello_less_media_foundation() {
     );
 }
 
+/// FR-167 D33 (R10b, the #5029 review's n1) — the hello's arm is per process
+/// (`cell_table::arm`), which is safe only while an ON hello offers nothing
+/// the OFF one lacks. R10b's hello reads the preference, so the precondition
+/// is held under each one: every transport, codec, encoder and cell an ON
+/// hello renders is in the OFF hello of the same host. The arm goes per
+/// connection the day this fails, not before.
+#[test]
+fn the_on_hello_never_offers_what_the_off_one_lacks() {
+    let file = load();
+    let mut wrong: Vec<String> = Vec::new();
+    for f in &file.fixtures {
+        let off = &f.hello;
+        for preference in PREFERENCES {
+            let on = hello_on(&caps_of(off), preference);
+            let at = format!("{} under {preference:?}", f.name);
+            for t in on.transports.iter().filter(|t| !off.transports.contains(t)) {
+                wrong.push(format!("{at}: transport {t}"));
+            }
+            for c in on.codecs.iter().filter(|c| !off.codecs.contains(c)) {
+                wrong.push(format!("{at}: codec {c}"));
+            }
+            for e in on
+                .hw_encoders
+                .iter()
+                .filter(|e| !off.hw_encoders.contains(e))
+            {
+                wrong.push(format!("{at}: encoder {e}"));
+            }
+            for cell in &on.video_cells {
+                let held = off.video_cells.iter().any(|o| {
+                    o.codec == cell.codec
+                        && o.backend == cell.backend
+                        && cell.chroma.iter().all(|ch| o.chroma.contains(ch))
+                });
+                if !held {
+                    wrong.push(format!(
+                        "{at}: cell {} {} {:?}",
+                        cell.codec, cell.backend, cell.chroma
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} things an ON hello offers that the OFF one lacks:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// An ON process writes the six probed fields, and nothing else of its caps.
 #[test]
 fn an_on_hello_writes_the_six_fields_and_nothing_else() {
@@ -1001,7 +1058,7 @@ fn an_on_hello_writes_the_six_fields_and_nothing_else() {
     caps.record = vec!["record".to_string()];
     caps.input = vec!["keep-busy".to_string()];
     let before = caps.clone();
-    hello_on(&caps).write_into(&mut caps);
+    hello_on(&caps, crate::encode::EncoderPreference::Auto).write_into(&mut caps);
     assert_eq!(
         ProbedFields::of(&caps),
         less_media_foundation(&f.hello),
@@ -1070,7 +1127,7 @@ fn a_session_binds_only_a_row_its_path_opens() {
                         f.name,
                         chroma.wire()
                     );
-                    let Ok(b) = pick(path, &browser, preference, chroma, &caps) else {
+                    let Ok(b) = pick(path, &browser, preference, Some(chroma), &caps) else {
                         continue;
                     };
                     bound += 1;
@@ -1125,14 +1182,95 @@ fn a_session_binds_only_a_row_its_path_opens() {
     );
 }
 
+/// The chroma words a viewer's request carries (`chroma_pref`): none, or a
+/// form, which the viewer's rank and dropdown both send.
+const VIEWER_ASKS: [Option<&str>; 3] = [None, Some("yuv420"), Some("yuv444")];
+
+/// A port of the viewer's `dcCodecsFromCaps` with its
+/// `agentOffersDcTransport` (`ui/src/composables/videoCells.ts`), as
+/// transports: what a viewer of `hello` may ask for on a DataChannel. A
+/// transport counts when `transports` lists it, or, where it does not, when
+/// `hw_encoders` holds a name the viewer reads as it; H.264's counts by its
+/// transport alone. Written from the viewer's code, not from the agent's
+/// `viewer_reads_as`, so it can disagree with it;
+/// `the_viewer_port_reads_the_viewers_own_code` pins it to that code.
+fn viewer_dc_transports(hello: &ProbedFields) -> Vec<&'static str> {
+    let lists = |t: &str| hello.transports.iter().any(|have| have == t);
+    let named = |test: &dyn Fn(&str) -> bool| hello.hw_encoders.iter().any(|e| test(e));
+    let mut out = Vec::new();
+    if lists(DC_AV1) || named(&|e| e.starts_with("ffmpeg-av1_")) {
+        out.push(DC_AV1);
+    }
+    if lists(DC_HEVC) || named(&|e| e.starts_with("ffmpeg-hevc_")) {
+        out.push(DC_HEVC);
+    }
+    if lists(DC_VP9_444) || named(&|e| e == "libvpx-vp9-444-sw") {
+        out.push(DC_VP9_444);
+    }
+    if lists(DC_H264) {
+        out.push(DC_H264);
+    }
+    out
+}
+
+/// The #5038 review's M1 — the port above is the viewer's code, read from
+/// its source: red when the viewer's derivation changes, so the port and the
+/// hello's `viewer_reads_as` move with it.
+#[test]
+fn the_viewer_port_reads_the_viewers_own_code() {
+    const VIEWER: &str = include_str!("../../../../../ui/src/composables/videoCells.ts");
+    let src: String = VIEWER.split_whitespace().collect();
+    for line in [
+        "if(agentTransports.includes(transport))returntrue",
+        "case'data-channel-av1':returnagentHwEncoders.some((e)=>e.startsWith('ffmpeg-av1_'))",
+        "case'data-channel-hevc':returnagentHwEncoders.some((e)=>e.startsWith('ffmpeg-hevc_'))",
+        "case'data-channel-vp9-444':returnagentHwEncoders.includes('libvpx-vp9-444-sw')",
+        "if(agentOffersDcTransport('data-channel-av1',t,enc))out.add('av1')",
+        "if(agentOffersDcTransport('data-channel-hevc',t,enc))out.add('hevc')",
+        "if(agentOffersDcTransport('data-channel-vp9-444',t,enc))out.add('vp9')",
+        "if(t.includes('data-channel-h264'))out.add('h264')",
+    ] {
+        assert!(
+            src.contains(line),
+            "the viewer's DataChannel derivation moved; port it here and in \
+             `viewer_reads_as`: {line}"
+        );
+    }
+    // The agent's mirror agrees with the port, name by name.
+    let file = load();
+    for f in &file.fixtures {
+        for e in &f.hello.hw_encoders {
+            for t in [DC_AV1, DC_HEVC, DC_VP9_444, DC_H264] {
+                let alone = ProbedFields {
+                    hw_encoders: vec![e.clone()],
+                    ..ProbedFields::default()
+                };
+                assert_eq!(
+                    viewer_reads_as(e, t),
+                    viewer_dc_transports(&alone).contains(&t),
+                    "{}: {e} as {t}",
+                    f.name
+                );
+            }
+        }
+    }
+}
+
 /// FR-167 D33's amendment (#5029 review M1), R10's invariant: the hello never
-/// advertises what the pick refuses. On every recorded host, under every
-/// `encoder_preference`, every transport the ON hello advertises binds at the
-/// offer, for a browser that decodes its codec, at the session's default
-/// chroma. Red before the fix: `software` filtered the DataChannel's FFmpeg rows
-/// (all hardware) while the ON hello still advertised their transports, so the
-/// offer was refused `no_common_codec`. R10b, which moves the DataChannel's
-/// hello and open together, keeps this cell green.
+/// advertises what the pick refuses. What it advertises is what the viewer
+/// reads (the #5038 review's M1): `dcCodecsFromCaps` offers a DataChannel by
+/// `transports`, or by an encoder name where `transports` lacks it, so the
+/// cell reads the ON hello through a port of the viewer's code
+/// ([`viewer_dc_transports`]). On every recorded host, under every
+/// `encoder_preference`, every DataChannel a viewer of the ON hello can ask
+/// for is in its `transports` (so the request's gate keeps it) and binds at
+/// the offer, at every chroma word a viewer sends.
+///
+/// Red twice before: under `software` the pick filtered the DataChannel's
+/// FFmpeg rows (all hardware) while the ON hello still listed their
+/// transports (#5029); then R10b's hello dropped the transports and kept
+/// their `ffmpeg-hevc_*` and `ffmpeg-av1_*` encoders, which the viewer
+/// reads as the same transports (#5038), and only a viewer's port sees it.
 #[test]
 fn every_advertised_transport_binds_under_every_preference() {
     use roomler_ai_remote_control::models::VideoCodec;
@@ -1141,29 +1279,41 @@ fn every_advertised_transport_binds_under_every_preference() {
     let mut checked = 0usize;
     for f in &file.fixtures {
         let caps = caps_of(&f.hello);
-        let on = hello_on(&caps);
-        for transport in &on.transports {
-            let path = SessionPath::of(Some(transport.as_str()));
-            let Some(codec) = path.dc_codec() else {
-                refused.push(format!("{}: {transport} is no DataChannel path", f.name));
-                continue;
-            };
-            let browser = vec![negotiation_name(codec).to_string()];
-            let chroma = session_chroma(path, None);
-            for preference in PREFERENCES {
-                checked += 1;
-                if let Err(no) = pick(path, &browser, preference, chroma, &caps) {
+        for preference in PREFERENCES {
+            let on = hello_on(&caps, preference);
+            for transport in viewer_dc_transports(&on) {
+                let path = SessionPath::of(Some(transport));
+                let Some(codec) = path.dc_codec() else {
+                    refused.push(format!("{}: {transport} is no DataChannel path", f.name));
+                    continue;
+                };
+                if !on.transports.iter().any(|t| t == transport) {
                     refused.push(format!(
-                        "{}: {transport} under {preference:?} at {}: {no:?}",
-                        f.name,
-                        chroma.wire()
+                        "{}: under {preference:?} a viewer derives {transport} from {:?}, \
+                         which the hello's transports lack",
+                        f.name, on.hw_encoders
                     ));
+                    continue;
+                }
+                let browser = vec![negotiation_name(codec).to_string()];
+                for ask in VIEWER_ASKS {
+                    let chroma = session_chroma(path, ask);
+                    checked += 1;
+                    if let Err(no) = pick(path, &browser, preference, chroma, &caps) {
+                        refused.push(format!(
+                            "{}: {transport} under {preference:?} at {}: {no:?}",
+                            f.name,
+                            ask.unwrap_or("no word")
+                        ));
+                    }
                 }
             }
         }
         // The RTP track, for a browser that lists H.264 among others: H.264,
         // when the ON hello lists it, under every preference.
-        if on.codecs.iter().any(|c| c == "h264") {
+        // `codecs` is the RTP track's, which no preference drops from the hello.
+        let codecs = hello_on(&caps, crate::encode::EncoderPreference::Auto).codecs;
+        if codecs.iter().any(|c| c == "h264") {
             let browser: Vec<String> = ["av1", "h265", "vp9", "h264", "vp8"]
                 .map(String::from)
                 .to_vec();
@@ -1173,7 +1323,7 @@ fn every_advertised_transport_binds_under_every_preference() {
                     SessionPath::Rtp,
                     &browser,
                     preference,
-                    ChromaFormat::Yuv420,
+                    Some(ChromaFormat::Yuv420),
                     &caps,
                 ) {
                     Ok(b) if b.codec == VideoCodec::H264 => {}
@@ -1196,5 +1346,407 @@ fn every_advertised_transport_binds_under_every_preference() {
         "{} of {checked} advertised transports are refused at the offer:\n{}",
         refused.len(),
         refused.join("\n")
+    );
+}
+
+/// The #5038 review's m2 — the converse of `arm`'s precondition. A viewer of
+/// the OFF hello can start a session this process runs ON: a page opened
+/// before the arm turned, or a secondary org's session before its own beat.
+/// On every recorded host, under every preference, every DataChannel such a
+/// viewer can ask for (the port of its code over the OFF hello) that the OFF
+/// hello lists either binds ON, at every chroma word a viewer sends, or is a
+/// transport the ON hello lacks, whose session runs OFF (`hello_on_carries`,
+/// `cell_table:hello`) and is served as the OFF hello promised. Never
+/// `no_common_codec`. Red before: under `software` the OFF hello's FFmpeg
+/// DataChannels reached the ON pick and were refused. A transport the viewer
+/// derives that the OFF hello does not list goes to the RTP track in both
+/// arms alike (#3280, #3167), so it is not this cell's.
+#[test]
+fn a_viewer_of_the_off_hello_runs_on_or_off_and_is_never_refused() {
+    let file = load();
+    let mut refused: Vec<String> = Vec::new();
+    let (mut on_bound, mut off_served) = (0usize, 0usize);
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        for preference in PREFERENCES {
+            for transport in viewer_dc_transports(&f.hello)
+                .into_iter()
+                .filter(|t| f.hello.transports.iter().any(|have| have == t))
+            {
+                if !hello_on_carries(&caps, preference, Some(transport)) {
+                    off_served += 1;
+                    continue;
+                }
+                let path = SessionPath::of(Some(transport));
+                let codec = path.dc_codec().expect("a DataChannel's codec");
+                let browser = vec![negotiation_name(codec).to_string()];
+                for ask in VIEWER_ASKS {
+                    match pick(path, &browser, preference, session_chroma(path, ask), &caps) {
+                        Ok(_) => on_bound += 1,
+                        Err(no) => refused.push(format!(
+                            "{}: {transport} under {preference:?} at {}: {no:?}",
+                            f.name,
+                            ask.unwrap_or("no word")
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    assert!(on_bound > 0, "no session of the OFF hello ran ON");
+    assert!(
+        off_served > 0,
+        "no transport the ON hello lacks: `software` keeps every FFmpeg one"
+    );
+    assert!(
+        refused.is_empty(),
+        "{} asks of an OFF hello's viewer are refused ON:\n{}",
+        refused.len(),
+        refused.join("\n")
+    );
+}
+
+// ── R10b (FR-167 D33 rows 4-5): the DataChannel dispatcher and its open ───
+
+/// Every chroma ask a session's request can carry: no word, then each form.
+const ASKS: [Option<ChromaFormat>; 3] =
+    [None, Some(ChromaFormat::Yuv420), Some(ChromaFormat::Yuv444)];
+
+/// The answer's `hw` for `row`'s cell, `None` when no cell holds the row.
+fn cell_hw(row: &CellSpec, caps: &AgentCaps) -> Option<bool> {
+    caps.video_cells
+        .iter()
+        .find(|c| {
+            c.codec == row.codec.wire()
+                && c.backend == row.backend.wire()
+                && c.chroma.iter().any(|ch| ch == row.chroma.wire())
+        })
+        .map(|c| c.hw)
+}
+
+/// R10b's RED (FR-167 D33 row 4, the hub's q10b1 ruling (a)): every recorded
+/// host × every DataChannel transport its hello offers × every chroma ask ×
+/// every preference × both outcomes of a pre-open. A session runs the pump of
+/// its binding's first row and opens nothing in the dispatcher, unless the
+/// binding mixes families: then its first row, and only it, is pre-opened, the
+/// pre-open is on the plan, and a failed one runs the next family (the OFF
+/// arm's choice, by rows). The pump walks the binding's rows of its own
+/// family, in order, and there is at least one.
+#[test]
+fn a_dc_session_runs_the_family_of_its_bindings_first_row() {
+    let file = load();
+    let mut wrong: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+    let mut mixed = 0usize;
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        for transport in &caps.transports {
+            let path = SessionPath::of(Some(transport.as_str()));
+            if path == SessionPath::Rtp {
+                continue;
+            }
+            for ask in ASKS {
+                for preference in PREFERENCES {
+                    let Ok(b) = pick(path, &[], preference, ask, &caps) else {
+                        continue;
+                    };
+                    for opens in [true, false] {
+                        checked += 1;
+                        let at = format!(
+                            "{}, {transport}, {ask:?}, {preference:?}, a pre-open that {}",
+                            f.name,
+                            if opens { "opens" } else { "fails" }
+                        );
+                        let mut asked: Vec<&str> = Vec::new();
+                        let dispatched = dispatch(&b, |row| {
+                            asked.push(row.id.wire());
+                            if opens {
+                                Attempt::Opened { hw: true }
+                            } else {
+                                Attempt::Refused {
+                                    error: "no device".into(),
+                                }
+                            }
+                        });
+                        let Some(d) = dispatched else {
+                            wrong.push(format!("{at}: no arm"));
+                            continue;
+                        };
+                        let first = b.rows[0];
+                        let expect = if mixes_families(&b) {
+                            mixed += 1;
+                            if asked != [first.id.wire()] {
+                                wrong.push(format!(
+                                    "{at}: a mixed binding pre-opened {asked:?}, not its first row alone"
+                                ));
+                            }
+                            if d.pre_open.as_ref().map(|t| t.cell) != Some(first.id.wire()) {
+                                wrong.push(format!(
+                                    "{at}: the pre-open is not on the plan: {:?}",
+                                    d.pre_open
+                                ));
+                            }
+                            if opens {
+                                DcArm::of(first.family)
+                            } else {
+                                b.rows
+                                    .iter()
+                                    .find(|r| r.family != first.family)
+                                    .and_then(|r| DcArm::of(r.family))
+                            }
+                        } else {
+                            if !asked.is_empty() || d.pre_open.is_some() {
+                                wrong.push(format!(
+                                    "{at}: one family, and the dispatcher opened {asked:?}"
+                                ));
+                            }
+                            DcArm::of(first.family)
+                        };
+                        if Some(d.arm) != expect {
+                            wrong.push(format!(
+                                "{at}: runs {:?}, the binding says {expect:?}",
+                                d.arm
+                            ));
+                        }
+                        let walked = rows_of(&b, d.arm);
+                        if walked.is_empty() || walked.iter().any(|r| r.family != d.arm.family()) {
+                            wrong.push(format!(
+                                "{at}: {:?} walks {:?}",
+                                d.arm,
+                                walked.iter().map(|r| r.id.wire()).collect::<Vec<_>>()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no DataChannel binding was checked");
+    assert!(
+        mixed > 0,
+        "no recorded host mixes families: the pre-open went unread"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} dispatches leave their binding:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// R10b's RED, ON = OFF for a VP9 session that states no chroma, which most
+/// viewers send: the OFF dispatcher opens FFmpeg's 4:2:0 cascade first
+/// (`FfmpegEncoder::new_vp9`, at `wants_444 = false`) and runs libvpx at its own
+/// default (`ROOMLERD_VP9_CHROMA`, then 4:4:4) when that fails. The binding is
+/// that, by rows: FFmpeg's proven 4:2:0 rows, then libvpx's at its default.
+/// Red before: the binding read libvpx's default for both families, so an
+/// Intel or VA-API host lost its hardware VP9 with `cell_table` on.
+#[test]
+fn an_unsaid_vp9_ask_binds_what_the_off_dispatcher_opens() {
+    use roomler_ai_remote_control::models::VideoCodec;
+    let file = load();
+    let path = SessionPath::Dc(DC_VP9_444);
+    let default = unsaid_chroma(path, Family::Libvpx);
+    let mut wrong: Vec<String> = Vec::new();
+    let mut hardware = 0usize;
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        if !caps.transports.iter().any(|t| t == DC_VP9_444) {
+            continue;
+        }
+        let held = &caps;
+        let of = |family: Family, chroma: ChromaFormat| {
+            CELLS.iter().filter(move |r| {
+                r.codec == VideoCodec::Vp9
+                    && r.family == family
+                    && r.chroma == chroma
+                    && r.has_path(MediaPath::Dc)
+                    && proven_here(r, held)
+            })
+        };
+        let expect: Vec<&str> = of(Family::Ffmpeg, ChromaFormat::Yuv420)
+            .chain(of(Family::Libvpx, default))
+            .map(|r| r.id.wire())
+            .collect();
+        hardware += of(Family::Ffmpeg, ChromaFormat::Yuv420).count();
+        for preference in [
+            crate::encode::EncoderPreference::Auto,
+            crate::encode::EncoderPreference::Hardware,
+        ] {
+            match pick(path, &[], preference, None, &caps) {
+                Ok(b) => {
+                    let rows: Vec<&str> = b.rows.iter().map(|r| r.id.wire()).collect();
+                    if rows != expect {
+                        wrong.push(format!(
+                            "{} under {preference:?}: binds {rows:?}, OFF opens {expect:?}",
+                            f.name
+                        ));
+                    }
+                }
+                Err(no) => wrong.push(format!("{} under {preference:?}: {no:?}", f.name)),
+            }
+        }
+    }
+    assert!(hardware > 0, "no recorded host proves a hardware VP9 row");
+    assert!(
+        wrong.is_empty(),
+        "{} unsaid VP9 asks bind other than OFF opens:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The hub's pin of R10b's finding (FR-167 D33): with `cell_table` on, R10a
+/// bound a VP9 session that states no chroma to libvpx 4:4:4 alone, so an
+/// Intel (QSV) or VA-API host lost its hardware VP9. On every recorded host
+/// whose answer proves FFmpeg's VP9 at 4:2:0, an unsaid VP9 ask binds that
+/// row FIRST, `vp9_qsv` before `vp9_vaapi` as `FfmpegEncoder::new_vp9` walks
+/// them (the OFF dispatcher's open, at `wants_444 = false`), and libvpx after
+/// it, the arm OFF falls to when that open fails.
+#[test]
+fn an_unsaid_vp9_ask_on_a_qsv_or_vaapi_host_binds_its_ffmpeg_420_row_first() {
+    use roomler_ai_remote_control::models::{VideoBackend, VideoCodec};
+    let file = load();
+    let path = SessionPath::Dc(DC_VP9_444);
+    let mut wrong: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        if !caps.transports.iter().any(|t| t == DC_VP9_444) {
+            continue;
+        }
+        let Some(hardware) = [VideoBackend::Qsv, VideoBackend::Vaapi]
+            .iter()
+            .find_map(|backend| {
+                CELLS.iter().find(|r| {
+                    r.codec == VideoCodec::Vp9
+                        && r.family == Family::Ffmpeg
+                        && r.backend == *backend
+                        && r.chroma == ChromaFormat::Yuv420
+                        && r.has_path(MediaPath::Dc)
+                        && proven_here(r, &caps)
+                })
+            })
+        else {
+            continue;
+        };
+        seen.insert(hardware.backend.wire());
+        for preference in [
+            crate::encode::EncoderPreference::Auto,
+            crate::encode::EncoderPreference::Hardware,
+        ] {
+            let at = format!("{} under {preference:?}", f.name);
+            let Ok(b) = pick(path, &[], preference, None, &caps) else {
+                wrong.push(format!("{at}: an unsaid VP9 ask binds nothing"));
+                continue;
+            };
+            let rows: Vec<&str> = b.rows.iter().map(|r| r.id.wire()).collect();
+            if b.rows.first().map(|r| r.id) != Some(hardware.id) {
+                wrong.push(format!(
+                    "{at}: binds {rows:?}, its first row is not {}",
+                    hardware.id.wire()
+                ));
+            }
+            if !b.rows.iter().skip(1).any(|r| r.family == Family::Libvpx) {
+                wrong.push(format!(
+                    "{at}: binds {rows:?}, with no libvpx row after the hardware one"
+                ));
+            }
+            if b.chroma.is_some() {
+                wrong.push(format!(
+                    "{at}: an unsaid ask's binding claims a chroma ({:?})",
+                    b.chroma
+                ));
+            }
+        }
+    }
+    assert!(
+        seen.contains(VideoBackend::Qsv.wire()) && seen.contains(VideoBackend::Vaapi.wire()),
+        "the recorded hosts must hold both a QSV and a VA-API VP9 4:2:0 row; read {seen:?}"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} unsaid VP9 asks lose the host's FFmpeg VP9:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// R10b's RED, Dv14's DataChannel half (FR-167 D33's amendment, #5029 review
+/// M1): under `software` a DataChannel binding holds only rows the hello calls
+/// software. Red before: `admits` let every DataChannel row through, whatever
+/// the preference, since the DataChannel's old pumps never read one.
+#[test]
+fn a_software_dc_binding_holds_only_software_rows() {
+    let file = load();
+    let mut wrong: Vec<String> = Vec::new();
+    let mut bound = 0usize;
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        for transport in &caps.transports {
+            let path = SessionPath::of(Some(transport.as_str()));
+            if path == SessionPath::Rtp {
+                continue;
+            }
+            for ask in ASKS {
+                let Ok(b) = pick(
+                    path,
+                    &[],
+                    crate::encode::EncoderPreference::Software,
+                    ask,
+                    &caps,
+                ) else {
+                    continue;
+                };
+                bound += 1;
+                for r in b.rows.iter().filter(|r| cell_hw(r, &caps) != Some(false)) {
+                    wrong.push(format!(
+                        "{}, {transport}, {ask:?}: binds {}, which is not software",
+                        f.name,
+                        r.id.wire()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(bound > 0, "no software DataChannel binding was checked");
+    assert!(
+        wrong.is_empty(),
+        "{} software bindings hold a hardware row:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// FR-167 D33's source cell: the four DataChannel arms of `peer::media_pump`
+/// stand verbatim on the OFF branch until R10's delete PR. With `cell_table`
+/// on, a DataChannel session never reaches them (R10b's dispatcher takes it
+/// at the pump's spawn), so an edit here is an edit to OFF alone. The pin is
+/// the span's length and its FNV-1a hash; re-record it only by intent, with
+/// the reason in the commit.
+#[test]
+fn the_four_dc_arms_stand_verbatim_on_the_off_branch() {
+    const PEER: &str = include_str!("../../peer.rs");
+    const START: &str =
+        "    if matches!(negotiated_transport.as_deref(), Some(\"data-channel-av1\")) {";
+    const END: &str = "    crate::media_plan::on_rtp_track(session_id, &chosen_codec);";
+    let start = PEER.find(START).expect("the AV1 arm opens the four");
+    assert_eq!(
+        PEER.matches(START).count(),
+        1,
+        "the AV1 arm's first line names one place"
+    );
+    let end = start
+        + PEER[start..]
+            .find(END)
+            .expect("the RTP track follows the four");
+    let arms = PEER[start..end].replace("\r\n", "\n");
+    let fnv1a = arms.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    assert_eq!(
+        (arms.lines().count(), fnv1a),
+        (244, 0x2a1f_4e24_05a8_d546),
+        "the four DataChannel arms changed: they are the OFF branch, verbatim until R10's delete PR"
     );
 }

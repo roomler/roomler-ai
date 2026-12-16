@@ -1399,6 +1399,35 @@ impl FfmpegEncoder {
         )
     }
 
+    /// FR-167 D33 row 5 (R10b) — one row of a session's binding, opened by
+    /// its encoder's name at the session's settings: the cell-table walk's
+    /// step (`cell_table::bound::open_rows`), which has read the denylist and
+    /// the answer in force first. `chroma444` is the row's own chroma: a 4:4:4
+    /// row opens 4:4:4 or fails, and its 4:2:0 fallback is the binding's next
+    /// row, never a fallback here.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_row(
+        name: &'static str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        maxrate_bps: usize,
+        cq_bias: i32,
+        chroma444: bool,
+        constrained: bool,
+    ) -> Result<Self> {
+        Self::new_with_dispatch(
+            &[name],
+            width,
+            height,
+            fps.max(1) as i32,
+            maxrate_bps,
+            cq_bias,
+            chroma444,
+            constrained,
+        )
+    }
+
     /// FR-77 — the cascade table for `codec`, in the order a session tries
     /// the backends. The capability probe walks the WHOLE table (every cell),
     /// a session stops at the first that opens; both read the same list, so
