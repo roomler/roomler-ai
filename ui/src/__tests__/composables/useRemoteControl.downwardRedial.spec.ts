@@ -16,6 +16,14 @@
 // `[WS] no frame from the server …`, which tells a dead socket apart from an
 // agent that never answered (#5041's field tell).
 //
+// #5049 — the same viewer on a socket that opened and never brought the
+// server's `connected` frame down. The page pings only once it has that frame,
+// so the store holds the socket to the frame itself: one period from the open,
+// then the same end and jittered redial as #5041's. The viewer's request
+// bound asks nothing of a socket that is not connected (`checkDownward`), so
+// the store's own deadline is the only one that runs, and the viewer's request
+// rides the next socket.
+//
 // The socket is a fake WebSocket under the real WS store, the peer a fake
 // `RTCPeerConnection`; everything between them is the store and the composable
 // as they ship.
@@ -182,6 +190,16 @@ function requests(s: FakeSocket): Msg[] {
   return s.sent.map((m) => JSON.parse(m) as Msg).filter((m) => m.t === 'rc:session.request')
 }
 
+/** The page's own pings that went up a socket. */
+function pings(s: FakeSocket): number {
+  return s.sent.filter((m) => (JSON.parse(m) as Msg).type === 'ping').length
+}
+
+/** The store's warnings that begin with `prefix`. */
+function warned(warn: { mock: { calls: unknown[][] } }, prefix: string): string[] {
+  return warn.mock.calls.map((c) => String(c[0])).filter((line) => line.startsWith(prefix))
+}
+
 /** Every `rc.connect` record the page posted, oldest first. */
 function records(): Msg[] {
   return (globalThis.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls
@@ -268,5 +286,85 @@ describe('#5041 × #5043 — a socket that delivers nothing, in the viewer\'s re
       expect(f).toMatchObject({ outcome: 'abandoned', recreate: 'signalling_bound' })
       expect(f).not.toHaveProperty('stall')
     }
+  })
+
+  it('a socket that ends while an attempt is in flight, and a new socket that opens late: the ladder\'s wait for the socket and the drop write no record', async () => {
+    const warn = vi.spyOn(console, 'warn')
+    const { ws, rc, s1 } = rig()
+    // The periodic ping goes out 30 s after the socket opened, due 60 s later
+    // (ws T90). Start the viewer at ws T61: its first ask (rc T4 = ws T65)
+    // finds that question due first and sends nothing, so the socket ends at
+    // ws T90 = rc T29, inside an attempt's 4 s request window.
+    await flush(61_000)
+    await rc.connect(AGENT, PERMS, false, TENANT)
+    for (let t = 0; t < 60_000 && dials.length < 2; t += 250) await flush(250)
+    expect(s1.closedByPage).toBe(true)
+    expect(dials).toHaveLength(2)
+    expect(warned(warn, '[WS] no frame from the server within 60 s')).toHaveLength(1)
+    const fromDeadSocket = requests(s1).length
+
+    // The new socket stays CONNECTING past the ladder's next fire, which finds
+    // no socket to ask on and waits for one (`ws_down`).
+    await flush(15_000)
+    expect(dials).toHaveLength(2)
+    const s2 = last()
+    s2.opens()
+    s2.says(connectedFrame('c-2'))
+    expect(ws.status).toBe('connected')
+    for (let t = 0; t < 20_000 && requests(s2).length === 0; t += 250) await flush(250)
+    expect(requests(s2)).toHaveLength(1)
+
+    // The attempt in flight when the socket ended is recorded at its own
+    // bound, as the others are; neither the drop nor the wait for a socket
+    // adds a record.
+    const rs = records()
+    expect(rs).toHaveLength(fromDeadSocket)
+    for (const f of rs) {
+      expect(f).toMatchObject({ outcome: 'abandoned', recreate: 'signalling_bound' })
+      expect(f).not.toHaveProperty('stall')
+    }
+  })
+})
+
+describe('#5049 — a socket that opens and never brings its `connected` frame, under a viewer', () => {
+  /** One period from the open, and the redial's 2 s jitter at its middle. */
+  const CONNECT = 30_000
+  const HALF_JITTER = 1_000
+
+  it('the store dials again one period after the open, the viewer asks the store nothing more, and its request rides the next socket', async () => {
+    const warn = vi.spyOn(console, 'warn')
+    setActivePinia(createPinia())
+    const ws = useWsStore()
+    ws.connect()
+    const s1 = last()
+    s1.opens()
+    const openedAt = Date.now()
+    ws.setTenantAffinity = vi.fn()
+    ws.getDialedTid = () => TENANT
+    ws.forceRedial = vi.fn()
+    const rc = useRemoteControl(ref(null), { userId: () => null })
+    // The pre-flight waits for a `connected` socket, then sends into the open
+    // one anyway; the ladder takes it from there.
+    const started = rc.connect(AGENT, PERMS, false, TENANT)
+    for (let t = 0; t < 2 * WS_DOWNWARD_ASKED_DEADLINE_MS && dials.length < 2; t += 250) await flush(250)
+    const redialAt = Date.now()
+    await started
+    expect(s1.closedByPage).toBe(true)
+    expect(dials).toHaveLength(2)
+    expect(redialAt - openedAt).toBeLessThanOrEqual(CONNECT + HALF_JITTER + 250)
+
+    // The store's own words, and only its: the request bound's ask found no
+    // connected socket to ping, so no ping went up and none was held.
+    expect(warned(warn, '[WS] no `connected` frame from the server within 30 s')).toHaveLength(1)
+    expect(warned(warn, '[WS] no frame from the server within')).toHaveLength(0)
+    expect(pings(s1)).toBe(0)
+
+    // The next socket brings its frame, and the viewer's request rides it.
+    const s2 = last()
+    s2.opens()
+    s2.says(connectedFrame('c-2'))
+    expect(ws.status).toBe('connected')
+    for (let t = 0; t < 20_000 && requests(s2).length === 0; t += 250) await flush(250)
+    expect(requests(s2)).toHaveLength(1)
   })
 })

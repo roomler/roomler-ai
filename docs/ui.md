@@ -595,7 +595,7 @@ elements are muted.
 - **API client**: `ui/src/api/client.ts` — token injection + refresh handling.
 - **Dev proxy**: Vite proxies `/api` + `/ws` to `http://localhost:5001`.
 - ⚠️ **The ws store holds ONE handler per frame type** (`onMediaMessage` is a `Map.set`,
-  `stores/ws.ts:756`): a second registration of a type takes the first's frames away. Conference
+  `stores/ws.ts:849`): a second registration of a type takes the first's frames away. Conference
   registers its `media:*` types through it (`stores/conference.ts:201-206`).
 
 ## Conventions
@@ -655,7 +655,7 @@ no org: `Room.tenant_id` (`stores/rooms.ts:11`) is declared and never sent
 
 **The current room is not the room a page shows (#4395).** `current` keeps naming the last
 room opened in a chat after the chat page is left, and the Files page relies on that. The
-unread check asks `shownRoomId` instead (`stores/ws.ts:589`): the room the chat page or the
+unread check asks `shownRoomId` instead (`stores/ws.ts:682`): the room the chat page or the
 call page shows while it is mounted, claimed with `showRoom`, whose release clears it only
 while it is still that page's claim (`stores/rooms.ts:82`, `:234`). So a message for the last
 opened room counts once its page is left, and returning to the chat clears it with

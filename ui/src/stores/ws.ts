@@ -84,6 +84,33 @@ export const WS_DOWNWARD_DEADLINE_MS = 2 * WS_PING_EVERY_MS
 export const WS_DOWNWARD_ASKED_DEADLINE_MS = WS_PING_EVERY_MS
 
 /**
+ * #5049 — how long a socket that has opened waits for the server's `connected`
+ * frame before the page takes it for dead, ends it and dials again (after
+ * {@link WS_DOWNWARD_REDIAL_JITTER_MS}). The page pings only once it has that
+ * frame, so before it no ping's deadline runs, and a socket that opened and
+ * delivered nothing down kept the page `connecting` for as long as its TCP
+ * connection lived.
+ *
+ * Counted from the open, because everything before it (the session check, the
+ * tenant pick, the socket budget) is the handshake's. Between the open and the
+ * frame the server writes one analytics row (`open_session`, when stats are on),
+ * and the frame is the first on the writer's queue, under the server's 30 s
+ * send deadline (`crates/api/src/ws/handler.rs`). The row takes milliseconds,
+ * and a primary election seconds. Only a database with no primary for 30 s
+ * holds it to the driver's server selection, 30 s, and then the frame and this
+ * deadline land together: the page may dial again as the frame would have come,
+ * in an outage where no write of its own succeeds.
+ *
+ * One period, as for a ping someone waits on: a person waits on this frame
+ * (the page shows itself connecting, and a remote-control request waits for
+ * it), and no ask can come due sooner, so `checkDownward` has nothing to
+ * tighten before it. It is the same redial rate as an asked ping's, so the
+ * pages of a pod that opens sockets and answers none dial once a period each,
+ * never faster.
+ */
+export const WS_CONNECTED_DEADLINE_MS = WS_PING_EVERY_MS
+
+/**
  * #5041 — the redial after a dead downward leg waits a random 0 to this long.
  * A pod that stalls holds back every page's `pong` at once, and the pages
  * would otherwise all dial again in one wave, each with its refetches,
@@ -92,11 +119,13 @@ export const WS_DOWNWARD_ASKED_DEADLINE_MS = WS_PING_EVERY_MS
 export const WS_DOWNWARD_REDIAL_JITTER_MS = 2_000
 
 /**
- * #5041 — the per-browser kill switch for {@link WS_DOWNWARD_DEADLINE_MS}:
+ * #5041 — the per-browser kill switch for {@link WS_DOWNWARD_DEADLINE_MS}, and
+ * (#5049) for {@link WS_CONNECTED_DEADLINE_MS}:
  * `localStorage.setItem('roomler-ws-downward-liveness', '0')`, then reload or
- * let the socket dial again. The page still pings every period, and no ping is
- * held to a deadline, as before #5041. Anything else, no value, or storage
- * that cannot be read leaves the rule on. Read at every dial.
+ * let the socket dial again. The page still pings every period, no ping is
+ * held to a deadline, and an open socket waits for its `connected` frame for as
+ * long as it lives, as before #5041. Anything else, no value, or storage that
+ * cannot be read leaves the rule on. Read at every dial.
  */
 export const WS_DOWNWARD_LIVENESS_KEY = 'roomler-ws-downward-liveness'
 
@@ -136,6 +165,11 @@ export const useWsStore = defineStore('ws', () => {
   // decides (`downwardDueAt`, wall ms).
   let downwardDeadline: ReturnType<typeof setTimeout> | null = null
   let downwardDueAt = 0
+  // #5049 — the open socket's wait for its `connected` frame: its deadline. Set
+  // at the open while the page is in view (or when the page comes back into
+  // view before the frame), cleared by the frame, by the page leaving view, and
+  // with the socket.
+  let connectedDeadline: ReturnType<typeof setTimeout> | null = null
   // #5041 — the kill switch, as read at this socket's dial.
   let downwardOn = true
   // #5041 — the page's visibility listener, while a socket is live.
@@ -293,6 +327,8 @@ export const useWsStore = defineStore('ws', () => {
     // can answer an open socket with the seat-ended line instead of
     // `connected`. The page is connected at the `connected` frame
     // (`markConnected`), so a dial that is told sets nothing off on the page.
+    // #5049 — and the open starts the wait for that frame.
+    socket.onopen = () => awaitConnected(dialed)
 
     socket.onmessage = (event) => {
       // #5041 — any frame from the server, whatever it holds, answers the
@@ -353,6 +389,8 @@ export const useWsStore = defineStore('ws', () => {
    * connected from here. Once per socket, so the ping runs once.
    */
   function markConnected() {
+    // #5049 — the frame the open was waiting for.
+    stopAwaitingConnected()
     if (status.value === 'connected') return
     status.value = 'connected'
     // Anything that arrived while the socket was down is lost — let the
@@ -423,6 +461,12 @@ export const useWsStore = defineStore('ws', () => {
     console.warn(
       `[WS] no frame from the server within ${deadlineMs / 1000} s of a ping: this socket delivers nothing to the page (#5041). Ending it and dialing again`,
     )
+    redialDead(sock)
+  }
+
+  /** #5041 — the end and the jittered redial {@link downwardDead} describes.
+   *  #5049's {@link connectedLate} ends a socket the same way. */
+  function redialDead(sock: WebSocket) {
     sock.onclose = null
     sock.onmessage = null
     sock.onerror = null
@@ -444,12 +488,57 @@ export const useWsStore = defineStore('ws', () => {
   }
 
   /**
+   * #5049 — `sock` has opened: hold it to its `connected` frame for
+   * {@link WS_CONNECTED_DEADLINE_MS}. Only the socket the store holds, only
+   * while the page is in view (a hidden page's timers are throttled, as for a
+   * ping), only under the switch, and once: a wait already out decides.
+   */
+  function awaitConnected(sock: WebSocket) {
+    if (!downwardOn || !pageInView() || connectedDeadline !== null) return
+    if (socket !== sock || sock.readyState !== WebSocket.OPEN || status.value === 'connected') return
+    connectedDeadline = setTimeout(() => {
+      connectedDeadline = null
+      connectedLate(sock)
+    }, WS_CONNECTED_DEADLINE_MS)
+  }
+
+  /** #5049 — the `connected` frame came, the page left view, or the socket
+   *  went: the open's wait is over. */
+  function stopAwaitingConnected() {
+    if (connectedDeadline !== null) {
+      clearTimeout(connectedDeadline)
+      connectedDeadline = null
+    }
+  }
+
+  /**
+   * #5049 — `sock` opened and brought no `connected` frame within
+   * {@link WS_CONNECTED_DEADLINE_MS}: the server took the dial, and nothing of
+   * what it writes reaches the page (a pod that stalls behind its open, a leg
+   * that delivers nothing down from the start). The page is not connected on
+   * it, so nothing on the page waits on it but the page's own connection. End
+   * it and dial again as {@link downwardDead} does, after the same jitter. The
+   * socket that connects next is a re-connect for the shell only if the page
+   * had been connected before. Never for a page out of view.
+   */
+  function connectedLate(sock: WebSocket) {
+    if (socket !== sock || parked.value || !pageInView()) return
+    console.warn(
+      `[WS] no \`connected\` frame from the server within ${WS_CONNECTED_DEADLINE_MS / 1000} s of the socket's open: this socket delivers nothing to the page (#5049). Ending it and dialing again`,
+    )
+    redialDead(sock)
+  }
+
+  /**
    * #5041 — a feature that waited on the server in vain (a remote-control
    * request no answer followed) asks whether the socket still delivers: a ping
    * now, held to {@link WS_DOWNWARD_ASKED_DEADLINE_MS}. A question already out
    * that is due by then decides, and nothing more is sent; a periodic ping's
    * question due later is tightened to it. Nothing on a socket that is not
-   * connected, on a page out of view, or under the kill switch.
+   * connected, on a page out of view, or under the kill switch. #5049: before
+   * its `connected` frame a socket is already waiting on the server, from its
+   * open and for no longer than this question would ({@link awaitConnected}),
+   * so the ask adds nothing.
    */
   function checkDownward() {
     if (!downwardOn || status.value !== 'connected') return
@@ -463,12 +552,16 @@ export const useWsStore = defineStore('ws', () => {
    * throttled or frozen page is never judged by a timer that ran late. Back in
    * view it asks at once: a phone that comes back from the background with a
    * dead socket dials again within one deadline, not when its TCP gives up.
+   * #5049: a socket still waiting for its `connected` frame drops that wait
+   * too, and back in view waits a full period from then.
    */
   function onVisibility() {
     if (!pageInView()) {
       heardDown()
+      stopAwaitingConnected()
       return
     }
+    if (socket) awaitConnected(socket)
     checkDownward()
   }
 
@@ -813,8 +906,10 @@ export const useWsStore = defineStore('ws', () => {
       clearTimeout(reconnectTimeout)
       reconnectTimeout = null
     }
-    // #5041 — a ping's question goes with its socket.
+    // #5041 — a ping's question goes with its socket, and (#5049) so does the
+    // open's wait for its `connected` frame.
     heardDown()
+    stopAwaitingConnected()
   }
 
   function disconnect() {
