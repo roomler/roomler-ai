@@ -114,7 +114,7 @@ default. Two keys of the device's config move a session between the two, as list
 - **An old path forces the paths that stand on it** (`needed_by`, `media_paths.rs:129-137`):
   `capture_wait` in `rc_media_legacy` also sends back `capture_stage`, `encode_stage`,
   `one_clock` and `high_refresh`. A canary entry whose requirement is on the old path is refused as
-  `requires:<path>` (`media_paths.rs:655`). One path brings a path it stands on: `high_refresh`,
+  `requires:<path>` (`resolve_pass`). One path brings a path it stands on: `high_refresh`,
   by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
   §12), listed `brought`, not `canary`.
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
@@ -682,7 +682,9 @@ flowchart TD
   three under it are new, as before D34, and brings `one_clock` there
   (`a_flipped_high_refresh_default_brings_one_clock_where_the_three_under_it_are_new`); what held
   the default back holds it still: a sink still off, a legacy `one_clock`, `high_refresh` or a path
-  under them, and the crash guard's hold on a `one_clock` entry.
+  under them, and the crash guard's hold on a `one_clock` entry. That last is the one exception
+  to D23's "as with no entry", and it errs to the old code (#5040's review, n5): a held `one_clock`
+  entry holds the flip back, where no entry would bring `one_clock` and run it.
 - `one_clock` comes last of `high_refresh`'s requirements in `MediaPath::ALL`'s order and stands
   on a subset of them, so a list that names neither resolves as before D34, its refusals
   included; the one difference is `one_clock` among the paths a legacy `capture_wait` or

@@ -2592,6 +2592,14 @@ mod tests {
     /// - a capture that takes its frames from another hands the question on;
     /// - the reads of an `Open`'s `paced_by_stage` are the ones named here, so
     ///   a new reader names the capture it builds.
+    ///
+    /// An impl is found at any indent, so one in an inline module counts too
+    /// (#5040's review pass 2, n6 (a)). What it does not see (n6 (b)-(e)): an
+    /// impl a macro makes; a backend put in KEEPS that drops its gate on a read
+    /// not spelled `open.paced_by_stage` (a destructured `Open`); an override
+    /// that answers a constant instead of its `Open`; and a product module
+    /// whose `#[cfg(..)]` line holds "test" for another reason. The wrapper
+    /// rule (`.next_frame(`) has no impl to hold today.
     #[test]
     fn every_capture_that_drops_its_gate_for_a_stage_answers_paced_by_stage_itself() {
         // Built from `Open::paced_by_stage` to drop the backend's own gate.
@@ -2623,6 +2631,8 @@ mod tests {
             "peer/vp9_stage.rs",
             "mod two_clocks;",
         )];
+        // The override, at whatever indent its impl stands.
+        const OVERRIDE: &str = "fn paced_by_stage(&self) -> bool {";
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
@@ -2669,6 +2679,31 @@ mod tests {
             }
             out
         };
+        // Each `impl … ScreenCapture for <ty>` at any indent, with its block
+        // to the brace that closes it at the impl's own indent.
+        let impls = |code: &str| {
+            let mut out = Vec::new();
+            let mut lines = code.lines();
+            while let Some(line) = lines.next() {
+                let head = line.trim_start();
+                if !(head.starts_with("impl") && head.contains("ScreenCapture for ")) {
+                    continue;
+                }
+                let close = format!("{}}}", &line[..line.len() - head.len()]);
+                let ty = head.split("ScreenCapture for ").nth(1).unwrap_or("");
+                let ty = ty.split([' ', '<']).next().unwrap_or("").to_string();
+                let block: Vec<&str> = lines.by_ref().take_while(|l| *l != close).collect();
+                out.push((ty, block.join("\n")));
+            }
+            out
+        };
+        let inline = impls(
+            "#[cfg(target_os = \"macos\")]\nmod imp {\n    impl ScreenCapture for Inline {\n        \
+             fn paced_by_stage(&self) -> bool {\n            self.paced\n        }\n    }\n}\n",
+        );
+        assert_eq!(inline.len(), 1, "an impl in an inline module is found");
+        assert_eq!(inline[0].0, "Inline");
+        assert!(inline[0].1.contains(OVERRIDE), "{}", inline[0].1);
         let mut found = Vec::new();
         let mut reads = Vec::new();
         for (rel, src) in &files {
@@ -2680,15 +2715,8 @@ mod tests {
             if n > 0 {
                 reads.push((rel.clone(), n));
             }
-            let mut lines = code.lines();
-            while let Some(line) = lines.next() {
-                if !(line.starts_with("impl") && line.contains("ScreenCapture for ")) {
-                    continue;
-                }
-                let ty = line.split("ScreenCapture for ").nth(1).unwrap_or("");
-                let ty = ty.split([' ', '<']).next().unwrap_or("").to_string();
-                let block: Vec<&str> = lines.by_ref().take_while(|l| *l != "}").collect();
-                found.push((rel.clone(), ty, block.join("\n")));
+            for (ty, block) in impls(&code) {
+                found.push((rel.clone(), ty, block));
             }
         }
         let listed = DROPS.iter().chain(KEEPS);
@@ -2705,7 +2733,6 @@ mod tests {
                 "{rel}: no `impl ScreenCapture for {ty}`: the list is stale"
             );
         }
-        const OVERRIDE: &str = "    fn paced_by_stage(&self) -> bool {";
         for (rel, ty) in DROPS {
             let (_, _, block) = found
                 .iter()

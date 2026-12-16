@@ -551,7 +551,12 @@ pub fn resolve_with(legacy: &Entries, canary: &Entries, rules: Rules) -> MediaPa
 /// `high_refresh` entry brings nothing while its default is off. So R12's
 /// canary strings keep working as they are, and a release that flips
 /// `high_refresh`'s default alone takes where the three under it are new, as
-/// it did before `one_clock` existed. A list that names neither, under this
+/// it did before `one_clock` existed. One exception to D23's "as with no
+/// entry", in the old code's direction (#5040's review, n5): under a flipped
+/// `high_refresh` default, a held `one_clock` entry holds the flip back (the
+/// list names `one_clock`, so nothing is brought, and the held entry goes to
+/// its default, off), where no entry would bring `one_clock` and run the
+/// flip. A list that names neither, under this
 /// build, resolves as before `one_clock` existed, apart from `one_clock`
 /// itself among the paths a legacy entry for `capture_wait` or
 /// `capture_stage` implies: `one_clock` comes last of `high_refresh`'s
