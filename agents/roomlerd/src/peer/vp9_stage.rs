@@ -213,6 +213,14 @@ pub(super) fn capture_stage(
 /// screen shows the desktop again at the next keepalive ([`Self::keepalive`]).
 /// Before it, the overlay followed the last real take: the pre-lock desktop
 /// stayed up, re-encoded every keepalive, and "Host is locked" never showed.
+///
+/// CPY-16 (#5011, folded here by #5009 review m1): the substitution is
+/// `lock_overlay::over`, the RTP and old VP9-444 pumps' one gate, at the
+/// frame's own dims, clock and monitor. Never `lock_overlay::gate`: the lock
+/// edge's key frame is the shell's (`ShellState::key_frame_sources`), so
+/// `gate`'s ask would be a second one, and it needs a last reading the pass
+/// does not own. `lock_overlay::warm` reads its bench switch before the
+/// stage's thread starts, so its first read and its line stay off the pass.
 struct LockOverlay<F> {
     inner: F,
     holds: Arc<AtomicBool>,
@@ -226,20 +234,16 @@ impl<F: FrameSource> FrameSource for LockOverlay<F> {
     fn take(&mut self, deadline: Instant) -> Taken {
         match self.inner.take(deadline) {
             Taken::Frame(frame, at, motion) => {
-                if self.holds.load(Relaxed) {
-                    let overlay = crate::lock_overlay::produce(
-                        frame.width,
-                        frame.height,
-                        frame.monotonic_us,
-                        frame.monitor,
-                    );
-                    self.beneath = Some(Arc::new(frame));
-                    let overlay = Arc::try_unwrap(overlay).unwrap_or_else(|a| (*a).clone());
-                    Taken::Frame(overlay, at, motion)
-                } else {
-                    self.beneath = None;
-                    Taken::Frame(frame, at, motion)
-                }
+                let holds = self.holds.load(Relaxed);
+                let frame = Arc::new(frame);
+                self.beneath = holds.then(|| Arc::clone(&frame));
+                // CPY-16 (#5011): the one overlay gate. `over` hands back the
+                // same `Arc` when the lock does not hold and a fresh one when
+                // it does, this source's only reference either way, so the
+                // unwrap never copies.
+                let frame = crate::lock_overlay::over(frame, holds);
+                let frame = Arc::try_unwrap(frame).unwrap_or_else(|a| (*a).clone());
+                Taken::Frame(frame, at, motion)
             }
             other => other,
         }
@@ -256,12 +260,7 @@ impl<F: FrameSource> FrameSource for LockOverlay<F> {
             }
             // A lock with no new frame: the overlay, at the kept frame's dims.
             (true, None) => {
-                let overlay = crate::lock_overlay::produce(
-                    kept.width,
-                    kept.height,
-                    kept.monotonic_us,
-                    kept.monitor,
-                );
+                let overlay = crate::lock_overlay::over(Arc::clone(&kept), true);
                 self.beneath = Some(kept);
                 overlay
             }
@@ -339,6 +338,24 @@ struct Vp9Hooks {
     frames_captured: u64,
     frames_empty: u64,
     seen: Seen,
+    lock_edge: LockEdge,
+}
+
+/// CPY-16 (#5011's review, point 2) — the lock edge as the old VP9-444 pump
+/// counted it in the session's telemetry (`lock_overlay::gate`'s `on_edge`):
+/// an edge of either reading (FR-164 D1), from a first reading taken at the
+/// session's start. The ask is the shell's (`ShellState::key_frame_sources`),
+/// which FFmpeg's pump never counted, so VP9's hooks count it here.
+struct LockEdge(crate::lock_state::Observed);
+
+impl LockEdge {
+    /// This reading's overlay answer; an edge since the last one counts once.
+    fn read(&mut self, seen: crate::lock_state::Observed, session_id: ObjectId) -> bool {
+        if seen.keyframe_edge(std::mem::replace(&mut self.0, seen)) {
+            crate::session_telemetry::counters(session_id).note_keyframe();
+        }
+        seen.holds()
+    }
 }
 
 impl Vp9Hooks {
@@ -355,10 +372,13 @@ impl Vp9Hooks {
         self.sink.set_watermark(mark);
     }
 
-    /// The lock watch, read on the shell's side for the stage's overlay.
-    fn overlay(&self, st: &ShellState) {
-        self.overlay
-            .store(st.lock_state_rx.borrow().holds(), Relaxed);
+    /// The lock watch, read on the shell's side for the stage's overlay, at
+    /// each encoded frame and each tick: the pass that follows reads it, so
+    /// the overlay crosses an edge one frame late at most while frames flow.
+    fn overlay(&mut self, st: &ShellState) {
+        let seen = *st.lock_state_rx.borrow();
+        let holds = self.lock_edge.read(seen, st.session_id);
+        self.overlay.store(holds, Relaxed);
     }
 }
 
@@ -768,6 +788,7 @@ pub(super) async fn run(s: Session) {
         frames_captured: 0,
         frames_empty: 0,
         seen: Seen::default(),
+        lock_edge: LockEdge(*lock_state_rx.borrow()),
     };
     // A placeholder the first plan replaces before the stage starts (`prime`).
     let cell = Arc::new(PlanCell::new(Plan::placeholder()));
@@ -815,6 +836,9 @@ pub(super) async fn run(s: Session) {
     // placeholder (`ShellState::prime`).
     st.prime(&hooks);
     let (events_tx, events_rx) = tokio::sync::mpsc::channel(EVENT_DEPTH);
+    // #5009 review m1: `lock_overlay`'s bench switch, read here, never first
+    // on the pass.
+    crate::lock_overlay::warm();
     let started = EncodeStage::spawn(Parts {
         session: session_id.to_hex()[18..].to_string(),
         cell,
@@ -1264,6 +1288,32 @@ mod tests {
         }
     }
 
+    /// CPY-16 (#5011's review, point 2): the lock edge's key frame counts in
+    /// the session's telemetry once an edge, as the old pump's `gate` counted
+    /// it, and the overlay's answer is `holds`.
+    #[test]
+    fn a_lock_edge_counts_its_key_frame_once() {
+        use crate::lock_state::{LockState, Observed};
+        let id = ObjectId::new();
+        let asked = || {
+            crate::session_telemetry::counters(id)
+                .keyframe_requests
+                .load(Relaxed)
+        };
+        let unlocked = Observed::user_desktop(LockState::Unlocked);
+        let locked = Observed::user_desktop(LockState::Locked);
+        let mut edge = LockEdge(unlocked);
+        assert!(!edge.read(unlocked, id), "no lock, no overlay");
+        assert_eq!(asked(), 0, "no edge, no count");
+        assert!(edge.read(locked, id), "the lock holds");
+        assert_eq!(asked(), 1, "the lock's edge");
+        assert!(edge.read(locked, id));
+        assert_eq!(asked(), 1, "a held lock is not an edge");
+        assert!(!edge.read(unlocked, id), "the unlock");
+        assert_eq!(asked(), 2, "the unlock's edge");
+        crate::session_telemetry::forget(id);
+    }
+
     /// FR-167 D28 — VP9's own code on the stage's pass (its frame source and
     /// its backend) takes no lock, awaits nothing and writes no line; the
     /// idle limit's screen leg is the stage's (`EncodeStage::offer_screen`,
@@ -1279,6 +1329,12 @@ mod tests {
         }
         let here = include_str!("vp9_stage.rs").replace("\r\n", "\n");
         let backend = include_str!("../encode/stage_vp9.rs").replace("\r\n", "\n");
+        // #5009 review m1 (CPY-16): `LockOverlay` runs `lock_overlay::over`
+        // and `produce_with` on the pass. The padlock's painter is pixels;
+        // its name holds `lock(&`, so it is renamed before the scan.
+        let overlay = include_str!("../lock_overlay.rs")
+            .replace("\r\n", "\n")
+            .replace(["paint_pad", "lock("].concat().as_str(), "paint_shape(");
         // Built, so this cell's own text does not match them.
         let blocks = [
             (
@@ -1290,6 +1346,8 @@ mod tests {
                 ["impl StageBackend for ", "VpxBackend {"].concat(),
             ),
             (&backend, ["impl ", "Motion {"].concat()),
+            (&overlay, ["pub fn ", "over("].concat()),
+            (&overlay, ["fn ", "produce_with("].concat()),
         ];
         let banned = [
             ".lock()",
@@ -1313,6 +1371,15 @@ mod tests {
                 assert!(!body.contains(word), "`{word}` in {head:?}: D28");
             }
         }
+        // `produce`'s bench switch is a `OnceLock` whose first read takes the
+        // environment and may write a line: `run` reads it before the stage's
+        // thread starts.
+        let warm = here.find(["lock_overlay::", "warm();"].concat().as_str());
+        let spawn = here.find(["EncodeStage::", "spawn(Parts {"].concat().as_str());
+        assert!(
+            matches!((warm, spawn), (Some(w), Some(s)) if w < s),
+            "#5009 review m1: lock_overlay::warm before the stage's spawn"
+        );
         // FR-112 P1 — one ask, the stage thread's (`EncodeStage::spawn`, by
         // `VpxBackend`'s `HARDWARE`): libvpx's opener asks none of its own.
         assert!(
