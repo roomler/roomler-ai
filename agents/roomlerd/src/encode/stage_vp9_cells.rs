@@ -111,6 +111,9 @@ impl FrameSource for TestSource {
 pub(crate) struct SinkSeen {
     /// While set, every submit is refused `Full` (a watermark or the channel's).
     pub full: AtomicBool,
+    /// While set, the channel is not open yet: each frame is dropped before
+    /// its hand-off (`DropWhy::NotOpen`).
+    pub not_open: AtomicBool,
     pub taken: AtomicU64,
     pub refused: AtomicU64,
     /// Bit 1 of the last record taken or refused (the discardable mark).
@@ -122,7 +125,11 @@ pub(crate) struct TestSink(pub Arc<SinkSeen>);
 
 impl PacketSink for TestSink {
     fn state(&self) -> SinkState {
-        SinkState::Ready
+        if self.0.not_open.load(Ordering::Relaxed) {
+            SinkState::NotOpen
+        } else {
+            SinkState::Ready
+        }
     }
     fn wake_when_ready(&self, _: std::thread::Thread) {}
     fn submit(&self, _: u64, _: Instant, wire: bytes::Bytes) -> Submitted {
