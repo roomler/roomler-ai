@@ -637,7 +637,13 @@ async fn a_rejoin_within_the_window_of_the_last_leave_tells_no_one() {
         .unwrap();
     let room = room_doc(&app, rid).await;
     assert_eq!(room.get_str("conference_status").unwrap(), "in_progress");
-    assert_eq!(room.get("participant_count"), Some(&bson::Bson::Int32(0)));
+    // An `$inc` may have widened the count to Int64: compare the number.
+    let count = match room.get("participant_count") {
+        Some(bson::Bson::Int32(n)) => i64::from(*n),
+        Some(bson::Bson::Int64(n)) => *n,
+        other => panic!("participant_count: {other:?}"),
+    };
+    assert_eq!(count, 0, "the leaves left someone counted");
 
     let heard = both_pages_rejoin(&app, tid, rid, admin, member).await;
     assert_eq!(
