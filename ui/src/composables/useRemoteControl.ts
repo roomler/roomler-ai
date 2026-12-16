@@ -5579,8 +5579,8 @@ export function useRemoteControl(
    *  the video bytes and the whole key frames. The attempt keeps its own,
    *  because a stopped path zeroes `dcStats`, and a decoder that fails before
    *  its first frame stops its path before it re-creates. Cleared per attempt,
-   *  and 0 from the moment the attempt starts a data-channel path
-   *  (`startDcPath`): `null` is an attempt with no such path, and 0 one that
+   *  and 0 once `startDcPath` has set up a data-channel path, past every
+   *  setup failure: `null` is an attempt with no such path, and 0 one that
    *  counted nothing. The key frames stay `null` on an unframed session. */
   let attemptDcBytes: number | null = null
   let attemptDcKf: number | null = null
@@ -9178,10 +9178,6 @@ export function useRemoteControl(
       return null
     }
     worker.onmessage = (ev) => onDcWorkerMessage(worker, label, ev)
-    // #5043 (v4) — the attempt has a data-channel path from here, so its
-    // record counts from 0: a path that counted nothing is not "no path".
-    attemptDcBytes ??= 0
-    if (sessionChunkFraming) attemptDcKf ??= 0
     // Synthetic OffscreenCanvas — keeps the worker fully wired even
     // without a view-side canvas. Y.4 swaps in the visible canvas
     // via the dcCanvasEl watcher below.
@@ -9310,6 +9306,11 @@ export function useRemoteControl(
     dcPathLabel = label
     dcPathTransport = transport
     dcActive.value = true
+    // #5043 (v4) — past every failure exit above, the attempt has a
+    // data-channel path, so its record counts from 0: a path that counted
+    // nothing is not "no path", and a setup that failed is no path.
+    attemptDcBytes ??= 0
+    if (sessionChunkFraming) attemptDcKf ??= 0
     // FR-1 P7 — the clock offset may already be locked (probe started with
     // the control DC); hand it to the fresh worker.
     pushClockOffset()
