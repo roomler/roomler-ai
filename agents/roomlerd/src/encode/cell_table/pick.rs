@@ -10,9 +10,9 @@
 //! Foundation row (D3). So the codec a session binds is the codec of the rows
 //! it opens, by construction.
 
-use roomler_ai_remote_control::models::{AgentCaps, ChromaFormat, VideoCodec};
+use roomler_ai_remote_control::models::{AgentCaps, ChromaFormat, VideoCell, VideoCodec};
 
-use super::{CELLS, CellSpec, DC_AV1, DC_H264, DC_HEVC, DC_VP9_444, MediaPath};
+use super::{CELLS, CellSpec, DC_AV1, DC_H264, DC_HEVC, DC_VP9_444, Family, MediaPath};
 use crate::encode::EncoderPreference;
 
 /// The path a session's video takes, once its transport is known.
@@ -83,8 +83,10 @@ impl Binding {
 /// Why no row could be bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoCell {
-    /// No codec the browser decodes has a row the path opens here.
+    /// RTP: no codec the browser decodes has a row the RTP open walks here.
     NoCommonCodec,
+    /// A DataChannel: its transport's codec has no row proven here.
+    NoRow { transport: &'static str },
 }
 
 /// The codec of a `chosen_codec` spelling.
@@ -98,21 +100,85 @@ pub fn codec_of_name(name: &str) -> Option<VideoCodec> {
     }
 }
 
-/// The answer in force proves `row`: its encoder is a `video_cells` entry
-/// with the row's chroma.
-pub fn proven_here(row: &CellSpec, caps: &AgentCaps) -> bool {
-    caps.video_cells.iter().any(|c| {
+/// The answer in force's cell for `row`: its encoder's `video_cells` entry,
+/// when it holds the row's chroma.
+fn cell_of<'a>(row: &CellSpec, caps: &'a AgentCaps) -> Option<&'a VideoCell> {
+    caps.video_cells.iter().find(|c| {
         c.codec == row.codec.wire()
             && c.backend == row.backend.wire()
             && c.chroma.iter().any(|ch| ch == row.chroma.wire())
     })
 }
 
-/// FR-135 §6.5's `pick`, run once the transport is known.
+/// The answer in force proves `row`: its encoder is a `video_cells` entry
+/// with the row's chroma.
+pub fn proven_here(row: &CellSpec, caps: &AgentCaps) -> bool {
+    cell_of(row, caps).is_some()
+}
+
+/// `encoder_preference` as a filter on both paths (Dv14): `software` keeps the
+/// rows the hello calls software. `auto` and `hardware` keep the table's order,
+/// which puts a codec's hardware rows before its software floor.
+fn admits(preference: EncoderPreference, row: &CellSpec, caps: &AgentCaps) -> bool {
+    match preference {
+        EncoderPreference::Software => cell_of(row, caps).is_some_and(|c| !c.hw),
+        EncoderPreference::Auto | EncoderPreference::Hardware => true,
+    }
+}
+
+/// The chroma forms a binding walks, in order. RTP carries 4:2:0 alone. VP9
+/// has no 4:2:0 fallback from 4:4:4, because the viewer configured its decoder
+/// for the profile it asked for (`docs/encoders.md`); HEVC and H.264 fall back
+/// to 4:2:0 and report it.
+fn chroma_order(
+    path: SessionPath,
+    codec: VideoCodec,
+    chroma: ChromaFormat,
+) -> &'static [ChromaFormat] {
+    use ChromaFormat::{Yuv420, Yuv444};
+    match (path, codec, chroma) {
+        (SessionPath::Rtp, _, _) | (_, _, Yuv420) => &[Yuv420],
+        (_, VideoCodec::Vp9, Yuv444) => &[Yuv444],
+        (_, _, Yuv444) => &[Yuv444, Yuv420],
+    }
+}
+
+/// The rows `path` opens for `codec` on this host, in the order an open walks
+/// them: by chroma, then the table's own order. Never a Media Foundation row
+/// (D3).
+fn rows_for(
+    path: SessionPath,
+    codec: VideoCodec,
+    chroma: ChromaFormat,
+    preference: EncoderPreference,
+    caps: &AgentCaps,
+) -> Vec<&'static CellSpec> {
+    chroma_order(path, codec, chroma)
+        .iter()
+        .flat_map(|c| {
+            CELLS.iter().filter(move |r| {
+                r.codec == codec
+                    && r.chroma == *c
+                    && r.family != Family::MediaFoundation
+                    && r.has_path(path.media_path())
+                    && proven_here(r, caps)
+                    && admits(preference, r, caps)
+            })
+        })
+        .collect()
+}
+
+/// FR-135 §6.5's `pick`, run once the transport is known: the codec a session
+/// binds and the rows its open walks, read from the rows alone.
 ///
-/// R10a's RED: the old readers behind the new seam. The codec is
-/// `peer::session_codec`'s, and the rows are those the old open reaches for
-/// the path: the transport's codec on a DataChannel, the picked codec on RTP.
+/// - A DataChannel binds its transport's codec, which its viewer chose to
+///   decode: the pump encodes nothing else (Dv1).
+/// - The RTP track binds H.264 first when the browser lists it or lists
+///   nothing (Dv16), then AV1 and HEVC where the browser lists them. A codec
+///   binds only with a row the RTP open walks here, so with Media Foundation
+///   retired (D3) an RTP session never binds AV1.
+/// - No such row is a refusal by name, never a track with no encoder behind it
+///   (#3256's class).
 pub fn pick(
     path: SessionPath,
     browser: &[String],
@@ -120,23 +186,30 @@ pub fn pick(
     chroma: ChromaFormat,
     caps: &AgentCaps,
 ) -> Result<Binding, NoCell> {
-    let _ = preference;
-    let chosen = crate::peer::session_codec(browser, caps, path.transport());
-    let codec = codec_of_name(&chosen).ok_or(NoCell::NoCommonCodec)?;
-    let opens = path.dc_codec().unwrap_or(codec);
-    let rows = CELLS
-        .iter()
-        .filter(|r| {
-            r.codec == opens
-                && r.has_path(path.media_path())
-                && proven_here(r, caps)
-                && (r.chroma == chroma || r.chroma == ChromaFormat::Yuv420)
+    let decodes = |c: VideoCodec| {
+        browser.is_empty()
+            || browser
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(super::negotiation_name(c)))
+    };
+    let codecs: Vec<VideoCodec> = match path.dc_codec() {
+        Some(codec) => vec![codec],
+        None => [VideoCodec::H264, VideoCodec::Av1, VideoCodec::Hevc]
+            .into_iter()
+            .filter(|c| decodes(*c))
+            .collect(),
+    };
+    codecs
+        .into_iter()
+        .map(|codec| Binding {
+            path,
+            codec,
+            chroma,
+            rows: rows_for(path, codec, chroma, preference, caps),
         })
-        .collect();
-    Ok(Binding {
-        path,
-        codec,
-        chroma,
-        rows,
-    })
+        .find(|b| !b.rows.is_empty())
+        .ok_or(match path {
+            SessionPath::Rtp => NoCell::NoCommonCodec,
+            SessionPath::Dc(transport) => NoCell::NoRow { transport },
+        })
 }
