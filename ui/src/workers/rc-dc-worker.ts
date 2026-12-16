@@ -186,6 +186,9 @@ type PaintGapMarkMessage = { type: typeof PAINT_GAP_MARK }
  *  decoder failed past R1's budget: restart the decode path in place
  *  (`restartDecode`). `why` is the page's, for its own line. */
 type RestartDecodeMessage = { type: 'restart-decode'; why?: 'error' | 'stall' }
+/** #5043 (`rc.connect` v4) — the page's watchdog asks for the counts before
+ *  the first frame; the answer is `dc-counts` (`dcCounts`). */
+type CountsMessage = { type: 'counts' }
 type CloseMessage = { type: 'close' }
 type IncomingMessage =
   | InitCanvasMessage
@@ -200,6 +203,7 @@ type IncomingMessage =
   | MediaHoldMessage
   | PaintGapMarkMessage
   | RestartDecodeMessage
+  | CountsMessage
   | CloseMessage
 
 const HEADER_BYTES = 13
@@ -573,6 +577,20 @@ let lateChunks = 0
  *  drops it (FR-148 P4b-6): it came whole off the wire. */
 const keyFramesWhole: [number, number] = [0, 0]
 
+/** #5043 (`rc.connect` v4) — the two counts the page's record of an attempt
+ *  reads: the video bytes, and the key frames completed whole (a framed
+ *  session's alone). `stats` carries them too, but at most once a second and
+ *  only on a chunk or a frame, so a burst that stops keeps its last second and
+ *  a key frame can complete between two windows. Before the first frame a key
+ *  frame whole posts them at once (`dc-counts`), and so does the page's ask on
+ *  each watchdog tick (`counts`); `first-frame` carries them for a painted
+ *  record. */
+function dcCounts(): { bytes: number; kf?: [number, number] } {
+  const counts: { bytes: number; kf?: [number, number] } = { bytes: statsBytesTotal }
+  if (chunkFraming) counts.kf = [keyFramesWhole[0], keyFramesWhole[1]]
+  return counts
+}
+
 workerScope.onmessage = (e) => {
   const msg = e.data
   if (!msg) return
@@ -641,6 +659,9 @@ workerScope.onmessage = (e) => {
     onChunk(msg.bytes, msg.sentAt, msg.deadline === true)
   } else if (msg.type === 'restart-decode') {
     restartDecode()
+  } else if (msg.type === 'counts') {
+    // #5043 — the page's ask, on each watchdog tick before the first frame.
+    workerScope.postMessage({ type: 'dc-counts', ...dcCounts() })
   } else if (msg.type === 'video-channel') {
     // FR-135 R3 — the page moved the channel itself here, and keeps no copy
     // of it, so it waits to hear the channel arrived (`video-channel-attached`).
@@ -694,7 +715,11 @@ function onChunk(bytes: ArrayBuffer, sentAt: number | undefined, deadline: boole
     const lane = deadline ? 1 : 0
     const r = stripChunkPrefix(framingStates[lane], u8)
     // FR-148 P4b-5a — a key frame whole, on the channel this message came on.
-    if (r.payload && r.key) keyFramesWhole[lane]++
+    if (r.payload && r.key) {
+      keyFramesWhole[lane]++
+      // #5043 — before the first frame, the page's record hears it at once.
+      if (framesDecoded === 0) workerScope.postMessage({ type: 'dc-counts', ...dcCounts() })
+    }
     if (r.gap && frameOrder.lost(deadline, r.abandoned ?? [], performance.now())) {
       // FR-135 R1 — the deltas behind the gap reference the frame it lost,
       // so they wait at the gate for the IDR asked for below. Decoded, they
@@ -953,6 +978,9 @@ function initDecoder() {
           // FR-130 P2 — the colour space the decoder says it produced: how the
           // field reads, per session, what it made of the stream.
           colorSpace: frameColorSpace(frame),
+          // #5043 (`rc.connect` v4) — the counts at this frame, for the
+          // record a first frame writes.
+          ...dcCounts(),
         }
       }
       statsLastWidth = renderW

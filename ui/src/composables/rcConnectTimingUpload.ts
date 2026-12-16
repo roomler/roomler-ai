@@ -45,6 +45,10 @@ import {
 import { isBuildId, pageBuildId } from '@/utils/buildId'
 import type { StallClass } from './rcDecodeRestart'
 
+/** #5043 (v4) — a stall's class as the record carries it: `none` is no stall,
+ *  and a tick that counted a stalled second never classes one `none`. */
+export type RcStallClass = Exclude<StallClass, 'none'>
+
 /** How the attempt ended. `abandoned` = the phase bound fired
  *  (`signalingTimeoutFor`); `closed` = the operator hung up, the view
  *  unmounted or a terminal `rc:error` failed it; `retried` = the ladder
@@ -90,25 +94,30 @@ export interface RcConnectUploadContext {
   mobile?: boolean | null
   /** #5043 (v4) — how the media watchdog classed the attempt's stall at its
    *  last stalled tick (`classifyStall`); `null` when it classed none. */
-  stallClass?: StallClass | null
+  stallClass?: RcStallClass | null
   /** #5043 (v4) — why the page ended an attempt that did not paint; `null`
    *  on a paint and on a hang-up. */
   recreate?: RcRecreateReason | null
   /** #5043 (v4) — the video bytes the data-channel decode worker had counted
-   *  by the attempt's first frame or its end, from its last stats window;
-   *  `null` on an attempt with no data-channel path. */
+   *  by the attempt's first frame or its end: the high-water of every count
+   *  it posted (its stats, its counts before the first frame, the first
+   *  frame's own). `0` when the attempt's path counted nothing; `null` on an
+   *  attempt with no data-channel path. */
   dcBytes?: number | null
-  /** #5043 (v4) — the whole key frames it had counted, its channels summed. */
+  /** #5043 (v4) — the whole key frames it had counted, its channels summed;
+   *  `null` on an unframed session too, which counts none. */
   dcKf?: number | null
 }
 
 /** #5043 (v4) — why the page ended an attempt that did not paint: one word
  *  for each path that re-creates a session (`scheduleReconnect`'s `why`).
- *  `stall` is the media watchdog's re-create, whose class is `stall`;
- *  `codec_verdict` is step 6b's ban; `decoder_failed` a decoder that failed
- *  before its first frame; `signalling_bound` a phase bound that fired
+ *  `stall` is the media watchdog's re-create, its class in the record's
+ *  `stall`; `codec_verdict` is step 6b's ban; `decoder_failed` a decoder that
+ *  failed before its first frame; `signalling_bound` a phase bound that fired
  *  (outcome `abandoned`); `rc_error` a transient `rc:error` the ladder
- *  rides (its code in `error_code`). */
+ *  rides (its code in `error_code`). `codec_verdict` and `decoder_failed`
+ *  belong to the two ban sites alone, and `scheduleReconnect` reads them as a
+ *  cell's ban: under the one rank its redial is not dead air (#5044). */
 export const RC_RECREATE_REASONS = [
   'stall',
   'codec_verdict',
@@ -245,16 +254,19 @@ export interface RcConnectRecordFields {
   mobile?: boolean
   /** 4 — the media watchdog's class of the attempt's stall at its last stalled
    *  tick: `decode` (bytes moving, the peer connected, `control` open) or
-   *  `transport`; absent when it classed none. */
-  stall?: StallClass
+   *  `transport`; absent when it classed none, and where the classifier does
+   *  not run (the RTP track, `roomler-rc-decode-recover=0`). */
+  stall?: RcStallClass
   /** 4 — why the page ended an attempt that did not paint
    *  (`RC_RECREATE_REASONS`); absent on a paint and on a hang-up. */
   recreate?: RcRecreateReason
   /** 4 — the video bytes the data-channel decode worker had counted by the
-   *  first frame or the attempt's end (its last stats window, so up to a
-   *  second behind); absent without a data-channel path. */
+   *  first frame or the attempt's end: exact at a first frame, and before one
+   *  at most a watchdog tick behind; 0 when the path counted nothing, absent
+   *  without a data-channel path. */
   dc_bytes?: number
-  /** 4 — the whole key frames it had counted, both video channels summed. */
+  /** 4 — the whole key frames it had counted, both video channels summed;
+   *  absent on an unframed session, which counts none. */
   dc_kf?: number
   /** Absolute ms from the attempt's start, in wait order; an unreached mark
    *  is ABSENT, never zero. The per-step deltas are in `msg`. */

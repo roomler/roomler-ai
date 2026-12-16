@@ -115,6 +115,7 @@ import {
   type RcPaintedBy,
   type RcRankArm,
   type RcRecreateReason,
+  type RcStallClass,
 } from './rcConnectTimingUpload'
 import { bytesMoving, classifyStall, createDecodeRestartLadder, kfWholeSum, type DecodeRestartStep, type StallClass } from './rcDecodeRestart'
 import { createResumeRecordUploader } from './rcResumeRecord'
@@ -5573,14 +5574,30 @@ export function useRemoteControl(
    *  (`scheduleReconnect`'s `why`), and how the media watchdog classed its
    *  stall at its last stalled tick. Cleared per attempt. */
   let attemptRecreate: RcRecreateReason | null = null
-  let attemptStall: StallClass | null = null
+  let attemptStall: RcStallClass | null = null
   /** #5043 (v4) — the high-water of what this attempt's decode worker counted:
    *  the video bytes and the whole key frames. The attempt keeps its own,
    *  because a stopped path zeroes `dcStats`, and a decoder that fails before
-   *  its first frame stops its path before it re-creates. Cleared per attempt;
-   *  `null` on an attempt with no data-channel path. */
+   *  its first frame stops its path before it re-creates. Cleared per attempt,
+   *  and 0 from the moment the attempt starts a data-channel path
+   *  (`startDcPath`): `null` is an attempt with no such path, and 0 one that
+   *  counted nothing. The key frames stay `null` on an unframed session. */
   let attemptDcBytes: number | null = null
   let attemptDcKf: number | null = null
+  /** #5043 (v4) — raise the attempt's high-water to what its decode worker
+   *  says it counted, from each message that carries a count: `stats` (at most
+   *  once a second, on a chunk or a frame), `dc-counts` (before the first
+   *  frame, at each whole key frame and in answer to the watchdog's ask),
+   *  `first-frame`, and a restart's `kfWhole`. Each is the count as the worker
+   *  posted it. The record alone reads it: the watchdog's readings stay on
+   *  `stats`, as FR-148 P4b-6 step 6b wrote them. */
+  function noteAttemptDcCounts(bytes: unknown, kf: unknown) {
+    if (typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= 0) {
+      attemptDcBytes = Math.max(attemptDcBytes ?? 0, bytes)
+    }
+    const kfWhole = kfWholeSum(kf)
+    if (kfWhole !== null) attemptDcKf = Math.max(attemptDcKf ?? 0, kfWhole)
+  }
 
   /** Emit the current attempt's timing once, then release it. `reason`
    *  distinguishes the success line from the abandonment line, because
@@ -5927,7 +5944,7 @@ export function useRemoteControl(
       // mark names the exact step that never completed, which is what
       // distinguishes a half-open agent WS from a cross-pod split.
       attemptRecreate = 'signalling_bound'
-    logConnectTiming('abandoned')
+      logConnectTiming('abandoned')
       if (lastConnectArgs) scheduleReconnect({ why: 'signalling_bound' })
       else failWith('connection timed out')
     }, bound)
@@ -5963,6 +5980,11 @@ export function useRemoteControl(
       const intervalFromMs = tickFromMs
       tickFromMs = Date.now()
       if (phase.value !== 'connected') return
+      // #5043 (`rc.connect` v4) — before the first frame, ask the decode
+      // worker for its counts: its `stats` go out only on a chunk or a frame,
+      // so the tail of a burst that stops would reach no record. One written
+      // at a later tick reads them as they stood a tick before.
+      if (dcWorker && dcFramesDecoded.value === 0) dcWorker.postMessage({ type: 'counts' })
       const cur = {
         rtpBytes: statsPrevBytes,
         dcFrames: dcFramesDecoded.value,
@@ -6024,14 +6046,20 @@ export function useRemoteControl(
           agentSaidNoPixels,
         })
         // #5043 (`rc.connect` v4) — set before the step, which may end the attempt.
-        attemptStall = stallTicks > 0 ? cls : null
+        attemptStall = stallTicks > 0 && cls !== 'none' ? cls : null
         onDecodeRestartStep(decodeRestart.tick(nowMs, cls, action), cls)
-      } else if (action === 'probe') {
-        console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
-        requestKeyframe()
-      } else if (action === 'reconnect') {
-        console.warn('[rc] media stalled', stallTicks, 's, keyframe probe unanswered — re-creating session')
-        scheduleReconnect({ why: 'stall' })
+      } else {
+        // #5043 (v4) — no class where the classifier does not run (the RTP
+        // track, the switch off, or a data-channel path stopped mid-attempt),
+        // so a re-create here cannot carry one from an earlier tick.
+        attemptStall = null
+        if (action === 'probe') {
+          console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
+          requestKeyframe()
+        } else if (action === 'reconnect') {
+          console.warn('[rc] media stalled', stallTicks, 's, keyframe probe unanswered — re-creating session')
+          scheduleReconnect({ why: 'stall' })
+        }
       }
     }, RC_WATCHDOG_TICK_MS)
   }
@@ -9150,6 +9178,10 @@ export function useRemoteControl(
       return null
     }
     worker.onmessage = (ev) => onDcWorkerMessage(worker, label, ev)
+    // #5043 (v4) — the attempt has a data-channel path from here, so its
+    // record counts from 0: a path that counted nothing is not "no path".
+    attemptDcBytes ??= 0
+    if (sessionChunkFraming) attemptDcKf ??= 0
     // Synthetic OffscreenCanvas — keeps the worker fully wired even
     // without a view-side canvas. Y.4 swaps in the visible canvas
     // via the dcCanvasEl watcher below.
@@ -9317,6 +9349,11 @@ export function useRemoteControl(
       onViewerHz(msg.hz)
       return
     }
+    // #5043 (`rc.connect` v4) — the worker's counts, for this attempt's record.
+    if (msg.type === 'dc-counts') {
+      noteAttemptDcCounts(msg.bytes, msg.kf)
+      return
+    }
     if (msg.type === 'request-keyframe') {
       // rc.130 - worker dropped deltas on a decode backlog; ask the agent
       // for a fresh IDR so it can resync.
@@ -9351,6 +9388,8 @@ export function useRemoteControl(
       mediaIntrinsicH.value = msg.height
       dcFramesDecoded.value = Math.max(dcFramesDecoded.value, 1)
       sessionPaintedBy ??= 'dc'
+      // #5043 (v4) — the counts at the first frame, before its record.
+      noteAttemptDcCounts(msg.bytes, msg.kf)
       markConnect('first_frame')
       logConnectTiming('first-frame')
       // rc.100 - the worker reports the size it paints as width/height and
@@ -9421,6 +9460,7 @@ export function useRemoteControl(
       // base for whether this restart is fed one; the agent counts it as a
       // stage of its own (`restart`).
       const why = decodeRestart.restarted(kfWholeSum(msg.kfWhole)) ?? 'stall'
+      noteAttemptDcCounts(undefined, msg.kfWhole)
       if (typeof msg.framesDecoded === 'number') {
         dcFramesDecoded.value = Math.max(dcFramesDecoded.value, msg.framesDecoded)
       }
@@ -9509,8 +9549,7 @@ export function useRemoteControl(
       const kfWhole = kfWholeSum(m.kf)
       decodeRestart.noteKf(kfWhole)
       // #5043 (`rc.connect` v4) — the attempt's own high-water.
-      attemptDcBytes = Math.max(attemptDcBytes ?? 0, dcStats.value.bytesReceivedTotal)
-      if (kfWhole !== null) attemptDcKf = Math.max(attemptDcKf ?? 0, kfWhole)
+      noteAttemptDcCounts(dcStats.value.bytesReceivedTotal, m.kf)
       // P1 - the per-frame `frame-decoded` message is off by default; keep
       // the diagnostics counter monotonic from the 1 s window total.
       if (typeof m.framesDecodedTotal === 'number') {
