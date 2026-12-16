@@ -117,8 +117,9 @@
 //     a window with no elevated age also delivered;
 //   - clean = the viewer reported an age and it sat under AGE_SLACK_MS over its
 //     floor. A window with no age is not clean;
-//   - K = DEMO_K: 15 FFmpeg heartbeats (≈2 s each) or 30 VP9-444 ones (≈1 s
-//     each), a run of about DEMO_RUN_MS;
+//   - K = DEMO_K: 15 heartbeats of a 2 s line (FFmpeg's, and the VP9-444
+//     encode stage's) or 30 of the old VP9-444 loop's 1 s line, a run of about
+//     DEMO_RUN_MS;
 //   - a run breaks at a window that is not rated or not clean, at a new pump, and
 //     where `constrained` flips; a run on the side the session's class does not
 //     run on is not counted.
@@ -301,7 +302,13 @@
 const AGE_SLACK_MS = 70;
 /** The demonstrated rate's run, about 30 s, as heartbeats of each pump. */
 const DEMO_RUN_MS = 30000;
-const DEMO_K = { ffmpeg: 15, vp9: 30 };
+const DEMO_K = { ffmpeg: 15, vp9: 30, vp9_stage: 15 };
+/** The run's K for a heartbeat line: FFmpeg's lines and the VP9-444 encode
+ *  stage's (R8 part 2, "(encode stage, 2s window)") beat every 2 s, the old
+ *  VP9-444 loop's every 1 s (#5009 review n1: K by the window, not the codec). */
+function demoK(msg) {
+  return DEMO_K[!/VP9-444/.test(msg) ? 'ffmpeg' : /\b2s window/.test(msg) ? 'vp9_stage' : 'vp9'];
+}
 /** Two heartbeats of one pump make a rate only this far apart, as in the
  *  shadow report: closer is a replay, and further is a hole in the log. */
 const RATE_MIN_GAP_MS = 500;
@@ -1047,7 +1054,7 @@ class PathReport {
     const fresh = !p || p.kind !== kind || (bytes !== null && p.bytes !== null && bytes < p.bytes);
     if (fresh) {
       this.closePump(s);
-      p = s.pump = { kind, at: null, bytes: null, lastAt: null, run: [], runC: undefined, ctr: null, maxrate: null, states: null };
+      p = s.pump = { kind, k: demoK(msg), at: null, bytes: null, lastAt: null, run: [], runC: undefined, ctr: null, maxrate: null, states: null };
       s.pumps++;
     }
     this.heartbeats++;
@@ -1263,7 +1270,7 @@ class PathReport {
     if (p.run.length && p.runC !== c) p.run = [];
     p.runC = c;
     p.run.push(rate);
-    const k = DEMO_K[p.kind];
+    const k = p.k;
     if (p.run.length > k) p.run.shift();
     if (p.run.length === k) {
       let low = Infinity;
@@ -2461,7 +2468,7 @@ function render(r) {
       'The viewer\'s device and network are not read, so one user on two networks is one pair (FR-148 §9 O1).',
   );
   L.push(
-    `- Demonstrated: the highest lowest delivered rate over ${DEMO_K.ffmpeg} FFmpeg or ${DEMO_K.vp9} VP9-444 consecutive heartbeats ` +
+    `- Demonstrated: the highest lowest delivered rate over ${DEMO_K.ffmpeg} consecutive heartbeats of a 2 s line (FFmpeg's, the VP9-444 encode stage's) or ${DEMO_K.vp9} of the old VP9-444 loop's 1 s line ` +
       `(about ${DEMO_RUN_MS / 1000} s) of one pump, every one rated and with the viewer's age under ${AGE_SLACK_MS} ms over its floor, ` +
       "on the session's carrier side. A lower bound on what the path carries, never its capacity: an idle screen and a full pipe read the same today.",
   );
@@ -3851,6 +3858,14 @@ function selfTest() {
   ok(num('Some(310112)') === 310112 && num('None') === null && num({ toNumber: () => 10012 }) === 10012, 'app_limited_bps: Some(n) and None; span_ms and stalled_ms as Int64');
   ok(triple('(2, 3)') === null && triple('Some(5)') === null && triple('(a, b, c)') === null && triple('') === null, 'anything else is no tuple');
 
+  // #5009 review n1: the run is about DEMO_RUN_MS on every line, so its K follows the line's window.
+  ok(
+    demoK('FFmpeg DC pump heartbeat (≈2s window)') === 15 &&
+      demoK('VP9-444 DC pump heartbeat (≈1s window)') === 30 &&
+      demoK('VP9-444 DC pump heartbeat (encode stage, 2s window)') === 15,
+    "the demonstrated run's K: 15 on a 2 s line (FFmpeg's, the VP9-444 stage's), 30 on the old VP9-444 loop's 1 s line",
+  );
+
   // --- the reference chains
   const fx = fixtures();
   const labels = [
@@ -4721,6 +4736,11 @@ function selfTest() {
     );
     const m1 = /pub const AGE_SLACK_MS: u16 = (\d+);/.exec(ratectl);
     ok(m1 && Number(m1[1]) === AGE_SLACK_MS, 'AGE_SLACK_MS matches ratectl.rs', m1 && m1[1]);
+    const vp9StageRs = src('peer/vp9_stage.rs');
+    ok(
+      peerRs.includes('"VP9-444 DC pump heartbeat (≈1s window)"') && vp9StageRs.includes('"VP9-444 DC pump heartbeat (encode stage, 2s window)"'),
+      "the two VP9-444 lines still name the windows demoK reads (#5009 review n1)",
+    );
     const up = /const ALPHA_UP: f64 = ([\d.]+);/.exec(goodput);
     const down = /const ALPHA_DOWN: f64 = ([\d.]+);/.exec(goodput);
     ok(up && down && Number(up[1]) === ALPHA_UP && Number(down[1]) === ALPHA_DOWN, 'ALPHA_UP and ALPHA_DOWN match goodput.rs', [up && up[1], down && down[1]]);

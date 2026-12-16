@@ -356,6 +356,65 @@ struct Vp9Hooks {
     frames_empty: u64,
     seen: Seen,
     lock_edge: LockEdge,
+    kf_asks: KeyframeAsks,
+}
+
+/// #5031 (#5009's review, pass 2, N1) — the key-frame asks the old VP9-444
+/// pump counted in the session's `keyframe_requests` (`rc:session.stats`)
+/// that the stage reports and does not count. The old pump counted four kinds:
+/// - the lock edge ([`LockEdge`]);
+/// - the settle ([`Vp9Hooks::on_captured`]);
+/// - the scene change under rc.234's opt-in;
+/// - every shed of a frame a later one predicts from (`layering::on_shed`): the
+///   unopened channel's two arms, the watermark and the send queue's `Full`.
+///
+/// The last two are counted here, so a pair reads `idr_count` against
+/// `keyframe_requests` alike on both arms (peer.rs's heartbeat note). FFmpeg's
+/// pump never counted a shed's ask, so only VP9's hooks count them; the media
+/// window's `IdrCause::Resync` is the shell's and stays as it is.
+#[derive(Debug, Default)]
+struct KeyframeAsks {
+    /// `VpxTelemetry::scene_keyframes` as last counted. The heartbeat's
+    /// [`Seen`] keeps its own, for the window's figure.
+    scene_keyframes: u64,
+}
+
+impl KeyframeAsks {
+    /// An encoded frame's own asks (`Encoded::resync_asks`): each shed of a
+    /// referenced access unit, the watermark's included, and the chain rule's
+    /// ask, which the old pump never made and which asks for the same reason.
+    /// Then the scene changes' since the last count.
+    fn encoded(&mut self, resync_asks: u32, tele: &VpxTelemetry, session_id: ObjectId) {
+        if resync_asks > 0 {
+            let counters = crate::session_telemetry::counters(session_id);
+            for _ in 0..resync_asks {
+                counters.note_keyframe();
+            }
+        }
+        self.scenes(tele, session_id);
+    }
+
+    /// A frame dropped because the channel is not open yet asks a key frame
+    /// (rc.97), as each of the old pump's unopened-channel drops did. Off
+    /// FR-148's layering every frame is referenced, so each drop counts.
+    fn dropped(&mut self, why: DropWhy, session_id: ObjectId) {
+        if why == DropWhy::NotOpen {
+            crate::session_telemetry::counters(session_id).note_keyframe();
+        }
+    }
+
+    /// The scene-change key frames libvpx's detector asked on the stage since
+    /// the last count. `VpxTelemetry` is atomic, so a lost event loses none.
+    fn scenes(&mut self, tele: &VpxTelemetry, session_id: ObjectId) {
+        let now = tele.scene_keyframes.load(Relaxed);
+        if now > self.scene_keyframes {
+            let counters = crate::session_telemetry::counters(session_id);
+            for _ in self.scene_keyframes..now {
+                counters.note_keyframe();
+            }
+            self.scene_keyframes = now;
+        }
+    }
 }
 
 /// CPY-16 (#5011's review, point 2) — the lock edge as the old VP9-444 pump
@@ -469,6 +528,8 @@ impl ShellHooks for Vp9Hooks {
     fn on_encoded(&mut self, ev: &Encoded, _stepped: &Stepped, st: &mut ShellState) {
         self.overlay(st);
         self.mark(st);
+        self.kf_asks
+            .encoded(ev.resync_asks, &self.tele, st.session_id);
         self.shed_total += u64::from(ev.shed);
         self.win_encode_us += ev.encode_us;
         self.win_encode_ops += 1;
@@ -498,15 +559,17 @@ impl ShellHooks for Vp9Hooks {
         self.gate_skips += 1;
     }
 
-    fn on_dropped(&mut self, why: DropWhy, _st: &mut ShellState) {
+    fn on_dropped(&mut self, why: DropWhy, st: &mut ShellState) {
         if why == DropWhy::NotOpen {
             self.dc_unopen_drops += 1;
         }
+        self.kf_asks.dropped(why, st.session_id);
     }
 
     fn on_tick(&mut self, st: &mut ShellState) {
         self.overlay(st);
         self.mark(st);
+        self.kf_asks.scenes(&self.tele, st.session_id);
     }
 
     fn heartbeat(&mut self, w: &StageWindow, st: &mut ShellState) {
@@ -806,6 +869,7 @@ pub(super) async fn run(s: Session) {
         frames_empty: 0,
         seen: Seen::default(),
         lock_edge: LockEdge(*lock_state_rx.borrow()),
+        kf_asks: KeyframeAsks::default(),
     };
     // A placeholder the first plan replaces before the stage starts (`prime`).
     let cell = Arc::new(PlanCell::new(Plan::placeholder()));
@@ -1329,6 +1393,206 @@ mod tests {
         assert!(!edge.read(unlocked, id), "the unlock");
         assert_eq!(asked(), 2, "the unlock's edge");
         crate::session_telemetry::forget(id);
+    }
+
+    /// A screen of one grey, a frame every 15 ms, until `noise` is set: the
+    /// next frame is noise (a scene change), and the grey comes back after it.
+    struct Scene {
+        dims: (u32, u32),
+        noise: Arc<AtomicBool>,
+        t: u64,
+    }
+
+    impl FrameSource for Scene {
+        fn take(&mut self, _deadline: Instant) -> Taken {
+            std::thread::sleep(Duration::from_millis(15));
+            self.t += 33_333;
+            let (w, h) = self.dims;
+            let mut px = vec![0x80u8; (w * h * 4) as usize];
+            if self.noise.swap(false, Relaxed) {
+                let mut x = 0x9E37_79B9_7F4A_7C15u64;
+                for p in px.chunks_exact_mut(4) {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    p[..3].copy_from_slice(&x.to_le_bytes()[..3]);
+                }
+            }
+            let mut f = crate::encode::stage_vp9_cells::frame(w, h, self.t);
+            f.data = FrameData::Cpu(px);
+            Taken::Frame(f, Some(Instant::now()), Vec::new())
+        }
+        fn set_output_cap(&mut self, _cap: Option<(u32, u32)>) {}
+        fn waiting(&self) -> bool {
+            false
+        }
+        fn hold(&self) {}
+        fn pace(&self, _paced: Option<u32>) {}
+        fn due(&self, _due: Option<Instant>) {}
+    }
+
+    /// #5031 (#5009's review, pass 2, N1) — on the stage, the session's
+    /// `keyframe_requests` counts what the old VP9-444 pump counted
+    /// (`layering::on_shed` at each of its shed arms, and the scene change's
+    /// `note_keyframe` under rc.234's opt-in), so a pair reads `idr_count`
+    /// against it alike on both arms.
+    ///
+    /// Driven through the stage on libvpx:
+    /// - frames dropped while the channel is not open yet;
+    /// - a referenced frame shed on a full send queue;
+    /// - a scene change (a frame of noise on a grey screen) with `scene_kf` on.
+    ///
+    /// Each event goes to [`KeyframeAsks`] as `Vp9Hooks` hands it on
+    /// (`on_dropped`, `on_encoded`, and `on_tick` at the end), and the count is
+    /// the old pump's arithmetic: one per unopened drop and per referenced
+    /// shed (every frame is referenced off FR-148's layering), one per scene
+    /// key frame. Red with `KeyframeAsks`' three bodies emptied, which is
+    /// master's count: 0.
+    #[test]
+    fn a_shed_and_a_scene_change_count_their_key_frames_as_the_old_pump_did() {
+        use crate::encode::stage::StageEvent;
+        use crate::encode::stage_vp9_cells::{Harness, plan};
+        const DIMS: (u32, u32) = (960, 540);
+        let id = ObjectId::new();
+        let tele = Arc::new(VpxTelemetry::default());
+        let noise = Arc::new(AtomicBool::new(false));
+        let session = VpxSession {
+            layering: crate::encode::layering::Layering::default(),
+            base_cpu_used: 6,
+            // A low worst quality, so the frame of noise codes far past the
+            // detector's 150 KB floor.
+            direct_max_q: 4,
+            scene_kf: true,
+        };
+        let mut h = Harness::start(
+            VpxOpener::new(session, Arc::clone(&tele)),
+            Scene {
+                dims: DIMS,
+                noise: Arc::clone(&noise),
+                t: 0,
+            },
+            plan(DIMS, 1),
+        );
+        h.sink.not_open.store(true, Relaxed);
+        let mut asks = KeyframeAsks::default();
+        let (mut unopened, mut shed, mut resyncs) = (0u64, 0u64, 0u64);
+        // Handed frames since the last step, and the step: 0 the channel
+        // opens, 1 a shed, 2 the key frame after it, 3 the scene change, 4 its
+        // key frame.
+        let (mut handed, mut step) = (0u32, 0u8);
+        let until = Instant::now() + Duration::from_secs(60);
+        while step < 5 && Instant::now() < until {
+            let Some(ev) = h.next(Duration::from_millis(500)) else {
+                continue;
+            };
+            match h.drive(ev, 2_000_000) {
+                Some(StageEvent::Dropped { why, .. }) => {
+                    asks.dropped(why, id);
+                    if why == DropWhy::NotOpen {
+                        unopened += 1;
+                        if unopened == 3 {
+                            h.sink.not_open.store(false, Relaxed);
+                        }
+                    }
+                }
+                Some(StageEvent::Encoded(e)) => {
+                    asks.encoded(e.resync_asks, &tele, id);
+                    shed += u64::from(e.shed);
+                    resyncs += u64::from(e.resync_asks);
+                    if e.handed > 0 {
+                        handed += 1;
+                    }
+                    match step {
+                        0 if unopened >= 3 && handed >= 3 => {
+                            h.sink.full.store(true, Relaxed);
+                            step = 1;
+                        }
+                        1 if e.shed > 0 => {
+                            h.sink.full.store(false, Relaxed);
+                            step = 2;
+                        }
+                        2 if e.key_handed => {
+                            handed = 0;
+                            step = 3;
+                        }
+                        // Two deltas after the key frame, so the detector has
+                        // an average to measure the noise by.
+                        3 if handed == 2 => noise.store(true, Relaxed),
+                        3 if tele.scene_keyframes.load(Relaxed) > 0 => step = 4,
+                        4 if e.key_handed => step = 5,
+                        _ => {}
+                    }
+                }
+                Some(StageEvent::Fault { what, .. }) => panic!("a fault: {what:?}"),
+                Some(StageEvent::Exited { why }) => panic!("the stage ended: {why:?}"),
+                _ => {}
+            }
+        }
+        h.finish();
+        // The shell's tick after the last event.
+        asks.scenes(&tele, id);
+        assert_eq!(step, 5, "the run stopped at step {step}");
+        assert!(unopened >= 3, "{unopened} frames dropped before the open");
+        assert!(shed > 0, "the full queue shed nothing");
+        assert_eq!(
+            resyncs, shed,
+            "each referenced shed asks one key frame, as `layering::on_shed` counted it"
+        );
+        assert_eq!(
+            tele.scene_keyframes.load(Relaxed),
+            1,
+            "one scene change, its key frame asked"
+        );
+        let counted = crate::session_telemetry::counters(id)
+            .keyframe_requests
+            .load(Relaxed);
+        eprintln!(
+            "keyframe_requests {counted}: {unopened} unopened drops, {shed} sheds, {} scene key frame",
+            tele.scene_keyframes.load(Relaxed)
+        );
+        assert_eq!(
+            u64::from(counted),
+            unopened + shed + 1,
+            "keyframe_requests: {unopened} unopened drops, {shed} sheds, 1 scene key frame"
+        );
+        crate::session_telemetry::forget(id);
+    }
+
+    /// #5031 — the hooks hand each event that carries an ask to
+    /// [`KeyframeAsks`]: an encoded frame's asks, a drop's, and the scene
+    /// changes' at each tick too, so one whose frame's event was lost still
+    /// counts. Red on master, whose hooks count neither.
+    #[test]
+    fn vp9s_hooks_count_the_stages_own_key_frame_asks() {
+        let here = include_str!("vp9_stage.rs").replace("\r\n", "\n");
+        // Built, so this cell's own text does not match it.
+        let head = ["impl ShellHooks for ", "Vp9Hooks {"].concat();
+        let hooks = &here[here.find(&head).expect("Vp9Hooks' impl")..];
+        let hooks = &hooks[..hooks.find("\n}\n").expect("the impl's end")];
+        // A method's body with its whitespace taken out: rustfmt may wrap a call.
+        let body = |f: &str| {
+            let at = hooks.find(f).unwrap_or_else(|| panic!("{f}"));
+            let rest = &hooks[at..];
+            let body = &rest[..rest.find("\n    }\n").expect("its end")];
+            body.split_whitespace().collect::<String>()
+        };
+        for (hook, call) in [
+            (
+                "fn on_encoded(",
+                "self.kf_asks.encoded(ev.resync_asks, &self.tele, st.session_id);",
+            ),
+            (
+                "fn on_dropped(",
+                "self.kf_asks.dropped(why, st.session_id);",
+            ),
+            (
+                "fn on_tick(",
+                "self.kf_asks.scenes(&self.tele, st.session_id);",
+            ),
+        ] {
+            let call: String = call.split_whitespace().collect();
+            assert!(body(hook).contains(&call), "{hook} … {call}");
+        }
     }
 
     /// FR-167 D28 — VP9's own code on the stage's pass (its frame source and
