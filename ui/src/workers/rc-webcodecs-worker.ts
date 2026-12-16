@@ -31,6 +31,7 @@
 
 import { epochNowMs } from './rc-hop-stats'
 import { createBenchSampler } from './rc-bench-sampler'
+import { createScrollSampler, type ScrollSampler } from './rc-scroll-sampler'
 import { createDecoderColorSpace, frameColorSpace, rcDecoderConfig } from './rc-decoder-config'
 import {
   clockCalPong,
@@ -43,7 +44,9 @@ import { PAINT_GAP_CLOSED, PAINT_GAP_MARK, PAINT_GAP_MARKED, createPaintGapMark 
 
 /** `bench` — FR-16 L4 bench mode, set only when the knob is on AND the
  *  agent advertised `bench`: sample the probe marker while a probe is armed. */
-type InitCanvasMessage = { type: 'init-canvas'; canvas: OffscreenCanvas; bench?: boolean }
+/** `scroll` — FR-167 R12 part 3 (N15) scroll mode: only `true` makes the
+ *  scroll sampler (`rc-scroll-sampler.ts`). */
+type InitCanvasMessage = { type: 'init-canvas'; canvas: OffscreenCanvas; bench?: boolean; scroll?: boolean }
 /** FR-16 L4 — the main thread just sent bench probe `seq`. */
 type BenchArmMessage = { type: 'bench-arm'; seq: number }
 /** FR-138 — the page started to hold its session (`rc-paint-gap.ts`). */
@@ -87,6 +90,8 @@ const workerScope = self as unknown as {
 
 /** FR-16 L4 — reads the bench probe off painted frames, only while armed. */
 const bench = createBenchSampler({ post: (m) => workerScope.postMessage(m), now: epochNowMs })
+/** FR-167 R12 part 3 (N15) — the scroll read; null unless scroll mode. */
+let scroll: ScrollSampler | null = null
 /** #3566 — this worker's clock less the page's, ms, as the page measured it when
  *  it started the worker (`clock-cal`, `rc-clock-cal.ts`). The page times a bench
  *  probe from its own clock, so a paint stamp goes back through it. 0 until it
@@ -145,6 +150,7 @@ workerScope.onmessage = (e) => {
     canvas = msg.canvas
     ctx = canvas.getContext('2d')
     if (typeof msg.bench === 'boolean') bench.setEnabled(msg.bench)
+    if (msg.scroll === true) scroll ??= createScrollSampler({ post: (m) => workerScope.postMessage(m) })
   } else if (msg.type === 'bench-arm') {
     bench.arm(msg.seq)
   } else if (msg.type === 'clock-cal') {
@@ -167,6 +173,7 @@ workerScope.onmessage = (e) => {
     awaitingKeyAfterRebuild = false
     pageSkewMs = 0
     paintGap.reset()
+    scroll = null
   }
 }
 
@@ -191,12 +198,14 @@ workerScope.onrtctransform = async (event) => {
         const colorSpace = firstDims ? frameColorSpace(frame) : null
         // FR-16 L4 — a clone for the probe read; null unless a probe is armed.
         const benchClone = bench.take(frame)
+        const scrollClone = scroll?.take(frame, performance.now()) ?? null
         const drew = paintFrame(frame)
         // FR-138 — the first frame painted after a held session's cut.
         const gapClosed = drew ? paintGap.painted(performance.now()) : null
         if (gapClosed) workerScope.postMessage({ type: PAINT_GAP_CLOSED, gapMs: gapClosed.gapMs })
         // #3566 — on the page's clock, which times the probe.
         if (benchClone) bench.settle(benchClone, toPageEpochMs(epochNowMs(), pageSkewMs))
+        if (scrollClone) scroll?.settle(scrollClone)
         if (firstDims) {
           workerScope.postMessage({
             type: 'first-frame',

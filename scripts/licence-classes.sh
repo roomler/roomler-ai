@@ -38,6 +38,9 @@ SERVER_PATHS=(
   crates/derp-relay
   crates/tests
   ui
+  # FR-167 N15 — the scroll bench page, whose model the web app mirrors
+  # (ui/src/workers/rc-scroll-page.ts): the web app's licence.
+  scripts/rc-bench
 )
 
 # CLIENT: everything installed on a machine, PLUS the four crates shared with

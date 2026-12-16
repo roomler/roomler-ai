@@ -1,0 +1,218 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Copyright (C) 2026 G ROX EOOD -->
+<!--
+  FR-167 R12 part 3 (N15): text in motion, read at 1:1. Open it on the host,
+  full screen, at the display's own pixels; README.md beside it says how.
+  Every pixel of every frame follows from the frame number in the
+  bottom-left marker and the speed in the bottom-right one, so a viewer can
+  rebuild the frame and score what it decoded (ui/src/workers/rc-scroll-page.ts,
+  which mirrors the model below; rc-scroll-page.spec.ts pins the two).
+  No network, no fonts, no dependencies.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Roomler scroll bench (N15)</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: rgb(235, 235, 235); }
+  canvas { position: fixed; left: 0; top: 0; image-rendering: pixelated; }
+  #go { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); font: 18px sans-serif; padding: 12px 20px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<button id="go" type="button">Start full screen (speed from ?speed=, 1-64 px a frame, default 4)</button>
+<script id="scroll-model">
+// The page's model: pure functions only, nothing that touches the page.
+// Mirrors ui/src/workers/rc-scroll-page.ts line for line, but for
+// fillRefusal at the end, which is the page's alone.
+var SCROLL_PAGE = { cellW: 6, lineH: 10, glyphW: 5, glyphH: 7, glyphTop: 2, margin: 24, lines: 1024, glyphs: 32, ink: 16, paper: 235 };
+var SCROLL_PERIOD = SCROLL_PAGE.lines * SCROLL_PAGE.lineH;
+var SCROLL_MAX_SPEED = 64;
+function mix(n) {
+  var h = n >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+function glyphBit(g, gx, gy) {
+  return mix(0x9e3779b9 ^ (g * 64 + gy * 8 + gx)) % 10 < 3;
+}
+function lineLen(line) {
+  return 12 + (mix(line * 2654435761 + 7) % 200);
+}
+function charAt(line, col) {
+  var h = mix((line << 12) ^ col ^ 0x5bd1e995);
+  return h % 6 === 0 ? -1 : (h >>> 3) % SCROLL_PAGE.glyphs;
+}
+function docLuma(x, y) {
+  var p = SCROLL_PAGE;
+  var yy = ((y % SCROLL_PERIOD) + SCROLL_PERIOD) % SCROLL_PERIOD;
+  var line = Math.floor(yy / p.lineH);
+  var ry = yy % p.lineH;
+  if (x < p.margin) return p.paper;
+  var col = Math.floor((x - p.margin) / p.cellW);
+  var rx = (x - p.margin) % p.cellW;
+  if (col >= lineLen(line) || rx >= p.glyphW || ry < p.glyphTop || ry >= p.glyphTop + p.glyphH) return p.paper;
+  var ch = charAt(line, col);
+  if (ch < 0) return p.paper;
+  return glyphBit(ch, rx, ry - p.glyphTop) ? p.ink : p.paper;
+}
+function scrollOffset(frame, speed) {
+  return ((frame & 0x0fff) * speed) % SCROLL_PERIOD;
+}
+function paintMarkerLuma(luma, w, h, stride, corner, seq) {
+  var BLOCK = 16, COLS = 8, GW = BLOCK * COLS, GH = BLOCK * 2, M = 8;
+  var needW = corner === 'bottom-left' ? GW + 2 * M : 2 * (GW + 2 * M);
+  if (w < needW || h < GH + 2 * M) return false;
+  var ox = corner === 'bottom-left' ? M : w - M - GW;
+  var oy = h - M - GH;
+  var s = seq & 0x0fff;
+  var crc = 0;
+  for (var i = 11; i >= 0; i--) {
+    var top = (crc >> 3) & 1;
+    crc = (crc << 1) & 0x0f;
+    if ((top ^ ((s >> i) & 1)) === 1) crc ^= 0x03;
+  }
+  var word = (s << 4) | crc;
+  for (var y = oy - M; y < oy + GH + M; y++) {
+    for (var x = ox - M; x < ox + GW + M; x++) {
+      var inside = x >= ox && x < ox + GW && y >= oy && y < oy + GH;
+      var bit = Math.floor((y - oy) / BLOCK) * COLS + Math.floor((x - ox) / BLOCK);
+      luma[y * stride + x] = inside ? ((word >> (15 - bit)) & 1 ? 0xff : 0x00) : 0x80;
+    }
+  }
+  return true;
+}
+// #5017's review, m1. The viewer reads the text at a fixed place from the
+// frame's top-left and the markers at its bottom corners, so the page must be
+// the whole screen. A page that starts lower (a full-screen window below a
+// camera notch, a tab strip, a page left windowed) still reads both markers,
+// and would file a wrong, low score as if it were codec loss. So the page
+// refuses to start, and says why. This one is the page's alone (the viewer
+// has no screen to check); rcScrollPage.spec.ts pins it here.
+function fillRefusal(innerW, innerH, screenW, screenH) {
+  if (innerW === screenW && innerH === screenH) return null;
+  return 'Not started: the page is ' + innerW + ' x ' + innerH + ' but the screen is ' +
+    screenW + ' x ' + screenH + ' (CSS pixels), so the viewer would score the wrong pixels. ' +
+    (innerW === screenW && innerH < screenH
+      ? 'The top of the screen is not the page: a camera notch band, a tab strip or a menu bar. '
+      : 'The page is not full screen. ') +
+    'Make it fill the whole display at 100 % zoom (on a Mac with a camera notch, use a display ' +
+    'without one), then press again.';
+}
+</script>
+<script>
+// The page: the document drawn once at device pixels, then each frame a
+// whole-pixel window onto it and the two markers. Nothing here is read by
+// the viewer except what it paints.
+(function () {
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d', { alpha: false });
+  var speed = Math.max(1, Math.min(SCROLL_MAX_SPEED, parseInt(new URLSearchParams(location.search).get('speed') || '4', 10) || 4));
+  // Wide enough for the longest line; the rest of the screen is paper.
+  var DOC_W = SCROLL_PAGE.margin + 212 * SCROLL_PAGE.cellW;
+  var doc = null;
+  var W = 0, H = 0, frame = 0, running = false;
+
+  function lumaToImage(luma, w, h) {
+    var img = new ImageData(w, h);
+    for (var i = 0; i < w * h; i++) {
+      var v = luma[i];
+      img.data[i * 4] = v; img.data[i * 4 + 1] = v; img.data[i * 4 + 2] = v; img.data[i * 4 + 3] = 255;
+    }
+    return img;
+  }
+
+  function buildDoc() {
+    var luma = new Uint8Array(DOC_W * SCROLL_PERIOD);
+    for (var y = 0; y < SCROLL_PERIOD; y++) for (var x = 0; x < DOC_W; x++) luma[y * DOC_W + x] = docLuma(x, y);
+    var c = document.createElement('canvas');
+    c.width = DOC_W;
+    c.height = SCROLL_PERIOD;
+    c.getContext('2d').putImageData(lumaToImage(luma, DOC_W, SCROLL_PERIOD), 0, 0);
+    return c;
+  }
+
+  function size() {
+    var dpr = window.devicePixelRatio || 1;
+    W = Math.round(window.innerWidth * dpr);
+    H = Math.round(window.innerHeight * dpr);
+    canvas.width = W;
+    canvas.height = H;
+    canvas.style.width = W / dpr + 'px';
+    canvas.style.height = H / dpr + 'px';
+    ctx.imageSmoothingEnabled = false;
+  }
+
+  // The two markers, painted by the model's own function into a strip as
+  // wide as the screen and as tall as a marker with its margin.
+  function markers(f) {
+    var mh = 48;
+    var strip = new Uint8Array(W * mh).fill(SCROLL_PAGE.paper);
+    paintMarkerLuma(strip, W, mh, W, 'bottom-left', f);
+    paintMarkerLuma(strip, W, mh, W, 'bottom-right', speed);
+    var left = lumaToImage(strip.subarray(0, W * mh), W, mh);
+    ctx.putImageData(left, 0, H - mh);
+  }
+
+  function draw() {
+    if (!running) return;
+    var f = frame & 0x0fff;
+    var off = scrollOffset(f, speed);
+    ctx.fillStyle = 'rgb(235,235,235)';
+    ctx.fillRect(0, 0, W, H);
+    var first = Math.min(H, SCROLL_PERIOD - off);
+    ctx.drawImage(doc, 0, off, DOC_W, first, 0, 0, DOC_W, first);
+    if (first < H) ctx.drawImage(doc, 0, 0, DOC_W, H - first, 0, first, DOC_W, H - first);
+    markers(f);
+    frame++;
+    requestAnimationFrame(draw);
+  }
+
+  // m1: the page runs only while it is the whole screen; otherwise it stops
+  // and the button says why.
+  function refusal() {
+    return fillRefusal(window.innerWidth, window.innerHeight, screen.width, screen.height);
+  }
+  function refuse(why) {
+    running = false;
+    var go = document.getElementById('go');
+    go.textContent = why;
+    go.style.display = '';
+  }
+
+  document.getElementById('go').addEventListener('click', function () {
+    var go = document.getElementById('go');
+    go.textContent = 'Drawing the page...';
+    // A full-screen change may still be settling: one more look a second on.
+    var start = function (looks) {
+      var why = refusal();
+      if (why) {
+        if (looks > 0) setTimeout(function () { start(looks - 1); }, 1000); else refuse(why);
+        return;
+      }
+      go.style.display = 'none';
+      size();
+      if (!doc) doc = buildDoc();
+      running = true;
+      requestAnimationFrame(draw);
+    };
+    var fs = document.documentElement.requestFullscreen ? document.documentElement.requestFullscreen() : null;
+    if (fs && fs.then) fs.then(function () { setTimeout(function () { start(1); }, 300); }, function () { start(0); });
+    else start(0);
+  });
+  window.addEventListener('resize', function () {
+    if (!running) return;
+    var why = refusal();
+    if (why) refuse(why); else size();
+  });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') running = false; });
+})();
+</script>
+</body>
+</html>
