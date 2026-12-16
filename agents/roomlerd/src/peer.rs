@@ -133,7 +133,10 @@ fn target_fps_with_tier(pref: encode::EncoderPreference, sw_tier: bool) -> u32 {
 /// per-frame without locking. Translated to a bitrate clamp on the
 /// active encoder; future revisions may also clamp fps and downscale
 /// when capture-side knobs (1F.1) are wired through.
-mod quality {
+///
+/// FR-135 R8 part 2 (#5004): the crate's, because the VP9 loop's rate law
+/// (`encode::controller::RateLaw::Vp9`) reads [`quality::target_bitrate`].
+pub(crate) mod quality {
     pub(super) const AUTO: u8 = 0;
     pub(super) const LOW: u8 = 1;
     pub(super) const HIGH: u8 = 2;
@@ -169,7 +172,7 @@ mod quality {
     /// High then lands on 50 Mbps after the post-multiply clamp —
     /// generous enough that scene-change frames can splurge without
     /// hitting the rate-control ceiling.
-    pub(super) fn target_bitrate(quality: u8, base_bps: u32) -> u32 {
+    pub(crate) fn target_bitrate(quality: u8, base_bps: u32) -> u32 {
         const MAX_HIGH_BPS: u32 = 50_000_000;
         match quality {
             LOW => (base_bps / 2).max(500_000),
@@ -4141,7 +4144,7 @@ async fn media_pump_vp9_444_dc(
     // `next_frame`'s contract: it opens paced, an empty rests in the guard
     // where this pump slept, and a reopen lets go of the old capture first.
     // Off, the default until the canary has been read, everything below runs
-    // as it did. No stage: `false` (R12, its own gate).
+    // as it did. `false`: its own gate, staged too (R12).
     let mut pace_capture = capture::pace::dc_capture_wait(&media_paths, false);
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
     let mut capturer = capture::open_async(
@@ -4245,6 +4248,56 @@ async fn media_pump_vp9_444_dc(
     // this session's own notice above: the pipeline exists only from here.
     if let Some(reason) = capturer.unavailable() {
         pipeline.tell_unavailable(reason);
+    }
+    // FR-135 R8 part 2 (#5004) — on `encode_stage` the session runs on the
+    // encode stage (`vp9_stage::run`) and this pump returns when it ends. Off,
+    // the default, or refused (`vp9_stage::capture_stage`), all below as before.
+    if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {
+        let (back, stage) = vp9_stage::capture_stage(
+            capturer,
+            pace_capture,
+            target_fps,
+            session_id,
+            &control_dc,
+            &pipeline,
+            &media_paths,
+        );
+        capturer = back;
+        if let Some(capture) = stage {
+            vp9_stage::run(vp9_stage::Session {
+                session_id,
+                video_bytes_dc,
+                keyframe_requested,
+                target_resolution,
+                lock_state_rx,
+                quality_state,
+                chroma_444: vp9_chroma_is_444(chroma_pref.as_deref()),
+                control_dc,
+                pc,
+                capture_native_dims,
+                encoded_dims,
+                viewer_report,
+                priority,
+                chunk_framing,
+                stats_now,
+                media_paths,
+                media_window,
+                delivery,
+                lanes,
+                pipeline,
+                capturer,
+                capture,
+                constrained: constrained_transport,
+                target_fps,
+                sw_tier,
+                relay_idr_thrift: crate::encode::relay_idr_thrift_enabled(),
+                pump_started,
+                pace_capture,
+                rc_sessions,
+            })
+            .await;
+            return;
+        }
     }
     let mut last_viewers: usize = 0;
 
@@ -4355,7 +4408,7 @@ async fn media_pump_vp9_444_dc(
     // intra blocks within the same budget anyway. The DETECTOR stays live —
     // the rc.45 cpu-used motion boost rides it. `ROOMLERD_SCENE_KF=1`
     // restores the rc.39/43 forcing.
-    let scene_kf_enabled = node_env("SCENE_KF").as_deref() == Some("1");
+    let scene_kf_enabled = crate::encode::libvpx::scene_kf_from_env();
 
     // rc.45 — dynamic cpu-used boost during motion. the field-test host field
     // test 2026-05-18 (rc.43) confirmed scene-change keyframe cascade
@@ -16180,6 +16233,10 @@ mod codec_cap_tests {
 // transport recheck reads helpers built only with them.
 #[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
 mod encode_stage;
+// FR-135 R8 part 2 (#5004) — the VP9-444 session on the encode stage: libvpx's
+// hooks for the shell, R4b's capture stage and R7's sink for this pump.
+#[cfg(feature = "vp9-444")]
+mod vp9_stage;
 // FR-135 R8 — the FFmpeg data-channel session's hooks into that shell.
 #[cfg(feature = "ffmpeg-encoder")]
 mod encode_stage_ffmpeg;

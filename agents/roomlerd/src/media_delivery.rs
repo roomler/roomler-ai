@@ -1770,6 +1770,14 @@ impl DeliverySampler {
         }
     }
 
+    /// FR-135 R8 part 2 (#5004) — whether the budget acts on the last gated
+    /// pass: the VP9-444 loop on the encode stage sets the sink's watermark to
+    /// none while it does, which is [`Self::sheds`]' rule as a sink-side fact.
+    #[cfg_attr(not(feature = "vp9-444"), allow(dead_code))]
+    pub fn budget_acts(&self) -> bool {
+        self.pass.acts()
+    }
+
     /// FR-148 D46 B1 — the VP9-444 pump shed a frame over the watermark.
     pub fn note_watermark(&mut self) {
         if let Some(b) = self.budget.as_mut() {

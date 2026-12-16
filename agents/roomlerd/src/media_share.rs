@@ -1238,8 +1238,13 @@ pub fn try_join(
     });
     // The joiner needs an IDR before anything it receives decodes.
     guard.kf_needed = true;
+    let owner = guard.owner;
     drop(guard);
     tracing::info!(%session_id, ?key, "media_share: joined shared encoder pipeline as follower");
+    // #5009 review m3 — the joiner's plan names what its leader runs.
+    if let Some(owner) = owner {
+        crate::media_plan::follow_leader(session_id, owner);
+    }
     match notice {
         Some((JoinNotice::Unavailable(reason), cdc)) => {
             crate::peer::spawn_capture_unavailable_notice(session_id, cdc, reason);
@@ -1301,6 +1306,30 @@ pub(crate) fn retire_all() -> usize {
         );
     }
     retired.len()
+}
+
+/// #5009 review m3 — the sessions that follow `owner`'s pipelines, so that a
+/// refusal of the owner's `encode_stage` reaches their plans
+/// (`media_plan::path_refused`). No lock is held across another: the
+/// pipelines are taken out of the registry's lock first, as in
+/// [`replay_video_info`].
+pub(crate) fn followers_of(owner: bson::oid::ObjectId) -> Vec<bson::oid::ObjectId> {
+    let pipelines: Vec<Arc<Mutex<PipelineInner>>> = registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    let mut followers = Vec::new();
+    for inner in pipelines {
+        let guard = inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.owner == Some(owner) {
+            followers.extend(guard.followers.iter().map(|f| f.sink.session_id));
+        }
+    }
+    followers
 }
 
 /// P6/P5 field fix (2026-08-05) — a follower's control DC just opened.
@@ -1523,6 +1552,90 @@ mod tests {
             encoded_dims: Arc::new(AtomicU64::new(0)),
             chunk_framing: false,
         }
+    }
+
+    /// #5009 review m3 — a follower's plan names what its leader runs: a
+    /// follower whose keys put `encode_stage` in its `new` takes its leader's
+    /// refusal, whether the leader was refused before the join or after it
+    /// (FFmpeg's switch comes well after its pipeline's registration), and a
+    /// leader whose plan never named the stage reads `leader_off`. A follower
+    /// of a leader that names it keeps it. Before it, a follower of a refused
+    /// leader named a stage it never got.
+    #[tokio::test]
+    async fn a_followers_plan_names_what_its_leader_runs() {
+        use crate::media_paths::{MediaPath, parse, resolve};
+        let _s = serial();
+        let on = resolve(
+            &parse(None),
+            &parse(Some("capture_wait,capture_stage,dc_sink,encode_stage")),
+        );
+        let off = resolve(&parse(None), &parse(None));
+        assert!(on.is_new(MediaPath::EncodeStage) && !off.is_new(MediaPath::EncodeStage));
+        let end = tokio_util::sync::CancellationToken::new();
+        let plan = |paths: &crate::media_paths::MediaPaths| {
+            let id = ObjectId::new();
+            crate::media_plan::start(
+                id,
+                Some("data-channel-h264"),
+                "h264",
+                Arc::new(tokio::sync::Mutex::new(None)),
+                end.clone(),
+                paths,
+            );
+            assert!(crate::media_plan::m6_probe::read(id).is_some(), "a plan");
+            id
+        };
+        let names = |id| {
+            let p = crate::media_plan::m6_probe::take(id).expect("a plan");
+            (p.new.contains(&"encode_stage"), p.refused)
+        };
+        let refused = |why: &str| (false, vec![format!("encode_stage:{why}")]);
+
+        // The leader refused, then the follower joins.
+        let (leader, follower) = (plan(&on), plan(&on));
+        let key = PipelineKey::FfmpegDc("TEST-M3-BEFORE");
+        let owner = Pipeline::register(key, leader);
+        crate::media_plan::path_refused(leader, MediaPath::EncodeStage, "no_capture_stage");
+        let guard = try_join(key, sink(follower), 60).expect("the follower joins");
+        assert_eq!(names(follower), refused("no_capture_stage"));
+        drop((guard, owner));
+        names(leader);
+
+        // The follower joins, then the leader is refused.
+        let (leader, follower) = (plan(&on), plan(&on));
+        let key = PipelineKey::FfmpegDc("TEST-M3-AFTER");
+        let owner = Pipeline::register(key, leader);
+        let guard = try_join(key, sink(follower), 60).expect("the follower joins");
+        assert!(names_now(follower).0, "the leader has not decided yet");
+        crate::media_plan::path_refused(leader, MediaPath::EncodeStage, "requires:bg_rebuild");
+        assert_eq!(names(follower), refused("requires:bg_rebuild"));
+        drop((guard, owner));
+        names(leader);
+
+        // A leader whose plan never named the stage.
+        let (leader, follower) = (plan(&off), plan(&on));
+        let key = PipelineKey::FfmpegDc("TEST-M3-OFF");
+        let owner = Pipeline::register(key, leader);
+        let guard = try_join(key, sink(follower), 60).expect("the follower joins");
+        assert_eq!(names(follower), refused("leader_off"));
+        drop((guard, owner));
+        names(leader);
+
+        // A leader on the stage: the follower names it with it.
+        let (leader, follower) = (plan(&on), plan(&on));
+        let key = PipelineKey::FfmpegDc("TEST-M3-ON");
+        let owner = Pipeline::register(key, leader);
+        let guard = try_join(key, sink(follower), 60).expect("the follower joins");
+        assert_eq!(names(follower), (true, Vec::<String>::new()));
+        drop((guard, owner));
+        names(leader);
+        end.cancel();
+    }
+
+    /// A plan's `encode_stage` in `new`, and its `refused`, left registered.
+    fn names_now(id: ObjectId) -> (bool, Vec<String>) {
+        let p = crate::media_plan::m6_probe::read(id).expect("a plan");
+        (p.new.contains(&"encode_stage"), p.refused)
     }
 
     /// Unique keys per test — the registry is process-global and cargo runs

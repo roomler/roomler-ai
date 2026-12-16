@@ -1105,8 +1105,10 @@ impl Drop for StagedCapture {
 /// FR-135 R4b — move an opened `capturer` onto a stage of its own: a thread
 /// named `rc-cap-<label>` that asks it at `fps` and reopens it through
 /// `opener`. Hands back the pump's end and its handle. Without a runtime, or
-/// when the thread cannot be spawned, the capture comes back as it was and the
-/// session stays on the pump's clock.
+/// when the thread cannot be spawned, no stage runs and the session stays on
+/// the pump's clock ([`no_stage`]): a capture that keeps its own gate comes
+/// back as it was, and one opened for the stage's pace is let go for
+/// [`Unstaged`], so the pump reopens it with its backend's own gate.
 pub fn start(
     capturer: Box<dyn ScreenCapture>,
     fps: u32,

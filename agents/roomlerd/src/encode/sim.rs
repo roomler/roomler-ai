@@ -681,6 +681,10 @@ pub struct SimOptions {
     pub budget_gate: bool,
     /// A rebuild-bound encoder — every target change emits a keyframe.
     pub rebuild_idr: bool,
+    /// The send channel's depth; `None` is [`CONSTRAINED_DEPTH`], the FFmpeg
+    /// pump's on a constrained path. #5009 review m4 records the B0 cells at
+    /// the VP9-444 loop's (2 on a relay, 8 direct).
+    pub depth: Option<u32>,
 }
 
 /// What a congested window does to the opener's ramp.
@@ -1356,7 +1360,8 @@ pub fn run(scenario: &Scenario, law: &mut dyn RateLaw) -> Trace {
 /// [`run`] with the FR-70 P1 harness options (see [`SimOptions`]).
 pub fn run_opts(scenario: &Scenario, law: &mut dyn RateLaw, opts: SimOptions) -> Trace {
     let start = Instant::now();
-    let mut pipe = Pipe::new(scenario.pipe.clone(), CONSTRAINED_DEPTH, scenario.seed);
+    let depth = opts.depth.unwrap_or(CONSTRAINED_DEPTH);
+    let mut pipe = Pipe::new(scenario.pipe.clone(), depth, scenario.seed);
     let mut enc = EncoderSim::new(scenario.fps, scenario.idr_factor);
     enc.rebuild_idr = opts.rebuild_idr;
     let mut viewer = ViewerSim::default();
@@ -2227,6 +2232,7 @@ mod tests {
             SimOptions {
                 budget_gate: true,
                 rebuild_idr: true,
+                depth: None,
             },
         )
     }
@@ -2880,6 +2886,7 @@ mod tests {
             SimOptions {
                 budget_gate: true,
                 rebuild_idr: true,
+                depth: None,
             },
         )
     }
@@ -3190,6 +3197,7 @@ mod tests {
                 SimOptions {
                     budget_gate: true,
                     rebuild_idr: true,
+                    depth: None,
                 },
             );
             assert!(
@@ -3356,6 +3364,7 @@ mod tests {
                     SimOptions {
                         budget_gate: true,
                         rebuild_idr: true,
+                        depth: None,
                     },
                 );
                 B0Rec {
@@ -3478,6 +3487,7 @@ mod tests {
                 target_fps: fps,
                 want_fps: fps,
                 native: FHD,
+                law: crate::encode::controller::RateLaw::Ffmpeg,
             };
             let session = || {
                 let gov =
@@ -3852,6 +3862,7 @@ mod tests {
                     target_fps: fps,
                     want_fps: fps,
                     native: FHD,
+                    law: crate::encode::controller::RateLaw::Ffmpeg,
                 };
                 let session = || {
                     let gov = RateGovernor::new(
@@ -4088,6 +4099,333 @@ mod tests {
         assert!(
             no_rung_move > 0,
             "the replay must cross the live rung's road ({no_rung_move})"
+        );
+    }
+
+    /// #5009 review m4 — the B0 cells recorded at the VP9-444 loop's send
+    /// depth (`vp9_stage`'s `RELAY_SEND_DEPTH` 2, `DIRECT_SEND_DEPTH` 8): no
+    /// byte gate (the old loop gated on the channel's places and its
+    /// followers, never on bytes) and an encoder that moves its rate in place
+    /// (libvpx's `set_bitrate`, no key frame).
+    fn vp9_recordings(depth: u32) -> Vec<B0Rec> {
+        b0_cells()
+            .into_iter()
+            .map(|(label, sc, law)| {
+                let mut law = law.with_measure(MeasureRule::OnPushBack).with_fps(sc.fps);
+                // The recording law's own controller reads the pipe's places.
+                law.depth = depth;
+                let knobs = crate::encode::plan::PlanKnobs {
+                    relay_max_bps: crate::encode::relay_max_bps(),
+                    constrained_queue_ms: 450,
+                    constrained_queue_measured: true,
+                    direct_queue_ms: 150,
+                    direct_hrd_pct: 100,
+                    refined_cap: None,
+                    priority_caps: super::super::PriorityCaps::default(),
+                    high_refresh: false,
+                };
+                let ceiling_hi = law.nominal_ceiling_bps;
+                let mut rec = Recording {
+                    inner: law,
+                    recs: Vec::new(),
+                };
+                run_opts(
+                    &sc,
+                    &mut rec,
+                    SimOptions {
+                        budget_gate: false,
+                        rebuild_idr: false,
+                        depth: Some(depth),
+                    },
+                );
+                B0Rec {
+                    label,
+                    fps: sc.fps,
+                    ceiling_hi,
+                    knobs,
+                    recs: rec.recs,
+                }
+            })
+            .collect()
+    }
+
+    /// The old VP9-444 loop's ceiling block before its tick, transcribed from
+    /// `media_pump_vp9_444_dc`'s text ("VP9-444 set_bitrate (AIMD)"), not
+    /// through the controller's `ceiling_at`: one viewer, the Auto quality,
+    /// 4:4:4 with FR-112 P2's tier, at the native dims. The ceiling and the
+    /// floor.
+    fn vp9_pump_ceiling(
+        governor: &crate::encode::governor::RateGovernor,
+        (w, h): (u32, u32),
+        target_fps: u32,
+        constrained: bool,
+    ) -> (u32, u32) {
+        let runs_at = governor.paced_software_fps().unwrap_or(target_fps);
+        let base = crate::encode::bitrate_base_for_fps(w, h, runs_at);
+        // chroma_wire == "yuv444"
+        let base = base.saturating_mul(3) / 2;
+        let bitrate_cap = if constrained {
+            crate::encode::relay_max_bps()
+        } else {
+            u32::MAX
+        };
+        // quality::AUTO
+        let ceiling = crate::peer::quality::target_bitrate(0, base).min(bitrate_cap);
+        let aimd_floor = crate::encode::area_min_bitrate_bps(w, h, constrained);
+        let ceiling = crate::encode::shared_split_ceiling_bps(
+            ceiling,
+            1,
+            aimd_floor,
+            constrained,
+            crate::encode::shared_rate_split_enabled(),
+        );
+        (ceiling, aimd_floor)
+    }
+
+    /// #5009 review m4 — the B0 cells' samples, replayed through the VP9
+    /// stage's controller (`RateLaw::Vp9`, as `vp9_stage::run` builds it: no
+    /// learner, no send-stall decrease, the opener grace spent) and the plan
+    /// cell, keep the old VP9-444 loop's law, at its depths on both transports.
+    ///
+    /// The reference is a bare `RateGovernor`, as the old loop held, driven in
+    /// its order and transcribed from its text: the gate arm's decrease with
+    /// no grace (`delivery.on_skip(false, …)`), and the tick right before the
+    /// encode with the ceiling block above it ([`vp9_pump_ceiling`]). The
+    /// target is identical after every sample; the stage opens where the old
+    /// loop's first tick put the encoder; and each later frame runs at the
+    /// reference's rate after the sample before: the one-frame lag part 1's
+    /// replay names, and nothing else. Open-loop, as part 1's. Not replayed:
+    /// the viewer window and FR-148's sampler (the shell's, as the pump's),
+    /// the software pace (a 1 ms encode never engages it; its step is the
+    /// hooks', `Vp9Hooks::on_encoded`, cell-tested there) and the send
+    /// overflow (no frame is shed open-loop).
+    #[test]
+    fn the_b0_cells_keep_the_vp9_loops_law_through_the_stage() {
+        use crate::encode::controller::{
+            OpenerGrace, RateLaw, SessionController, SessionFacts, TodayPath,
+        };
+        use crate::encode::governor::{GateSkip as Skip, GovernorFlags, RateGovernor};
+        use crate::encode::plan::PlanCell;
+        use crate::encode::policy::DimsInputs;
+        use crate::encode::stage::{
+            BackendFacts, Built, Encoded, GateSkip, OpenAsked, RateMoveCost,
+        };
+        use crate::peer::TargetResolution;
+
+        const FHD: (u32, u32) = (1920, 1080);
+        let facts = |bps: u32| BackendFacts {
+            name: "libvpx-vp9",
+            hw: false,
+            chroma444: true,
+            rate_move: RateMoveCost::InPlace { idr: false },
+            maxrate_bps: bps,
+            fresh: false,
+            dims: FHD,
+            fps: 30,
+        };
+        let dims = DimsInputs {
+            native_w: FHD.0,
+            native_h: FHD.1,
+            merged_target: TargetResolution::Native,
+            merged_priority_cap: None,
+            slow_link_cap: None,
+            refined: false,
+            refined_cap: None,
+            soft_cap: None,
+        };
+
+        let (mut total_skips, mut total_moves) = (0u32, 0u32);
+        for (constrained, depth) in [(true, 2u32), (false, 8)] {
+            let send_depth = usize::try_from(depth).unwrap();
+            for B0Rec {
+                label,
+                fps,
+                knobs,
+                recs,
+                ..
+            } in vp9_recordings(depth)
+            {
+                let label = format!("{label} at depth {depth}");
+                assert!(
+                    !recs.iter().any(|r| matches!(r, Rec::Budget)),
+                    "{label}: no byte gate"
+                );
+                let Some(Rec::Frame { at: t0, .. }) = recs.first().copied() else {
+                    panic!("{label}: no frame recorded");
+                };
+                let s = SessionFacts {
+                    codec_label: "vp9",
+                    cell_444: true,
+                    user_pick: false,
+                    dial_pct: 100,
+                    viewers: 1,
+                    shared_split: crate::encode::shared_rate_split_enabled(),
+                    target_fps: fps,
+                    want_fps: fps,
+                    native: FHD,
+                    law: RateLaw::Vp9 {
+                        quality: 0,
+                        sw_tier: true,
+                        chroma444: true,
+                    },
+                };
+                let governor =
+                    || RateGovernor::new(fps, send_depth, GovernorFlags::default(), 0, None, t0);
+                let mut c = SessionController::new(governor(), knobs, constrained, true, None);
+                c.grace = OpenerGrace::spent();
+                // The old loop's governor.
+                let mut r = governor();
+                let ask = OpenAsked {
+                    at: t0,
+                    ask: 1,
+                    dims: FHD,
+                    native: FHD,
+                    capacity: send_depth,
+                    rebuild: false,
+                    real: true,
+                    stalled: false,
+                    stalls_total: 0,
+                };
+                let open = c.on_open_asked(&ask, &s);
+                c.on_built(&Built {
+                    at: t0,
+                    facts: facts(open.bps),
+                    bps: open.bps,
+                    open_us: 0,
+                    trail: crate::media_plan::OpenTrail::default(),
+                    capture_backend: "sim",
+                    capture_gpu: false,
+                    cq_bias: 0,
+                    target: TargetResolution::Native,
+                    encoder_seq: 1,
+                    open_ask: 1,
+                });
+                let cell = PlanCell::new(c.produce(&s, dims, false, t0));
+
+                let mut stage_bps = cell.load().bitrate_bps;
+                assert_eq!(
+                    stage_bps, open.bps,
+                    "{label}: the plan opens at the open's rate"
+                );
+                let mut ref_run = open.bps;
+                let mut frames = 0u32;
+                for (i, rec) in recs.iter().enumerate() {
+                    let Rec::Frame { occupied, full, at } = *rec else {
+                        continue;
+                    };
+                    let capacity = send_depth - usize::try_from(occupied).unwrap();
+                    if full {
+                        total_skips += 1;
+                        c.on_gate_skip(
+                            &GateSkip {
+                                at,
+                                full,
+                                bytes: false,
+                                follower: false,
+                                hold: false,
+                                capacity,
+                                inflight: 0,
+                                measured_wait_ms: 0.0,
+                                plan_epoch: 0,
+                                stalled: false,
+                                stalls_total: 0,
+                            },
+                            &mut TodayPath,
+                        );
+                        // The old loop's gate arm: the decrease, no grace.
+                        if let Some(a) = r.on_gate_skip(Skip::Backpressure(at)) {
+                            ref_run = a.bps;
+                        }
+                    } else {
+                        assert_eq!(
+                            stage_bps, ref_run,
+                            "{label}: frame {frames} runs at the old loop's rate of the sample before"
+                        );
+                        let key = frames == 0;
+                        c.on_encoded(
+                            &Encoded {
+                                at_gate: at,
+                                capacity_at_gate: capacity,
+                                inflight_at_gate: 0,
+                                plan_epoch: 0,
+                                real: true,
+                                key,
+                                forced: false,
+                                bytes: 10_000,
+                                handed: 10_000,
+                                handed_at: at,
+                                key_handed: key,
+                                shed: 0,
+                                withheld: 0,
+                                resync_asks: 0,
+                                backstop_ask: false,
+                                encode_us: 1_000,
+                                dims: FHD,
+                                native: FHD,
+                                captured_at: None,
+                                capture_us: 0,
+                                motion: Vec::new(),
+                                damage_pm: None,
+                                qp: (0, 0, 0),
+                                facts: facts(stage_bps),
+                                sink_park: Duration::ZERO,
+                                stalled: false,
+                                stalls_total: 0,
+                                encoder_seq: 1,
+                            },
+                            &s,
+                            0,
+                            &mut TodayPath,
+                        );
+                        // The old loop's tick, right before its encode.
+                        let (ceiling, floor) = vp9_pump_ceiling(&r, FHD, fps, constrained);
+                        assert_eq!(
+                            ceiling, c.last_ceiling_bps,
+                            "{label}: the old loop's ceiling"
+                        );
+                        if let Some(a) =
+                            r.pre_encode_tick(ceiling, floor, constrained, capacity, at)
+                        {
+                            ref_run = a.bps;
+                        }
+                        if frames == 0 {
+                            assert_eq!(
+                                ref_run, open.bps,
+                                "{label}: the stage opens where the old loop's first tick put the encoder"
+                            );
+                        }
+                        frames += 1;
+                    }
+                    assert_eq!(
+                        c.governor.applied_bps(),
+                        r.applied_bps(),
+                        "{label}: the target diverged at record {i}"
+                    );
+                    let plan = c.produce(&s, dims, false, at);
+                    assert_eq!(
+                        plan.fps,
+                        r.paced_software_fps().unwrap_or(fps),
+                        "{label}: the plan's fps is the old loop's software pace"
+                    );
+                    cell.publish(&plan);
+                    let read = cell.load();
+                    assert_eq!(
+                        (read.epoch, read.bitrate_bps),
+                        (plan.epoch, plan.bitrate_bps),
+                        "{label}: the cell hands the stage the plan"
+                    );
+                    if read.bitrate_bps != stage_bps {
+                        total_moves += 1;
+                    }
+                    stage_bps = read.bitrate_bps;
+                }
+                assert!(frames > 100, "{label}: {frames} frames");
+            }
+        }
+        println!("VP9 replay: {total_skips} gate skips, {total_moves} rate moves");
+        assert!(
+            total_skips > 0 && total_moves > 0,
+            "the replay must cross skips ({total_skips}) and rate moves ({total_moves})"
         );
     }
 }
