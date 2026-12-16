@@ -4137,17 +4137,18 @@ async fn media_pump_vp9_444_dc(
         target_fps,
         "VP9-444 DC pump starting"
     );
-    // FR-135 R4a (#3275) — read once per pump, as `media_pump` reads its own.
-    // On, this pump's capture keeps `next_frame`'s contract: it opens paced, an
-    // empty rests in the guard where this pump slept, and a reopen lets go of
-    // the old capture first. Off, the default until the canary has been read,
-    // everything below runs as it did. `false`: its own gate, staged too (R12).
+    // FR-135 R4a (#3275) — read once per pump: on, the capture keeps
+    // `next_frame`'s contract (a paced open, an empty rests in the guard, a
+    // reopen lets go first); off, all below as before. `false`: a Mac keeps
+    // R4a's hold. R12 (#5033): the stage decided before the first open, which
+    // the stage's reopen opens too; this pump's own reopen runs `unstaged`.
     let pace_capture = capture::pace::dc_capture_wait(&media_paths, false);
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
+    let opens = vp9_stage::Opens::decide(&media_paths, pace_capture, session_id);
     let mut capturer = capture::open_async(
         target_fps,
         downscale,
-        capture::pace::dc_open(pace_capture, false, &media_paths, session_id),
+        opens.first,
         media_waiting_hook(session_id, control_dc.clone()),
     )
     .await;
@@ -4249,15 +4250,14 @@ async fn media_pump_vp9_444_dc(
     // FR-135 R8 part 2 (#5004) — on `encode_stage` the session runs on the
     // encode stage (`vp9_stage::run`) and this pump returns when it ends. Off,
     // the default, or refused (`vp9_stage::capture_stage`), all below as before.
-    if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {
+    if opens.staging != vp9_stage::Staging::Off {
         let (back, stage) = vp9_stage::capture_stage(
             capturer,
-            pace_capture,
+            opens,
             target_fps,
             session_id,
             &control_dc,
             &pipeline,
-            &media_paths,
         );
         capturer = back;
         if let Some(capture) = stage {
@@ -4858,7 +4858,7 @@ async fn media_pump_vp9_444_dc(
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    capture::pace::dc_open(pace_capture, false, &media_paths, session_id),
+                    opens.unstaged,
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;

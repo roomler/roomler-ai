@@ -118,6 +118,9 @@ pub(crate) struct SinkSeen {
     pub refused: AtomicU64,
     /// Bit 1 of the last record taken or refused (the discardable mark).
     pub last_flags: AtomicUsize,
+    /// When each record was taken, while set (`peer::vp9_stage`'s two-clock
+    /// measurement, #5033). Off, the cells record nothing.
+    pub stamps: std::sync::Mutex<Option<Vec<Instant>>>,
 }
 
 #[derive(Clone, Default)]
@@ -141,6 +144,9 @@ impl PacketSink for TestSink {
             Submitted::Full
         } else {
             self.0.taken.fetch_add(1, Ordering::Relaxed);
+            if let Some(stamps) = self.0.stamps.lock().expect("stamps").as_mut() {
+                stamps.push(Instant::now());
+            }
             Submitted::Taken
         }
     }
