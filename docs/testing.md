@@ -120,8 +120,8 @@ other pod) · cluster · stats · relay-region · remote-control · agent
   character, so the `input` event the soft keyboard types through never fires
   and a key's second owner is invisible. `softkbd.html` mounts the real
   `MobileKeyboard.vue` and a window-level capture listener running the real
-  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:16020`,
-  `:16110`), both recording what the host would get and WHO sent it.
+  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:16022`,
+  `:16112`), both recording what the host would get and WHO sent it.
   `softkbd.spec.ts` presses hardware keys (`page.keyboard.press`), types as the
   OS keyboard does (`insertText`: an `input` event and no keydown), composes
   through the IME (CDP `Input.imeSetComposition`), pastes, and asserts one
@@ -490,7 +490,7 @@ Production builds every `OrgCtx` through `primary` or `secondary`, which write
 `Gather::AllInterfaces`, and calls `with_rc_gather` nowhere, so a daemon's sessions and tunnel
 answerers gather on every interface, as before
 (`a_daemons_session_peers_gather_on_every_interface` pins it,
-[`signaling.rs:11404`](../agents/roomlerd/src/signaling.rs#L11404)). It builds its hubs with
+[`signaling.rs:11408`](../agents/roomlerd/src/signaling.rs#L11408)). It builds its hubs with
 `TunnelClientHub::new`, which writes `Gather::AllInterfaces`, and never with `new_with`, so a
 daemon's flows gather on every interface too (`a_daemons_tunnel_flows_gather_on_every_interface`
 pins it, [`client_mgr.rs:2940`](../agents/roomlerd/src/tunnel/client_mgr.rs#L2940)). The CLI writes
@@ -1157,7 +1157,7 @@ what it measured (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`,
 - ⚠️ **A run's records are filed under the names it started with** (#4664). A run is one input
   channel, which opens only once its session was created. When it opens, the viewer reads the org
   the records go under (the page's, else the device's), the device and the session
-  (`benchRun`, `ui/src/composables/useRemoteControl.ts:7956`, which `startBench` and N15's `startScroll` call). Every end clears one of them
+  (`benchRun`, `ui/src/composables/useRemoteControl.ts:7958`, which `startBench` and N15's `startScroll` call). Every end clears one of them
   before `teardown()` stops the bench: Disconnect, a failure and a final `rc:terminate` or
   `rc:ended` drop the device, the ladder drops the session id, and a view that unmounts on its
   way off the org's routes no longer has the org in its URL. Read at the flush, a run's last batch
@@ -1223,7 +1223,7 @@ sequenceDiagram
 | Layout (`agents/roomlerd/src/probe_target.rs:79-90`) | 144 × 80 physical px: a 32 px pad of 16 cells × 9 px above the 48 px marker area. The marker area is exactly the region the viewer's bottom-right decoder reads, at native size or a 2× or 4× downscale |
 | Aiming | The viewer aims at a cell's centre, `x = w − 144 + (cell − 1)·9 + 4`, `y = h − 64`, sent as `x / (w − 1)`, `y / (h − 1)`. That is the agent's own mapping (`map_normalised_to_virtual` rounds `x·(w − 1)`), so the move lands on that pixel exactly. On a 2× Mac the pointer moves in whole points, so the move lands one pixel off the centre at most, inside the same cell (`a_centre_a_point_off_still_lands_in_its_cell`) |
 | Numbers | Probe numbers are the cells, 1..16. At ~4 probes a second, a number comes round again only after its last probe has expired (2 s) |
-| Cursor (N5) | Each cell shows its own cursor (`cell_cursor`, `agents/roomlerd/src/probe_target.rs:246`): a 32 px opaque square, a 4 × 4 grid of black and white blocks carrying the cell's marker word (the cell and its CRC-4). A move onto a cell changes the cursor as it changes the marker, so the host's cursor channel sends the new shape. The viewer reads the cell back out of it (`probeCursorCell`, `ui/src/composables/rcBench.ts:154`; `onBenchCursor`, `ui/src/composables/useRemoteControl.ts:7875`) and times **move sent → cursor message**: the cursor's own path, beside the picture's. A Mac sends no cursor messages (its capture draws the pointer into the frames), so a Mac run has no cursor numbers, rather than every move lost |
+| Cursor (N5) | Each cell shows its own cursor (`cell_cursor`, `agents/roomlerd/src/probe_target.rs:246`): a 32 px opaque square, a 4 × 4 grid of black and white blocks carrying the cell's marker word (the cell and its CRC-4). A move onto a cell changes the cursor as it changes the marker, so the host's cursor channel sends the new shape. The viewer reads the cell back out of it (`probeCursorCell`, `ui/src/composables/rcBench.ts:154`; `onBenchCursor`, `ui/src/composables/useRemoteControl.ts:7877`) and times **move sent → cursor message**: the cursor's own path, beside the picture's. A Mac sends no cursor messages (its capture draws the pointer into the frames), so a Mac run has no cursor numbers, rather than every move lost |
 
 #### One contract, three windows (N17)
 
@@ -1357,10 +1357,10 @@ sequenceDiagram
 | Worker sampler | `ui/src/workers/rc-scroll-sampler.ts:45`, `:94` | Made only when the worker's `init-canvas` says `scroll: true` (`ui/src/workers/rc-dc-worker.ts:597`, `ui/src/workers/rc-webcodecs-worker.ts:153`). One clone at a time, at most every 500 ms, copied out whole after the paint. A YUV frame's Y plane is read against a limited-range reference (16 + v · 219 / 255), RGBA and BGRA are converted (BT.601); a frame that says it is full range is read against a full-range reference (n2). A 10-bit, unknown or format-less frame posts a sample with no read, so it counts as `unread` (n1) |
 | `<video>` reader | `ui/src/composables/rcScrollBench.ts:300`, `:357` | On the plain `<video>` path the same three pieces go through a 320 × 336 canvas on a presented frame (`requestVideoFrameCallback`). A data-channel session's `<video>` never presents, so it reads nothing there |
 | Batches and upload | `rcScrollBench.ts:57`, `:172`, `:241` | 20 samples a batch (about ten seconds), printed as `[rc] bench N15 n=… unread=… ssim mean=… p5=… worst=… speed=… path=… WxH` and filed as one `rc.ssim` line through FR-22's route, under `rc.l4`'s caps: 6 full batches a minute and, apart from them, 6 runs' last batches |
-| Wiring | `ui/src/composables/useRemoteControl.ts:7969`, `:7985` | `startScroll` starts the collector and the `<video>` reader when the input channel opens, as a probe run starts, and `stopBench` flushes the rest; `onBenchSsim` takes a worker's read |
+| Wiring | `ui/src/composables/useRemoteControl.ts:7971`, `:7987` | `startScroll` starts the collector and the `<video>` reader when the input channel opens, as a probe run starts, and `stopBench` flushes the rest; `onBenchSsim` takes a worker's read |
 
 - **Off is nothing.** `sessionScroll` is true only when the knob says `scroll`
-  (`ui/src/composables/useRemoteControl.ts:12294`). Otherwise no worker is told, no sampler is
+  (`ui/src/composables/useRemoteControl.ts:12296`). Otherwise no worker is told, no sampler is
   made, and the paint path is a null check. `rcScrollWorkers.spec.ts` pins that on both workers:
   ten seconds of frames, no clone and no `bench-ssim`. Scroll mode sends no probe and no input
   (`sessionBench` means the probe modes only), and like `target` it is honoured on any build,

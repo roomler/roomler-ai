@@ -211,7 +211,7 @@ the same end read `cause=error kind=eof`, the line a lost link gives.
 | the link takes no write | the send ends after `WS_SEND_TIMEOUT` (15 s), and nothing is read | what a lost link reads (`cause=error kind=eof` or `kind=reset`, or `liveness_deadline`) |
 
 The error is the same in every row, so step 7 is too: the loop adopts the key and joins
-at once. The cells are `control_close_tests` (`agents/roomlerd/src/signaling.rs:17183`).
+at once. The cells are `control_close_tests` (`agents/roomlerd/src/signaling.rs:17187`).
 
 ## The join is the proof — three records, three trust levels
 
@@ -501,9 +501,9 @@ The server cannot see the device switch, so a switched-off device is still order
 | state resolver + grid view | `crates/modules/fleet/src/agent.rs:1581-1742`, `:3057-3065` |
 | audit DAO + index plan | `crates/services/src/dao/key_rotation_audit.rs`; `crates/modules/network/src/lib.rs:917-925` |
 | device handler · re-send · ceiling · adoption on reconnect | `agents/roomlerd/src/signaling.rs:7883-7926` → `key_order()` `:4754-4964`, `:4465-4507`, `:4509-4530`, `:1906-1933` |
-| the socket's end (#4780): `end_on_key_rotation` · `close_control_socket` · its answer's bound · the cells | `agents/roomlerd/src/signaling.rs:10335-10341`, `:10370-10384`, `:10349`; `control_close_tests` `:17183` |
+| the socket's end (#4780): `end_on_key_rotation` · `close_control_socket` · its answer's bound · the cells | `agents/roomlerd/src/signaling.rs:10335-10341`, `:10370-10384`, `:10349`; `control_close_tests` `:17187` |
 | FR-155 P3-3: the wait · the look · the gate · the bind | `agents/roomlerd/src/key_order.rs` (`when` `:56-64`, `with_table_sessions` `:66-74`, `look_interval` `:76-82`, `KeyOrders::arrived` `:155-207`, `carried` `:221-230`); the look `agents/roomlerd/src/signaling.rs:3370-3408`, its interval `:2808-2810`, the bind `:1605-1607`, `OrgCtx.key_orders` `:878-883`; the gate and the switch `agents/roomlerd/src/app.rs:4926-4927`, `:4935-4941`, `:4955`, `:5842`; P3-2's two reads of the same count `agents/roomlerd/src/credential_rotation.rs:1131`, `:1157` |
-| FR-155 P3-3 cells | `agents/roomlerd/src/key_order.rs:233-351` (M43's gate, M46's look, M49's P3-3 part); `agents/roomlerd/src/signaling.rs:16159-17009`, `key_order_tests` (M18's P3-3 part, M43 to M48); `agents/roomlerd/src/credential_rotation.rs:2241` (M49's P3-2 part); `agents/roomlerd/src/remote_config.rs:2404` (M16) |
+| FR-155 P3-3 cells | `agents/roomlerd/src/key_order.rs:233-351` (M43's gate, M46's look, M49's P3-3 part); `agents/roomlerd/src/signaling.rs:16163-17013`, `key_order_tests` (M18's P3-3 part, M43 to M48); `agents/roomlerd/src/credential_rotation.rs:2241` (M49's P3-2 part); `agents/roomlerd/src/remote_config.rs:2404` (M16) |
 | mint · persist | `agents/roomlerd/src/key_rotation.rs`; `agents/roomlerd/src/remote_config.rs:986-1019` |
 | kill switch · epoch | `crates/agent-core/src/config.rs:1119-1124`, `:1962-1967`, `:2092-2094`; `config_surface.rs:1299-1306` |
 | UI: action, dialog, chip, store | `ui/src/components/admin/AgentsSection.vue:197`, `:1465-1492`, `:2335-2404`; `ui/src/stores/agents.ts:1407-1421` |
