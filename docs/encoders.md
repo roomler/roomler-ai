@@ -943,7 +943,7 @@ canary does, in the signed daemon, with the bench's per-frame counters in PR 2's
 
 **Where it runs.** The SYSTEM worker's DXGI-direct arm, for a session whose `zero_copy_shared`
 path is on. `dc_open` reads the path once, at the pump's open, into
-`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:623`), and the worker
+`capture::pace::Open.zero_copy_shared` (`agents/roomlerd/src/capture/pace.rs:628`), and the worker
 makes the session's home from it (`home_for`,
 `agents/roomlerd/src/system_context/zero_copy_shared.rs:103`). With the path off the worker makes
 no home, and every new call site is behind it. WGC and scrap sessions, and the User worker, are
@@ -1024,7 +1024,7 @@ arm reads `dxgi-direct-shared` while frames go out on B.
   | Reader | Where, and when | The panel's vendor, from | The proof |
   |---|---|---|---|
   | the claim | `claim` (`agents/roomlerd/src/system_context/zero_copy_shared.rs:206`), at the capture's first DXGI-direct open, held for the capture's life: a reopen reads it again | device A's own adapter (`vendor_cells`, `:176`) | asked: the first ask starts the child (`ensure`) |
-  | the capture hold | `shares_with` (`agents/roomlerd/src/capture/pace.rs:441`), at every capture (re)open (FR-167 D32, #5025): the pump's first open (`hold_at_open`, `:101`), each inline reopen with `zero_copy_shared` or `cross_adapter` on (`dc_reopen`, `:224`), and a capture stage's reopen (`dc_restage`, `:268`). It is read before the capture's device exists | ONE walk per open to the adapter that owns the primary output, the one device A is made on (`gpu_cross::panel_now`, `agents/roomlerd/src/system_context/gpu_cross.rs:141`). R17's hold reads the same walk | read, never asked (`current`) |
+  | the capture hold | `shares_with` (`agents/roomlerd/src/capture/pace.rs:446`), at every capture (re)open (FR-167 D32, #5025): the pump's first open (`hold_at_open`, `:105`), each inline reopen with `zero_copy_shared` or `cross_adapter` on (`dc_reopen`, `:229`), and a capture stage's reopen (`dc_restage`, `:273`). It is read before the capture's device exists | ONE walk per open to the adapter that owns the primary output, the one device A is made on (`gpu_cross::panel_now`, `agents/roomlerd/src/system_context/gpu_cross.rs:141`). R17's hold reads the same walk | read, never asked (`current`) |
 
   The hold reads the proof first. A proof that proved no cell covers no list
   (`Proof::proves_none`, `agents/roomlerd/src/encode/caps/shared.rs:144`), so a User worker
@@ -1062,7 +1062,7 @@ arm reads `dxgi-direct-shared` while frames go out on B.
     never a stall. A capture on the scrap rung reads no claim at all; its frames are CPU frames
     anyway.
   - **The walk's cost** is `walk_us` on the open's line, `FR-167 D32: one walk at this capture
-    open read the panel's adapter for both holds` (`OneWalk::said`, `pace.rs:179`).
+    open read the panel's adapter for both holds` (`OneWalk::said`, `pace.rs:184`).
 
 **The counters.** One INFO line every 30 s while the session is claimed, beside the worker's
 `calls` line (`window_line`, `agents/roomlerd/src/system_context/zero_copy_shared.rs:643`):

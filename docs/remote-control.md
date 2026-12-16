@@ -2629,7 +2629,7 @@ sequenceDiagram
 
 **When it runs.** Each DataChannel pump's capture open carries the session's
 `copy_readback` and the session's id
-([`pace.rs:613-627`](../agents/roomlerd/src/capture/pace.rs#L613-L627), one changed line
+([`pace.rs:618-632`](../agents/roomlerd/src/capture/pace.rs#L618-L632), one changed line
 at each of the five opens). The arm reads the verdict for the adapter its device is on at
 each open, each `reset` included
 ([`copy_readback.rs:344-365`](../agents/roomlerd/src/system_context/copy_readback.rs#L344-L365)),
@@ -2797,16 +2797,16 @@ The capture-hold rule stays as it was: a capture that waits hands out no GPU fra
 own device ([`dxgi_direct.rs:1582`](../agents/roomlerd/src/system_context/dxgi_direct.rs#L1582)).
 Landed frames are the one exception, because they sit on the NVIDIA device, which the
 waiting capture never locks. So R4a does not hold such a session back
-([`pace.rs:80-133`](../agents/roomlerd/src/capture/pace.rs#L80-L133), and the hold's R17 term
-[`pace.rs:491-512`](../agents/roomlerd/src/capture/pace.rs#L491-L512)): at each capture
+([`pace.rs:80-138`](../agents/roomlerd/src/capture/pace.rs#L80-L138), and the hold's R17 term
+[`pace.rs:496-517`](../agents/roomlerd/src/capture/pace.rs#L496-L517)): at each capture
 (re)open the pump walks the adapters ONCE and reads the route's class from that walk, and a
 walk that fails keeps the hold (FR-167 D32, #5025:
-[`pace.rs:135-199`](../agents/roomlerd/src/capture/pace.rs#L135-L199)). There is no class
+[`pace.rs:140-204`](../agents/roomlerd/src/capture/pace.rs#L140-L204)). There is no class
 cache: the one R17 PR 3 kept was written by the process's first SYSTEM capture and never
 cleared, so a panel that moved between two sessions read stale. Only the SYSTEM
 worker walks them. A User worker captures through WGC or scrap, whose GPU frames land
 nowhere, so it reads no class, and its session on GPU frames keeps the hold as before R17
-([`pace.rs:514-530`](../agents/roomlerd/src/capture/pace.rs#L514-L530)). A wrong answer
+([`pace.rs:519-535`](../agents/roomlerd/src/capture/pace.rs#L519-L535)). A wrong answer
 there costs speed, never a stall: a held session that could have waited, or a waiting one on
 CPU frames until its route opens.
 
@@ -3192,11 +3192,11 @@ flowchart TD
 | scrap | a zero period and no bucket, at the open and at every move by one rule ([`gate::pull_gates`, `gate.rs:165`](../agents/roomlerd/src/capture/gate.rs#L165); [`scrap_backend.rs:523`](../agents/roomlerd/src/capture/scrap_backend.rs#L523), [`:711`](../agents/roomlerd/src/capture/scrap_backend.rs#L711)) | the legacy period and, above 60, the bucket, by the same rule |
 | SYSTEM-context GDI | no bucket ([`runs_a_gdi_bucket`, `capture_pump.rs:259`](../agents/roomlerd/src/system_context/capture_pump.rs#L259)); the floor and the DXGI acquire's wait stay, as the contract's | the bucket on a paced command (#3272) |
 | The stage's wait | tokio until 2 ms before the tick, then a high-resolution waitable timer ([`stage.rs:1400`](../agents/roomlerd/src/capture/stage.rs#L1400); [`hires_wait.rs:121`](../agents/roomlerd/src/capture/hires_wait.rs#L121)) | `sleep_until(tick)` on tokio, the same call |
-| A Mac | in a pump with a stage, waits in the stream's slot until its handler delivers, at most the rest of the 100 ms budget ([`scrap_backend.rs:640`](../agents/roomlerd/src/capture/scrap_backend.rs#L640)); R4a no longer holds it back there ([`pace.rs:650`](../agents/roomlerd/src/capture/pace.rs#L650)). The VP9-444 pump's Mac keeps the hold | the 2 ms poll, and R4a's hold. The slot's `put` signals its condvar on each delivery, with no waiter: the one call the Off arm adds |
+| A Mac | in a pump with a stage, waits in the stream's slot until its handler delivers, at most the rest of the 100 ms budget ([`scrap_backend.rs:640`](../agents/roomlerd/src/capture/scrap_backend.rs#L640)); R4a no longer holds it back there ([`pace.rs:655`](../agents/roomlerd/src/capture/pace.rs#L655)). The VP9-444 pump's Mac keeps the hold | the 2 ms poll, and R4a's hold. The slot's `put` signals its condvar on each delivery, with no waiter: the one call the Off arm adds |
 
 **The one read: who paces this capture.** `pace::dc_open` sets `Open.high_refresh` only on an
 open that a stage paces: a data-channel pump's paced open, where the path is new, and where the
-pump states `staged` ([`pace.rs:624`](../agents/roomlerd/src/capture/pace.rs#L624)). No path can
+pump states `staged` ([`pace.rs:629`](../agents/roomlerd/src/capture/pace.rs#L629)). No path can
 say whether a stage will run, so the pump says it (#5011's review, M1):
 
 | Caller | `staged` | Why |
@@ -3208,7 +3208,7 @@ say whether a stage will run, so the pump says it (#5011's review, M1):
 | The RTP pump, and every open outside a pump | none: a `bool` open (`Open::from`) never carries `high_refresh` | they run no stage |
 
 `dc_capture_wait` takes the same `staged`, so R4a lifts a Mac's hold only in a pump with a stage
-([`mac_wakes_on_delivery`, `pace.rs:650`](../agents/roomlerd/src/capture/pace.rs#L650)). Without
+([`mac_wakes_on_delivery`, `pace.rs:655`](../agents/roomlerd/src/capture/pace.rs#L655)). Without
 it, an open with nothing to pace it would drop every gate: WGC would hand over each delivery,
 scrap would grab at every ask, GDI would blit with no bucket (58-61 frames a second at a 30
 target, one core busy, #3272), and a Mac would take its stream's every frame. A session R4a holds
@@ -3286,7 +3286,7 @@ blocks are the frame's damage ([`lock_overlay.rs:159`](../agents/roomlerd/src/lo
 slot is one interval after the take, so a pass longer than the interval degrades to the natural
 cadence and never bursts (FR-1 P5, FR-112 P2). The RTP, VP9-444 and FFmpeg data-channel pumps each
 carried that arithmetic, and R8's encode stage a fourth copy. `capture::pace::PaceGrid` holds it
-once ([`pace.rs:768`](../agents/roomlerd/src/capture/pace.rs#L768)): `ahead(paced, now)` is the slot
+once ([`pace.rs:773`](../agents/roomlerd/src/capture/pace.rs#L773)): `ahead(paced, now)` is the slot
 to wait for, `took(paced, now)` sets the next, and `due()` is what the capture stage is told.
 
 | Caller | Its wait, as before | Where |

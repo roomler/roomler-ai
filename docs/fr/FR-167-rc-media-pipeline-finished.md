@@ -750,8 +750,8 @@ Three things were settled first, and the hub accepted all three on 2026-12-16:
    - Both claims bind by that adapter. Device A is made on it (`dxgi_direct.rs:565`). R5's claim reads device A's vendor, and R17's route reads its LUID.
    - The two walks were two enumerations at two instants. One walk ends even that race.
 2. **Both gates stay in front of the one walk.**
-   - R17's role gate, `walk_in` (`agents/roomlerd/src/capture/pace.rs:521`): a User worker reads no class and walks nothing.
-   - R5's proof gate, `Proof::proves_none` inside `shares_with` (`pace.rs:441`): a proof that proved no cell covers nothing, so it needs no walk.
+   - R17's role gate, `walk_in` (`agents/roomlerd/src/capture/pace.rs:526`): a User worker reads no class and walks nothing.
+   - R5's proof gate, `Proof::proves_none` inside `shares_with` (`pace.rs:446`): a proof that proved no cell covers nothing, so it needs no walk.
 3. **The cache goes, with no fallback.**
    - A cache kept for a failed walk would serve the stale class exactly where the walk fails. That is where no output sits at the desktop's origin: a display off, or a mode change.
    - A failed walk that holds costs only the pump's sleeps.
@@ -777,11 +777,11 @@ flowchart TD
 
 | Where | What D32 does | Anchor |
 |---|---|---|
-| A pump's first open | `dc_capture_wait` (`pace.rs:80`) is `hold_at_open` with its reads passed in (`pace.rs:101`). The walk is made at most once for the open, by whichever hold asks first (`OneWalk`, `pace.rs:140`), and is never kept past the open | `agents/roomlerd/src/peer.rs:4148` (VP9-444), `:7047` (FFmpeg) |
-| An inline reopen: a capture error, or the FFmpeg pump's transport flip | `dc_reopen` (`pace.rs:224`), only with `zero_copy_shared` or `cross_adapter` on (`rereads`, `pace.rs:205`). The old capture is set aside and let go of first where the old or the new capture waits. The hold is read again after the backoff, right before the open. The empty guard is armed again on a change (`EmptyGuard::arm`, `pace.rs:823`) | `peer.rs:4865` (VP9-444 error), `:8268` (FFmpeg flip), `:9081` (FFmpeg error) |
-| Each capture stage's reopen: the FFmpeg pump's, and since #5009 the VP9-444 pump's on `encode_stage` | `dc_restage` (`pace.rs:268`), the hub's answer A to q1, with the `staged` its pump passed at its open (`true`, `false`). The hold is read again. Where it would now hold, the stage's capture stays paced and says so, in a line and a ladder entry with its own reason, `d32:held_at_stage_reopen` (`HELD_AT_STAGE_REOPEN`, `pace.rs:284`) | `peer.rs:7092` (FFmpeg), `agents/roomlerd/src/peer/vp9_stage.rs:194` (VP9-444) |
+| A pump's first open | `dc_capture_wait` (`pace.rs:80`) is `hold_at_open` with its reads passed in (`pace.rs:105`), the build's platform among them (`macos_build`, as `held_for` takes it), so its cells read the walk on the macOS lane too. The walk is made at most once for the open, by whichever hold asks first (`OneWalk`, `pace.rs:145`), and is never kept past the open | `agents/roomlerd/src/peer.rs:4148` (VP9-444), `:7047` (FFmpeg) |
+| An inline reopen: a capture error, or the FFmpeg pump's transport flip | `dc_reopen` (`pace.rs:229`), only with `zero_copy_shared` or `cross_adapter` on (`rereads`, `pace.rs:210`). The old capture is set aside and let go of first where the old or the new capture waits. The hold is read again after the backoff, right before the open. The empty guard is armed again on a change (`EmptyGuard::arm`, `pace.rs:828`) | `peer.rs:4865` (VP9-444 error), `:8268` (FFmpeg flip), `:9081` (FFmpeg error) |
+| Each capture stage's reopen: the FFmpeg pump's, and since #5009 the VP9-444 pump's on `encode_stage` | `dc_restage` (`pace.rs:273`), the hub's answer A to q1, with the `staged` its pump passed at its open (`true`, `false`). The hold is read again. Where it would now hold, the stage's capture stays paced and says so, in a line and a ladder entry with its own reason, `d32:held_at_stage_reopen` (`HELD_AT_STAGE_REOPEN`, `pace.rs:289`) | `peer.rs:7092` (FFmpeg), `agents/roomlerd/src/peer/vp9_stage.rs:194` (VP9-444) |
 | The walk | `system_context::gpu_cross::panel_in` and `panel_now` (`agents/roomlerd/src/system_context/gpu_cross.rs:127`, `:141`): one enumeration answers R5 (`Panel::cells`) and R17 (`Panel::class`, through `cross_adapter::class_in`, `cross_adapter.rs:135`) | |
-| R17's hold | `lands_with` (`pace.rs:491`), with no cache: its source is `walk` or `walk_failed`. The route's open writes no cache any more | `cross_adapter.rs:486-489` |
+| R17's hold | `lands_with` (`pace.rs:496`), with no cache: its source is `walk` or `walk_failed`. The route's open writes no cache any more | `cross_adapter.rs:486-489` |
 
 **Why the stage's capture stays paced (q1 = A).**
 - R4b runs no held session (`a_session_on_gpu_frames_never_enters_the_stage`, `agents/roomlerd/src/capture/stage.rs:3793`).

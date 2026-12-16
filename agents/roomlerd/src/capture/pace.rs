@@ -79,6 +79,7 @@ pub fn rtp_capture_wait_enabled() -> bool {
 /// [`ScreenCapture::next_frame`]: super::ScreenCapture::next_frame
 pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths, staged: bool) -> bool {
     hold_at_open(
+        cfg!(target_os = "macos"),
         paths,
         staged,
         gpu_frames_at_open,
@@ -93,12 +94,16 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths, staged: bool) -> 
 /// delivers GPU frames, whether this worker is the SYSTEM one (R17's gate,
 /// [`walk_in`]), the `gpu-shared` proof (R5's gate, [`shares_with`]), and the
 /// walk to the panel's adapter ([`Panel`]). `staged` is [`dc_capture_wait`]'s.
+/// `macos_build` is the build's platform, as [`held_for`] takes it:
+/// [`dc_capture_wait`] passes `cfg!(target_os = "macos")`, and a test names
+/// the platform it reads, so its cells read the walk on every lane.
 ///
 /// The walk is made at most ONCE per open and read by both holds: R17's class
 /// ([`lands_with`]) and R5's cells ([`shares_with`]). It is the open's own and
 /// is never kept past it, so a panel that moved between two opens, of one
 /// session or of two, is read as it is at each.
 pub(crate) fn hold_at_open(
+    macos_build: bool,
     paths: &crate::media_paths::MediaPaths,
     staged: bool,
     gpu_frames: impl FnOnce() -> bool,
@@ -122,7 +127,7 @@ pub(crate) fn hold_at_open(
     // first to ask makes it.
     let one = OneWalk::new(walk);
     let held = held_for(
-        cfg!(target_os = "macos"),
+        macos_build,
         mac_wakes_on_delivery(paths, staged),
         gpu_frames,
         || lands_with(paths, || walk_in(system_worker(), || one.class())),
@@ -1696,7 +1701,9 @@ mod tests {
     }
 
     /// The SYSTEM worker's open of a capture on GPU frames, with `proof` and
-    /// the panel `panel`.
+    /// the panel `panel`, in a build that is not a Mac's: a Mac's hold is
+    /// R12's ([`mac_wakes_on_delivery`]), and the macOS lane runs these cells
+    /// too (#5011).
     fn opens(
         paths: &MediaPaths,
         proof: crate::encode::caps::shared::Proof,
@@ -1704,6 +1711,7 @@ mod tests {
         walks: &std::cell::Cell<u32>,
     ) -> bool {
         hold_at_open(
+            false,
             paths,
             false,
             || true,
@@ -1790,6 +1798,7 @@ mod tests {
         let panel = in_class();
         for role in [Ok(false), Err("worker_role:x".to_string())] {
             let held = !hold_at_open(
+                false,
                 &both,
                 false,
                 || true,
