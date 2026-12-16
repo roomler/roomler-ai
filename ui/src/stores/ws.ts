@@ -42,6 +42,78 @@ function newPageId(): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
+/**
+ * The page's own `ping` period on its socket: the server's Ping period on the
+ * same socket (`USER_SOCKET_PING_EVERY`, `crates/core/src/ws/writer.rs`). The
+ * server answers each with a `pong` (`crates/api/src/ws/handler.rs`, `"ping"`).
+ */
+export const WS_PING_EVERY_MS = 30_000
+
+/**
+ * #5041 — how long the page's own periodic `ping`, sent while in view, waits
+ * for ANY frame from the server before the page takes the socket's downward
+ * leg for dead, ends the socket and dials again.
+ *
+ * The server holds the upward leg: it ends a socket that has sent it no frame
+ * for three of its periods (`USER_SOCKET_SILENT_PERIODS`), and the page's own
+ * ping keeps that from ever firing. Until #5041 nothing held the other
+ * direction, so a socket that carried the page's frames up and delivered none
+ * down stayed open for as long as the page pinged (12-14: 18 remote-control
+ * requests went up one such socket in three minutes, and none was answered).
+ *
+ * The deadline is a round trip, not the downward leg alone. The server makes
+ * the `pong` in its read loop, behind any upward frame it is still handling (a
+ * request whose handler waits on the database). Its own 30 s send deadline
+ * (`USER_SOCKET_SEND_DEADLINE`) ends when the pod's socket takes the frame, and
+ * the pod's and the ingress's buffers and a slow link come after that. A
+ * healthy socket can therefore take past one period: a large frame ahead of
+ * the `pong` on a slow link, or TCP's backoff after a mobile outage. Two
+ * periods give the check nobody waits on that slack, near the agent's own 80 s,
+ * because a redial costs the page a resync and its call a rejoin. A dead leg is
+ * found within three periods of going dead.
+ */
+export const WS_DOWNWARD_DEADLINE_MS = 2 * WS_PING_EVERY_MS
+
+/**
+ * #5041 — the deadline of a `ping` that someone waits on: a feature that waited
+ * on the server in vain (`checkDownward`, as the remote-control request's 4 s
+ * bound does), and a page coming back into view. One period: a person waits
+ * on it, and the server's own send deadline is the same 30 s. It tightens a
+ * periodic ping's question that is due later; it never loosens one.
+ */
+export const WS_DOWNWARD_ASKED_DEADLINE_MS = WS_PING_EVERY_MS
+
+/**
+ * #5041 — the redial after a dead downward leg waits a random 0 to this long.
+ * A pod that stalls holds back every page's `pong` at once, and the pages
+ * would otherwise all dial again in one wave, each with its refetches,
+ * hashed by its tenant key back onto that same pod.
+ */
+export const WS_DOWNWARD_REDIAL_JITTER_MS = 2_000
+
+/**
+ * #5041 — the per-browser kill switch for {@link WS_DOWNWARD_DEADLINE_MS}:
+ * `localStorage.setItem('roomler-ws-downward-liveness', '0')`, then reload or
+ * let the socket dial again. The page still pings every period, and no ping is
+ * held to a deadline, as before #5041. Anything else, no value, or storage
+ * that cannot be read leaves the rule on. Read at every dial.
+ */
+export const WS_DOWNWARD_LIVENESS_KEY = 'roomler-ws-downward-liveness'
+
+export function downwardLivenessOn(): boolean {
+  try {
+    return (globalThis.localStorage?.getItem(WS_DOWNWARD_LIVENESS_KEY) ?? '').trim() !== '0'
+  } catch {
+    return true
+  }
+}
+
+/** #5041 — a hidden page's timers are throttled, so only a page in view is held
+ *  to the deadline. A document that cannot say counts as in view. */
+function pageInView(): boolean {
+  return typeof document === 'undefined' || document.visibilityState !== 'hidden'
+}
+
 export const useWsStore = defineStore('ws', () => {
   const status = ref<WsStatus>('disconnected')
   // Server-minted id of THIS WebSocket connection (from the `connected`
@@ -58,6 +130,16 @@ export const useWsStore = defineStore('ws', () => {
   let socket: WebSocket | null = null
   let pingInterval: ReturnType<typeof setInterval> | null = null
   let reconnectTimeout: ReturnType<typeof setTimeout> | null = null
+  // #5041 — the ping the page is waiting on an answer to: its deadline. Set
+  // when a ping goes out in view, cleared by any frame from the server, by the
+  // page leaving view, and with the socket. At most one: the one due first
+  // decides (`downwardDueAt`, wall ms).
+  let downwardDeadline: ReturnType<typeof setTimeout> | null = null
+  let downwardDueAt = 0
+  // #5041 — the kill switch, as read at this socket's dial.
+  let downwardOn = true
+  // #5041 — the page's visibility listener, while a socket is live.
+  let watchingVisibility = false
 
   // Pending one-shot message waiters (resolve on first matching message)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -201,6 +283,9 @@ export const useWsStore = defineStore('ws', () => {
     status.value = 'connecting'
     dialedOnce = true
     dialedTid = effectiveTid()
+    // #5041 — the kill switch is read at every dial.
+    downwardOn = downwardLivenessOn()
+    watchVisibility()
     socket = new WebSocket(wsUrl(dialedTid))
     const dialed = socket
 
@@ -210,6 +295,9 @@ export const useWsStore = defineStore('ws', () => {
     // (`markConnected`), so a dial that is told sets nothing off on the page.
 
     socket.onmessage = (event) => {
+      // #5041 — any frame from the server, whatever it holds, answers the
+      // ping the page is waiting on: the socket's downward leg delivers.
+      if (socket === dialed) heardDown()
       try {
         const msg = JSON.parse(event.data)
         if (msg.type?.startsWith('media:') || msg.type === 'connected') {
@@ -275,11 +363,125 @@ export const useWsStore = defineStore('ws', () => {
     hadConnection = true
     if (pingInterval === null) {
       pingInterval = setInterval(() => {
-        if (socket?.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'ping' }))
-        }
-      }, 30_000)
+        if (socket) ping(socket, WS_DOWNWARD_DEADLINE_MS)
+      }, WS_PING_EVERY_MS)
     }
+  }
+
+  /**
+   * The page's `ping` on `sock`. It keeps the server's receive deadline from
+   * ending the socket, and (#5041) while the page is in view it is a question:
+   * some frame from the server must follow it within `deadlineMs`
+   * ({@link WS_DOWNWARD_DEADLINE_MS} for the periodic ping,
+   * {@link WS_DOWNWARD_ASKED_DEADLINE_MS} for one someone waits on), or the
+   * socket is taken for dead. A question already out that is due no later
+   * decides, and the ping asks nothing new.
+   */
+  function ping(sock: WebSocket, deadlineMs: number) {
+    if (sock.readyState !== WebSocket.OPEN) return
+    sock.send(JSON.stringify({ type: 'ping' }))
+    if (!downwardOn || !pageInView()) return
+    const due = Date.now() + deadlineMs
+    if (downwardDeadline !== null) {
+      if (downwardDueAt <= due) return
+      clearTimeout(downwardDeadline)
+    }
+    downwardDueAt = due
+    downwardDeadline = setTimeout(() => {
+      downwardDeadline = null
+      downwardDead(sock, deadlineMs)
+    }, deadlineMs)
+  }
+
+  /** #5041 — a frame from the server arrived: the ping waiting on one is answered. */
+  function heardDown() {
+    if (downwardDeadline !== null) {
+      clearTimeout(downwardDeadline)
+      downwardDeadline = null
+    }
+  }
+
+  /**
+   * #5041 — `sock` took the page's ping up and brought nothing back within the
+   * deadline: the round trip is dead, which this pod's own answer can tell (a
+   * mobile link that stalls one way, a stale NAT or proxy leg on this flow, a
+   * writer that sends nothing). A reply lost before it reaches this pod is not
+   * among them: the `pong` is this pod's own, so such a socket answers every
+   * ping. End the socket and dial again, as `forceRedial` does, after a random
+   * wait of up to {@link WS_DOWNWARD_REDIAL_JITTER_MS}. The new socket's
+   * `connected` frame is a re-connect for the shell (`ws:reconnected`), which
+   * fetches again what no push could bring. Every feature that waits on the
+   * socket sees it go and come back, and a call rejoins on it. The close goes
+   * up the leg that still works, so the server lets go of what the dead socket
+   * held at once (a remote-control session it made for this page and could not
+   * answer into ends at the close, not 30 s later). Never for a page out of
+   * view: a hidden page's timers are throttled, and its question was dropped
+   * when it left.
+   */
+  function downwardDead(sock: WebSocket, deadlineMs: number) {
+    if (socket !== sock || parked.value || !pageInView()) return
+    console.warn(
+      `[WS] no frame from the server within ${deadlineMs / 1000} s of a ping: this socket delivers nothing to the page (#5041). Ending it and dialing again`,
+    )
+    sock.onclose = null
+    sock.onmessage = null
+    sock.onerror = null
+    socket = null
+    cleanup()
+    connectionId.value = null
+    status.value = 'connecting'
+    try {
+      sock.close()
+    } catch {
+      /* ignore */
+    }
+    // `cleanup`, `park` and `disconnect` clear this wait, as they clear the
+    // close's own redial.
+    reconnectTimeout = setTimeout(() => {
+      reconnectTimeout = null
+      connect()
+    }, Math.random() * WS_DOWNWARD_REDIAL_JITTER_MS)
+  }
+
+  /**
+   * #5041 — a feature that waited on the server in vain (a remote-control
+   * request no answer followed) asks whether the socket still delivers: a ping
+   * now, held to {@link WS_DOWNWARD_ASKED_DEADLINE_MS}. A question already out
+   * that is due by then decides, and nothing more is sent; a periodic ping's
+   * question due later is tightened to it. Nothing on a socket that is not
+   * connected, on a page out of view, or under the kill switch.
+   */
+  function checkDownward() {
+    if (!downwardOn || status.value !== 'connected') return
+    if (!socket || socket.readyState !== WebSocket.OPEN || !pageInView()) return
+    if (downwardDeadline !== null && downwardDueAt <= Date.now() + WS_DOWNWARD_ASKED_DEADLINE_MS) return
+    ping(socket, WS_DOWNWARD_ASKED_DEADLINE_MS)
+  }
+
+  /**
+   * #5041 — a page leaving view drops the question it was waiting on, so a
+   * throttled or frozen page is never judged by a timer that ran late. Back in
+   * view it asks at once: a phone that comes back from the background with a
+   * dead socket dials again within one deadline, not when its TCP gives up.
+   */
+  function onVisibility() {
+    if (!pageInView()) {
+      heardDown()
+      return
+    }
+    checkDownward()
+  }
+
+  function watchVisibility() {
+    if (watchingVisibility || typeof document === 'undefined') return
+    document.addEventListener('visibilitychange', onVisibility)
+    watchingVisibility = true
+  }
+
+  function unwatchVisibility() {
+    if (!watchingVisibility || typeof document === 'undefined') return
+    document.removeEventListener('visibilitychange', onVisibility)
+    watchingVisibility = false
   }
 
   /**
@@ -611,10 +813,13 @@ export const useWsStore = defineStore('ws', () => {
       clearTimeout(reconnectTimeout)
       reconnectTimeout = null
     }
+    // #5041 — a ping's question goes with its socket.
+    heardDown()
   }
 
   function disconnect() {
     cleanup()
+    unwatchVisibility()
     // FR-162 P2 — a sign-out ends the parked state: the next sign-in dials
     // as a page's first dial does.
     unpark()
@@ -637,6 +842,7 @@ export const useWsStore = defineStore('ws', () => {
     setTenantAffinity,
     getDialedTid,
     forceRedial,
+    checkDownward,
     send,
     sendRaw,
     sendTyping,
