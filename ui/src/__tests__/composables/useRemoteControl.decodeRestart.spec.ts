@@ -756,6 +756,55 @@ describe('#5043 — rc.connect v4 says why an attempt that never painted ended',
     expect(f).not.toHaveProperty('stall')
     expect(f).not.toHaveProperty('recreate')
   })
+
+  // #5045's review, n8: where the classifier stops running mid-attempt, its
+  // last class goes with it, so the re-create cannot carry an earlier tick's.
+  it("a data-channel path stopped mid-attempt by the device's plan: the re-create at tick 10 carries no class", async () => {
+    const r = await live(false)
+    r.w().frames = 0
+    r.w().stats()
+    // Bytes that stop, so the classifier has a class by the fourth second.
+    await stall(r, 4, false)
+    // The device sends over the track: the page shows `<video>` and stops the path.
+    r.ch('control').onmessage!({
+      data: JSON.stringify({ t: 'rc:media-plan', epoch: 1, transport: 'webrtc', codec: 'h264', ladder: [] }),
+    })
+    expect(r.rc.dcActive.value).toBe(false)
+    for (let i = 0; i < 20 && records().length === 0; i++) await flush(1_000)
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect(f).toMatchObject({ outcome: 'retried', recreate: 'stall' })
+    expect(f).not.toHaveProperty('stall')
+  })
+
+  // #5045's review, n7: a path whose setup fails returns no worker, so the
+  // attempt has no data-channel path and its record carries no count.
+  it('a data-channel path whose channel cannot be made is no path: the record carries no count, not 0', async () => {
+    const make = FakePc.prototype.createDataChannel
+    vi.spyOn(FakePc.prototype, 'createDataChannel').mockImplementation(function (this: FakePc, label: string) {
+      if (label === 'video-bytes') throw new Error('no channel')
+      return make.call(this, label)
+    })
+    const r = makeRig()
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    r.deliver({ t: 'rc:session.created', session_id: S1, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: S1 })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: S1, sdp: 'v=0\r\n' })
+    await flush()
+    r.pc().setState('connected')
+    r.ch('control').open()
+    r.ch('input').open()
+    await flush(1_000)
+    expect(r.rc.phase.value).toBe('connected')
+    expect(r.rc.dcActive.value).toBe(false)
+    for (let i = 0; i < 20 && records().length === 0; i++) await flush(1_000)
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect(f).toMatchObject({ outcome: 'retried', recreate: 'stall' })
+    expect(f).not.toHaveProperty('dc_bytes')
+    expect(f).not.toHaveProperty('dc_kf')
+  })
 })
 
 // #5043 — a failed cell is that cell, on this page and across page loads. The
