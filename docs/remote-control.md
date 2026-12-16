@@ -5678,7 +5678,7 @@ stateDiagram-v2
 
 | Piece | What it does | Where |
 |---|---|---|
-| the decision | Whether this failure recovers. Before the first frame it does not: the page bans the transport and renegotiates, because the browser's probe was wrong. Past 3 rebuilds in 10 s it does not: a stream this decoder cannot take fails again on every key frame. The worker then reports the error once, and since FR-148 P4b-6 step 6b the page restarts the decode path in place (§11.20.2), with none of this budget | `createDecodeRecovery`, `ui/src/workers/rc-decode-recovery.ts:79` |
+| the decision | Whether this failure recovers. Before the first frame it does not: the page bans the cell and renegotiates, because the browser's probe was wrong. Past 3 rebuilds in 10 s it does not: a stream this decoder cannot take fails again on every key frame. The worker then reports the error once, and since FR-148 P4b-6 step 6b the page restarts the decode path in place (§11.20.2), with none of this budget | `createDecodeRecovery`, `ui/src/workers/rc-decode-recovery.ts:79` |
 | the rebuild | A new decoder, configured as the old one was, and one `request-keyframe` at once. `reset()` is not an option, because the error already closed the codec and `reset()` then throws. The leading-delta gate drops deltas and keeps asking until the key frame lands. The restart in place (§11.20.2) is this function with `restart` set | `rebuildDecoder`, `ui/src/workers/rc-dc-worker.ts:803` |
 | both failure routes | The decoder's error callback and `decode()` throwing go through one function. Without recovery each still posts its old message | `onDecoderFailure`, `rc-dc-worker.ts:836` |
 | the page | `decode-recovering` sends the same `rc:decode-error` as §11.10 and leaves the path up, so the agent's count still counts every error. `decode-recovered` logs the outage's length: `[rc] vp9-444 decode recovered in N ms, attempts K` (`hevc` on an HEVC session) | `useRemoteControl.ts:9400` |
@@ -6040,7 +6040,7 @@ flowchart LR
 | the codec | named by the page in `init-canvas` for every session; with none named it is VP9 profile 1, the VP9 worker's old default. HEVC Main is `HEVC_MAIN_CODEC_STRING`, the string the HEVC probe asks about too, so the two cannot drift | `startDcPath`, `ui/src/composables/useRemoteControl.ts:9108`; `:3296`; `DEFAULT_CODEC`, `rc-dc-worker.ts:213` |
 | the crop | `classifyCrop` classifies every codec's frames and the first frame says how, but only HEVC acts on the class: an alignment crop paints and reports the visible picture, and a spurious one is re-wrapped to the coded picture (rc.100, rc.102). Any other codec paints its decoder's visible picture at its natural size, as the VP9 worker did (below) | `classifyCrop`, `rc-dc-worker.ts:1492`, applied at `:915` |
 | the name | `vp9-444` on VP9, AV1 and H.264 sessions, `hevc` on HEVC ones. It is the `path` of `rc:decode-error` and of the bench record, which the agent and the L4 reads keep, so it stays as it was. Only `msg.codec` says which codec ran | `DcPathLabel`, `useRemoteControl.ts:5209` |
-| the ban | a decoder that fails before its first frame bans the transport the path was started for, and its cell, as both workers did. So does the restart ladder's codec verdict (§11.20.2), through the same function | `onDcWorkerMessage`, `useRemoteControl.ts:9263`, `:9370`; `banDcTransport`, `:9494` |
+| the ban | a decoder that fails before its first frame bans its cell for this page and remembers it for the device, and the legacy rank the transport the path was started for, as both workers did. A failure covers its own cell only (#5043, §11.23). So does the restart ladder's codec verdict (§11.20.2), through the same function | `onDcWorkerMessage`, `useRemoteControl.ts:9272`, `:9391`; `banDcTransport`, `:9506` |
 | a stale message | a message from a worker that is no longer the page's belongs to a stopped path and is dropped, so a stopped path cannot stop a newer one, now that one handle serves every codec | `useRemoteControl.ts:9264` |
 | the view | one `<canvas class="remote-video dc-canvas">`, mounted while `dcActive` | `ui/src/views/remote/RemoteControl.vue:1379` |
 | the watchdog | one counter, `dcFrames`, where VP9 and HEVC each had one | `mediaAdvanced`, `useRemoteControl.ts:759` |
@@ -7583,7 +7583,7 @@ flowchart TD
   R1 -->|"2 s"| R2["restart 2"]
   R2 -->|"4 s"| R3["restart 3"]
   R3 -->|"8 s, still no frame out"| F{"each of the three<br/>fed a whole key frame?"}
-  F -->|"yes"| V["the codec verdict<br/>the transport banned, renegotiate"]
+  F -->|"yes"| V["the codec verdict<br/>the cell banned, renegotiate"]
   F -->|"none, or some"| X
   R1 -.->|"turns transport"| X
   R2 -.->|"turns transport"| X
@@ -7598,7 +7598,7 @@ flowchart TD
 | a restart | one `restart-decode` to the worker, which runs its one rebuild, R1's, with `restart` set: the decoder closed and never flushed, both channels' partial frames dropped, the frame order's held frames dropped and its chain broken, and R1's open outage closed with its budget untouched; then, as R1's rebuild does, the gate closed, the backlog cleared, a decoder built with the session's configuration and one key frame asked past the debounce. The worker answers `decode-restarted` with `attempt` (restarts since its last decoded frame), `framesDecoded` and `kfWhole` | `rebuildDecoder`, `ui/src/workers/rc-dc-worker.ts:803`, the restart's part at `:811`; `restartDecode`, `:857`; `dropPartials`, `ui/src/workers/rc-chunk-framing.ts:439`; `restart`, `ui/src/workers/rc-frame-order.ts:282`; `onRestart`, `ui/src/workers/rc-decode-recovery.ts:105` |
 | fed | a restart was fed when the worker's whole key frame count, its two channels summed, rose after the restart's answer: on a later `stats` window, or on the next restart's answer. An unframed session counts no key frames, so none of its restarts is ever fed | `restarted`, `rcDecodeRestart.ts:177`; `noteKf`, `:191`; `kfWholeSum`, `:68`; `kfWhole`, `rc-dc-worker.ts:864` |
 | the error branch | a decoder error after the first frame keeps the path. It is reported to the agent as before and joins the ladder: at once when no restart came in the last 2 s, else at the ladder's next step, which it names (`why error`). A rebuilt decoder's `decoder-configure-error` joins it too. The worker's failed decoder reports once and takes nothing more until the page restarts it | `useRemoteControl.ts:9355`; `error`, `rcDecodeRestart.ts:169`; `onDecoderFailure`, `rc-dc-worker.ts:836`, its `configured = false` at `:846` |
-| the codec verdict | bans the transport for this page and remembers the cell for this device, as a failure before the first frame does (FR-77), then renegotiates | `useRemoteControl.ts:6050`; `banDcTransport`, `:9494` |
+| the codec verdict | bans the cell for this page (the transport, under the legacy rank) and remembers it for this device, as a failure before the first frame does (FR-77, #5043), then renegotiates: the codec's other chroma stays offered | `useRemoteControl.ts:6050`; `banDcTransport`, `:9506` |
 | what R1 keeps | R1's in-place rebuild and its budget, 3 rebuilds in 10 s (§11.11), come first and are unchanged. A restart uses none of the budget and posts no `decode-recovered`, which still counts R1's recoveries in budget alone | `createDecodeRecovery`, `rc-decode-recovery.ts:79` |
 
 **How every stall ends:**
@@ -7626,7 +7626,7 @@ nothing more until a frame comes out or a new path starts (`clear`, `rcDecodeRes
 | a `transport` stall at tick 10 | `[rc] media stalled 10 s, keyframe probe unanswered — re-creating session`, as before |
 | `transport` mid-ladder | `[rc] media stalled <s> s, <n> restarts in place, then bytes <moving or still>, pc <state>, control <open or closed> — re-creating session` |
 | the end, re-created | `[rc] media stalled <s> s, 3 restarts in place, <n> fed a whole key frame — re-creating session` |
-| the codec verdict | `[rc] <label> decoder cannot take this stream (<cell>, <codec>) - <transport> banned for this page, renegotiating` |
+| the codec verdict | `[rc] <label> decoder cannot take this stream (<cell>, <codec>) - <cell> banned for this page, renegotiating`, which names the transport under the legacy rank |
 
 **On the wire.** Each restart's answer is reported as `rc:decode-error` with the stage `restart` and the
 error `attempt <n>, why <error or stall>` (`decodeErrorStage`, `useRemoteControl.ts:2725`): a stage of its
@@ -7657,9 +7657,9 @@ in part or in the decoder's queue, is written off, and the restart's own ask bri
 
 **Timing against FR-93's waits.** ⚠️ A decode stall used to be re-created at tick 10. It now ends about
 24 s from its first stalled tick, so a session whose decoder never comes back is re-created, or its
-transport banned, some 14 s later than before, and each re-create then waits FR-93's ladder as before. A
+cell banned, some 14 s later than before, and each re-create then waits FR-93's ladder as before. A
 data-channel session that never painted but has bytes moving gets the ladder too: each dead-air attempt
-lasts about 24 s rather than 10 s, and its verdict can ban a transport before the first frame, as a decoder
+lasts about 24 s rather than 10 s, and its verdict can ban a cell before the first frame, as a decoder
 failure before the first frame already does. A stall that turns `transport` mid-ladder is re-created at the
 next tick, inside the 4 s the page otherwise gives a peer in `disconnected` to come back
 (`RC_PC_DISCONNECTED_GRACE_MS`, `useRemoteControl.ts:315`), and for a ladder an error started that can be
@@ -7670,7 +7670,7 @@ before tick 10.
 | What | What the page does | Where |
 |---|---|---|
 | a decoder error after the first frame, the switch on | never: the path stays and restarts in place | `useRemoteControl.ts:9355` |
-| a decoder error before the first frame | stops the path, bans the transport and renegotiates at once, as before: the `<video>` shows only until the new session | `useRemoteControl.ts:9381` |
+| a decoder error before the first frame | stops the path, bans the cell (the transport, under the legacy rank; #5043) and renegotiates at once, as before: the `<video>` shows only until the new session | `useRemoteControl.ts:9391` |
 | an error after the first frame with `roomler-rc-decode-recover=0` | stops the path for a `<video>` nothing feeds, until the watchdog's re-create at tick 10, as before | `useRemoteControl.ts:9366` |
 | a media plan that says the device sends over WebRTC | stops the path and shows the `<video>` that device feeds | `onMediaPlan`, `useRemoteControl.ts:8549` |
 | the worker did not take a moved channel | stops the path, relays on the page from then on, and reconnects at once | `onVideoChannelMoveFailed`, `useRemoteControl.ts:9536` |
@@ -7710,7 +7710,7 @@ channel relayed and moved) and `workers/rcFrameOrder.spec.ts` (the pure order).
 
 The composable spec's guards hold on 6a and after: a stall with no bytes, a peer not connected or `control`
 closed is re-created at tick 10 through the teardown (R15, R21); `rc:media-unavailable` and a consent wait
-hold the count at 0; a failure before the first frame bans the transport and renegotiates; and with
+hold the count at 0; a failure before the first frame bans the cell and renegotiates; and with
 `roomler-rc-decode-recover=0` the watchdog re-creates at tick 10 whatever moves, and an error after the
 first frame stops the path.
 
@@ -7990,11 +7990,26 @@ until this device's encoders are known"): 4:4:4 needs proof from both ends, beca
 chroma mismatch is a black screen, and only some devices send H.264 on a data channel,
 so an explicit H.264 pick runs the RTP track there, as before R13. The RTP row
 (`rtpRow`, `:893`) is H.264 4:2:0: `checking`, then `browserNoH264` where R is no. The
-failed cells are one reading for the picker and connect (`failedCellKeys`, `:809`): a
-remembered 4:2:0 failure and a page's ban cover both chromas of the codec, a 4:4:4
-failure its own cell, so the picker greys before the first connect what connect would
-refuse. An external page reads them under the key connect files them under
-(`ext:<code>`).
+failed cells are one reading for the picker and connect (`failedCellKeys`, `:814`), so
+the picker greys before the first connect what connect would refuse. An external page
+reads them under the key connect files them under (`ext:<code>`).
+
+**A failure covers its own cell** (#5043), whichever chroma failed, and whether this
+browser build remembers it for the device (FR-77) or this page banned it.
+- **The page ban.** A ban adds the session's cell (`codec:chroma`) to `failedDcCells`
+  (`useRemoteControl.ts:6645`). `failedCells` (`:6684`) reads that set, and the ban function
+  itself is `banDcTransport` (`:9506`).
+- **Why per cell.** Each chroma of a codec is its own decoder path. Android's Chrome decodes
+  VP9 profile 0 on the platform's decoder and profile 1 in software, and in #5043's window it
+  painted VP9 4:4:4 six times and VP9 4:2:0 never.
+- **What the old rule cost.** Until #5043 a 4:2:0 failure and every page ban covered both
+  chromas. On a host whose only data-channel codec is libvpx, the rank then fell to the RTP
+  track where VP9 4:4:4 would run.
+- **The cost of the rule now.** When both chromas fail, the codec takes one more attempt before
+  both are refused. A failure before the first frame bans at once, and a codec verdict comes
+  after the ladder's three restarts.
+- **The legacy rank keeps the old rule.** Under `roomler-rc-rank-legacy=1` it still reads the
+  page-scoped transport ban, `failedDcTransports`, as it always has.
 
 **The order.** Codec Auto takes the first row that runs (`autoOrder`,
 `videoCells.ts:971`), rung for rung the legacy rank's. "Hardware on both ends" is the

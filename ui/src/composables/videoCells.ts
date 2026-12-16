@@ -801,26 +801,19 @@ export function dcCodecsFromCaps(
   return out
 }
 
-/** The failed cells the rank reads, from the remembered failures (FR-77) and
- *  the transports this page has banned: a 4:2:0 failure and a ban cover both
- *  chromas of the codec (its transport, as connect has always read them), a
- *  4:4:4 failure that cell only. One reading for the picker and connect, so
- *  the picker greys before the first connect what connect would refuse. */
+/** The failed cells the rank reads: the ones remembered for this device in
+ *  this browser build (FR-77) and the ones this page has banned, each a
+ *  `codec:chroma` key. A failure covers its own cell only, whichever chroma
+ *  failed and wherever it was learned (#5043): each chroma of a codec is its
+ *  own decoder path. Android's Chrome decodes VP9 profile 0 on the platform's
+ *  decoder and profile 1 in software, and an HEVC Rext failure says nothing of
+ *  HEVC Main. Reading a 4:2:0 failure or a page's ban as the whole codec took
+ *  VP9 4:4:4 from a host whose only data-channel codec is libvpx. One reading
+ *  for the picker and connect, so the picker greys before the first connect
+ *  what connect would refuse. */
 export function failedCellKeys(remembered: ReadonlySet<string>, banned: Iterable<string>): Set<string> {
   const out = new Set(remembered)
-  const codecs = new Set<CellCodec>()
-  for (const key of remembered) {
-    const [codec, chroma] = key.split(':')
-    if (chroma === 'yuv420' && (CELL_CODECS as readonly string[]).includes(codec ?? '')) codecs.add(codec as CellCodec)
-  }
-  for (const t of banned) {
-    const codec = cellCodecOfTransport(t)
-    if (codec) codecs.add(codec)
-  }
-  for (const codec of codecs) {
-    out.add(cellKey(codec, 'yuv420'))
-    out.add(cellKey(codec, 'yuv444'))
-  }
+  for (const key of banned) out.add(key)
   return out
 }
 

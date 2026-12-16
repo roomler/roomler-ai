@@ -454,7 +454,7 @@ describe.each([RELAYED, MOVED])('FR-148 P4b-6 step 6b — the decode path restar
     const [cell] = cellOf()
     expect(cell).toMatch(/^vp9:yuv4(20|44)$/)
     expect(lines()).toContain(
-      `[rc] vp9-444 decoder cannot take this stream (${cell}, ${codec}) - ${DC} banned for this page, renegotiating`,
+      `[rc] vp9-444 decoder cannot take this stream (${cell}, ${codec}) - ${cell} banned for this page, renegotiating`,
     )
     expect(lines().filter((l) => l.includes(RECREATE))).toEqual([])
     expect(r.sentOf('rc:terminate')).toHaveLength(1)
@@ -590,15 +590,16 @@ describe.each([RELAYED, MOVED])('FR-148 P4b-6 step 6b — the decode path restar
     expect(r.sentOf('rc:terminate')).toEqual([])
   })
 
-  it('guard: a failure before the first frame bans the transport and renegotiates', async () => {
+  it('guard: a failure before the first frame bans the cell and renegotiates', async () => {
     const r = await live(false)
     const w = r.w()
     w.say({ type: 'decoder-error', error: 'Unsupported configuration' })
     await flush()
     expect(w.of('restart-decode')).toEqual([])
     expect(w.terminated).toBe(true)
-    expect(lines()).toContain(`[rc] ${DC} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`)
-    expect(cellOf()).toHaveLength(1)
+    // The one rank bans the cell, not its codec (#5043).
+    expect(cellOf()).toEqual(['vp9:yuv444'])
+    expect(lines()).toContain('[rc] vp9:yuv444 banned for this page (decoder failed before first frame) - reconnecting on the next-best transport')
     expect(r.sentOf('rc:terminate')).toHaveLength(1)
   })
 
