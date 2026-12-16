@@ -425,7 +425,7 @@ starts: while WTS did not answer, each session's start could leave up to three t
 (the monitor's first read past its bound, the poll's read after it, which the session's end left in flight, and
 `auto`'s read past its bound), and display match's presence reads (`display_match.rs:1701`) parked threads the same
 way, each through `spawn_blocking`: the 250 ms watcher's (`peer.rs:1616`) and a viewer's request's (`peer.rs:11992`,
-`:11744`). P2a gives each kind of lock read one read in flight in the process, which every caller of that kind joins
+`:12007`). P2a gives each kind of lock read one read in flight in the process, which every caller of that kind joins
 and waits for its own bound at most, with a ceiling for a read that never returns and a cap on the parked ones (the
 design's bound paragraph, D6). A WTS that never answers so leaves at most 1 + `STALE_CAP` reads in flight per kind,
 whatever the number of sessions, and display match's `spawn_blocking` threads (the mode switch) each wait the bound

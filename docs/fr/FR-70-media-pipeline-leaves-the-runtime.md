@@ -987,7 +987,7 @@ been lost.
   field (`peer.rs:7135`).
 - At adoption, `judge_swap` (`plan.rs:1079`, through `note_rate_swap_adopted`
   `:1041` and `note_dims_swap_adopted` `:1051`, wired at `peer.rs:8144` and
-  `:7966`) asks one question: **did the plan move while it opened?**
+  `:8052`) asks one question: **did the plan move while it opened?**
   - **It held** — the common case; opens are milliseconds on most backends: the
     replacement is judged exactly as an inline open is, against the
     controller's first target after adoption (`after_tick`, `plan.rs:1005`).
