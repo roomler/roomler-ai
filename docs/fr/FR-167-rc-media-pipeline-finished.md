@@ -726,7 +726,7 @@ flowchart TD
 
 #### D32: the capture hold is read at every capture (re)open, by one walk
 
-Taken on 2026-12-16 for #5025, read with anchors at `b1c485d579`, the PR's code.
+Taken on 2026-12-16 for #5025, read with anchors at `d6ec4aaa6c`, the PR's code.
 
 **The question** (#5025, with #5022's review m1). Two claims are read once per capture. Each capture open makes a new capture worker, with a new home for each claim (`agents/roomlerd/src/system_context/capture_pump.rs:690-692`):
 
@@ -779,9 +779,9 @@ flowchart TD
 
 | Where | What D32 does | Anchor |
 |---|---|---|
-| A pump's first open | `dc_capture_wait` (`pace.rs:80`) is `hold_at_open` with its reads passed in (`pace.rs:105`), the build's platform among them (`macos_build`, as `held_for` takes it), so its cells read the walk on the macOS lane too. The walk is made at most once for the open, by whichever hold asks first (`OneWalk`, `pace.rs:145`), and is never kept past the open | `agents/roomlerd/src/peer.rs:4148` (VP9-444), `:7047` (FFmpeg) |
-| An inline reopen: a capture error, or the FFmpeg pump's transport flip | `dc_reopen` (`pace.rs:229`), only with `zero_copy_shared` or `cross_adapter` on (`rereads`, `pace.rs:210`). The old capture is set aside and let go of first where the old or the new capture waits. The hold is read again after the backoff, right before the open. The empty guard is armed again on a change (`EmptyGuard::arm`, `pace.rs:828`) | `peer.rs:4865` (VP9-444 error), `:8268` (FFmpeg flip), `:9081` (FFmpeg error) |
-| Each capture stage's reopen: the FFmpeg pump's, and since #5009 the VP9-444 pump's on `encode_stage` | `dc_restage` (`pace.rs:273`), the hub's answer A to q1, with the `staged` its pump passed at its open (`true`, `false`). The hold is read again. Where it would now hold, the stage's capture stays paced and says so, in a line and a ladder entry with its own reason, `d32:held_at_stage_reopen` (`HELD_AT_STAGE_REOPEN`, `pace.rs:289`) | `peer.rs:7092` (FFmpeg), `agents/roomlerd/src/peer/vp9_stage.rs:194` (VP9-444) |
+| A pump's first open | `dc_capture_wait` (`pace.rs:80`) is `hold_at_open` with its reads passed in (`pace.rs:105`), the build's platform among them (`macos_build`, as `held_for` takes it), so its cells read the walk on the macOS lane too. The walk is made at most once for the open, by whichever hold asks first (`OneWalk`, `pace.rs:145`), and is never kept past the open | `agents/roomlerd/src/peer.rs:4147` (VP9-444), `:7046` (FFmpeg) |
+| An inline reopen: a capture error, or the FFmpeg pump's transport flip | `dc_reopen` (`pace.rs:229`), only with `zero_copy_shared` or `cross_adapter` on (`rereads`, `pace.rs:210`). The old capture is set aside and let go of first where the old or the new capture waits. The hold is read again after the backoff, right before the open. The empty guard is armed again on a change (`EmptyGuard::arm`, `pace.rs:828`) | `peer.rs:4864` (VP9-444 error), `:8267` (FFmpeg flip), `:9080` (FFmpeg error) |
+| Each capture stage's reopen: the FFmpeg pump's, and since #5009 the VP9-444 pump's on `encode_stage` | `dc_restage` (`pace.rs:273`), the hub's answer A to q1, with the `staged` its pump passed at its open (`true`, `false`). The hold is read again. Where it would now hold, the stage's capture stays paced and says so, in a line and a ladder entry with its own reason, `d32:held_at_stage_reopen` (`HELD_AT_STAGE_REOPEN`, `pace.rs:289`) | `peer.rs:7091` (FFmpeg), `agents/roomlerd/src/peer/vp9_stage.rs:194` (VP9-444) |
 | The walk | `system_context::gpu_cross::panel_in` and `panel_now` (`agents/roomlerd/src/system_context/gpu_cross.rs:127`, `:141`): one enumeration answers R5 (`Panel::cells`) and R17 (`Panel::class`, through `cross_adapter::class_in`, `cross_adapter.rs:135`) | |
 | R17's hold | `lands_with` (`pace.rs:496`), with no cache: its source is `walk` or `walk_failed`. The route's open writes no cache any more | `cross_adapter.rs:486-489` |
 
