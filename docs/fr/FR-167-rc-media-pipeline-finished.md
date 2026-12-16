@@ -273,6 +273,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 - D21 to D27, taken on 2026-12-15, are written in full in §5.1. A phase PR that relies on one of them cites it.
 - D29, taken on 2026-12-15 for R5's second PR, is written in full in §5.1 too.
 - D31, taken on 2026-12-15 for #5014 (R5's capture hold and its claim), is written in full in §5.1 too.
+- D32, taken on 2026-12-16 for #5025 (the capture hold at every capture (re)open, by one walk), is written in full in §5.1 too.
 - D33, taken on 2026-12-16 for R10 (#5028: its readers' order, its PRs, what one `open` reports, D3's cost and the OFF arm), is written in full in §5.1 too.
 - D34, proposed on 2026-12-16 from #5033's reading, was **taken on 2026-12-16 at B** by the hub under D21 (the operator was told and may veto), and is built behind `one_clock` (#5035). It is written in full in §5.1 too.
 
@@ -295,7 +296,8 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D26** | How does FR-79's stall verdict read a blocked send once R7 takes the DC mutex out? | **taken 2026-12-15 at A: keep FR-79's proxy** (§5.1). T2's discriminator goes to FR-148, with B2 | nothing; holds R7 (#4985), whose PR merges after this record. FR-148 (#3953) carries T2 with B2 |
 | **D27** | What does R7's pair read, now that its RED missed the bar set before the run? | **taken 2026-12-15** (§5.1): R7's two claims, each red at its RED's figure and nothing on the new arm, and four reads of what the user sees, none of which may regress. Set after the RED, before any GREEN | nothing; holds R7's pair (AC5 of #4985), which is read after this record is on master |
 | **D29** | FR-135 §6.3 draws R5's encoder acquiring the shared slot on device B. Does R5 build that, or a copy into B's own pool on the capture thread? | **taken 2026-12-15: the copy** (§5.1). It amends §6.3's diagram. The drawn form is reopened only on the Intel pair's evidence, as a decision of its own | nothing; holds R5's second PR (#4987), which builds it. Its cost is read by R5's pair |
-| **D31** | R5's capture hold and its claim read one predicate. The hold is read before any capture device exists: where does it learn the panel's vendor? | **taken 2026-12-15: a walk at the pump's open** (§5.1), by the rule the capture binds device A by, never a cache the claim writes | nothing; holds #5014's PR, which builds it. R5's pair reads `shares=` with the claim of the pump's first capture: a reopen reads the claim again and the hold not, until #5025 |
+| **D31** | R5's capture hold and its claim read one predicate. The hold is read before any capture device exists: where does it learn the panel's vendor? | **taken 2026-12-15: a walk at the pump's open** (§5.1), by the rule the capture binds device A by, never a cache the claim writes | nothing; holds #5014's PR, which builds it. R5's pair reads `shares=` with the claim of the pump's first capture: a reopen reads the claim again and the hold not, until D32 |
+| **D32** | The hold is read once a pump and the claims once a capture, and R17's class cache is never cleared. Which rule names the panel, do both gates stay, and does the cache stay as a fallback? | **taken 2026-12-16** (§5.1): one walk at every capture (re)open, by `find_primary_output`'s rule, both gates in front of it, the cache dropped. A capture stage's reopen the hold would hold stays paced and says so | nothing; holds #5025's PR, which builds it. The stage's residual (`d32:STAGE-HELD-1`) retires only when the stage runs a held session, proven by a lab cell; R8's canary counts `d32:held_at_stage_reopen` with its denominator |
 | **D33** | R10 moves FR-135 §6.5's readers onto the cell table and retires Media Foundation (D3). In what order, in how many PRs, what does one `open` report per attempt, and how do the OFF arm and the hello stay byte-identical? | **taken 2026-12-16** (§5.1): hello, pick, RTP bind and RTP open in R10a; the DataChannel's dispatcher and its open through one `open(binding, …)` on R8's opener in R10b; the GPU plan and the probe in R10c; the hybrid rule in R10d. Each attempt ends `Opened`, `Refused`, `Denied` or `Unproven`. The ON hello is recorded beside the OFF one and differs only by Media Foundation's part | nothing for R10a. R10b waits for #5009's merge. R10d's RED waits for the field week |
 | **D34** | Without `high_refresh`, every staged capture runs two clocks: the stage's cadence and its backend's own gate. Does `staged` alone hand the pace to the stage, at every rate, with `high_refresh` lifting only the rate cap above 60? | **taken 2026-12-16 at B** (§5.1), by the hub under D21, the operator told: #5033's reading is RED for two clocks on FFmpeg's staged path at 30 and 60 (scrap on DXGI 85-92 %, X11 94 % at 60 in one round, WGC's default gate 96-98 %). Built behind `one_clock`, off (#5035): `high_refresh` stands on it, and its canary entry brings it | a pair at 30 and 60 on the FFmpeg arms before `one_clock` merges on. Holds nothing |
 
@@ -711,7 +713,7 @@ flowchart TD
 
 **What it costs.** One factory and one enumeration of adapters and outputs at a pump's open, and only with `zero_copy_shared` on, GPU frames at the open, R17's route not landing, and a proof that proved a cell. A walk that fails keeps the hold.
 
-**What is left.** A panel that moves between the hold's read and a claim's: the two then read two panels, and the session loses speed. Never a stall. #5025 takes it up: the hold read again at every capture (re)open, by one walk that answers R5's and R17's questions alike.
+**What is left.** A panel that moves between the hold's read and a claim's: the two then read two panels, and the session loses speed. Never a stall. #5025 takes it up ([D32](#d32-the-capture-hold-is-read-at-every-capture-reopen-by-one-walk)): the hold read again at every capture (re)open, by one walk that answers R5's and R17's questions alike.
 
 | Window | How long | What the pair reads |
 |---|---|---|
@@ -722,7 +724,118 @@ flowchart TD
 
 **How it is kept.** `the_capture_hold_lifts_exactly_where_the_claim_takes_device_b` (`system_context::zero_copy_shared`) reads both readers on the same cells and proof, row by row, and was red on the old hold. `capture::pace` holds a cell for each of #5014's two cases, the rows where the two already agreed (unchanged), the other way (the hold now lifts), and the walk's rules. With `zero_copy_shared` off neither the proof nor the adapters are read.
 
-**Where it is written.** Here, in `docs/encoders.md`'s session form, in `docs/rc-media-pipeline.md`'s R5 section, and in the docs of `covers`, `capture::pace::shares` and `system_context::zero_copy_shared`.
+**Where it is written.** Here, in `docs/encoders.md`'s session form, in `docs/rc-media-pipeline.md`'s R5 section, and in the docs of `covers`, `capture::pace::shares` (`shares_with` since D32) and `system_context::zero_copy_shared`.
+
+#### D32: the capture hold is read at every capture (re)open, by one walk
+
+Taken on 2026-12-16 for #5025, read with anchors at `58487d6589`, the PR's code (with #5034 merged).
+
+**The question** (#5025, with #5022's review m1). Two claims are read once per capture. Each capture open makes a new capture worker, with a new home for each claim (`agents/roomlerd/src/system_context/capture_pump.rs:690-692`):
+
+- R5's claim: `system_context::zero_copy_shared::home_for` (`agents/roomlerd/src/system_context/zero_copy_shared.rs:103`).
+- R17's route: `system_context::cross_adapter::home_for` (`agents/roomlerd/src/system_context/cross_adapter.rs:382`).
+
+Their capture hold was read otherwise:
+
+| Hold | Read before D32 | What went stale |
+|---|---|---|
+| R5's, `capture::pace::shares` | once per pump, by D31's walk | A reopen's capture reads its claim anew: after a capture error, a persisted transport flip, or R4b's stage. The pump kept the hold it read at its open |
+| R17's, `capture::pace::lands` | once per pump, from a class cache (`pace::note_class`) and walked only while the cache was empty. Every SYSTEM capture's backend open wrote the cache, and nothing cleared it | The same, and across sessions as well: after the process's first capture, no hold walked again |
+
+So a laptop docked to a screen on another vendor's adapter could leave the hold lifted while the new capture's claim refused. That happens mid-session before a reopen, or between two sessions. Such a capture waits on the panel's device, which then hands out no GPU frame of its own, so every frame is read back on the CPU for the capture's life.
+
+Three things were settled first, and the hub accepted all three on 2026-12-16:
+
+1. **One rule names the panel.** R17's walk named it by `encode::gpu_cross::pair_at` (`agents/roomlerd/src/encode/gpu_cross.rs:199`). D31's walk named it by `dxgi_direct::find_primary_output` (`agents/roomlerd/src/system_context/dxgi_direct.rs:1780`). They are the same rule:
+   - `pair_at` takes the hardware adapter with `owns_panel`.
+   - `gpu_cross::adapters` sets `owns_panel` from `find_primary_output`'s LUID (`agents/roomlerd/src/system_context/gpu_cross.rs:83-106`).
+   - `find_primary_output` already skips a software adapter (`dxgi_direct.rs:1794`).
+   - So on every host the panel is `find_primary_output`'s adapter. On a hybrid laptop whose primary output is on the NVIDIA adapter, both name that adapter.
+   - Both claims bind by that adapter. Device A is made on it (`dxgi_direct.rs:565`). R5's claim reads device A's vendor, and R17's route reads its LUID.
+   - The two walks were two enumerations at two instants. One walk ends even that race.
+2. **Both gates stay in front of the one walk.**
+   - R17's role gate, `walk_in` (`agents/roomlerd/src/capture/pace.rs:526`): a User worker reads no class and walks nothing.
+   - R5's proof gate, `Proof::proves_none` inside `shares_with` (`pace.rs:446`): a proof that proved no cell covers nothing, so it needs no walk.
+3. **The cache goes, with no fallback.**
+   - A cache kept for a failed walk would serve the stale class exactly where the walk fails. That is where no output sits at the desktop's origin: a display off, or a mode change.
+   - A failed walk that holds costs only the pump's sleeps.
+
+**Taken.** The hold is read at every capture (re)open, by ONE walk that answers both questions:
+
+```mermaid
+flowchart TD
+  O["a DataChannel pump opens a capture: its first open, or a reopen with zero_copy_shared or cross_adapter on"] --> G{"capture_wait on, and GPU frames at this open?"}
+  G -->|"no"| N["no hold: nothing read past the switch, as before"]
+  G -->|"yes"| R{"R17: cross_adapter on, and the SYSTEM worker?"}
+  R -->|"yes"| W["ONE walk for this open: the adapter that owns the primary output, one enumeration"]
+  W -->|"Panel.class"| L{"in R17's class?"}
+  L -->|"yes"| U["the hold lifts: the capture waits"]
+  R -->|"no"| S{"R5: zero_copy_shared on, and the proof proved a cell?"}
+  L -->|"no"| S
+  S -->|"yes"| W2["the same walk, read again, never made twice"]
+  W2 -->|"Panel.cells"| C{"covers"}
+  C -->|"yes"| U
+  C -->|"no"| H["held: the pump keeps its sleeps"]
+  S -->|"no"| H
+```
+
+| Where | What D32 does | Anchor |
+|---|---|---|
+| A pump's first open | `dc_capture_wait` (`pace.rs:80`) is `hold_at_open` with its reads passed in (`pace.rs:105`), the build's platform among them (`macos_build`, as `held_for` takes it), so its cells read the walk on the macOS lane too. The walk is made at most once for the open, by whichever hold asks first (`OneWalk`, `pace.rs:145`), and is never kept past the open. The VP9-444 pump decides its stage once on that answer (#5033) and opens `Opens::first`, made on it (`agents/roomlerd/src/peer/vp9_stage.rs:217`) | `agents/roomlerd/src/peer.rs:4147` (VP9-444), `:7049` (FFmpeg) |
+| An inline reopen: a capture error, or the FFmpeg pump's transport flip | `dc_reopen` (`pace.rs:229`), only with `zero_copy_shared` or `cross_adapter` on (`rereads`, `pace.rs:210`). The old capture is set aside and let go of first where the old or the new capture waits. The hold is read again after the backoff, right before the open. The empty guard is armed again on a change (`EmptyGuard::arm`, `pace.rs:830`). Each such reopen makes its `Open` there, on the hold it read again (`dc_open(pace_capture, false, ..)`): the VP9-444 error arm keeps none from #5033's first read | `peer.rs:4867` (VP9-444 error, its open at `:4875`), `:8270` (FFmpeg flip), `:9083` (FFmpeg error) |
+| Each capture stage's reopen: the FFmpeg pump's, and since #5009 the VP9-444 pump's on `encode_stage` | `dc_restage` (`pace.rs:273`), the hub's answer A to q1, with the `staged` its pump passed at its open (`true`, `false`). The hold is read again. Where it would now hold, the stage's capture stays paced and says so: the info line always, and one ladder entry a reopen with its own reason, `d32:held_at_stage_reopen` (`HELD_AT_STAGE_REOPEN`, `pace.rs:289`), up to four a session on a cap of its own (R17's moves never starve it, a full ladder never drops it) | `peer.rs:7094` (FFmpeg); VP9-444 by `Opens::restage` (`vp9_stage.rs:228`), which its stage's opener opens (`vp9_stage.rs:302`) |
+| The walk | `system_context::gpu_cross::panel_in` and `panel_now` (`agents/roomlerd/src/system_context/gpu_cross.rs:127`, `:141`): one enumeration answers R5 (`Panel::cells`) and R17 (`Panel::class`, through `cross_adapter::class_in`, `cross_adapter.rs:135`) | |
+| R17's hold | `lands_with` (`pace.rs:496`), with no cache: its source is `walk` or `walk_failed`. The route's open writes no cache any more | `cross_adapter.rs:486-489` |
+
+**Why the stage's capture stays paced (q1 = A).**
+- R4b runs no held session (`a_session_on_gpu_frames_never_enters_the_stage`, `agents/roomlerd/src/capture/stage.rs:3793`).
+- With `encode_stage` (R8) on, the stage is the session's only frame source. A held capture inside it would be a form no stage has carried.
+- So the stage's capture keeps the pace it opened with, and the residual is counted rather than hidden.
+
+**What it costs.**
+- At each open that asks for the walk: one DXGI factory and one enumeration of adapters and outputs. That is an open with GPU frames, and a gate that lets the walk through.
+- At a reopen with both switches off: nothing.
+- The field reads `walk_us` on the open's line: `FR-167 D32: one walk at this capture open read the panel's adapter for both holds`, or `… failed, so both holds hold`.
+- `the_one_walk_is_cheap_at_an_open` bounds it in CI: p90 under 50 ms and the worst under 500 ms, over 32 walks.
+
+**What is left.**
+
+| Residual | What it costs | Where it ends |
+|---|---|---|
+| A capture stage's reopen that the hold would now hold (q1 = A) | That capture reads CPU frames until a later reopen that the hold lifts. Counted in `rc:media-plan` as `d32:held_at_stage_reopen`: one ladder entry a reopen, up to four a session on a cap of its own (R17's moves never starve it, a full ladder never drops it); the info line always | Only in the stage itself: the row retires when the stage learns to run a held session (its capture paced on CPU frames, or reopened off the stage), proven by a lab cell that docks a laptop to a screen on another vendor's adapter mid-session. The fleet count on R8's canary is read with its denominator stated (stage reopens on a multi-adapter host with either claim on), and a week that reads none retires nothing. Ledger row `d32:STAGE-HELD-1` in `docs/plans/rc-media-debt.tsv` |
+| A panel that moves inside one capture's life: an in-place re-climb, or a `reset` | Each claim belongs to its capture for that capture's life. R17's: `claimed \|=` (`cross_adapter.rs:511`). R5's: from its first DXGI open on. A capture R17 claimed reads CPU frames until its route opens, which is R17's own rule. R5's rebuilds device B on the new adapter, and its misses fall to the CPU | That capture's next reopen, which D32 reads |
+
+**OFF arm.** With `zero_copy_shared` and `cross_adapter` both off, or sent back by `rc_media_legacy`:
+- A reopen reads nothing new and says nothing (`with_both_claims_off_a_reopen_reads_nothing_new`).
+- The pump's first answer stands.
+- The pumps' let-go, backoff and open run in their old order.
+
+**How it is kept.** The red cells ran on master's code first, in #5025's PR's first commit:
+
+| Cell | Module |
+|---|---|
+| `a_reopen_after_the_panel_moved_reads_the_hold_again` | `capture::pace` |
+| `a_reopen_after_the_route_s_class_went_reads_the_hold_again` | `capture::pace` |
+| `one_walk_at_an_open_answers_both_holds_and_the_next_open_walks_again` | `capture::pace` |
+| `a_stage_reopen_the_hold_would_hold_stays_paced_and_says_so` | `capture::pace` |
+| `every_dc_pump_reopen_reads_the_hold_again` | `capture::pace` |
+| `a_panel_that_moved_between_sessions_is_read_as_it_is_now` | `system_context::cross_adapter`, through the capture open that wrote the cache |
+| `the_vp9_stage_s_reopen_reads_the_hold_again` | `capture::pace`, after #5009 gave the VP9-444 pump a capture stage (red locally at `413705e1ca` (`left: 0, right: 1`), on the merge with it) |
+| `each_vp9_444_open_from_one_decision_reads_the_walk` | `capture::pace`, after #5034 gave the VP9-444 pump one stage decision before its first open (`vp9_stage::Opens`): each of its three opens reads the walk where its capture opens. Red locally at `59a0a71de3`, the merge with it as text, with eight misses: `Opens` kept a stage-less `Open` from the first read, the error arm opened it, and the stage's opener opened `first` with no `dc_restage` |
+
+Six more cells pin the rest:
+- `the_one_walk_names_the_panel_the_capture_binds` pins the one rule.
+- `both_gates_stand_in_front_of_the_one_walk` pins the gates.
+- `the_one_walk_is_cheap_at_an_open` pins the cost.
+- `a_stage_held_arrow_has_a_cap_of_its_own` (`media_plan`, every lane) pins the stage-held entry's own cap.
+- `a_stage_held_reopen_writes_its_own_ladder_entry` (`capture::pace`, the capture-cells lane only, where its writer compiles) pins the entry the stage writes.
+- `the_stage_s_reopen_reads_the_hold_again_and_opens_the_first_open` (`peer::vp9_stage`, the vp9-444 lane) pins that the VP9-444 stage's reopen reads the hold again with either claim on, and opens the first open at either pace.
+
+**Where it is written.** Here, and in:
+- `docs/encoders.md`'s session form;
+- `docs/rc-media-pipeline.md`'s R5 section;
+- `docs/remote-control.md`'s R17 lines;
+- the docs of `capture::pace`.
 
 #### D33: R10's readers, in the order they flip, and what one `open` reports
 
@@ -849,7 +962,7 @@ This may be part of R12's own RED, "0.9-42.1 % of windows at 90 % of target" (§
 | the same as R12's, with `high_refresh` held by the crash guard | old | old | `high_refresh:crashed` |
 | `capture_wait,capture_stage,one_clock` | old | new, `canary` | none |
 
-**A capture with no clock never reaches a pump's own loop (#5034's review, m2).** Under B the handover reaches every staged session once the path is on. That "a capture no stage paces keeps its gate" rested on the shape of the code between a pump's first open and its loop, pinned by source-text counts. So each data-channel pump now hands its own loop what `capture::stage::at_own_loop` gives back, on the line before the loop: a capture opened for a stage's pace is let go there, with a warning, and the loop's error arm reopens it `unstaged`, with its gate. A `StagedCapture` (the R4b stage FFmpeg's loop reads) answers `false` and passes as it was. It was built before the handover, in the same PR.
+**A capture with no clock never reaches a pump's own loop (#5034's review, m2).** Under B the handover reaches every staged session once the path is on. That "a capture no stage paces keeps its gate" rested on the shape of the code between a pump's first open and its loop, pinned by source-text counts. So each data-channel pump now hands its own loop what `capture::stage::at_own_loop` gives back, on the line before the loop: a capture opened for a stage's pace is let go there, with a warning, and the loop's error arm reopens it stage-less, on the hold it read again (D32), with its gate. A `StagedCapture` (the R4b stage FFmpeg's loop reads) answers `false` and passes as it was. It was built before the handover, in the same PR.
 
 **The GREEN (the stage harness, `one_clock` on beside off).** The arm is the product's own decision, `pace::dc_open(true, true, ..)` under each canary, never one picked by hand: `peer::vp9_stage::two_clocks::with_one_clock_every_staged_arm_reads_its_target`, ignored, about three minutes. Its RED on master's code ran every arm on its own gate, because `one_clock` was an unknown entry there, and failed on all twelve. Its GREEN, on #5035's build (frames handed to the stage a second, and their interval's p90; a range spans the 60 and 144 Hz panels):
 
@@ -868,7 +981,7 @@ On `one_clock` every arm is on `Gate::Stage`, and the stage took every frame it 
   - scrap grabs at every ask;
   - SYSTEM GDI blits with no bucket (it ran 58-61 frames a second at a 30 target, #3272).
 
-  Before D34 only a `high_refresh` canary could reach it. Under B every staged session can, once the path is on. Its guards: `stage::no_stage` lets go of a capture opened for a stage that did not start; `stage::at_own_loop` lets go of one that reaches a pump's own loop (m2); each pump's stage-less reopen states `false` (`unstaged`); and each pump's cells pin every open kind.
+  Before D34 only a `high_refresh` canary could reach it. Under B every staged session can, once the path is on. Its guards: `stage::no_stage` lets go of a capture opened for a stage that did not start; `stage::at_own_loop` lets go of one that reaches a pump's own loop (m2); each pump's stage-less reopen states `false` (made at the reopen, on the hold it read again: D32); and each pump's cells pin every open kind.
 - **The stage's fine wait on every staged session**, not just on a `high_refresh` canary. That is a high-resolution waitable timer on Windows for the last 2 ms before each tick: one more wake a frame, at 30 and 60 as well. Its cost is read on the pair, on the GDI and WGC arms.
 - **What else moves with the handover** (`docs/rc-media-pipeline.md` §12's table):
   - WGC's `MinUpdateInterval` after a move is set at once, not on the worker's 100 ms poll;
