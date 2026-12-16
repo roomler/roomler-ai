@@ -444,9 +444,17 @@ impl RemoteConfigServices {
     /// session runs the rows only where this arm rendered the hello it was
     /// offered (`encode::cell_table::arm`); one whose own entry the guard
     /// holds runs the old readers whatever the hello says.
+    ///
+    /// R10b (the #5029 review's n2): behind the crash guard, read without a
+    /// wait or a write (`CanaryGuard::held_now`), so a held `cell_table`, or a
+    /// held path it stands on, renders the OFF hello as it runs OFF sessions.
     pub fn cell_table_hello(&self) -> bool {
-        self.media_paths()
-            .is_new(crate::media_paths::MediaPath::CellTable)
+        let (legacy, canary) = self.media_entries(None);
+        let held = match &self.canary_guard {
+            None => Some(Vec::new()),
+            Some(guard) => guard.held_now(&canary),
+        };
+        cell_table_hello_of(&legacy, &canary, held)
     }
 
     /// FR-167 D23 — the `rc_media_canary` entries the crash guard holds that
@@ -1248,9 +1256,56 @@ impl std::fmt::Debug for TokenWrite {
     }
 }
 
+/// [`RemoteConfigServices::cell_table_hello`], pure: `held` is what the guard
+/// holds of `canary`, `None` while its record is being written. Then this
+/// beat renders the OFF hello, which every session can be served from; the
+/// next beat reads the guard again.
+fn cell_table_hello_of(
+    legacy: &crate::media_paths::Entries,
+    canary: &crate::media_paths::Entries,
+    held: Option<Vec<(crate::media_paths::MediaPath, crate::media_paths::Refusal)>>,
+) -> bool {
+    use crate::media_paths::{MediaPath, Rules, resolve_guarded};
+    let Some(held) = held else {
+        return false;
+    };
+    resolve_guarded(legacy, canary, &held, Rules::THIS_BUILD).is_new(MediaPath::CellTable)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FR-167 D33 (R10b, the #5029 review's n2) — the hello's arm of
+    /// `cell_table` reads the crash guard: a held `cell_table`, or a held path
+    /// it stands on, renders the OFF hello, and so does a guard whose record
+    /// is being written; nothing held renders what the lists say.
+    #[test]
+    fn the_hello_s_arm_reads_the_crash_guard() {
+        use crate::media_paths::{MediaPath::*, Refusal, parse};
+        let legacy = parse(None);
+        // The list that turns it on: the stage and the three it stands on.
+        let canary = parse(Some(
+            "capture_wait,capture_stage,dc_sink,encode_stage,cell_table",
+        ));
+        assert!(cell_table_hello_of(&legacy, &canary, Some(vec![])));
+        assert!(!cell_table_hello_of(
+            &legacy,
+            &canary,
+            Some(vec![(CellTable, Refusal::Crashed)])
+        ));
+        assert!(!cell_table_hello_of(
+            &legacy,
+            &canary,
+            Some(vec![(EncodeStage, Refusal::Crashed)])
+        ));
+        assert!(!cell_table_hello_of(&legacy, &canary, None));
+        assert!(!cell_table_hello_of(
+            &parse(Some("cell_table")),
+            &canary,
+            Some(vec![])
+        ));
+    }
 
     /// A permit of no lock, for the writers' cells that are not about it.
     fn no_lock() -> crate::one_row::WritePermit {

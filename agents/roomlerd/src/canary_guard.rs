@@ -370,6 +370,28 @@ impl CanaryGuard {
             .collect()
     }
 
+    /// FR-167 D33 (R10b, the #5029 review's n2) — [`Self::withheld`], read
+    /// without waiting and without writing: no lift, no save, and `None`
+    /// while another thread holds the record (a session's open or release,
+    /// across its write's flush). For the hello's arm of `cell_table`, which is
+    /// rendered on an org's control loop (`Announcer::caps`), where a wait on a
+    /// flush is what review 2's P2 kept out.
+    pub fn held_now(&self, canary: &Entries) -> Option<Vec<(MediaPath, Refusal)>> {
+        let inner = match self.inner.try_lock() {
+            Ok(inner) => inner,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(
+            canary
+                .paths
+                .iter()
+                .filter(|p| inner.record.held.iter().any(|h| h.entry == p.wire()))
+                .map(|p| (*p, Refusal::Crashed))
+                .collect(),
+        )
+    }
+
     /// A push carried `rc_media_canary` as `value` (past the push's gates,
     /// applied or found already in the file): the guard remembers the names
     /// it holds, and lifts each held entry it no longer names (a kill push).
@@ -644,6 +666,40 @@ mod tests {
             third.withheld(&entries(list)),
             vec![(CaptureWait, Refusal::Crashed)]
         );
+    }
+
+    /// FR-167 D33 (R10b, n2) — the hello's read of the guard holds what
+    /// `withheld` holds, writes nothing, and answers `None` rather than wait
+    /// while the record is held.
+    #[test]
+    fn the_hello_s_read_holds_what_a_session_s_does_and_never_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = "encode_stage,cell_table";
+        let guard = guard_in(dir.path(), Some(list));
+        assert_eq!(guard.held_now(&entries(list)), Some(vec![]));
+        let mark = guard
+            .open(bson::oid::ObjectId::new(), &[CellTable])
+            .unwrap();
+        std::mem::forget(mark);
+
+        let next = guard_in(dir.path(), Some(list));
+        let before = std::fs::read(dir.path().join(RECORD_FILE)).unwrap();
+        assert_eq!(
+            next.held_now(&entries(list)),
+            Some(vec![(CellTable, Refusal::Crashed)])
+        );
+        assert_eq!(
+            next.held_now(&entries(list)),
+            Some(next.withheld(&entries(list)))
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(RECORD_FILE)).unwrap(),
+            before,
+            "the read wrote nothing"
+        );
+        let busy = next.lock();
+        assert_eq!(next.held_now(&entries(list)), None, "never a wait");
+        drop(busy);
     }
 
     /// The hub's ruling (a), the start's half: the guard reads no boot id and

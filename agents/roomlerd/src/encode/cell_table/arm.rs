@@ -12,8 +12,10 @@
 //! sends a hello (a delegated GUI worker) keeps this off, and its sessions run
 //! the old readers.
 //!
-//! ⚠️ Precondition: the ON hello is a strict subset of the OFF one
-//! (`the_on_hello_is_the_off_hello_less_media_foundation`). The arm is per
+//! ⚠️ Precondition: the ON hello is a strict subset of the OFF one, under
+//! every preference (`the_on_hello_is_the_off_hello_less_media_foundation`;
+//! `the_on_hello_never_offers_what_the_off_one_lacks` since R10b's hello
+//! reads the preference, the #5029 review's n1). The arm is per
 //! process and set when the caps are built, not when a viewer read them, so a
 //! secondary org's session can run ON before its own beat re-sent an ON hello,
 //! and a viewer page opened on the OFF hello can start an ON session. Both are

@@ -6011,8 +6011,10 @@ async fn handle_server_msg(
             // made here once the transport is known: a DataChannel binds its
             // transport's codec (Dv1), the RTP track a codec with a row its
             // open walks, never Media Foundation's (D3). No row is a refusal
-            // by name below. Off, the request's pick stands as before.
-            let (chosen_codec, negotiated_transport, unbound) = if media_paths
+            // by name below. Off, the request's pick stands as before. R10b:
+            // the binding goes on to the peer, whose DataChannel pump and
+            // stage openers read it (`peer::dc_on`, `cell_table::bound`).
+            let (chosen_codec, negotiated_transport, unbound, binding) = if media_paths
                 .is_new(crate::media_paths::MediaPath::CellTable)
             {
                 let (transport, bound) = binding_at_the_offer(
@@ -6031,9 +6033,10 @@ async fn handle_server_msg(
                             was = %setup.codec.chosen,
                             "rc:sdp.offer — the session binds the cell table's rows (FR-167 D33)"
                         );
-                        (binding.codec_name().to_string(), transport, None)
+                        let codec = binding.codec_name().to_string();
+                        (codec, transport, None, Some(binding))
                     }
-                    Err(no) => (setup.codec.chosen.clone(), transport, Some(no)),
+                    Err(no) => (setup.codec.chosen.clone(), transport, Some(no), None),
                 }
             } else {
                 let (codec, transport) = picks_for_the_offer(
@@ -6042,7 +6045,7 @@ async fn handle_server_msg(
                     // #3439 — never a wait on the probe inside this loop.
                     crate::encode::caps::answer_now,
                 );
-                (codec, transport, None)
+                (codec, transport, None, None)
             };
             // #2231 — the RTP video track's codec, read from this offer: on a
             // DataChannel transport it moves to VP8 when the browser cannot
@@ -6206,6 +6209,7 @@ async fn handle_server_msg(
                 // loop that holds it (the clone drops with the peer).
                 carrier_ready_tx.clone(),
                 media_paths,
+                binding,
                 // #4611 — every interface, as `OrgCtx::primary`/`secondary`
                 // set it; loopback only in a test that asked for it.
                 ctx.rc_gather,
@@ -11248,6 +11252,7 @@ mod tests {
             // the helper the arm would call.
             mpsc::channel(1).0,
             crate::media_paths::MediaPaths::default(),
+            None,
             Gather::LoopbackOnly,
         )
         .await

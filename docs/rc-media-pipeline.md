@@ -1146,9 +1146,9 @@ What part 2 added to the shared parts, each additive and inert on FFmpeg's law:
 FR-135 §6.5 has one table of cells, and R9 built it beside the code (§7). R10 moves its readers
 onto the rows in the order of [FR-167's D33](fr/FR-167-rc-media-pipeline-finished.md#d33-r10s-readers-in-the-order-they-flip-and-what-one-open-reports),
 and retires Media Foundation under D3. Its first PR (#5029, #5028) flips the hello, the pick, the
-RTP bind and the RTP open, behind `cell_table`, off by default. The DataChannel's dispatcher and
-open (R10b, after R8's second part), the GPU plan and the probe (R10c) and the hybrid rule (R10d)
-come after it.
+RTP bind and the RTP open, behind `cell_table`, off by default. Its second (R10b, part 2 below)
+flips the DataChannel's dispatcher and open. The GPU plan and the probe (R10c) and the hybrid rule
+(R10d) come after them.
 
 **What a session reads, by arm.**
 
@@ -1230,7 +1230,102 @@ take it.
 | Stands on | `encode_stage`, and through it `capture_wait`, `capture_stage` and `dc_sink`; refused `cell_table:requires:<path>` without them, and `cell_table:hello` while the hello's arm is off |
 | Turn it on | `rc_media_canary=capture_wait,capture_stage,dc_sink,encode_stage,cell_table`; `rc_media_legacy=cell_table`, or `encode_stage`, keeps the old readers. Not on a device whose sessions paint over RTP until D24's read (above) |
 | Its plan | an ON RTP session's `rc:media-plan` shows `cell_table` in `new` beside `encode_stage:rtp_track` in `refused`: correct, since the RTP track has no stage, and the stand exists for the DataChannel's opener |
-| The hello's arm | per process, set when the caps are built (`cell_table::arm`); safe only while the ON hello is a strict subset of the OFF one, which a cell holds. R10b makes it per connection before an ON hello advertises more (D33's R10b item) |
+| The hello's arm | per process, set when the caps are built (`cell_table::arm`); safe only while the ON hello is a strict subset of the OFF one, which `the_on_hello_never_offers_what_the_off_one_lacks` holds under every preference since R10b. It goes per connection the day that cell fails. Since R10b it reads the crash guard too (below) |
+
+### Part 2 (R10b): the DataChannel's dispatcher and its open read the binding (#5028)
+
+R10's second PR flips D33's rows 4 and 5 for the DataChannel, behind the same `cell_table`, off
+by default: the pump a session runs, and every open its stage makes, come from the binding its
+offer made. The DataChannel's hello and the DataChannel half of `encoder_preference` (Dv14) move
+in the same PR, as D33's amendment asked.
+
+**What a DataChannel session reads, by arm.**
+
+| Reader | Off (the code as it was) | On |
+|---|---|---|
+| The hello's DataChannel transports | `caps::assemble`, whatever the preference | `hello_on(caps, preference)`: a DataChannel transport only where `pick` binds it under the preference `run` resolved (`resolved_preference`); under `software` no FFmpeg DataChannel, and `data-channel-vp9-444` on libvpx's software rows |
+| The pick's preference | the RTP track's rows only | both paths: `software` keeps the rows the hello calls software |
+| The pump | `media_pump`'s four arms, by the negotiated transport, and `vp9_qsv`'s probe open in the daemon for `data-channel-vp9-444` | `peer::dc_on::run`, at the pump's spawn: the family of the binding's first row (`cell_table::dispatch`), with one pre-open where the binding mixes families |
+| A pump this build lacks | falls through to the RTP track | never reached from a proven row; ends by name, `no_common_codec` (the review's n3) |
+| The stage's open | each pump's cascade (`FfmpegDcCodec::open`, libvpx's inline open) | the binding's rows (`cell_table::bound::open_rows`): FFmpeg's through `encode_stage_ffmpeg::open_fn`, libvpx's through `VpxOpener::bound` |
+| A VP9 ask that states no chroma | FFmpeg's 4:2:0 open first, then libvpx at its default (`ROOMLERD_VP9_CHROMA`, else 4:4:4) | the same, by rows: FFmpeg's 4:2:0 rows, then libvpx's at its default (`pick::unsaid_chroma`). R10a bound libvpx's default for both families, so an Intel or VA-API host lost hardware VP9 with `cell_table` on; R10b found and fixed it |
+
+```mermaid
+flowchart LR
+  O["the offer:<br/>binding_at_the_offer"] -->|"cell_table on,<br/>a DataChannel"| D["dc_on::run<br/>at the pump's spawn"]
+  O -->|"off, or RTP"| M["media_pump<br/>(its four arms: OFF)"]
+  D --> X{"rows mix<br/>families?"}
+  X -->|"no"| A["the first row's family"]
+  X -->|"yes"| P["pre-open the first row<br/>(480x270, the walk's gates)<br/>plan: pre_open"]
+  P -->|"opened"| A
+  P -->|"did not"| N["the next family's pump"]
+  A --> H["bound::hold:<br/>the binding by session id"]
+  N --> H
+  H --> F["FFmpeg: encode_stage_ffmpeg::open_fn"]
+  H --> V["libvpx: VpxOpener::bound"]
+  F --> W["bound::open_rows:<br/>denylist, Unproven, one named open;<br/>each failed row on the trail by its cell"]
+  V --> W
+```
+
+**The pre-open (the hub's q10b1 ruling (a)).** Only a binding that mixes families pre-opens, and
+only its first row: today VP9's, FFmpeg's `vp9_qsv` or `vp9_vaapi` before libvpx. It runs on a
+blocking thread, reads the walk's gates first (the denylist, then the answer in force), and opens
+the row at the capability probe's 480×270, as OFF's `vp9_qsv` probe did. Opened, the session runs
+FFmpeg's pump; anything else runs the next family's. Either way the plan's `pre_open` reads
+`<kind>:<cell>` (`opened:vp9_qsv:yuv420`, `refused:vp9_qsv:yuv420`), and one that fell through is
+also an arrow to the next family's first row, its `why` beginning `pre-open`. A host whose answer
+proves two FFmpeg VP9 rows pre-opens the first alone, where OFF's `new_vp9` tries both; no recorded
+host does. One open that walks a binding across families is R11's (`r10b:PREOPEN-1` in
+`docs/plans/rc-media-debt.tsv`).
+
+**One open of the binding's rows.** The binding is held by the session's id for its pump's life
+(`cell_table::bound::hold`). The two old pumps' signatures and the four OFF arms stay as they were:
+the openers read the binding where the stage builds them.
+- FFmpeg's walks its FFmpeg rows in the cascades' order (`bound::ffmpeg_order`): at 4:4:4 the
+  binding's own order, which holds HEVC's and H.264's 4:2:0 fallback after their 4:4:4 rows and
+  none for VP9; at 4:2:0 its 4:2:0 rows, the backend that opened last first (rc.445), each by one
+  named open (`FfmpegEncoder::open_row`).
+- libvpx's walks its row at the plan's chroma.
+- Each row ends in one `Attempt`. `Denied` reads the denylist before any open. `Unproven` (new here)
+  is a row the answer in force no longer proves, a later caps try having withdrawn it after the
+  offer bound it. `Refused` is the backend's own error. A row that did not open is on the open's
+  trail by its cell (`media_plan::unrecorded` sets the FFmpeg dispatch's own note by encoder name
+  aside), so the shell writes its arrows as it writes a cascade's, and a failed replacement keeps
+  the live encoder as before.
+- A session whose stage was refused (`encode_stage:<why>`) runs the old loop, whose open is the
+  cascade: `cell_table` leaves `new` with it, as `cell_table:requires:encode_stage`
+  (`media_plan::path_refused`). A follower of a shared pipeline opens nothing: it runs its
+  leader's encoder, as under OFF.
+
+**The ladder's kinds (the #5029 review's n4).** An arrow whose `from` is a cell-table row, noted with
+its attempt's words, carries `kind`: `refused`, `denied` or `unproven` (`cell_table::note_kind`),
+on the RTP walk's arrows too. A cascade's candidate is named by its encoder and carries none, so an
+OFF session's plan is byte-identical. The viewer leaves only `capture` arrows out of the cells it
+names, so it reads the new kinds as cells.
+
+**The hello's arm and the crash guard (n1, n2).** The arm stays per process: R10b's hello only
+drops, and a cell holds that under every preference. It now reads the crash guard: a held
+`cell_table`, or a held path under it, renders the OFF hello, as such a session runs OFF. The read
+is `CanaryGuard::held_now`, which never waits on the record's flush and never writes, since the
+hello is rendered on an org's control loop. A record held by a write that moment renders the OFF
+hello for that beat.
+
+**How it is held.**
+
+| Cell | Holds |
+|---|---|
+| `a_dc_session_runs_the_family_of_its_bindings_first_row` (`encode/cell_table/tests.rs`) | R10b's RED, 456 wrong on the stub (the OFF rule by transport): every recorded host × DataChannel transport × chroma ask × preference × both pre-open outcomes runs its binding's first family, pre-opens only a mixed binding's first row, and walks a non-empty run of its own family. The ON = OFF cell for both pre-open outcomes |
+| `an_unsaid_vp9_ask_binds_what_the_off_dispatcher_opens`, `an_unsaid_vp9_ask_on_a_qsv_or_vaapi_host_binds_its_ffmpeg_420_row_first` | the unsaid VP9 ask binds OFF's order by rows; RED 10 wrong on the QSV and VA-API hosts. The second is the hub's pin: the FFmpeg 4:2:0 row first, libvpx after it, no chroma claimed |
+| `a_software_dc_binding_holds_only_software_rows` | Dv14's DataChannel half: RED 136 wrong, where `admits` let every DataChannel row through |
+| `every_advertised_transport_binds_under_every_preference` | R10's invariant, green at every commit of R10b: the DataChannel's hello and its `admits` moved in one commit |
+| `the_on_hello_never_offers_what_the_off_one_lacks` | n1: the per-process arm's precondition, under every preference |
+| `the_four_dc_arms_stand_verbatim_on_the_off_branch` | D33's source cell: `media_pump`'s four arms, from the AV1 arm's first line to `on_rtp_track`, by length and FNV-1a hash |
+| `a_held_binding_is_read_by_its_session_alone_until_the_hold_drops`, `an_ffmpeg_open_walks_the_cascades_order_by_rows`, `a_dc_open_notes_each_row_it_tried_once_by_its_cell` (`encode/cell_table/bound.rs`) | the registry, the FFmpeg order, and one note a row, by its cell |
+| `a_trail_entry_names_its_kind_only_for_a_cell_table_row` (`open.rs`), `a_pre_open_and_a_rows_kind_reach_the_plan`, `an_unrecorded_note_is_set_aside_and_the_recording_goes_on` (`media_plan.rs`) | n4's kinds, the plan's `pre_open`, and the dispatch's own note set aside |
+| `the_hello_s_read_holds_what_a_session_s_does_and_never_waits` (`canary_guard.rs`), `the_hello_s_arm_reads_the_crash_guard` (`remote_config.rs`) | n2: the hello's read of the guard, with no wait and no write |
+
+`encoder-smoke`'s mirror of the binding (D33 row 5) moves to R10c: a CLI process holds no probe
+answer to bind from until the probe reads the rows (D33 row 7).
 
 ---
 
@@ -1282,7 +1377,7 @@ What it carries:
   uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
   refuses 120). Their numbers go into FR-135 §14's rows.
 - **The phases FR-135 did not build**: R5 (two D3D11 devices; its two PRs, the proof and the hand-off, are §13), R7 (`DcSink`, built off by default: §9), R14 (if S5's RED
-  reads), R8 (one encode loop, with FR-70's M3b; its first part, the FFmpeg loop, is §14), R10 (readers flip to the cell table; its first part, the hello, the pick and the RTP track, is §15), R11 and R11b (the RTP sink,
+  reads), R8 (one encode loop, with FR-70's M3b; its first part, the FFmpeg loop, is §14), R10 (readers flip to the cell table; its first part, the hello, the pick and the RTP track, and its second, the DataChannel's pump and open, are §15), R11 and R11b (the RTP sink,
   or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144; its first two PRs are
   §12), R13's second PR,
   R15 (the deletions), R16 (the docs).
@@ -1301,7 +1396,7 @@ file (`scripts/code-map-audit.sh`).
 | File | Owns |
 |---|---|
 | `agents/roomlerd/src/media_paths.rs` | the media paths: `MediaPath`, `THIS_BUILD` and `Rules`, `parse`, `resolve_with` and `resolve_guarded`, `MediaPaths`, `Refusal`, `new_wire`; R10's hold to the hello's arm, `with_hello_arm` |
-| `agents/roomlerd/src/canary_guard.rs` | FR-167 D23, the crash guard of `rc_media_canary`: the write-ahead record (flushed before the session runs), `CanaryMark` and its `RELEASE_GRACE`, the hold at start, `note_push`, `ask_clean_stop` and `finish_clean_stop` |
+| `agents/roomlerd/src/canary_guard.rs` | FR-167 D23, the crash guard of `rc_media_canary`: the write-ahead record (flushed before the session runs), `CanaryMark` and its `RELEASE_GRACE`, the hold at start, `note_push`, `ask_clean_stop` and `finish_clean_stop`; the hello's read, `held_now` (R10b) |
 | `agents/roomlerd/src/remote_config.rs` | the keys' live read at a session's open: `RemoteConfigServices`, `media_paths_with`, `media_paths_for_session` (behind the crash guard), `canary_held`, `adopt_local`; the hello's arm of `cell_table`, `cell_table_hello` |
 | `crates/agent-core/src/config_surface.rs` | the local keys and their shape check: `validate_media_path_list` |
 | `crates/remote_control/src/models.rs` | the pushed key and its shape: `DesiredConfig`, `check_media_path_list`; the summary, `SessionVideo` |
@@ -1314,14 +1409,17 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/workers/rc-decode-recovery.ts` | R1's budget: `DECODE_RECOVER_MAX_ATTEMPTS`, `createDecodeRecovery` |
 | `ui/src/workers/rc-frame-order.ts` | FR-148's frame order, which holds R1's gap rule: `createFrameOrder` |
 | `ui/src/composables/rcDecodeRestart.ts` | the restart in place: `classifyStall`, `DECODE_RESTART_WAITS_MS`, `createDecodeRestartLadder` |
-| `agents/roomlerd/src/media_plan.rs` | `rc:media-plan`: `Plan`, `Step`, `Stopped`, `start`, `gpu_cross`, `new`; a refused path, `path_refused`, and a follower's word from its leader, `follow_leader` (#5009 review m3); R10's RTP open, `rtp_rows_tried` |
+| `agents/roomlerd/src/media_plan.rs` | `rc:media-plan`: `Plan`, `Step`, `Stopped`, `start`, `gpu_cross`, `new`; a refused path, `path_refused`, and a follower's word from its leader, `follow_leader` (#5009 review m3); R10's RTP open, `rtp_rows_tried`; R10b's `pre_open`, `unrecorded`, `failed_steps` |
 | `ui/src/composables/mediaPlan.ts` | the viewer's reading of the plan: `RcMediaPlan`, `parseMediaPlan`, `noPictureWords`, `mediaLadderLabel`, `viewerHzWireMessage` |
 | `ui/src/workers/rc-dc-worker.ts` | the one data-channel worker: `attachVideoChannel`, `onDecoderFailure`, `restartDecode`, `orderFrame` |
 | `ui/src/workers/rc-video-channel.ts` | the channel's move into the worker: `moveVideoChannelToWorker` |
 | `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
 | `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow`; R10's ON hello: `rows_on`, `proofs_of_answer`, `knobs_of_answer`, `hello_on`, `write_into` |
-| `agents/roomlerd/src/encode/cell_table/pick.rs` | R10's pick: `pick`, `Binding`, `SessionPath`, `NoCell`, `session_chroma`, `proven_here` |
-| `agents/roomlerd/src/encode/cell_table/open.rs` | R10's RTP open: `RtpOpen` (the pump's one call, by `cell_table`), `open_rtp_rows`, `walk` (its result `Opened` or every row `Tried`, the vocabulary R10b's DataChannel open shares), `Attempt` |
+| `agents/roomlerd/src/encode/cell_table/pick.rs` | R10's pick: `pick`, `Binding`, `SessionPath`, `NoCell`, `session_chroma`, `proven_here`; R10b's `unsaid_chroma` and `admits` on both paths |
+| `agents/roomlerd/src/encode/cell_table/open.rs` | R10's RTP open: `RtpOpen` (the pump's one call, by `cell_table`), `open_rtp_rows`, `walk` (its result `Opened` or every row `Tried`, the vocabulary R10b's DataChannel open shares), `Attempt` (R10b: `Unproven`, `kind`), `note_kind` |
+| `agents/roomlerd/src/encode/cell_table/dispatch.rs` | R10b's DataChannel dispatcher: `dispatch`, `DcArm`, `Dispatched`, `mixes_families`, `rows_of` |
+| `agents/roomlerd/src/encode/cell_table/bound.rs` | R10b's binding, held for the pump's life, and its one open: `hold`, `Held`, `rows`, `ffmpeg_order`, `open_rows` |
+| `agents/roomlerd/src/peer/dc_on.rs` | R10b's ON dispatch at the pump's spawn: `run`, `DcParts`, `pre_open`, `no_pump` |
 | `agents/roomlerd/src/encode/cell_table/arm.rs` | the hello's arm the sessions follow: `announced`, `hello` |
 | `agents/roomlerd/src/signaling.rs` | R10's offer and hello: `binding_at_the_offer`, `picks_for_the_offer`, `Announcer`, `Announced` |
 | `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold: `shares`, read by D31's one predicate: `shares_with`, `panel_cells`; R12's cadence grid: `PaceGrid` |
@@ -1343,13 +1441,13 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/controller.rs` | R8's session controller: `SessionController`, `RateMove`, `OpenerGrace`, `SessionFacts`, `Stepped` |
 | `agents/roomlerd/src/encode/stage_ffmpeg.rs` | the FFmpeg encoder on the stage: `FfmpegOpener`, `OpenFn` |
 | `agents/roomlerd/src/peer/encode_stage.rs` | the session shell: `ShellHooks`, `ShellState`, `ShellParts`, `prime`, `run`, `after_exit`, `FanOutTask`, `SHELL_TICK` |
-| `agents/roomlerd/src/peer/encode_stage_ffmpeg.rs` | FFmpeg's hooks into the shell: `FfmpegHooks`, `Counts` |
+| `agents/roomlerd/src/peer/encode_stage_ffmpeg.rs` | FFmpeg's hooks into the shell: `FfmpegHooks`, `Counts`; R10b's opener by rows, `open_fn` |
 | `agents/roomlerd/src/media_share.rs` | the followers as the stage reaches them (I6): `FanOutSink`, `desync_followers`; an owner's followers for its plan, `followers_of` (#5009 review m3) |
 | `agents/roomlerd/src/capture/gpu_shared.rs` | R5's hand-off: `SharedSlots`, `hand_over`, `HandOff`, `B_SYNC_MS`, `SESSION_SYNC_MS`, `MAX_SYNC_MS`, `device_on_luid`, `acquire_sync`, `classify`, `mark_shared`, `shared_mark` |
 | `agents/roomlerd/src/system_context/zero_copy_shared.rs` | R5's session: `home_for`, `claim`, `panel_cells_now`, `Home`, `Health`, `MISSES_TO_FALL`, `window_line` |
 | `agents/roomlerd/src/encode/caps/shared.rs` | the `gpu-shared` child and the process's proof: `prove`, `ensure`, `current`, `Proof`, `admits`, `covers` (D31's one predicate), `proves_none`, `SettleOnUnwind`, `smoke` |
 | `agents/roomlerd/src/encode/ffmpeg/gpu_input.rs` | the gate an encoder meets on a device B: `plan`, `shared_gate` |
-| `agents/roomlerd/src/encode/stage_vp9.rs` | R8 part 2's libvpx on the stage: `VpxBackend`, `VpxOpener`, `VpxSession`, `VpxTelemetry` |
+| `agents/roomlerd/src/encode/stage_vp9.rs` | R8 part 2's libvpx on the stage: `VpxBackend`, `VpxOpener` (R10b: `bound`), `VpxSession`, `VpxTelemetry` |
 | `agents/roomlerd/src/peer/vp9_stage.rs` | R8 part 2's VP9 session: `capture_stage`, `refusal`, `refused`, `run`, `Vp9Hooks`, `LockOverlay`, `LockEdge`, `KeyframeAsks` |
 | `agents/roomlerd/src/session_idle.rs` | FR-101's screen leg in two halves, for the stage's pass, which takes no lock (R8 part 1, every codec): `sample`, `note_sample`, `armed`, `Sample` |
 | `agents/roomlerd/src/encode/controller.rs` | R8 part 2's law: `RateLaw`, `vp9_ceiling_at`, `law_paced_fps`, `unbounded_plan`, `OpenerGrace`, `spent` |

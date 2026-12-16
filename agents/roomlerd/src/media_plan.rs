@@ -185,6 +185,12 @@ pub struct Plan {
     /// the session asked for no proof (`encode::gpu_cross::trigger`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_cross: Option<String>,
+    /// FR-167 D33 row 4 (R10b, the hub's q10b1 ruling (a)) — the DataChannel
+    /// dispatcher's pre-open of a binding that mixes families, `<kind>:<cell>`
+    /// (`opened:vp9_qsv:yuv420`, `refused:vp9_qsv:yuv420`): a field read counts
+    /// how often it falls through. Absent everywhere else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_open: Option<String>,
 }
 
 /// What a backend's error text may put on a page: one line, bounded.
@@ -222,6 +228,7 @@ impl Plan {
             refused: Vec::new(),
             new: Vec::new(),
             gpu_cross: None,
+            pre_open: None,
         }
     }
 
@@ -257,24 +264,49 @@ impl Plan {
     }
 
     fn step(&mut self, from: &str, to: &str, why: &str, at_ms: u64) {
+        self.step_of(from, to, why, None, at_ms);
+    }
+
+    fn step_of(&mut self, from: &str, to: &str, why: &str, kind: Option<&'static str>, at_ms: u64) {
         if self.ladder.len() < MAX_LADDER {
             self.ladder.push(Step {
                 from: from.to_string(),
                 to: to.to_string(),
                 why: bounded(why),
                 at_ms,
-                kind: None,
+                kind,
                 rung: false,
             });
         }
     }
 
     /// The candidates that failed before the next one was tried, as arrows:
-    /// each to the one after it, the last to `end`.
+    /// each to the one after it, the last to `end`. FR-167 D33 (R10b, n4): a
+    /// row of the cell table, named by its cell, carries its attempt's kind
+    /// (`refused`, `denied`, `unproven`); a cascade's candidate carries none.
     fn failed_steps(&mut self, failed: &[(String, String)], end: &str, at_ms: u64) {
         for (i, (name, why)) in failed.iter().enumerate() {
             let to = failed.get(i + 1).map_or(end, |(next, _)| next.as_str());
-            self.step(name, to, why, at_ms);
+            let kind = crate::encode::cell_table::note_kind(name, why);
+            self.step_of(name, to, why, kind, at_ms);
+        }
+    }
+
+    /// FR-167 D33 row 4 (R10b) — the dispatcher pre-opened `tried`'s row of a
+    /// binding that mixes families. It is the plan's `pre_open` either way; one
+    /// that did not open is also an arrow to `next`, the first row of the
+    /// family the session runs instead, marked with the attempt's kind.
+    fn pre_opened(
+        &mut self,
+        tried: &crate::encode::cell_table::Tried,
+        next: Option<&str>,
+        at_ms: u64,
+    ) {
+        let kind = tried.attempt.kind();
+        self.pre_open = Some(format!("{kind}:{}", tried.cell));
+        if let (false, Some(next)) = (kind == "opened", next) {
+            let why = format!("pre-open {}", tried.attempt);
+            self.step_of(tried.cell, next, &why, Some(kind), at_ms);
         }
     }
 
@@ -680,6 +712,17 @@ pub(crate) fn rtp_rows_tried(
     });
 }
 
+/// FR-167 D33 row 4 (R10b) — the DataChannel dispatcher's pre-open of a
+/// binding that mixes families ([`Plan::pre_open`]): `next` is the first row
+/// of the family the session runs when it did not open.
+pub(crate) fn pre_open(
+    session_id: ObjectId,
+    tried: &crate::encode::cell_table::Tried,
+    next: Option<&str>,
+) {
+    with(session_id, |p, at| p.pre_opened(tried, next, at));
+}
+
 /// The running encoder failed past its rebuilds, and the pump is exiting.
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 pub(crate) fn encoder_fault(session_id: ObjectId, error: &str) {
@@ -747,6 +790,27 @@ impl Drop for Recording<'_> {
     }
 }
 
+/// FR-167 D33 (R10b) — run `f` with this thread's recording set aside, and
+/// put it back after, on a panic too. A cell-table open notes each row it
+/// tried by its cell and its attempt (`cell_table::bound::open_rows`), so the
+/// FFmpeg dispatch's own note of the same failure, by encoder name, would say
+/// it twice.
+#[cfg_attr(
+    not(any(feature = "ffmpeg-encoder", feature = "vp9-444")),
+    allow(dead_code)
+)]
+pub(crate) fn unrecorded<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Vec<(String, String)>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let held = self.0.take();
+            RECORDING.with(|r| *r.borrow_mut() = held);
+        }
+    }
+    let _back = Back(RECORDING.with(|r| r.borrow_mut().take()));
+    f()
+}
+
 /// A candidate failed to open. Does nothing unless a pump is listening, so the
 /// probe's opens and a recording's cost one thread-local read.
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
@@ -769,7 +833,16 @@ pub(crate) fn note_candidate_failed(name: &str, error: &dyn std::fmt::Display) {
     allow(dead_code)
 )]
 pub(crate) fn path_refused(session_id: ObjectId, path: crate::media_paths::MediaPath, why: &str) {
-    with(session_id, |p, _| p.refuse_path(path.wire(), why));
+    with(session_id, |p, _| {
+        p.refuse_path(path.wire(), why);
+        // FR-167 D33 (R10b) — `cell_table`'s DataChannel open is the stage's
+        // opener, so a session whose stage was refused opens by its cascade:
+        // `cell_table` leaves `new` with it. Its pump was still the binding's.
+        let cell_table = crate::media_paths::MediaPath::CellTable.wire();
+        if path == crate::media_paths::MediaPath::EncodeStage && p.new.contains(&cell_table) {
+            p.refuse_path(cell_table, "requires:encode_stage");
+        }
+    });
     // #5009 review m3 — and the followers that joined this session's pipeline
     // before its switch refused it (FFmpeg's switch comes well after the
     // pipeline's registration).
@@ -987,6 +1060,98 @@ mod tests {
         );
         assert_eq!(none.stopped.as_ref().map(|s| s.why), Some("no_encoder"));
         assert_eq!(none.ladder[0].to, "none");
+    }
+
+    /// FR-167 D33 (R10b) — a note made under `unrecorded` is set aside, and
+    /// the recording goes on after it, as it was.
+    #[test]
+    fn an_unrecorded_note_is_set_aside_and_the_recording_goes_on() {
+        let trail = OpenTrail::default();
+        {
+            let _recording = trail.recording();
+            note_candidate_failed("hevc_qsv:yuv420", &"refused: first");
+            unrecorded(|| note_candidate_failed("hevc_qsv", &"the dispatch's own"));
+            note_candidate_failed("hevc_nvenc:yuv420", &"refused: second");
+        }
+        let names: Vec<String> = trail.take().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["hevc_qsv:yuv420", "hevc_nvenc:yuv420"]);
+    }
+
+    /// FR-167 D33 (R10b) — the dispatcher's pre-open is the plan's `pre_open`
+    /// either way, and an arrow to the family the session runs only when it did
+    /// not open. A cell-table row's arrow carries its attempt's kind (n4); a
+    /// cascade's candidate, named by its encoder, carries none, as before.
+    #[test]
+    fn a_pre_open_and_a_rows_kind_reach_the_plan() {
+        use crate::encode::cell_table::{Attempt, Tried};
+        let mut opened = Plan::new(Some("data-channel-vp9-444"), "vp9");
+        opened.pre_opened(
+            &Tried {
+                cell: "vp9_qsv:yuv420",
+                attempt: Attempt::Opened { hw: true },
+            },
+            Some("vp9_libvpx:yuv444"),
+            1,
+        );
+        assert_eq!(opened.pre_open.as_deref(), Some("opened:vp9_qsv:yuv420"));
+        assert!(
+            opened.ladder.is_empty(),
+            "a pre-open that opened moves nothing"
+        );
+
+        let mut fell = Plan::new(Some("data-channel-vp9-444"), "vp9");
+        fell.pre_opened(
+            &Tried {
+                cell: "vp9_qsv:yuv420",
+                attempt: Attempt::Refused {
+                    error: "no device".into(),
+                },
+            },
+            Some("vp9_libvpx:yuv444"),
+            2,
+        );
+        assert_eq!(fell.pre_open.as_deref(), Some("refused:vp9_qsv:yuv420"));
+        let s = &fell.ladder[0];
+        assert_eq!(
+            (s.from.as_str(), s.to.as_str(), s.kind),
+            ("vp9_qsv:yuv420", "vp9_libvpx:yuv444", Some("refused"))
+        );
+        assert_eq!(s.why, "pre-open refused: no device");
+        let json = serde_json::to_string(&fell).unwrap();
+        assert!(
+            json.contains(r#""pre_open":"refused:vp9_qsv:yuv420""#),
+            "{json}"
+        );
+        let plain = serde_json::to_string(&Plan::new(None, "h264")).unwrap();
+        assert!(!plain.contains("pre_open"), "{plain}");
+
+        let mut rows = Plan::new(Some("data-channel-hevc"), "h265");
+        rows.encoder_opened(
+            "hevc_amf",
+            false,
+            None,
+            cap(),
+            &[
+                (
+                    "hevc_qsv:yuv420".to_string(),
+                    Attempt::Denied {
+                        list: "encoder_cells_deny",
+                    }
+                    .to_string(),
+                ),
+                (
+                    "hevc_nvenc:yuv420".to_string(),
+                    Attempt::Unproven.to_string(),
+                ),
+                (
+                    "hevc_vaapi".to_string(),
+                    "refused: a cascade's own words".to_string(),
+                ),
+            ],
+            3,
+        );
+        let kinds: Vec<_> = rows.ladder.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, [Some("denied"), Some("unproven"), None]);
     }
 
     /// An exit after frames names the cell it left.

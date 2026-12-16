@@ -449,6 +449,10 @@ impl AgentPeer {
         // decided once by the signalling loop from `rc_media_legacy` and
         // `rc_media_canary` (`RemoteConfigServices::media_paths`).
         media_paths: crate::media_paths::MediaPaths,
+        // FR-167 D33 (R10b) — the cell table's binding, decided at the offer
+        // with `cell_table` on (`signaling::binding_at_the_offer`), `None`
+        // off. A DataChannel session then runs its binding's pump (`dc_on`).
+        binding: Option<encode::cell_table::Binding>,
         // #4611 — where this session's peer gathers its host candidates. The
         // daemon passes its loop's `OrgCtx` value, every interface; a test
         // passes `Gather::LoopbackOnly` (#4500, `crate::test_net::rc_engine`).
@@ -1750,38 +1754,69 @@ impl AgentPeer {
         // FR-167 D23 — the peer's own clone, for the crash guard's record
         // (the field `_media_paths`).
         let peer_paths = media_paths.clone();
-        let pump = tokio::spawn(media_pump(
-            session_id,
-            video_track,
-            keyframe_requested,
-            invalidation_requested.clone(),
-            quality_state.clone(),
-            remb_bps.clone(),
-            encoder_preference,
-            chosen_codec,
-            target_resolution.clone(),
-            negotiated_transport,
-            chroma_pref,
-            chunk_framing,
-            video_bytes_dc.clone(),
-            lock_state_rx,
-            // rc.87 — control DC so the DC video pumps can emit
-            // `rc:video-info` (real encoder/codec/chroma) to the browser
-            // for an honest stats badge.
-            control_dc.clone(),
-            pc.clone(),
-            capture_native_dims,
-            encoded_dims,
-            viewer_report.clone(),
-            priority,
-            rc_sessions,
-            no_video.clone(),
-            carrier_ready_tx,
-            media_paths,
-            // FR-148 P0 step 4b-8 — the session's end, for the open-time
-            // train's task, which the FFmpeg leader pump starts.
-            session_end.clone(),
-        ));
+        let dc_binding =
+            binding.filter(|b| matches!(b.path, encode::cell_table::SessionPath::Dc(_)));
+        let pump = match dc_binding {
+            // FR-167 D33 row 4 (R10b) — with `cell_table` on, a DataChannel
+            // session runs its binding's pump; `media_pump`'s four
+            // DataChannel arms stay the OFF branch, as they were.
+            Some(binding) => tokio::spawn(dc_on::run(
+                binding,
+                dc_on::DcParts {
+                    session_id,
+                    video_bytes_dc: video_bytes_dc.clone(),
+                    keyframe_requested,
+                    target_resolution: target_resolution.clone(),
+                    lock_state_rx,
+                    quality_state: quality_state.clone(),
+                    chroma_pref,
+                    chunk_framing,
+                    control_dc: control_dc.clone(),
+                    pc: pc.clone(),
+                    capture_native_dims,
+                    encoded_dims,
+                    viewer_report: viewer_report.clone(),
+                    priority,
+                    rc_sessions,
+                    no_video: no_video.clone(),
+                    stats_now: carrier_ready_tx,
+                    media_paths,
+                    session_end: session_end.clone(),
+                },
+            )),
+            None => tokio::spawn(media_pump(
+                session_id,
+                video_track,
+                keyframe_requested,
+                invalidation_requested.clone(),
+                quality_state.clone(),
+                remb_bps.clone(),
+                encoder_preference,
+                chosen_codec,
+                target_resolution.clone(),
+                negotiated_transport,
+                chroma_pref,
+                chunk_framing,
+                video_bytes_dc.clone(),
+                lock_state_rx,
+                // rc.87 — control DC so the DC video pumps can emit
+                // `rc:video-info` (real encoder/codec/chroma) to the browser
+                // for an honest stats badge.
+                control_dc.clone(),
+                pc.clone(),
+                capture_native_dims,
+                encoded_dims,
+                viewer_report.clone(),
+                priority,
+                rc_sessions,
+                no_video.clone(),
+                carrier_ready_tx,
+                media_paths,
+                // FR-148 P0 step 4b-8 — the session's end, for the open-time
+                // train's task, which the FFmpeg leader pump starts.
+                session_end.clone(),
+            )),
+        };
 
         // FR-93 P5h — told when this computer goes to sleep.
         let sleep_notice = crate::sleep_notice::register(session_id, control_dc.clone());
@@ -7789,9 +7824,7 @@ async fn media_pump_ffmpeg_dc(
             let (followers, fan_out) = crate::media_share::FanOutSink::start(Arc::clone(&pipeline));
             let fan_out = encode_stage::FanOutTask(tokio::spawn(fan_out));
             let opener = crate::encode::stage_ffmpeg::FfmpegOpener::new(
-                Box::new(move |w, h, fps, bps, cq, c444, constr, pref| {
-                    codec.open(w, h, fps, bps, cq, c444, constr, pref)
-                }),
+                encode_stage_ffmpeg::open_fn(session_id, codec),
                 high_refresh,
             );
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -16193,6 +16226,9 @@ mod vp9_stage;
 // FR-135 R8 — the FFmpeg data-channel session's hooks into that shell.
 #[cfg(feature = "ffmpeg-encoder")]
 mod encode_stage_ffmpeg;
+// FR-167 D33 row 4 (R10b) — the DataChannel dispatcher with `cell_table` on,
+// at the pump's spawn: the binding's pump, its pre-open, the binding held.
+mod dc_on;
 
 #[cfg(test)]
 mod tests {

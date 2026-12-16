@@ -287,8 +287,8 @@ tests that read the code against a column.
 | Dv18 | in part: a learned deny's fault rides `unavailable["encoder-cells"]` since #3271; a per-row last open has no source | R10 |
 
 With `cell_table` on, Dv1 is closed (a DataChannel binds its transport's codec), Dv14 is
-applied on the RTP track (its DataChannel half moves to R10b, with the DataChannel's open and
-hello, so the hello never advertises what the pick refuses), and Dv4's `mf-*-hw` labels and Dv7's cell leave the hello with Media
+applied on both paths (its DataChannel half since R10b, in the commit that moved the
+DataChannel's hello, so the hello never advertises what the pick refuses), and Dv4's `mf-*-hw` labels and Dv7's cell leave the hello with Media
 Foundation. The OFF arm still reads every row above, and the gate holds it so.
 
 ### With `cell_table` on: the hello, the pick and the RTP track read the rows (FR-167 R10a)
@@ -326,6 +326,28 @@ only it gave. On a host with no Media Foundation cell the two are the same bytes
 A session runs the rows only when its own arm and the arm of the last hello the process sent are
 both on (`cell_table::arm`), so it never binds from rows no hello it was offered rendered. The
 whole path, with its RED and its cells: [rc-media-pipeline.md §15](rc-media-pipeline.md#15-r10-first-part-the-hello-the-pick-and-the-rtp-track-read-the-cell-table-fr-167).
+
+### With `cell_table` on: the DataChannel's pump and open read the binding (FR-167 R10b)
+
+R10's second PR (#5028) flips D33's rows 4 and 5 for the DataChannel, behind the same switch:
+
+| Reader | With it on | Code |
+|---|---|---|
+| The hello's DataChannel transports | only those the pick binds under the preference `run` resolved: under `software` no FFmpeg DataChannel (every FFmpeg row is hardware), and `data-channel-vp9-444` on libvpx's rows | `hello_on(caps, preference)`, `admits` |
+| The pump | the family of the binding's first row, at the pump's spawn; `media_pump`'s four arms stay the OFF branch, pinned by a source cell | `peer::dc_on::run`, `cell_table::dispatch` |
+| A binding of two families | VP9's, FFmpeg's `vp9_qsv` or `vp9_vaapi` before libvpx: its first row pre-opened at the probe's 480×270, the next family's pump when that fails, `pre_open` on `rc:media-plan` either way | `dc_on::run`, `mixes_families` |
+| The stage's open | the binding's rows of the pump's family, each read against the denylist, then the answer in force (`Unproven`), then one named open; a failed row is an arrow by its cell, with its `kind` | `cell_table::bound::open_rows`, `encode_stage_ffmpeg::open_fn`, `VpxOpener::bound`, `FfmpegEncoder::open_row` |
+
+> ⚠️ **A VP9 ask that states no chroma binds each family at its own pump's chroma**
+> (`pick::unsaid_chroma`): FFmpeg's 4:2:0 rows, then libvpx's at its default
+> (`ROOMLERD_VP9_CHROMA`, else 4:4:4), which is what the OFF dispatcher opens. R10a read
+> libvpx's default for both families, so with `cell_table` on an Intel or VA-API host lost its
+> hardware VP9: R10b found and fixed it, and
+> `an_unsaid_vp9_ask_on_a_qsv_or_vaapi_host_binds_its_ffmpeg_420_row_first` holds it.
+
+Only the first row of a two-family binding is pre-opened: a host proving two FFmpeg VP9 rows
+pre-opens the first alone, where OFF's `new_vp9` tries both (`r10b:PREOPEN-1`, R11's). The
+whole part, with its RED and its cells: [rc-media-pipeline.md §15, part 2](rc-media-pipeline.md#part-2-r10b-the-datachannels-dispatcher-and-its-open-read-the-binding-5028).
 
 ## The cell resolution — from the matrix to a session
 

@@ -998,6 +998,57 @@ fn the_on_hello_is_the_off_hello_less_media_foundation() {
     );
 }
 
+/// FR-167 D33 (R10b, the #5029 review's n1) — the hello's arm is per process
+/// (`cell_table::arm`), which is safe only while an ON hello offers nothing
+/// the OFF one lacks. R10b's hello reads the preference, so the precondition
+/// is held under each one: every transport, codec, encoder and cell an ON
+/// hello renders is in the OFF hello of the same host. The arm goes per
+/// connection the day this fails, not before.
+#[test]
+fn the_on_hello_never_offers_what_the_off_one_lacks() {
+    let file = load();
+    let mut wrong: Vec<String> = Vec::new();
+    for f in &file.fixtures {
+        let off = &f.hello;
+        for preference in PREFERENCES {
+            let on = hello_on(&caps_of(off), preference);
+            let at = format!("{} under {preference:?}", f.name);
+            for t in on.transports.iter().filter(|t| !off.transports.contains(t)) {
+                wrong.push(format!("{at}: transport {t}"));
+            }
+            for c in on.codecs.iter().filter(|c| !off.codecs.contains(c)) {
+                wrong.push(format!("{at}: codec {c}"));
+            }
+            for e in on
+                .hw_encoders
+                .iter()
+                .filter(|e| !off.hw_encoders.contains(e))
+            {
+                wrong.push(format!("{at}: encoder {e}"));
+            }
+            for cell in &on.video_cells {
+                let held = off.video_cells.iter().any(|o| {
+                    o.codec == cell.codec
+                        && o.backend == cell.backend
+                        && cell.chroma.iter().all(|ch| o.chroma.contains(ch))
+                });
+                if !held {
+                    wrong.push(format!(
+                        "{at}: cell {} {} {:?}",
+                        cell.codec, cell.backend, cell.chroma
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} things an ON hello offers that the OFF one lacks:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// An ON process writes the six probed fields, and nothing else of its caps.
 #[test]
 fn an_on_hello_writes_the_six_fields_and_nothing_else() {
