@@ -624,3 +624,65 @@ describe.each([RELAYED, MOVED])('FR-148 P4b-6 step 6b — the decode path restar
     expect(r.sentOf('rc:terminate')).toEqual([])
   })
 })
+
+// #5043 — `rc.connect` v4: an attempt that never painted says why it ended,
+// how the watchdog classed its stall, and what its data channel delivered to
+// the decode worker. #5043's attempts 4 and 5 were re-created at the 10th
+// second with nothing in their records to tell a decoder that held frames
+// from bytes that never came.
+describe('#5043 — rc.connect v4 says why an attempt that never painted ended', () => {
+  /** Every `rc.connect` record the page posted, oldest first. */
+  const records = () =>
+    (globalThis.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .filter((c) => c[0] === '/api/log/browser')
+      .map((c) => JSON.parse(String((c[1] as RequestInit).body)).lines[0].fields as Msg)
+
+  it('bytes that stop: tick 10 re-creates it as a transport stall, and the record says so and what came', async () => {
+    const r = await live(false)
+    // Nothing out of the decoder: the session never painted.
+    r.w().frames = 0
+    r.w().stats()
+    await flush(1_000)
+    for (let i = 0; i < 14 && records().length === 0; i++) await stall(r, 1, false)
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.v, f!.outcome, f!.stall, f!.recreate, f!.dc_bytes, f!.dc_kf]).toEqual([
+      4,
+      'retried',
+      'transport',
+      'stall',
+      10_000,
+      0,
+    ])
+  })
+
+  it('a decoder that fails before its first frame: the record says decoder_failed, with no stall, and what came', async () => {
+    const r = await live(false)
+    r.w().frames = 0
+    r.w().stats()
+    await flush(1)
+    r.w().say({ type: 'decoder-error', error: 'Unsupported configuration' })
+    await flush()
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.outcome, f!.recreate, f!.dc_bytes, 'stall' in f!]).toEqual(['retried', 'decoder_failed', 10_000, false])
+  })
+
+  it('bytes that move with no frame out, each restart fed a whole key frame: the verdict, a decode stall', async () => {
+    const r = await live(false)
+    const w = r.w()
+    w.frames = 0
+    for (let i = 0; i < 40 && records().length === 0; i++) {
+      const asked = w.of('restart-decode').length
+      await stall(r, 1)
+      if (w.of('restart-decode').length > asked) {
+        await answer()
+        w.kf[0]++
+      }
+    }
+    const [f] = records()
+    expect(f).toBeDefined()
+    expect([f!.outcome, f!.stall, f!.recreate, f!.dc_kf]).toEqual(['retried', 'decode', 'codec_verdict', 3])
+    expect(f!.dc_bytes).toBeGreaterThan(0)
+  })
+})
