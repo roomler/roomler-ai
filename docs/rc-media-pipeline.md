@@ -619,9 +619,10 @@ thread in one call. Whichever of #5009 and #5011 merges second folds #5009's `Lo
    bench mode. That is expected.
 8. **The type:** `over` takes and returns `Arc<Frame>`, and #5009's `Taken::Frame` holds a
    `Frame`. No copy on the pass-through arm: `Arc::new(frame)` then `Arc::try_unwrap` costs
-   nothing, a clone does. The pair at
-120 and 144 on neo16's WGC and the MacBook's scrap reads the capture's delivered rate and its
-period's spread, off and on.
+   nothing, a clone does.
+
+The pair at 120 and 144 on neo16's WGC and the MacBook's scrap reads the capture's delivered
+rate and its period's spread, off and on.
 
 Detail: [remote-control.md §5.4, the capture's pace above 60](remote-control.md#the-captures-pace-above-60-fr-135-r12-second-part)
 (each arm, the timer's three kinds, the scrap patch, and N18).
