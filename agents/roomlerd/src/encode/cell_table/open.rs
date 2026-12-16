@@ -93,7 +93,7 @@ pub fn open_rtp_rows(
         SessionPath::Rtp,
         &[wire.to_string()],
         preference,
-        ChromaFormat::Yuv420,
+        Some(ChromaFormat::Yuv420),
         &caps,
     ) {
         Ok(b) if b.codec_name() == wire => b,

@@ -1070,7 +1070,7 @@ fn a_session_binds_only_a_row_its_path_opens() {
                         f.name,
                         chroma.wire()
                     );
-                    let Ok(b) = pick(path, &browser, preference, chroma, &caps) else {
+                    let Ok(b) = pick(path, &browser, preference, Some(chroma), &caps) else {
                         continue;
                     };
                     bound += 1;
@@ -1156,7 +1156,7 @@ fn every_advertised_transport_binds_under_every_preference() {
                     refused.push(format!(
                         "{}: {transport} under {preference:?} at {}: {no:?}",
                         f.name,
-                        chroma.wire()
+                        chroma.map_or("no word", ChromaFormat::wire)
                     ));
                 }
             }
@@ -1173,7 +1173,7 @@ fn every_advertised_transport_binds_under_every_preference() {
                     SessionPath::Rtp,
                     &browser,
                     preference,
-                    ChromaFormat::Yuv420,
+                    Some(ChromaFormat::Yuv420),
                     &caps,
                 ) {
                     Ok(b) if b.codec == VideoCodec::H264 => {}
@@ -1196,5 +1196,274 @@ fn every_advertised_transport_binds_under_every_preference() {
         "{} of {checked} advertised transports are refused at the offer:\n{}",
         refused.len(),
         refused.join("\n")
+    );
+}
+
+// ── R10b (FR-167 D33 rows 4-5): the DataChannel dispatcher and its open ───
+
+/// Every chroma ask a session's request can carry: no word, then each form.
+const ASKS: [Option<ChromaFormat>; 3] =
+    [None, Some(ChromaFormat::Yuv420), Some(ChromaFormat::Yuv444)];
+
+/// The answer's `hw` for `row`'s cell, `None` when no cell holds the row.
+fn cell_hw(row: &CellSpec, caps: &AgentCaps) -> Option<bool> {
+    caps.video_cells
+        .iter()
+        .find(|c| {
+            c.codec == row.codec.wire()
+                && c.backend == row.backend.wire()
+                && c.chroma.iter().any(|ch| ch == row.chroma.wire())
+        })
+        .map(|c| c.hw)
+}
+
+/// R10b's RED (FR-167 D33 row 4, the hub's q10b1 ruling (a)): every recorded
+/// host × every DataChannel transport its hello offers × every chroma ask ×
+/// every preference × both outcomes of a pre-open. A session runs the pump of
+/// its binding's first row and opens nothing in the dispatcher, unless the
+/// binding mixes families: then its first row, and only it, is pre-opened, the
+/// pre-open is on the plan, and a failed one runs the next family (the OFF
+/// arm's choice, by rows). The pump walks the binding's rows of its own
+/// family, in order, and there is at least one.
+#[test]
+fn a_dc_session_runs_the_family_of_its_bindings_first_row() {
+    let file = load();
+    let mut wrong: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+    let mut mixed = 0usize;
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        for transport in &caps.transports {
+            let path = SessionPath::of(Some(transport.as_str()));
+            if path == SessionPath::Rtp {
+                continue;
+            }
+            for ask in ASKS {
+                for preference in PREFERENCES {
+                    let Ok(b) = pick(path, &[], preference, ask, &caps) else {
+                        continue;
+                    };
+                    for opens in [true, false] {
+                        checked += 1;
+                        let at = format!(
+                            "{}, {transport}, {ask:?}, {preference:?}, a pre-open that {}",
+                            f.name,
+                            if opens { "opens" } else { "fails" }
+                        );
+                        let mut asked: Vec<&str> = Vec::new();
+                        let dispatched = dispatch(&b, |row| {
+                            asked.push(row.id.wire());
+                            if opens {
+                                Attempt::Opened { hw: true }
+                            } else {
+                                Attempt::Refused {
+                                    error: "no device".into(),
+                                }
+                            }
+                        });
+                        let Some(d) = dispatched else {
+                            wrong.push(format!("{at}: no arm"));
+                            continue;
+                        };
+                        let first = b.rows[0];
+                        let expect = if mixes_families(&b) {
+                            mixed += 1;
+                            if asked != [first.id.wire()] {
+                                wrong.push(format!(
+                                    "{at}: a mixed binding pre-opened {asked:?}, not its first row alone"
+                                ));
+                            }
+                            if d.pre_open.as_ref().map(|t| t.cell) != Some(first.id.wire()) {
+                                wrong.push(format!(
+                                    "{at}: the pre-open is not on the plan: {:?}",
+                                    d.pre_open
+                                ));
+                            }
+                            if opens {
+                                DcArm::of(first.family)
+                            } else {
+                                b.rows
+                                    .iter()
+                                    .find(|r| r.family != first.family)
+                                    .and_then(|r| DcArm::of(r.family))
+                            }
+                        } else {
+                            if !asked.is_empty() || d.pre_open.is_some() {
+                                wrong.push(format!(
+                                    "{at}: one family, and the dispatcher opened {asked:?}"
+                                ));
+                            }
+                            DcArm::of(first.family)
+                        };
+                        if Some(d.arm) != expect {
+                            wrong.push(format!(
+                                "{at}: runs {:?}, the binding says {expect:?}",
+                                d.arm
+                            ));
+                        }
+                        let walked = rows_of(&b, d.arm);
+                        if walked.is_empty() || walked.iter().any(|r| r.family != d.arm.family()) {
+                            wrong.push(format!(
+                                "{at}: {:?} walks {:?}",
+                                d.arm,
+                                walked.iter().map(|r| r.id.wire()).collect::<Vec<_>>()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no DataChannel binding was checked");
+    assert!(
+        mixed > 0,
+        "no recorded host mixes families: the pre-open went unread"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} dispatches leave their binding:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// R10b's RED, ON = OFF for a VP9 session that states no chroma, which most
+/// viewers send: the OFF dispatcher opens FFmpeg's 4:2:0 cascade first
+/// (`FfmpegEncoder::new_vp9`, at `wants_444 = false`) and runs libvpx at its own
+/// default (`ROOMLERD_VP9_CHROMA`, then 4:4:4) when that fails. The binding is
+/// that, by rows: FFmpeg's proven 4:2:0 rows, then libvpx's at its default.
+/// Red before: the binding read libvpx's default for both families, so an
+/// Intel or VA-API host lost its hardware VP9 with `cell_table` on.
+#[test]
+fn an_unsaid_vp9_ask_binds_what_the_off_dispatcher_opens() {
+    use roomler_ai_remote_control::models::VideoCodec;
+    let file = load();
+    let path = SessionPath::Dc(DC_VP9_444);
+    let default = unsaid_chroma(path);
+    let mut wrong: Vec<String> = Vec::new();
+    let mut hardware = 0usize;
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        if !caps.transports.iter().any(|t| t == DC_VP9_444) {
+            continue;
+        }
+        let held = &caps;
+        let of = |family: Family, chroma: ChromaFormat| {
+            CELLS.iter().filter(move |r| {
+                r.codec == VideoCodec::Vp9
+                    && r.family == family
+                    && r.chroma == chroma
+                    && r.has_path(MediaPath::Dc)
+                    && proven_here(r, held)
+            })
+        };
+        let expect: Vec<&str> = of(Family::Ffmpeg, ChromaFormat::Yuv420)
+            .chain(of(Family::Libvpx, default))
+            .map(|r| r.id.wire())
+            .collect();
+        hardware += of(Family::Ffmpeg, ChromaFormat::Yuv420).count();
+        for preference in [
+            crate::encode::EncoderPreference::Auto,
+            crate::encode::EncoderPreference::Hardware,
+        ] {
+            match pick(path, &[], preference, None, &caps) {
+                Ok(b) => {
+                    let rows: Vec<&str> = b.rows.iter().map(|r| r.id.wire()).collect();
+                    if rows != expect {
+                        wrong.push(format!(
+                            "{} under {preference:?}: binds {rows:?}, OFF opens {expect:?}",
+                            f.name
+                        ));
+                    }
+                }
+                Err(no) => wrong.push(format!("{} under {preference:?}: {no:?}", f.name)),
+            }
+        }
+    }
+    assert!(hardware > 0, "no recorded host proves a hardware VP9 row");
+    assert!(
+        wrong.is_empty(),
+        "{} unsaid VP9 asks bind other than OFF opens:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// R10b's RED, Dv14's DataChannel half (FR-167 D33's amendment, #5029 review
+/// M1): under `software` a DataChannel binding holds only rows the hello calls
+/// software. Red before: `admits` let every DataChannel row through, whatever
+/// the preference, since the DataChannel's old pumps never read one.
+#[test]
+fn a_software_dc_binding_holds_only_software_rows() {
+    let file = load();
+    let mut wrong: Vec<String> = Vec::new();
+    let mut bound = 0usize;
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        for transport in &caps.transports {
+            let path = SessionPath::of(Some(transport.as_str()));
+            if path == SessionPath::Rtp {
+                continue;
+            }
+            for ask in ASKS {
+                let Ok(b) = pick(
+                    path,
+                    &[],
+                    crate::encode::EncoderPreference::Software,
+                    ask,
+                    &caps,
+                ) else {
+                    continue;
+                };
+                bound += 1;
+                for r in b.rows.iter().filter(|r| cell_hw(r, &caps) != Some(false)) {
+                    wrong.push(format!(
+                        "{}, {transport}, {ask:?}: binds {}, which is not software",
+                        f.name,
+                        r.id.wire()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(bound > 0, "no software DataChannel binding was checked");
+    assert!(
+        wrong.is_empty(),
+        "{} software bindings hold a hardware row:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// FR-167 D33's source cell: the four DataChannel arms of `peer::media_pump`
+/// stand verbatim on the OFF branch until R10's delete PR. With `cell_table`
+/// on, a DataChannel session never reaches them (R10b's dispatcher takes it
+/// at the pump's spawn), so an edit here is an edit to OFF alone. The pin is
+/// the span's length and its FNV-1a hash; re-record it only by intent, with
+/// the reason in the commit.
+#[test]
+fn the_four_dc_arms_stand_verbatim_on_the_off_branch() {
+    const PEER: &str = include_str!("../../peer.rs");
+    const START: &str =
+        "    if matches!(negotiated_transport.as_deref(), Some(\"data-channel-av1\")) {";
+    const END: &str = "    crate::media_plan::on_rtp_track(session_id, &chosen_codec);";
+    let start = PEER.find(START).expect("the AV1 arm opens the four");
+    assert_eq!(
+        PEER.matches(START).count(),
+        1,
+        "the AV1 arm's first line names one place"
+    );
+    let end = start
+        + PEER[start..]
+            .find(END)
+            .expect("the RTP track follows the four");
+    let arms = PEER[start..end].replace("\r\n", "\n");
+    let fnv1a = arms.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    assert_eq!(
+        (arms.lines().count(), fnv1a),
+        (244, 0x2a1f_4e24_05a8_d546),
+        "the four DataChannel arms changed: they are the OFF branch, verbatim until R10's delete PR"
     );
 }

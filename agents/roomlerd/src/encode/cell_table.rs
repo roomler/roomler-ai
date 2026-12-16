@@ -38,13 +38,17 @@ use roomler_ai_remote_control::models::{ChromaFormat, VideoBackend, VideoCell, V
 use serde::{Deserialize, Serialize};
 
 pub mod arm;
+mod dispatch;
 mod open;
 mod pick;
 #[cfg(test)]
 mod tests;
 
+pub use dispatch::{DcArm, Dispatched, dispatch, mixes_families, rows_of};
 pub use open::{Attempt, RtpOpen, Tried, open_rtp_rows};
-pub use pick::{Binding, NoCell, SessionPath, codec_of_name, pick, proven_here, session_chroma};
+pub use pick::{
+    Binding, NoCell, SessionPath, codec_of_name, pick, proven_here, session_chroma, unsaid_chroma,
+};
 
 // ── The columns ──────────────────────────────────────────────────────────
 

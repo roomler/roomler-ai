@@ -68,8 +68,8 @@ impl SessionPath {
 pub struct Binding {
     pub path: SessionPath,
     pub codec: VideoCodec,
-    /// The chroma the session asked for.
-    pub chroma: ChromaFormat,
+    /// The chroma the session asked for, `None` when it said none.
+    pub chroma: Option<ChromaFormat>,
     pub rows: Vec<&'static CellSpec>,
 }
 
@@ -89,23 +89,33 @@ pub enum NoCell {
     NoRow { transport: &'static str },
 }
 
-/// The chroma a session's binding asks for, read as its pump reads
+/// The chroma a session's request asked for, read as its pumps read
 /// `chroma_pref`: the RTP track carries 4:2:0 alone; VP9 takes the session's
-/// word, then `ROOMLERD_VP9_CHROMA`, then 4:4:4 (`peer::vp9_chroma_is_444`);
-/// HEVC, AV1 and H.264 go 4:4:4 only when the session says `yuv444`.
-pub fn session_chroma(path: SessionPath, chroma_pref: Option<&str>) -> ChromaFormat {
+/// word (`yuv420` or `yuv444`); HEVC, AV1 and H.264 go 4:4:4 only when the
+/// session says `yuv444`. `None` is no word, which each pump reads its own
+/// way ([`pick`]).
+pub fn session_chroma(path: SessionPath, chroma_pref: Option<&str>) -> Option<ChromaFormat> {
     match path {
-        SessionPath::Rtp => ChromaFormat::Yuv420,
+        SessionPath::Rtp => Some(ChromaFormat::Yuv420),
         SessionPath::Dc(DC_VP9_444) => {
-            let said = chroma_pref.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            chroma_pref.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
                 "yuv420" | "420" => Some(ChromaFormat::Yuv420),
                 "yuv444" | "444" => Some(ChromaFormat::Yuv444),
                 _ => None,
-            });
-            said.unwrap_or_else(vp9_chroma_default)
+            })
         }
-        SessionPath::Dc(_) if chroma_pref == Some("yuv444") => ChromaFormat::Yuv444,
-        SessionPath::Dc(_) => ChromaFormat::Yuv420,
+        SessionPath::Dc(_) if chroma_pref == Some("yuv444") => Some(ChromaFormat::Yuv444),
+        SessionPath::Dc(_) => Some(ChromaFormat::Yuv420),
+    }
+}
+
+/// The chroma a session with no word runs at: libvpx's VP9 pump reads
+/// `ROOMLERD_VP9_CHROMA`, then 4:4:4 (`peer::vp9_chroma_is_444`); every other
+/// path runs 4:2:0.
+pub fn unsaid_chroma(path: SessionPath) -> ChromaFormat {
+    match path {
+        SessionPath::Dc(DC_VP9_444) => vp9_chroma_default(),
+        _ => ChromaFormat::Yuv420,
     }
 }
 
@@ -202,10 +212,11 @@ fn chroma_order(
 fn rows_for(
     path: SessionPath,
     codec: VideoCodec,
-    chroma: ChromaFormat,
+    chroma: Option<ChromaFormat>,
     preference: EncoderPreference,
     caps: &AgentCaps,
 ) -> Vec<&'static CellSpec> {
+    let chroma = chroma.unwrap_or_else(|| unsaid_chroma(path));
     chroma_order(path, codec, chroma)
         .iter()
         .flat_map(|c| {
@@ -236,7 +247,7 @@ pub fn pick(
     path: SessionPath,
     browser: &[String],
     preference: EncoderPreference,
-    chroma: ChromaFormat,
+    chroma: Option<ChromaFormat>,
     caps: &AgentCaps,
 ) -> Result<Binding, NoCell> {
     let decodes = |c: VideoCodec| {
