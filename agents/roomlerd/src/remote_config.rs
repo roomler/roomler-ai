@@ -403,11 +403,16 @@ impl RemoteConfigServices {
     ) -> crate::media_paths::MediaPaths {
         use crate::media_paths::{Refusal, Rules, resolve_guarded};
         let (legacy, canary) = self.media_entries(delegated);
+        // FR-167 D33 — `cell_table` runs only where the last hello was
+        // rendered from the rows too; held back before the guard's record,
+        // so a session that cannot run it records nothing for it.
+        let hello = crate::encode::cell_table::arm::hello();
         let Some(guard) = &self.canary_guard else {
-            return crate::media_paths::resolve(&legacy, &canary);
+            return crate::media_paths::resolve(&legacy, &canary).with_hello_arm(hello);
         };
         let mut withheld = guard.withheld(&canary);
-        let paths = resolve_guarded(&legacy, &canary, &withheld, Rules::THIS_BUILD);
+        let paths =
+            resolve_guarded(&legacy, &canary, &withheld, Rules::THIS_BUILD).with_hello_arm(hello);
         let beyond: Vec<_> = paths
             .canary()
             .iter()
@@ -429,8 +434,19 @@ impl RemoteConfigServices {
                 );
                 withheld.extend(beyond.into_iter().map(|p| (p, Refusal::Unguarded)));
                 resolve_guarded(&legacy, &canary, &withheld, Rules::THIS_BUILD)
+                    .with_hello_arm(hello)
             }
         }
+    }
+
+    /// FR-167 D33 — the hello's arm of `cell_table`: the two keys as this
+    /// process reads them, with no session's mark and no guard's record. A
+    /// session runs the rows only where this arm rendered the hello it was
+    /// offered (`encode::cell_table::arm`); one whose own entry the guard
+    /// holds runs the old readers whatever the hello says.
+    pub fn cell_table_hello(&self) -> bool {
+        self.media_paths()
+            .is_new(crate::media_paths::MediaPath::CellTable)
     }
 
     /// FR-167 D23 — the `rc_media_canary` entries the crash guard holds that

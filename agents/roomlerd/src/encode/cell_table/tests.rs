@@ -40,6 +40,11 @@ struct Fixture {
     probe: ProbeFindings,
     #[serde(default)]
     hello: ProbedFields,
+    /// FR-167 D33 — the hello with `cell_table` on, as the daemon renders it
+    /// from the answer in force (`hello_on`). Recorded only by intent
+    /// ([`UPDATE`]), with D3 as the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hello_cell_table: Option<ProbedFields>,
     #[serde(default)]
     divergences: Vec<Divergence>,
 }
@@ -155,6 +160,7 @@ fn the_table_derives_every_recorded_hello_byte_for_byte() {
         let mut out = file.clone();
         for f in &mut out.fixtures {
             f.hello = assemble(&f.probe);
+            f.hello_cell_table = Some(hello_on(&caps_of(&f.hello)));
             f.divergences = f.read_divergences(CELLS);
         }
         let rendered = serde_json::to_string_pretty(&out).expect("plain data") + "\n";
@@ -868,5 +874,327 @@ fn the_shadow_takes_a_host_outside_the_table() {
     assert_eq!(
         derive(&[], &proofs(&odd), &ProbeKnobs::of(&odd)),
         ProbedFields::default()
+    );
+}
+
+// ── R10 (FR-167 D33): the hello with `cell_table` on ─────────────────────
+
+/// The OFF hello less exactly Media Foundation's part, read from the hello
+/// alone: its `video_cells`, its `mf-*-hw` labels, and a codec in `codecs` no
+/// other advertised cell carries. Written without the table, so the cell
+/// below holds the table's rendering to it.
+fn less_media_foundation(off: &ProbedFields) -> ProbedFields {
+    let mf = VideoBackend::MediaFoundation.wire();
+    let video_cells: Vec<VideoCell> = off
+        .video_cells
+        .iter()
+        .filter(|c| c.backend != mf)
+        .cloned()
+        .collect();
+    ProbedFields {
+        hw_encoders: off
+            .hw_encoders
+            .iter()
+            .filter(|l| !(l.starts_with("mf-") && l.ends_with("-hw")))
+            .cloned()
+            .collect(),
+        codecs: off
+            .codecs
+            .iter()
+            .filter(|c| {
+                codec_of_name(c)
+                    .is_some_and(|codec| video_cells.iter().any(|v| v.codec == codec.wire()))
+            })
+            .cloned()
+            .collect(),
+        transports: off.transports.clone(),
+        vp9_chroma: off.vp9_chroma.clone(),
+        hevc_chroma: off.hevc_chroma.clone(),
+        video_cells,
+    }
+}
+
+/// The ON hello's gate, beside R9's over the OFF one: on every recorded host
+/// the daemon's rendering from the answer in force (`hello_on`) writes the
+/// recorded `hello_cell_table`, and the table renders the same bytes from the
+/// probe's findings.
+#[test]
+fn the_on_hello_is_recorded_and_rendered_byte_for_byte() {
+    let file = load();
+    let mut wrong = Vec::new();
+    for f in &file.fixtures {
+        let Some(recorded) = &f.hello_cell_table else {
+            wrong.push(format!(
+                "{}: no hello_cell_table recorded. Record it with {UPDATE}=1 (FR-167 D33, D3)",
+                f.name
+            ));
+            continue;
+        };
+        let recorded = json(recorded);
+        let daemon = json(&hello_on(&caps_of(&f.hello)));
+        if daemon != recorded {
+            wrong.push(format!(
+                "{}: the daemon renders {daemon}\n    recorded {recorded}",
+                f.name
+            ));
+        }
+        let table = json(&derive(
+            &rows_on(),
+            &proofs(&f.probe),
+            &ProbeKnobs::of(&f.probe),
+        ));
+        if table != recorded {
+            wrong.push(format!(
+                "{}: the table renders {table}\n    recorded {recorded}",
+                f.name
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The hub's ask on D33: the ON hello is the OFF hello less exactly Media
+/// Foundation's part, and byte-identical otherwise. On a host with no Media
+/// Foundation cell the two are the same bytes, and `data-channel-vp9-444`
+/// stays on the wire in both.
+#[test]
+fn the_on_hello_is_the_off_hello_less_media_foundation() {
+    let file = load();
+    let mut same = 0;
+    let mut less = 0;
+    for f in &file.fixtures {
+        let on = hello_on(&caps_of(&f.hello));
+        assert_eq!(
+            json(&on),
+            json(&less_media_foundation(&f.hello)),
+            "{}: the ON hello is not the OFF one less Media Foundation's part",
+            f.name
+        );
+        assert!(
+            on.video_cells
+                .iter()
+                .all(|c| c.backend != VideoBackend::MediaFoundation.wire()),
+            "{}",
+            f.name
+        );
+        if f.hello.transports.iter().any(|t| t == DC_VP9_444) {
+            assert!(on.transports.iter().any(|t| t == DC_VP9_444), "{}", f.name);
+        }
+        if json(&on) == json(&f.hello) {
+            same += 1;
+        } else {
+            less += 1;
+        }
+    }
+    assert!(
+        same > 0 && less > 0,
+        "the fixtures hold both kinds of host: {same} without Media Foundation, {less} with"
+    );
+}
+
+/// An ON process writes the six probed fields, and nothing else of its caps.
+#[test]
+fn an_on_hello_writes_the_six_fields_and_nothing_else() {
+    let file = load();
+    let f = fixture(&file, "windows-nvenc-dgpu");
+    let mut caps = caps_of(&f.hello);
+    caps.record = vec!["record".to_string()];
+    caps.input = vec!["keep-busy".to_string()];
+    let before = caps.clone();
+    hello_on(&caps).write_into(&mut caps);
+    assert_eq!(
+        ProbedFields::of(&caps),
+        less_media_foundation(&f.hello),
+        "the six fields are the ON hello's"
+    );
+    assert_eq!(caps.record, before.record);
+    assert_eq!(caps.input, before.input);
+    assert_ne!(
+        caps.video_cells, before.video_cells,
+        "this host has MF cells"
+    );
+}
+
+// ── R10 (FR-167 D33): a session binds one row ─────────────────────────────
+
+/// The browser classes a session's request can carry, by the codecs its offer
+/// lists: one that decodes every codec, Firefox without OpenH264, one that
+/// lists only the VP codecs, and a controller from before the list.
+const BROWSERS: &[(&str, &[&str])] = &[
+    ("every codec", &["av1", "h265", "vp9", "h264", "vp8"]),
+    ("no H.264", &["vp8", "vp9", "av1"]),
+    ("VP only", &["vp9", "vp8"]),
+    ("lists nothing", &[]),
+];
+
+/// Every `encoder_preference` a session can carry.
+const PREFERENCES: [crate::encode::EncoderPreference; 3] = [
+    crate::encode::EncoderPreference::Auto,
+    crate::encode::EncoderPreference::Hardware,
+    crate::encode::EncoderPreference::Software,
+];
+
+/// R10's RED (FR-167 D33): every recorded host × every path its hello offers
+/// (each transport, and the RTP track) × every browser class × both chroma
+/// requests × every preference, through `pick`. A session's binding holds rows
+/// its path opens on that host, proven by the hello, none of them Media
+/// Foundation's (D3), every one of them of the codec the session binds, and
+/// of a chroma its path carries: 4:2:0 alone on the RTP track, and 4:4:4 alone
+/// for a VP9 4:4:4 request, which has no 4:2:0 fallback (`encoder-cells` §5).
+/// A refusal by name is not a wrong binding; its converse,
+/// `every_advertised_transport_binds_under_every_preference`, holds that the
+/// advertised paths bind at all (#5029 review m1).
+#[test]
+fn a_session_binds_only_a_row_its_path_opens() {
+    let file = load();
+    let mut wrong: Vec<String> = Vec::new();
+    let mut bound = 0usize;
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        let paths: Vec<SessionPath> = std::iter::once(SessionPath::Rtp)
+            .chain(
+                caps.transports
+                    .iter()
+                    .map(|t| SessionPath::of(Some(t.as_str()))),
+            )
+            .collect();
+        for path in paths {
+            for (class, list) in BROWSERS {
+                let browser: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+                for (chroma, preference) in ChromaFormat::ALL
+                    .into_iter()
+                    .flat_map(|c| PREFERENCES.map(|p| (c, p)))
+                {
+                    let at = format!(
+                        "{}, {path:?}, {class}, {}, {preference:?}",
+                        f.name,
+                        chroma.wire()
+                    );
+                    let Ok(b) = pick(path, &browser, preference, chroma, &caps) else {
+                        continue;
+                    };
+                    bound += 1;
+                    if b.rows.is_empty() {
+                        wrong.push(format!("{at}: binds {} and opens no row", b.codec_name()));
+                    }
+                    for r in &b.rows {
+                        if r.codec != b.codec {
+                            wrong.push(format!(
+                                "{at}: binds {} and opens {}",
+                                b.codec_name(),
+                                r.id.wire()
+                            ));
+                        }
+                        if !r.has_path(path.media_path()) || !proven_here(r, &caps) {
+                            wrong.push(format!(
+                                "{at}: {} is not a row this path opens here",
+                                r.id.wire()
+                            ));
+                        }
+                        if r.family == Family::MediaFoundation {
+                            wrong.push(format!("{at}: {} is retired by D3", r.id.wire()));
+                        }
+                        let carried = match path {
+                            SessionPath::Rtp => r.chroma == ChromaFormat::Yuv420,
+                            SessionPath::Dc(_)
+                                if b.codec
+                                    == roomler_ai_remote_control::models::VideoCodec::Vp9
+                                    && chroma == ChromaFormat::Yuv444 =>
+                            {
+                                r.chroma == ChromaFormat::Yuv444
+                            }
+                            SessionPath::Dc(_) => true,
+                        };
+                        if !carried {
+                            wrong.push(format!(
+                                "{at}: {} is a chroma this session does not carry",
+                                r.id.wire()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(bound > 0, "every pick refused: nothing was checked");
+    assert!(
+        wrong.is_empty(),
+        "{} bindings hold what their path does not open:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// FR-167 D33's amendment (#5029 review M1), R10's invariant: the hello never
+/// advertises what the pick refuses. On every recorded host, under every
+/// `encoder_preference`, every transport the ON hello advertises binds at the
+/// offer, for a browser that decodes its codec, at the session's default
+/// chroma. Red before the fix: `software` filtered the DataChannel's FFmpeg rows
+/// (all hardware) while the ON hello still advertised their transports, so the
+/// offer was refused `no_common_codec`. R10b, which moves the DataChannel's
+/// hello and open together, keeps this cell green.
+#[test]
+fn every_advertised_transport_binds_under_every_preference() {
+    use roomler_ai_remote_control::models::VideoCodec;
+    let file = load();
+    let mut refused: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        let on = hello_on(&caps);
+        for transport in &on.transports {
+            let path = SessionPath::of(Some(transport.as_str()));
+            let Some(codec) = path.dc_codec() else {
+                refused.push(format!("{}: {transport} is no DataChannel path", f.name));
+                continue;
+            };
+            let browser = vec![negotiation_name(codec).to_string()];
+            let chroma = session_chroma(path, None);
+            for preference in PREFERENCES {
+                checked += 1;
+                if let Err(no) = pick(path, &browser, preference, chroma, &caps) {
+                    refused.push(format!(
+                        "{}: {transport} under {preference:?} at {}: {no:?}",
+                        f.name,
+                        chroma.wire()
+                    ));
+                }
+            }
+        }
+        // The RTP track, for a browser that lists H.264 among others: H.264,
+        // when the ON hello lists it, under every preference.
+        if on.codecs.iter().any(|c| c == "h264") {
+            let browser: Vec<String> = ["av1", "h265", "vp9", "h264", "vp8"]
+                .map(String::from)
+                .to_vec();
+            for preference in PREFERENCES {
+                checked += 1;
+                match pick(
+                    SessionPath::Rtp,
+                    &browser,
+                    preference,
+                    ChromaFormat::Yuv420,
+                    &caps,
+                ) {
+                    Ok(b) if b.codec == VideoCodec::H264 => {}
+                    Ok(b) => refused.push(format!(
+                        "{}: the RTP track under {preference:?} binds {}, not H.264",
+                        f.name,
+                        b.codec_name()
+                    )),
+                    Err(no) => refused.push(format!(
+                        "{}: the RTP track under {preference:?}: {no:?}",
+                        f.name
+                    )),
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no transport was checked");
+    assert!(
+        refused.is_empty(),
+        "{} of {checked} advertised transports are refused at the offer:\n{}",
+        refused.len(),
+        refused.join("\n")
     );
 }

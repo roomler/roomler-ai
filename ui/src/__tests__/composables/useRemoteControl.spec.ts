@@ -5952,6 +5952,9 @@ describe('FR-27: friendlyEndReason', () => {
     const msg = friendlyEndReason('error', 'no_common_codec')!
     expect(msg).toMatch(/can't decode/)
     expect(msg).toMatch(/OpenH264/)
+    // FR-167 D33 (#5029 review m2): the device's side too, since the same end
+    // says the device has no encoder row for the session's path.
+    expect(msg).toMatch(/device can't send/)
     // Not "try again": a retry meets the same refusal.
     expect(msg).not.toMatch(/again/i)
     // The code explains only the `error` it rides on; a bare error is unchanged.

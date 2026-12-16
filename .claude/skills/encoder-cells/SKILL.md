@@ -173,4 +173,8 @@ Also a config key (`encoder_cells_deny`, validated `name:chroma` or `none`), pus
 - `cell_table::shadow` compares them once per process, in the probe child, whose line reaches no uploaded log: the gate is the evidence, never the shadow's silence (`docs/encoders.md`).
 - ⚠️ **A new cascade name, 4:4:4 form, GPU form or vendored encoder needs its row**, or the table's tests fail: they read the columns against `*_ENCODER_NAMES`, `FFMPEG_444_CAPABLE`, `gpu_cell` and the vendor jobs' `--enable-encoder` lists.
 - ⚠️ **A change to what a probe's findings make the hello say re-records the fixtures** (`CELL_TABLE_UPDATE=1 cargo test -p roomlerd --lib encode::cell_table`), with the reason in the commit message, the composition baseline's rule.
-- ⚠️ **Nothing reads the table yet.** A fix to what a session opens goes where the session reads it; R10 moves those readers onto the rows.
+- ⚠️ **With `cell_table` off, its default, nothing reads the table.** A fix to what such a session opens goes where the session reads it.
+- **With `cell_table` on (FR-167 R10a, D33), the hello, the pick, the RTP bind and the RTP open read the rows** (`hello_on`, `pick`, `binding_at_the_offer`, `open_rtp_rows`), with no Media Foundation row (D3). The DataChannel's open, the GPU plan and the probe follow in R10b to R10d.
+  - ⚠️ **A change to what the ON hello says re-records its column too** (`hello_cell_table`, the same `CELL_TABLE_UPDATE=1` run), and `the_on_hello_is_the_off_hello_less_media_foundation` must still hold: the ON hello is the OFF one less exactly Media Foundation's part.
+  - ⚠️ **Every RTP open of a row goes through `cells::cell_denied` first**, with the learned list: a gate applies at every entry point, or it is a courtesy.
+  - ⚠️ **A session runs ON only when the last hello was rendered from the rows** (`cell_table::arm`), so it never binds from a row no hello it was offered rendered. Keep the arm's write in `Announcer::caps`, beside the rendering.
