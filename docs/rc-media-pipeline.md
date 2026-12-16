@@ -1251,7 +1251,7 @@ take it.
 | `the_on_hello_is_the_off_hello_less_media_foundation` | the ON hello is the OFF one less exactly Media Foundation's part (its `video_cells`, its `mf-*-hw` labels, a codec only it gave), and the same bytes on a host without it |
 | `the_rtp_walk_reads_the_denylist_before_any_open_and_takes_the_first_that_opens`, `a_row_the_rtp_track_does_not_open_is_refused_by_name` (`encode/cell_table/open.rs`) | the RTP open's walk: a denied row is never opened, a refused one is an attempt, the first that opens wins; a family the track does not open is refused by name |
 | `an_rtp_open_of_the_binding_names_each_row_it_tried` (`media_plan.rs`) | the RTP open's rows on the plan's ladder: each failed row an arrow by its cell, a later row a rebuild, none opened `stopped` |
-| `an_on_offer_binds_the_rows_of_its_path` (`signaling.rs`) | the offer's binding: Dv1 closed, no Media Foundation row, `software` on the RTP track alone (a DataChannel still binds), a dropped transport, a GUI worker's session |
+| `an_on_offer_binds_the_rows_of_its_path` (`signaling.rs`) | the offer's binding: Dv1 closed, no Media Foundation row, a dropped transport, a GUI worker's session; since R10b `software` on both paths, where an FFmpeg DataChannel has no row, the ON hello does not carry it, and its offer runs OFF (`hello_on_carries`), while libvpx's binds |
 | `cell_table_waits_for_a_hello_rendered_from_the_rows`, `cell_table_is_built_and_off_until_a_canary_asks_with_the_stage_below` (`media_paths.rs`) | the switch: built, off, standing on `encode_stage`, and held to the hello's arm |
 
 | | |
@@ -1260,7 +1260,7 @@ take it.
 | Stands on | `encode_stage`, and through it `capture_wait`, `capture_stage` and `dc_sink`; refused `cell_table:requires:<path>` without them, and `cell_table:hello` while the hello's arm is off |
 | Turn it on | `rc_media_canary=capture_wait,capture_stage,dc_sink,encode_stage,cell_table`; `rc_media_legacy=cell_table`, or `encode_stage`, keeps the old readers. Not on a device whose sessions paint over RTP until D24's read (above) |
 | Its plan | an ON RTP session's `rc:media-plan` shows `cell_table` in `new` beside `encode_stage:rtp_track` in `refused`: correct, since the RTP track has no stage, and the stand exists for the DataChannel's opener |
-| The hello's arm | per process, set when the caps are built (`cell_table::arm`); safe only while the ON hello is a strict subset of the OFF one, which `the_on_hello_never_offers_what_the_off_one_lacks` holds under every preference since R10b. It goes per connection the day that cell fails. Since R10b it reads the crash guard too (below) |
+| The hello's arm | per process, set when the caps are built (`cell_table::arm`), so a viewer can hold either arm's hello. A viewer of the ON hello whose session runs OFF is safe while the ON hello is a strict subset of the OFF one, which `the_on_hello_never_offers_what_the_off_one_lacks` holds under every preference since R10b; the arm goes per connection the day that cell fails. A viewer of the OFF hello whose session would run ON is safe because a DataChannel the ON hello lacks runs OFF (part 2). Since R10b it reads the crash guard too (below) |
 
 ### Part 2 (R10b): the DataChannel's dispatcher and its open read the binding (#5028)
 
@@ -1273,8 +1273,9 @@ in the same PR, as D33's amendment asked.
 
 | Reader | Off (the code as it was) | On |
 |---|---|---|
-| The hello's DataChannel transports | `caps::assemble`, whatever the preference | `hello_on(caps, preference)`: a DataChannel transport only where `pick` binds it under the preference `run` resolved (`resolved_preference`); under `software` no FFmpeg DataChannel, and `data-channel-vp9-444` on libvpx's software rows |
-| The pick's preference | the RTP track's rows only | both paths: `software` keeps the rows the hello calls software |
+| The hello's DataChannel transports | `caps::assemble`, whatever the preference | `hello_on(caps, preference)`: a DataChannel transport only where `pick` binds it under the preference `run` resolved (`resolved_preference`); under `software` no FFmpeg DataChannel, and `data-channel-vp9-444` on libvpx's software rows. A transport goes with every `hw_encoders` name the viewer reads as it (`viewer_reads_as`: `ffmpeg-hevc_*`, `ffmpeg-av1_*`, `libvpx-vp9-444-sw`), which the viewer's `agentOffersDcTransport` turns back into the transport (the #5038 review's M1) |
+| A DataChannel the ON hello lacks | (no such hello) | the session runs OFF, refused `cell_table:hello`: the hello's arm for a session is read once at its offer, and needs the ON hello for the process's preference to carry its transport (`hello_on_carries`). It was asked by a viewer of the OFF hello, and is served as that hello promised, never `no_common_codec` (M1 (c), m2) |
+| The pick's preference | the RTP track's rows only | both paths: `software` keeps the rows the hello calls software. Dv6 calls FFmpeg's `vp9_vaapi` software where the build has no QSV, so under `software` a VA-API host keeps hardware VP9 in its binding and pre-opens it, as OFF does (n4) |
 | The pump | `media_pump`'s four arms, by the negotiated transport, and `vp9_qsv`'s probe open in the daemon for `data-channel-vp9-444` | `peer::dc_on::run`, at the pump's spawn: the family of the binding's first row (`cell_table::dispatch`), with one pre-open where the binding mixes families |
 | A pump this build lacks | falls through to the RTP track | never reached from a proven row; ends by name, `no_common_codec` (the review's n3) |
 | The stage's open | each pump's cascade (`FfmpegDcCodec::open`, libvpx's inline open) | the binding's rows (`cell_table::bound::open_rows`): FFmpeg's through `encode_stage_ffmpeg::open_fn`, libvpx's through `VpxOpener::bound` |
@@ -1283,7 +1284,7 @@ in the same PR, as D33's amendment asked.
 ```mermaid
 flowchart LR
   O["the offer:<br/>binding_at_the_offer"] -->|"cell_table on,<br/>a DataChannel"| D["dc_on::run<br/>at the pump's spawn"]
-  O -->|"off, or RTP"| M["media_pump<br/>(its four arms: OFF)"]
+  O -->|"off, or RTP, or a DataChannel<br/>the ON hello lacks (cell_table:hello)"| M["media_pump<br/>(its four arms: OFF)"]
   D --> X{"rows mix<br/>families?"}
   X -->|"no"| A["the first row's family"]
   X -->|"yes"| P["pre-open the first row<br/>(480x270, the walk's gates)<br/>plan: pre_open"]
@@ -1309,7 +1310,9 @@ host does. One open that walks a binding across families is R11's (`r10b:PREOPEN
 `docs/plans/rc-media-debt.tsv`).
 
 **One open of the binding's rows.** The binding is held by the session's id for its pump's life
-(`cell_table::bound::hold`). The two old pumps' signatures and the four OFF arms stay as they were:
+(`cell_table::bound::hold`), taken before either pump starts. A hold removes only the binding it
+put there (a token), so on a re-offer the old pump's late drop leaves the new session's binding
+(the #5038 review's n2). The two old pumps' signatures and the four OFF arms stay as they were:
 the openers read the binding where the stage builds them.
 - FFmpeg's walks its FFmpeg rows in the cascades' order (`bound::ffmpeg_order`): at 4:4:4 the
   binding's own order, which holds HEVC's and H.264's 4:2:0 fallback after their 4:4:4 rows and
@@ -1328,7 +1331,11 @@ the openers read the binding where the stage builds them.
   (`vp9_stage::Staging`, #5033), and every arm of it but `Staged` reaches that refusal
   (`vp9_stage::capture_stage`), so the binding is never read by a loop that did not build
   `VpxOpener`. A follower of a shared pipeline opens nothing: it runs its leader's encoder, as
-  under OFF.
+  under OFF, and its plan follows its leader's (the #5038 review's m1). Refused the stage, at its
+  join or later, it loses `cell_table` with it (`Plan::refuse_stage`, which both
+  `media_plan::path_refused` and `follow_leader` call); beside a leader on the stage without
+  `cell_table`, it takes the leader's word, `cell_table:leader_off`. The RTP track's own refusal
+  of the stage (`encode_stage:rtp_track`) keeps `cell_table`, since that open walks its rows.
 
 **The ladder's kinds (the #5029 review's n4).** An arrow whose `from` is a cell-table row, noted with
 its attempt's words, carries `kind`: `refused`, `denied` or `unproven` (`cell_table::note_kind`),
@@ -1340,8 +1347,10 @@ names, so it reads the new kinds as cells.
 drops, and a cell holds that under every preference. It now reads the crash guard: a held
 `cell_table`, or a held path under it, renders the OFF hello, as such a session runs OFF. The read
 is `CanaryGuard::held_now`, which never waits on the record's flush and never writes, since the
-hello is rendered on an org's control loop. A record held by a write that moment renders the OFF
-hello for that beat.
+hello is rendered on an org's control loop. A guard busy with a write that moment keeps the arm
+the last hello was rendered with (the #5038 review's n3): rendering OFF there flapped the hello
+for one beat whenever a session's open or release met the beat, and each flap re-sent both
+hellos.
 
 **How it is held.**
 
@@ -1350,13 +1359,17 @@ hello for that beat.
 | `a_dc_session_runs_the_family_of_its_bindings_first_row` (`encode/cell_table/tests.rs`) | R10b's RED, 456 wrong on the stub (the OFF rule by transport): every recorded host × DataChannel transport × chroma ask × preference × both pre-open outcomes runs its binding's first family, pre-opens only a mixed binding's first row, and walks a non-empty run of its own family. The ON = OFF cell for both pre-open outcomes |
 | `an_unsaid_vp9_ask_binds_what_the_off_dispatcher_opens`, `an_unsaid_vp9_ask_on_a_qsv_or_vaapi_host_binds_its_ffmpeg_420_row_first` | the unsaid VP9 ask binds OFF's order by rows; RED 10 wrong on the QSV and VA-API hosts. The second is the hub's pin: the FFmpeg 4:2:0 row first, libvpx after it, no chroma claimed |
 | `a_software_dc_binding_holds_only_software_rows` | Dv14's DataChannel half: RED 136 wrong, where `admits` let every DataChannel row through |
-| `every_advertised_transport_binds_under_every_preference` | R10's invariant, green at every commit of R10b: the DataChannel's hello and its `admits` moved in one commit |
+| `every_advertised_transport_binds_under_every_preference` | R10's invariant, read through a port of the viewer's own derivation (`viewer_dc_transports`, `dcCodecsFromCaps` with its `agentOffersDcTransport`) at every chroma word a viewer sends: every DataChannel a viewer of the ON hello can ask for is in its `transports` and binds. Read through `transports` alone it was green by construction while the hello under `software` kept `ffmpeg-hevc_*` and `ffmpeg-av1_*` (the #5038 review's M1) |
+| `the_viewer_port_reads_the_viewers_own_code` | the port is `ui/src/composables/videoCells.ts`'s code, read from its source, and `viewer_reads_as` agrees with it name by name |
+| `a_viewer_of_the_off_hello_runs_on_or_off_and_is_never_refused` | m2, the per-process arm's other direction: every DataChannel the OFF hello lists, under every preference, binds ON at every chroma word or runs OFF (`hello_on_carries`); never `no_common_codec` |
 | `the_on_hello_never_offers_what_the_off_one_lacks` | n1: the per-process arm's precondition, under every preference |
 | `the_four_dc_arms_stand_verbatim_on_the_off_branch` | D33's source cell: `media_pump`'s four arms, from the AV1 arm's first line to `on_rtp_track`, by length and FNV-1a hash |
-| `a_held_binding_is_read_by_its_session_alone_until_the_hold_drops`, `an_ffmpeg_open_walks_the_cascades_order_by_rows`, `a_dc_open_notes_each_row_it_tried_once_by_its_cell` (`encode/cell_table/bound.rs`) | the registry, the FFmpeg order, and one note a row, by its cell |
+| `a_held_binding_is_read_by_its_session_alone_until_the_hold_drops`, `an_old_holds_late_drop_leaves_the_new_sessions_binding`, `an_ffmpeg_open_walks_the_cascades_order_by_rows`, `a_dc_open_notes_each_row_it_tried_once_by_its_cell` (`encode/cell_table/bound.rs`) | the registry and its token (n2), the FFmpeg order, and one note a row, by its cell |
+| `the_binding_is_held_before_either_pump_and_for_its_life`, `the_ffmpeg_pump_takes_its_chroma_from_the_binding`, `a_binding_with_no_pump_ends_by_name_never_on_the_rtp_track` (`peer/dc_on.rs`) | m3, the ON dispatcher's wiring, over `run`'s source with the chroma's rule driven: red on `let _ = hold(..)` or a hold after a pump starts (the first), on a `chroma444` read from `chroma_pref` (the second), and on a `no_pump` that falls to the RTP track (the third) |
+| `the_session_end_reaches_the_leader` (`media_probe.rs`) | the session's end reaches the FFmpeg leader through both arms of the pump's spawn: `media_pump` OFF, and `dc_on::run`'s one FFmpeg call ON |
 | `a_trail_entry_names_its_kind_only_for_a_cell_table_row` (`open.rs`), `a_pre_open_and_a_rows_kind_reach_the_plan`, `an_unrecorded_note_is_set_aside_and_the_recording_goes_on` (`media_plan.rs`) | n4's kinds, the plan's `pre_open`, and the dispatch's own note set aside |
-| `a_refused_stage_takes_cell_table_out_of_new` (`media_plan.rs`) | every word a refused stage gives (VP9's four, R12's `Staging` among them, and FFmpeg's) takes `cell_table` out of `new`, once; a path refused that is not the stage leaves it |
-| `the_hello_s_read_holds_what_a_session_s_does_and_never_waits` (`canary_guard.rs`), `the_hello_s_arm_reads_the_crash_guard` (`remote_config.rs`) | n2: the hello's read of the guard, with no wait and no write |
+| `a_refused_stage_takes_cell_table_out_of_new`, `a_follower_names_cell_table_only_beside_a_leader_that_runs_it` (`media_plan.rs`) | every word a refused stage gives (VP9's four, R12's `Staging` among them, and FFmpeg's) takes `cell_table` out of `new`, once; a path refused that is not the stage leaves it; a follower's plan names `cell_table` only beside a leader that runs both (m1) |
+| `the_hello_s_read_holds_what_a_session_s_does_and_never_waits` (`canary_guard.rs`), `the_hello_s_arm_reads_the_crash_guard` (`remote_config.rs`) | n2: the hello's read of the guard, with no wait and no write; a busy guard keeps the last arm (the #5038 review's n3) |
 
 `encoder-smoke`'s mirror of the binding (D33 row 5) moves to R10c: a CLI process holds no probe
 answer to bind from until the probe reads the rows (D33 row 7).

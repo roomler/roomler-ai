@@ -791,6 +791,12 @@ R10's delete PR comes after the flip and D21's gate: the old readers, `pick_best
     - n3: an ON DataChannel session never falls through to the RTP track. A family with no pump in the build, unreachable from a row this build proved, ends by name, `no_common_codec`.
     - n4: each cell-table row's arrow carries `kind`, `refused`, `denied` or `unproven` (`cell_table::note_kind`). A cascade's arrow carries none, so OFF's wire is unchanged.
   - **The bench's mirror moves to R10c.** `encoder-smoke` walks the binding once the probe reads the rows (row 7). A CLI process holds no probe answer to bind from before that.
+  - **The #5038 review, folded in before the merge.**
+    - M1: "advertised" is what the viewer reads. Its `agentOffersDcTransport` offers `data-channel-hevc` for an `ffmpeg-hevc_*` encoder name, and `-av1` for `ffmpeg-av1_*`, whatever `transports` says, so the ON hello drops those names with their transport (`viewer_reads_as`), and the invariant cell reads the hello through a port of the viewer's code, pinned to its source.
+    - M1 (c) and m2: the hello's arm for a session is read once at its offer, and needs the ON hello for the process's preference to carry its transport (`hello_on_carries`). A DataChannel it lacks was asked by a viewer of the OFF hello, and that session runs OFF (`cell_table:hello`), served as the OFF hello promised. The per-process arm is then safe in both directions, and `arm`'s doc names both.
+    - m1: a follower's plan names `cell_table` only beside a leader that runs both (`Plan::refuse_stage`, `follow_leader`).
+    - m3: the ON dispatcher's wiring is held over `run`'s source, one cell for each regression the review named.
+    - n2: a hold removes only its own binding. n3: a guard busy with a write keeps the hello's last arm. n4: under `software` a VA-API host keeps `vp9_vaapi`, which Dv6 calls software, as OFF does.
 - The fleet week's bar (FR-135 §7.5) reads these: no `Opened` of a row the hello did not advertise, and none after a `Denied` or an `Unproven` of the same row.
 
 **D3's cost, named.** With `cell_table` on, no Media Foundation row is in the hello, the pick or an open:

@@ -333,7 +333,8 @@ R10's second PR (#5028) flips D33's rows 4 and 5 for the DataChannel, behind the
 
 | Reader | With it on | Code |
 |---|---|---|
-| The hello's DataChannel transports | only those the pick binds under the preference `run` resolved: under `software` no FFmpeg DataChannel (every FFmpeg row is hardware), and `data-channel-vp9-444` on libvpx's rows | `hello_on(caps, preference)`, `admits` |
+| The hello's DataChannel transports | only those the pick binds under the preference `run` resolved: under `software` no FFmpeg DataChannel (every FFmpeg row is hardware), and `data-channel-vp9-444` on libvpx's rows. A transport goes with the `hw_encoders` names the viewer reads as it (`ffmpeg-hevc_*`, `ffmpeg-av1_*`), since the viewer's `agentOffersDcTransport` offers it for such a name whatever `transports` says | `hello_on(caps, preference)`, `viewer_reads_as`, `admits` |
+| A DataChannel the ON hello lacks | asked by a viewer of the OFF hello (a page opened before the arm turned, a secondary org's session before its beat): the session runs OFF, refused `cell_table:hello`, served as the OFF hello promised, never `no_common_codec` | `hello_on_carries`, read once at the offer |
 | The pump | the family of the binding's first row, at the pump's spawn; `media_pump`'s four arms stay the OFF branch, pinned by a source cell | `peer::dc_on::run`, `cell_table::dispatch` |
 | A binding of two families | VP9's, FFmpeg's `vp9_qsv` or `vp9_vaapi` before libvpx: its first row pre-opened at the probe's 480×270, the next family's pump when that fails, `pre_open` on `rc:media-plan` either way | `dc_on::run`, `mixes_families` |
 | The stage's open | the binding's rows of the pump's family, each read against the denylist, then the answer in force (`Unproven`), then one named open; a failed row is an arrow by its cell, with its `kind` | `cell_table::bound::open_rows`, `encode_stage_ffmpeg::open_fn`, `VpxOpener::bound`, `FfmpegEncoder::open_row` |
@@ -344,6 +345,17 @@ R10's second PR (#5028) flips D33's rows 4 and 5 for the DataChannel, behind the
 > libvpx's default for both families, so with `cell_table` on an Intel or VA-API host lost its
 > hardware VP9: R10b found and fixed it, and
 > `an_unsaid_vp9_ask_on_a_qsv_or_vaapi_host_binds_its_ffmpeg_420_row_first` holds it.
+
+> ⚠️ **`software` keeps what the hello calls software** (Dv14 reads the cell's `hw`). Dv6 calls
+> FFmpeg's `vp9_vaapi` software where the build has no QSV, so under `software` a VA-API host
+> keeps hardware VP9 in its binding and pre-opens it, exactly as OFF does.
+
+> ⚠️ **"Advertised" is what the viewer reads, not what `transports` lists.**
+> `every_advertised_transport_binds_under_every_preference` reads the ON hello through a port of
+> the viewer's `dcCodecsFromCaps` (`viewer_dc_transports`), which
+> `the_viewer_port_reads_the_viewers_own_code` pins to `ui/src/composables/videoCells.ts`. Read
+> through `transports` alone it was green by construction while 12 of the 17 recorded hosts kept
+> an `ffmpeg-hevc_*` name, and 4 an `ffmpeg-av1_*` one, under `software` (the #5038 review's M1).
 
 Only the first row of a two-family binding is pre-opened: a host proving two FFmpeg VP9 rows
 pre-opens the first alone, where OFF's `new_vp9` tries both (`r10b:PREOPEN-1`, R11's). The
