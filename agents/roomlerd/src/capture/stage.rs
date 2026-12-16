@@ -87,7 +87,7 @@ const MAX_MOTION: usize = 240;
 /// `pace_capture` is R4a's switch for the same session
 /// ([`super::pace::dc_capture_wait`]): the stage stands on it (`capture_stage`
 /// requires `capture_wait`). It is false for a session R4a holds back, a Mac or
-/// one on GPU frames that do not land (`pace::lands`): these keep the pump's clock.
+/// one on GPU frames that do not land (`pace::lands_with`): these keep the pump's clock.
 pub fn dc_capture_stage(paths: &MediaPaths, pace_capture: bool) -> bool {
     pace_capture && paths.is_new(MediaPath::CaptureStage)
 }
@@ -3825,7 +3825,7 @@ mod tests {
     /// NVENC's adapter (`zero_copy` on, `cross_adapter` on, the SYSTEM worker
     /// on a host in the route's class) waits in its capture and enters the
     /// stage. Its capture hands out no GPU frame on the panel's device, the
-    /// one its wait locks (`pace::lands`).
+    /// one its wait locks (`pace::lands_with`).
     #[cfg(all(
         target_os = "windows",
         any(feature = "mf-encoder", feature = "wgc-capture")
@@ -4032,9 +4032,14 @@ mod tests {
         assert_eq!(code.matches("dc_capture_stage(").count(), 1);
         // Beside each branch, the old code as it was.
         for old in [
-            // #5011 M1: the reopen with no stage states it (`unstaged`).
-            "else { if pace_capture { drop(capturer); } \
-             capturer = capture::open_async(target_fps, downscale, unstaged,",
+            // #5011 M1: the reopen with no stage states it. FR-167 D32 (#5025):
+            // the old capture held aside, the hold read again, and the open made
+            // on that hold (no `unstaged` kept from the pump's first read).
+            "else { let mut old = Some(capturer); if pace_capture { drop(old.take()); } \
+             pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, true); \
+             if pace_capture { drop(old.take()); } empty_guard.arm(pace_capture); \
+             capturer = capture::open_async(target_fps, downscale, \
+             capture::pace::dc_open(pace_capture, false, &media_paths, session_id",
             "} else if let Some(area_pm) = arc.damage.area_permille(arc.width as u64 * arc.height as u64) \
              { area_judged = true; if idle_refine.area_major(area_pm) {",
             "return; } tracing::warn!(%session_id, codec_label, %e, \
@@ -4058,9 +4063,13 @@ mod tests {
         // And the stage's own reopen is the pump's paced open, with the hook
         // that clears the pipeline's published capture (#3918), and the
         // session's `copy_readback` (R17 PR 2): a bare `pace_capture` would
-        // still compile, through `From<bool>`, with the readback off.
+        // still compile, through `From<bool>`, with the readback off. FR-167
+        // D32 (#5025, q1 = A): the hold is read again there, and a capture it
+        // would hold stays paced and says so (`capture::pace::dc_restage`).
         let reopen = "Box::pin(capture::open_async(fps, downscale, \
-                      capture::pace::dc_open(pace_capture, true, &paths, session_id), \
+                      capture::pace::dc_open(\
+                      capture::pace::dc_restage(pace_capture, &paths, true, session_id), \
+                      true, &paths, session_id,), \
                       shared_media_waiting_hook(session_id, cdc.clone(), &opens),))";
         assert_eq!(code.matches(&code_of(reopen)).count(), 1, "{reopen}");
     }

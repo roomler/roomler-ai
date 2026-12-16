@@ -4172,12 +4172,14 @@ async fn media_pump_vp9_444_dc(
         target_fps,
         "VP9-444 DC pump starting"
     );
-    // FR-135 R4a (#3275) — read once per pump: on, the capture keeps
-    // `next_frame`'s contract (a paced open, an empty rests in the guard, a
-    // reopen lets go first); off, all below as before. `false`: a Mac keeps
-    // R4a's hold. R12 (#5033): the stage decided before the first open, which
-    // the stage's reopen opens too; this pump's own reopen runs `unstaged`.
-    let pace_capture = capture::pace::dc_capture_wait(&media_paths, false);
+    // FR-135 R4a (#3275) — read at the pump's open, and again at each reopen
+    // where a claim is read per capture (FR-167 D32, `capture::pace::dc_reopen`):
+    // on, the capture keeps `next_frame`'s contract (a paced open, an empty
+    // rests in the guard, a reopen lets go first); off, all below as before.
+    // `false`: a Mac keeps R4a's hold. R12 (#5033): the stage decided before
+    // the first open, on this answer; the stage's reopen opens the first open
+    // on the hold it read again (`Opens::restage`), as this pump's own does.
+    let mut pace_capture = capture::pace::dc_capture_wait(&media_paths, false);
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
     let opens = vp9_stage::Opens::decide(&media_paths, pace_capture, session_id);
     let mut capturer = capture::open_async(
@@ -4293,6 +4295,7 @@ async fn media_pump_vp9_444_dc(
             session_id,
             &control_dc,
             &pipeline,
+            &media_paths,
         );
         capturer = back;
         if let Some(capture) = stage {
@@ -4886,17 +4889,29 @@ async fn media_pump_vp9_444_dc(
                 // FR-135 R4a — let go first, as `media_pump` does: a paced open
                 // waits for a seat, and it would be waiting on the one this
                 // pump holds.
+                let mut old = Some(capturer);
                 if pace_capture {
-                    drop(capturer);
+                    drop(old.take());
                 }
                 tokio::time::sleep(reopen_backoff.delay()).await;
+                // FR-167 D32 (#5025) — the new capture's claims are read anew,
+                // so the hold is too, right before its open; a capture that
+                // waits now lets go of the old one first as well. Its `Open`
+                // is made here on that answer, stage-less (#5033: this reopen
+                // runs only with no stage), never kept from the first read.
+                pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, false);
+                if pace_capture {
+                    drop(old.take());
+                }
+                empty_guard.arm(pace_capture);
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    opens.unstaged,
+                    capture::pace::dc_open(pace_capture, false, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;
+                drop(old);
                 encoder = None;
                 encoder_dims = None;
                 continue;
@@ -7058,16 +7073,17 @@ async fn media_pump_ffmpeg_dc(
         slow_link = slow_link_profile.is_some(),
         "FFmpeg DC pump starting"
     );
-    // FR-135 R4a (#3275) — read once per pump, as `media_pump` reads its own.
-    // On, this pump's capture keeps `next_frame`'s contract: it opens paced, an
-    // empty rests in the guard where this pump slept, and a reopen lets go of
-    // the old capture first. Off, the default until the canary has been read,
-    // everything below runs as it did. A session on GPU frames stays off: a
-    // capture that waits hands out none (`capture::pace::dc_capture_wait`).
-    let pace_capture = capture::pace::dc_capture_wait(&media_paths, true);
+    // FR-135 R4a (#3275) — read at the pump's open, as `media_pump` reads its
+    // own, and again at each reopen where a claim is read per capture (FR-167
+    // D32, `capture::pace::dc_reopen`). On, this pump's capture keeps
+    // `next_frame`'s contract: it opens paced, an empty rests in the guard
+    // where this pump slept, and a reopen lets go of the old capture first.
+    // Off, the default until the canary has been read, everything below runs
+    // as it did. A session on GPU frames stays off: a capture that waits hands
+    // out none (`capture::pace::dc_capture_wait`).
+    let mut pace_capture = capture::pace::dc_capture_wait(&media_paths, true);
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
     let staged = capture::stage::dc_capture_stage(&media_paths, pace_capture);
-    let unstaged = capture::pace::dc_open(pace_capture, false, &media_paths, session_id);
     let mut capturer = capture::open_async(
         target_fps,
         downscale,
@@ -7093,8 +7109,9 @@ async fn media_pump_ffmpeg_dc(
     // FR-135 R4b (#4769) — `staged`, read once before the open (R12 needs it
     // there): the capture moves onto a stage, which asks it at the cadence and
     // reopens it, and this pump takes the newest frame; its own reopens run
-    // stage-less (`unstaged`). Off, `stage` stays `None` and nothing below
-    // changes. A session R4a holds back (a Mac, GPU frames) never enters it.
+    // stage-less, each on the capture hold it read again (FR-167 D32). Off,
+    // `stage` stays `None` and nothing below changes. A session R4a holds back
+    // (a Mac, GPU frames) never enters it.
     let mut stage = None;
     if staged && capturer.unavailable().is_none() {
         let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
@@ -7102,11 +7119,18 @@ async fn media_pump_ffmpeg_dc(
             capturer,
             target_fps,
             &session_id.to_hex()[18..],
+            // FR-167 D32 (#5025, q1 = A) — a stage reopen reads the hold too;
+            // where it would hold, the capture stays paced and says so.
             Box::new(move |fps| {
                 Box::pin(capture::open_async(
                     fps,
                     downscale,
-                    capture::pace::dc_open(pace_capture, true, &paths, session_id),
+                    capture::pace::dc_open(
+                        capture::pace::dc_restage(pace_capture, &paths, true, session_id),
+                        true,
+                        &paths,
+                        session_id,
+                    ),
                     shared_media_waiting_hook(session_id, cdc.clone(), &opens),
                 ))
             }),
@@ -8270,13 +8294,27 @@ async fn media_pump_ffmpeg_dc(
                                 // goes first: a paced open waits for a seat, and it
                                 // would wait on the one held here. Inside the
                                 // timer, where the assignment below dropped it.
+                                let mut old = Some(capturer);
                                 if pace_capture {
-                                    drop(capturer);
+                                    drop(old.take());
                                 }
+                                // FR-167 D32 (#5025) — the new capture's claims
+                                // are read anew, so the hold is too.
+                                pace_capture =
+                                    capture::pace::dc_reopen(pace_capture, &media_paths, true);
+                                if pace_capture {
+                                    drop(old.take());
+                                }
+                                empty_guard.arm(pace_capture);
                                 capturer = capture::open_async(
                                     target_fps,
                                     downscale,
-                                    unstaged,
+                                    capture::pace::dc_open(
+                                        pace_capture,
+                                        false,
+                                        &media_paths,
+                                        session_id,
+                                    ),
                                     shared_media_waiting_hook(
                                         session_id,
                                         control_dc.clone(),
@@ -8284,6 +8322,7 @@ async fn media_pump_ffmpeg_dc(
                                     ),
                                 )
                                 .await;
+                                drop(old);
                             }
                             PassWatch::stop(t, &mut recapture_us);
                             let t = watch.start();
@@ -9066,17 +9105,27 @@ async fn media_pump_ffmpeg_dc(
                 // waits for a seat, and it would be waiting on the one this
                 // pump holds. Inside the timer, where the assignment below
                 // dropped it.
+                let mut old = Some(capturer);
                 if pace_capture {
-                    drop(capturer);
+                    drop(old.take());
                 }
                 tokio::time::sleep(reopen_backoff.delay()).await;
+                // FR-167 D32 (#5025) — the new capture's claims are read anew,
+                // so the hold is too, right before its open; a capture that
+                // waits now lets go of the old one first as well.
+                pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths, true);
+                if pace_capture {
+                    drop(old.take());
+                }
+                empty_guard.arm(pace_capture);
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    unstaged,
+                    capture::pace::dc_open(pace_capture, false, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;
+                drop(old);
                 PassWatch::stop(t, &mut recapture_us);
                 // FR-119 P2b-2 — an open applies its own gate; a granted rate
                 // above the session's base runs the granted one.
