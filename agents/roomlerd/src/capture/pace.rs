@@ -71,9 +71,9 @@ pub fn rtp_capture_wait_enabled() -> bool {
 ///
 /// `staged` is what the pump states, never what its paths say: whether it puts
 /// a paced capture on a capture stage on its `capture_stage` path. The FFmpeg
-/// pump does (`stage::dc_capture_stage`); the VP9-444 pump has no stage and
-/// passes `false`, so its Mac keeps the hold whatever `high_refresh` says
-/// ([`mac_wakes_on_delivery`]).
+/// pump does (`stage::dc_capture_stage`). The VP9-444 pump passes `false`:
+/// it reads its stage after this answer (`vp9_stage::Opens`, #5033), so its
+/// Mac keeps the hold whatever `high_refresh` says ([`mac_wakes_on_delivery`]).
 ///
 /// [`ScreenCapture::next_frame`]: super::ScreenCapture::next_frame
 pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths, staged: bool) -> bool {
@@ -414,7 +414,9 @@ impl From<bool> for Open {
 /// can say whether a stage will run. The FFmpeg pump passes its stage's
 /// decision at its first open (`stage::dc_capture_stage`), `true` in the
 /// stage's own opener, and `false` at its reopens, which run only with no
-/// stage. The VP9-444 pump has no stage and passes `false`. An open with
+/// stage. The VP9-444 pump does the same from its one decision
+/// (`vp9_stage::Opens`, #5033): its first open and its stage's reopen pass
+/// it, and its own reopen `false`. An open with
 /// nothing to pace it keeps its backend's own gate whatever its paths say:
 /// WGC's period and slot-first gate, scrap's period and bucket, the SYSTEM-context GDI
 /// bucket (without which GDI ran 58-61 frames a second at a 30 target, #3272),
@@ -988,8 +990,9 @@ mod tests {
     /// through a DataChannel pump's PACED open that a STAGE paces, with
     /// `high_refresh` on. Off by default; `rc_media_legacy` sends it back; an
     /// unpaced open (a session R4a holds back, which never reaches the stage)
-    /// and an open no stage paces (#5011's review, M1: the VP9-444 pump's, the
-    /// FFmpeg pump's reopens) keep their backend's gate; a `bool` (the RTP
+    /// and an open no stage paces (#5011's review, M1: each pump's own
+    /// reopens, and a VP9-444 open its stage does not take, #5033) keep their
+    /// backend's gate; a `bool` (the RTP
     /// pump's, every open outside a pump) never carries it.
     #[test]
     fn only_a_paced_dc_open_that_a_stage_paces_hands_the_pace_to_the_stage() {
@@ -1029,8 +1032,9 @@ mod tests {
     /// #5011's review, M1, red without the fix: on the `high_refresh` path an
     /// open that no stage paces keeps each backend's own gate, at every rate,
     /// and a Mac in a pump with no stage keeps R4a's hold. Every caller kind
-    /// that states `staged: false` reads this: the VP9-444 pump's opens, the
-    /// FFmpeg pump's reopens (`unstaged`), and the reopen after a stage that
+    /// that states `staged: false` reads this: each pump's own reopens
+    /// (`unstaged`), a VP9-444 open its stage does not take (#5033), and the
+    /// reopen after a stage that
     /// did not start (`stage::no_stage`). The SYSTEM-context GDI arm runs its
     /// bucket on `!open.high_refresh` (`capture_pump::runs_a_gdi_bucket`, its
     /// own cell), so `high_refresh` false is its gate kept.
@@ -1820,10 +1824,11 @@ mod tests {
     /// heartbeats end with the arm a line came from.
     #[test]
     fn with_the_switch_on_no_dc_pump_sleeps_on_an_empty() {
-        // #5011 M1: the VP9-444 pump has no stage, so its opens say so; the
-        // FFmpeg pump opens first on its stage decision, and reopens unstaged.
-        const OPEN_VP9: &str = "capture::open_async(target_fps, downscale, \
-            capture::pace::dc_open(pace_capture, false, &media_paths, session_id),";
+        // #5011 M1, #5033: each pump opens first on its stage decision, read
+        // before the open, and reopens unstaged (its own reopen runs only
+        // with no stage).
+        const OPEN_VP9: &str = "capture::open_async(target_fps, downscale, opens.first,";
+        const REOPEN_VP9: &str = "capture::open_async(target_fps, downscale, opens.unstaged,";
         const OPEN_FFMPEG: &str = "capture::open_async(target_fps, downscale, \
             capture::pace::dc_open(pace_capture, staged, &media_paths, session_id),";
         const REOPEN_FFMPEG: &str = "capture::open_async(target_fps, downscale, unstaged,";
@@ -1871,16 +1876,19 @@ mod tests {
             pump,
             &code,
             1,
-            &format!("{LET_GO} {BACKOFF} capturer = {OPEN_VP9}"),
+            &format!("{LET_GO} {BACKOFF} capturer = {REOPEN_VP9}"),
         );
+        // The stage's reopen opens `opens.first` too (`vp9_stage`'s cell).
         want(pump, &code, 2, "capture::open_async(");
-        want(pump, &code, 2, "capture::pace::dc_open(");
+        want(pump, &code, 0, "capture::pace::dc_open(");
         want(
             pump,
             &code,
-            2,
-            "capture::pace::dc_open(pace_capture, false,",
+            1,
+            "let opens = vp9_stage::Opens::decide(&media_paths, pace_capture, session_id);",
         );
+        want(pump, &code, 1, "opens.first,");
+        want(pump, &code, 1, "opens.unstaged,");
         want(pump, &code, 1, "frames_empty += 1;");
         want(
             pump,
