@@ -733,7 +733,55 @@ pub(crate) fn note_candidate_failed(name: &str, error: &dyn std::fmt::Display) {
 )]
 pub(crate) fn path_refused(session_id: ObjectId, path: crate::media_paths::MediaPath, why: &str) {
     with(session_id, |p, _| p.refuse_path(path.wire(), why));
+    // #5009 review m3 — and the followers that joined this session's pipeline
+    // before its switch refused it (FFmpeg's switch comes well after the
+    // pipeline's registration).
+    if path == crate::media_paths::MediaPath::EncodeStage {
+        for follower in crate::media_share::followers_of(session_id) {
+            follow_leader(follower, session_id);
+        }
+    }
 }
+
+/// #5009 review m3 — a follower's plan names what its leader runs. A session
+/// that joins a shared pipeline reaches no switch of its own, so its keys can
+/// leave `encode_stage` in its `new` while its leader runs the old loop. At
+/// the join (`media_share::try_join`), and again when the leader is refused
+/// after it (`path_refused`), such a follower takes the leader's verdict:
+/// `encode_stage` out of `new`, and `encode_stage:<the leader's why>` into
+/// `refused`, or `encode_stage:leader_off` for a leader whose plan never named
+/// it. A leader that names it runs the stage, or has not reached its switch
+/// yet, and the follower is left as it is; so is a follower whose own keys
+/// leave it out.
+pub(crate) fn follow_leader(follower: ObjectId, leader: ObjectId) {
+    let wire = crate::media_paths::MediaPath::EncodeStage.wire();
+    let Some(why) = leader_off_stage(leader, wire) else {
+        return;
+    };
+    with(follower, |p, _| {
+        if p.new.contains(&wire) {
+            p.refuse_path(wire, &why);
+        }
+    });
+}
+
+/// The leader's word for not running `wire`: its own reason when it was
+/// refused, [`LEADER_OFF`] when its plan never named it. `None` while it
+/// names it, or with no plan of its own.
+fn leader_off_stage(leader: ObjectId, wire: &str) -> Option<String> {
+    let plan = registry().get(&leader).map(|p| p.clone())?;
+    let plan = plan.plan.lock().unwrap_or_else(|e| e.into_inner());
+    let prefix = format!("{wire}:");
+    if let Some(why) = plan.refused.iter().find_map(|r| r.strip_prefix(&prefix)) {
+        return Some(why.to_string());
+    }
+    (!plan.new.contains(&wire)).then(|| LEADER_OFF.to_string())
+}
+
+/// #5009 review m3 — `refused`'s reason for a follower whose leader's plan
+/// never named `encode_stage` (its keys did not, as a config change between
+/// the two sessions' starts can leave them).
+const LEADER_OFF: &str = "leader_off";
 
 /// FR-135 R8 part 2 (#5004, #5008 review P2-9) — `refused`'s reason for an
 /// RTP session that its keys put on `encode_stage`: the stage runs only the
@@ -1525,5 +1573,5 @@ mod tests {
 
 /// FR-167 R8 part 1 (#5008, M6) — a session's plan for the encode stage's
 /// shell tests.
-#[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+#[cfg(test)]
 pub(crate) mod m6_probe;
