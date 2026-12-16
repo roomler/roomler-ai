@@ -237,12 +237,12 @@ cannot tell, is in the script's header. This section is the read's contract with
 
 | Bound | What it is | Where |
 |---|---|---|
-| Window | at most 8 days, read as one query per day | `scripts/rc-path-report.cjs:2611` |
-| Index | pinned with `hint`: `created_at_1` for the fleet and for `--agent` alone, `tenant_id_1_agent_id_1_created_at_-1` for one agent of one `--tenant`, `tenant_id_1_source_1_created_at_-1` for any other `--tenant` read. Each returns the batches in `created_at` order, so the `$sort` is no blocking SORT stage | `scripts/rc-path-report.cjs:2641` |
-| Time | `maxTimeMS` 240,000 per query | `scripts/rc-path-report.cjs:2646` |
-| Memory | `allowDiskUse: false`. After the `$match`, only streaming stages: a `$project` whose `$filter` keeps the lines of the fourteen messages read (`LINES`), `$unwind`, and a `$project` of 84 named fields: the 41 `FIELDS`, the train's 41 own fields, taken from its line alone (`TRAIN_ONLY`), and the two that leave transformed | `scripts/rc-path-report.cjs:2530` |
+| Window | at most 8 days, read as one query per day | `scripts/rc-path-report.cjs:2618` |
+| Index | pinned with `hint`: `created_at_1` for the fleet and for `--agent` alone, `tenant_id_1_agent_id_1_created_at_-1` for one agent of one `--tenant`, `tenant_id_1_source_1_created_at_-1` for any other `--tenant` read. Each returns the batches in `created_at` order, so the `$sort` is no blocking SORT stage | `scripts/rc-path-report.cjs:2648` |
+| Time | `maxTimeMS` 240,000 per query | `scripts/rc-path-report.cjs:2653` |
+| Memory | `allowDiskUse: false`. After the `$match`, only streaming stages: a `$project` whose `$filter` keeps the lines of the fourteen messages read (`LINES`), `$unwind`, and a `$project` of 84 named fields: the 41 `FIELDS`, the train's 41 own fields, taken from its line alone (`TRAIN_ONLY`), and the two that leave transformed | `scripts/rc-path-report.cjs:2537` |
 | Cost | every batch in the window is examined once. `agent_logs` held 354,193 batches over its 7 days on 2026-11-10 (§7), so a 7-day run examines about 350,000 documents, about 50,000 per daily query, through the index | — |
-| What leaves | the matching lines' named fields only. The memory key leaves as its carrier half and the controlling user as the last 6 hex of its id: no address, no host name, no person's name. The P1 line's key leaves the same way. The train's own fields leave from its line alone, through a `$cond` on the line's message: each is a number, a tuple of counts, `true` or `false`, a word of its field's closed set, or `none` | `scripts/rc-path-report.cjs:2538`, `:2536` |
+| What leaves | the matching lines' named fields only. The memory key leaves as its carrier half and the controlling user as the last 6 hex of its id: no address, no host name, no person's name. The P1 line's key leaves the same way. The train's own fields leave from its line alone, through a `$cond` on the line's message: each is a number, a tuple of counts, `true` or `false`, a word of its field's closed set, or `none` | `scripts/rc-path-report.cjs:2545`, `:2543` |
 
 The runner prints `mongodb-0`'s restart count and memory before and after the read, and a
 restart fails the run (exit 3), as for every reader in §6.
