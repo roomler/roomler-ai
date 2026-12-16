@@ -75,7 +75,7 @@ import i18n from '@/plugins/i18n'
 import KeyedRouterView from '@/components/layout/KeyedRouterView.vue'
 import { CALL_SWITCH_HANDOFF_MS, handOffJoin, takeJoin } from '@/composables/callSwitch'
 import ConferenceView from '@/views/conference/ConferenceView.vue'
-import { useConferenceStore } from '@/stores/conference'
+import { useConferenceStore, type RoomClosed } from '@/stores/conference'
 import { useRoomStore } from '@/stores/rooms'
 import { useMessageStore } from '@/stores/messages'
 import { useAuthStore } from '@/stores/auth'
@@ -299,39 +299,56 @@ describe('#4395: the call page shows its room while mounted', () => {
 })
 
 // #5041 — the store holds the call and rejoins it when the page's socket comes
-// back. A pod roll can fold the call's media room (`media:room_closed`,
-// `rehomed`) and end the socket together, so the page's own rehome rejoin
-// goes through the same store rejoin: one rejoin in flight, never two joins.
-describe('#5041: a folded media room rejoins through the store', () => {
+// back, and it takes a folded media room's `media:room_closed` itself while in
+// a call (its cells: `conferenceRejoin.spec.ts`), so the mini view rejoins a
+// folded room too. A pod roll can fold the room and end the socket together,
+// and one rejoin in flight is the only safe number. The page registers no
+// handler of its own for that message, which would take it from the store
+// while the page is up: it hands the store only its own rejoin, master's, for
+// '0' in `roomler-call-rejoin`.
+describe("#5041: a folded media room is the store's", () => {
+  /** The page's own rejoin, as the store holds it. */
+  let held: ((data: RoomClosed) => unknown) | null = null
+
   /** The page of room A, joined by its own Join (the hand-off), as a person in the call. */
   async function joinedCallPage() {
+    held = null
+    vi.spyOn(conference, 'setRehomedWhenOff').mockImplementation((fn) => {
+      held = fn
+    })
+    vi.spyOn(conference, 'clearRehomedWhenOff').mockImplementation((fn) => {
+      if (held === fn) held = null
+    })
     handOffJoin('A')
     await openCallPage('A', false)
     expect(rooms.joinCall).toHaveBeenCalledTimes(1)
-    expect(hoisted.handlers.has('media:room_closed')).toBe(true)
   }
 
-  it('hands the rejoin to the store, and does not join again itself', async () => {
+  it('registers no media:room_closed of its own, and hands the store its own rejoin', async () => {
     await joinedCallPage()
-    const rejoin = vi.spyOn(conference, 'rejoin').mockResolvedValue(undefined as never)
 
-    await hoisted.handlers.get('media:room_closed')!({ room_id: 'A', reason: 'rehomed' })
-    await flushPromises()
-
-    expect(rejoin).toHaveBeenCalledWith('rehomed')
-    expect(conference.leaveRoom).not.toHaveBeenCalled()
-    expect(rooms.joinCall).toHaveBeenCalledTimes(1)
+    expect(hoisted.handlers.has('media:room_closed')).toBe(false)
+    expect(held).toBeTypeOf('function')
   })
 
-  it("'0' in roomler-call-rejoin keeps the page's own rejoin, as on master", async () => {
+  it("'0' in roomler-call-rejoin: the page's own rejoin, which the store hands the message, is master's", async () => {
     localStorage.setItem('roomler-call-rejoin', '0')
     await joinedCallPage()
 
-    await hoisted.handlers.get('media:room_closed')!({ room_id: 'A', reason: 'rehomed' })
+    await held!({ room_id: 'A', reason: 'rehomed' })
     await flushPromises()
 
     expect(conference.leaveRoom).toHaveBeenCalledTimes(1)
     expect(rooms.joinCall).toHaveBeenCalledTimes(2)
+  })
+
+  it('lets go of its rejoin when it unmounts, so the store never calls a page that is gone', async () => {
+    await joinedCallPage()
+
+    wrapper!.unmount()
+    wrapper = null
+
+    expect(held).toBeNull()
   })
 })
 

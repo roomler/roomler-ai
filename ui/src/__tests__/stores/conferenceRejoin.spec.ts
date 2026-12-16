@@ -397,3 +397,173 @@ describe('#5041: a call follows its page\'s socket', () => {
     expect(store.isInCall).toBe(true)
   })
 })
+
+// W-21's review of #5047. m1: when the old socket's close reaches the server
+// after the rejoin's join (a phone's network change, a socket a middlebox
+// holds open: up to the 90 s receive deadline), the old connection was still
+// in the call. The others saw a frozen tile of this person beside the live
+// one, and the page was sent its own old producers. n1, n3, n5: the folded
+// room from any page, three pins, and the cap.
+describe('#5041: the connection a rejoin replaces, the folded room, the cap', () => {
+  it("the rejoin's media:join names the connection it replaces; the first join names none", async () => {
+    const store = useConferenceStore()
+    await store.joinRoom('t1', 'r1', 'Room')
+    await store.produceLocalMedia()
+    const first = wire.sent.filter((m) => m.type === 'media:join')
+    expect(first.map((m) => [m.on, m.data.replaces])).toEqual([['c1', undefined]])
+    wire.sent.length = 0
+
+    socketBack('c2')
+    await settle()
+
+    const joins = wire.sent.filter((m) => m.type === 'media:join')
+    expect(joins.map((m) => [m.on, m.data.replaces])).toEqual([['c2', 'c1']])
+  })
+
+  it("never consumes this page's own producers from a connection it held, and still consumes everyone else's", async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    await inCall()
+    socketBack('c2')
+    await settle()
+    wire.sent.length = 0
+
+    const deliver = wire.handlers.get('media:new_producer')!
+    // The old connection's producer, which the server lists until its close.
+    deliver({ producer_id: 'p-own-old', user_id: 'u1', connection_id: 'c1', kind: 'video' })
+    // The same person on another device, and someone else: theirs are tiles.
+    deliver({ producer_id: 'p-other-device', user_id: 'u1', connection_id: 'c9', kind: 'video' })
+    deliver({ producer_id: 'p-peer', user_id: 'u2', connection_id: 'cm', kind: 'audio' })
+    const consumed = () => wire.sent.filter((m) => m.type === 'media:consume').map((m) => m.data.producer_id)
+    await vi.waitFor(() => expect(consumed()).toHaveLength(2))
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect(consumed()).toEqual(['p-other-device', 'p-peer'])
+  })
+
+  it('rejoins a folded media room from any page: the store takes media:room_closed itself while in a call', async () => {
+    const store = await inCall()
+    expect(wire.handlers.has('media:room_closed')).toBe(true)
+
+    // Another room's, or the call ending: not a rejoin.
+    wire.handlers.get('media:room_closed')!({ room_id: 'r9', reason: 'rehomed' })
+    wire.handlers.get('media:room_closed')!({ room_id: 'r1', reason: 'ended' })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(rest.calls).toEqual([])
+
+    wire.handlers.get('media:room_closed')!({ room_id: 'r1', reason: 'rehomed' })
+    await settle()
+
+    // The same socket: its media leaves the folded room and joins again,
+    // naming no connection to replace.
+    const joinsAndLeaves = wire.sent.filter((m) => m.type === 'media:join' || m.type === 'media:leave')
+    expect(joinsAndLeaves.map((m) => [m.type, m.on, m.data.replaces])).toEqual([
+      ['media:leave', 'c1', undefined],
+      ['media:join', 'c1', undefined],
+    ])
+    expect(rest.calls).toEqual(['start r1 on c1', 'join r1 on c1'])
+    expect(store.isInCall).toBe(true)
+
+    store.leaveRoom()
+    expect(wire.handlers.has('media:room_closed')).toBe(false)
+  })
+
+  it(`with '0' in ${REJOIN_KEY} a folded room goes to the call page's own rejoin, as on master`, async () => {
+    localStorage.setItem(REJOIN_KEY, '0')
+    const store = await inCall()
+    const page = vi.fn()
+    store.setRehomedWhenOff(page)
+
+    wire.handlers.get('media:room_closed')!({ room_id: 'r1', reason: 'rehomed' })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(page).toHaveBeenCalledWith({ room_id: 'r1', reason: 'rehomed' })
+    expect(rest.calls).toEqual([])
+
+    // A page that let go is not called again; nor is one that never held it.
+    store.clearRehomedWhenOff(page)
+    wire.handlers.get('media:room_closed')!({ room_id: 'r1', reason: 'rehomed' })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(page).toHaveBeenCalledTimes(1)
+  })
+
+  it('runs at most three passes in one rejoin, and leaves the call, saying why, when the socket changed again at the cap', async () => {
+    const store = await inCall()
+    const opens: (() => void)[] = []
+    const hold = () => {
+      rest.gate = new Promise<void>((r) => opens.push(r))
+    }
+    hold()
+    socketBack('c2')
+    for (const [now, next] of [
+      ['c2', 'c3'],
+      ['c3', 'c4'],
+      ['c4', 'c5'],
+    ]) {
+      // Each pass's join is held while the socket comes back once more.
+      await vi.waitFor(() => expect(rest.calls).toContain(`join r1 on ${now}`))
+      socketBack(next)
+      if (next === 'c5') rest.gate = null
+      else hold()
+      opens.shift()!()
+    }
+    await vi.waitFor(() => expect(shown.errors).toHaveLength(1))
+
+    expect(rest.calls.filter((c) => c.startsWith('join'))).toEqual(['join r1 on c2', 'join r1 on c3', 'join r1 on c4'])
+    expect(shown.errors[0]).toMatch(/kept changing/)
+    expect(store.isInCall).toBe(false)
+    expect(media.transports.every((t) => t.closed)).toBe(true)
+  })
+
+  it('lets go of the camera a rejoin opened when the person leaves while it opens', async () => {
+    const store = await inCall()
+    let open!: () => void
+    const held = new Promise<void>((r) => (open = r))
+    let asked = false
+    const real = navigator.mediaDevices.getUserMedia
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: {
+        getUserMedia: async (c: MediaStreamConstraints) => {
+          asked = true
+          await held
+          return real(c)
+        },
+      },
+      writable: true,
+      configurable: true,
+    })
+
+    socketBack('c2')
+    await vi.waitFor(() => expect(asked).toBe(true))
+    store.leaveRoom()
+    open()
+    await vi.waitFor(() => expect(streams).toHaveLength(2))
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect(streams[1].tracks.every((t) => t.stopped)).toBe(true)
+    expect(media.produced).toHaveLength(2)
+    expect(store.isInCall).toBe(false)
+    // The session the rejoin opened on c2 is closed again.
+    expect(rest.calls).toContain('leave r1 on c2')
+  })
+
+  it('a folded room during a rejoin runs one more pass, even on the socket it already rides', async () => {
+    const store = await inCall()
+    let open!: () => void
+    rest.gate = new Promise<void>((r) => (open = r))
+
+    socketBack('c2')
+    await vi.waitFor(() => expect(rest.calls).toContain('join r1 on c2'))
+    // The same socket again, which alone needs no pass, and then the room folds.
+    socketBack('c2')
+    void store.rejoin('rehomed')
+    rest.gate = null
+    open()
+    await vi.waitFor(() => expect(media.produced.length).toBe(6))
+
+    expect(sentTypes().filter((t) => /^media:(join|leave)/.test(t))).toEqual([
+      'media:join on c2',
+      'media:leave on c2',
+      'media:join on c2',
+    ])
+    expect(store.isInCall).toBe(true)
+  })
+})
