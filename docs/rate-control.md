@@ -202,9 +202,9 @@ and its split still takes none). Three rules for reading them:
   — is `AgentStalled`, the gate's first reason, whatever the classifier said of
   the window. The B0 freeze fixtures model a third: a frozen drain that fills
   the **sender's** queue, which the classifier rightly calls `Overproduced`
-  (`t1a_freeze_stalls_are_sender_visible`, `sim.rs:2326`); the simulator's
+  (`t1a_freeze_stalls_are_sender_visible`, `sim.rs:2332`); the simulator's
   `transit_stalls` (acked on time, observed late) and the `finding4_transit_stall`
-  cell (`sim.rs:1716`) model the first.
+  cell (`sim.rs:1721`) model the first.
 - **96 % of `transit-stalled` verdicts are report gaps**: 209 of 218 over four
   days of the operator's sessions (2026-09-05 → 09-08, about 15,000 constrained
   windows on `0.4.69` → `0.4.85`), one silent window every few minutes on a
@@ -212,13 +212,13 @@ and its split still takes none). Three rules for reading them:
   over budget. A gap is still a rejected window; whether a hidden tab's silence
   should count as a stall is an open decision in FR-71.
 - The cell that keeps the rate is `finding_4_keeps_the_rate_with_the_validity_gate`
-  (`sim.rs:2452`): no window below the pre-stall target and the path reading
+  (`sim.rs:2458`): no window below the pre-stall target and the path reading
   clear within the stall's own length. Its FAIL arm,
-  `finding_4_cuts_the_rate_without_the_validity_gate` (`:2284`), keeps the
+  `finding_4_cuts_the_rate_without_the_validity_gate` (`:2290`), keeps the
   defect on record — the gate has no daemon switch, so the arm lives only in
   the simulator — and the thin pipe, the LAN burst and a genuinely slow relay
   trace **byte-identical** with the gate on and off
-  (`t1b_hold_is_inert_where_nothing_stalls`, `:2355`).
+  (`t1b_hold_is_inert_where_nothing_stalls`, `:2361`).
 
 ⚠️ The classifier was a shadow for one release: `transit_classify` (T1a) and
 the hold behind `transit_hold` (T1b, default off) shipped in `0.4.67`, and
@@ -1286,7 +1286,7 @@ asks for too little.** Pinned at its floor, the shadow scores 100 %:
 |---|---|
 | sessions | counts sessions, whatever the shadow asked for |
 | agreement | `shadow ≤ live`, and the floor is one the live AIMD holds too: both take the same `floor_bps` (`governor.rs:1372`, `:1389`), and on a constrained path the shadow's 200 k (`ratectl.rs:293-294`) is the live floor's default stop (`encode/mod.rs:435-440`). The shadow also shares the live ceiling (`ratectl.rs:298`, `:318`) |
-| fixtures | the four fixtures run the shipped laws. `RatectlLaw`'s three tests (`sim.rs:1843-1906`) assert a domain, an upper bound and no pause on direct, and a shadow pinned at its floor passes all three |
+| fixtures | the four fixtures run the shipped laws. `RatectlLaw`'s three tests (`sim.rs:1848-1911`) assert a domain, an upper bound and no pause on direct, and a shadow pinned at its floor passes all three |
 
 The self-test pins the result: pinned at its floor, with the encoder spending 20 Mbps,
 the agreement verdict is MET (the under-drive clause reads NOT MET in both classes, and so
