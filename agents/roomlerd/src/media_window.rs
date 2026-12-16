@@ -187,8 +187,8 @@ impl IdrCause {
 /// The first five count a frame the pump's pass held, a capture or a
 /// keepalive, and left with, so each window closes on the heartbeat's own
 /// counters: Δ`frames_captured` + `frames_keepalive` = Δ`frames_encoded` + the
-/// five. [`Unencoded::Replaced`] counts frames the pump never held: the
-/// stage's captures are Δ`frames_captured` + it.
+/// five. [`Unencoded::Replaced`] and [`Unencoded::Reopened`] count frames the
+/// pump never held: the stage's captures are Δ`frames_captured` + the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unencoded {
     /// rc.188's viewer-rate skip under the governor's `skip_divisor`: this
@@ -205,10 +205,13 @@ pub enum Unencoded {
     /// The capture stage's slot replaced a frame the pump had not taken (R4b,
     /// `capture_stage`), counted when the pump takes the frame that replaced it.
     Replaced = 5,
+    /// A reopen of the capture stage drained its slot: the frame waiting there
+    /// and every one it replaced (`Stage::take_drained`), read at the heartbeat.
+    Reopened = 6,
 }
 
 impl Unencoded {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
 }
 
 /// FR-167 #5036 — `n` frames the pump did not encode, for `why`, in the
@@ -219,6 +222,20 @@ pub fn unencoded(window: &mut Option<MediaWindow>, why: Unencoded, n: u32) {
     if let Some(w) = window.as_mut() {
         w.on_unencoded(why, n);
     }
+}
+
+/// FR-167 #5036 — the pump dropped the frame it held for the plan, the link or
+/// the viewer: FR-119's trial pauses first, since such a frame is no evidence
+/// of this host's rate (`RateState::pause`), then the window counts it.
+pub fn dropped(
+    rate: &mut Option<crate::encode::frame_rate::RateState>,
+    window: &mut Option<MediaWindow>,
+    why: Unencoded,
+) {
+    if let Some(state) = rate.as_mut() {
+        state.pause();
+    }
+    unencoded(window, why, 1);
 }
 
 /// FR-167 #5036 — the mean of `us` microseconds over `n`, in milliseconds, and
@@ -376,8 +393,8 @@ impl MediaWindow {
         self.capture_rungs = self.capture_rungs.saturating_add(n);
     }
 
-    /// FR-167 #5036 — `n` frames the pump held, or the capture stage replaced,
-    /// and did not encode, for `why` ([`unencoded`]).
+    /// FR-167 #5036 — `n` frames the pump held, or the capture stage replaced
+    /// or drained, and did not encode, for `why` ([`unencoded`]).
     pub fn on_unencoded(&mut self, why: Unencoded, n: u32) {
         let slot = &mut self.frames_unencoded[why as usize];
         *slot = slot.saturating_add(n);
@@ -595,10 +612,11 @@ mod tests {
                 Unencoded::NoEncoder as usize,
                 Unencoded::EncodeError as usize,
                 Unencoded::Replaced as usize,
+                Unencoded::Reopened as usize,
             ],
-            [0, 1, 2, 3, 4, 5]
+            [0, 1, 2, 3, 4, 5, 6]
         );
-        assert_eq!(Unencoded::COUNT, 6);
+        assert_eq!(Unencoded::COUNT, 7);
         let t0 = Instant::now();
         let mut window = Some(MediaWindow::new(t0));
         for _ in 0..3 {
@@ -609,9 +627,10 @@ mod tests {
         unencoded(&mut window, Unencoded::EncodeError, 1);
         unencoded(&mut window, Unencoded::Replaced, 4);
         unencoded(&mut window, Unencoded::Replaced, 0);
+        unencoded(&mut window, Unencoded::Reopened, 2);
         let w = window.as_mut().unwrap();
         let r = w.take(t0 + Duration::from_secs(2));
-        assert_eq!(r.frames_unencoded, [3, 1, 1, 0, 1, 4]);
+        assert_eq!(r.frames_unencoded, [3, 1, 1, 0, 1, 4, 2]);
         let r = w.take(t0 + Duration::from_secs(4));
         assert_eq!(r.frames_unencoded, [0; Unencoded::COUNT]);
         w.on_unencoded(Unencoded::NoEncoder, u32::MAX);
@@ -623,6 +642,25 @@ mod tests {
         );
         let mut none: Option<MediaWindow> = None;
         unencoded(&mut none, Unencoded::Viewer, 1);
+        assert!(none.is_none());
+    }
+
+    /// FR-167 #5036 (#5039's review, m4) — the pump's three drops that pause
+    /// FR-119's trial count one frame each in their slot, with a trial's state
+    /// or without one, and with no window count nothing.
+    #[test]
+    fn a_dropped_frame_pauses_the_trial_and_counts_once() {
+        let t0 = Instant::now();
+        let mut window = Some(MediaWindow::new(t0));
+        let mut rate = Some(crate::encode::frame_rate::RateState::new(120, Vec::new()));
+        dropped(&mut rate, &mut window, Unencoded::Stale);
+        dropped(&mut rate, &mut window, Unencoded::Drain);
+        dropped(&mut None, &mut window, Unencoded::Viewer);
+        dropped(&mut None, &mut window, Unencoded::Viewer);
+        let r = window.as_mut().unwrap().take(t0 + Duration::from_secs(2));
+        assert_eq!(r.frames_unencoded, [2, 1, 1, 0, 0, 0, 0]);
+        let mut none: Option<MediaWindow> = None;
+        dropped(&mut rate, &mut none, Unencoded::Stale);
         assert!(none.is_none());
     }
 

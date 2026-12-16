@@ -6812,12 +6812,11 @@ async fn media_pump_ffmpeg_dc(
     entry: crate::media_probe::Entry,
 ) {
     use crate::encode::VideoEncoder;
-    use crate::media_window::{Unencoded, unencoded};
+    use crate::media_window::{Unencoded, dropped, unencoded};
 
     // FR-135 R0 — this pump's window of media numbers (`crate::media_window`):
     // the heartbeat's new fields and the session's summary (N16). `None` with
     // `stats` on the session's old path: today's heartbeat, and no summary.
-    // FR-167 #5036 — each way out between the capture and the encode counts.
     let mut media_window = media_paths
         .is_new(crate::media_paths::MediaPath::Stats)
         .then(|| crate::media_window::MediaWindow::new(std::time::Instant::now()));
@@ -9477,10 +9476,7 @@ async fn media_pump_ffmpeg_dc(
         );
         let Some(frame_target) = step.target() else {
             // FR-119 P2b-2 — the pump's own drop, not the host's.
-            if let Some(state) = fps_state.as_mut() {
-                state.pause();
-            }
-            unencoded(&mut media_window, Unencoded::Stale, 1);
+            dropped(&mut fps_state, &mut media_window, Unencoded::Stale);
             continue;
         };
         // P7 — snapshot the native dims before the downscale shadows `frame`;
@@ -9980,18 +9976,12 @@ async fn media_pump_ffmpeg_dc(
         // FR-119 P2b-2 — a frame dropped for the link or the viewer ends the
         // trial's stretch (`TrialMeter::pause`).
         if governor.draining(std::time::Instant::now()) {
-            if let Some(state) = fps_state.as_mut() {
-                state.pause();
-            }
+            dropped(&mut fps_state, &mut media_window, Unencoded::Drain);
             tokio::time::sleep(Duration::from_millis(10)).await;
-            unencoded(&mut media_window, Unencoded::Drain, 1);
             continue;
         }
         if governor.should_skip_frame(force_keyframe_this_iter, encoder.as_ref()) {
-            if let Some(state) = fps_state.as_mut() {
-                state.pause();
-            }
-            unencoded(&mut media_window, Unencoded::Viewer, 1);
+            dropped(&mut fps_state, &mut media_window, Unencoded::Viewer);
             continue;
         }
 
@@ -10743,11 +10733,12 @@ async fn media_pump_ffmpeg_dc(
                     rate_stats.input.reason,
                 );
             }
-            // FR-135 R4b (§6.9) — the stage's capture rungs, into the window.
+            // FR-135 R4b (§6.9) — the stage's rungs and (#5036) reopens' drains.
             if let Some(s) = stage.as_ref()
                 && let Some(w) = media_window.as_mut()
             {
                 w.on_capture_rungs(s.take_rungs());
+                w.on_unencoded(Unencoded::Reopened, s.take_drained());
             }
             // FR-135 R4b — a reopen landed on the stage: `rc:video-info` again,
             // with the new capture's arm (#3918).
@@ -11002,9 +10993,7 @@ async fn media_pump_ffmpeg_dc(
                 // FR-148 P4b-6 6f: the frames the chain rule withheld, cumulative as
                 // `frames_dropped_backpressure` is; `capture_wait` and `capture_stage` stay last.
                 chain_withheld = kf_gate.chain_withheld(),
-                // FR-167 #5036, appended: this window's frames captured and not
-                // encoded, by `media_window::Unencoded` slot (`None` with `stats`
-                // old), and the capture's time per frame captured, not encoded.
+                // FR-167 #5036, appended: `media_window::Unencoded`'s slots; per captured.
                 frames_unencoded = ?media.as_ref().map(|m| m.frames_unencoded),
                 avg_capture_per_captured_ms = crate::media_window::avg_ms(capture_us, frames_captured.saturating_sub(heartbeat_captured_base)),
                 // FR-135 R4a (#3275), appended: whether this session waits in
@@ -16426,77 +16415,230 @@ mod tests {
         &pump[..pump.find("\n}\n").unwrap()]
     }
 
-    /// FR-167 #5036 — every way out of the FFmpeg pump's pass between its
-    /// capture and its encode counts the frame the pass held, by its stage, on
-    /// the heartbeat's `frames_unencoded`, and so does the capture stage's
-    /// take for the frames its slot replaced. R12's RED at 120 captured 120
-    /// frames a second and encoded about 104: the viewer-rate skip dropped the
-    /// rest, and no heartbeat field named them. Proved on the pump's text, as
-    /// the chain rule's wiring is above (the pump compiles only with
-    /// `ffmpeg-encoder`): each `continue` between the two is one stage's arm,
-    /// and the statement just before it counts that stage's slot. A new way
-    /// out fails here until it is given a slot.
+    /// FR-167 #5036 — every way out of the FFmpeg pump's pass while it holds a
+    /// frame counts that frame, by its stage, on the heartbeat's
+    /// `frames_unencoded`, and so do the capture stage's take, for the frames
+    /// its slot replaced, and its reopens, for the frames they drained. R12's
+    /// RED at 120 captured 120 frames a second and encoded about 104: the
+    /// viewer-rate skip dropped the rest, and no heartbeat field named them.
+    /// Proved on the pump's text, as the chain rule's wiring is above (the
+    /// pump compiles only with `ffmpeg-encoder`), by [`uncounted_exits`]; the
+    /// cell after this one proves that it finds each form of an uncounted way
+    /// out. A new way out fails here until it is given a slot.
     #[test]
     fn every_exit_between_the_ffmpeg_pump_s_capture_and_its_encode_counts_its_frame() {
         let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let faults = uncounted_exits(ffmpeg_dc_pump(&src));
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+
+    /// #5039's review, m3 — the cell above fails on each regression it is
+    /// there for, the two forms its first version let past included: a
+    /// one-line let-else's `continue` and a labelled one, and a way out where
+    /// the pass already holds its frame, after `frames_captured += 1` or the
+    /// keepalive's count. A `continue` in a comment is none.
+    #[test]
+    fn the_exit_cell_fails_on_each_uncounted_way_out() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
         let pump = ffmpeg_dc_pump(&src);
-        let at = |hay: &str, needle: &str| {
-            hay.find(needle)
-                .unwrap_or_else(|| panic!("`{needle}` is not in the FFmpeg pump"))
+        let enc = "let Some(enc) = encoder.as_mut() else {";
+        let skip = "if governor.should_skip_frame(";
+        let mutated = |from: &str, to: &str| {
+            assert_eq!(pump.matches(from).count(), 1, "one `{from}` in the pump");
+            pump.replacen(from, to, 1)
         };
-        // The pass holds its frame from the end of the capture's match to the
-        // encode's count.
-        let held = &pump[at(pump, "// rc.96 — apply the controller-chosen resolution")..];
-        let held = &held[..at(held, "frames_encoded += 1;")];
-        // Each stage's arm, in the pass's order, and the slot it counts.
-        const EXITS: [(&str, &str); 5] = [
-            ("let Some(frame_target) = step.target() else {", "Stale"),
-            ("if governor.draining(std::time::Instant::now()) {", "Drain"),
-            ("if governor.should_skip_frame(", "Viewer"),
-            ("let Some(enc) = encoder.as_mut() else {", "NoEncoder"),
-            ("match err_ladder.on_error() {", "EncodeError"),
+        let cases = [
+            (
+                "a one-line let-else",
+                mutated(
+                    enc,
+                    &format!("let Some(_f) = last_good_frame.as_ref() else {{ continue }};\n{enc}"),
+                ),
+            ),
+            (
+                "a labelled continue",
+                mutated(
+                    skip,
+                    &format!("if pump_closing {{\n continue 'pass;\n }}\n{skip}"),
+                ),
+            ),
+            (
+                "one after the capture's count",
+                mutated(
+                    "is_real_frame = true;",
+                    "is_real_frame = true;\nif arc.width == 0 {\n continue;\n }",
+                ),
+            ),
+            (
+                "one after the keepalive's",
+                mutated(
+                    "w.on_keepalive();",
+                    "w.on_keepalive();\n if f.width == 0 {\n continue;\n }",
+                ),
+            ),
+            (
+                "a stage's count gone",
+                mutated("unencoded(&mut media_window, Unencoded::NoEncoder, 1);", ""),
+            ),
+            (
+                "a count in a comment",
+                mutated(
+                    "dropped(&mut fps_state, &mut media_window, Unencoded::Viewer);",
+                    "// dropped(&mut fps_state, &mut media_window, Unencoded::Viewer);",
+                ),
+            ),
+            (
+                "another stage's count",
+                mutated("Unencoded::EncodeError, 1);", "Unencoded::NoEncoder, 1);"),
+            ),
+            (
+                "the take's count gone",
+                mutated(
+                    "unencoded(&mut media_window, Unencoded::Replaced, took.replaced);",
+                    "",
+                ),
+            ),
+            (
+                "the reopens' count gone",
+                mutated("w.on_unencoded(Unencoded::Reopened, s.take_drained());", ""),
+            ),
         ];
-        // Code lines only: a comment that says `continue` is no way out.
-        let lines: Vec<&str> = held
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("//"))
-            .collect();
-        let exits: Vec<usize> = (0..lines.len())
-            .filter(|&i| lines[i] == "continue;")
-            .collect();
+        for (what, pump) in &cases {
+            assert!(!uncounted_exits(pump).is_empty(), "{what} passes the cell");
+        }
+        let noted = mutated(skip, &format!("// a comment that says continue;\n{skip}"));
         assert_eq!(
-            exits.len(),
-            EXITS.len(),
-            "a way out of the pass between the capture and the encode that no slot names"
+            uncounted_exits(&noted),
+            Vec::<String>::new(),
+            "a comment's continue"
         );
-        let mut missing = Vec::new();
-        let mut from = 0;
-        for ((arm, slot), &exit) in EXITS.iter().zip(&exits) {
-            assert!(
-                lines[from..exit].iter().any(|l| l.starts_with(arm)),
-                "the pass's way out at line {exit} of its held span is not `{arm}`'s"
-            );
-            let count = format!("unencoded(&mut media_window, Unencoded::{slot}, 1);");
-            if lines[exit - 1] != count {
-                missing.push(format!("`{arm}` leaves with no `{count}`"));
+    }
+
+    /// Each `continue` token in `code`, by line and byte: a one-line
+    /// let-else's and a labelled one too.
+    fn continues(code: &[String]) -> Vec<(usize, usize)> {
+        let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut found = Vec::new();
+        for (i, line) in code.iter().enumerate() {
+            let b = line.as_bytes();
+            for (at, token) in line.match_indices("continue") {
+                let end = at + token.len();
+                if (at == 0 || !word(b[at - 1])) && b.get(end).is_none_or(|&n| !word(n)) {
+                    found.push((i, at));
+                }
             }
-            from = exit + 1;
         }
-        let take = &pump[at(
-            pump,
+        found
+    }
+
+    /// The FFmpeg pump's ways out that drop a frame uncounted, read on its
+    /// code, its comments left out (`lock_state::tests::code_lines`), by line:
+    /// - from `frames_captured += 1;` to the capture's `Ok(None) => {`, and
+    ///   from the keepalive's `w.on_keepalive();` to its `f.clone()`, the pass
+    ///   holds a frame and has no way out at all;
+    /// - from the end of the capture's match to `frames_encoded += 1;` it has
+    ///   one per stage, in the pass's order, each in its stage's arm, which
+    ///   counts the frame before it leaves;
+    /// - the stage's take counts what its slot replaced, and the heartbeat
+    ///   what the stage's reopens drained.
+    fn uncounted_exits(pump: &str) -> Vec<String> {
+        let text: Vec<&str> = pump.split('\n').collect();
+        let code = crate::lock_state::tests::code_lines(pump);
+        let line = |from: usize, needle: &str| {
+            (from..code.len())
+                .find(|&i| code[i].contains(needle))
+                .unwrap_or_else(|| panic!("`{needle}` is not in the FFmpeg pump's code"))
+        };
+        let mut faults = Vec::new();
+        let captured = line(0, "frames_captured += 1;");
+        let keepalive = line(0, "w.on_keepalive();");
+        for (from, to) in [
+            (captured, line(captured, "Ok(None) => {")),
+            (keepalive, line(keepalive, "f.clone()")),
+        ] {
+            for (i, _) in continues(&code[from..to]) {
+                let at = text[from + i].trim();
+                faults.push(format!("a way out while the pass holds its frame: `{at}`"));
+            }
+        }
+        // The rest of the pass holds the frame from the end of the capture's
+        // match, the comment that opens it read on the text.
+        let opens = "// rc.96 — apply the controller-chosen resolution";
+        let start = (0..text.len())
+            .find(|&i| text[i].contains(opens))
+            .unwrap_or_else(|| panic!("`{opens}` is not in the FFmpeg pump"));
+        let held = &code[start..line(start, "frames_encoded += 1;")];
+        // Each stage's arm, in the pass's order, and its count.
+        const EXITS: [(&str, &str); 5] = [
+            (
+                "let Some(frame_target) = step.target() else {",
+                "dropped(&mut fps_state, &mut media_window, Unencoded::Stale);",
+            ),
+            (
+                "if governor.draining(std::time::Instant::now()) {",
+                "dropped(&mut fps_state, &mut media_window, Unencoded::Drain);",
+            ),
+            (
+                "if governor.should_skip_frame(",
+                "dropped(&mut fps_state, &mut media_window, Unencoded::Viewer);",
+            ),
+            (
+                "let Some(enc) = encoder.as_mut() else {",
+                "unencoded(&mut media_window, Unencoded::NoEncoder, 1);",
+            ),
+            (
+                "match err_ladder.on_error() {",
+                "unencoded(&mut media_window, Unencoded::EncodeError, 1);",
+            ),
+        ];
+        let exits = continues(held);
+        if exits.len() != EXITS.len() {
+            let ways: Vec<&str> = exits.iter().map(|&(i, _)| held[i].trim()).collect();
+            faults.push(format!(
+                "{} ways out where {} stages count: {ways:?}",
+                ways.len(),
+                EXITS.len()
+            ));
+            return faults;
+        }
+        let mut from = 0;
+        for ((arm, count), &(i, at)) in EXITS.iter().zip(&exits) {
+            // The code since the way out before, to this `continue`.
+            let mut since: Vec<&str> = held[from..i].iter().map(|l| l.trim()).collect();
+            since.push(held[i][..at].trim());
+            match since.iter().rposition(|l| l.starts_with(arm)) {
+                None => faults.push(format!("the way out `{}` is not `{arm}`'s", held[i].trim())),
+                Some(o) if !since[o..].contains(count) => {
+                    faults.push(format!("`{arm}` leaves with no `{count}`"))
+                }
+                Some(_) => {}
+            }
+            from = i + 1;
+        }
+        let take = line(
+            0,
             "if let Some(took) = stage.as_ref().and_then(|s| s.took()) {",
-        )..];
-        let take = &take[..at(take, "else if let Some(area_pm) = arc")];
-        let replaced = "unencoded(&mut media_window, Unencoded::Replaced, took.replaced);";
-        if !take.contains(replaced) {
-            missing.push(format!("the capture stage's take counts no `{replaced}`"));
+        );
+        let take = &code[take..line(take, "else if let Some(area_pm) = arc")];
+        for (stmt, at) in [
+            (
+                "unencoded(&mut media_window, Unencoded::Replaced, took.replaced);",
+                take,
+            ),
+            (
+                "w.on_unencoded(Unencoded::Reopened, s.take_drained());",
+                &code[..],
+            ),
+            (
+                "frames_unencoded = ?media.as_ref().map(|m| m.frames_unencoded),",
+                &code[..],
+            ),
+        ] {
+            if !at.iter().any(|l| l.trim() == stmt) {
+                faults.push(format!("the pump has no `{stmt}`"));
+            }
         }
-        let field = "frames_unencoded = ?media.as_ref().map(|m| m.frames_unencoded),";
-        if !pump.contains(field) {
-            missing.push(format!("the heartbeat carries no `{field}`"));
-        }
-        assert!(missing.is_empty(), "{}", missing.join("\n"));
+        faults
     }
 
     /// FR-167 #5036 — `avg_capture_ms` divides the capture's time by the frames

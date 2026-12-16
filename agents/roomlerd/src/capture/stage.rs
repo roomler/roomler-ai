@@ -757,6 +757,9 @@ struct Shared {
     due: Mutex<Option<Instant>>,
     /// Reopens that landed since the pump last asked ([`Stage::take_reopens`]).
     reopens: AtomicU32,
+    /// FR-167 #5036 — frames a reopen drained from the slot, each with the
+    /// frames it replaced, since the pump last asked ([`Stage::take_drained`]).
+    drained: AtomicU32,
     ended: Mutex<bool>,
     ended_cv: Condvar,
 }
@@ -848,6 +851,12 @@ impl Stage {
     /// has its facts written, its arm among them.
     pub fn take_reopens(&self) -> u32 {
         self.shared.reopens.swap(0, Ordering::AcqRel)
+    }
+
+    /// FR-167 #5036 — the frames reopens drained from the slot since the last
+    /// call: captures the pump never takes, `frames_unencoded`'s `reopened`.
+    pub fn take_drained(&self) -> u32 {
+        self.shared.drained.swap(0, Ordering::Relaxed)
     }
 
     /// The paced pump's next take is due at `due` (its `PaceGrid::due`, `None`
@@ -1150,6 +1159,7 @@ pub fn start(
         releases: AtomicU32::new(0),
         due: Mutex::new(None),
         reopens: AtomicU32::new(0),
+        drained: AtomicU32::new(0),
         ended: Mutex::new(false),
         ended_cv: Condvar::new(),
     });
@@ -1635,9 +1645,12 @@ impl Run {
         // stage's thread runs an ask and a reopen one after the other, so no
         // ask of the old capture publishes after this, and every route into a
         // reopen comes here: a lost capture, again after a reopen too, and
-        // the transport flip's `reopen_at`.
+        // the transport flip's `reopen_at`. FR-167 #5036 — what it drops is
+        // counted for the pump's heartbeat: the frame and those it replaced.
         self.released_at = None;
-        drop(self.shared.slot.drain());
+        let drained = self.shared.slot.drain();
+        let lost = drained.map_or(0, |s| s.replaced.saturating_add(1));
+        self.shared.drained.fetch_add(lost, Ordering::Relaxed);
         drop(old);
         let stop = self.shared.stop.clone();
         if let Some(backoff) = backoff {
@@ -3708,6 +3721,38 @@ mod tests {
         drop((capture, stage));
     }
 
+    /// FR-167 #5036 (#5039's review, m2) — the frames a reopen drains from the
+    /// slot, the one waiting there and each it replaced, are counted for the
+    /// pump's heartbeat (`frames_unencoded`'s `reopened`), once. So every
+    /// frame the old capture made is the pump's take, one the take replaced,
+    /// or one the reopen drained: none is lost uncounted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reopen_counts_every_frame_it_drains_from_the_slot() {
+        let seen = Arc::new(Seen::default());
+        let (capture, stage) = held_with_a_frame_waiting("test25", &seen).await;
+        let took = stage.took().expect("the pump's one take");
+        // Every ask of the old capture made a frame, and the gate holds.
+        let made = seen.asks.load(Ordering::SeqCst) as u32;
+        let waiting = made
+            .checked_sub(1 + took.replaced)
+            .expect("the take and what it replaced are frames the capture made");
+        assert!(waiting >= 1, "a frame waits in the slot ({made} made)");
+        assert_eq!(stage.take_drained(), 0, "nothing drained before the reopen");
+        stage.reopen_at(20);
+        assert!(
+            until(ms(3000), || capture.backend() == "other").await,
+            "the stage reopened while the gate held"
+        );
+        assert_eq!(
+            stage.take_drained(),
+            waiting,
+            "the reopen drained {waiting} frames: {made} made, 1 taken, {} replaced",
+            took.replaced
+        );
+        assert_eq!(stage.take_drained(), 0, "taken once");
+        drop((capture, stage));
+    }
+
     /// #4782's second review, A7 — a change of pixel format in place, as HDR
     /// or ACM turned on moves `dxgi-direct` to `dxgi-direct-fp16`, and back,
     /// is no rung: no ladder step, no count toward `MAX_LADDER`. Nor is a
@@ -4034,7 +4079,8 @@ mod tests {
             "if let Some(took) = stage.as_ref().and_then(|s| s.took()) {",
             "if stage.is_some() {",
             "if let Some(s) = stage.as_ref() && let Some(w) = media_window.as_mut() \
-             { w.on_capture_rungs(s.take_rungs()); }",
+             { w.on_capture_rungs(s.take_rungs()); \
+             w.on_unencoded(Unencoded::Reopened, s.take_drained()); }",
             // #4782's second review, A3: beside the rungs, with no window.
             "if let Some(s) = stage.as_ref() && s.take_reopens() > 0 \
              { video_info_sent = false; }",

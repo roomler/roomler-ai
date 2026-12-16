@@ -2286,8 +2286,10 @@ arms:
 - `frames_empty` counts the pump's empty takes, one per 16 ms with no new frame.
   The capture's own empties are the stage line's `idle` and `waiting`.
 - `frames_captured` counts the pump's takes. The captures the slot replaced
-  before a take are `frames_unencoded`'s `replaced` (FR-167 #5036, §11.13), so
-  the stage captured Δ`frames_captured` + `replaced` in a window.
+  before a take are `frames_unencoded`'s `replaced`, and those a reopen drained
+  from it are its `reopened` (FR-167 #5036, §11.13), so the stage captured
+  Δ`frames_captured` + `replaced` + `reopened` in a window, up to the frames
+  waiting in its slot at the window's two edges.
 - `cap_to_handoff` (N7) starts at the stage's capture instant, so it holds the
   time a frame waited in the slot. The encoder's timestamps are the capture's own
   (`Frame::monotonic_us`), as before.
@@ -5771,7 +5773,7 @@ line's older `frames_encoded` is.
 | `dc_lock_ms` | §2.5 | the video channel's mutex wait, which `send_wait` does not contain. Empty under `dc_sink` (§11.13a): the encode stage takes no lock there |
 | `sink_wait_ms` | R7 (§11.13a) | under `dc_sink`, the park of each encoded frame's pass: the same wait, moved before capture, which `send_wait` and the age now contain. Empty on the old path |
 | `maxrate_bps` | R12's red | the bitrate ceiling the encoder runs now, from the handle's own copy, which a failed `rate_stats` read cannot zero |
-| `frames_unencoded` | FR-167 #5036 | this window's frames the pump captured, or held as a keepalive, and did not encode, by why: `[viewer, drain, stale, no_encoder, encode_error, replaced]` (`Unencoded`, `agents/roomlerd/src/media_window.rs:193`). Below the table |
+| `frames_unencoded` | FR-167 #5036 | this window's frames the pump captured, or held as a keepalive, and did not encode, by why: `[viewer, drain, stale, no_encoder, encode_error, replaced, reopened]` (`Unencoded`, `agents/roomlerd/src/media_window.rs:193`). Below the table |
 
 The switch is `rc_media_legacy=stats` (§5.1, "The media paths"): with it, the pumps keep no window
 and send no summary, and the heartbeat's new fields all read `None` under their names. The FFmpeg
@@ -5782,38 +5784,45 @@ cpu" step and its way back (`agents/roomlerd/src/peer.rs:10730`).
 **Every frame captured and not encoded (FR-167 #5036).** Before it, a 120 fps session could
 capture far more frames than it encoded and no field said where the rest went (#4986's
 diagnosis). The pump's pass has five ways out between its capture and its encode, and each now
-counts its frame in its slot just before its `continue` (`unencoded`, `media_window.rs:218`):
+counts its frame in its slot before its `continue`: the three that pause FR-119's trial through
+`dropped` (`media_window.rs:230`), which pauses it first, and the other two through `unencoded`
+(`media_window.rs:221`):
 
 | Slot | Way out | Where |
 |---|---|---|
-| `viewer` | rc.188's viewer-rate skip, the governor's `skip_divisor` (`should_skip_frame`) | `agents/roomlerd/src/peer.rs:9945` |
-| `drain` | FR-59 P4's drain: the pass took the frame and slept instead | `peer.rs:9938` |
-| `stale` | `frame_step` gave the frame no target (FR-70 M3a.4) | `peer.rs:9434` |
-| `no_encoder` | no encoder open | `peer.rs:9950` |
-| `encode_error` | the encoder refused the frame (rc.443's ladder) | `peer.rs:10253` |
-| `replaced` | on a staged session (`capture_stage`), the frames the stage's slot replaced before the pump took the one that replaced them, counted at the take (`Took::replaced`, `agents/roomlerd/src/capture/stage.rs:657`) | `peer.rs:8789` |
+| `viewer` | rc.188's viewer-rate skip, the governor's `skip_divisor` (`should_skip_frame`) | `agents/roomlerd/src/peer.rs:9984` |
+| `drain` | FR-59 P4's drain: the pass took the frame and slept instead, counted before the sleep | `peer.rs:9979` |
+| `stale` | `frame_step` gave the frame no target (FR-70 M3a.4) | `peer.rs:9479` |
+| `no_encoder` | no encoder open | `peer.rs:9989` |
+| `encode_error` | the encoder refused the frame (rc.443's ladder) | `peer.rs:10292` |
+| `replaced` | on a staged session (`capture_stage`), the frames the stage's slot replaced before the pump took the one that replaced them, counted at the take (`Took::replaced`, `agents/roomlerd/src/capture/stage.rs:657`) | `peer.rs:8827` |
+| `reopened` | on a staged session, the frames a reopen of the stage (a lost capture, or the transport flip's `reopen_at`) drained from its slot: the frame waiting there and each it replaced, counted at the drain (`stage.rs:1651`) and read into the window at the heartbeat (`Stage::take_drained`, `stage.rs:858`) | `peer.rs:10741` |
 
 The first five close each window on the line's own counters, where Δ is a cumulative count's
 change since the last line:
 
 > Δ`frames_captured` + `frames_keepalive` = Δ`frames_encoded` + `viewer` + `drain` + `stale` + `no_encoder` + `encode_error`
 
-`replaced` counts frames the pump never held: on a staged session `frames_captured` counts the
-pump's takes, and the stage captured Δ`frames_captured` + `replaced` in the window. The count is
-the stage's own (`Staged::replaced`, `stage.rs:461`), not its motion list, which stops at
-`MAX_MOTION`. A pass that ends the pump (`return`) counts nothing, since no later line reads it.
+`replaced` and `reopened` count frames the pump never held: on a staged session `frames_captured`
+counts the pump's takes, and the stage captured Δ`frames_captured` + `replaced` + `reopened` in the
+window, up to the frames waiting in its slot at the line's two edges. `replaced` lands in the window
+of the take that ends the chain, not of each capture it replaced, and `reopened` in the window of
+the first line after the drain. The count is the stage's own (`Staged::replaced`, `stage.rs:461`),
+not its motion list, which stops at `MAX_MOTION`. A pass that ends the pump (`return`) counts
+nothing, since no later line reads it, and neither does the drain at the stage's end (`EndGuard`,
+`stage.rs:815`): a stage that stops ends the pump.
 
 **Two means of one capture time.** `capture_us` adds up the pass's every ask, empties included.
 `avg_capture_ms` divides it by the frames **encoded** in the window (`window_frames`,
-`peer.rs:10601`), and keeps that denominator, so a window that skipped frames reads its capture
+`peer.rs:10639`), and keeps that denominator, so a window that skipped frames reads its capture
 as slower than it ran: a fifth slower when it encoded five frames of six. `avg_capture_per_captured_ms`
-(`peer.rs:10960`) divides the same time by the frames **captured** (`avg_ms`,
-`media_window.rs:226`, `0.0` over none). It reads the pump's counters, not the window, so it is
+(`peer.rs:10998`) divides the same time by the frames **captured** (`avg_ms`,
+`media_window.rs:243`, `0.0` over none). It reads the pump's counters, not the window, so it is
 printed with `stats` on either path. On a staged session both time the pump's take, as
 [R4b's section says](#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b).
 
 Both fields are appended before `capture_wait` and `capture_stage`, which stay last. The VP9
-pump and R8's encode stage carry neither: the stage's three uncounted exits are R8's (#5003).
+pump, the RTP pump and R8's encode stage carry none of it: the stage's three uncounted exits are R8's (#5003).
 
 #### 11.13.1 The viewer's half (R0c)
 
