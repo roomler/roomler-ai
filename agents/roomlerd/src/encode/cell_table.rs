@@ -1135,6 +1135,12 @@ pub fn knobs_of_answer(caps: &roomler_ai_remote_control::models::AgentCaps) -> P
 /// binds (R10b, FR-167 D33's amendment): under `software` FFmpeg's, all
 /// hardware, go, and `data-channel-vp9-444` stays on libvpx's rows. Under
 /// `auto` and `hardware` nothing goes, so the recorded column is `auto`'s.
+///
+/// A transport goes with every `hw_encoders` name the viewer reads as that
+/// transport ([`viewer_reads_as`]; the #5038 review's M1): the viewer offers
+/// `data-channel-hevc` for an `ffmpeg-hevc_*` name whatever `transports`
+/// says, and the pick would then refuse what the viewer asked for.
+///
 /// It only ever drops, so the ON hello stays a subset of the OFF one, which is
 /// `arm`'s precondition.
 pub fn hello_on(
@@ -1142,13 +1148,65 @@ pub fn hello_on(
     preference: crate::encode::EncoderPreference,
 ) -> ProbedFields {
     let mut fields = derive(&rows_on(), &proofs_of_answer(caps), &knobs_of_answer(caps));
+    let (kept, dropped): (Vec<String>, Vec<String>) =
+        fields
+            .transports
+            .drain(..)
+            .partition(|t| match SessionPath::of(Some(t)) {
+                SessionPath::Rtp => true,
+                path => pick(path, &[], preference, None, caps).is_ok(),
+            });
+    fields.transports = kept;
     fields
-        .transports
-        .retain(|t| match SessionPath::of(Some(t)) {
-            SessionPath::Rtp => true,
-            path => pick(path, &[], preference, None, caps).is_ok(),
-        });
+        .hw_encoders
+        .retain(|e| !dropped.iter().any(|t| viewer_reads_as(e, t)));
     fields
+}
+
+/// FR-167 D33 (R10b, the #5038 review's M1) — does the viewer read the
+/// `hw_encoders` name `encoder` as the agent offering the DataChannel
+/// `transport`? The mirror of `agentOffersDcTransport`'s fallback
+/// (`ui/src/composables/videoCells.ts`), which the viewer reads whenever a
+/// transport is missing from `transports`: an `ffmpeg-av1_*` name offers
+/// `data-channel-av1`, an `ffmpeg-hevc_*` one `data-channel-hevc`, and
+/// `libvpx-vp9-444-sw` `data-channel-vp9-444`. `data-channel-h264` has none:
+/// its transport and its encoders shipped together.
+/// `the_viewer_port_reads_the_viewers_own_code` holds it against a port of
+/// the viewer's code, and `every_advertised_transport_binds_under_every_preference`
+/// reads the ON hello through that port.
+pub fn viewer_reads_as(encoder: &str, transport: &str) -> bool {
+    match transport {
+        DC_AV1 => encoder.starts_with("ffmpeg-av1_"),
+        DC_HEVC => encoder.starts_with("ffmpeg-hevc_"),
+        DC_VP9_444 => encoder == "libvpx-vp9-444-sw",
+        _ => false,
+    }
+}
+
+/// FR-167 D33 (R10b, the #5038 review's M1 (c) and m2) — does the ON hello
+/// for `preference` carry the path a session negotiated `transport` for? The
+/// RTP track always does, and so does a transport the answer in force no
+/// longer offers, which the offer moves to the RTP track (#3280). A
+/// DataChannel transport the ON hello lacks came from a viewer of the OFF
+/// hello (a page opened before the arm turned, a secondary org's session
+/// before its own beat), and that session runs OFF, refused
+/// `cell_table:hello` (`RemoteConfigServices::media_paths_for_session`): it is
+/// served as OFF serves it, never refused `no_common_codec`.
+pub fn hello_on_carries(
+    caps: &roomler_ai_remote_control::models::AgentCaps,
+    preference: crate::encode::EncoderPreference,
+    transport: Option<&str>,
+) -> bool {
+    let Some(transport) = transport.filter(|t| caps.transports.iter().any(|have| have == t)) else {
+        return true;
+    };
+    match SessionPath::of(Some(transport)) {
+        SessionPath::Rtp => true,
+        SessionPath::Dc(_) => hello_on(caps, preference)
+            .transports
+            .iter()
+            .any(|have| have == transport),
+    }
 }
 
 // ── The divergences ──────────────────────────────────────────────────────

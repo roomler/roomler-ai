@@ -126,9 +126,10 @@ pub(super) async fn run(binding: Binding, parts: DcParts) {
         ?rows,
         "FR-167 D33: the DataChannel session runs its binding's pump"
     );
-    let chroma444 = binding.chroma == Some(ChromaFormat::Yuv444);
+    let chroma444 = ffmpeg_chroma444(&binding);
     let codec = binding.codec;
-    // The stage's openers read it by the session's id while the pump runs.
+    // The stage's openers read it by the session's id while the pump runs:
+    // taken before either pump starts, and dropped when `run` returns.
     let _held = cell_table::bound::hold(session_id, binding);
     match dispatched.arm {
         DcArm::Ffmpeg => {
@@ -149,8 +150,7 @@ pub(super) async fn run(binding: Binding, parts: DcParts) {
                         encoded_dims,
                         viewer_report,
                         priority,
-                        // AV1 has no 4:4:4 row, and its OFF arm passes `false`.
-                        chroma444 && codec != roomler_ai_remote_control::models::VideoCodec::Av1,
+                        chroma444,
                         chunk_framing,
                         rc_sessions,
                         stats_now,
@@ -195,6 +195,16 @@ pub(super) async fn run(binding: Binding, parts: DcParts) {
         &no_video,
     )
     .await
+}
+
+/// Whether the FFmpeg pump opens a binding at 4:4:4: the binding's chroma,
+/// never the request's `chroma_pref` again, which the binding already read
+/// (`session_chroma`). AV1 has no 4:4:4 row, and its OFF arm passes `false`.
+/// For each spelling a viewer sends this is the OFF arms'
+/// `chroma_pref == Some("yuv444")`.
+fn ffmpeg_chroma444(binding: &Binding) -> bool {
+    binding.chroma == Some(ChromaFormat::Yuv444)
+        && binding.codec != roomler_ai_remote_control::models::VideoCodec::Av1
 }
 
 /// A binding whose family has no pump in this build, or no row at all: the
@@ -289,5 +299,151 @@ fn ffmpeg_codec(codec: roomler_ai_remote_control::models::VideoCodec) -> super::
         VideoCodec::Vp9 => super::FfmpegDcCodec::Vp9,
         VideoCodec::Av1 => super::FfmpegDcCodec::Av1,
         VideoCodec::H264 => super::FfmpegDcCodec::H264,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! FR-167 D33 (R10b, the #5038 review's m3) — the ON dispatcher's wiring.
+    //! `run` needs a peer connection and a live pump, so the four regressions
+    //! the review named are held over its source, one cell each as its name
+    //! says, and the chroma's rule is driven besides.
+    use super::*;
+    use crate::encode::cell_table::{
+        DC_AV1, DC_H264, DC_HEVC, DC_VP9_444, SessionPath, session_chroma,
+    };
+    use roomler_ai_remote_control::models::VideoCodec;
+
+    const SRC: &str = include_str!("dc_on.rs");
+
+    /// No whitespace, and no trailing comma before a `)`, as rustfmt may
+    /// write either way.
+    fn squeezed(src: &str) -> String {
+        let src: String = src.split_whitespace().collect();
+        src.replace(",)", ")")
+    }
+
+    /// This file's code, above its cells.
+    fn code() -> String {
+        let src = SRC.replace("\r\n", "\n");
+        src[..src.find("#[cfg(test)]\nmod tests").expect("the cells")].to_owned()
+    }
+
+    /// The body of the one fn whose head is `head`, to its closing brace at
+    /// the start of a line, squeezed.
+    fn body(head: &str) -> String {
+        let code = code();
+        assert_eq!(code.matches(head).count(), 1, "one {head:?}");
+        let rest = &code[code.find(head).unwrap()..];
+        squeezed(&rest[..rest.find("\n}\n").expect("its end")])
+    }
+
+    /// m3 (1) and (2): the binding is held for the pump's whole life. Red on
+    /// `let _ = hold(..)` (the guard drops at once, `#[must_use]` does not
+    /// fire, and every open then walks its cascade under a plan that says
+    /// `cell_table`), on a hold that is a bare statement, and on a hold taken
+    /// after either pump starts (its first open would find nothing held).
+    #[test]
+    fn the_binding_is_held_before_either_pump_and_for_its_life() {
+        let run = body("pub(super) async fn run(");
+        let hold = "let_held=cell_table::bound::hold(session_id,binding);";
+        assert_eq!(run.matches(hold).count(), 1, "{run}");
+        assert_eq!(run.matches("bound::hold(").count(), 1, "one hold");
+        assert!(!run.contains("drop(_held)"), "held until `run` returns");
+        let at = run.find(hold).unwrap();
+        for after in [
+            "matchdispatched.arm{",
+            "returnsuper::run_ffmpeg_dc_session(",
+            "returnsuper::run_vp9_444_dc_session(",
+        ] {
+            let p = run.find(after).unwrap_or_else(|| panic!("{after}"));
+            assert!(at < p, "the hold comes before {after}");
+        }
+    }
+
+    /// m3 (3): the FFmpeg pump's chroma is the binding's. Driven over every
+    /// DataChannel transport and each spelling a viewer sends, it is the OFF
+    /// arms' `chroma_pref == Some("yuv444")`, AV1 never 4:4:4. And `run`
+    /// reads `chroma_pref` only to hand it to libvpx's pump, which parses its
+    /// own as OFF's arm does: red on a `chroma444` read from `chroma_pref`.
+    #[test]
+    fn the_ffmpeg_pump_takes_its_chroma_from_the_binding() {
+        for transport in [DC_HEVC, DC_AV1, DC_H264, DC_VP9_444] {
+            let path = SessionPath::Dc(transport);
+            let codec = path.dc_codec().expect("a DataChannel's codec");
+            for ask in [None, Some("yuv420"), Some("yuv444")] {
+                let binding = Binding {
+                    path,
+                    codec,
+                    chroma: session_chroma(path, ask),
+                    rows: Vec::new(),
+                };
+                assert_eq!(
+                    ffmpeg_chroma444(&binding),
+                    ask == Some("yuv444") && codec != VideoCodec::Av1,
+                    "{transport} {ask:?}"
+                );
+            }
+        }
+        let run = body("pub(super) async fn run(");
+        assert!(run.contains("letchroma444=ffmpeg_chroma444(&binding);"));
+        assert_eq!(
+            run.matches("chroma_pref").count(),
+            2,
+            "the destructure, and libvpx's pump: {run}"
+        );
+        let call = |head: &str| {
+            let call = &run[run.find(head).unwrap_or_else(|| panic!("{head}"))..];
+            call[..call.find(".await;").expect("its end")].to_owned()
+        };
+        let ffmpeg = call("returnsuper::run_ffmpeg_dc_session(");
+        assert!(
+            ffmpeg.contains(",priority,chroma444,chunk_framing,"),
+            "{ffmpeg}"
+        );
+        let vpx = call("returnsuper::run_vp9_444_dc_session(");
+        assert!(
+            vpx.contains(",quality_state,chroma_pref,control_dc,"),
+            "{vpx}"
+        );
+    }
+
+    /// m3 (4): a binding that no pump in this build serves ends by name,
+    /// never on the RTP track, where a viewer holding a DataChannel transport
+    /// ignores the track and paints black (#3167). The dispatcher is handed
+    /// no track and names no RTP road; each pump's arm returns its pump; and
+    /// `no_pump` writes `no_encoder` and ends the session through
+    /// `end_no_video`, whose answer is uninhabited, so it never returns into
+    /// a fall-through. Red on a `no_pump` that falls to RTP.
+    #[test]
+    fn a_binding_with_no_pump_ends_by_name_never_on_the_rtp_track() {
+        let code = squeezed(&code());
+        for rtp in [
+            "media_pump(",
+            "on_rtp_track",
+            "video_track",
+            "TrackLocal",
+            "open_rtp_rows",
+            "RtpOpen",
+        ] {
+            assert!(!code.contains(rtp), "the ON dispatcher names {rtp}");
+        }
+        let no_pump = body("async fn no_pump(");
+        assert!(no_pump.contains("crate::media_plan::no_encoder(session_id,"));
+        assert!(
+            no_pump.ends_with("matchsuper::end_no_video(session_id,rc_sessions,no_video).await{}"),
+            "{no_pump}"
+        );
+        let run = body("pub(super) async fn run(");
+        assert!(run.contains(
+            "letSome(dispatched)=dispatchedelse{\
+             returnno_pump(session_id,&rows,None,&rc_sessions,&no_video).await;};"
+        ));
+        assert!(
+            run.ends_with(
+                "no_pump(session_id,&rows,Some(dispatched.arm),&rc_sessions,&no_video).await"
+            ),
+            "{run}"
+        );
     }
 }

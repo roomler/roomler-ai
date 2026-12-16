@@ -1182,14 +1182,95 @@ fn a_session_binds_only_a_row_its_path_opens() {
     );
 }
 
+/// The chroma words a viewer's request carries (`chroma_pref`): none, or a
+/// form, which the viewer's rank and dropdown both send.
+const VIEWER_ASKS: [Option<&str>; 3] = [None, Some("yuv420"), Some("yuv444")];
+
+/// A port of the viewer's `dcCodecsFromCaps` with its
+/// `agentOffersDcTransport` (`ui/src/composables/videoCells.ts`), as
+/// transports: what a viewer of `hello` may ask for on a DataChannel. A
+/// transport counts when `transports` lists it, or, where it does not, when
+/// `hw_encoders` holds a name the viewer reads as it; H.264's counts by its
+/// transport alone. Written from the viewer's code, not from the agent's
+/// `viewer_reads_as`, so it can disagree with it;
+/// `the_viewer_port_reads_the_viewers_own_code` pins it to that code.
+fn viewer_dc_transports(hello: &ProbedFields) -> Vec<&'static str> {
+    let lists = |t: &str| hello.transports.iter().any(|have| have == t);
+    let named = |test: &dyn Fn(&str) -> bool| hello.hw_encoders.iter().any(|e| test(e));
+    let mut out = Vec::new();
+    if lists(DC_AV1) || named(&|e| e.starts_with("ffmpeg-av1_")) {
+        out.push(DC_AV1);
+    }
+    if lists(DC_HEVC) || named(&|e| e.starts_with("ffmpeg-hevc_")) {
+        out.push(DC_HEVC);
+    }
+    if lists(DC_VP9_444) || named(&|e| e == "libvpx-vp9-444-sw") {
+        out.push(DC_VP9_444);
+    }
+    if lists(DC_H264) {
+        out.push(DC_H264);
+    }
+    out
+}
+
+/// The #5038 review's M1 — the port above is the viewer's code, read from
+/// its source: red when the viewer's derivation changes, so the port and the
+/// hello's `viewer_reads_as` move with it.
+#[test]
+fn the_viewer_port_reads_the_viewers_own_code() {
+    const VIEWER: &str = include_str!("../../../../../ui/src/composables/videoCells.ts");
+    let src: String = VIEWER.split_whitespace().collect();
+    for line in [
+        "if(agentTransports.includes(transport))returntrue",
+        "case'data-channel-av1':returnagentHwEncoders.some((e)=>e.startsWith('ffmpeg-av1_'))",
+        "case'data-channel-hevc':returnagentHwEncoders.some((e)=>e.startsWith('ffmpeg-hevc_'))",
+        "case'data-channel-vp9-444':returnagentHwEncoders.includes('libvpx-vp9-444-sw')",
+        "if(agentOffersDcTransport('data-channel-av1',t,enc))out.add('av1')",
+        "if(agentOffersDcTransport('data-channel-hevc',t,enc))out.add('hevc')",
+        "if(agentOffersDcTransport('data-channel-vp9-444',t,enc))out.add('vp9')",
+        "if(t.includes('data-channel-h264'))out.add('h264')",
+    ] {
+        assert!(
+            src.contains(line),
+            "the viewer's DataChannel derivation moved; port it here and in \
+             `viewer_reads_as`: {line}"
+        );
+    }
+    // The agent's mirror agrees with the port, name by name.
+    let file = load();
+    for f in &file.fixtures {
+        for e in &f.hello.hw_encoders {
+            for t in [DC_AV1, DC_HEVC, DC_VP9_444, DC_H264] {
+                let alone = ProbedFields {
+                    hw_encoders: vec![e.clone()],
+                    ..ProbedFields::default()
+                };
+                assert_eq!(
+                    viewer_reads_as(e, t),
+                    viewer_dc_transports(&alone).contains(&t),
+                    "{}: {e} as {t}",
+                    f.name
+                );
+            }
+        }
+    }
+}
+
 /// FR-167 D33's amendment (#5029 review M1), R10's invariant: the hello never
-/// advertises what the pick refuses. On every recorded host, under every
-/// `encoder_preference`, every transport the ON hello advertises binds at the
-/// offer, for a browser that decodes its codec, at the session's default
-/// chroma. Red before the fix: `software` filtered the DataChannel's FFmpeg rows
-/// (all hardware) while the ON hello still advertised their transports, so the
-/// offer was refused `no_common_codec`. R10b, which moves the DataChannel's
-/// hello and open together, keeps this cell green.
+/// advertises what the pick refuses. What it advertises is what the viewer
+/// reads (the #5038 review's M1): `dcCodecsFromCaps` offers a DataChannel by
+/// `transports`, or by an encoder name where `transports` lacks it, so the
+/// cell reads the ON hello through a port of the viewer's code
+/// ([`viewer_dc_transports`]). On every recorded host, under every
+/// `encoder_preference`, every DataChannel a viewer of the ON hello can ask
+/// for is in its `transports` (so the request's gate keeps it) and binds at
+/// the offer, at every chroma word a viewer sends.
+///
+/// Red twice before: under `software` the pick filtered the DataChannel's
+/// FFmpeg rows (all hardware) while the ON hello still listed their
+/// transports (#5029); then R10b's hello dropped the transports and kept
+/// their `ffmpeg-hevc_*` and `ffmpeg-av1_*` encoders, which the viewer
+/// reads as the same transports (#5038), and only a viewer's port sees it.
 #[test]
 fn every_advertised_transport_binds_under_every_preference() {
     use roomler_ai_remote_control::models::VideoCodec;
@@ -1200,21 +1281,31 @@ fn every_advertised_transport_binds_under_every_preference() {
         let caps = caps_of(&f.hello);
         for preference in PREFERENCES {
             let on = hello_on(&caps, preference);
-            for transport in &on.transports {
-                let path = SessionPath::of(Some(transport.as_str()));
+            for transport in viewer_dc_transports(&on) {
+                let path = SessionPath::of(Some(transport));
                 let Some(codec) = path.dc_codec() else {
                     refused.push(format!("{}: {transport} is no DataChannel path", f.name));
                     continue;
                 };
-                let browser = vec![negotiation_name(codec).to_string()];
-                let chroma = session_chroma(path, None);
-                checked += 1;
-                if let Err(no) = pick(path, &browser, preference, chroma, &caps) {
+                if !on.transports.iter().any(|t| t == transport) {
                     refused.push(format!(
-                        "{}: {transport} under {preference:?} at {}: {no:?}",
-                        f.name,
-                        chroma.map_or("no word", ChromaFormat::wire)
+                        "{}: under {preference:?} a viewer derives {transport} from {:?}, \
+                         which the hello's transports lack",
+                        f.name, on.hw_encoders
                     ));
+                    continue;
+                }
+                let browser = vec![negotiation_name(codec).to_string()];
+                for ask in VIEWER_ASKS {
+                    let chroma = session_chroma(path, ask);
+                    checked += 1;
+                    if let Err(no) = pick(path, &browser, preference, chroma, &caps) {
+                        refused.push(format!(
+                            "{}: {transport} under {preference:?} at {}: {no:?}",
+                            f.name,
+                            ask.unwrap_or("no word")
+                        ));
+                    }
                 }
             }
         }
@@ -1253,6 +1344,63 @@ fn every_advertised_transport_binds_under_every_preference() {
     assert!(
         refused.is_empty(),
         "{} of {checked} advertised transports are refused at the offer:\n{}",
+        refused.len(),
+        refused.join("\n")
+    );
+}
+
+/// The #5038 review's m2 — the converse of `arm`'s precondition. A viewer of
+/// the OFF hello can start a session this process runs ON: a page opened
+/// before the arm turned, or a secondary org's session before its own beat.
+/// On every recorded host, under every preference, every DataChannel such a
+/// viewer can ask for (the port of its code over the OFF hello) that the OFF
+/// hello lists either binds ON, at every chroma word a viewer sends, or is a
+/// transport the ON hello lacks, whose session runs OFF (`hello_on_carries`,
+/// `cell_table:hello`) and is served as the OFF hello promised. Never
+/// `no_common_codec`. Red before: under `software` the OFF hello's FFmpeg
+/// DataChannels reached the ON pick and were refused. A transport the viewer
+/// derives that the OFF hello does not list goes to the RTP track in both
+/// arms alike (#3280, #3167), so it is not this cell's.
+#[test]
+fn a_viewer_of_the_off_hello_runs_on_or_off_and_is_never_refused() {
+    let file = load();
+    let mut refused: Vec<String> = Vec::new();
+    let (mut on_bound, mut off_served) = (0usize, 0usize);
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        for preference in PREFERENCES {
+            for transport in viewer_dc_transports(&f.hello)
+                .into_iter()
+                .filter(|t| f.hello.transports.iter().any(|have| have == t))
+            {
+                if !hello_on_carries(&caps, preference, Some(transport)) {
+                    off_served += 1;
+                    continue;
+                }
+                let path = SessionPath::of(Some(transport));
+                let codec = path.dc_codec().expect("a DataChannel's codec");
+                let browser = vec![negotiation_name(codec).to_string()];
+                for ask in VIEWER_ASKS {
+                    match pick(path, &browser, preference, session_chroma(path, ask), &caps) {
+                        Ok(_) => on_bound += 1,
+                        Err(no) => refused.push(format!(
+                            "{}: {transport} under {preference:?} at {}: {no:?}",
+                            f.name,
+                            ask.unwrap_or("no word")
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    assert!(on_bound > 0, "no session of the OFF hello ran ON");
+    assert!(
+        off_served > 0,
+        "no transport the ON hello lacks: `software` keeps every FFmpeg one"
+    );
+    assert!(
+        refused.is_empty(),
+        "{} asks of an OFF hello's viewer are refused ON:\n{}",
         refused.len(),
         refused.join("\n")
     );

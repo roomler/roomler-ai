@@ -263,6 +263,23 @@ impl Plan {
         }
     }
 
+    /// A DataChannel session does not run the encode stage: `encode_stage`
+    /// leaves `new` with `encode_stage:why`, and FR-167 D33 (R10b)
+    /// `cell_table` with it, `cell_table:requires:encode_stage`, because its
+    /// DataChannel open is the stage's opener: a session whose stage was
+    /// refused opens by its cascade, and a follower opens nothing (the #5038
+    /// review's m1). Its pump was still the binding's. Every refusal of a
+    /// session's stage goes through here (`path_refused`, `follow_leader`),
+    /// apart from the RTP track's ([`Self::on_rtp_track`]), whose rows are
+    /// walked by its own open, never the stage's.
+    fn refuse_stage(&mut self, why: &str) {
+        self.refuse_path(crate::media_paths::MediaPath::EncodeStage.wire(), why);
+        let cell_table = crate::media_paths::MediaPath::CellTable.wire();
+        if self.new.contains(&cell_table) {
+            self.refuse_path(cell_table, REQUIRES_STAGE);
+        }
+    }
+
     fn step(&mut self, from: &str, to: &str, why: &str, at_ms: u64) {
         self.step_of(from, to, why, None, at_ms);
     }
@@ -834,13 +851,11 @@ pub(crate) fn note_candidate_failed(name: &str, error: &dyn std::fmt::Display) {
 )]
 pub(crate) fn path_refused(session_id: ObjectId, path: crate::media_paths::MediaPath, why: &str) {
     with(session_id, |p, _| {
-        p.refuse_path(path.wire(), why);
-        // FR-167 D33 (R10b) — `cell_table`'s DataChannel open is the stage's
-        // opener, so a session whose stage was refused opens by its cascade:
-        // `cell_table` leaves `new` with it. Its pump was still the binding's.
-        let cell_table = crate::media_paths::MediaPath::CellTable.wire();
-        if path == crate::media_paths::MediaPath::EncodeStage && p.new.contains(&cell_table) {
-            p.refuse_path(cell_table, "requires:encode_stage");
+        // FR-167 D33 (R10b) — a refused stage takes `cell_table` with it.
+        if path == crate::media_paths::MediaPath::EncodeStage {
+            p.refuse_stage(why);
+        } else {
+            p.refuse_path(path.wire(), why);
         }
     });
     // #5009 review m3 — and the followers that joined this session's pipeline
@@ -863,14 +878,31 @@ pub(crate) fn path_refused(session_id: ObjectId, path: crate::media_paths::Media
 /// it. A leader that names it runs the stage, or has not reached its switch
 /// yet, and the follower is left as it is; so is a follower whose own keys
 /// leave it out.
+///
+/// FR-167 D33 (R10b, the #5038 review's m1) — `cell_table` follows too. A
+/// follower opens nothing of its own binding: it runs its leader's encoder.
+/// So a follower refused the stage loses `cell_table` with it
+/// (`cell_table:requires:encode_stage`, [`Plan::refuse_stage`]), and one whose
+/// leader runs the stage without `cell_table` takes the leader's word for it
+/// (`cell_table:<the leader's why>`, or `cell_table:leader_off`).
 pub(crate) fn follow_leader(follower: ObjectId, leader: ObjectId) {
-    let wire = crate::media_paths::MediaPath::EncodeStage.wire();
-    let Some(why) = leader_off_stage(leader, wire) else {
+    let stage = crate::media_paths::MediaPath::EncodeStage.wire();
+    let cell_table = crate::media_paths::MediaPath::CellTable.wire();
+    let stage_off = leader_off_stage(leader, stage);
+    let table_off = leader_off_stage(leader, cell_table);
+    if stage_off.is_none() && table_off.is_none() {
         return;
-    };
+    }
     with(follower, |p, _| {
-        if p.new.contains(&wire) {
-            p.refuse_path(wire, &why);
+        if let Some(why) = &stage_off
+            && p.new.contains(&stage)
+        {
+            p.refuse_stage(why);
+        }
+        if let Some(why) = &table_off
+            && p.new.contains(&cell_table)
+        {
+            p.refuse_path(cell_table, why);
         }
     });
 }
@@ -892,6 +924,11 @@ fn leader_off_stage(leader: ObjectId, wire: &str) -> Option<String> {
 /// never named `encode_stage` (its keys did not, as a config change between
 /// the two sessions' starts can leave them).
 const LEADER_OFF: &str = "leader_off";
+
+/// FR-167 D33 (R10b) — `refused`'s reason for `cell_table` on a DataChannel
+/// session that does not run the encode stage, whose opener is the binding's
+/// one open.
+const REQUIRES_STAGE: &str = "requires:encode_stage";
 
 /// FR-135 R8 part 2 (#5004, #5008 review P2-9) — `refused`'s reason for an
 /// RTP session that its keys put on `encode_stage`: the stage runs only the
@@ -1842,6 +1879,104 @@ mod tests {
             );
             end.cancel();
         }
+    }
+
+    /// FR-167 D33 (R10b, the #5038 review's m1) — a follower opens nothing of
+    /// its own binding: it runs its leader's encoder. So its plan names
+    /// `cell_table` only beside a leader that runs both. A leader refused the
+    /// stage takes the follower's `cell_table` out with its `encode_stage`,
+    /// once each; a leader on the stage without `cell_table` gives the
+    /// follower its word for it; a leader on both leaves the follower as it
+    /// is. Red before: `follow_leader` refused `encode_stage` alone, and only
+    /// `path_refused` took `cell_table` with it.
+    #[tokio::test]
+    async fn a_follower_names_cell_table_only_beside_a_leader_that_runs_it() {
+        use crate::media_paths::{MediaPath, parse, resolve};
+        let both = resolve(
+            &parse(None),
+            &parse(Some(
+                "capture_wait,capture_stage,dc_sink,encode_stage,cell_table",
+            )),
+        );
+        let stage_alone = resolve(
+            &parse(None),
+            &parse(Some("capture_wait,capture_stage,dc_sink,encode_stage")),
+        );
+        assert!(both.is_new(MediaPath::CellTable));
+        assert!(stage_alone.is_new(MediaPath::EncodeStage));
+        assert!(!stage_alone.is_new(MediaPath::CellTable));
+        let end = CancellationToken::new();
+        let plan = |paths: &crate::media_paths::MediaPaths| {
+            let id = ObjectId::new();
+            let dc = Arc::new(tokio::sync::Mutex::new(None));
+            start(
+                id,
+                Some("data-channel-h264"),
+                "h264",
+                dc,
+                end.clone(),
+                paths,
+            );
+            id
+        };
+        // What the plan says of the two: which are in `new`, and `refused`.
+        let names = |id| {
+            let (_, payload) = registry().get(&id).expect("a plan").snapshot();
+            let v: serde_json::Value = serde_json::from_str(&payload.expect("a payload")).unwrap();
+            let new: Vec<String> = v["new"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|w| w.as_str())
+                .filter(|w| ["encode_stage", "cell_table"].contains(w))
+                .map(String::from)
+                .collect();
+            // An empty `refused` is left off the wire.
+            let refused = match &v["refused"] {
+                serde_json::Value::Null => serde_json::json!([]),
+                r => r.clone(),
+            };
+            (new, refused)
+        };
+        let new = |wires: &[&str]| wires.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+
+        // The leader refused the stage: at the join, and again after it.
+        let (leader, follower) = (plan(&both), plan(&both));
+        path_refused(leader, MediaPath::EncodeStage, "requires:bg_rebuild");
+        follow_leader(follower, leader);
+        follow_leader(follower, leader);
+        assert_eq!(
+            names(follower),
+            (
+                new(&[]),
+                serde_json::json!([
+                    "encode_stage:requires:bg_rebuild",
+                    "cell_table:requires:encode_stage"
+                ])
+            ),
+            "a follower of a refused leader, once each"
+        );
+
+        // The leader runs the stage without `cell_table`.
+        let (leader, follower) = (plan(&stage_alone), plan(&both));
+        follow_leader(follower, leader);
+        assert_eq!(
+            names(follower),
+            (
+                new(&["encode_stage"]),
+                serde_json::json!(["cell_table:leader_off"])
+            ),
+            "a follower of a leader on the stage alone"
+        );
+
+        // The leader runs both: the follower keeps both.
+        let (leader, follower) = (plan(&both), plan(&both));
+        follow_leader(follower, leader);
+        assert_eq!(
+            names(follower),
+            (new(&["encode_stage", "cell_table"]), serde_json::json!([]))
+        );
+        end.cancel();
     }
 
     /// FR-135 R8 part 2 (#5004, #5008 review P2-9) — the encode stage runs

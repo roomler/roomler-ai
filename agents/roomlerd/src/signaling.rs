@@ -5976,8 +5976,26 @@ async fn handle_server_msg(
             let media_paths = {
                 let cfg = remote_cfg.clone();
                 let delegated_media_legacy = setup.meta.7.clone();
+                // FR-167 D33 — the hello's arm for this session, read once:
+                // the arm of the last hello this process sent, and only where
+                // that hello, under the preference every pick reads, carries
+                // the transport this session negotiated. A viewer of an OFF
+                // hello that asked a DataChannel the ON hello lacks runs OFF
+                // (`cell_table:hello`), served as OFF serves it, never refused
+                // `no_common_codec` (the #5038 review's M1 (c) and m2).
+                let hello = crate::encode::cell_table::arm::hello()
+                    && crate::encode::cell_table::hello_on_carries(
+                        // #3439 — never a wait on the probe inside this loop.
+                        &crate::encode::caps::answer_now(),
+                        encoder_preference,
+                        setup.transport.as_deref(),
+                    );
                 tokio::task::spawn_blocking(move || {
-                    cfg.media_paths_for_session(session_id, delegated_media_legacy.as_deref())
+                    cfg.media_paths_for_session(
+                        session_id,
+                        delegated_media_legacy.as_deref(),
+                        hello,
+                    )
                 })
                 .await
             };
@@ -10668,24 +10686,42 @@ mod tests {
     /// picked (Dv1); the RTP track a codec with a row its open walks, never
     /// Media Foundation's (D3); no row is a `NoCell`, which the offer refuses
     /// by name. A GUI worker's session binds the codec the daemon picked.
+    ///
+    /// R10b's DataChannel rule (Dv14's DataChannel half): `software` keeps a
+    /// DataChannel's software rows alone, and the ON hello carries only the
+    /// transports that keeps a row for. An offer for one it does not carry
+    /// runs OFF before this pick (`hello_on_carries`, `cell_table:hello`; the
+    /// #5038 review's M1 (c)).
     #[test]
     fn an_on_offer_binds_the_rows_of_its_path() {
         use crate::encode::EncoderPreference::{Auto, Software};
-        use crate::encode::cell_table::NoCell;
+        use crate::encode::cell_table::{NoCell, hello_on_carries};
         use roomler_ai_remote_control::models::{
-            AgentCaps, ChromaFormat::Yuv420, VideoBackend, VideoCell, VideoCodec,
+            AgentCaps,
+            ChromaFormat::{Yuv420, Yuv444},
+            VideoBackend, VideoCell, VideoCodec,
         };
         use roomler_ai_remote_control::permissions::Permissions;
         let cell = |codec, backend, hw| VideoCell::new(codec, backend, &[Yuv420], hw);
         let caps = AgentCaps {
             codecs: vec!["h264".into(), "av1".into()],
-            transports: vec!["data-channel-h264".into(), "data-channel-av1".into()],
+            transports: vec![
+                "data-channel-h264".into(),
+                "data-channel-av1".into(),
+                "data-channel-vp9-444".into(),
+            ],
             video_cells: vec![
                 cell(VideoCodec::H264, VideoBackend::Openh264, false),
                 cell(VideoCodec::H264, VideoBackend::MediaFoundation, true),
                 cell(VideoCodec::Av1, VideoBackend::MediaFoundation, true),
                 cell(VideoCodec::Av1, VideoBackend::Nvenc, true),
                 cell(VideoCodec::H264, VideoBackend::Nvenc, true),
+                VideoCell::new(
+                    VideoCodec::Vp9,
+                    VideoBackend::Libvpx,
+                    &[Yuv420, Yuv444],
+                    false,
+                ),
             ],
             ..Default::default()
         };
@@ -10725,19 +10761,46 @@ mod tests {
             bind("av1", Some(vec!["av1".to_string()]), None, Auto),
             (None, Err(NoCell::NoCommonCodec))
         );
-        // `software` filters the RTP track's rows only (Dv14): a DataChannel
-        // the ON hello advertises still binds, as its old pump serves it, until
-        // R10b moves its open and its hello together (#5029 review M1).
+        // `software` filters both paths' rows (Dv14). The H.264 channel's
+        // rows are FFmpeg's, all hardware: no row, so the ON hello does not
+        // carry it, and its offer runs OFF before this pick. The VP9 channel
+        // keeps libvpx's software rows, and binds.
         assert_eq!(
             bind("h264", every.clone(), Some("data-channel-h264"), Software),
             (
                 Some("data-channel-h264".to_string()),
-                Ok(("h264", vec!["h264_nvenc:yuv420"]))
+                Err(NoCell::NoRow {
+                    transport: "data-channel-h264"
+                })
             )
         );
+        assert!(!hello_on_carries(
+            &caps,
+            Software,
+            Some("data-channel-h264")
+        ));
+        assert!(hello_on_carries(&caps, Auto, Some("data-channel-h264")));
+        let (vp9, bound) = bind("vp9", every.clone(), Some("data-channel-vp9-444"), Software);
+        assert_eq!(vp9.as_deref(), Some("data-channel-vp9-444"));
+        let (codec, rows) = bound.expect("libvpx's software rows bind");
+        assert_eq!(codec, "vp9");
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.starts_with("vp9_libvpx:")),
+            "{rows:?}"
+        );
+        assert!(hello_on_carries(
+            &caps,
+            Software,
+            Some("data-channel-vp9-444")
+        ));
         assert_eq!(
             bind("h264", every.clone(), None, Software),
             (None, Ok(("h264", vec!["h264_openh264:yuv420"])))
+        );
+        assert!(hello_on_carries(&caps, Software, None), "the RTP track");
+        assert!(
+            hello_on_carries(&caps, Software, Some("data-channel-hevc")),
+            "a transport the answer no longer offers is the RTP track's"
         );
         // A transport the answer no longer offers falls to the RTP track's rows.
         assert_eq!(

@@ -848,7 +848,6 @@ impl ShellHooks for FfmpegHooks {
     }
 }
 
-/// FR-167 R8 part 1 (#5008, M6) — the heartbeat's steps against the old loop's.
 /// FR-167 D33 row 5 (R10b) — the stage's open for this session. With
 /// `cell_table` on, the session's binding holds its FFmpeg rows
 /// (`cell_table::bound`), and each open walks them in the cascades' order
@@ -891,5 +890,6 @@ pub(super) fn open_fn(
     })
 }
 
+/// FR-167 R8 part 1 (#5008, M6) — the heartbeat's steps against the old loop's.
 #[cfg(test)]
 mod m6_tests;

@@ -18,6 +18,7 @@
 //! encoder, as under OFF.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use bson::oid::ObjectId;
@@ -26,8 +27,10 @@ use roomler_ai_remote_control::models::ChromaFormat;
 use super::open::{Opened, walk};
 use super::{Attempt, Binding, CellSpec, Family, proven_here};
 
-fn registry() -> MutexGuard<'static, HashMap<ObjectId, Binding>> {
-    static BOUND: OnceLock<Mutex<HashMap<ObjectId, Binding>>> = OnceLock::new();
+/// Each binding held, by its session's id, with the token of the hold that
+/// put it there.
+fn registry() -> MutexGuard<'static, HashMap<ObjectId, (u64, Binding)>> {
+    static BOUND: OnceLock<Mutex<HashMap<ObjectId, (u64, Binding)>>> = OnceLock::new();
     BOUND
         .get_or_init(Mutex::default)
         .lock()
@@ -36,25 +39,42 @@ fn registry() -> MutexGuard<'static, HashMap<ObjectId, Binding>> {
 
 /// A session's binding, held until this drops: the ON dispatcher keeps it
 /// for as long as the session's pump runs.
+///
+/// The #5038 review's n2 — it removes only the binding its own hold put
+/// there. Two holds of one session's id can overlap: a re-offer builds its
+/// peer while the old pump, aborted, has not yet dropped its hold. The old
+/// hold's late drop then leaves the new session's binding where it is.
 #[must_use = "the binding leaves the registry when this drops"]
-pub struct Held(ObjectId);
+pub struct Held {
+    session_id: ObjectId,
+    token: u64,
+}
 
 impl Drop for Held {
     fn drop(&mut self) {
-        registry().remove(&self.0);
+        let mut bound = registry();
+        if bound
+            .get(&self.session_id)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            bound.remove(&self.session_id);
+        }
     }
 }
 
-/// Hold `binding` for `session_id`'s openers.
+/// Hold `binding` for `session_id`'s openers, in place of any binding an
+/// earlier hold of the same id left.
 pub fn hold(session_id: ObjectId, binding: Binding) -> Held {
-    registry().insert(session_id, binding);
-    Held(session_id)
+    static TOKENS: AtomicU64 = AtomicU64::new(0);
+    let token = TOKENS.fetch_add(1, Ordering::Relaxed);
+    registry().insert(session_id, (token, binding));
+    Held { session_id, token }
 }
 
 /// The rows of `family` in the binding `session_id` holds, in its order;
 /// `None` when it holds none (`cell_table` off, or an RTP session).
 pub fn rows(session_id: ObjectId, family: Family) -> Option<Vec<&'static CellSpec>> {
-    registry().get(&session_id).map(|b| {
+    registry().get(&session_id).map(|(_, b)| {
         b.rows
             .iter()
             .copied()
@@ -173,6 +193,37 @@ mod tests {
         assert_eq!(rows(other, Family::Ffmpeg), None, "another session's");
         drop(held);
         assert_eq!(rows(id, Family::Ffmpeg), None, "gone with its hold");
+    }
+
+    /// The #5038 review's n2 — an old peer's late drop takes only its own
+    /// hold. A re-offer's session holds its binding while the old pump's
+    /// hold of the same id is still alive; that hold's drop leaves the new
+    /// binding in place, and the new hold's drop takes it. Red before: the
+    /// drop removed whatever the id held.
+    #[test]
+    fn an_old_holds_late_drop_leaves_the_new_sessions_binding() {
+        let id = ObjectId::new();
+        let binding = |rows: Vec<&'static CellSpec>| Binding {
+            path: crate::encode::cell_table::SessionPath::Dc(crate::encode::cell_table::DC_HEVC),
+            codec: roomler_ai_remote_control::models::VideoCodec::Hevc,
+            chroma: None,
+            rows,
+        };
+        let old = hold(id, binding(vec![row("hevc_nvenc:yuv420")]));
+        let new = hold(id, binding(vec![row("hevc_qsv:yuv420")]));
+        assert_eq!(
+            rows(id, Family::Ffmpeg).map(|r| wires(&r)),
+            Some(vec!["hevc_qsv:yuv420"]),
+            "the re-offer's binding"
+        );
+        drop(old);
+        assert_eq!(
+            rows(id, Family::Ffmpeg).map(|r| wires(&r)),
+            Some(vec!["hevc_qsv:yuv420"]),
+            "the old hold's late drop leaves it"
+        );
+        drop(new);
+        assert_eq!(rows(id, Family::Ffmpeg), None, "gone with its own hold");
     }
 
     /// The FFmpeg walk's order is the cascades', by rows: 4:4:4 keeps the
