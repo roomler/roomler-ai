@@ -1010,7 +1010,7 @@ flowchart TD
 #3669 made each step a read takes run as the person. What a read touched outside such a step, or
 with no bound, and what its refusal said, is gathered in `agents/roomlerd/src/files/reads.rs`, with
 its tests in `files::drawer_edges` (`agents/roomlerd/src/files/drawer_edges.rs`) and
-`peer::dir_listing_tests` (`agents/roomlerd/src/peer.rs:19204`).
+`peer::dir_listing_tests` (`agents/roomlerd/src/peer.rs:19184`).
 
 ```mermaid
 sequenceDiagram
@@ -1041,17 +1041,17 @@ sequenceDiagram
 ```
 
 - **The read loop never awaits a listing.** The files channel's message handler hands `files:dir`
-  to a task of its own (`spawn_dir_listing`, `agents/roomlerd/src/peer.rs:14252`, from the arm at
-  `:14181`) and goes on reading, so a download's `files:cancel`, the next listing or an upload's
+  to a task of its own (`spawn_dir_listing`, `agents/roomlerd/src/peer.rs:14232`, from the arm at
+  `:14161`) and goes on reading, so a download's `files:cancel`, the next listing or an upload's
   chunks never wait behind a share: the channel's worst-case hold for a listing is none. It used to
   be awaited inline, and webrtc-rs reads a channel's next message only once the handler of the last
   one returns. A later listing's answer can now come before an earlier one's; the viewer matches
   each by its `req_id` (`onFilesMessage`, `ui/src/composables/remoteDirListing.ts:215`), so no wire changed. Once the
   channel closes or its session ends, a listing still running drops its answer and sends nothing
   (`FilesHandler::channel_closed`, `agents/roomlerd/src/files/reads.rs:323`, from the channel's
-  `on_close`, `agents/roomlerd/src/peer.rs:13847`; `end_session`). An answer already being sent
-  races that end too (`answer_dir_listing`, `agents/roomlerd/src/peer.rs:14271`, through
-  `or_stopped`, `:14842`): after a network drop a send can park for good on a channel that still
+  `on_close`, `agents/roomlerd/src/peer.rs:13827`; `end_session`). An answer already being sent
+  races that end too (`answer_dir_listing`, `agents/roomlerd/src/peer.rs:14251`, through
+  `or_stopped`, `:14822`): after a network drop a send can park for good on a channel that still
   reads open (#1730), and the task kept the channel and its handler for as long as the agent ran.
 - **One listing step at a time per channel** (the folder lane, `reads::Lane`). A step on a blocking thread
   cannot be cancelled, so a share that stops answering keeps its thread, and a timeout frees the
@@ -1091,7 +1091,7 @@ sequenceDiagram
   request said `paged`, and as one `files:dir-error` naming the folder, its count and the
   listing's size to a viewer that did not, which every viewer shows. The task sends the pages in
   order behind the same end as a whole answer (`send_listing_frames`,
-  `agents/roomlerd/src/peer.rs:14320`, through `or_stopped`), so a channel that closes mid-listing
+  `agents/roomlerd/src/peer.rs:14300`, through `or_stopped`), so a channel that closes mid-listing
   stops them, and the viewer waits 5 s again at each page. A send that fails is a WARN,
   `files: answer not sent`, with its error. A folder over 10 000 entries is listed to that limit
   and says so (`capped`). The answers by viewer and agent, the limit and the budget:
@@ -1157,9 +1157,9 @@ sequenceDiagram
 |---|---|---|
 | The end's first half, on the loop | `FilesHandler::begin_end` (`files.rs:2927`) | quick: under the channel's `incoming` lock it takes the upload out of the slot and marks it as ending (`ENDING`, `files.rs:1539`, read by `upload_ending`, `:1542`) before the lock goes, so whatever is read next finds the slot free and the upload ending. Its refusals keep their words ("no active transfer to end", "files:end id=… but active transfer is …"), and the read loop answers them, as before |
 | The placement | `Ending::place` (`files.rs:2974`) | the end's body from the flush on, unchanged: the short-transfer check, the rename, the copy across volumes or the copy across to the person, then the staging and its registry entry removed. It keeps the upload's busy mark for the updater (`ActiveTransferGuard`) until the file is durable, and its ending mark until it returns, however it ends. It holds neither the handler nor the channel |
-| The lane | `spawn_placement_lane` (`peer.rs:13932`), made by `attach_files_handler` (`:13853`) | one per channel: the placements run one at a time, each in a task of its own, in the order their ends came, so their answers keep that order. It holds the channel only weakly, and its end by the token a listing drops its answer on (`listings_closed`). Its sender lives in the channel's message callback, which `on_session_end` (`:13900`) lets go, and the lane ends once the placements queued by then are done |
-| The answer | `answer_upload_end` (`peer.rs:13959`) | one per upload, `files:complete` or the end's `files:error`, with the fields and the words the read loop sent; logged ("files: complete", "files: end failed") and noted for the session's audit as before. Sent only while the channel lives, the send racing the channel's end (`or_stopped`, `:14842`) |
-| The End arm | `handle_files_control` (`peer.rs:14078`, `:14083`, `:14092`) | the end of an upload refused at its begin is dropped (#3785), and so is a second end of an upload being placed, so it is answered once. Any other end takes `begin_end`, and the loop never waits for its placement |
+| The lane | `spawn_placement_lane` (`peer.rs:13912`), made by `attach_files_handler` (`:13833`) | one per channel: the placements run one at a time, each in a task of its own, in the order their ends came, so their answers keep that order. It holds the channel only weakly, and its end by the token a listing drops its answer on (`listings_closed`). Its sender lives in the channel's message callback, which `on_session_end` (`:13880`) lets go, and the lane ends once the placements queued by then are done |
+| The answer | `answer_upload_end` (`peer.rs:13939`) | one per upload, `files:complete` or the end's `files:error`, with the fields and the words the read loop sent; logged ("files: complete", "files: end failed") and noted for the session's audit as before. Sent only while the channel lives, the send racing the channel's end (`or_stopped`, `:14822`) |
+| The End arm | `handle_files_control` (`peer.rs:14058`, `:14063`, `:14072`) | the end of an upload refused at its begin is dropped (#3785), and so is a second end of an upload being placed, so it is answered once. Any other end takes `begin_end`, and the loop never waits for its placement |
 
 - **A cancel of the upload being placed does nothing to it** (`cancel_incoming`,
   `agents/roomlerd/src/files.rs:3276`): the copy is one step that cannot stop, and its staging is
@@ -1190,7 +1190,7 @@ sequenceDiagram
   channel.
 - **No bound on the copy.** A large file legitimately copies for long, so only a bound on progress
   would be sound, and none is set.
-- The tests are `peer::upload_end_tests` (`agents/roomlerd/src/peer.rs:19660`). A test holds a
+- The tests are `peer::upload_end_tests` (`agents/roomlerd/src/peer.rs:19640`). A test holds a
   placement where its copy runs (`files::drawer_edges::seams::hold_placing`), a download before
   its first chunk (`hold_sending`), and a begin between its two makes (`before_the_id`).
 
@@ -1564,10 +1564,10 @@ flowchart TD
 
 | What | Where (`agents/roomlerd/src/peer.rs`) | Why |
 |---|---|---|
-| The decision | `files_channel` (`agents/roomlerd/src/peer.rs:13650`), asked as the channel opens (`files_channel_here`, `:13664`, from the `"files"` arm, `:1379`) | a Mac process whose effective uid, the uid its file access runs under, is 0 declines; every other process serves. It needs no word from the delegation: a session's data channels live in its peer, an offer a worker takes builds that peer in the worker (`agents/roomlerd/src/signaling.rs:5149`), which runs as the person (the supervisor starts none for the login window, `agents/roomlerd/src/macos_supervisor.rs:1298`, and starts it with `sudo -u`), and an offer no worker takes builds it in the root daemon (`agents/roomlerd/src/signaling.rs:6086`) |
+| The decision | `files_channel` (`agents/roomlerd/src/peer.rs:13630`), asked as the channel opens (`files_channel_here`, `:13644`, from the `"files"` arm, `:1379`) | a Mac process whose effective uid, the uid its file access runs under, is 0 declines; every other process serves. It needs no word from the delegation: a session's data channels live in its peer, an offer a worker takes builds that peer in the worker (`agents/roomlerd/src/signaling.rs:5149`), which runs as the person (the supervisor starts none for the login window, `agents/roomlerd/src/macos_supervisor.rs:1298`, and starts it with `sudo -u`), and an offer no worker takes builds it in the root daemon (`agents/roomlerd/src/signaling.rs:6086`) |
 | Mid-session | the peer stays where its offer was answered | a worker that attaches after the offer moves no peer, so a declined channel stays declined until the session ends, and the next session is the worker's. On a one-row Mac, one that attaches between the session's request and its offer serves the session since #4543: the parameters the root daemon held cross with the offer (`hold`, `agents/roomlerd/src/delegate.rs:2064`; `cross_held`, `:2164`), and a session whose offer the root daemon answered stays there (`served_here`, `:2209`). A worker that leaves takes its own peer with it, never to the daemon. A new offer is decided again wherever it lands |
-| The channel | `attach_files` (`agents/roomlerd/src/peer.rs:13694`), `attach_files_declined` (`:13717`), `declined_reply` (`:13748`) | a grant without FILES gets the FILES-denied channel first, as before. A declined one answers each request with the reason in the frame its waiter in the viewer settles on: `files:dir-error` for a listing, `files:error` for an upload, a download, a folder download, a resume, an end or a cancel; a chunk is dropped. Nothing on the host is read or written, and nothing ends the channel or the session |
-| The reason | `FILES_IN_THE_PERSONS_SESSION` (`agents/roomlerd/src/peer.rs:13604`) on a Mac with two rows; since #4566, `FILES_ON_A_ONE_ROW_MAC` (`:13614`) on a one-row Mac's root daemon (`consent_relay::one_row`, the read the no-screen sentence uses) | Two rows: "File transfer on this Mac needs someone signed in at its screen and runs in their session, not in this one. Reconnect once someone is signed in, or connect to the Mac's user-session roomlerd." One row, where that daemon is the Mac's only row and there is no user-session roomlerd: "File transfer on this Mac runs as the person signed in at its screen, in their screen worker, and none served this session. Reconnect once someone is signed in at the Mac." |
+| The channel | `attach_files` (`agents/roomlerd/src/peer.rs:13674`), `attach_files_declined` (`:13697`), `declined_reply` (`:13728`) | a grant without FILES gets the FILES-denied channel first, as before. A declined one answers each request with the reason in the frame its waiter in the viewer settles on: `files:dir-error` for a listing, `files:error` for an upload, a download, a folder download, a resume, an end or a cancel; a chunk is dropped. Nothing on the host is read or written, and nothing ends the channel or the session |
+| The reason | `FILES_IN_THE_PERSONS_SESSION` (`agents/roomlerd/src/peer.rs:13584`) on a Mac with two rows; since #4566, `FILES_ON_A_ONE_ROW_MAC` (`:13594`) on a one-row Mac's root daemon (`consent_relay::one_row`, the read the no-screen sentence uses) | Two rows: "File transfer on this Mac needs someone signed in at its screen and runs in their session, not in this one. Reconnect once someone is signed in, or connect to the Mac's user-session roomlerd." One row, where that daemon is the Mac's only row and there is no user-session roomlerd: "File transfer on this Mac runs as the person signed in at its screen, in their screen worker, and none served this session. Reconnect once someone is signed in at the Mac." |
 | What stays | the device's caps (`agents/roomlerd/src/encode/caps.rs:4575`) | the row still offers file transfer: on a one-row Mac it is the row the worker serves whenever someone is signed in, and the hub puts FILES in a grant, which consent names, from these words when a session is asked. Consent, the session request and every other channel are unchanged |
 
 What a viewer notices:
@@ -1584,7 +1584,7 @@ What a viewer notices:
 - **A session whose offer the root daemon answered before the person signed in** keeps its declined
   channel until it ends.
 - **The no-screen sentence** that daemon sends (`no_display`, `mac_no_display_hint`,
-  `agents/roomlerd/src/capture/mod.rs:1011`) ends "Remote shell works here.", where it said file
+  `agents/roomlerd/src/capture/mod.rs:1028`) ends "Remote shell works here.", where it said file
   transfer worked there too. On a one-row Mac it names no row since #4543: "This roomlerd runs as a
   system daemon, which has no desktop session and therefore no screen to capture. On this Mac the
   screen is captured by the screen worker of the person signed in at it, and none served this
@@ -1592,7 +1592,7 @@ What a viewer notices:
   `-daemon` row still sends the viewer to the person's own row.
 - Windows, Linux, a per-user Mac and every session a GUI worker serves are unchanged.
 
-**Tested**: `peer::files_channel_tests` (`agents/roomlerd/src/peer.rs:18289`), on every lane's lib
+**Tested**: `peer::files_channel_tests` (`agents/roomlerd/src/peer.rs:18269`), on every lane's lib
 tests: the decision and its reason's words; since #4566, one row's reason, which names no row
 (`a_one_row_macs_declined_files_channel_names_no_row`), two rows' byte for byte
 (`a_two_row_macs_declined_files_channel_keeps_its_reason`), and each whole in an answer
@@ -3340,7 +3340,7 @@ registered the moment it connects, and the banner used to come up then. It said 
 while nothing was shared yet. On a desktop that centres new windows, it also sat right over the
 dialog the person had to answer. Measured on Plasma 6.6, its **Disconnect** sat beside the
 dialog's **Approve**. Now the capture open's wait hook marks its session `asking` while that
-dialog is the wait (`agents/roomlerd/src/peer.rs:6058`, `AskingMark`
+dialog is the wait (`agents/roomlerd/src/peer.rs:6036`, `AskingMark`
 `agents/roomlerd/src/rc_sessions.rs:43`). The LocalAPI row carries the mark (`asking`,
 `crates/localapi/src/lib.rs:1525`), and the banner comes up only for a session that sees the
 screen (`wants_banner`, `agents/roomler-desktop/src/main.rs:539`). The mark goes
@@ -3424,7 +3424,7 @@ companion process after a resolution change. At each read the frame runs round t
 current screen. Which screen it marks is #4392's, below.
 
 ⚠️ **The frame marks the screen the viewer sees** (#4392). The capture shares the main display,
-the menu bar's: scrap's `Display::primary()` (`agents/roomlerd/src/capture/scrap_backend.rs:170`)
+the menu bar's: scrap's `Display::primary()` (`agents/roomlerd/src/capture/scrap_backend.rs:184`)
 is `CGMainDisplayID()` (`crates/vendored/scrap/src/quartz/display.rs:9-11`). Until #4392 the
 frame ran round `NSScreen::mainScreen`, which AppKit documents as the screen of the window with
 the keyboard focus, "not necessarily the same screen that contains the menu bar". On a Mac with
@@ -3453,9 +3453,9 @@ frame on the menu bar's screen both times, and a one-screen Mac, unchanged.
 
 One case stays open. If the main display changes during a session (the menu bar moved to another
 display in System Settings), the frame moves to the new main display at that screen change, but
-the capture keeps the display it opened (`agents/roomlerd/src/capture/scrap_backend.rs:170`,
+the capture keeps the display it opened (`agents/roomlerd/src/capture/scrap_backend.rs:184`,
 `crates/vendored/scrap/src/quartz/capturer.rs:54-55`) until it opens again: at an encode-box
-change (`scrap_backend.rs:337-339`) or at the next session. Until then the viewer sees the old
+change (`scrap_backend.rs:351-353`) or at the next session. Until then the viewer sees the old
 main display while the frame marks the new one.
 
 Kill switches, each on its own: `ROOMLER_DESKTOP_BANNER_AUTOHIDE=0` (the banner stays, as

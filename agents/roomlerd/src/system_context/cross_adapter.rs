@@ -1395,7 +1395,14 @@ mod tests {
         assert!(first.at_open_on(Ok(1), true, false, "map", t0), "in class");
         drop(first);
         assert!(
-            !hold_at_open(&on, || true, || Ok(true), || Proof::NotAsked, walked(false)),
+            !hold_at_open(
+                &on,
+                false,
+                || true,
+                || Ok(true),
+                || Proof::NotAsked,
+                walked(false)
+            ),
             "the next session's panel is out of the class: held"
         );
 
@@ -1404,7 +1411,14 @@ mod tests {
         assert!(!first.at_open_on(Ok(1), true, false, "map", t0), "no class");
         drop(first);
         assert!(
-            hold_at_open(&on, || true, || Ok(true), || Proof::NotAsked, walked(true)),
+            hold_at_open(
+                &on,
+                false,
+                || true,
+                || Ok(true),
+                || Proof::NotAsked,
+                walked(true)
+            ),
             "the next session's panel is in the class: the hold lifts"
         );
     }

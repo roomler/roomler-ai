@@ -247,7 +247,7 @@ pub(crate) struct StageFields {
     pub gate_hold: bool,
     /// [`Plan::fps`] is the governor's fps-first pace (`paced_fps`), not the
     /// capture's rate: the stage paces its takes by it (the old pump's
-    /// `pace_due`) and tells the capture stage.
+    /// `pace::PaceGrid`) and tells the capture stage.
     pub paced: bool,
     /// The frame rate an inline open is built for: the capture's rate, as the
     /// old pump opens at its `target_fps`.

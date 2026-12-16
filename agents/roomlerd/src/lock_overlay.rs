@@ -33,9 +33,10 @@
 //! `lock_state` always reads `Unlocked`: a Linux lock screen is captured and
 //! takes input like any other (FR-97 P3b's hint is advisory); macOS has no probe.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use crate::capture::{Frame, PixelFormat};
+use crate::capture::{DirtyRect, Frame, PixelFormat, bench_marker};
 
 // ── Palette ─────────────────────────────────────────────────────────
 // BGRA byte layout (little-endian DWORD = 0xAARRGGBB), so
@@ -44,11 +45,75 @@ const BG_GRAY: [u8; 4] = [0x20, 0x20, 0x20, 0xFF]; // dark grey background
 const BADGE_YELLOW: [u8; 4] = [0x10, 0xC8, 0xF0, 0xFF]; // amber-ish
 const PADLOCK_DARK: [u8; 4] = [0x10, 0x10, 0x10, 0xFF]; // near-black contrast
 
+/// FR-135 R12 (FR-167 #4996) — the one overlay gate: while the lock holds
+/// (`lock_state::Observed::holds`, the User worker's question), the captured
+/// frame is replaced by the lock frame at its size, its clock and its
+/// monitor; otherwise it passes as it came.
+pub fn over(frame: Arc<Frame>, holds: bool) -> Arc<Frame> {
+    if holds {
+        produce(frame.width, frame.height, frame.monotonic_us, frame.monitor)
+    } else {
+        frame
+    }
+}
+
+/// FR-135 R12 CPY-16 — the overlay gate as the RTP and VP9-444 pumps run it,
+/// once for both: a keyframe at an edge of either lock reading (FR-164 D1;
+/// `on_edge` asks for it), then [`over`] on this reading. `last` is the
+/// pump's previous reading, replaced by `seen`. Read `seen` off the watch on
+/// a line of its own, so no borrow of it is held while `on_edge` runs.
+pub fn gate(
+    frame: Arc<Frame>,
+    seen: crate::lock_state::Observed,
+    last: &mut crate::lock_state::Observed,
+    on_edge: impl FnOnce(),
+) -> Arc<Frame> {
+    if seen.keyframe_edge(std::mem::replace(last, seen)) {
+        on_edge();
+    }
+    over(frame, seen.holds())
+}
+
 /// Produce a BGRA `Frame` of the requested dimensions painted with
 /// the lock overlay. `monotonic_us` should be the encoder-pump
 /// monotonic clock so timestamps stay coherent with surrounding
 /// real frames.
 pub fn produce(width: u32, height: u32, monotonic_us: u64, monitor: u8) -> Arc<Frame> {
+    produce_with(width, height, monotonic_us, monitor, bench_mode())
+}
+
+/// FR-135 R12 N18 — bench mode (`ROOMLERD_BENCH`), read once a process: the
+/// lock frame then carries the frame-number marker, and one line says what a
+/// bench reads from it.
+fn bench_mode() -> bool {
+    static BENCH: OnceLock<bool> = OnceLock::new();
+    *BENCH.get_or_init(|| {
+        let on = bench_marker::bench_env();
+        if on {
+            tracing::info!(
+                "FR-135 R12 N18: bench mode: the lock frame carries the frame-number marker \
+                 (bottom-left). A bench reads frame numbers from it only (the rate a locked \
+                 screen delivers, its gaps and repeats), never input to photon: that is \
+                 probe-target's"
+            );
+        }
+        on
+    })
+}
+
+/// The lock frames painted in this process, whose count is the marker's
+/// number: one sequence for every session's lock frames.
+static LOCK_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// [`produce`], with bench mode given: `false` is the lock frame as it always
+/// was, byte for byte.
+fn produce_with(
+    width: u32,
+    height: u32,
+    monotonic_us: u64,
+    monitor: u8,
+    bench: bool,
+) -> Arc<Frame> {
     let stride = width * 4;
     let mut data = vec![0u8; (stride * height) as usize];
 
@@ -80,6 +145,15 @@ pub fn produce(width: u32, height: u32, monotonic_us: u64, monitor: u8) -> Arc<F
     //    across the badge edge.
     paint_padlock(&mut data, stride, badge_x, badge_y, side);
 
+    // 4. FR-135 R12 N18 — in bench mode only, the frame-number marker, and
+    //    its blocks as the frame's damage: the rest is still provably
+    //    unchanged, the marker is not.
+    let damage = if bench {
+        paint_marker(&mut data, width, height, stride)
+    } else {
+        Vec::new()
+    };
+
     Arc::new(Frame {
         width,
         height,
@@ -89,11 +163,36 @@ pub fn produce(width: u32, height: u32, monotonic_us: u64, monitor: u8) -> Arc<F
         monotonic_us,
         monitor,
         // P8a — a synthetic frozen still: provably nothing changes
-        // frame-to-frame while the overlay is up.
-        damage: crate::capture::Damage::Tracked(Vec::new()),
+        // frame-to-frame while the overlay is up. N18: but the marker, in
+        // bench mode.
+        damage: crate::capture::Damage::Tracked(damage),
         // The overlay is painted at the requested dims — they ARE native.
         source: None,
     })
+}
+
+/// FR-135 R12 N18 — paint the next lock frame's number as the bench marker
+/// (`capture::bench_marker`, bottom-left), and hand back the rect it covers,
+/// its grey quiet margin included, or none when the frame has no room for it.
+fn paint_marker(data: &mut [u8], width: u32, height: u32, stride: u32) -> Vec<DirtyRect> {
+    let seq = bench_marker::seq_of(LOCK_FRAMES.fetch_add(1, Ordering::Relaxed));
+    let Some((x, y)) = bench_marker::origin(width, height) else {
+        return Vec::new();
+    };
+    bench_marker::paint_bgra(data, width, height, stride, seq);
+    vec![marker_rect(x, y)]
+}
+
+/// The rect the marker at `(x, y)` paints: its blocks and the quiet margin
+/// around them.
+fn marker_rect(x: u32, y: u32) -> DirtyRect {
+    let m = bench_marker::MARGIN;
+    DirtyRect {
+        x: x - m,
+        y: y - m,
+        w: bench_marker::W + 2 * m,
+        h: bench_marker::H + 2 * m,
+    }
 }
 
 /// Fill `[x, x+w) × [y, y+h)` of `buf` with `color`. Out-of-bounds
@@ -190,6 +289,167 @@ fn paint_padlock(buf: &mut [u8], stride: u32, x0: u32, y0: u32, side: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::Damage;
+
+    /// The lock frame as `produce` painted it before FR-135 R12, verbatim:
+    /// the golden copy N18's off arm is held to.
+    fn produce_before_r12(width: u32, height: u32, monotonic_us: u64, monitor: u8) -> Arc<Frame> {
+        let stride = width * 4;
+        let mut data = vec![0u8; (stride * height) as usize];
+        fill_solid(&mut data, stride, 0, 0, width, height, BG_GRAY);
+        let side = (width * 4 / 10).min(height * 6 / 10).max(80);
+        let badge_x = width.saturating_sub(side) / 2;
+        let badge_y = height.saturating_sub(side) / 2;
+        fill_solid(
+            &mut data,
+            stride,
+            badge_x,
+            badge_y,
+            side,
+            side,
+            BADGE_YELLOW,
+        );
+        paint_padlock(&mut data, stride, badge_x, badge_y, side);
+        Arc::new(Frame {
+            width,
+            height,
+            stride,
+            pixel_format: PixelFormat::Bgra,
+            data: data.into(),
+            monotonic_us,
+            monitor,
+            damage: crate::capture::Damage::Tracked(Vec::new()),
+            source: None,
+        })
+    }
+
+    const SIZES: [(u32, u32); 6] = [
+        (640, 480),
+        (1920, 1080),
+        (2560, 1600),
+        (80, 60),
+        (3, 2),
+        (1, 1),
+    ];
+
+    /// FR-135 R12 N18 — outside bench mode the lock frame is the golden
+    /// copy, byte for byte, its damage "provably unchanged".
+    #[test]
+    fn outside_bench_mode_the_lock_frame_is_the_golden_copy() {
+        for (w, h) in SIZES {
+            let now = produce_with(w, h, 77, 1, false);
+            let gold = produce_before_r12(w, h, 77, 1);
+            assert_eq!(now.cpu(), gold.cpu(), "{w}x{h}");
+            assert_eq!(
+                (
+                    now.width,
+                    now.height,
+                    now.stride,
+                    now.monotonic_us,
+                    now.monitor
+                ),
+                (
+                    gold.width,
+                    gold.height,
+                    gold.stride,
+                    gold.monotonic_us,
+                    gold.monitor
+                )
+            );
+            assert!(
+                matches!(&now.damage, Damage::Tracked(r) if r.is_empty()),
+                "{w}x{h}"
+            );
+            assert!(now.source.is_none());
+        }
+    }
+
+    /// FR-135 R12 N18 — in bench mode the marker carries the lock frame's
+    /// number where the viewer's decoder reads it, its blocks are the damage,
+    /// and nothing else of the frame changes. A frame too small for it is the
+    /// golden copy.
+    #[test]
+    fn in_bench_mode_the_marker_carries_the_frame_number_and_only_it_changes() {
+        let (w, h) = (640, 480);
+        let gold = produce_before_r12(w, h, 5, 0);
+        // Only this test paints a marked lock frame, so the count is its own.
+        let before = LOCK_FRAMES.load(Ordering::Relaxed);
+        let marked = produce_with(w, h, 5, 0, true);
+        let (x, y) = bench_marker::origin(w, h).expect("room for the marker");
+        let rect = marker_rect(x, y);
+        let inside = |px: u32, py: u32| {
+            (rect.x..rect.x + rect.w).contains(&px) && (rect.y..rect.y + rect.h).contains(&py)
+        };
+        let (a, b) = (marked.cpu(), gold.cpu());
+        let mut changed = 0;
+        for py in 0..h {
+            for px in 0..w {
+                let i = (py * w * 4 + px * 4) as usize;
+                if a[i..i + 4] != b[i..i + 4] {
+                    assert!(inside(px, py), "({px}, {py}) changed outside the marker");
+                    changed += 1;
+                }
+            }
+        }
+        assert!(changed > 0, "the marker painted nothing");
+        // The viewer's decoder reads the frame's number back: the marker's
+        // pixels are grey, so a BGRA pixel's blue byte is its luma.
+        let luma: Vec<u8> = marked.cpu().chunks_exact(4).map(|px| px[0]).collect();
+        assert_eq!(
+            bench_marker::decode_luma(&luma, w, h, w as usize),
+            Some(bench_marker::seq_of(before)),
+        );
+        match &marked.damage {
+            Damage::Tracked(r) => assert_eq!(r.as_slice(), [rect]),
+            other => panic!("{other:?}"),
+        }
+        let small = produce_with(3, 2, 5, 0, true);
+        assert_eq!(small.cpu(), produce_before_r12(3, 2, 5, 0).cpu());
+        assert!(matches!(&small.damage, Damage::Tracked(r) if r.is_empty()));
+    }
+
+    /// FR-135 R12 — the one overlay gate: a held lock replaces the frame at its
+    /// size, clock and monitor; otherwise the frame passes as it came.
+    #[test]
+    fn the_overlay_gate_replaces_the_frame_only_while_the_lock_holds() {
+        let frame = produce_before_r12(320, 200, 42, 2);
+        let passed = over(frame.clone(), false);
+        assert!(Arc::ptr_eq(&passed, &frame), "a frame passes as it came");
+        let held = over(frame.clone(), true);
+        assert!(!Arc::ptr_eq(&held, &frame));
+        assert_eq!(
+            (held.width, held.height, held.monotonic_us, held.monitor),
+            (320, 200, 42, 2)
+        );
+    }
+
+    /// FR-135 R12 CPY-16 — the pumps' gate: a keyframe at each edge of a
+    /// reading and at no other pass, the reading kept for the next pass, and
+    /// the frame replaced exactly while the lock holds.
+    #[test]
+    fn the_pumps_gate_asks_a_keyframe_at_each_edge_and_overlays_while_held() {
+        use crate::lock_state::{LockState, Observed};
+        let frame = produce_before_r12(320, 200, 42, 2);
+        let open = Observed::user_desktop(LockState::Unlocked);
+        let locked = Observed::user_desktop(LockState::Locked);
+        let mut last = open;
+        let mut edges = 0;
+        for (seen, edge, held) in [
+            (open, false, false),
+            (locked, true, true),
+            (locked, false, true),
+            (open, true, false),
+            (open, false, false),
+        ] {
+            let mut asked = false;
+            let out = gate(frame.clone(), seen, &mut last, || asked = true);
+            assert_eq!(asked, edge, "{seen:?}");
+            assert_eq!(last, seen, "the reading is kept for the next pass");
+            assert_eq!(!Arc::ptr_eq(&out, &frame), held, "{seen:?}");
+            edges += usize::from(asked);
+        }
+        assert_eq!(edges, 2);
+    }
 
     #[test]
     fn produce_returns_frame_of_requested_size() {
