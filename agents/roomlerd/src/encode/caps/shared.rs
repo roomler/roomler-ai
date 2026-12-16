@@ -135,6 +135,56 @@ impl Proof {
             Proof::Failed(_) => Err("failed"),
         }
     }
+
+    /// FR-167 D31 (#5014) — why this proof covers no cell list at all, or
+    /// `None` when it proved a cell. A proof that proved none admits no cell,
+    /// so [`covers`] refuses every list against it, the empty one included,
+    /// and a reader may stop here: the capture hold reads it before it walks
+    /// the adapters (`capture::pace::shares`).
+    pub(crate) fn proves_none(&self) -> Option<&'static str> {
+        match self {
+            Proof::NotAsked => Some("not_asked"),
+            Proof::Running => Some("running"),
+            Proof::Failed(_) => Some("failed"),
+            Proof::Answered(answer) if answer.proven.is_empty() => Some("none_proven"),
+            Proof::Answered(_) => None,
+        }
+    }
+}
+
+/// FR-167 D31 (#5014) — THE predicate of the two-device form: does `proof`
+/// cover every one of `cells`, the proven GPU-input cells of the panel
+/// adapter's vendor, and at least one? Two readers ask it, of the same cells
+/// read by the same rule:
+///
+/// | Reader | Where | The panel's vendor from |
+/// |---|---|---|
+/// | the claim | `system_context::zero_copy_shared::claim`, at the capture's first open | the capture's device A |
+/// | the capture hold | `capture::pace::shares`, at the pump's open | the adapter that owns the primary output, which device A is made on |
+///
+/// Before #5014 the hold asked whether the proof answered every cell it was
+/// asked, and the two disagreed in the direction that lifts the hold: on an
+/// NVIDIA-driven panel after an Intel session answered the proof, and for a
+/// cell adopted after the proof. Such a session waited in its capture but
+/// kept one device, so every frame was read back on the CPU for its life.
+///
+/// `Err` is the claim's word: `no_cell`, `running`, `failed`, or
+/// `not_proven:<cell>` (the first cell the proof does not admit, a proof no
+/// session asked included).
+pub(crate) fn covers(cells: &[String], proof: &Proof) -> Result<(), String> {
+    if cells.is_empty() {
+        return Err("no_cell".into());
+    }
+    match proof {
+        Proof::Running => Err("running".into()),
+        Proof::Failed(_) => Err("failed".into()),
+        Proof::NotAsked | Proof::Answered(_) => {
+            match cells.iter().find(|c| proof.admits(c).is_err()) {
+                Some(cell) => Err(format!("not_proven:{cell}")),
+                None => Ok(()),
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for Proof {
@@ -833,6 +883,70 @@ mod tests {
             "proven: none"
         );
         assert_eq!(answered.to_string(), "proven: h264_qsv; hevc_qsv: open: x");
+    }
+
+    /// FR-167 D31 (#5014) — the one predicate's words, and the rule a reader
+    /// may stop on: a proof that proved no cell covers no list, whatever the
+    /// panel's cells are, so a reader that has read [`Proof::proves_none`]
+    /// needs no walk to answer. A proof that proved a cell covers a list only
+    /// where it admits every cell of it.
+    #[test]
+    fn the_one_predicate_covers_a_panel_s_cells_only_where_the_proof_admits_each() {
+        let strings = |cells: &[&str]| cells.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let lists = [
+            strings(&[]),
+            strings(&["h264_qsv"]),
+            strings(&["h264_qsv", "hevc_qsv"]),
+            strings(&["h264_nvenc", "hevc_nvenc"]),
+            strings(&["h264_amf"]),
+        ];
+        let none = [
+            (Proof::NotAsked, "not_asked"),
+            (Proof::Running, "running"),
+            (Proof::Failed("fault".into()), "failed"),
+            (
+                Proof::Answered(answer(&[], &[("h264_qsv", "open: x")])),
+                "none_proven",
+            ),
+            (Proof::Answered(Answer::default()), "none_proven"),
+        ];
+        for (proof, word) in &none {
+            assert_eq!(proof.proves_none(), Some(*word), "{proof}");
+            for cells in &lists {
+                assert!(covers(cells, proof).is_err(), "{proof} covers {cells:?}");
+            }
+        }
+        let proven = Proof::Answered(answer(&["h264_qsv", "hevc_qsv"], &[("av1_qsv", "open: x")]));
+        assert_eq!(proven.proves_none(), None);
+        let words: Vec<Result<(), String>> = lists.iter().map(|c| covers(c, &proven)).collect();
+        assert_eq!(
+            words,
+            [
+                Err("no_cell".to_string()),
+                Ok(()),
+                Ok(()),
+                Err("not_proven:h264_nvenc".to_string()),
+                Err("not_proven:h264_amf".to_string()),
+            ]
+        );
+        assert_eq!(
+            covers(&strings(&["h264_qsv", "av1_qsv"]), &proven),
+            Err("not_proven:av1_qsv".into()),
+            "a cell the child refused"
+        );
+        assert_eq!(
+            covers(&strings(&["h264_qsv"]), &Proof::Running),
+            Err("running".into())
+        );
+        assert_eq!(
+            covers(&strings(&["h264_qsv"]), &Proof::Failed("x".into())),
+            Err("failed".into())
+        );
+        assert_eq!(
+            covers(&strings(&["h264_qsv"]), &Proof::NotAsked),
+            Err("not_proven:h264_qsv".into()),
+            "the claim's word for a proof no session asked"
+        );
     }
 
     fn ran(ending: Ending, stdout: &str, cut_off: bool) -> Result<child::Run, String> {
