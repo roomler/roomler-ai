@@ -7698,7 +7698,7 @@ channel relayed and moved) and `workers/rcFrameOrder.spec.ts` (the pure order).
 | `cell 3: a decoder failing past R1's budget on a data-channel session keeps the path and restarts it in place` | `useRemoteControl.decodeRestart` | the error branch: no `auto-fallback to <video>`, the error counted on the agent and then the restart, and a second error waiting for the ladder's next step |
 | `cell 4: decoder-configure-error after the first frame joins the ladder` | `useRemoteControl.decodeRestart` | a rebuilt decoder's configure error on the ladder, through to the verdict |
 | `cell 5: restart-decode builds a new decoder, arms the gate, asks one key frame and keeps both channels` | `rcDcWorkerDeadline` | the worker's restart |
-| `cell 6: three restarts each fed a whole key frame with no frame out take the ban path` | `useRemoteControl.decodeRestart` | the verdict at tick 24: its line, the cell remembered, the session torn down, and every request after it off the banned transport |
+| `cell 6: three restarts each fed a whole key frame with no frame out take the ban path` | `useRemoteControl.decodeRestart` | the verdict at tick 24: its line, the cell remembered, the session torn down, and every request after it on VP9 4:2:0, the same transport: the one rank bans the cell |
 | `cell 7: restarts whose key frames never land whole hand over to the re-create after 3` | `useRemoteControl.decodeRestart` | the re-create at tick 24, and no cell banned |
 | `cell 8: a mixed run of three restarts hands over to the re-create` | `useRemoteControl.decodeRestart` | a run where only some restarts were fed ends in the re-create, not the verdict |
 | `cell 9: a frame out resets the ladder and both counts` | `useRemoteControl.decodeRestart` | the reset: the next stall's restart at its own tick 10, and three fed after the frame are the verdict |
@@ -8000,14 +8000,23 @@ browser build remembers it for the device (FR-77) or this page banned it.
   (`useRemoteControl.ts:6645`). `failedCells` (`:6684`) reads that set, and the ban function
   itself is `banDcTransport` (`:9506`).
 - **Why per cell.** Each chroma of a codec is its own decoder path. Android's Chrome decodes
-  VP9 profile 0 on the platform's decoder and profile 1 in software, and in #5043's window it
-  painted VP9 4:4:4 six times and VP9 4:2:0 never.
+  VP9 profile 0 on the platform's decoder and profile 1 in software.
 - **What the old rule cost.** Until #5043 a 4:2:0 failure and every page ban covered both
   chromas. On a host whose only data-channel codec is libvpx, the rank then fell to the RTP
   track where VP9 4:4:4 would run.
 - **The cost of the rule now.** When both chromas fail, the codec takes one more attempt before
   both are refused. A failure before the first frame bans at once, and a codec verdict comes
   after the ladder's three restarts.
+- **A ban's redial is not dead air.** Media reached the decoder, so the cell failed, not the
+  path. The redial that follows a ban neither raises the dead-air streak nor waits on its floor
+  (`useRemoteControl.ts:10329`; both bans pass `cellBanned`, `:6060` and `:9394`), so the extra
+  attempts cost only the reconnect ladder's own delays. Counted as dead air, the one rank's extra
+  rows climbed the floors: on a host where every data-channel cell fails before its first frame,
+  its six rows reached the RTP track behind 510 s of them. They now reach it 21.75 s after
+  connect, where master's four transport bans took 94.75 s. The legacy rank counts the redial as
+  dead air, as it always did. The cells, in `useRemoteControl.decodeRestart.spec.ts`: `every
+  data-channel cell fails before its first frame…` (the RED), `#5043's host class…` and `the
+  legacy rank (roomler-rc-rank-legacy=1)…`.
 - **The legacy rank keeps the old rule.** Under `roomler-rc-rank-legacy=1` it still reads the
   page-scoped transport ban, `failedDcTransports`, as it always has.
 

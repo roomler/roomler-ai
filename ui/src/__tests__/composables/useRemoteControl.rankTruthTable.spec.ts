@@ -888,8 +888,9 @@ describe('FR-135 R13: what the switch and the caption leave behind', () => {
     // No device row on an external page: the agent stays null.
     const rc = mod.rc.useRemoteControl(ref<Agent | null>(null), { external: true, userId: () => null })
     // A 4:4:4 failure connect remembered on an earlier visit: it covers that
-    // cell only, so no ban of the transport stands in for it (a 4:2:0 one
-    // becomes this page's ban at connect). `rememberCellFailure` writes
+    // cell only, so no ban of the transport stands in for it (under the legacy
+    // rank a 4:2:0 one becomes this page's transport ban at connect).
+    // `rememberCellFailure` writes
     // storage only, so the page's own copy of the module reads it.
     rememberCellFailure('ext:CODE42', 'vp9', 'yuv444', navigator.userAgent)
     await settle()

@@ -86,7 +86,8 @@ export type DecodeRestartStep =
   /** The session is re-created: a transport stall, or a ladder that ended
    *  with `fed` of its `restarts` fed a whole key frame. */
   | { do: 'recreate'; restarts: number; fed: number }
-  /** The codec verdict: ban the transport for the cell and renegotiate. */
+  /** The codec verdict: ban the cell (the transport, under the legacy rank)
+   *  and renegotiate. */
   | { do: 'verdict' }
 
 export interface DecodeRestartLadder {

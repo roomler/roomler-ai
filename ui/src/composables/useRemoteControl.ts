@@ -6018,8 +6018,8 @@ export function useRemoteControl(
    *  probe and the re-create from an idle ladder keep today's lines; a restart
    *  is one message to the worker, whose answer logs it (`decode-restarted`);
    *  a ladder that ends re-creates the session or, every restart fed a whole
-   *  key frame with no frame out, bans the transport for the cell. `cls` is
-   *  the tick's reading; an error's step has none. */
+   *  key frame with no frame out, bans the cell (the transport, under the
+   *  legacy rank). `cls` is the tick's reading; an error's step has none. */
   function onDecodeRestartStep(step: DecodeRestartStep, cls: StallClass | null = null) {
     if (step.do === 'probe') {
       console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
@@ -6057,7 +6057,7 @@ export function useRemoteControl(
         `[rc] ${dcPathLabel ?? 'dc'} decoder cannot take this stream (${cell}, ${dcDecoderCodec.value ?? 'codec unknown'})`
         + ` - ${banned} banned for this page, renegotiating`,
       )
-      scheduleReconnect()
+      scheduleReconnect({ cellBanned: rankArm.value === 'one' })
     }
   }
   /**
@@ -9391,7 +9391,7 @@ export function useRemoteControl(
       if (neverDecoded && failedTransport && failedTransport !== 'auto' && failedTransport !== 'webrtc') {
         const banned = banDcTransport(failedTransport)
         console.warn(`[rc] ${banned} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`)
-        if (lastConnectArgs) scheduleReconnect()
+        if (lastConnectArgs) scheduleReconnect({ cellBanned: rankArm.value === 'one' })
       }
     } else if (msg.type === 'decode-restarted') {
       // FR-148 P4b-6 step 6b — the worker restarted its decode path in place
@@ -10243,7 +10243,7 @@ export function useRemoteControl(
    * lingering ICE / track listeners don't fire on the dead PC while
    * the timer is pending.
    */
-  function scheduleReconnect(opts?: { notifyServer?: boolean }) {
+  function scheduleReconnect(opts?: { notifyServer?: boolean; cellBanned?: boolean }) {
     // Replace any prior schedule.
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer)
@@ -10318,7 +10318,17 @@ export function useRemoteControl(
     // count it, and let the dead-air ladder raise the floor on the delay.
     // `Math.max` so a genuinely flapping-but-working session keeps the fast
     // ladder — only the frameless case is slowed.
+    // #5043 — a redial that follows a cell's ban is not dead air: media
+    // reached the decoder, so the cell failed, not the path. Under the one
+    // rank each chroma is its own ban, so counting each would climb this
+    // ladder up to twice a codec and hold the RTP attempt behind its floors
+    // (every data-channel cell failing: about 510 s, where master's
+    // transport bans waited about 90 s). Such a redial neither raises the
+    // streak nor waits on its floor. The legacy rank, the rollback, counts
+    // it as before.
+    const afterCellBan = opts?.cellBanned === true
     if (
+      !afterCellBan &&
       isDeadAir({
         mediaEverFlowed,
         connected: phase.value === 'connected',
@@ -10329,7 +10339,7 @@ export function useRemoteControl(
     ) {
       deadAirStreak.value += 1
     }
-    const deadAir = deadAirDelayMs(deadAirStreak.value)
+    const deadAir = afterCellBan ? 0 : deadAirDelayMs(deadAirStreak.value)
     const delay = Math.max(nextReconnectDelayMs(attemptIdx), deadAir)
     if (deadAir > 0) {
       // This attempt's plan, not one the redial kept: the path has to be working now.
