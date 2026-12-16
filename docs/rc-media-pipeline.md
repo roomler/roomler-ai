@@ -755,6 +755,40 @@ The cells: `media_paths`'s `one_clock_is_built_and_off_until_a_canary_asks_with_
 `each_open_states_staged_from_one_decision_read_before_the_first` over `one_clock`. The pair, at
 30 and 60 on the FFmpeg arms, is `scripts/rc-pair.cjs`'s `D34`; the reading's caveats are §14's.
 
+### The counter: every frame captured and not encoded (#5036)
+
+R12's read on the MacBook at 120 (#4986's diagnosis) found the FFmpeg data-channel pump capturing
+far more frames than it encoded, with no field naming where the rest went. #5036 names them, with
+no switch, since it only counts: the encode path reads none of it.
+
+| Field on the FFmpeg DC heartbeat | Says |
+|---|---|
+| `frames_unencoded` | this window's frames captured, or held as a keepalive, and not encoded, by why: `[viewer, drain, stale, no_encoder, encode_error, replaced, reopened]` (`media_window::Unencoded`); `None` with `stats` old |
+| `avg_capture_per_captured_ms` | every ask's time, empties included, over the frames captured (`0.0` over none), beside `avg_capture_ms`, which divides the same time by the frames encoded and keeps that denominator |
+
+```mermaid
+flowchart LR
+    ST["the stage's slot<br/>replaced: Staged::replaced"] -->|"the take: Took::replaced"| C["the pump's capture<br/>frames_captured"]
+    C --> X{"five ways out<br/>before the encode"}
+    X -->|"viewer · drain · stale<br/>no_encoder · encode_error"| U["frames_unencoded<br/>media_window::unencoded"]
+    X --> E["the encode<br/>frames_encoded"]
+    ST -.->|"replaced"| U
+    R["a reopen of the stage<br/>drains the slot"] -.->|"reopened: Stage::take_drained"| U
+```
+
+The first five slots close each window: Δ`frames_captured` + `frames_keepalive` = Δ`frames_encoded`
++ their sum. `replaced` and `reopened` count frames the pump never held, so a staged session's
+captures are Δ`frames_captured` + `replaced` + `reopened`, up to the frames waiting in the slot at a
+line's two edges. The three ways out that pause FR-119's trial count through
+`media_window::dropped`, which pauses it first. A cell reads the pump's code, comments left out, and
+holds every way out to its count
+(`every_exit_between_the_ffmpeg_pump_s_capture_and_its_encode_counts_its_frame` in `peer.rs`), and
+a second one proves that it fails on each form of a way out with no count: a one-line let-else's
+`continue`, a labelled one, one where the pass already holds its frame, a count gone, commented
+out or of another stage (`the_exit_cell_fails_on_each_uncounted_way_out`). What it does not cover:
+the VP9 pump, the RTP pump, and R8's encode stage, whose three uncounted exits are R8's
+(#5003). Detail: [remote-control.md §11.13](remote-control.md#1113-what-a-session-did-and-each-window-of-it-fr-135-r0).
+
 ---
 
 ## 13. R5: two D3D11 devices on one adapter (FR-167)
@@ -1614,7 +1648,8 @@ file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/encode/cell_table/arm.rs` | the hello's arm the sessions follow: `announced`, `hello` |
 | `agents/roomlerd/src/signaling.rs` | R10's offer and hello: `binding_at_the_offer`, `picks_for_the_offer`, `Announcer`, `Announced` |
 | `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`; D34: `Open::paced_by_stage` on `one_clock`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold, read by D31's one predicate: `shares_with`; FR-167 D32's hold at every capture (re)open: `hold_at_open`, `OneWalk`, `dc_reopen`, `dc_restage`, `Panel`; R17's: `lands_with`; R12's cadence grid: `PaceGrid` |
-| `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture`; R12's let-go where no stage runs, `no_stage`, and D34's at a pump's own loop, `at_own_loop` |
+| `agents/roomlerd/src/capture/stage.rs` | R4b: `dc_capture_stage`, `FrameCadence`, `LatestSlot`, `StagedCapture`; R12's let-go where no stage runs, `no_stage`, and D34's at a pump's own loop, `at_own_loop`; the frames a take replaced and a reopen drained (#5036): `Staged`, `Took`, `Stage::take_drained` |
+| `agents/roomlerd/src/media_window.rs` | R0's window: `MediaWindow`, `WindowReport`; the frames captured and not encoded (#5036): `Unencoded`, `unencoded`, `dropped`, `avg_ms` |
 | `agents/roomlerd/src/media_sink.rs` | R7: `DcSink`, `SinkFacts`, `SinkState`, `Parts`, `Measured`, `POLL` |
 | `agents/roomlerd/src/peer.rs` | the pumps that take them: `media_pump_ffmpeg_dc`, `media_pump_vp9_444_dc` |
 | `agents/roomlerd/src/system_context/gpu_cross.rs` | the `gpu-cross` child: `prove`, `key_now`, `at_session_start`; FR-167 D32's one walk for the capture hold: `panel_in`, `panel_now` |
