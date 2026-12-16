@@ -150,6 +150,13 @@ fn refused(session_id: ObjectId, why: &'static str) {
 /// The capture comes back with `None` where the stage cannot run, and the pump
 /// keeps its own loop: a reason of [`refusal`]'s, or a stage thread that did
 /// not start.
+///
+/// R12's `staged` (#5011): `false` in the stage's reopen, as in the pump's
+/// own two opens, so this session's capture keeps its backend's gate under the
+/// stage, as it did before R12. The one gate where a stage paces (`true`) is
+/// FFmpeg's stage's, whose first open reads its stage decision before it
+/// opens; R12 for VP9-444 is a follow-up. A mix (`true` here alone) would
+/// gate a session's first capture otherwise than its reopened one.
 pub(super) fn capture_stage(
     capturer: Box<dyn ScreenCapture>,
     pace_capture: bool,
@@ -178,7 +185,7 @@ pub(super) fn capture_stage(
             Box::pin(crate::capture::open_async(
                 fps,
                 crate::capture::DownscalePolicy::Never,
-                crate::capture::pace::dc_open(pace_capture, &paths, session_id),
+                crate::capture::pace::dc_open(pace_capture, false, &paths, session_id),
                 super::shared_media_waiting_hook(session_id, cdc.clone(), &opens),
             ))
         }),

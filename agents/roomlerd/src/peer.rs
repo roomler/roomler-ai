@@ -4142,7 +4142,7 @@ async fn media_pump_vp9_444_dc(
     // On, this pump's capture keeps `next_frame`'s contract: it opens paced, an
     // empty rests in the guard where this pump slept, and a reopen lets go of
     // the old capture first. Off, the default until the canary has been read,
-    // everything below runs as it did. No stage: `false` (R12, its own gate).
+    // everything below runs as it did. `false`: its own gate, staged too (R12).
     let pace_capture = capture::pace::dc_capture_wait(&media_paths, false);
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
     let mut capturer = capture::open_async(
