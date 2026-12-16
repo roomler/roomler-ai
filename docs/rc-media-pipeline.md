@@ -324,15 +324,15 @@ Detail: [remote-control.md §11.14](remote-control.md#1114-one-data-channel-work
 ## 7. R9: the hello, derived from one cell table
 
 `encode/cell_table.rs` holds one row per cell the agent can advertise (`CellSpec`, `CELLS`,
-`:223`, `:313`), and a pure derive turns the table and a host's probe findings into the hello's
-probed fields (`derive`, `:983`). **With `cell_table` off, its default, it drives nothing**: the
+`:233`, `:323`), and a pure derive turns the table and a host's probe findings into the hello's
+probed fields (`derive`, `:1004`). **With `cell_table` off, its default, it drives nothing**: the
 hello is still assembled as before, and a log-only shadow compares the two once per process
-(`shadow`, `:1287`, called in the probe child, `encode/caps.rs:4428`). With it on, R10's first
+(`shadow`, `:1386`, called in the probe child, `encode/caps.rs:4428`). With it on, R10's first
 part makes the hello, the pick, the RTP bind and the RTP open read the rows (§15).
 
 The gate is its proof: the hellos of 17 host classes, written from fleet records or modelled,
 held byte for byte against the derive
-(`the_table_derives_every_recorded_hello_byte_for_byte`, `encode/cell_table/tests.rs:135`;
+(`the_table_derives_every_recorded_hello_byte_for_byte`, `encode/cell_table/tests.rs:140`;
 `agents/roomlerd/tests/fixtures/cell-table.hellos.json`). Making probe, hello, pick and open read
 the table is R10, FR-167's. Detail:
 [encoders.md, the cell table](encoders.md#the-cell-table-the-hellos-encoder-fields-from-one-table-fr-135-r9).
