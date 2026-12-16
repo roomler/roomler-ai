@@ -143,12 +143,18 @@ mod tests {
     /// The lock is not held across the wait: a handler's `put` lands while a
     /// caller waits, and a `try_take` from a third thread meanwhile finds the
     /// lock free (an empty slot, not a held lock, is what it reads).
+    ///
+    /// The waiter's budget sits far above the loop: the property is a lock
+    /// that is free while a caller waits, not the budget's length. On a loaded
+    /// macOS runner the loop's twenty 1 ms sleeps once passed the old 300 ms
+    /// budget, and the waiter timed out before the `put` (#5034's CI). The
+    /// `put` still ends the wait at once, so the cell takes as long as before.
     #[test]
     fn the_lock_is_free_while_a_caller_waits() {
         let slot = Arc::new(FrameSlot::<u32>::new());
         let waiter = {
             let slot = slot.clone();
-            thread::spawn(move || slot.wait_within(300 * MS))
+            thread::spawn(move || slot.wait_within(10_000 * MS))
         };
         thread::sleep(50 * MS);
         let mut free = 0;
