@@ -10715,15 +10715,19 @@ mod tests {
             bind("av1", Some(vec!["av1".to_string()]), None, Auto),
             (None, Err(NoCell::NoCommonCodec))
         );
-        // `software` keeps the software rows on both paths (Dv14).
+        // `software` filters the RTP track's rows only (Dv14): a DataChannel
+        // the ON hello advertises still binds, as its old pump serves it, until
+        // R10b moves its open and its hello together (#5029 review M1).
         assert_eq!(
             bind("h264", every.clone(), Some("data-channel-h264"), Software),
             (
                 Some("data-channel-h264".to_string()),
-                Err(NoCell::NoRow {
-                    transport: "data-channel-h264"
-                })
+                Ok(("h264", vec!["h264_nvenc:yuv420"]))
             )
+        );
+        assert_eq!(
+            bind("h264", every.clone(), None, Software),
+            (None, Ok(("h264", vec!["h264_openh264:yuv420"])))
         );
         // A transport the answer no longer offers falls to the RTP track's rows.
         assert_eq!(

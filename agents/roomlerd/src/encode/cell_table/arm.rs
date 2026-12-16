@@ -11,6 +11,14 @@
 //! from rows that a hello it was offered did not render. A process that never
 //! sends a hello (a delegated GUI worker) keeps this off, and its sessions run
 //! the old readers.
+//!
+//! ⚠️ Precondition: the ON hello is a strict subset of the OFF one
+//! (`the_on_hello_is_the_off_hello_less_media_foundation`). The arm is per
+//! process and set when the caps are built, not when a viewer read them, so a
+//! secondary org's session can run ON before its own beat re-sent an ON hello,
+//! and a viewer page opened on the OFF hello can start an ON session. Both are
+//! safe only because ON offers nothing OFF lacks. A reader whose ON hello
+//! advertises more makes this arm per connection first (FR-167 D33, R10b).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

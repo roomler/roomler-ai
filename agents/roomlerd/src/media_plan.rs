@@ -659,17 +659,24 @@ pub(crate) fn no_encoder(session_id: ObjectId, error: &str, failed: &[(String, S
 
 /// FR-167 D33 (R10a) — what the RTP track's open of the session's binding
 /// tried: the cell that opened, or none, and each row that did not, by its
-/// cell's name, in order. The rows are the attempts of R2's ladder. Called from
+/// cell's name, in order ([`Tried`](crate::encode::cell_table::Tried)). The rows are the attempts of R2's ladder. Called from
 /// the open's blocking thread, which records no `OpenTrail`: the walk holds the
 /// attempts itself.
 pub(crate) fn rtp_rows_tried(
     session_id: ObjectId,
     opened: Option<&str>,
-    failed: &[(String, String)],
+    tried: &[crate::encode::cell_table::Tried],
 ) {
+    let failed: Vec<(String, String)> = tried
+        .iter()
+        .map(|t| (t.cell.to_string(), t.attempt.to_string()))
+        .collect();
     with(session_id, |p, at| match opened {
-        Some(cell) => p.rtp_row_opened(cell, failed, at),
-        None => p.no_encoder("no row of the session's binding opened", failed, at),
+        Some(cell) => p.rtp_row_opened(cell, &failed, at),
+        None if failed.is_empty() => {
+            p.no_encoder("the RTP track's codec has no row here now", &failed, at)
+        }
+        None => p.no_encoder("no row of the session's binding opened", &failed, at),
     });
 }
 

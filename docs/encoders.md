@@ -287,7 +287,8 @@ tests that read the code against a column.
 | Dv18 | in part: a learned deny's fault rides `unavailable["encoder-cells"]` since #3271; a per-row last open has no source | R10 |
 
 With `cell_table` on, Dv1 is closed (a DataChannel binds its transport's codec), Dv14 is
-applied on both paths, and Dv4's `mf-*-hw` labels and Dv7's cell leave the hello with Media
+applied on the RTP track (its DataChannel half moves to R10b, with the DataChannel's open and
+hello, so the hello never advertises what the pick refuses), and Dv4's `mf-*-hw` labels and Dv7's cell leave the hello with Media
 Foundation. The OFF arm still reads every row above, and the gate holds it so.
 
 ### With `cell_table` on: the hello, the pick and the RTP track read the rows (FR-167 R10a)
@@ -305,11 +306,14 @@ from each under D3:
 | The RTP open | the binding's rows in order: OpenH264 for H.264, FFmpeg's HEVC rows by name for HEVC; each `Opened`, `Refused` or `Denied` (the denylist with the learned list, read at the open); none opened is a Noop that `end_no_video` ends by name | `cell_table::open_rtp_rows`, `FfmpegEncoder::new_rtp_named` |
 
 > ⚠️ **D3's cost is the RTP track's hardware.** With it on, no Media Foundation row is in the
-> hello, the pick or an open: a Windows host's RTP H.264 is OpenH264's, a host whose HEVC was
+> hello, the pick or an open: **every** Windows host's RTP H.264 is OpenH264's, NVENC, QSV and
+> AMF hosts included (no FFmpeg H.264 row has the RTP path), `encoder_preference = hardware`
+> included, a host whose HEVC was
 > Media Foundation's alone loses `h265`, and AV1 on RTP is gone, so a browser with neither H.264
 > nor HEVC is refused by name. The DataChannel's cells are FFmpeg's and libvpx's, and unchanged.
 > The probe keeps opening Media Foundation in both arms until R10's delete PR, so an OFF session
-> keeps it exactly as before.
+> keeps it exactly as before. Until D24's read settles RTP's fate, `cell_table` is not canaried
+> on a device whose sessions paint over RTP (FR-167 D33).
 
 The ON hello is recorded beside the OFF one: `tests/fixtures/cell-table.hellos.json` carries a
 second column per host, `hello_cell_table`, recorded only by intent (`CELL_TABLE_UPDATE=1`, D3 as

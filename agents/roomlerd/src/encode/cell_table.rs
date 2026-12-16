@@ -43,7 +43,7 @@ mod pick;
 #[cfg(test)]
 mod tests;
 
-pub use open::{Attempt, RtpOpen, open_rtp_rows};
+pub use open::{Attempt, RtpOpen, Tried, open_rtp_rows};
 pub use pick::{Binding, NoCell, SessionPath, codec_of_name, pick, proven_here, session_chroma};
 
 // ── The columns ──────────────────────────────────────────────────────────

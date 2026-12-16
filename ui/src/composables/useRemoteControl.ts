@@ -972,9 +972,11 @@ export function friendlyEndReason(
   }
   // #2251 - the device sends its picture on the WebRTC track in a codec this
   // browser did not offer, so no retry can work. Said once, with what would
-  // help, where the viewer used to retry without a word.
+  // help, where the viewer used to retry without a word. FR-167 D33 (#5029
+  // review m2): the same end also says the device has no encoder row for the
+  // session's path, so the text names both sides and blames neither.
   if (reason === 'error' && limit === 'no_common_codec') {
-    return "This browser can't decode the video this device sends. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."
+    return "This device and this browser have no video format in common: the browser can't decode what the device sends, or the device can't send what the browser decodes. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."
   }
   switch (reason) {
     // FR-138 §2.5 — an admin's end said nothing; so did a resume the server

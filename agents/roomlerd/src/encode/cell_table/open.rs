@@ -108,42 +108,49 @@ pub fn open_rtp_rows(
         }
     };
     let deny = crate::encode::cells::denied_cells();
-    let Walked { opened, failed } = walk(
+    let walked = walk(
         &binding.rows,
         |row| crate::encode::cells::cell_denied(&deny, row.id.name(), row.chroma),
         |row| open_row(row, width, height),
     );
-    if let Some((encoder, row)) = opened {
-        tracing::info!(
-            width,
-            height,
-            cell = row.id.wire(),
-            attempt = %Attempt::Opened { hw: encoder.is_hardware() },
-            "encoder selected from the session's binding (FR-167 D33)"
-        );
-        crate::media_plan::rtp_rows_tried(session_id, Some(row.id.wire()), &failed);
-        return (encoder, wire);
-    }
+    let tried = match walked {
+        Ok(Opened {
+            encoder,
+            row,
+            tried,
+        }) => {
+            tracing::info!(
+                width,
+                height,
+                cell = row.id.wire(),
+                attempt = %Attempt::Opened { hw: encoder.is_hardware() },
+                "encoder selected from the session's binding (FR-167 D33)"
+            );
+            crate::media_plan::rtp_rows_tried(session_id, Some(row.id.wire()), &tried);
+            return (encoder, wire);
+        }
+        Err(tried) => tried,
+    };
     tracing::warn!(
         codec = wire,
         rows = ?binding.rows.iter().map(|r| r.id.wire()).collect::<Vec<_>>(),
         "FR-167 D33: no row of the session's binding opened; no encoder, and the session ends \
          by name"
     );
-    crate::media_plan::rtp_rows_tried(session_id, None, &failed);
+    crate::media_plan::rtp_rows_tried(session_id, None, &tried);
     (Box::new(NoopEncoder), wire)
 }
 
 /// The walk: each row in the binding's order, the denylist read before any
 /// open (a gate applies at every entry point, or it is a courtesy), and the
-/// first row that opens is the winner. Every row before it is one failed
-/// attempt, by its cell's name. Pure over its two seams, so a cell holds it.
+/// first row that opens is the winner. Every row before it is one [`Tried`].
+/// Pure over its two seams, so a cell holds it.
 fn walk<E>(
     rows: &[&'static CellSpec],
     denied: impl Fn(&CellSpec) -> bool,
     mut open: impl FnMut(&CellSpec) -> Result<E, Attempt>,
-) -> Walked<E> {
-    let mut failed = Vec::new();
+) -> Result<Opened<E>, Vec<Tried>> {
+    let mut tried = Vec::new();
     for &row in rows {
         let opened = if denied(row) {
             Err(Attempt::Denied {
@@ -154,10 +161,11 @@ fn walk<E>(
         };
         match opened {
             Ok(encoder) => {
-                return Walked {
-                    opened: Some((encoder, row)),
-                    failed,
-                };
+                return Ok(Opened {
+                    encoder,
+                    row,
+                    tried,
+                });
             }
             Err(attempt) => {
                 tracing::warn!(
@@ -165,21 +173,31 @@ fn walk<E>(
                     %attempt,
                     "a row of the session's binding did not open (FR-167 D33)"
                 );
-                failed.push((row.id.wire().to_string(), attempt.to_string()));
+                tried.push(Tried {
+                    cell: row.id.wire(),
+                    attempt,
+                });
             }
         }
     }
-    Walked {
-        opened: None,
-        failed,
-    }
+    Err(tried)
 }
 
-/// What a walk came to: the row that opened with its encoder, if one did,
-/// and every row before it that did not, as (cell, why), in order.
-struct Walked<E> {
-    opened: Option<(E, &'static CellSpec)>,
-    failed: Vec<(String, String)>,
+/// The row of a binding that opened (FR-167 D33): its encoder, the row, and
+/// every row tried before it, in order.
+pub struct Opened<E> {
+    pub encoder: E,
+    pub row: &'static CellSpec,
+    pub tried: Vec<Tried>,
+}
+
+/// One row of a binding that did not open: its cell, by the denylist's
+/// spelling, and its [`Attempt`]. `rc:media-plan` reads these as its ladder's
+/// arrows (`media_plan::rtp_rows_tried`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tried {
+    pub cell: &'static str,
+    pub attempt: Attempt,
 }
 
 /// One row's open, by its family. A binding holds only rows the RTP track
@@ -263,10 +281,7 @@ mod tests {
         ];
         let deny = vec!["hevc_qsv:yuv420".to_string()];
         let mut tried = Vec::new();
-        let Walked {
-            opened: won,
-            failed,
-        } = walk(
+        let walked = walk(
             &rows,
             |r| crate::encode::cells::cell_denied(&deny, r.id.name(), r.chroma),
             |r| {
@@ -285,34 +300,42 @@ mod tests {
             ["hevc_nvenc:yuv420", "hevc_amf:yuv420"],
             "never the denied row"
         );
+        let Ok(Opened {
+            encoder,
+            row: won,
+            tried: failed,
+        }) = walked
+        else {
+            panic!("a row opened")
+        };
         assert_eq!(
-            won.map(|(e, r)| (e, r.id.wire())),
-            Some(("hevc_amf:yuv420", "hevc_amf:yuv420"))
+            (encoder, won.id.wire()),
+            ("hevc_amf:yuv420", "hevc_amf:yuv420")
         );
         assert_eq!(
             failed,
             [
-                (
-                    "hevc_qsv:yuv420".to_string(),
-                    "denied by encoder_cells_deny".to_string()
-                ),
-                (
-                    "hevc_nvenc:yuv420".to_string(),
-                    "refused: no device".to_string()
-                ),
+                Tried {
+                    cell: "hevc_qsv:yuv420",
+                    attempt: Attempt::Denied {
+                        list: "encoder_cells_deny"
+                    },
+                },
+                Tried {
+                    cell: "hevc_nvenc:yuv420",
+                    attempt: Attempt::Refused {
+                        error: "no device".into()
+                    },
+                },
             ]
         );
 
-        let Walked {
-            opened: none,
-            failed: all,
-        } = walk(
+        let none = walk(
             &rows,
             |_| true,
             |_| -> Result<(), Attempt> { panic!("a denied row was opened") },
         );
-        assert!(none.is_none());
-        assert_eq!(all.len(), rows.len());
+        assert_eq!(none.err().map(|all| all.len()), Some(rows.len()));
     }
 
     /// A family the RTP track does not open is refused by name, never opened.

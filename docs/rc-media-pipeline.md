@@ -1153,7 +1153,7 @@ come after it.
 | Reader | Off (the code as it was) | On |
 |---|---|---|
 | The hello's six probed fields | `caps::assemble` | `cell_table::hello_on`: `derive` over `rows_on` (every row but Media Foundation's) and the answer in force (`proofs_of_answer`, `knobs_of_answer`), written over the caps by `ProbedFields::write_into` in `Announcer::caps` |
-| The pick | the request's (`peer::session_codec`: `pick_best_codec`'s union on a DataChannel, Dv1), read again at the offer by `picks_for_the_offer` | `cell_table::pick` at the offer, in `binding_at_the_offer`: a DataChannel binds its transport's codec, the RTP track H.264 first, then AV1 and HEVC, each only with a proven row the path opens, `encoder_preference` applied on both paths (Dv14) |
+| The pick | the request's (`peer::session_codec`: `pick_best_codec`'s union on a DataChannel, Dv1), read again at the offer by `picks_for_the_offer` | `cell_table::pick` at the offer, in `binding_at_the_offer`: a DataChannel binds its transport's codec, the RTP track H.264 first, then AV1 and HEVC, each only with a proven row the path opens, `encoder_preference` applied on the RTP track only (Dv14; its DataChannel half moves to R10b with the DataChannel's open and hello, D33's amendment) |
 | The RTP bind | `rtp_track_codec`, then `rtp_track_unanswerable` refuses an offer without it | the same two, on the binding's codec; no row is the refusal `no_common_codec`, on both paths |
 | The RTP open | `encode::open_for_codec`: Media Foundation's H.264 first, FFmpeg's HEVC cascade then Media Foundation's, AV1 on Media Foundation alone | `cell_table::open_rtp_rows`: the binding's rows in order, each one `Attempt` |
 
@@ -1200,27 +1200,35 @@ it exactly as before.
 
 | Host | Loses | Runs instead |
 |---|---|---|
-| Windows, on the RTP track | hardware H.264 (Media Foundation's) | OpenH264 on RTP, proven at L4 37 ms. The DataChannel's `data-channel-h264` is FFmpeg's, and unchanged |
+| **every** Windows host, on the RTP track, NVENC, QSV and AMF hosts included: no FFmpeg H.264 row has the RTP path, and OFF's `auto` opens Media Foundation first | hardware H.264 (Media Foundation's) | OpenH264 on RTP, proven at L4 37 ms. The DataChannel's `data-channel-h264` is FFmpeg's, and unchanged |
+| a session with `encoder_preference = hardware`, on the RTP track | hardware's meaning there: OFF opens Media Foundation first | OpenH264, as under `auto` |
 | HEVC only through Media Foundation (`ROOMLERD_USE_FFMPEG=0`, or FFmpeg's HEVC denied) | `h265` in `codecs`, and HEVC on RTP | H.264 |
 | any host, on RTP (AV1 opened through Media Foundation alone) | AV1 on RTP | a browser with neither H.264 nor HEVC is refused by name (`no_common_codec`) |
+
+🛑 **Until D24's read settles RTP's fate (R11), `cell_table` is not canaried on a device whose
+sessions paint over RTP** (D33's canary hold, #5029's review m3). A DataChannel-only device may
+take it.
 
 **How it is held.**
 
 | Cell | Holds |
 |---|---|
-| `a_session_binds_only_a_row_its_path_opens` (`encode/cell_table/tests.rs`) | R10a's RED, read in CI on #5029 with the pick wired to the old readers: 509 bindings on all 17 recorded hosts held a row their path does not open (437 Dv1 DataChannel binds, 64 RTP binds of Media Foundation's H.264, 8 with no row). Green on `pick` |
+| `a_session_binds_only_a_row_its_path_opens` (`encode/cell_table/tests.rs`) | R10a's RED, read in CI on #5029 with the pick wired to the old readers: 509 bindings on all 17 recorded hosts held a row their path does not open (437 Dv1 DataChannel binds, 64 RTP binds of Media Foundation's H.264, 8 with no row). Green on `pick`. Since the review it runs every preference, holds a chroma the path carries (4:2:0 alone on RTP, no 4:2:0 fallback for VP9 4:4:4), and fails a run where every pick refused |
+| `every_advertised_transport_binds_under_every_preference` | its converse, R10's invariant (D33's amendment, #5029's review M1): under every preference and on every recorded hello, every transport the ON hello advertises binds at the offer, and the RTP track binds H.264 for a browser that lists it. Red before the fix, where `software` refused every FFmpeg DataChannel the hello advertised |
 | `the_on_hello_is_recorded_and_rendered_byte_for_byte` | the fixtures' second column, `hello_cell_table`: the daemon's rendering from the answer and the table's from the findings, byte for byte, beside R9's gate over the OFF hello, whose column does not change |
 | `the_on_hello_is_the_off_hello_less_media_foundation` | the ON hello is the OFF one less exactly Media Foundation's part (its `video_cells`, its `mf-*-hw` labels, a codec only it gave), and the same bytes on a host without it |
 | `the_rtp_walk_reads_the_denylist_before_any_open_and_takes_the_first_that_opens`, `a_row_the_rtp_track_does_not_open_is_refused_by_name` (`encode/cell_table/open.rs`) | the RTP open's walk: a denied row is never opened, a refused one is an attempt, the first that opens wins; a family the track does not open is refused by name |
 | `an_rtp_open_of_the_binding_names_each_row_it_tried` (`media_plan.rs`) | the RTP open's rows on the plan's ladder: each failed row an arrow by its cell, a later row a rebuild, none opened `stopped` |
-| `an_on_offer_binds_the_rows_of_its_path` (`signaling.rs`) | the offer's binding: Dv1 closed, no Media Foundation row, `software` on both paths, a dropped transport, a GUI worker's session |
+| `an_on_offer_binds_the_rows_of_its_path` (`signaling.rs`) | the offer's binding: Dv1 closed, no Media Foundation row, `software` on the RTP track alone (a DataChannel still binds), a dropped transport, a GUI worker's session |
 | `cell_table_waits_for_a_hello_rendered_from_the_rows`, `cell_table_is_built_and_off_until_a_canary_asks_with_the_stage_below` (`media_paths.rs`) | the switch: built, off, standing on `encode_stage`, and held to the hello's arm |
 
 | | |
 |---|---|
 | Entry | `cell_table` |
 | Stands on | `encode_stage`, and through it `capture_wait`, `capture_stage` and `dc_sink`; refused `cell_table:requires:<path>` without them, and `cell_table:hello` while the hello's arm is off |
-| Turn it on | `rc_media_canary=capture_wait,capture_stage,dc_sink,encode_stage,cell_table`; `rc_media_legacy=cell_table`, or `encode_stage`, keeps the old readers |
+| Turn it on | `rc_media_canary=capture_wait,capture_stage,dc_sink,encode_stage,cell_table`; `rc_media_legacy=cell_table`, or `encode_stage`, keeps the old readers. Not on a device whose sessions paint over RTP until D24's read (above) |
+| Its plan | an ON RTP session's `rc:media-plan` shows `cell_table` in `new` beside `encode_stage:rtp_track` in `refused`: correct, since the RTP track has no stage, and the stand exists for the DataChannel's opener |
+| The hello's arm | per process, set when the caps are built (`cell_table::arm`); safe only while the ON hello is a strict subset of the OFF one, which a cell holds. R10b makes it per connection before an ON hello advertises more (D33's R10b item) |
 
 ---
 
@@ -1311,7 +1319,7 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
 | `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow`; R10's ON hello: `rows_on`, `proofs_of_answer`, `knobs_of_answer`, `hello_on`, `write_into` |
 | `agents/roomlerd/src/encode/cell_table/pick.rs` | R10's pick: `pick`, `Binding`, `SessionPath`, `NoCell`, `session_chroma`, `proven_here` |
-| `agents/roomlerd/src/encode/cell_table/open.rs` | R10's RTP open: `RtpOpen` (the pump's one call, by `cell_table`), `open_rtp_rows`, `walk`, `Attempt` |
+| `agents/roomlerd/src/encode/cell_table/open.rs` | R10's RTP open: `RtpOpen` (the pump's one call, by `cell_table`), `open_rtp_rows`, `walk` (its result `Opened` or every row `Tried`, the vocabulary R10b's DataChannel open shares), `Attempt` |
 | `agents/roomlerd/src/encode/cell_table/arm.rs` | the hello's arm the sessions follow: `announced`, `hello` |
 | `agents/roomlerd/src/signaling.rs` | R10's offer and hello: `binding_at_the_offer`, `picks_for_the_offer`, `Announcer`, `Announced` |
 | `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold: `shares`, read by D31's one predicate: `shares_with`, `panel_cells`; R12's cadence grid: `PaceGrid` |

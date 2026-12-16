@@ -1027,16 +1027,28 @@ const BROWSERS: &[(&str, &[&str])] = &[
     ("lists nothing", &[]),
 ];
 
+/// Every `encoder_preference` a session can carry.
+const PREFERENCES: [crate::encode::EncoderPreference; 3] = [
+    crate::encode::EncoderPreference::Auto,
+    crate::encode::EncoderPreference::Hardware,
+    crate::encode::EncoderPreference::Software,
+];
+
 /// R10's RED (FR-167 D33): every recorded host × every path its hello offers
 /// (each transport, and the RTP track) × every browser class × both chroma
-/// requests, through `pick`. A session's binding holds rows its path opens on
-/// that host, proven by the hello, none of them Media Foundation's (D3), and
-/// every one of them of the codec the session binds. A refusal by name is not
-/// a wrong binding.
+/// requests × every preference, through `pick`. A session's binding holds rows
+/// its path opens on that host, proven by the hello, none of them Media
+/// Foundation's (D3), every one of them of the codec the session binds, and
+/// of a chroma its path carries: 4:2:0 alone on the RTP track, and 4:4:4 alone
+/// for a VP9 4:4:4 request, which has no 4:2:0 fallback (`encoder-cells` §5).
+/// A refusal by name is not a wrong binding; its converse,
+/// `every_advertised_transport_binds_under_every_preference`, holds that the
+/// advertised paths bind at all (#5029 review m1).
 #[test]
 fn a_session_binds_only_a_row_its_path_opens() {
     let file = load();
     let mut wrong: Vec<String> = Vec::new();
+    let mut bound = 0usize;
     for f in &file.fixtures {
         let caps = caps_of(&f.hello);
         let paths: Vec<SessionPath> = std::iter::once(SessionPath::Rtp)
@@ -1049,17 +1061,19 @@ fn a_session_binds_only_a_row_its_path_opens() {
         for path in paths {
             for (class, list) in BROWSERS {
                 let browser: Vec<String> = list.iter().map(|s| s.to_string()).collect();
-                for chroma in ChromaFormat::ALL {
-                    let at = format!("{}, {path:?}, {class}, {}", f.name, chroma.wire());
-                    let Ok(b) = pick(
-                        path,
-                        &browser,
-                        crate::encode::EncoderPreference::Auto,
-                        chroma,
-                        &caps,
-                    ) else {
+                for (chroma, preference) in ChromaFormat::ALL
+                    .into_iter()
+                    .flat_map(|c| PREFERENCES.map(|p| (c, p)))
+                {
+                    let at = format!(
+                        "{}, {path:?}, {class}, {}, {preference:?}",
+                        f.name,
+                        chroma.wire()
+                    );
+                    let Ok(b) = pick(path, &browser, preference, chroma, &caps) else {
                         continue;
                     };
+                    bound += 1;
                     if b.rows.is_empty() {
                         wrong.push(format!("{at}: binds {} and opens no row", b.codec_name()));
                     }
@@ -1080,15 +1094,107 @@ fn a_session_binds_only_a_row_its_path_opens() {
                         if r.family == Family::MediaFoundation {
                             wrong.push(format!("{at}: {} is retired by D3", r.id.wire()));
                         }
+                        let carried = match path {
+                            SessionPath::Rtp => r.chroma == ChromaFormat::Yuv420,
+                            SessionPath::Dc(_)
+                                if b.codec
+                                    == roomler_ai_remote_control::models::VideoCodec::Vp9
+                                    && chroma == ChromaFormat::Yuv444 =>
+                            {
+                                r.chroma == ChromaFormat::Yuv444
+                            }
+                            SessionPath::Dc(_) => true,
+                        };
+                        if !carried {
+                            wrong.push(format!(
+                                "{at}: {} is a chroma this session does not carry",
+                                r.id.wire()
+                            ));
+                        }
                     }
                 }
             }
         }
     }
+    assert!(bound > 0, "every pick refused: nothing was checked");
     assert!(
         wrong.is_empty(),
         "{} bindings hold what their path does not open:\n{}",
         wrong.len(),
         wrong.join("\n")
+    );
+}
+
+/// FR-167 D33's amendment (#5029 review M1), R10's invariant: the hello never
+/// advertises what the pick refuses. On every recorded host, under every
+/// `encoder_preference`, every transport the ON hello advertises binds at the
+/// offer, for a browser that decodes its codec, at the session's default
+/// chroma. Red before the fix: `software` filtered the DataChannel's FFmpeg rows
+/// (all hardware) while the ON hello still advertised their transports, so the
+/// offer was refused `no_common_codec`. R10b, which moves the DataChannel's
+/// hello and open together, keeps this cell green.
+#[test]
+fn every_advertised_transport_binds_under_every_preference() {
+    use roomler_ai_remote_control::models::VideoCodec;
+    let file = load();
+    let mut refused: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+    for f in &file.fixtures {
+        let caps = caps_of(&f.hello);
+        let on = hello_on(&caps);
+        for transport in &on.transports {
+            let path = SessionPath::of(Some(transport.as_str()));
+            let Some(codec) = path.dc_codec() else {
+                refused.push(format!("{}: {transport} is no DataChannel path", f.name));
+                continue;
+            };
+            let browser = vec![negotiation_name(codec).to_string()];
+            let chroma = session_chroma(path, None);
+            for preference in PREFERENCES {
+                checked += 1;
+                if let Err(no) = pick(path, &browser, preference, chroma, &caps) {
+                    refused.push(format!(
+                        "{}: {transport} under {preference:?} at {}: {no:?}",
+                        f.name,
+                        chroma.wire()
+                    ));
+                }
+            }
+        }
+        // The RTP track, for a browser that lists H.264 among others: H.264,
+        // when the ON hello lists it, under every preference.
+        if on.codecs.iter().any(|c| c == "h264") {
+            let browser: Vec<String> = ["av1", "h265", "vp9", "h264", "vp8"]
+                .map(String::from)
+                .to_vec();
+            for preference in PREFERENCES {
+                checked += 1;
+                match pick(
+                    SessionPath::Rtp,
+                    &browser,
+                    preference,
+                    ChromaFormat::Yuv420,
+                    &caps,
+                ) {
+                    Ok(b) if b.codec == VideoCodec::H264 => {}
+                    Ok(b) => refused.push(format!(
+                        "{}: the RTP track under {preference:?} binds {}, not H.264",
+                        f.name,
+                        b.codec_name()
+                    )),
+                    Err(no) => refused.push(format!(
+                        "{}: the RTP track under {preference:?}: {no:?}",
+                        f.name
+                    )),
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no transport was checked");
+    assert!(
+        refused.is_empty(),
+        "{} of {checked} advertised transports are refused at the offer:\n{}",
+        refused.len(),
+        refused.join("\n")
     );
 }

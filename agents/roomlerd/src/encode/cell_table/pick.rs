@@ -152,13 +152,30 @@ pub fn proven_here(row: &CellSpec, caps: &AgentCaps) -> bool {
     cell_of(row, caps).is_some()
 }
 
-/// `encoder_preference` as a filter on both paths (Dv14): `software` keeps the
-/// rows the hello calls software. `auto` and `hardware` keep the table's order,
-/// which puts a codec's hardware rows before its software floor.
-fn admits(preference: EncoderPreference, row: &CellSpec, caps: &AgentCaps) -> bool {
-    match preference {
-        EncoderPreference::Software => cell_of(row, caps).is_some_and(|c| !c.hw),
-        EncoderPreference::Auto | EncoderPreference::Hardware => true,
+/// `encoder_preference` as a filter (Dv14), on the RTP track only in R10a:
+/// `software` keeps the rows the hello calls software. `auto` and `hardware`
+/// keep the table's order, which puts a codec's hardware rows before its
+/// software floor.
+///
+/// ⚠️ Not on a DataChannel until R10b (FR-167 D33's amendment, #5029 review
+/// M1): R10a's ON hello applies no preference, and its DataChannel still opens
+/// through the old pumps, which never read it. Filtering here alone would
+/// refuse a transport the hello advertises (every FFmpeg row is hardware), so
+/// the hello and this filter move to the DataChannel together, with its open.
+/// `every_advertised_transport_binds_under_every_preference` holds the rule.
+fn admits(
+    path: SessionPath,
+    preference: EncoderPreference,
+    row: &CellSpec,
+    caps: &AgentCaps,
+) -> bool {
+    match (path, preference) {
+        (SessionPath::Rtp, EncoderPreference::Software) => {
+            cell_of(row, caps).is_some_and(|c| !c.hw)
+        }
+        (SessionPath::Dc(_), _) | (_, EncoderPreference::Auto | EncoderPreference::Hardware) => {
+            true
+        }
     }
 }
 
@@ -198,7 +215,7 @@ fn rows_for(
                     && r.family != Family::MediaFoundation
                     && r.has_path(path.media_path())
                     && proven_here(r, caps)
-                    && admits(preference, r, caps)
+                    && admits(path, preference, r, caps)
             })
         })
         .collect()
