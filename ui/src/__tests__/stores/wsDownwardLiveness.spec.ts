@@ -20,6 +20,18 @@
  * shell (`ws:reconnected`). A hidden page is never judged: a backgrounded phone
  * throttles its timers. Coming back into view it asks at once, as a feature
  * that waited on the server in vain can (`checkDownward`).
+ *
+ * #5049 — the window before the first ping. The page pings only once it has
+ * the server's `connected` frame, every accepted socket's first, so a socket
+ * that opened and never brought that frame down had no deadline at all: the
+ * page stayed `connecting` on it for as long as the TCP connection lived. The
+ * rule: from the socket's open, the `connected` frame must come within one
+ * period, or the page ends the socket and dials again, with the same jitter,
+ * the same switch and the same hidden-page rule as #5041's. Each socket in a
+ * row that misses its frame doubles the next one's wait, up to four periods,
+ * and any `connected` frame sets it back to one: a server that holds the frame
+ * a little past one period (a database with no primary holds it for the
+ * driver's 30 s server selection) connects the page on its second dial.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
@@ -98,7 +110,10 @@ class FakeSocket {
 vi.stubGlobal('WebSocket', FakeSocket)
 
 import {
+  connectedDeadlineMs,
   useWsStore,
+  WS_CONNECTED_DEADLINE_MAX_MS,
+  WS_CONNECTED_DEADLINE_MS,
   WS_DOWNWARD_ASKED_DEADLINE_MS,
   WS_DOWNWARD_DEADLINE_MS,
   WS_DOWNWARD_REDIAL_JITTER_MS,
@@ -111,6 +126,12 @@ const PERIOD = 30_000
 const STEADY = 2 * PERIOD
 /** A ping someone waits on: one period. */
 const ASKED = PERIOD
+/** #5049 — an open socket's `connected` frame: one period from the open. */
+const CONNECT = PERIOD
+/** #5049 — the longest wait for it, after sockets in a row that missed theirs. */
+const CONNECT_MAX = 4 * PERIOD
+/** The Mongo driver's default server selection: the server's bound on its row ahead of the frame. */
+const SELECTION = 30_000
 /** The redial's random wait, at most. */
 const JITTER = 2_000
 /** Where the redial lands inside the jitter in these cells, unless one says otherwise. */
@@ -433,5 +454,455 @@ describe('#5041: the kill switch', () => {
     const { s } = connectedStore()
     vi.advanceTimersByTime(PERIOD + STEADY)
     expect(s.closedByPage).toBe(true)
+  })
+})
+
+/** #5049 — a store whose first socket has opened, and no frame came down it. */
+function openStore() {
+  const ws = useWsStore()
+  ws.connect()
+  const s = last()
+  s.opens()
+  return { ws, s }
+}
+
+/** The store's warnings that begin with `prefix`. */
+function warned(warn: { mock: { calls: unknown[][] } }, prefix: string): string[] {
+  return warn.mock.calls.map((c) => String(c[0])).filter((line) => line.startsWith(prefix))
+}
+
+const CONNECTED_LATE = '[WS] no `connected` frame from the server within 30 s'
+/** #5049 — the same line, whatever the socket's wait was. */
+const CONNECTED_LATE_ANY = '[WS] no `connected` frame from the server within'
+const PING_DEAD = '[WS] no frame from the server within'
+
+describe('#5049: the numbers', () => {
+  it('holds an open socket to its `connected` frame for one period, never longer than a ping someone waits on', () => {
+    expect(WS_CONNECTED_DEADLINE_MS).toBe(CONNECT)
+    // `checkDownward` asks nothing before `connected`: the question out since
+    // the open is due no later than an ask's would be.
+    expect(WS_CONNECTED_DEADLINE_MS).toBeLessThanOrEqual(WS_DOWNWARD_ASKED_DEADLINE_MS)
+  })
+
+  it('waits 30 s, then 60 s, then 120 s for every socket after, while the sockets in a row miss their frame', () => {
+    expect(WS_CONNECTED_DEADLINE_MAX_MS).toBe(CONNECT_MAX)
+    expect([0, 1, 2, 3, 10, 2_000].map(connectedDeadlineMs)).toEqual([
+      CONNECT,
+      2 * CONNECT,
+      CONNECT_MAX,
+      CONNECT_MAX,
+      CONNECT_MAX,
+      CONNECT_MAX,
+    ])
+  })
+
+  it('past the server\'s bounds on the frame: the second wait by one selection, the cap by twice a retried write\'s two', () => {
+    // A frame held by one server selection lands 30 s inside the second wait.
+    expect(connectedDeadlineMs(1) - SELECTION).toBeGreaterThanOrEqual(SELECTION)
+    // A write the driver retries makes two selections; the cap is twice that.
+    expect(WS_CONNECTED_DEADLINE_MAX_MS).toBeGreaterThanOrEqual(2 * (2 * SELECTION))
+  })
+})
+
+describe('#5049: a socket that opens and never brings its `connected` frame is ended and dialed again', () => {
+  it('ends the socket one period after its open, and dials again within the jitter', () => {
+    const warn = vi.spyOn(console, 'warn')
+    const { ws, s } = openStore()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(s.closedByPage).toBe(false)
+    expect(ws.status).toBe('connecting')
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+    expect(ws.status).toBe('connecting')
+    expect(ws.connectionId).toBeNull()
+    expect(warned(warn, CONNECTED_LATE)).toHaveLength(1)
+    expect(warned(warn, CONNECTED_LATE)[0]).toContain('#5049')
+    expect(warned(warn, PING_DEAD)).toHaveLength(0)
+    expect(dials).toHaveLength(1)
+    vi.advanceTimersByTime(JITTER / 2 - 1)
+    expect(dials).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(dials).toHaveLength(2)
+    expect(last().url).toBe(s.url)
+  })
+
+  it('counts from the open, not the dial: a handshake that takes 20 s still gets its full period', () => {
+    const ws = useWsStore()
+    ws.connect()
+    const s = last()
+    vi.advanceTimersByTime(20_000)
+    s.opens()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+  })
+
+  it('spreads the redial over up to 2 s, as #5041\'s does', () => {
+    draw = 0.999
+    openStore()
+    vi.advanceTimersByTime(CONNECT)
+    vi.advanceTimersByTime(Math.floor(0.999 * JITTER) - 1)
+    expect(dials).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('a pod that opens every socket and answers none: the page waits 30 s, 60 s, then 120 s a socket, never dialing faster than once a period', () => {
+    const warn = vi.spyOn(console, 'warn')
+    const start = Date.now()
+    openStore()
+    const dialedAt = [0]
+    const tenMinutes = 20 * CONNECT
+    for (let t = 0; t < tenMinutes; t += 250) {
+      vi.advanceTimersByTime(250)
+      const s = last()
+      if (s.readyState === FakeSocket.CONNECTING) {
+        dialedAt.push(Date.now() - start)
+        s.opens()
+      }
+    }
+    // Each wait and half the jitter a cycle: 0, 31, 92, 213, 334, 455, 576 s.
+    expect(dialedAt).toEqual([0, 31_000, 92_000, 213_000, 334_000, 455_000, 576_000])
+    const gaps = dialedAt.slice(1).map((at, i) => at - (dialedAt[i] ?? 0))
+    for (const gap of gaps) expect(gap).toBeGreaterThan(CONNECT)
+    const lines = warned(warn, CONNECTED_LATE_ANY)
+    expect(lines[0]).toContain('within 30 s')
+    expect(lines[0]).toContain('the next socket waits 60 s')
+    expect(lines[1]).toContain('within 60 s')
+    expect(lines[1]).toContain('the next socket waits 120 s')
+    expect(lines[2]).toContain('within 120 s')
+    expect(lines[2]).toContain('the next socket waits 120 s')
+  })
+
+  it('the next socket that brings its frame is the page connected, and a page never connected asks the shell for no resync', () => {
+    openStore()
+    vi.advanceTimersByTime(CONNECT + JITTER)
+    expect(dials).toHaveLength(2)
+    const next = last()
+    next.opens()
+    next.says(connectedFrame('c-2'))
+    const ws = useWsStore()
+    expect(ws.status).toBe('connected')
+    expect(ws.connectionId).toBe('c-2')
+    expect(reconnected).toBe(0)
+    vi.advanceTimersByTime(PERIOD)
+    expect(pings(next)).toBe(1)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('a page that was connected and lost its socket: the late socket is ended, and the one that connects is a reconnect for the shell', () => {
+    const { s } = connectedStore()
+    s.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(2)
+    const late = last()
+    late.opens()
+    vi.advanceTimersByTime(CONNECT + JITTER)
+    expect(late.closedByPage).toBe(true)
+    expect(dials).toHaveLength(3)
+    const next = last()
+    next.opens()
+    next.says(connectedFrame('c-3'))
+    expect(useWsStore().status).toBe('connected')
+    expect(reconnected).toBe(1)
+  })
+
+  it('a forced redial before the frame: the new socket gets its own period from its own open', () => {
+    const { ws, s } = openStore()
+    vi.advanceTimersByTime(20_000)
+    ws.forceRedial()
+    expect(s.closedByPage).toBe(true)
+    expect(dials).toHaveLength(2)
+    const next = last()
+    vi.advanceTimersByTime(5_000)
+    next.opens()
+    // 30 s after the first socket's open: the first socket's deadline is gone with it.
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(next.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(next.closedByPage).toBe(true)
+  })
+})
+
+describe('#5049: a frame the server holds past the first wait still reaches the page', () => {
+  it('a server that answers each socket 31 s after its open: the first socket is ended at 30 s, and the second connects', () => {
+    const warn = vi.spyOn(console, 'warn')
+    const { ws, s } = openStore()
+    vi.advanceTimersByTime(CONNECT)
+    expect(s.closedByPage).toBe(true)
+    vi.advanceTimersByTime(JITTER / 2)
+    expect(dials).toHaveLength(2)
+    const next = last()
+    next.opens()
+    // The server's row waited out one selection; the frame comes at 31 s.
+    vi.advanceTimersByTime(SELECTION + 1_000)
+    expect(next.closedByPage).toBe(false)
+    next.says(connectedFrame('c-2'))
+    expect(ws.status).toBe('connected')
+    expect(ws.connectionId).toBe('c-2')
+    // Kept, as any connected socket that answers its pings.
+    for (let i = 1; i <= 10; i += 1) {
+      vi.advanceTimersByTime(PERIOD)
+      next.says({ type: 'pong' })
+    }
+    expect(next.closedByPage).toBe(false)
+    expect(dials).toHaveLength(2)
+    expect(warned(warn, CONNECTED_LATE_ANY)).toHaveLength(1)
+    expect(warned(warn, CONNECTED_LATE)[0]).toContain('the next socket waits 60 s')
+  })
+
+  it('a `connected` frame sets the wait back to one period: a later socket that misses is ended 30 s after its open', () => {
+    openStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    const second = last()
+    second.opens()
+    second.says(connectedFrame('c-2'))
+    expect(useWsStore().status).toBe('connected')
+    // Its pod goes; the close's own redial comes 3 s later.
+    second.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(3)
+    const third = last()
+    third.opens()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(third.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(third.closedByPage).toBe(true)
+  })
+
+  it('a re-connect sets the wait back too, not only a page\'s first connect', () => {
+    // Connected, then its pod goes; the close's own redial comes 3 s later.
+    const { s } = connectedStore()
+    s.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(2)
+    // That socket misses its frame: one miss in a row.
+    const missed = last()
+    missed.opens()
+    vi.advanceTimersByTime(CONNECT)
+    expect(missed.closedByPage).toBe(true)
+    vi.advanceTimersByTime(JITTER / 2)
+    expect(dials).toHaveLength(3)
+    // The next one connects, a re-connect for the shell: the count is set back.
+    const back = last()
+    back.opens()
+    back.says(connectedFrame('c-3'))
+    expect(useWsStore().status).toBe('connected')
+    expect(reconnected).toBe(1)
+    // Its pod goes too, and the socket after it misses: ended at one period, not two.
+    back.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(4)
+    const next = last()
+    next.opens()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(next.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(next.closedByPage).toBe(true)
+  })
+
+  it('a sign-out sets the wait back: the next sign-in\'s first socket waits one period', () => {
+    const { ws } = openStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    expect(dials).toHaveLength(2)
+    // One miss in a row: this socket waits 60 s. The person signs out during it.
+    last().opens()
+    vi.advanceTimersByTime(10_000)
+    ws.disconnect()
+    ws.connect()
+    expect(dials).toHaveLength(3)
+    const first = last()
+    first.opens()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(first.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(first.closedByPage).toBe(true)
+  })
+
+  it('a socket that closes before its frame keeps the count: it is no miss, and sets nothing back', () => {
+    openStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    const second = last()
+    second.opens()
+    vi.advanceTimersByTime(10_000)
+    second.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(3)
+    const third = last()
+    third.opens()
+    // Still one miss in a row: 60 s, not 30 s (a close sets nothing back) and not 120 s (a close is no miss).
+    vi.advanceTimersByTime(2 * CONNECT - 1)
+    expect(third.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(third.closedByPage).toBe(true)
+  })
+
+  it('a socket ended for a dead ping leg (#5041) is no miss: the next socket waits one period', () => {
+    const { s } = connectedStore()
+    vi.advanceTimersByTime(PERIOD + STEADY)
+    expect(s.closedByPage).toBe(true)
+    vi.advanceTimersByTime(JITTER / 2)
+    expect(dials).toHaveLength(2)
+    const next = last()
+    next.opens()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(next.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(next.closedByPage).toBe(true)
+  })
+
+  it('a page hidden and shown keeps its count: the longer wait runs again from the show', () => {
+    openStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    const second = last()
+    second.opens()
+    vi.advanceTimersByTime(10_000)
+    showPage('hidden')
+    vi.advanceTimersByTime(10_000)
+    showPage('visible')
+    vi.advanceTimersByTime(2 * CONNECT - 1)
+    expect(second.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(second.closedByPage).toBe(true)
+  })
+})
+
+describe('#5049: guards', () => {
+  it('a page shown during the handshake waits from the open, not the show', () => {
+    showPage('hidden')
+    const ws = useWsStore()
+    ws.connect()
+    const s = last()
+    vi.advanceTimersByTime(5_000)
+    showPage('visible')
+    vi.advanceTimersByTime(20_000)
+    s.opens()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+  })
+
+  it('a `connected` frame within the period: the socket is kept', () => {
+    const warn = vi.spyOn(console, 'warn')
+    const { ws, s } = openStore()
+    vi.advanceTimersByTime(CONNECT - 1)
+    s.says(connectedFrame('c-1'))
+    expect(ws.status).toBe('connected')
+    // Past the open's deadline, short of the first ping's (one period, then two).
+    vi.advanceTimersByTime(PERIOD + STEADY - 2)
+    expect(s.closedByPage).toBe(false)
+    expect(dials).toHaveLength(1)
+    expect(warned(warn, CONNECTED_LATE)).toHaveLength(0)
+  })
+
+  it('a `connected` frame at once, and a socket that answers its pings: kept however long the page stays', () => {
+    const { s } = connectedStore()
+    for (let i = 1; i <= 10; i += 1) {
+      vi.advanceTimersByTime(PERIOD)
+      s.says({ type: 'pong' })
+    }
+    expect(dials).toHaveLength(1)
+    expect(s.closedByPage).toBe(false)
+  })
+
+  it('roomler-ws-downward-liveness=0: an open socket waits for its frame as before #5049', () => {
+    local.setItem('roomler-ws-downward-liveness', '0')
+    const { ws, s } = openStore()
+    vi.advanceTimersByTime(10 * CONNECT)
+    expect(s.closedByPage).toBe(false)
+    expect(dials).toHaveLength(1)
+    s.says(connectedFrame('c-1'))
+    expect(ws.status).toBe('connected')
+  })
+
+  it('a page hidden at the open arms nothing, however long it stays hidden', () => {
+    showPage('hidden')
+    const { s } = openStore()
+    vi.advanceTimersByTime(10 * CONNECT)
+    expect(s.closedByPage).toBe(false)
+    expect(dials).toHaveLength(1)
+  })
+
+  it('a page hidden at the open is held to a full period from the moment it is shown', () => {
+    showPage('hidden')
+    const { s } = openStore()
+    vi.advanceTimersByTime(20_000)
+    showPage('visible')
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+    vi.advanceTimersByTime(JITTER)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('a page that leaves view drops the wait, and back in view waits a full period again', () => {
+    const { s } = openStore()
+    vi.advanceTimersByTime(10_000)
+    showPage('hidden')
+    vi.advanceTimersByTime(10_000)
+    showPage('visible')
+    // 50 s after the open: the period runs from the page coming back.
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+  })
+
+  it('a page hidden through the deadline ends nothing', () => {
+    const { s } = openStore()
+    vi.advanceTimersByTime(10_000)
+    showPage('hidden')
+    vi.advanceTimersByTime(5 * CONNECT)
+    expect(s.closedByPage).toBe(false)
+    expect(dials).toHaveLength(1)
+  })
+
+  it('checkDownward before the frame asks nothing more: no ping, and one redial, at the open\'s deadline', () => {
+    const warn = vi.spyOn(console, 'warn')
+    const { ws, s } = openStore()
+    vi.advanceTimersByTime(5_000)
+    ws.checkDownward()
+    vi.advanceTimersByTime(10_000)
+    ws.checkDownward()
+    expect(s.sent).toEqual([])
+    vi.advanceTimersByTime(CONNECT - 15_000 - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+    vi.advanceTimersByTime(PERIOD)
+    expect(dials).toHaveLength(2)
+    expect(warned(warn, CONNECTED_LATE)).toHaveLength(1)
+    expect(warned(warn, PING_DEAD)).toHaveLength(0)
+  })
+
+  it('a page told its seat ended before any `connected` frame is parked, not dialed again', () => {
+    const { ws, s } = openStore()
+    s.says({ type: 'socket:seat_ended' })
+    expect(ws.parked).toBe(true)
+    vi.advanceTimersByTime(10 * CONNECT)
+    expect(dials).toHaveLength(1)
+  })
+
+  it('a sign-out before the frame dials nothing', () => {
+    const { ws } = openStore()
+    vi.advanceTimersByTime(10_000)
+    ws.disconnect()
+    vi.advanceTimersByTime(10 * CONNECT)
+    expect(dials).toHaveLength(1)
+    expect(ws.status).toBe('disconnected')
+  })
+
+  it('a socket that closes before its frame takes the close\'s own redial, and no second one', () => {
+    const { s } = openStore()
+    vi.advanceTimersByTime(10_000)
+    s.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(2)
+    // The first socket's deadline went with it: nothing more at its 30 s.
+    vi.advanceTimersByTime(CONNECT)
+    expect(dials).toHaveLength(2)
   })
 })
