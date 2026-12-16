@@ -16352,6 +16352,114 @@ mod tests {
         }
     }
 
+    /// The FFmpeg DataChannel pump's text, from its head to its closing brace.
+    /// The head is built with `concat!`, since the other pins on it count one
+    /// in this file.
+    fn ffmpeg_dc_pump(src: &str) -> &str {
+        let head = concat!("async fn ", "media_pump_ffmpeg_dc", "(");
+        assert_eq!(src.matches(head).count(), 1, "one {head:?} in peer.rs");
+        let pump = &src[src.find(head).unwrap()..];
+        &pump[..pump.find("\n}\n").unwrap()]
+    }
+
+    /// FR-167 #5036 — every way out of the FFmpeg pump's pass between its
+    /// capture and its encode counts the frame the pass held, by its stage, on
+    /// the heartbeat's `frames_unencoded`, and so does the capture stage's
+    /// take for the frames its slot replaced. R12's RED at 120 captured 120
+    /// frames a second and encoded about 104: the viewer-rate skip dropped the
+    /// rest, and no heartbeat field named them. Proved on the pump's text, as
+    /// the chain rule's wiring is above (the pump compiles only with
+    /// `ffmpeg-encoder`): each `continue` between the two is one stage's arm,
+    /// and the statement just before it counts that stage's slot. A new way
+    /// out fails here until it is given a slot.
+    #[test]
+    fn every_exit_between_the_ffmpeg_pump_s_capture_and_its_encode_counts_its_frame() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        let at = |hay: &str, needle: &str| {
+            hay.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is not in the FFmpeg pump"))
+        };
+        // The pass holds its frame from the end of the capture's match to the
+        // encode's count.
+        let held = &pump[at(pump, "// rc.96 — apply the controller-chosen resolution")..];
+        let held = &held[..at(held, "frames_encoded += 1;")];
+        // Each stage's arm, in the pass's order, and the slot it counts.
+        const EXITS: [(&str, &str); 5] = [
+            ("let Some(frame_target) = step.target() else {", "Stale"),
+            ("if governor.draining(std::time::Instant::now()) {", "Drain"),
+            ("if governor.should_skip_frame(", "Viewer"),
+            ("let Some(enc) = encoder.as_mut() else {", "NoEncoder"),
+            ("match err_ladder.on_error() {", "EncodeError"),
+        ];
+        // Code lines only: a comment that says `continue` is no way out.
+        let lines: Vec<&str> = held
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect();
+        let exits: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i] == "continue;")
+            .collect();
+        assert_eq!(
+            exits.len(),
+            EXITS.len(),
+            "a way out of the pass between the capture and the encode that no slot names"
+        );
+        let mut missing = Vec::new();
+        let mut from = 0;
+        for ((arm, slot), &exit) in EXITS.iter().zip(&exits) {
+            assert!(
+                lines[from..exit].iter().any(|l| l.starts_with(arm)),
+                "the pass's way out at line {exit} of its held span is not `{arm}`'s"
+            );
+            let count = format!("unencoded(&mut media_window, Unencoded::{slot}, 1);");
+            if lines[exit - 1] != count {
+                missing.push(format!("`{arm}` leaves with no `{count}`"));
+            }
+            from = exit + 1;
+        }
+        let take = &pump[at(
+            pump,
+            "if let Some(took) = stage.as_ref().and_then(|s| s.took()) {",
+        )..];
+        let take = &take[..at(take, "else if let Some(area_pm) = arc")];
+        let replaced = "unencoded(&mut media_window, Unencoded::Replaced, took.replaced);";
+        if !take.contains(replaced) {
+            missing.push(format!("the capture stage's take counts no `{replaced}`"));
+        }
+        let field = "frames_unencoded = ?media.as_ref().map(|m| m.frames_unencoded),";
+        if !pump.contains(field) {
+            missing.push(format!("the heartbeat carries no `{field}`"));
+        }
+        assert!(missing.is_empty(), "{}", missing.join("\n"));
+    }
+
+    /// FR-167 #5036 — `avg_capture_ms` divides the capture's time by the frames
+    /// ENCODED in the window, so every frame the pass then dropped inflated it
+    /// (R12's RED read 22.4 ms at p95 where the capture took 6.8 a frame). It
+    /// stays, as the rig's readers read it, and a field beside it divides the
+    /// same time by the frames CAPTURED, over the same window.
+    #[test]
+    fn the_ffmpeg_heartbeat_times_the_capture_per_frame_captured_beside_its_old_mean() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        for old in [
+            "let window_frames = frames_encoded.saturating_sub(heartbeat_frames_base).max(1);",
+            "let avg_capture_ms = (capture_us / window_frames) as f64 / 1000.0;",
+            "avg_capture_ms, avg_scale_ms, avg_encode_ms, avg_send_ms,",
+        ] {
+            assert!(pump.contains(old), "the old mean's `{old}` moved");
+        }
+        for new in [
+            "avg_capture_per_captured_ms = crate::media_window::avg_ms(capture_us, \
+             frames_captured.saturating_sub(heartbeat_captured_base)),",
+            "heartbeat_captured_base = frames_captured;\n            capture_us = 0;",
+        ] {
+            assert!(pump.contains(new), "the heartbeat has no `{new}`");
+        }
+    }
+
     /// FR-132 P1 — only a viewer that says so counts: `de: 1` (what
     /// `decodeStatWireMessage` sends) or `true`; absent or anything else is an
     /// older viewer, whose session's decode errors read as not counted.
