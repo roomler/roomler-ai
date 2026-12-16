@@ -865,7 +865,7 @@ it at different points. The FFmpeg pump registers before it opens the capture,
 so a viewer can join during a slow open. It tells the pipeline beside the
 owner's own notice (`agents/roomlerd/src/peer.rs:7061`). The VP9 pump registers
 after the open, so it tells the pipeline right after the registration
-(`agents/roomlerd/src/peer.rs:4249`). `tell_unavailable` is a method on the
+(`agents/roomlerd/src/peer.rs:4250`). `tell_unavailable` is a method on the
 pipeline, so neither call can move above the registration.
 
 ⚠️ **A wait reaches them the same way** (#3423). A capture that waits on its
@@ -2629,7 +2629,7 @@ sequenceDiagram
 
 **When it runs.** Each DataChannel pump's capture open carries the session's
 `copy_readback` and the session's id
-([`pace.rs:618-632`](../agents/roomlerd/src/capture/pace.rs#L618-L632), one changed line
+([`pace.rs:620-634`](../agents/roomlerd/src/capture/pace.rs#L620-L634), one changed line
 at each of the five opens). The arm reads the verdict for the adapter its device is on at
 each open, each `reset` included
 ([`copy_readback.rs:344-365`](../agents/roomlerd/src/system_context/copy_readback.rs#L344-L365)),
@@ -3148,12 +3148,12 @@ session's target, is #4995's second PR; the capture's half is #4996 (below), and
 
 Built and **off**, behind the same `high_refresh` media path (issue #4996, PR #5011, under
 [FR-167](fr/FR-167-rc-media-pipeline-finished.md); FR-135 §6.11). On it, a data-channel
-session whose capture runs on a capture stage (the FFmpeg pump's, R4b) is paced by one clock,
-the stage's `FrameCadence`. Each arm drops the gate it ran of its own, the stage's last wait
-before a tick runs on a high-resolution timer, and a Mac's capture waits for its stream's
-delivery instead of polling for it. A capture that no stage paces keeps its own gate: the
-VP9-444 pump's, and the FFmpeg pump's when it runs none. So does a VP9-444 session's on R8's
-encode stage (`encode_stage`, #5009), which R12 does not reach yet (below). Off, every session
+session whose capture runs on a capture stage (the FFmpeg pump's, R4b, and a VP9-444 session's
+on R8's encode stage, #5033) is paced by one clock, the stage's `FrameCadence`. Each arm drops
+the gate it ran of its own, the stage's last wait before a tick runs on a high-resolution timer,
+and a Mac's capture waits for its stream's delivery instead of polling for it. A capture that no
+stage paces keeps its own gate: each pump's when it runs none. VP9-444 runs at 30 or 60, so what
+R12 gives it is the one clock, not a rate; its Mac keeps R4a's hold (below). Off, every session
 is today's, byte for byte, but for one call: a Mac's stream handler now signals the slot's
 condvar on each delivery, with nobody waiting (`FrameSlot::put`, below).
 
@@ -3192,11 +3192,11 @@ flowchart TD
 | scrap | a zero period and no bucket, at the open and at every move by one rule ([`gate::pull_gates`, `gate.rs:165`](../agents/roomlerd/src/capture/gate.rs#L165); [`scrap_backend.rs:523`](../agents/roomlerd/src/capture/scrap_backend.rs#L523), [`:711`](../agents/roomlerd/src/capture/scrap_backend.rs#L711)) | the legacy period and, above 60, the bucket, by the same rule |
 | SYSTEM-context GDI | no bucket ([`runs_a_gdi_bucket`, `capture_pump.rs:259`](../agents/roomlerd/src/system_context/capture_pump.rs#L259)); the floor and the DXGI acquire's wait stay, as the contract's | the bucket on a paced command (#3272) |
 | The stage's wait | tokio until 2 ms before the tick, then a high-resolution waitable timer ([`stage.rs:1400`](../agents/roomlerd/src/capture/stage.rs#L1400); [`hires_wait.rs:121`](../agents/roomlerd/src/capture/hires_wait.rs#L121)) | `sleep_until(tick)` on tokio, the same call |
-| A Mac | in a pump with a stage, waits in the stream's slot until its handler delivers, at most the rest of the 100 ms budget ([`scrap_backend.rs:640`](../agents/roomlerd/src/capture/scrap_backend.rs#L640)); R4a no longer holds it back there ([`pace.rs:655`](../agents/roomlerd/src/capture/pace.rs#L655)). The VP9-444 pump's Mac keeps the hold | the 2 ms poll, and R4a's hold. The slot's `put` signals its condvar on each delivery, with no waiter: the one call the Off arm adds |
+| A Mac | in a pump with a stage, waits in the stream's slot until its handler delivers, at most the rest of the 100 ms budget ([`scrap_backend.rs:640`](../agents/roomlerd/src/capture/scrap_backend.rs#L640)); R4a no longer holds it back there ([`pace.rs:657`](../agents/roomlerd/src/capture/pace.rs#L657)). The VP9-444 pump's Mac keeps the hold | the 2 ms poll, and R4a's hold. The slot's `put` signals its condvar on each delivery, with no waiter: the one call the Off arm adds |
 
 **The one read: who paces this capture.** `pace::dc_open` sets `Open.high_refresh` only on an
 open that a stage paces: a data-channel pump's paced open, where the path is new, and where the
-pump states `staged` ([`pace.rs:629`](../agents/roomlerd/src/capture/pace.rs#L629)). No path can
+pump states `staged` ([`pace.rs:631`](../agents/roomlerd/src/capture/pace.rs#L631)). No path can
 say whether a stage will run, so the pump says it (#5011's review, M1):
 
 | Caller | `staged` | Why |
@@ -3204,11 +3204,12 @@ say whether a stage will run, so the pump says it (#5011's review, M1):
 | The FFmpeg pump's first open | its stage decision, `stage::dc_capture_stage`, read before the open ([`peer.rs:7048`](../agents/roomlerd/src/peer.rs#L7048)) | the capture goes on the stage just after it opens |
 | The stage's own opener (a reopen on its thread) | `true` | the stage paces what it opens |
 | The FFmpeg pump's reopens (a rate flip, a capture error) | `false`, each made on the hold that reopen read again (FR-167 D32; [`peer.rs:8276`](../agents/roomlerd/src/peer.rs#L8276), [`peer.rs:9088`](../agents/roomlerd/src/peer.rs#L9088)) | they run only with no stage |
-| The VP9-444 pump, both opens, and on `encode_stage` its stage's reopen | `false` ([`peer.rs:4147`](../agents/roomlerd/src/peer.rs#L4147); [`vp9_stage.rs:193`](../agents/roomlerd/src/peer/vp9_stage.rs#L193)) | R12's one gate is not yet its own: on `encode_stage` (R8's second part, #5009) the capture keeps its backend's gate under R4b's stage, as before R12, and a Mac keeps R4a's hold. All three alike, so a reopen never gates otherwise than the first open. The stage's reopen reads the capture hold again, as the FFmpeg stage's does (FR-167 D32: `dc_restage` with `false`) |
+| The VP9-444 pump's first open, and on `encode_stage` its stage's reopen | its stage decision, `vp9_stage::Opens`, read before the open ([`peer.rs:4150`](../agents/roomlerd/src/peer.rs#L4150)); the stage's opener opens the same `Open` ([`vp9_stage.rs:280`](../agents/roomlerd/src/peer/vp9_stage.rs#L280)) | #5033: on `encode_stage` (R8's second part, #5009) the capture goes on R4b's stage just after it opens, and a reopen there never gates otherwise than the first open. A Mac keeps R4a's hold: this pump reads its stage after R4a's answer |
+| The VP9-444 pump's own reopen (a capture error) | `false`, `Opens::unstaged` ([`peer.rs:4872`](../agents/roomlerd/src/peer.rs#L4872)) | it runs only with no stage |
 | The RTP pump, and every open outside a pump | none: a `bool` open (`Open::from`) never carries `high_refresh` | they run no stage |
 
 `dc_capture_wait` takes the same `staged`, so R4a lifts a Mac's hold only in a pump with a stage
-([`mac_wakes_on_delivery`, `pace.rs:655`](../agents/roomlerd/src/capture/pace.rs#L655)). Without
+([`mac_wakes_on_delivery`, `pace.rs:657`](../agents/roomlerd/src/capture/pace.rs#L657)). Without
 it, an open with nothing to pace it would drop every gate: WGC would hand over each delivery,
 scrap would grab at every ask, GDI would blit with no bucket (58-61 frames a second at a 30
 target, one core busy, #3272), and a Mac would take its stream's every frame. A session R4a holds
@@ -3286,7 +3287,7 @@ blocks are the frame's damage ([`lock_overlay.rs:159`](../agents/roomlerd/src/lo
 slot is one interval after the take, so a pass longer than the interval degrades to the natural
 cadence and never bursts (FR-1 P5, FR-112 P2). The RTP, VP9-444 and FFmpeg data-channel pumps each
 carried that arithmetic, and R8's encode stage a fourth copy. `capture::pace::PaceGrid` holds it
-once ([`pace.rs:773`](../agents/roomlerd/src/capture/pace.rs#L773)): `ahead(paced, now)` is the slot
+once ([`pace.rs:775`](../agents/roomlerd/src/capture/pace.rs#L775)): `ahead(paced, now)` is the slot
 to wait for, `took(paced, now)` sets the next, and `due()` is what the capture stage is told.
 
 | Caller | Its wait, as before | Where |
@@ -7082,7 +7083,7 @@ the control channel only call.
 | the lane | each send task routes every frame through its lane once, before the frame's first write: the channel and the `frame_seq`, or nothing. The lane holds `video-bytes`' stash through the frame's chunked send, as the send task's `if let` did, so the FFmpeg pump's `dc_lock` (FR-65) still waits out a frame's send | `Lane::route`, `media_deadline.rs:1649`; the VP9-444 send task, `peer.rs:4508`; the FFmpeg one, `:7685` |
 | the class | the carrier of the selected pair at the agent's end, one of seven (below): a fact the lines name as `carrier`, which decides nothing | `class_of`, `media_deadline.rs:389`; `class_now`, `:421` |
 | TCP somewhere | the agent's own class is TCP (`turn_tcp`, `turn_tls`, `mesh_relay`), or the pair does not ride the mesh and the viewer's newest report of its own relay is `tcp` or `tls` (P4b-3b, below). On the mesh the report is ignored and the agent's own read decides. `tcp_end` names the end that holds the TCP leg: `agent`, `viewer`, `both` or `none`, a fact on the lines, which decides nothing | `TcpEnd::of`, `media_deadline.rs:337`; `CarrierClass::is_tcp`, `:241` |
-| when the class is read | at the pump's start, once `detect_constrained_transport` returned, and again at each 5 s transport re-check (`TRANSPORT_RECHECK_INTERVAL`, `peer.rs:2203`), under every override. Never from `detect_constrained_transport`'s 3 s default: with no pair selected the class is `unknown`, and the next re-check reads it again. The viewer's newest report is read with the class, so a report reaches the lines at the next read, not when it arrives. A change of the class, the report or `tcp_end` writes `video channel: carrier class (FR-148 P4b-3)` with `from`, `to`, `viewer_relay` and `tcp_end` | `Pump::start`, `media_deadline.rs:1170`; `Pump::read`, `:1214`; `Pump::note`, `:1227`; the VP9-444 pump, `peer.rs:4208` and `:4591`; the FFmpeg pump, `:6892` and `:8208` |
+| when the class is read | at the pump's start, once `detect_constrained_transport` returned, and again at each 5 s transport re-check (`TRANSPORT_RECHECK_INTERVAL`, `peer.rs:2203`), under every override. Never from `detect_constrained_transport`'s 3 s default: with no pair selected the class is `unknown`, and the next re-check reads it again. The viewer's newest report is read with the class, so a report reaches the lines at the next read, not when it arrives. A change of the class, the report or `tcp_end` writes `video channel: carrier class (FR-148 P4b-3)` with `from`, `to`, `viewer_relay` and `tcp_end` | `Pump::start`, `media_deadline.rs:1170`; `Pump::read`, `:1214`; `Pump::note`, `:1227`; the VP9-444 pump, `peer.rs:4209` and `:4591`; the FFmpeg pump, `:6892` and `:8208` |
 
 **The classes.** The pair, what carries the agent's own relay and whether the pair rides the mesh are
 the carrier line's own reads (§11.9): `session_carrier::nominated_pair`
