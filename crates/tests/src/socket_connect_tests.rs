@@ -33,6 +33,10 @@ const BOUND: Duration = Duration::from_secs(5);
 const ROW_WITHIN: Duration = Duration::from_secs(10);
 /// How often a cell reads.
 const SAMPLE: Duration = Duration::from_millis(50);
+/// How long a write stays held after its socket ended, before the database
+/// answers it: past a bound a write might be given up after, so a write that
+/// was given up on, and lands all the same, is seen landing open.
+const HELD_PAST_THE_END: Duration = Duration::from_secs(3);
 
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -311,7 +315,9 @@ async fn a_healthy_sockets_row_is_written_and_closed_at_its_end() {
 /// A socket that ends while its row's write is held: once the database
 /// answers, the row lands and is closed. No socket leaves an open row behind,
 /// which the dashboard would count as connected until now (`$ifNull:
-/// [$ended_at, $$NOW]`).
+/// [$ended_at, $$NOW]`). The write stays held [`HELD_PAST_THE_END`] after the
+/// socket ended: a close that ran without waiting for the write, or after
+/// giving it up, has found no row by then, and the row lands open.
 #[tokio::test]
 async fn a_socket_that_ends_before_its_row_lands_leaves_no_open_row() {
     let Stalled { app, stall, rows } = spawn().await;
@@ -335,6 +341,7 @@ async fn a_socket_that_ends_before_its_row_lands_leaves_no_open_row() {
         within(BOUND, || !storage.is_connected(&user)).await,
         "the socket has ended"
     );
+    tokio::time::sleep(HELD_PAST_THE_END).await;
     assert!(
         rows_of(&rows, user).await.is_empty(),
         "no row while its write is held"
