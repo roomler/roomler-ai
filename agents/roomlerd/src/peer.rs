@@ -2448,9 +2448,6 @@ async fn media_pump(
     // builds warning-clean.
     #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
     let _ = &stats_now;
-    // `media_paths` only by the two DC pumps.
-    #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
-    let _ = &media_paths;
     // `viewer_report` is consumed only by the DC video pumps (vp9-444 +
     // ffmpeg-encoder); keep the signalling-only build warning-clean.
     #[cfg(not(any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
@@ -2467,10 +2464,8 @@ async fn media_pump(
     // for the next intra-refresh to render the overlay (or the resumed
     // desktop), 1-2 s of stale-then-suddenly-correct frames.
     let mut last_seen = *lock_state_rx.borrow();
-    // FR-167 D33 (R10a) — with `cell_table` on, the RTP track's open walks
-    // the session's binding (`cell_table::open_rtp_rows`). Read before any
-    // pump arm takes the paths.
-    let cell_table = media_paths.is_new(crate::media_paths::MediaPath::CellTable);
+    // FR-167 D33 (R10a): the RTP open by `cell_table`, read before a DC arm takes the paths.
+    let rtp_open = encode::cell_table::RtpOpen::of(&media_paths, session_id);
     // Phase A — pump-local resampler (cached taps + pooled intermediate).
     let mut resampler = crate::encode::resample::Resampler::new();
     // Phase B — the backend cap last handed to the capturer (change-gated).
@@ -3171,20 +3166,7 @@ async fn media_pump(
                 let codec = chosen_codec.clone();
                 let (w, h) = (frame.width, frame.height);
                 match tokio::task::spawn_blocking(move || {
-                    if cell_table {
-                        // No row opened is a Noop, which `end_no_video` below
-                        // ends by name before anything is painted. The rows it
-                        // tried are the session's plan's ladder.
-                        encode::cell_table::open_rtp_rows(
-                            session_id,
-                            &codec,
-                            w,
-                            h,
-                            encoder_preference,
-                        )
-                    } else {
-                        encode::open_for_codec(&codec, w, h, encoder_preference)
-                    }
+                    rtp_open.open(&codec, w, h, encoder_preference)
                 })
                 .await
                 {

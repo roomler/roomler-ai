@@ -1311,7 +1311,7 @@ file (`scripts/code-map-audit.sh`).
 | `ui/src/composables/useRemoteControl.ts` | the viewer's switches: `DECODE_RECOVER_STORAGE_KEY`, `DC_WORKER_STORAGE_KEY`, `DC_WORKER_DEFAULT`, `RANK_LEGACY_STORAGE_KEY`; the bench's join, `benchJoin` |
 | `agents/roomlerd/src/encode/cell_table.rs` | the cell table: `CellSpec`, `CELLS`, `ProbedFields`, `derive`, `shadow`; R10's ON hello: `rows_on`, `proofs_of_answer`, `knobs_of_answer`, `hello_on`, `write_into` |
 | `agents/roomlerd/src/encode/cell_table/pick.rs` | R10's pick: `pick`, `Binding`, `SessionPath`, `NoCell`, `session_chroma`, `proven_here` |
-| `agents/roomlerd/src/encode/cell_table/open.rs` | R10's RTP open: `open_rtp_rows`, `Attempt` |
+| `agents/roomlerd/src/encode/cell_table/open.rs` | R10's RTP open: `RtpOpen` (the pump's one call, by `cell_table`), `open_rtp_rows`, `walk`, `Attempt` |
 | `agents/roomlerd/src/encode/cell_table/arm.rs` | the hello's arm the sessions follow: `announced`, `hello` |
 | `agents/roomlerd/src/signaling.rs` | R10's offer and hello: `binding_at_the_offer`, `picks_for_the_offer`, `Announcer`, `Announced` |
 | `agents/roomlerd/src/capture/pace.rs` | R4a: `dc_capture_wait`, `dc_open` (R12: its `staged`), `EmptyGuard`; the hold as one pure read: `held_for`; R5's lifted hold: `shares`, read by D31's one predicate: `shares_with`, `panel_cells`; R12's cadence grid: `PaceGrid` |

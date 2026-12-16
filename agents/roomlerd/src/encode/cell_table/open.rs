@@ -41,6 +41,40 @@ impl fmt::Display for Attempt {
     }
 }
 
+/// The RTP track's open for one session (FR-167 D33): `cell_table`'s arm,
+/// read once at the pump's start, and the session its walk reports to.
+#[derive(Debug, Clone, Copy)]
+pub struct RtpOpen {
+    cell_table: bool,
+    session_id: bson::oid::ObjectId,
+}
+
+impl RtpOpen {
+    pub fn of(paths: &crate::media_paths::MediaPaths, session_id: bson::oid::ObjectId) -> Self {
+        Self {
+            cell_table: paths.is_new(crate::media_paths::MediaPath::CellTable),
+            session_id,
+        }
+    }
+
+    /// With `cell_table` on, the binding's rows ([`open_rtp_rows`]); off,
+    /// the cascades as before (`encode::open_for_codec`). No row opened is a
+    /// Noop, which the pump's `end_no_video` ends before anything is painted.
+    pub fn open(
+        self,
+        codec: &str,
+        width: u32,
+        height: u32,
+        preference: EncoderPreference,
+    ) -> (Box<dyn VideoEncoder>, &'static str) {
+        if self.cell_table {
+            open_rtp_rows(self.session_id, codec, width, height, preference)
+        } else {
+            crate::encode::open_for_codec(codec, width, height, preference)
+        }
+    }
+}
+
 /// The RTP track's encoder for the session's bound `codec`, with
 /// `cell_table` on: the first row of its binding that opens, with the codec
 /// the track is bound to. Each attempt is logged with its cell, and the walk
@@ -74,7 +108,7 @@ pub fn open_rtp_rows(
         }
     };
     let deny = crate::encode::cells::denied_cells();
-    let (opened, failed) = walk(
+    let Walked { opened, failed } = walk(
         &binding.rows,
         |row| crate::encode::cells::cell_denied(&deny, row.id.name(), row.chroma),
         |row| open_row(row, width, height),
@@ -108,7 +142,7 @@ fn walk<E>(
     rows: &[&'static CellSpec],
     denied: impl Fn(&CellSpec) -> bool,
     mut open: impl FnMut(&CellSpec) -> Result<E, Attempt>,
-) -> (Option<(E, &'static CellSpec)>, Vec<(String, String)>) {
+) -> Walked<E> {
     let mut failed = Vec::new();
     for &row in rows {
         let opened = if denied(row) {
@@ -119,7 +153,12 @@ fn walk<E>(
             open(row)
         };
         match opened {
-            Ok(encoder) => return (Some((encoder, row)), failed),
+            Ok(encoder) => {
+                return Walked {
+                    opened: Some((encoder, row)),
+                    failed,
+                };
+            }
             Err(attempt) => {
                 tracing::warn!(
                     cell = row.id.wire(),
@@ -130,7 +169,17 @@ fn walk<E>(
             }
         }
     }
-    (None, failed)
+    Walked {
+        opened: None,
+        failed,
+    }
+}
+
+/// What a walk came to: the row that opened with its encoder, if one did,
+/// and every row before it that did not, as (cell, why), in order.
+struct Walked<E> {
+    opened: Option<(E, &'static CellSpec)>,
+    failed: Vec<(String, String)>,
 }
 
 /// One row's open, by its family. A binding holds only rows the RTP track
@@ -214,7 +263,10 @@ mod tests {
         ];
         let deny = vec!["hevc_qsv:yuv420".to_string()];
         let mut tried = Vec::new();
-        let (won, failed) = walk(
+        let Walked {
+            opened: won,
+            failed,
+        } = walk(
             &rows,
             |r| crate::encode::cells::cell_denied(&deny, r.id.name(), r.chroma),
             |r| {
@@ -251,7 +303,10 @@ mod tests {
             ]
         );
 
-        let (none, all) = walk(
+        let Walked {
+            opened: none,
+            failed: all,
+        } = walk(
             &rows,
             |_| true,
             |_| -> Result<(), Attempt> { panic!("a denied row was opened") },
