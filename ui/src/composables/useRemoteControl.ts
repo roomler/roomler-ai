@@ -5945,6 +5945,12 @@ export function useRemoteControl(
       // distinguishes a half-open agent WS from a cross-pod split.
       attemptRecreate = 'signalling_bound'
       logConnectTiming('abandoned')
+      // #5041 - a request no answer followed is the first sign the page can
+      // see of a signalling socket that takes frames up and delivers none
+      // down: ask the store to check that socket now, rather than at its next
+      // ping. The ladder still retries on it; the store ends it and dials
+      // again if the check goes unanswered (`WS_DOWNWARD_ASKED_DEADLINE_MS`).
+      if (stuckIn === 'requesting') ws.checkDownward()
       if (lastConnectArgs) scheduleReconnect({ why: 'signalling_bound' })
       else failWith('connection timed out')
     }, bound)
