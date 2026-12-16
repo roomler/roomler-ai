@@ -177,6 +177,7 @@ sequenceDiagram
 | Socket back | `stores/conference.ts:793` `onSocketBack`, `:811` `rejoin` | The page's side of a socket close: a page in a call whose socket came back under another connection enters the call again on it, session and media ([below](#a-call-follows-its-pages-socket-5041)) |
 | A miss | `dao/room.rs:960`, the close itself `close_sessions` (`:1028`) | A leave or a socket close whose connection **never held** a session in that room closes the person's open sessions there that have no connection id: a page whose join went out before its socket had an id, or an older client's. A connection that holds its own session never touches them. Nor does one that held a session and closed it, because it is leaving twice: a repeated leave, a leave racing its socket's close, a leave after the call ended. A closed session keeps its `connection_id`, so the filter can tell (`$ne` on `sessions.connection_id`) |
 | Sweep | `maintenance.rs:63` `close_orphaned_call_state`, every rollup cycle | Closes the open sessions in rooms that are **not** `in_progress`. A room in progress is skipped, so the sweep never reaches a session that keeps its call's count above 0 |
+| Nobody in it | `call.rs:41` `start_call_after_an_orphan` (`:573`), `dao/room.rs:1268` `end_orphaned_call` | A call in progress that has held nobody for a minute, such as a start whose join never came, has no leave left to end it. The next `call/start` ends it and begins a new one, which tells the room ([below](#a-call-left-in-progress-with-nobody-in-it-5048)) |
 | Boot | `maintenance.rs:21` `stale_call_reset`, at startup under the lease (`crates/modules/conference/src/lib.rs:298`) | No call outlives a server start: every `in_progress` room is ended, then the sweep runs |
 | Room deleted | `crates/modules/chat/src/room.rs:373`, `dao/room.rs:348` `cascade_delete` | The room's `room_members` rows go with its document, and their sessions with them. The call ends for everyone in it, on the pod serving it ([below](#a-room-deleted-mid-call-ends-its-call)) |
 
@@ -258,7 +259,7 @@ sequenceDiagram
 |---|---|---|
 | The trigger | `stores/ws.ts:273` dispatches `ws:reconnected` on every connect after the first; the store listens from its join (`stores/conference.ts:418`) to its leave (`:692`) | `onSocketBack` (`:793`) acts when the page is in a call whose media or session is on another connection than the socket's (`ridesThisSocket`, `:787`). The media's connection is the one its join was answered on (`:266`); the session's is the one the rejoin named, or the join's own retry (`:254`) |
 | The rejoin | `rejoin` (`:811`), one pass in `rejoinOnce` (`:845`) | Closes the media with `dropMedia` (`:721`): what a leave closes, without leaving, and `media:leave` only when the media rides this socket. Then it runs the page's own join: the start (`:885`), since a call the person was alone in ended with the old socket; the join naming the new connection (`:887`); `media:join` naming the connection the media rode before (`:891`); the transports, the producers, and the participant list again |
-| The start tells no one | `crates/modules/conference/src/call.rs:41`, `:95` | `call/start` sends `room:call_started` and `notify_call_started` (a bell row for every member, a web push to the ones offline) only when it flipped the room to `in_progress`. A start of a call already in progress, which every rejoin sends and so does every person's own Join, still claims or routes the media room, which a roll needs (the room is pod-local, and a new pod's boot ends every call), and tells no one. So a roll in a meeting tells the room once, from the first page back, and a Join into a running call never does |
+| The start tells no one | `crates/modules/conference/src/call.rs:41`, `:95` | `call/start` sends `room:call_started` and `notify_call_started` (a bell row for every member, a web push to the ones offline) only when it flipped the room to `in_progress`. A start of a call already in progress, which every rejoin sends and so does every person's own Join, still claims or routes the media room, which a roll needs (the room is pod-local, and a new pod's boot ends every call), and tells no one. So a roll in a meeting tells the room once, from the first page back, and a Join into a running call never does. A start that finds the call in progress with nobody in it for a minute ends it first, so its transition tells the room ([#5048](#a-call-left-in-progress-with-nobody-in-it-5048)) |
 | The connection it replaces | the page: `joinRoom`'s `replaces` (`stores/conference.ts:226`), the connections its media rode (`:137`, `:267`), skipped (`:547`); the server: `crates/modules/conference/src/ws_media.rs:661` | The old socket's close can reach the server after the rejoin's join: on a phone's network change, or on a socket a middlebox holds open, which the server ends only at its 90 s receive deadline. Until then the old connection held its seat: the others saw a frozen tile of this person beside the live one, and the page was sent its own old producers. Now the join names the connection the media rode before, and the server ends that connection's media at once, as its own `media:leave` would: `media:peer_left` to the others, and its call mark. The page also never consumes a producer from a connection it held in this call |
 | Whose connection a join may end | `media_gate::seat` (`crates/modules/conference/src/media_gate.rs:151`) | Only the caller's own seat in the room joined: the seat is resolved as this user's. Another person's connection, the caller's seat in another room, an id that names no one, and the joining connection itself are left as they are. The page names only a connection its own media rode, so a second device or tab of the same person is never named. The old seat ends after the new one exists, so a person at the plan's participant limit still counts as present |
 | The person's choices | `produceLocalMedia`, `:444` and `:464` | A microphone or camera the person turned off is off before its track is produced, so not one frame of it goes out. Its producer is then paused and announced, as the person's own toggle does. A first join starts unmuted with the camera on, because every leave resets both, so there this changes nothing |
@@ -281,10 +282,11 @@ the page in the gap.
 - Everyone else in the call sees this person leave and come back (`media:peer_left`, then
   their new producers).
 - A call left `in_progress` with no one in it, such as a start whose join never came, or a
-  room leave whose owner pod did not answer (`revoke.rs`), is started again silently: the
-  start that would tell the room finds the call already in progress. Nothing ends such a
-  call before the next boot's reset or the plan's meeting cap. A follow-up: end a call that
-  has no open session.
+  room leave whose owner pod did not answer (`revoke.rs`), was started again silently: the
+  start that would tell the room found the call already in progress. Since #5048 a start
+  that finds the call held by nobody for a minute ends it and begins a new one, which tells
+  the room once ([below](#a-call-left-in-progress-with-nobody-in-it-5048)). Until a start
+  comes, nothing ends such a call before the next boot's reset or the plan's meeting cap.
 - After a failed rejoin the call page's toolbar stays over no call: the page's `joined` does
   not follow the store's `isInCall`, as after master's `room:call_ended`. A follow-up.
 - A pass whose media landed on the newest socket while its session is on the one before
@@ -306,6 +308,61 @@ when it unmounts. `crates/tests/src/conference_rejoin_tests.rs`: a start of a ca
 progress sends no `room:call_started` and rings no bell; a join naming its page's old
 connection ends that connection's media at once; a join ends no connection but the
 caller's own in the room.
+
+### A call left in progress with nobody in it (#5048)
+
+A call can stay `in_progress` with nobody in it, because nothing that ends a call reached
+it:
+- a start whose join never came: the call never had a session, so no leave can bring its
+  count to 0 and end it;
+- a last leave whose end never ran: the leave closed the session and the count
+  (`dao/room.rs:951` `leave_participant`), and the pod went before
+  `settle_call_after_departure` (`call.rs:342`) ended the call;
+- a room leave whose owner pod did not answer (`revoke.rs:223` `room_membership_ended`).
+
+Since #5047 a start tells the room only when it flips the call to `in_progress`, so the
+next start of such a call found it in progress and began it again in silence: nobody was
+rung, though for the room a call was starting. Now a start that finds the call held by
+nobody for a minute ends it first, and its transition tells the room once.
+
+```mermaid
+flowchart TD
+    S["POST call/start"] --> Q{"in progress, count 0,<br/>no session open,<br/>begun and emptied 60 s ago or more?"}
+    Q -- yes --> E["end it: one conditional write,<br/>its stats record closed as orphaned"]
+    Q -- no --> T
+    E --> T{"start_call: did this start<br/>flip the call to in_progress?"}
+    T -- yes --> N["room:call_started, and a bell for<br/>every member but the caller"]
+    T -- no --> Z["tells no one"]
+```
+
+| Part | Where | Rule |
+|---|---|---|
+| The check | `crates/modules/conference/src/call.rs:41`, `start_call_after_an_orphan` (`:573`) | Every `call/start` runs it before its transition (`start_call`). A check that fails is logged, and the start goes on as before it |
+| Nobody in it | `crates/services/src/dao/room.rs:1268` `end_orphaned_call` | The call is `in_progress` with `participant_count` 0, no session of the room is open, and none closed within the window |
+| The window | `ORPHANED_AFTER` (`call.rs:547`), 60 s | Counted from the later of the call's start (`actual_start_time`) and the last close of a session in the room. A call begun or emptied seconds ago is no orphan, however long the meeting has run |
+| The end | `dao/room.rs:1291` | One `find_one_and_update` on the room with every condition in its filter, writing what `end_call` writes: `ended`, `actual_end_time`, `current_call_id` unset. Of two pods' starts racing, one ends the call and one wins the transition. A join landing between the sessions' read and the room's write pushes its session before it bumps the count, so its session belongs to the new call |
+| The stats record | `call.rs:592` | The orphan's `call_sessions` record closes with `end_reason: "orphaned"` (`ORPHANED`, `:550`). The new call gets its own, as every transition does |
+| Left out | | No `room:call_ended`: the start that follows at once says the call is on, and a page rejoining that room would take an end as its leave (`ui/src/stores/ws.ts:471`). The media room stays: the start claims or routes it (`call.rs:56`), and the new call takes it over |
+
+**A pod roll is never taken for an orphan.** What each moment of a roll leaves in the store:
+
+| Moment | What the store holds | What a rejoining page's start does |
+|---|---|---|
+| The dying pod exits | On SIGTERM it runs `shutdown_cleanup` and exits 3 s later without ending its user sockets (`crates/api/src/main.rs:370`), so their close (`crates/api/src/ws/handler.rs:661`) never runs. Every session stays open, the count up, the call in progress | Sessions are open: no orphan. The page's start (`stores/conference.ts:885`) and join (`:887`) tell no one |
+| A new pod boots | The pod that takes the startup lease (`main.rs:235`, 120 s) ends every call in progress and closes their sessions (`maintenance.rs:21`, `:63`) | The first page back flips the call and tells the room once, as since #5047. The other pages' starts find it begun seconds ago: no orphan |
+| The leaves ran, the end did not | Every session closed seconds ago, the count 0, the call in progress since long ago | The room emptied within the window: no orphan |
+
+**Tests.** `crates/tests/src/conference_rejoin_tests.rs`: two orphans, a start whose join
+never came and a last leave an hour ago whose end never ran, are each ended by the next
+start, which tells the room once and rings every member but the caller once; the orphan's
+stats record closes as `orphaned`. Then the three moments of a roll above, which tell the
+room no more than master does. Against master the two orphans fail and the three rolls
+pass. A window of 0 fails the roll after the boot reset, and a window counted from the
+call's start alone fails the roll whose leaves ran.
+
+**Still open.** Until a start comes, such a call stays `in_progress`: nothing ends it on its
+own before the next boot's reset or the plan's meeting cap, and the room list shows a call
+in progress meanwhile.
 
 ### Who may use `media:*`: the participants of the call
 

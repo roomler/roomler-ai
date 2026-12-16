@@ -38,7 +38,7 @@ pub async fn call_start(
     // call/start (retry, second pod, second user) neither resets
     // actual_start_time nor creates a duplicate call_sessions doc.
     let call_id = ObjectId::new();
-    let began = state.rooms.start_call(rid, call_id).await?;
+    let began = start_call_after_an_orphan(&state, rid, call_id).await?;
     if let Some(started_at) = began
         && state.settings.stats.enabled
         && let Err(e) = state
@@ -537,4 +537,67 @@ pub async fn participants(
         .collect();
 
     Ok(Json(items))
+}
+
+/// #5048 — how long a call in progress must have held nobody before a start
+/// ends it and begins a new one. Measured from the later of the call's start
+/// and the last close of a session in its room, so a pod roll's rejoin, which
+/// finds the call empty for the seconds its pages take to come back, is never
+/// taken for an orphan.
+pub const ORPHANED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The `stats.call_sessions` end reason of a call a start ended as an orphan.
+pub const ORPHANED: &str = "orphaned";
+
+/// `call/start`'s transition (stats PR-2), after ending the call it finds
+/// orphaned (#5048).
+///
+/// A call can stay `in_progress` with nobody in it: a start whose join never
+/// came, a last leave whose end never ran (the pod went between the two), a
+/// room leave whose owner pod did not answer (`revoke.rs`). Since #5047 the
+/// room hears "a call started" only on the transition, so the next start
+/// found such a call in progress and began it again in silence. Now a start
+/// that finds the call held by nobody for [`ORPHANED_AFTER`] ends it first,
+/// in one conditional write (`RoomDao::end_orphaned_call`), and closes its
+/// stats record as [`ORPHANED`]. The transition that follows tells the room
+/// once. Of two pods racing, one ends the call and one start wins the
+/// transition.
+///
+/// The rest of an end is left out on purpose. No `room:call_ended`: the start
+/// that follows at once says the call is on, and a page rejoining that room
+/// would take an end as its leave (`ui/src/stores/ws.ts`, `room:call_ended`).
+/// And the media room stays: the start claims or routes it, and the new call
+/// takes it over.
+///
+/// A check that fails is logged, and the start goes on as before it.
+async fn start_call_after_an_orphan(
+    state: &ConferenceState,
+    rid: ObjectId,
+    call_id: ObjectId,
+) -> Result<Option<bson::DateTime>, ApiError> {
+    let window = i64::try_from(ORPHANED_AFTER.as_millis()).unwrap_or(i64::MAX);
+    let empty_since = bson::DateTime::from_millis(
+        bson::DateTime::now()
+            .timestamp_millis()
+            .saturating_sub(window),
+    );
+    match state.rooms.end_orphaned_call(rid, empty_since).await {
+        Ok(Some(orphan)) => {
+            tracing::info!(
+                room = %rid, call = ?orphan.call_id, started_at = ?orphan.started_at,
+                "call/start: ended a call left in progress with nobody in it"
+            );
+            if let Some(ended) = orphan.call_id
+                && state.settings.stats.enabled
+                && let Err(e) = state.stats.close_call_session(ended, ORPHANED).await
+            {
+                tracing::debug!(room = %rid, %e, "call session close failed (orphaned)");
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(room = %rid, %e, "call/start: the orphaned-call check failed; starting as before");
+        }
+    }
+    Ok(state.rooms.start_call(rid, call_id).await?)
 }
