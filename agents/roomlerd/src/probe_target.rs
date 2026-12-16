@@ -49,7 +49,7 @@
 //! | OS | Module | Window | Pointer | On top |
 //! |---|---|---|---|---|
 //! | Windows | `win` | a `WS_POPUP` with `WS_EX_TOPMOST`, per-monitor DPI aware | `WM_MOUSEMOVE` | re-asserted every 500 ms (the taskbar is topmost too) |
-//! | macOS | `mac` (`viewer-indicator-macos`) | a borderless `NSWindow` at the screen-saver level, sized in points so its backing holds exactly 144 × 80 pixels | `mouseMoved:` through an always-active tracking area | its level is above the Dock and the menu bar |
+//! | macOS | `mac` (`viewer-indicator-macos`) | a non-activating `NSPanel` that becomes key (and takes key back, [`KeyWatch`]), at the screen-saver level, sized in points so its backing holds exactly 144 × 80 pixels; refused outside the person's GUI session ([`NO_GUI_SESSION_REFUSAL`]) | `mouseMoved:` through an always-active tracking area | its level is above the Dock and the menu bar |
 //! | Linux, X11 | `x11` (`scrap-capture`) | an override-redirect window on the RandR primary monitor, the one the X11 capture reads | `MotionNotify` | restacked above every 500 ms |
 //! | Linux, Wayland | none: [`linux_session_refusal`] | — | — | — |
 //!
@@ -58,7 +58,11 @@
 //! placed and stacked by the compositor, so the marker would not land in the
 //! corner the viewer reads. On a Wayland session `probe-target` refuses with
 //! that reason, before it opens anything, rather than open a window in the
-//! wrong place and let a run time nothing.
+//! wrong place and let a run time nothing. A shell that reaches Xwayland
+//! through a bare `DISPLAY` (an ssh shell with `DISPLAY=:0`, `sudo -u`, a user
+//! unit) carries no Wayland variable, so the X server itself is asked as well
+//! ([`XWAYLAND_REFUSAL`]), and a display no local socket reaches (`ssh -X`)
+//! is refused too ([`NO_LOCAL_X_REFUSAL`]).
 //!
 //! ⚠️ **A bench tool, run on purpose.** It covers the corner of the screen
 //! (on Windows, the clock in the taskbar), it holds the remote pointer in its
@@ -223,6 +227,79 @@ pub fn pad_cursor() -> Vec<u8> {
     px
 }
 
+/// N5 — a cell's cursor carries its number in a grid of `CURSOR_GRID ×
+/// CURSOR_GRID` blocks, the 16 bits of `bench_marker::word(cell)` (the cell
+/// and its CRC-4), most significant first, row by row: black is 1, white 0.
+pub const CURSOR_GRID: u32 = 4;
+/// One block's side in a cell's cursor, in pixels.
+pub const CURSOR_BLOCK: u32 = CURSOR_W / CURSOR_GRID;
+
+/// FR-167 R12 part 3, N5 — the cursor a window shows while the pointer is in
+/// `cell`, BGRA, top-down, `CURSOR_W × CURSOR_W`, every pixel opaque, its
+/// hotspot at [`CURSOR_HOT`]. A move onto another cell changes the cursor as
+/// it changes the marker, and the host's cursor channel sends the new image
+/// (`cursor:shape`, `capture::cursor`), so a viewer that reads the cell back
+/// out of it ([`cursor_cell`], mirrored by `probeCursorCell` in
+/// `ui/src/composables/rcBench.ts`) times move sent → cursor message
+/// received: the cursor's own path, beside the picture's. Opaque all over, so
+/// no capture crops it (`x11_cursor::shape_of` drops a transparent border).
+pub fn cell_cursor(cell: u16) -> Vec<u8> {
+    let word = bench_marker::word(cell);
+    let mut px = vec![0u8; (CURSOR_W * CURSOR_W * 4) as usize];
+    for y in 0..CURSOR_W {
+        for x in 0..CURSOR_W {
+            let bit = (y / CURSOR_BLOCK) * CURSOR_GRID + x / CURSOR_BLOCK;
+            let v = if (word >> (15 - bit)) & 1 == 1 {
+                0x00
+            } else {
+                0xFF
+            };
+            let i = ((y * CURSOR_W + x) * 4) as usize;
+            px[i..i + 4].copy_from_slice(&[v, v, v, 0xFF]);
+        }
+    }
+    px
+}
+
+/// The cell a cursor image carries ([`cell_cursor`]), read at each block's
+/// centre, or `None` for any other image: not square, a block neither clearly
+/// black nor clearly white or not opaque, or a CRC that does not match. Any
+/// square whose side is a multiple of the grid reads, so a cursor an OS drew
+/// larger still does. BGRA, top-down, `w × h × 4` bytes.
+pub fn cursor_cell(bgra: &[u8], w: u32, h: u32) -> Option<u16> {
+    if w != h || w < CURSOR_GRID || !w.is_multiple_of(CURSOR_GRID) {
+        return None;
+    }
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let px = bgra.get(..len)?;
+    let block = w / CURSOR_GRID;
+    let mut word: u16 = 0;
+    for by in 0..CURSOR_GRID {
+        for bx in 0..CURSOR_GRID {
+            let (x, y) = (bx * block + block / 2, by * block + block / 2);
+            let i = ((y * w + x) * 4) as usize;
+            let (b, g, r, a) = (
+                u32::from(px[i]),
+                u32::from(px[i + 1]),
+                u32::from(px[i + 2]),
+                px[i + 3],
+            );
+            if a < 0xC0 {
+                return None;
+            }
+            let luma = (299 * r + 587 * g + 114 * b) / 1000;
+            let bit = match luma {
+                0..=63 => 1,
+                193..=255 => 0,
+                _ => return None,
+            };
+            word = (word << 1) | bit;
+        }
+    }
+    let cell = word >> 4;
+    ((1..=CELLS).contains(&cell) && bench_marker::word(cell) == word).then_some(cell)
+}
+
 /// The refusal a Wayland session gets (N17): said before anything opens.
 pub const WAYLAND_REFUSAL: &str = "probe-target cannot run on a Wayland session: a Wayland client \
      cannot place its window or keep it above others, and an Xwayland window is placed and \
@@ -234,15 +311,37 @@ pub const WAYLAND_REFUSAL: &str = "probe-target cannot run on a Wayland session:
 pub const NO_DISPLAY_REFUSAL: &str = "probe-target needs the signed-in X11 desktop: DISPLAY is \
      not set. Run it from a terminal in that session, as the person signed in there";
 
+/// #5015's review, m2 — the refusal an Xwayland server gets when the
+/// environment did not say Wayland: a bare `DISPLAY=:0` in an ssh shell, a
+/// `sudo -u` or a user unit on a Wayland desktop. Asked of the server itself,
+/// as the capture asks it (`capture::x_server_is_xwayland`, FR-93).
+pub const XWAYLAND_REFUSAL: &str = "probe-target cannot run on Xwayland: the X server on \
+     DISPLAY says it is a Wayland compositor's Xwayland, so the window would be placed and \
+     stacked by the compositor, and this host's capture does not read that X server's root. \
+     Bench this host from an X11 (Xorg) session, or with a roomlerd built with the synthetic \
+     source";
+
+/// m2 — the refusal a display no local socket reaches gets: `ssh -X`'s
+/// `localhost:10.0` is the viewer's own screen, never this host's, and a TCP
+/// connect to a closed port can hang for a minute (`capture::x_server_query`).
+pub const NO_LOCAL_X_REFUSAL: &str = "probe-target needs this host's own X server: no local \
+     X server accepted this process on DISPLAY (a forwarded ssh -X display is another \
+     machine's screen; or no XAUTHORITY, as under sudo -u). Run it from a terminal in the \
+     signed-in X11 session, as the person signed in there";
+
 /// Why a Linux session cannot run the window, or `None` when it can: an X11
-/// session with a display. Read from the session's own environment
-/// (`XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`), so a terminal in a
-/// Wayland session refuses even though Xwayland gives it a `DISPLAY`. A pure
-/// function, so every OS's test lane reads its cases.
+/// session whose display is a local, real X server. Read from the session's
+/// own environment (`XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`), so a
+/// terminal in a Wayland session refuses even though Xwayland gives it a
+/// `DISPLAY`; then, only when the environment passes, `xwayland(display)`
+/// asks the server itself (m2): `Some(true)` for Xwayland, `Some(false)` for
+/// a real X server, `None` when no local socket reaches one. Pure but for
+/// that question, so every OS's test lane reads its cases.
 pub fn linux_session_refusal(
     session_type: Option<&str>,
     wayland_display: Option<&str>,
     display: Option<&str>,
+    xwayland: impl FnOnce(&str) -> Option<bool>,
 ) -> Option<&'static str> {
     fn set(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|v| !v.is_empty())
@@ -260,10 +359,157 @@ pub fn linux_session_refusal(
     if wayland {
         return Some(WAYLAND_REFUSAL);
     }
-    if set(display).is_none() {
+    let Some(display) = set(display) else {
         return Some(NO_DISPLAY_REFUSAL);
+    };
+    match xwayland(display) {
+        Some(false) => None,
+        Some(true) => Some(XWAYLAND_REFUSAL),
+        None => Some(NO_LOCAL_X_REFUSAL),
     }
-    None
+}
+
+/// #5015's review, m3 — the refusal a Mac process outside the person's GUI
+/// login session gets (`CGSessionCopyCurrentDictionary` answers none: a start
+/// over `roomler exec`, `roomler ssh` or launchd). Said before any window is
+/// made.
+pub const NO_GUI_SESSION_REFUSAL: &str = "probe-target needs the signed-in Mac desktop: this \
+     process is outside any GUI login session (started over roomler exec, roomler ssh or by \
+     launchd), so the window server would not show its window. Run it from Terminal in that \
+     session, as the person signed in there";
+
+/// m3 — the refusal a Mac window the window server did not show gets.
+pub const NOT_SHOWN_REFUSAL: &str = "probe-target: the window server did not show the window \
+     (it has no window number, or it is not on screen), so a run would time nothing. Run it \
+     from Terminal in the signed-in Mac session, as the person signed in there";
+
+/// m3 — why a made Mac window cannot serve a run, or `None`: AppKit numbers
+/// a window above 0 only when the window server gave it a device (the
+/// session panel's test, `indicator::mac`), and a window ordered front that
+/// is not visible never reached the screen.
+pub fn mac_window_refusal(window_number: isize, visible: bool) -> Option<&'static str> {
+    (window_number <= 0 || !visible).then_some(NOT_SHOWN_REFUSAL)
+}
+
+/// m1 — how often the Mac window looks whether it is still key, the cadence
+/// at which the Windows one re-asserts topmost.
+pub const KEY_LOOK_EVERY: Duration = Duration::from_millis(500);
+/// m1 — looks in a row without key, a retake asked at each, before the
+/// window says it cannot take key back.
+pub const KEY_LOOKS_BEFORE_WARNING: u32 = 2;
+/// m1 — the least time between two "took key back" lines: retakes in between
+/// are counted into the next line, so a window that keeps losing key does not
+/// flood the terminal.
+pub const KEY_LINE_EVERY: Duration = Duration::from_secs(10);
+
+/// #5015's review, m1 — the Mac window's watch on its key status. Only a key
+/// window's cursor holds while this app is inactive, and the Mac capture
+/// draws the pointer into its frames: once anything else takes key (a click
+/// elsewhere, Approve on a consent panel as the viewer reconnects, a
+/// notification), the system arrow is back over the marker and every probe
+/// reads nothing. So the window looks every [`KEY_LOOK_EVERY`], asks for key
+/// back when it lost it, and says so: one line per retake, at most one per
+/// [`KEY_LINE_EVERY`], a WARNING when it cannot, and a count at the end.
+///
+/// #5017's review, m2: it asks for key back only while the pointer is over
+/// the window ([`retake_key`]). The pad's cursor matters only there, and a
+/// probe puts the pointer there; a person answering a prompt that needs key,
+/// or pressing Ctrl-C in Terminal, has it elsewhere, and keeps key.
+#[derive(Debug, Default)]
+pub struct KeyWatch {
+    retakes: u32,
+    unsaid: u32,
+    last_line: Option<Duration>,
+    unkeyed: u32,
+    warned: bool,
+}
+
+/// m2 — whether a look asks for key back: only when the window is not key
+/// and the pointer is over it.
+pub fn retake_key(was_key: bool, pointer_over: bool) -> bool {
+    !was_key && pointer_over
+}
+
+/// m2 — whether the pointer `p` is over a window whose frame is `(x, y, w,
+/// h)`, both in AppKit's screen points (origin bottom-left). The edges count
+/// on both sides: AppKit's pointer y runs 1 to the screen's height, a point
+/// above the pixel rows, and the window sits on the screen's bottom edge.
+pub fn pointer_over(frame: (f64, f64, f64, f64), p: (f64, f64)) -> bool {
+    let (x, y, w, h) = frame;
+    p.0 >= x && p.0 <= x + w && p.1 >= y && p.1 <= y + h
+}
+
+impl KeyWatch {
+    /// One look, `at` after the window opened: `was_key` before it, whether
+    /// the pointer was over the window, and `key_now` after the retake it
+    /// asked for ([`retake_key`]). The line to print, if any.
+    pub fn look(
+        &mut self,
+        was_key: bool,
+        key_now: bool,
+        pointer_over: bool,
+        at: Duration,
+    ) -> Option<String> {
+        if was_key && self.unkeyed == 0 {
+            return None;
+        }
+        if !was_key && !key_now && !pointer_over {
+            // m2 — not asked: the pointer is elsewhere, so whatever took key
+            // keeps it. No retake, and no step towards the warning.
+            return None;
+        }
+        if was_key || key_now {
+            // Key again: this look's retake, or an earlier one AppKit
+            // finished between two looks.
+            self.unkeyed = 0;
+            self.warned = false;
+            self.retakes += 1;
+            self.unsaid += 1;
+            if self
+                .last_line
+                .is_some_and(|t| at.saturating_sub(t) < KEY_LINE_EVERY)
+            {
+                return None;
+            }
+            let n = std::mem::take(&mut self.unsaid);
+            self.last_line = Some(at);
+            let secs = at.as_secs_f64();
+            return Some(if n == 1 {
+                format!(
+                    "probe-target: at +{secs:.1} s the window was not key and took key back: \
+                     the pad shows its own cursor again"
+                )
+            } else {
+                format!(
+                    "probe-target: the window took key back {n} times up to +{secs:.1} s \
+                     ({} in all): the pad shows its own cursor again",
+                    self.retakes
+                )
+            });
+        }
+        self.unkeyed += 1;
+        if self.unkeyed < KEY_LOOKS_BEFORE_WARNING || self.warned {
+            return None;
+        }
+        self.warned = true;
+        Some(format!(
+            "probe-target: WARNING at +{:.1} s the window has lost key and cannot take it back, \
+             so the system arrow may cover the marker and probes may read nothing: left-click \
+             the pad once",
+            at.as_secs_f64()
+        ))
+    }
+
+    /// The run's last line about key, when the window ever lost it.
+    pub fn closing_line(&self) -> Option<String> {
+        match self.retakes {
+            0 => None,
+            1 => Some("probe-target: the window took key back once in this run".to_string()),
+            n => Some(format!(
+                "probe-target: the window took key back {n} times in this run"
+            )),
+        }
+    }
 }
 
 /// Run the window until it closes: after `seconds`, or on a right-click.
@@ -286,6 +532,7 @@ pub fn run(seconds: u64) -> anyhow::Result<()> {
         var("XDG_SESSION_TYPE").as_deref(),
         var("WAYLAND_DISPLAY").as_deref(),
         var("DISPLAY").as_deref(),
+        crate::capture::x_server_xwayland,
     ) {
         anyhow::bail!(why);
     }
@@ -452,12 +699,74 @@ mod tests {
         assert_eq!(read_back(&window, 1920, 1080), Some(9));
     }
 
+    /// N5 — each cell's cursor reads back as that cell and no other, at its
+    /// own size and drawn twice as large; the number sits where the viewer's
+    /// mirror looks (cell 7's word is 0x0079, MSB first, row by row); and a
+    /// cursor that is not one of these reads as nothing.
+    #[test]
+    fn a_cells_cursor_carries_its_number() {
+        for cell in 1..=CELLS {
+            let px = cell_cursor(cell);
+            assert_eq!(px.len(), (CURSOR_W * CURSOR_W * 4) as usize);
+            assert!(
+                px.chunks_exact(4).all(|p| p[3] == 0xFF),
+                "cell {cell}: opaque"
+            );
+            assert_eq!(cursor_cell(&px, CURSOR_W, CURSOR_W), Some(cell));
+            let big = CURSOR_W * 2;
+            let mut doubled = vec![0u8; (big * big * 4) as usize];
+            for y in 0..big {
+                for x in 0..big {
+                    let s = (((y / 2) * CURSOR_W + x / 2) * 4) as usize;
+                    let d = ((y * big + x) * 4) as usize;
+                    doubled[d..d + 4].copy_from_slice(&px[s..s + 4]);
+                }
+            }
+            assert_eq!(
+                cursor_cell(&doubled, big, big),
+                Some(cell),
+                "cell {cell} at 2x"
+            );
+        }
+        assert_eq!(bench_marker::word(7), 0x0079);
+        let seven = cell_cursor(7);
+        let bit_at = |bx: u32, by: u32| {
+            let (x, y) = (bx * CURSOR_BLOCK + 1, by * CURSOR_BLOCK + 1);
+            u16::from(seven[((y * CURSOR_W + x) * 4) as usize] == 0)
+        };
+        let read: u16 = (0..CURSOR_GRID * CURSOR_GRID).fold(0, |w, i| {
+            (w << 1) | bit_at(i % CURSOR_GRID, i / CURSOR_GRID)
+        });
+        assert_eq!(read, 0x0079);
+        // Not a cell's cursor: the pad's cross, all white, a grey block, a
+        // flipped bit (the CRC), and a cursor that is not square.
+        assert_eq!(cursor_cell(&pad_cursor(), CURSOR_W, CURSOR_W), None);
+        assert_eq!(
+            cursor_cell(&vec![0xFF; seven.len()], CURSOR_W, CURSOR_W),
+            None
+        );
+        let mut grey = seven.clone();
+        let c = ((4 * CURSOR_W + 4) * 4) as usize;
+        grey[c..c + 3].copy_from_slice(&[128, 128, 128]);
+        assert_eq!(cursor_cell(&grey, CURSOR_W, CURSOR_W), None);
+        let mut flipped = seven.clone();
+        let c = ((28 * CURSOR_W + 28) * 4) as usize;
+        let v = 0xFF - flipped[c];
+        flipped[c..c + 3].copy_from_slice(&[v, v, v]);
+        assert_eq!(cursor_cell(&flipped, CURSOR_W, CURSOR_W), None);
+        assert_eq!(cursor_cell(&seven, CURSOR_W, CURSOR_W / 2), None);
+        // A cell's cursor parked on a cell's centre stays inside the pad.
+        assert!(CURSOR_HOT.1 <= PAD_H / 2 && CURSOR_W - CURSOR_HOT.1 <= PAD_H / 2);
+    }
+
     /// N17 — a Wayland session refuses before anything opens, with the
     /// reason; an X11 session with a display runs; a shell with no display
     /// is told where to run it.
     #[test]
     fn a_wayland_session_is_refused_and_an_x11_one_runs() {
-        let r = linux_session_refusal;
+        // A real, local X server; the environment's cases never reach the
+        // server's own answer unless they pass (m2 has its own test).
+        let r = |s, w, d| linux_session_refusal(s, w, d, |_| Some(false));
         // GNOME or KDE on Wayland: Xwayland gives the terminal a DISPLAY, and
         // the window would still land where the compositor puts it.
         assert_eq!(
@@ -484,6 +793,183 @@ mod tests {
         assert_eq!(r(None, None, Some("")), Some(NO_DISPLAY_REFUSAL));
         assert!(WAYLAND_REFUSAL.contains("Wayland"));
         assert!(NO_DISPLAY_REFUSAL.contains("DISPLAY"));
+    }
+
+    /// #5015's review, m2 — a shell whose environment passes still asks the
+    /// X server itself: a bare `DISPLAY=:0` reaching a Wayland desktop's
+    /// Xwayland is refused, and so is a display no local socket reaches. A
+    /// refused environment never asks the server.
+    #[test]
+    fn an_xwayland_server_behind_a_bare_display_is_refused() {
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let server = |answer: Option<bool>| {
+            let asked = &asked;
+            move |d: &str| {
+                asked.borrow_mut().push(d.to_string());
+                answer
+            }
+        };
+        // ssh with DISPLAY=:0 into GNOME on Wayland: no Wayland variable.
+        assert_eq!(
+            linux_session_refusal(None, None, Some(" :0 "), server(Some(true))),
+            Some(XWAYLAND_REFUSAL)
+        );
+        // A session that says X11 is still asked: the server decides.
+        assert_eq!(
+            linux_session_refusal(Some("x11"), None, Some(":0"), server(Some(true))),
+            Some(XWAYLAND_REFUSAL)
+        );
+        // ssh -X: a forwarded display no local socket reaches.
+        assert_eq!(
+            linux_session_refusal(None, None, Some("localhost:10.0"), server(None)),
+            Some(NO_LOCAL_X_REFUSAL)
+        );
+        assert_eq!(
+            linux_session_refusal(Some("x11"), None, Some(":1"), server(Some(false))),
+            None
+        );
+        assert_eq!(
+            *asked.borrow(),
+            [":0", ":0", "localhost:10.0", ":1"],
+            "the server is asked about the display, trimmed"
+        );
+        // Refused by the environment: the server is never asked.
+        let never = |_: &str| -> Option<bool> { panic!("asked the X server of a refused shell") };
+        assert_eq!(
+            linux_session_refusal(Some("wayland"), None, Some(":0"), never),
+            Some(WAYLAND_REFUSAL)
+        );
+        assert_eq!(
+            linux_session_refusal(Some("x11"), None, None, never),
+            Some(NO_DISPLAY_REFUSAL)
+        );
+        assert!(XWAYLAND_REFUSAL.contains("Xwayland"));
+        assert!(NO_LOCAL_X_REFUSAL.contains("ssh -X"));
+    }
+
+    /// m3 — a Mac window counts only once the window server showed it.
+    #[test]
+    fn a_mac_window_the_window_server_did_not_show_is_refused() {
+        assert_eq!(mac_window_refusal(4711, true), None);
+        assert_eq!(mac_window_refusal(0, true), Some(NOT_SHOWN_REFUSAL));
+        assert_eq!(mac_window_refusal(-1, true), Some(NOT_SHOWN_REFUSAL));
+        assert_eq!(mac_window_refusal(4711, false), Some(NOT_SHOWN_REFUSAL));
+        assert!(NO_GUI_SESSION_REFUSAL.contains("roomler exec"));
+        assert!(NO_GUI_SESSION_REFUSAL.contains("Terminal"));
+    }
+
+    /// m1 — the Mac window keeps key: a loss is taken back and said once, a
+    /// run of losses is counted rather than flooding, a loss it cannot undo
+    /// is a WARNING after [`KEY_LOOKS_BEFORE_WARNING`] looks, said once, and
+    /// the run ends with the count.
+    #[test]
+    fn the_mac_window_takes_key_back_and_says_so() {
+        let s = Duration::from_secs_f64;
+        let mut w = KeyWatch::default();
+        assert_eq!(w.look(true, true, true, s(0.5)), None, "key all along");
+        assert_eq!(w.closing_line(), None, "never lost: nothing to say");
+        // A click elsewhere at ~1 s; the next look takes key back at once.
+        let line = w.look(false, true, true, s(1.0)).expect("a retake is said");
+        assert!(
+            line.contains("+1.0 s") && line.contains("took key back"),
+            "{line}"
+        );
+        // Lost again 2 s later: within KEY_LINE_EVERY, counted, not said.
+        assert_eq!(w.look(false, true, true, s(3.0)), None);
+        assert_eq!(w.look(false, true, true, s(5.0)), None);
+        // The next line after KEY_LINE_EVERY carries the two unsaid and this.
+        let line = w.look(false, true, true, s(11.5)).expect("said again");
+        assert!(
+            line.contains("3 times") && line.contains("(4 in all)"),
+            "{line}"
+        );
+        // AppKit finishes a retake between looks: counted at the next look.
+        assert_eq!(
+            w.look(false, false, true, s(30.0)),
+            None,
+            "one look without key"
+        );
+        let line = w.look(true, true, true, s(30.5)).expect("the late retake");
+        assert!(line.contains("+30.5 s"), "{line}");
+        // A loss it cannot undo: a WARNING at the second look, once.
+        assert_eq!(w.look(false, false, true, s(50.0)), None);
+        let warn = w.look(false, false, true, s(50.5)).expect("the warning");
+        assert!(
+            warn.contains("WARNING") && warn.contains("left-click the pad"),
+            "{warn}"
+        );
+        assert_eq!(w.look(false, false, true, s(51.0)), None, "warned once");
+        // A person's left-click on the pad makes it key: said, the warning
+        // re-armed for a later loss.
+        assert!(w.look(true, true, true, s(70.0)).is_some());
+        assert_eq!(w.look(false, false, true, s(90.0)), None);
+        assert!(
+            w.look(false, false, true, s(90.5)).is_some(),
+            "warned again"
+        );
+        assert_eq!(
+            w.closing_line().as_deref(),
+            Some("probe-target: the window took key back 6 times in this run")
+        );
+        let mut once = KeyWatch::default();
+        once.look(false, true, true, s(1.0));
+        assert_eq!(
+            once.closing_line().as_deref(),
+            Some("probe-target: the window took key back once in this run")
+        );
+        assert_eq!(KEY_LOOK_EVERY, Duration::from_millis(500));
+    }
+
+    /// #5017's review, m2 — the Mac window asks for key back only while the
+    /// pointer is over it, so a prompt that needs key, or Terminal's Ctrl-C,
+    /// keeps key while the pointer is elsewhere: no retake, no line, and no
+    /// step towards the warning. Back over the pad, the next look retakes.
+    #[test]
+    fn the_mac_window_leaves_key_alone_while_the_pointer_is_elsewhere() {
+        let s = Duration::from_secs_f64;
+        assert!(retake_key(false, true), "not key, pointer over: ask");
+        assert!(
+            !retake_key(false, false),
+            "not key, pointer elsewhere: leave it"
+        );
+        assert!(!retake_key(true, true), "key: nothing to ask");
+        assert!(!retake_key(true, false));
+
+        // The window, 72 × 40 points at the screen's bottom-right corner of a
+        // 1512 × 982 point screen: AppKit's origin is bottom-left.
+        let frame = (1440.0, 0.0, 72.0, 40.0);
+        assert!(pointer_over(frame, (1476.0, 20.0)), "a cell's centre");
+        assert!(pointer_over(frame, (1440.0, 0.0)), "the bottom-left edge");
+        assert!(pointer_over(frame, (1512.0, 40.0)), "the top-right edge");
+        assert!(!pointer_over(frame, (1439.5, 20.0)), "left of it");
+        assert!(!pointer_over(frame, (1476.0, 40.5)), "above it");
+        assert!(!pointer_over(frame, (700.0, 500.0)), "a prompt mid-screen");
+
+        let mut w = KeyWatch::default();
+        assert_eq!(w.look(true, true, true, s(0.5)), None, "key all along");
+        // Terminal takes key for Ctrl-C, the pointer on Terminal: many looks,
+        // none asks, none warns.
+        for i in 0..10 {
+            let at = s(1.0 + f64::from(i) * 0.5);
+            assert_eq!(w.look(false, false, false, at), None, "{at:?}");
+        }
+        assert_eq!(w.closing_line(), None, "nothing was taken back");
+        // A probe puts the pointer on the pad: the next look retakes.
+        let line = w.look(false, true, true, s(7.0)).expect("a retake is said");
+        assert!(line.contains("took key back"), "{line}");
+        // A failed ask, then the pointer leaves: the leave is no step towards
+        // the warning; it comes at the second failed ask.
+        assert_eq!(w.look(false, false, true, s(20.0)), None, "one failed ask");
+        assert_eq!(w.look(false, false, false, s(20.5)), None, "not asked");
+        assert_eq!(w.look(false, false, false, s(21.0)), None, "not asked");
+        let warn = w
+            .look(false, false, true, s(21.5))
+            .expect("the second failed ask warns");
+        assert!(warn.contains("WARNING"), "{warn}");
+        assert_eq!(
+            w.closing_line().as_deref(),
+            Some("probe-target: the window took key back once in this run")
+        );
     }
 
     /// Paste the window into a `w × h` frame's bottom-right corner and read
@@ -550,6 +1036,15 @@ mod tests {
             want,
             "rcBench.ts's PROBE_TARGET drifted from probe_target.rs"
         );
+        // N5 — the cursor the viewer reads a cell out of.
+        let line = ts
+            .lines()
+            .find(|l| l.trim_start().starts_with("export const PROBE_CURSOR ="))
+            .expect("rcBench.ts exports PROBE_CURSOR on one line");
+        let want = format!(
+            "export const PROBE_CURSOR = {{ side: {CURSOR_W}, grid: {CURSOR_GRID} }} as const"
+        );
+        assert_eq!(line.trim(), want, "rcBench.ts's PROBE_CURSOR drifted");
         // The marker the viewer decodes: the same blocks, grid and margin.
         let marker = include_str!("../../../ui/src/workers/rc-bench-marker.ts");
         for (name, value) in [

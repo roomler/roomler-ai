@@ -26,6 +26,13 @@
 //! known, and a session whose cell is unproven on B would read every frame
 //! back. The first session that asks starts the child and keeps one device.
 //!
+//! The rule is ONE predicate with two readers (FR-167 D31, #5014):
+//! `encode::caps::shared::covers`. This claim reads it of device A's adapter;
+//! the pump's capture hold reads it at the pump's open, before any device
+//! exists, of the adapter that owns the primary output, the one device A is
+//! made on ([`panel_cells_now`]), so a session that waits in its capture is one
+//! this claim takes.
+//!
 //! | Refusal | Why |
 //! |---|---|
 //! | `zero_copy_off` | GPU frames are off at the open (`gpu_frame::gpu_frames_at_open`) |
@@ -63,13 +70,13 @@ use std::time::Instant;
 
 use bson::oid::ObjectId;
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11Texture2D};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
 use windows::core::Interface;
 
 use super::dxgi_direct::VP_RETRY_AFTER;
 use crate::capture::gpu_frame::{GpuFrame, TexturePool, cell_vendor};
 use crate::capture::gpu_shared::{self, HandOff, SESSION_SYNC_MS, SharedSlots, SyncError};
-use crate::encode::caps::shared::Proof;
+use crate::encode::caps::shared::{Proof, covers};
 
 /// The rung's name while frames go out on B: the ladder's and the arm's.
 pub(crate) const SHARED: &str = "dxgi-direct-shared";
@@ -164,14 +171,22 @@ fn live_ask(cells: &[String]) -> Proof {
     }
 }
 
-/// The proven GPU-input cells of the vendor of `device`'s adapter.
+/// The proven GPU-input cells of the vendor of `device`'s adapter: the
+/// claim's read.
 fn vendor_cells(device: &ID3D11Device) -> Vec<String> {
-    let Some(vendor) = vendor_of(device) else {
-        return Vec::new();
-    };
-    crate::capture::gpu_input_cells()
-        .into_iter()
+    match vendor_of(device) {
+        Some(vendor) => cells_of_vendor(vendor, &crate::capture::gpu_input_cells()),
+        None => Vec::new(),
+    }
+}
+
+/// The cells of `cells` whose GPU input takes frames on `vendor`'s adapters:
+/// both readers' filter (FR-167 D31).
+fn cells_of_vendor(vendor: u32, cells: &[String]) -> Vec<String> {
+    cells
+        .iter()
         .filter(|c| cell_vendor(c) == Some(vendor))
+        .cloned()
         .collect()
 }
 
@@ -183,9 +198,41 @@ fn vendor_of(device: &ID3D11Device) -> Option<u32> {
         .map(|d| d.VendorId)
 }
 
+/// FR-167 D31 (#5014) — the panel vendor's proven GPU-input cells now, for
+/// the pump's capture hold (`capture::pace::shares`), which is read before any
+/// capture device exists. The vendor is the adapter's that owns the primary
+/// output, found by the rule the capture's own open binds device A by
+/// (`dxgi_direct::find_primary_output`), so the hold and the claim read the
+/// same cells. A walk, read at each pump's open, never a cache: a panel that
+/// moved between two sessions with none live (a hybrid laptop docked to an
+/// NVIDIA-driven screen) is read as it is now. `Err` when the walk failed:
+/// the hold then stays.
+pub(crate) fn panel_cells_now() -> Result<Vec<String>, String> {
+    panel_vendor_now().map(|vendor| cells_of_vendor(vendor, &crate::capture::gpu_input_cells()))
+}
+
+/// The vendor of the adapter that owns the primary output: a factory and an
+/// enumeration, no device and no duplication, so a thread bound to no desktop
+/// reads it as the capture thread would.
+fn panel_vendor_now() -> Result<u32, String> {
+    // SAFETY: DXGI's factory and enumeration, then a plain query on the
+    // adapter it returned; every out-value is owned by the interfaces.
+    unsafe {
+        let factory: IDXGIFactory1 =
+            CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
+        let (adapter, _output, _name) = super::dxgi_direct::find_primary_output(&factory)
+            .ok_or_else(|| "no hardware adapter owns the primary output".to_string())?;
+        adapter
+            .GetDesc1()
+            .map(|d| d.VendorId)
+            .map_err(|e| format!("GetDesc1: {e}"))
+    }
+}
+
 /// The claim rule ([module docs](self)): `Ok` takes device B; `Err` names why
 /// not. `cells` are the panel vendor's proven GPU-input cells; their QSV ones
-/// are asked of the proof.
+/// are asked of the proof, and the answer is read by the one predicate
+/// (`encode::caps::shared::covers`) that the pump's capture hold reads too.
 pub(crate) fn claim(cells: &[String], ask: impl FnOnce(&[String]) -> Proof) -> Result<(), String> {
     if cells.is_empty() {
         return Err("no_cell".into());
@@ -195,17 +242,7 @@ pub(crate) fn claim(cells: &[String], ask: impl FnOnce(&[String]) -> Proof) -> R
         .filter(|c| c.ends_with("_qsv"))
         .cloned()
         .collect();
-    let proof = ask(&asked);
-    match &proof {
-        Proof::Running => Err("running".into()),
-        Proof::Failed(_) => Err("failed".into()),
-        Proof::NotAsked | Proof::Answered(_) => {
-            match cells.iter().find(|c| proof.admits(c).is_err()) {
-                Some(cell) => Err(format!("not_proven:{cell}")),
-                None => Ok(()),
-            }
-        }
-    }
+    covers(cells, &ask(&asked))
 }
 
 /// Where a claimed session's frames go out.
@@ -1176,5 +1213,100 @@ mod tests {
         assert!(home.at_open(&a, true, false, cpu));
         assert!(home.hand_over(&a, &src, (w, h), (w, h), cpu).is_some());
         assert!(home.shares());
+    }
+
+    /// FR-167 D31 (#5014) — ONE predicate, two readers: on every row the
+    /// pump's capture hold (`capture::pace::shares_with`) lifts exactly where
+    /// this claim takes device B, given the same panel cells and proof. Red
+    /// first: before #5014 the hold read whether the proof answered every cell
+    /// it was asked, and the rows marked `#5014` disagreed, two of them in the
+    /// direction that put a session on CPU frames for its life.
+    #[test]
+    fn the_capture_hold_lifts_exactly_where_the_claim_takes_device_b() {
+        use crate::media_paths;
+        let on = media_paths::resolve(
+            &media_paths::parse(None),
+            &media_paths::parse(Some("capture_wait,zero_copy_shared")),
+        );
+        let both: &[&str] = &["h264_qsv", "hevc_qsv"];
+        let rows: [(&str, &[&str], Proof); 10] = [
+            (
+                "an Intel panel, every cell proven",
+                both,
+                answered(both, &[]),
+            ),
+            (
+                "#5014 case 1: an NVIDIA panel after an Intel session's proof",
+                &["h264_nvenc", "hevc_nvenc"],
+                answered(both, &[]),
+            ),
+            (
+                "#5014 case 2: a cell adopted after the proof",
+                both,
+                answered(&["h264_qsv"], &[]),
+            ),
+            (
+                "#5014, the other way: a refused cell the panel no longer has",
+                &["h264_qsv"],
+                answered(&["h264_qsv"], &["hevc_qsv"]),
+            ),
+            (
+                "a cell the child refused",
+                both,
+                answered(&["h264_qsv"], &["hevc_qsv"]),
+            ),
+            ("an AMD panel", &["h264_amf"], answered(both, &[])),
+            ("a panel whose vendor has no cell", &[], answered(both, &[])),
+            ("the first session", both, Proof::Running),
+            ("a proof no session asked", both, Proof::NotAsked),
+            ("a child that failed", both, Proof::Failed("fault".into())),
+        ];
+        let mut misses = Vec::new();
+        for (row, cells, proof) in rows {
+            let cells = strings(cells);
+            let (read, walked) = (proof.clone(), cells.clone());
+            let lifts = crate::capture::pace::shares_with(&on, move || read, move || Ok(walked));
+            let takes_b = claim(&cells, |_| proof).is_ok();
+            if lifts != takes_b {
+                misses.push(format!(
+                    "{row}: the hold lifts {lifts}, the claim takes device B {takes_b}"
+                ));
+            }
+        }
+        assert!(
+            misses.is_empty(),
+            "the hold and the claim read two predicates:\n{}",
+            misses.join("\n")
+        );
+    }
+
+    /// FR-167 D31 (#5014) — the hold's walk reads the vendor the claim reads:
+    /// that of the adapter owning the primary output, which device A is made
+    /// on (`dxgi_direct::find_primary_output`, then `create_device_on`).
+    /// Where no device is made there (a runner with no hardware output),
+    /// there is nothing to compare.
+    #[test]
+    fn the_hold_s_walk_reads_the_vendor_of_the_device_the_capture_makes() {
+        let walked = panel_vendor_now();
+        // SAFETY: DXGI's factory and enumeration, then a device on the live
+        // adapter it found, as the capture's own open makes device A.
+        let made = unsafe {
+            CreateDXGIFactory1::<IDXGIFactory1>()
+                .ok()
+                .and_then(|factory| super::super::dxgi_direct::find_primary_output(&factory))
+                .and_then(|(adapter, _, _)| {
+                    super::super::dxgi_direct::create_device_on(&adapter).ok()
+                })
+        };
+        match made {
+            Some((device, _context)) => {
+                assert_eq!(
+                    walked.as_ref().ok().copied(),
+                    vendor_of(&device),
+                    "{walked:x?}"
+                )
+            }
+            None => eprintln!("no device on the primary output's adapter here ({walked:x?})"),
+        }
     }
 }

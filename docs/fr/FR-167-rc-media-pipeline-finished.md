@@ -13,7 +13,7 @@
 
 Both fixes are queued for 0.4.248. The numbers go into FR-135 §14's rows, and the boxes that track them are here.
 
-**Then, in FR-135 §7.3's order:** R5, R7, R14 if its RED reads, R8, R10, R11 and R11b, R12, R13's second PR, R15, R16.
+**Then, in FR-135 §7.3's order:** R5, R7, R8, R10, R11 and R11b, R12, R13's second PR, R15, R16. R14 was to follow R7 only if its RED read. S5 did not read red on 2026-12-15, so R14 is dropped (§8).
 
 **Why it matters.** This is where the code shrinks. FR-135 planned the media path to grow by about 1,600 lines before it shrinks, and named stopping at that peak the one bad outcome (FR-135 §7.6). Every delete it planned is here: three pumps to one loop, eight readers to one table, two encoder doors to one, the legacy codec rank, and both temporary configuration keys. By FR-135 §7.4's figures these phases hold about 88 of its 144 engineer-days [reasoned, ±50 %], before field time and soak.
 
@@ -123,7 +123,7 @@ A phase's kill switch is the `rc_media_legacy` entry FR-135 §7.1 names. A devic
 |---|---|---|---|---|
 | **R5** `gpu-shared` child, then two D3D11 devices | §6.2, §6.3 | `zero_copy_shared` | S13, unread on Intel: R5's own Intel canary answers it before a QSV cell moves. Its `hevc_qsv` and `h264_qsv` flips wait for D2 and D16 | About 15,500 calls per 30 s and a 0.6-0.9 s reopen at a lock edge → ≤ 2,000 calls, encode p90 within ±0.5 ms, no reopen, a planted fault costing the form and not the daemon |
 | **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink` | R0's first week, met. Not M3b: R7 lands before it, and M3b is built inside R8 (D25) | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds, by its proxy (D26); a week's compare |
-| **R14** SCTP RTO floor, cursor class | §6.8 | `sctp_rto` | R7, and S5's RED. If S5 does not read red, R14 is dropped, and §8 says why | A lost chunk's stall on S5's rig → the freeze SLO, a lower floor only on an arm that reads clean |
+| **R14** SCTP RTO floor, cursor class: **dropped 2026-12-15** | §6.8 | `sctp_rto` | R7, and S5's RED. If S5 does not read red, R14 is dropped, and §8 says why. **S5 did not read red (§8)**: a lossy UDP relay's freezes are sub-second waits behind a fast retransmit, and on a TCP-carried relay a lower floor fires spuriously | A lost chunk's stall on S5's rig → the freeze SLO, a lower floor only on an arm that reads clean |
 | **R8** `EncodeStage`, one loop | §6.1, §6.4 | `encode_stage` | R4b (built) and R7. B2 is not waited for: it lands on the new loop (D4, as D21 amends it). Field time 2 weeks (D21). R8 also builds FR-70's M3b, a controller off the frame path that publishes the `Plan`, read by the stage. Its first canary waits for FR-70's owed driven reads (D25) | VP9's rebuild stall and a silent encoder exit → neither; before the delete, each `S` cell on the new loop or the signed list; and M3b's proof: the stage's loop decides nothing, and the B0 cells give the old pump's targets, skips and dims frame for frame (D25) |
 | **R10** readers flip to `CellTable`, MF out (D3, taken now) | §6.5 | `cell_table` | R9 (built) and R8 | A session advertises what it cannot open → one row for probe, advertise, pick and open; a fleet week with no refused cell opened |
 | **R11** `RtpSink`, `media_pump` deleted; or RTP deleted outright (D24) | §6.7, §6.8 | `rtp_sink` | R8, and W-1 (#3272). D24's read decides whether RTP is ported or deleted | REMB reaches no controller, and RTP's counters no store → REMB into the controller, RTP's counters in `rc:session.stats`; L4 within spread on the RTP cell. Under D24's delete: no RTP path left, and D24's read in place of the pair |
@@ -235,7 +235,7 @@ The RED for `cross_adapter` is FR-135 §13's of 2026-12-03, on 0.4.243. R4b's be
 | R17 PR 3: §3.4 | AC21, AC25 |
 | R2's grant cap, and R13's pair before #4943 merges | AC25 |
 | The headline, input to paint and the delivered rate, at this FR's close | AC25 |
-| R5, R7, R8, R10, R11, R11b, R12, R14, R15, R16: this FR's own, in §9 | AC26 |
+| R5, R7, R8, R10, R11, R11b, R12, R14 (dropped 2026-12-15, §8), R15, R16: this FR's own, in §9 | AC26 |
 
 - [ ] **AC1 (FR-135 AC2, moved here from #3293 on 2026-12-13; `hevc_qsv` proven):** FR-132's decision 9 is answered. If yes, FR-132's AC5 and AC6 on that class. Either way the cell's direct L4 in sparse-update mode reads 37 / 50 or a signed move (§3), or a named person owes it (§12). Whatever it shows, §2.1's line on that class reads as measured. **Read 2026-11-08, not met (§13):** on a corporate laptop's CPU form, direct, p50 45.6 / raw p95 103.5 ms. Decision 9 and the office-desktop class itself are unread.
 - [ ] **AC2 (FR-135 AC3, moved here from #3293 on 2026-12-13; recovery):** a forced decode error recovers in ≤ 500 ms, shown RED first at 9.4-10.2 s. **Partly met, on production 2026-11-02:** Firefox 62-116 ms in all 12 rounds; Chromium median 188 ms, 18 of 22 rounds met it, and the worst read 1264 ms. See §13's R1 GREEN row for why it is the typical read and not a bound. **HEVC on a real GPU, 2026-11-07:** Chrome's hardware decoder in the one DC worker, median 149.5 ms, 10 of 12 rounds met it, and the two over waited behind a page stall of about 1 s (§13). Safari is unread. **Owed here, also:** R1's GREEN read again on a build that carries #4644 (FR-148 P4b-6 step 6b), as FR-135 §14's row for it says.
@@ -249,7 +249,7 @@ The RED for `cross_adapter` is FR-135 §13's of 2026-12-03, on 0.4.243. R4b's be
 - [ ] **AC10 (FR-135 AC11, moved here from #3293 on 2026-12-13; a session proves a cell):** §5's statuses come from one bounded query over N16. No cell reads `S` without a painted count on a named build on the loop then shipping.
 - [ ] **AC11 (FR-135 AC12, moved here from #3293 on 2026-12-13; the SLOs):** each row of §3.4 and §3.5 on a reachable cell reads within its target, or a move the operator signed, with its measurement and never below today's baseline. A miss with no signed move stays open. Rows owned elsewhere close with their owner: FR-22, FR-38, the endings FR. Unreachable cells name who owes them (§12).
 - [ ] **AC12 (FR-135 AC13, moved here from #3293 on 2026-12-13; above 60):** R12's GREEN on neo16 and the MacBook, and the first L4 at 120 and at 144. **The first L4 at 120 and at 144, read 2026-11-08** (§13, N1): on the dev box at 1080p in motion, 120 at p50 21.3 / p95 29.6 ms and 144 at 21.5 / 38.1 ms, in a session to the same host. At 2560×1600 its CPU form cannot run 120 (58.1 fps). On the MacBook 120 holds in motion: 46 of 46 windows on `hevc_videotoolbox` at 3024×1964, read 2026-11-08 (§13); its L4 at 120 waits for `probe-target` on macOS. R12's GREEN on neo16 and the MacBook is not read.
-- [ ] **AC13 (FR-135 AC14, moved here from #3293 on 2026-12-13; relays):** R14's GREEN or S5's recorded reason. D12 answered.
+- [ ] **AC13 (FR-135 AC14, moved here from #3293 on 2026-12-13; relays):** R14's GREEN or S5's recorded reason. D12 answered. **S5's reason, recorded 2026-12-15 (§8):** S5 did not read red, so R14 is dropped and has no GREEN to read. D12 is still owed (FR-148 P3-5), so the box stays open.
 - [ ] **AC14 (FR-135 AC15, moved here from #3293 on 2026-12-13; the code shrinks):** the media path, counted by §4.4's method, is at most 68,220 non-test lines (today's 74,163 less the weakest reading, −5,940), and `peer.rs` at most 7,500. Measured in the closing PR.
 - [ ] **AC15 (FR-135 AC16, moved here from #3293 on 2026-12-13; the debt):** every ledger row is retired by a named PR or marked `stays` with its reason. §4.3's end state holds: ≤ 40 env knobs, 0 read per frame, 1 table, 1 message.
 - [ ] **AC16 (FR-135 AC17, moved here from #3293 on 2026-12-13; the switches go):** `rc_media_legacy` and `rc_media_canary` are empty and removed. The ratchet stays.
@@ -272,6 +272,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 - A new decision continues FR-135's numbers from D20, so that a Dn names one decision across both specs.
 - D21 to D27, taken on 2026-12-15, are written in full in §5.1. A phase PR that relies on one of them cites it.
 - D29, taken on 2026-12-15 for R5's second PR, is written in full in §5.1 too.
+- D31, taken on 2026-12-15 for #5014 (R5's capture hold and its claim), is written in full in §5.1 too.
 
 | # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
 |---|---|---|---|
@@ -292,6 +293,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D26** | How does FR-79's stall verdict read a blocked send once R7 takes the DC mutex out? | **taken 2026-12-15 at A: keep FR-79's proxy** (§5.1). T2's discriminator goes to FR-148, with B2 | nothing; holds R7 (#4985), whose PR merges after this record. FR-148 (#3953) carries T2 with B2 |
 | **D27** | What does R7's pair read, now that its RED missed the bar set before the run? | **taken 2026-12-15** (§5.1): R7's two claims, each red at its RED's figure and nothing on the new arm, and four reads of what the user sees, none of which may regress. Set after the RED, before any GREEN | nothing; holds R7's pair (AC5 of #4985), which is read after this record is on master |
 | **D29** | FR-135 §6.3 draws R5's encoder acquiring the shared slot on device B. Does R5 build that, or a copy into B's own pool on the capture thread? | **taken 2026-12-15: the copy** (§5.1). It amends §6.3's diagram. The drawn form is reopened only on the Intel pair's evidence, as a decision of its own | nothing; holds R5's second PR (#4987), which builds it. Its cost is read by R5's pair |
+| **D31** | R5's capture hold and its claim read one predicate. The hold is read before any capture device exists: where does it learn the panel's vendor? | **taken 2026-12-15: a walk at the pump's open** (§5.1), by the rule the capture binds device A by, never a cache the claim writes | nothing; holds #5014's PR, which builds it. R5's pair reads `shares=` with the claim of the pump's first capture: a reopen reads the claim again and the hold not, until #5025 |
 
 ### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, R7's stall verdict and its pair's bar
 
@@ -664,6 +666,60 @@ sequenceDiagram
 
 **Where it is written.** Here, in `docs/rc-media-pipeline.md`'s R5 section, and in the module docs of `capture::gpu_shared` and `system_context::zero_copy_shared`.
 
+#### D31: the capture hold and the claim read one predicate
+
+**The question.** R5's session form has two readers of the `gpu-shared` proof (#5014, from the review of #5010):
+
+| Reader | Where, and when | Asked before #5014 |
+|---|---|---|
+| the capture hold | `capture::pace::shares`, at the pump's open | did this process's proof answer every cell it was asked, with at least one? |
+| the claim | `system_context::zero_copy_shared::claim`, at the capture's first open | does the proof cover every proven GPU-input cell of this panel's vendor, with at least one? |
+
+They disagreed in the direction that lifts the hold: on a panel of another vendor than the proof's (an NVIDIA-driven output on a hybrid laptop after an Intel session answered the proof), and for a GPU-input cell adopted after the proof (`caps::arm_retry`'s ladder). Such a session waited in its capture and kept one device. A capture that waits hands out no GPU frame of its own device, so every frame was read back on the CPU for the session's life, the cost the claim exists to avoid. One predicate needs the panel's vendor at the pump's open, before any capture device exists. Where does the hold learn it?
+
+| Option | How the hold learns the panel's vendor |
+|---|---|
+| A | from a cache the claim writes at the capture's first open, as R17's class cache does (`pace::note_class`), with a walk while it is empty |
+| B | from a walk at the pump's open, to the adapter that owns the primary output, by the rule the capture's own open binds device A by (`dxgi_direct::find_primary_output`) |
+
+**Taken on 2026-12-15** for the hub, on #5014's PR: **B, the walk**, and ONE predicate, `encode::caps::shared::covers`, which both readers call. The claim reads the vendor off device A's adapter; the hold walks to the adapter device A is made on.
+
+```mermaid
+flowchart TD
+  O["a pump's open: zero_copy_shared on, GPU frames at the open, R17's route not landing"] --> P{"the proof, read and never asked: did it prove a cell?"}
+  P -->|"no: not_asked, running, failed, none_proven"| H["the hold stays: the pump keeps its sleeps, and walks no adapter"]
+  P -->|"yes"| W{"walk to the adapter that owns the primary output"}
+  W -->|"the walk failed"| H
+  W -->|"its vendor"| C{"covers: the proof admits every proven GPU-input cell of that vendor, and one at least"}
+  C -->|"no"| H
+  C -->|"yes"| L["the hold lifts: the capture waits, and the claim takes device B"]
+```
+
+**Why B.**
+
+| Case | A, a cache | B, a walk |
+|---|---|---|
+| A hybrid laptop docked, or a screen plugged in, between two sessions with none live | the cache holds the last capture's vendor until the next capture opens, so the next session's hold reads the old panel: #5014's first case again, with CPU frames for the session's life | reads the panel as it is at the pump's open |
+| The first session after a start | no cache yet, so it walks anyway | the same walk. Its proof reads `not_asked` (its own open starts the child), which covers nothing, so it walks nothing |
+| The SYSTEM worker | the claim's write, on the capture thread | a DXGI factory and an output enumeration on the pump's thread: no device, no duplication and no desktop to bind, as R17's `class_now` already walks at a pump's open |
+| A User worker | never written | its proof is never asked (only the SYSTEM worker's DXGI arm asks it), so it walks nothing |
+| A display change during a session | the hold is read once a pump and the claim once a capture, and a pump reopens its capture with the hold it read at its open (a capture error, a persisted transport flip, R4b's stage). So the two can drift apart mid-session: a panel that moved before such a reopen is #5014's first case again, with CPU frames for the rest of the session | the same: B changes only where the hold learns the vendor, not when it is read. #5025 reads the hold again at every capture (re)open |
+
+**What it costs.** One factory and one enumeration of adapters and outputs at a pump's open, and only with `zero_copy_shared` on, GPU frames at the open, R17's route not landing, and a proof that proved a cell. A walk that fails keeps the hold.
+
+**What is left.** A panel that moves between the hold's read and a claim's: the two then read two panels, and the session loses speed. Never a stall. #5025 takes it up: the hold read again at every capture (re)open, by one walk that answers R5's and R17's questions alike.
+
+| Window | How long | What the pair reads |
+|---|---|---|
+| The pump's open to its capture's first claim | The claim is read at the capture's first DXGI-direct open: about a second at most on a healthy start (`DXGI_INIT_MAX_ATTEMPTS`, 8 tries 120 ms apart), and a re-climb's 5 s or more after a start that fell to GDI (`DXGI_RECLIMB_INTERVAL`). A capture on the scrap rung reads no claim at all, and its frames are CPU frames anyway | `shares=true` beside a claim refusal, or beside no claim line |
+| The pump's open to any reopen of its capture | Each `capture::open_async` starts a new capture worker, with a new home and a new claim, while the pump keeps the hold it read at its open. A pump reopens at a capture error, at a persisted transport flip (or its stage's `reopen_at`), and in R4b's stage on a capture error. A hybrid laptop docked to a screen on its NVIDIA GPU, then a flip: the new claim reads `not_proven:<an NVENC cell>` while the pump still waits, so every frame is read back on the CPU for the rest of the session | a later claim line that differs from the first. The other way, a hold that read `not_asked` beside a reopen that claims device B, costs sleeps only |
+
+**The other way.** The one predicate also lifts the hold where the old one kept it while the claim took device B: a refused cell the panel no longer has. That cost the session only its pump's sleeps.
+
+**How it is kept.** `the_capture_hold_lifts_exactly_where_the_claim_takes_device_b` (`system_context::zero_copy_shared`) reads both readers on the same cells and proof, row by row, and was red on the old hold. `capture::pace` holds a cell for each of #5014's two cases, the rows where the two already agreed (unchanged), the other way (the hold now lifts), and the walk's rules. With `zero_copy_shared` off neither the proof nor the adapters are read.
+
+**Where it is written.** Here, in `docs/encoders.md`'s session form, in `docs/rc-media-pipeline.md`'s R5 section, and in the docs of `covers`, `capture::pace::shares` and `system_context::zero_copy_shared`.
+
 ## 6. Out of scope
 
 FR-135 §11 binds here unchanged:
@@ -706,6 +762,12 @@ The first reads are FR-135's owed ones, on agent 0.4.248 (§3.4). Their numbers 
 | Date | What | Result | Link |
 |---|---|---|---|
 | 2026-12-15 | R7's RED on agent 0.4.248: two relayed self-sessions on neo16, TURN over TCP (17 min) and over UDP (9 min), AV1 at 30 fps, a 60 Hz motion window | Red per frame: 26-47 % of the sender-side wait is outside `send_wait` and the age. The bar set before the run missed it, because the wait comes in episodes (D27) | [#4985](https://github.com/roomler/roomler-ai/issues/4985#issuecomment-7723235860) |
+| 2026-12-15 | R7's first field RED, on agent 0.4.248 with `dc_sink` off: a held session to CORPLAP-1, the corporate laptop, in the release's field reads after 0.4.248 published | One STALL line with `dominant=dc_lock` and `dc_lock_ms=614.288` at +79 s into the session; beside it a STALL line with `open_ms=912` and `dominant=open`. One pass waited 614 ms at the mutex, outside its own `send_wait` and age | [#4985](https://github.com/roomler/roomler-ai/issues/4985), [D27](#d27-r7s-pair-reads-r7s-two-claims-and-what-the-user-sees) |
+| 2026-12-15 | R7's second field RED, on agent 0.4.248 with `dc_sink` off: CORPLAP-1 again, in the field reads after the server's promote | One STALL line with `dominant=dc_lock` and `dc_lock_ms=224` at +124 s into the session | [#4985](https://github.com/roomler/roomler-ai/issues/4985), [D27](#d27-r7s-pair-reads-r7s-two-claims-and-what-the-user-sees) |
+| 2026-12-15 | S5 on agent 0.4.248, R14's RED: a Linux lab guest's VP9-444 DC pump (ordered, reliable `video-bytes`) through the control's relay to a headless viewer. A UDP arm at RTT 80 ms with 1 % loss (13 min of loss runs), and a TURN-over-TLS arm with 1 % loss and a 2 Mbit/s queue (11 min) | **Not red, so R14 is dropped.**<br>**UDP arm NOT RED.** T3 expiries run 5.8 per 5 min, as predicted, but only 6 of the 13 gaps of 1 s or more fall in a delivery line that counts one, against a bar of 2/3. 96 % of the 113.5 paint gaps over 200 ms per 5 min are sub-second waits behind a fast retransmit (250 per 5 min), and no RTO floor touches them. A floor that caught every long gap would still leave each one a freeze.<br>**TCP-carried arm NOT CLEAN.** It had no T3 at today's 1 s floor, but acks reached 832 ms and gaps of 256 ms to 1 s ran 12.3 per 5 min above the control, so a lower floor fires spuriously there.<br>A lossy relay's sub-second waits belong to FR-148 D55's deadline-limited channel (`video-deadline`), which this read did not run. The viewer's box sat at 100 % CPU through every run, control and loss alike | [#4990](https://github.com/roomler/roomler-ai/issues/4990#issuecomment-7751935562) |
+
+- **The two field REDs show D27's episode on a host outside the lab.** neo16's self-sessions are not the only place a pass waits hundreds of ms at the mutex: a held session to a corporate laptop does it too.
+- **They are single STALL lines, not an arm's totals.** So they set no figure for D27's two claims, and D27's bar stands as written. They are recorded here, with their build and switch state, before any GREEN read exists. D27's pair is read after 0.4.249 publishes, on a Windows lab host.
 
 ## 9. Results: the measured gain
 
@@ -719,7 +781,7 @@ AC26 closes on this section, in AC25's form. A pair is read by FR-135 §14's "Ho
 |---|---|---|---|---|---|
 | **R5** | About 1.5 ms mean net wake; no reopen at a lock edge; 15,500 → 2,000 calls per 30 s [reasoned] | `zero_copy_shared`: calls per 30 s, encode p90, a reopen across a lock edge | owed | owed | — |
 | **R7** | Numbers the controller can trust; lag unchanged | `dc_sink`, by D27: the share of the sender-side wait outside `send_wait` (RED 26-47 %) and a window's time at the mutex (RED p90 about 32 %), with D27's four reads of what the user sees; a week's freezes, IDRs and L4 | owed | owed | — |
-| **R14** | Fewer and shorter relay freezes [unmeasured] | `sctp_rto`: freezes per 5 min relayed, on S5's rig | owed, only if its RED reads | owed | — |
+| **R14** | Fewer and shorter relay freezes [unmeasured] | `sctp_rto`: freezes per 5 min relayed, on S5's rig | dropped: S5 did not read red (§8, 2026-12-15) | none: not built | — |
 | **R8** | −4,040 lines net; VP9's rebuild stall gone | `encode_stage`: the stall at a dims change on a VP9-only Linux host; N16 on an FFmpeg pair | owed | owed | — |
 | **R10** | The #3245 class unreachable; −2,618 lines with D3 | `cell_table`: sessions advertising what they cannot open | owed | owed | — |
 | **R11** | −978 lines net | `rtp_sink`: L4 on the RTP cell, no worse. Under D24's delete, no pair: a deletion, with D24's read in its place | owed | owed | — |

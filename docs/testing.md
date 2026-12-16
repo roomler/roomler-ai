@@ -120,8 +120,8 @@ other pod) · cluster · stats · relay-region · remote-control · agent
   character, so the `input` event the soft keyboard types through never fires
   and a key's second owner is invisible. `softkbd.html` mounts the real
   `MobileKeyboard.vue` and a window-level capture listener running the real
-  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:15921`,
-  `:16011`), both recording what the host would get and WHO sent it.
+  `routeKeyEvent` / `applyKeyRoute` (`ui/src/composables/useRemoteControl.ts:16020`,
+  `:16110`), both recording what the host would get and WHO sent it.
   `softkbd.spec.ts` presses hardware keys (`page.keyboard.press`), types as the
   OS keyboard does (`insertText`: an `input` event and no keydown), composes
   through the IME (CDP `Input.imeSetComposition`), pastes, and asserts one
@@ -1157,14 +1157,14 @@ what it measured (`target_fps`, `width`, `height`, `codec`, `chroma`, `carrier`,
 - ⚠️ **A run's records are filed under the names it started with** (#4664). A run is one input
   channel, which opens only once its session was created. When it opens, the viewer reads the org
   the records go under (the page's, else the device's), the device and the session
-  (`startBench`, `ui/src/composables/useRemoteControl.ts:7878`). Every end clears one of them
+  (`benchRun`, `ui/src/composables/useRemoteControl.ts:7956`, which `startBench` and N15's `startScroll` call). Every end clears one of them
   before `teardown()` stops the bench: Disconnect, a failure and a final `rc:terminate` or
   `rc:ended` drop the device, the ladder drops the session id, and a view that unmounts on its
   way off the org's routes no longer has the org in its URL. Read at the flush, a run's last batch
   went out with `agent_id: null` or no `session_id`, or was never posted, and a read by device
   missed it.
 - ⚠️ **A run's last batch is capped apart from the full ones** (`BENCH_UPLOAD_FINAL_MAX_PER_MIN`,
-  `ui/src/composables/rcBench.ts:60`; the uploader `:538`). Under the full batches' cap of 6 a
+  `ui/src/composables/rcBench.ts:60`; the uploader `:642`). Under the full batches' cap of 6 a
   minute, a stop within ~6.5 s of a run's last full batch made it the seventh record of the minute,
   and it was dropped. A run ends once, so its own cap of 6 a minute binds only a session that flaps,
   and the bench never posts more than 12 records a minute, FR-22's ceiling.
@@ -1212,16 +1212,18 @@ sequenceDiagram
     participant S as painter: decode worker or <video>
     V->>A: mouse_move onto cell N (aimed with rc:video-info's native size)
     A->>T: injects it like any move (SendInput, CGEventPost, XTest)
-    Note over T: its pointer event in the pad → repaint_for → paints N into its marker
+    Note over T: its pointer event in the pad → repaint_for → paints N into its marker,<br/>and shows cell N's cursor (N5)
     T-->>S: the next captured, encoded frames carry N bottom-right
     S->>V: bench-probe {seq: N, paintedAt}: round trip = paintedAt − sent
+    A-->>V: cursor:shape with cell N's cursor (Windows, X11): cursor round trip = arrival − sent
 ```
 
 | | |
 |---|---|
-| Layout (`agents/roomlerd/src/probe_target.rs:75-86`) | 144 × 80 physical px: a 32 px pad of 16 cells × 9 px above the 48 px marker area. The marker area is exactly the region the viewer's bottom-right decoder reads, at native size or a 2× or 4× downscale |
+| Layout (`agents/roomlerd/src/probe_target.rs:79-90`) | 144 × 80 physical px: a 32 px pad of 16 cells × 9 px above the 48 px marker area. The marker area is exactly the region the viewer's bottom-right decoder reads, at native size or a 2× or 4× downscale |
 | Aiming | The viewer aims at a cell's centre, `x = w − 144 + (cell − 1)·9 + 4`, `y = h − 64`, sent as `x / (w − 1)`, `y / (h − 1)`. That is the agent's own mapping (`map_normalised_to_virtual` rounds `x·(w − 1)`), so the move lands on that pixel exactly. On a 2× Mac the pointer moves in whole points, so the move lands one pixel off the centre at most, inside the same cell (`a_centre_a_point_off_still_lands_in_its_cell`) |
 | Numbers | Probe numbers are the cells, 1..16. At ~4 probes a second, a number comes round again only after its last probe has expired (2 s) |
+| Cursor (N5) | Each cell shows its own cursor (`cell_cursor`, `agents/roomlerd/src/probe_target.rs:246`): a 32 px opaque square, a 4 × 4 grid of black and white blocks carrying the cell's marker word (the cell and its CRC-4). A move onto a cell changes the cursor as it changes the marker, so the host's cursor channel sends the new shape. The viewer reads the cell back out of it (`probeCursorCell`, `ui/src/composables/rcBench.ts:154`; `onBenchCursor`, `ui/src/composables/useRemoteControl.ts:7875`) and times **move sent → cursor message**: the cursor's own path, beside the picture's. A Mac sends no cursor messages (its capture draws the pointer into the frames), so a Mac run has no cursor numbers, rather than every move lost |
 
 #### One contract, three windows (N17)
 
@@ -1233,39 +1235,44 @@ decoder, its aim and its prober are the same for every host.
 flowchart TD
   CMD["roomlerd probe-target --seconds N"] --> OS{"the build"}
   OS -->|Windows| WIN["win::run<br/>WS_POPUP + WS_EX_TOPMOST, per-monitor DPI aware"]
-  OS -->|"macOS + viewer-indicator-macos"| MAC["mac::run<br/>a main-thread job opens an NSWindow<br/>at the screen-saver level"]
+  OS -->|"macOS + viewer-indicator-macos"| GUI{"in the person's<br/>GUI login session?"}
+  GUI -->|"no: started over roomler exec,<br/>roomler ssh or launchd"| GREF["refused with the reason"]
+  GUI -->|yes| MAC["mac::run<br/>a main-thread job opens a non-activating NSPanel<br/>at the screen-saver level, and keeps it key"]
   OS -->|"Linux + scrap-capture"| SESS{"linux_session_refusal"}
   SESS -->|"XDG_SESSION_TYPE=wayland,<br/>or a Wayland socket"| WREF["refused with the reason,<br/>before anything opens"]
   SESS -->|"no DISPLAY"| DREF["refused: run it in the X11 session"]
+  SESS -->|"the X server is Xwayland,<br/>or not this host's own"| XREF["refused with the reason,<br/>before anything opens"]
   SESS -->|X11| X11["x11::run<br/>override-redirect on the RandR primary monitor"]
   OS -->|"any other build"| BREF["refused: not in this build"]
-  WIN & MAC & X11 --> C["the contract: window_rect · cell_at → repaint_for · render (bench_marker) · close_after · placement_line"]
+  WIN & MAC & X11 --> C["the contract: window_rect · cell_at → repaint_for · render (bench_marker) · cell_cursor · close_after · placement_line"]
 ```
 
 | Piece | Where | What it fixes |
 |---|---|---|
-| The contract | `agents/roomlerd/src/probe_target.rs:75-222` | `window_rect`, `cell_at`, `cell_centre`, `repaint_for` (a move repaints only on reaching another cell), `close_after` (1 s to a day), `placement_line`, `render` (BGRA, the marker through `capture::bench_marker`), and `pad_cursor`, the cursor a window shows where the capture draws the pointer into its frames |
-| Windows | `agents/roomlerd/src/probe_target/win.rs:49`, `:123` | a `WS_POPUP` on the primary monitor, `WM_MOUSEMOVE`, topmost re-asserted every 500 ms (the taskbar is topmost too), `SetDIBitsToDevice` |
-| macOS | `agents/roomlerd/src/probe_target/mac.rs:265`, `:357` | the primary screen (`NSScreen.screens[0]`, the display `CGDisplayStream` streams). The window is `144/scale × 80/scale` points, so its backing holds exactly 144 × 80 pixels; a device-RGB bitmap drawn 1:1, no colour matching or interpolation (`:207`); `mouseMoved:` through an always-active tracking area; the screen-saver level, above the Dock and the menu bar. A non-activating panel that becomes key (`:91`), so its pad shows `pad_cursor` (`:243`) without activating this process: the Mac capture draws the pointer into its frames, and the system arrow parked on the pad would cover the marker. Its second line says whether it became key. `roomlerd` hands its main thread to AppKit (`app::main`), so the window is opened and closed by main-loop jobs (`indicator::mac::on_main`) |
-| X11 | `agents/roomlerd/src/probe_target/x11.rs:47`, `:88`, `:212` | the monitor the X11 capture takes (`scrap::Display::primary`: RandR's primary, else its first; the root without RandR), override-redirect, restacked above every 500 ms, `MotionNotify` read through a `poll` on the connection, `put_image` of the contract's bytes. A screen that is not 32-bit BGRX is refused rather than painted wrong |
-| Wayland | `linux_session_refusal`, `probe_target.rs:242-265` | refused before anything opens. A Wayland client cannot choose where its window goes or keep it above others, and an Xwayland window is placed and stacked by the compositor, so the marker would not sit in the corner the viewer reads. Bench such a host from an Xorg session, or with a synthetic-source build |
-| The pin | `probe_target.rs:536`, `the_viewers_mirror_carries_this_geometry` | reads `ui/src/composables/rcBench.ts`'s `PROBE_TARGET` and its cell-centre formula, and `ui/src/workers/rc-bench-marker.ts`'s block, grid and margin, so the viewer cannot aim at or decode a geometry the window no longer has |
+| The contract | `agents/roomlerd/src/probe_target.rs:79-301` | `window_rect`, `cell_at`, `cell_centre`, `repaint_for` (a move repaints only on reaching another cell), `close_after` (1 s to a day), `placement_line`, `render` (BGRA, the marker through `capture::bench_marker`), `pad_cursor`, the cursor a window shows where the capture draws the pointer into its frames, and N5's `cell_cursor` and `cursor_cell`, the cursor each cell shows where the host's cursor channel sends shapes and its reader |
+| Windows | `agents/roomlerd/src/probe_target/win.rs:149`, `:242` | a `WS_POPUP` on the primary monitor, `WM_MOUSEMOVE`, topmost re-asserted every 500 ms (the taskbar is topmost too), `SetDIBitsToDevice`; each cell's cursor an `HCURSOR` made once from the contract's pixels (`:58`) and set on `WM_SETCURSOR` and on a move onto another cell |
+| macOS | `agents/roomlerd/src/probe_target/mac.rs:301`, `:432` | the primary screen (`NSScreen.screens[0]`, the display `CGDisplayStream` streams). The window is `144/scale × 80/scale` points, so its backing holds exactly 144 × 80 pixels; a device-RGB bitmap drawn 1:1, no colour matching or interpolation (`:243`); `mouseMoved:` through an always-active tracking area; the screen-saver level, above the Dock and the menu bar. A non-activating panel that becomes key (`:127`), so its pad shows `pad_cursor` (`:279`) without activating this process: the Mac capture draws the pointer into its frames, and the system arrow parked on the pad would cover the marker. Its second line says whether it became key. `roomlerd` hands its main thread to AppKit (`app::main`), so the window is opened and closed by main-loop jobs (`indicator::mac::on_main`). It shows `pad_cursor` on every cell, not a cell's cursor: a Mac sends no cursor messages, so nothing would read one. #5015's review: every 500 ms it looks whether the window is still key and takes key back when another window took it (`keep_key`, `:401`), with a line at most every 10 s and one warning when it cannot (`KeyWatch`, `probe_target.rs:419`; m1). #5017's review (m2): it asks for key back only while the pointer is over the window (`retake_key`, `pointer_over`, `probe_target.rs:429-440`), so a prompt that needs key, or Ctrl-C in Terminal, keeps key while the pointer is elsewhere. It is refused outside the person's GUI login session (`CGSessionCopyCurrentDictionary`, `agents/roomlerd/src/probe_target/mac.rs:90`: a start over `roomler exec`, `roomler ssh` or launchd; m3), and when the window server did not show the window (`mac_window_refusal`, `probe_target.rs:390`) |
+| X11 | `agents/roomlerd/src/probe_target/x11.rs:55`, `:173`, `:305` | the monitor the X11 capture takes (`scrap::Display::primary`: RandR's primary, else its first; the root without RandR), override-redirect, restacked above every 500 ms, `MotionNotify` read through a `poll` on the connection, `put_image` of the contract's bytes. A screen that is not 32-bit BGRX is refused rather than painted wrong. Each cell's cursor is a core X cursor built from the contract's pixels (`cell_cursor_x`, `:128`), which the capture's XFixes cursor reads back |
+| Wayland and Xwayland | `linux_session_refusal`, `probe_target.rs:340-370` | refused before anything opens. A Wayland client cannot choose where its window goes or keep it above others, and an Xwayland window is placed and stacked by the compositor, so the marker would not sit in the corner the viewer reads. Bench such a host from an Xorg session, or with a synthetic-source build. Since #5015's review (m2) it also asks the X server a bare `DISPLAY` names whether it is Xwayland (`capture::x_server_xwayland`: the `XWAYLAND` extension or an `XWAYLAND*` RandR monitor), which catches a Wayland session whose environment says nothing of Wayland, and it refuses a server it cannot reach on this host's own socket (a forwarded `ssh -X` display) |
+| The pin | `probe_target.rs:1024`, `the_viewers_mirror_carries_this_geometry` | reads `ui/src/composables/rcBench.ts`'s `PROBE_TARGET` and its cell-centre formula, and `ui/src/workers/rc-bench-marker.ts`'s block, grid and margin, and N5's `PROBE_CURSOR`, so the viewer cannot aim at or decode a geometry or a cursor the window no longer has |
 
 **Where its tests run.**
 
 | Test | Lane |
 |---|---|
-| The contract (`probe_target::tests`, every OS's cases, the Wayland refusal, the pad cursor clear of the marker (`:418`) and the pin included) | every lane that runs the agent's lib tests: the Windows unit shards, the Linux agent lane, the Mac-only units step (named `probe_target::`), the X11 step |
-| The X11 window against a real X server (`x11_real_a_move_onto_a_cell_paints_its_number_in_the_capture_corner`, `x11.rs:340`): a warped pointer onto cells 7, 12, 1 and 16 paints each where the capture reads it, and a move off the pad keeps the number | the Xvfb step of `ci.yml`, which greps its `x11-real:` line |
+| The contract (`probe_target::tests`, every OS's cases, the Wayland and Xwayland refusals, the pad cursor clear of the marker (`probe_target.rs:667`), each cell's cursor read back as its cell, the Mac's key watch, the pointer rule it asks by (m2) and its window check, and the pin included) | every lane that runs the agent's lib tests: the Windows unit shards, the Linux agent lane, the Mac-only units step (named `probe_target::`), the X11 step |
+| The X11 window against a real X server (`x11_real_a_move_onto_a_cell_paints_its_number_in_the_capture_corner`, `agents/roomlerd/src/probe_target/x11.rs:472`): a warped pointer onto cells 7, 12, 1 and 16 paints each where the capture reads it and shows each cell's cursor as XFixes reads it, and a move off the pad keeps the number. And the Xwayland refusal (`x11_real_an_xwayland_server_is_refused_before_anything_opens`, `:612`): an `XWAYLAND0` RandR monitor on Xvfb refuses a bare `DISPLAY`, and a `localhost:10.0` display is refused as not this host's | the Xvfb step of `ci.yml`, which greps its `x11-real:` line |
 | The AppKit window | compiled by the macOS `viewer-indicator-macos` check; it needs the main thread a test does not have, so it is proven in the field |
+| Each cell's Windows cursor (`each_cells_cursor_reads_back_as_its_cell`, `agents/roomlerd/src/probe_target/win.rs:357`): every cell's cursor, made as the window makes it, reads back as its cell and hotspot through `GetIconInfo` and `GetDIBits`, as the capture's cursor tracker reads it | the Windows unit shards |
+| The viewer's half of N5 (`ui/src/__tests__/composables/rcBench.cursor.spec.ts`): `probeCursorCell` reads the Rust vectors, a move is answered once from its own cell and apart from the paint, a host whose cursor never answers counts nothing | Frontend checks |
 
 **Run it.** Nothing starts it but a person: it needs no switch, adds no setting and is gated as
 before (the viewer's `target` mode is the operator's knob).
 1. On the host, start it in the signed-in desktop session, from a terminal there:
    - Windows: `roomlerd probe-target`;
    - macOS: `/usr/local/bin/roomlerd probe-target` (the bundle's binary,
-     `/Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd`), as the person signed in;
-   - Linux: `roomlerd probe-target` in an Xorg session. On Wayland it says why it cannot run.
+     `/Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd`), as the person signed in, from Terminal in their session: started over `roomler exec`, `roomler ssh` or launchd it says why it cannot run. **On a Mac, do step 2 first**: connect the viewer and answer any consent prompt, then start the window, so no reconnect's prompt lands mid-run. To stop it early, right-click the pad;
+   - Linux: `roomlerd probe-target` in an Xorg session. On Wayland, or on Xwayland behind a bare `DISPLAY`, it says why it cannot run.
 
    It prints its placement, in the capture's pixels, and closes after `--seconds` (default 600,
    at most a day) or on a right-click.
@@ -1275,12 +1282,12 @@ before (the viewer's `target` mode is the operator's knob).
 3. Don't touch the mouse while it runs: a person's own move across the pad paints a number
    too.
 
-The console and `rc.l4` records then read as they do for the probe.
+The console and `rc.l4` records then read as they do for the probe. Where the host's cursor channel sends shapes (Windows, X11), the line adds the cursor's path, `cursor n=… lost=… p50=… p95=…`, and the record its `cursor_n`, `cursor_lost`, `cursor_p50_ms`, `cursor_p95_ms` and `cursor_rtt_ms` (`ui/src/composables/rcBench.ts:522`). They are absent until a cursor answered in the run, so a Mac's records have none (N5).
 
 ⚠️ It covers the screen's corner (on Windows the taskbar clock, on a Mac the Dock's end when the
 Dock sits at the bottom). It reads nothing but the pointer over its own pad: no hook, no key
 reading (FR-92). On a Mac it takes the keyboard focus from the app in front, without activating
-itself, because only a key window sets the cursor: keys typed then go nowhere. Keep the Mac's
+itself, because only a key window sets the cursor: keys typed then go nowhere. If another window takes key, it takes it back within half a second, but only while the pointer is over the pad (a probe puts it there), and prints a line; if it cannot, it warns once: left-click the pad. With the pointer elsewhere it leaves key where it is, so a prompt that needs key, or Ctrl-C in Terminal, works (#5017's review, m2). Keep the Mac's
 pointer size at its default, or the pad's cursor grows into the marker area.
 
 #### A field run that holds up
@@ -1318,6 +1325,101 @@ What FR-98's first baseline cells (2026-10-30) learned about running L4 against 
 6. **Count freezes** as the viewer's arrival gaps over 200 ms: sample the `video-bytes` channel's
    `bytesReceived` from `getStats()` every 50 ms. The sampler runs on the page's main thread, so a
    stall of that thread also reads as a gap; check it against the timer-gap monitor.
+
+### Text in motion: the scroll page (N15)
+
+L4 times how fast the picture follows a move. N15 asks how the picture *reads* while the screen
+moves. Scrolled text is where a rate controller starves a frame, where chroma subsampling smears a
+glyph and where a scaled stream blurs every edge (FR-167 R12 part 3, #4997). The host shows a page
+whose every pixel follows from two numbers it paints itself: its frame number in the bottom-left
+marker and its speed in the bottom-right one. The viewer rebuilds what the page showed and scores
+what it decoded against it.
+
+```mermaid
+sequenceDiagram
+    participant H as host: scroll.html, full screen
+    participant A as agent (any build)
+    participant W as painter: decode worker or <video>
+    participant V as viewer page (roomler-rc-bench=scroll)
+    Note over H: frame f: the text at (f · speed) mod 10240 px,<br/>f bottom-left, speed bottom-right
+    H-->>A: captured and encoded like any screen
+    A-->>W: frames
+    Note over W: every 500 ms: clone the frame about to be painted,<br/>copy it out after the paint, keep the text region and both markers
+    W->>V: bench-ssim {read: {frame, speed, ssim: {mean, p5}}, w, h}
+    Note over V: every 20 samples, and the rest at the run's stop → console + one rc.ssim record
+```
+
+| Piece | File | What it does |
+|---|---|---|
+| The page | `scripts/rc-bench/scroll.html` | A canvas at the display's own pixels; a 1024-line document of 5 × 7 px glyphs drawn from a hash (no font, no rasterizer), ink 16 on paper 235, scrolled `speed` whole pixels a frame (`?speed=`, 1–64, default 4). Its markers are painted by the model's own `paintMarkerLuma`. It starts only when it is the whole screen, and stops if it no longer is (`fillRefusal`, `scroll.html:98`; #5017's review, m1). No network, no dependencies |
+| The model and the score | `ui/src/workers/rc-scroll-page.ts:28-220` | The page's pure functions line for line (`docLuma`, `scrollOffset`, `referenceLuma`, `paintMarkerLuma`), and the score: SSIM of luma over 8 × 8 blocks (`blockLumaSsim`, `:133`; K1 0.01, K2 0.03), its mean and its 5th percentile, the worst text on screen. `rcScrollPage.spec.ts` evaluates the page's own `<script id="scroll-model">` and pins it against this copy |
+| The read | `rc-scroll-page.ts:232`, `:280`, `:295` | `readScrollFrame` decodes both markers and scores the 256 × 256 region at (32, 32) against the frame they name. `scrollPieces` and `composeScrollLuma` lay only those three pieces into a 320 × 336 plane, so a read scores that, not a whole frame |
+| Worker sampler | `ui/src/workers/rc-scroll-sampler.ts:45`, `:94` | Made only when the worker's `init-canvas` says `scroll: true` (`ui/src/workers/rc-dc-worker.ts:597`, `ui/src/workers/rc-webcodecs-worker.ts:153`). One clone at a time, at most every 500 ms, copied out whole after the paint. A YUV frame's Y plane is read against a limited-range reference (16 + v · 219 / 255), RGBA and BGRA are converted (BT.601); a frame that says it is full range is read against a full-range reference (n2). A 10-bit, unknown or format-less frame posts a sample with no read, so it counts as `unread` (n1) |
+| `<video>` reader | `ui/src/composables/rcScrollBench.ts:300`, `:357` | On the plain `<video>` path the same three pieces go through a 320 × 336 canvas on a presented frame (`requestVideoFrameCallback`). A data-channel session's `<video>` never presents, so it reads nothing there |
+| Batches and upload | `rcScrollBench.ts:57`, `:172`, `:241` | 20 samples a batch (about ten seconds), printed as `[rc] bench N15 n=… unread=… ssim mean=… p5=… worst=… speed=… path=… WxH` and filed as one `rc.ssim` line through FR-22's route, under `rc.l4`'s caps: 6 full batches a minute and, apart from them, 6 runs' last batches |
+| Wiring | `ui/src/composables/useRemoteControl.ts:7969`, `:7985` | `startScroll` starts the collector and the `<video>` reader when the input channel opens, as a probe run starts, and `stopBench` flushes the rest; `onBenchSsim` takes a worker's read |
+
+- **Off is nothing.** `sessionScroll` is true only when the knob says `scroll`
+  (`ui/src/composables/useRemoteControl.ts:12294`). Otherwise no worker is told, no sampler is
+  made, and the paint path is a null check. `rcScrollWorkers.spec.ts` pins that on both workers:
+  ten seconds of frames, no clone and no `bench-ssim`. Scroll mode sends no probe and no input
+  (`sessionBench` means the probe modes only), and like `target` it is honoured on any build,
+  because the page answers it, not the agent.
+- ⚠️ **1:1 or nothing.** The score compares the decoded frame's pixels with the page's. A stream
+  the agent scaled (a 4K host streamed at 1080p, an encoder's size cap) still reads its markers,
+  which decode at a 2× or 4× downscale, but its text scores low. A frame whose markers do not read
+  counts as `unread`. The record carries the frame's `width` and `height` so a low batch says
+  why. The viewer's own window size does not matter: the painters read the decoded frame, not the
+  canvas.
+- ⚠️ **The page is the whole screen, or it does not start** (#5017's review, m1). The read takes
+  the text at a fixed place from the frame's top-left and the markers from its bottom corners. A
+  page that starts lower still reads both markers, and would file a wrong, low score that reads
+  as codec loss. So the page compares its size with the screen's (`fillRefusal`,
+  `scripts/rc-bench/scroll.html:98`, pinned by `rcScrollPage.spec.ts`), refuses on the button
+  with the reason, and stops if a resize breaks it. The cases it catches: a MacBook with a camera
+  notch, where full screen puts the window below the notch band; a maximised window with its tab
+  strip; a browser that refused full screen; a page zoomed away from 100 %. On a notched MacBook,
+  bench N15 on a display without the notch.
+- ⚠️ **A whole device-pixel ratio on the host.** The page draws at the display's own pixels; at
+  125 % or 150 % the browser may resample its canvas, and the text is no longer the model's.
+- ⚠️ **What p5 says.** A frame's mean hides one smeared line in a screen of clean ones. Its 5th
+  percentile block is the worst text it shows. A record's `ssim_p5` is the median of its reads'
+  5th percentiles, its `ssim_worst` the lowest, and `reads` keeps every read as
+  `[frame, mean, p5]`.
+- **Two readbacks a second.** A GPU-backed frame reads back whole however small the rect, so the
+  sampler copies at most two frames a second, one at a time.
+
+**Run it.**
+1. On the host, open `scripts/rc-bench/scroll.html` in a browser (a local file: nothing is
+   served), with `?speed=8` for 8 px a frame, and press its button. It goes full screen, draws its
+   document and starts. Keep the display at its native mode and at 100 % or 200 %. Escape stops it.
+   If the page is not the whole screen, the button says why instead and the page does not start.
+2. In the viewer, set `localStorage['roomler-rc-bench'] = 'scroll'`, reload, and connect with
+   input. Keep the stream at the host's own size.
+3. About every ten seconds the console prints the `N15` line, and the same batch is filed as an
+   `rc.ssim` record. The run ends with the input channel.
+
+| `rc.ssim` field | What it holds |
+|---|---|
+| `v`, `paths` | the record's version (1), and the painters that read: `webcodecs` (the RTP transform's worker), the data-channel worker's codec (`hevc`, `vp9-444`), `video` |
+| `n`, `unread` | samples that read as the page, and samples that did not |
+| `ssim_mean`, `ssim_p5`, `ssim_worst`, `speed` | the batch's mean of means, its median 5th percentile, its lowest 5th percentile, and the speed most reads carried, in px a frame |
+| `reads` | every read, `[frame, mean, p5]`, SSIM to 0.001 |
+| `agent_id`, `agent_org_id`, `width`, `height`, `target_fps`, `codec`, `chroma`, `carrier`, `render`, `decoder_hw` | the device and what was measured, as on `rc.l4`; each absent when the page did not know it |
+
+The server parses it like any browser line (`browser_ssim_scroll_record_parses`,
+`crates/modules/fleet/src/agent_log.rs:643`). Mining it:
+
+```js
+// N15 per device, codec and speed: the typical frame's worst text, and the worst frame.
+db.agent_logs.aggregate([
+  { $match: { source: 'browser', 'lines.target': 'rc.ssim' } },
+  { $unwind: '$lines' },
+  { $group: { _id: { agent: '$lines.fields.agent_id', codec: '$lines.fields.codec',
+                     chroma: '$lines.fields.chroma', speed: '$lines.fields.speed' },
+              reads: { $sum: '$lines.fields.n' }, unread: { $sum: '$lines.fields.unread' },
+              p5: { $avg: '$lines.fields.ssim_p5' }, worst: { $min: '$lines.fields.ssim_worst' } } } ])
+```
 
 ## The L1 encoder bench (FR-16)
 

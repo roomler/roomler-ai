@@ -1740,11 +1740,55 @@ what lets the field's red stand for S1 and S2.
 |---|---|---|
 | S2, the dims move | FR-98's cell 3 (direct, QSV), the viewer driven from neo16, the operator present | the sitting of 2026-12-17, after FR-135 R4a's A/B |
 | the Priority move | FR-98's cell 4 (relay forced, QSV) | the same sitting |
-| B3 | the headless VAAPI lab host of B1's driven read (§"The restarted week"), whose viewer starts relayed and escapes at the first recheck | after the release work of 2026-12-15 |
+| B3 | the headless VAAPI lab host of B1's driven read (§"The restarted week"), whose viewer starts relayed and escapes at the first recheck | after the release work of 2026-12-15. *Read then: not reached and not reachable there; moved to FR-167 R8's canary on fleet devices (§"B3 on B1's pair: not reached")* |
 | S1 | neo16 (NVENC; one display, so the move is a resolution change), a slow viewer over TURN, the operator present | the sitting of 2026-12-22 |
 
 Each read's lines come from the agent logs API, so nothing runs on the host. Each result lands below, dated, with its
 build, its host's class and its marker line.
+
+### B3 on B1's pair: not reached (2026-12-15)
+
+Driven 2026-12-15, 22:41-22:46Z, on 0.4.248. The host was the headless VAAPI lab host of B1's read: `hevc_vaapi`,
+rebuild-bound, 1600×900, one full-screen terminal on its desktop, nobody at it. The viewer was Chrome on neo16, with no
+relay forcing, while a build held neo16 near 100 % CPU (this read uses no viewer-side timing). Three sessions, read back from
+the agent logs API. Anchors on master `b3a45cba1`.
+
+| Session | First pair (agent) | The open | First tick after the open | Then | Marker (`deferred=true`) |
+|---|---|---|---|---|---|
+| 1 | direct | 22.95 M | direct, `deferred=false` | none | no |
+| 2 | **relay** (viewer: relay for about 0.3 s, then direct) | 2.55 M, 30 fps | **+5.03 s, already at the direct 13.5 M ceiling**, target 3 393 750, `deferred=false` | the flip persisted at the next recheck (30 → 60 fps), rebuilt, `set_bitrate` 5 081 250, `deferred=false` | no |
+| 3 | **relay**; synthetic drags on the host from the first frame (`input dispatch` lines from 0.1 s after the path) | 2.55 M, 30 fps | +5.07 s at 13.5 M, `deferred=false` | as session 2; every later tick `deferred=false` | no |
+
+**Not reached, and not reachable on this pair.** Two conditions make the hold, and this pair meets neither:
+
+- **The relay leg must outlast the first recheck.** The recheck's clock starts with the pump (`peer.rs:6853`), runs
+  every 5 s (`TRANSPORT_RECHECK_INTERVAL`, `peer.rs:2200`), and its block (`peer.rs:8153`) comes in the same pass
+  before the tick (`peer.rs:10004`). The AIMD's first step falls due about 5 s after the open. So an escape that the first
+  recheck sees reaches the tick first, and the tick takes a direct arm: the background swap, which drops any hold
+  (`peer.rs:10046`). Here the relay leg lasted under a second, so no tick ever ran in the relay tier.
+  Case #24's hold needs a relay leg of more than 5 s.
+- **The motion must be frames of 4 KB or more within 1.2 s of that tick** (`DEFER_MOTION_MIN_BYTES`, `DEFER_QUIET`:
+  `encode/controller.rs:40`, `:48`; the clock at `peer.rs:10273`). Session 3's drags reached the host, but a terminal's
+  selection encodes at about 0.5 KB a frame (the heartbeats' `bytes_written` over `frames_sent`), so the clock never armed.
+
+Neither can be produced on this pair without steering candidates or shaping the network, and the lab rules forbid both.
+The 2026-10-29 window's seven escapes read `deferred=false` for the same reason. B1's shape recurred green on
+0.4.248 in sessions 2 and 3: an escape at the first recheck, then a persisted flip that opens at the post-escape
+target and steps once.
+
+**What B3 still owes, and where (AC10 amended 2026-12-15, the operator informed).** B3's green needs a session
+whose relay leg outlasts the first 5-s recheck, on a rebuild-bound host whose screen moves in frames of 4 KB or more
+within 1.2 s of the relay-tier tick, and whose hold forms (`deferred=true`) and is released by the rule after the
+escape. Such sessions come from fleet devices on real networks during FR-167 R8's canary, under D25, for example a
+corporate laptop behind its VPN, and are read there. The lab does not produce them. FR-167 R8's session controller
+already states B3 as one rule (`encode/controller.rs:79-81`: every new target clears every held one), with a unit
+test (`a_held_target_never_survives_a_newer_one`, `encode/controller.rs:932`). That test is no part of the green,
+and AC10 stays open until a field session is read.
+
+| Where B3 is read | Its relay leg | Frames within 1.2 s of the relay-tier tick | Can it reach the shape? |
+|---|---|---|---|
+| B1's lab pair (this read) | under 1 s: the first recheck escapes before the first tick | about 0.5 KB (a terminal) | no |
+| fleet devices during R8's canary (D25) | the network's own, more than 5 s on some, as in case #24 | a desktop in use | yes, when both hold; only such a session counts |
 
 ## Acceptance criteria
 
@@ -1840,7 +1884,20 @@ build, its host's class and its marker line.
       driven green on 0.4.248 or later that counts only with its positive
       marker. The five reads, their markers, hosts and dates are §"The owed
       driven reads, planned"; by FR-167's D25 they gate FR-167 R8's first
-      canary.)*
+      canary. 2026-12-15, amended with the operator informed (B3): the driven
+      read on B1's lab pair did not reach B3's shape, and that pair cannot reach it.
+      The transport recheck runs before the tick in the same pass
+      (`peer.rs:8153` against `:10004`, on `b3a45cba1`), so its relay leg,
+      under a second, ends before any relay-tier tick, and its screen moves in
+      frames of about 0.5 KB, under the 4 KB motion floor (§"B3 on B1's pair:
+      not reached"). B3's evidence therefore comes from fleet devices on
+      real networks during FR-167 R8's canary, under D25, not from the lab, for
+      example a corporate laptop behind its VPN. What counts does not change:
+      B3 is green only from a field session whose relay leg outlasts the first
+      5-s recheck, with frames of 4 KB or more within 1.2 s of that relay-tier
+      tick, whose hold forms (`deferred=true`) and is released by the rule after
+      the escape. R8's unit test of the rule is no part of that green, and AC10
+      stays open until such a session is read.)*
 
 ## P1 — as built (2026-09-04, PR #1333)
 
