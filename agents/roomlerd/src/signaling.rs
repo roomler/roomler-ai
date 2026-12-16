@@ -5976,8 +5976,26 @@ async fn handle_server_msg(
             let media_paths = {
                 let cfg = remote_cfg.clone();
                 let delegated_media_legacy = setup.meta.7.clone();
+                // FR-167 D33 — the hello's arm for this session, read once:
+                // the arm of the last hello this process sent, and only where
+                // that hello, under the preference every pick reads, carries
+                // the transport this session negotiated. A viewer of an OFF
+                // hello that asked a DataChannel the ON hello lacks runs OFF
+                // (`cell_table:hello`), served as OFF serves it, never refused
+                // `no_common_codec` (the #5038 review's M1 (c) and m2).
+                let hello = crate::encode::cell_table::arm::hello()
+                    && crate::encode::cell_table::hello_on_carries(
+                        // #3439 — never a wait on the probe inside this loop.
+                        &crate::encode::caps::answer_now(),
+                        encoder_preference,
+                        setup.transport.as_deref(),
+                    );
                 tokio::task::spawn_blocking(move || {
-                    cfg.media_paths_for_session(session_id, delegated_media_legacy.as_deref())
+                    cfg.media_paths_for_session(
+                        session_id,
+                        delegated_media_legacy.as_deref(),
+                        hello,
+                    )
                 })
                 .await
             };
@@ -6011,8 +6029,10 @@ async fn handle_server_msg(
             // made here once the transport is known: a DataChannel binds its
             // transport's codec (Dv1), the RTP track a codec with a row its
             // open walks, never Media Foundation's (D3). No row is a refusal
-            // by name below. Off, the request's pick stands as before.
-            let (chosen_codec, negotiated_transport, unbound) = if media_paths
+            // by name below. Off, the request's pick stands as before. R10b:
+            // the binding goes on to the peer, whose DataChannel pump and
+            // stage openers read it (`peer::dc_on`, `cell_table::bound`).
+            let (chosen_codec, negotiated_transport, unbound, binding) = if media_paths
                 .is_new(crate::media_paths::MediaPath::CellTable)
             {
                 let (transport, bound) = binding_at_the_offer(
@@ -6031,9 +6051,10 @@ async fn handle_server_msg(
                             was = %setup.codec.chosen,
                             "rc:sdp.offer — the session binds the cell table's rows (FR-167 D33)"
                         );
-                        (binding.codec_name().to_string(), transport, None)
+                        let codec = binding.codec_name().to_string();
+                        (codec, transport, None, Some(binding))
                     }
-                    Err(no) => (setup.codec.chosen.clone(), transport, Some(no)),
+                    Err(no) => (setup.codec.chosen.clone(), transport, Some(no), None),
                 }
             } else {
                 let (codec, transport) = picks_for_the_offer(
@@ -6042,7 +6063,7 @@ async fn handle_server_msg(
                     // #3439 — never a wait on the probe inside this loop.
                     crate::encode::caps::answer_now,
                 );
-                (codec, transport, None)
+                (codec, transport, None, None)
             };
             // #2231 — the RTP video track's codec, read from this offer: on a
             // DataChannel transport it moves to VP8 when the browser cannot
@@ -6206,6 +6227,7 @@ async fn handle_server_msg(
                 // loop that holds it (the clone drops with the peer).
                 carrier_ready_tx.clone(),
                 media_paths,
+                binding,
                 // #4611 — every interface, as `OrgCtx::primary`/`secondary`
                 // set it; loopback only in a test that asked for it.
                 ctx.rc_gather,
@@ -9381,7 +9403,13 @@ impl Announcer<'_> {
         // rows' (`cell_table::hello_on`), and the arm of what is about to be
         // sent is kept for the sessions that follow it.
         if words.cell_table {
-            crate::encode::cell_table::hello_on(&caps).write_into(&mut caps);
+            // R10b — under the preference `run` resolved, the one every
+            // session's pick reads (Dv14's DataChannel half).
+            crate::encode::cell_table::hello_on(
+                &caps,
+                crate::encode::resolved_preference().unwrap_or_default(),
+            )
+            .write_into(&mut caps);
         }
         if self.media.is_some() {
             crate::encode::cell_table::arm::announced(words.cell_table);
@@ -10658,24 +10686,42 @@ mod tests {
     /// picked (Dv1); the RTP track a codec with a row its open walks, never
     /// Media Foundation's (D3); no row is a `NoCell`, which the offer refuses
     /// by name. A GUI worker's session binds the codec the daemon picked.
+    ///
+    /// R10b's DataChannel rule (Dv14's DataChannel half): `software` keeps a
+    /// DataChannel's software rows alone, and the ON hello carries only the
+    /// transports that keeps a row for. An offer for one it does not carry
+    /// runs OFF before this pick (`hello_on_carries`, `cell_table:hello`; the
+    /// #5038 review's M1 (c)).
     #[test]
     fn an_on_offer_binds_the_rows_of_its_path() {
         use crate::encode::EncoderPreference::{Auto, Software};
-        use crate::encode::cell_table::NoCell;
+        use crate::encode::cell_table::{NoCell, hello_on_carries};
         use roomler_ai_remote_control::models::{
-            AgentCaps, ChromaFormat::Yuv420, VideoBackend, VideoCell, VideoCodec,
+            AgentCaps,
+            ChromaFormat::{Yuv420, Yuv444},
+            VideoBackend, VideoCell, VideoCodec,
         };
         use roomler_ai_remote_control::permissions::Permissions;
         let cell = |codec, backend, hw| VideoCell::new(codec, backend, &[Yuv420], hw);
         let caps = AgentCaps {
             codecs: vec!["h264".into(), "av1".into()],
-            transports: vec!["data-channel-h264".into(), "data-channel-av1".into()],
+            transports: vec![
+                "data-channel-h264".into(),
+                "data-channel-av1".into(),
+                "data-channel-vp9-444".into(),
+            ],
             video_cells: vec![
                 cell(VideoCodec::H264, VideoBackend::Openh264, false),
                 cell(VideoCodec::H264, VideoBackend::MediaFoundation, true),
                 cell(VideoCodec::Av1, VideoBackend::MediaFoundation, true),
                 cell(VideoCodec::Av1, VideoBackend::Nvenc, true),
                 cell(VideoCodec::H264, VideoBackend::Nvenc, true),
+                VideoCell::new(
+                    VideoCodec::Vp9,
+                    VideoBackend::Libvpx,
+                    &[Yuv420, Yuv444],
+                    false,
+                ),
             ],
             ..Default::default()
         };
@@ -10715,19 +10761,46 @@ mod tests {
             bind("av1", Some(vec!["av1".to_string()]), None, Auto),
             (None, Err(NoCell::NoCommonCodec))
         );
-        // `software` filters the RTP track's rows only (Dv14): a DataChannel
-        // the ON hello advertises still binds, as its old pump serves it, until
-        // R10b moves its open and its hello together (#5029 review M1).
+        // `software` filters both paths' rows (Dv14). The H.264 channel's
+        // rows are FFmpeg's, all hardware: no row, so the ON hello does not
+        // carry it, and its offer runs OFF before this pick. The VP9 channel
+        // keeps libvpx's software rows, and binds.
         assert_eq!(
             bind("h264", every.clone(), Some("data-channel-h264"), Software),
             (
                 Some("data-channel-h264".to_string()),
-                Ok(("h264", vec!["h264_nvenc:yuv420"]))
+                Err(NoCell::NoRow {
+                    transport: "data-channel-h264"
+                })
             )
         );
+        assert!(!hello_on_carries(
+            &caps,
+            Software,
+            Some("data-channel-h264")
+        ));
+        assert!(hello_on_carries(&caps, Auto, Some("data-channel-h264")));
+        let (vp9, bound) = bind("vp9", every.clone(), Some("data-channel-vp9-444"), Software);
+        assert_eq!(vp9.as_deref(), Some("data-channel-vp9-444"));
+        let (codec, rows) = bound.expect("libvpx's software rows bind");
+        assert_eq!(codec, "vp9");
+        assert!(
+            !rows.is_empty() && rows.iter().all(|r| r.starts_with("vp9_libvpx:")),
+            "{rows:?}"
+        );
+        assert!(hello_on_carries(
+            &caps,
+            Software,
+            Some("data-channel-vp9-444")
+        ));
         assert_eq!(
             bind("h264", every.clone(), None, Software),
             (None, Ok(("h264", vec!["h264_openh264:yuv420"])))
+        );
+        assert!(hello_on_carries(&caps, Software, None), "the RTP track");
+        assert!(
+            hello_on_carries(&caps, Software, Some("data-channel-hevc")),
+            "a transport the answer no longer offers is the RTP track's"
         );
         // A transport the answer no longer offers falls to the RTP track's rows.
         assert_eq!(
@@ -11242,6 +11315,7 @@ mod tests {
             // the helper the arm would call.
             mpsc::channel(1).0,
             crate::media_paths::MediaPaths::default(),
+            None,
             Gather::LoopbackOnly,
         )
         .await

@@ -465,6 +465,9 @@ impl StageBackend for VpxBackend {
 pub(crate) struct VpxOpener {
     session: VpxSession,
     tele: Arc<VpxTelemetry>,
+    /// FR-167 D33 row 5 (R10b) — the session's libvpx rows with `cell_table`
+    /// on (`cell_table::bound`); `None` opens as before.
+    bound: Option<Vec<&'static crate::encode::cell_table::CellSpec>>,
 }
 
 impl VpxOpener {
@@ -473,7 +476,24 @@ impl VpxOpener {
     /// the shell resolves as the old pump did at each rebuild: the session's
     /// pick, else `ROOMLERD_VP9_CHROMA`, else 4:4:4.
     pub(crate) fn new(session: VpxSession, tele: Arc<VpxTelemetry>) -> Self {
-        VpxOpener { session, tele }
+        VpxOpener {
+            session,
+            tele,
+            bound: None,
+        }
+    }
+
+    /// FR-167 D33 row 5 (R10b) — with `cell_table` on, each open walks the
+    /// session's libvpx row at the plan's chroma (`cell_table::bound::open_rows`):
+    /// the denylist and the answer in force are read before the open, and a
+    /// row that did not open is on the trail by its cell. `None`, a session
+    /// that holds no binding, opens as before.
+    pub(crate) fn bound(
+        mut self,
+        rows: Option<Vec<&'static crate::encode::cell_table::CellSpec>>,
+    ) -> Self {
+        self.bound = rows;
+        self
     }
 }
 
@@ -482,22 +502,42 @@ impl StageOpener for VpxOpener {
 
     fn open(&mut self, at: &OpenAt, _frame: &Frame) -> Result<(VpxBackend, OpenTrail), OpenFault> {
         let trail = OpenTrail::default();
-        let opened = {
-            let _recording = trail.recording();
-            let opened = open_encoder(
+        let open = || {
+            open_encoder(
                 at.dims,
                 at.fps,
                 at.bps,
                 vp9_chroma(at.chroma),
                 &self.session,
                 at.constrained,
-            );
-            if let Err(e) = &opened {
-                // R2 — the trail names the cell and why: the old pump's
-                // `Vp9Encoder::new failed — pump exits` reached no viewer.
-                crate::media_plan::note_candidate_failed(TRAIL_NAME, e);
+            )
+        };
+        let opened = {
+            let _recording = trail.recording();
+            match &self.bound {
+                None => {
+                    let opened = open();
+                    if let Err(e) = &opened {
+                        // R2 — the trail names the cell and why: the old pump's
+                        // `Vp9Encoder::new failed — pump exits` reached no viewer.
+                        crate::media_plan::note_candidate_failed(TRAIL_NAME, e);
+                    }
+                    opened.map_err(|e| e.to_string())
+                }
+                Some(rows) => {
+                    let at_chroma: Vec<_> = rows
+                        .iter()
+                        .copied()
+                        .filter(|r| r.chroma == at.chroma)
+                        .collect();
+                    crate::encode::cell_table::bound::open_rows(&at_chroma, |_| {
+                        open().map_err(|e| crate::encode::cell_table::Attempt::Refused {
+                            error: e.to_string(),
+                        })
+                    })
+                    .map(|opened| opened.encoder)
+                }
             }
-            opened
         };
         match opened {
             Ok(enc) => Ok((
@@ -511,10 +551,7 @@ impl StageOpener for VpxOpener {
                 ),
                 trail,
             )),
-            Err(e) => Err(OpenFault {
-                error: e.to_string(),
-                trail,
-            }),
+            Err(error) => Err(OpenFault { error, trail }),
         }
     }
 }

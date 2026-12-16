@@ -68,8 +68,8 @@ impl SessionPath {
 pub struct Binding {
     pub path: SessionPath,
     pub codec: VideoCodec,
-    /// The chroma the session asked for.
-    pub chroma: ChromaFormat,
+    /// The chroma the session asked for, `None` when it said none.
+    pub chroma: Option<ChromaFormat>,
     pub rows: Vec<&'static CellSpec>,
 }
 
@@ -89,23 +89,36 @@ pub enum NoCell {
     NoRow { transport: &'static str },
 }
 
-/// The chroma a session's binding asks for, read as its pump reads
+/// The chroma a session's request asked for, read as its pumps read
 /// `chroma_pref`: the RTP track carries 4:2:0 alone; VP9 takes the session's
-/// word, then `ROOMLERD_VP9_CHROMA`, then 4:4:4 (`peer::vp9_chroma_is_444`);
-/// HEVC, AV1 and H.264 go 4:4:4 only when the session says `yuv444`.
-pub fn session_chroma(path: SessionPath, chroma_pref: Option<&str>) -> ChromaFormat {
+/// word (`yuv420` or `yuv444`); HEVC, AV1 and H.264 go 4:4:4 only when the
+/// session says `yuv444`. `None` is no word, which each pump reads its own
+/// way ([`pick`]).
+pub fn session_chroma(path: SessionPath, chroma_pref: Option<&str>) -> Option<ChromaFormat> {
     match path {
-        SessionPath::Rtp => ChromaFormat::Yuv420,
+        SessionPath::Rtp => Some(ChromaFormat::Yuv420),
         SessionPath::Dc(DC_VP9_444) => {
-            let said = chroma_pref.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            chroma_pref.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
                 "yuv420" | "420" => Some(ChromaFormat::Yuv420),
                 "yuv444" | "444" => Some(ChromaFormat::Yuv444),
                 _ => None,
-            });
-            said.unwrap_or_else(vp9_chroma_default)
+            })
         }
-        SessionPath::Dc(_) if chroma_pref == Some("yuv444") => ChromaFormat::Yuv444,
-        SessionPath::Dc(_) => ChromaFormat::Yuv420,
+        SessionPath::Dc(_) if chroma_pref == Some("yuv444") => Some(ChromaFormat::Yuv444),
+        SessionPath::Dc(_) => Some(ChromaFormat::Yuv420),
+    }
+}
+
+/// The chroma a `family`'s pump runs a session that said none at, as the OFF
+/// arms read it: libvpx's VP9 pump reads `ROOMLERD_VP9_CHROMA`, then 4:4:4
+/// (`peer::vp9_chroma_is_444`); FFmpeg's DataChannel pumps read no word as
+/// 4:2:0 (`media_pump`'s `wants_444`), and the RTP track carries 4:2:0 alone.
+/// So an unsaid VP9 binding is FFmpeg's 4:2:0 rows, then libvpx's at its
+/// default (FR-167 R10b): the OFF dispatcher's `vp9_qsv` open, by rows.
+pub fn unsaid_chroma(path: SessionPath, family: Family) -> ChromaFormat {
+    match (path, family) {
+        (SessionPath::Dc(DC_VP9_444), Family::Libvpx) => vp9_chroma_default(),
+        _ => ChromaFormat::Yuv420,
     }
 }
 
@@ -152,30 +165,20 @@ pub fn proven_here(row: &CellSpec, caps: &AgentCaps) -> bool {
     cell_of(row, caps).is_some()
 }
 
-/// `encoder_preference` as a filter (Dv14), on the RTP track only in R10a:
-/// `software` keeps the rows the hello calls software. `auto` and `hardware`
-/// keep the table's order, which puts a codec's hardware rows before its
-/// software floor.
+/// `encoder_preference` as a filter (Dv14), on both paths: `software` keeps
+/// the rows the hello calls software. `auto` and `hardware` keep the table's
+/// order, which puts a codec's hardware rows before its software floor.
 ///
-/// ⚠️ Not on a DataChannel until R10b (FR-167 D33's amendment, #5029 review
-/// M1): R10a's ON hello applies no preference, and its DataChannel still opens
-/// through the old pumps, which never read it. Filtering here alone would
-/// refuse a transport the hello advertises (every FFmpeg row is hardware), so
-/// the hello and this filter move to the DataChannel together, with its open.
+/// ⚠️ The DataChannel's half (R10b) moved together with the ON hello's
+/// (`hello_on`, which drops a transport the preference leaves no row for) and
+/// the DataChannel's open, which walks these rows (FR-167 D33's amendment,
+/// #5029 review M1). Filtering here alone would refuse a transport the hello
+/// advertises: every FFmpeg row is hardware.
 /// `every_advertised_transport_binds_under_every_preference` holds the rule.
-fn admits(
-    path: SessionPath,
-    preference: EncoderPreference,
-    row: &CellSpec,
-    caps: &AgentCaps,
-) -> bool {
-    match (path, preference) {
-        (SessionPath::Rtp, EncoderPreference::Software) => {
-            cell_of(row, caps).is_some_and(|c| !c.hw)
-        }
-        (SessionPath::Dc(_), _) | (_, EncoderPreference::Auto | EncoderPreference::Hardware) => {
-            true
-        }
+fn admits(preference: EncoderPreference, row: &CellSpec, caps: &AgentCaps) -> bool {
+    match preference {
+        EncoderPreference::Software => cell_of(row, caps).is_some_and(|c| !c.hw),
+        EncoderPreference::Auto | EncoderPreference::Hardware => true,
     }
 }
 
@@ -197,28 +200,34 @@ fn chroma_order(
 }
 
 /// The rows `path` opens for `codec` on this host, in the order an open walks
-/// them: by chroma, then the table's own order. Never a Media Foundation row
+/// them: by chroma, then the table's own order. A session that said no chroma
+/// gets each family's row at the chroma its pump reads no word as
+/// ([`unsaid_chroma`]), in the table's order. Never a Media Foundation row
 /// (D3).
 fn rows_for(
     path: SessionPath,
     codec: VideoCodec,
-    chroma: ChromaFormat,
+    chroma: Option<ChromaFormat>,
     preference: EncoderPreference,
     caps: &AgentCaps,
 ) -> Vec<&'static CellSpec> {
-    chroma_order(path, codec, chroma)
-        .iter()
-        .flat_map(|c| {
-            CELLS.iter().filter(move |r| {
-                r.codec == codec
-                    && r.chroma == *c
-                    && r.family != Family::MediaFoundation
-                    && r.has_path(path.media_path())
-                    && proven_here(r, caps)
-                    && admits(path, preference, r, caps)
-            })
-        })
-        .collect()
+    let serves = move |r: &CellSpec| {
+        r.codec == codec
+            && r.family != Family::MediaFoundation
+            && r.has_path(path.media_path())
+            && proven_here(r, caps)
+            && admits(preference, r, caps)
+    };
+    match chroma {
+        Some(chroma) => chroma_order(path, codec, chroma)
+            .iter()
+            .flat_map(|c| CELLS.iter().filter(move |r| r.chroma == *c && serves(r)))
+            .collect(),
+        None => CELLS
+            .iter()
+            .filter(|r| r.chroma == unsaid_chroma(path, r.family) && serves(r))
+            .collect(),
+    }
 }
 
 /// FR-135 §6.5's `pick`, run once the transport is known: the codec a session
@@ -236,7 +245,7 @@ pub fn pick(
     path: SessionPath,
     browser: &[String],
     preference: EncoderPreference,
-    chroma: ChromaFormat,
+    chroma: Option<ChromaFormat>,
     caps: &AgentCaps,
 ) -> Result<Binding, NoCell> {
     let decodes = |c: VideoCodec| {
