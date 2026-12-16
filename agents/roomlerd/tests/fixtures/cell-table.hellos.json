@@ -221,6 +221,116 @@
           }
         ]
       },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-hevc_nvenc",
+          "ffmpeg-av1_nvenc",
+          "ffmpeg-h264_nvenc",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265",
+          "av1"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-av1",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420",
+          "yuv444"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "hevc",
+            "backend": "nvenc",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "amf",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "d3d12",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "av1",
+            "backend": "nvenc",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "nvenc",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "amf",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "d3d12",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "vulkan",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
       "divergences": [
         {
           "dv": "Dv2",
@@ -425,6 +535,79 @@
           }
         ]
       },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-vp9_qsv",
+          "ffmpeg-hevc_qsv",
+          "ffmpeg-h264_qsv",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "vp9",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "d3d12",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
       "divergences": [
         {
           "dv": "Dv10",
@@ -578,6 +761,82 @@
               "yuv420"
             ],
             "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "d3d12",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "av1",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-vp9_qsv",
+          "ffmpeg-hevc_d3d12va",
+          "ffmpeg-av1_qsv",
+          "ffmpeg-h264_qsv",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265",
+          "av1"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-av1",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
           },
           {
             "codec": "vp9",
@@ -829,6 +1088,86 @@
           }
         ]
       },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-hevc_amf",
+          "ffmpeg-h264_amf",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "hevc",
+            "backend": "amf",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "d3d12",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "amf",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "d3d12",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "vulkan",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
       "divergences": [
         {
           "dv": "Dv10",
@@ -945,6 +1284,38 @@
           }
         ]
       },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264"
+        ],
+        "transports": [
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
       "divergences": [
         {
           "dv": "Dv10",
@@ -1038,6 +1409,38 @@
               "yuv420"
             ],
             "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264"
+        ],
+        "transports": [
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
           },
           {
             "codec": "vp9",
@@ -1195,6 +1598,79 @@
           {
             "codec": "hevc",
             "backend": "mf",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "vp9",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "d3d12",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-vp9_qsv",
+          "ffmpeg-hevc_qsv",
+          "ffmpeg-h264_qsv",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
             "chroma": [
               "yuv420"
             ],
@@ -1443,6 +1919,81 @@
           }
         ]
       },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-vp9_qsv",
+          "ffmpeg-hevc_qsv",
+          "ffmpeg-h264_qsv",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv420",
+        "hevc_chroma": [
+          "yuv420"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "vp9",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "d3d12",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "qsv",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
       "divergences": [
         {
           "dv": "Dv10",
@@ -1565,6 +2116,78 @@
         }
       },
       "hello": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-hevc_vaapi",
+          "ffmpeg-h264_vaapi",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "hevc",
+            "backend": "vaapi",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "hevc",
+            "backend": "vulkan",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "vaapi",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "vulkan",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
+      "hello_cell_table": {
         "hw_encoders": [
           "openh264-sw",
           "ffmpeg-hevc_vaapi",
@@ -1771,6 +2394,62 @@
           }
         ]
       },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-hevc_vaapi",
+          "ffmpeg-h264_vaapi",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "hevc",
+            "backend": "vaapi",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "vaapi",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
       "divergences": [
         {
           "dv": "Dv10",
@@ -1837,6 +2516,38 @@
         }
       },
       "hello": {
+        "hw_encoders": [
+          "openh264-sw",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264"
+        ],
+        "transports": [
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
+      "hello_cell_table": {
         "hw_encoders": [
           "openh264-sw",
           "libvpx-vp9-444-sw"
@@ -1947,6 +2658,76 @@
         }
       },
       "hello": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-hevc_nvenc",
+          "ffmpeg-av1_nvenc",
+          "ffmpeg-h264_nvenc",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265",
+          "av1"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-av1",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420",
+          "yuv444"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "hevc",
+            "backend": "nvenc",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "av1",
+            "backend": "nvenc",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "nvenc",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
+      "hello_cell_table": {
         "hw_encoders": [
           "openh264-sw",
           "ffmpeg-hevc_nvenc",
@@ -2169,6 +2950,76 @@
           }
         ]
       },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-hevc_nvenc",
+          "ffmpeg-av1_nvenc",
+          "ffmpeg-h264_nvenc",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265",
+          "av1"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-av1",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420",
+          "yuv444"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "hevc",
+            "backend": "nvenc",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "av1",
+            "backend": "nvenc",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "nvenc",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
       "divergences": [
         {
           "dv": "Dv2",
@@ -2250,6 +3101,71 @@
         }
       },
       "hello": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-vp9_vaapi",
+          "ffmpeg-hevc_vaapi",
+          "ffmpeg-h264_vaapi",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "vp9",
+            "backend": "vaapi",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "hevc",
+            "backend": "vaapi",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "vaapi",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
+      "hello_cell_table": {
         "hw_encoders": [
           "openh264-sw",
           "ffmpeg-vp9_vaapi",
@@ -2459,6 +3375,62 @@
           }
         ]
       },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw",
+          "ffmpeg-hevc_videotoolbox",
+          "ffmpeg-h264_videotoolbox",
+          "libvpx-vp9-444-sw"
+        ],
+        "codecs": [
+          "h264",
+          "h265"
+        ],
+        "transports": [
+          "data-channel-hevc",
+          "data-channel-h264",
+          "data-channel-vp9-444"
+        ],
+        "vp9_chroma": "yuv444",
+        "hevc_chroma": [
+          "yuv420"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          },
+          {
+            "codec": "hevc",
+            "backend": "videotoolbox",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "h264",
+            "backend": "videotoolbox",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": true
+          },
+          {
+            "codec": "vp9",
+            "backend": "libvpx",
+            "chroma": [
+              "yuv420",
+              "yuv444"
+            ],
+            "hw": false
+          }
+        ]
+      },
       "divergences": [
         {
           "dv": "Dv10",
@@ -2521,6 +3493,24 @@
           }
         ]
       },
+      "hello_cell_table": {
+        "hw_encoders": [
+          "openh264-sw"
+        ],
+        "codecs": [
+          "h264"
+        ],
+        "video_cells": [
+          {
+            "codec": "h264",
+            "backend": "openh264",
+            "chroma": [
+              "yuv420"
+            ],
+            "hw": false
+          }
+        ]
+      },
       "divergences": [
         {
           "dv": "Dv10",
@@ -2546,6 +3536,10 @@
         "openh264": false
       },
       "hello": {
+        "hw_encoders": [],
+        "codecs": []
+      },
+      "hello_cell_table": {
         "hw_encoders": [],
         "codecs": []
       },

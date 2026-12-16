@@ -175,7 +175,7 @@ and the UI must show "device too old" rather than a spinner.
 is satisfied because the daemon is SYSTEM/root.
 
 On a one-row Mac, root's daemon takes the one-row lock before this save (FR-155
-P3b, `agents/roomlerd/src/signaling.rs:4510-4628`). While a conversion or a
+P3b, `agents/roomlerd/src/signaling.rs:4543-4661`). While a conversion or a
 `--revert` holds it, a push that needs no write to the file is answered at once;
 one that needs a write writes nothing and is not answered yet: the newest such
 push is kept, then written and answered on its connection once the lock is free,
@@ -222,7 +222,7 @@ found the file matching and answered `noop`. A report is last-write-wins, so any
 reconnect turned the row to `applied` while the daemon still ran the old value,
 and a pod roll did that to every such device at once. The server cannot tell a
 reconnect from a restart, so the device does it: the daemon records what it started
-on (`running_on`, `agents/roomlerd/src/remote_config.rs:506`), and a key the pushed
+on (`running_on`, `agents/roomlerd/src/remote_config.rs:522`), and a key the pushed
 document manages stays in `needs_restart` until this process runs it. A reconnect
 still writes nothing to disk. A local edit waiting on a restart is left out,
 because this report is about the push. A save back to the value this process runs
@@ -277,7 +277,7 @@ dropped: a body naming one is refused with a 403 and audited as `device_owned_ke
 refusal is a courtesy to the admin who asked. What stops a compromised server is the
 device, whose frame type drops the key whatever a frame carries
 (`a_pushed_external_key_never_reaches_the_device`,
-`agents/roomlerd/src/remote_config.rs:1265`).
+`agents/roomlerd/src/remote_config.rs:1281`).
 
 **A non-security key on the same surface (FR-77 P3).** `encoder_cells_deny`
 — the cell matrix's denylist, comma-separated `name:chroma` entries or `none`
@@ -329,7 +329,7 @@ reported as applied. Both ends read the word with one function
 (`parse_pushed_tribool`, `crates/remote_control/src/models.rs:3532`), and a test
 holds it to what `roomler config set` reads. A word that reaches a device anyway,
 from some other server, leaves its key as it is, logged, and never fails the
-keys beside it (`agents/roomlerd/src/remote_config.rs:806`).
+keys beside it (`agents/roomlerd/src/remote_config.rs:822`).
 
 ⚠️ **Not managed is not a revert.** A device keeps what it was pushed last, so
 an `off` is undone by pushing the default, and only then stopping management:
@@ -347,7 +347,7 @@ on the terms of the two other denylists. It needs `MANAGE_AGENTS` alone, because
 it only ever *removes* a GPU form a device would otherwise open. It reports
 `needs_restart`, because the probe reads it once per process and the encoders
 read it through the config fallbacks
-(`agents/roomlerd/src/remote_config.rs:842`). The server passes it on unread
+(`agents/roomlerd/src/remote_config.rs:858`). The server passes it on unread
 (`crates/modules/fleet/src/remote_config.rs:497`): an entry the gate cannot read
 denies nothing, because `gpu_hint::is_denied` matches only an exact `name:gpu`.
 It exists so that a GPU-input cell can be turned off from the server before any
@@ -404,7 +404,7 @@ It is **live**, unlike the four before it. Its one read site is each session's
 open (`RemoteConfigServices::media_paths_with`,
 `agents/roomlerd/src/remote_config.rs:360`), so a push applies from the device's
 next session with no restart, and the device reports it under `live`, never
-`needs_restart` (`agents/roomlerd/src/remote_config.rs:869`). A session never
+`needs_restart` (`agents/roomlerd/src/remote_config.rs:885`). A session never
 changes path mid-flight.
 
 | pushed `rc_media_legacy` | what the device's key becomes |
@@ -423,7 +423,7 @@ opt-in's bargain (§2), and it is why the owner's lasting remedy is the opt-in.
 which a push to the root's row never reaches. So the daemon sends its entries
 along with each session (`SessionParams::media_legacy`,
 `agents/roomlerd/src/delegate.rs:774`, from `media_legacy_for_delegate`,
-`agents/roomlerd/src/remote_config.rs:484`). The worker adds them to its own
+`agents/roomlerd/src/remote_config.rs:500`). The worker adds them to its own
 before it decides the session's paths. Adding legacy entries can only send a path
 back, so this never turns code on, and a daemon older than the field sends
 nothing.
@@ -720,7 +720,7 @@ part:
   tunnel policies and SSH's gates read nothing of it.
 - **It cannot cut the device off.** The control socket is TCP and TLS, with no ICE
   in it (`agents/roomlerd/src/ws_connect.rs:294`), and DERP dials the same way.
-  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7159`), and a
+  Fleet RPC rides that socket (`agents/roomlerd/src/signaling.rs:7248`), and a
   SYSTEM exec claims its command over HTTPS
   (`agents/roomlerd/src/exec_service.rs:2118`). Roomler SSH rides the overlay,
   whose WireGuard carriers gather LAN endpoints on IPv4 only
@@ -806,7 +806,7 @@ next start reads either the same way:
 A test follows a pushed `off`, `on` and clear to the value read and the value
 handed on, and holds each to what a local edit gives
 (`a_pushed_ipv6_host_switch_is_written_reaches_the_worker_and_a_blank_clears_it`,
-`agents/roomlerd/src/remote_config.rs:1920`). An environment variable beats
+`agents/roomlerd/src/remote_config.rs:1936`). An environment variable beats
 the file here as it does for the encoder keys (the two limits above), so a device
 that sets `ROOMLERD_ICE_HOST_IPV6` reads `applied` after a restart while the
 environment's value is in force. Pushed and local values share the one key, as

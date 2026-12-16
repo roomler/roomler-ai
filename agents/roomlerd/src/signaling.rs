@@ -1276,6 +1276,37 @@ fn picks_for_the_offer(
     picks
 }
 
+/// FR-167 D33 — a session's pick with `cell_table` on, at its offer: the
+/// transport the request negotiated while the answer in force still offers it
+/// (#3280's rule), and the binding `cell_table::pick` reads for it from the
+/// rows. The browser's list is the request's; a session a daemon picked for
+/// and handed to this GUI worker carries none, and binds the codec the daemon
+/// picked or nothing.
+fn binding_at_the_offer(
+    setup: &SessionSetup,
+    preference: crate::encode::EncoderPreference,
+    in_force: impl FnOnce() -> roomler_ai_remote_control::models::AgentCaps,
+) -> (
+    Option<String>,
+    Result<crate::encode::cell_table::Binding, crate::encode::cell_table::NoCell>,
+) {
+    use crate::encode::cell_table::{SessionPath, pick, session_chroma};
+    let now = in_force();
+    let transport = setup
+        .transport
+        .clone()
+        .filter(|t| now.transports.iter().any(|have| have == t));
+    let browser = setup
+        .codec
+        .browser_caps
+        .clone()
+        .unwrap_or_else(|| vec![setup.codec.chosen.clone()]);
+    let path = SessionPath::of(transport.as_deref());
+    let chroma = session_chroma(path, setup.chroma.as_deref());
+    let bound = pick(path, &browser, preference, chroma, &now);
+    (transport, bound)
+}
+
 /// Drive the signaling loop forever. Returns only on fatal error (e.g.
 /// auth rejection) or shutdown signal.
 /// B1 — the CURRENT connection's RTT-sample sink. Each overlay start
@@ -2499,6 +2530,8 @@ async fn connect_once(
             crate::supervision::current(),
             cfg.macos_one_row,
         ),
+        // FR-167 D33 — the hello's arm of `cell_table`, read at each send.
+        media: Some(remote_cfg),
     };
     let announced::Hello {
         caps: hello_caps,
@@ -5925,13 +5958,92 @@ async fn handle_server_msg(
                     .carry_decode_errors(carried_decode_errors);
             }
 
+            // FR-135 §7.1 — which media paths this session runs, old or new:
+            // the ONE read of `rc_media_legacy` and `rc_media_canary`, so the
+            // session never changes path mid-flight and a push applies from the
+            // next session. One log line when either key spoke, none otherwise.
+            // FR-167 D33 — decided BEFORE the pick: with `cell_table` on, the
+            // pick reads the cell table's rows.
+            // FR-167 D23 — behind the crash guard: a held entry is refused
+            // `crashed`, and the record of the canary entries this session
+            // runs is written BEFORE the peer is built. The paths carry its
+            // mark, and the peer, the pump and the capture stage each hold a
+            // clone: the record goes the teardown's grace after the last of
+            // them drops (review F6), and paths never handed to a peer drop
+            // it here. The write flushes a file and its name (review F1), so
+            // it runs off this task's worker (review F8; never
+            // `block_in_place`, which panics on a current-thread runtime).
+            let media_paths = {
+                let cfg = remote_cfg.clone();
+                let delegated_media_legacy = setup.meta.7.clone();
+                tokio::task::spawn_blocking(move || {
+                    cfg.media_paths_for_session(session_id, delegated_media_legacy.as_deref())
+                })
+                .await
+            };
+            let media_paths = match media_paths {
+                Ok(paths) => paths,
+                Err(e) => {
+                    // No decision was made, so no path can be run: the guard's
+                    // record may or may not be written, and neither the
+                    // legacy list nor the default is the session's answer.
+                    warn!(%session_id, %e, "the session's media paths were not decided; terminating");
+                    let _ = reply_for_session(
+                        ws,
+                        delegated,
+                        &ClientMsg::Terminate {
+                            session_id,
+                            reason: EndReason::Error,
+                            limit: None,
+                        },
+                    )
+                    .await;
+                    #[cfg(feature = "recording")]
+                    crate::recording::remote::session_ended(session_id);
+                    setups.end(&session_id);
+                    return Ok(());
+                }
+            };
+            media_paths.log(session_id);
+
             // Read back what `rc:session.request` picked. Y.3: the transport too.
-            let (chosen_codec, negotiated_transport) = picks_for_the_offer(
-                &setup,
-                session_id,
-                // #3439 — never a wait on the probe inside this loop.
-                crate::encode::caps::answer_now,
-            );
+            // FR-167 D33 — with `cell_table` on, the pick is the cell table's,
+            // made here once the transport is known: a DataChannel binds its
+            // transport's codec (Dv1), the RTP track a codec with a row its
+            // open walks, never Media Foundation's (D3). No row is a refusal
+            // by name below. Off, the request's pick stands as before.
+            let (chosen_codec, negotiated_transport, unbound) = if media_paths
+                .is_new(crate::media_paths::MediaPath::CellTable)
+            {
+                let (transport, bound) = binding_at_the_offer(
+                    &setup,
+                    encoder_preference,
+                    // #3439 — never a wait on the probe inside this loop.
+                    crate::encode::caps::answer_now,
+                );
+                match bound {
+                    Ok(binding) => {
+                        info!(
+                            %session_id,
+                            codec = binding.codec_name(),
+                            transport = ?transport,
+                            rows = ?binding.rows.iter().map(|r| r.id.wire()).collect::<Vec<_>>(),
+                            was = %setup.codec.chosen,
+                            "rc:sdp.offer — the session binds the cell table's rows (FR-167 D33)"
+                        );
+                        (binding.codec_name().to_string(), transport, None)
+                    }
+                    Err(no) => (setup.codec.chosen.clone(), transport, Some(no)),
+                }
+            } else {
+                let (codec, transport) = picks_for_the_offer(
+                    &setup,
+                    session_id,
+                    // #3439 — never a wait on the probe inside this loop.
+                    crate::encode::caps::answer_now,
+                );
+                (codec, transport, None)
+            };
             // #2231 — the RTP video track's codec, read from this offer: on a
             // DataChannel transport it moves to VP8 when the browser cannot
             // take the pump's codec, so the answer does not fail on a track
@@ -5963,7 +6075,8 @@ async fn handle_server_msg(
                 rc_overlay,
                 idle_secs,
                 lock_ask,
-                delegated_media_legacy,
+                // Read above, where the session's media paths are decided.
+                _delegated_media_legacy,
             ) = meta;
             info!(
                 %session_id,
@@ -5997,17 +6110,37 @@ async fn handle_server_msg(
             // `Error`, and the viewer asked again into the same failure.
             // Refuse before building the peer, naming the cause the viewer
             // reads as final. The session ends here, and its setup with it below.
-            if crate::peer::rtp_track_unanswerable(
-                &track_codec,
-                negotiated_transport.as_deref(),
-                &sdp,
-            ) {
-                warn!(
-                    %session_id,
-                    codec = %track_codec,
-                    offered = ?crate::peer::offered_video_codecs(&sdp),
-                    "rc:sdp.offer — the browser offers no codec the RTP track can send; refusing"
-                );
+            // FR-167 D33 — with `cell_table` on, a session whose path has no
+            // row it opens here is refused the same way, by the same name.
+            let refused = match &unbound {
+                Some(no) => {
+                    warn!(
+                        %session_id,
+                        why = ?no,
+                        transport = ?negotiated_transport,
+                        offered = ?crate::peer::offered_video_codecs(&sdp),
+                        "rc:sdp.offer — no cell table row serves this session's path here \
+                         (FR-167 D33); refusing"
+                    );
+                    true
+                }
+                None if crate::peer::rtp_track_unanswerable(
+                    &track_codec,
+                    negotiated_transport.as_deref(),
+                    &sdp,
+                ) =>
+                {
+                    warn!(
+                        %session_id,
+                        codec = %track_codec,
+                        offered = ?crate::peer::offered_video_codecs(&sdp),
+                        "rc:sdp.offer — the browser offers no codec the RTP track can send; refusing"
+                    );
+                    true
+                }
+                None => false,
+            };
+            if refused {
                 let _ = reply_for_session(
                     ws,
                     delegated,
@@ -6026,50 +6159,6 @@ async fn handle_server_msg(
                 return Ok(());
             }
 
-            // FR-135 §7.1 — which media paths this session runs, old or new:
-            // the ONE read of `rc_media_legacy` and `rc_media_canary`, so the
-            // session never changes path mid-flight and a push applies from the
-            // next session. One log line when either key spoke, none otherwise.
-            // FR-167 D23 — behind the crash guard: a held entry is refused
-            // `crashed`, and the record of the canary entries this session
-            // runs is written BEFORE the peer is built. The paths carry its
-            // mark, and the peer, the pump and the capture stage each hold a
-            // clone: the record goes the teardown's grace after the last of
-            // them drops (review F6), and paths never handed to a peer drop
-            // it here. The write flushes a file and its name (review F1), so
-            // it runs off this task's worker (review F8; never
-            // `block_in_place`, which panics on a current-thread runtime).
-            let media_paths = {
-                let cfg = remote_cfg.clone();
-                tokio::task::spawn_blocking(move || {
-                    cfg.media_paths_for_session(session_id, delegated_media_legacy.as_deref())
-                })
-                .await
-            };
-            let media_paths = match media_paths {
-                Ok(paths) => paths,
-                Err(e) => {
-                    // No decision was made, so no path can be run: the guard's
-                    // record may or may not be written, and neither the
-                    // legacy list nor the default is the session's answer.
-                    warn!(%session_id, %e, "the session's media paths were not decided; terminating");
-                    let _ = reply_for_session(
-                        ws,
-                        delegated,
-                        &ClientMsg::Terminate {
-                            session_id,
-                            reason: EndReason::Error,
-                            limit: None,
-                        },
-                    )
-                    .await;
-                    #[cfg(feature = "recording")]
-                    crate::recording::remote::session_ended(session_id);
-                    setups.end(&session_id);
-                    return Ok(());
-                }
-            };
-            media_paths.log(session_id);
             // FR-138 — a session this connection may keep through its loss
             // holds one sender for everything (its link), which the table
             // points at each new connection. A delegated session keeps the
@@ -9153,6 +9242,13 @@ struct Announced {
     /// connection only: a secondary never acts on a push (Decision 15). A new
     /// state is news on the next beat.
     update_wait: Option<roomler_ai_remote_control::models::UpdateWaitWord>,
+    /// FR-167 D33 — the hello's arm of `cell_table`, from the two keys
+    /// ([`RemoteConfigServices::cell_table_hello`](crate::remote_config::RemoteConfigServices::cell_table_hello)):
+    /// on, the caps' six probed fields are rendered from the cell table's rows
+    /// with no Media Foundation row (D3). A pushed flip is news on the next
+    /// beat, and the sessions after it follow the beat
+    /// (`encode::cell_table::arm`).
+    cell_table: bool,
 }
 
 /// #3992 — what a connection's announcements are built from and that stays the
@@ -9180,6 +9276,10 @@ struct Announcer<'a> {
     /// on every other platform, where no connection says one (D1). A
     /// connection that holds the host says the host's word instead.
     gui_worker: Option<roomler_ai_remote_control::models::GuiWorkerBrief>,
+    /// FR-167 D33 — where the hello's arm of `cell_table` is read, and whose
+    /// sends [`crate::encode::cell_table::arm`] keeps: the run loop's remote
+    /// config. `None` (the tests) reads it off and keeps nothing.
+    media: Option<&'a crate::remote_config::RemoteConfigServices>,
 }
 
 impl Announcer<'_> {
@@ -9246,6 +9346,9 @@ impl Announcer<'_> {
             } else {
                 None
             },
+            cell_table: self
+                .media
+                .is_some_and(crate::remote_config::RemoteConfigServices::cell_table_hello),
         }
     }
 
@@ -9273,6 +9376,15 @@ impl Announcer<'_> {
         if let Some((permissions, has_input)) = &words.permissions {
             caps.permissions = Some(permissions.clone());
             caps.has_input_permission = *has_input;
+        }
+        // FR-167 D33 — with the hello's arm on, the six probed fields are the
+        // rows' (`cell_table::hello_on`), and the arm of what is about to be
+        // sent is kept for the sessions that follow it.
+        if words.cell_table {
+            crate::encode::cell_table::hello_on(&caps).write_into(&mut caps);
+        }
+        if self.media.is_some() {
+            crate::encode::cell_table::arm::announced(words.cell_table);
         }
         caps
     }
@@ -10538,6 +10650,98 @@ mod tests {
                 panic!("a worker does not ask its own answer")
             }),
             ("av1".to_string(), Some("data-channel-hevc".to_string())),
+        );
+    }
+
+    /// FR-167 D33 — with `cell_table` on, the offer binds the cell table's
+    /// rows: a DataChannel its transport's codec, whatever the request's union
+    /// picked (Dv1); the RTP track a codec with a row its open walks, never
+    /// Media Foundation's (D3); no row is a `NoCell`, which the offer refuses
+    /// by name. A GUI worker's session binds the codec the daemon picked.
+    #[test]
+    fn an_on_offer_binds_the_rows_of_its_path() {
+        use crate::encode::EncoderPreference::{Auto, Software};
+        use crate::encode::cell_table::NoCell;
+        use roomler_ai_remote_control::models::{
+            AgentCaps, ChromaFormat::Yuv420, VideoBackend, VideoCell, VideoCodec,
+        };
+        use roomler_ai_remote_control::permissions::Permissions;
+        let cell = |codec, backend, hw| VideoCell::new(codec, backend, &[Yuv420], hw);
+        let caps = AgentCaps {
+            codecs: vec!["h264".into(), "av1".into()],
+            transports: vec!["data-channel-h264".into(), "data-channel-av1".into()],
+            video_cells: vec![
+                cell(VideoCodec::H264, VideoBackend::Openh264, false),
+                cell(VideoCodec::H264, VideoBackend::MediaFoundation, true),
+                cell(VideoCodec::Av1, VideoBackend::MediaFoundation, true),
+                cell(VideoCodec::Av1, VideoBackend::Nvenc, true),
+                cell(VideoCodec::H264, VideoBackend::Nvenc, true),
+            ],
+            ..Default::default()
+        };
+        let every = Some(vec![
+            "av1".to_string(),
+            "h265".to_string(),
+            "h264".to_string(),
+        ]);
+        let bind = |chosen: &str, browser: Option<Vec<String>>, transport, preference| {
+            let setup = a_setup(chosen, browser, transport, Permissions::VIEW, false);
+            let (transport, bound) = binding_at_the_offer(&setup, preference, || caps.clone());
+            (
+                transport,
+                bound.map(|b| {
+                    let rows: Vec<&str> = b.rows.iter().map(|r| r.id.wire()).collect();
+                    (b.codec_name(), rows)
+                }),
+            )
+        };
+
+        // Dv1: the request's union picked AV1; the H.264 channel binds H.264.
+        assert_eq!(
+            bind("av1", every.clone(), Some("data-channel-h264"), Auto),
+            (
+                Some("data-channel-h264".to_string()),
+                Ok(("h264", vec!["h264_nvenc:yuv420"]))
+            )
+        );
+        // RTP binds H.264 on OpenH264's row: Media Foundation's is retired (D3).
+        assert_eq!(
+            bind("h264", every.clone(), None, Auto),
+            (None, Ok(("h264", vec!["h264_openh264:yuv420"])))
+        );
+        // AV1 opened on RTP through Media Foundation alone, so a browser that
+        // decodes AV1 alone has no row: refused by name, never a dark track.
+        assert_eq!(
+            bind("av1", Some(vec!["av1".to_string()]), None, Auto),
+            (None, Err(NoCell::NoCommonCodec))
+        );
+        // `software` filters the RTP track's rows only (Dv14): a DataChannel
+        // the ON hello advertises still binds, as its old pump serves it, until
+        // R10b moves its open and its hello together (#5029 review M1).
+        assert_eq!(
+            bind("h264", every.clone(), Some("data-channel-h264"), Software),
+            (
+                Some("data-channel-h264".to_string()),
+                Ok(("h264", vec!["h264_nvenc:yuv420"]))
+            )
+        );
+        assert_eq!(
+            bind("h264", every.clone(), None, Software),
+            (None, Ok(("h264", vec!["h264_openh264:yuv420"])))
+        );
+        // A transport the answer no longer offers falls to the RTP track's rows.
+        assert_eq!(
+            bind("h265", every.clone(), Some("data-channel-hevc"), Auto),
+            (None, Ok(("h264", vec!["h264_openh264:yuv420"])))
+        );
+        // A GUI worker's session carries no browser list: its channel binds
+        // the daemon's codec, its transport's.
+        assert_eq!(
+            bind("av1", None, Some("data-channel-av1"), Auto),
+            (
+                Some("data-channel-av1".to_string()),
+                Ok(("av1", vec!["av1_nvenc:yuv420"]))
+            )
         );
     }
 
@@ -14779,6 +14983,7 @@ mod announce_tests {
             tunnel_resume: false,
             handover: false,
             gui_worker: None,
+            media: None,
         }
     }
 

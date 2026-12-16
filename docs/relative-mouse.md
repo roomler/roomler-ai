@@ -63,7 +63,7 @@ sequenceDiagram
 - ⚠️ **Both frames are gated at both ends.** An older agent cannot parse them. The agent advertises
   `mouse-rel` in `AgentCaps.input` only where its injector carries relative motion
   ([`mod.rs:254`](../agents/roomlerd/src/input/mod.rs#L254) `advertises_mouse_rel`, appended at every
-  announcement, [`signaling.rs:9422`](../agents/roomlerd/src/signaling.rs#L9422)). The viewer offers the
+  announcement, [`signaling.rs:9534`](../agents/roomlerd/src/signaling.rs#L9534)). The viewer offers the
   control only to an agent that says so, matched by equality
   ([`relativeMouse.ts:17`](../ui/src/composables/relativeMouse.ts#L17) `agentSupportsRelativeMouse`).
 
@@ -145,15 +145,15 @@ each absolute move as a large jump. In relative mode the same probe read the del
   ([`RemoteControl.vue:3779`](../ui/src/views/remote/RemoteControl.vue#L3779) `relativeMouseOffered`).
   Pointer Lock needs a user gesture, and the click is one.
 - **Entering** asks for raw, unaccelerated deltas (`unadjustedMovement`). A browser that rejects the option
-  gets plain Pointer Lock ([`useRemoteControl.ts:7683`](../ui/src/composables/useRemoteControl.ts#L7683)
+  gets plain Pointer Lock ([`useRemoteControl.ts:7685`](../ui/src/composables/useRemoteControl.ts#L7685)
   `enterRelativeMouse`).
 - **While locked**, every pointer move is a delta into the accumulator
-  ([`useRemoteControl.ts:12692`](../ui/src/composables/useRemoteControl.ts#L12692)), and a hint at the
+  ([`useRemoteControl.ts:12694`](../ui/src/composables/useRemoteControl.ts#L12694)), and a hint at the
   bottom of the picture says how to get the pointer back.
 - **Leaving** is Esc, the browser's own rule. Under Keyboard Lock in fullscreen, Esc reaches the host, so
   the browser wants it held, and the hint says so. Leaving sends the motion still gathered and lets go of
   any held button where the pointer is, before moves turn absolute again
-  ([`useRemoteControl.ts:13615`](../ui/src/composables/useRemoteControl.ts#L13615)). An absolute button-up
+  ([`useRemoteControl.ts:13617`](../ui/src/composables/useRemoteControl.ts#L13617)). An absolute button-up
   there would throw the host's cursor to an old position.
 - A blur or a hidden tab releases held buttons with `mouse_release` in relative mode, never with a
   position.
@@ -177,15 +177,15 @@ stateDiagram-v2
 ```
 
 - **The click that switches is the gesture, not input**
-  ([`useRemoteControl.ts:12754`](../ui/src/composables/useRemoteControl.ts#L12754)). Forwarded as an
+  ([`useRemoteControl.ts:12756`](../ui/src/composables/useRemoteControl.ts#L12756)). Forwarded as an
   absolute press, it would first jump the captured pointer to where the click happened. Its button-up is
   swallowed too.
 - **The cursor coming back** is the next `cursor:pos` after a `cursor:hide`, not `cursor:shape`, which
-  arrives only when the shape changes ([`useRemoteControl.ts:7704`](../ui/src/composables/useRemoteControl.ts#L7704)
+  arrives only when the shape changes ([`useRemoteControl.ts:7706`](../ui/src/composables/useRemoteControl.ts#L7706)
   `onHostCursorShown`). It ends a lock the auto-switch took. A lock the person took from the toolbar stays
   theirs until Esc.
 - **Esc while the cursor stays hidden** leaves relative mode and holds it off until the cursor shows again
-  ([`useRemoteControl.ts:13629`](../ui/src/composables/useRemoteControl.ts#L13629)). Otherwise a host that
+  ([`useRemoteControl.ts:13631`](../ui/src/composables/useRemoteControl.ts#L13631)). Otherwise a host that
   keeps its cursor hidden, fullscreen video for one, would trap the person on every click.
 - ⚠️ **Never while the host is locked.** The lock screen hides the cursor too
   ([`relativeMouse.ts:108`](../ui/src/composables/relativeMouse.ts#L108) `shouldAutoEnterRelative`
@@ -193,7 +193,7 @@ stateDiagram-v2
   and then hidden on a locked Windows host, the click stayed a click; unlocked through the viewer in the
   same session, the same click entered relative mode.
 - ⚠️ **Only after this host has reported its pointer** on the channel, a `cursor:pos` or `cursor:shape`
-  ([`useRemoteControl.ts:7638`](../ui/src/composables/useRemoteControl.ts#L7638) `hostCursorTracked`). A
+  ([`useRemoteControl.ts:7640`](../ui/src/composables/useRemoteControl.ts#L7640) `hostCursorTracked`). A
   tracker that sees no pointer (a Linux host without DRM capture, macOS) sends one `cursor:hide` when the
   channel opens and nothing after it. Those Linux hosts advertise `mouse-rel` since P2, so without this rule
   their first click would take the pointer. The price is small: a Windows session that starts with the

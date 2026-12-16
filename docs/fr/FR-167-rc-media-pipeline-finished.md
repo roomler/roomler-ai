@@ -274,11 +274,12 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 - D29, taken on 2026-12-15 for R5's second PR, is written in full in §5.1 too.
 - D31, taken on 2026-12-15 for #5014 (R5's capture hold and its claim), is written in full in §5.1 too.
 - D32, taken on 2026-12-16 for #5025 (the capture hold at every capture (re)open, by one walk), is written in full in §5.1 too.
+- D33, taken on 2026-12-16 for R10 (#5028: its readers' order, its PRs, what one `open` reports, D3's cost and the OFF arm), is written in full in §5.1 too.
 
 | # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
 |---|---|---|---|
 | D2 | Do FR-132's flips wait for two devices? | taken at A, by cell: `hevc_qsv` and `h264_qsv` wait | D16, then R5 or a read of the floor; holds those two cells' GPU form, AC1 |
-| D3 | Retire Media Foundation? | **Taken at A, now** (2026-12-15, by D21's ruling): R10 retires it without waiting for #3278's reach read. The cost D3 named stands: a host with no FFmpeg hardware cell loses hardware H.264 on RTP, and runs OpenH264 there, or has no RTP at all under D24 | R10's own gate (R9 and R8). It no longer waits for #3278's reach read, nor for the #3275 soak listed with it. Holds R10's MF delete, AC9 |
+| D3 | Retire Media Foundation? | **Taken at A, now** (2026-12-15, by D21's ruling): R10 retires it without waiting for #3278's reach read. Its cost, stated exactly at #5029's review (m3): with `cell_table` on, **every** Windows host loses hardware H.264 on RTP, NVENC, QSV and AMF hosts included, because no FFmpeg H.264 row has the RTP path, and runs OpenH264 there, or has no RTP at all under D24. `encoder_preference = hardware` gets OpenH264 on RTP too. D33 holds `cell_table`'s canary off devices whose sessions paint over RTP until D24's read settles | R10's own gate (R9 and R8). It no longer waits for #3278's reach read, nor for the #3275 soak listed with it. Holds R10's MF delete, AC9 |
 | D4 | The order of M3b, R7 and B2 | Taken at A. **Amended 2026-12-15 by D21: R8 does not wait for B2**, which lands on the new loop, **and by D25: R7 does not wait for M3b**, which R8 builds | nothing, for R7. R7's shadow week still comes before B2, which FR-148 owns; holds B2 |
 | D7 | Thread priorities | taken at A: measure first | S4; holds any stage priority |
 | D12 | Grant relays by measured capacity? | A, amended 2026-12-04 to FR-148's path model (its D94) | FR-148 P3-5; holds AC13 |
@@ -296,6 +297,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D29** | FR-135 §6.3 draws R5's encoder acquiring the shared slot on device B. Does R5 build that, or a copy into B's own pool on the capture thread? | **taken 2026-12-15: the copy** (§5.1). It amends §6.3's diagram. The drawn form is reopened only on the Intel pair's evidence, as a decision of its own | nothing; holds R5's second PR (#4987), which builds it. Its cost is read by R5's pair |
 | **D31** | R5's capture hold and its claim read one predicate. The hold is read before any capture device exists: where does it learn the panel's vendor? | **taken 2026-12-15: a walk at the pump's open** (§5.1), by the rule the capture binds device A by, never a cache the claim writes | nothing; holds #5014's PR, which builds it. R5's pair reads `shares=` with the claim of the pump's first capture: a reopen reads the claim again and the hold not, until D32 |
 | **D32** | The hold is read once a pump and the claims once a capture, and R17's class cache is never cleared. Which rule names the panel, do both gates stay, and does the cache stay as a fallback? | **taken 2026-12-16** (§5.1): one walk at every capture (re)open, by `find_primary_output`'s rule, both gates in front of it, the cache dropped. A capture stage's reopen the hold would hold stays paced and says so | nothing; holds #5025's PR, which builds it. The stage's residual waits for R8's canary to count `d32:held_at_stage_reopen` |
+| **D33** | R10 moves FR-135 §6.5's readers onto the cell table and retires Media Foundation (D3). In what order, in how many PRs, what does one `open` report per attempt, and how do the OFF arm and the hello stay byte-identical? | **taken 2026-12-16** (§5.1): hello, pick, RTP bind and RTP open in R10a; the DataChannel's dispatcher and its open through one `open(binding, …)` on R8's opener in R10b; the GPU plan and the probe in R10c; the hybrid rule in R10d. Each attempt ends `Opened`, `Refused`, `Denied` or `Unproven`. The ON hello is recorded beside the OFF one and differs only by Media Foundation's part | nothing for R10a. R10b waits for #5009's merge. R10d's RED waits for the field week |
 
 ### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, R7's stall verdict and its pair's bar
 
@@ -828,6 +830,80 @@ Three more cells pin the rest:
 - `docs/rc-media-pipeline.md`'s R5 section;
 - `docs/remote-control.md`'s R17 lines;
 - the docs of `capture::pace`.
+
+#### D33: R10's readers, in the order they flip, and what one `open` reports
+
+**The question.** R10 (#5028) moves the readers of FR-135 §6.5's table onto R9's `CELLS`, behind `cell_table`, and retires Media Foundation under D3. In what order do they flip, in how many PRs, what does the one `open(binding, …)` report per attempt, what does D3 cost, and how do the OFF arm and the hello stay byte-identical? This decision's anchors are at `a3a98fc04`, the master it was decided on.
+
+**Taken on 2026-12-16** for the hub, on R10's first PR.
+
+**The readers, in order, and the PR each lands in.**
+
+| # | Reader | On master `a3a98fc04` | With `cell_table` on | PR |
+|---|---|---|---|---|
+| 1 | Hello | `caps::assemble` (`encode/caps.rs:4655`) writes the six probed fields; `cell_table::derive` only beside it | rendered from the rows by `derive`, Media Foundation's rows left out (D3) | R10a |
+| 2 | Pick | `peer::session_codec` (`peer.rs:15292`) at the request: `pick_best_codec`'s union on a DataChannel (Dv1), `rtp_opener_opens` on RTP | `cell_table::pick` at the offer, once the transport and the session's arm are known: the proven rows of the session's path that the browser decodes, in the path's order, with `encoder_preference` applied on both paths (Dv14) | R10a |
+| 3 | RTP bind | `rtp_track_codec` and `rtp_track_unanswerable` (`peer.rs:15324`, `:15346`) patch the track (Dv3) | the track takes the binding's codec; a DataChannel binding's placeholder by rule; no row in common is the refusal `no_common_codec` | R10a |
+| 4 | DC dispatcher | `media_pump`'s four arms, each with its `cfg`s, and an open of `vp9_qsv` in the daemon to choose between two of them (`peer.rs:2495-2736`) | one arm, by the family of the binding's first row | R10b, after #5009 |
+| 5 | DC open, RTP open, the bench's mirror | each codec's own cascade (`FfmpegDcCodec`, `encode::open_for_codec`, `encode/mod.rs:1833`) | one `open(binding, at, input)` on R8's `StageOpener` (`encode/stage.rs:203`), walking the binding's rows; RTP's opener and `encoder-smoke` walk the same binding | R10b; the RTP open in R10a, because the hello may stop advertising Media Foundation only in the PR whose RTP open stops opening it (the hub, 2026-12-16) |
+| 6 | GPU plan | `gpu_input::plan`, by encoder name | the row's `input_forms` and the `gpu` child's proof, keyed by arm and cell | R10c |
+| 7 | Probe | the cascade tables (`*_ENCODER_NAMES`) | its open list read from the rows. Both arms run this one probe: `the_ffmpeg_rows_are_the_cascade_tables_in_their_order` already proves the two lists equal, in order | R10c |
+| — | The hybrid rule (FR-135 §6.3: the panel adapter's cell on the CORPLAP-2 class) | none | in `pick`, from the predicted capture adapter, which is when §6.5's `capture` argument joins `pick` | R10d. Its RED is an `agent_logs` read, so it waits for the field week |
+
+R10's delete PR comes after the flip and D21's gate: the old readers, `pick_best_codec`'s `vp9` and `vp8` rungs, and `encode/mf/`.
+
+**Why this order.** A reader flips only once every reader upstream of it reads rows, so no session reads a row that its upstream did not offer. The hello offers. The pick chooses from what was offered. The bind and the dispatcher follow the pick, and the open walks only what the pick chose. The GPU plan and the probe change what proves a row, not which row a session gets, so they go last. Splitting at #5009 keeps R10a out of `peer.rs`'s DataChannel pumps, which #5009 rewrites; R10a touches only the RTP pump's one open.
+
+**The switch.** `cell_table`, FR-135 §7.1's name. `Rules::THIS_BUILD` builds it, and `new_by_default` does not hold it, so it is off by default.
+- A session decides it at the offer with its other paths (`media_paths_for_session`, `signaling.rs:6042`), and the pick runs after that. The request still makes the old pick, and an OFF session keeps it.
+- The hello is rendered at each send, for the process. Its arm is read from the same two keys, with no session's mark, and kept. A session runs ON only when its own arm and the arm of the last hello sent are both on. Otherwise it runs OFF, and `rc:media-plan` says which one said no.
+- `cell_table` stands on `encode_stage` (§7.1's second table), because its DataChannel open is the stage's opener. `rc_media_legacy=encode_stage` sends `cell_table` back too, and a canary of `cell_table` without `encode_stage` is refused.
+
+**What `open` reports, per attempt.** Each row the binding holds, in order, ends in one of these:
+
+| Outcome | Means | Opens anything in the daemon? |
+|---|---|---|
+| `Opened { hw, input }` | the winner, and the last attempt | yes |
+| `Refused { error }` | the backend's open returned an error | it tried |
+| `Denied { list }` | the one predicate refused it before any open: `encoder_cells_deny` with the learned list, `zero_copy_deny` or `fps_deny` | no |
+| `Unproven` | no probe child opened this row, or this input form of it | no |
+
+- The attempts are R2's trail (`media_plan::OpenTrail`), named by `CellId`, so `rc:media-plan`'s ladder shows them. The session's summary names the cell that opened (N16).
+- With no row opened, the session ends by name (`no_cell`) on both paths, never on a `NoopEncoder` (#3256's class).
+  - **R10a's reading (2026-12-16, the RTP open):** the attempts go to the plan through `media_plan::rtp_rows_tried`, since the RTP pump records no `OpenTrail`. No row opened is a Noop that `end_no_video` ends before it paints (#3245), under the one name the wire carries from a device for it, `no_common_codec`: `no_cell` needs the hub to forward it (`device_end_limit`) and the viewer to word it, a server and viewer change that comes with its own PR. A reopen with no row after the session painted keeps #3245's rule (the viewer's stall watchdog), because that name ends the session as final. The viewer's text for `no_common_codec` names both sides since R10a (#5029's review m2): the browser cannot decode what the device sends, or the device cannot send what the browser decodes.
+- What `pick` filtered out (browser, chroma, preference, path) is not an attempt: the binding names it once.
+- **Amendment (2026-12-16, #5029's review M1): the hello never advertises what the pick refuses.**
+  - R10a applies `encoder_preference` (Dv14) to the RTP track's rows only, and Dv14's DataChannel half moves to R10b, where the DataChannel's open and its hello move together.
+  - Why: R10a's ON hello applies no preference, and its DataChannel still opens through the old pumps, which never read one. Every FFmpeg row is hardware, so under `software` a DataChannel filter refused each FFmpeg transport the hello advertised, as `no_common_codec`, where the OFF arm serves it.
+  - `every_advertised_transport_binds_under_every_preference` holds the rule for every preference and every recorded hello, with the RTP track's H.264 for a browser that lists it. R10's RED runs every preference too. R10b keeps both green.
+- **R10b item (#5029's review n1): the hello's arm is per process,** set when the caps are built, not when a viewer read them. A secondary org's session can run ON before that org's own beat re-sent an ON hello, and a viewer page opened on the OFF hello can start a session after the ON beat. That is safe only while the ON hello is a strict subset of the OFF one (`the_on_hello_is_the_off_hello_less_media_foundation`), which `arm.rs` states as its precondition. R10b, or any later reader, makes the arm per connection before an ON hello advertises what the OFF one lacks.
+- The fleet week's bar (FR-135 §7.5) reads these: no `Opened` of a row the hello did not advertise, and none after a `Denied` or an `Unproven` of the same row.
+
+**D3's cost, named.** With `cell_table` on, no Media Foundation row is in the hello, the pick or an open:
+
+| Host | Loses | Runs instead |
+|---|---|---|
+| **every** Windows host, on RTP, NVENC, QSV and AMF hosts included: no FFmpeg H.264 row has the RTP path (`DC_REC`), and OFF's `auto` tries Media Foundation first (`open_default`) | hardware H.264 on RTP | OpenH264 on RTP, proven at L4 37 ms. The DataChannel's `data-channel-h264` is FFmpeg's, and unchanged |
+| a session with `encoder_preference = hardware`, on RTP | hardware's meaning there: OFF opens Media Foundation first | OpenH264, as under `auto`: `pick` keeps the table's order for `hardware`, and the RTP track's H.264 row is OpenH264's alone |
+| HEVC only through Media Foundation (`ROOMLERD_USE_FFMPEG=0`, or FFmpeg's HEVC denied) | `h265` in `codecs`, and HEVC on RTP | H.264 |
+| any host, on RTP (`open_for_codec_av1` is Media Foundation's alone) | AV1 on RTP | a browser with neither H.264 nor HEVC is refused by name (`no_common_codec`), never given a silent track |
+
+- Under D24 the RTP rows go with RTP in R11.
+- **Canary hold (2026-12-16, #5029's review m3).** The first statement of this table named only hosts with no FFmpeg hardware cell, and D3's ruling rested on that narrower cost. So `cell_table` is **not** canaried on a device whose sessions paint over RTP until D24's read (due 2026-12-16 11:44Z) settles whether RTP is deleted or ported (R11). A DataChannel-only device may take it.
+- The probe keeps running Media Foundation in both arms until R10's delete PR, so an OFF session keeps it exactly as today. That PR deletes `encode/mf/` (2,118 lines).
+- The release notes of the release that carries R10a name the cost, and the fixtures name it per host (below).
+
+**The OFF arm, and the hello, byte for byte.**
+- Each reader's ON arm is a new branch, taken only when the session (or, for the hello, the process) is on. The OFF branch is the code as it is, and a cell per reader pins it:
+  - R9's gate over the recorded `hello`, whose fixtures do not change;
+  - the pick and bind cells, which read the old functions and every recorded divergence (Dv1, Dv2, Dv3, Dv4 and Dv7 still read on the OFF arm);
+  - and, in R10b, a source cell that the four arms stand verbatim on the OFF branch.
+- The ON hello gets a second recorded column in `tests/fixtures/cell-table.hellos.json`, `hello_cell_table`, recorded only by intent (`CELL_TABLE_UPDATE=1`, with D3 as the reason). A cell holds it to the OFF hello less exactly Media Foundation's part: its `video_cells`, its `mf-*-hw` labels, and a codec in `codecs` that only Media Foundation gave. On a fixture with no Media Foundation row the two are the same bytes. `data-channel-vp9-444` stays on the wire in both.
+
+**How it is kept.** R10a's RED is `a_session_binds_only_a_row_its_path_opens`. It runs the 17 fixtures × the hello's transports and no transport × three browser classes × both chroma requests × every preference (since #5029's review m1) through the arm the switch selects.
+- With the ON arm wired to the old readers it is red: `data-channel-h264` bound to AV1 on the dev box's class (Dv1), and a `pick_best_codec` rung, `vp9` or `vp8`, that no recorded hello can reach.
+- `divergences` still reads Dv4 on the guest class: `mf-h264-hw` over Microsoft's software MFT, #3256's class, which the ON hello no longer carries.
+- With `pick` the cell is green, and the OFF arm still reads every recorded divergence.
 
 ## 6. Out of scope
 

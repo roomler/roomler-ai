@@ -1059,6 +1059,25 @@ impl FfmpegEncoder {
         )
     }
 
+    /// FR-167 D33 (R10a) — the RTP track's open of ONE row of a session's
+    /// binding, with `cell_table` on (`cell_table::open_rtp_rows`):
+    /// [`Self::new_hevc`]'s settings, on that encoder alone. The caller has
+    /// read the denylist, and walks the binding's rows in order.
+    pub fn new_rtp_named(name: &'static str, width: u32, height: u32) -> Result<Self> {
+        let constrained = crate::encode::transport_is_constrained();
+        let maxrate = ffmpeg_maxrate_bps(width, height, DEFAULT_ENCODER_FPS as u32, constrained);
+        Self::new_with_dispatch(
+            &[name],
+            width,
+            height,
+            DEFAULT_ENCODER_FPS,
+            maxrate,
+            0,
+            false,
+            constrained,
+        )
+    }
+
     /// rc.83 — Try to open a VP9 HW encoder. Currently Intel oneVPL
     /// only (`vp9_qsv`). Returns `Err` on non-Intel hosts; the caller
     /// falls back to libvpx SW. Profile 0 (4:2:0 8-bit) is the only
