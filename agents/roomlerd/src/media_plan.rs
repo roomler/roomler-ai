@@ -43,7 +43,8 @@ use webrtc::data_channel::RTCDataChannel;
 
 /// The most steps one plan carries. A cascade tries about a dozen cells, and a
 /// session that keeps rebuilding must not grow a message without bound: past
-/// this the steps are dropped, and `stopped` still says how it ended.
+/// this the steps are dropped, and `stopped` still says how it ended. FR-167
+/// D32's stage-held arrows come past it, at most `MAX_HELD_STEPS` of them.
 const MAX_LADDER: usize = 24;
 /// The most characters of a backend's error text, in `why` and `detail`.
 pub(crate) const MAX_WHY: usize = 160;
@@ -68,6 +69,20 @@ const MAX_CAPTURE_STEPS: usize = 4;
 /// ladder either; past it the arm still moves, and the window's
 /// `capture_rungs` still counts every rung.
 const MAX_CAPTURE_RUNGS: usize = 4;
+/// FR-167 D32 — the most stage-held arrows (`Plan::stage_held`) one session's
+/// ladder carries: a cap of their own, which lies past [`MAX_LADDER`], so R17's
+/// readback and route moves never starve one and a full ladder never drops one.
+/// Past it the stage's line still says every one.
+#[cfg(any(
+    test,
+    all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    )
+))]
+const MAX_HELD_STEPS: usize = 4;
 /// FR-135 R17 PR 2 — the `kind` of an arrow the capture wrote, a form move's or
 /// (R4b) a rung's. A viewer leaves such arrows out of the cells it names.
 const CAPTURE_KIND: &str = "capture";
@@ -96,6 +111,10 @@ pub struct Step {
     /// writer counts against its own cap. Never on the wire.
     #[serde(skip)]
     rung: bool,
+    /// FR-167 D32 — a capture arrow that says a stage reopen the hold would
+    /// hold (`stage_held`), on a cap of its own. Never on the wire.
+    #[serde(skip)]
+    held: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -265,6 +284,7 @@ impl Plan {
                 at_ms,
                 kind: None,
                 rung: false,
+                held: false,
             });
         }
     }
@@ -388,9 +408,9 @@ impl Plan {
         self.capture_arrow(false, MAX_CAPTURE_STEPS, from, to, why, at_ms);
     }
 
-    /// The one writer of an arrow marked `capture`: a form move's (R17 PR 2) or
-    /// a rung's (R4b), each against the cap of its own writer, and none once
-    /// the ladder is full.
+    /// The writer of an arrow marked `capture`: a form move's (R17 PR 2) or a
+    /// rung's (R4b), each against the cap of its own writer, and none once the
+    /// ladder is full. D32's stage-held arrows are written apart, on their own.
     fn capture_arrow(
         &mut self,
         rung: bool,
@@ -403,7 +423,7 @@ impl Plan {
         let written = self
             .ladder
             .iter()
-            .filter(|s| s.kind == Some(CAPTURE_KIND) && s.rung == rung)
+            .filter(|s| s.kind == Some(CAPTURE_KIND) && s.rung == rung && !s.held)
             .count();
         if written < cap && self.ladder.len() < MAX_LADDER {
             self.ladder.push(Step {
@@ -413,6 +433,35 @@ impl Plan {
                 at_ms,
                 kind: Some(CAPTURE_KIND),
                 rung,
+                held: false,
+            });
+        }
+    }
+
+    /// FR-167 D32 (§6.9) — a capture stage's reopen that the hold would now
+    /// hold (`capture::pace::dc_restage`): a `capture_stage -> capture_stage`
+    /// arrow marked `capture`, while the session has written fewer than
+    /// [`MAX_HELD_STEPS`] of them. A cap of its own, past [`MAX_LADDER`] too,
+    /// so R17's moves never starve it and a full ladder never drops it.
+    #[cfg(any(
+        test,
+        all(
+            target_os = "windows",
+            feature = "system-context",
+            feature = "mf-encoder",
+            feature = "scrap-capture"
+        )
+    ))]
+    fn stage_held(&mut self, why: &str, at_ms: u64) {
+        if self.ladder.iter().filter(|s| s.held).count() < MAX_HELD_STEPS {
+            self.ladder.push(Step {
+                from: "capture_stage".to_string(),
+                to: "capture_stage".to_string(),
+                why: bounded(why),
+                at_ms,
+                kind: Some(CAPTURE_KIND),
+                rung: false,
+                held: true,
             });
         }
     }
@@ -627,6 +676,21 @@ pub(crate) fn gpu_cross(session_id: ObjectId, state: &str) {
 ))]
 pub(crate) fn capture_step(session_id: ObjectId, from: &'static str, to: &'static str, why: &str) {
     with(session_id, |p, at| p.capture_step(from, to, why, at));
+}
+
+/// FR-167 D32 (§6.9) — a capture stage's reopen that the hold would now hold
+/// (`capture::pace::dc_restage`): a `capture_stage -> capture_stage` arrow
+/// marked `capture`, with `why` `d32:held_at_stage_reopen`. Bounded per
+/// session on a cap of its own ([`MAX_HELD_STEPS`]), so R17's moves never
+/// starve it and a full ladder never drops it.
+#[cfg(all(
+    target_os = "windows",
+    feature = "system-context",
+    feature = "mf-encoder",
+    feature = "scrap-capture"
+))]
+pub(crate) fn stage_held(session_id: ObjectId, why: &str) {
+    with(session_id, |p, at| p.stage_held(why, at));
 }
 
 /// The ladder `f` leaves in a plan registered for `session_id` with no
@@ -1258,6 +1322,66 @@ mod tests {
         p.step("h264_qsv:yuv420", "h264_nvenc:yuv420", "rebuild", 700_000);
         assert_eq!(p.ladder.len(), MAX_CAPTURE_STEPS + MAX_CAPTURE_RUNGS + 1);
         assert!(p.ladder.len() < MAX_LADDER);
+    }
+
+    /// FR-167 D32 (W-19's review of #5027, m2): a stage reopen the hold would
+    /// hold writes its arrow on a cap of its own. R17's moves at their cap do
+    /// not starve it, a full ladder does not drop it, a stage that keeps
+    /// reopening held writes four, and none of them takes a move's slot.
+    #[test]
+    fn a_stage_held_arrow_has_a_cap_of_its_own() {
+        const HELD: &str = "d32:held_at_stage_reopen";
+        let mut p = Plan::new(None, "h264");
+        for round in 0..5u64 {
+            p.capture_step("map", "copy_readback", "retry", round);
+        }
+        assert_eq!(
+            p.ladder.len(),
+            MAX_CAPTURE_STEPS,
+            "R17's moves are at their cap"
+        );
+        p.stage_held(HELD, 10);
+        assert_eq!(
+            p.ladder.len(),
+            MAX_CAPTURE_STEPS + 1,
+            "R17's moves do not starve it"
+        );
+        let held = p.ladder.last().unwrap();
+        assert_eq!(
+            (
+                held.from.as_str(),
+                held.to.as_str(),
+                held.why.as_str(),
+                held.kind
+            ),
+            ("capture_stage", "capture_stage", HELD, Some("capture"))
+        );
+        assert_eq!(
+            serde_json::to_string(held).unwrap(),
+            r#"{"from":"capture_stage","to":"capture_stage","why":"d32:held_at_stage_reopen","at_ms":10,"kind":"capture"}"#,
+            "which cap it is on never reaches the wire"
+        );
+        while p.ladder.len() < MAX_LADDER {
+            p.step("a", "b", "rebuild", 20);
+        }
+        p.stage_held(HELD, 30);
+        assert_eq!(
+            p.ladder.len(),
+            MAX_LADDER + 1,
+            "a full ladder does not drop it"
+        );
+        for at in 40..45u64 {
+            p.stage_held(HELD, at);
+        }
+        assert_eq!(MAX_HELD_STEPS, 4);
+        assert_eq!(p.ladder.iter().filter(|s| s.held).count(), MAX_HELD_STEPS);
+        assert_eq!(p.ladder.len(), MAX_LADDER + MAX_HELD_STEPS - 1);
+        let moves = p
+            .ladder
+            .iter()
+            .filter(|s| s.kind == Some(CAPTURE_KIND) && !s.rung && !s.held)
+            .count();
+        assert_eq!(moves, MAX_CAPTURE_STEPS, "no held arrow took a move's slot");
     }
 
     /// A session that keeps rebuilding must not grow a control message.

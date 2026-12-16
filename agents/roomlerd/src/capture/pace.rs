@@ -203,10 +203,10 @@ impl<W: Fn() -> Result<Panel, String>> OneWalk<W> {
     }
 }
 
-/// Whether a reopen reads the hold again: with `zero_copy_shared` or
-/// `cross_adapter` on, whose claims are read per capture. With both off the
-/// hold cannot move between two opens of one pump, short of a switch read
-/// once per pump, so the pump's first answer stands.
+/// Whether a reopen reads the hold again: with `zero_copy_shared` or `cross_adapter` on, whose
+/// claims are read per capture. With both off, only the hold's GPU-frames half can still move
+/// (FR-132's list: `arm_retry`, a deny); its stale side costs at most a missed upgrade or the
+/// pump's sleeps, never CPU frames for life, so the OFF arm keeps the pump's first answer.
 fn rereads(paths: &crate::media_paths::MediaPaths) -> bool {
     paths.is_new(crate::media_paths::MediaPath::ZeroCopyShared)
         || paths.is_new(crate::media_paths::MediaPath::CrossAdapter)
@@ -263,9 +263,9 @@ pub(crate) fn reopen_with(
 /// held capture's GPU frames are its panel device's, and no stage has carried
 /// them), and with `encode_stage` on the stage is the session's only frame
 /// source. So such a capture reads its frames on the CPU until a later reopen
-/// the hold lifts. That residual is said once per reopen, as a line and as one
-/// `rc:media-plan` ladder entry with its own reason, [`HELD_AT_STAGE_REOPEN`],
-/// so R8's canary can count it; where it ends is a row of its own in
+/// the hold lifts. That residual is said at every reopen as a line, and as one
+/// `rc:media-plan` ladder entry, [`HELD_AT_STAGE_REOPEN`], up to four a session
+/// on a cap of their own, so R8's canary can count it; where it ends is a row in
 /// `docs/plans/rc-media-debt.tsv`. `staged` is what the pump passed
 /// [`dc_capture_wait`] at its open, so the hold is read as it was there:
 /// `true` for the FFmpeg pump's stage, `false` for the VP9-444 pump's, whose
@@ -316,7 +316,7 @@ fn held_at_stage_reopen(session: bson::oid::ObjectId, why: &'static str) {
         feature = "mf-encoder",
         feature = "scrap-capture"
     ))]
-    crate::media_plan::capture_step(session, "capture_stage", "capture_stage", why);
+    crate::media_plan::stage_held(session, why);
     #[cfg(not(all(
         target_os = "windows",
         feature = "system-context",
@@ -2584,5 +2584,29 @@ mod tests {
         assert_eq!(line.due(t0 + FLOOD_LINE_EVERY * 2), Some(0));
         // A clock read before the last line is no line and no panic.
         assert_eq!(line.due(t0), None);
+    }
+
+    /// FR-167 D32 (W-19's review of #5027, n4): a stage reopen the hold would
+    /// hold writes ONE ladder entry of its own, `capture_stage ->
+    /// capture_stage` marked `capture`, with the reason R8's canary counts.
+    #[cfg(all(
+        target_os = "windows",
+        feature = "system-context",
+        feature = "mf-encoder",
+        feature = "scrap-capture"
+    ))]
+    #[test]
+    fn a_stage_held_reopen_writes_its_own_ladder_entry() {
+        let session = bson::oid::ObjectId::new();
+        let ladder = crate::media_plan::test_ladder(session, || {
+            held_at_stage_reopen(session, HELD_AT_STAGE_REOPEN)
+        });
+        assert_eq!(ladder.len(), 1, "{ladder:?}");
+        assert_eq!(
+            (ladder[0].from.as_str(), ladder[0].to.as_str()),
+            ("capture_stage", "capture_stage")
+        );
+        assert_eq!(ladder[0].why, HELD_AT_STAGE_REOPEN);
+        assert_eq!(ladder[0].kind, Some("capture"));
     }
 }
