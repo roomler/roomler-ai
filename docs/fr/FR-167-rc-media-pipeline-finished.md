@@ -150,8 +150,10 @@ On master, six entries have code, and only `stats` and `media_plan` are on by de
 R13's first PR (#4901, in FR-135) put one codec rank in front of the picker and connect, and kept the older rank behind the per-browser switch `roomler-rc-rank-legacy`. The second PR, **#4943**, a green draft, deletes that older rank, its switch, the RTP transform worker and `roomler-rc-render-path`. It merges here once three gates hold:
 
 1. One field session per browser class in FR-135 §12, with the switch unset, phones and Firefox included. None has run. The Mac, the phones and the Edge and Firefox sign-ins need the operator.
-2. The transform's share of painted attempts, in `rc.connect` v3's `painted_by`, reads zero for 7 days. That read is due no earlier than 2026-12-16 11:38Z.
+2. The transform's share of painted attempts, in `rc.connect` v3's `painted_by`, reads zero for 7 days. **It HOLDS (read on 2026-12-16):** 0 `transform` of 226 painted attempts (225 `dc`, 1 `video`) over [2026-12-09T11:50:20Z, 2026-12-16T11:50:20Z), every record v3 on `rank` = `one` ([#4958](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7769729640), §8).
 3. FR-135 §14's delete gate: R13's row there holds its before and its after.
+
+Since gate 2's read, #4943 waits on gates 1 and 3 only.
 
 Until #4943 merges, its kill switch is `roomler-rc-rank-legacy`. After it, a rollback is the previous image.
 
@@ -292,7 +294,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D21** | The pace: how fast may this FR's phases go through FR-135 §7.1? | **taken 2026-12-15**, the operator's ruling (§5.1) | nothing; every phase after it may cite it |
 | **D22** | May a path merge on? | **taken 2026-12-15**, arm by arm, on its conditions (§5.1) | a clean lab canary on the PR's own build, for each arm it turns on |
 | **D23** | May a push turn a path on? | **taken 2026-12-15**, with its security line (§5.1) | the code of #4991; until it ships, `rc_media_canary` stays local |
-| **D24** | Does R11 port RTP, or delete it? | **taken 2026-12-15: delete**, if its read shows that no browser class paints through RTP (§5.1) | its read, before R11's PR; holds R11's shape |
+| **D24** | Does R11 port RTP, or delete it? | **taken 2026-12-15: delete**, if its read shows that no browser class paints through RTP (§5.1). **Half 1 read on 2026-12-16; FAILS; the operator's ruling pending**: one rescue paint by `video` over `rtp:h264` on a phone, and one unpainted `rtp:h264` pick on a desktop (§5.1). The open question: "does a device-side rescue count?" | the operator's ruling, and half 2's read (two 7-day windows, since the records live 7 days), before R11's PR; holds R11's shape |
 | **D25** | May R7 land before M3b, and may M3b be built inside R8 instead of on the pump R8 deletes? | **taken 2026-12-15: yes to both** (§5.1), on the design check of #4984 | R7: nothing. R8's first canary: FR-70's owed driven reads. Holds R8's scope, which now carries M3b |
 | **D26** | How does FR-79's stall verdict read a blocked send once R7 takes the DC mutex out? | **taken 2026-12-15 at A: keep FR-79's proxy** (§5.1). T2's discriminator goes to FR-148, with B2 | nothing; holds R7 (#4985), whose PR merges after this record. FR-148 (#3953) carries T2 with B2 |
 | **D27** | What does R7's pair read, now that its RED missed the bar set before the run? | **taken 2026-12-15** (§5.1): R7's two claims, each red at its RED's figure and nothing on the new arm, and four reads of what the user sees, none of which may regress. Set after the RED, before any GREEN | nothing; holds R7's pair (AC5 of #4985), which is read after this record is on master |
@@ -479,6 +481,35 @@ The line as built, with its anchors, the version skew and the guard's diagram: [
 - FR-135 §7.1's forced RTP sessions, H.264 on `<video>` on each OS, are owed by no gate after it.
 
 **If it does not hold,** R11 ports RTP as FR-135 §6.7 designs it, and the class that painted through RTP is named here.
+
+**The read, half 1 of 2 (2026-12-16): read; FAILS; the operator's ruling pending.**
+
+> [!IMPORTANT]
+> The rule as written fails on half 1. Whether R11 deletes RTP now waits for the operator's answer to one question:
+> **"does a device-side rescue count?"** This record does not decide it.
+
+- **The 14 days are two reads of 7.** `rc.connect` lives in `agent_logs` as a `browser` batch, and every batch expires 7 days after its `created_at` (`AgentLogBatch::TTL_SECONDS`, `crates/db/src/models/agent_log.rs:115`; the TTL index, `crates/modules/fleet/src/lib.rs:950`; both on master `4736551492`). The production database never holds 14 days at once, so the window is two consecutive 7-day reads.
+- **Half 1's window:** [2026-12-09T11:50:20Z, 2026-12-16T11:50:20Z), read-only, on the production database. 368 `rc.connect` records, all v3 on `rank` = `one`; 226 painted.
+
+| Class (`ua` / `mobile`) | Attempts | `rtp:h264` picks | Painted by `video` | Painted by `transform` |
+|---|---|---|---|---|
+| `chromium` / desktop | 295 | 1, **not painted** | 0 | 0 |
+| `chromium` / mobile | 57 | 1 | **1** | 0 |
+| `webkit` / desktop | 12 | 0 | 0 | 0 |
+| `firefox` / desktop | 4 | 0 | 0 | 0 |
+| `webkit` / mobile | **0: not seen** | — | — | — |
+
+- **The rescue paint.** A `chromium` phone painted one attempt by `video` over `rtp:h264`. It was the ladder's sixth attempt, after four unpainted `dc:vp9:yuv420` attempts against a Windows device whose only data-channel transport is VP9 4:4:4 (`data-channel-vp9-444`). RTP was the rescue rung there, not the first pick: without it, that pair had no picture that evening. `chromium` / mobile painted by `dc` 18 times on other devices in the same window.
+- **The unpainted pick.** A `chromium` desktop picked `rtp:h264` first once, on a device of the same shape. The device never answered, and the same browser then painted by `dc` on it. It painted nothing over RTP.
+- **A likely cause of the rescue:** Android Chrome never paints a DataChannel H.264 attempt, 18 of 18 in the same window ([#5041](https://github.com/roomler/roomler-ai/issues/5041)). That cell's failure may be what drove the phone's ladder down to RTP.
+- **Coverage, owed by field sessions that paint by `dc`:**
+  - Safari on iOS: not seen in the window.
+  - Edge on Windows, Chrome on Linux and Chrome on macOS: the record carries the engine and `mobile` but no OS field, so each reads as `chromium` / desktop beside Chrome on Windows and cannot be told apart. Each needs a session of its own.
+
+**Half 2: two reads before R11's PR opens.** Half 2's window starts where half 1's ends, at 2026-12-16T11:50:20Z.
+
+> [!WARNING]
+> A record made at that instant expires at 2026-12-23T11:50:20Z. A single half-2 read must run at exactly that moment, and every minute later loses a minute from the window's start. So half 2 is two reads: one around 2026-12-19/20 over [2026-12-16T11:50:20Z, then), and one from 2026-12-23T11:50:20Z over the rest of its 7 days.
 
 #### D25: R7 before M3b, and M3b built inside R8
 
@@ -1110,6 +1141,7 @@ The first reads are FR-135's owed ones, on agent 0.4.248 (§3.4). Their numbers 
 | 2026-12-15 | R7's second field RED, on agent 0.4.248 with `dc_sink` off: CORPLAP-1 again, in the field reads after the server's promote | One STALL line with `dominant=dc_lock` and `dc_lock_ms=224` at +124 s into the session | [#4985](https://github.com/roomler/roomler-ai/issues/4985), [D27](#d27-r7s-pair-reads-r7s-two-claims-and-what-the-user-sees) |
 | 2026-12-15 | S5 on agent 0.4.248, R14's RED: a Linux lab guest's VP9-444 DC pump (ordered, reliable `video-bytes`) through the control's relay to a headless viewer. A UDP arm at RTT 80 ms with 1 % loss (13 min of loss runs), and a TURN-over-TLS arm with 1 % loss and a 2 Mbit/s queue (11 min) | **Not red, so R14 is dropped.**<br>**UDP arm NOT RED.** T3 expiries run 5.8 per 5 min, as predicted, but only 6 of the 13 gaps of 1 s or more fall in a delivery line that counts one, against a bar of 2/3. 96 % of the 113.5 paint gaps over 200 ms per 5 min are sub-second waits behind a fast retransmit (250 per 5 min), and no RTO floor touches them. A floor that caught every long gap would still leave each one a freeze.<br>**TCP-carried arm NOT CLEAN.** It had no T3 at today's 1 s floor, but acks reached 832 ms and gaps of 256 ms to 1 s ran 12.3 per 5 min above the control, so a lower floor fires spuriously there.<br>A lossy relay's sub-second waits belong to FR-148 D55's deadline-limited channel (`video-deadline`), which this read did not run. The viewer's box sat at 100 % CPU through every run, control and loss alike | [#4990](https://github.com/roomler/roomler-ai/issues/4990#issuecomment-7751935562) |
 | 2026-12-16 | R7's D27 pair on agent 0.4.249, on the lab Mac (a macOS VM on Apple silicon): VideoToolbox H.264 on the FFmpeg DC pump, relayed over UDP to one headless Edge on the dev box. Each arm set by the device's own local `rc_media_legacy`, with `rc_media_canary = dc_sink`; rounds R2 on, R3 off, R4 on, 10 min each (R1 aborted by the harness, not counted) | **NOT REACHED: the viewer set the device's rate.** The viewer's decode sat in the 512-1023 ms bucket, `struggling` held in 1,925 of 1,926 reports, and 96-98 % of windows read `viewer-late` at viewer-box loads from 57 % to 100 %. So the device sent about 10.6 fps against its 30 fps target, and the DC path idled on both arms: Σ`send_wait` about 0.3 s per round against the RED's 350-364 s, and Σ`dc_lock` = 0 on the off arm. **D27's old-arm condition is NOT MET.** Age, fps, STALL episodes and drops were equal on the two arms, a guard rail only.<br>**What would make the old arm pay:** a cell whose pump outruns its drain, as in the RED, with `overproduced` or `transit-stalled` windows and `send_wait` a sizeable share of wall time. The RED's relayed AV1/NVENC self-sessions at a 30 fps target, and the corporate laptop's held QSV session, are such cells. A better viewer is necessary, so the device runs at its target, but it is not sufficient: H.264 at 1.5 Mbit/s may still not fill the channel. The viewer's bar is in [`docs/rc-field-rig.md` §2.4](../rc-field-rig.md#24-a-viewer-that-sets-the-devices-rate) | [#4985](https://github.com/roomler/roomler-ai/issues/4985#issuecomment-7757200804) |
+| 2026-12-16 | R13 gate 2 and D24's half 1, one read-only pass of `rc.connect` v3 on the production database (`scripts/prod-mongo-read.sh`, read only, nothing written), over the 7 days [2026-12-09T11:50:20Z, 2026-12-16T11:50:20Z) that the records' TTL leaves. 368 records, all v3 on `rank` = `one`, 226 painted | **R13 gate 2 HOLDS:** 0 `transform` of 226 painted (225 `dc`, 1 `video`), so #4943 waits on gates 1 and 3 only (§3.3).<br>**D24 FAILS on half 1 of 2, by the rule as written:** one `chromium` phone painted by `video` over `rtp:h264`, RTP as the rescue rung after four unpainted `dc:vp9:yuv420` attempts on a device whose only data-channel transport is VP9 4:4:4; one `chromium` desktop picked `rtp:h264` and painted nothing. Every other class: 0 RTP. Safari on iOS not seen. The operator's ruling is pending ("does a device-side rescue count?"), and half 2 is two reads (§5.1, D24) | [#4958](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7769729640), [#5041](https://github.com/roomler/roomler-ai/issues/5041) |
 
 - **The two field REDs show D27's episode on a host outside the lab.** neo16's self-sessions are not the only place a pass waits hundreds of ms at the mutex: a held session to a corporate laptop does it too.
 - **They are single STALL lines, not an arm's totals.** So they set no figure for D27's two claims, and D27's bar stands as written. They are recorded here, with their build and switch state, before any GREEN read exists. D27's pair is read after 0.4.249 publishes, on a Windows lab host.
