@@ -6018,8 +6018,8 @@ export function useRemoteControl(
    *  probe and the re-create from an idle ladder keep today's lines; a restart
    *  is one message to the worker, whose answer logs it (`decode-restarted`);
    *  a ladder that ends re-creates the session or, every restart fed a whole
-   *  key frame with no frame out, bans the transport for the cell. `cls` is
-   *  the tick's reading; an error's step has none. */
+   *  key frame with no frame out, bans the cell (the transport, under the
+   *  legacy rank). `cls` is the tick's reading; an error's step has none. */
   function onDecodeRestartStep(step: DecodeRestartStep, cls: StallClass | null = null) {
     if (step.do === 'probe') {
       console.info('[rc] media stalled', stallTicks, 's — probing with rc:keyframe')
@@ -6051,12 +6051,13 @@ export function useRemoteControl(
       const transport = dcPathTransport ?? 'the data channel'
       const codec = cellCodecOfTransport(transport)
       const cell = codec ? cellKey(codec, sessionCellChroma) : 'cell unknown'
+      // #5043 — the one rank bans the cell, the legacy rank the transport.
+      const banned = banDcTransport(transport)
       console.warn(
         `[rc] ${dcPathLabel ?? 'dc'} decoder cannot take this stream (${cell}, ${dcDecoderCodec.value ?? 'codec unknown'})`
-        + ` - ${transport} banned for this page, renegotiating`,
+        + ` - ${banned} banned for this page, renegotiating`,
       )
-      banDcTransport(transport)
-      scheduleReconnect()
+      scheduleReconnect({ cellBanned: rankArm.value === 'one' })
     }
   }
   /**
@@ -6632,8 +6633,16 @@ export function useRemoteControl(
    *  cleared: a decoder that rejected real bytes once will reject them
    *  after the next probe too; a page reload starts fresh.
    *  `Set<string>` (not RcVideoTransport): the vp9-worker ban site keys by
-   *  `sessionDcTransport`, which is a plain string. */
+   *  `sessionDcTransport`, which is a plain string. Since R13 only the legacy
+   *  rank (`roomler-rc-rank-legacy=1`) reads it: the one rank reads the cells
+   *  below, so a ban takes the failed cell and not its codec's other chroma
+   *  (#5043). */
   const failedDcTransports = new Set<string>()
+  /** #5043 — the cells (`codec:chroma`) this page has banned, which the one
+   *  rank and the picker read (`failedCells`). Each chroma of a codec is its
+   *  own decoder path, so a ban covers its own cell only, as a remembered
+   *  failure does. Never cleared, like `failedDcTransports`. */
+  const failedDcCells = new Set<string>()
   /** P7 — whether this browser decodes HEVC Rext 4:4:4 (narrow: Chrome ≥137
    *  + NV driver ≥572.16, or Intel Gen11+ ≥117). Gates the "HEVC · crisp
    *  text (4:4:4)" picker entry together with the agent's `hevc_chroma`. */
@@ -6670,13 +6679,13 @@ export function useRemoteControl(
    *  failure it has just learned. */
   const failedCellsSeen = ref(0)
   /** FR-135 R13 — the cells that failed on real bytes for `agentId` in this
-   *  browser: the remembered ones (FR-77) and this page's bans, read as
-   *  connect has always read them (`failedCellKeys`). */
+   *  browser: the remembered ones (FR-77) and this page's bans, each covering
+   *  its own cell (`failedCellKeys`, #5043). */
   function failedCells(agentId: string | null): Set<string> {
     const remembered = agentId
       ? rememberedCellFailures(agentId, globalThis.navigator?.userAgent ?? '')
       : new Set<string>()
-    return failedCellKeys(remembered, failedDcTransports)
+    return failedCellKeys(remembered, failedDcCells)
   }
   /** FR-135 R13 — the picker's feed before R13, moved here from
    *  RemoteControl.vue unchanged: what `cellVerdicts` is under the switch. */
@@ -9372,16 +9381,17 @@ export function useRemoteControl(
       // A failure BEFORE the first decoded frame means the pre-connect probe
       // was wrong for this browser, and it will be wrong again on the next
       // rank (field: Edge, where MediaCapabilities says HEVC is
-      // hardware-smooth while WebCodecs refuses hev1) - ban the transport for
-      // this page and re-negotiate NOW instead of leaving a black canvas for
+      // hardware-smooth while WebCodecs refuses hev1) - ban the cell for this
+      // page (the transport, under the legacy rank; #5043) and re-negotiate
+      // NOW instead of leaving a black canvas for
       // the watchdog to find ~10 s later (a DC session's <video> has no
       // parallel RTP samples, so the fallback renders nothing). A
       // post-first-frame error is a transient (driver hiccup) - the same
       // codec may work again on reconnect.
       if (neverDecoded && failedTransport && failedTransport !== 'auto' && failedTransport !== 'webrtc') {
-        banDcTransport(failedTransport)
-        console.warn(`[rc] ${failedTransport} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`)
-        if (lastConnectArgs) scheduleReconnect()
+        const banned = banDcTransport(failedTransport)
+        console.warn(`[rc] ${banned} banned for this page (decoder failed before first frame) - reconnecting on the next-best transport`)
+        if (lastConnectArgs) scheduleReconnect({ cellBanned: rankArm.value === 'one' })
       }
     } else if (msg.type === 'decode-restarted') {
       // FR-148 P4b-6 step 6b — the worker restarted its decode path in place
@@ -9486,19 +9496,24 @@ export function useRemoteControl(
     }
   }
 
-  /** Ban `transport` for this page and remember its cell for this device
-   *  (FR-77: per device × cell across page loads; a Rext failure bans only the
-   *  4:4:4 cell, 4:2:0 being a different profile). A decoder that failed before
-   *  its first frame does this, and so does FR-148 P4b-6 step 6b's codec
-   *  verdict. */
-  function banDcTransport(transport: string) {
+  /** Ban the session's cell for this page and remember it for this device
+   *  (FR-77: per device × cell across page loads). The cell covers itself
+   *  only (#5043): each chroma of a codec is its own decoder path, so the one
+   *  rank still runs the codec's other chroma. The legacy rank reads the
+   *  transport instead, as it always has. A decoder that failed before its
+   *  first frame does this, and so does FR-148 P4b-6 step 6b's codec verdict.
+   *  Returns what this page now refuses, for the console. */
+  function banDcTransport(transport: string): string {
     failedDcTransports.add(transport)
     const failedCodec = cellCodecOfTransport(transport)
+    const cell = failedCodec ? cellKey(failedCodec, sessionCellChroma) : null
+    if (cell) failedDcCells.add(cell)
     if (codecAgentId && failedCodec) {
       rememberCellFailure(codecAgentId, failedCodec, sessionCellChroma, globalThis.navigator?.userAgent ?? '')
     }
     // FR-135 R13 — the picker reads the ban too (`failedCells`).
     failedCellsSeen.value++
+    return rankArm.value === 'one' && cell ? cell : transport
   }
 
   function stopDcPath() {
@@ -10228,7 +10243,7 @@ export function useRemoteControl(
    * lingering ICE / track listeners don't fire on the dead PC while
    * the timer is pending.
    */
-  function scheduleReconnect(opts?: { notifyServer?: boolean }) {
+  function scheduleReconnect(opts?: { notifyServer?: boolean; cellBanned?: boolean }) {
     // Replace any prior schedule.
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer)
@@ -10303,7 +10318,17 @@ export function useRemoteControl(
     // count it, and let the dead-air ladder raise the floor on the delay.
     // `Math.max` so a genuinely flapping-but-working session keeps the fast
     // ladder — only the frameless case is slowed.
+    // #5043 — a redial that follows a cell's ban is not dead air: media
+    // reached the decoder, so the cell failed, not the path. Under the one
+    // rank each chroma is its own ban, so counting each would climb this
+    // ladder up to twice a codec and hold the RTP attempt behind its floors
+    // (every data-channel cell failing: about 510 s, where master's
+    // transport bans waited about 90 s). Such a redial neither raises the
+    // streak nor waits on its floor. The legacy rank, the rollback, counts
+    // it as before.
+    const afterCellBan = opts?.cellBanned === true
     if (
+      !afterCellBan &&
       isDeadAir({
         mediaEverFlowed,
         connected: phase.value === 'connected',
@@ -10314,7 +10339,7 @@ export function useRemoteControl(
     ) {
       deadAirStreak.value += 1
     }
-    const deadAir = deadAirDelayMs(deadAirStreak.value)
+    const deadAir = afterCellBan ? 0 : deadAirDelayMs(deadAirStreak.value)
     const delay = Math.max(nextReconnectDelayMs(attemptIdx), deadAir)
     if (deadAir > 0) {
       // This attempt's plan, not one the redial kept: the path has to be working now.
@@ -11947,9 +11972,11 @@ export function useRemoteControl(
     // FR-77 — cells whose decoder failed on real bytes for THIS device in
     // this browser build stay out of every rank and pick, across page loads
     // (the page-scoped `failedDcTransports` alone re-picked a proven-bad
-    // decoder on the next visit). A 4:2:0 failure bans the transport; a
-    // 4:4:4 failure only bans the 4:4:4 cell, since 4:2:0 on the same codec
-    // is a different decoder path.
+    // decoder on the next visit). For the legacy rank, the readings below: a
+    // 4:2:0 failure bans the transport, a 4:4:4 failure only the 4:4:4 cell.
+    // The one rank reads each remembered failure as its own cell
+    // (`failedCells`, #5043), since each chroma of a codec is a different
+    // decoder path.
     const remembered = codecAgentId
       ? rememberedCellFailures(codecAgentId, globalThis.navigator?.userAgent ?? '')
       : new Set<string>()
