@@ -1495,6 +1495,8 @@ mod tests {
         let pump = &peer[peer
             .find("\nasync fn media_pump_ffmpeg_dc(")
             .expect("the FFmpeg pump")..];
+        // #5009 review n2: the pump only, never what follows it in the file.
+        let pump = &pump[..pump.find("\n}\n").expect("the pump's end")];
         let at = pump
             .find("if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {")
             .expect("the switch");
