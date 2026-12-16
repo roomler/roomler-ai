@@ -3102,17 +3102,35 @@ mod tests {
     }
 
     /// FR-167 D28, FR-135 R12 (#4996) — the Mac's capture slot (the vendored
-    /// scrap's `FrameSlot`), which the capture stage's thread waits on under
-    /// `high_refresh`: each of its functions takes only its `value` lock, for
-    /// a swap or a look, and the one wait in it is the condvar's
-    /// `wait_timeout`, which releases that lock while it waits. No I/O and no
-    /// log line under it. Any other lock or wait there fails here.
+    /// scrap's `FrameSlot`), which the scrap capture's worker thread waits on
+    /// under `high_refresh` while the stage's ask awaits it: each of its
+    /// methods takes only its `value` lock, for a swap or a look, and the one
+    /// wait in it is the condvar's `wait_timeout`, which releases that lock
+    /// while it waits. No I/O and no log line under it. Any other lock or wait
+    /// there fails here.
+    ///
+    /// #5011's review, m3: every method of every `FrameSlot` impl is read,
+    /// signature included, not a list of three. A method that hands out the
+    /// guard (a borrowed frame) or runs a caller's closure under the lock
+    /// fails, and so does a `value` made public, the field whose privacy keeps
+    /// every caller off the lock.
     #[test]
     fn the_mac_s_frame_slot_holds_its_lock_for_a_swap_only() {
         let src = include_str!("../../../../crates/vendored/scrap/src/common/slot.rs")
             .replace("\r\n", "\n");
         let src = &src[..src.find("#[cfg(test)]").expect("the slot's tests")];
-        let anchor = "impl<T> FrameSlot<T> {";
+        // Code only: the comments name what the code must not do.
+        let code = src
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.contains(
+                "pub struct FrameSlot<T> {\n    value: Mutex<Option<T>>,\n    ready: Condvar,\n}"
+            ),
+            "the slot's lock is its own: `value` stays private"
+        );
         let banned = [
             "print",
             "log::",
@@ -3123,26 +3141,77 @@ mod tests {
             "park",
             "RwLock",
             ".wait(",
+            // Nothing borrowed out from under the lock, and no caller's code
+            // run under it.
+            "Guard",
+            "Deref",
+            "-> &",
+            "-> impl",
+            "FnOnce",
+            "FnMut",
+            "Fn(",
         ];
-        for name in ["put", "try_take", "wait_within"] {
-            let body = body_of(src, anchor, name);
-            for word in banned {
-                assert!(!body.contains(word), "`{word}` in `FrameSlot::{name}`");
+        let mut methods = Vec::new();
+        let mut rest = code.as_str();
+        while let Some(at) = rest.find("\nimpl") {
+            let block = &rest[at + 1..];
+            let end = block.find("\n}\n").map_or(block.len(), |e| e + 3);
+            let (block, after) = block.split_at(end);
+            rest = after;
+            let head = block.lines().next().unwrap_or_default();
+            if !head.ends_with("FrameSlot<T> {") {
+                continue;
             }
-            for (i, _) in body.match_indices("lock()") {
-                let before = &body[..i];
-                assert!(
-                    before.ends_with("self.value.") || before.ends_with("self.value.try_"),
-                    "`FrameSlot::{name}` takes a lock other than its `value`"
-                );
+            // Each method from its signature to the next one's, or to the
+            // block's end.
+            let starts: Vec<usize> = block
+                .match_indices("\n    pub fn ")
+                .chain(block.match_indices("\n    fn "))
+                .map(|(i, _)| i + 1)
+                .collect();
+            for &from in &starts {
+                let to = starts
+                    .iter()
+                    .copied()
+                    .filter(|&s| s > from)
+                    .min()
+                    .unwrap_or(block.len());
+                let method = &block[from..to];
+                let name = method
+                    .split("fn ")
+                    .nth(1)
+                    .and_then(|s| s.split(['(', '<']).next())
+                    .unwrap_or("?")
+                    .to_string();
+                for word in banned {
+                    assert!(!method.contains(word), "`{word}` in `FrameSlot::{name}`");
+                }
+                for (i, _) in method.match_indices("lock()") {
+                    let before = &method[..i];
+                    assert!(
+                        before.ends_with("self.value.") || before.ends_with("self.value.try_"),
+                        "`FrameSlot::{name}` takes a lock other than its `value`"
+                    );
+                }
+                methods.push((name, method.to_string()));
             }
         }
-        let wait = body_of(src, anchor, "wait_within");
+        let names: Vec<&str> = methods.iter().map(|(n, _)| n.as_str()).collect();
+        for name in ["new", "put", "try_take", "wait_within"] {
+            assert!(names.contains(&name), "`FrameSlot::{name}` read: {names:?}");
+        }
+        let waits: Vec<&str> = methods
+            .iter()
+            .filter(|(_, m)| m.contains("wait_timeout("))
+            .map(|(n, _)| n.as_str())
+            .collect();
         assert_eq!(
-            wait.matches("wait_timeout(").count(),
-            1,
+            waits,
+            ["wait_within"],
             "one wait, the condvar's, which releases the lock while it waits"
         );
+        let wait = &methods.iter().find(|(n, _)| n == "wait_within").unwrap().1;
+        assert_eq!(wait.matches("wait_timeout(").count(), 1);
         assert!(wait.contains("self.ready.wait_timeout(held,"));
     }
 

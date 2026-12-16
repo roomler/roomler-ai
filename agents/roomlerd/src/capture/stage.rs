@@ -1115,7 +1115,7 @@ pub fn start(
     ladder: Ladder,
 ) -> (Box<dyn ScreenCapture>, Option<Stage>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return (capturer, None);
+        return no_stage(capturer, "no runtime");
     };
     let facts = Facts::of(&*capturer);
     let rung = capturer.rung();
@@ -1182,12 +1182,81 @@ pub fn start(
             (Box::new(capture), Some(Stage { shared }))
         }
         Err(e) => {
-            tracing::warn!(%e, "FR-135 R4b: the capture stage did not start; the pump captures on its own clock");
             let capturer = lock(&handoff)
                 .take()
                 .expect("a stage that never ran leaves its capture");
-            (capturer, None)
+            if !capturer.paced_by_stage() {
+                tracing::warn!(%e, "FR-135 R4b: the capture stage did not start; the pump captures on its own clock");
+            }
+            no_stage(capturer, &e.to_string())
         }
+    }
+}
+
+/// What [`start`] hands back when no stage runs (`why`): the capture as it
+/// was, unless it was opened for a stage's pace.
+///
+/// FR-135 R12 (#5011's review, M1): such a capture keeps no gate of its own
+/// (`ScreenCapture::paced_by_stage`), and with no stage nothing would pace it:
+/// WGC would hand over every delivery, scrap would grab at every ask, the
+/// SYSTEM-context GDI arm would blit with no bucket, and a Mac would take its
+/// stream's every frame. So it is let go, and the pump gets [`Unstaged`] in
+/// its place, whose first ask errs: the pump's capture-error arm reopens the
+/// capture, and that reopen states that no stage paces it (`pace::dc_open`'s
+/// `staged`), so the new capture keeps its backend's own gate.
+fn no_stage(
+    capturer: Box<dyn ScreenCapture>,
+    why: &str,
+) -> (Box<dyn ScreenCapture>, Option<Stage>) {
+    if !capturer.paced_by_stage() {
+        return (capturer, None);
+    }
+    tracing::warn!(
+        why,
+        backend = capturer.backend(),
+        "FR-135 R12: the capture stage did not start; the capture opened for its pace is let go, and the pump reopens it with its own gate"
+    );
+    (Box::new(Unstaged::of(&*capturer)), None)
+}
+
+/// FR-135 R12 (#5011's review, M1) — what [`no_stage`] hands a pump for a
+/// capture it let go: the capture's facts, and an error at the first ask.
+/// Nothing of the old capture is held, so a paced reopen that waits for a seat
+/// does not wait on it.
+struct Unstaged {
+    facts: Facts,
+}
+
+impl Unstaged {
+    fn of(capture: &dyn ScreenCapture) -> Self {
+        Self {
+            facts: Facts::of(capture),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ScreenCapture for Unstaged {
+    async fn next_frame(&mut self) -> Result<Option<Frame>> {
+        Err(anyhow::anyhow!(
+            "the capture stage did not start: this capture was opened for its pace"
+        ))
+    }
+
+    fn monitor_count(&self) -> u8 {
+        self.facts.monitor_count
+    }
+
+    fn backend(&self) -> &'static str {
+        self.facts.backend
+    }
+
+    fn refresh_hz(&self) -> Option<u16> {
+        self.facts.refresh_hz
+    }
+
+    fn arm(&self) -> Option<CaptureArm> {
+        self.facts.arm
     }
 }
 
@@ -2138,6 +2207,55 @@ mod tests {
         let seen = Arc::new(Seen::default());
         assert!(Facts::of(&*Fake::paced("fake", &[], Ask::Frame, &seen)).paced_by_stage);
         assert!(!Facts::of(&*Fake::new("fake", &[], Ask::Frame, &seen)).paced_by_stage);
+    }
+
+    /// FR-135 R12 (#5011's review, M1), red without the fix: where no stage
+    /// runs (here no runtime; a thread that cannot be spawned takes the same
+    /// `no_stage`), a capture opened for the stage's pace is let go, and the
+    /// pump gets one whose first ask errs, so its capture-error arm reopens
+    /// the capture with its own gate. A capture with its own gate comes back
+    /// as it was.
+    #[test]
+    fn with_no_stage_a_capture_opened_for_its_pace_is_let_go() {
+        let seen = Arc::new(Seen::default());
+        let time = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime to ask in");
+        let (mut capture, stage) = start(
+            Fake::paced("fake", &[], Ask::Frame, &seen),
+            120,
+            "test-r12-none",
+            opener(&seen, |s| Fake::paced("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        assert!(stage.is_none());
+        assert_eq!(seen.live.load(Ordering::SeqCst), 0, "the capture is let go");
+        assert!(!capture.paced_by_stage());
+        assert_eq!(
+            (capture.backend(), capture.refresh_hz()),
+            ("fake", Some(60))
+        );
+        assert!(
+            time.block_on(capture.next_frame()).is_err(),
+            "its first ask errs"
+        );
+        assert_eq!(seen.asks.load(Ordering::SeqCst), 0, "and asks no capture");
+        assert!(
+            lock(&seen.live_at_open).is_empty(),
+            "nothing is opened here"
+        );
+
+        let (mut capture, stage) = start(
+            Fake::new("fake", &[], Ask::Frame, &seen),
+            60,
+            "test-r4b-none",
+            opener(&seen, |s| Fake::new("fake", &[], Ask::Frame, s)),
+            ladder(&seen),
+        );
+        assert!(stage.is_none());
+        assert_eq!(seen.live.load(Ordering::SeqCst), 1, "kept");
+        assert!(matches!(time.block_on(capture.next_frame()), Ok(Some(_))));
     }
 
     /// FR-135 R12 — off the `high_refresh` path the stage's tick wait is
@@ -3679,20 +3797,21 @@ mod tests {
         let both = paths(None, Some("capture_wait,capture_stage"));
         // SAFETY: serialised by DENY_ENV_LOCK; the guard restores it.
         unsafe { set("ZERO_COPY", "0") };
-        let cpu = super::super::pace::dc_capture_wait(&both);
+        let cpu = super::super::pace::dc_capture_wait(&both, true);
         assert!(cpu, "zero copy off: the CPU form waits in its capture");
         assert!(dc_capture_stage(&both, cpu), "and enters the stage");
         // SAFETY: as above.
         unsafe { set("ZERO_COPY", "1") };
-        let gpu = super::super::pace::dc_capture_wait(&both);
+        let gpu = super::super::pace::dc_capture_wait(&both, true);
         assert!(!gpu, "R4a holds a session on GPU frames back");
         assert!(
             !dc_capture_stage(&both, gpu),
             "so it never enters the stage"
         );
         let route = paths(None, Some("capture_wait,capture_stage,cross_adapter"));
-        let outside =
-            super::super::pace::with_class(false, || super::super::pace::dc_capture_wait(&route));
+        let outside = super::super::pace::with_class(false, || {
+            super::super::pace::dc_capture_wait(&route, true)
+        });
         assert!(
             !outside,
             "cross_adapter on, outside the class: its GPU frames are the panel's, held back"
@@ -3719,16 +3838,18 @@ mod tests {
         // SAFETY: serialised by DENY_ENV_LOCK; the guard restores it.
         unsafe { set("ZERO_COPY", "1") };
         let route = paths(None, Some("capture_wait,capture_stage,cross_adapter"));
-        let landed =
-            super::super::pace::with_class(true, || super::super::pace::dc_capture_wait(&route));
+        let landed = super::super::pace::with_class(true, || {
+            super::super::pace::dc_capture_wait(&route, true)
+        });
         assert!(landed, "landed frames: R4a does not hold the session back");
         assert!(dc_capture_stage(&route, landed), "and it enters the stage");
         let legacy = paths(
             Some("cross_adapter"),
             Some("capture_wait,capture_stage,cross_adapter"),
         );
-        let held =
-            super::super::pace::with_class(true, || super::super::pace::dc_capture_wait(&legacy));
+        let held = super::super::pace::with_class(true, || {
+            super::super::pace::dc_capture_wait(&legacy, true)
+        });
         assert!(!held, "rc_media_legacy=cross_adapter: today's hold");
     }
 
@@ -3754,7 +3875,7 @@ mod tests {
         let session = bson::oid::ObjectId::new();
         assert!(dc_capture_stage(&s, true), "on the stage");
         assert_eq!(
-            crate::capture::pace::dc_open(true, &s, session),
+            crate::capture::pace::dc_open(true, true, &s, session),
             crate::capture::pace::Open {
                 paced: true,
                 copy_readback: true,
@@ -3848,10 +3969,11 @@ mod tests {
     #[test]
     fn with_the_switch_off_the_ffmpeg_pump_runs_its_own_clock_as_before() {
         let (code, mentions) = code_and_mentions(&ffmpeg_pump());
-        const FORMS: [&str; 14] = [
+        const FORMS: [&str; 15] = [
             "let mut stage = None;",
-            "if capture::stage::dc_capture_stage(&media_paths, pace_capture) \
-             && capturer.unavailable().is_none() {",
+            // #5011 M1: decided before the first open, which it tells.
+            "let staged = capture::stage::dc_capture_stage(&media_paths, pace_capture);",
+            "if staged && capturer.unavailable().is_none() {",
             "(capturer, stage) = capture::stage::start(",
             "if let Some(s) = stage.as_ref() { s.reopen_at(target_fps); } else {",
             "let opens_epoch = stage.as_ref().map(|_| pipeline.opens_epoch());",
@@ -3908,9 +4030,9 @@ mod tests {
         assert_eq!(code.matches("dc_capture_stage(").count(), 1);
         // Beside each branch, the old code as it was.
         for old in [
+            // #5011 M1: the reopen with no stage states it (`unstaged`).
             "else { if pace_capture { drop(capturer); } \
-             capturer = capture::open_async(target_fps, downscale, \
-             capture::pace::dc_open(pace_capture, &media_paths, session_id),",
+             capturer = capture::open_async(target_fps, downscale, unstaged,",
             "} else if let Some(area_pm) = arc.damage.area_permille(arc.width as u64 * arc.height as u64) \
              { area_judged = true; if idle_refine.area_major(area_pm) {",
             "return; } tracing::warn!(%session_id, codec_label, %e, \
@@ -3936,7 +4058,7 @@ mod tests {
         // session's `copy_readback` (R17 PR 2): a bare `pace_capture` would
         // still compile, through `From<bool>`, with the readback off.
         let reopen = "Box::pin(capture::open_async(fps, downscale, \
-                      capture::pace::dc_open(pace_capture, &paths, session_id), \
+                      capture::pace::dc_open(pace_capture, true, &paths, session_id), \
                       shared_media_waiting_hook(session_id, cdc.clone(), &opens),))";
         assert_eq!(code.matches(&code_of(reopen)).count(), 1, "{reopen}");
     }

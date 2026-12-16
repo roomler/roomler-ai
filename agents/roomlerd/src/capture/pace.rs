@@ -69,8 +69,14 @@ pub fn rtp_capture_wait_enabled() -> bool {
 /// D23), and sent back by `rc_media_legacy`. Two kinds of session keep their sleeps with it on,
 /// and say so once ([`dc_held_back`]).
 ///
+/// `staged` is what the pump states, never what its paths say: whether it puts
+/// a paced capture on a capture stage on its `capture_stage` path. The FFmpeg
+/// pump does (`stage::dc_capture_stage`); the VP9-444 pump has no stage and
+/// passes `false`, so its Mac keeps the hold whatever `high_refresh` says
+/// ([`mac_wakes_on_delivery`]).
+///
 /// [`ScreenCapture::next_frame`]: super::ScreenCapture::next_frame
-pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
+pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths, staged: bool) -> bool {
     // Off, the default: the hold is not read either, so such a pump starts
     // with no read it did not make before.
     if !paths.is_new(crate::media_paths::MediaPath::CaptureWait) {
@@ -79,13 +85,37 @@ pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
     // R17 PR 3: the class is read only for a session on GPU frames whose
     // `cross_adapter` is on ([`lands`]).
     let gpu_frames = gpu_frames_at_open();
-    // R12 (FR-167 #4996): on the `high_refresh` path a Mac's capture waits on its
-    // stream's delivery, the event wake the hold below waits for.
-    let macos = cfg!(target_os = "macos") && !mac_wakes_on_delivery(paths);
-    // FR-167 R5 PR 2: the proof is read only for a session on GPU frames whose
-    // `zero_copy_shared` is on ([`shares`]).
-    let held = dc_held_back(macos, gpu_frames && !lands(paths) && !shares(paths));
+    // R12 (FR-167 #4996): on the `high_refresh` path a Mac's capture that a
+    // stage paces waits on its stream's delivery, the event wake the hold
+    // waits for. FR-167 R5 PR 2: the proof is read only for a session on GPU
+    // frames whose `zero_copy_shared` is on ([`shares`]).
+    let held = held_for(
+        cfg!(target_os = "macos"),
+        mac_wakes_on_delivery(paths, staged),
+        gpu_frames,
+        || lands(paths),
+        || shares(paths),
+    );
     dc_capture_wait_on(paths, held)
+}
+
+/// [`dc_capture_wait`]'s hold from what it reads, with nothing read here: a
+/// Mac build whose capture does not wake on delivery is held for `macos`, and
+/// a session on GPU frames that neither land on another adapter (`lands`) nor
+/// go out on device B (`shares`) for `gpu_frames`. Neither switch lifts the
+/// other's hold: `high_refresh` lifts only the Mac's, through `mac_wakes`, and
+/// `cross_adapter` and `zero_copy_shared` only the GPU frames'. `lands` and
+/// `shares` are asked only for GPU frames, in that order, as each logs a line
+/// when it is asked.
+fn held_for(
+    macos_build: bool,
+    mac_wakes: bool,
+    gpu_frames: bool,
+    lands: impl FnOnce() -> bool,
+    shares: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    let gpu_frames = gpu_frames && !lands() && !shares();
+    dc_held_back(macos_build && !mac_wakes, gpu_frames)
 }
 
 /// FR-167 R5 PR 2 — whether this session's GPU frames go out on device B of
@@ -316,12 +346,13 @@ pub struct Open {
     /// (`system_context::zero_copy_shared`). Off, its worker makes nothing of
     /// it. Every other capture ignores it.
     pub zero_copy_shared: bool,
-    /// FR-135 R12 (FR-167 #4996): `high_refresh` on for a paced open, so the
-    /// capture stage's cadence is this capture's one gate
-    /// ([`super::gate::Pacer::Stage`]): WGC, scrap and the SYSTEM-context GDI
-    /// arm keep no gate of their own, WGC's update interval moves with the rate
-    /// at once, and a Mac's capture waits on its stream's delivery. Every other
-    /// capture ignores it ([`super::ScreenCapture::paced_by_stage`]).
+    /// FR-135 R12 (FR-167 #4996): `high_refresh` on for a paced open that a
+    /// capture stage paces ([`dc_open`]'s `staged`), so the stage's cadence is
+    /// this capture's one gate ([`super::gate::Pacer::Stage`]): WGC, scrap and
+    /// the SYSTEM-context GDI arm keep no gate of their own, WGC's update
+    /// interval moves with the rate at once, and a Mac's capture waits on its
+    /// stream's delivery. Every other capture ignores it
+    /// ([`super::ScreenCapture::paced_by_stage`]).
     pub high_refresh: bool,
     /// The session whose `rc:media-plan` the capture writes its moves to.
     pub session: Option<bson::oid::ObjectId>,
@@ -340,13 +371,19 @@ impl From<bool> for Open {
 /// session's `copy_readback`, `cross_adapter` and `high_refresh`. Read once per
 /// pump, as `paced` is.
 ///
-/// `high_refresh` asks for the stage's pacer only on a paced open. A session
-/// R4a holds back opens unpaced, never reaches the stage, and so keeps its
-/// backend's own gate whatever its paths say. `high_refresh` stands on
-/// `capture_stage` (`media_paths`), so a paced open with it on is one the pump
-/// puts on a stage (`stage::dc_capture_stage`).
+/// `high_refresh` hands the capture's pace to a stage only on an open that a
+/// stage paces: `paced`, and `staged`, which the pump states, since no path
+/// can say whether a stage will run. The FFmpeg pump passes its stage's
+/// decision at its first open (`stage::dc_capture_stage`), `true` in the
+/// stage's own opener, and `false` at its reopens, which run only with no
+/// stage. The VP9-444 pump has no stage and passes `false`. An open with
+/// nothing to pace it keeps its backend's own gate whatever its paths say:
+/// WGC's period and slot-first gate, scrap's period and bucket, the SYSTEM-context GDI
+/// bucket (without which GDI ran 58-61 frames a second at a 30 target, #3272),
+/// and a Mac's poll. So does a session R4a holds back, which opens unpaced.
 pub fn dc_open(
     paced: bool,
+    staged: bool,
     paths: &crate::media_paths::MediaPaths,
     session: bson::oid::ObjectId,
 ) -> Open {
@@ -355,7 +392,7 @@ pub fn dc_open(
         copy_readback: paths.is_new(crate::media_paths::MediaPath::CopyReadback),
         cross_adapter: paths.is_new(crate::media_paths::MediaPath::CrossAdapter),
         zero_copy_shared: paths.is_new(crate::media_paths::MediaPath::ZeroCopyShared),
-        high_refresh: paced && paths.is_new(crate::media_paths::MediaPath::HighRefresh),
+        high_refresh: paced && staged && paths.is_new(crate::media_paths::MediaPath::HighRefresh),
         session: Some(session),
     }
 }
@@ -375,20 +412,23 @@ fn dc_capture_wait_on(paths: &crate::media_paths::MediaPaths, held: Option<&'sta
 
 /// FR-135 R12 (FR-167 #4996) — whether a Mac's capture on this session waits
 /// on its display stream's delivery instead of polling for it: the
-/// `high_refresh` path, whose paced open gives the scrap backend the vendored
-/// scrap's `frame_within` (`scrap_backend::capture_one_blocking`). Read where
-/// the pump's `capture_wait` is decided, once per pump.
-fn mac_wakes_on_delivery(paths: &crate::media_paths::MediaPaths) -> bool {
-    paths.is_new(crate::media_paths::MediaPath::HighRefresh)
+/// `high_refresh` path in a pump that puts its capture on a stage (`staged`),
+/// whose paced open gives the scrap backend the vendored scrap's
+/// `frame_within` (`scrap_backend::capture_one_blocking`). A pump with no
+/// stage keeps the hold: its capture would open with no gate and nothing to
+/// pace it ([`dc_open`]). Read where the pump's `capture_wait` is decided,
+/// once per pump.
+fn mac_wakes_on_delivery(paths: &crate::media_paths::MediaPaths, staged: bool) -> bool {
+    staged && paths.is_new(crate::media_paths::MediaPath::HighRefresh)
 }
 
 /// Why a session keeps its pump's sleeps whatever the switch says.
 ///
 /// - `macos`: its capture polls for a frame every 2 ms, and nobody has read
-///   that arm on this path (FR-135 §7.5). On the `high_refresh` path the
-///   capture waits on the stream's delivery instead (R12,
-///   [`mac_wakes_on_delivery`]), and a Mac is not held back there: the R12
-///   canary on a Mac is that arm's first read.
+///   that arm on this path (FR-135 §7.5). On the `high_refresh` path in a pump
+///   with a capture stage the capture waits on the stream's delivery instead
+///   (R12, [`mac_wakes_on_delivery`]), and a Mac is not held back there: the
+///   R12 canary on a Mac is that arm's first read.
 /// - `gpu_frames`: its capture delivers frames on the GPU. A capture that waits
 ///   keeps its frames off the GPU, because the wait holds the device's lock and
 ///   the encoder reads a GPU frame on that device (`dxgi_direct.rs`), so
@@ -858,7 +898,7 @@ mod tests {
             );
         }
         let session = bson::oid::ObjectId::new();
-        let on = dc_open(true, &paths(None, Some("copy_readback")), session);
+        let on = dc_open(true, true, &paths(None, Some("copy_readback")), session);
         assert_eq!(
             on,
             Open {
@@ -875,7 +915,7 @@ mod tests {
             (Some("copy_readback"), Some("copy_readback")),
             (None, Some("cross_adapter")),
         ] {
-            let open = dc_open(false, &paths(legacy, canary), session);
+            let open = dc_open(false, true, &paths(legacy, canary), session);
             assert!(!open.copy_readback, "{legacy:?} {canary:?}");
             assert_eq!(open.session, Some(session));
         }
@@ -893,7 +933,7 @@ mod tests {
         }
         assert!(!Open::default().cross_adapter);
         let session = bson::oid::ObjectId::new();
-        let on = dc_open(false, &paths(None, Some("cross_adapter")), session);
+        let on = dc_open(false, true, &paths(None, Some("cross_adapter")), session);
         assert!(on.cross_adapter && !on.copy_readback);
         assert_eq!(on.session, Some(session));
         for (legacy, canary) in [
@@ -901,56 +941,216 @@ mod tests {
             (Some("cross_adapter"), Some("cross_adapter")),
             (None, Some("copy_readback")),
         ] {
-            let open = dc_open(true, &paths(legacy, canary), session);
+            let open = dc_open(true, true, &paths(legacy, canary), session);
             assert!(!open.cross_adapter, "{legacy:?} {canary:?}");
         }
     }
 
     /// FR-135 R12 (FR-167 #4996): the stage's pacer reaches a capture only
-    /// through a DataChannel pump's PACED open with `high_refresh` on. Off by
-    /// default; `rc_media_legacy` sends it back; an unpaced open (a session R4a
-    /// holds back, which never reaches the stage) keeps its backend's gate; a
-    /// `bool` (the RTP pump's, every open outside a pump) never carries it.
+    /// through a DataChannel pump's PACED open that a STAGE paces, with
+    /// `high_refresh` on. Off by default; `rc_media_legacy` sends it back; an
+    /// unpaced open (a session R4a holds back, which never reaches the stage)
+    /// and an open no stage paces (#5011's review, M1: the VP9-444 pump's, the
+    /// FFmpeg pump's reopens) keep their backend's gate; a `bool` (the RTP
+    /// pump's, every open outside a pump) never carries it.
     #[test]
-    fn only_a_paced_dc_open_on_the_high_refresh_path_hands_the_pace_to_the_stage() {
-        const ON: &str = "capture_wait,capture_stage,dc_sink,high_refresh";
+    fn only_a_paced_dc_open_that_a_stage_paces_hands_the_pace_to_the_stage() {
         for paced in [false, true] {
             assert!(!Open::from(paced).high_refresh);
         }
         assert!(!Open::default().high_refresh);
         let session = bson::oid::ObjectId::new();
-        let on = dc_open(true, &paths(None, Some(ON)), session);
-        assert!(on.high_refresh && on.paced);
-        assert!(!dc_open(false, &paths(None, Some(ON)), session).high_refresh);
+        let on = paths(None, Some(HIGH_REFRESH));
+        for paced in [false, true] {
+            for staged in [false, true] {
+                let open = dc_open(paced, staged, &on, session);
+                assert_eq!(open.paced, paced);
+                assert_eq!(
+                    open.high_refresh,
+                    paced && staged,
+                    "paced {paced}, staged {staged}"
+                );
+            }
+        }
         for (legacy, canary) in [
             (None, None),
-            (Some("high_refresh"), Some(ON)),
+            (Some("high_refresh"), Some(HIGH_REFRESH)),
             (None, Some("capture_wait,capture_stage,dc_sink")),
             (None, Some("high_refresh")),
         ] {
-            let open = dc_open(true, &paths(legacy, canary), session);
-            assert!(!open.high_refresh, "{legacy:?} {canary:?}");
+            for staged in [false, true] {
+                let open = dc_open(true, staged, &paths(legacy, canary), session);
+                assert!(!open.high_refresh, "{legacy:?} {canary:?} {staged}");
+            }
         }
+    }
+
+    /// The `high_refresh` path with the three paths it stands on.
+    const HIGH_REFRESH: &str = "capture_wait,capture_stage,dc_sink,high_refresh";
+
+    /// #5011's review, M1, red without the fix: on the `high_refresh` path an
+    /// open that no stage paces keeps each backend's own gate, at every rate,
+    /// and a Mac in a pump with no stage keeps R4a's hold. Every caller kind
+    /// that states `staged: false` reads this: the VP9-444 pump's opens, the
+    /// FFmpeg pump's reopens (`unstaged`), and the reopen after a stage that
+    /// did not start (`stage::no_stage`). The SYSTEM-context GDI arm runs its
+    /// bucket on `!open.high_refresh` (`capture_pump::runs_a_gdi_bucket`, its
+    /// own cell), so `high_refresh` false is its gate kept.
+    #[test]
+    fn with_high_refresh_on_an_open_no_stage_paces_keeps_each_backend_s_gate() {
+        use super::super::gate::{Pacer, legacy_period, pull_gates};
+        let on = paths(None, Some(HIGH_REFRESH));
+        let session = bson::oid::ObjectId::new();
+        let own = dc_open(true, false, &on, session);
+        assert!(!own.high_refresh, "GDI keeps its bucket");
+        let wgc = Pacer::at_open(own.high_refresh);
+        assert!(!wgc.is_stage(), "WGC keeps its gate");
+        for fps in [30, 60, 120, 144] {
+            assert!(wgc.gate_at(fps).is_some(), "WGC at {fps}");
+            let (period, bucket) = pull_gates(own.high_refresh, fps);
+            assert_eq!(period, legacy_period(fps), "scrap's period at {fps}");
+            assert_eq!(bucket.is_some(), fps > 60, "scrap's bucket at {fps}");
+        }
+        let mac = |staged| {
+            held_for(
+                true,
+                mac_wakes_on_delivery(&on, staged),
+                false,
+                || unreachable!("no GPU frames on a Mac"),
+                || unreachable!("no GPU frames on a Mac"),
+            )
+        };
+        assert_eq!(mac(false), Some("macos"), "the Mac keeps the hold");
+
+        // And an open a stage paces hands each over to it.
+        let staged = dc_open(true, true, &on, session);
+        assert!(staged.high_refresh);
+        assert!(Pacer::at_open(staged.high_refresh).is_stage());
+        let (period, bucket) = pull_gates(staged.high_refresh, 120);
+        assert_eq!(period, Duration::ZERO);
+        assert!(bucket.is_none());
+        assert_eq!(mac(true), None, "a staged Mac waits on delivery");
     }
 
     /// FR-135 R12 (FR-167 #4996): a Mac is held back from `capture_wait`
     /// until its capture waits on the stream's delivery, which is the
-    /// `high_refresh` path; nothing else lifts the hold.
+    /// `high_refresh` path in a pump that puts the capture on a stage; nothing
+    /// else lifts the hold.
     #[test]
-    fn a_mac_waits_on_delivery_only_on_the_high_refresh_path() {
-        assert!(!mac_wakes_on_delivery(&paths(None, None)));
-        assert!(!mac_wakes_on_delivery(&paths(
-            None,
-            Some("capture_wait,capture_stage")
-        )));
-        assert!(mac_wakes_on_delivery(&paths(
-            None,
-            Some("capture_wait,capture_stage,dc_sink,high_refresh")
-        )));
-        assert!(!mac_wakes_on_delivery(&paths(
-            Some("high_refresh"),
-            Some("capture_wait,capture_stage,dc_sink,high_refresh")
-        )));
+    fn a_mac_waits_on_delivery_only_on_the_high_refresh_path_with_a_stage() {
+        for staged in [false, true] {
+            assert!(!mac_wakes_on_delivery(&paths(None, None), staged));
+            assert!(!mac_wakes_on_delivery(
+                &paths(None, Some("capture_wait,capture_stage")),
+                staged
+            ));
+            assert_eq!(
+                mac_wakes_on_delivery(&paths(None, Some(HIGH_REFRESH)), staged),
+                staged
+            );
+            assert!(!mac_wakes_on_delivery(
+                &paths(Some("high_refresh"), Some(HIGH_REFRESH)),
+                staged
+            ));
+        }
+    }
+
+    /// #5011's review, m4 — the hold over all 32 rows of what it reads: a Mac
+    /// build that does not wake on delivery is held for `macos`, GPU frames
+    /// that neither land nor go out on device B for `gpu_frames`, and nothing
+    /// else is held. `lands` is asked only for GPU frames, and `shares` only
+    /// for GPU frames that do not land: each writes a line when asked.
+    #[test]
+    fn the_hold_over_every_row_of_what_it_reads() {
+        for row in 0..32u8 {
+            let bit = |i: u8| row & (1 << i) != 0;
+            let (macos_build, mac_wakes, gpu_frames, lands, shares) =
+                (bit(0), bit(1), bit(2), bit(3), bit(4));
+            let asked = std::cell::RefCell::new(Vec::new());
+            let held = held_for(
+                macos_build,
+                mac_wakes,
+                gpu_frames,
+                || {
+                    asked.borrow_mut().push("lands");
+                    lands
+                },
+                || {
+                    asked.borrow_mut().push("shares");
+                    shares
+                },
+            );
+            let want = match (macos_build, mac_wakes, gpu_frames, lands, shares) {
+                (true, false, ..) => Some("macos"),
+                (_, _, true, false, false) => Some("gpu_frames"),
+                _ => None,
+            };
+            assert_eq!(held, want, "row {row:05b}");
+            let want_asked: &[&str] = match (gpu_frames, lands) {
+                (false, _) => &[],
+                (true, true) => &["lands"],
+                (true, false) => &["lands", "shares"],
+            };
+            assert_eq!(*asked.borrow(), want_asked, "row {row:05b}");
+        }
+    }
+
+    /// #5011's review, m4 — the merged hold under its four flag cases
+    /// (`high_refresh` and `zero_copy_shared`, each off and on), in a pump
+    /// with a stage and one without: on a Mac build, `high_refresh` lifts the
+    /// hold only where a stage paces the capture; on a host on GPU frames
+    /// that do not land, `zero_copy_shared` lifts it with its proof, and
+    /// `high_refresh` never does. Neither lifts the other's hold.
+    #[test]
+    fn the_merged_hold_under_its_four_flag_cases() {
+        use crate::encode::caps::shared::Proof;
+        let proven = || {
+            let mut proof = Proof::Answered(Default::default());
+            if let Proof::Answered(answer) = &mut proof {
+                answer.proven.push("h264_qsv".into());
+            }
+            proof
+        };
+        for high_refresh in [false, true] {
+            for zero_copy_shared in [false, true] {
+                let mut canary = vec!["capture_wait"];
+                if high_refresh {
+                    canary.extend(["capture_stage", "dc_sink", "high_refresh"]);
+                }
+                if zero_copy_shared {
+                    canary.push("zero_copy_shared");
+                }
+                let p = paths(None, Some(&canary.join(",")));
+                assert_eq!(p.is_new(MediaPath::HighRefresh), high_refresh);
+                assert_eq!(p.is_new(MediaPath::ZeroCopyShared), zero_copy_shared);
+                for staged in [false, true] {
+                    let case = format!(
+                        "high_refresh {high_refresh}, zero_copy_shared {zero_copy_shared}, staged {staged}"
+                    );
+                    let wakes = mac_wakes_on_delivery(&p, staged);
+                    let mac = held_for(
+                        true,
+                        wakes,
+                        false,
+                        || unreachable!("no GPU frames on a Mac"),
+                        || unreachable!("no GPU frames on a Mac"),
+                    );
+                    let want = !(high_refresh && staged);
+                    assert_eq!(mac, want.then_some("macos"), "a Mac: {case}");
+                    let gpu = held_for(false, wakes, true, || false, || shares_with(&p, proven));
+                    let want = !zero_copy_shared;
+                    assert_eq!(gpu, want.then_some("gpu_frames"), "GPU frames: {case}");
+                    let cpu = held_for(
+                        false,
+                        wakes,
+                        false,
+                        || unreachable!("CPU frames"),
+                        || unreachable!("CPU frames"),
+                    );
+                    assert_eq!(cpu, None, "CPU frames: {case}");
+                }
+            }
+        }
     }
 
     /// FR-135 R17 PR 3, T14, red first: with the class cache empty (no SYSTEM
@@ -1026,6 +1226,7 @@ mod tests {
         let session = bson::oid::ObjectId::new();
         let on = dc_open(
             true,
+            true,
             &paths(None, Some("capture_wait,zero_copy_shared")),
             session,
         );
@@ -1038,7 +1239,7 @@ mod tests {
             ),
             (None, Some("cross_adapter")),
         ] {
-            let open = dc_open(true, &paths(legacy, canary), session);
+            let open = dc_open(true, true, &paths(legacy, canary), session);
             assert!(!open.zero_copy_shared, "{legacy:?} {canary:?}");
         }
     }
@@ -1452,8 +1653,13 @@ mod tests {
     /// heartbeats end with the arm a line came from.
     #[test]
     fn with_the_switch_on_no_dc_pump_sleeps_on_an_empty() {
-        const OPEN: &str = "capture::open_async(target_fps, downscale, \
-            capture::pace::dc_open(pace_capture, &media_paths, session_id),";
+        // #5011 M1: the VP9-444 pump has no stage, so its opens say so; the
+        // FFmpeg pump opens first on its stage decision, and reopens unstaged.
+        const OPEN_VP9: &str = "capture::open_async(target_fps, downscale, \
+            capture::pace::dc_open(pace_capture, false, &media_paths, session_id),";
+        const OPEN_FFMPEG: &str = "capture::open_async(target_fps, downscale, \
+            capture::pace::dc_open(pace_capture, staged, &media_paths, session_id),";
+        const REOPEN_FFMPEG: &str = "capture::open_async(target_fps, downscale, unstaged,";
         const LET_GO: &str = "if pace_capture { drop(capturer); }";
         const BACKOFF: &str = "tokio::time::sleep(reopen_backoff.delay()).await;";
         const REST_VP9: &str = "if pace_capture { \
@@ -1493,15 +1699,21 @@ mod tests {
             1,
             "let capture_started = std::time::Instant::now(); let next_frame = capturer.next_frame().await;",
         );
-        want(pump, &code, 1, &format!("let mut capturer = {OPEN}"));
+        want(pump, &code, 1, &format!("let mut capturer = {OPEN_VP9}"));
         want(
             pump,
             &code,
             1,
-            &format!("{LET_GO} {BACKOFF} capturer = {OPEN}"),
+            &format!("{LET_GO} {BACKOFF} capturer = {OPEN_VP9}"),
         );
         want(pump, &code, 2, "capture::open_async(");
         want(pump, &code, 2, "capture::pace::dc_open(");
+        want(
+            pump,
+            &code,
+            2,
+            "capture::pace::dc_open(pace_capture, false,",
+        );
         want(pump, &code, 1, "frames_empty += 1;");
         want(
             pump,
@@ -1516,7 +1728,7 @@ mod tests {
         let pump = "media_pump_ffmpeg_dc";
         want(pump, &arm, 1, "tokio::time::sleep(");
         want(pump, &arm, 1, &format!("{REST_FFMPEG} {SLEEP_FFMPEG}"));
-        want(pump, &code, 1, &format!("let mut capturer = {OPEN}"));
+        want(pump, &code, 1, &format!("let mut capturer = {OPEN_FFMPEG}"));
         // FR-135 R4b — the flip's reopen is the stage's on a staged session,
         // and this pump's own on every other (`capture::stage`).
         want(
@@ -1526,19 +1738,29 @@ mod tests {
             &format!(
                 "let t = watch.start(); \
                  if let Some(s) = stage.as_ref() {{ s.reopen_at(target_fps); }} else {{ \
-                 {LET_GO} capturer = {OPEN}"
+                 {LET_GO} capturer = {REOPEN_FFMPEG}"
             ),
         );
         want(
             pump,
             &code,
             1,
-            &format!("let t = watch.start(); {LET_GO} {BACKOFF} capturer = {OPEN}"),
+            &format!("let t = watch.start(); {LET_GO} {BACKOFF} capturer = {REOPEN_FFMPEG}"),
         );
         // The fourth is the capture stage's reopen, the same paced open, which
-        // carries the session's `copy_readback` as the other three do.
+        // carries the session's `copy_readback` as the other three do. The
+        // three `dc_open`s: the stage-less reopens' (`unstaged`, read once),
+        // the first open's on the stage decision, and the stage's own.
         want(pump, &code, 4, "capture::open_async(");
-        want(pump, &code, 4, "capture::pace::dc_open(");
+        want(pump, &code, 3, "capture::pace::dc_open(");
+        want(
+            pump,
+            &code,
+            1,
+            "let staged = capture::stage::dc_capture_stage(&media_paths, pace_capture); \
+             let unstaged = capture::pace::dc_open(pace_capture, false, &media_paths, session_id);",
+        );
+        want(pump, &code, 2, "unstaged,");
         want(
             pump,
             &code,
@@ -1547,15 +1769,17 @@ mod tests {
              \"FFmpeg DC pump heartbeat (≈2s window)\"",
         );
 
-        for (pump, code) in [
-            ("media_pump_vp9_444_dc", &vp9),
-            ("media_pump_ffmpeg_dc", &code),
+        for (pump, code, staged) in [
+            ("media_pump_vp9_444_dc", &vp9, false),
+            ("media_pump_ffmpeg_dc", &code, true),
         ] {
             want(
                 pump,
                 code,
                 1,
-                "let pace_capture = capture::pace::dc_capture_wait(&media_paths);",
+                &format!(
+                    "let pace_capture = capture::pace::dc_capture_wait(&media_paths, {staged});"
+                ),
             );
             want(
                 pump,
@@ -1615,11 +1839,13 @@ mod tests {
         assert!(!waits(None, Some("capture_stage,capture_waits,none")));
         // And on this host as it is, the hold counts too.
         let held = dc_held_back(cfg!(target_os = "macos"), gpu_frames_at_open());
-        assert_eq!(
-            dc_capture_wait(&paths(None, Some("capture_wait"))),
-            held.is_none()
-        );
-        assert!(!dc_capture_wait(&MediaPaths::default()));
+        for staged in [false, true] {
+            assert_eq!(
+                dc_capture_wait(&paths(None, Some("capture_wait")), staged),
+                held.is_none()
+            );
+            assert!(!dc_capture_wait(&MediaPaths::default(), staged));
+        }
         assert!(!MediaPaths::default().is_new(MediaPath::CaptureWait));
     }
 

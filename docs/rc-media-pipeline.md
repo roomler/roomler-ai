@@ -558,8 +558,13 @@ and [§5.1h](remote-control.md#51h-a-session-says-what-it-got-fr-135-r2) for `ne
 ### The second part: the capture's pace above 60 (#4996)
 
 The second PR (#5011) puts the capture under the same switch. On `high_refresh`, a data-channel
-session's capture is paced by one clock, the stage's `FrameCadence` (§8). Each backend's own gate
-goes, and so do the two waits that could not hold a period of 6.94 ms.
+session whose capture runs on a stage (the FFmpeg pump's, §8) is paced by one clock, the stage's
+`FrameCadence`. Each backend's own gate goes, and so do the two waits that could not hold a
+period of 6.94 ms. A capture that no stage paces keeps its own gate, because nothing else would
+pace it: the pump states `staged` at each open (`pace::dc_open`), `false` in the VP9-444 pump
+and at the FFmpeg pump's stage-less reopens, and a stage that cannot start lets a capture opened
+for its pace go (`stage::no_stage`), so the pump reopens it with its gate. A Mac's hold lifts only
+in a pump with a stage.
 
 | What | Off: every session today | On: `high_refresh` |
 |---|---|---|
@@ -567,12 +572,13 @@ goes, and so do the two waits that could not hold a period of 6.94 ms.
 | `ROOMLERD_CAPTURE_GATE` | read once at WGC's open | not read |
 | WGC's `MinUpdateInterval` after a move | set on the worker's 100 ms poll | set at once: the move wakes the worker |
 | The stage's wait for a tick | tokio's timer, at a millisecond's grain | tokio to 2 ms before the tick, then a high-resolution waitable timer (`capture::hires_wait`) |
-| A Mac with an empty stream slot | a 2 ms poll, and R4a holds it back | waits for the stream's delivery (the vendored scrap's `FrameSlot`), and R4a lets it through |
+| A Mac with an empty stream slot | a 2 ms poll, and R4a holds it back; the slot's `put` signals a condvar nobody waits on, the one call the Off arm adds | in a pump with a stage, waits for the stream's delivery (the vendored scrap's `FrameSlot`), and R4a lets it through; the VP9-444 pump's Mac keeps the hold |
 | The lock frame in bench mode | no marker | the frame-number marker bottom-left (N18), read as frame numbers only |
 
 ```mermaid
 flowchart LR
-    OP["pace::dc_open<br/>Open.high_refresh"] --> PA["gate::Pacer::at_open<br/>Stage: no gate, no env read"]
+    ST["the pump states staged<br/>its stage decision, or false"] --> OP
+    OP["pace::dc_open<br/>Open.high_refresh = paced AND staged AND the path"] --> PA["gate::Pacer::at_open<br/>Stage: no gate, no env read"]
     PA --> PB["ScreenCapture::paced_by_stage"]
     PB --> FA["the stage's Facts"]
     FA --> HW["HiResWait::wait_until<br/>the last 2 ms"]
@@ -583,10 +589,37 @@ Two refactors ride with it, with no switch, since R8's first part (#5008) is on 
 
 | Copy | Was | Now |
 |---|---|---|
-| The overlay gate (CPY-16) | the lock's keyframe edge and its frame swap, copied in the RTP and VP9-444 pumps | `lock_overlay::gate`, which calls `lock_overlay::over`; R8's VP9-444 loop (#5009) takes the same call |
+| The overlay gate (CPY-16) | the lock's keyframe edge and its frame swap, copied in the RTP and VP9-444 pumps | `lock_overlay::gate`, which calls `lock_overlay::over`; R8's VP9-444 loop (#5009) takes `over` for its overlay and keeps its edge on the shell's `lock_gate` (below) |
 | The cadence grid (C14) | the paced slot's arithmetic, copied in the RTP, VP9-444 and FFmpeg pumps and R8's encode stage | `capture::pace::PaceGrid`; each caller keeps its own wait, and a test holds the grid to the old copy at every rate to 240 |
 
-The pumps' lines fell with them (`scripts/rc-media-ratchet.baseline`). The pair at
+The pumps' lines fell with them (`scripts/rc-media-ratchet.baseline`).
+
+**What the CPY-16 fold must keep.** R8's VP9-444 loop (#5009) runs its lock edge on the shell's
+side and its overlay on the capture reader's, so it cannot take `gate`, which does both on one
+thread in one call. Whichever of #5009 and #5011 merges second folds #5009's `LockOverlay` onto
+`lock_overlay::over`, and keeps:
+
+1. **The edge:** a key frame at both edges of either reading (desktop or console,
+   `Observed::keyframe_edge` against the previous reading), and the previous reading replaced on
+   every pass, not only on an edge.
+2. **Both side effects of an edge:** the key-frame ask (`keyframe_requested`, or #5009's
+   `IdrCause::Lock`) and `session_telemetry::counters(session_id).note_keyframe()`; #5009's
+   `ask_key_frame` path still counts it.
+3. **The order:** the edge before the overlay, in the same pass.
+4. **The overlay's geometry and clock:** `produce` with the width, height, `monotonic_us` and
+   monitor of the frame it replaces. The pumps overlay the native frame before the resample and
+   the even-dimensions crop, and #5009 after the resample; either holds if the overlay takes the
+   dimensions of the frame it replaces.
+5. **When "holds" is read:** the pumps read the watch in the same pass as the take; #5009 reads it
+   on the shell's side into an `AtomicBool`, so at most one frame crosses an edge un-overlaid or
+   overlaid.
+6. **None under SystemContext** (FR-164 D1).
+7. **N18:** `produce` carries the marker and `Tracked([rect])` damage in bench mode, so #5009's
+   `offer_screen` and idle rule see a locked bench session as changing, and it never idles in
+   bench mode. That is expected.
+8. **The type:** `over` takes and returns `Arc<Frame>`, and #5009's `Taken::Frame` holds a
+   `Frame`. No copy on the pass-through arm: `Arc::new(frame)` then `Arc::try_unwrap` costs
+   nothing, a clone does. The pair at
 120 and 144 on neo16's WGC and the MacBook's scrap reads the capture's delivered rate and its
 period's spread, off and on.
 

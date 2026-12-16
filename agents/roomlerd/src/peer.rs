@@ -4139,13 +4139,13 @@ async fn media_pump_vp9_444_dc(
     // On, this pump's capture keeps `next_frame`'s contract: it opens paced, an
     // empty rests in the guard where this pump slept, and a reopen lets go of
     // the old capture first. Off, the default until the canary has been read,
-    // everything below runs as it did.
-    let pace_capture = capture::pace::dc_capture_wait(&media_paths);
+    // everything below runs as it did. No stage: `false` (R12, its own gate).
+    let pace_capture = capture::pace::dc_capture_wait(&media_paths, false);
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
     let mut capturer = capture::open_async(
         target_fps,
         downscale,
-        capture::pace::dc_open(pace_capture, &media_paths, session_id),
+        capture::pace::dc_open(pace_capture, false, &media_paths, session_id),
         media_waiting_hook(session_id, control_dc.clone()),
     )
     .await;
@@ -4806,7 +4806,7 @@ async fn media_pump_vp9_444_dc(
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
+                    capture::pace::dc_open(pace_capture, false, &media_paths, session_id),
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;
@@ -6977,12 +6977,14 @@ async fn media_pump_ffmpeg_dc(
     // the old capture first. Off, the default until the canary has been read,
     // everything below runs as it did. A session on GPU frames stays off: a
     // capture that waits hands out none (`capture::pace::dc_capture_wait`).
-    let pace_capture = capture::pace::dc_capture_wait(&media_paths);
+    let pace_capture = capture::pace::dc_capture_wait(&media_paths, true);
     let mut empty_guard = capture::pace::EmptyGuard::new(pace_capture);
+    let staged = capture::stage::dc_capture_stage(&media_paths, pace_capture);
+    let unstaged = capture::pace::dc_open(pace_capture, false, &media_paths, session_id);
     let mut capturer = capture::open_async(
         target_fps,
         downscale,
-        capture::pace::dc_open(pace_capture, &media_paths, session_id),
+        capture::pace::dc_open(pace_capture, staged, &media_paths, session_id),
         shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
     )
     .await;
@@ -7001,15 +7003,13 @@ async fn media_pump_ffmpeg_dc(
     // FR-93 P1 — and what its input will reach. After the capture opened: a
     // portal capture registers its input route as it opens.
     spawn_input_reach_notice(session_id, control_dc.clone());
-    // FR-135 R4b (#4769) — read once, as `pace_capture` is: on, the capture
-    // moves onto a stage of its own, which asks it at the cadence and reopens
-    // it (the old one dropped first), and this pump takes the newest frame.
-    // Off, the default, `stage` stays `None` and nothing below changes. A
-    // session R4a holds back (a Mac, GPU frames) never enters it.
+    // FR-135 R4b (#4769) — `staged`, read once before the open (R12 needs it
+    // there): the capture moves onto a stage, which asks it at the cadence and
+    // reopens it, and this pump takes the newest frame; its own reopens run
+    // stage-less (`unstaged`). Off, `stage` stays `None` and nothing below
+    // changes. A session R4a holds back (a Mac, GPU frames) never enters it.
     let mut stage = None;
-    if capture::stage::dc_capture_stage(&media_paths, pace_capture)
-        && capturer.unavailable().is_none()
-    {
+    if staged && capturer.unavailable().is_none() {
         let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
         (capturer, stage) = capture::stage::start(
             capturer,
@@ -7019,7 +7019,7 @@ async fn media_pump_ffmpeg_dc(
                 Box::pin(capture::open_async(
                     fps,
                     downscale,
-                    capture::pace::dc_open(pace_capture, &paths, session_id),
+                    capture::pace::dc_open(pace_capture, true, &paths, session_id),
                     shared_media_waiting_hook(session_id, cdc.clone(), &opens),
                 ))
             }),
@@ -8191,7 +8191,7 @@ async fn media_pump_ffmpeg_dc(
                                 capturer = capture::open_async(
                                     target_fps,
                                     downscale,
-                                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
+                                    unstaged,
                                     shared_media_waiting_hook(
                                         session_id,
                                         control_dc.clone(),
@@ -8988,7 +8988,7 @@ async fn media_pump_ffmpeg_dc(
                 capturer = capture::open_async(
                     target_fps,
                     downscale,
-                    capture::pace::dc_open(pace_capture, &media_paths, session_id),
+                    unstaged,
                     shared_media_waiting_hook(session_id, control_dc.clone(), &pipeline),
                 )
                 .await;

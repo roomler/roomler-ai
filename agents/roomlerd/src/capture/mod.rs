@@ -727,8 +727,10 @@ pub trait ScreenCapture: Send {
     /// it keeps no gate of its own, hands over what it holds when asked, and the
     /// stage waits for its ticks on a high-resolution timer
     /// ([`hires_wait`]). Set at the open from [`pace::Open::high_refresh`],
-    /// which only a DataChannel pump's paced open sets, on the `high_refresh`
-    /// path. `false`, the default, is every capture as it was, and every
+    /// which only a DataChannel pump's paced open that a stage paces sets, on
+    /// the `high_refresh` path (`pace::dc_open`'s `staged`); a stage that could
+    /// not start lets such a capture go (`stage::start`). `false`, the default,
+    /// is every capture as it was, and every
     /// backend with no gate of its own to drop (DRM, the portal, mutter) answers
     /// it: the stage's cadence already paces their asks.
     fn paced_by_stage(&self) -> bool {

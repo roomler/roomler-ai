@@ -3138,10 +3138,13 @@ session's target, is #4995's second PR; the capture's half is #4996 (below), and
 
 Built and **off**, behind the same `high_refresh` media path (issue #4996, PR #5011, under
 [FR-167](fr/FR-167-rc-media-pipeline-finished.md); FR-135 §6.11). On it, a data-channel
-session's capture is paced by one clock, the capture stage's `FrameCadence`. Each arm drops
-the gate it ran of its own, the stage's last wait before a tick runs on a high-resolution timer,
-and a Mac's capture waits for its stream's delivery instead of polling for it. Off, every
-session is today's, byte for byte.
+session whose capture runs on a capture stage (the FFmpeg pump's, R4b) is paced by one clock,
+the stage's `FrameCadence`. Each arm drops the gate it ran of its own, the stage's last wait
+before a tick runs on a high-resolution timer, and a Mac's capture waits for its stream's
+delivery instead of polling for it. A capture that no stage paces keeps its own gate: the
+VP9-444 pump's, which has no stage, and the FFmpeg pump's when it runs none. Off, every session
+is today's, byte for byte, but for one call: a Mac's stream handler now signals the slot's
+condvar on each delivery, with nobody waiting (`FrameSlot::put`, below).
 
 **Why.** At 120 and 144 a session was paced by two clocks at once, and neither kept a period:
 
@@ -3160,7 +3163,7 @@ session is today's, byte for byte.
 
 ```mermaid
 flowchart TD
-    OPEN["pace::dc_open<br/>Open.high_refresh = paced AND is_new(HighRefresh)"] --> BE["each backend at its open<br/>gate::Pacer::at_open / gate::pull_gates"]
+    OPEN["pace::dc_open<br/>Open.high_refresh = paced AND staged AND is_new(HighRefresh)"] --> BE["each backend at its open<br/>gate::Pacer::at_open / gate::pull_gates"]
     BE -->|"Pacer::Stage"| NOGATE["no gate of its own<br/>paced_by_stage() = true"]
     BE -->|"Pacer::Own(GateMode)"| OLD["today's gate<br/>ROOMLERD_CAPTURE_GATE read once"]
     NOGATE --> FACTS["the stage reads it into Facts<br/>(refreshed on every reopen)"]
@@ -3177,18 +3180,38 @@ flowchart TD
 | WGC | no legacy period and no slot-first bucket; the newest frame at once ([`wgc_backend.rs:441`](../agents/roomlerd/src/capture/wgc_backend.rs#L441)). A move wakes the worker to set `MinUpdateInterval` at once ([`:504`](../agents/roomlerd/src/capture/wgc_backend.rs#L504), [`wait_for_a_move`, `:931`](../agents/roomlerd/src/capture/wgc_backend.rs#L931)) | the worker's literal 100 ms sleep ([`:909`](../agents/roomlerd/src/capture/wgc_backend.rs#L909)) |
 | scrap | a zero period and no bucket, at the open and at every move by one rule ([`gate::pull_gates`, `gate.rs:165`](../agents/roomlerd/src/capture/gate.rs#L165); [`scrap_backend.rs:523`](../agents/roomlerd/src/capture/scrap_backend.rs#L523), [`:711`](../agents/roomlerd/src/capture/scrap_backend.rs#L711)) | the legacy period and, above 60, the bucket, by the same rule |
 | SYSTEM-context GDI | no bucket ([`runs_a_gdi_bucket`, `capture_pump.rs:259`](../agents/roomlerd/src/system_context/capture_pump.rs#L259)); the floor and the DXGI acquire's wait stay, as the contract's | the bucket on a paced command (#3272) |
-| The stage's wait | tokio until 2 ms before the tick, then a high-resolution waitable timer ([`stage.rs:1182`](../agents/roomlerd/src/capture/stage.rs#L1182); [`hires_wait.rs:121`](../agents/roomlerd/src/capture/hires_wait.rs#L121)) | `sleep_until(tick)` on tokio, the same call |
-| A Mac | waits in the stream's slot until its handler delivers, at most the rest of the 100 ms budget ([`scrap_backend.rs:640`](../agents/roomlerd/src/capture/scrap_backend.rs#L640)); R4a no longer holds it back ([`pace.rs:83`](../agents/roomlerd/src/capture/pace.rs#L83)) | the 2 ms poll, and R4a's hold |
+| The stage's wait | tokio until 2 ms before the tick, then a high-resolution waitable timer ([`stage.rs:1395`](../agents/roomlerd/src/capture/stage.rs#L1395); [`hires_wait.rs:121`](../agents/roomlerd/src/capture/hires_wait.rs#L121)) | `sleep_until(tick)` on tokio, the same call |
+| A Mac | in a pump with a stage, waits in the stream's slot until its handler delivers, at most the rest of the 100 ms budget ([`scrap_backend.rs:640`](../agents/roomlerd/src/capture/scrap_backend.rs#L640)); R4a no longer holds it back there ([`pace.rs:423`](../agents/roomlerd/src/capture/pace.rs#L423)). The VP9-444 pump's Mac keeps the hold | the 2 ms poll, and R4a's hold. The slot's `put` signals its condvar on each delivery, with no waiter: the one call the Off arm adds |
 
-**The one read.** `pace::dc_open` sets `Open.high_refresh` only on a data-channel pump's paced
-open, and only where the path is new
-([`pace.rs:303`](../agents/roomlerd/src/capture/pace.rs#L303)). A session R4a holds back is not
-paced and keeps its backend's gate, since nothing else would pace it. Each backend answers
-`ScreenCapture::paced_by_stage()` from its open
-([`capture/mod.rs:734`](../agents/roomlerd/src/capture/mod.rs#L734)), and the stage reads that
+**The one read: who paces this capture.** `pace::dc_open` sets `Open.high_refresh` only on an
+open that a stage paces: a data-channel pump's paced open, where the path is new, and where the
+pump states `staged` ([`pace.rs:395`](../agents/roomlerd/src/capture/pace.rs#L395)). No path can
+say whether a stage will run, so the pump says it (#5011's review, M1):
+
+| Caller | `staged` | Why |
+|---|---|---|
+| The FFmpeg pump's first open | its stage decision, `stage::dc_capture_stage`, read before the open ([`peer.rs:6982`](../agents/roomlerd/src/peer.rs#L6982)) | the capture goes on the stage just after it opens |
+| The stage's own opener (a reopen on its thread) | `true` | the stage paces what it opens |
+| The FFmpeg pump's reopens (a rate flip, a capture error) | `false`, one `unstaged` open read with the rest ([`peer.rs:6983`](../agents/roomlerd/src/peer.rs#L6983)) | they run only with no stage |
+| The VP9-444 pump, both opens | `false` ([`peer.rs:4143`](../agents/roomlerd/src/peer.rs#L4143)) | it has no stage |
+| The RTP pump, and every open outside a pump | none: a `bool` open (`Open::from`) never carries `high_refresh` | they run no stage |
+
+`dc_capture_wait` takes the same `staged`, so R4a lifts a Mac's hold only in a pump with a stage
+([`mac_wakes_on_delivery`, `pace.rs:423`](../agents/roomlerd/src/capture/pace.rs#L423)). Without
+it, an open with nothing to pace it would drop every gate: WGC would hand over each delivery,
+scrap would grab at every ask, GDI would blit with no bucket (58-61 frames a second at a 30
+target, one core busy, #3272), and a Mac would take its stream's every frame. A session R4a holds
+back is not paced and keeps its backend's gate too. Where a stage cannot start (its thread does
+not spawn), `stage::start` lets a capture opened for its pace go and hands the pump one whose
+first ask errs, so the pump's capture-error arm reopens it `unstaged`
+([`no_stage`, `stage.rs:1207`](../agents/roomlerd/src/capture/stage.rs#L1207)). Each backend
+answers `ScreenCapture::paced_by_stage()` from its open
+([`capture/mod.rs:736`](../agents/roomlerd/src/capture/mod.rs#L736)), and the stage reads that
 answer into its facts at each open and reopen
-([`stage.rs:669`](../agents/roomlerd/src/capture/stage.rs#L669)). DRM, the portal and mutter have
-no gate to drop, and answer `false`.
+([`stage.rs:714`](../agents/roomlerd/src/capture/stage.rs#L714)). DRM, the portal and mutter have
+no gate to drop, and answer `false`. The hold's every case is a table test: all 32 rows of what
+it reads, and its four flag cases (`high_refresh` and `zero_copy_shared`, each off and on), with
+a stage and without; the macOS lane runs `capture::pace::` too.
 
 **The high-resolution wait.** `HiResWait` is made once a stage, on the stage's own thread (`start`
 spawns `rc-cap-<session>` and runs the stage there under `Handle::block_on`), at the first tick
@@ -3203,7 +3226,7 @@ that needs it. It is closed when the stage's run ends. Three kinds, the first th
 The wait splits each tick in two ([`split`, `hires_wait.rs:64`](../agents/roomlerd/src/capture/hires_wait.rs#L64)).
 It sleeps on tokio until 2 ms before the tick, where a stop or a command still wakes it, and then
 waits the rest on the timer. Only those ≤ 2 ms block the thread. The daemon's process already
-holds `timeBeginPeriod(1)` from its start (rc.92, [`app.rs:1613`](../agents/roomlerd/src/app.rs#L1613)),
+holds `timeBeginPeriod(1)` from its start (rc.92, [`app.rs:1619`](../agents/roomlerd/src/app.rs#L1619)),
 and this adds none. A timer that fails warns once, and the stage then sleeps for the rest of its
 life. The session's line `FR-135 R12: this session's capture is paced by the stage's cadence
 alone` names the timer's kind.
@@ -3224,7 +3247,10 @@ RTP and VP9-444 pumps, which each carried a copy (CPY-16), run it through `lock_
 which first asks a keyframe at an edge of either lock reading (FR-164 D1)
 ([`lock_overlay.rs:65`](../agents/roomlerd/src/lock_overlay.rs#L65); [`peer.rs:3145`](../agents/roomlerd/src/peer.rs#L3145),
 [`:4919`](../agents/roomlerd/src/peer.rs#L4919)). The pump reads the lock's watch on a line of its
-own, so no borrow of it is held while the keyframe is asked. In bench mode only (`ROOMLERD_BENCH`, read once a process), the lock
+own, so no borrow of it is held while the keyframe is asked. R8's VP9-444 loop (#5009) cannot
+take `gate` as it stands: its lock edge runs on the shell's side and its overlay on the capture
+reader's. It takes `over` for the overlay and keeps its edge on the shell's `lock_gate`; what that
+fold must keep is listed in [`rc-media-pipeline.md` §12](rc-media-pipeline.md#the-second-part-the-captures-pace-above-60-4996). In bench mode only (`ROOMLERD_BENCH`, read once a process), the lock
 frame carries the frame-number marker bottom-left, as the synthetic source paints it, and its
 blocks are the frame's damage ([`lock_overlay.rs:160`](../agents/roomlerd/src/lock_overlay.rs#L160)).
 
@@ -3232,6 +3258,12 @@ blocks are the frame's damage ([`lock_overlay.rs:160`](../agents/roomlerd/src/lo
 > locked screen delivers, with its gaps and repeats; the probe that times a keystroke to its
 > picture is `roomlerd probe-target`'s. One INFO line says so when bench mode is on. Outside bench
 > mode the lock frame is byte-equal to the one before R12, which a golden test holds.
+>
+> ⚠️ **N18 reads RTP and VP9-444 sessions only.** Only those two pumps overlay a lock, so the
+> FFmpeg data-channel pump, the one R12's pair runs at 120 and 144, shows no N18 marker. The
+> frame numbers are one sequence a process (`LOCK_FRAMES`), so two sessions locked in bench mode
+> at once each read gaps. In bench mode a locked session changes every frame (its marker and
+> `Tracked` damage), so it never idles there; that is expected.
 
 **The cadence grid, once (C14).** At a paced rate a pump takes its frames on an even grid: the next
 slot is one interval after the take, so a pass longer than the interval degrades to the natural
