@@ -293,7 +293,7 @@ different times disagree by the wall-clock slew between their starts, so every a
 read off by that much, low on some hosts and high on others: 7 ms after 162 s on one
 host, near 160 ms after an hour (§5, "On one clock"). The fix, #3568, merged the same
 day: the worker now reads the offset through a skew the page measures when it starts
-the worker (`workerAgentOffsetUs`, `rc-dc-worker.ts:977`). Production runs the old
+the worker (`workerAgentOffsetUs`, `rc-dc-worker.ts:1005`). Production runs the old
 arithmetic until a promote. The read above started each session right after loading
 its page, so it stands, and the pill and the wire still take one worker `stats`
 message (`useRemoteControl.ts:8415`, `:9091`, `RemoteControl.vue:4868`). The fleet
