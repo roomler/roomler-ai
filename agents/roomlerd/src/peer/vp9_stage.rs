@@ -104,32 +104,117 @@ pub(super) struct Session {
     pub rc_sessions: crate::rc_sessions::RcSessionRegistry,
 }
 
-/// Why `encode_stage` is refused for this session, in the words of the FFmpeg
-/// pump's switch: no capture stage (R4a holds the host back: a Mac, GPU frames
-/// that do not land), `bg_rebuild=0` or `bg_rebuild_constrained=0` (the stage
-/// never rebuilds inline, so a device that turned either off keeps the loop),
-/// or a capture that is unavailable. Pure, so a cell reads it without the
-/// environment. The words are `refused`'s `path:why` after the path, as
-/// `media_paths::encode_stage_refusal`'s are.
+/// Why `encode_stage` is refused for this session before its capture opens, in
+/// the words of the FFmpeg pump's switch: no capture stage (R4a holds the host
+/// back: a Mac, GPU frames that do not land), `bg_rebuild=0` or
+/// `bg_rebuild_constrained=0` (the stage never rebuilds inline, so a device
+/// that turned either off keeps the loop). A capture that opens unavailable is
+/// refused after the open ([`CAPTURE_UNAVAILABLE`]). Pure, so a cell reads it
+/// without the environment. The words are `refused`'s `path:why` after the
+/// path, as `media_paths::encode_stage_refusal`'s are.
 fn refusal(
     capture_stage: bool,
     bg_rebuild: bool,
     bg_rebuild_constrained: bool,
-    unavailable: bool,
 ) -> Option<&'static str> {
     if !capture_stage {
         Some("no_capture_stage")
     } else if !bg_rebuild || !bg_rebuild_constrained {
         Some("requires:bg_rebuild")
-    } else if unavailable {
-        Some("capture_unavailable")
     } else {
         None
     }
 }
 
+/// The capture opened unavailable: `refused`'s reason, read after the open.
+const CAPTURE_UNAVAILABLE: &str = "capture_unavailable";
+
 /// R4b's stage thread did not start: `refused`'s reason.
 const STAGE_NOT_STARTED: &str = "capture_stage_not_started";
+
+/// FR-167 R12 for VP9-444 (#5033) — whether this session's capture goes on
+/// R4b's stage, read once, before the pump's first open, so that one decision
+/// states `staged` at each open (`pace::dc_open`): the first open and the
+/// stage's reopen state it, and the pump's own reopen, which runs only with no
+/// stage, states `false`. FFmpeg's pump reads its own the same way
+/// (`stage::dc_capture_stage`). On `high_refresh` a staged capture is then
+/// paced by the stage's cadence alone, and every other keeps its backend's
+/// gate: two clocks cost a staged capture frames (#5033's reading: scrap on
+/// DXGI 86-91 % of the target, WGC's legacy gate 96-97 %), and one costs none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Staging {
+    /// `encode_stage` is off: the pump's own loop, and nothing more is read.
+    Off,
+    /// `encode_stage` is on, and refused before the open for this reason of
+    /// [`refusal`]'s.
+    Refused(&'static str),
+    /// The capture opens for the stage's pace and goes on the stage
+    /// ([`capture_stage`]).
+    Staged,
+}
+
+impl Staging {
+    /// The decision from the session's paths and R4a's answer: the switch
+    /// first, so with `encode_stage` off nothing more is read.
+    pub(super) fn decide(media_paths: &crate::media_paths::MediaPaths, pace_capture: bool) -> Self {
+        if !media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {
+            return Self::Off;
+        }
+        Self::of(
+            crate::capture::stage::dc_capture_stage(media_paths, pace_capture),
+            crate::encode::bg_rebuild_enabled(),
+            crate::encode::bg_rebuild_constrained_enabled(),
+        )
+    }
+
+    /// [`Self::decide`] past the switch, from what it reads.
+    fn of(capture_stage: bool, bg_rebuild: bool, bg_rebuild_constrained: bool) -> Self {
+        refusal(capture_stage, bg_rebuild, bg_rebuild_constrained)
+            .map_or(Self::Staged, Self::Refused)
+    }
+
+    /// What the pump states at its first open (`pace::dc_open`'s `staged`).
+    pub(super) fn staged(self) -> bool {
+        self == Self::Staged
+    }
+}
+
+/// The pump's opens from its one [`Staging`] (#5033), read before the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Opens {
+    pub staging: Staging,
+    /// The first open, which the stage's reopen opens too ([`capture_stage`]).
+    pub first: crate::capture::pace::Open,
+    /// The pump's own reopen, its capture-error arm's, which runs only with
+    /// no stage: it keeps its backend's gate.
+    pub unstaged: crate::capture::pace::Open,
+}
+
+impl Opens {
+    pub(super) fn decide(
+        media_paths: &crate::media_paths::MediaPaths,
+        pace_capture: bool,
+        session_id: ObjectId,
+    ) -> Self {
+        let staging = Staging::decide(media_paths, pace_capture);
+        Self::of(staging, pace_capture, media_paths, session_id)
+    }
+
+    /// [`Self::decide`] from its decision.
+    fn of(
+        staging: Staging,
+        pace_capture: bool,
+        media_paths: &crate::media_paths::MediaPaths,
+        session_id: ObjectId,
+    ) -> Self {
+        use crate::capture::pace::dc_open;
+        Self {
+            staging,
+            first: dc_open(pace_capture, staging.staged(), media_paths, session_id),
+            unstaged: dc_open(pace_capture, false, media_paths, session_id),
+        }
+    }
+}
 
 /// #5008 review P2-9 — the session its keys put on `encode_stage` keeps the
 /// old loop: once at INFO, and in its `rc:media-plan` (`encode_stage` out of
@@ -146,37 +231,44 @@ fn refused(session_id: ObjectId, why: &'static str) {
     crate::media_plan::path_refused(session_id, crate::media_paths::MediaPath::EncodeStage, why);
 }
 
-/// R4b's stage for this session's capture, which `encode_stage` stands on.
-/// The capture comes back with `None` where the stage cannot run, and the pump
-/// keeps its own loop: a reason of [`refusal`]'s, or a stage thread that did
-/// not start.
+/// R4b's stage for this session's capture, which `encode_stage` stands on, as
+/// the pump decided it before its first open ([`Opens`]). The capture comes
+/// back with `None` where the stage does not run, and the pump keeps its own
+/// loop: a reason of [`refusal`]'s, a capture that opened unavailable, or a
+/// stage thread that did not start, where `stage::start` lets go of a capture
+/// opened for its pace and the pump's error arm reopens it `unstaged`, with
+/// its gate (`stage::no_stage`).
 ///
-/// R12's `staged` (#5011): `false` in the stage's reopen, as in the pump's
-/// own two opens, so this session's capture keeps its backend's gate under the
-/// stage, as it did before R12. The one gate where a stage paces (`true`) is
-/// FFmpeg's stage's, whose first open reads its stage decision before it
-/// opens; R12 for VP9-444 is a follow-up. A mix (`true` here alone) would
-/// gate a session's first capture otherwise than its reopened one.
+/// R12 for VP9-444 (#5033): the stage's reopen opens the pump's first open,
+/// so a reopen on the stage never gates otherwise than the first open: on
+/// `high_refresh` the stage's cadence alone, and otherwise the backend's gate
+/// under it, as before R12 (`pace::dc_open`).
 pub(super) fn capture_stage(
     capturer: Box<dyn ScreenCapture>,
-    pace_capture: bool,
+    decided: Opens,
     target_fps: u32,
     session_id: ObjectId,
     control_dc: &Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     pipeline: &crate::media_share::Pipeline,
-    media_paths: &crate::media_paths::MediaPaths,
 ) -> (Box<dyn ScreenCapture>, Option<crate::capture::stage::Stage>) {
-    let refused = refusal(
-        crate::capture::stage::dc_capture_stage(media_paths, pace_capture),
-        crate::encode::bg_rebuild_enabled(),
-        crate::encode::bg_rebuild_constrained_enabled(),
-        capturer.unavailable().is_some(),
-    );
+    let Opens {
+        staging,
+        first: open,
+        ..
+    } = decided;
+    let refused = match staging {
+        Staging::Off => return (capturer, None),
+        Staging::Refused(why) => Some(why),
+        Staging::Staged => capturer
+            .unavailable()
+            .is_some()
+            .then_some(CAPTURE_UNAVAILABLE),
+    };
     if let Some(why) = refused {
         self::refused(session_id, why);
         return (capturer, None);
     }
-    let (opens, cdc, paths) = (pipeline.opens(), control_dc.clone(), media_paths.clone());
+    let (opens, cdc) = (pipeline.opens(), control_dc.clone());
     let (capturer, stage) = crate::capture::stage::start(
         capturer,
         target_fps,
@@ -185,7 +277,7 @@ pub(super) fn capture_stage(
             Box::pin(crate::capture::open_async(
                 fps,
                 crate::capture::DownscalePolicy::Never,
-                crate::capture::pace::dc_open(pace_capture, false, &paths, session_id),
+                open,
                 super::shared_media_waiting_hook(session_id, cdc.clone(), &opens),
             ))
         }),
@@ -967,6 +1059,10 @@ pub(super) async fn run(s: Session) {
     super::encode_stage::after_exit(&why, session_id, &exit_dc, &exit_pipeline, &rc_sessions).await;
 }
 
+/// FR-167 #5033 — what two clocks cost a staged capture (ignored: it measures).
+#[cfg(test)]
+mod two_clocks;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,28 +1109,212 @@ mod tests {
         let control_dc = Arc::new(tokio::sync::Mutex::new(None));
         let opened: Box<dyn ScreenCapture> = Box::new(crate::capture::NoopCapture::new());
         let backend = opened.backend();
-        let (back, stage) =
-            capture_stage(opened, true, 30, session_id, &control_dc, &pipeline, &paths);
+        let opens = Opens::decide(&paths, true, session_id);
+        assert_eq!(opens.staging, Staging::Off, "off: nothing more is read");
+        let (back, stage) = capture_stage(opened, opens, 30, session_id, &control_dc, &pipeline);
         assert!(stage.is_none(), "no capture stage: the pump keeps its loop");
         assert_eq!(back.backend(), backend, "the capture it opened comes back");
+    }
+
+    /// The paths of a device whose canary names `capture_wait`,
+    /// `capture_stage` and `dc_sink`, and `encode_stage` and `high_refresh`
+    /// as asked.
+    fn r12_paths(encode_stage: bool, high_refresh: bool) -> crate::media_paths::MediaPaths {
+        use crate::media_paths::{MediaPath, parse, resolve};
+        let mut canary = String::from("capture_wait,capture_stage,dc_sink");
+        for (on, path) in [
+            (encode_stage, "encode_stage"),
+            (high_refresh, "high_refresh"),
+        ] {
+            if on {
+                canary.push(',');
+                canary.push_str(path);
+            }
+        }
+        let paths = resolve(&parse(None), &parse(Some(&canary)));
+        assert_eq!(
+            paths.is_new(MediaPath::EncodeStage),
+            encode_stage,
+            "{canary}"
+        );
+        assert_eq!(
+            paths.is_new(MediaPath::HighRefresh),
+            high_refresh,
+            "{canary}"
+        );
+        paths
+    }
+
+    /// FR-167 R12 for VP9-444 (#5033), red on master's semantics — the pump's
+    /// three open kinds state `staged` from one decision, read before the
+    /// first: its first open and its stage's reopen (`Opens::first`, which
+    /// `capture_stage`'s opener opens: its form cell below) and its own
+    /// reopen, which runs only with no stage (`Opens::unstaged`). With
+    /// `encode_stage` and `high_refresh` on, an open the stage paces hands the
+    /// pace to it (`Pacer::Stage`, no period, no bucket, no GDI bucket), and
+    /// every open no stage paces keeps its backend's gate at 30 and 60, the
+    /// only rates VP9-444 runs. With either off, all three opens are master's
+    /// (`dc_open(paced, false, ..)`): the OFF arm is identical.
+    #[test]
+    fn each_open_states_staged_from_one_decision_read_before_the_first() {
+        use crate::capture::gate::{Pacer, legacy_period, pull_gates};
+        use crate::capture::pace::{Open, dc_open};
+        let session = ObjectId::new();
+        // A stage-less open keeps every backend's gate: WGC's, scrap's period
+        // (no bucket at 60 or under), SYSTEM GDI's bucket (`!high_refresh`).
+        let gated = |open: Open, what: &str| {
+            assert!(!open.high_refresh, "{what}: GDI keeps its bucket");
+            assert!(!Pacer::at_open(open.high_refresh).is_stage(), "{what}: WGC");
+            for fps in [30, 60] {
+                let (period, bucket) = pull_gates(open.high_refresh, fps);
+                assert_eq!(period, legacy_period(fps), "{what}: scrap at {fps}");
+                assert!(bucket.is_none(), "{what}: no bucket at {fps}");
+            }
+        };
+        for encode_stage in [false, true] {
+            for high_refresh in [false, true] {
+                let paths = r12_paths(encode_stage, high_refresh);
+                for paced in [false, true] {
+                    let case = format!(
+                        "encode_stage {encode_stage}, high_refresh {high_refresh}, paced {paced}"
+                    );
+                    let master = dc_open(paced, false, &paths, session);
+                    // `decide` past the switch reads the environment's
+                    // `bg_rebuild` knobs, so each decision it can reach is
+                    // checked from `of` as well.
+                    let decided = Opens::decide(&paths, paced, session);
+                    let reachable: &[Staging] = if !encode_stage {
+                        assert_eq!(decided.staging, Staging::Off, "{case}");
+                        &[Staging::Off]
+                    } else if !paced {
+                        assert_eq!(
+                            decided.staging,
+                            Staging::Refused("no_capture_stage"),
+                            "{case}: R4a holds it back (a Mac), so it never stages"
+                        );
+                        &[Staging::Refused("no_capture_stage")]
+                    } else {
+                        &[Staging::Refused("requires:bg_rebuild"), Staging::Staged]
+                    };
+                    assert!(reachable.contains(&decided.staging), "{case}");
+                    for &staging in reachable {
+                        let opens = Opens::of(staging, paced, &paths, session);
+                        let case = format!("{case}, {staging:?}");
+                        assert_eq!(opens.unstaged, master, "{case}: the pump's reopen");
+                        gated(opens.unstaged, &format!("{case}: the pump's reopen"));
+                        let to_stage = staging == Staging::Staged && high_refresh;
+                        assert_eq!(opens.first.high_refresh, to_stage, "{case}: the first");
+                        if to_stage {
+                            assert!(Pacer::at_open(true).is_stage(), "{case}");
+                            for fps in [30, 60] {
+                                let (period, bucket) = pull_gates(true, fps);
+                                assert_eq!(period, Duration::ZERO, "{case}: no period at {fps}");
+                                assert!(bucket.is_none(), "{case}: no bucket at {fps}");
+                            }
+                            assert_eq!(
+                                Open {
+                                    high_refresh: false,
+                                    ..opens.first
+                                },
+                                master,
+                                "{case}: only the pace moves"
+                            );
+                        } else {
+                            assert_eq!(opens.first, master, "{case}: the OFF arm is master's");
+                            gated(opens.first, &format!("{case}: the first"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// #5033 — the opens as the pump and its stage run them, read as
+    /// compiled: one decision before the first open, which the first open and
+    /// the stage's opener open, and the pump's own reopen `unstaged`; no
+    /// `dc_open` of its own in either (`pace.rs`'s pump cell counts the
+    /// pump's opens).
+    #[test]
+    fn the_stage_s_reopen_opens_the_first_open() {
+        let here = include_str!("vp9_stage.rs").replace("\r\n", "\n");
+        let code = |s: &str| s.split_whitespace().collect::<String>();
+        // Built, so this cell's own text does not match it.
+        let head = ["pub(super) fn ", "capture_stage("].concat();
+        let f = &here[here.find(&head).expect("capture_stage")..];
+        let f = code(&f[..f.find("\n}\n").expect("its end")]);
+        for want in [
+            "letOpens{staging,first:open,..}=decided;",
+            "crate::capture::open_async(fps,crate::capture::DownscalePolicy::Never,open,",
+        ] {
+            assert_eq!(f.matches(want).count(), 1, "{want}");
+        }
+        assert_eq!(f.matches("open_async(").count(), 1);
+        assert_eq!(f.matches("dc_open(").count(), 0);
+        let peer = include_str!("../peer.rs").replace("\r\n", "\n");
+        let pump = &peer[peer
+            .find("\nasync fn media_pump_vp9_444_dc(")
+            .expect("the VP9-444 pump")..];
+        let pump = code(&pump[..pump.find("\n}\n").expect("the pump's end")]);
+        let decide = pump
+            .find("letopens=vp9_stage::Opens::decide(&media_paths,pace_capture,session_id);")
+            .expect("one decision");
+        let first = pump.find("capture::open_async(").expect("the first open");
+        assert!(decide < first, "the decision comes before the first open");
+        assert_eq!(
+            pump.matches("ifopens.staging!=vp9_stage::Staging::Off{")
+                .count(),
+            1,
+            "the switch reads the decision"
+        );
+        assert_eq!(
+            pump.matches("vp9_stage::capture_stage(capturer,opens,")
+                .count(),
+            1
+        );
     }
 
     /// The hub's R8 checklist — `encode_stage` is refused, with a reason the
     /// log names, without a capture stage, under `bg_rebuild=0` or
     /// `bg_rebuild_constrained=0` (the stage never rebuilds inline), and for a
-    /// capture that is unavailable: the FFmpeg switch's words.
+    /// capture that is unavailable: the FFmpeg switch's words. The first three
+    /// are read before the open (#5033, [`Staging`]), the last after it.
     #[test]
     fn refused_without_a_capture_stage_under_either_bg_rebuild_or_unavailable() {
-        assert_eq!(refusal(true, true, true, false), None);
-        assert_eq!(refusal(false, true, true, false), Some("no_capture_stage"));
+        assert_eq!(refusal(true, true, true), None);
+        assert_eq!(refusal(false, true, true), Some("no_capture_stage"));
         for (bg, bg_constrained) in [(false, true), (true, false), (false, false)] {
             assert_eq!(
-                refusal(true, bg, bg_constrained, false),
+                refusal(true, bg, bg_constrained),
                 Some("requires:bg_rebuild"),
                 "bg_rebuild={bg} bg_rebuild_constrained={bg_constrained}"
             );
+            assert_eq!(
+                Staging::of(true, bg, bg_constrained),
+                Staging::Refused("requires:bg_rebuild")
+            );
         }
-        assert_eq!(refusal(true, true, true, true), Some("capture_unavailable"));
+        assert_eq!(Staging::of(true, true, true), Staging::Staged);
+
+        let session_id = ObjectId::new();
+        let pipeline = crate::media_share::Pipeline::register(
+            crate::media_share::PipelineKey::Vp9Dc { chroma_444: true },
+            session_id,
+        );
+        let control_dc = Arc::new(tokio::sync::Mutex::new(None));
+        let paths = crate::media_paths::MediaPaths::default();
+        let opens = Opens::of(Staging::Staged, true, &paths, session_id);
+        let opened: Box<dyn ScreenCapture> = Box::new(crate::capture::NoopCapture::unavailable(
+            crate::capture::CaptureUnavailable::new(
+                crate::capture::CaptureUnavailableCode::NoDisplay,
+                "a cell's",
+            ),
+        ));
+        let (back, stage) = capture_stage(opened, opens, 30, session_id, &control_dc, &pipeline);
+        assert!(
+            stage.is_none(),
+            "{CAPTURE_UNAVAILABLE}: the pump keeps its loop"
+        );
+        assert!(back.unavailable().is_some(), "with the capture it opened");
     }
 
     /// #5008 review P2-9 — a session its keys put on `encode_stage` that the
@@ -1070,15 +1350,11 @@ mod tests {
             session_id,
         );
         let opened: Box<dyn ScreenCapture> = Box::new(crate::capture::NoopCapture::new());
-        let (_back, stage) = capture_stage(
-            opened,
-            false,
-            30,
-            session_id,
-            &control_dc,
-            &pipeline,
-            &paths,
-        );
+        // R4a holds the host back (`pace_capture` false): refused before the
+        // open (#5033), and said at `capture_stage`, as before.
+        let opens = Opens::decide(&paths, false, session_id);
+        assert_eq!(opens.staging, Staging::Refused("no_capture_stage"));
+        let (_back, stage) = capture_stage(opened, opens, 30, session_id, &control_dc, &pipeline);
         assert!(stage.is_none(), "no capture stage: the pump keeps its loop");
 
         let plan = crate::media_plan::m6_probe::take(session_id).expect("a plan");

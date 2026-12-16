@@ -565,11 +565,12 @@ The second PR (#5011) puts the capture under the same switch. On `high_refresh`,
 session whose capture runs on a stage (the FFmpeg pump's, §8) is paced by one clock, the stage's
 `FrameCadence`. Each backend's own gate goes, and so do the two waits that could not hold a
 period of 6.94 ms. A capture that no stage paces keeps its own gate, because nothing else would
-pace it: the pump states `staged` at each open (`pace::dc_open`), `false` in the VP9-444 pump
-(its stage's reopen on R8's `encode_stage` too, so that session keeps its backend's gate under
-the stage: R12 for VP9-444 is a follow-up, §14) and at the FFmpeg pump's stage-less reopens,
-and a stage that cannot start lets a capture opened for its pace go (`stage::no_stage`), so the
-pump reopens it with its gate. A Mac's hold lifts only in a pump with a stage.
+pace it. The pump states `staged` at each open (`pace::dc_open`) from its stage decision, read
+before its first open: the FFmpeg pump's `stage::dc_capture_stage`, and the VP9-444 pump's
+`vp9_stage::Opens` on R8's `encode_stage` (#5033, §14). Each pump's stage-less reopens state
+`false`, and a stage that cannot start lets a capture opened for its pace go
+(`stage::no_stage`), so the pump reopens it with its gate. A Mac's hold lifts only in the FFmpeg
+pump, which states its stage to R4a; the VP9-444 pump reads its stage after R4a's answer.
 
 | What | Off: every session today | On: `high_refresh` |
 |---|---|---|
@@ -1015,13 +1016,42 @@ whose own keys left the stage out, of a leader that runs it, is left as it is. O
 sessions share their keys, so only a configuration change between the two sessions' starts can
 part them, and it is the same change that `leader_off` covers.
 
-The capture moves onto R4b's stage as it was opened, with its backend's own gate: R12's second
-part (#5011) drops that gate only where the pump states `staged` before its first open, as
-FFmpeg's does, and the VP9-444 pump states `false` at all three of its opens, its stage's reopen
-included (`vp9_stage::capture_stage`), so a reopen never gates otherwise than the first open. On
-`high_refresh` that session is paced by its stage and by its backend's gate, as every staged
-capture was before R12. R12 for VP9-444, the stage decision read before the first open, is a
-follow-up; a Mac keeps R4a's hold, so it never reaches the stage.
+The capture moves onto R4b's stage as the pump opened it. VP9-444 runs at 30 or 60
+(`vp9_444_target_fps`), never above 60, so R12 buys it no rate: what R12 gives it is **one
+clock** (#5033). R12's second part (#5011) drops the backend's gate only where the pump states
+`staged` before its first open, so the VP9-444 pump decides its stage there, as FFmpeg's does
+(`vp9_stage::Opens::decide`): the switch first, then the capture stage and both `bg_rebuild`
+knobs (`vp9_stage::Staging`).
+
+| Open | What it opens | On `high_refresh`, staged |
+|---|---|---|
+| The first | `Opens::first`: `staged` from the decision | the stage's cadence alone |
+| The stage's reopen (`vp9_stage::capture_stage`'s opener) | the first open's `Open`, so a reopen never gates otherwise than the first | the stage's cadence alone |
+| The pump's own reopen, its capture-error arm's | `Opens::unstaged`: it runs only with no stage | the backend's gate |
+| Any, with `encode_stage` or `high_refresh` off | master's open (`staged: false`), the OFF arm unchanged | the stage's cadence and the backend's gate, as before R12 |
+
+A capture that opens unavailable keeps the pump's loop (`capture_unavailable`, read after the
+open), and so does a stage that does not start (`capture_stage_not_started`); `stage::no_stage`
+lets a capture opened for the stage's pace go, and the pump's error arm reopens it with its
+gate. A Mac keeps R4a's hold, so it never reaches the stage.
+
+**Why one clock (#5033's reading).** Each backend's `next_frame` was copied with its gate, put on
+R4b's real stage and fed to libvpx at 30 and 60. The ignored cell is
+`peer::vp9_stage::two_clocks`: a model over a synthetic panel, with the grab costs assumed.
+
+| Arm | 30 fps: captured /s | 60 fps: captured /s |
+|---|---|---|
+| any backend, the stage alone | 30.00 | 60.00 |
+| WGC, legacy gate (the default) | 29.17 | 57.7-58.0 |
+| WGC, slot-first gate · SYSTEM GDI, its bucket | 30.00 | 60.00 |
+| scrap on X11, the period from the ask | 29.17 | 57.2-58.0 |
+| scrap on DXGI, the period from the arrival | 27.2-27.5 | 51.3-51.5 |
+
+A gate's whole-millisecond period has 0.33 ms of slack under the cadence. Its sleep overshoots by
+about 1.5 ms and is stamped after the overshoot, so the lateness builds until `FrameCadence::admit`
+resets the grid, and from then on the gate is the clock. With `high_refresh` off every staged
+capture, FFmpeg's included, still runs the two clocks: FR-167 D34 (open) proposes one clock
+wherever a stage paces.
 
 ```mermaid
 flowchart LR
