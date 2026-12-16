@@ -3771,7 +3771,10 @@ mod tests {
         assert_eq!(code.matches("dc_capture_stage(").count(), 1);
         // Beside each branch, the old code as it was.
         for old in [
-            "else { if pace_capture { drop(capturer); } \
+            // FR-167 D32 (#5025): the old capture held aside, the hold read again.
+            "else { let mut old = Some(capturer); if pace_capture { drop(old.take()); } \
+             pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths); \
+             if pace_capture { drop(old.take()); } empty_guard.arm(pace_capture); \
              capturer = capture::open_async(target_fps, downscale, \
              capture::pace::dc_open(pace_capture, &media_paths, session_id),",
             "} else if let Some(area_pm) = arc.damage.area_permille(arc.width as u64 * arc.height as u64) \
@@ -3797,9 +3800,13 @@ mod tests {
         // And the stage's own reopen is the pump's paced open, with the hook
         // that clears the pipeline's published capture (#3918), and the
         // session's `copy_readback` (R17 PR 2): a bare `pace_capture` would
-        // still compile, through `From<bool>`, with the readback off.
+        // still compile, through `From<bool>`, with the readback off. FR-167
+        // D32 (#5025, q1 = A): the hold is read again there, and a capture it
+        // would hold stays paced and says so (`capture::pace::dc_restage`).
         let reopen = "Box::pin(capture::open_async(fps, downscale, \
-                      capture::pace::dc_open(pace_capture, &paths, session_id), \
+                      capture::pace::dc_open(\
+                      capture::pace::dc_restage(pace_capture, &paths, session_id), \
+                      &paths, session_id), \
                       shared_media_waiting_hook(session_id, cdc.clone(), &opens),))";
         assert_eq!(code.matches(&code_of(reopen)).count(), 1, "{reopen}");
     }

@@ -18,8 +18,6 @@
 //!
 //! [`ScreenCapture::next_frame`]: super::ScreenCapture::next_frame
 
-#[cfg_attr(test, allow(unused_imports))]
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// The shortest an empty may take. It is what a backend that returns at once is
@@ -70,7 +68,7 @@ pub fn rtp_capture_wait_enabled() -> bool {
 /// The switch is the `capture_wait` media path (`crate::media_paths`): off by
 /// default, on from `rc_media_canary` (the device's own, or pushed: FR-167
 /// D23), and sent back by `rc_media_legacy`. Two kinds of session keep their sleeps with it on,
-/// and say so once ([`dc_held_back`]).
+/// and say so at each read ([`dc_held_back`]).
 ///
 /// [`ScreenCapture::next_frame`]: super::ScreenCapture::next_frame
 pub fn dc_capture_wait(paths: &crate::media_paths::MediaPaths) -> bool {
@@ -109,16 +107,93 @@ pub(crate) fn hold_at_open(
     // `cross_adapter` is on ([`lands_with`]).
     let gpu_frames = gpu_frames();
     // FR-167 R5 PR 2: the proof is read only for a session on GPU frames whose
-    // `zero_copy_shared` is on ([`shares_with`]).
+    // `zero_copy_shared` is on ([`shares_with`]). FR-167 D32: each reads the
+    // one walk of this open, behind its own gate, and the first to ask makes
+    // it.
+    let one = OneWalk::new(walk);
     let held = dc_held_back(
         cfg!(target_os = "macos"),
         gpu_frames
-            && !lands_with(paths, || {
-                walk_in(system_worker(), || walk().map(|p| p.class))
-            })
-            && !shares_with(paths, proof, || walk().map(|p| p.cells)),
+            && !lands_with(paths, || walk_in(system_worker(), || one.class()))
+            && !shares_with(paths, proof, || one.cells()),
     );
+    one.said();
     dc_capture_wait_on(paths, held)
+}
+
+/// FR-167 D32 (#5025) — the walk of ONE capture open: made at most once, by
+/// whichever hold asks first, read by both, and dropped with the open's read.
+/// Never kept for the process: a panel read at one open would answer the next,
+/// which is what R17's class cache did (it was written at the process's first
+/// capture and never cleared).
+struct OneWalk<W> {
+    walk: W,
+    read: std::cell::OnceCell<(Result<Panel, String>, Duration)>,
+}
+
+impl<W: Fn() -> Result<Panel, String>> OneWalk<W> {
+    fn new(walk: W) -> Self {
+        Self {
+            walk,
+            read: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn read(&self) -> &Result<Panel, String> {
+        &self
+            .read
+            .get_or_init(|| {
+                let t = Instant::now();
+                let panel = (self.walk)();
+                (panel, t.elapsed())
+            })
+            .0
+    }
+
+    /// R17's question: the route's class ([`Panel::class`]).
+    fn class(&self) -> Result<bool, String> {
+        self.read().as_ref().map(|p| p.class).map_err(Clone::clone)
+    }
+
+    /// R5's question: the panel vendor's proven cells ([`Panel::cells`]).
+    fn cells(&self) -> Result<Vec<String>, String> {
+        self.read()
+            .as_ref()
+            .map(|p| p.cells.clone())
+            .map_err(Clone::clone)
+    }
+
+    /// One line for the open's walk, where one was made: what it read and
+    /// what it cost (`walk_us`, #5022's review n3). No walk, no line.
+    fn said(&self) {
+        let Some((panel, took)) = self.read.get() else {
+            return;
+        };
+        let walk_us = took.as_micros() as u64;
+        match panel {
+            Ok(p) => tracing::info!(
+                walk_us,
+                vendor = format_args!("0x{:04x}", p.vendor),
+                cells = p.cells.len(),
+                class = p.class,
+                "FR-167 D32: one walk at this capture open read the panel's adapter for both holds"
+            ),
+            Err(why) => tracing::info!(
+                walk_us,
+                why = why.as_str(),
+                "FR-167 D32: the walk at this capture open failed, so both holds hold"
+            ),
+        }
+    }
+}
+
+/// Whether a reopen reads the hold again: with `zero_copy_shared` or
+/// `cross_adapter` on, whose claims are read per capture. With both off the
+/// hold cannot move between two opens of one pump, short of a switch read
+/// once per pump, so the pump's first answer stands.
+fn rereads(paths: &crate::media_paths::MediaPaths) -> bool {
+    paths.is_new(crate::media_paths::MediaPath::ZeroCopyShared)
+        || paths.is_new(crate::media_paths::MediaPath::CrossAdapter)
 }
 
 /// FR-167 D32 (#5025) — the hold at a DataChannel pump's capture REOPEN (its
@@ -144,9 +219,18 @@ pub(crate) fn reopen_with(
     paths: &crate::media_paths::MediaPaths,
     hold: impl FnOnce() -> bool,
 ) -> bool {
-    // Master's: read once per pump. The red cells of #5025.
-    let _ = (paths, hold);
-    paced
+    if !rereads(paths) {
+        return paced;
+    }
+    let now = hold();
+    if now != paced {
+        tracing::info!(
+            was = paced,
+            now,
+            "FR-167 D32: the capture hold moved at this reopen: the new capture's claims read the panel as it is now"
+        );
+    }
+    now
 }
 
 /// FR-167 D32 (#5025, the hub's q1 = A) — the hold at the capture stage's
@@ -189,8 +273,13 @@ pub(crate) fn restage_with(
     hold: impl FnOnce() -> bool,
     said: impl FnOnce(&'static str),
 ) -> bool {
-    // Master's: the stage's opener reads nothing. The red cells of #5025.
-    let _ = (paths, hold, said);
+    if paced && rereads(paths) && !hold() {
+        tracing::info!(
+            why = HELD_AT_STAGE_REOPEN,
+            "FR-167 D32: the hold would hold this session at its capture stage's reopen; the stage keeps its capture paced (R4b), so its frames are read on the CPU until a reopen the hold lifts"
+        );
+        said(HELD_AT_STAGE_REOPEN);
+    }
     paced
 }
 
@@ -354,10 +443,14 @@ pub(crate) fn shares_with(
 /// its route opens), never a stall.
 ///
 /// `class` is the class this open reads: the walk in this worker ([`walk_in`],
-/// over [`Panel::class`]), or why it failed. Only the SYSTEM worker's capture
-/// lands a frame, because `capture::open_with` gives the DXGI arm to that worker
-/// alone, so in a User worker, whose capture is WGC or scrap, the walk reads no
-/// class. One line says where the class came from.
+/// over [`Panel::class`], FR-167 D32's one walk at each open), or why it
+/// failed, which holds. There is no cache: R17 PR 3 kept the class the
+/// process's first capture read and never cleared it, so after that no hold
+/// walked again, and a panel that moved between two sessions read stale
+/// (#5025). Only the SYSTEM worker's capture lands a frame, because
+/// `capture::open_with` gives the DXGI arm to that worker alone, so in a User
+/// worker, whose capture is WGC or scrap, the walk reads no class. One line
+/// says which: `walk` or `walk_failed`.
 fn lands_with(
     paths: &crate::media_paths::MediaPaths,
     class: impl FnOnce() -> Result<bool, String>,
@@ -369,72 +462,16 @@ fn lands_with(
     if let Some(class) = CLASS_STAND_IN.with(std::cell::Cell::get) {
         return class;
     }
-    let (class, source) = class_from(class_cache(), class);
+    let (class, source) = match class() {
+        Ok(class) => (class, "walk"),
+        Err(_) => (false, "walk_failed"),
+    };
     tracing::info!(
         class,
         source,
         "FR-135 R17: cross_adapter is on for this session: its capture hold reads the route's class"
     );
     class
-}
-
-/// R17 PR 3 — the class cache: [`CLASS_UNREAD`] until a SYSTEM capture's backend
-/// opens, then what that open read. A test's cache is its thread's own.
-#[cfg(not(test))]
-static CLASS: AtomicU8 = AtomicU8::new(CLASS_UNREAD);
-#[cfg(test)]
-thread_local! {
-    static CLASS: std::cell::Cell<u8> = const { std::cell::Cell::new(CLASS_UNREAD) };
-}
-const CLASS_UNREAD: u8 = 0;
-const NOT_IN_CLASS: u8 = 1;
-const IN_CLASS: u8 = 2;
-
-fn class_cell(class: bool) -> u8 {
-    if class { IN_CLASS } else { NOT_IN_CLASS }
-}
-
-fn class_cache() -> u8 {
-    #[cfg(not(test))]
-    {
-        CLASS.load(Ordering::Acquire)
-    }
-    #[cfg(test)]
-    {
-        CLASS.with(std::cell::Cell::get)
-    }
-}
-
-/// R17 PR 3 — what a SYSTEM capture's backend open read of the route's class,
-/// from the duplication's own adapter: the truth [`lands_with`] reads first. A
-/// re-climb, a `reset` and a display change write it again.
-#[cfg_attr(
-    not(all(
-        target_os = "windows",
-        feature = "system-context",
-        feature = "mf-encoder",
-        feature = "scrap-capture"
-    )),
-    allow(dead_code)
-)]
-pub(crate) fn note_class(class: bool) {
-    #[cfg(not(test))]
-    CLASS.store(class_cell(class), Ordering::Release);
-    #[cfg(test)]
-    CLASS.with(|c| c.set(class_cell(class)));
-}
-
-/// The class from the cache's `cell`, or from `walk` while the cache is empty:
-/// the class, and where it came from. A failed walk reads as not in the class.
-fn class_from(cell: u8, walk: impl FnOnce() -> Result<bool, String>) -> (bool, &'static str) {
-    match cell {
-        IN_CLASS => (true, "cache"),
-        NOT_IN_CLASS => (false, "cache"),
-        _ => match walk() {
-            Ok(class) => (class, "walk"),
-            Err(_) => (false, "walk_failed"),
-        },
-    }
 }
 
 /// The walk in this worker. Only the SYSTEM worker's DXGI arm lands a frame:
@@ -664,6 +701,16 @@ impl EmptyGuard {
         Self {
             armed,
             ..Self::default()
+        }
+    }
+
+    /// FR-167 D32 (#5025) — armed again at a reopen whose hold moved
+    /// ([`dc_reopen`]): a guard whose arming changes starts as a new one, and
+    /// one that keeps it is untouched, so a reopen with the claims' switches
+    /// off changes nothing.
+    pub fn arm(&mut self, armed: bool) {
+        if self.armed != armed {
+            *self = Self::new(armed);
         }
     }
 
@@ -960,32 +1007,16 @@ mod tests {
         }
     }
 
-    /// FR-135 R17 PR 3, T14, red first: with the class cache empty (no SYSTEM
-    /// capture has opened in this process yet) and the walk failing, the hold
-    /// stays: `walk_failed` reads as not in the class. A walk that answers is
-    /// taken as it answers.
+    /// FR-135 R17 PR 3, T14: a walk that fails keeps the hold (`walk_failed`
+    /// reads as not in the class), and a walk that answers is taken as it
+    /// answers. FR-167 D32: there is no cache in front of it any more (T15,
+    /// "a set cache walks nothing", went with the cache, #5025).
     #[test]
-    fn an_empty_class_cache_and_a_failed_walk_keep_the_hold() {
-        assert_eq!(
-            class_from(CLASS_UNREAD, || Err("CreateDXGIFactory1".into())),
-            (false, "walk_failed")
-        );
-        assert_eq!(class_from(CLASS_UNREAD, || Ok(true)), (true, "walk"));
-        assert_eq!(class_from(CLASS_UNREAD, || Ok(false)), (false, "walk"));
-    }
-
-    /// FR-135 R17 PR 3, T15, red first: once a capture's backend open has
-    /// written the class, the hold reads the cache and walks nothing.
-    #[test]
-    fn a_set_class_cache_lifts_the_hold_with_no_walk() {
-        let walks = std::cell::Cell::new(0);
-        let walk = || {
-            walks.set(walks.get() + 1);
-            Ok(false)
-        };
-        assert_eq!(class_from(class_cell(true), walk), (true, "cache"));
-        assert_eq!(class_from(class_cell(false), walk), (false, "cache"));
-        assert_eq!(walks.get(), 0, "a set cache walks nothing");
+    fn a_failed_walk_keeps_the_hold() {
+        let on = paths(None, Some("cross_adapter"));
+        assert!(!lands_with(&on, || Err("CreateDXGIFactory1".into())));
+        assert!(lands_with(&on, || Ok(true)));
+        assert!(!lands_with(&on, || Ok(false)));
     }
 
     /// FR-135 R17 PR 3, T17, red first: only the SYSTEM worker's capture lands
@@ -996,6 +1027,7 @@ mod tests {
     /// Red: the walk without the role term.
     #[test]
     fn a_user_worker_s_session_keeps_the_hold_whatever_the_adapters() {
+        let on = paths(None, Some("cross_adapter"));
         let walks = std::cell::Cell::new(0);
         let in_class = || {
             walks.set(walks.get() + 1);
@@ -1003,17 +1035,11 @@ mod tests {
         };
         assert_eq!(walk_in(Ok(false), in_class), Ok(false));
         assert_eq!(walks.get(), 0, "a User worker walks no adapter");
-        assert_eq!(
-            class_from(CLASS_UNREAD, || walk_in(Ok(false), in_class)),
-            (false, "walk")
-        );
-        assert_eq!(
-            class_from(CLASS_UNREAD, || walk_in(
-                Err("worker_role:x".into()),
-                in_class
-            )),
-            (false, "walk_failed")
-        );
+        assert!(!lands_with(&on, || walk_in(Ok(false), in_class)));
+        assert!(!lands_with(&on, || walk_in(
+            Err("worker_role:x".into()),
+            in_class
+        )));
         assert_eq!(walks.get(), 0, "nor does a worker whose role does not read");
         assert_eq!(walk_in(Ok(true), in_class), Ok(true));
         assert_eq!(walks.get(), 1, "the SYSTEM worker walks them");
@@ -1808,7 +1834,11 @@ mod tests {
     fn with_the_switch_on_no_dc_pump_sleeps_on_an_empty() {
         const OPEN: &str = "capture::open_async(target_fps, downscale, \
             capture::pace::dc_open(pace_capture, &media_paths, session_id),";
-        const LET_GO: &str = "if pace_capture { drop(capturer); }";
+        // FR-167 D32 (#5025): the old capture is held aside, let go of first
+        // where the capture waits, and the hold read again before the open.
+        const LET_GO: &str = "let mut old = Some(capturer); if pace_capture { drop(old.take()); }";
+        const REREAD: &str = "pace_capture = capture::pace::dc_reopen(pace_capture, &media_paths); \
+            if pace_capture { drop(old.take()); } empty_guard.arm(pace_capture);";
         const BACKOFF: &str = "tokio::time::sleep(reopen_backoff.delay()).await;";
         const REST_VP9: &str = "if pace_capture { \
             empty_guard.rest(capture_started.elapsed(), capturer.backend()).await; \
@@ -1852,7 +1882,7 @@ mod tests {
             pump,
             &code,
             1,
-            &format!("{LET_GO} {BACKOFF} capturer = {OPEN}"),
+            &format!("{LET_GO} {BACKOFF} {REREAD} capturer = {OPEN}"),
         );
         want(pump, &code, 2, "capture::open_async(");
         want(pump, &code, 2, "capture::pace::dc_open(");
@@ -1880,14 +1910,14 @@ mod tests {
             &format!(
                 "let t = watch.start(); \
                  if let Some(s) = stage.as_ref() {{ s.reopen_at(target_fps); }} else {{ \
-                 {LET_GO} capturer = {OPEN}"
+                 {LET_GO} {REREAD} capturer = {OPEN}"
             ),
         );
         want(
             pump,
             &code,
             1,
-            &format!("let t = watch.start(); {LET_GO} {BACKOFF} capturer = {OPEN}"),
+            &format!("let t = watch.start(); {LET_GO} {BACKOFF} {REREAD} capturer = {OPEN}"),
         );
         // The fourth is the capture stage's reopen, the same paced open, which
         // carries the session's `copy_readback` as the other three do.
@@ -1909,7 +1939,7 @@ mod tests {
                 pump,
                 code,
                 1,
-                "let pace_capture = capture::pace::dc_capture_wait(&media_paths);",
+                "let mut pace_capture = capture::pace::dc_capture_wait(&media_paths);",
             );
             want(
                 pump,

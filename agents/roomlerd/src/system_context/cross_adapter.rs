@@ -483,9 +483,10 @@ impl<W: Work> Home<W> {
             }),
             (true, Err(why)) => Err(why),
         };
-        if zero_copy {
-            crate::capture::pace::note_class(matches!(class, Ok(Some(_))));
-        }
+        // FR-167 D32 (#5025): this open's class stays its own. It wrote a
+        // process-wide cache that the capture hold read first, and that nothing
+        // cleared, so a panel that moved between two sessions read stale; the
+        // hold walks at each capture open instead (`capture::pace::hold_at_open`).
         self.why_not = match &class {
             Ok(Some(_)) => None,
             Ok(None) if !zero_copy => Some("zero_copy_off".into()),
