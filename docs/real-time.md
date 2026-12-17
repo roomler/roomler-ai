@@ -1482,7 +1482,7 @@ sequenceDiagram
     P->>N: after 0 to 2 s, dial again (this wait 60 s)
     N->>S: the upgrade request
     S-->>P: 101 (the read answered)
-    P->>P: opened: the dial's wait cleared, #5049's armed (60 s)
+    P->>P: opened: the dial's wait cleared, the frame's wait armed (60 s)
     S-->>P: connected
     P->>P: markConnected: the count back to 0
 ```
