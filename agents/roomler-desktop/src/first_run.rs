@@ -1232,18 +1232,35 @@ mod tests {
         assert_eq!(pick_free_port(65535, 10, &[], |_| true), Some(65535));
     }
 
+    /// A port someone really holds is refused by a real bind and skipped.
+    ///
+    /// Only the held port goes to the OS; every other candidate answers yes.
+    /// An OS-picked port sits in the dynamic range, and on Windows Hyper-V,
+    /// WinNAT and Docker reserve blocks of it, so the ports after it may all
+    /// refuse a bind, and near 65535 there are none (#5055). What this test
+    /// proves is the held port's own refusal, so nothing else may decide it.
     #[test]
     fn free_port_really_skips_a_bound_port() {
         let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        assert_skips_held(&held);
+    }
+
+    fn assert_skips_held(held: &std::net::TcpListener) {
         let port = held.local_addr().unwrap().port();
-        let got = pick_free_port(port, 50, &[], |p| {
+        let asked = std::cell::Cell::new(false);
+        let got = pick_free_port(port, 2, &[], |p| {
+            if p != port {
+                return true;
+            }
+            asked.set(true);
             std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()
-        })
-        .expect("a free port in the span");
-        assert_ne!(got, port, "the held port must be skipped");
-        assert!(
-            got > port && u32::from(got) < u32::from(port) + 50,
-            "{got} is not inside the requested span starting at {port}"
+        });
+        assert!(asked.get(), "the held port {port} never went to the bind");
+        // The span never wraps past 65535, so a held 65535 leaves no port.
+        assert_eq!(
+            got,
+            port.checked_add(1),
+            "the held port {port} must be skipped for the next one"
         );
     }
 }
