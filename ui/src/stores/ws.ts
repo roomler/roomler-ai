@@ -139,13 +139,13 @@ export const WS_CONNECTED_DEADLINE_MAX_MS = 4 * WS_CONNECTED_DEADLINE_MS
  *
  * #5052 — and how long a dial waits for its open, by the same count: a dial
  * the page ended unopened is a socket that brought no `connected` frame too.
- * The server's path to the upgrade's answer (the session check, the tenant
- * read for a dial that names one, the socket budget) holds nothing longer than
- * the database's 30 s server selection before it answers, and past that the
- * tenant read fails and the dial is refused, not opened. Ahead of it come TCP
- * and TLS, which a healthy link does in seconds. Nothing else bounds the wait:
- * Chromium fails the handshake only after 240 s, and the pod's nginx waits a
- * day for the upgrade's answer (`files/nginx-pod.conf`, `location /ws`).
+ * Before the upgrade's answer the server waits only on the tenant read: with no
+ * primary, 30 s of server selection, then a refusal (403), not an open. A read
+ * the database takes and never answers, or one queued for a pool that a stall
+ * of writes holds (#5065), has no bound at all: that dial is the one this ends.
+ * TCP and TLS take a healthy link seconds. Chromium fails a handshake only
+ * after 240 s, Firefox after 20 s (its close then redials in 3 s, uncounted),
+ * and the pod's nginx waits a day (`files/nginx-pod.conf`, `location /ws`).
  * The same steps as the frame's, for the same reasons: a read held a little
  * past one wait opens on the second dial, and the pages of a pod that answers
  * no dial dial less often for every one they miss.
@@ -347,8 +347,8 @@ export const useWsStore = defineStore('ws', () => {
     if (parked.value) return
     if (socket && socket.readyState <= WebSocket.OPEN && dialedOnce) {
       const old = socket
-      // This close is intentional — detach the handlers so the normal
-      // onclose auto-reconnect (3 s) doesn't race our immediate redial.
+      // Intentional: every handler off (#5061), so no 3 s redial races ours.
+      old.onopen = null
       old.onclose = null
       old.onmessage = null
       old.onerror = null
@@ -584,8 +584,8 @@ export const useWsStore = defineStore('ws', () => {
   /**
    * `sock`'s open: (#5052) the dial's wait is over, and (#5049) the wait for
    * the `connected` frame starts from here. Only for the socket the store
-   * holds: a socket it let go of with its open handler still on (a forced
-   * redial) touches neither the next dial's wait nor its own.
+   * holds: every close the page makes of a dial takes its open handler off
+   * first (#5061), and this check is a second lock: a late open touches nothing.
    */
   function opened(sock: WebSocket) {
     if (socket !== sock) return
@@ -1060,8 +1060,25 @@ export const useWsStore = defineStore('ws', () => {
     // as a page's first dial does, and (#5049) waits one period for its frame.
     unpark()
     connectedMisses = 0
-    socket?.close()
+    // #5061 — a sign-out lets go of the socket as the page's other closes do:
+    // its handlers off first, the open's too. A browser fires the close event
+    // later, to the handlers the socket has by then, and the store's own
+    // `onclose` dials again 3 s on: a signed-out page dialed a refused upgrade
+    // every 3 s, and a sign-in right after it found its dial closed by the old
+    // dial's error, or its wait for its open (#5052) cleared by the old close.
+    const old = socket
     socket = null
+    if (old) {
+      old.onopen = null
+      old.onmessage = null
+      old.onclose = null
+      old.onerror = null
+      try {
+        old.close()
+      } catch {
+        /* ignore */
+      }
+    }
     status.value = 'disconnected'
     connectionId.value = null
     pendingWaiters.clear()
