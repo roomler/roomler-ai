@@ -65,6 +65,16 @@ pub(crate) const INITIAL_RECV_BUF_SIZE: u32 = 1024 * 1024;
 pub(crate) const COMMON_HEADER_SIZE: u32 = 12;
 pub(crate) const DATA_CHUNK_HEADER_SIZE: u32 = 16;
 pub(crate) const DEFAULT_MAX_MESSAGE_SIZE: u32 = 65536;
+/// roomler (#5043): the smallest packet `Config::max_packet_size` takes. A
+/// guard against a value no association can use, not a claim about a path.
+pub(crate) const MIN_PACKET_SIZE: u32 = 512;
+
+/// roomler (#5043): what a DATA chunk carrying `len` bytes of user data puts
+/// in its packet: its header, the data, and the padding `Packet::marshal_to`
+/// adds after it up to the next 4-byte boundary.
+pub(crate) fn data_chunk_wire_size(len: usize) -> u32 {
+    DATA_CHUNK_HEADER_SIZE + (len + get_padding_size(len)) as u32
+}
 
 /// other constants
 pub(crate) const ACCEPT_CH_SIZE: usize = 16;
@@ -220,6 +230,21 @@ pub struct Config {
     pub net_conn: Arc<dyn Conn + Send + Sync>,
     pub max_receive_buffer_size: u32,
     pub max_message_size: u32,
+    /// roomler (#5043): the largest SCTP packet the association sends, its
+    /// common header, chunk headers and padding included.
+    ///
+    /// 0 (unset) keeps upstream: the fixed `INITIAL_MTU` (1,228) and
+    /// upstream's bundling, byte for byte, whose count leaves out the next
+    /// chunk's header and every chunk's padding, so a bundle can pass 1,228.
+    ///
+    /// Set, every DATA packet is counted as it marshals and never passes the
+    /// size. The size is held to `MIN_PACKET_SIZE`..=`INITIAL_MTU` and
+    /// rounded down to a multiple of 4, since a packet always is one: 1,191
+    /// asked is 1,188. Over DTLS the UDP payload is the packet plus the
+    /// record's overhead (37 B with AES-128-GCM), so a caller sizes it to the
+    /// smallest path the association may ride: 1,188 B of SCTP is 1,277 B on
+    /// a 1,280 B IPv6 path through TURN's ChannelData.
+    pub max_packet_size: u32,
     pub name: String,
 }
 

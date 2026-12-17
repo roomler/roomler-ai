@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all fifteen names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all sixteen names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -79,6 +79,13 @@ pub enum MediaPath {
     /// (`system_context::copy_readback`). Old code: D3D11's `CopyResource` and
     /// `Map`.
     CopyReadback,
+    /// FR-167 D36 (#5043) — the data channels' SCTP packet sized for the
+    /// smallest relayed path and counted as it marshals: at most 1,188 B
+    /// (`crate::rc_transport::SCTP_PACKET`), so a full DATA packet crosses a
+    /// 1,280 B IPv6 path through TURN under AES-GCM DTLS. Old code:
+    /// webrtc-sctp's fixed 1,228 and its upstream count, byte for byte, whose
+    /// full packet is a 1,265 B DTLS record that no such path carries.
+    DcPacket,
 }
 
 use MediaPath::*;
@@ -87,7 +94,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 15] = [
+    pub const ALL: [MediaPath; 16] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -103,6 +110,7 @@ impl MediaPath {
         HighRefresh,
         CrossAdapter,
         CopyReadback,
+        DcPacket,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -123,6 +131,7 @@ impl MediaPath {
             HighRefresh => "high_refresh",
             CrossAdapter => "cross_adapter",
             CopyReadback => "copy_readback",
+            DcPacket => "dc_packet",
         }
     }
 
@@ -168,6 +177,8 @@ impl MediaPath {
         Rules::THIS_BUILD.new_by_default & self.bit() != 0
     }
 
+    /// ⚠️ Sixteen names fill the `u16`: a seventeenth widens this, [`Rules`]
+    /// and [`MediaPaths`]' `old` to `u32` (FR-167 D36).
     const fn bit(self) -> u16 {
         1 << self as u16
     }
@@ -259,6 +270,14 @@ impl Rules {
     /// ([`resolve_guarded`]): R12's canary strings keep working as they are,
     /// and a release that flips `high_refresh`'s default alone takes it where
     /// the three under it are new (#5040's review, m1).
+    ///
+    /// FR-167 D36 (#5043) — `dc_packet` is built and ON by default: the
+    /// data channels' SCTP packet at 1,188 B, counted exactly
+    /// (`crate::rc_transport::Policy::for_paths`), where the old code's
+    /// 1,228 B packet crosses no 1,280 B IPv6 path through TURN. It stands on
+    /// nothing and nothing stands on it. `rc_media_legacy=dc_packet` sends a
+    /// session back to webrtc-sctp's own packet and count, byte for byte, and
+    /// is pushable: it only takes the new size away.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -271,8 +290,9 @@ impl Rules {
             | OneClock.bit()
             | HighRefresh.bit()
             | CrossAdapter.bit()
-            | CopyReadback.bit(),
-        new_by_default: Stats.bit() | MediaPlan.bit(),
+            | CopyReadback.bit()
+            | DcPacket.bit(),
+        new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit(),
     };
 }
 
@@ -735,7 +755,7 @@ mod tests {
         }
     }
 
-    const EVERY: u16 = (1 << 15) - 1;
+    const EVERY: u16 = u16::MAX;
 
     fn subset(mask: u16) -> Vec<MediaPath> {
         MediaPath::ALL
@@ -744,7 +764,7 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is fifteen whole names, each one way round, and none is a
+    /// The vocabulary is sixteen whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -859,7 +879,10 @@ mod tests {
             &entries(&[MediaPlan]),
             &entries(&[CopyReadback, CaptureWait, EncodeStage]),
         );
-        assert_eq!(s.new_wire(), vec!["stats", "capture_wait", "copy_readback"]);
+        assert_eq!(
+            s.new_wire(),
+            vec!["stats", "capture_wait", "copy_readback", "dc_packet"]
+        );
     }
 
     /// The push this R0 build exists to carry: `media_plan` off for the next
@@ -1302,7 +1325,8 @@ mod tests {
                 "capture_stage",
                 "dc_sink",
                 "one_clock",
-                "high_refresh"
+                "high_refresh",
+                "dc_packet",
             ]
         );
 
@@ -1447,7 +1471,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         };
-        for mask in 0u16..(1 << 15) {
+        for mask in 0u16..=EVERY {
             if mask & OneClock.bit() != 0 {
                 continue;
             }
@@ -1587,7 +1611,7 @@ mod tests {
     /// every path built and on, one where a path flips before the paths it
     /// stands on, and one where `high_refresh` flips with the three under it
     /// and `one_clock` does not, so it brings `one_clock` by its default,
-    /// FR-167 D34): every legacy subset of the fifteen, against no canary, each
+    /// FR-167 D34): every legacy subset of the sixteen, against no canary, each
     /// single canary entry, and every canary subset against no legacy. About a
     /// million sessions, each held to the rules.
     #[test]
@@ -1785,7 +1809,7 @@ mod tests {
                 }
             }
         };
-        for mask in 0u16..(1 << 15) {
+        for mask in 0u16..=EVERY {
             let legacy = subset(mask);
             check(&legacy, &[]);
             for c in MediaPath::ALL {

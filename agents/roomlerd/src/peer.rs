@@ -519,9 +519,8 @@ impl AgentPeer {
         }
         // FR-148 P4 — the carrier rank, when its switch is on (`rc_overlay`).
         rc_overlay.rank_ice(&mut setting);
-        // FR-101 P1 — GCM-only DTLS, with its switch back, and the SRTP/SRTCP
-        // replay windows pinned at 64 (webrtc-srtp's session default too).
-        let transport = crate::rc_transport::Policy::from_env();
+        // FR-101 P1: GCM-only DTLS, replay windows at 64; FR-167 D36: the paths' SCTP packet.
+        let transport = crate::rc_transport::Policy::from_env().for_paths(&media_paths);
         transport.apply(&mut setting);
         // FR-16 L0 — the loopback harness routes this session's ICE through a
         // webrtc-util vnet (a set delay, jitter and loss). Only the test-only
@@ -535,6 +534,7 @@ impl AgentPeer {
             overlay_blocks_carried = rc_overlay.v4_nets.len(),
             srtp_replay_window = transport.replay_window,
             dtls_gcm_only = transport.gcm_only,
+            sctp_packet = transport.sctp_packet,
             "rc ICE: overlay {}",
             rc_overlay.describe_hosts(&host_v6)
         );

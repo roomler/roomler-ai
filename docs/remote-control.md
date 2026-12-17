@@ -567,7 +567,7 @@ AC23's case, TURN blackholed: the hold ran to its bound, and the session opened 
 INFO per-session ICE path detected (adaptive bitrate) session_id=<id> relay=false local_typ=Host local_proto=Udp local_addr=100.64.0.12:50123 remote_typ=Relay remote_proto=Udp remote_addr=100.64.0.9:50200 waited_ms=0 opening=route route=mesh-relayed hold_ms=2500 hold_exit=bound
 ```
 
-`route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:374`, `rc-path-timeline.cjs:371`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21), with one field added last since FR-148 AC33, `viewer_relay`; under `route` it decides "rides the overlay" by the same predicate. Beside it, one `session carrier reconciled (FR-148 P4)` line names each change that the viewer's report of its own leg makes to the recorded carrier, on the same pair, and both scripts read it as no path change (`scripts/rc-path-report.cjs:976`, `rc-path-timeline.cjs:1069`) ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
+`route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:374`, `rc-path-timeline.cjs:399`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21), with one field added last since FR-148 AC33, `viewer_relay`; under `route` it decides "rides the overlay" by the same predicate. Beside it, one `session carrier reconciled (FR-148 P4)` line names each change that the viewer's report of its own leg makes to the recorded carrier, on the same pair, and both scripts read it as no path change (`scripts/rc-path-report.cjs:976`, `rc-path-timeline.cjs:1101`) ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
 
 **The path line and the carrier record can name different pairs, as built.** The path line names the pair the pump opened on, which is the first selection (`path_detected`, `agents/roomlerd/src/carrier_rank.rs:264`). The carrier record reads the pair again after its 2 s settle (`observe`, `agents/roomlerd/src/session_carrier.rs:892`), because the controlling browser nominates each better pair as its check passes. In one lab session on 0.4.240 the agent selected four pairs in 520 ms, so its path line named the first and its carrier record the fourth. The agent's `selected pair changed: <from> -> <to>` lines, at WARN, name every move between the two (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:441`). For the pair the session settled on, read the carrier record, and after it any `session carrier reconciled` line: that line keeps the record's pair and changes only its carrier, by the viewer's report ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)). For the pair whose type fixed the pump's constrained flag at its opening, read the path line.
 
@@ -3147,8 +3147,8 @@ MacBook proves what it buys.
 `capture_wait`, `capture_stage`, R7's `dc_sink` (FR-135 §7.1) and D34's `one_clock` (FR-167 D34).
 A device turns it on with `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`, and
 the entry brings `one_clock` (`media_paths::resolve_guarded`, below). A canary that leaves one of
-the first three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:660`](../agents/roomlerd/src/media_paths.rs#L660)).
-A flipped default takes only where the first three are new (`:672`), so R12's flip waits for
+the first three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:680`](../agents/roomlerd/src/media_paths.rs#L680)).
+A flipped default takes only where the first three are new (`:692`), so R12's flip waits for
 R7's, and there it brings `one_clock` as a canary entry does (#5040's review, m1). So a release
 that flips `high_refresh`'s default takes it with `one_clock`'s default still off, and it can never
 run new code over an old `one_clock`.
@@ -7249,11 +7249,11 @@ them in FR-148's P5V runs, against O20's bar of one in ten.
 
 **The mark.** Under `on`, before the first discardable frame written on `video-deadline`, the lane
 marks its SCTP stream deadline-limited (`RTCSctpTransport::mark_deadline_stream`,
-`crates/vendored/webrtc/src/sctp_transport/mod.rs:498`, FR-148 P4b-1): once per stream, and only for a
+`crates/vendored/webrtc/src/sctp_transport/mod.rs:501`, FR-148 P4b-1): once per stream, and only for a
 frame that would ride it, a declared viewer's discardable frame on a framed session with the channel
 open. A viewer that never declares never has its stream marked. The stream is the channel's `id()`,
 which the vendored webrtc's accept path sets to the stream the viewer opened the channel on, before
-the agent's handler sees it (FR-148 P4b, `sctp_transport/mod.rs:335`). Before P4b every channel the
+the agent's handler sees it (FR-148 P4b, `sctp_transport/mod.rs:338`). Before P4b every channel the
 viewer opened read 0 there. With the agent the DTLS client, as it answers today, the viewer's streams
 are odd, so the mark asked for a stream the association did not have and was refused. With the viewer
 the DTLS client, stream 0 is its first channel, `input`, which the mark would have marked in
@@ -8274,6 +8274,56 @@ At DEBUG it says each of the first 64 errors in a row it reads past after the fi
 | `windows::a_host_candidate_under_a_flood_of_port_unreachables_answers_within_the_bound` | Windows | a real socket sends 2,000 datagrams a second to a closed port, and a browser's binding request 300 ms in is answered within 500 ms (about 16 ms on Windows 11); one line at the first error names 10054, and no line says the reader ended (a pace, should Windows queue more than 400 at once, may say one more) |
 
 The seven run on Linux with the fork's whole suite, in the `webrtc-ice` entry of `ci.yml`'s `vendored-tests` matrix; all nine run on Windows in `test-binds.yml`'s `vendored-webrtc-ice-windows`, under the bind audit, and the job fails when fewer than nine pass ([testing.md](testing.md#how-tests-bind-4500)).
+
+### 11.25 A data channel's packet fits the smallest relayed path (#5043, FR-167 D36)
+
+A session's data channels ride one SCTP association over DTLS, and every packet it sent was 1,228 B, a constant of the vendored webrtc-sctp (`INITIAL_MTU`, `crates/vendored/webrtc-sctp/src/association/mod.rs:62`) with no way to set another. Under the AES-GCM DTLS every session negotiates ([FR-101](fr/FR-101-rc-session-hygiene.md) P1) that is a 1,265 B UDP payload, and through TURN on an IPv6 path a 1,317 B packet: 37 B over IPv6's minimum MTU of 1,280. On a path that carries no more, the DTLS handshake, the SCTP handshake, DCEP and the SACKs all pass, because they are small, and every full DATA packet is lost and sent again at the same size, for good. The channel opens, the agent writes the first key frame, and the viewer holds 0 B until it gives up; only an RTP rescue paints. That is #5043's field failure, on an Android Chrome whose relayed leg was such a path, and the lab's A-M read reproduced it.
+
+| On the wire, a full DATA packet | before | now |
+|---|---|---|
+| SCTP payload (one DATA chunk's data) | 1,200 | 1,160 |
+| + SCTP common header 12, DATA chunk header 16 | 1,228 | 1,188 |
+| + DTLS record header 13, GCM nonce 8, tag 16 | 1,265 | 1,225 |
+| + TURN ChannelData 4, UDP 8, IPv6 40 | **1,317** | **1,277** |
+| fits a 1,280 B path | no | yes |
+
+The budget is 1,191 B (`SCTP_BUDGET`, `agents/roomlerd/src/rc_transport.rs:56`: 1,280 less IPv6 40, UDP 8, ChannelData 4 and the GCM record's 37, libwebrtc's `kSctpMtu`). Every SCTP packet is whole 4-byte words, because each chunk is padded to 4 B in its packet (`Packet::marshal_to`, `crates/vendored/webrtc-sctp/src/packet.rs:172`), so the largest packet within it is 1,188 (`SCTP_PACKET`, `:62`), a full chunk of 1,160 B of data.
+
+**Three layers, one rule: with a size set, no DATA packet the association sends, its headers and padding included, is larger than that size.** A lone control chunk is not bounded by it (below).
+
+| Layer | What it does | Unset |
+|---|---|---|
+| vendored webrtc-sctp | `Config::max_packet_size` (`association/mod.rs:247`), held to 512 (`MIN_PACKET_SIZE`, `:70`)..=1,228 and stored rounded down to whole words in the association's `mtu` (`association_internal.rs:142-147`), so one full packet is `max_payload` + 28. With a size set (`exact_packets`, `:57`), the bundler (`:2281`) and fast retransmit (`:552`) count each chunk's header and padding (`data_chunk_wire_size`, `mod.rs:75`) | 1,228, and upstream's count, byte for byte: it reads the next chunk's data alone, so a bundle can pass 1,228 by that chunk's 16 B header and its padding (1,150 + 50 B marshal to 1,248) |
+| vendored webrtc | `SettingEngine::set_sctp_max_packet_size` (`crates/vendored/webrtc/src/api/setting_engine/mod.rs:138`), handed to the association by `RTCSctpTransport::start` (`sctp_transport/mod.rs:180`) | 0 |
+| roomlerd | `rc_transport::Policy::sctp_packet`, set from the session's paths by `Policy::for_paths` (`rc_transport.rs:130`) after `from_env` in `AgentPeer::new` (`agents/roomlerd/src/peer.rs:523`), applied with FR-101's two settings, and logged on the session's `rc ICE: overlay` line as `sctp_packet=` (`:537`) | `rc_media_legacy=dc_packet`: 0 |
+
+Only the remote-desktop peer sets it. Tunnel and overlay peers build their own engines, never call the setter, and send byte for byte what they sent before: FR-148 P4b-1's golden (`association_internal/deadline_test.rs:977`) holds that, untouched. The over-bundle at 1,228 stays theirs (`test_an_unset_size_keeps_upstreams_over_bundle`), for the tunnel side's own issue, [#5063](https://github.com/roomler/roomler-ai/issues/5063).
+
+**What it costs.** 1,160 B of payload in 1,253 B on an IPv4 wire instead of 1,200 in 1,293: 0.25 % of goodput, and 3.4 % more packets for the same bytes. The agent's rate and delivery code reads the payload from the association's gauges (`max_payload`, FR-148 P0), not a constant, so it follows. FR-148's path report converts a train's edges to the wire's rate only at D42's packet (`message_len=1200`, `scripts/rc-path-report.cjs:1932`); a `dc_packet` session's train says `message_len=1160`, which the report converts nothing for, and says why. Its path timeline reads a T3's one-packet window as the session's own packet (`packetOf`, `scripts/rc-path-timeline.cjs:319`).
+
+**The switch.** The media path `dc_packet` ([FR-167](fr/FR-167-rc-media-pipeline-finished.md) D36, `agents/roomlerd/src/media_paths.rs:88`), built and on by default (`:295`). The packet is the switch's alone, never the environment's: a forced test policy is set from the paths too. `rc_media_legacy=dc_packet` sends a session back to webrtc-sctp's own packet and count, byte for byte, and is pushable, since it only takes the new size away; the session's `sctp_packet=0` says so. It stands on nothing and nothing stands on it.
+
+**What it does not cover.** Before TURN binds a channel, data rides Send and Data indications, 36 B or more of header instead of 4, which no packet near this size fits on a 1,280 B IPv6 path (libwebrtc's 1,191 has the same gap). The browser binds on its first DTLS packet, so at a session's start it is brief there. D36's canary measured it on the viewer's leg (FR-167 §8): 13 Data indications of 1,300 B on IPv4, in the first key-frame burst of 4 opens out of 15, and every one of those opens painted on its first attempt. **It can recur mid-session under loss, for a cause not yet known.** The canary's 3-minute session at 1 % loss had 15 datagrams of 1,300 B dropped mid-session. No class rule ran there, but the code leaves only one reading:
+- every SCTP packet is whole 4-byte words (`crates/vendored/webrtc-sctp/src/packet.rs:172`), so none is the 1,231 B that a 1,300 B ChannelData datagram would carry;
+- the legacy control's ChannelData was 1,297 B, so the relay does not pad it.
+
+So they were Data indications of 1,188 B packets. On the agent's own relay leg it need not be brief: the vendored TURN client never retries a binding whose bind or refresh was answered with an error, so that peer's datagrams ride Send indications for the rest of the allocation (`crates/vendored/turn/src/client/relay_conn.rs:248-250`, `:282`). #5067 owns both. An IPv4 path under 1,257 B still leans on fragmentation, and the legacy CBC suite (`ROOMLERD_DTLS_LEGACY_SUITES=1`) adds 50 to 65 B, not 37. The general cure is path MTU discovery (PLPMTUD), later. Control chunks are not bounded by the size (a SACK's gap blocks), as before. The size also fits the product's own mesh (a 1,280 B TUN, `agents/roomlerd/src/overlay.rs:45`), where a full packet was fragmented before.
+
+**The cells.**
+
+| Cell | It proves |
+|---|---|
+| `rc_transport::tests::relayed_path_mtu::the_first_key_frame_crosses_a_1280_byte_relayed_path` (`rc_transport.rs:711`) | two webrtc-rs peers on a vnet, the agent's with the session's policy for the default paths, and a router that drops every UDP datagram of the agent's over 1,228 B: an 80 kB key frame reaches the viewer within 10 s, and the path drops nothing. Red before the fix: the viewer held 0 of 80,000 B, and the path had dropped the agent's datagrams of up to 1,265 B while passing everything small |
+| `…::legacy_dc_packet_sends_the_old_packet_which_the_path_drops` (`:728`) | the kept negative control and the switch: `rc_media_legacy=dc_packet` holds the viewer at 0 B on the same path, and the largest datagram it drops is 1,265 B |
+| `…::a_second_channel_and_loss_keep_every_packet_within_the_path` (`:755`) | a second channel's 50 B messages between video messages whose last chunk is 1,100 B (upstream's count would bundle them to 1,196), and one fitting datagram in 40 lost, so fast retransmit and T3 re-bundle: the agent association's own count (FR-148 P0's gauges) shows that fast retransmit ran, every byte of both arrives, and no datagram is over the path's size |
+| `…::the_rig_carries_the_first_key_frame_on_an_open_path` | the rig delivers on a path that drops nothing |
+| `rc_transport::tests::the_sctp_packet_fits_the_smallest_relayed_path`, `…::the_paths_give_the_sctp_packet_and_legacy_sets_none` | 1,191 and 1,188 from their parts, tied to the RED's path; the paths give the packet, and legacy sets none |
+| `test_packet_size_unset_is_upstreams_and_a_set_one_is_whole_words_within_bounds` (`crates/vendored/webrtc-sctp/src/association/association_internal/association_internal_test.rs:1928`) | unset: 1,228, 1,200 and upstream's count; 1,191: 1,188 and 1,160; 1,228 set: exact; held to 512..=1,228 |
+| `test_a_chunk_that_would_pass_the_packet_size_starts_the_next_packet` (`:1954`), `test_a_bundle_never_marshals_past_the_packet_size` (`:1967`), `test_a_fast_retransmission_never_marshals_past_the_packet_size` (`:1993`) | with a size set, no bundle and no fast retransmission marshals past it, and every chunk is sent once. Each pair is one that upstream's count puts in one packet past the size: 1,100 + 50 B bundle to 1,196, and 1,101 + 43 B retransmit to 1,192, so either cell fails with its half of the count reverted |
+| `test_an_unset_size_keeps_upstreams_over_bundle` (`:2015`) | unset, 1,150 + 50 B still marshal to 1,248 B; 1,228 set splits them |
+| `test_sctp_max_packet_size_roundtrip` (`crates/vendored/webrtc/src/api/setting_engine/setting_engine_test.rs`) | the setter, and 0 by default |
+
+The field reads that prove it are [FR-167](fr/FR-167-rc-media-pipeline-finished.md)'s §8 rows for #5043: the lab's A-M grid, a real Chrome on a 1,280 B relayed path, 0 of 5 painted before (15 attempts, each opening its channel and carrying 0 B) while the same path at 1,300 B painted 5 of 5; then the canary on the fix's own build, both arms.
 
 ## 12. Performance targets & budget
 

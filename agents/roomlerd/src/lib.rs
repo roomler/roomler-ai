@@ -250,8 +250,8 @@ pub mod rc_local_turn;
 /// default off), and the ICE filters that keep it off.
 pub mod rc_overlay;
 pub mod rc_sessions;
-/// FR-101 P1 — a remote-desktop session's transport hardening: GCM-only
-/// DTLS, with its switch back, and the SRTP/SRTCP replay windows pinned.
+/// FR-101 P1 — a remote-desktop session's transport hardening (GCM-only DTLS, replay windows
+/// pinned), and FR-167 D36's data-channel SCTP packet for the smallest relayed path (#5043).
 pub mod rc_transport;
 #[cfg(feature = "recording")]
 pub mod recording;

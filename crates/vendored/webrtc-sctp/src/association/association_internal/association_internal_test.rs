@@ -72,6 +72,7 @@ fn test_create_forward_tsn_forward_one_abandoned() -> Result<()> {
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
 
@@ -105,6 +106,7 @@ fn test_create_forward_tsn_forward_two_abandoned_with_the_same_si() -> Result<()
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
 
@@ -176,6 +178,7 @@ async fn test_handle_forward_tsn_forward_3unreceived_chunks() -> Result<()> {
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
     a.use_forward_tsn = true;
@@ -215,6 +218,7 @@ async fn test_handle_forward_tsn_forward_1for1_missing() -> Result<()> {
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
     a.use_forward_tsn = true;
@@ -268,6 +272,7 @@ async fn test_handle_forward_tsn_forward_1for2_missing() -> Result<()> {
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
     a.use_forward_tsn = true;
@@ -319,6 +324,7 @@ async fn test_handle_forward_tsn_dup_forward_tsn_chunk_should_generate_sack() ->
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
     a.use_forward_tsn = true;
@@ -353,6 +359,7 @@ async fn test_assoc_create_new_stream() -> Result<()> {
             net_conn: Arc::new(DumbConn {}),
             max_receive_buffer_size: 0,
             max_message_size: 0,
+            max_packet_size: 0,
             name: "client".to_owned(),
         },
         close_loop_ch_tx,
@@ -397,6 +404,7 @@ async fn handle_init_test(name: &str, initial_state: AssociationState, expect_er
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
     a.set_state(initial_state);
@@ -487,6 +495,7 @@ async fn test_assoc_max_message_size_default() -> Result<()> {
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
     assert_eq!(
@@ -532,6 +541,7 @@ async fn test_assoc_max_message_size_explicit() -> Result<()> {
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 30000,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
 
@@ -583,6 +593,7 @@ fn delivery_association(next_tsn: u32) -> AssociationInternal {
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
     a.set_state(AssociationState::Established);
@@ -951,12 +962,14 @@ async fn twin_exchange(
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "agent".to_owned(),
     });
     let viewer = create_association_internal(Config {
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "viewer".to_owned(),
     });
     let drawn = Drawn {
@@ -1409,6 +1422,7 @@ async fn test_a_late_ack_timeout_loses_no_sack_and_leaves_the_timer_free() -> Re
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "receiver".to_owned(),
     });
     a.ack_timer = Some(AckTimer::new(
@@ -1484,6 +1498,7 @@ async fn test_assoc_close_ends_a_read_between_its_check_and_its_wait() -> Result
         net_conn: Arc::new(DumbConn {}),
         max_receive_buffer_size: 0,
         max_message_size: 0,
+        max_packet_size: 0,
         name: "client".to_owned(),
     });
     a.set_state(AssociationState::Established);
@@ -1886,4 +1901,125 @@ fn test_delivery_clock_counts_a_sack_after_its_windows_in_the_source() {
         .find("self.0.last_sack.load(Ordering::SeqCst)")
         .expect("the instant's load");
     assert!(count < last, "the count loaded first");
+}
+
+// roomler (#5043) — the packet size. A caller sizes the association's packet
+// to the smallest path it may ride, and no packet it sends, padding included,
+// is larger. Unset, the association keeps upstream's size and upstream's
+// counting, byte for byte (the FR-148 P4b-1 golden in deadline_test.rs holds
+// that), its over-bundle included.
+
+fn sized_association(max_packet_size: u32) -> AssociationInternal {
+    create_association_internal(Config {
+        net_conn: Arc::new(DumbConn {}),
+        max_receive_buffer_size: 0,
+        max_message_size: 0,
+        max_packet_size,
+        name: "agent".to_owned(),
+    })
+}
+
+/// What each packet marshals to on the wire.
+fn wire_sizes(packets: &[Packet]) -> Result<Vec<usize>> {
+    packets.iter().map(|p| Ok(p.marshal()?.len())).collect()
+}
+
+#[test]
+fn test_packet_size_unset_is_upstreams_and_a_set_one_is_whole_words_within_bounds() {
+    let size = |a: &AssociationInternal| (a.mtu, a.max_payload_size, a.exact_packets);
+    assert_eq!(
+        size(&sized_association(0)),
+        (1228, 1200, false),
+        "unset: upstream's size and upstream's counting"
+    );
+    assert_eq!(
+        size(&sized_association(1191)),
+        (1188, 1160, true),
+        "a packet is whole words, so 1,191 asked is 1,188, and a full chunk is 1,188 on the wire"
+    );
+    assert_eq!(
+        size(&sized_association(1228)),
+        (1228, 1200, true),
+        "upstream's size asked for: exact counting at it"
+    );
+    assert_eq!(size(&sized_association(100)), (MIN_PACKET_SIZE, 484, true));
+    assert_eq!(
+        size(&sized_association(9000)),
+        (INITIAL_MTU, 1200, true),
+        "never above upstream's"
+    );
+}
+
+#[test]
+fn test_a_chunk_that_would_pass_the_packet_size_starts_the_next_packet() -> Result<()> {
+    let a = sized_association(1191);
+    // 12 + (16 + 1,100) + (16 + 50 + 2 of padding) = 1,196 B, past 1,188.
+    // Upstream's count, 12 + 16 + 1,100 + 50 = 1,178, would bundle them.
+    let packets = a.bundle_data_chunks_into_packets(vec![sent(1, 1100, false), sent(2, 50, false)]);
+    assert_eq!(wire_sizes(&packets)?, vec![12 + 16 + 1100, 12 + 16 + 52]);
+    // Two that fit still share one.
+    let packets = a.bundle_data_chunks_into_packets(vec![sent(1, 500, false), sent(2, 500, false)]);
+    assert_eq!(wire_sizes(&packets)?, vec![12 + 16 + 500 + 16 + 500]);
+    Ok(())
+}
+
+#[test]
+fn test_a_bundle_never_marshals_past_the_packet_size() -> Result<()> {
+    // Full chunks, a frame's tail fragments and small messages, odd lengths
+    // among them, interleaved as a session's channels interleave them.
+    let lens = [
+        1200, 1100, 50, 1160, 7, 1, 1150, 3, 600, 590, 1188, 13, 1163, 2, 47, 1101,
+    ];
+    for packet in [1191u32, 1228] {
+        let a = sized_association(packet);
+        let full = a.max_payload_size as usize;
+        let chunks: Vec<_> = (1u32..)
+            .zip(lens)
+            .map(|(tsn, len)| sent(tsn, len.min(full), false))
+            .collect();
+        let packets = a.bundle_data_chunks_into_packets(chunks);
+        let sizes = wire_sizes(&packets)?;
+        assert!(
+            sizes.iter().all(|&n| n <= a.mtu as usize && n <= packet as usize),
+            "packet size {packet}: {sizes:?}"
+        );
+        let carried: usize = packets.iter().map(|p| p.chunks.len()).sum();
+        assert_eq!(carried, lens.len(), "every chunk is sent, and once");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_a_fast_retransmission_never_marshals_past_the_packet_size() -> Result<()> {
+    let mut a = sized_association(1191);
+    a.cumulative_tsn_ack_point = 0;
+    // 12 + (16 + 1,101 + 3 of padding) + (16 + 43 + 1) = 1,192 B, past 1,188.
+    // Upstream's count, 12 + 16 + 1,101 + 16 + 43 = 1,188, retransmits both in
+    // one packet, which marshals to that 1,192: this pair tells the two apart.
+    for (tsn, len) in [(1, 1101), (2, 43)] {
+        let mut c = sent(tsn, len, false);
+        c.miss_indicator = 3;
+        a.inflight_queue.push_no_check(c);
+    }
+    a.will_retransmit_fast = true;
+    let packets = a.gather_outbound_fast_retransmission_packets(vec![]);
+    assert_eq!(wire_sizes(&packets)?, vec![12 + 16 + 1104]);
+    Ok(())
+}
+
+/// The known defect, kept where no size is set: upstream's bundler checks the
+/// next chunk's data alone, so 1,150 + 50 B share a packet that marshals to
+/// 1,248 B, 20 past `INITIAL_MTU`. A default association (a tunnel peer's)
+/// still sends it; the fix for it is a size set by its caller.
+#[test]
+fn test_an_unset_size_keeps_upstreams_over_bundle() -> Result<()> {
+    let a = sized_association(0);
+    let packets = a.bundle_data_chunks_into_packets(vec![sent(1, 1150, false), sent(2, 50, false)]);
+    assert_eq!(wire_sizes(&packets)?, vec![12 + 16 + 1152 + 16 + 52]);
+    assert_eq!(wire_sizes(&packets)?, vec![1248]);
+    // Upstream's size asked for: the same two chunks, counted exactly.
+    let a = sized_association(INITIAL_MTU);
+    let packets = a.bundle_data_chunks_into_packets(vec![sent(1, 1150, false), sent(2, 50, false)]);
+    assert_eq!(wire_sizes(&packets)?, vec![12 + 16 + 1152, 12 + 16 + 52]);
+    Ok(())
 }

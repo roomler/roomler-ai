@@ -82,8 +82,11 @@
 // THE MESH RELAY'S T3 (FR-148 AC4, O26)
 //
 //   An expiry of SCTP's retransmit timer (T3-rtx) sets the congestion window
-//   to one packet, 1,228 bytes (T3_CWND, the vendored SCTP's MTU), and counts
-//   itself in the same place. A delivery line's `loss` (fast retransmissions,
+//   to one packet, and counts itself in the same place. One packet is the
+//   session's own (`packetOf`): 1,228 bytes (T3_CWND, the vendored SCTP's
+//   own), or, on a session whose `rc ICE: overlay` line names one (FR-167
+//   D36, `dc_packet`: `sctp_packet=1188`), that size; on an agent whose line
+//   names none, its open line's `max_payload` plus 28. A delivery line's `loss` (fast retransmissions,
 //   T3 expiries) sums its samples' counts, each the move between its sample's
 //   two reads of the gauges, so a line that carries `loss` is a T3 line when
 //   `loss` counts a T3, and only then (`t3Of`). Its window alone makes none:
@@ -297,6 +300,31 @@ const OPEN_AT_END_MS = 30000;
  *  window it finds: so one packet only from a snapshot, or onto a window, an
  *  expiry left. The self-test reads each of these from the code (t3Of). */
 const T3_CWND = 1228;
+/** FR-167 D36 (#5043): what a set packet size is held to in the vendored SCTP
+ *  (MIN_PACKET_SIZE, association/mod.rs), and the two headers a full DATA
+ *  packet carries beside its `max_payload` (the common header, 12, and the
+ *  DATA chunk's, 16). The self-test reads each from the code. */
+const PACKET_FLOOR = 512;
+const SCTP_HEADERS = 28;
+
+/**
+ * FR-167 D36 (#5043): the one-packet window a session's T3 leaves. The
+ * session's `rc ICE: overlay` line (peer.rs) names its packet, `sctp_packet`:
+ * 0 is the vendored SCTP's own (T3_CWND), and a size is held to
+ * PACKET_FLOOR..=T3_CWND and rounded down to whole words, as the association
+ * stores it. A session whose line names none (an agent before it) has its
+ * open line's `max_payload` plus SCTP_HEADERS, which is the same packet; a
+ * session with neither, T3_CWND.
+ */
+function packetOf(sctpPacket, maxPayload) {
+  if (sctpPacket !== null && sctpPacket > 0) {
+    const p = Math.min(Math.max(sctpPacket, PACKET_FLOOR), T3_CWND);
+    return p - (p % 4);
+  }
+  if (sctpPacket === 0) return T3_CWND;
+  if (maxPayload !== null && maxPayload > 0) return maxPayload + SCTP_HEADERS;
+  return T3_CWND;
+}
 /** The /derp keepalive tick (derp.rs DERP_KEEPALIVE): the drop line (and the
  *  shed line before FR-148 D52) is written on it, so a drop is told at most
  *  this long after it, later only when a send held the tick up or a reconnect
@@ -483,7 +511,7 @@ const FIELDS = {
   ice: ['relay', 'local_typ', 'local_proto', 'remote_typ', 'remote_proto', 'waited_ms', 'opening'],
   // carrier rank + overlay (rc_overlay.rs, peer.rs); `viewers` a number only (NUMBER_ONLY)
   rank: ['carrier_rank', 'link', 'link_at_offer', 'upgrading', 'stalled', 'viewers', 'viewers_from', 'ranked_last'],
-  overlay: ['overlay_blocks'],
+  overlay: ['overlay_blocks', 'sctp_packet'],
   // encoder (ffmpeg/encoder.rs)
   qsv: ['encoder', 'rate_control', 'fallback', 'bit_rate_bps', 'maxrate_bps'],
   encOpen: ['encoder', 'width', 'height', 'fps', 'cq', 'maxrate_bps', 'input'],
@@ -853,8 +881,8 @@ function movedOf(rec) {
  * writes (0.4.241 and later), so there only an expiry left one packet. The
  * self-test pins each premise in the code.
  */
-function t3Of(loss, cw) {
-  const onePacket = cw !== null && cw[0] === T3_CWND;
+function t3Of(loss, cw, packet = T3_CWND) {
+  const onePacket = cw !== null && cw[0] === packet;
   if (loss === null) return onePacket ? 'T3' : null;
   if (loss[1] > 0) return 'T3';
   return onePacket ? 'window' : null;
@@ -960,6 +988,10 @@ function finishSession(s, windowEnd, nodes) {
   let lastFellAt = null;
   // FR-148 O10: the open lines, and the first one's answer.
   const open = { n: 0, path: null, ssthresh: null, rwnd: null };
+  // FR-167 D36: the session's SCTP packet, from its rc ICE line or its open
+  // line (packetOf), for the one-packet window a T3 leaves.
+  let sctpPacket = null;
+  let maxPayload = null;
   const mem = { open: [], close: [], rate: [] };
   let carrier = null;
   let carrierAt = null;
@@ -1084,9 +1116,12 @@ function finishSession(s, windowEnd, nodes) {
         push(r.t, 'rank', kv(f, FIELDS.rank));
         break;
       }
-      case 'overlay':
+      case 'overlay': {
+        const sp = num(f.sctp_packet);
+        if (sp !== null) sctpPacket = sp;
         push(r.t, 'overlay', [r.m.slice(0, 120), kv(f, FIELDS.overlay)].filter(Boolean).join(' '));
         break;
+      }
       case 'qsv':
         enc.qsv++;
         push(r.t, 'encoder', `QVBR open: ${kv(f, FIELDS.qsv)}`);
@@ -1131,7 +1166,7 @@ function finishSession(s, windowEnd, nodes) {
         const loss = couple(f.loss);
         const cw = couple(f.cwnd);
         if (loss) t3.carried++;
-        const rtx = t3Of(loss, cw);
+        const rtx = t3Of(loss, cw, packetOf(sctpPacket, maxPayload));
         const isT3 = rtx === 'T3';
         if (st !== null && st > 0) {
           if (isT3) t3.stalledWith++;
@@ -1179,6 +1214,7 @@ function finishSession(s, windowEnd, nodes) {
       case 'open':
         // One a pump: the session's first is its answer.
         if (open.n++ === 0) Object.assign(open, { path: text(f.open_path), ssthresh: num(f.ssthresh), rwnd: num(f.rwnd) });
+        if (maxPayload === null) maxPayload = num(f.max_payload);
         push(r.t, 'open', kv(f, FIELDS.open));
         break;
       case 'memOpen':
@@ -2096,7 +2132,26 @@ function selfTest() {
     const amod = lf(fs.readFileSync(path.join(sctp, 'mod.rs'), 'utf8'));
     const aint = lf(fs.readFileSync(path.join(sctp, 'association_internal.rs'), 'utf8'));
     const mtu = /\bconst INITIAL_MTU: u32 = (\d+);/.exec(amod);
-    check('source: T3_CWND is the vendored SCTP\'s MTU, which nothing changes', mtu && Number(mtu[1]) === T3_CWND && aint.includes('let mtu = INITIAL_MTU;') && !/\bself\.mtu\s*=[^=]/.test(aint), mtu && mtu[1]);
+    const floor = /\bconst MIN_PACKET_SIZE: u32 = (\d+);/.exec(amod);
+    // FR-167 D36 (#5043): an association with no size set has INITIAL_MTU;
+    // one with a size, that size held to MIN_PACKET_SIZE..=INITIAL_MTU in
+    // whole words (packetOf mirrors it); and nothing changes either after.
+    check(
+      "source: T3_CWND is the vendored SCTP's own packet, an unset association's; a set one is held to PACKET_FLOOR..=T3_CWND in whole words (packetOf); nothing changes either after",
+      mtu && Number(mtu[1]) === T3_CWND && floor && Number(floor[1]) === PACKET_FLOOR &&
+        aint.includes('let exact_packets = config.max_packet_size != 0;') &&
+        /\n\s*let mtu = if exact_packets \{\n\s*config\.max_packet_size\.clamp\(MIN_PACKET_SIZE, INITIAL_MTU\) & !3\n\s*\} else \{\n\s*INITIAL_MTU\n\s*\};\n/.test(aint) &&
+        !/\bself\.mtu\s*=[^=]/.test(aint),
+      mtu && mtu[1],
+    );
+    check(
+      'source: a full DATA packet is max_payload plus SCTP_HEADERS (the common header and the DATA chunk\'s)',
+      aint.includes('max_payload_size: mtu - (COMMON_HEADER_SIZE + DATA_CHUNK_HEADER_SIZE),') &&
+        /\bconst COMMON_HEADER_SIZE: u32 = (\d+);/.test(amod) && /\bconst DATA_CHUNK_HEADER_SIZE: u32 = (\d+);/.test(amod) &&
+        Number(/\bconst COMMON_HEADER_SIZE: u32 = (\d+);/.exec(amod)[1]) + Number(/\bconst DATA_CHUNK_HEADER_SIZE: u32 = (\d+);/.exec(amod)[1]) === SCTP_HEADERS,
+    );
+    const peerRs = lf(fs.readFileSync(path.join(src, 'peer.rs'), 'utf8'));
+    check('source: the rc ICE line names the session\'s SCTP packet (sctp_packet), from its paths', peerRs.includes('sctp_packet = transport.sctp_packet,') && peerRs.includes('Policy::from_env().for_paths(&media_paths)'));
     // FR-148 AC4 and O26: t3Of's premises, from the code. (1) Each expiry
     // counts itself where it cuts the window to one packet, and nothing else
     // counts one; a sample's `loss` is the count between its two takes, and
@@ -3060,6 +3115,21 @@ function selfTest() {
       t3Of(null, [4912, 50000]),
       t3Of(null, null),
     ]) === JSON.stringify(['T3', 'T3', 'window', 'window', null, 'T3', null, null]),
+  );
+  // FR-167 D36 (#5043): a session's own packet. On a `dc_packet` session one
+  // packet is 1,188, which the library's 1,228 would miss.
+  check(
+    "D36: t3Of reads one packet as the session's own (packetOf): 1,188 on a dc_packet session, 1,228 on the legacy arm and on an agent before it",
+    JSON.stringify([
+      t3Of([0, 0], [1188, 40000], packetOf(1188, 1160)),
+      t3Of(null, [1188, 50000], packetOf(1188, null)),
+      t3Of([0, 0], [1188, 40000], packetOf(null, 1160)),
+      t3Of([0, 0], [1188, 40000]),
+      t3Of([0, 0], [1228, 40000], packetOf(0, 1200)),
+      t3Of([0, 0], [1228, 40000], packetOf(1188, 1160)),
+    ]) === JSON.stringify(['window', 'T3', 'window', null, 'window', null]) &&
+      JSON.stringify([packetOf(1191, null), packetOf(1188, null), packetOf(0, null), packetOf(null, 1200), packetOf(null, 1160), packetOf(null, null), packetOf(100, null), packetOf(9000, null)]) ===
+        JSON.stringify([1188, 1188, 1228, 1228, 1188, 1228, 512, 1228]),
   );
   // FR-148 P0 step 4b: the train's line as the uploader stores it (logs_upload.rs
   // `FieldVisitor`): every field text, as `emit_train` writes it with `%`, but

@@ -1188,6 +1188,7 @@ fn l0_capture_to_decode_latency_sees_the_network_and_the_pipeline() {
         transport: Some(Policy {
             replay_window: 0,
             gcm_only: false,
+            ..Policy::default()
         }),
         ..cell("legacy", 0, 0, 0)
     };
@@ -1197,6 +1198,7 @@ fn l0_capture_to_decode_latency_sees_the_network_and_the_pipeline() {
         transport: Some(Policy {
             replay_window: 0,
             gcm_only: true,
+            ..Policy::default()
         }),
         ..cell("unguarded", 0, 0, 0)
     };

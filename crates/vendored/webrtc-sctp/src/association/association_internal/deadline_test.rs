@@ -98,6 +98,7 @@ fn association(name: &str) -> AssociationInternal {
             net_conn: Arc::new(NoConn),
             max_receive_buffer_size: 0,
             max_message_size: 0,
+            max_packet_size: 0,
             name: name.to_owned(),
         },
         close_loop_ch_tx,
