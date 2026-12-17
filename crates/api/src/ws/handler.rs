@@ -179,11 +179,11 @@ async fn ws_upgrade_user(
     // membership — but it would poison the co-location guarantee).
     if let Some(t) = &tid {
         let tenant_ok = match ObjectId::parse_str(t) {
-            Ok(tenant_oid) => state
-                .tenants
-                .is_member(tenant_oid, user_id)
-                .await
-                .unwrap_or(false),
+            // #5052 — held to `TENANT_READ_WITHIN`: one that cannot tell is a 503.
+            Ok(tenant_oid) => match member_within(&state, tenant_oid, user_id).await {
+                Ok(is_member) => is_member,
+                Err(cannot_tell) => return cannot_tell,
+            },
             Err(_) => false,
         };
         if !tenant_ok {
@@ -821,6 +821,57 @@ impl ControllerName {
     }
 }
 
+/// #5052 — what a user's dial that names its org (`tid=`) may wait on the
+/// member read before its upgrade is answered. Unbounded, a read the database
+/// took and never answered held the dial with no end on the server's side.
+///
+/// - Above a primary election (MongoDB's 10 s `electionTimeoutMillis` and the
+///   catch-up), so an election alone refuses no dial.
+/// - Below the page's first 30 s wait for the open (`connectedDeadlineMs` in
+///   `ui/src/stores/ws.ts`), with room for the dial's way in and the answer's
+///   way back, so the page hears the refusal rather than ending the dial itself.
+/// - Below the driver's own 30 s server selection.
+pub const TENANT_READ_WITHIN: Duration = Duration::from_secs(20);
+
+/// #5052 — whether `user` is a member of `tenant`, read within
+/// [`TENANT_READ_WITHIN`]. A read that cannot tell, given up at the bound or
+/// failed, is the dial's refusal (`Err`, [`cannot_tell`]), ahead of every seat
+/// and row the dial would take.
+async fn member_within(
+    state: &AppState,
+    tenant: ObjectId,
+    user: ObjectId,
+) -> Result<bool, Response> {
+    let read = tokio::time::timeout(TENANT_READ_WITHIN, state.tenants.is_member(tenant, user));
+    member_verdict(read.await).map_err(|reason| {
+        warn!(%tenant, %user, "ws upgrade refused 503: the member read {reason}");
+        cannot_tell()
+    })
+}
+
+/// #5052 — what a member read held to [`TENANT_READ_WITHIN`] decides: its
+/// answer, or why it cannot tell. A failed read and one past the bound are
+/// never an answer, so neither admits.
+fn member_verdict<E: std::fmt::Display>(
+    read: Result<Result<bool, E>, tokio::time::error::Elapsed>,
+) -> Result<bool, String> {
+    match read {
+        Ok(Ok(is_member)) => Ok(is_member),
+        Ok(Err(e)) => Err(format!("failed: {e}")),
+        Err(_) => Err(format!("had no answer within {TENANT_READ_WITHIN:?}")),
+    }
+}
+
+/// #5052 — the refusal of a dial whose member read cannot tell: a 503, with
+/// one body whoever asks, since it says nothing of membership. Never a 403,
+/// which tells a member they are not one, and never an upgrade.
+fn cannot_tell() -> Response {
+    Response::builder()
+        .status(503)
+        .body("The organization could not be checked".into())
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,6 +881,37 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(COOKIE, HeaderValue::from_str(raw).unwrap());
         h
+    }
+
+    /// #5052 — only an answered member read decides a dial that names its
+    /// org. A failed read and one past the bound are each a refusal, never an
+    /// admit, and the refusal is one 503 whoever asks.
+    #[tokio::test]
+    async fn a_member_read_that_cannot_tell_never_admits() {
+        let past_the_bound = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .expect_err("a read still out at the bound");
+        assert_eq!(member_verdict::<String>(Ok(Ok(true))), Ok(true));
+        assert_eq!(member_verdict::<String>(Ok(Ok(false))), Ok(false));
+        assert!(
+            member_verdict(Ok(Err("no primary"))).is_err(),
+            "a failed read is no answer"
+        );
+        assert!(
+            member_verdict::<String>(Err(past_the_bound)).is_err(),
+            "a read past the bound is no answer"
+        );
+
+        let refused = cannot_tell();
+        assert_eq!(refused.status(), 503, "never a 403, never an upgrade");
+        let body = axum::body::to_bytes(refused.into_body(), 1024)
+            .await
+            .expect("the body");
+        assert_eq!(
+            &body[..],
+            b"The organization could not be checked",
+            "one body, which names neither the org nor the person"
+        );
     }
 
     #[test]
