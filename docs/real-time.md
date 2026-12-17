@@ -1435,7 +1435,7 @@ stateDiagram-v2
     Open --> Connected: the connected frame (the wait back to 30 s)
     Open --> Redial: no connected frame within the wait (30 s, 60 s, then 120 s)
     Connected --> Redial: a ping no frame follows within 60 s, or 30 s when asked
-    Dialing --> Redial: no open within the same wait (#5052)
+    Dialing --> Redial: no open within the same wait
     Dialing --> Closed: the handshake fails
     Open --> Closed: the server closes
     Connected --> Closed: the server closes
@@ -1508,15 +1508,15 @@ sequenceDiagram
 
 | | |
 |---|---|
-| What held a dial | Nothing on the server's side. The pod's nginx waits a day for the upgrade's answer (`proxy_read_timeout 86400`, `files/nginx-pod.conf:211`), and the handler's steps before the answer have no deadline of their own: the tenant read for a dial that names one is one `count` with none (`is_member`, `crates/api/src/ws/handler.rs:181-186`; `crates/services/src/dao/tenant.rs:639`). The browser's own handshake timeout was the only end. Chromium's is 240 s, so a Chromium page whose upgrade was held sat 4 min on each dial, then dialed again 3 s after the failure. |
+| What held a dial | Nothing on the server's side. The pod's nginx waits a day for the upgrade's answer (`proxy_read_timeout 86400`, `files/nginx-pod.conf:211`), and the handler's steps before the answer have no deadline of their own: the tenant read for a dial that names one is one `count` with none (`is_member`, `crates/api/src/ws/handler.rs:181-186`; `crates/services/src/dao/tenant.rs:639`). The browser's own handshake timeout was the only end. Chromium's is 240 s, so a Chromium page whose upgrade was held sat 4 min on each dial, then dialed again 3 s after the failure. Firefox's is 20 s (`network.websocket.timeout.open`, its `modules/libpref/init/all.js`), so a Firefox page fails each held dial itself, before the page's wait, and dials again 3 s after the failure, with no jitter and no count: about 26 dials in ten minutes. That is so before and after #5052; counting such a close as a miss is a follow-up. |
 | The deadline | From the dial (`connect`, `ui/src/stores/ws.ts:384`; `awaitOpen`, `:565`), the wait #5049 gives the frame, by the same count (`connectedDeadlineMs(connectedMisses)`, `:153`): 30 s, then 60 s, then 120 s while sockets in a row miss their open or their frame. |
-| Why that length | Before the upgrade's answer, nothing on the server's path waits longer than the database's 30 s server selection: past it, the tenant read fails and the dial is refused (403), not opened. A primary election holds the read for seconds. TCP and TLS ahead of it take a healthy link seconds. So the first 30 s cuts no handshake that would have opened, short of one whose read is answered in the last moments of its selection, and that dial opens on the second, which waits 60 s. |
+| Why that length | Before the upgrade's answer, the server's path waits only on the tenant read. With no primary, the read waits out the database's 30 s server selection and fails, and the dial is refused (403), not opened. Nothing bounds the read past its selection: it carries no `maxTimeMS`, and the client sets no socket timeout (`crates/db/src/connection.rs`). A read the database takes and never answers (a stalled disk, a lock) holds the dial for good, and so does a read queued for a connection in a stall of writes alone, which holds the primary's pool until the stall ends ([the analytics row](#before-the-connected-frame-5049); the bound that frees the pool is #5065). Those are the dials this wait ends: none of them would have opened within any wait. A primary election holds the read for seconds. TCP and TLS ahead of it take a healthy link seconds. So the first 30 s cuts no handshake that would have opened, short of one whose read is answered after 30 s, and that dial opens on the second, which waits 60 s, or the third. |
 | Cleared by | The open (`opened`, `:590`), which arms #5049's wait in its place, so the two never run at once: the dial's wait is armed only on a socket still `CONNECTING`, and #5049's only on an open one. With the socket (`cleanup`, `:1040`): a close, a forced redial, a sign-out. By the page leaving view (`onVisibility`, `:694`). |
 | Past it | `openLate` (`:606`) counts a miss and ends the dial through #5041's path (`redialDead`, `:534`): every handler off first, the open's too, then the close, and a dial after 0 to 2 s. The old dial's late open, error or close reaches nothing of the next socket. |
 | The count | #5049's `connectedMisses` (`:230`): a dial ended unopened brought no `connected` frame either, so it is one more socket in a row that missed it. The next dial waits twice as long for its open and, once open, twice as long for its frame. Any `connected` frame and a sign-out set it back (`markConnected`, `:452`; `disconnect`, `:1056`). A dial the browser fails (an upgrade refused, its own handshake timeout) takes the close's own redial at 3 s, and neither counts nor sets it back. |
 | Switch | #5041's `roomler-ws-downward-liveness` = `'0'` (`WS_DOWNWARD_LIVENESS_KEY`, `:176`), read at the dial: no wait, as before. |
 | Hidden page | A page hidden at the dial arms none, going hidden drops it, and back in view a dial still connecting gets its whole wait from then, with the count kept (`onVisibility`, `:694`). |
-| No redial storm | The pages of a pod that answers no dial dial after 30 s, 60 s, then every 120 s, each plus the jitter: 7 dials in ten minutes, never two within one period. The cap, 120 s, is under Chromium's 240 s, so the page and not the browser ends each held dial. |
+| No redial storm | The Chromium pages of a pod that answers no dial dial after 30 s, 60 s, then every 120 s, each plus the jitter: 7 dials in ten minutes, never two within one period. The cap, 120 s, is under Chromium's 240 s, so the page and not the browser ends each held dial. A browser whose own handshake timeout is shorter than the page's wait ends each held dial first (Firefox: 20 s, [above](#before-the-open-5052)), and the page dials again after the close's 3 s, as before #5052. |
 | The remote-control viewer | Its pre-flight waits 5 s for a connected socket (`RC_PREFLIGHT_WS_WAIT_MS`, `ui/src/composables/useRemoteControl.ts:357`, `:10817-10818`), then sends into the dial, which drops the request. Its ladder finds no connected socket and waits for one (`ws_down`, `:10465`), until the status watcher fires the retry (`:10590-10591`). The store ends the dial 30 s after it went out, and the request rides the next socket the moment it connects. |
 | What it leaves | The page's wait only. What the server does with the request it held stays as it was: bounding the tenant read before the upgrade's answer is #5052's server half, a change of its own. |
 
@@ -1524,6 +1524,44 @@ The cells are `ui/src/__tests__/stores/wsDownwardLiveness.spec.ts` (`#5052:`) an
 the viewer, `ui/src/__tests__/composables/useRemoteControl.downwardRedial.spec.ts`
 (`#5052 —`). The store's line in the console is ``[WS] the dial was not answered within
 30 s: the socket never opened (#5052) … the next socket waits 60 s``.
+
+#### A sign-out lets go of the socket (#5061)
+
+Every other close the page makes on purpose takes the socket's handlers off first, because a
+browser fires the close event later, as a task of its own, to whatever handlers the
+socket still has by then. Until #5061 the sign-out did not, and the signed-out page
+kept dialing:
+
+```mermaid
+sequenceDiagram
+    participant P as Page (ui/src/stores/ws.ts)
+    participant B as Browser (the closed socket)
+    participant S as Server (crates/api/src/ws/handler.rs)
+    P->>B: disconnect: every handler off, then close()
+    B-->>B: the close event, later (1005 or 1000, or an error and 1006 for a dial)
+    Note over P,B: it reaches no handler, and no dial follows
+    alt before the fix: the handlers left on
+        B-->>P: onclose: a dial 3 s on
+        loop every 3 s, on the login page
+            P->>S: a dial with no session cookie
+            S-->>P: 401 no session, and the dial fails
+            P->>P: onclose: a dial 3 s on
+        end
+    end
+```
+
+| | |
+|---|---|
+| The gap | `disconnect()` (`ui/src/stores/ws.ts:1056`) closed the socket with its handlers on. The close event reached the store's own `onclose` (`:430`), which dials again 3 s later after any close (`:440`). The session cookie was gone, so the server refused that dial (401, `crates/api/src/ws/handler.rs:61-62`), the refusal's close armed the next one, and a signed-out page dialed every ~3 s until a sign-in or a reload: 20 dials in a minute. Nothing else ended it: the Logout button calls `disconnect()` once (`ui/src/composables/useAuth.ts:20-22`), and the login page is a route of the same page, so the store lives on. |
+| A sign-in right after it | The old socket's late events reached the sign-in's socket. A dial's error closes the store's socket (`onerror`, `ws.ts:443`), which was by then the sign-in's dial, and a close's `cleanup` (`:1040`) cleared the sign-in dial's wait for its open (#5052). |
+| The rule | `disconnect()` takes all four handlers off (`onopen`, `onmessage`, `onclose`, `onerror`) and then closes the socket, in a `try` (`:1069-1081`), as the page's other closes do: a forced redial (`forceRedial`, `:345`, which takes the open's handler off too since #5061), a dead downward leg, a missed frame or a missed open (`redialDead`, `:534`), and an ended seat (`seatEnded`, `:726`, which leaves only the open's, on a socket already open). Nothing the closed socket does after reaches the page. |
+| What still dials | A close of the store's socket that the page did not make: the server's, the network's, the browser's own handshake timeout. Each takes the close's 3 s redial, as before. |
+
+The cells are `ui/src/__tests__/stores/wsSignOut.spec.ts` (`#5061:`), the Logout
+button's path among them, and the sign-out cells of `wsDownwardLiveness.spec.ts`. Both
+fakes fire the close event the way a browser does, 50 ms after `close()`. Before #5061
+every fake fired nothing on `close()`, so no cell saw the store's own handlers hear a
+close the page had made.
 
 ### The control socket at a network change (FR-22 Part 5)
 

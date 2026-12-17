@@ -66,10 +66,15 @@ vi.mock('@/stores/conference', () => ({
 /** Every socket the store made, oldest first. */
 const dials: FakeSocket[] = []
 
+/** #5061 — how long a browser takes to fire the close event after `close()`. */
+const CLOSE_TAKES_MS = 50
+
 /**
  * A browser WebSocket as the store sees it, driven by the test the way the
  * server drives a real one. `send` always takes the frame (the upward leg
- * works); a frame reaches the page only when the test says so (`says`).
+ * works); a frame reaches the page only when the test says so (`says`). A
+ * `close()` from the page fires the close event {@link CLOSE_TAKES_MS} later,
+ * as a browser's does (#5061).
  */
 class FakeSocket {
   static readonly CONNECTING = 0
@@ -103,7 +108,18 @@ class FakeSocket {
   close() {
     this.closedByPage = true
     this.handlersAtClose ??= [this.onopen, this.onmessage, this.onclose, this.onerror].filter((h) => h !== null).length
-    if (this.readyState < FakeSocket.CLOSING) this.readyState = FakeSocket.CLOSING
+    if (this.readyState >= FakeSocket.CLOSING) return
+    const dialing = this.readyState === FakeSocket.CONNECTING
+    this.readyState = FakeSocket.CLOSING
+    // #5061 — as a browser does: the close event comes later, as a task of its
+    // own, to whatever handlers the socket still has by then. A dial the page
+    // closes fails (an error, then 1006); an open socket's close comes back
+    // after the closing handshake (1005: the page gave no code).
+    setTimeout(() => {
+      if (this.readyState === FakeSocket.CLOSED) return
+      if (dialing) this.onerror?.(new Event('error'))
+      this.ends(dialing ? 1006 : 1005)
+    }, CLOSE_TAKES_MS)
   }
 
   opens() {
@@ -635,6 +651,8 @@ describe('#5049: a socket that opens and never brings its `connected` frame is e
     vi.advanceTimersByTime(20_000)
     ws.forceRedial()
     expect(s.closedByPage).toBe(true)
+    // #5061 — every handler off first, the open's too.
+    expect(s.handlersAtClose).toBe(0)
     expect(dials).toHaveLength(2)
     const next = last()
     vi.advanceTimersByTime(5_000)
@@ -1037,6 +1055,8 @@ describe('#5052: a dial whose upgrade is never answered is ended and dialed agai
     vi.advanceTimersByTime(20_000)
     ws.forceRedial()
     expect(s.closedByPage).toBe(true)
+    // #5061 — every handler off first, the open's too.
+    expect(s.handlersAtClose).toBe(0)
     expect(dials).toHaveLength(2)
     const next = last()
     // The old dial's answer arrives after the page let it go.
