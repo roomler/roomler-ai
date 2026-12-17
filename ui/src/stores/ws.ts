@@ -120,11 +120,10 @@ export const WS_CONNECTED_DEADLINE_MS = WS_PING_EVERY_MS
  * periods, the wait once two sockets in a row have missed theirs.
  *
  * Above every bound a server from before #5053 has on the frame, with room to
- * spare. Server
- * selection is 30 s, and a write the driver retries makes two selections, so
- * about 60 s and the row's own time. The second wait (60 s) already leaves a
- * frame held by one selection 30 s in hand. The cap is twice the retried
- * write's bound, so no server bound lands on it.
+ * spare. Server selection is 30 s, and a write the driver retries makes two
+ * selections, so about 60 s and the row's own time. The second wait (60 s)
+ * already leaves a frame held by one selection 30 s in hand. The cap is twice
+ * the retried write's bound, so no server bound lands on it.
  *
  * Kept this low because a page whose frame will never come on this socket (a
  * write that is never answered) is ended only at the cap: back from the fault,
