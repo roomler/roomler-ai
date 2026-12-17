@@ -14,11 +14,17 @@
 //!   end.
 //! - A socket that ends before its row lands leaves no open row: the row
 //!   lands late, and is closed.
+//! - #5052 — a dial that names its org waits on the member count before its
+//!   upgrade is answered. Held by the database, the count is given up at the
+//!   handler's bound and the dial refused 503, with no seat or row taken and
+//!   the same answer whether or not the person is a member; answered, it
+//!   decides as before.
 
 use std::time::Duration;
 
 use bson::{Document, doc, oid::ObjectId};
 use futures::{SinkExt, StreamExt};
+use roomler_core::ws::budget::Role;
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -377,5 +383,136 @@ async fn a_socket_that_ends_before_its_row_lands_leaves_no_open_row() {
     assert!(
         ended_at <= grace,
         "the row's end is the socket's ({ended_by}), not the write's return: {ended_at}"
+    );
+}
+
+/// #5052 — what the server's tenant read before the upgrade may take
+/// (`is_member`, held to the handler's bound).
+const TENANT_READ_WITHIN: Duration = roomler_ai_api::ws::handler::TENANT_READ_WITHIN;
+
+/// What a refused dial's answer may take past the bound: the refusal's way
+/// back, on a loaded test runner.
+const REFUSAL_SLACK: Duration = Duration::from_secs(5);
+
+/// How long a refused dial is watched for a seat or a row it should not
+/// have taken.
+const NOTHING_TAKEN_FOR: Duration = Duration::from_secs(1);
+
+/// How a user's dial with its org in `tid=` is answered: 101 and no body, or
+/// the refusal's status and body.
+async fn tenant_dial(app: &TestApp, token: &str, tid: &str) -> (u16, Vec<u8>) {
+    let token = token
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D");
+    match tokio_tungstenite::connect_async(format!("ws://{}/ws?token={token}&tid={tid}", app.addr))
+        .await
+    {
+        Ok(_) => (101, Vec::new()),
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => (
+            resp.status().as_u16(),
+            resp.body().clone().unwrap_or_default(),
+        ),
+        Err(e) => panic!("the dial failed oddly: {e}"),
+    }
+}
+
+/// #5052 — a dial that names its org (`tid=`) waits on one database read
+/// before its upgrade is answered: the member count (`aggregate` on
+/// `tenant_members`). A database that takes that read and never answers it
+/// held the dial with no end: the browser's own handshake timeout, or the
+/// page's wait for its open, was the only one. The read is held to
+/// [`TENANT_READ_WITHIN`], and a read that cannot tell within it is refused
+/// 503: never 403, which says the person is not a member, and never an
+/// upgrade.
+///
+/// - Fail closed: the refusal takes no seat and writes no row.
+/// - It says nothing of membership: a dial naming the person's own org and
+///   one naming an org they are not in hear the same status and body.
+/// - Released, the next dial opens.
+#[tokio::test]
+async fn a_dial_whose_tenant_read_is_held_is_refused_within_the_bound() {
+    let Stalled { app, stall, rows } = spawn().await;
+    let mine = app.seed_tenant("connectstall5").await;
+    let theirs = app.seed_tenant("connectstall6").await;
+    let token = &mine.member.access_token;
+    let user = ObjectId::parse_str(&mine.member.id).expect("the member's id");
+
+    stall.hold("aggregate", "tenant_members");
+    let started = Instant::now();
+    let within = TENANT_READ_WITHIN + REFUSAL_SLACK;
+    let (own, foreign) = tokio::join!(
+        timeout(within, tenant_dial(&app, token, &mine.tenant_id)),
+        timeout(within, tenant_dial(&app, token, &theirs.tenant_id)),
+    );
+    let waited = started.elapsed();
+    let (Ok(own), Ok(foreign)) = (own, foreign) else {
+        panic!(
+            "the dial waited past the bound: no answer within {within:?} of its tenant read being held"
+        );
+    };
+    assert_eq!(
+        own.0, 503,
+        "a tenant read that cannot tell refuses the dial as unknown (503), not as not a member, nor with an upgrade"
+    );
+    assert_eq!(
+        foreign, own,
+        "the refusal says nothing of membership: the same status and body for an org the person is not in"
+    );
+    assert!(
+        waited + Duration::from_secs(1) >= TENANT_READ_WITHIN,
+        "the refusal came from the bound, after {waited:?}: the read was held, not failed"
+    );
+    assert!(
+        stall.held() >= 2,
+        "each dial's member count was sent and held"
+    );
+
+    let watched = Instant::now();
+    while watched.elapsed() < NOTHING_TAKEN_FOR {
+        assert_eq!(
+            app.state.socket_budget.gauges(Role::Person).sockets,
+            0,
+            "a refused dial holds no seat"
+        );
+        assert!(
+            rows_of(&rows, user).await.is_empty(),
+            "a refused dial writes no row"
+        );
+        tokio::time::sleep(SAMPLE).await;
+    }
+
+    stall.release();
+    let (status, _) = timeout(BOUND, tenant_dial(&app, token, &mine.tenant_id))
+        .await
+        .expect("a dial once the database answers is answered at once");
+    assert_eq!(status, 101, "the member's dial opens once the read answers");
+}
+
+/// #5052 — the bound changes nothing while the database answers: a member's
+/// dial that names their org opens, and one that names an org they are not a
+/// member of is refused 403 at once.
+#[tokio::test]
+async fn the_tenant_read_decides_a_dial_as_before_while_it_answers() {
+    // Bound, so the forwarder the server reaches its database through lives
+    // to the cell's end: `..` would drop it with the statement.
+    let Stalled {
+        app, stall: _stall, ..
+    } = spawn().await;
+    let mine = app.seed_tenant("connectstall7").await;
+    let theirs = app.seed_tenant("connectstall8").await;
+    let token = &mine.member.access_token;
+
+    let (status, _) = timeout(BOUND, tenant_dial(&app, token, &mine.tenant_id))
+        .await
+        .expect("the member's dial is answered");
+    assert_eq!(status, 101, "a member's dial with their org opens");
+
+    let (status, _) = timeout(BOUND, tenant_dial(&app, token, &theirs.tenant_id))
+        .await
+        .expect("a foreign org's dial is answered");
+    assert_eq!(
+        status, 403,
+        "a dial that names an org its person is not a member of is refused 403"
     );
 }

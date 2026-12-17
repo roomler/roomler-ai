@@ -28,7 +28,7 @@ paths:
 - JWT (jsonwebtoken 9) + Argon2. Access token 7 d, refresh 30 d, configurable via `ROOMLER__JWT__*` (`SECRET`, `ISSUER`). OAuth via Google, Facebook, GitHub, LinkedIn, Microsoft.
 - Four `TokenType`s share one secret: `Access`/`Refresh` (users), `Enrollment` (single-use, 10 min, bootstraps an agent) and `Agent` (long-lived, on the agent WS).
 - ⚠️ Audience checks are load-bearing: `verify_agent_token` rejects a user JWT and vice versa (`crates/services/src/auth/mod.rs::tests`).
-- **`/ws` multiplexes roles.** `role=agent` validates the agent audience; no `role` (or `role=user`) takes the user flow. `/ws` and `/derp` take an optional `tid=<tenant-hex>` that the LB hashes on. Agent and tunnel tokens must match their `tenant_id` claim, users must be members (403 otherwise), and an absent `tid` (a legacy client) is accepted.
+- **`/ws` multiplexes roles.** `role=agent` validates the agent audience; no `role` (or `role=user`) takes the user flow. `/ws` and `/derp` take an optional `tid=<tenant-hex>` that the LB hashes on. Agent and tunnel tokens must match their `tenant_id` claim, users must be members (403 otherwise; a member read that cannot tell within 20 s is a 503, never a 403 or an upgrade, #5052), and an absent `tid` (a legacy client) is accepted.
 
 ## Route Pattern
 
