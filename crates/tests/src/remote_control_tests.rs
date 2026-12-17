@@ -9,8 +9,10 @@
 //! Full SDP/ICE round-trip tests belong in a follow-up once the native agent
 //! binary exists — here we verify the surface the browser + agent talk to.
 
+use crate::fixtures::mongo_stall::MongoStall;
 use crate::fixtures::test_app::TestApp;
 use futures::{SinkExt, StreamExt};
+use roomler_ai_remote_control::models::Agent;
 use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -847,6 +849,12 @@ async fn agent_ws_rejects_user_token() {
 // Phase Y.3: preferred_transport on rc:session.request flows controller → agent
 // ────────────────────────────────────────────────────────────────────────────
 
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The transport the Y.3 cells' viewer prefers, and their device advertises.
+const Y3_TRANSPORT: &str = "data-channel-vp9-444";
+
 #[tokio::test]
 async fn rc_session_request_forwards_preferred_transport_to_agent() {
     // The browser advertises `preferred_transport: data-channel-vp9-444` on
@@ -863,93 +871,23 @@ async fn rc_session_request_forwards_preferred_transport_to_agent() {
     // Enroll + connect the agent so the Hub knows about it. Caps don't
     // matter for this test — the relay forwards `preferred_transport`
     // unconditionally; intersection happens on the agent side.
-    let (agent_id, agent_token) =
-        enroll_helper(&app, &seeded, "mach-rcprefxport-A", "Y.3 agent").await;
-    let agent_ws_url = format!(
-        "ws://{}/ws?token={}&role=agent",
-        app.addr,
-        urlencode(&agent_token)
-    );
-    let (mut agent_ws, _) = connect_async(&agent_ws_url).await.expect("agent ws");
-    let hello = json!({
-        "t": "rc:agent.hello",
-        "machine_name": "Y.3 agent",
-        "os": "linux",
-        "agent_version": "0.1.0",
-        "displays": [{
-            "index": 0, "name": "x", "width_px": 800, "height_px": 600,
-            "scale": 1.0, "primary": true,
-        }],
-        "caps": {
-            "hw_encoders": [],
-            "codecs": ["h264"],
-            "has_input_permission": false,
-            "supports_clipboard": false,
-            "supports_file_transfer": false,
-            "max_simultaneous_sessions": 1,
-            "transports": ["data-channel-vp9-444"],
-        }
-    });
-    agent_ws
-        .send(Message::Text(hello.to_string().into()))
-        .await
-        .unwrap();
-
-    // Controller WS — uses the admin's user JWT (no `role` query param).
-    let ctrl_ws_url = format!(
-        "ws://{}/ws?token={}",
-        app.addr,
-        urlencode(&seeded.admin.access_token)
-    );
-    let (mut ctrl_ws, _) = connect_async(&ctrl_ws_url).await.expect("controller ws");
-
-    // Drain any startup frames the controller WS might emit (e.g.
-    // initial presence). Best-effort timeout — many tenants emit
-    // nothing.
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), ctrl_ws.next()).await;
+    let (agent_id, mut agent_ws) =
+        y3_device(&app, &seeded, "mach-rcprefxport-A", "Y.3 agent").await;
+    send_frame(&mut agent_ws, y3_hello("Y.3 agent", Some(Y3_TRANSPORT))).await;
 
     // Kick off the session with the new field set.
-    let req = json!({
-        "t": "rc:session.request",
-        "agent_id": agent_id,
-        "permissions": "VIEW",
-        "preferred_transport": "data-channel-vp9-444",
-    });
-    ctrl_ws
-        .send(Message::Text(req.to_string().into()))
-        .await
-        .unwrap();
+    let _ctrl_ws = ask_for_y3_session(&app, &seeded, &agent_id, Some(Y3_TRANSPORT)).await;
 
-    // Read agent-side messages until we see `rc:request` carrying the
-    // forwarded preferred_transport, or hit the deadline.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut saw_request = false;
-    while tokio::time::Instant::now() < deadline && !saw_request {
-        let msg = match tokio::time::timeout(std::time::Duration::from_millis(500), agent_ws.next())
-            .await
-        {
-            Ok(Some(Ok(m))) => m,
-            _ => continue,
-        };
-        let Message::Text(text) = msg else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        if v.get("t").and_then(|x| x.as_str()) == Some("rc:request") {
-            // Lock the field name + value: a typo or accidental rename
-            // server-side would silently break the agent's negotiation
-            // logic.
-            assert_eq!(
-                v.get("preferred_transport").and_then(|x| x.as_str()),
-                Some("data-channel-vp9-444"),
-                "rc:request must forward preferred_transport verbatim; got {v}"
-            );
-            saw_request = true;
-        }
-    }
-    assert!(
-        saw_request,
-        "agent never received rc:request with preferred_transport"
+    let v = read_rc_request(&mut agent_ws)
+        .await
+        .expect("agent never received rc:request with preferred_transport");
+    // Lock the field name + value: a typo or accidental rename
+    // server-side would silently break the agent's negotiation
+    // logic.
+    assert_eq!(
+        v.get("preferred_transport").and_then(|x| x.as_str()),
+        Some(Y3_TRANSPORT),
+        "rc:request must forward preferred_transport verbatim; got {v}"
     );
 }
 
@@ -965,56 +903,171 @@ async fn rc_session_request_omits_preferred_transport_when_unset() {
     let app = TestApp::spawn().await;
     let seeded = app.seed_tenant("rcprefxport2").await;
 
-    let (agent_id, agent_token) =
-        enroll_helper(&app, &seeded, "mach-rcprefxport-B", "Y.3 default agent").await;
+    let (agent_id, mut agent_ws) =
+        y3_device(&app, &seeded, "mach-rcprefxport-B", "Y.3 default agent").await;
+    send_frame(&mut agent_ws, y3_hello("Y.3 default agent", None)).await;
+
+    // Same shape as the previous test, sans preferred_transport.
+    let _ctrl_ws = ask_for_y3_session(&app, &seeded, &agent_id, None).await;
+
+    let v = read_rc_request(&mut agent_ws)
+        .await
+        .expect("agent never received rc:request — server may have rejected the request");
+    assert!(
+        v.get("preferred_transport").is_none(),
+        "rc:request must omit preferred_transport when unset; got {v}"
+    );
+}
+
+/// #5074 — a session asked for while the pod is still taking the device's
+/// hello reaches the device once the pod has registered it.
+///
+/// The pod registers a device only after it has read the hello and its
+/// database calls have returned (`handle_agent_socket`). A request that
+/// reaches the hub first is answered `agent_offline` on the controller's
+/// socket, which is true at that moment, and nothing reaches the device.
+///
+/// Here the database holds every `update` on the devices' collection from the
+/// moment the device's socket is open until `HELD_FOR` later: the hello's own
+/// write, and the upgrade's token stamp if that had not landed yet. The
+/// session is asked for meanwhile. That is the race the Y.3 cells can lose on
+/// a loaded runner, made certain: `HELD_FOR` is ten times the controller's
+/// 200 ms drain.
+#[tokio::test]
+async fn a_session_request_reaches_a_device_whose_hello_write_is_slow() {
+    const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+    // Declared before the app, so it is dropped after it: the app's teardown
+    // drops its database through the forwarder. Borrowed below, never moved
+    // out, for the same reason.
+    let mut forwarder = None;
+    let app = TestApp::spawn_with_settings(|s| {
+        let started = MongoStall::start(&s.database.url);
+        s.database.url = started.url_for(&s.database.url);
+        forwarder = Some(started);
+    })
+    .await;
+    let stall = forwarder.as_ref().expect("the forwarder");
+    let seeded = app.seed_tenant("rcprefxheld").await;
+
+    let (agent_id, mut agent_ws) =
+        y3_device(&app, &seeded, "mach-rcprefxport-held", "Y.3 held agent").await;
+    stall.hold("update", Agent::COLLECTION);
+    send_frame(
+        &mut agent_ws,
+        y3_hello("Y.3 held agent", Some(Y3_TRANSPORT)),
+    )
+    .await;
+
+    let ask = ask_for_y3_session(&app, &seeded, &agent_id, Some(Y3_TRANSPORT));
+    let release = async {
+        tokio::time::sleep(HELD_FOR).await;
+        stall.release();
+    };
+    let (_ctrl_ws, ()) = tokio::join!(ask, release);
+    assert!(
+        stall.held() >= 1,
+        "the database held no update on the devices' collection: the cell did not slow the hello"
+    );
+
+    let v = read_rc_request(&mut agent_ws)
+        .await
+        .expect("agent never received rc:request with preferred_transport");
+    assert_eq!(
+        v.get("preferred_transport").and_then(|x| x.as_str()),
+        Some(Y3_TRANSPORT),
+        "rc:request must forward preferred_transport verbatim; got {v}"
+    );
+}
+
+/// A Y.3 cell's device: enrolled, its control socket open, and no hello said
+/// yet.
+async fn y3_device(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    machine_id: &str,
+    machine_name: &str,
+) -> (String, Ws) {
+    let (agent_id, agent_token) = enroll_helper(app, seeded, machine_id, machine_name).await;
     let agent_ws_url = format!(
         "ws://{}/ws?token={}&role=agent",
         app.addr,
         urlencode(&agent_token)
     );
-    let (mut agent_ws, _) = connect_async(&agent_ws_url).await.expect("agent ws");
-    let hello = json!({
+    let (agent_ws, _) = connect_async(&agent_ws_url).await.expect("agent ws");
+    (agent_id, agent_ws)
+}
+
+/// A Y.3 cell's `rc:agent.hello`: one display, no input, and `transport` in
+/// `caps.transports` when one is given (no `transports` field otherwise).
+fn y3_hello(machine_name: &str, transport: Option<&str>) -> Value {
+    let mut caps = json!({
+        "hw_encoders": [],
+        "codecs": ["h264"],
+        "has_input_permission": false,
+        "supports_clipboard": false,
+        "supports_file_transfer": false,
+        "max_simultaneous_sessions": 1,
+    });
+    if let Some(transport) = transport {
+        caps["transports"] = json!([transport]);
+    }
+    json!({
         "t": "rc:agent.hello",
-        "machine_name": "Y.3 default agent",
+        "machine_name": machine_name,
         "os": "linux",
         "agent_version": "0.1.0",
         "displays": [{
             "index": 0, "name": "x", "width_px": 800, "height_px": 600,
             "scale": 1.0, "primary": true,
         }],
-        "caps": {
-            "hw_encoders": [], "codecs": ["h264"],
-            "has_input_permission": false, "supports_clipboard": false,
-            "supports_file_transfer": false, "max_simultaneous_sessions": 1,
-        }
-    });
-    agent_ws
-        .send(Message::Text(hello.to_string().into()))
+        "caps": caps,
+    })
+}
+
+async fn send_frame(ws: &mut Ws, frame: Value) {
+    ws.send(Message::Text(frame.to_string().into()))
         .await
         .unwrap();
+}
 
+/// Ask for a VIEW session to `agent_id` as the tenant's admin, with
+/// `preferred_transport` when one is given, on a controller socket of its own
+/// (the admin's user JWT, no `role` query parameter). The socket is handed
+/// back, and the session lives as long as it does.
+async fn ask_for_y3_session(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    agent_id: &str,
+    preferred_transport: Option<&str>,
+) -> Ws {
     let ctrl_ws_url = format!(
         "ws://{}/ws?token={}",
         app.addr,
         urlencode(&seeded.admin.access_token)
     );
     let (mut ctrl_ws, _) = connect_async(&ctrl_ws_url).await.expect("controller ws");
+
+    // Drain any startup frames the controller WS might emit (e.g.
+    // initial presence). Best-effort timeout — many tenants emit
+    // nothing.
     let _ = tokio::time::timeout(std::time::Duration::from_millis(200), ctrl_ws.next()).await;
 
-    // Same shape as the previous test, sans preferred_transport.
-    let req = json!({
+    let mut req = json!({
         "t": "rc:session.request",
         "agent_id": agent_id,
         "permissions": "VIEW",
     });
+    if let Some(transport) = preferred_transport {
+        req["preferred_transport"] = json!(transport);
+    }
+    send_frame(&mut ctrl_ws, req).await;
     ctrl_ws
-        .send(Message::Text(req.to_string().into()))
-        .await
-        .unwrap();
+}
 
+/// The first `rc:request` the device reads within 5 s, or `None`.
+async fn read_rc_request(agent_ws: &mut Ws) -> Option<Value> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut saw_request = false;
-    while tokio::time::Instant::now() < deadline && !saw_request {
+    while tokio::time::Instant::now() < deadline {
         let msg = match tokio::time::timeout(std::time::Duration::from_millis(500), agent_ws.next())
             .await
         {
@@ -1026,17 +1079,10 @@ async fn rc_session_request_omits_preferred_transport_when_unset() {
             continue;
         };
         if v.get("t").and_then(|x| x.as_str()) == Some("rc:request") {
-            assert!(
-                v.get("preferred_transport").is_none(),
-                "rc:request must omit preferred_transport when unset; got {v}"
-            );
-            saw_request = true;
+            return Some(v);
         }
     }
-    assert!(
-        saw_request,
-        "agent never received rc:request — server may have rejected the request"
-    );
+    None
 }
 
 /// The agent listing must return the device's stored exec + SSH policies.
