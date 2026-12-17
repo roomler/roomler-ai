@@ -24,6 +24,13 @@
 // the store's own deadline is the only one that runs, and the viewer's request
 // rides the next socket.
 //
+// #5052 — the same viewer on a dial whose upgrade is never answered: the socket
+// stays `CONNECTING`. The pre-flight waits its 5 s for a connected socket and
+// sends into the dial, which drops the request; the ladder then finds no
+// connected socket and waits for one (`ws_down`). The store ends the dial one
+// period after it went out and dials again, so that wait ends on the next
+// socket.
+//
 // The socket is a fake WebSocket under the real WS store, the peer a fake
 // `RTCPeerConnection`; everything between them is the store and the composable
 // as they ship.
@@ -360,6 +367,48 @@ describe('#5049 — a socket that opens and never brings its `connected` frame, 
     expect(pings(s1)).toBe(0)
 
     // The next socket brings its frame, and the viewer's request rides it.
+    const s2 = last()
+    s2.opens()
+    s2.says(connectedFrame('c-2'))
+    expect(ws.status).toBe('connected')
+    for (let t = 0; t < 20_000 && requests(s2).length === 0; t += 250) await flush(250)
+    expect(requests(s2)).toHaveLength(1)
+  })
+})
+
+describe('#5052 — a dial whose upgrade is never answered, under a viewer', () => {
+  /** One period from the dial, and the redial's 2 s jitter at its middle. */
+  const DIAL = 30_000
+  const HALF_JITTER = 1_000
+
+  it('the pre-flight and the ladder\'s wait for a socket end on the next socket: the store dials again one period after the dial, and the request rides it', async () => {
+    const warn = vi.spyOn(console, 'warn')
+    setActivePinia(createPinia())
+    const ws = useWsStore()
+    ws.connect()
+    const dialedAt = Date.now()
+    const s1 = last()
+    ws.setTenantAffinity = vi.fn()
+    ws.getDialedTid = () => TENANT
+    ws.forceRedial = vi.fn()
+    const rc = useRemoteControl(ref(null), { userId: () => null })
+    // The pre-flight waits its 5 s for a connected socket, then sends into the
+    // dial, which drops the request; the ladder waits for a socket (`ws_down`).
+    const started = rc.connect(AGENT, PERMS, false, TENANT)
+    for (let t = 0; t < 2 * WS_DOWNWARD_ASKED_DEADLINE_MS && dials.length < 2; t += 250) await flush(250)
+    const redialAt = Date.now()
+    await started
+    expect(s1.closedByPage).toBe(true)
+    expect(dials).toHaveLength(2)
+    expect(redialAt - dialedAt).toBeLessThanOrEqual(DIAL + HALF_JITTER + 250)
+    // Nothing went up the dial, and the store's words are its own: no ask
+    // pinged, and the socket never opened to wait for its frame.
+    expect(s1.sent).toEqual([])
+    expect(warned(warn, '[WS] the dial was not answered within 30 s')).toHaveLength(1)
+    expect(warned(warn, '[WS] no `connected` frame from the server within')).toHaveLength(0)
+    expect(warned(warn, '[WS] no frame from the server within')).toHaveLength(0)
+
+    // The next socket opens and brings its frame, and the viewer's request rides it.
     const s2 = last()
     s2.opens()
     s2.says(connectedFrame('c-2'))

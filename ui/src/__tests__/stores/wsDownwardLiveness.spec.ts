@@ -32,6 +32,16 @@
  * and any `connected` frame sets it back to one: a server that holds the frame
  * a little past one period (a database with no primary holds it for the
  * driver's 30 s server selection) connects the page on its second dial.
+ *
+ * #5052 — the window before the open. A dial whose upgrade is never answered
+ * stays `CONNECTING`: no `onopen`, no `onclose`, and the WebSocket API gives the
+ * page no timeout of its own (Chromium fails the handshake after 240 s, and the
+ * pod's nginx waits a day for the upgrade's answer). The rule: from the dial,
+ * the socket must open within the same wait #5049 gives its frame, or the page
+ * ends it with its handlers off and dials again, with the same jitter, switch
+ * and hidden-page rule. A dial that missed its open counts as a socket that
+ * missed its frame (one count, the same steps), the open hands the socket over
+ * to #5049's wait, and the two never run at once.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
@@ -75,6 +85,11 @@ class FakeSocket {
   onerror: ((ev: Event) => void) | null = null
   readonly sent: string[] = []
   closedByPage = false
+  /** #5052 — when the page dialed it (the fake clock). */
+  readonly at = Date.now()
+  /** #5052 — how many of its four handlers the store still had on it when it
+   *  closed it: 0 for a close with its handlers off first. */
+  handlersAtClose: number | null = null
 
   constructor(url: string) {
     this.url = url
@@ -87,6 +102,7 @@ class FakeSocket {
 
   close() {
     this.closedByPage = true
+    this.handlersAtClose ??= [this.onopen, this.onmessage, this.onclose, this.onerror].filter((h) => h !== null).length
     if (this.readyState < FakeSocket.CLOSING) this.readyState = FakeSocket.CLOSING
   }
 
@@ -428,13 +444,19 @@ describe('#5041: a feature that waited in vain asks at once', () => {
   })
 
   it('does nothing on a socket that is not connected', () => {
+    const warn = vi.spyOn(console, 'warn')
     const ws = useWsStore()
     ws.connect()
     const s = last()
     ws.checkDownward()
     expect(s.sent).toEqual([])
+    // #5052: the dial's own wait ends a dial that never opens (30 s, then
+    // 60 s, each plus the jitter); the ask adds no ping and no deadline.
     vi.advanceTimersByTime(2 * STEADY)
-    expect(dials).toHaveLength(1)
+    expect(dials).toHaveLength(3)
+    for (const d of dials) expect(d.sent).toEqual([])
+    expect(warned(warn, PING_DEAD)).toHaveLength(0)
+    expect(warned(warn, DIAL_LATE_ANY)).toHaveLength(2)
   })
 })
 
@@ -904,5 +926,374 @@ describe('#5049: guards', () => {
     // The first socket's deadline went with it: nothing more at its 30 s.
     vi.advanceTimersByTime(CONNECT)
     expect(dials).toHaveLength(2)
+  })
+})
+
+/** #5052 — a store whose first dial is out and has not opened. */
+function dialStore() {
+  const ws = useWsStore()
+  ws.connect()
+  return { ws, s: last() }
+}
+
+const DIAL_LATE = '[WS] the dial was not answered within 30 s'
+/** #5052 — the same line, whatever the dial's wait was. */
+const DIAL_LATE_ANY = '[WS] the dial was not answered within'
+
+describe('#5052: a dial whose upgrade is never answered is ended and dialed again', () => {
+  it('ends a dial that has not opened one period after the dial, its handlers off first, and dials again within the jitter', () => {
+    const warn = vi.spyOn(console, 'warn')
+    const { ws, s } = dialStore()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(s.closedByPage).toBe(false)
+    expect(ws.status).toBe('connecting')
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+    expect(s.handlersAtClose).toBe(0)
+    expect(ws.status).toBe('connecting')
+    expect(ws.connectionId).toBeNull()
+    expect(warned(warn, DIAL_LATE)).toHaveLength(1)
+    expect(warned(warn, DIAL_LATE)[0]).toContain('#5052')
+    expect(warned(warn, DIAL_LATE)[0]).toContain('the next socket waits 60 s')
+    expect(warned(warn, CONNECTED_LATE_ANY)).toHaveLength(0)
+    expect(warned(warn, PING_DEAD)).toHaveLength(0)
+    expect(dials).toHaveLength(1)
+    vi.advanceTimersByTime(JITTER / 2 - 1)
+    expect(dials).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(dials).toHaveLength(2)
+    expect(last().url).toBe(s.url)
+  })
+
+  it('spreads the redial over up to 2 s, as #5041\'s does', () => {
+    draw = 0.999
+    dialStore()
+    vi.advanceTimersByTime(CONNECT)
+    vi.advanceTimersByTime(Math.floor(0.999 * JITTER) - 1)
+    expect(dials).toHaveLength(1)
+    vi.advanceTimersByTime(1)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('the ended dial says nothing more to the page: its late open, error and close touch nothing of the next socket', () => {
+    const { ws, s } = dialStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    expect(dials).toHaveLength(2)
+    const next = last()
+    // The old dial's answer, and then its failure, arrive after the page let it go.
+    s.opens()
+    s.onerror?.(new Event('error'))
+    s.ends(1006)
+    expect(next.closedByPage).toBe(false)
+    expect(ws.status).toBe('connecting')
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(2)
+    next.opens()
+    next.says(connectedFrame('c-2'))
+    expect(ws.status).toBe('connected')
+    expect(ws.connectionId).toBe('c-2')
+  })
+
+  it('a pod that answers no dial: the page waits 30 s, 60 s, then 120 s a dial, never dialing faster than once a period', () => {
+    const warn = vi.spyOn(console, 'warn')
+    const start = Date.now()
+    dialStore()
+    vi.advanceTimersByTime(20 * CONNECT)
+    // Each wait and half the jitter a cycle: 0, 31, 92, 213, 334, 455, 576 s.
+    const dialedAt = dials.map((s) => s.at - start)
+    expect(dialedAt).toEqual([0, 31_000, 92_000, 213_000, 334_000, 455_000, 576_000])
+    const gaps = dialedAt.slice(1).map((at, i) => at - (dialedAt[i] ?? 0))
+    for (const gap of gaps) expect(gap).toBeGreaterThan(CONNECT)
+    for (const s of dials.slice(0, -1)) expect(s.closedByPage).toBe(true)
+    const lines = warned(warn, DIAL_LATE_ANY)
+    expect(lines).toHaveLength(6)
+    expect(lines[0]).toContain('within 30 s')
+    expect(lines[0]).toContain('the next socket waits 60 s')
+    expect(lines[1]).toContain('within 60 s')
+    expect(lines[1]).toContain('the next socket waits 120 s')
+    expect(lines[2]).toContain('within 120 s')
+    expect(lines[2]).toContain('the next socket waits 120 s')
+    expect(warned(warn, CONNECTED_LATE_ANY)).toHaveLength(0)
+  })
+
+  it('a page that was connected and lost its socket: a dial that hangs is ended, and the socket that connects is a reconnect for the shell', () => {
+    const { s } = connectedStore()
+    s.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(2)
+    const hung = last()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    expect(hung.closedByPage).toBe(true)
+    expect(dials).toHaveLength(3)
+    const next = last()
+    next.opens()
+    next.says(connectedFrame('c-3'))
+    expect(useWsStore().status).toBe('connected')
+    expect(reconnected).toBe(1)
+  })
+
+  it('a forced redial of a hanging dial: the new dial gets its own period from its own dial, and the old dial\'s late open clears nothing', () => {
+    const { ws, s } = dialStore()
+    vi.advanceTimersByTime(20_000)
+    ws.forceRedial()
+    expect(s.closedByPage).toBe(true)
+    expect(dials).toHaveLength(2)
+    const next = last()
+    // The old dial's answer arrives after the page let it go.
+    s.opens()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(next.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(next.closedByPage).toBe(true)
+  })
+})
+
+describe('#5052: the open hands the socket over to #5049\'s wait', () => {
+  it('a socket that opens inside the period is held to its frame from the open, by #5049\'s wait alone', () => {
+    const warn = vi.spyOn(console, 'warn')
+    const { s } = dialStore()
+    vi.advanceTimersByTime(CONNECT - 1)
+    s.opens()
+    // One wait is out: the frame's. The dial's went at the open.
+    expect(vi.getTimerCount()).toBe(1)
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+    expect(warned(warn, CONNECTED_LATE)).toHaveLength(1)
+    expect(warned(warn, DIAL_LATE_ANY)).toHaveLength(0)
+  })
+
+  it('a dial that missed its open counts as a socket that missed its frame: the next socket that opens waits 60 s for it', () => {
+    dialStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    expect(dials).toHaveLength(2)
+    const next = last()
+    next.opens()
+    vi.advanceTimersByTime(2 * CONNECT - 1)
+    expect(next.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(next.closedByPage).toBe(true)
+  })
+
+  it('a socket that missed its frame counts too: the next dial waits 60 s for its open', () => {
+    openStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    expect(dials).toHaveLength(2)
+    const next = last()
+    vi.advanceTimersByTime(2 * CONNECT - 1)
+    expect(next.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(next.closedByPage).toBe(true)
+  })
+
+  it('a `connected` frame sets the dial\'s wait back to one period', () => {
+    dialStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    const second = last()
+    second.opens()
+    second.says(connectedFrame('c-2'))
+    expect(useWsStore().status).toBe('connected')
+    // Its pod goes; the close's own redial comes 3 s later, and hangs.
+    second.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(3)
+    const third = last()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(third.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(third.closedByPage).toBe(true)
+  })
+
+  it('a dial the browser fails before its deadline is no miss, and sets nothing back', () => {
+    dialStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    // One miss in a row. The next dial fails in the browser 10 s in (an
+    // upgrade the server refused, the browser's own handshake timeout): the
+    // close's own redial.
+    const failed = last()
+    vi.advanceTimersByTime(10_000)
+    failed.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(3)
+    const third = last()
+    // Still one miss in a row: 60 s, not 30 s (a close sets nothing back) and not 120 s (a close is no miss).
+    vi.advanceTimersByTime(2 * CONNECT - 1)
+    expect(third.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(third.closedByPage).toBe(true)
+  })
+
+  it('a sign-out sets the dial\'s wait back: the next sign-in\'s first dial waits one period', () => {
+    const { ws } = dialStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    expect(dials).toHaveLength(2)
+    vi.advanceTimersByTime(10_000)
+    ws.disconnect()
+    ws.connect()
+    expect(dials).toHaveLength(3)
+    const first = last()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(first.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(first.closedByPage).toBe(true)
+  })
+})
+
+describe('#5052: guards', () => {
+  it('a dial that opens in time and brings its frame in time is kept', () => {
+    const warn = vi.spyOn(console, 'warn')
+    const { ws, s } = dialStore()
+    vi.advanceTimersByTime(CONNECT - 1)
+    s.opens()
+    vi.advanceTimersByTime(CONNECT - 1)
+    s.says(connectedFrame('c-1'))
+    expect(ws.status).toBe('connected')
+    for (let i = 1; i <= 10; i += 1) {
+      vi.advanceTimersByTime(PERIOD)
+      s.says({ type: 'pong' })
+    }
+    expect(s.closedByPage).toBe(false)
+    expect(dials).toHaveLength(1)
+    expect(warned(warn, DIAL_LATE_ANY)).toHaveLength(0)
+    expect(warned(warn, CONNECTED_LATE_ANY)).toHaveLength(0)
+  })
+
+  it('roomler-ws-downward-liveness=0: a dial that is never answered waits as before #5052', () => {
+    local.setItem('roomler-ws-downward-liveness', '0')
+    const { ws, s } = dialStore()
+    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(10 * CONNECT)
+    expect(s.closedByPage).toBe(false)
+    expect(dials).toHaveLength(1)
+    s.opens()
+    s.says(connectedFrame('c-1'))
+    expect(ws.status).toBe('connected')
+  })
+
+  it('the switch is read at each dial: set during a hanging dial, it holds from the next one', () => {
+    dialStore()
+    local.setItem('roomler-ws-downward-liveness', '0')
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    // That dial was made with the rule on: it is ended.
+    expect(dials).toHaveLength(2)
+    const next = last()
+    vi.advanceTimersByTime(10 * CONNECT)
+    expect(next.closedByPage).toBe(false)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('a page hidden at the dial arms nothing, however long it stays hidden', () => {
+    showPage('hidden')
+    const { s } = dialStore()
+    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(10 * CONNECT)
+    expect(s.closedByPage).toBe(false)
+    expect(dials).toHaveLength(1)
+  })
+
+  it('a page hidden at the dial is held to a full period from the moment it is shown', () => {
+    showPage('hidden')
+    const { s } = dialStore()
+    vi.advanceTimersByTime(20_000)
+    showPage('visible')
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+    vi.advanceTimersByTime(JITTER)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('a page that leaves view during the dial drops the wait, and back in view waits a full period again', () => {
+    const { s } = dialStore()
+    vi.advanceTimersByTime(10_000)
+    showPage('hidden')
+    vi.advanceTimersByTime(10_000)
+    showPage('visible')
+    // 50 s after the dial: the period runs from the page coming back.
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+  })
+
+  it('a page hidden through the deadline ends nothing', () => {
+    const { s } = dialStore()
+    vi.advanceTimersByTime(10_000)
+    showPage('hidden')
+    vi.advanceTimersByTime(5 * CONNECT)
+    expect(s.closedByPage).toBe(false)
+    expect(dials).toHaveLength(1)
+  })
+
+  it('a page hidden and shown keeps its count: the longer wait runs again from the show', () => {
+    dialStore()
+    vi.advanceTimersByTime(CONNECT + JITTER / 2)
+    const second = last()
+    vi.advanceTimersByTime(10_000)
+    showPage('hidden')
+    vi.advanceTimersByTime(10_000)
+    showPage('visible')
+    vi.advanceTimersByTime(2 * CONNECT - 1)
+    expect(second.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(second.closedByPage).toBe(true)
+  })
+
+  it('a connected page that is hidden and shown arms no wait for an open it already had', () => {
+    const { s } = connectedStore()
+    vi.advanceTimersByTime(10_000)
+    showPage('hidden')
+    vi.advanceTimersByTime(10_000)
+    showPage('visible')
+    for (let i = 1; i <= 5; i += 1) {
+      vi.advanceTimersByTime(PERIOD / 2)
+      s.says({ type: 'pong' })
+    }
+    expect(s.closedByPage).toBe(false)
+    expect(dials).toHaveLength(1)
+  })
+
+  it('a dial the browser fails takes the close\'s own redial, and the next dial gets its own full wait', () => {
+    const { s } = dialStore()
+    vi.advanceTimersByTime(10_000)
+    s.ends(1006)
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(2)
+    const next = last()
+    vi.advanceTimersByTime(CONNECT - 1)
+    expect(next.closedByPage).toBe(false)
+    expect(dials).toHaveLength(2)
+    vi.advanceTimersByTime(1)
+    expect(next.closedByPage).toBe(true)
+  })
+
+  it('a sign-out during the dial dials nothing', () => {
+    const { ws } = dialStore()
+    vi.advanceTimersByTime(10_000)
+    ws.disconnect()
+    vi.advanceTimersByTime(10 * CONNECT)
+    expect(dials).toHaveLength(1)
+    expect(ws.status).toBe('disconnected')
+  })
+
+  it('checkDownward during the dial asks nothing: no ping, and one redial, at the dial\'s deadline', () => {
+    const warn = vi.spyOn(console, 'warn')
+    const { ws, s } = dialStore()
+    vi.advanceTimersByTime(5_000)
+    ws.checkDownward()
+    vi.advanceTimersByTime(10_000)
+    ws.checkDownward()
+    expect(s.sent).toEqual([])
+    vi.advanceTimersByTime(CONNECT - 15_000 - 1)
+    expect(s.closedByPage).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(s.closedByPage).toBe(true)
+    vi.advanceTimersByTime(PERIOD)
+    expect(dials).toHaveLength(2)
+    expect(warned(warn, DIAL_LATE)).toHaveLength(1)
+    expect(warned(warn, PING_DEAD)).toHaveLength(0)
+    expect(warned(warn, CONNECTED_LATE_ANY)).toHaveLength(0)
   })
 })
