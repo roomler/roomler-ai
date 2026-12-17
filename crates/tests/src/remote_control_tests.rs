@@ -876,11 +876,9 @@ async fn rc_session_request_forwards_preferred_transport_to_agent() {
     send_frame(&mut agent_ws, y3_hello("Y.3 agent", Some(Y3_TRANSPORT))).await;
 
     // Kick off the session with the new field set.
-    let _ctrl_ws = ask_for_y3_session(&app, &seeded, &agent_id, Some(Y3_TRANSPORT)).await;
+    let mut ctrl_ws = ask_for_y3_session(&app, &seeded, &agent_id, Some(Y3_TRANSPORT)).await;
 
-    let v = read_rc_request(&mut agent_ws)
-        .await
-        .expect("agent never received rc:request with preferred_transport");
+    let v = read_rc_request(&mut agent_ws, &mut ctrl_ws).await;
     // Lock the field name + value: a typo or accidental rename
     // server-side would silently break the agent's negotiation
     // logic.
@@ -908,11 +906,9 @@ async fn rc_session_request_omits_preferred_transport_when_unset() {
     send_frame(&mut agent_ws, y3_hello("Y.3 default agent", None)).await;
 
     // Same shape as the previous test, sans preferred_transport.
-    let _ctrl_ws = ask_for_y3_session(&app, &seeded, &agent_id, None).await;
+    let mut ctrl_ws = ask_for_y3_session(&app, &seeded, &agent_id, None).await;
 
-    let v = read_rc_request(&mut agent_ws)
-        .await
-        .expect("agent never received rc:request — server may have rejected the request");
+    let v = read_rc_request(&mut agent_ws, &mut ctrl_ws).await;
     assert!(
         v.get("preferred_transport").is_none(),
         "rc:request must omit preferred_transport when unset; got {v}"
@@ -932,7 +928,9 @@ async fn rc_session_request_omits_preferred_transport_when_unset() {
 /// write, and the upgrade's token stamp if that had not landed yet. The
 /// session is asked for meanwhile. That is the race the Y.3 cells can lose on
 /// a loaded runner, made certain: `HELD_FOR` is ten times the controller's
-/// 200 ms drain.
+/// 200 ms drain. What makes the cell pass is `ask_for_y3_session`'s wait on
+/// the hub; without it the request is answered `agent_offline`, and
+/// `read_rc_request` fails with that answer.
 #[tokio::test]
 async fn a_session_request_reaches_a_device_whose_hello_write_is_slow() {
     const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(2);
@@ -963,15 +961,13 @@ async fn a_session_request_reaches_a_device_whose_hello_write_is_slow() {
         tokio::time::sleep(HELD_FOR).await;
         stall.release();
     };
-    let (_ctrl_ws, ()) = tokio::join!(ask, release);
+    let (mut ctrl_ws, ()) = tokio::join!(ask, release);
     assert!(
         stall.held() >= 1,
         "the database held no update on the devices' collection: the cell did not slow the hello"
     );
 
-    let v = read_rc_request(&mut agent_ws)
-        .await
-        .expect("agent never received rc:request with preferred_transport");
+    let v = read_rc_request(&mut agent_ws, &mut ctrl_ws).await;
     assert_eq!(
         v.get("preferred_transport").and_then(|x| x.as_str()),
         Some(Y3_TRANSPORT),
@@ -1032,14 +1028,24 @@ async fn send_frame(ws: &mut Ws, frame: Value) {
 
 /// Ask for a VIEW session to `agent_id` as the tenant's admin, with
 /// `preferred_transport` when one is given, on a controller socket of its own
-/// (the admin's user JWT, no `role` query parameter). The socket is handed
-/// back, and the session lives as long as it does.
+/// (the admin's user JWT, no `role` query parameter), once the pod's hub holds
+/// the device. The socket is handed back, and the session lives as long as it
+/// does.
+///
+/// #5074 — the wait is on the hub, not on a frame or the device's row: the
+/// pod registers a device only after it has read the hello and its database
+/// calls have returned, and the row reads `online` from the hello's write,
+/// before the registration. A request that reaches the hub first is answered
+/// `agent_offline`, as #4383 found in the resume suites.
 async fn ask_for_y3_session(
     app: &TestApp,
     seeded: &crate::fixtures::seed::SeededTenant,
     agent_id: &str,
     preferred_transport: Option<&str>,
 ) -> Ws {
+    let aid = bson::oid::ObjectId::parse_str(agent_id).expect("the device's id");
+    crate::rc_resume_claim_tests::registered(app, aid).await;
+
     let ctrl_ws_url = format!(
         "ws://{}/ws?token={}",
         app.addr,
@@ -1064,25 +1070,47 @@ async fn ask_for_y3_session(
     ctrl_ws
 }
 
-/// The first `rc:request` the device reads within 5 s, or `None`.
-async fn read_rc_request(agent_ws: &mut Ws) -> Option<Value> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        let msg = match tokio::time::timeout(std::time::Duration::from_millis(500), agent_ws.next())
-            .await
-        {
-            Ok(Some(Ok(m))) => m,
-            _ => continue,
-        };
-        let Message::Text(text) = msg else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        if v.get("t").and_then(|x| x.as_str()) == Some("rc:request") {
-            return Some(v);
+/// The first `rc:request` the device reads within 5 s.
+///
+/// #5074 — the controller's socket is read meanwhile. A request the server
+/// refused is answered there (`rc:error`, with `agent_offline` for a device
+/// the hub does not hold), and nothing reaches the device. The cell then fails
+/// at once with that answer, instead of waiting out the deadline on a socket
+/// that will hear nothing. A passed deadline names what the controller was
+/// told.
+async fn read_rc_request(agent_ws: &mut Ws, ctrl_ws: &mut Ws) -> Value {
+    let deadline = tokio::time::sleep(std::time::Duration::from_secs(5));
+    tokio::pin!(deadline);
+    let mut told = Vec::new();
+    loop {
+        tokio::select! {
+            () = &mut deadline => panic!(
+                "agent never received rc:request within 5 s; the controller was told {told:?}"
+            ),
+            msg = agent_ws.next() => match msg {
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text)
+                        && v["t"] == "rc:request"
+                    {
+                        return v;
+                    }
+                }
+                Some(Ok(_)) => {}
+                other => panic!("the device's socket ended before rc:request: {other:?}"),
+            },
+            msg = ctrl_ws.next() => match msg {
+                Some(Ok(Message::Text(text))) => {
+                    let v = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+                    if v["t"] == "rc:error" {
+                        panic!("the server refused the session request; the controller was told {v}");
+                    }
+                    told.push(v["t"].clone());
+                }
+                Some(Ok(_)) => {}
+                other => panic!("the controller's socket ended before rc:request: {other:?}"),
+            },
         }
     }
-    None
 }
 
 /// The agent listing must return the device's stored exec + SSH policies.
