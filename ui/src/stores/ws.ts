@@ -137,6 +137,19 @@ export const WS_CONNECTED_DEADLINE_MAX_MS = 4 * WS_CONNECTED_DEADLINE_MS
  * sockets in a row ended without one: {@link WS_CONNECTED_DEADLINE_MS}, then
  * twice the last, up to {@link WS_CONNECTED_DEADLINE_MAX_MS}. 30 s, 60 s,
  * 120 s, 120 s, …
+ *
+ * #5052 — and how long a dial waits for its open, by the same count: a dial
+ * the page ended unopened is a socket that brought no `connected` frame too.
+ * The server's path to the upgrade's answer (the session check, the tenant
+ * read for a dial that names one, the socket budget) holds nothing longer than
+ * the database's 30 s server selection before it answers, and past that the
+ * tenant read fails and the dial is refused, not opened. Ahead of it come TCP
+ * and TLS, which a healthy link does in seconds. Nothing else bounds the wait:
+ * Chromium fails the handshake only after 240 s, and the pod's nginx waits a
+ * day for the upgrade's answer (`files/nginx-pod.conf`, `location /ws`).
+ * The same steps as the frame's, for the same reasons: a read held a little
+ * past one wait opens on the second dial, and the pages of a pod that answers
+ * no dial dial less often for every one they miss.
  */
 export function connectedDeadlineMs(misses: number): number {
   return Math.min(WS_CONNECTED_DEADLINE_MS * 2 ** Math.max(0, misses), WS_CONNECTED_DEADLINE_MAX_MS)
@@ -152,12 +165,14 @@ export const WS_DOWNWARD_REDIAL_JITTER_MS = 2_000
 
 /**
  * #5041 — the per-browser kill switch for {@link WS_DOWNWARD_DEADLINE_MS}, and
- * (#5049) for {@link WS_CONNECTED_DEADLINE_MS}:
+ * (#5049) for {@link WS_CONNECTED_DEADLINE_MS}, and (#5052) for a dial's wait
+ * for its open:
  * `localStorage.setItem('roomler-ws-downward-liveness', '0')`, then reload or
  * let the socket dial again. The page still pings every period, no ping is
- * held to a deadline, and an open socket waits for its `connected` frame for as
- * long as it lives, as before #5041. Anything else, no value, or storage that
- * cannot be read leaves the rule on. Read at every dial.
+ * held to a deadline, an open socket waits for its `connected` frame for as
+ * long as it lives, and a dial waits for its open until the browser fails it,
+ * as before #5041. Anything else, no value, or storage that cannot be read
+ * leaves the rule on. Read at every dial.
  */
 export const WS_DOWNWARD_LIVENESS_KEY = 'roomler-ws-downward-liveness'
 
@@ -202,9 +217,17 @@ export const useWsStore = defineStore('ws', () => {
   // view before the frame), cleared by the frame, by the page leaving view, and
   // with the socket.
   let connectedDeadline: ReturnType<typeof setTimeout> | null = null
+  // #5052 — the dial's wait for its open: its deadline. Set at the dial while
+  // the page is in view (or when the page comes back into view before the
+  // open), cleared by the open, by the page leaving view, and with the socket.
+  // It and `connectedDeadline` never both run: this one goes at the open, and
+  // that one is set only on an open socket.
+  let openDeadline: ReturnType<typeof setTimeout> | null = null
   // #5049 — the sockets in a row the page ended for no `connected` frame: the
-  // next one waits `connectedDeadlineMs(connectedMisses)`. Any `connected`
-  // frame, and a sign-out, set it back to 0.
+  // next one waits `connectedDeadlineMs(connectedMisses)`, and (#5052) its dial
+  // waits as long for the open. A dial the page ended unopened counts: it
+  // brought no frame either. Any `connected` frame, and a sign-out, set it
+  // back to 0.
   let connectedMisses = 0
   // #5041 — the kill switch, as read at this socket's dial.
   let downwardOn = true
@@ -358,13 +381,16 @@ export const useWsStore = defineStore('ws', () => {
     watchVisibility()
     socket = new WebSocket(wsUrl(dialedTid))
     const dialed = socket
+    // #5052 — the dial waits for its open, as the open waits for its frame.
+    awaitOpen(dialed)
 
     // FR-162 P2 — the socket's open is not the page's connection: the pod
     // can answer an open socket with the seat-ended line instead of
     // `connected`. The page is connected at the `connected` frame
     // (`markConnected`), so a dial that is told sets nothing off on the page.
-    // #5049 — and the open starts the wait for that frame.
-    socket.onopen = () => awaitConnected(dialed)
+    // #5049 — and the open starts the wait for that frame, (#5052) in place of
+    // the dial's wait for the open.
+    socket.onopen = () => opened(dialed)
 
     socket.onmessage = (event) => {
       // #5041 — any frame from the server, whatever it holds, answers the
@@ -503,8 +529,11 @@ export const useWsStore = defineStore('ws', () => {
   }
 
   /** #5041 — the end and the jittered redial {@link downwardDead} describes.
-   *  #5049's {@link connectedLate} ends a socket the same way. */
+   *  #5049's {@link connectedLate} ends a socket the same way, and so does
+   *  #5052's {@link openLate} a dial that never opened: every handler off
+   *  first, its open's too, so nothing the socket does after reaches the page. */
   function redialDead(sock: WebSocket) {
+    sock.onopen = null
     sock.onclose = null
     sock.onmessage = null
     sock.onerror = null
@@ -523,6 +552,65 @@ export const useWsStore = defineStore('ws', () => {
       reconnectTimeout = null
       connect()
     }, Math.random() * WS_DOWNWARD_REDIAL_JITTER_MS)
+  }
+
+  /**
+   * #5052 — `sock` has been dialed: hold it to its open for
+   * {@link connectedDeadlineMs} of the misses in a row, the wait its frame
+   * would get. A dial whose upgrade is never answered stays `CONNECTING`, with
+   * no open and no close, and the WebSocket API gives the page no timeout of
+   * its own. Only the socket the store holds, only while it is still dialing,
+   * only while the page is in view (a hidden page's timers are throttled),
+   * only under the switch, and once: a wait already out decides.
+   */
+  function awaitOpen(sock: WebSocket) {
+    if (!downwardOn || !pageInView() || openDeadline !== null) return
+    if (socket !== sock || sock.readyState !== WebSocket.CONNECTING) return
+    const waitMs = connectedDeadlineMs(connectedMisses)
+    openDeadline = setTimeout(() => {
+      openDeadline = null
+      openLate(sock, waitMs)
+    }, waitMs)
+  }
+
+  /** #5052 — the dial opened, the page left view, or the socket went: the
+   *  dial's wait is over. */
+  function stopAwaitingOpen() {
+    if (openDeadline !== null) {
+      clearTimeout(openDeadline)
+      openDeadline = null
+    }
+  }
+
+  /**
+   * `sock`'s open: (#5052) the dial's wait is over, and (#5049) the wait for
+   * the `connected` frame starts from here. Only for the socket the store
+   * holds: a socket it let go of with its open handler still on (a forced
+   * redial) touches neither the next dial's wait nor its own.
+   */
+  function opened(sock: WebSocket) {
+    if (socket !== sock) return
+    stopAwaitingOpen()
+    awaitConnected(sock)
+  }
+
+  /**
+   * #5052 — `sock` did not open within its wait, `waitMs`: the upgrade went out
+   * and no answer came (a pod whose tenant read before the upgrade holds, a
+   * proxy that takes the request and forwards nothing back). The page is not
+   * connected on it, so nothing on the page waits on it but the page's own
+   * connection. End it with its handlers off and dial again, as
+   * {@link connectedLate} does an open socket that brought no frame: after the
+   * same jitter, and with the next socket's waits doubled, up to
+   * {@link WS_CONNECTED_DEADLINE_MAX_MS}. Never for a page out of view.
+   */
+  function openLate(sock: WebSocket, waitMs: number) {
+    if (socket !== sock || parked.value || !pageInView()) return
+    connectedMisses += 1
+    console.warn(
+      `[WS] the dial was not answered within ${waitMs / 1000} s: the socket never opened (#5052). Ending it and dialing again; the next socket waits ${connectedDeadlineMs(connectedMisses) / 1000} s`,
+    )
+    redialDead(sock)
   }
 
   /**
@@ -585,7 +673,8 @@ export const useWsStore = defineStore('ws', () => {
    * open ({@link awaitConnected}). That wait is one period, as long as this
    * question, so the ask adds nothing. After sockets in a row that missed their
    * frame it is longer, and a new socket would meet the same held server, so
-   * the ask still adds nothing.
+   * the ask still adds nothing. #5052: the same holds before the open, where
+   * the dial is already waiting on the server from the dial ({@link awaitOpen}).
    */
   function checkDownward() {
     if (!downwardOn || status.value !== 'connected') return
@@ -600,15 +689,20 @@ export const useWsStore = defineStore('ws', () => {
    * view it asks at once: a phone that comes back from the background with a
    * dead socket dials again within one deadline, not when its TCP gives up.
    * #5049: a socket still waiting for its `connected` frame drops that wait
-   * too, and back in view waits its whole wait again from then.
+   * too, and back in view waits its whole wait again from then. #5052: so does
+   * a dial still waiting for its open.
    */
   function onVisibility() {
     if (!pageInView()) {
       heardDown()
+      stopAwaitingOpen()
       stopAwaitingConnected()
       return
     }
-    if (socket) awaitConnected(socket)
+    if (socket) {
+      awaitOpen(socket)
+      awaitConnected(socket)
+    }
     checkDownward()
   }
 
@@ -954,8 +1048,9 @@ export const useWsStore = defineStore('ws', () => {
       reconnectTimeout = null
     }
     // #5041 — a ping's question goes with its socket, and (#5049) so does the
-    // open's wait for its `connected` frame.
+    // open's wait for its `connected` frame, and (#5052) the dial's for its open.
     heardDown()
+    stopAwaitingOpen()
     stopAwaitingConnected()
   }
 

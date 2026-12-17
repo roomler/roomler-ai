@@ -171,7 +171,7 @@ sequenceDiagram
 
 | Moment | Where | What happens |
 |---|---|---|
-| Join | `ConferenceView.vue:620`, `stores/rooms.ts:273` `callConnectionId`, `:279` `joinCall`; server `call.rs:163`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:263`, 10 s) for its socket's id (`stores/ws.ts:877` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:381`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:651`). A join on a connection that already holds a session closes that one first |
+| Join | `ConferenceView.vue:620`, `stores/rooms.ts:273` `callConnectionId`, `:279` `joinCall`; server `call.rs:163`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:263`, 10 s) for its socket's id (`stores/ws.ts:971` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:407`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:651`). A join on a connection that already holds a session closes that one first |
 | Leave | `rooms.ts:288` `leaveCall`, `call.rs:236`, `finalize_call_leave_db` (`call.rs:313`), `leave_participant` (`dao/room.rs:951`) | Names the socket's id at leave time and closes that connection's open session. With no body (older clients) it closes every open session of the person in the room |
 | Socket close | `ws_media.rs:84` `on_closed` | The leave the page never sent. The room comes from the socket's media (`media:join`), else from Mongo by the connection id (`:137`), and the same leave runs naming the socket (`:144`) |
 | Socket back | `stores/conference.ts:793` `onSocketBack`, `:811` `rejoin` | The page's side of a socket close: a page in a call whose socket came back under another connection enters the call again on it, session and media ([below](#a-call-follows-its-pages-socket-5041)) |
@@ -257,7 +257,7 @@ sequenceDiagram
 
 | Step | Where | What it does |
 |---|---|---|
-| The trigger | `stores/ws.ts:436` dispatches `ws:reconnected` on every connect after the first; the store listens from its join (`stores/conference.ts:418`) to its leave (`:692`) | `onSocketBack` (`:793`) acts when the page is in a call whose media or session is on another connection than the socket's (`ridesThisSocket`, `:787`). The media's connection is the one its join was answered on (`:266`); the session's is the one the rejoin named, or the join's own retry (`:254`) |
+| The trigger | `stores/ws.ts:462` dispatches `ws:reconnected` on every connect after the first; the store listens from its join (`stores/conference.ts:418`) to its leave (`:692`) | `onSocketBack` (`:793`) acts when the page is in a call whose media or session is on another connection than the socket's (`ridesThisSocket`, `:787`). The media's connection is the one its join was answered on (`:266`); the session's is the one the rejoin named, or the join's own retry (`:254`) |
 | The rejoin | `rejoin` (`:811`), one pass in `rejoinOnce` (`:845`) | Closes the media with `dropMedia` (`:721`): what a leave closes, without leaving, and `media:leave` only when the media rides this socket. Then it runs the page's own join: the start (`:885`), since a call the person was alone in ended with the old socket; the join naming the new connection (`:887`); `media:join` naming the connection the media rode before (`:891`); the transports, the producers, and the participant list again |
 | The start tells no one | `crates/modules/conference/src/call.rs:41`, `:95` | `call/start` sends `room:call_started` and `notify_call_started` (a bell row for every member, a web push to the ones offline) only when it flipped the room to `in_progress`. A start of a call already in progress, which every rejoin sends and so does every person's own Join, still claims or routes the media room, which a roll needs (the room is pod-local, and a new pod's boot ends every call), and tells no one. So a roll in a meeting tells the room once, from the first page back, and a Join into a running call never does. A start that finds the call in progress with nobody in it for a minute ends it first, so its transition tells the room ([#5048](#a-call-left-in-progress-with-nobody-in-it-5048)) |
 | The connection it replaces | the page: `joinRoom`'s `replaces` (`stores/conference.ts:226`), the connections its media rode (`:137`, `:267`), skipped (`:547`); the server: `crates/modules/conference/src/ws_media.rs:661` | The old socket's close can reach the server after the rejoin's join: on a phone's network change, or on a socket a middlebox holds open, which the server ends only at its 90 s receive deadline. Until then the old connection held its seat: the others saw a frozen tile of this person beside the live one, and the page was sent its own old producers. Now the join names the connection the media rode before, and the server ends that connection's media at once, as its own `media:leave` would: `media:peer_left` to the others, and its call mark. The page also never consumes a producer from a connection it held in this call |
@@ -342,7 +342,7 @@ flowchart TD
 | The window | `ORPHANED_AFTER` (`call.rs:547`), 60 s | Counted from the later of the call's start (`actual_start_time`) and the last close of a session in the room. A call begun or emptied seconds ago is no orphan, however long the meeting has run |
 | The end | `dao/room.rs:1291` | One `find_one_and_update` on the room with every condition in its filter, writing what `end_call` writes: `ended`, `actual_end_time`, `current_call_id` unset. Of two pods' starts racing, one ends the call and one wins the transition. A join landing between the sessions' read and the room's write pushes its session before it bumps the count, so its session belongs to the new call |
 | The stats record | `call.rs:592` | The orphan's `call_sessions` record closes with `end_reason: "orphaned"` (`ORPHANED`, `:550`). The new call gets its own, as every transition does |
-| Left out | | No `room:call_ended`: the start that follows at once says the call is on, and a page rejoining that room would take an end as its leave (`ui/src/stores/ws.ts:812`). The media room stays: the start claims or routes it (`call.rs:56`), and the new call takes it over |
+| Left out | | No `room:call_ended`: the start that follows at once says the call is on, and a page rejoining that room would take an end as its leave (`ui/src/stores/ws.ts:906`). The media room stays: the start claims or routes it (`call.rs:56`), and the new call takes it over |
 
 **A pod roll is never taken for an orphan.** What each moment of a roll leaves in the store:
 
@@ -459,7 +459,7 @@ sequenceDiagram
   at count 0 until the next leave in it or the next pod start (`maintenance.rs:21`
   `stale_call_reset`), as before the check. An org removal's hook settles the call itself.
 - `room:call_ended` is what the web client already reads as "this call is over for you"
-  (`ui/src/stores/ws.ts:812`): it tears the call down, with no client change.
+  (`ui/src/stores/ws.ts:906`): it tears the call down, with no client change.
 - A join already on its way when the membership ends asks the gate again once its seat
   exists (`ws_media.rs:491`): either the withdrawal sees that seat, or the seat sees the
   membership gone and closes itself before the client hears anything.
@@ -817,7 +817,7 @@ sequenceDiagram
   is replaced. A request with no `reason`, as the previous image sends, closes the room as
   an ended call, as before.
 - The web client reads `room:call_ended` as "this call is over for you" whatever its reason
-  (`ui/src/stores/ws.ts:812`), so a deleted room needs no client change.
+  (`ui/src/stores/ws.ts:906`), so a deleted room needs no client change.
 
 **Tests.** `conference_gate_tests`: `deleting_a_room_mid_call_ends_its_call_for_everyone_in_it`,
 `deleting_a_room_leaves_a_call_in_another_room_alone` (the deleted room has no call, and
@@ -1325,19 +1325,21 @@ first Ping one period in, and say why in their own two lines
   that socket as a lost link. The server pings the socket every 30 s and ends one
   that has delivered no frame for 90 s, as a lost link (#4600,
   `crates/core/src/ws/writer.rs:41`, `:50`). The page is connected at the server's
-  `connected` frame (`ui/src/stores/ws.ts:426`), sends its own `ping` every 30 s from
-  then (`:440`, `WS_PING_EVERY_MS` `:50`), and dials again 3 s after a close (`:414`).
+  `connected` frame (`ui/src/stores/ws.ts:452`), sends its own `ping` every 30 s from
+  then (`:466`, `WS_PING_EVERY_MS` `:50`), and dials again 3 s after a close (`:440`).
   A page that reads the line `socket:seat_ended`, or a close with code 4030, arms no
-  redial (FR-162 P2, `:652` `park`): it dials once when it comes into view again, or
-  when its person presses Reconnect on its notice (`:680` `resume`). Every dial names
-  its page (`:293`). Every end of the socket runs its cleanup once
+  redial (FR-162 P2, `:746` `park`): it dials once when it comes into view again, or
+  when its person presses Reconnect on its notice (`:774` `resume`). Every dial names
+  its page (`:316`). Every end of the socket runs its cleanup once
   (`crates/api/src/ws/handler.rs:457`).
 - The page holds the other direction (#5041,
   [below](#a-socket-that-delivers-nothing-to-the-page-5041)): a `ping` it sends in view
   must be followed by some frame from the server within 60 s, or 30 s for a ping someone
   waits on, or it ends the socket and dials again within 2 s. Before its first ping, a
   socket that has opened must bring the `connected` frame within 30 s, under the same
-  rule, and within 60 s, then 120 s, while sockets in a row miss it (#5049).
+  rule, and within 60 s, then 120 s, while sockets in a row miss it (#5049). Before its
+  open, a dial must be answered within the same wait, by the same count, or the page
+  ends it and dials again (#5052).
 - One rule holds on an agent's control socket and on a browser tab's socket: the
   WebSocket library answers a Ping with one Pong, with the Ping's payload, and neither
   read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1194`; #4692,
@@ -1364,20 +1366,21 @@ receive deadline:
 
 | | |
 |---|---|
-| The question | A `ping` the page sends while it is in view arms one deadline (`ui/src/stores/ws.ts:455` `ping`). A ping whose answer would be due no sooner than the question already out asks nothing new: the question due first decides. |
-| The answer | Any frame from the server, whatever it holds, a `pong` or a push (`:371`). The `pong` goes to every socket of the person on the pod (`crates/core/src/ws/dispatcher.rs:34`, a local broadcast), so another tab's `pong` can answer this tab's ping. It is still a frame on this socket, which is all the rule asks: the broadcast needs no change on the rule's account. |
+| The question | A `ping` the page sends while it is in view arms one deadline (`ui/src/stores/ws.ts:481` `ping`). A ping whose answer would be due no sooner than the question already out asks nothing new: the question due first decides. |
+| The answer | Any frame from the server, whatever it holds, a `pong` or a push (`:397`). The `pong` goes to every socket of the person on the pod (`crates/core/src/ws/dispatcher.rs:34`, a local broadcast), so another tab's `pong` can answer this tab's ping. It is still a frame on this socket, which is all the rule asks: the broadcast needs no change on the rule's account. |
 | The deadline | 60 s, two ping periods, for the page's own periodic ping (`WS_DOWNWARD_DEADLINE_MS`, `:75`); 30 s for a ping someone waits on (`WS_DOWNWARD_ASKED_DEADLINE_MS`, `:84`). It is a round trip, not the downward leg alone. The server makes the `pong` in its read loop, behind any upward frame it is still handling. Its 30 s send deadline (`USER_SOCKET_SEND_DEADLINE`, `crates/core/src/ws/writer.rs:65`) ends when the pod's socket takes the frame, and the pod's and the ingress's buffers and the link come after it. So a healthy socket can take past 30 s: a large frame ahead of the `pong` on a slow link, or TCP's backoff after a mobile outage. The check nobody waits on gets two periods, near the agent's own 80 s, because a redial costs the page a resync and a call a rejoin. |
-| Past it | The page ends the socket, its handlers off first, and dials again after a random wait of up to 2 s (`:496` `downwardDead`; `WS_DOWNWARD_REDIAL_JITTER_MS`, `:150`), so the pages of a pod that stalled do not all dial again in one wave. The new socket's `connected` frame is a re-connect (`ws:reconnected`). The shell fetches what no push could bring, every feature sees its socket go and come back as at any redial, and a call on the page joins again on the new connection ([above](#a-call-follows-its-pages-socket-5041), with its switch `roomler-call-rejoin`). The close goes up the leg that still works, so the server lets go of what the dead socket held (a remote-control session it made and could not answer into ends at the close). |
-| A feature that waited in vain | `checkDownward()` (`:589`) asks at once instead of at the next ping, held to 30 s. It tightens a periodic ping's question that is due later, and never asks twice. The remote-control viewer calls it when its 4 s request bound fires (`ui/src/composables/useRemoteControl.ts:5953`), so a dead socket is ended within 34 s of the first unanswered request. |
-| How soon | Within 90 s of the leg going dead with no feature asking (a ping just answered: the next goes 30 s later, with its 60 s); within 30 s of a `checkDownward` or of the page coming into view; within 30 s of the open for a socket that never brings its `connected` frame, or 60 s or 120 s after sockets in a row that missed theirs (#5049). Then the redial, within 2 s. |
-| Before the `connected` frame (#5049) | The page pings only once it has the server's `connected` frame (`markConnected`, `ws.ts:426`), so until then no ping's deadline runs. The socket's open arms a deadline of its own for that frame (`onopen`, `:366`; `awaitConnected`, `:535`): 30 s (`WS_CONNECTED_DEADLINE_MS`, `:116`), twice the last for each socket in a row that missed its frame, up to 120 s (`connectedDeadlineMs`, `:140`), cleared by the `connected` frame and by nothing else the server says. Past it the page ends the socket and dials again as above, after the same jitter (`connectedLate`, `:567`; `redialDead`, `:506`). The socket that connects next is a re-connect for the shell only if the page was connected before. `checkDownward` asks nothing of such a socket (`:590`): the open's wait came first, one period as an ask's would be, and longer only while sockets in a row miss their frame, when a new socket would meet the same held server. |
-| The kill switch | `localStorage['roomler-ws-downward-liveness'] = '0'` (`WS_DOWNWARD_LIVENESS_KEY`, `ws.ts:161`), read at every dial: the page pings as before, holds no ping to a deadline, and holds no open socket to its `connected` frame (#5049). Anything else leaves the rule on. |
+| Past it | The page ends the socket, its handlers off first, and dials again after a random wait of up to 2 s (`:522` `downwardDead`; `WS_DOWNWARD_REDIAL_JITTER_MS`, `:163`), so the pages of a pod that stalled do not all dial again in one wave. The new socket's `connected` frame is a re-connect (`ws:reconnected`). The shell fetches what no push could bring, every feature sees its socket go and come back as at any redial, and a call on the page joins again on the new connection ([above](#a-call-follows-its-pages-socket-5041), with its switch `roomler-call-rejoin`). The close goes up the leg that still works, so the server lets go of what the dead socket held (a remote-control session it made and could not answer into ends at the close). |
+| A feature that waited in vain | `checkDownward()` (`:678`) asks at once instead of at the next ping, held to 30 s. It tightens a periodic ping's question that is due later, and never asks twice. The remote-control viewer calls it when its 4 s request bound fires (`ui/src/composables/useRemoteControl.ts:5953`), so a dead socket is ended within 34 s of the first unanswered request. |
+| How soon | Within 90 s of the leg going dead with no feature asking (a ping just answered: the next goes 30 s later, with its 60 s); within 30 s of a `checkDownward` or of the page coming into view; within 30 s of the open for a socket that never brings its `connected` frame, or 60 s or 120 s after sockets in a row that missed theirs (#5049); within 30 s of the dial for a socket that never opens, by the same count (#5052). Then the redial, within 2 s. |
+| Before the `connected` frame (#5049) | The page pings only once it has the server's `connected` frame (`markConnected`, `ws.ts:452`), so until then no ping's deadline runs. The socket's open arms a deadline of its own for that frame (`onopen`, `:392`; `awaitConnected`, `:623`): 30 s (`WS_CONNECTED_DEADLINE_MS`, `:116`), twice the last for each socket in a row that missed its frame, up to 120 s (`connectedDeadlineMs`, `:153`), cleared by the `connected` frame and by nothing else the server says. Past it the page ends the socket and dials again as above, after the same jitter (`connectedLate`, `:655`; `redialDead`, `:534`). The socket that connects next is a re-connect for the shell only if the page was connected before. `checkDownward` asks nothing of such a socket (`:679`): the open's wait came first, one period as an ask's would be, and longer only while sockets in a row miss their frame, when a new socket would meet the same held server. |
+| Before the open (#5052) | A dial whose upgrade is never answered stays `CONNECTING`, with no open and no close, so neither of the deadlines above runs on it. The dial arms a deadline for its open (`awaitOpen`, `ws.ts:384`, `:565`): the wait #5049 gives the frame, by the same count (`connectedDeadlineMs`, `:153`). The open clears it and arms #5049's in its place (`opened`, `:590`). Past it the page ends the dial, its handlers off first, and dials again after the same jitter (`openLate`, `:606`; `redialDead`, `:534`), and the dial counts as a socket that missed its frame ([below](#before-the-open-5052)). |
+| The kill switch | `localStorage['roomler-ws-downward-liveness'] = '0'` (`WS_DOWNWARD_LIVENESS_KEY`, `ws.ts:176`), read at every dial: the page pings as before, holds no ping to a deadline, holds no open socket to its `connected` frame (#5049), and holds no dial to its open (#5052). Anything else leaves the rule on. |
 
 **A page out of view is never judged.** A hidden page's timers are throttled (Chrome
 aligns them to about one a minute) and a frozen page runs none, so a deadline there would
 fire late or in a burst on resume:
 
-- Going hidden drops the question the page was waiting on (`ws.ts:604` `onVisibility`).
+- Going hidden drops the question the page was waiting on (`ws.ts:694` `onVisibility`).
 - A hidden page keeps pinging, which keeps the server's receive deadline from ending its
   socket, and arms no deadline.
 - Back in view it pings at once and holds that ping to 30 s: a phone that comes back
@@ -1389,6 +1392,9 @@ fire late or in a burst on resume:
   page hidden at the open arms none, going hidden drops it, and back in view the
   socket gets its whole wait from then (30 s, or the longer wait after misses, whose
   count the hide keeps).
+- A dial's wait for its open (#5052) follows it too: a page hidden at the dial arms
+  none, going hidden drops it, and back in view a dial still connecting gets its whole
+  wait from then, with the count kept.
 
 **What the rule sees, and what it does not.** The `pong` is the socket's own pod
 answering: `send_to_user` (`crates/core/src/ws/dispatcher.rs:34`) is a local broadcast
@@ -1402,7 +1408,7 @@ socket's pod:
 
 Such a socket answers every ping, no deadline fires, and the remote-control ladder
 behaves as before. A redial would not reach B anyway: the dial carries `tid=`
-(`ui/src/stores/ws.ts:293`) and the front hashes by it, so the new connection lands on
+(`ui/src/stores/ws.ts:316`) and the front hashes by it, so the new connection lands on
 the same pod unless the mapping moved. In the field this tells A from B:
 - a run of `abandoned` remote-control attempts beside a `[WS] no frame from the server …`
   line is A, and the line says the page ended it;
@@ -1429,6 +1435,7 @@ stateDiagram-v2
     Open --> Connected: the connected frame (the wait back to 30 s)
     Open --> Redial: no connected frame within the wait (30 s, 60 s, then 120 s)
     Connected --> Redial: a ping no frame follows within 60 s, or 30 s when asked
+    Dialing --> Redial: no open within the same wait (#5052)
     Dialing --> Closed: the handshake fails
     Open --> Closed: the server closes
     Connected --> Closed: the server closes
@@ -1438,13 +1445,13 @@ stateDiagram-v2
 
 | | The server's connect path, and the deadline that holds it |
 |---|---|
-| Before the open | The session check (`verify_access_token`, `crates/api/src/ws/handler.rs:154`), the tenant check for a dial that names one (`is_member`, `:184`), and the socket budget (`admit_person`, `:226`). All of it is the handshake's: no deadline of the page's runs until the upgrade's answer, and a dial still connecting is bounded only by the browser's handshake and TCP timeouts. |
+| Before the open | The session check (`verify_access_token`, `crates/api/src/ws/handler.rs:154`), the tenant check for a dial that names one (`is_member`, `:184`), and the socket budget (`admit_person`, `:226`). All of it is the handshake's, so none of it is against this deadline, which runs from the upgrade's answer. The dial's own wait holds it (#5052, [below](#before-the-open-5052)). |
 | Between the open and the frame | The upgrade task (`:234`) checks the budget's verdict (`:242`) and starts the socket's analytics row when stats are on (`SessionRow::open`, `:261`). That builds the row and hands its one `insert_one` to a task of its own (`spawn_row`, `crates/core/src/user_analytics.rs:291-298`), so it returns at once. The upgrade task then queues `connected` as the socket's first frame (`handler.rs:312-317`), ahead of the writer it starts (`:319`). The writer sends it under the 30 s send deadline (`USER_SOCKET_SEND_DEADLINE`, `crates/core/src/ws/writer.rs:65`). Since #5053 nothing between the open and the frame waits on the database. |
 | What can delay it | Only the writer's send deadline. A database with no primary, or one that takes the row's write and never answers (a majority write concern with no `wtimeout` while replication stalls, a stalled disk), holds the row's task, not the frame. Until #5053 the write sat ahead of `connected` with no bound of its own. No primary held the frame to the driver's server selection, 30 s (`crates/db/src/connection.rs:8-17` sets no `serverSelectionTimeoutMS`, and no connection string in this repository does, so the driver's default applies), and a write the driver retries makes two selections, so the page's first 30 s wait lost that race every time. A write never answered held the frame for as long as that lasted, and each socket the page ended left one upgrade task on the server waiting on its row. The deadline below is sized for such a server. |
 | The analytics row | `SessionRow` (`crates/core/src/user_analytics.rs:205`) is a guard the upgrade task holds for the socket's life and drops at its end (`handler.rs:269`), and its drop stamps that end (`:211-217`). The row's task (`spawn_row`, `:284`) writes the row, waits for the guard to go, and then closes it with the end the guard stamped (`close_row`, `:304`, which moves only an open row). A row whose write returns after its socket ended is closed at once, at the socket's end, so its `duration_s` does not carry the stall. While the database answers, a socket's end never leaves its row open: a stalled write costs one parked task and, while a primary that has taken the write leaves it unanswered, one of the pool's connections. The write has no timeout, on purpose: a timeout that drops a write the server has already taken lets the row land later with nothing left to close it, and the analytics read an open row as connected until now (`$ifNull: [$ended_at, $$NOW]`, `crates/api/src/routes/stats.rs:1311`). A give-up would not hand that connection to anything else either: a primary that takes writes and leaves them unanswered holds the pod's other writes the same way, and with no primary the write waits in server selection, which holds no connection. A row is still left open by a close that fails (no primary at the socket's end), by a pod's exit, which closes no socket's row, and by an insert whose answer was lost and which lands after the close. |
 | The display name | The name the viewee's overlay and the owner's approval show for a controller (`ControllerName`, `handler.rs:754`): the profile's display name, else the login username. Its read starts with the socket, beside the read loop (`:349`). Until #5053 the read loop waited on it, so a read the database never answered left every frame unread, the page's `ping` among them. Now the first frame that needs the name waits on it, a frame whose text holds `"rc:` (`:686-692`), for up to 2 s (`NAME_WITHIN`, `:743`). The read loop takes one frame at a time, so the frames behind that one, a `ping` among them, wait with it, once per connection. Past the 2 s the login username stands for the connection's life, the sessions it starts later included, even if the read answers after. A read still out then, or at the connection's end, is aborted. |
-| The deadline | 30 s from the open (`WS_CONNECTED_DEADLINE_MS`, `ui/src/stores/ws.ts:116`), one ping period: a person waits on this frame, as on an asked ping, and no ask can come due sooner, so `checkDownward` has nothing to tighten before the frame (`:590`). Each socket in a row that missed its frame doubles the next one's wait, up to 120 s (`connectedDeadlineMs`, `:140`; `WS_CONNECTED_DEADLINE_MAX_MS`, `:132`; counted in `connectedLate`, `:567`), and any `connected` frame, a page's first or a re-connect, sets it back to 30 s (`markConnected`, `:426`), as a sign-out does (`disconnect`, `:961`). A close before the frame, a socket ended for a dead ping leg (#5041) and a hidden page neither count nor set it back. The second wait is twice a selection, so a frame one selection holds lands 30 s inside it; it equals a retried write's two selections, so a frame that write holds can race it, and then the third socket connects with 60 s in hand. The cap is twice a retried write's two selections, so no bound of the server's sits on it. It stays at 120 s because a socket whose frame never comes is ended only at the cap. |
-| The redial | The same end and jitter as #5041's (`redialDead`, `:506`). A pod that opens sockets and answers none is dialed by each of its pages after 30 s, 60 s, then every 120 s, each plus the jitter: never faster than an asked ping's redial, and four times slower once at the cap. A socket that closes still redials after 3 s. |
+| The deadline | 30 s from the open (`WS_CONNECTED_DEADLINE_MS`, `ui/src/stores/ws.ts:116`), one ping period: a person waits on this frame, as on an asked ping, and no ask can come due sooner, so `checkDownward` has nothing to tighten before the frame (`:679`). Each socket in a row that missed its frame doubles the next one's wait, up to 120 s (`connectedDeadlineMs`, `:153`; `WS_CONNECTED_DEADLINE_MAX_MS`, `:132`; counted in `connectedLate`, `:655`), and any `connected` frame, a page's first or a re-connect, sets it back to 30 s (`markConnected`, `:452`), as a sign-out does (`disconnect`, `:1056`). A close before the frame, a socket ended for a dead ping leg (#5041) and a hidden page neither count nor set it back. The second wait is twice a selection, so a frame one selection holds lands 30 s inside it; it equals a retried write's two selections, so a frame that write holds can race it, and then the third socket connects with 60 s in hand. The cap is twice a retried write's two selections, so no bound of the server's sits on it. It stays at 120 s because a socket whose frame never comes is ended only at the cap. |
+| The redial | The same end and jitter as #5041's (`redialDead`, `:534`). A pod that opens sockets and answers none is dialed by each of its pages after 30 s, 60 s, then every 120 s, each plus the jitter: never faster than an asked ping's redial, and four times slower once at the cap. A socket that closes still redials after 3 s. |
 | The remote-control viewer | Its pre-flight waits up to 5 s for a connected socket, then sends its request into the open one anyway; its request bound's ask finds no connected socket and asks nothing, and its ladder waits for the socket (`ws_down`). The store's own deadline ends the socket 30 s after its open (longer after sockets in a row that missed their frame), and the request goes again on the next socket the moment it connects. |
 
 The cells are `ui/src/__tests__/stores/wsDownwardLiveness.spec.ts` (`#5049:`) and, for
@@ -1466,6 +1473,53 @@ clock by `crates/core/src/user_analytics.rs`'s own cells: a write held a day pas
 socket's end closes nothing until it returns, so a give-up at any bound up to the day
 fails (`spawn_row_never_gives_up_on_its_write`, `:571`), and the close stamps the
 socket's end, whether the write returned before it or after (`:597`, `:618`).
+
+#### Before the open (#5052)
+
+#5041 holds a connected socket to an answer for each ping, and #5049 holds a socket that
+has opened to its `connected` frame. Neither held a dial whose upgrade is never
+answered. Such a socket stays `CONNECTING`, with no `onopen` and no `onclose`, and the
+WebSocket API gives the page no timeout of its own. The page showed itself connecting,
+with no chat push, no presence and no call signalling, and a remote-control Connect
+retried on `ws_down` with no end. The dial now arms a deadline for its open, under the
+same switch, the same hidden-page rule and the same count as #5049's:
+
+```mermaid
+sequenceDiagram
+    participant P as Page (ui/src/stores/ws.ts)
+    participant N as The pod's nginx (location /ws)
+    participant S as Server (crates/api/src/ws/handler.rs)
+    P->>N: dial (new WebSocket), the wait armed (awaitOpen, 30 s)
+    N->>S: the upgrade request (nginx waits up to a day for its answer)
+    S->>S: session check, tenant read held, socket budget
+    Note over P: 30 s from the dial and no open
+    P->>P: openLate: a miss, handlers off, close (redialDead)
+    P->>N: after 0 to 2 s, dial again (this wait 60 s)
+    N->>S: the upgrade request
+    S-->>P: 101 (the read answered)
+    P->>P: opened: the dial's wait cleared, the frame's wait armed (60 s)
+    S-->>P: connected
+    P->>P: markConnected: the count back to 0
+```
+
+| | |
+|---|---|
+| What held a dial | Nothing on the server's side. The pod's nginx waits a day for the upgrade's answer (`proxy_read_timeout 86400`, `files/nginx-pod.conf:211`), and the handler's steps before the answer have no deadline of their own: the tenant read for a dial that names one is one `count` with none (`is_member`, `crates/api/src/ws/handler.rs:181-186`; `crates/services/src/dao/tenant.rs:639`). The browser's own handshake timeout was the only end. Chromium's is 240 s, so a Chromium page whose upgrade was held sat 4 min on each dial, then dialed again 3 s after the failure. |
+| The deadline | From the dial (`connect`, `ui/src/stores/ws.ts:384`; `awaitOpen`, `:565`), the wait #5049 gives the frame, by the same count (`connectedDeadlineMs(connectedMisses)`, `:153`): 30 s, then 60 s, then 120 s while sockets in a row miss their open or their frame. |
+| Why that length | Before the upgrade's answer, nothing on the server's path waits longer than the database's 30 s server selection: past it, the tenant read fails and the dial is refused (403), not opened. A primary election holds the read for seconds. TCP and TLS ahead of it take a healthy link seconds. So the first 30 s cuts no handshake that would have opened, short of one whose read is answered in the last moments of its selection, and that dial opens on the second, which waits 60 s. |
+| Cleared by | The open (`opened`, `:590`), which arms #5049's wait in its place, so the two never run at once: the dial's wait is armed only on a socket still `CONNECTING`, and #5049's only on an open one. With the socket (`cleanup`, `:1040`): a close, a forced redial, a sign-out. By the page leaving view (`onVisibility`, `:694`). |
+| Past it | `openLate` (`:606`) counts a miss and ends the dial through #5041's path (`redialDead`, `:534`): every handler off first, the open's too, then the close, and a dial after 0 to 2 s. The old dial's late open, error or close reaches nothing of the next socket. |
+| The count | #5049's `connectedMisses` (`:230`): a dial ended unopened brought no `connected` frame either, so it is one more socket in a row that missed it. The next dial waits twice as long for its open and, once open, twice as long for its frame. Any `connected` frame and a sign-out set it back (`markConnected`, `:452`; `disconnect`, `:1056`). A dial the browser fails (an upgrade refused, its own handshake timeout) takes the close's own redial at 3 s, and neither counts nor sets it back. |
+| Switch | #5041's `roomler-ws-downward-liveness` = `'0'` (`WS_DOWNWARD_LIVENESS_KEY`, `:176`), read at the dial: no wait, as before. |
+| Hidden page | A page hidden at the dial arms none, going hidden drops it, and back in view a dial still connecting gets its whole wait from then, with the count kept (`onVisibility`, `:694`). |
+| No redial storm | The pages of a pod that answers no dial dial after 30 s, 60 s, then every 120 s, each plus the jitter: 7 dials in ten minutes, never two within one period. The cap, 120 s, is under Chromium's 240 s, so the page and not the browser ends each held dial. |
+| The remote-control viewer | Its pre-flight waits 5 s for a connected socket (`RC_PREFLIGHT_WS_WAIT_MS`, `ui/src/composables/useRemoteControl.ts:357`, `:10817-10818`), then sends into the dial, which drops the request. Its ladder finds no connected socket and waits for one (`ws_down`, `:10465`), until the status watcher fires the retry (`:10590-10591`). The store ends the dial 30 s after it went out, and the request rides the next socket the moment it connects. |
+| What it leaves | The page's wait only. What the server does with the request it held stays as it was: bounding the tenant read before the upgrade's answer is #5052's server half, a change of its own. |
+
+The cells are `ui/src/__tests__/stores/wsDownwardLiveness.spec.ts` (`#5052:`) and, for
+the viewer, `ui/src/__tests__/composables/useRemoteControl.downwardRedial.spec.ts`
+(`#5052 —`). The store's line in the console is ``[WS] the dial was not answered within
+30 s: the socket never opened (#5052) … the next socket waits 60 s``.
 
 ### The control socket at a network change (FR-22 Part 5)
 
@@ -2257,7 +2311,7 @@ stateDiagram-v2
 #### A person's sockets are the seats of their pages (FR-162 P2)
 
 A page names itself on every dial with `page=<id>`, an id it makes once per load
-(`ui/src/stores/ws.ts:293`, `:36`). The server reads 16 to 64 characters of the base64url
+(`ui/src/stores/ws.ts:316`, `:36`). The server reads 16 to 64 characters of the base64url
 alphabet as a page's name and anything else as no name, and refuses no dial for the word
 (`page_named`, `crates/core/src/ws/upgrade.rs:89`). A person's sockets are counted by
 **seats**: one for each page, and one for each socket that names no page (`admit_person`,
@@ -2301,7 +2355,7 @@ stateDiagram-v2
   `{"type":"socket:seat_ended"}` and then a close frame with the code 4030 and the reason
   `seat-ended`, on its connection's queue behind what that holds (`tell_page`,
   `crates/api/src/ws/handler.rs:522`). The page answers with its own close, within 5 s or
-  the socket is dropped, and waits for its person (`park`, `ui/src/stores/ws.ts:652`).
+  the socket is dropped, and waits for its person (`park`, `ui/src/stores/ws.ts:746`).
 - **When every seat carries a call or a session, the newest page is the one told**, as
   its socket's first frames and with no `connected` frame ahead of them, and nothing live
   is cut.
