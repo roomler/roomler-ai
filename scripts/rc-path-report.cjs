@@ -4840,7 +4840,7 @@ function selfTest() {
         Number(mtu[1]) - Number(overhead[1]) - Number(overhead[2]) === D42.messageLen &&
         /Train::new\(meters\.take\(\)\.max_payload\)/.test(probe) &&
         Math.round((1000 * D42.messageLen) / D42.wireLen) / 1000 === D42.factor,
-      "D42's packet is the train's: the association's first MTU less SCTP's headers is the 1,200 a message carries, and 1,200 of 1,297 is 0.925",
+      "D42's packet is the train's on webrtc-sctp's own packet (an association with no size set, the legacy arm of FR-167 D36's dc_packet): its INITIAL_MTU less SCTP's headers is the 1,200 a message carries, and 1,200 of 1,297 is 0.925. A dc_packet session's message is 1,160, which D42 does not convert",
       [mtu && mtu[1], overhead && overhead.slice(1)],
     );
     const missing = Object.keys(LINES).filter((k) => !LINES[k].test(agentSrc.replace(/\\\r?\n\s*/g, '')));

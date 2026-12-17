@@ -8275,6 +8275,52 @@ At DEBUG it says each of the first 64 errors in a row it reads past after the fi
 
 The seven run on Linux with the fork's whole suite, in the `webrtc-ice` entry of `ci.yml`'s `vendored-tests` matrix; all nine run on Windows in `test-binds.yml`'s `vendored-webrtc-ice-windows`, under the bind audit, and the job fails when fewer than nine pass ([testing.md](testing.md#how-tests-bind-4500)).
 
+### 11.25 A data channel's packet fits the smallest relayed path (#5043, FR-167 D36)
+
+A session's data channels ride one SCTP association over DTLS, and every packet it sent was 1,228 B, a constant of the vendored webrtc-sctp (`INITIAL_MTU`, `crates/vendored/webrtc-sctp/src/association/mod.rs:62`) with no way to set another. Under the AES-GCM DTLS every session negotiates ([FR-101](fr/FR-101-rc-session-hygiene.md) P1) that is a 1,265 B UDP payload, and through TURN on an IPv6 path a 1,317 B packet: 37 B over IPv6's minimum MTU of 1,280. On a path that carries no more, the DTLS handshake, the SCTP handshake, DCEP and the SACKs all pass, because they are small, and every full DATA packet is lost and sent again at the same size, for good. The channel opens, the agent writes the first key frame, and the viewer holds 0 B until it gives up; only an RTP rescue paints. That is #5043's field failure, on an Android Chrome whose relayed leg was such a path, and the lab's A-M read reproduced it.
+
+| On the wire, a full DATA packet | before | now |
+|---|---|---|
+| SCTP payload (one DATA chunk's data) | 1,200 | 1,160 |
+| + SCTP common header 12, DATA chunk header 16 | 1,228 | 1,188 |
+| + DTLS record header 13, GCM nonce 8, tag 16 | 1,265 | 1,225 |
+| + TURN ChannelData 4, UDP 8, IPv6 40 | **1,317** | **1,277** |
+| fits a 1,280 B path | no | yes |
+
+The budget is 1,191 B (`SCTP_BUDGET`, `agents/roomlerd/src/rc_transport.rs:56`: 1,280 less IPv6 40, UDP 8, ChannelData 4 and the GCM record's 37, libwebrtc's `kSctpMtu`). Every SCTP packet is whole 4-byte words, because each chunk is padded to 4 B in its packet (`Packet::marshal_to`, `crates/vendored/webrtc-sctp/src/packet.rs:172`), so the largest packet within it is 1,188 (`SCTP_PACKET`, `:62`), a full chunk of 1,160 B of data.
+
+**Three layers, one rule: with a size set, no packet the association sends, its headers and padding included, is larger than that size.**
+
+| Layer | What it does | Unset |
+|---|---|---|
+| vendored webrtc-sctp | `Config::max_packet_size` (`association/mod.rs:247`), held to 512 (`MIN_PACKET_SIZE`, `:70`)..=1,228 and stored rounded down to whole words in the association's `mtu` (`association_internal.rs:142-147`), so one full packet is `max_payload` + 28. With a size set (`exact_packets`, `:57`), the bundler (`:2281`) and fast retransmit (`:552`) count each chunk's header and padding (`data_chunk_wire_size`, `mod.rs:75`) | 1,228, and upstream's count, byte for byte: it reads the next chunk's data alone, so a bundle can pass 1,228 by that chunk's 16 B header and its padding (1,150 + 50 B marshal to 1,248) |
+| vendored webrtc | `SettingEngine::set_sctp_max_packet_size` (`crates/vendored/webrtc/src/api/setting_engine/mod.rs:138`), handed to the association by `RTCSctpTransport::start` (`sctp_transport/mod.rs:180`) | 0 |
+| roomlerd | `rc_transport::Policy::sctp_packet`, set from the session's paths by `Policy::for_paths` (`rc_transport.rs:130`) after `from_env` in `AgentPeer::new` (`agents/roomlerd/src/peer.rs:523`), applied with FR-101's two settings, and logged on the session's `rc ICE: overlay` line as `sctp_packet=` (`:537`) | `rc_media_legacy=dc_packet`: 0 |
+
+Only the remote-desktop peer sets it. Tunnel and overlay peers build their own engines, never call the setter, and send byte for byte what they sent before: FR-148 P4b-1's golden (`association_internal/deadline_test.rs:977`) holds that, untouched. The over-bundle at 1,228 stays theirs (`test_an_unset_size_keeps_upstreams_over_bundle`), for the tunnel side's own issue, [#5063](https://github.com/roomler/roomler-ai/issues/5063).
+
+**What it costs.** 1,160 B of payload in 1,253 B on an IPv4 wire instead of 1,200 in 1,293: 0.25 % of goodput, and 3.4 % more packets for the same bytes. The agent's rate and delivery code reads the payload from the association's gauges (`max_payload`, FR-148 P0), not a constant, so it follows. FR-148's path report converts a train's edges to the wire's rate only at D42's packet (`message_len=1200`, `scripts/rc-path-report.cjs:1932`); a `dc_packet` session's train says `message_len=1160`, which the report converts nothing for, and says why. Its path timeline reads a T3's one-packet window as the session's own packet (`packetOf`, `scripts/rc-path-timeline.cjs:319`).
+
+**The switch.** The media path `dc_packet` ([FR-167](fr/FR-167-rc-media-pipeline-finished.md) D36, `agents/roomlerd/src/media_paths.rs:88`), built and on by default (`:295`). The packet is the switch's alone, never the environment's: a forced test policy is set from the paths too. `rc_media_legacy=dc_packet` sends a session back to webrtc-sctp's own packet and count, byte for byte, and is pushable, since it only takes the new size away; the session's `sctp_packet=0` says so. It stands on nothing and nothing stands on it.
+
+**What it does not cover.** Before TURN binds a channel, data rides Send and Data indications, 36 B or more of header instead of 4, which no packet near this size fits on a 1,280 B IPv6 path (libwebrtc's 1,191 has the same gap); the browser binds on its first DTLS packet, so it is brief there. An IPv4 path under 1,257 B still leans on fragmentation, and the legacy CBC suite (`ROOMLERD_DTLS_LEGACY_SUITES=1`) adds 50 to 65 B, not 37. The general cure is path MTU discovery (PLPMTUD), later. Control chunks are not bounded by the size (a SACK's gap blocks), as before. The size also fits the product's own mesh (a 1,280 B TUN, `agents/roomlerd/src/overlay.rs:45`), where a full packet was fragmented before.
+
+**The cells.**
+
+| Cell | It proves |
+|---|---|
+| `rc_transport::tests::relayed_path_mtu::the_first_key_frame_crosses_a_1280_byte_relayed_path` (`rc_transport.rs:689`) | two webrtc-rs peers on a vnet, the agent's with the session's policy for the default paths, and a router that drops every UDP datagram of the agent's over 1,228 B: an 80 kB key frame reaches the viewer within 10 s, and the path drops nothing. Red before the fix: the viewer held 0 of 80,000 B, and the path had dropped the agent's datagrams of up to 1,265 B while passing everything small |
+| `…::legacy_dc_packet_sends_the_old_packet_which_the_path_drops` (`:706`) | the kept negative control and the switch: `rc_media_legacy=dc_packet` holds the viewer at 0 B on the same path, and the largest datagram it drops is 1,265 B |
+| `…::a_second_channel_and_loss_keep_every_packet_within_the_path` (`:732`) | a second channel's 50 B messages between video messages whose last chunk is 1,100 B (upstream's count would bundle them to 1,196), and one fitting datagram in 40 lost, so fast retransmit and T3 re-bundle: every byte of both arrives, and no datagram is over the path's size |
+| `…::the_rig_carries_the_first_key_frame_on_an_open_path` | the rig delivers on a path that drops nothing |
+| `rc_transport::tests::the_sctp_packet_fits_the_smallest_relayed_path`, `…::the_paths_give_the_sctp_packet_and_legacy_sets_none` | 1,191 and 1,188 from their parts, tied to the RED's path; the paths give the packet, and legacy sets none |
+| `test_packet_size_unset_is_upstreams_and_a_set_one_is_whole_words_within_bounds` (`crates/vendored/webrtc-sctp/src/association/association_internal/association_internal_test.rs:1928`) | unset: 1,228, 1,200 and upstream's count; 1,191: 1,188 and 1,160; 1,228 set: exact; held to 512..=1,228 |
+| `test_a_chunk_that_would_pass_the_packet_size_starts_the_next_packet` (`:1954`), `test_a_bundle_never_marshals_past_the_packet_size` (`:1967`), `test_a_fast_retransmission_never_marshals_past_the_packet_size` (`:1993`) | with a size set, no bundle and no fast retransmission marshals past it, and every chunk is sent once |
+| `test_an_unset_size_keeps_upstreams_over_bundle` (`:2015`) | unset, 1,150 + 50 B still marshal to 1,248 B; 1,228 set splits them |
+| `test_sctp_max_packet_size_roundtrip` (`crates/vendored/webrtc/src/api/setting_engine/setting_engine_test.rs`) | the setter, and 0 by default |
+
+The field reads that prove it are [FR-167](fr/FR-167-rc-media-pipeline-finished.md)'s §8 rows for #5043: the lab's A-M grid, a real Chrome on a 1,280 B relayed path, 0 of 5 painted before (15 attempts, each opening its channel and carrying 0 B) while the same path at 1,300 B painted 5 of 5; then the canary on the fix's own build, both arms.
+
 ## 12. Performance targets & budget
 
 ### 12.0 Input to photon, measured (FR-98)

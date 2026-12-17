@@ -6966,6 +6966,7 @@ pub(crate) mod shaped_link {
             net_conn,
             max_receive_buffer_size: rwnd,
             max_message_size: 0,
+            max_packet_size: 0,
             name: name.to_owned(),
         };
         let (agent, viewer) = match path {
@@ -9367,6 +9368,7 @@ pub(crate) mod shaped_link {
                 net_conn,
                 max_receive_buffer_size: rwnd,
                 max_message_size: 0,
+                max_packet_size: 0,
                 name: name.to_owned(),
             };
             let (agent, viewer) = match path {

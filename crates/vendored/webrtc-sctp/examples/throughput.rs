@@ -67,6 +67,7 @@ fn main() -> Result<(), Error> {
                     net_conn: Arc::new(conn),
                     max_receive_buffer_size: 0,
                     max_message_size: 0,
+                    max_packet_size: 0,
                     name: "recver".to_owned(),
                 };
                 let a = Association::server(config).await?;
@@ -113,6 +114,7 @@ fn main() -> Result<(), Error> {
                     net_conn: conn,
                     max_receive_buffer_size: 0,
                     max_message_size: 0,
+                    max_packet_size: 0,
                     name: "sender".to_owned(),
                 };
                 let a = Association::client(config).await.unwrap();

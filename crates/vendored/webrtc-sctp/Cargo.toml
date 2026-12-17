@@ -305,6 +305,27 @@
 #     that waited in no queue. Nothing the association sends changes.
 #     `span_word_test` in gauges.rs holds its tests (the least across SACKs
 #     lands in each word, whole; a take of one word leaves the other).
+#   - src/association/mod.rs and src/association/association_internal.rs
+#     (#5043): `Config::max_packet_size`, the largest packet the association
+#     sends, headers and padding included. Upstream had no way to send a
+#     smaller packet, and 1,228 of SCTP is 1,265 B of UDP under AES-GCM DTLS:
+#     37 B over a 1,280 B IPv6 path through TURN, where every full DATA
+#     packet is dropped, and retransmitted at the same size, while
+#     everything small passes. Unset (0), nothing changes, byte for byte:
+#     upstream's `INITIAL_MTU` (1,228) and upstream's count in the bundler
+#     and in fast retransmit (the FR-148 P4b-1 golden in deadline_test.rs
+#     holds it). Set, the size is held to `MIN_PACKET_SIZE` (512) ..=
+#     `INITIAL_MTU` and rounded down to a multiple of 4 (1,191 asked =
+#     1,188, so a full chunk's data is 1,160 and its packet 1,188), and
+#     `exact_packets` makes the bundler and fast retransmit count each
+#     chunk's header and padding (`data_chunk_wire_size`): upstream counted
+#     the next chunk's data alone, so a bundle can pass the limit by its
+#     16 B header and the padding (1,150 + 50 B marshal to 1,248). Every
+#     example's and test's `Config` names the new field (0). Its tests, in
+#     src/association/association_internal/association_internal_test.rs:
+#     unset is upstream's and keeps its over-bundle, a set size is whole
+#     words within bounds, a chunk that would pass the size starts the next
+#     packet, no bundle and no fast retransmission marshals past it.
 
 [package]
 edition = "2021"

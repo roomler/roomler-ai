@@ -96,6 +96,10 @@ pub struct SettingEngine {
     /// native peers to keep single-stream DC throughput link-bound at
     /// high BDP. Roomler patch — not in upstream webrtc-rs 0.12.
     pub(crate) sctp_max_receive_buffer_size: u32,
+    /// The largest SCTP packet the association sends, padding included.
+    /// 0 = webrtc-sctp's fixed 1,228 (`INITIAL_MTU`). Roomler patch (#5043)
+    /// on a patch of the vendored webrtc-sctp (`Config::max_packet_size`).
+    pub(crate) sctp_max_packet_size: u32,
 }
 
 impl SettingEngine {
@@ -123,6 +127,23 @@ impl SettingEngine {
     /// Roomler patch — consumed by `RTCSctpTransport::start`.
     pub(crate) fn get_sctp_max_receive_buffer_size(&self) -> u32 {
         self.sctp_max_receive_buffer_size
+    }
+
+    /// set_sctp_max_packet_size sets the largest SCTP packet the data
+    /// channels' association sends, its headers and padding included. 0 (the
+    /// default) keeps webrtc-sctp's fixed 1,228. Over DTLS the UDP payload is
+    /// this plus the record's overhead (37 B with AES-128-GCM), so 1,191 fits
+    /// a 1,280 B IPv6 path through TURN, as libwebrtc's `kSctpMtu` does.
+    /// Roomler patch (#5043) — not in upstream webrtc-rs 0.12.
+    pub fn set_sctp_max_packet_size(&mut self, bytes: u32) {
+        self.sctp_max_packet_size = bytes;
+    }
+
+    /// get_sctp_max_packet_size returns the configured SCTP packet size. 0
+    /// means webrtc-sctp's own. Roomler patch (#5043) — consumed by
+    /// `RTCSctpTransport::start`.
+    pub(crate) fn get_sctp_max_packet_size(&self) -> u32 {
+        self.sctp_max_packet_size
     }
 
     /// detach_data_channels enables detaching data channels. When enabled

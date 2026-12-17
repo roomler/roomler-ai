@@ -49,6 +49,12 @@ pub struct AssociationInternal {
     control_queue: ControlQueue,
     pub(crate) mtu: u32,
     max_payload_size: u32, // max DATA chunk payload size
+    // roomler (#5043): the caller set `Config::max_packet_size`, so a packet
+    // counts every byte it carries: each chunk's header and its padding to
+    // 4 B. Unset, the bundler and fast retransmit keep upstream's counting,
+    // byte for byte, which lets a bundle pass `mtu` (by the next chunk's
+    // 16 B header and up to 3 B of padding per chunk).
+    exact_packets: bool,
     cumulative_tsn_ack_point: u32,
     advanced_peer_tsn_ack_point: u32,
     use_forward_tsn: bool,
@@ -126,7 +132,19 @@ impl AssociationInternal {
             tsn += 1;
         }
 
-        let mtu = INITIAL_MTU;
+        // roomler (#5043): the caller's packet size, upstream's when unset.
+        // Every chunk is padded to 4 B and the common header is 12, so a
+        // packet is always a multiple of 4: the size is stored rounded down
+        // to one (1,191 asked = 1,188), so one full packet is exactly
+        // `max_payload_size` + 28 at every size. It is held to
+        // `MIN_PACKET_SIZE`..=`INITIAL_MTU`: above upstream's 1,228 is UDP
+        // that no path this crate is tuned for carries.
+        let exact_packets = config.max_packet_size != 0;
+        let mtu = if exact_packets {
+            config.max_packet_size.clamp(MIN_PACKET_SIZE, INITIAL_MTU) & !3
+        } else {
+            INITIAL_MTU
+        };
         // RFC 4690 Sec 7.2.1
         //  o  The initial cwnd before DATA transmission or after a sufficiently
         //     long idle period MUST be set to min(4*MTU, max (2*MTU, 4380
@@ -170,6 +188,7 @@ impl AssociationInternal {
             control_queue: ControlQueue::new(),
             mtu,
             max_payload_size: mtu - (COMMON_HEADER_SIZE + DATA_CHUNK_HEADER_SIZE),
+            exact_packets,
             cumulative_tsn_ack_point: tsn - 1,
             advanced_peer_tsn_ack_point: tsn - 1,
             use_forward_tsn: false,
@@ -528,7 +547,13 @@ impl AssociationInternal {
                     //      of cwnd and SHOULD NOT delay retransmission for this single
                     //		packet.
 
-                    let data_chunk_size = DATA_CHUNK_HEADER_SIZE + c.user_data.len() as u32;
+                    // roomler (#5043): with a size set, the chunk's padding
+                    // too, as the packet carries it; unset, upstream's count.
+                    let data_chunk_size = if self.exact_packets {
+                        data_chunk_wire_size(c.user_data.len())
+                    } else {
+                        DATA_CHUNK_HEADER_SIZE + c.user_data.len() as u32
+                    };
                     if self.mtu < fast_retrans_size + data_chunk_size {
                         break;
                     }
@@ -2247,13 +2272,27 @@ impl AssociationInternal {
             //   single packet.  Furthermore, DATA chunks being retransmitted MAY be
             //   bundled with new DATA chunks, as long as the resulting packet size
             //   does not exceed the path MTU.
-            if bytes_in_packet + c.user_data.len() as u32 > self.mtu {
+            //
+            // roomler (#5043): with a size set (`exact_packets`), a chunk
+            // counts what it puts on the wire, its header and padding with
+            // its data, and never closes an empty packet. Unset, upstream's
+            // count, byte for byte: the check reads the data alone, so a
+            // bundle can pass `mtu` by the next chunk's header and padding.
+            let (check, chunk_size) = if self.exact_packets {
+                let wire = data_chunk_wire_size(c.user_data.len());
+                (wire, wire)
+            } else {
+                let len = c.user_data.len() as u32;
+                (len, DATA_CHUNK_HEADER_SIZE + len)
+            };
+            let full = bytes_in_packet + check > self.mtu;
+            if full && !(self.exact_packets && chunks_to_send.is_empty()) {
                 packets.push(self.create_packet(chunks_to_send));
                 chunks_to_send = vec![];
                 bytes_in_packet = COMMON_HEADER_SIZE;
             }
 
-            bytes_in_packet += DATA_CHUNK_HEADER_SIZE + c.user_data.len() as u32;
+            bytes_in_packet += chunk_size;
             chunks_to_send.push(Box::new(c));
         }
 
