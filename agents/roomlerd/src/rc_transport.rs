@@ -70,10 +70,10 @@ pub struct Policy {
     /// Restrict DTLS to [`GCM_SUITES`]; false = webrtc-dtls' default list.
     pub gcm_only: bool,
     /// #5043, FR-167 D36 — the largest SCTP packet the session's data
-    /// channels send, [`SCTP_PACKET`], counted as it marshals. 0 sets none,
-    /// which leaves webrtc-sctp's fixed 1,228 and its upstream count, byte
-    /// for byte: 37 B too large for the smallest relayed path. The session's
-    /// paths decide it ([`Policy::for_paths`]), not the environment.
+    /// channels send, [`SCTP_PACKET`], counted as it marshals. 0 sets none
+    /// (webrtc-sctp's fixed 1,228 and its upstream count, byte for byte), and
+    /// is what the default and the environment give: only the session's paths
+    /// set it ([`Policy::for_paths`]), so the switch is the one road to it.
     pub sctp_packet: u32,
 }
 
@@ -82,7 +82,7 @@ impl Default for Policy {
         Self {
             replay_window: DEFAULT_REPLAY_WINDOW,
             gcm_only: true,
-            sctp_packet: SCTP_PACKET,
+            sctp_packet: 0,
         }
     }
 }
@@ -106,7 +106,7 @@ impl Policy {
         Self {
             replay_window,
             gcm_only: !legacy_suites.is_some_and(truthy),
-            sctp_packet: SCTP_PACKET,
+            sctp_packet: 0,
         }
     }
 
@@ -203,8 +203,12 @@ mod tests {
             (1_228 + DTLS_GCM_RECORD) as usize > relayed_path_mtu::PATH_BUDGET,
             "webrtc-sctp's own packet does not"
         );
-        assert_eq!(Policy::default().sctp_packet, SCTP_PACKET);
-        assert_eq!(Policy::parse(Some("0"), Some("1")).sctp_packet, SCTP_PACKET);
+        assert_eq!(Policy::default().sctp_packet, 0, "only the paths set it");
+        assert_eq!(
+            Policy::parse(Some("0"), Some("1")).sctp_packet,
+            0,
+            "nor the env"
+        );
     }
 
     /// FR-167 D36 — the session's paths give the packet, whatever the
@@ -216,13 +220,13 @@ mod tests {
         let default = MediaPaths::default();
         assert!(default.is_new(MediaPath::DcPacket), "on by default");
         let forced = Policy {
-            sctp_packet: 0,
+            sctp_packet: 1_228,
             ..Policy::default()
         };
         assert_eq!(forced.for_paths(&default).sctp_packet, SCTP_PACKET);
         let legacy = resolve(&parse(Some("dc_packet")), &Entries::default());
         assert!(!legacy.is_new(MediaPath::DcPacket));
-        assert_eq!(Policy::default().for_paths(&legacy).sctp_packet, 0);
+        assert_eq!(forced.for_paths(&legacy).sctp_packet, 0);
         // It moves nothing else.
         let p = Policy::parse(Some("128"), Some("1")).for_paths(&legacy);
         assert_eq!((p.replay_window, p.gcm_only), (128, false));
@@ -586,6 +590,8 @@ mod tests {
             lost: u64,
             largest_passed: usize,
             largest_dropped: usize,
+            /// The agent association's fast retransmits (FR-148 P0's gauges).
+            fast_retransmits: u64,
             seen: String,
         }
 
@@ -645,6 +651,18 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             };
+            // The association's slot can be held for a moment: its gauges
+            // answer `None` then, so look again before the peers close.
+            let mut gauges = None;
+            for _ in 0..100 {
+                gauges = agent.sctp().gauges().map(|g| g.peek());
+                if gauges.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let (fast_retransmits, t3_expiries) =
+                gauges.map_or((0, 0), |g| (g.fast_retransmits, g.t3_expiries));
             let run = Run {
                 held,
                 received: total(),
@@ -652,10 +670,13 @@ mod tests {
                 lost: path.lost.load(Ordering::SeqCst),
                 largest_passed: path.largest_passed.load(Ordering::SeqCst),
                 largest_dropped: path.largest_dropped.load(Ordering::SeqCst),
+                fast_retransmits,
                 seen: format!(
                     "the viewer held {} of {sent} B in {held:?}; the path passed {} of the \
                      agent's datagrams (largest {} B), dropped {} over its size (largest {} B) \
-                     and lost {}, budget {:?}, sctp_packet {}",
+                     and lost {}, budget {:?}, sctp_packet {}; the agent's association made \
+                     {fast_retransmits} fast retransmits and {t3_expiries} T3 expiries \
+                     (gauges read: {})",
                     total(),
                     path.passed.load(Ordering::SeqCst),
                     path.largest_passed.load(Ordering::SeqCst),
@@ -664,6 +685,7 @@ mod tests {
                     path.lost.load(Ordering::SeqCst),
                     cell.budget,
                     policy.sctp_packet,
+                    gauges.is_some(),
                 ),
             };
             // A peer must be closed: dropping it frees nothing.
@@ -726,8 +748,9 @@ mod tests {
         /// B, the pair that upstream's count bundles past the packet
         /// (1,100 + 50 B marshal to 1,196), and the path loses one datagram
         /// in 40 that fits, so fast retransmit and T3 re-bundle what was in
-        /// flight. Every byte of both channels arrives, and no datagram of
-        /// the agent's is over the path's size.
+        /// flight: the agent association's own count shows that fast
+        /// retransmit ran. Every byte of both channels arrives, and no
+        /// datagram of the agent's is over the path's size.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_second_channel_and_loss_keep_every_packet_within_the_path() {
             let full = (SCTP_PACKET - 28) as usize;
@@ -743,6 +766,11 @@ mod tests {
             .await;
             assert!(run.held.is_some(), "{}", run.seen);
             assert!(run.lost > 0, "the loss ran: {}", run.seen);
+            assert!(
+                run.fast_retransmits > 0,
+                "fast retransmit re-sent under the size: {}",
+                run.seen
+            );
             assert_eq!(run.dropped, 0, "{}", run.seen);
             assert!(run.largest_passed <= PATH_BUDGET, "{}", run.seen);
         }

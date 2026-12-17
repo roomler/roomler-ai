@@ -1993,17 +1993,17 @@ fn test_a_bundle_never_marshals_past_the_packet_size() -> Result<()> {
 fn test_a_fast_retransmission_never_marshals_past_the_packet_size() -> Result<()> {
     let mut a = sized_association(1191);
     a.cumulative_tsn_ack_point = 0;
-    // 12 + (16 + 1,100) + (16 + 47 + 1 of padding) = 1,192 B, past 1,188.
-    // Upstream's count, 12 + 16 + 1,100 + 16 + 47 = 1,191, would retransmit
-    // both in one packet.
-    for (tsn, len) in [(1, 1100), (2, 47)] {
+    // 12 + (16 + 1,101 + 3 of padding) + (16 + 43 + 1) = 1,192 B, past 1,188.
+    // Upstream's count, 12 + 16 + 1,101 + 16 + 43 = 1,188, retransmits both in
+    // one packet, which marshals to that 1,192: this pair tells the two apart.
+    for (tsn, len) in [(1, 1101), (2, 43)] {
         let mut c = sent(tsn, len, false);
         c.miss_indicator = 3;
         a.inflight_queue.push_no_check(c);
     }
     a.will_retransmit_fast = true;
     let packets = a.gather_outbound_fast_retransmission_packets(vec![]);
-    assert_eq!(wire_sizes(&packets)?, vec![12 + 16 + 1100]);
+    assert_eq!(wire_sizes(&packets)?, vec![12 + 16 + 1104]);
     Ok(())
 }
 

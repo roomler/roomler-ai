@@ -135,9 +135,9 @@
 #     getter, and `RTCSctpTransport::start` hands it to the association as
 #     `Config::max_packet_size` (a patch of the vendored webrtc-sctp): the
 #     largest SCTP packet it sends. 0, the default, keeps webrtc-sctp's fixed
-#     1,228; the agent's remote-desktop sessions set 1,191, which fits a
-#     1,280 B IPv6 path through TURN under AES-GCM DTLS, as libwebrtc's
-#     `kSctpMtu` does. src/sctp_transport/sctp_transport_test.rs's two
+#     1,228; the agent's remote-desktop sessions set 1,188, the whole-word
+#     packet within 1,191, which fits a 1,280 B IPv6 path through TURN under
+#     AES-GCM DTLS, as libwebrtc's `kSctpMtu` (1,191) does. src/sctp_transport/sctp_transport_test.rs's two
 #     `Config`s name the field (0), and setting_engine_test.rs's
 #     `test_sctp_max_packet_size_roundtrip` locks the setter and the default.
 #
