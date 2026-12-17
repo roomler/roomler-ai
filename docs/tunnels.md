@@ -688,7 +688,7 @@ Three links had to break, one in each place that owned it:
 |---|---|---|
 | `webrtc` | `send`/`send_text` take the channel out of its slot instead of holding the slot's lock across the write. They take turns on a `send_lock` of their own, which `close()` and `buffered_amount()` never take: the slot lock was the only thing ordering a channel's writes, and two at once shared a stream sequence number or split a message | `crates/vendored/webrtc/src/data_channel/mod.rs:378`, `:89` |
 | `webrtc-sctp` | a stream's reset (the EOS a channel's close queues) is queued at once if no writer is parked in flow control, otherwise right after it, on a task. The close goes on either way. A write holds its stream's `write_turn` from its shutdown check until its chunks are queued, and the reset waits for that turn too, so it never goes ahead of a write the check let through | `crates/vendored/webrtc-sctp/src/stream/mod.rs:584`, `:324`, `queue/pending_queue.rs:261` |
-| `webrtc-sctp` | the association's close closes the pending queue's semaphore, which lets every parked writer go with an error instead of waiting forever | `src/association/association_internal.rs:284`, `queue/pending_queue.rs:254` |
+| `webrtc-sctp` | the association's close closes the pending queue's semaphore, which lets every parked writer go with an error instead of waiting forever | `src/association/association_internal.rs:303`, `queue/pending_queue.rs:254` |
 
 #1856's comment expected a transport that is really gone to fail the association's `recv`.
 Nothing below SCTP ever fails it on a dead path, because the ICE agent's conn ends only when
@@ -764,8 +764,8 @@ kept a task past its baseline in those 90 runs.
 
 **A close while a channel is still being taken up (#4103).** The SCTP transport takes up each
 channel the browser opens on a task of its own (`accept_data_channels`,
-`crates/vendored/webrtc/src/sctp_transport/mod.rs:246`), and the loop's body awaits the agent's
-`on_data_channel` handler (`:339`), which awaits in turn (`agents/roomlerd/src/peer.rs:1304`).
+`crates/vendored/webrtc/src/sctp_transport/mod.rs:249`), and the loop's body awaits the agent's
+`on_data_channel` handler (`:342`), which awaits in turn (`agents/roomlerd/src/peer.rs:1304`).
 Upstream's stop woke that task with one `notify_waiters()`, which wakes only the waiters of that
 instant and stores nothing, and the loop made its next wait after the body. So a stop that came
 while the task was in its body was lost: the task waited for good, holding the association, the
@@ -773,9 +773,9 @@ DTLS conn under it and that conn's outgoing loop, two tasks over the baseline. U
 was 2 runs in 2,958 and 2 in 5,652 of a test that closes as its channel opens. By reading, the
 conn also holds the ICE conn, and with it the session's UDP sockets, as a peer that was never
 closed does. The stop is now a `watch` value that `stop` sets first and keeps
-(`sctp_transport/mod.rs:231`). The loop and `start` read it before they wait (`stopped`,
+(`sctp_transport/mod.rs:234`). The loop and `start` read it before they wait (`stopped`,
 `:107`), so a stop from any moment before is seen. `start` reads it again under the
-association's slot lock (`:189`), so an association whose handshake ended as the stop came is
+association's slot lock (`:192`), so an association whose handshake ended as the stop came is
 closed instead of stored. With the fix, none of 12,000 runs of that test, six at once on two
 CPUs, left a task.
 
@@ -787,7 +787,7 @@ CPUs, left a task.
 `read_sctp` (`crates/vendored/webrtc-sctp/src/stream/mod.rs:202`). A stream is shut down two
 ways: by its own `shutdown`, which a channel's close runs (`:444`), and by the association's
 `unregister_stream`, which its close runs for every stream
-(`src/association/association_internal.rs:390`). Each sets `read_shutdown` and then wakes
+(`src/association/association_internal.rs:409`). Each sets `read_shutdown` and then wakes
 the reads of that instant with one `notify_waiters()`, and only the first one wakes anything.
 Upstream's read checked the flag and the queue, and made its wait only once it had found
 nothing to read. So a shutdown that landed between the check and the wait was lost. The read
@@ -810,14 +810,14 @@ then shuts the channel's stream (`:455`), which sets `read_shutdown` before its 
 was set. That arm also runs the channel's `on_close` handler, as it did whenever the read
 ended the loop. A close that comes before the channel is stored shuts nothing: the accept
 loop lists the channel and calls the agent's handler before `handle_open`
-(`crates/vendored/webrtc/src/sctp_transport/mod.rs:337-347`). The association's close,
+(`crates/vendored/webrtc/src/sctp_transport/mod.rs:340-350`). The association's close,
 which the peer's close always reaches, then sets the flag on every stream, and ends that
 loop the same way.
 
 | Test (`crates/vendored/webrtc-sctp/src/`) | Holds | Before the fix |
 |---|---|---|
 | `test_stream_a_read_sees_a_shutdown_between_its_check_and_its_wait` (`stream/stream_test.rs:676`) | on one thread, the test holds the stream's reassembly-queue lock, so a read stops there, past its check of the flag; the channel's close (`shutdown(Both)`) runs, the lock goes, and the read returns `(0, Unknown)` within 5 s | the read waited for good, in 10 runs of 10 |
-| `test_assoc_close_ends_a_read_between_its_check_and_its_wait` (`association/association_internal/association_internal_test.rs:1482`) | the same, with the association's close in place of the channel's | the read waited for good, in 10 runs of 10 |
+| `test_assoc_close_ends_a_read_between_its_check_and_its_wait` (`association/association_internal/association_internal_test.rs:1496`) | the same, with the association's close in place of the channel's | the read waited for good, in 10 runs of 10 |
 | `test_stream_a_chunk_that_races_a_read_still_wakes_it` (`stream/stream_test.rs:725`) | a chunk that races a read for the queue's lock is read, whichever takes the lock first, and a wake-up the read took but did not need is kept for the next wait | passes: it guards the data path the fix moved |
 
 With the fix each of the three passed 200 runs of 200, one at a time, and the fork's whole
@@ -963,7 +963,7 @@ the fix is there and no caller changed:
 ⚠️ **The product reaches only the first two.** The agent's associations keep the default
 maximum message size of 65,536 bytes: the vendored `webrtc` passes 0
 (`crates/vendored/webrtc/src/sctp_transport/mod.rs:177`), which means the default
-(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:116`,
+(`crates/vendored/webrtc-sctp/src/association/association_internal.rs:122`,
 `association/mod.rs:67`), and `prepare_write` refuses a larger write before it waits
 (`stream/mod.rs:350`). So every agent and tunnel send is below the large threshold and is all
 or nothing: a cut send was never sent. `send_control_notice`'s retry therefore sends its notice
@@ -989,7 +989,7 @@ crate's in-memory bridge, with a queue of a few KiB, and close the pair at the e
 
 | Test | Holds | On master's code |
 |---|---|---|
-| `test_assoc_a_write_cut_by_its_timeout_leaves_no_gap` (`association/association_test.rs:2866`) | video fills the queue while the link holds every packet; a timeout cuts a notice on the ordered control stream; once the link moves, the next notice is read, and `buffered_amount` is what it was before the cut, then 0 | `the next notice never arrived: the peer waits for the cut notice's stream sequence number`; `buffered_amount` 1,500 once everything was acknowledged |
+| `test_assoc_a_write_cut_by_its_timeout_leaves_no_gap` (`association/association_test.rs:2872`) | video fills the queue while the link holds every packet; a timeout cuts a notice on the ordered control stream; once the link moves, the next notice is read, and `buffered_amount` is what it was before the cut, then 0 | `the next notice never arrived: the peer waits for the cut notice's stream sequence number`; `buffered_amount` 1,500 once everything was acknowledged |
 | `test_assoc_a_large_write_cut_part_way_is_never_read_in_part` (`:3002`) | a 20,000-byte write cut after its first chunks: the peer reads it whole, once, then the next message | the next message never arrived; `buffered_amount` 12,800 at rest |
 | `test_assoc_writes_cut_at_any_wait_keep_the_stream_whole` (`:3532`) | seeded: writers share one ordered stream, each write awaited or cut at a random wait (turn, lock, room, a later chunk's room): only whole messages, each writer's in order, none twice, every `Ok` write read; every task's end is read, so a panic in the write path fails the round; no large message begins while anything is owed, and the overdraft stays under the largest message | seed `0x3755`: 37 of the 47 writes that returned `Ok` were never read |
 | `test_assoc_writes_cut_on_two_threads_keep_the_queue_accounting` (`:3561`) | the same on two worker threads, and the queue's accounting exact once drained; at every sample while the writers run, the overdraft is at most (1 + the large messages that began while something was owed, as the queue counts them) times the largest message | uses the fix's accessors |
@@ -1050,7 +1050,7 @@ never shows it:
 
 | Condition | Why | Anchor |
 |---|---|---|
-| the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4482`, `:5463`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2642` |
+| the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4482`, `:5463`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2681` |
 | the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7645`, `:2293`, `agents/roomlerd/src/peer.rs:12074`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
 | the stall outlasts the notice's first attempt | the lock state is polled every 2 s and an attempt has a budget of 2 s, so an attempt can start up to 2 s after the lock and is cut 2 s later | `agents/roomlerd/src/peer.rs:1588`, `:6497`, `agents/roomlerd/src/lock_state.rs:1272` |
 

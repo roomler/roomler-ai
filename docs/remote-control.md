@@ -567,7 +567,7 @@ AC23's case, TURN blackholed: the hold ran to its bound, and the session opened 
 INFO per-session ICE path detected (adaptive bitrate) session_id=<id> relay=false local_typ=Host local_proto=Udp local_addr=100.64.0.12:50123 remote_typ=Relay remote_proto=Udp remote_addr=100.64.0.9:50200 waited_ms=0 opening=route route=mesh-relayed hold_ms=2500 hold_exit=bound
 ```
 
-`route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:374`, `rc-path-timeline.cjs:371`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21), with one field added last since FR-148 AC33, `viewer_relay`; under `route` it decides "rides the overlay" by the same predicate. Beside it, one `session carrier reconciled (FR-148 P4)` line names each change that the viewer's report of its own leg makes to the recorded carrier, on the same pair, and both scripts read it as no path change (`scripts/rc-path-report.cjs:976`, `rc-path-timeline.cjs:1069`) ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
+`route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:374`, `rc-path-timeline.cjs:399`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21), with one field added last since FR-148 AC33, `viewer_relay`; under `route` it decides "rides the overlay" by the same predicate. Beside it, one `session carrier reconciled (FR-148 P4)` line names each change that the viewer's report of its own leg makes to the recorded carrier, on the same pair, and both scripts read it as no path change (`scripts/rc-path-report.cjs:976`, `rc-path-timeline.cjs:1101`) ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
 
 **The path line and the carrier record can name different pairs, as built.** The path line names the pair the pump opened on, which is the first selection (`path_detected`, `agents/roomlerd/src/carrier_rank.rs:264`). The carrier record reads the pair again after its 2 s settle (`observe`, `agents/roomlerd/src/session_carrier.rs:892`), because the controlling browser nominates each better pair as its check passes. In one lab session on 0.4.240 the agent selected four pairs in 520 ms, so its path line named the first and its carrier record the fourth. The agent's `selected pair changed: <from> -> <to>` lines, at WARN, name every move between the two (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:441`). For the pair the session settled on, read the carrier record, and after it any `session carrier reconciled` line: that line keeps the record's pair and changes only its carrier, by the viewer's report ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)). For the pair whose type fixed the pump's constrained flag at its opening, read the path line.
 
@@ -3147,8 +3147,8 @@ MacBook proves what it buys.
 `capture_wait`, `capture_stage`, R7's `dc_sink` (FR-135 §7.1) and D34's `one_clock` (FR-167 D34).
 A device turns it on with `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`, and
 the entry brings `one_clock` (`media_paths::resolve_guarded`, below). A canary that leaves one of
-the first three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:660`](../agents/roomlerd/src/media_paths.rs#L660)).
-A flipped default takes only where the first three are new (`:672`), so R12's flip waits for
+the first three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:680`](../agents/roomlerd/src/media_paths.rs#L680)).
+A flipped default takes only where the first three are new (`:692`), so R12's flip waits for
 R7's, and there it brings `one_clock` as a canary entry does (#5040's review, m1). So a release
 that flips `high_refresh`'s default takes it with `one_clock`'s default still off, and it can never
 run new code over an old `one_clock`.
@@ -7249,11 +7249,11 @@ them in FR-148's P5V runs, against O20's bar of one in ten.
 
 **The mark.** Under `on`, before the first discardable frame written on `video-deadline`, the lane
 marks its SCTP stream deadline-limited (`RTCSctpTransport::mark_deadline_stream`,
-`crates/vendored/webrtc/src/sctp_transport/mod.rs:498`, FR-148 P4b-1): once per stream, and only for a
+`crates/vendored/webrtc/src/sctp_transport/mod.rs:501`, FR-148 P4b-1): once per stream, and only for a
 frame that would ride it, a declared viewer's discardable frame on a framed session with the channel
 open. A viewer that never declares never has its stream marked. The stream is the channel's `id()`,
 which the vendored webrtc's accept path sets to the stream the viewer opened the channel on, before
-the agent's handler sees it (FR-148 P4b, `sctp_transport/mod.rs:335`). Before P4b every channel the
+the agent's handler sees it (FR-148 P4b, `sctp_transport/mod.rs:338`). Before P4b every channel the
 viewer opened read 0 there. With the agent the DTLS client, as it answers today, the viewer's streams
 are odd, so the mark asked for a stream the association did not have and was refused. With the viewer
 the DTLS client, stream 0 is its first channel, `input`, which the mark would have marked in
