@@ -1786,8 +1786,8 @@ mod tests {
         assert_eq!(v["refused"], serde_json::json!(["encode_stage:legacy"]));
         assert_eq!(
             v["new"],
-            serde_json::json!(["stats", "media_plan"]),
-            "FR-167 #4995: what runs on new code, the defaults here"
+            serde_json::json!(["stats", "media_plan", "dc_packet"]),
+            "FR-167 #4995 and D36 (#5043): what runs on new code, the defaults here"
         );
 
         let id = ObjectId::new();
@@ -1835,7 +1835,8 @@ mod tests {
                 "capture_stage",
                 "dc_sink",
                 "one_clock",
-                "high_refresh"
+                "high_refresh",
+                "dc_packet"
             ])
         );
         end.cancel();
@@ -1892,7 +1893,8 @@ mod tests {
                 "media_plan",
                 "capture_wait",
                 "capture_stage",
-                "dc_sink"
+                "dc_sink",
+                "dc_packet"
             ]),
             "the paths it ran stay"
         );
