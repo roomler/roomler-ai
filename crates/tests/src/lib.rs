@@ -501,6 +501,12 @@ mod sleep_announce_tests;
 /// what it holds, an hour reaches `stats_sockets`, and the two switches.
 #[cfg(test)]
 mod socket_budget_tests;
+/// #5053 — a user socket's connect path with its database behind a forwarder
+/// that holds the analytics write and the display-name read: `connected` and
+/// the first `pong` within a bound; the row written and closed, a late one
+/// too.
+#[cfg(test)]
+mod socket_connect_tests;
 #[cfg(test)]
 mod ssh_grant_ack_tests;
 #[cfg(test)]

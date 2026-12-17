@@ -348,7 +348,7 @@ flowchart TD
 
 | Moment | What the store holds | What a rejoining page's start does |
 |---|---|---|
-| The dying pod exits | On SIGTERM it runs `shutdown_cleanup` and exits 3 s later without ending its user sockets (`crates/api/src/main.rs:370`), so their close (`crates/api/src/ws/handler.rs:661`) never runs. Every session stays open, the count up, the call in progress | Sessions are open: no orphan. The page's start (`stores/conference.ts:885`) and join (`:887`) tell no one |
+| The dying pod exits | On SIGTERM it runs `shutdown_cleanup` and exits 3 s later without ending its user sockets (`crates/api/src/main.rs:370`), so their close (`crates/api/src/ws/handler.rs:672`) never runs. Every session stays open, the count up, the call in progress | Sessions are open: no orphan. The page's start (`stores/conference.ts:885`) and join (`:887`) tell no one |
 | A new pod boots | The pod that takes the startup lease (`main.rs:235`, 120 s) ends every call in progress and closes their sessions (`maintenance.rs:21`, `:63`) | The first page back flips the call and tells the room once, as since #5047. The other pages' starts find it begun seconds ago: no orphan |
 | The leaves ran, the end did not | Every session closed seconds ago, the count 0, the call in progress since long ago | The room emptied within the window: no orphan |
 
@@ -1331,7 +1331,7 @@ first Ping one period in, and say why in their own two lines
   redial (FR-162 P2, `:746` `park`): it dials once when it comes into view again, or
   when its person presses Reconnect on its notice (`:774` `resume`). Every dial names
   its page (`:316`). Every end of the socket runs its cleanup once
-  (`crates/api/src/ws/handler.rs:456`).
+  (`crates/api/src/ws/handler.rs:459`).
 - The page holds the other direction (#5041,
   [below](#a-socket-that-delivers-nothing-to-the-page-5041)): a `ping` it sends in view
   must be followed by some frame from the server within 60 s, or 30 s for a ping someone
@@ -1343,7 +1343,7 @@ first Ping one period in, and say why in their own two lines
 - One rule holds on an agent's control socket and on a browser tab's socket: the
   WebSocket library answers a Ping with one Pong, with the Ping's payload, and neither
   read loop sends a Pong (#4675, `crates/modules/fleet/src/socket.rs:1194`; #4692,
-  `crates/api/src/ws/handler.rs:497`).
+  `crates/api/src/ws/handler.rs:500`).
 - Every socket holds a place in its pod's table of sockets, under its identity, from
   its upgrade to the end of its task. The table is counted and recorded, and it
   refuses no socket. At `act` it ends one kind: a device's oldest socket that has said
@@ -1360,7 +1360,7 @@ reached the server, each was answered into the socket, and no answer reached the
 whose ladder re-sent each retry into the same socket
 ([remote-control.md §12.1.9](remote-control.md#1219-a-signalling-socket-that-delivers-nothing-down-5041)).
 
-The server answers each `ping` with a `pong` (`crates/api/src/ws/handler.rs:714-717`).
+The server answers each `ping` with a `pong` (`crates/api/src/ws/handler.rs:725-728`).
 The page now holds the socket to it, as an agent holds its control socket to its
 receive deadline:
 
@@ -1446,8 +1446,10 @@ stateDiagram-v2
 | | The server's connect path, and the deadline that holds it |
 |---|---|
 | Before the open | The session check (`verify_access_token`, `crates/api/src/ws/handler.rs:154`), the tenant check for a dial that names one (`is_member`, `:184`), and the socket budget (`admit_person`, `:226`). All of it is the handshake's, so none of it is against this deadline, which runs from the upgrade's answer. The dial's own wait holds it (#5052, [below](#before-the-open-5052)). |
-| Between the open and the frame | The upgrade task (`:234`) checks the budget's verdict (`:242`), writes the socket's analytics row when stats are on (`open_session`, `:258`; one `insert_one`, `crates/core/src/user_analytics.rs:219`), and then queues `connected` as the socket's first frame (`handler.rs:307-311`), ahead of the writer it starts (`:313`). The writer sends it under the 30 s send deadline (`USER_SOCKET_SEND_DEADLINE`, `crates/core/src/ws/writer.rs:65`). |
-| What can delay it | The analytics row ahead of `connected` (`open_session`): milliseconds, a primary election seconds. A database with no primary holds the row to the driver's server selection, 30 s (`crates/db/src/connection.rs:8-17` sets no `serverSelectionTimeoutMS`, and no connection string in this repository does, so the driver's default applies), and a write the driver retries makes two selections. The frame then comes just after the page's first 30 s wait, every time, so that wait loses the race and the second, 60 s, connects. Reads a secondary serves may still work in that spell. A write the database takes and never answers (a majority write concern with no `wtimeout` while replication stalls, a stalled disk) holds the frame for as long as that lasts. Each socket the page ends then leaves one upgrade task on the server waiting on its row, and the 120 s cap makes them pile up four times slower than one a period. #5053 is the server's fix: the frame no longer waits on the row. |
+| Between the open and the frame | The upgrade task (`:234`) checks the budget's verdict (`:242`) and starts the socket's analytics row when stats are on (`SessionRow::open`, `:261`). That builds the row and hands its one `insert_one` to a task of its own (`spawn_row`, `crates/core/src/user_analytics.rs:299-306`), so it returns at once. The upgrade task then queues `connected` as the socket's first frame (`handler.rs:313-318`), ahead of the writer it starts (`:320`). The writer sends it under the 30 s send deadline (`USER_SOCKET_SEND_DEADLINE`, `crates/core/src/ws/writer.rs:65`). Since #5053 nothing between the open and the frame waits on the database. |
+| What can delay it | Only the writer's send deadline. A database with no primary, or one that takes the row's write and never answers (a majority write concern with no `wtimeout` while replication stalls, a stalled disk), holds the row's task, not the frame. Until #5053 the write sat ahead of `connected` with no bound of its own. No primary held the frame to the driver's server selection, 30 s (`crates/db/src/connection.rs:8-17` sets no `serverSelectionTimeoutMS`, and no connection string in this repository does, so the driver's default applies), and a write the driver retries makes two selections, so the page's first 30 s wait lost that race every time. A write never answered held the frame for as long as that lasted, and each socket the page ended left one upgrade task on the server waiting on its row. The deadline below is sized for such a server. |
+| The analytics row | `SessionRow` (`crates/core/src/user_analytics.rs:207`) is a guard that stands for the socket. The upgrade task hands it to the connection, whose cleanup drops it first, ahead of every await there (`UserConn::close`, `handler.rs:601`). `serve` runs that cleanup once the writer has gone, within 1 s of the socket's end (`WRITER_ENDS_WITHIN`, `crates/core/src/ws/writer.rs:103`; a page told its seat is ended has 5 s to answer first). So the guard's drop stamps the socket's end (`user_analytics.rs:213-219`), not the cleanup's: the cleanup awaits Redis, bounded, and the conference module's read for a call session on the connection (`find_call_room_for_connection`), which has no bound of its own. The row's task (`spawn_row`, `:292`) writes the row, waits for the guard to go, and then closes it with the end the guard stamped (`close_row`, `:312`, which moves only an open row). A row whose write returns after its socket ended is closed at once, at the socket's end, so its `duration_s` does not carry the stall. While the database answers, a socket's end never leaves its row open. The write has no timeout, on purpose: a timeout that drops a write the server has already taken lets the row land later with nothing left to close it, and the analytics read an open row as connected until now (`$ifNull: [$ended_at, $$NOW]`, `crates/api/src/routes/stats.rs:1311`). What a stalled write costs: one parked task for each socket opened during the stall, the ended ones included, and, while a primary that has taken the write leaves it unanswered, one of the pool's connections. In a stall of writes alone (a majority write concern with no `wtimeout` while replication stalls), ten such writes hold the whole pool, the driver's default (no deploy configuration in this repository sets `max_pool_size`, `crates/db/src/connection.rs:10`), and the pod's other operations on the primary, reads included (the handshake's `is_member`, the cleanup's call-session read), wait behind them until the stall ends. With no primary at all the write waits in server selection, which holds no connection. The bound that would free the pool and still leave the row to its close is the server's, a `wtimeout` on the row's write concern: a follow-up. A row is still left open by a close that fails (no primary at the socket's end), by a pod's exit, which closes no socket's row, and by an insert whose answer was lost and which lands after the close. |
+| The display name | The name the viewee's overlay and the owner's approval show for a controller (`ControllerName`, `handler.rs:764`): the profile's display name, else the login username. Its read starts with the socket, beside the read loop (`:350`). Until #5053 the read loop waited on it, so a read the database never answered left every frame unread, the page's `ping` among them. Now the first frame that needs the name waits on it, a frame whose text holds `"rc:` (`:696-702`), for up to 2 s (`NAME_WITHIN`, `:753`). The read loop takes one frame at a time, so the frames behind that one, a `ping` among them, wait with it, once per connection. Past the 2 s the login username stands for the connection's life, the sessions it starts later included, even if the read answers after. A read still out then, or at the connection's end, is aborted. |
 | The deadline | 30 s from the open (`WS_CONNECTED_DEADLINE_MS`, `ui/src/stores/ws.ts:116`), one ping period: a person waits on this frame, as on an asked ping, and no ask can come due sooner, so `checkDownward` has nothing to tighten before the frame (`:679`). Each socket in a row that missed its frame doubles the next one's wait, up to 120 s (`connectedDeadlineMs`, `:153`; `WS_CONNECTED_DEADLINE_MAX_MS`, `:132`; counted in `connectedLate`, `:655`), and any `connected` frame, a page's first or a re-connect, sets it back to 30 s (`markConnected`, `:452`), as a sign-out does (`disconnect`, `:1056`). A close before the frame, a socket ended for a dead ping leg (#5041) and a hidden page neither count nor set it back. The second wait is twice a selection, so a frame one selection holds lands 30 s inside it; it equals a retried write's two selections, so a frame that write holds can race it, and then the third socket connects with 60 s in hand. The cap is twice a retried write's two selections, so no bound of the server's sits on it. It stays at 120 s because a socket whose frame never comes is ended only at the cap. |
 | The redial | The same end and jitter as #5041's (`redialDead`, `:534`). A pod that opens sockets and answers none is dialed by each of its pages after 30 s, 60 s, then every 120 s, each plus the jitter: never faster than an asked ping's redial, and four times slower once at the cap. A socket that closes still redials after 3 s. |
 | The remote-control viewer | Its pre-flight waits up to 5 s for a connected socket, then sends its request into the open one anyway; its request bound's ask finds no connected socket and asks nothing, and its ladder waits for the socket (`ws_down`). The store's own deadline ends the socket 30 s after its open (longer after sockets in a row that missed their frame), and the request goes again on the next socket the moment it connects. |
@@ -1458,6 +1460,23 @@ store's line in the console says which deadline ended a socket: ``[WS] no `conne
 frame from the server within 30 s of the socket's open … (#5049) … the next socket waits
 60 s`` for this one, with the socket's own wait and the next one's, and
 `[WS] no frame from the server within … of a ping … (#5041)` for a ping's.
+
+The server's cells are `crates/tests/src/socket_connect_tests.rs`. Their database sits
+behind `MongoStall` (`crates/tests/src/fixtures/mongo_stall.rs`), a forwarder that holds
+the commands a cell names (`insert` on `ws_sessions`, `find` on `users`, `find` on
+`room_members`) and answers everything else, heartbeats included, as a primary that
+answers its monitors and stalls a write. With the first two held, a new socket gets
+`connected`, and its first `ping` its `pong`, within 5 s. A healthy socket's row is
+written and closed at its end. A socket that ends while its write is held, and its
+cleanup's call-session read with it, leaves no open row once both are answered, 3 s
+later, and its row reads the socket's end, not the write's return or the cleanup's. The
+row's task is held to its order on a paused clock by `crates/core/src/user_analytics.rs`'s
+own cells: a write held a day past its socket's end closes nothing until it returns, so
+a give-up in `spawn_row` at any bound up to the day fails
+(`spawn_row_never_gives_up_on_its_write`, `:579`), and the close stamps the socket's
+end, whether the write returned before it or after (`:605`, `:626`). A bound put inside
+the insert that `open` hands the task is the server cell's to catch, when it is shorter
+than that cell's hold.
 
 #### Before the open (#5052)
 
@@ -2322,7 +2341,7 @@ stateDiagram-v2
   socket is left 90 s (`REPLACED_FOR`, `crates/core/src/ws/budget.rs:190`), and a seat
   keeps sixteen of them (`REPLACED_KEPT`, `:186`). Past either, `act` drops the socket
   with nothing written, as it drops a device's (`seat_end`,
-  `crates/api/src/ws/handler.rs:382`).
+  `crates/api/src/ws/handler.rs:385`).
   A replaced socket that carries a call or a session is not ended by its time: a page
   that has dialed again has its call on the older socket until it takes it over. Past its
   time, its task asks the table again as soon as nothing runs on it, and `act` drops it
@@ -2339,7 +2358,7 @@ stateDiagram-v2
   `crates/core/src/ws/budget.rs:406`). Its page reads the line
   `{"type":"socket:seat_ended"}` and then a close frame with the code 4030 and the reason
   `seat-ended`, on its connection's queue behind what that holds (`tell_page`,
-  `crates/api/src/ws/handler.rs:521`). The page answers with its own close, within 5 s or
+  `crates/api/src/ws/handler.rs:524`). The page answers with its own close, within 5 s or
   the socket is dropped, and waits for its person (`park`, `ui/src/stores/ws.ts:746`).
 - **When every seat carries a call or a session, the newest page is the one told**, as
   its socket's first frames and with no `connected` frame ahead of them, and nothing live
@@ -2472,7 +2491,7 @@ the upgrade's wait: the end is heard while the work is out and the work goes on,
 socket that is already ended starts none.
 
 Nine unit tests hold the end of a person's socket by the budget (`serve`,
-`crates/api/src/ws/handler.rs:456`, and `seat_end`, `:382`). A told page reads what its
+`crates/api/src/ws/handler.rs:459`, and `seat_end`, `:385`). A told page reads what its
 connection had queued, then the line and the close frame, and its own close ends the
 socket. A page that does not answer is dropped at the bound, the writer's end ends that
 wait at once, and a dropped socket is written nothing. The seat's end is heard as told at

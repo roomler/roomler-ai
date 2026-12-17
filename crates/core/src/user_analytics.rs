@@ -184,62 +184,140 @@ fn is_id_like(seg: &str) -> bool {
     hex24 || uuid || numeric
 }
 
-/// Open a WS session row and return its id (for the close update).
-#[allow(clippy::too_many_arguments)]
-pub async fn open_session(
-    state: &crate::Core,
-    user_id: ObjectId,
-    tenant_id: Option<ObjectId>,
-    ua: &str,
-    ip: Option<IpAddr>,
-) -> Option<ObjectId> {
-    if !state.settings.stats.enabled {
-        return None;
-    }
-    let info = parse_ua(ua);
-    // The IP is resolved and DROPPED here — it is never written.
-    let country = ip
-        .and_then(|ip| state.geoip.country(ip))
-        .unwrap_or_else(|| "unknown".to_string());
-    let id = ObjectId::new();
-    let doc = doc! {
-        "_id": id,
-        "user_id": user_id,
-        "tenant_id": tenant_id,
-        "started_at": DateTime::now(),
-        "ended_at": bson::Bson::Null,
-        "browser": info.browser,
-        "platform": info.platform,
-        "country": country,
-        "pod": state.pod.pod_id.clone(),
-    };
-    match state
-        .db
-        .collection::<bson::Document>(WS_SESSIONS)
-        .insert_one(doc)
-        .await
-    {
-        Ok(_) => Some(id),
-        Err(e) => {
-            tracing::debug!(%e, "ws session open persist failed");
-            None
+/// #5053 — a user socket's analytics row, written off the socket's path.
+///
+/// [`SessionRow::open`] builds the row at once, its `started_at` the socket's
+/// start, and hands its write to a task of its own: the socket goes on to its
+/// `connected` frame without waiting on the database. The guard stands for
+/// the socket. Dropping it, at the socket's end, stamps that end and has the
+/// task close the row with it ([`close_row`]), once the write has returned: a
+/// row that lands after its socket ended is closed too, at the socket's end,
+/// not at the write's return.
+///
+/// Until #5053 the socket's task awaited the write ahead of `connected`, with
+/// no bound of its own. A database that took the write and never answered
+/// held the first frame of every new socket on its pod, while each page
+/// waited on its socket and dialled again into the same write.
+///
+/// ⚠️ The write has no bound here either, on purpose ([`spawn_row`] says
+/// why). `spawn_row_never_gives_up_on_its_write` pins `spawn_row`'s side; a
+/// bound put inside the insert `open` hands it is the server cell's to catch
+/// (`crates/tests/src/socket_connect_tests.rs`), when shorter than its hold.
+#[must_use = "dropping the guard closes the row: hold it for the socket's life"]
+pub struct SessionRow {
+    /// Sent, with the socket's end, when the guard drops: the task's signal
+    /// to close the row. `None` with stats off: no row, no task.
+    ends: Option<tokio::sync::oneshot::Sender<DateTime>>,
+}
+
+impl Drop for SessionRow {
+    fn drop(&mut self) {
+        if let Some(ends) = self.ends.take() {
+            // The task is gone only with the runtime: nobody to tell then.
+            let _ = ends.send(DateTime::now());
         }
     }
 }
 
-/// Close a WS session row, stamping its duration.
-pub async fn close_session(state: &crate::Core, id: ObjectId) {
-    let now = DateTime::now();
+impl SessionRow {
+    /// Start the socket's row: built now, written by a task of its own, and
+    /// closed by that task once the write has returned and the guard is
+    /// gone. With `stats.enabled` off there is no row.
+    pub fn open(
+        state: &crate::Core,
+        user_id: ObjectId,
+        tenant_id: Option<ObjectId>,
+        ua: &str,
+        ip: Option<IpAddr>,
+    ) -> Self {
+        if !state.settings.stats.enabled {
+            return Self { ends: None };
+        }
+        let info = parse_ua(ua);
+        // The IP is resolved and DROPPED here — it is never written.
+        let country = ip
+            .and_then(|ip| state.geoip.country(ip))
+            .unwrap_or_else(|| "unknown".to_string());
+        let id = ObjectId::new();
+        let doc = doc! {
+            "_id": id,
+            "user_id": user_id,
+            "tenant_id": tenant_id,
+            "started_at": DateTime::now(),
+            "ended_at": bson::Bson::Null,
+            "browser": info.browser,
+            "platform": info.platform,
+            "country": country,
+            "pod": state.pod.pod_id.clone(),
+        };
+        let rows = state.db.collection::<bson::Document>(WS_SESSIONS);
+        let insert = rows.clone();
+        spawn_row(
+            async move {
+                if let Err(e) = insert.insert_one(doc).await {
+                    // Closed all the same: an insert whose answer was lost
+                    // may have landed, and a close that finds no row is a
+                    // no-op.
+                    tracing::debug!(%e, "ws session open persist failed");
+                }
+            },
+            move |ended_at| async move { close_row(&rows, id, ended_at).await },
+        )
+    }
+}
+
+/// #5053 — the row's task: its `write`, then the guard's drop, then its
+/// `close` with the socket's end that the drop stamped. What `open` hands it
+/// is the database's part; the order, and the absence of a bound, are this
+/// function's, so a cell can hold both to the letter.
+///
+/// ⚠️ No bound on the write, on purpose:
+/// - A give-up stops the client waiting, not the server: an insert it has
+///   taken lands later, after the close found nothing to close, and stays
+///   open. The analytics reads an open row as connected until now
+///   (`$ifNull: [$ended_at, $$NOW]`, `crates/api/src/routes/stats.rs`).
+/// - What the wait holds is one parked task for each socket opened during
+///   the stall, the ended ones included, and, only while a primary has taken
+///   the write and not answered, one of the pool's connections
+///   (`max_pool_size`, the driver's 10 unless configured). With no primary
+///   at all the write waits in server selection, which holds no connection
+///   and ends in an error at its own bound.
+/// - ⚠️ The limit: in a stall of writes alone (a majority write concern with
+///   no `wtimeout` while replication stalls), ten parked writes hold the
+///   whole pool, and the pod's other operations on the primary, reads
+///   included, wait in its checkout behind them until the stall ends. A
+///   give-up would free its connection and bring back the row that lands
+///   open; the bound that frees it and keeps the row closable is the
+///   server's, a `wtimeout` on the row's write concern (a follow-up).
+fn spawn_row<W, C, F>(write: W, close: C) -> SessionRow
+where
+    W: std::future::Future<Output = ()> + Send + 'static,
+    C: FnOnce(DateTime) -> F + Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (ends, ended) = tokio::sync::oneshot::channel::<DateTime>();
+    tokio::spawn(async move {
+        write.await;
+        // The guard drops at the socket's end, or dropped while the write was
+        // out: either way the end it stamped is the row's. A guard gone
+        // without a send cannot be (its `Drop` sends); now stands in.
+        let ended_at = ended.await.unwrap_or_else(|_| DateTime::now());
+        close(ended_at).await;
+    });
+    SessionRow { ends: Some(ends) }
+}
+
+/// Close a WS session row at `ended_at`, the socket's end, stamping its
+/// duration. Only an open row: a second close moves nothing.
+async fn close_row(rows: &mongodb::Collection<bson::Document>, id: ObjectId, ended_at: DateTime) {
     let update = vec![doc! { "$set": {
-        "ended_at": bson::Bson::DateTime(now),
+        "ended_at": bson::Bson::DateTime(ended_at),
         "duration_s": { "$divide": [
-            { "$subtract": [ bson::Bson::DateTime(now), "$started_at" ] },
+            { "$subtract": [ bson::Bson::DateTime(ended_at), "$started_at" ] },
             1000,
         ]},
     }}];
-    if let Err(e) = state
-        .db
-        .collection::<bson::Document>(WS_SESSIONS)
+    if let Err(e) = rows
         .update_one(doc! { "_id": id, "ended_at": bson::Bson::Null }, update)
         .await
     {
@@ -443,5 +521,129 @@ mod tests {
         assert_eq!(built_on(0), "1970-01-01");
         // Out of `DateTime`'s range: still logged, never a panic.
         assert_eq!(built_on(u64::MAX), format!("epoch {}", u64::MAX));
+    }
+
+    // ── #5053: the row's task ────────────────────────────────────────────────
+
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// What a cell sees of a row's task, in order.
+    #[derive(Debug, PartialEq)]
+    enum Step {
+        /// The write returned.
+        Written,
+        /// The close ran, with the end it stamps.
+        Closed(DateTime),
+    }
+
+    type Steps = Arc<Mutex<Vec<Step>>>;
+
+    /// A row whose write returns when the cell sends on `release`.
+    fn held_row() -> (SessionRow, tokio::sync::oneshot::Sender<()>, Steps) {
+        let steps: Steps = Arc::default();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (written, closed) = (steps.clone(), steps.clone());
+        let row = spawn_row(
+            async move {
+                let _ = released.await;
+                written.lock().unwrap().push(Step::Written);
+            },
+            move |ended_at| async move {
+                closed.lock().unwrap().push(Step::Closed(ended_at));
+            },
+        );
+        (row, release, steps)
+    }
+
+    /// Lets the row's task run what it can: the cells' runtime has one thread.
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The guard dropped at `[before, after]`: the socket's end.
+    fn drop_timed(row: SessionRow) -> (DateTime, DateTime) {
+        let before = DateTime::now();
+        drop(row);
+        (before, DateTime::now())
+    }
+
+    /// The write held a day past the socket's end, on a paused clock: no
+    /// close until it returns, then the close at once. A give-up on the write
+    /// at any bound up to the day, or a close that does not wait for the
+    /// write, closes while the write is out and fails here; either lets an
+    /// insert the server took land after its close, open for good.
+    #[tokio::test(start_paused = true)]
+    async fn spawn_row_never_gives_up_on_its_write() {
+        let (row, release, steps) = held_row();
+        settle().await;
+        drop(row);
+        settle().await;
+        tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+        settle().await;
+        assert!(
+            steps.lock().unwrap().is_empty(),
+            "a day past the socket's end the write is still out: nothing closed"
+        );
+
+        release.send(()).unwrap();
+        settle().await;
+        let steps = steps.lock().unwrap();
+        assert!(
+            matches!(steps[..], [Step::Written, Step::Closed(_)]),
+            "the close follows the write's return: {steps:?}"
+        );
+    }
+
+    /// A socket that ends while its write is out: the row is closed at the
+    /// socket's end, not when the write returned. The write here returns 50 ms
+    /// of wall clock after the end; a close stamped when it runs would read
+    /// that late, and every such row's `duration_s` would carry the stall.
+    #[tokio::test(start_paused = true)]
+    async fn a_row_is_closed_at_its_sockets_end_not_at_its_writes_return() {
+        let (row, release, steps) = held_row();
+        settle().await;
+        let (before, after) = drop_timed(row);
+        std::thread::sleep(Duration::from_millis(50));
+        release.send(()).unwrap();
+        settle().await;
+
+        let steps = steps.lock().unwrap();
+        let [Step::Written, Step::Closed(ended_at)] = steps[..] else {
+            panic!("written, then closed: {steps:?}");
+        };
+        assert!(
+            before <= ended_at && ended_at <= after,
+            "closed at the socket's end [{before}, {after}], not later: {ended_at}"
+        );
+    }
+
+    /// A healthy socket: its write returns at once, and its row is closed at
+    /// the guard's drop, never before it, with the drop's time.
+    #[tokio::test(start_paused = true)]
+    async fn a_written_row_is_closed_at_its_guards_drop_and_not_before() {
+        let (row, release, steps) = held_row();
+        release.send(()).unwrap();
+        settle().await;
+        tokio::time::advance(Duration::from_secs(24 * 60 * 60)).await;
+        settle().await;
+        assert_eq!(
+            *steps.lock().unwrap(),
+            [Step::Written],
+            "a live socket's row stays open"
+        );
+
+        let (before, after) = drop_timed(row);
+        settle().await;
+        let steps = steps.lock().unwrap();
+        let [Step::Written, Step::Closed(ended_at)] = steps[..] else {
+            panic!("written, then closed: {steps:?}");
+        };
+        assert!(
+            before <= ended_at && ended_at <= after,
+            "closed at the drop [{before}, {after}]: {ended_at}"
+        );
     }
 }
