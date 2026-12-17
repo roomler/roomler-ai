@@ -256,8 +256,8 @@ async fn ws_upgrade_user(
             }
             // #5053 — the analytics row is written off the socket's path: a
             // database that takes the write and never answers holds a task,
-            // not the socket's `connected` frame. Dropped with the socket's
-            // end, the guard has the row closed, once its write has returned.
+            // not the socket's `connected` frame. The connection drops the
+            // guard first at its end, and the row is closed with that end.
             let row = crate::user_analytics::SessionRow::open(
                 &state,
                 user_id,
@@ -265,8 +265,7 @@ async fn ws_upgrade_user(
                 &ua,
                 ip,
             );
-            handle_socket(socket, state.clone(), user_id, username, tid, permit.as_ref()).await;
-            drop(row);
+            handle_socket(socket, state, user_id, username, tid, permit.as_ref(), row).await;
         })
 }
 
@@ -281,6 +280,8 @@ async fn handle_socket(
     dialed_tid: Option<String>,
     // FR-162 — the socket's place in the pod's table, which its task owns.
     permit: Option<&Permit>,
+    // #5053 — the socket's analytics row, held by the connection.
+    row: crate::user_analytics::SessionRow,
 ) {
     let connection_id = Uuid::new_v4().to_string();
     // FR-162 P2 — named in the table ahead of the `connected` frame that
@@ -359,6 +360,7 @@ async fn handle_socket(
         sender: sender.clone(),
         send_deadline,
         rx_deadline,
+        row,
     };
     serve(
         frames,
@@ -576,6 +578,9 @@ struct UserConn {
     send_deadline: Duration,
     /// The receive deadline, for the log line of a socket that reaches it.
     rx_deadline: Duration,
+    /// #5053 — the socket's analytics row. Its drop stamps the socket's end,
+    /// so [`Conn::close`] drops it first, ahead of its cleanup's awaits.
+    row: crate::user_analytics::SessionRow,
 }
 
 impl Conn for UserConn {
@@ -603,8 +608,13 @@ impl Conn for UserConn {
             sender,
             send_deadline,
             rx_deadline,
+            row,
             ..
         } = self;
+        // #5053 — the row's end is the socket's: stamped before the cleanup
+        // below, which awaits Redis and the modules' close hooks, and the
+        // conference module's has no bound of its own.
+        drop(row);
         match &end {
             End::Closed => {}
             End::Failed(e) => warn!(?user_id, %connection_id, %e, "WebSocket error"),

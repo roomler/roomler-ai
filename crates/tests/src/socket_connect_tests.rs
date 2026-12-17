@@ -319,6 +319,11 @@ async fn a_healthy_sockets_row_is_written_and_closed_at_its_end() {
 /// [$ended_at, $$NOW]`). The write stays held [`HELD_PAST_THE_END`] after the
 /// socket ended: a close that ran without waiting for the write, or after
 /// giving it up, has found no row by then, and the row lands open.
+///
+/// The socket's cleanup is held too: the conference module's read for a
+/// call session on the connection (`find` on `room_members`), which every
+/// ending socket makes and which has no bound of its own. The row still
+/// reads the socket's end, not the cleanup's.
 #[tokio::test]
 async fn a_socket_that_ends_before_its_row_lands_leaves_no_open_row() {
     let Stalled { app, stall, rows } = spawn().await;
@@ -336,11 +341,16 @@ async fn a_socket_that_ends_before_its_row_lands_leaves_no_open_row() {
         within(BOUND, || stall.waiting() >= 1).await,
         "the write was sent, and is held"
     );
+    stall.hold("find", roomler_ai_db::models::RoomMember::COLLECTION);
     ws.close(None).await.expect("the close goes out");
     let storage = app.state.ws_storage.clone();
     assert!(
         within(BOUND, || !storage.is_connected(&user)).await,
         "the socket has ended"
+    );
+    assert!(
+        within(BOUND, || stall.waiting() >= 2).await,
+        "the cleanup's read was sent, and is held"
     );
     // The server is this process: its clock is the cell's.
     let ended_by = bson::DateTime::now();

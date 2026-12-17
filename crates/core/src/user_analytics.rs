@@ -200,7 +200,9 @@ fn is_id_like(seg: &str) -> bool {
 /// waited on its socket and dialled again into the same write.
 ///
 /// ⚠️ The write has no bound here either, on purpose ([`spawn_row`] says
-/// why), and `spawn_row_never_gives_up_on_its_write` pins it.
+/// why). `spawn_row_never_gives_up_on_its_write` pins `spawn_row`'s side; a
+/// bound put inside the insert `open` hands it is the server cell's to catch
+/// (`crates/tests/src/socket_connect_tests.rs`), when shorter than its hold.
 #[must_use = "dropping the guard closes the row: hold it for the socket's life"]
 pub struct SessionRow {
     /// Sent, with the socket's end, when the guard drops: the task's signal
@@ -274,13 +276,19 @@ impl SessionRow {
 ///   taken lands later, after the close found nothing to close, and stays
 ///   open. The analytics reads an open row as connected until now
 ///   (`$ifNull: [$ended_at, $$NOW]`, `crates/api/src/routes/stats.rs`).
-/// - What the wait holds is one parked task and, only while a primary has
-///   taken the write and not answered, one of the pool's connections
-///   (`max_pool_size`, the driver's 10 unless configured). A primary in that
-///   state holds the pod's other writes too, a give-up would free nothing
-///   they could use, and the connection comes back with the primary's
-///   answer. With no primary at all the write waits in server selection,
-///   which holds no connection and ends in an error at its own bound.
+/// - What the wait holds is one parked task for each socket opened during
+///   the stall, the ended ones included, and, only while a primary has taken
+///   the write and not answered, one of the pool's connections
+///   (`max_pool_size`, the driver's 10 unless configured). With no primary
+///   at all the write waits in server selection, which holds no connection
+///   and ends in an error at its own bound.
+/// - ⚠️ The limit: in a stall of writes alone (a majority write concern with
+///   no `wtimeout` while replication stalls), ten parked writes hold the
+///   whole pool, and the pod's other operations on the primary, reads
+///   included, wait in its checkout behind them until the stall ends. A
+///   give-up would free its connection and bring back the row that lands
+///   open; the bound that frees it and keeps the row closable is the
+///   server's, a `wtimeout` on the row's write concern (a follow-up).
 fn spawn_row<W, C, F>(write: W, close: C) -> SessionRow
 where
     W: std::future::Future<Output = ()> + Send + 'static,

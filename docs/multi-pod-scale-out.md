@@ -285,7 +285,7 @@ An external viewer's `rc:terminate` takes the same dispatch. `extauth::intercept
 the socket's route like any relayed frame (`extauth.rs:316`).
 
 **The bound.** The relay is awaited, and a socket's frames are read one at a time
-(`crates/api/src/ws/handler.rs:473-495`). So the owner pod has ended the session before the tab's
+(`crates/api/src/ws/handler.rs:475-497`). So the owner pod has ended the session before the tab's
 next frame is read, and a Connect right after a Disconnect gets a new session. A hang-up across pods
 reaches the device within the same-pod time plus `RPC_DEADLINE` (2 s,
 `crates/core/src/cluster/bus.rs:42`), the longest one relayed frame waits on a live bus. The tests
