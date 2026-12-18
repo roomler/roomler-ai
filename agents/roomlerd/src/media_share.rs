@@ -1737,6 +1737,42 @@ mod tests {
         drop(owner);
     }
 
+    /// #5077 — an owner whose own viewer vanished with no end gates its
+    /// production on its own full send queue: its loop still beats every
+    /// 2 ms (`peer.rs`, the backpressure gate), but it fans nothing out. Its
+    /// follower, whose viewer is healthy, must be let go within seconds, well
+    /// under the viewer's 10 s stall: field 12-17, the follower's viewer gave up
+    /// at 10 s and re-dialed, and its owner's end in the re-dial's gap locked a
+    /// Windows console (`lock_on_end`).
+    #[tokio::test]
+    async fn a_follower_of_a_beating_owner_that_sends_nothing_is_released() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5077-GATED");
+        let owner = Arc::new(Pipeline::register(key, ObjectId::new()));
+        let follower = try_join(key, sink(ObjectId::new()), 60).expect("join");
+        // The gated arm: a beat every 2 ms, and no fan-out.
+        let gated = {
+            let owner = owner.clone();
+            tokio::spawn(async move {
+                loop {
+                    owner.beat();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+        };
+        let released = tokio::time::timeout(Duration::from_secs(6), follower.detached()).await;
+        gated.abort();
+        assert_eq!(
+            released.ok(),
+            Some(DetachReason::PipelineClosed),
+            "the follower of a gated owner was never let go: only a new joiner evicts, and only a silent owner"
+        );
+        assert!(
+            registry().lock().unwrap().get(&key).is_none(),
+            "the gated owner's key must be free for the follower's own pump"
+        );
+    }
+
     #[tokio::test]
     async fn duplicate_owner_registration_runs_standalone() {
         let _s = serial();
