@@ -807,6 +807,36 @@ An owner whose capture waits on its host tells them that too, a later joiner
 with the time the wait has left, until its next frame (FR-93's
 `rc:media-waiting`, #3423).
 
+### 6.1 One dead viewer never starves the others (#5077)
+
+The production gate paces the whole pipeline to its slowest link, so a viewer
+that vanishes with no end (a killed browser, a dropped network) used to starve
+every other viewer of the pipeline: its data-channel send parks in SCTP flow
+control on the dead path, its queue fills, and the owner's gate stays shut
+until that session ends, tens of seconds later. The healthy viewer's own stall
+watchdog gave up after 10 s and re-dialed (field, 12-17: and when the dead
+session ended in the re-dial's gap, `lock_on_end` locked the console). Each
+side now lets go of the other within seconds:
+
+| The dead viewer is | What notices | After | What happens |
+|---|---|---|---|
+| the owner's | each follower, while it waits (`FollowerGuard::detached`, `agents/roomlerd/src/media_share.rs:1178`) | the owner fanned out nothing for 4 s (`OWNER_QUIET_RELEASE`, `:284`), read every 500 ms | `release_a_quiet_owner` (`:1221`): the pipeline closes to joins and leaves the registry, and every follower re-dispatches (`PipelineClosed`). The first registers a pipeline of its own, and the owner goes on alone. |
+| a follower's | the owner's gate (`Pipeline::followers_congested`, `:588`) | that follower's queue was full at every read for 4 s (`FOLLOWER_STUCK_SPILL`, `:295`) | that follower is spilled to a pump of its own (`Spilled`), and the gate stops counting it. |
+
+- A healthy owner fans out every ~60 ms even on a still screen, because each DC
+  pump re-sends its last frame as a keepalive (`IDLE_KEEPALIVE` in
+  `agents/roomlerd/src/peer.rs`). Every `fan_out` stamps the pipeline (`:718`).
+- A joiner's quiet is counted from its join, so the wait for its first key
+  frame is never read as a quiet owner.
+- An owner that told its followers why it has no picture (`rc:media-unavailable`,
+  `rc:media-waiting`) keeps them: a pump of their own would open the same
+  capture, and on a portal host ask its person a second time.
+- An owner gated on a congested follower keeps its followers too; the
+  follower's own spill applies instead.
+- rc.443's eviction stays as it was: a joiner that finds the owner silent for
+  10 s evicts it. A gated owner beats in its gate, so only the follower's own
+  watch catches it.
+
 ## 7. P6 — InputArbiter (shipped rc.305/306, #329 + #334)
 
 One process-global injection worker with per-session held state.
