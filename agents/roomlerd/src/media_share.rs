@@ -267,7 +267,7 @@ struct PipelineInner {
     /// #5081 — the owner fanned out at least once. Until then it is starting,
     /// not quiet: the FFmpeg pump registers before it detects its transport
     /// (up to 3 s of polling), probes, and opens its capture and encoder, so a
-    /// follower's watch lets it go only at [`PIPELINE_STALE`], not at
+    /// follower's watch lets it go only at [`OWNER_STARTUP_RELEASE`], not at
     /// [`OWNER_QUIET_RELEASE`] ([`release_a_quiet_owner`]).
     fanned_out: bool,
     /// #5081 — millis ([`now_ms`]) of the last spill of a stuck follower, by a
@@ -304,8 +304,20 @@ const PIPELINE_STALE: Duration = Duration::from_secs(10);
 /// follower's own pump to open: field 12-17, a follower's viewer re-dialed at
 /// 10 s, the owner's end then came in the re-dial's gap, and `lock_on_end`
 /// locked the console. #5081 — armed at the owner's first fan-out; before it
-/// the owner is starting, and [`PIPELINE_STALE`] applies instead.
+/// the owner is starting, and [`OWNER_STARTUP_RELEASE`] applies instead.
 const OWNER_QUIET_RELEASE: Duration = Duration::from_secs(4);
+
+/// #5081, #5087 r1 — the quiet a follower's watch allows an owner that has
+/// not fanned out yet ([`PipelineInner::fanned_out`]): it is starting, not
+/// quiet. The FFmpeg pump registers before it detects its transport, which
+/// polls for up to 3 s (`detect_constrained_transport` in `peer.rs`), and
+/// then has [`OWNER_QUIET_RELEASE`]'s 4 s, as an owner that has sent does, to
+/// probe, open its capture and encoder, and send. Not [`PIPELINE_STALE`]'s
+/// 10 s: that is the follower's viewer's own stall limit
+/// (`RC_STALL_FAIL_TICKS`), so a release there comes as that viewer gives up
+/// and re-dials, the gap the 4 s release was set below. At 7 s the follower's
+/// own pump has 3 s to paint.
+const OWNER_STARTUP_RELEASE: Duration = Duration::from_secs(7);
 
 /// #5077 — how often a follower waiting in [`FollowerGuard::detached`] reads
 /// its owner's [`PipelineInner::last_fan_out_ms`].
@@ -1267,8 +1279,8 @@ impl FollowerGuard {
 /// is starting, not quiet: it registered before it detected its transport,
 /// probed, and opened its capture and encoder, which a slow path (TURN over
 /// 443 behind a corporate VPN) can hold past 4 s. Its followers let it go
-/// only at [`PIPELINE_STALE`], rc.443's horizon for an owner that never gets
-/// going.
+/// only at [`OWNER_STARTUP_RELEASE`], 7 s (#5087 r1), with the room left for
+/// a pump of their own before their viewers' 10 s stall.
 ///
 /// Left alone:
 /// - an owner that told its followers why it has no picture
@@ -1316,14 +1328,14 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
     if guard.closed {
         return;
     }
-    // #5081 — where the owner told a notice, the state of its own peer.
+    // #5081 — where the owner told a notice, the state of its own peer. #5087
+    // r1 — a watched peer that is gone (its session dropped it) is `Closed`.
     let mut told: Option<Option<RTCPeerConnectionState>> = None;
     if guard.notice.is_some() {
-        let owner_peer = guard
-            .owner_peer
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .map(|pc| pc.connection_state());
+        let owner_peer = guard.owner_peer.as_ref().map(|peer| {
+            peer.upgrade()
+                .map_or(RTCPeerConnectionState::Closed, |pc| pc.connection_state())
+        });
         if a_notice_keeps_the_followers(owner_peer) {
             return;
         }
@@ -1343,7 +1355,7 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
     let quiet_limit = if guard.fanned_out {
         OWNER_QUIET_RELEASE
     } else {
-        PIPELINE_STALE
+        OWNER_STARTUP_RELEASE
     };
     if quiet_ms < quiet_limit.as_millis() as u64 {
         return;
@@ -1416,7 +1428,8 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
 /// #5081 — whether a notice the owner told (`rc:media-unavailable`,
 /// `rc:media-waiting`) keeps its followers from leaving it while it sends
 /// nothing ([`release_a_quiet_owner`]), given the state of the owner's own
-/// peer connection (`None`: not watched, or gone).
+/// peer connection (`None`: none watched; a watched peer that is gone reads
+/// `Closed`, #5087 r1).
 ///
 /// The notice keeps them because the owner's wait is theirs too: a pump of
 /// their own would open the same capture, and on a portal host ask its person
@@ -1452,21 +1465,24 @@ fn a_notice_keeps_the_followers(owner_peer: Option<RTCPeerConnectionState>) -> b
 ///
 /// A follower spilled as stuck is one whose viewer is probably gone: its queue
 /// stayed full for [`FOLLOWER_STUCK_SPILL`], and a viewer that is gone has its
-/// peer read `Disconnected` by then (ICE's 5 s without an answer). A pump of
-/// its own is a capture and an encoder until its session ends, and on a portal
-/// host without a restore token a consent dialog that nobody answers; one that
-/// re-dispatches after its pipeline closed can become a new owner the same
-/// way. So it waits while its peer reads:
+/// peer read `Disconnected` by then, or within [`SPILL_PEER_GRACE`] of it
+/// (ICE's 5 s after the viewer's last packet). A pump of its own is a capture
+/// and an encoder until its session ends, and on a portal host without a
+/// restore token a consent dialog that nobody answers; one that re-dispatches
+/// after its pipeline closed can become a new owner the same way. So it waits
+/// while its peer reads:
 /// - `Disconnected`: it may come back, and then it re-dispatches. If not, the
 ///   session watchdog ends the session (`DISCONNECTED_GRACE` in `peer.rs`),
 ///   and its teardown aborts the wait with the media task;
-/// - `Failed` or `Closed`: its session is ending, and the teardown aborts the
-///   wait.
+/// - `Failed`: its session is ending, and the teardown aborts the wait;
+/// - `Closed`: it never comes back, and the session ends there
+///   ([`until_a_pump_may_start`], #5087 r1).
 ///
-/// A peer still arriving (`New`, `Connecting`) or `Connected` goes on at once,
-/// as before: a follower whose path is slow but alive gets the pump of its
-/// own that a spill is for. The peer connection's state, not the video
-/// channel's: a data channel reads `Open` on a dead path until SCTP gives up.
+/// A peer still arriving (`New`, `Connecting`) or `Connected` goes on: at once
+/// after its pipeline closed, and after [`SPILL_PEER_GRACE`] after a spill. A
+/// follower whose path is slow but alive gets the pump of its own that a
+/// spill is for. The peer connection's state, not the video channel's: a data
+/// channel reads `Open` on a dead path until SCTP gives up.
 pub fn a_pump_may_start(state: RTCPeerConnectionState) -> bool {
     match state {
         RTCPeerConnectionState::Disconnected
@@ -1483,11 +1499,36 @@ pub fn a_pump_may_start(state: RTCPeerConnectionState) -> bool {
 /// connection was down reads that connection again.
 const PUMP_RECHECK: Duration = Duration::from_millis(250);
 
+/// #5087 r1 — how long a spilled follower whose peer still reads `Connected`
+/// reads it on before it runs a pump of its own. A spill comes
+/// [`FOLLOWER_STUCK_SPILL`] at the earliest after the viewer's last packet:
+/// the queue has to stay full at every read for 4 s, and a viewer that still
+/// answers drains it. With moving content the chunker parks within a second
+/// of the viewer's end, once SCTP's 128 KiB pending queue fills
+/// (`crates/vendored/webrtc-sctp/src/queue/pending_queue.rs:26`), so the
+/// spill comes 4 to 5 s after it. ICE reads `Disconnected` 5 s after the last
+/// packet it received from the viewer (`DEFAULT_DISCONNECTED_TIMEOUT`,
+/// `crates/vendored/webrtc-ice/src/agent/agent_internal.rs:796-799`), on a
+/// check loop that ticks every 200 ms in every state, connected too
+/// (`DEFAULT_CHECK_INTERVAL`, `:354`; the keepalive interval only lowers
+/// it): at most 5.2 s after the viewer's end, so up to 1.2 s after a spill,
+/// while the peer still reads `Connected`. 2 s covers that, with room for the
+/// state's hand-off to the peer connection under load. The cost: a follower
+/// whose path is slow but alive gets its pump 2 s later, inside its viewer's
+/// 10 s stall.
+const SPILL_PEER_GRACE: Duration = Duration::from_secs(2);
+
 /// #5081 — wait until `session`, which has left its shared pipeline, may
 /// re-dispatch ([`a_pump_may_start`]), reading its peer every
 /// [`PUMP_RECHECK`]. The wait holds no lock and opens nothing. The session's
 /// teardown aborts it with the media task, and closes the peer. `true`: the
 /// session goes on.
+///
+/// #5087 r1 — a spilled follower reads its peer for [`SPILL_PEER_GRACE`]
+/// while it still reads `Connected`, and a peer that falls in that time holds
+/// it as any down peer does. A follower let go as its pipeline closed goes on
+/// at once. A peer that reads `Closed` never comes back: `false`, and the
+/// session ends there, with no pump and no join, and reads its peer no more.
 async fn until_a_pump_may_start(
     pc: &RTCPeerConnection,
     session: bson::oid::ObjectId,
@@ -1502,9 +1543,19 @@ async fn until_a_pump_may_start_reading(
     session: bson::oid::ObjectId,
     left: DetachReason,
 ) -> bool {
+    let left_at = tokio::time::Instant::now();
     let mut waited: Option<tokio::time::Instant> = None;
     loop {
         let state = read();
+        if state == RTCPeerConnectionState::Closed {
+            tracing::info!(
+                %session,
+                ?left,
+                "media_share: the session left its shared pipeline and its peer connection is \
+                 closed - it ends here, with no pump of its own (#5087)"
+            );
+            return false;
+        }
         if a_pump_may_start(state) {
             if let Some(since) = waited {
                 tracing::info!(
@@ -1514,8 +1565,23 @@ async fn until_a_pump_may_start_reading(
                     waited_ms = since.elapsed().as_millis() as u64,
                     "media_share: the peer connection is back; the session re-dispatches (#5081)"
                 );
+                return true;
             }
-            return true;
+            if left != DetachReason::Spilled {
+                return true;
+            }
+            if left_at.elapsed() >= SPILL_PEER_GRACE {
+                tracing::info!(
+                    %session,
+                    ?state,
+                    grace_ms = SPILL_PEER_GRACE.as_millis() as u64,
+                    "media_share: a spilled follower's peer connection stayed up through the grace - \
+                     its path is slow but alive, and it runs a pump of its own (#5087)"
+                );
+                return true;
+            }
+            tokio::time::sleep(PUMP_RECHECK).await;
+            continue;
         }
         if waited.is_none() {
             tracing::info!(

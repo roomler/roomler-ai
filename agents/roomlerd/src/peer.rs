@@ -3853,8 +3853,8 @@ fn vp9_chroma_is_444(chroma_pref: Option<&str>) -> bool {
 /// no encoder — the owner's stream fans out to this session's DC); else run
 /// the pump as the owner. A follower whose pipeline closed re-dispatches
 /// (the first re-dispatcher becomes the new owner, the rest re-join); a
-/// SPILLED follower goes straight to its own pump and does not re-join the
-/// pipeline that evicted it.
+/// SPILLED follower runs its own pump, never re-joining the pipeline that
+/// evicted it. Each reads its peer first (#5081, #5087: `detached_for`).
 #[cfg(feature = "ffmpeg-encoder")]
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_dc_session(
