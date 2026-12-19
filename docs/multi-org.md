@@ -807,7 +807,7 @@ An owner whose capture waits on its host tells them that too, a later joiner
 with the time the wait has left, until its next frame (FR-93's
 `rc:media-waiting`, #3423).
 
-### 6.1 One dead viewer never starves the others (#5077)
+### 6.1 One dead viewer never starves the others (#5077, #5081)
 
 The production gate paces the whole pipeline to its slowest link, so a viewer
 that vanishes with no end (a killed browser, a dropped network) used to starve
@@ -820,19 +820,34 @@ side now lets go of the other within seconds:
 
 | The dead viewer is | What notices | After | What happens |
 |---|---|---|---|
-| the owner's | each follower, while it waits (`FollowerGuard::detached`, `agents/roomlerd/src/media_share.rs:1178`) | the owner fanned out nothing for 4 s (`OWNER_QUIET_RELEASE`, `:284`), read every 500 ms | `release_a_quiet_owner` (`:1221`): the pipeline closes to joins and leaves the registry, and every follower re-dispatches (`PipelineClosed`). The first registers a pipeline of its own, and the owner goes on alone. |
-| a follower's | the owner's gate (`Pipeline::followers_congested`, `:588`) | that follower's queue was full at every read for 4 s (`FOLLOWER_STUCK_SPILL`, `:295`) | that follower is spilled to a pump of its own (`Spilled`), and the gate stops counting it. |
+| the owner's | each follower, while it waits (`FollowerGuard::detached`, `agents/roomlerd/src/media_share.rs:1180`) | the owner fanned out nothing for 4 s (`OWNER_QUIET_RELEASE`, `:284`), read every 500 ms | `release_a_quiet_owner` (`:1234`): the pipeline closes to joins and leaves the registry, and every follower re-dispatches (`PipelineClosed`). The first registers a pipeline of its own, and the owner goes on alone. |
+| a follower's | the owner's gate (`Pipeline::followers_congested`, `agents/roomlerd/src/media_share.rs:590`) | that follower's queue was full at every read for 4 s (`FOLLOWER_STUCK_SPILL`, `:297`) | that follower is spilled to a pump of its own (`Spilled`), and the gate stops counting it. |
+| both, together (#5081: two tabs of one killed browser) | each follower's watch, as for the owner's (`release_a_quiet_owner`, `agents/roomlerd/src/media_share.rs:1255-1278`) | the owner fanned out nothing for 4 s, and the dead follower's queue is still full | that read spills the dead follower (`Spilled`) and lets nobody else go. The next read, 500 ms later, finds no follower full: an owner that still sends nothing lets the rest go, as for the owner's. |
 
 - A healthy owner fans out every ~60 ms even on a still screen, because each DC
   pump re-sends its last frame as a keepalive (`IDLE_KEEPALIVE` in
-  `agents/roomlerd/src/peer.rs`). Every `fan_out` stamps the pipeline (`:718`).
+  `agents/roomlerd/src/peer.rs`). Every `fan_out` stamps the pipeline
+  (`agents/roomlerd/src/media_share.rs:720`).
 - A joiner's quiet is counted from its join, so the wait for its first key
   frame is never read as a quiet owner.
 - An owner that told its followers why it has no picture (`rc:media-unavailable`,
   `rc:media-waiting`) keeps them: a pump of their own would open the same
   capture, and on a portal host ask its person a second time.
-- An owner gated on a congested follower keeps its followers too; the
-  follower's own spill applies instead.
+- A quiet owner is never let go at a read that finds a follower full (#5081).
+  Only `fan_out` fills a follower's queue, so a queue still full after 4 s in
+  which the owner sent nothing took nothing in that time: that follower is
+  stuck by the second row's own measure, and the watch spills it. An owner
+  that was gated on that follower alone sends again before the next read, and
+  keeps the rest.
+- That follower is the watch's to spill, not the owner's gate's. The gate reads
+  no follower on a pass that the owner's own full queue shuts (the send
+  channel's term comes first in both DC pumps, `agents/roomlerd/src/peer.rs:4742`, `:8679`).
+  On the `dc_sink` path the FFmpeg pump waits on its own sink before the gate
+  (`agents/roomlerd/src/peer.rs:8513`), and a wedged owner reads nothing. Before
+  #5081 a full follower held the release, so the owner's viewer and a
+  follower's viewer gone together starved a third, healthy viewer until the
+  owner's session ended. The R8 stage path reads its followers on every pass
+  (`FanOutSink::serve`) and has the same watch.
 - rc.443's eviction stays as it was: a joiner that finds the owner silent for
   10 s evicts it. A gated owner beats in its gate, so only the follower's own
   watch catches it.
