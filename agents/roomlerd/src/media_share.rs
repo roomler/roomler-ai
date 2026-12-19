@@ -55,6 +55,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 
 use crate::encode::viewer_rate::ViewerRateController;
 use crate::peer::TargetResolution;
@@ -270,6 +272,12 @@ struct PipelineInner {
     /// another's spill, before the owner, gated on that follower alone, has
     /// passed its gate and sent again.
     spilled_at_ms: u64,
+    /// #5081 — the owner's own peer connection ([`Pipeline::watch_owner_peer`]),
+    /// read by a follower's watch where the owner told a notice
+    /// ([`a_notice_keeps_the_followers`]). `None` until the owner's pump sets
+    /// it. Weak: the pipeline never keeps a peer alive, and the owner's pump
+    /// holds its own for as long as the pipeline is open.
+    owner_peer: Option<std::sync::Weak<RTCPeerConnection>>,
 }
 
 /// Owner silence beyond this ⇒ the pipeline is a corpse a joiner may evict.
@@ -374,6 +382,14 @@ impl Pipeline {
             registered,
             owner_session,
         }
+    }
+
+    /// #5081 — the owner's own peer connection, the one its own viewer is on:
+    /// a follower's watch reads its state where the owner told a notice
+    /// ([`a_notice_keeps_the_followers`]). Both DC pumps set it right after
+    /// [`Self::register`].
+    pub fn watch_owner_peer(&self, pc: &Arc<RTCPeerConnection>) {
+        self.inner.lock().unwrap().owner_peer = Some(Arc::downgrade(pc));
     }
 
     /// Owner-liveness beat — call once per pump-loop iteration (any arm:
@@ -1208,6 +1224,16 @@ impl FollowerGuard {
             }
         }
     }
+
+    /// #5081 — [`Self::detached`], and then, before the session acts on it
+    /// (re-joins, or runs a pump of its own), a wait while its own peer `pc`
+    /// says its viewer cannot be served ([`a_pump_may_start`]). What both DC
+    /// session dispatchers in `peer.rs` await.
+    pub async fn detached_for(&self, pc: &RTCPeerConnection) -> DetachReason {
+        let left = self.detached().await;
+        until_a_pump_may_start(pc, self.session_id, left).await;
+        left
+    }
 }
 
 /// #5077 — `watcher`'s owner fanned out nothing for [`OWNER_QUIET_RELEASE`]
@@ -1264,7 +1290,14 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
         return;
     }
     if guard.notice.is_some() {
-        return;
+        let owner_peer = guard
+            .owner_peer
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .map(|pc| pc.connection_state());
+        if a_notice_keeps_the_followers(owner_peer) {
+            return;
+        }
     }
     let Some(joined_ms) = guard
         .followers
@@ -1337,6 +1370,63 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
     );
     for f in released {
         f.detach(DetachReason::PipelineClosed);
+    }
+}
+
+/// #5081 — whether a notice the owner told (`rc:media-unavailable`,
+/// `rc:media-waiting`) keeps its followers from leaving it while it sends
+/// nothing ([`release_a_quiet_owner`]), given the state of the owner's own
+/// peer connection (`None`: not watched, or gone).
+fn a_notice_keeps_the_followers(_owner_peer: Option<RTCPeerConnectionState>) -> bool {
+    true
+}
+
+/// #5081 — whether a session that has left a shared pipeline (spilled, or let
+/// go when its pipeline closed) may re-dispatch now (join a pipeline, or run a
+/// pump of its own), given the state of its own peer connection.
+pub fn a_pump_may_start(_state: RTCPeerConnectionState) -> bool {
+    true
+}
+
+/// #5081 — how often a session that left its pipeline while its peer
+/// connection was down reads that connection again.
+const PUMP_RECHECK: Duration = Duration::from_millis(250);
+
+/// #5081 — wait until `session`, which has left its shared pipeline, may
+/// re-dispatch ([`a_pump_may_start`]), reading its peer every
+/// [`PUMP_RECHECK`]. The wait holds no lock and opens nothing. The session's
+/// teardown aborts it with the media task, and closes the peer.
+async fn until_a_pump_may_start(
+    pc: &RTCPeerConnection,
+    session: bson::oid::ObjectId,
+    left: DetachReason,
+) {
+    let mut waited: Option<std::time::Instant> = None;
+    loop {
+        let state = pc.connection_state();
+        if a_pump_may_start(state) {
+            if let Some(since) = waited {
+                tracing::info!(
+                    %session,
+                    ?state,
+                    ?left,
+                    waited_ms = since.elapsed().as_millis() as u64,
+                    "media_share: the peer connection is back; the session re-dispatches (#5081)"
+                );
+            }
+            return;
+        }
+        if waited.is_none() {
+            tracing::info!(
+                %session,
+                ?state,
+                ?left,
+                "media_share: the session left its shared pipeline while its peer connection is \
+                 down - no pump of its own (no capture, no encoder) until it is connected again (#5081)"
+            );
+            waited = Some(std::time::Instant::now());
+        }
+        tokio::time::sleep(PUMP_RECHECK).await;
     }
 }
 
