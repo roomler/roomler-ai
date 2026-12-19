@@ -2234,6 +2234,7 @@ pub const CLIENT_MSG_OWNERS: &[(&str, Owner)] = &[
     ("rc:relay.derp_ticket_request", Owner::Network),
     ("rc:rpc.result", Owner::Fleet),
     ("rc:rpc.request", Owner::Fleet),
+    ("rc:update.request", Owner::Fleet),
     ("rc:ssh.request", Owner::Network),
     ("rc:ssh.activity", Owner::Network),
     ("rc:ssh.grant_ack", Owner::Network),

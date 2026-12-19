@@ -849,7 +849,7 @@ sequenceDiagram
 | Tag | Direction | Purpose |
 |-----|-----------|---------|
 | `rc:update.request` | agent → server | the `roomler update push` leg (`ClientMsg::UpdateRequest`, `crates/remote_control/src/signaling.rs:881`) |
-| `rc:update.response` | server → agent | its answer: a request's refusal, or one row a target (`ServerMsg::UpdateResponse`, `:3245`) |
+| `rc:update.response` | server → agent | its answer: a request's refusal, or one row a target (`ServerMsg::UpdateResponse`, `:3246`) |
 
 A server older than FR-168 drops the request it does not know, and the daemon's
 call ends after 60 s with "it may predate `roomler update push`"

@@ -2358,6 +2358,7 @@ mod tests {
             (&["rc", "password", "status"], EndQuietly),
             (&["ping", "p"], EndQuietly),
             (&["exec", "d", "--", "uptime"], EndQuietly),
+            (&["update", "push", "d"], EndQuietly),
             (&["ssh", "d"], EndQuietly),
             (&["proxy", "h", "22"], EndQuietly),
             (&["diag", "host", "d"], EndQuietly),

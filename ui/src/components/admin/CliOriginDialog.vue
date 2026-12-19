@@ -20,7 +20,7 @@
           On, anyone with <strong>root</strong> (or an administrator on
           Windows) on this device can push the roomler update to other devices
           of this organization with <code>roomler update push</code>, as this
-          device's owner, while the owner holds <em>Manage agents</em>. Only a
+          device's owner, while the owner holds the <em>Manage devices</em> permission. Only a
           device that waits for its live work is pushed; every push is
           recorded.
         </v-alert>
