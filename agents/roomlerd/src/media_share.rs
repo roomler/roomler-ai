@@ -262,6 +262,14 @@ struct PipelineInner {
     /// re-sends its last frame after 60 ms without a new one, `IDLE_KEEPALIVE`
     /// in `peer.rs`). Set at registration.
     last_fan_out_ms: u64,
+    /// #5081 — millis ([`now_ms`]) of the last spill of a stuck follower, by a
+    /// follower's watch ([`release_a_quiet_owner`]) or the owner's gate
+    /// ([`Pipeline::followers_congested`]); 0 before any. A quiet owner is let
+    /// go only [`OWNER_WATCH_EVERY`] after it, at whichever follower's watch
+    /// reads: each reads on its own timer, so one can read milliseconds after
+    /// another's spill, before the owner, gated on that follower alone, has
+    /// passed its gate and sent again.
+    spilled_at_ms: u64,
 }
 
 /// Owner silence beyond this ⇒ the pipeline is a corpse a joiner may evict.
@@ -270,17 +278,18 @@ struct PipelineInner {
 /// only ever means a wedged task.
 const PIPELINE_STALE: Duration = Duration::from_secs(10);
 
-/// #5077 — an owner that fanned out nothing for this long, with no notice told
-/// and no follower of its own congested, is let go by its followers: they
-/// re-dispatch, and the first registers a pipeline of its own. A healthy owner
-/// fans out every ~60 ms even on a still screen (the keepalive), so this is an
-/// owner gated by its own path (its viewer vanished with no end: its send task
-/// parks in SCTP flow control on the dead path, its queue fills, and its loop
-/// beats in the gate and never reaches the send) or wedged. It is under the
-/// viewer's stall (`RC_STALL_PROBE_TICKS` 6 s, `RC_STALL_FAIL_TICKS` 10 s in
-/// `useRemoteControl.ts`) with room for the follower's own pump to open: field
-/// 12-17, a follower's viewer re-dialed at 10 s, the owner's end then came in
-/// the re-dial's gap, and `lock_on_end` locked the console.
+/// #5077 — an owner that fanned out nothing for this long, with no notice told,
+/// is let go by its followers (one still full is spilled first, while another
+/// has room, #5081): they re-dispatch, and the first registers a pipeline of
+/// its own. A healthy owner fans out every ~60 ms even on a still screen (the
+/// keepalive), so this is an owner gated by its own path (its viewer vanished
+/// with no end: its send task parks in SCTP flow control on the dead path, its
+/// queue fills, and its loop beats in the gate and never reaches the send) or
+/// wedged. It is under the viewer's stall (`RC_STALL_PROBE_TICKS` 6 s,
+/// `RC_STALL_FAIL_TICKS` 10 s in `useRemoteControl.ts`) with room for the
+/// follower's own pump to open: field 12-17, a follower's viewer re-dialed at
+/// 10 s, the owner's end then came in the re-dial's gap, and `lock_on_end`
+/// locked the console.
 const OWNER_QUIET_RELEASE: Duration = Duration::from_secs(4);
 
 /// #5077 — how often a follower waiting in [`FollowerGuard::detached`] reads
@@ -291,7 +300,9 @@ const OWNER_WATCH_EVERY: Duration = Duration::from_millis(500);
 /// for this long is stuck: its viewer is gone or its path parked. It gates the
 /// whole pipeline (the owner paces to the slowest follower), so it is spilled
 /// to a pump of its own ([`DetachReason::Spilled`]), and the owner and the
-/// other followers go on. The mirror of [`OWNER_QUIET_RELEASE`].
+/// other followers go on. The mirror of [`OWNER_QUIET_RELEASE`]. #5081 — so is
+/// one still full after its owner sent nothing for this long, as a follower's
+/// watch reads it while another follower has room ([`release_a_quiet_owner`]).
 const FOLLOWER_STUCK_SPILL: Duration = Duration::from_secs(4);
 
 /// Millis since a process-stable epoch (first use). Monotonic — safe for
@@ -584,7 +595,10 @@ impl Pipeline {
     /// parked on the dead path). It would hold the owner's gate shut, and so
     /// starve the owner's own viewer and every other follower, until its
     /// session ends. It is spilled to a pump of its own instead, one a read,
-    /// and no longer counts here.
+    /// and no longer counts here. #5081 — the spill is stamped
+    /// ([`PipelineInner::spilled_at_ms`]): the owner, gated on it alone until
+    /// now, has [`OWNER_WATCH_EVERY`] to send again before a follower's watch
+    /// may let it go.
     pub fn followers_congested(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let now = now_ms();
@@ -605,6 +619,7 @@ impl Pipeline {
         }
         if let Some(i) = stuck {
             let f = inner.followers.remove(i);
+            inner.spilled_at_ms = now;
             drop(inner);
             tracing::warn!(
                 session = %f.sink.session_id,
@@ -1210,14 +1225,39 @@ impl FollowerGuard {
 ///   and on a portal host ask its person a second time. A display that is off
 ///   is told after 2 s of quiet (`CaptureWait::QUIET_BEFORE_TELL` in
 ///   `peer.rs`), inside this release's 4 s;
-/// - a pipeline with a congested follower: then the owner is gated on that
-///   follower, not on its own path, and [`Pipeline::followers_congested`]
-///   spills a stuck one;
 /// - a pipeline already closed (the owner's `Drop`, rc.443's eviction, or a
 ///   retire whose owner and followers go on).
 ///
+/// #5081 — a read that finds a follower's queue full spills that follower
+/// ([`DetachReason::Spilled`]) and lets nobody else go. Only
+/// [`Pipeline::fan_out`] fills a follower's queue, so a queue still full after
+/// the owner sent nothing for [`FOLLOWER_STUCK_SPILL`] took nothing in that
+/// time: that follower is stuck, as [`Pipeline::followers_congested`] means
+/// it. The owner's own gate cannot be left to tell: it reads no follower on a
+/// pass its own full queue shuts (the send channel's term comes first in both
+/// DC pumps, `peer.rs`), on the `dc_sink` path its loop waits on its own sink
+/// before the gate, and a wedged owner reads nothing. Before, such a follower
+/// held the release, so when the owner's viewer and a follower's viewer
+/// vanished together, a healthy follower starved until the owner's session
+/// ended.
+///
+/// After a spill, by a watch or by the owner's gate, the release waits
+/// [`OWNER_WATCH_EVERY`] ([`PipelineInner::spilled_at_ms`]) at every
+/// follower's watch: each reads on its own timer, so another follower's read
+/// can land milliseconds after the spill. An owner that was gated on that
+/// follower alone passes its gate and sends again within a pass or two, well
+/// inside that wait, and keeps the rest. One that still sends nothing is let
+/// go about 5 s after its last send at the latest.
+///
+/// The watch spills only while some follower still has room. With every
+/// follower full (the owner's tab and its only follower's killed together, no
+/// third viewer), a spill would serve nobody and start a pump for a viewer
+/// that is gone: a capture and an encoder, and on a portal host without a
+/// restore token a consent dialog that nobody answers. Such followers stay, as
+/// before #5081, until the owner's gate spills them or their sessions end.
+///
 /// No lock is held across another: the pipeline's is let go before the
-/// registry's is taken.
+/// registry's is taken, and before a follower is told.
 fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::ObjectId) {
     let mut guard = inner.lock().unwrap();
     if guard.closed {
@@ -1240,6 +1280,42 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
         return;
     }
     if guard.followers.iter().any(|f| f.send_tx.capacity() == 0) {
+        // Never true at today's constants: `quiet_ms` is at most `unsent_ms`,
+        // and both limits are 4 s. It is kept so that a spill still waits the
+        // stuck measure's own time if `OWNER_QUIET_RELEASE` is ever set below
+        // `FOLLOWER_STUCK_SPILL`.
+        let unsent_ms = now.saturating_sub(guard.last_fan_out_ms);
+        if unsent_ms < FOLLOWER_STUCK_SPILL.as_millis() as u64 {
+            return;
+        }
+        let (stuck, rest): (Vec<Follower>, Vec<Follower>) = std::mem::take(&mut guard.followers)
+            .into_iter()
+            .partition(|f| f.send_tx.capacity() == 0);
+        if rest.is_empty() {
+            // No follower has room: a spill would serve nobody (above).
+            guard.followers = stuck;
+            return;
+        }
+        guard.followers = rest;
+        guard.spilled_at_ms = now;
+        let owner = guard.owner;
+        drop(guard);
+        for f in stuck {
+            tracing::warn!(
+                session = %f.sink.session_id,
+                ?owner,
+                unsent_ms,
+                "media_share: a follower's queue stayed full while its owner sent nothing - its viewer is \
+                 gone or its path parked; spilling it to its own pump, and the owner's other viewers leave \
+                 it at a later read if it still sends nothing (#5081)"
+            );
+            f.detach(DetachReason::Spilled);
+        }
+        return;
+    }
+    if now.saturating_sub(guard.spilled_at_ms) < OWNER_WATCH_EVERY.as_millis() as u64 {
+        // A follower was just spilled: the owner has this long to send again
+        // (above).
         return;
     }
     guard.closed = true;
@@ -2041,13 +2117,20 @@ mod tests {
     /// vanished, its DC send parked) holds the owner's gate shut, so the
     /// owner's viewer and every other follower starve. Once stuck, it is
     /// spilled to its own pump and the gate opens. While it is merely full, it
-    /// gates the owner as before, and it holds a quiet owner's release: then the
-    /// owner waits on it, not on its own path.
+    /// gates the owner as before. #5081 — a follower's watch spills it too once
+    /// the owner has sent nothing for as long (the cells after this one), and
+    /// never sooner: a full follower of an owner that just sent is not spilled
+    /// by its watch. A healthy follower beside it keeps that claim live, since
+    /// the watch spills nobody while no follower has room. A watch that reads
+    /// right after the gate's spill, before the owner sent again, lets nobody
+    /// go either.
     #[tokio::test]
     async fn a_stuck_follower_is_spilled_and_stops_gating_the_owner() {
         let _s = serial();
         let key = PipelineKey::FfmpegDc("TEST-5077-STUCK");
         let owner = Pipeline::register(key, ObjectId::new());
+        let healthy_id = ObjectId::new();
+        let healthy = try_join(key, sink(healthy_id), 60).expect("join");
         let s = sink(ObjectId::new());
         // The follower's chunker parks on its channel, as a DC send parks on a
         // dead path: its queue fills.
@@ -2066,18 +2149,17 @@ mod tests {
             owner.followers_congested(),
             "and goes on gating it while it is not stuck"
         );
-        owner.force_quiet();
         let wait = Duration::from_millis(1_200);
         assert!(
             tokio::time::timeout(wait, stuck.detached()).await.is_err(),
-            "the owner waits on its follower, not on its own path: no release"
+            "a full follower of an owner that just sent is not spilled by its watch"
         );
         owner.force_stuck();
         assert!(
             !owner.followers_congested(),
             "the stuck follower no longer gates"
         );
-        assert_eq!(owner.follower_count(), 0);
+        assert_eq!(owner.follower_sessions(), vec![healthy_id]);
         assert_eq!(
             tokio::time::timeout(wait, stuck.detached()).await.ok(),
             Some(DetachReason::Spilled)
@@ -2086,8 +2168,170 @@ mod tests {
             registry().lock().unwrap().get(&key).is_some(),
             "the owner keeps its pipeline"
         );
+        // The owner sent nothing while it was gated, so its quiet is already
+        // as long as the stuck spill's 4 s when the gate spills.
+        owner.force_quiet();
+        release_a_quiet_owner(&owner.inner, healthy_id);
+        assert_eq!(
+            owner.follower_sessions(),
+            vec![healthy_id],
+            "a watch that reads right after the gate's spill, before the owner sent again, releases nobody"
+        );
+        assert!(registry().lock().unwrap().get(&key).is_some());
         drop(parked);
-        drop((stuck, owner));
+        drop((stuck, healthy, owner));
+    }
+
+    /// #5081 — a follower whose chunker parks on its channel, as a DC send
+    /// parks on a dead path, and the owner's fan-out that fills its queue.
+    async fn a_dead_follower(
+        key: PipelineKey,
+        owner: &Pipeline,
+    ) -> (
+        FollowerGuard,
+        tokio::sync::OwnedMutexGuard<Option<Arc<RTCDataChannel>>>,
+    ) {
+        let s = sink(ObjectId::new());
+        let parked = s.video_bytes_dc.clone().lock_owned().await;
+        let dead = try_join(key, s, 60).expect("join");
+        for _ in 0..FOLLOWER_SEND_DEPTH + 4 {
+            owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+            tokio::task::yield_now().await;
+        }
+        (dead, parked)
+    }
+
+    /// #5081 — the owner's viewer and a follower's viewer vanish together (two
+    /// tabs of one killed browser), and a third viewer is healthy. The owner's
+    /// gate shuts on its own full send queue before it reads a follower
+    /// (`peer.rs`: the send channel's term comes first), and on the `dc_sink`
+    /// path its loop waits on its own sink before the gate: no read of the
+    /// owner's marks the dead follower stuck. Here the owner reads nothing and
+    /// sends nothing, as there. Before, the dead follower's full queue held the
+    /// quiet owner's release, and the healthy follower starved until the
+    /// owner's session ended.
+    #[tokio::test]
+    async fn an_owner_and_a_follower_dead_together_do_not_starve_a_healthy_follower() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-BOTH");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let healthy = try_join(key, sink(ObjectId::new()), 60).expect("join");
+        let (dead, parked) = a_dead_follower(key, &owner).await;
+        // From here the owner's own queue is full: it sends nothing.
+        owner.force_quiet();
+        let released = tokio::time::timeout(Duration::from_secs(3), healthy.detached()).await;
+        assert_eq!(
+            released.ok(),
+            Some(DetachReason::PipelineClosed),
+            "the healthy follower was held behind the dead one: a full follower refused the quiet owner's release"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), dead.detached())
+                .await
+                .ok(),
+            Some(DetachReason::Spilled),
+            "the dead follower took nothing while the owner sent nothing: it is stuck"
+        );
+        assert!(
+            registry().lock().unwrap().get(&key).is_none(),
+            "the key is free for the healthy follower's own pump"
+        );
+        drop(parked);
+        drop((dead, healthy, owner));
+    }
+
+    /// #5081 — a quiet owner is not let go at the read that finds a follower
+    /// full: that follower, which took nothing while the owner sent nothing,
+    /// is spilled, and the release waits [`OWNER_WATCH_EVERY`] from the spill.
+    /// Each follower's watch reads on its own timer, so another follower's
+    /// read can come milliseconds after the spill: it lets nobody go either.
+    /// An owner that was gated on that follower alone sends again once it is
+    /// gone, and keeps the rest (#5077's spill, from the follower's watch).
+    #[tokio::test]
+    async fn a_quiet_owner_spills_a_full_follower_first_and_keeps_the_rest_once_it_sends() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-SPILL-FIRST");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let healthy_id = ObjectId::new();
+        let healthy = try_join(key, sink(healthy_id), 60).expect("join");
+        let other_id = ObjectId::new();
+        let other = try_join(key, sink(other_id), 60).expect("join");
+        let (dead, parked) = a_dead_follower(key, &owner).await;
+        owner.force_quiet();
+        // One read of the healthy follower's watch.
+        release_a_quiet_owner(&owner.inner, healthy_id);
+        assert_eq!(
+            owner.follower_sessions(),
+            vec![healthy_id, other_id],
+            "the full follower is spilled, and the healthy ones stay"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), dead.detached())
+                .await
+                .ok(),
+            Some(DetachReason::Spilled)
+        );
+        assert!(
+            registry().lock().unwrap().get(&key).is_some(),
+            "no release at the read that spilled"
+        );
+        // The other follower's watch, right after the spill: the owner has not
+        // sent yet.
+        release_a_quiet_owner(&owner.inner, other_id);
+        assert_eq!(
+            owner.follower_sessions(),
+            vec![healthy_id, other_id],
+            "a second watch's read right after the spill releases nobody: the owner has not had its chance to send"
+        );
+        assert!(registry().lock().unwrap().get(&key).is_some());
+        // The owner was gated on that follower alone: its gate opens, and it
+        // sends.
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+        release_a_quiet_owner(&owner.inner, healthy_id);
+        release_a_quiet_owner(&owner.inner, other_id);
+        assert_eq!(owner.follower_sessions(), vec![healthy_id, other_id]);
+        assert!(registry().lock().unwrap().get(&key).is_some());
+        drop(parked);
+        drop((dead, healthy, other, owner));
+    }
+
+    /// #5081 review — a quiet owner whose followers are all full, none with
+    /// room: the plain kill of the owner's tab and its one follower's, with no
+    /// third viewer. A spill there serves nobody and starts a pump for a viewer
+    /// that is gone (a capture and an encoder, and on a portal host without a
+    /// restore token a consent dialog that nobody answers), so the watch spills
+    /// and releases nobody, as before #5081. The owner's gate spills such a
+    /// follower once the owner's own path has room again.
+    #[tokio::test]
+    async fn a_quiet_owner_whose_followers_are_all_full_spills_nobody() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-ALL-FULL");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let (dead, parked) = a_dead_follower(key, &owner).await;
+        let (dead_too, parked_too) = a_dead_follower(key, &owner).await;
+        let ids = owner.follower_sessions();
+        assert_eq!(ids.len(), 2);
+        owner.force_quiet();
+        for id in &ids {
+            release_a_quiet_owner(&owner.inner, *id);
+        }
+        assert_eq!(
+            owner.follower_sessions(),
+            ids,
+            "no follower has room: the watch spills nobody"
+        );
+        assert!(
+            registry().lock().unwrap().get(&key).is_some(),
+            "and releases nobody"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1_200), dead.detached())
+                .await
+                .is_err(),
+            "a dead follower's own watch starts no pump for a viewer that is gone"
+        );
+        drop((parked, parked_too));
+        drop((dead, dead_too, owner));
     }
 
     #[tokio::test]

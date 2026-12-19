@@ -8888,7 +8888,7 @@ key-flags a frame, not even a fresh encoder's first. Such a backend cannot start
 viewer's leading-delta gate waits for a key flag after every configure.
 
 **Followers already had the rule.** A follower of a shared pipeline gets each packet through `fan_out`
-(`agents/roomlerd/src/media_share.rs:709`): a synced follower whose queue is full is desynced and asks the
+(`agents/roomlerd/src/media_share.rs:724`): a synced follower whose queue is full is desynced and asks the
 pipeline's IDR, and an unsynced follower skips every delta until a key frame. The owner's own queue was the
 one queue without it.
 
@@ -9145,7 +9145,7 @@ stateDiagram-v2
 |---|---|---|
 | the pump | the VP9 4:4:4 data-channel pump alone. Its lane opens the first window at the first frame after a libvpx encoder took the switch, which says so as it takes it: CBR or not, from the `rc_end_usage` that `rc_mode_from_env` gave the encoder's build, so there is no new environment read. The FFmpeg pump's lane holds a switch no encoder takes: it never runs a verdict and never writes the line, and every FFmpeg frame is referenced | `Lane::layers_at`, `media_deadline.rs:2454`; `Vp9Encoder::with_layering`, `agents/roomlerd/src/encode/libvpx.rs:409`; `Holder`, `layering.rs:47` |
 | who feeds it | the lane, at each frame's turn under `shadow` and `on`, before the frame's road. Both measured inputs are the lane's own: it peeks the gauges at its writes and takes each frame's age at its road. The window is the lane's own state and the outside facts are atomics, so no lock is held across an `.await`, and on a frame's path it only adds to counters: the frame's age step, and its bytes once its send succeeded | `Lane::route_at`, `media_deadline.rs:1708`; `road`, `:1742`; `Lane::written_at`, `:1681` |
-| the follower | the VP9 pump says whether its pipeline has a follower on every pass, from the count it takes under the same lock as its pipeline's key frame requests, before the pass's own request and encode. A new follower turns the switch off there, and the lane reads the fact at each window's close | `Pump::followed`, `media_deadline.rs:1287`, at `agents/roomlerd/src/peer.rs:5136`; `Pipeline::take_keyframe_requested_counted`, `agents/roomlerd/src/media_share.rs:442` |
+| the follower | the VP9 pump says whether its pipeline has a follower on every pass, from the count it takes under the same lock as its pipeline's key frame requests, before the pass's own request and encode. A new follower turns the switch off there, and the lane reads the fact at each window's close | `Pump::followed`, `media_deadline.rs:1287`, at `agents/roomlerd/src/peer.rs:5136`; `Pipeline::take_keyframe_requested_counted`, `agents/roomlerd/src/media_share.rs:453` |
 | a refused error resilience | the encoder drops the switch, keeps its cached config as libvpx holds it, so a later config set carries no refused value, and turns the switch off at the refusal: `why=cell` at the next close, and until a rebuilt encoder takes the switch again | `Vp9Encoder::set_error_resilient`, `libvpx.rs:424`; `Layering::refused`, at `libvpx.rs:832` |
 | what it sets | under `on`, at a change, the switch (`Layering::set`) and nothing else. A turn on is refused while a fact stored since the close is untaken, so a window that closes as a fact is stored cannot turn layering on past it. The encoder lands the change on a key frame of its own (D5, `libvpx.rs:824`), so the verdict asks for none. That key frame is an ordinary key packet: the lane writes it on `video-bytes`, `kf_written` counts it, and the session's gate takes it as a key frame written, which restarts the key frame rule's clock and answers an owed ask (`KeyframeGate::on_frame`, `media_deadline.rs:700`). It is no grant, so neither the 500 ms gap, which counts from grants, nor N12 counts it | |
 | `shadow` | the verdict runs as `on`'s, and its line and state are written, the line with `(shadow)`; it sets nothing, so the stream it measures is the unlayered one | |
@@ -9233,10 +9233,10 @@ then a turn on is refused, tested in the same word (`Layering::set`, `:170`).
 | a refused error resilience | the frame that asked libvpx for it | at the refusal. That encoder dropped the switch and never layers; one rebuilt before the close finds the switch off | `Layering::refused`, `layering.rs:224`, at `libvpx.rs:832` |
 
 **A join.** `try_join` pushes the joiner and raises its key frame request under the pipeline's lock
-(`agents/roomlerd/src/media_share.rs:1413`, `:1425`), and the pump's pass takes the requests and counts the followers
-under that lock (`Pipeline::take_keyframe_requested_counted`, `:442`). So the pass that takes the joiner's request
+(`agents/roomlerd/src/media_share.rs:1489`, `:1501`), and the pump's pass takes the requests and counts the followers
+under that lock (`Pipeline::take_keyframe_requested_counted`, `:453`). So the pass that takes the joiner's request
 counts the joiner and turns layering off before it encodes: libvpx lands the change on that pass's key frame, which
-is the joiner's own. The joiner decodes nothing before a key frame (`Pipeline::fan_out`, `:726`), so its stream is
+is the joiner's own. The joiner decodes nothing before a key frame (`Pipeline::fan_out`, `:741`), so its stream is
 unlayered from its first frame.
 
 ```mermaid
