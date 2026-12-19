@@ -264,6 +264,12 @@ struct PipelineInner {
     /// re-sends its last frame after 60 ms without a new one, `IDLE_KEEPALIVE`
     /// in `peer.rs`). Set at registration.
     last_fan_out_ms: u64,
+    /// #5081 — the owner fanned out at least once. Until then it is starting,
+    /// not quiet: the FFmpeg pump registers before it detects its transport
+    /// (up to 3 s of polling), probes, and opens its capture and encoder, so a
+    /// follower's watch lets it go only at [`PIPELINE_STALE`], not at
+    /// [`OWNER_QUIET_RELEASE`] ([`release_a_quiet_owner`]).
+    fanned_out: bool,
     /// #5081 — millis ([`now_ms`]) of the last spill of a stuck follower, by a
     /// follower's watch ([`release_a_quiet_owner`]) or the owner's gate
     /// ([`Pipeline::followers_congested`]); 0 before any. A quiet owner is let
@@ -297,7 +303,8 @@ const PIPELINE_STALE: Duration = Duration::from_secs(10);
 /// `RC_STALL_FAIL_TICKS` 10 s in `useRemoteControl.ts`) with room for the
 /// follower's own pump to open: field 12-17, a follower's viewer re-dialed at
 /// 10 s, the owner's end then came in the re-dial's gap, and `lock_on_end`
-/// locked the console.
+/// locked the console. #5081 — armed at the owner's first fan-out; before it
+/// the owner is starting, and [`PIPELINE_STALE`] applies instead.
 const OWNER_QUIET_RELEASE: Duration = Duration::from_secs(4);
 
 /// #5077 — how often a follower waiting in [`FollowerGuard::detached`] reads
@@ -754,6 +761,8 @@ impl Pipeline {
         let mut inner = self.inner.lock().unwrap();
         // #5077 — the owner sends: its followers do not let it go.
         inner.last_fan_out_ms = now_ms();
+        // #5081 — and from now on its quiet is read at the 4 s release.
+        inner.fanned_out = true;
         if inner.followers.is_empty() {
             return;
         }
@@ -1251,13 +1260,21 @@ impl FollowerGuard {
 /// pipeline of its own. The owner goes on alone: its gate no longer waits on
 /// anyone, and its `Drop` leaves a newer owner's entry alone.
 ///
+/// #5081 — an owner that has not fanned out yet ([`PipelineInner::fanned_out`])
+/// is starting, not quiet: it registered before it detected its transport,
+/// probed, and opened its capture and encoder, which a slow path (TURN over
+/// 443 behind a corporate VPN) can hold past 4 s. Its followers let it go
+/// only at [`PIPELINE_STALE`], rc.443's horizon for an owner that never gets
+/// going.
+///
 /// Left alone:
 /// - an owner that told its followers why it has no picture
 ///   (`rc:media-unavailable` or `rc:media-waiting`, kept until its next frame,
 ///   [`Pipeline::on_frame`]): a pump of their own would open the same capture,
 ///   and on a portal host ask its person a second time. A display that is off
 ///   is told after 2 s of quiet (`CaptureWait::QUIET_BEFORE_TELL` in
-///   `peer.rs`), inside this release's 4 s;
+///   `peer.rs`), inside this release's 4 s. #5081 — only while the owner's
+///   own viewer may still see it ([`a_notice_keeps_the_followers`]);
 /// - a pipeline already closed (the owner's `Drop`, rc.443's eviction, or a
 ///   retire whose owner and followers go on).
 ///
@@ -1296,6 +1313,8 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
     if guard.closed {
         return;
     }
+    // #5081 — where the owner told a notice, the state of its own peer.
+    let mut told: Option<Option<RTCPeerConnectionState>> = None;
     if guard.notice.is_some() {
         let owner_peer = guard
             .owner_peer
@@ -1305,6 +1324,7 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
         if a_notice_keeps_the_followers(owner_peer) {
             return;
         }
+        told = Some(owner_peer);
     }
     let Some(joined_ms) = guard
         .followers
@@ -1316,7 +1336,13 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
     };
     let now = now_ms();
     let quiet_ms = now.saturating_sub(guard.last_fan_out_ms.max(joined_ms));
-    if quiet_ms < OWNER_QUIET_RELEASE.as_millis() as u64 {
+    // #5081 — before its first fan-out the owner is starting (above).
+    let quiet_limit = if guard.fanned_out {
+        OWNER_QUIET_RELEASE
+    } else {
+        PIPELINE_STALE
+    };
+    if quiet_ms < quiet_limit.as_millis() as u64 {
         return;
     }
     if guard.followers.iter().any(|f| f.send_tx.capacity() == 0) {
@@ -1362,6 +1388,7 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
     let released: Vec<Follower> = guard.followers.drain(..).collect();
     let owner = guard.owner;
     let silent_ms = now.saturating_sub(guard.last_beat_ms.load(Relaxed));
+    let fanned_out = guard.fanned_out;
     drop(guard);
     registry()
         .lock()
@@ -1372,6 +1399,9 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
         followers = released.len(),
         quiet_ms,
         silent_ms,
+        fanned_out,
+        told = told.is_some(),
+        owner_peer = ?told.flatten(),
         "media_share: the owner pump sent nothing (gated on its own viewer's path, or wedged) - \
          its followers leave it and run a pipeline of their own (#5077)"
     );
@@ -1384,15 +1414,66 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
 /// `rc:media-waiting`) keeps its followers from leaving it while it sends
 /// nothing ([`release_a_quiet_owner`]), given the state of the owner's own
 /// peer connection (`None`: not watched, or gone).
-fn a_notice_keeps_the_followers(_owner_peer: Option<RTCPeerConnectionState>) -> bool {
-    true
+///
+/// The notice keeps them because the owner's wait is theirs too: a pump of
+/// their own would open the same capture, and on a portal host ask its person
+/// a second time. That holds only while the owner's own viewer may still see
+/// what it waits for. Once the owner's peer reads `Disconnected` (ICE's 5 s
+/// without an answer), `Failed` or `Closed`, its viewer is gone, or out of
+/// reach: gated on that viewer's dead path, the owner never captures the frame
+/// that would clear its notice, and it held its followers until its session
+/// ended (the session watchdog's 20 s of `Disconnected`, or `Failed`). Then
+/// the notice no longer keeps them, and the quiet release applies as to any
+/// owner that sends nothing. An owner whose peer is still arriving or
+/// connected, or that watches none, keeps them as before.
+///
+/// The cost, where the owner's viewer only dropped out for 5 s or more while
+/// the owner waits: its followers run a pipeline of their own, one more
+/// capture and encoder, and on a portal host without a restore token a second
+/// request to its person. #5077 took the same cost for an owner that sends
+/// nothing with no notice told.
+fn a_notice_keeps_the_followers(owner_peer: Option<RTCPeerConnectionState>) -> bool {
+    !matches!(
+        owner_peer,
+        Some(
+            RTCPeerConnectionState::Disconnected
+                | RTCPeerConnectionState::Failed
+                | RTCPeerConnectionState::Closed
+        )
+    )
 }
 
 /// #5081 — whether a session that has left a shared pipeline (spilled, or let
 /// go when its pipeline closed) may re-dispatch now (join a pipeline, or run a
 /// pump of its own), given the state of its own peer connection.
-pub fn a_pump_may_start(_state: RTCPeerConnectionState) -> bool {
-    true
+///
+/// A follower spilled as stuck is one whose viewer is probably gone: its queue
+/// stayed full for [`FOLLOWER_STUCK_SPILL`], and a viewer that is gone has its
+/// peer read `Disconnected` by then (ICE's 5 s without an answer). A pump of
+/// its own is a capture and an encoder until its session ends, and on a portal
+/// host without a restore token a consent dialog that nobody answers; one that
+/// re-dispatches after its pipeline closed can become a new owner the same
+/// way. So it waits while its peer reads:
+/// - `Disconnected`: it may come back, and then it re-dispatches. If not, the
+///   session watchdog ends the session (`DISCONNECTED_GRACE` in `peer.rs`),
+///   and its teardown aborts the wait with the media task;
+/// - `Failed` or `Closed`: its session is ending, and the teardown aborts the
+///   wait.
+///
+/// A peer still arriving (`New`, `Connecting`) or `Connected` goes on at once,
+/// as before: a follower whose path is slow but alive gets the pump of its
+/// own that a spill is for. The peer connection's state, not the video
+/// channel's: a data channel reads `Open` on a dead path until SCTP gives up.
+pub fn a_pump_may_start(state: RTCPeerConnectionState) -> bool {
+    match state {
+        RTCPeerConnectionState::Disconnected
+        | RTCPeerConnectionState::Failed
+        | RTCPeerConnectionState::Closed => false,
+        RTCPeerConnectionState::Unspecified
+        | RTCPeerConnectionState::New
+        | RTCPeerConnectionState::Connecting
+        | RTCPeerConnectionState::Connected => true,
+    }
 }
 
 /// #5081 — how often a session that left its pipeline while its peer
@@ -1551,16 +1632,17 @@ pub fn try_join(
     }
     let session_id = sink.session_id;
     let (send_tx, send_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(FOLLOWER_SEND_DEPTH);
+    let detach = Arc::new(DetachState {
+        notify: tokio::sync::Notify::new(),
+        reason: Mutex::new(None),
+    });
     spawn_follower_chunker(
         session_id,
         sink.video_bytes_dc.clone(),
         send_rx,
         sink.chunk_framing,
+        detach.clone(),
     );
-    let detach = Arc::new(DetachState {
-        notify: tokio::sync::Notify::new(),
-        reason: Mutex::new(None),
-    });
     // Replay the badge so the joiner's stats chip is honest immediately.
     if let Some(info) = guard.video_info.clone() {
         let cdc = sink.control_dc.clone();
@@ -1764,11 +1846,20 @@ pub fn resync_follower(session: bson::oid::ObjectId) {
 /// The follower's DC send task — the same 16 KiB chunk discipline as the
 /// owner pumps' send tasks (single consumer per DC keeps chunk order for
 /// the browser reassembler).
+///
+/// #5081 — it stops at the follower's detach (`detach`), between frames: its
+/// session re-dispatches, and a pump of its own (or another pipeline's
+/// chunker) sends on the same channel. Before, it drained up to
+/// [`FOLLOWER_SEND_DEPTH`] queued frames of the pipeline it left beside them,
+/// two streams on one channel. A frame it is already sending is finished: cut
+/// mid-frame, the viewer's reassembler would read the next stream's bytes as
+/// the rest of it.
 fn spawn_follower_chunker(
     session_id: bson::oid::ObjectId,
     video_bytes_dc: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
     mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
     chunk_framing: bool,
+    detach: Arc<DetachState>,
 ) {
     tokio::spawn(async move {
         const SCTP_CHUNK_SIZE: usize = 16 * 1024;
@@ -1784,6 +1875,16 @@ fn spawn_follower_chunker(
                 != webrtc::data_channel::data_channel_state::RTCDataChannelState::Open
             {
                 continue;
+            }
+            // #5081 — read last, after any wait for the channel above.
+            let detached = *detach.reason.lock().unwrap();
+            if let Some(reason) = detached {
+                tracing::debug!(
+                    session = %session_id,
+                    ?reason,
+                    "media_share follower: detached - its chunker sends no more of the pipeline it left (#5081)"
+                );
+                break;
             }
             let total = wire.len();
             let chunk_count = total.div_ceil(SCTP_CHUNK_SIZE).max(1) as u16;
