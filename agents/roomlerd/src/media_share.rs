@@ -2287,10 +2287,11 @@ mod tests {
         let _s = serial();
         let key = PipelineKey::FfmpegDc("TEST-5077-GATED");
         let owner = Arc::new(Pipeline::register(key, ObjectId::new()));
-        let follower = try_join(key, sink(ObjectId::new()), 60).expect("join");
         // It sent before its viewer vanished (#5081: an owner that has not
-        // sent yet is still starting).
+        // sent yet is still starting), and before its follower joined (#5087
+        // r1: a send with nobody to fan out to is its first all the same).
         owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+        let follower = try_join(key, sink(ObjectId::new()), 60).expect("join");
         // The gated arm: a beat every 2 ms, and no fan-out.
         let gated = {
             let owner = owner.clone();
@@ -2328,11 +2329,12 @@ mod tests {
         let _s = serial();
         let key = PipelineKey::FfmpegDc("TEST-5077-QUIET");
         let owner = Pipeline::register(key, ObjectId::new());
+        // It sent, then went quiet (#5081: an owner that has not sent yet is
+        // still starting). Its first send came before anyone joined (#5087
+        // r1: it counts all the same).
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
         let a = try_join(key, sink(ObjectId::new()), 60).expect("join a");
         let b = try_join(key, sink(ObjectId::new()), 60).expect("join b");
-        // It sent, then went quiet (#5081: an owner that has not sent yet is
-        // still starting).
-        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
         owner.force_quiet();
         let wait = Duration::from_secs(2);
         assert_eq!(
@@ -2904,6 +2906,48 @@ mod tests {
             "an owner whose watched peer is gone held its followers with its notice, as one that watches none"
         );
         drop((follower, owner));
+    }
+
+    /// #5087 r1 — both DC session dispatchers in `peer.rs` await the guard's
+    /// wait on their own peer (`detached_for(&pc)`), never the bare
+    /// `detached()`: where `try_join` hands them a guard, and before their
+    /// pump. Each ends there, with no pump, where the wait says its session
+    /// ends (`None`). Read from `peer.rs` as compiled, so this cell runs in
+    /// every lane while the dispatchers build only with their features. The
+    /// FFmpeg one's place is also pinned by
+    /// `media_probe::switch::every_entry_point_reads_the_switch`.
+    #[test]
+    fn both_dc_dispatchers_wait_on_their_peer_before_a_pump() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        for (name, pump) in [
+            ("run_ffmpeg_dc_session", "returnmedia_pump_ffmpeg_dc("),
+            ("run_vp9_444_dc_session", "returnmedia_pump_vp9_444_dc("),
+        ] {
+            let head = format!("async fn {name}(");
+            assert_eq!(src.matches(&head).count(), 1, "one {head:?} in peer.rs");
+            let rest = &src[src.find(&head).unwrap()..];
+            let body: String = rest[..rest.find("\n}\n").expect("the fn's end")]
+                .split_whitespace()
+                .collect();
+            let at = |text: &str| {
+                body.find(text)
+                    .unwrap_or_else(|| panic!("{name}: no {text}"))
+            };
+            let joined = at("ifletSome(guard)=crate::media_share::try_join(");
+            let waits = at("matchguard.detached_for(&pc).await{");
+            let ends = at("None=>return,");
+            let pumps = at(pump);
+            assert!(
+                joined < waits && waits < ends && ends < pumps,
+                "{name}: the wait on its peer sits where try_join hands the guard, and the session \
+                 ends there before its pump"
+            );
+            assert_eq!(body.matches(".detached_for(").count(), 1, "{name}");
+            assert!(
+                !body.contains(".detached()"),
+                "{name} awaits the bare detached(), which never reads its peer"
+            );
+        }
     }
 
     /// #5081 finding 3 — a follower's chunker stops at its detach. Its session
