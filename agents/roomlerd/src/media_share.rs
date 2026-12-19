@@ -417,7 +417,14 @@ impl Pipeline {
     /// [`OWNER_QUIET_RELEASE`], and every follower joined before that.
     #[cfg(test)]
     fn force_quiet(&self) {
-        let aged = now_ms().saturating_sub(OWNER_QUIET_RELEASE.as_millis() as u64 + 1_000);
+        self.age_quiet(OWNER_QUIET_RELEASE + Duration::from_secs(1));
+    }
+
+    /// Test hook (#5081): the owner fanned out nothing (or, before its first
+    /// fan-out, registered) `by` ago, and every follower joined before that.
+    #[cfg(test)]
+    fn age_quiet(&self, by: Duration) {
+        let aged = now_ms().saturating_sub(by.as_millis() as u64);
         let mut inner = self.inner.lock().unwrap();
         inner.last_fan_out_ms = aged;
         for f in inner.followers.iter_mut() {
@@ -2101,6 +2108,9 @@ mod tests {
         let key = PipelineKey::FfmpegDc("TEST-5077-GATED");
         let owner = Arc::new(Pipeline::register(key, ObjectId::new()));
         let follower = try_join(key, sink(ObjectId::new()), 60).expect("join");
+        // It sent before its viewer vanished (#5081: an owner that has not
+        // sent yet is still starting).
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
         // The gated arm: a beat every 2 ms, and no fan-out.
         let gated = {
             let owner = owner.clone();
@@ -2140,6 +2150,9 @@ mod tests {
         let owner = Pipeline::register(key, ObjectId::new());
         let a = try_join(key, sink(ObjectId::new()), 60).expect("join a");
         let b = try_join(key, sink(ObjectId::new()), 60).expect("join b");
+        // It sent, then went quiet (#5081: an owner that has not sent yet is
+        // still starting).
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
         owner.force_quiet();
         let wait = Duration::from_secs(2);
         assert_eq!(
@@ -2424,6 +2437,245 @@ mod tests {
         drop((dead, dead_too, owner));
     }
 
+    /// #5081 finding 2 — the FFmpeg pump registers its pipeline before it
+    /// detects its transport (up to 3 s of polling), probes, and opens its
+    /// capture and encoder, so a follower can join an owner that has sent
+    /// nothing yet. A slow path (TURN over 443 behind a corporate VPN) can hold
+    /// that first fan-out past [`OWNER_QUIET_RELEASE`]. Such an owner is
+    /// starting, not quiet: its follower is let go only at [`PIPELINE_STALE`],
+    /// rc.443's horizon, where an owner that never got going is a corpse. From
+    /// the owner's first fan-out, the 4 s holds as before.
+    #[tokio::test]
+    async fn a_follower_of_an_owner_still_starting_is_let_go_only_at_the_stale_horizon() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-STARTING");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let id = ObjectId::new();
+        let follower = try_join(key, sink(id), 60).expect("join");
+        // Registered, and nothing sent for longer than the quiet release.
+        owner.force_quiet();
+        release_a_quiet_owner(&owner.inner, id);
+        assert_eq!(
+            owner.follower_sessions(),
+            vec![id],
+            "an owner that has not sent its first frame is starting: its follower stays past the 4 s quiet release"
+        );
+        assert!(registry().lock().unwrap().get(&key).is_some());
+        owner.age_quiet(PIPELINE_STALE + Duration::from_secs(1));
+        release_a_quiet_owner(&owner.inner, id);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), follower.detached())
+                .await
+                .ok(),
+            Some(DetachReason::PipelineClosed),
+            "an owner that sent nothing past the stale horizon never got going: its follower leaves it"
+        );
+        drop((follower, owner));
+
+        // From its first fan-out, the quiet release's 4 s.
+        let key = PipelineKey::FfmpegDc("TEST-5081-STARTED");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let id = ObjectId::new();
+        let follower = try_join(key, sink(id), 60).expect("join");
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+        owner.force_quiet();
+        release_a_quiet_owner(&owner.inner, id);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), follower.detached())
+                .await
+                .ok(),
+            Some(DetachReason::PipelineClosed),
+            "an owner that sent and then sent nothing for 4 s lets its follower go"
+        );
+        drop((follower, owner));
+    }
+
+    /// A peer connection of its own, never negotiated (`New`).
+    async fn lone_peer() -> Arc<RTCPeerConnection> {
+        use webrtc::peer_connection::configuration::RTCConfiguration;
+        Arc::new(
+            crate::test_net::api()
+                .new_peer_connection(RTCConfiguration::default())
+                .await
+                .expect("a peer connection"),
+        )
+    }
+
+    /// #5081 finding 3 — a session that has left its pipeline (a stuck follower
+    /// spilled, or any follower let go when its pipeline closed) re-dispatches
+    /// only while its own viewer may still be served. A spilled stuck follower
+    /// is one whose viewer is probably gone: a pump of its own is a capture and
+    /// an encoder until its session ends, and on a portal host without a
+    /// restore token a consent dialog nobody answers. A peer that reads
+    /// `Disconnected` holds it (it may come back), and so does one that
+    /// `Failed` or is `Closed` (its session is ending, and the teardown aborts
+    /// the wait). One still arriving (`New`, `Connecting`) or `Connected` goes
+    /// on at once, as before.
+    #[tokio::test]
+    async fn a_session_whose_peer_is_down_runs_no_pump_of_its_own() {
+        let _s = serial();
+        use RTCPeerConnectionState as S;
+        for (state, may) in [
+            (S::Unspecified, true),
+            (S::New, true),
+            (S::Connecting, true),
+            (S::Connected, true),
+            (S::Disconnected, false),
+            (S::Failed, false),
+            (S::Closed, false),
+        ] {
+            assert_eq!(
+                a_pump_may_start(state),
+                may,
+                "a session that left its pipeline while its peer is {state:?}"
+            );
+        }
+        // On real peers, a follower let go as its pipeline closes: one whose
+        // peer is still arriving re-dispatches at once, and one whose peer is
+        // closed does not.
+        for (closed, key) in [
+            (false, "TEST-5081-PEER-NEW"),
+            (true, "TEST-5081-PEER-CLOSED"),
+        ] {
+            let key = PipelineKey::FfmpegDc(key);
+            let owner = Pipeline::register(key, ObjectId::new());
+            let follower = try_join(key, sink(ObjectId::new()), 60).expect("join");
+            let pc = lone_peer().await;
+            if closed {
+                let _ = pc.close().await;
+            }
+            drop(owner);
+            let left = tokio::time::timeout(Duration::from_secs(1), follower.detached_for(&pc))
+                .await
+                .ok();
+            if closed {
+                assert_eq!(
+                    left, None,
+                    "a session whose peer is closed re-dispatches to no pump of its own"
+                );
+            } else {
+                assert_eq!(left, Some(DetachReason::PipelineClosed));
+            }
+        }
+    }
+
+    /// #5081 finding 3 — a follower's chunker stops at its detach. Its session
+    /// re-dispatches, and a pump of its own sends on the same video channel:
+    /// the old chunker draining up to [`FOLLOWER_SEND_DEPTH`] queued frames of
+    /// the pipeline it left beside it would put two streams on one channel.
+    /// Here the chunker parks on its channel with a full queue, as a send parks
+    /// on a dead path, the follower is spilled as stuck, and then the channel
+    /// comes back.
+    #[tokio::test]
+    async fn a_detached_followers_chunker_sends_nothing_more() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-CHUNKER");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let (pcs, device_dc, viewer_dc) = connected_channel("video-bytes").await;
+        let (got_tx, mut got) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        viewer_dc.on_message(Box::new(move |msg| {
+            let _ = got_tx.send(msg.data.len());
+            Box::pin(async {})
+        }));
+        use webrtc::data_channel::data_channel_state::RTCDataChannelState as Dc;
+        for _ in 0..300 {
+            if device_dc.ready_state() == Dc::Open {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(device_dc.ready_state(), Dc::Open, "the video channel opens");
+        let s = sink(ObjectId::new());
+        let mut parked = s.video_bytes_dc.clone().lock_owned().await;
+        let stuck = try_join(key, s, 60).expect("join");
+        for _ in 0..FOLLOWER_SEND_DEPTH + 4 {
+            owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+            tokio::task::yield_now().await;
+        }
+        assert!(owner.followers_congested(), "its queue is full");
+        owner.force_stuck();
+        assert!(!owner.followers_congested(), "and it is spilled as stuck");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), stuck.detached())
+                .await
+                .ok(),
+            Some(DetachReason::Spilled)
+        );
+        // Its path comes back: the chunker has its channel again.
+        *parked = Some(device_dc.clone());
+        drop(parked);
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let mut sent = 0;
+        while got.try_recv().is_ok() {
+            sent += 1;
+        }
+        assert_eq!(
+            sent, 0,
+            "a detached follower's chunker sent {sent} frames of the pipeline it left"
+        );
+        drop((stuck, owner));
+        for pc in pcs {
+            let _ = pc.close().await;
+        }
+    }
+
+    /// #5081 finding 4 — an owner that told its followers a notice (its capture
+    /// has no picture, or waits on its host) keeps them only while its own
+    /// viewer may still see it. Gated on the dead path of a viewer that is gone,
+    /// it never captures the frame that would clear the notice, and its
+    /// followers stayed until its session ended. Its peer connection reads
+    /// `Disconnected` about 5 s after its viewer goes, or `Failed` or
+    /// `Closed`: then the notice no longer holds them, and the quiet release
+    /// applies. An owner whose peer is still arriving or connected, or that
+    /// watches none, keeps them as before.
+    #[tokio::test]
+    async fn an_owner_that_told_a_notice_lets_its_followers_go_once_its_own_viewer_is_gone() {
+        let _s = serial();
+        use RTCPeerConnectionState as S;
+        for (owner_peer, keeps) in [
+            (None, true),
+            (Some(S::Unspecified), true),
+            (Some(S::New), true),
+            (Some(S::Connecting), true),
+            (Some(S::Connected), true),
+            (Some(S::Disconnected), false),
+            (Some(S::Failed), false),
+            (Some(S::Closed), false),
+        ] {
+            assert_eq!(
+                a_notice_keeps_the_followers(owner_peer),
+                keeps,
+                "an owner that told a notice, whose own peer is {owner_peer:?}"
+            );
+        }
+        let key = PipelineKey::FfmpegDc("TEST-5081-TOLD-GONE");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let pc = lone_peer().await;
+        owner.watch_owner_peer(&pc);
+        let id = ObjectId::new();
+        let follower = try_join(key, sink(id), 60).expect("join");
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+        owner.tell_waiting(dialog(Duration::from_secs(120)));
+        owner.force_quiet();
+        release_a_quiet_owner(&owner.inner, id);
+        assert_eq!(
+            owner.follower_sessions(),
+            vec![id],
+            "an owner whose viewer is still there keeps its followers through its wait"
+        );
+        let _ = pc.close().await;
+        release_a_quiet_owner(&owner.inner, id);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), follower.detached())
+                .await
+                .ok(),
+            Some(DetachReason::PipelineClosed),
+            "an owner whose own viewer is gone no longer holds its followers with its notice"
+        );
+        assert!(registry().lock().unwrap().get(&key).is_none());
+        drop((follower, owner));
+    }
+
     #[tokio::test]
     async fn duplicate_owner_registration_runs_standalone() {
         let _s = serial();
@@ -2452,30 +2704,13 @@ mod tests {
     }
 
     /// A control channel between two in-process peers: the device's end, and
-    /// every text message the viewer's end receives. The viewer opens it, as
-    /// a browser does, and every candidate travels in the SDP (no trickle),
-    /// as `tests/privacy_dc.rs` does.
+    /// every text message the viewer's end receives.
     async fn viewer_channel() -> (
-        [Arc<webrtc::peer_connection::RTCPeerConnection>; 2],
+        [Arc<RTCPeerConnection>; 2],
         Arc<RTCDataChannel>,
         tokio::sync::mpsc::UnboundedReceiver<String>,
     ) {
-        // #4500 — the viewer and the device gather on loopback only
-        // (crate::test_net).
-        use webrtc::peer_connection::configuration::RTCConfiguration;
-        let pc = || async {
-            Arc::new(
-                crate::test_net::api()
-                    .new_peer_connection(RTCConfiguration::default())
-                    .await
-                    .expect("a peer connection"),
-            )
-        };
-        let (viewer, device) = (pc().await, pc().await);
-        let viewer_dc = viewer
-            .create_data_channel("control", None)
-            .await
-            .expect("a data channel");
+        let (pcs, dc, viewer_dc) = connected_channel("control").await;
         let (heard_tx, heard) = tokio::sync::mpsc::unbounded_channel();
         viewer_dc.on_message(Box::new(move |msg| {
             let heard_tx = heard_tx.clone();
@@ -2487,6 +2722,27 @@ mod tests {
                 }
             })
         }));
+        (pcs, dc, heard)
+    }
+
+    /// A data channel named `label` between two in-process peers: the peers
+    /// (the viewer's, then the device's), the device's end and the viewer's
+    /// end. The viewer opens it, as a browser does, and every candidate
+    /// travels in the SDP (no trickle), as `tests/privacy_dc.rs` does.
+    async fn connected_channel(
+        label: &str,
+    ) -> (
+        [Arc<RTCPeerConnection>; 2],
+        Arc<RTCDataChannel>,
+        Arc<RTCDataChannel>,
+    ) {
+        // #4500 — the viewer and the device gather on loopback only
+        // (crate::test_net).
+        let (viewer, device) = (lone_peer().await, lone_peer().await);
+        let viewer_dc = viewer
+            .create_data_channel(label, None)
+            .await
+            .expect("a data channel");
         let (dc_tx, dc_rx) = tokio::sync::oneshot::channel();
         let dc_tx = Mutex::new(Some(dc_tx));
         device.on_data_channel(Box::new(move |dc| {
@@ -2521,9 +2777,9 @@ mod tests {
             .expect("the answer");
         let dc = tokio::time::timeout(Duration::from_secs(30), dc_rx)
             .await
-            .expect("the control channel never reached the device")
+            .expect("the channel never reached the device")
             .expect("the channel's sender");
-        ([viewer, device], dc, heard)
+        ([viewer, device], dc, viewer_dc)
     }
 
     fn no_display() -> crate::capture::CaptureUnavailable {
