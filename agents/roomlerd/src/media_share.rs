@@ -142,6 +142,14 @@ struct DetachState {
 struct Follower {
     sink: FollowerSink,
     send_tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+    /// #5077 — when this follower joined ([`now_ms`]): the owner's quiet is
+    /// counted from here at the earliest, so a joiner's first wait for the
+    /// pipeline's key frame is never read as a quiet owner.
+    joined_ms: u64,
+    /// #5077 — since when this follower's queue has been full, as the owner's
+    /// gate read it ([`Pipeline::followers_congested`]); `None` while it has
+    /// room.
+    full_since_ms: Option<u64>,
     /// False until the first key-flagged packet is forwarded — the joiner
     /// gate (a delta before the first IDR is undecodable for this viewer).
     synced: bool,
@@ -249,6 +257,11 @@ struct PipelineInner {
     /// same-profile viewer joined a corpse ("no video after 4 attempts")
     /// until a daemon restart.
     last_beat_ms: AtomicU64,
+    /// #5077 — millis ([`now_ms`]) of the owner's last [`Pipeline::fan_out`]:
+    /// every frame the owner sends, and every idle keepalive (each DC pump
+    /// re-sends its last frame after 60 ms without a new one, `IDLE_KEEPALIVE`
+    /// in `peer.rs`). Set at registration.
+    last_fan_out_ms: u64,
 }
 
 /// Owner silence beyond this ⇒ the pipeline is a corpse a joiner may evict.
@@ -256,6 +269,30 @@ struct PipelineInner {
 /// and empty polls, ≤ ~35 ms apart in a healthy pump), so 10 s of silence
 /// only ever means a wedged task.
 const PIPELINE_STALE: Duration = Duration::from_secs(10);
+
+/// #5077 — an owner that fanned out nothing for this long, with no notice told
+/// and no follower of its own congested, is let go by its followers: they
+/// re-dispatch, and the first registers a pipeline of its own. A healthy owner
+/// fans out every ~60 ms even on a still screen (the keepalive), so this is an
+/// owner gated by its own path (its viewer vanished with no end: its send task
+/// parks in SCTP flow control on the dead path, its queue fills, and its loop
+/// beats in the gate and never reaches the send) or wedged. It is under the
+/// viewer's stall (`RC_STALL_PROBE_TICKS` 6 s, `RC_STALL_FAIL_TICKS` 10 s in
+/// `useRemoteControl.ts`) with room for the follower's own pump to open: field
+/// 12-17, a follower's viewer re-dialed at 10 s, the owner's end then came in
+/// the re-dial's gap, and `lock_on_end` locked the console.
+const OWNER_QUIET_RELEASE: Duration = Duration::from_secs(4);
+
+/// #5077 — how often a follower waiting in [`FollowerGuard::detached`] reads
+/// its owner's [`PipelineInner::last_fan_out_ms`].
+const OWNER_WATCH_EVERY: Duration = Duration::from_millis(500);
+
+/// #5077 — a follower whose queue the owner's gate found full without a break
+/// for this long is stuck: its viewer is gone or its path parked. It gates the
+/// whole pipeline (the owner paces to the slowest follower), so it is spilled
+/// to a pump of its own ([`DetachReason::Spilled`]), and the owner and the
+/// other followers go on. The mirror of [`OWNER_QUIET_RELEASE`].
+const FOLLOWER_STUCK_SPILL: Duration = Duration::from_secs(4);
 
 /// Millis since a process-stable epoch (first use). Monotonic — safe for
 /// staleness arithmetic across tasks. Biased by one minute so values near
@@ -304,6 +341,7 @@ impl Pipeline {
     pub fn register(key: PipelineKey, owner_session: bson::oid::ObjectId) -> Self {
         let inner = Arc::new(Mutex::new(PipelineInner {
             owner: Some(owner_session),
+            last_fan_out_ms: now_ms(),
             ..PipelineInner::default()
         }));
         inner.lock().unwrap().last_beat_ms.store(now_ms(), Relaxed);
@@ -346,6 +384,30 @@ impl Pipeline {
             now_ms().saturating_sub(PIPELINE_STALE.as_millis() as u64 + 1_000),
             Relaxed,
         );
+    }
+
+    /// Test hook (#5077): the owner fanned out nothing for longer than
+    /// [`OWNER_QUIET_RELEASE`], and every follower joined before that.
+    #[cfg(test)]
+    fn force_quiet(&self) {
+        let aged = now_ms().saturating_sub(OWNER_QUIET_RELEASE.as_millis() as u64 + 1_000);
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_fan_out_ms = aged;
+        for f in inner.followers.iter_mut() {
+            f.joined_ms = aged;
+        }
+    }
+
+    /// Test hook (#5077): every follower whose queue is full has been full
+    /// for longer than [`FOLLOWER_STUCK_SPILL`].
+    #[cfg(test)]
+    fn force_stuck(&self) {
+        let aged = now_ms().saturating_sub(FOLLOWER_STUCK_SPILL.as_millis() as u64 + 1_000);
+        for f in self.inner.lock().unwrap().followers.iter_mut() {
+            if f.full_since_ms.is_some() {
+                f.full_since_ms = Some(aged);
+            }
+        }
     }
 
     /// Viewers on this pipeline beyond the owner.
@@ -516,9 +578,44 @@ impl Pipeline {
     /// True when any follower's send queue is full — folded into the
     /// owner's rc.111 production gate so the whole pipeline paces to the
     /// slowest link (the pre-encode floor; never per-viewer delta drops).
+    ///
+    /// #5077 — a follower found full at every read for [`FOLLOWER_STUCK_SPILL`]
+    /// is not slow but stuck (its viewer vanished with no end, and its DC send
+    /// parked on the dead path). It would hold the owner's gate shut, and so
+    /// starve the owner's own viewer and every other follower, until its
+    /// session ends. It is spilled to a pump of its own instead, one a read,
+    /// and no longer counts here.
     pub fn followers_congested(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
-        inner.followers.iter().any(|f| f.send_tx.capacity() == 0)
+        let mut inner = self.inner.lock().unwrap();
+        let now = now_ms();
+        let stuck_after = FOLLOWER_STUCK_SPILL.as_millis() as u64;
+        let mut congested = false;
+        let mut stuck: Option<usize> = None;
+        for (i, f) in inner.followers.iter_mut().enumerate() {
+            if f.send_tx.capacity() != 0 {
+                f.full_since_ms = None;
+                continue;
+            }
+            let since = *f.full_since_ms.get_or_insert(now);
+            if stuck.is_none() && now.saturating_sub(since) >= stuck_after {
+                stuck = Some(i);
+            } else {
+                congested = true;
+            }
+        }
+        if let Some(i) = stuck {
+            let f = inner.followers.remove(i);
+            drop(inner);
+            tracing::warn!(
+                session = %f.sink.session_id,
+                owner = %self.owner_session,
+                full_ms = ?f.full_since_ms.map(|s| now.saturating_sub(s)),
+                "media_share: a follower's queue stayed full - its viewer is gone or its path parked; \
+                 spilling it to its own pump so the owner and the other viewers go on (#5077)"
+            );
+            f.detach(DetachReason::Spilled);
+        }
+        congested
     }
 
     /// FR-135 R8 (#5003 A10) — every follower waits for a key frame, and the
@@ -617,6 +714,8 @@ impl Pipeline {
         encoded_dims: u64,
     ) {
         let mut inner = self.inner.lock().unwrap();
+        // #5077 — the owner sends: its followers do not let it go.
+        inner.last_fan_out_ms = now_ms();
         if inner.followers.is_empty() {
             return;
         }
@@ -1071,13 +1170,97 @@ pub struct FollowerGuard {
 impl FollowerGuard {
     /// Resolves when the pipeline closes or the spill gate evicts this
     /// viewer.
+    ///
+    /// #5077 — or when its owner has gone quiet: while it waits, the follower
+    /// reads its owner every [`OWNER_WATCH_EVERY`] ([`release_a_quiet_owner`]).
+    /// Before, only the owner's `Drop` let a follower go, or a new joiner that
+    /// found the owner silent (never one that beats in its gate).
     pub async fn detached(&self) -> DetachReason {
         loop {
+            // Armed before the reason is read, so a detach between the two
+            // still wakes this wait.
+            let notified = self.detach.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(r) = *self.detach.reason.lock().unwrap() {
                 return r;
             }
-            self.detach.notify.notified().await;
+            tokio::select! {
+                () = &mut notified => {}
+                () = tokio::time::sleep(OWNER_WATCH_EVERY) => {
+                    release_a_quiet_owner(&self.inner, self.session_id);
+                }
+            }
         }
+    }
+}
+
+/// #5077 — `watcher`'s owner fanned out nothing for [`OWNER_QUIET_RELEASE`]
+/// (counted from `watcher`'s join at the earliest): the pipeline is closed to
+/// joins, its entry is taken out of the registry (only if it is still this
+/// one), and every follower is let go with [`DetachReason::PipelineClosed`].
+/// Each re-dispatches as after the owner's `Drop`, and the first registers a
+/// pipeline of its own. The owner goes on alone: its gate no longer waits on
+/// anyone, and its `Drop` leaves a newer owner's entry alone.
+///
+/// Left alone:
+/// - an owner that told its followers why it has no picture
+///   (`rc:media-unavailable` or `rc:media-waiting`, kept until its next frame,
+///   [`Pipeline::on_frame`]): a pump of their own would open the same capture,
+///   and on a portal host ask its person a second time. A display that is off
+///   is told after 2 s of quiet (`CaptureWait::QUIET_BEFORE_TELL` in
+///   `peer.rs`), inside this release's 4 s;
+/// - a pipeline with a congested follower: then the owner is gated on that
+///   follower, not on its own path, and [`Pipeline::followers_congested`]
+///   spills a stuck one;
+/// - a pipeline already closed (the owner's `Drop`, rc.443's eviction, or a
+///   retire whose owner and followers go on).
+///
+/// No lock is held across another: the pipeline's is let go before the
+/// registry's is taken.
+fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::ObjectId) {
+    let mut guard = inner.lock().unwrap();
+    if guard.closed {
+        return;
+    }
+    if guard.notice.is_some() {
+        return;
+    }
+    let Some(joined_ms) = guard
+        .followers
+        .iter()
+        .find(|f| f.sink.session_id == watcher)
+        .map(|f| f.joined_ms)
+    else {
+        return;
+    };
+    let now = now_ms();
+    let quiet_ms = now.saturating_sub(guard.last_fan_out_ms.max(joined_ms));
+    if quiet_ms < OWNER_QUIET_RELEASE.as_millis() as u64 {
+        return;
+    }
+    if guard.followers.iter().any(|f| f.send_tx.capacity() == 0) {
+        return;
+    }
+    guard.closed = true;
+    let released: Vec<Follower> = guard.followers.drain(..).collect();
+    let owner = guard.owner;
+    let silent_ms = now.saturating_sub(guard.last_beat_ms.load(Relaxed));
+    drop(guard);
+    registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|_, cur| !Arc::ptr_eq(cur, inner));
+    tracing::warn!(
+        ?owner,
+        followers = released.len(),
+        quiet_ms,
+        silent_ms,
+        "media_share: the owner pump sent nothing (gated on its own viewer's path, or wedged) - \
+         its followers leave it and run a pipeline of their own (#5077)"
+    );
+    for f in released {
+        f.detach(DetachReason::PipelineClosed);
     }
 }
 
@@ -1230,6 +1413,8 @@ pub fn try_join(
     guard.followers.push(Follower {
         sink,
         send_tx,
+        joined_ms: now_ms(),
+        full_since_ms: None,
         synced: false,
         viewer_rate: ViewerRateController::new(capture_fps_hint.max(1)),
         divisor: 1,
@@ -1735,6 +1920,174 @@ mod tests {
             "fresh beat must admit the join"
         );
         drop(owner);
+    }
+
+    /// #5077 — an owner whose own viewer vanished with no end gates its
+    /// production on its own full send queue: its loop still beats every
+    /// 2 ms (`peer.rs`, the backpressure gate), but it fans nothing out. Its
+    /// follower, whose viewer is healthy, must be let go within seconds, well
+    /// under the viewer's 10 s stall: field 12-17, the follower's viewer gave up
+    /// at 10 s and re-dialed, and its owner's end in the re-dial's gap locked a
+    /// Windows console (`lock_on_end`).
+    #[tokio::test]
+    async fn a_follower_of_a_beating_owner_that_sends_nothing_is_released() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5077-GATED");
+        let owner = Arc::new(Pipeline::register(key, ObjectId::new()));
+        let follower = try_join(key, sink(ObjectId::new()), 60).expect("join");
+        // The gated arm: a beat every 2 ms, and no fan-out.
+        let gated = {
+            let owner = owner.clone();
+            tokio::spawn(async move {
+                loop {
+                    owner.beat();
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+        };
+        let released = tokio::time::timeout(Duration::from_secs(6), follower.detached()).await;
+        gated.abort();
+        assert_eq!(
+            released.ok(),
+            Some(DetachReason::PipelineClosed),
+            "the follower of a gated owner was never let go: only a new joiner evicts, and only a silent owner"
+        );
+        assert!(
+            registry().lock().unwrap().get(&key).is_none(),
+            "the gated owner's key must be free for the follower's own pump"
+        );
+        // The follower's own pump registers fresh; the gated owner's late
+        // drop leaves that registration alone.
+        let fresh = Pipeline::register(key, ObjectId::new());
+        assert!(fresh.registered);
+        drop(owner);
+        assert!(registry().lock().unwrap().get(&key).is_some());
+        drop(fresh);
+    }
+
+    /// #5077 — every follower of a quiet owner goes at once, and the owner
+    /// takes no joiner afterwards: it runs on alone.
+    #[tokio::test]
+    async fn a_quiet_owner_lets_every_follower_go_and_takes_no_joiner() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5077-QUIET");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let a = try_join(key, sink(ObjectId::new()), 60).expect("join a");
+        let b = try_join(key, sink(ObjectId::new()), 60).expect("join b");
+        owner.force_quiet();
+        let wait = Duration::from_secs(2);
+        assert_eq!(
+            tokio::time::timeout(wait, a.detached()).await.ok(),
+            Some(DetachReason::PipelineClosed)
+        );
+        assert_eq!(
+            tokio::time::timeout(wait, b.detached()).await.ok(),
+            Some(DetachReason::PipelineClosed)
+        );
+        assert_eq!(owner.follower_count(), 0);
+        assert!(registry().lock().unwrap().get(&key).is_none());
+        assert!(
+            !owner.followers_congested(),
+            "the owner's gate waits on nobody"
+        );
+        drop(owner);
+    }
+
+    /// #5077 — an owner that sends keeps its followers: a still screen is
+    /// fanned out as keepalives, and a joiner's wait for its key frame is
+    /// counted from its join.
+    #[tokio::test]
+    async fn an_owner_that_sends_or_a_fresh_join_is_not_let_go() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5077-SENDS");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let early = try_join(key, sink(ObjectId::new()), 60).expect("join");
+        owner.force_quiet();
+        // A keepalive: the owner sends again.
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+        let wait = Duration::from_millis(1_200);
+        assert!(tokio::time::timeout(wait, early.detached()).await.is_err());
+        // An owner quiet since long before a joiner came: the joiner waits
+        // its own `OWNER_QUIET_RELEASE`.
+        owner.force_quiet();
+        drop(early);
+        let fresh = try_join(key, sink(ObjectId::new()), 60).expect("join");
+        assert!(tokio::time::timeout(wait, fresh.detached()).await.is_err());
+        assert_eq!(owner.follower_count(), 1);
+        drop((fresh, owner));
+    }
+
+    /// #5077 — an owner that told its followers why it has no picture keeps
+    /// them: a pump of their own would open the same capture.
+    #[tokio::test]
+    async fn an_owner_that_told_why_it_has_no_picture_is_not_let_go() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5077-TOLD");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let follower = try_join(key, sink(ObjectId::new()), 60).expect("join");
+        owner.tell_unavailable(&no_display());
+        owner.force_quiet();
+        let wait = Duration::from_millis(1_200);
+        assert!(
+            tokio::time::timeout(wait, follower.detached())
+                .await
+                .is_err()
+        );
+        assert_eq!(owner.follower_count(), 1);
+        drop((follower, owner));
+    }
+
+    /// #5077, the mirror — a follower whose queue stays full (its viewer
+    /// vanished, its DC send parked) holds the owner's gate shut, so the
+    /// owner's viewer and every other follower starve. Once stuck, it is
+    /// spilled to its own pump and the gate opens. While it is merely full, it
+    /// gates the owner as before, and it holds a quiet owner's release: then the
+    /// owner waits on it, not on its own path.
+    #[tokio::test]
+    async fn a_stuck_follower_is_spilled_and_stops_gating_the_owner() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5077-STUCK");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let s = sink(ObjectId::new());
+        // The follower's chunker parks on its channel, as a DC send parks on a
+        // dead path: its queue fills.
+        let dc = s.video_bytes_dc.clone();
+        let parked = dc.lock().await;
+        let stuck = try_join(key, s, 60).expect("join");
+        for _ in 0..FOLLOWER_SEND_DEPTH + 4 {
+            owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            owner.followers_congested(),
+            "a full follower gates the owner"
+        );
+        assert!(
+            owner.followers_congested(),
+            "and goes on gating it while it is not stuck"
+        );
+        owner.force_quiet();
+        let wait = Duration::from_millis(1_200);
+        assert!(
+            tokio::time::timeout(wait, stuck.detached()).await.is_err(),
+            "the owner waits on its follower, not on its own path: no release"
+        );
+        owner.force_stuck();
+        assert!(
+            !owner.followers_congested(),
+            "the stuck follower no longer gates"
+        );
+        assert_eq!(owner.follower_count(), 0);
+        assert_eq!(
+            tokio::time::timeout(wait, stuck.detached()).await.ok(),
+            Some(DetachReason::Spilled)
+        );
+        assert!(
+            registry().lock().unwrap().get(&key).is_some(),
+            "the owner keeps its pipeline"
+        );
+        drop(parked);
+        drop((stuck, owner));
     }
 
     #[tokio::test]
