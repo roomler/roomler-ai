@@ -5393,6 +5393,7 @@
     "rc:tunnel.udp.accept": "network",
     "rc:tunnel.udp.closed": "network",
     "rc:tunnel.udp.reject": "network",
-    "rc:tunnel.udp.request": "network"
+    "rc:tunnel.udp.request": "network",
+    "rc:update.request": "fleet"
   }
 }
