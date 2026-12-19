@@ -53,7 +53,7 @@ use roomler_ai_services::dao::{
     external_principal::ExternalPrincipalDao, external_rc_audit::ExternalRcAuditDao,
     keep_busy_event::KeepBusyEventDao, pairing_audit::PairingAuditDao,
     rc_resume_scope::RcResumeScopeDao, setup_diagnostics::SetupDiagnosticsDao,
-    token_rotation_audit::TokenRotationAuditDao,
+    token_rotation_audit::TokenRotationAuditDao, update_audit::UpdateAuditDao,
 };
 use roomler_core::{
     Capabilities, Core, Module, TenantCtx,
@@ -110,6 +110,8 @@ pub mod socket;
 pub(crate) mod socket_end;
 pub mod tenant_hooks;
 pub mod tunnel_release;
+/// FR-168 — the update push's audit, its CLI leg and the origin's flags.
+pub mod update_push;
 
 pub use hub::Hub;
 
@@ -153,6 +155,12 @@ pub struct FleetState {
     pub pairing_audit_dedupe: Arc<WindowLimiter<(&'static str, &'static str, std::net::IpAddr)>>,
     /// Fleet-RPC attempt log — every exec, allowed or denied.
     pub exec_audit: Arc<ExecAuditDao>,
+    /// FR-168 P1 — every update push to every target, from either road.
+    pub update_audit: Arc<UpdateAuditDao>,
+    /// FR-168 P2 — the CLI update leg's rate: one request per origin per
+    /// window (60 s; `rc.update_request_window` in a test). Per pod, like
+    /// the exec ceiling: tenant affinity keeps an origin's socket on one.
+    pub update_request_limiter: Arc<WindowLimiter<bson::oid::ObjectId>>,
     /// FR-94 — commands waiting for a Windows device's SYSTEM service to
     /// claim them, and the results it posts back. Shared through Mongo: the
     /// service's calls can land on any pod.
@@ -384,6 +392,13 @@ impl Module for FleetState {
             pairing_miss_limiter: Arc::new(WindowLimiter::hourly()),
             pairing_audit_dedupe: Arc::new(WindowLimiter::hourly()),
             exec_audit: Arc::new(ExecAuditDao::new(db)),
+            update_audit: Arc::new(UpdateAuditDao::new(db)),
+            update_request_limiter: Arc::new(WindowLimiter::new(
+                settings
+                    .rc
+                    .update_request_window
+                    .unwrap_or(update_push::REQUEST_WINDOW),
+            )),
             exec_pending: Arc::new(ExecPendingDao::new(db)),
             external_rc_audit: Arc::new(ExternalRcAuditDao::new(db)),
             external_principals: Arc::new(ExternalPrincipalDao::new(db)),
@@ -543,6 +558,9 @@ impl Module for FleetState {
                 post(agent_exec::cancel),
             )
             .route("/{agent_id}/exec-policy", put(agent_exec::set_policy))
+            // FR-168 — the origin's flags: what root on the device may ask in
+            // its owner's name over its control socket. MANAGE_AGENTS.
+            .route("/{agent_id}/cli-origin", put(update_push::set_cli_origin))
             // FR-94 — revoke a device's SYSTEM service without removing it.
             .route("/{agent_id}/exec-anchor", delete(exec_service::unanchor))
             // FR-52 gate 2 — approve a device for control by someone OUTSIDE
@@ -574,6 +592,8 @@ impl Module for FleetState {
         // joins agents with tunnel clients and overlay nodes — a cross-pillar
         // view the host keeps until `network` exists.
         let exec_audit = Router::new().route("/", get(agent_exec::audit));
+        // FR-168 P1 — the update pushes, both roads. MANAGE_AGENTS.
+        let update_audit = Router::new().route("/", get(update_push::audit));
         // FR-52 — the org switch (gate 1) + the approved-device list, and
         // the decision log. Approval itself is on the agent router, since
         // gate 2 is per device.
@@ -703,6 +723,7 @@ impl Module for FleetState {
         Router::new()
             .nest("/tenant/{tenant_id}/agent", agent)
             .nest("/tenant/{tenant_id}/exec-audit", exec_audit)
+            .nest("/tenant/{tenant_id}/update-audit", update_audit)
             .nest("/tenant/{tenant_id}/external-access", external_access)
             .nest("/tenant/{tenant_id}/external-rc-audit", external_rc_audit)
             .nest(
@@ -898,6 +919,22 @@ impl Module for FleetState {
                     index(bson::doc! { "agent_id": 1, "at": -1 }),
                     index(bson::doc! { "tenant_id": 1, "user_id": 1, "at": -1 }),
                     index_ttl(bson::doc! { "at": 1 }, 90 * 24 * 60 * 60),
+                ],
+            },
+            // FR-168 P1 — one row per update push per target, from either road.
+            // The org's list and a device's, newest first, and a push by its
+            // id (the join to the device's word). 90 days like exec_audit.
+            IndexSet {
+                collection: roomler_ai_db::models::UpdateAuditEvent::COLLECTION,
+                pre_ops: Vec::new(),
+                indexes: vec![
+                    index(bson::doc! { "tenant_id": 1, "at": -1 }),
+                    index(bson::doc! { "target": 1, "at": -1 }),
+                    index(bson::doc! { "tenant_id": 1, "push_id": 1 }),
+                    index_ttl(
+                        bson::doc! { "at": 1 },
+                        roomler_ai_db::models::UpdateAuditEvent::TTL_SECS,
+                    ),
                 ],
             },
             // FR-94 — commands waiting for a Windows device's SYSTEM service.

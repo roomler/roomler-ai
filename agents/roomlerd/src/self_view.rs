@@ -833,6 +833,7 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         asleep_since,
         ephemeral,
         is_self,
+        update_wait,
     } = row;
     DeviceRowLite {
         kind,
@@ -853,6 +854,29 @@ pub(crate) fn device_row_from_server(row: VisibleDeviceRow) -> DeviceRowLite {
         asleep_since,
         ephemeral,
         is_self,
+        // FR-168 — the server sends it only to a flagged origin.
+        update_wait: update_wait.map(update_wait_from_server),
+    }
+}
+
+/// FR-168 — the server's `UpdateWaitWord` → [`UpdateWaitLite`], field by
+/// field, exhaustive like the row's conversion.
+fn update_wait_from_server(
+    word: roomler_ai_remote_control::models::UpdateWaitWord,
+) -> tunnel_core::localapi::UpdateWaitLite {
+    let roomler_ai_remote_control::models::UpdateWaitWord {
+        push_id,
+        state,
+        waits_for,
+        until_unix,
+        version,
+    } = word;
+    tunnel_core::localapi::UpdateWaitLite {
+        push_id,
+        state,
+        waits_for,
+        until_unix,
+        version,
     }
 }
 
@@ -892,6 +916,13 @@ mod tests {
             asleep_since: Some("2026-10-30T12:00:00Z".into()),
             ephemeral: true,
             is_self: true,
+            update_wait: Some(roomler_ai_remote_control::models::UpdateWaitWord {
+                push_id: "6750a1b2c3d4e5f6a7b8c9d0".into(),
+                state: "waiting".into(),
+                waits_for: vec!["1 remote-control session(s)".into()],
+                until_unix: Some(1_796_000_900),
+                version: Some("0.4.251".into()),
+            }),
         }
     }
 
@@ -924,6 +955,13 @@ mod tests {
                 asleep_since: Some("2026-10-30T12:00:00Z".into()),
                 ephemeral: true,
                 is_self: true,
+                update_wait: Some(tunnel_core::localapi::UpdateWaitLite {
+                    push_id: "6750a1b2c3d4e5f6a7b8c9d0".into(),
+                    state: "waiting".into(),
+                    waits_for: vec!["1 remote-control session(s)".into()],
+                    until_unix: Some(1_796_000_900),
+                    version: Some("0.4.251".into()),
+                }),
             }
         );
         assert_eq!(

@@ -1998,6 +1998,77 @@ pub enum ExecMode {
     On,
 }
 
+/// FR-168 — what root on this device may ask the server to do in its owner's
+/// name, through the device's own control socket: the origin's half of a CLI
+/// leg (`docs/fleet-rpc.md`, the update leg). Off by default, every field.
+///
+/// Exec's shape: [`ExecPolicy::can_originate`] blesses an origin for
+/// `roomler exec`, and this blesses one for the acts below. Without it, one
+/// compromised laptop of an admin's could push the admin's whole fleet.
+/// ⚠️ A flag means something only on a SYSTEM install, whose agent token only
+/// root or SYSTEM can read. On an attended install the person signed in can
+/// read the token and act as the origin, so the device page warns against
+/// setting it there.
+///
+/// Not `OriginPolicy`: `roomler_core::origin` already names the cookie-origin
+/// rule. A revive replaces the row (`AgentDao::revive`), so a re-enrolled
+/// device starts with every flag off.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliOrigin {
+    /// `roomler update push` may push an update, as this device's owner, to
+    /// the devices the owner may push from a browser (`MANAGE_AGENTS`,
+    /// re-checked at every use). Set and cleared by a `MANAGE_AGENTS` holder
+    /// (`PUT …/agent/{aid}/cli-origin`).
+    #[serde(default)]
+    pub update_push: bool,
+}
+
+/// FR-168 — one named target's answer to a device's `rc:update.request`
+/// ([`crate::signaling::ServerMsg::UpdateResponse`]). Strings, not enums,
+/// for the additive-wire reason: a newer server's refusal reaches an older
+/// CLI as a code it prints, never as a parse failure. Every field has a
+/// default.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdatePushResult {
+    /// The target as the request named it: a hex id or a device name.
+    #[serde(default)]
+    pub target: String,
+    /// The device it resolved to, within the origin's org. Absent when it
+    /// resolved to none (`not_found`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// That device's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// A live socket of the device's on the answering pod took the frame.
+    #[serde(default)]
+    pub delivered: bool,
+    /// When `delivered` is false and nothing refused the push: `offline` (no
+    /// pod holds the device's socket) or `other_pod` (one does, not the one
+    /// that answered: a roll's window, retried after 60 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_delivered: Option<String>,
+    /// The device waits for its live work, up to the push's deadline, before
+    /// it installs: delivered, and it advertises `update-wait`.
+    #[serde(default)]
+    pub waits: bool,
+    /// The push's id, which the device's `update_wait` word names. Set when
+    /// a frame was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_id: Option<String>,
+    /// The deadline the frame carried, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_secs: Option<u32>,
+    /// Why nothing was sent, as a stable code (`not_found`, `self_not_alone`,
+    /// `pin_unordered`, `pin_downgrade`, `primary_org`, `auto_update_off`,
+    /// `would_cut`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// The refusal's words, for a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Per-device remote-execution policy — gate 3 of four (see
 /// `docs/fleet-rpc.md`). Deliberately NOT folded into [`AccessPolicy`]:
 /// that grants screen-view, and "may watch your screen" must never be the
@@ -2795,6 +2866,11 @@ pub struct Agent {
     /// pre-feature row deserialises to [`ExecMode::Off`].
     #[serde(default)]
     pub exec_policy: ExecPolicy,
+    /// FR-168 — what root on this device may ask in its owner's name over
+    /// its control socket (the origin's flags). `#[serde(default)]` → every
+    /// row before FR-168 reads every flag off.
+    #[serde(default)]
+    pub cli_origin: CliOrigin,
     /// FR-94 — an administrator anchored this Windows device, so its SYSTEM
     /// service holds a credential of its own (`POST /api/agent/anchor`). Who
     /// and when. The credential itself is never stored. `None` on every
@@ -4163,6 +4239,15 @@ pub struct VisibleDeviceRow {
     /// The caller itself.
     #[serde(default)]
     pub is_self: bool,
+    /// FR-168 — the device's word for an update push (FR-156's
+    /// [`UpdateWaitWord`], as its caps carry it), so a release script that
+    /// pushed with `roomler update push` reads `waiting` and what it waits
+    /// for instead of blocking. Given only to a caller whose own row carries
+    /// [`CliOrigin::update_push`]: the word names a peer's live work in
+    /// `Busy`'s words, which no other device needs. Absent otherwise, and on
+    /// every row whose caps carry no word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_wait: Option<UpdateWaitWord>,
 }
 
 /// The page `GET /api/agent/self/devices` answers with.
@@ -4218,7 +4303,30 @@ mod visible_device_tests {
             asleep_since: None,
             ephemeral: false,
             is_self: false,
+            update_wait: None,
         }
+    }
+
+    /// FR-168 — a row carries the device's update word only when the route
+    /// put one there, and absent reads back as absent: an older daemon that
+    /// parses this row never meets the field, and a newer one reads a row
+    /// without it as no word.
+    #[test]
+    fn a_visible_row_carries_the_update_word_only_when_given() {
+        let v = serde_json::to_value(row()).unwrap();
+        assert!(v.get("update_wait").is_none(), "{v}");
+        let mut r = row();
+        r.update_wait = Some(UpdateWaitWord {
+            push_id: "6750a1b2c3d4e5f6a7b8c9d0".into(),
+            state: UpdateWaitWord::WAITING.into(),
+            waits_for: vec!["1 remote-control session(s)".into()],
+            until_unix: Some(1_796_000_900),
+            version: Some("0.4.251".into()),
+        });
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["update_wait"]["state"], "waiting", "{v}");
+        let back: VisibleDeviceRow = serde_json::from_value(v).unwrap();
+        assert_eq!(back, r);
     }
 
     /// FR-55 P4 — a peer learns THAT a device is asleep and since when, the

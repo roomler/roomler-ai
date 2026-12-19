@@ -229,6 +229,21 @@ pub async fn devices(
 
     let agents = fleet.agents.list_all_active_for_tenant(tid).await?;
     let fresh = agent_presence_batch(fleet, &agents).await;
+    // FR-168 — each device's update word, for a caller whose own row may
+    // push (`cli_origin.update_push`) and no other: the word names a peer's
+    // live work, which only the origin of a push needs to read.
+    let may_read_words = agents
+        .iter()
+        .any(|a| a.id == Some(agent.agent_id) && a.cli_origin.update_push);
+    let words: HashMap<String, roomler_ai_remote_control::models::UpdateWaitWord> =
+        if may_read_words {
+            agents
+                .iter()
+                .filter_map(|a| Some((a.id?.to_hex(), a.capabilities.update_wait.clone()?)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
     let mut rows: Vec<DeviceRow> = Vec::with_capacity(agents.len());
     for a in agents {
         let redis_fresh = a.id.map(|i| fresh.contains(&i)).unwrap_or(false);
@@ -308,6 +323,8 @@ pub async fn devices(
                 .as_deref()
                 .and_then(|id| reach_by_node.get(id).copied())
                 .unwrap_or(false);
+            // FR-168 — empty unless the caller may push (above).
+            let update_wait = words.get(&r.id).cloned();
             VisibleDeviceRow {
                 is_self: r.id == self_hex,
                 kind: r.kind.to_string(),
@@ -328,6 +345,7 @@ pub async fn devices(
                 // FR-55 P4 — the fact and the moment only (the field's doc).
                 asleep_since: r.sleep.map(|s| s.since),
                 ephemeral: r.ephemeral,
+                update_wait,
             }
         })
         .collect();

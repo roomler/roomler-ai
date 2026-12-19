@@ -75,6 +75,7 @@ pub mod encode;
 /// once: the signalling loop, the preflight and the self-view share it.
 pub(crate) mod error_chain;
 pub mod exec;
+// FR-168 — `roomler update push`: the daemon relays it and parks the caller.
 /// FR-94 — Fleet RPC as SYSTEM on Windows: the anchor, the doorbell between
 /// the worker and the SYSTEM service, and the service's runner. Compiled
 /// everywhere; off Windows it advertises nothing and refuses every ring.
@@ -194,6 +195,7 @@ mod peer_close_tests;
 pub mod power;
 pub mod remote_config;
 pub mod unenrolled;
+pub mod update_push;
 // P5 — crate-private: its surface leans on `peer::TargetResolution`
 // (pub(crate)) and nothing outside the agent consumes it. Compiled on
 // every build so its pure logic unit-tests on the default feature set

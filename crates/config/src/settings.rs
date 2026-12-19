@@ -1240,6 +1240,33 @@ pub struct RcSettings {
     /// `features.update_wait`). Env: `ROOMLER__RC__UPDATE_WAIT`.
     #[serde(default = "default_true")]
     pub update_wait: bool,
+    /// FR-168 P1 — every update push, from the web routes and from the root
+    /// CLI's leg, writes one `update_audit` row per target, refusals
+    /// included; the CLI leg writes it before the send. Default **true**.
+    /// `false` writes no row: the push goes on with its tracing line, as
+    /// before FR-168. Env: `ROOMLER__RC__UPDATE_AUDIT`.
+    #[serde(default = "default_true")]
+    pub update_audit: bool,
+    /// FR-168 P2 — the root CLI's update leg (`roomler update push`, the
+    /// device's `rc:update.request`): a flagged origin's daemon pushes an
+    /// update, as the origin's owner, to named devices that will wait for
+    /// their live work. Default **false**. Off answers every request
+    /// `disabled` and writes no row: a kill without a roll of the fleet.
+    /// Env: `ROOMLER__RC__UPDATE_REQUEST`.
+    #[serde(default)]
+    pub update_request: bool,
+    /// FR-168 — a test's deadline for the CLI leg's push, in seconds, so an
+    /// integration cell can run the leg's wait in seconds. `None` everywhere
+    /// else: the leg's deadline is the periodic budget, 7 × 3600 s, always
+    /// (D2), and `serde(skip)` keeps this out of the environment and every
+    /// config file, as for `derp_ping_every`.
+    #[serde(skip)]
+    pub update_request_deadline_secs: Option<u32>,
+    /// FR-168 — a test's window for the CLI leg's rate, one request per
+    /// origin per window. `None` everywhere else: 60 s. `serde(skip)`, as
+    /// above.
+    #[serde(skip)]
+    pub update_request_window: Option<std::time::Duration>,
     /// #4600 — a test's period for the server's keepalive Ping on a DERP
     /// socket (`/derp`), which then ends after three periods with no frame
     /// from the node. `None` everywhere else: a deployment runs the network
@@ -1342,6 +1369,10 @@ impl Default for RcSettings {
             token_exp_stamp_pause: None,
             row_liveness_check: true,
             update_wait: true,
+            update_audit: true,
+            update_request: false,
+            update_request_deadline_secs: None,
+            update_request_window: None,
             derp_ping_every: None,
             access_ends: true,
             access_recheck_secs: default_access_recheck_secs(),
@@ -2040,6 +2071,8 @@ impl Settings {
             .set_default("rc.control_ws_handover", "shadow")?
             .set_default("rc.row_liveness_check", true)?
             .set_default("rc.update_wait", true)?
+            .set_default("rc.update_audit", true)?
+            .set_default("rc.update_request", false)?
             .set_default("rc.access_ends", true)?
             .set_default("rc.access_recheck_secs", 60)?
             .set_default("rc.device_access_ends", true)?
@@ -2583,6 +2616,27 @@ mod update_wait_tests {
             include_str!("settings.rs").contains(".set_default(\"rc.update_wait\", true)"),
             "the loader names the default too"
         );
+    }
+
+    /// FR-168: the CLI's update leg is off until a deployment turns it on,
+    /// its audit is on, and the loader names both defaults. The test seams
+    /// are unset by default and never read from the environment.
+    #[test]
+    fn the_cli_update_leg_is_off_and_its_audit_on_by_default() {
+        let rc = RcSettings::default();
+        assert!(
+            !rc.update_request,
+            "ROOMLER__RC__UPDATE_REQUEST is off by default"
+        );
+        assert!(
+            rc.update_audit,
+            "ROOMLER__RC__UPDATE_AUDIT is on by default"
+        );
+        assert_eq!(rc.update_request_deadline_secs, None);
+        assert_eq!(rc.update_request_window, None);
+        let src = include_str!("settings.rs");
+        assert!(src.contains(".set_default(\"rc.update_request\", false)"));
+        assert!(src.contains(".set_default(\"rc.update_audit\", true)"));
     }
 }
 

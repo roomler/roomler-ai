@@ -509,6 +509,10 @@
       "methods": "DELETE,GET,HEAD,PUT"
     },
     {
+      "path": "/api/tenant/{tenant_id}/agent/{agent_id}/cli-origin",
+      "methods": "PUT"
+    },
+    {
       "path": "/api/tenant/{tenant_id}/agent/{agent_id}/connect-code",
       "methods": "GET,HEAD,POST"
     },
@@ -959,6 +963,10 @@
     {
       "path": "/api/tenant/{tenant_id}/unarchive",
       "methods": "POST"
+    },
+    {
+      "path": "/api/tenant/{tenant_id}/update-audit",
+      "methods": "GET,HEAD"
     },
     {
       "path": "/api/tunnel-client/agents",
@@ -3005,6 +3013,35 @@
               "expires_at": 1
             },
             "expireAfterSeconds": 0
+          }
+        ]
+      },
+      {
+        "collection": "update_audit",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "target": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "push_id": 1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
           }
         ]
       },
@@ -5072,6 +5109,35 @@
         ]
       },
       {
+        "collection": "update_audit",
+        "indexes": [
+          {
+            "key": {
+              "tenant_id": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "target": 1,
+              "at": -1
+            }
+          },
+          {
+            "key": {
+              "tenant_id": 1,
+              "push_id": 1
+            }
+          },
+          {
+            "key": {
+              "at": 1
+            },
+            "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
         "collection": "used_tokens",
         "indexes": [
           {
@@ -5154,6 +5220,7 @@
     "rc:relay.derp_ticket_request",
     "rc:rpc.result",
     "rc:rpc.request",
+    "rc:update.request",
     "rc:ssh.request",
     "rc:recording.activity",
     "rc:privacy.activity",
@@ -5230,6 +5297,7 @@
     "rc:ssh.revoke",
     "rc:ssh.response",
     "rc:rpc.response",
+    "rc:update.response",
     "rc:tunnel.opened",
     "rc:tunnel.tcp.forward",
     "rc:tunnel.tcp.accept",

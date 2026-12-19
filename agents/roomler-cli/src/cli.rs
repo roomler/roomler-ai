@@ -436,6 +436,26 @@ enum Command {
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
     },
+    /// Push the roomler update to other devices of this org (FR-168), as the
+    /// dashboard's Update button does.
+    ///
+    /// Run as root (`sudo`) or an administrator: the daemon asks the server
+    /// as THIS device's owner, so no login is needed, and the server
+    /// decides. Its switch, your MANAGE_AGENTS, and this device's "Update
+    /// push from this device" flag (an admin sets it in the device menu) must
+    /// all allow it.
+    ///
+    /// A push reaches only a device that waits for its live work (a remote
+    /// session, a tunnel, an SSH session) before it installs; any other is
+    /// refused `would_cut` and updates on its own check. `roomler devices
+    /// --json` shows each waiting device's word.
+    ///
+    ///   sudo roomler update push winhost-a build-box
+    ///   sudo roomler update push winhost-a --pin 0.4.251
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
     /// Open an SSH session to another device in this org, over the overlay.
     ///
     /// No `sshd` and no open port on the target: the roomler daemon there
@@ -618,6 +638,27 @@ enum RecordAction {
     Rm {
         /// File name, as `record ls` shows it.
         name: String,
+    },
+}
+
+/// `roomler update …` — FR-168. One verb today.
+#[derive(Debug, Subcommand)]
+enum UpdateAction {
+    /// Push the update to the named devices. Each is answered on its own
+    /// line: pushed (and whether it waits), not delivered, or refused with
+    /// a reason. Exits non-zero when any target was not pushed.
+    Push {
+        /// The targets: device names or hex device ids, as the server knows
+        /// them (a dashboard display name is not translated). This device
+        /// may be named only alone: its daemon restarts under you.
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// A release to install, e.g. `0.4.251`. Never older than a
+        /// target's own: a downgrade is an admin's act in a browser.
+        #[arg(long)]
+        pin: Option<String>,
+        #[command(flatten)]
+        fmt: OutputFmt,
     },
 }
 
@@ -982,6 +1023,9 @@ impl Command {
             }
             | Command::Ping { .. }
             | Command::Exec { .. }
+            | Command::Update {
+                action: UpdateAction::Push { .. },
+            }
             | Command::Ssh { .. }
             | Command::Proxy { .. }
             | Command::Diag {
@@ -1387,6 +1431,9 @@ where
             )
             .await
         }
+        Command::Update {
+            action: UpdateAction::Push { targets, pin, fmt },
+        } => localclient::update_push(&targets, pin.as_deref(), fmt.json).await,
         Command::Ssh {
             device,
             session_secs,

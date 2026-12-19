@@ -452,9 +452,9 @@ flowchart LR
 
 | Phase | What | Kill switch | Status |
 |---|---|---|---|
-| P0 | This spec, the registry row and #5082; review r1 folded in. Then AC1's RED, and the open items under [Review r1](#not-verified-by-the-review-carried-open): the RC page's call inventory, the agent decoder's tolerance of `via`, production's `rc.update_wait` and its `update-wait` devices, FR-156 P2b and P3's field status, the hello's install context | — | claimed; r1 folded in |
-| P1 | `update_audit`, written by both web routes, and its read route. Built with P2 | `ROOMLER__RC__UPDATE_AUDIT` (on; off writes no row) | not started |
-| P2 | Part A: `cli_origin.update_push` with `PUT …/agent/{aid}/cli-origin` and the device page's switch and system-install warning; `rc:update.request` / `rc:update.response`; the server leg with its gates, `pin_unordered`, `self_not_alone`, the row before the send and `not_delivered`; the LocalAPI verb on `person_may`'s refused side; `roomler update push`; the `update_wait` word in `roomler devices --json` | `ROOMLER__RC__UPDATE_REQUEST` (off by default); the origin flag (off by default) | not started |
+| P0 | This spec, the registry row and #5082; review r1 folded in. Then AC1's RED, and the open items under [Review r1](#not-verified-by-the-review-carried-open): the RC page's call inventory, the agent decoder's tolerance of `via`, production's `rc.update_wait` and its `update-wait` devices, FR-156 P2b and P3's field status, the hello's install context | — | done 2026-12-19: AC1's RED and the five open items read ([below](#not-verified-by-the-review-carried-open), [field log](#field-log)) |
+| P1 | `update_audit`, written by both web routes, and its read route. Built with P2 | `ROOMLER__RC__UPDATE_AUDIT` (on; off writes no row) | built with P2, in review |
+| P2 | Part A: `cli_origin.update_push` with `PUT …/agent/{aid}/cli-origin` and the device page's switch and system-install warning; `rc:update.request` / `rc:update.response`; the server leg with its gates, `pin_unordered`, `self_not_alone`, the row before the send and `not_delivered`; the LocalAPI verb on `person_may`'s refused side; `roomler update push`; the `update_wait` word in `roomler devices --json` | `ROOMLER__RC__UPDATE_REQUEST` (off by default); the origin flag (off by default) | built with P1, in review ([fleet-rpc.md](../fleet-rpc.md#the-update-leg-roomler-update-push-fr-168)) |
 | P3 | Part B on the server: `TokenType::FieldSession`; `field_grants`; `rc:grant.request`, `rc:grant.session`, `rc:grant.revoke`; `cli_origin.field_view` and the target's `field_view` with their routes; the web list and revoke; the `/api/field/*` subtree over shared inner functions, TURN included; `role=field` with its own budget and frame filter; `grant_id` in the hub; the consent rule, the `VIEW` ceiling and the session-slot rule; the grant pass; `field_grant_audit`; the membership and device hooks; the mint's notice | `ROOMLER__AUTH__FIELD_GRANTS` (off by default; off also ends live grant sessions) | not started |
 | P4 | The agent and the CLI: `roomler field-grant mint\|session\|list\|revoke` | P3's switch; the device flags (off and empty by default) | not started |
 | P5 | The web app's field page, which mounts the RC page's viewer component and composable (`ui/src/views/remote/RemoteControl.vue`, `ui/src/composables/useRemoteControl.ts`) over `/api/field/*`. The rig: `RC_CLASS_FIELD_SESSION`, the cookie it sets, `RC_CLASS_INPUT` refused with it, `rc-pair.cjs` over the field route, and D7's refusal | the environment: unset keeps today's sign-in | not started |
@@ -578,13 +578,13 @@ overrule.**
 
 ### Not verified by the review, carried open
 
-| Item | Why it matters | Read in |
-|---|---|---|
-| Production's `rc.update_wait` state, and which devices advertise `update-wait` | with the switch off, every CLI push is `would_cut` (Part A's OS table) | P0, before P2's field read |
-| FR-156 P2b and P3's field status (on master its spec reads P2b "built, in review", P2c and P3 not started) | AC2's `waits: true` needs P2b on the device; AC3's deadline branch needs P3 | P0 |
-| The agent decoder's tolerance of `via` on `rc:request` | an older agent that fails the frame would refuse every grant session | P0, before P3 sends it |
-| The RC page's full route inventory beyond TURN | a call the field page needs and `/api/field/*` lacks fails the read | P0, sizing P3's subtree |
-| Whether the hello carries install context | if it does, the server can refuse an origin flag on an attended install instead of only warning | P0, deciding P2's flag route |
+| Item | Why it matters | Read in | P0's read (2026-12-19) |
+|---|---|---|---|
+| Production's `rc.update_wait` state, and which devices advertise `update-wait` | with the switch off, every CLI push is `would_cut` (Part A's OS table) | P0, before P2's field read | **On**: `/api/capabilities` answers `features.update_wait: true`. Which devices advertise the verb is not readable from a device: `roomler devices --json` carries no caps (P2 adds the `update_wait` word for a flagged origin, not the verb list). From the code (`agents/roomlerd/src/updater.rs:4901` `update_wait_verb`, `:4924`), a primary enrollment on 0.4.243 or later advertises it on Windows and on a Linux system install, with auto-update on and `ROOMLERD_UPDATE_DEADLINE` not 0; a Mac and a per-user Linux daemon do not. Of 25 rows the release host lists, 17 run 0.4.243 or later (9 on 0.4.250). The per-device list is read from the admin API at Part A's field read |
+| FR-156 P2b and P3's field status (on master its spec reads P2b "built, in review", P2c and P3 not started) | AC2's `waits: true` needs P2b on the device; AC3's deadline branch needs P3 | P0 | P2b merged as #4779 and first shipped in agent-v0.4.243; its lab cells ran green on that version on Linux (2026-12-03) and Windows (2026-12-04). FR-156's phases row still says "built, in review" and is stale. P2b2, P2c and P3 are not built (no update notice in the daemon), so AC3's deadline branch stays as written: FR-156's evidence plus the seconds-deadline cell |
+| The agent decoder's tolerance of `via` on `rc:request` | an older agent that fails the frame would refuse every grant session | P0, before P3 sends it | **Tolerant.** `ServerMsg` is internally tagged with no `deny_unknown_fields`, and the daemon decodes with `serde_json::from_str::<ServerMsg>` (`agents/roomlerd/src/signaling.rs:4156`), so an unknown `via` is ignored. Pinned by `an_rc_request_with_an_unknown_via_decodes` (`crates/remote_control/src/signaling.rs`) |
+| The RC page's full route inventory beyond TURN | a call the field page needs and `/api/field/*` lacks fails the read | P0, sizing P3's subtree | From `RemoteControl.vue` and `useRemoteControl.ts` (the components they import not yet swept): `GET …/agent`, `GET …/agent/{aid}`, `GET /api/agent/latest-release`, the org's touch presets (`GET/PUT/POST/DELETE …/touch-preset`), `GET …/keep-busy-settings`, `GET …/member/me`, `GET /api/auth/me`, `GET /api/capabilities`, `GET /api/turn/credentials`, `POST …/session/{sid}/feedback`, and the `/ws` cookie socket with the `rc:session.*`, `rc:sdp.offer`, `rc:ice`, `rc:terminate`, `rc:control.*`, `rc:quality`, `rc:resolution`, `rc:keyframe`, `rc:priority`, `rc:layout.set`, `rc:display-match`, `rc:decodestat`, `rc:decode-error`, `rc:clock`, `rc:logs-fetch`, `rc:apps.*` and `rc:extauth.session` frames. P3 sweeps the imported components before it fixes the subtree |
+| Whether the hello carries install context | if it does, the server can refuse an origin flag on an attended install instead of only warning | P0, deciding P2's flag route | **It does not.** `AgentCaps` has no install field. The enrollment does: `InstallInfo {method, scope}` on `Agent.install` (FR-102 P3), a self-claim refreshed only by a re-enrollment that says it. So the flag route **warns** and does not refuse: the device page shows a stronger warning when the stored scope is not `system` (`ui/src/components/admin/CliOriginDialog.vue`) |
 
 ## Open decisions
 
@@ -615,6 +615,14 @@ Part A's field read, and the items carried from the review.
 [FR-167](FR-167-rc-media-pipeline-finished.md) (#4958) and its L6 rig (#4989), #5039, #5064.
 
 ## Field log
+
+- 2026-12-19 18:50Z, **AC1's RED (Part A's half)**, from the release host on production, read-only. The root CLI is
+  `roomler 0.4.250`; `sudo -n roomler update push --help` exits 2 with `error: unrecognized subcommand 'update'`
+  (`tip: a similar subcommand exists: 'route'`), and its top-level verbs are enroll, forward, socks5, kill, route, run,
+  diagnose, self-update, status, logs, peers, devices, why, netcheck, flows, rename, config, record, keep-busy,
+  restart, rc, ping, exec, ssh, proxy, diag: no repository tool pushes an update. `/api/capabilities` reads
+  `update_wait: true`. `roomler devices --json` lists 25 rows, each without an `update_wait` field. Part B's half
+  of AC1 (the rig without a password) is read before P3.
 
 - 2026-12-19, the 0.4.250 release, from the cutter's record. No update could be pushed by hand. The private script that
   called the push route had been deleted with an unrelated cleanup on 2026-12-14, and the root CLI has no verb. Every

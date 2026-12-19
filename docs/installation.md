@@ -4586,6 +4586,30 @@ The device's word for the push (`UpdateWaitWord`,
   push installs at once. A daemon that waits then installs at once over work
   a restart would cut, and still waits out a network move.
 
+#### A push from the root CLI (FR-168)
+
+`roomler update push <devices> [--pin X]` pushes the same `rc:agent.update`
+from a fleet host's root command line, so a release script needs no browser
+and no user credential. The daemon asks the server over its own control
+socket, as `roomler exec` does, and the server gates it: its switch
+(`ROOMLER__RC__UPDATE_REQUEST`, **off** by default), the origin device's
+owner holding `MANAGE_AGENTS`, and the origin's own flag, *Update push from
+this device* in the device menu. The whole leg, its gates and its record are
+in [fleet-rpc.md](fleet-rpc.md#the-update-leg-roomler-update-push-fr-168).
+
+It differs from the web road in three ways, each on purpose:
+
+| | The web road (the devices page) | The CLI road |
+|---|---|---|
+| Deadline | the page's choice, 900 s when none, at most 25200 | always 25200 s, the periodic budget (FR-168 D2) |
+| A device that would install at once over live work (no `update-wait`, or `rc.update_wait` off) | pushed: the result says `waits: false` | **refused `would_cut`**, nothing sent; it updates on its own periodic check |
+| A pin | refused as a downgrade unless `force`; an unknown ordering goes through | a downgrade or an ordering it cannot read is refused, and there is no `force` |
+
+Both roads write one `update_audit` row per target per attempt, refusals
+included (`GET /api/tenant/{tid}/update-audit`). A device that waits says so in
+its `update_wait` word, which `roomler devices --json` shows to the flagged
+origin.
+
 #### The device's half: a push waits for live work (FR-156 P2b)
 
 From FR-156 P2b a daemon that installs its own updates, on Windows and in a

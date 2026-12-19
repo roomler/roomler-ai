@@ -1210,6 +1210,12 @@
     :tenant-id="tenantId"
     :agent="execPolicyTarget"
   />
+  <CliOriginDialog
+    v-if="cliOriginTarget"
+    v-model="cliOriginDialogOpen"
+    :tenant-id="tenantId"
+    :agent="cliOriginTarget"
+  />
   <SshPolicyDialog
     v-if="sshPolicyTarget"
     v-model="sshPolicyDialogOpen"
@@ -1652,6 +1658,7 @@ import AgentCrashesDialog from './AgentCrashesDialog.vue'
 import AgentLogsDialog from './AgentLogsDialog.vue'
 import DeviceConsoleDialog from './DeviceConsoleDialog.vue'
 import ExecPolicyDialog from './ExecPolicyDialog.vue'
+import CliOriginDialog from './CliOriginDialog.vue'
 import SshPolicyDialog from './SshPolicyDialog.vue'
 import ExternalAccessDialog from './ExternalAccessDialog.vue'
 import { useCapabilitiesStore } from '@/stores/capabilities'
@@ -1925,6 +1932,7 @@ function onDeviceAction(row: DeviceRow, action: DeviceAction) {
     case 'join-org': return void openJoinOrg(a)
     case 'reassign': return openReassign(a)
     case 'exec-policy': return openExecPolicy(a)
+    case 'cli-origin': return openCliOrigin(a)
     case 'ssh-policy': return openSshPolicy(a)
     case 'external-access': return openExternalAccess(a)
     case 'remote-config': return openRemoteConfig(a)
@@ -2556,6 +2564,15 @@ const execPolicyTarget = ref<Agent | null>(null)
 function openExecPolicy(a: Agent) {
   execPolicyTarget.value = a
   execPolicyDialogOpen.value = true
+}
+
+// FR-168 — the device's origin flags.
+const cliOriginDialogOpen = ref(false)
+const cliOriginTarget = ref<Agent | null>(null)
+
+function openCliOrigin(a: Agent) {
+  cliOriginTarget.value = a
+  cliOriginDialogOpen.value = true
 }
 
 const sshPolicyDialogOpen = ref(false)

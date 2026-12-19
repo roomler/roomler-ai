@@ -196,6 +196,9 @@ impl AgentDao {
             // Fleet RPC off on a new device — enabling it is a deliberate
             // admin act, never a side effect of enrollment.
             exec_policy: ExecPolicy::default(),
+            // FR-168 — no origin flag either: a device's root CLI acts in its
+            // owner's name only once an admin flags it.
+            cli_origin: Default::default(),
             // FR-94 — and never anchored by enrolling: anchoring is its own
             // elevated, admin-issued act (`POST /api/agent/anchor`).
             exec_anchor: None,
@@ -1045,6 +1048,24 @@ impl AgentDao {
             .update_one(
                 Self::live_row(tenant_id, agent_id),
                 doc! { "$set": { "exec_policy": policy_bson } },
+            )
+            .await
+    }
+
+    /// FR-168 — replace a LIVE device's origin flags ([`CliOrigin`]). A
+    /// `MANAGE_AGENTS` admin action like [`Self::update_exec_policy`]; a
+    /// removed device matches nothing.
+    pub async fn update_cli_origin(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        origin: &roomler_ai_remote_control::models::CliOrigin,
+    ) -> DaoResult<bool> {
+        let origin_bson = bson::to_bson(origin).unwrap_or(bson::Bson::Null);
+        self.base
+            .update_one(
+                Self::live_row(tenant_id, agent_id),
+                doc! { "$set": { "cli_origin": origin_bson } },
             )
             .await
     }

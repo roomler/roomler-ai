@@ -865,6 +865,33 @@ pub enum ClientMsg {
         timeout_ms: u64,
     },
 
+    /// FR-168 — device-originated update push to OTHER devices: the
+    /// `roomler update push` CLI leg, the shape of [`Self::RpcExecRequest`].
+    /// The CLI asks its daemon over the system socket, and the daemon asks
+    /// here over its own control socket, so the CLI holds no user credential.
+    ///
+    /// The server reads the principal from THIS device's live row (its
+    /// `owner_user_id`), asks `MANAGE_AGENTS` of that person at each use,
+    /// and needs [`crate::models::CliOrigin::update_push`] on this device.
+    /// Each target is named and resolved live within this socket's org; the
+    /// push goes only to a device that will wait for its live work, with
+    /// the periodic budget as its deadline. Answered with
+    /// [`ServerMsg::UpdateResponse`].
+    #[serde(rename = "rc:update.request")]
+    UpdateRequest {
+        /// Client-minted correlation id, echoed on the response.
+        request_id: String,
+        /// The targets, each an agent id (hex) or a device name. Named only:
+        /// there is no "every device" form, and an empty list pushes nothing.
+        #[serde(default)]
+        targets: Vec<String>,
+        /// A release to pin (`0.4.251`, `agent-v0.4.251`); absent = latest.
+        /// The server refuses a pin it cannot order against the device, and
+        /// a downgrade, with no way to force either.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+    },
+
     /// Device-originated roomler-SSH against ANOTHER device — the
     /// `roomler ssh` CLI leg, the twin of [`Self::RpcExecRequest`].
     ///
@@ -2066,6 +2093,7 @@ impl ClientMsg {
             ClientMsg::DerpTicketRequest { .. } => "rc:relay.derp_ticket_request",
             ClientMsg::RpcResult { .. } => "rc:rpc.result",
             ClientMsg::RpcExecRequest { .. } => "rc:rpc.request",
+            ClientMsg::UpdateRequest { .. } => "rc:update.request",
             ClientMsg::SshRequest { .. } => "rc:ssh.request",
             ClientMsg::SshActivity { .. } => "rc:ssh.activity",
             ClientMsg::RecordingActivity { .. } => "rc:recording.activity",
@@ -2127,6 +2155,7 @@ impl ClientMsg {
             | ClientMsg::AgentSleeping { .. }
             | ClientMsg::RpcResult { .. }
             | ClientMsg::RpcExecRequest { .. }
+            | ClientMsg::UpdateRequest { .. }
             | ClientMsg::ConfigStatus { .. }
             | ClientMsg::Consent { .. }
             | ClientMsg::ConsentPending { .. }
@@ -3205,6 +3234,26 @@ pub enum ServerMsg {
         /// Set when the command never ran (gate refusal, offline, timeout).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+
+    /// FR-168 — answer to a device's [`ClientMsg::UpdateRequest`]: the
+    /// `roomler update push` CLI leg. Either the whole request was refused
+    /// (`refused`, with `reason`, and no results), or each named target has
+    /// its result, refusals included. A caller is blocked on this frame, so
+    /// every request is answered.
+    #[serde(rename = "rc:update.response")]
+    UpdateResponse {
+        request_id: String,
+        /// The request's refusal as a stable code: `disabled`, `forbidden`,
+        /// `origin_not_allowed`, `rate_limited`, `too_many_targets`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+        /// The refusal's words, for a person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// One result a named target, in the order named.
+        #[serde(default)]
+        results: Vec<crate::models::UpdatePushResult>,
     },
 
     // ─── server → tunnel-client / agent (rc:tunnel.*) ────────────────
@@ -8414,6 +8463,133 @@ mod tests {
                 assert!(truncated);
             }
             other => panic!("expected RpcExecResponse, got {other:?}"),
+        }
+    }
+
+    /// FR-168 — the update leg's two frames on the wire: the request names
+    /// its targets and an optional pin, and the answer carries either the
+    /// request's refusal or one result a target. A frame from a newer end
+    /// with a field this build does not know still decodes.
+    #[test]
+    fn update_request_and_response_roundtrip() {
+        let m = ClientMsg::UpdateRequest {
+            request_id: "u1".into(),
+            targets: vec!["6750a1b2c3d4e5f6a7b8c9d0".into(), "winhost-a".into()],
+            pin: None,
+        };
+        assert_eq!(m.wire_tag(), "rc:update.request");
+        assert_eq!(m.namespace(), Owner::Fleet);
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(s.contains(r#""t":"rc:update.request""#), "{s}");
+        assert!(!s.contains("pin"), "no pin, no key: {s}");
+        match serde_json::from_str::<ClientMsg>(&s).unwrap() {
+            ClientMsg::UpdateRequest { targets, pin, .. } => {
+                assert_eq!(targets.len(), 2);
+                assert_eq!(pin, None);
+            }
+            other => panic!("expected UpdateRequest, got {other:?}"),
+        }
+        // A request with no targets key reads as none: nothing is pushed.
+        match serde_json::from_str::<ClientMsg>(r#"{"t":"rc:update.request","request_id":"u2"}"#)
+            .unwrap()
+        {
+            ClientMsg::UpdateRequest { targets, .. } => assert!(targets.is_empty()),
+            other => panic!("expected UpdateRequest, got {other:?}"),
+        }
+
+        let r = ServerMsg::UpdateResponse {
+            request_id: "u1".into(),
+            refused: None,
+            reason: None,
+            results: vec![
+                crate::models::UpdatePushResult {
+                    target: "winhost-a".into(),
+                    agent_id: Some("6750a1b2c3d4e5f6a7b8c9d0".into()),
+                    name: Some("winhost-a".into()),
+                    delivered: true,
+                    waits: true,
+                    push_id: Some("6750a1b2c3d4e5f6a7b8c9d1".into()),
+                    deadline_secs: Some(25_200),
+                    ..Default::default()
+                },
+                crate::models::UpdatePushResult {
+                    target: "nobody".into(),
+                    refused: Some("not_found".into()),
+                    reason: Some("no device named \"nobody\" in this org".into()),
+                    ..Default::default()
+                },
+            ],
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        assert!(s.contains(r#""t":"rc:update.response""#), "{s}");
+        match serde_json::from_str::<ServerMsg>(&s).unwrap() {
+            ServerMsg::UpdateResponse {
+                refused, results, ..
+            } => {
+                assert_eq!(refused, None);
+                assert_eq!(results.len(), 2);
+                assert!(results[0].delivered && results[0].waits);
+                assert_eq!(results[0].not_delivered, None);
+                assert_eq!(results[1].refused.as_deref(), Some("not_found"));
+                assert_eq!(results[1].agent_id, None);
+            }
+            other => panic!("expected UpdateResponse, got {other:?}"),
+        }
+        // A newer server's result field this build has never heard of.
+        let newer = r#"{"t":"rc:update.response","request_id":"u3","refused":"disabled","reason":"off","results":[],"retry_after_secs":60}"#;
+        match serde_json::from_str::<ServerMsg>(newer).unwrap() {
+            ServerMsg::UpdateResponse { refused, .. } => {
+                assert_eq!(refused.as_deref(), Some("disabled"))
+            }
+            other => panic!("expected UpdateResponse, got {other:?}"),
+        }
+    }
+
+    /// FR-168 P0 (Review r1, carried open) — an `rc:request` with a field
+    /// this build does not know, as P3 will add `via` to name a field grant,
+    /// still decodes as the session request it is. `ServerMsg` has no
+    /// `deny_unknown_fields`, so an agent that predates the field ignores it
+    /// and must not refuse the session over it.
+    #[test]
+    fn an_rc_request_with_an_unknown_via_decodes() {
+        let req = ServerMsg::Request {
+            session_id: ObjectId::parse_str("507f1f77bcf86cd799439011").unwrap(),
+            controller_user_id: ObjectId::parse_str("507f1f77bcf86cd799439012").unwrap(),
+            controller_name: "Alice".into(),
+            permissions: Permissions::VIEW,
+            consent_timeout_secs: 30,
+            browser_caps: vec![],
+            preferred_transport: None,
+            chroma_pref: None,
+            chunk_framing: None,
+            audio_enabled: false,
+            consent_mode: None,
+            host_prompt_timeout_secs: None,
+            input_mode: None,
+            tenant_name: None,
+            rc_overlay: false,
+            rc_overlay_auto: None,
+            session_policy: None,
+            idle_secs: None,
+            lock_on_end: None,
+            external: None,
+        };
+        let mut v = serde_json::to_value(&req).unwrap();
+        v["via"] = serde_json::json!({
+            "kind": "field_grant",
+            "grant_id": "507f1f77bcf86cd799439013",
+            "label": "0.4.251",
+        });
+        match serde_json::from_value::<ServerMsg>(v).unwrap() {
+            ServerMsg::Request {
+                session_id,
+                permissions,
+                ..
+            } => {
+                assert_eq!(session_id.to_hex(), "507f1f77bcf86cd799439011");
+                assert_eq!(permissions, Permissions::VIEW);
+            }
+            other => panic!("expected Request, got {other:?}"),
         }
     }
 
