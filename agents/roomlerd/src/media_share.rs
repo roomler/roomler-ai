@@ -2556,11 +2556,14 @@ mod tests {
     /// capture and encoder, so a follower can join an owner that has sent
     /// nothing yet. A slow path (TURN over 443 behind a corporate VPN) can hold
     /// that first fan-out past [`OWNER_QUIET_RELEASE`]. Such an owner is
-    /// starting, not quiet: its follower is let go only at [`PIPELINE_STALE`],
-    /// rc.443's horizon, where an owner that never got going is a corpse. From
-    /// the owner's first fan-out, the 4 s holds as before.
+    /// starting, not quiet. #5087 r1 — its follower is let go at 7 s: the
+    /// transport's detection and then the quiet release's 4 s. Not at
+    /// [`PIPELINE_STALE`]'s 10 s, the follower's viewer's own stall limit
+    /// (`RC_STALL_FAIL_TICKS`): a release there comes as that viewer re-dials,
+    /// the gap the 4 s release was set below. From the owner's first fan-out,
+    /// the 4 s holds as before.
     #[tokio::test]
-    async fn a_follower_of_an_owner_still_starting_is_let_go_only_at_the_stale_horizon() {
+    async fn a_follower_of_an_owner_still_starting_is_let_go_at_the_startup_horizon() {
         let _s = serial();
         let key = PipelineKey::FfmpegDc("TEST-5081-STARTING");
         let owner = Pipeline::register(key, ObjectId::new());
@@ -2574,15 +2577,23 @@ mod tests {
             vec![id],
             "an owner that has not sent its first frame is starting: its follower stays past the 4 s quiet release"
         );
+        owner.age_quiet(Duration::from_millis(6_500));
+        release_a_quiet_owner(&owner.inner, id);
+        assert_eq!(
+            owner.follower_sessions(),
+            vec![id],
+            "an owner that has sent nothing for 6.5 s may still be detecting its transport and opening"
+        );
         assert!(registry().lock().unwrap().get(&key).is_some());
-        owner.age_quiet(PIPELINE_STALE + Duration::from_secs(1));
+        owner.age_quiet(Duration::from_millis(7_500));
         release_a_quiet_owner(&owner.inner, id);
         assert_eq!(
             tokio::time::timeout(Duration::from_millis(100), follower.detached())
                 .await
                 .ok(),
             Some(DetachReason::PipelineClosed),
-            "an owner that sent nothing past the stale horizon never got going: its follower leaves it"
+            "an owner that sent nothing for 7.5 s after it registered never got going: its follower leaves it \
+             with the room to paint from its own pump before its viewer's 10 s stall"
         );
         drop((follower, owner));
 
@@ -2644,33 +2655,189 @@ mod tests {
                 "a session that left its pipeline while its peer is {state:?}"
             );
         }
-        // On real peers, a follower let go as its pipeline closes: one whose
-        // peer is still arriving re-dispatches at once, and one whose peer is
-        // closed does not.
-        for (closed, key) in [
-            (false, "TEST-5081-PEER-NEW"),
-            (true, "TEST-5081-PEER-CLOSED"),
+        // On real peers, a follower let go as its pipeline closes, and one
+        // spilled as stuck. One whose peer is still arriving re-dispatches: at
+        // once when its pipeline closed, and after the spill's grace when it
+        // was spilled. #5087 r1 — one whose peer is closed, whichever way it
+        // left, ends there: no re-dispatch, and no wait that reads its peer on.
+        for (spilled, closed, key) in [
+            (false, false, "TEST-5081-PEER-NEW"),
+            (false, true, "TEST-5081-PEER-CLOSED"),
+            (true, true, "TEST-5087-SPILLED-PEER-CLOSED"),
+            (true, false, "TEST-5087-SPILLED-PEER-NEW"),
         ] {
             let key = PipelineKey::FfmpegDc(key);
             let owner = Pipeline::register(key, ObjectId::new());
-            let follower = try_join(key, sink(ObjectId::new()), 60).expect("join");
+            let s = sink(ObjectId::new());
+            // Its chunker parks on its channel, as a send parks on a dead path.
+            let parked = s.video_bytes_dc.clone().lock_owned().await;
+            let follower = try_join(key, s, 60).expect("join");
             let pc = lone_peer().await;
             if closed {
                 let _ = pc.close().await;
             }
+            let left_as = if spilled {
+                for _ in 0..FOLLOWER_SEND_DEPTH + 4 {
+                    owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+                    tokio::task::yield_now().await;
+                }
+                assert!(owner.followers_congested(), "{key:?}: its queue is full");
+                owner.force_stuck();
+                assert!(!owner.followers_congested(), "{key:?}: it is spilled");
+                DetachReason::Spilled
+            } else {
+                DetachReason::PipelineClosed
+            };
             drop(owner);
-            let left = tokio::time::timeout(Duration::from_secs(1), follower.detached_for(&pc))
+            let left = tokio::time::timeout(Duration::from_secs(4), follower.detached_for(&pc))
                 .await
                 .ok();
             if closed {
                 assert_eq!(
-                    left, None,
-                    "a session whose peer is closed re-dispatches to no pump of its own"
+                    left,
+                    Some(None),
+                    "{key:?}: a session that left its pipeline as {left_as:?} while its peer is closed \
+                     ends at once, with no pump of its own"
                 );
             } else {
-                assert_eq!(left, Some(Some(DetachReason::PipelineClosed)));
+                assert_eq!(left, Some(Some(left_as)), "{key:?}");
             }
+            drop((parked, follower));
+            let _ = pc.close().await;
         }
+    }
+
+    /// #5087 r1 — a spilled follower reads its peer through a grace before it
+    /// runs a pump of its own. Its spill comes [`FOLLOWER_STUCK_SPILL`] at the
+    /// earliest after its viewer's last packet: with moving content its
+    /// chunker parks within a second of the viewer's end, once SCTP's 128 KiB
+    /// pending queue fills, and its queue then has to stay full at every read
+    /// for 4 s. ICE reads `Disconnected` 5 s after the last packet it received,
+    /// on a check loop that ticks every 200 ms
+    /// (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs`): up to 1.2 s
+    /// after the spill, while the peer still reads `Connected`. Here the peer
+    /// falls 1.5 s after the spill: no pump. One that stays `Connected` gets
+    /// its pump at the grace's end, and not before the 1.2 s. A follower let go
+    /// as its pipeline closed goes on at once, as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_spilled_follower_reads_its_peer_through_a_grace_before_a_pump_of_its_own() {
+        use RTCPeerConnectionState as S;
+        let session = ObjectId::new();
+        let reads = |falls_after: Option<Duration>| {
+            let from = tokio::time::Instant::now();
+            move || match falls_after {
+                Some(after) if from.elapsed() >= after => S::Disconnected,
+                _ => S::Connected,
+            }
+        };
+        let falls = reads(Some(Duration::from_millis(1_500)));
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                until_a_pump_may_start_reading(falls, session, DetachReason::Spilled)
+            )
+            .await
+            .is_err(),
+            "a spilled follower whose peer reads Disconnected 1.5 s after the spill ran a pump of its own"
+        );
+        let from = tokio::time::Instant::now();
+        let went_on = tokio::time::timeout(
+            Duration::from_secs(60),
+            until_a_pump_may_start_reading(reads(None), session, DetachReason::Spilled),
+        )
+        .await;
+        let after = from.elapsed();
+        assert_eq!(
+            went_on,
+            Ok(true),
+            "a spilled follower whose peer stays Connected"
+        );
+        assert!(
+            after >= Duration::from_millis(1_500) && after <= Duration::from_secs(3),
+            "a spilled follower whose peer stays Connected went on after {after:?}"
+        );
+        let from = tokio::time::Instant::now();
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                until_a_pump_may_start_reading(reads(None), session, DetachReason::PipelineClosed)
+            )
+            .await,
+            Ok(true)
+        );
+        assert_eq!(
+            from.elapsed(),
+            Duration::ZERO,
+            "a follower let go as its pipeline closed, its peer Connected, goes on at once"
+        );
+    }
+
+    /// #5087 r1 — a session whose peer reads `Closed` after it left its
+    /// pipeline ends its wait there: `Closed` never comes back, so it runs no
+    /// pump and joins nothing, and reads its peer no more. Its media task ends
+    /// with it (the dispatchers' `None` arm).
+    #[tokio::test(start_paused = true)]
+    async fn a_session_whose_peer_is_closed_ends_its_wait() {
+        use RTCPeerConnectionState as S;
+        let session = ObjectId::new();
+        for left in [DetachReason::PipelineClosed, DetachReason::Spilled] {
+            assert_eq!(
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    until_a_pump_may_start_reading(|| S::Closed, session, left)
+                )
+                .await,
+                Ok(false),
+                "a session that left its pipeline as {left:?}, its peer Closed"
+            );
+            // Down first, then closed by the session's teardown.
+            let from = tokio::time::Instant::now();
+            let closes = move || {
+                if from.elapsed() < Duration::from_secs(5) {
+                    S::Disconnected
+                } else {
+                    S::Closed
+                }
+            };
+            assert_eq!(
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    until_a_pump_may_start_reading(closes, session, left)
+                )
+                .await,
+                Ok(false),
+                "a session that left its pipeline as {left:?}, its peer Disconnected and then Closed"
+            );
+        }
+    }
+
+    /// #5087 r1 — an owner whose watched peer is gone (the `Weak` no longer
+    /// upgrades: its session dropped it) reads as `Closed`, not as an owner
+    /// that watches none: its viewer is gone, and the notice it told no
+    /// longer keeps its followers.
+    #[tokio::test]
+    async fn an_owner_whose_watched_peer_is_gone_reads_as_closed() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5087-OWNER-PEER-GONE");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let pc = lone_peer().await;
+        owner.watch_owner_peer(&pc);
+        let id = ObjectId::new();
+        let follower = try_join(key, sink(id), 60).expect("join");
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+        owner.tell_waiting(dialog(Duration::from_secs(120)));
+        let _ = pc.close().await;
+        drop(pc);
+        owner.force_quiet();
+        release_a_quiet_owner(&owner.inner, id);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), follower.detached())
+                .await
+                .ok(),
+            Some(DetachReason::PipelineClosed),
+            "an owner whose watched peer is gone held its followers with its notice, as one that watches none"
+        );
+        drop((follower, owner));
     }
 
     /// #5081 finding 3 — a follower's chunker stops at its detach. Its session
