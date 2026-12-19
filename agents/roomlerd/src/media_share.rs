@@ -262,6 +262,14 @@ struct PipelineInner {
     /// re-sends its last frame after 60 ms without a new one, `IDLE_KEEPALIVE`
     /// in `peer.rs`). Set at registration.
     last_fan_out_ms: u64,
+    /// #5081 — millis ([`now_ms`]) of the last spill of a stuck follower, by a
+    /// follower's watch ([`release_a_quiet_owner`]) or the owner's gate
+    /// ([`Pipeline::followers_congested`]); 0 before any. A quiet owner is let
+    /// go only [`OWNER_WATCH_EVERY`] after it, at whichever follower's watch
+    /// reads: each reads on its own timer, so one can read milliseconds after
+    /// another's spill, before the owner, gated on that follower alone, has
+    /// passed its gate and sent again.
+    spilled_at_ms: u64,
 }
 
 /// Owner silence beyond this ⇒ the pipeline is a corpse a joiner may evict.
@@ -271,16 +279,17 @@ struct PipelineInner {
 const PIPELINE_STALE: Duration = Duration::from_secs(10);
 
 /// #5077 — an owner that fanned out nothing for this long, with no notice told,
-/// is let go by its followers (one still full is spilled first, #5081): they
-/// re-dispatch, and the first registers a pipeline of its own. A healthy owner
-/// fans out every ~60 ms even on a still screen (the keepalive), so this is an
-/// owner gated by its own path (its viewer vanished with no end: its send task
-/// parks in SCTP flow control on the dead path, its queue fills, and its loop
-/// beats in the gate and never reaches the send) or wedged. It is under the
-/// viewer's stall (`RC_STALL_PROBE_TICKS` 6 s, `RC_STALL_FAIL_TICKS` 10 s in
-/// `useRemoteControl.ts`) with room for the follower's own pump to open: field
-/// 12-17, a follower's viewer re-dialed at 10 s, the owner's end then came in
-/// the re-dial's gap, and `lock_on_end` locked the console.
+/// is let go by its followers (one still full is spilled first, while another
+/// has room, #5081): they re-dispatch, and the first registers a pipeline of
+/// its own. A healthy owner fans out every ~60 ms even on a still screen (the
+/// keepalive), so this is an owner gated by its own path (its viewer vanished
+/// with no end: its send task parks in SCTP flow control on the dead path, its
+/// queue fills, and its loop beats in the gate and never reaches the send) or
+/// wedged. It is under the viewer's stall (`RC_STALL_PROBE_TICKS` 6 s,
+/// `RC_STALL_FAIL_TICKS` 10 s in `useRemoteControl.ts`) with room for the
+/// follower's own pump to open: field 12-17, a follower's viewer re-dialed at
+/// 10 s, the owner's end then came in the re-dial's gap, and `lock_on_end`
+/// locked the console.
 const OWNER_QUIET_RELEASE: Duration = Duration::from_secs(4);
 
 /// #5077 — how often a follower waiting in [`FollowerGuard::detached`] reads
@@ -293,7 +302,7 @@ const OWNER_WATCH_EVERY: Duration = Duration::from_millis(500);
 /// to a pump of its own ([`DetachReason::Spilled`]), and the owner and the
 /// other followers go on. The mirror of [`OWNER_QUIET_RELEASE`]. #5081 — so is
 /// one still full after its owner sent nothing for this long, as a follower's
-/// watch reads it ([`release_a_quiet_owner`]).
+/// watch reads it while another follower has room ([`release_a_quiet_owner`]).
 const FOLLOWER_STUCK_SPILL: Duration = Duration::from_secs(4);
 
 /// Millis since a process-stable epoch (first use). Monotonic — safe for
@@ -586,7 +595,10 @@ impl Pipeline {
     /// parked on the dead path). It would hold the owner's gate shut, and so
     /// starve the owner's own viewer and every other follower, until its
     /// session ends. It is spilled to a pump of its own instead, one a read,
-    /// and no longer counts here.
+    /// and no longer counts here. #5081 — the spill is stamped
+    /// ([`PipelineInner::spilled_at_ms`]): the owner, gated on it alone until
+    /// now, has [`OWNER_WATCH_EVERY`] to send again before a follower's watch
+    /// may let it go.
     pub fn followers_congested(&self) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let now = now_ms();
@@ -607,6 +619,7 @@ impl Pipeline {
         }
         if let Some(i) = stuck {
             let f = inner.followers.remove(i);
+            inner.spilled_at_ms = now;
             drop(inner);
             tracing::warn!(
                 session = %f.sink.session_id,
@@ -1216,18 +1229,32 @@ impl FollowerGuard {
 ///   retire whose owner and followers go on).
 ///
 /// #5081 — a read that finds a follower's queue full spills that follower
-/// ([`DetachReason::Spilled`]) and lets nobody else go: the release waits for
-/// a later read. Only [`Pipeline::fan_out`] fills a follower's queue, so a
-/// queue still full after the owner sent nothing for [`FOLLOWER_STUCK_SPILL`]
-/// took nothing in that time: that follower is stuck, as
-/// [`Pipeline::followers_congested`] means it. The owner's own gate cannot be
-/// left to tell: it reads no follower on a pass its own full queue shuts (the
-/// send channel's term comes first in both DC pumps, `peer.rs`), on the
-/// `dc_sink` path its loop waits on its own sink before the gate, and a wedged
-/// owner reads nothing. Before, such a follower held the release, so when the
-/// owner's viewer and a follower's viewer vanished together, a healthy follower
-/// starved until the owner's session ended. An owner that was gated on that
-/// follower alone sends again before the next read, and keeps the rest.
+/// ([`DetachReason::Spilled`]) and lets nobody else go. Only
+/// [`Pipeline::fan_out`] fills a follower's queue, so a queue still full after
+/// the owner sent nothing for [`FOLLOWER_STUCK_SPILL`] took nothing in that
+/// time: that follower is stuck, as [`Pipeline::followers_congested`] means
+/// it. The owner's own gate cannot be left to tell: it reads no follower on a
+/// pass its own full queue shuts (the send channel's term comes first in both
+/// DC pumps, `peer.rs`), on the `dc_sink` path its loop waits on its own sink
+/// before the gate, and a wedged owner reads nothing. Before, such a follower
+/// held the release, so when the owner's viewer and a follower's viewer
+/// vanished together, a healthy follower starved until the owner's session
+/// ended.
+///
+/// After a spill, by a watch or by the owner's gate, the release waits
+/// [`OWNER_WATCH_EVERY`] ([`PipelineInner::spilled_at_ms`]) at every
+/// follower's watch: each reads on its own timer, so another follower's read
+/// can land milliseconds after the spill. An owner that was gated on that
+/// follower alone passes its gate and sends again within a pass or two, well
+/// inside that wait, and keeps the rest. One that still sends nothing is let
+/// go about 5 s after its last send at the latest.
+///
+/// The watch spills only while some follower still has room. With every
+/// follower full (the owner's tab and its only follower's killed together, no
+/// third viewer), a spill would serve nobody and start a pump for a viewer
+/// that is gone: a capture and an encoder, and on a portal host without a
+/// restore token a consent dialog that nobody answers. Such followers stay, as
+/// before #5081, until the owner's gate spills them or their sessions end.
 ///
 /// No lock is held across another: the pipeline's is let go before the
 /// registry's is taken, and before a follower is told.
@@ -1253,6 +1280,10 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
         return;
     }
     if guard.followers.iter().any(|f| f.send_tx.capacity() == 0) {
+        // Never true at today's constants: `quiet_ms` is at most `unsent_ms`,
+        // and both limits are 4 s. It is kept so that a spill still waits the
+        // stuck measure's own time if `OWNER_QUIET_RELEASE` is ever set below
+        // `FOLLOWER_STUCK_SPILL`.
         let unsent_ms = now.saturating_sub(guard.last_fan_out_ms);
         if unsent_ms < FOLLOWER_STUCK_SPILL.as_millis() as u64 {
             return;
@@ -1260,7 +1291,13 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
         let (stuck, rest): (Vec<Follower>, Vec<Follower>) = std::mem::take(&mut guard.followers)
             .into_iter()
             .partition(|f| f.send_tx.capacity() == 0);
+        if rest.is_empty() {
+            // No follower has room: a spill would serve nobody (above).
+            guard.followers = stuck;
+            return;
+        }
         guard.followers = rest;
+        guard.spilled_at_ms = now;
         let owner = guard.owner;
         drop(guard);
         for f in stuck {
@@ -1274,6 +1311,11 @@ fn release_a_quiet_owner(inner: &Arc<Mutex<PipelineInner>>, watcher: bson::oid::
             );
             f.detach(DetachReason::Spilled);
         }
+        return;
+    }
+    if now.saturating_sub(guard.spilled_at_ms) < OWNER_WATCH_EVERY.as_millis() as u64 {
+        // A follower was just spilled: the owner has this long to send again
+        // (above).
         return;
     }
     guard.closed = true;

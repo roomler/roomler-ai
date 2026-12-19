@@ -820,14 +820,14 @@ side now lets go of the other within seconds:
 
 | The dead viewer is | What notices | After | What happens |
 |---|---|---|---|
-| the owner's | each follower, while it waits (`FollowerGuard::detached`, `agents/roomlerd/src/media_share.rs:1180`) | the owner fanned out nothing for 4 s (`OWNER_QUIET_RELEASE`, `:284`), read every 500 ms | `release_a_quiet_owner` (`:1234`): the pipeline closes to joins and leaves the registry, and every follower re-dispatches (`PipelineClosed`). The first registers a pipeline of its own, and the owner goes on alone. |
-| a follower's | the owner's gate (`Pipeline::followers_congested`, `agents/roomlerd/src/media_share.rs:590`) | that follower's queue was full at every read for 4 s (`FOLLOWER_STUCK_SPILL`, `:297`) | that follower is spilled to a pump of its own (`Spilled`), and the gate stops counting it. |
-| both, together (#5081: two tabs of one killed browser) | each follower's watch, as for the owner's (`release_a_quiet_owner`, `agents/roomlerd/src/media_share.rs:1255-1278`) | the owner fanned out nothing for 4 s, and the dead follower's queue is still full | that read spills the dead follower (`Spilled`) and lets nobody else go. The next read, 500 ms later, finds no follower full: an owner that still sends nothing lets the rest go, as for the owner's. |
+| the owner's | each follower, while it waits (`FollowerGuard::detached`, `agents/roomlerd/src/media_share.rs:1193`) | the owner fanned out nothing for 4 s (`OWNER_QUIET_RELEASE`, `:293`), read every 500 ms | `release_a_quiet_owner` (`:1261`): the pipeline closes to joins and leaves the registry, and every follower re-dispatches (`PipelineClosed`). The first registers a pipeline of its own, and the owner goes on alone. |
+| a follower's | the owner's gate (`Pipeline::followers_congested`, `agents/roomlerd/src/media_share.rs:602`) | that follower's queue was full at every read for 4 s (`FOLLOWER_STUCK_SPILL`, `:306`) | that follower is spilled to a pump of its own (`Spilled`), and the gate stops counting it. |
+| both, together, with a third viewer healthy (#5081: two tabs of one killed browser) | each follower's watch, as for the owner's (`release_a_quiet_owner`, `agents/roomlerd/src/media_share.rs:1282-1315`) | the owner fanned out nothing for 4 s, the dead follower's queue is still full, and some follower has room | that read spills the dead follower (`Spilled`) and lets nobody else go. The release then waits 500 ms from the spill at every follower's watch (`spilled_at_ms`, `:1316-1320`), so the owner has that long to send again. An owner that still sends nothing lets the rest go, as for the owner's, about 5 s after its last send at the latest. |
 
 - A healthy owner fans out every ~60 ms even on a still screen, because each DC
   pump re-sends its last frame as a keepalive (`IDLE_KEEPALIVE` in
   `agents/roomlerd/src/peer.rs`). Every `fan_out` stamps the pipeline
-  (`agents/roomlerd/src/media_share.rs:720`).
+  (`agents/roomlerd/src/media_share.rs:733`).
 - A joiner's quiet is counted from its join, so the wait for its first key
   frame is never read as a quiet owner.
 - An owner that told its followers why it has no picture (`rc:media-unavailable`,
@@ -836,9 +836,23 @@ side now lets go of the other within seconds:
 - A quiet owner is never let go at a read that finds a follower full (#5081).
   Only `fan_out` fills a follower's queue, so a queue still full after 4 s in
   which the owner sent nothing took nothing in that time: that follower is
-  stuck by the second row's own measure, and the watch spills it. An owner
-  that was gated on that follower alone sends again before the next read, and
-  keeps the rest.
+  stuck by the second row's own measure, and the watch spills it.
+- After a spill, by a watch or by the owner's gate, no watch lets the owner go
+  for 500 ms (`OWNER_WATCH_EVERY`). Each follower reads on its own 500 ms
+  timer, so without that wait a second follower's read could land
+  milliseconds after the first one's spill, before the owner had passed its
+  gate again, and let everyone go. An owner that was gated on that follower
+  alone passes its gate and sends again within a pass or two, well inside the
+  wait, and keeps the rest.
+- The watch spills only while some follower still has room. With every
+  follower full (the owner's tab and its only follower's killed together, no
+  third viewer) it spills and releases nobody, as before #5081: a spill would
+  serve nobody and start a pump for a viewer that is gone, a capture and an
+  encoder, and on a portal host without a restore token a consent dialog that
+  nobody answers. The cost: an owner whose own path stalls for 4 s or more
+  while all its followers are dead is not freed of them by the watch. Once its
+  path drains, its gate reads them again and waits up to 4 s more for its own
+  spill (the second row).
 - That follower is the watch's to spill, not the owner's gate's. The gate reads
   no follower on a pass that the owner's own full queue shuts (the send
   channel's term comes first in both DC pumps, `agents/roomlerd/src/peer.rs:4742`, `:8679`).
