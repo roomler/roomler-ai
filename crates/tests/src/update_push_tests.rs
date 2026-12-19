@@ -44,11 +44,8 @@ async fn device_up(
     (id, ws)
 }
 
-/// The origin asks, as its daemon does for `roomler update push`, and reads
-/// the answer. A pause first, so the 1 ms window has always passed.
-async fn ask(ws: &mut AgentWs, targets: Value, pin: Option<&str>) -> Value {
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    let request_id = ObjectId::new().to_hex();
+/// The origin's `rc:update.request`, sent and not waited on.
+async fn send_request(ws: &mut AgentWs, request_id: &str, targets: Value, pin: Option<&str>) {
     let frame = json!({
         "t": "rc:update.request",
         "request_id": request_id,
@@ -58,6 +55,14 @@ async fn ask(ws: &mut AgentWs, targets: Value, pin: Option<&str>) -> Value {
     ws.send(Message::Text(frame.to_string().into()))
         .await
         .unwrap();
+}
+
+/// The origin asks, as its daemon does for `roomler update push`, and reads
+/// the answer. A pause first, so the 1 ms window has always passed.
+async fn ask(ws: &mut AgentWs, targets: Value, pin: Option<&str>) -> Value {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let request_id = ObjectId::new().to_hex();
+    send_request(ws, &request_id, targets, pin).await;
     let answer = read_until(ws, RESPONSE).await.expect("the server answered");
     assert_eq!(answer["request_id"], request_id.as_str(), "{answer}");
     answer
@@ -250,19 +255,28 @@ async fn the_cli_leg_refuses_with_its_codes() {
     let a = ask(&mut origin_ws, json!([peer]), None).await;
     assert_eq!(a["refused"], "origin_not_allowed", "{a}");
     assert_eq!(a["results"], json!([]), "{a}");
-    // A request refused as a whole resolves no target: its rows carry what
-    // was named.
+    // A request refused as a whole resolves no target: its one row names the
+    // request, how many it named and what.
     let page = audit(&app, &t, "road=cli").await;
     let named = &items_of(&page)[0];
-    assert_eq!(named["target_named"], peer.as_str(), "{page}");
+    assert_eq!(
+        named["target_named"],
+        format!("(1 named) {peer}").as_str(),
+        "{page}"
+    );
     assert_eq!(named["refused_code"], "origin_not_allowed", "{page}");
     assert!(named.get("target").is_none(), "{page}");
     assert!(frame_within(&mut peer_ws, UPDATE).await.is_none());
 
     flag(&app, &t, &origin, true).await;
 
-    // A device of another org, by its id: not found here.
+    // A device of another org, by its id and by its name, exact or in
+    // another case: not found here.
     let a = ask(&mut origin_ws, json!([foreign]), None).await;
+    assert_eq!(only(&a)["refused"], "not_found", "{a}");
+    let a = ask(&mut origin_ws, json!(["fr168-g-foreign"]), None).await;
+    assert_eq!(only(&a)["refused"], "not_found", "{a}");
+    let a = ask(&mut origin_ws, json!(["FR168-G-FOREIGN"]), None).await;
     assert_eq!(only(&a)["refused"], "not_found", "{a}");
 
     // The origin with another target: refused for itself, the other pushed.
@@ -302,8 +316,223 @@ async fn the_cli_leg_refuses_with_its_codes() {
     let page = audit(&app, &t, "road=cli").await;
     let newest = &items_of(&page)[0];
     assert_eq!(newest["refused_code"], "forbidden", "{page}");
-    assert_eq!(newest["target_named"], peer.as_str(), "{page}");
+    assert_eq!(
+        newest["target_named"],
+        format!("(1 named) {peer}").as_str(),
+        "{page}"
+    );
     assert_eq!(newest["caller"], t.member.id.as_str(), "{newest}");
+}
+
+/// Review r1 — a request refused as a whole writes ONE row naming the
+/// request, however many targets it named: the targets were never resolved,
+/// so a row each held only the caller's strings, up to 1,000 of them for
+/// one frame of any enrolled device. The refusals the origin's own state
+/// decides: unflagged; an owner who is no longer a member of the org
+/// (FR-163: no principal); a removed origin (no principal at all).
+#[tokio::test]
+async fn a_request_refused_as_a_whole_writes_one_row() {
+    let app = leg_on().await;
+    let t = app.seed_tenant("fr168-whole").await;
+    let other = app.seed_tenant("fr168-whole-other").await;
+    let (origin, mut origin_ws) = device_up(&app, &t, "fr168-w-origin", &["exec"]).await;
+    let (peer, mut peer_ws) = device_up(&app, &t, "fr168-w-peer", &["update-wait"]).await;
+
+    // Unflagged, five named: one row.
+    let a = ask(&mut origin_ws, json!([peer, "a", "b", "c", "d"]), None).await;
+    assert_eq!(a["refused"], "origin_not_allowed", "{a}");
+    let page = audit(&app, &t, "road=cli").await;
+    assert_eq!(page["total"], 1, "{page}");
+    let row = &items_of(&page)[0];
+    assert_eq!(
+        row["target_named"],
+        format!("(5 named) {peer}, a, b, c, d").as_str(),
+        "{row}"
+    );
+    assert!(row.get("target").is_none(), "{row}");
+
+    // The owner no longer a member of the org: forbidden, one row, the
+    // owner as its caller.
+    flag(&app, &t, &origin, true).await;
+    let tid = ObjectId::parse_str(&t.tenant_id).unwrap();
+    let oid = ObjectId::parse_str(&origin).unwrap();
+    let outsider = ObjectId::parse_str(&other.admin.id).unwrap();
+    app.db
+        .collection::<Document>("agents")
+        .update_one(
+            doc! { "_id": oid, "tenant_id": tid },
+            doc! { "$set": { "owner_user_id": outsider } },
+        )
+        .await
+        .unwrap();
+    let a = ask(&mut origin_ws, json!([peer, "a"]), None).await;
+    assert_eq!(a["refused"], "forbidden", "{a}");
+    let page = audit(&app, &t, "road=cli").await;
+    assert_eq!(page["total"], 2, "{page}");
+    let row = &items_of(&page)[0];
+    assert_eq!(row["refused_code"], "forbidden", "{row}");
+    assert_eq!(row["caller"], other.admin.id.as_str(), "{row}");
+
+    // A removed origin whose socket is still up: no principal, one row with
+    // no caller.
+    app.db
+        .collection::<Document>("agents")
+        .update_one(
+            doc! { "_id": oid, "tenant_id": tid },
+            doc! { "$set": { "deleted_at": bson::DateTime::now() } },
+        )
+        .await
+        .unwrap();
+    let a = ask(&mut origin_ws, json!([peer, "a", "b"]), None).await;
+    assert_eq!(a["refused"], "origin_not_allowed", "{a}");
+    let page = audit(&app, &t, "road=cli").await;
+    assert_eq!(page["total"], 3, "{page}");
+    let row = &items_of(&page)[0];
+    assert_eq!(row["refused_code"], "origin_not_allowed", "{row}");
+    assert!(row.get("caller").is_none(), "{row}");
+    assert!(frame_within(&mut peer_ws, UPDATE).await.is_none());
+}
+
+/// Review r1 — a burst of frames the rate refuses writes ONE
+/// `rate_limited` row for the window, not one a frame: every inbound frame
+/// is a task of its own, and each refused one wrote a row before.
+#[tokio::test]
+async fn a_burst_of_refused_frames_writes_one_row_a_window() {
+    let app = TestApp::spawn_with_settings(|s| s.rc.update_request = true).await;
+    let t = app.seed_tenant("fr168-burst").await;
+    let (origin, mut origin_ws) = device_up(&app, &t, "fr168-b-origin", &["exec"]).await;
+    let (peer, mut peer_ws) = device_up(&app, &t, "fr168-b-peer", &["update-wait"]).await;
+    flag(&app, &t, &origin, true).await;
+    let a = ask(&mut origin_ws, json!([peer]), None).await;
+    assert_eq!(only(&a)["delivered"], true, "{a}");
+    read_until(&mut peer_ws, UPDATE).await.expect("pushed");
+
+    const BURST: usize = 12;
+    for _ in 0..BURST {
+        let id = ObjectId::new().to_hex();
+        send_request(&mut origin_ws, &id, json!([peer, "a", "b"]), None).await;
+    }
+    for _ in 0..BURST {
+        let a = read_until(&mut origin_ws, RESPONSE)
+            .await
+            .expect("answered");
+        assert_eq!(a["refused"], "rate_limited", "{a}");
+    }
+    let page = audit(&app, &t, "road=cli").await;
+    let limited = items_of(&page)
+        .iter()
+        .filter(|r| r["refused_code"] == "rate_limited")
+        .count();
+    assert_eq!(limited, 1, "{page}");
+    assert_eq!(page["total"], 2, "the push's row and one refusal: {page}");
+    assert!(frame_within(&mut peer_ws, UPDATE).await.is_none());
+}
+
+/// Review r1 — nothing a frame carries reaches a row, a log line or the
+/// answer unbounded: the request id is kept to 64 characters; a pin outside
+/// the release grammar (`(agent-)?v?N.N.N(-rc.N)?`, at most 32 characters)
+/// is refused as a whole, nothing is sent, and its row keeps at most 32
+/// characters of it. Before, `release_ord` ordered `0.4.251-<anything>` as
+/// 0.4.251 and the leg pushed it verbatim.
+#[tokio::test]
+async fn a_request_writes_nothing_unbounded() {
+    let app = leg_on().await;
+    let t = app.seed_tenant("fr168-bound").await;
+    let (origin, mut origin_ws) = device_up(&app, &t, "fr168-u-origin", &["exec"]).await;
+    let (peer, mut peer_ws) = device_up(&app, &t, "fr168-u-peer", &["update-wait"]).await;
+    flag(&app, &t, &origin, true).await;
+    let newest = |page: &Value| items_of(page)[0].clone();
+    let chars = |v: &Value| v.as_str().map_or(0, |s| s.chars().count());
+
+    // An over-long request id.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    send_request(&mut origin_ws, &"r".repeat(10_000), json!([peer]), None).await;
+    let a = read_until(&mut origin_ws, RESPONSE)
+        .await
+        .expect("answered");
+    assert_eq!(only(&a)["delivered"], true, "{}", a["results"]);
+    assert!(chars(&a["request_id"]) <= 65, "the answer's id is bounded");
+    read_until(&mut peer_ws, UPDATE).await.expect("pushed");
+    let row = newest(&audit(&app, &t, "road=cli").await);
+    assert!(chars(&row["request_id"]) <= 65, "the row's id is bounded");
+
+    // A long pin that orders as 0.4.251 to `release_ord`.
+    let long = format!("0.4.251-{}", "x".repeat(5_000));
+    let a = ask(&mut origin_ws, json!([peer]), Some(&long)).await;
+    assert_eq!(a["refused"], "pin_unordered", "{}", a["results"]);
+    assert!(frame_within(&mut peer_ws, UPDATE).await.is_none());
+    let row = newest(&audit(&app, &t, "road=cli").await);
+    assert_eq!(row["refused_code"], "pin_unordered", "{row}");
+    assert!(chars(&row["pin"]) <= 33, "the row's pin is bounded");
+
+    // A short one with a suffix that is not `-rc.N`.
+    let a = ask(&mut origin_ws, json!([peer]), Some("0.4.251-beta")).await;
+    assert_eq!(a["refused"], "pin_unordered", "{a}");
+    assert!(frame_within(&mut peer_ws, UPDATE).await.is_none());
+
+    // A release tag passes, as typed.
+    let a = ask(&mut origin_ws, json!([peer]), Some("agent-v0.4.251")).await;
+    assert_eq!(only(&a)["delivered"], true, "{a}");
+    let frame = read_until(&mut peer_ws, UPDATE).await.expect("pushed");
+    assert_eq!(frame["pin"], "agent-v0.4.251", "{frame}");
+}
+
+/// The rate is kept per origin: two flagged origins each get their request
+/// in one window, and each is refused its second.
+#[tokio::test]
+async fn the_rate_is_kept_per_origin() {
+    let app = TestApp::spawn_with_settings(|s| s.rc.update_request = true).await;
+    let t = app.seed_tenant("fr168-two").await;
+    let (one, mut one_ws) = device_up(&app, &t, "fr168-2-one", &["exec"]).await;
+    let (two, mut two_ws) = device_up(&app, &t, "fr168-2-two", &["exec"]).await;
+    let (peer, mut peer_ws) = device_up(&app, &t, "fr168-2-peer", &["update-wait"]).await;
+    flag(&app, &t, &one, true).await;
+    flag(&app, &t, &two, true).await;
+    for ws in [&mut one_ws, &mut two_ws] {
+        let a = ask(ws, json!([peer]), None).await;
+        assert_eq!(only(&a)["delivered"], true, "{a}");
+        read_until(&mut peer_ws, UPDATE).await.expect("pushed");
+    }
+    for ws in [&mut one_ws, &mut two_ws] {
+        let a = ask(ws, json!([peer]), None).await;
+        assert_eq!(a["refused"], "rate_limited", "{a}");
+    }
+}
+
+/// A removed device that enrolls again is a new device (#3627): its origin
+/// flag is off, whatever the removed row said.
+#[tokio::test]
+async fn a_removed_device_enrolled_again_starts_unflagged() {
+    let app = TestApp::spawn().await;
+    let t = app.seed_tenant("fr168-revive").await;
+    let (id, ws) = device_up(&app, &t, "fr168-revive-dev", &["exec"]).await;
+    flag(&app, &t, &id, true).await;
+    let resp = app
+        .auth_delete(
+            &format!("/api/tenant/{}/agent/{id}", t.tenant_id),
+            &t.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    drop(ws);
+    let (again, _token) = enroll_agent(&app, &t, "fr168-revive-dev", "fr168-revive-dev").await;
+    assert_eq!(again, id, "the same row, revived");
+    let dev: Value = app
+        .auth_get(
+            &format!("/api/tenant/{}/agent/{id}", t.tenant_id),
+            &t.admin.access_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // The flag reads back absent while every flag is off.
+    assert_ne!(dev["cli_origin"]["update_push"], true, "{dev}");
+    assert!(dev.get("cli_origin").is_none(), "{dev}");
 }
 
 /// The switch is off by default: the leg answers `disabled` and writes no
@@ -488,15 +717,37 @@ async fn the_flag_route_decides_its_gate_first_and_stays_in_the_org() {
         let (status, r) = put_flag(&app, tid, aid, &t.member.access_token, body).await;
         assert_eq!(status, 403, "{aid} {body}: {r}");
     }
-    let resp = app
-        .auth_get(
-            &format!("/api/tenant/{tid}/update-audit"),
-            &t.member.access_token,
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status().as_u16(), 403);
+    // The audit's read: the member is refused whatever the query says, the
+    // query a holder sent is read after the gate (review r1: `Query<T>`
+    // answered a broken query 400 before the gate ran).
+    let read = |query: &'static str, token: String| {
+        let app = &app;
+        async move {
+            app.auth_get(&format!("/api/tenant/{tid}/update-audit{query}"), &token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    assert_eq!(read("", t.member.access_token.clone()).await, 403);
+    assert_eq!(
+        read("?page=not-a-number", t.member.access_token.clone()).await,
+        403
+    );
+    assert_eq!(
+        read("?page=not-a-number", t.admin.access_token.clone()).await,
+        400
+    );
+
+    // Another org's admin: our device under their org is not found, and our
+    // org's route refuses them.
+    let body = r#"{"update_push":true}"#;
+    let (status, r) = put_flag(&app, &other.tenant_id, &id, &other.admin.access_token, body).await;
+    assert_eq!(status, 404, "{r}");
+    let (status, r) = put_flag(&app, tid, &id, &other.admin.access_token, body).await;
+    assert_eq!(status, 403, "{r}");
 
     // The admin: a broken body is the client's error; a foreign device is
     // not found here.

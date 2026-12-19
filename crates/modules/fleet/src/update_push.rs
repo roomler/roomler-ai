@@ -986,6 +986,41 @@ mod tests {
         assert_eq!(c("agent-v0.4.251", Some("0.4.250")), None);
     }
 
+    /// Review r1 — the CLI's pin is a release tag and nothing else:
+    /// `(agent-)?v?N.N.N(-rc.N)?`, ASCII digits, at most 32 characters.
+    /// `release_ord` ignores what follows a `-` that is not `rc.N`, strips a
+    /// repeated prefix and takes a `+` sign, so each of these ordered as a
+    /// release above the device's and went verbatim into the device's
+    /// by-tag URL. Each is `pin_unordered` now; the tags still pass.
+    #[test]
+    fn a_pin_outside_the_release_grammar_is_refused() {
+        let c = |pin| cli_pin_refusal(pin, Some("0.4.250")).map(|(c, _)| c);
+        for bad in [
+            "0.4.251-beta",
+            "0.4.251-rc.1-x",
+            "0.4.251-rc.1/../../x",
+            "0.4.251-",
+            "0.4.251-rc.",
+            "agent-agent-v0.4.251",
+            "vv0.4.251",
+            "0.+4.251",
+            // 36 characters: past the length bound, digits notwithstanding.
+            "0.4.00000000000000000000000000000251",
+        ] {
+            assert_eq!(c(bad), Some(code::PIN_UNORDERED), "{bad:?}");
+        }
+        for good in [
+            "0.4.251",
+            "v0.4.251",
+            "agent-0.4.251",
+            "agent-v0.4.251",
+            "0.4.251-rc.3",
+            "agent-v0.4.251-rc.12",
+        ] {
+            assert_eq!(c(good), None, "{good:?}");
+        }
+    }
+
     /// The live-work rule: only a device that advertises `update-wait`, and
     /// only with `rc.update_wait` on. A Mac, an older agent, a daemon with
     /// `ROOMLERD_UPDATE_DEADLINE=0`: none of them says the verb.

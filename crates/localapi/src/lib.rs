@@ -12437,6 +12437,48 @@ mod tests {
         assert_eq!(person_view(status.clone()), status);
     }
 
+    /// FR-168 review r1 — a device's update word names its live work (what a
+    /// restart would cut, in `Busy`'s words), and the server gives it only to
+    /// a device flagged to push, for the root CLI that pushes. The person
+    /// socket serves the device list without it; every other field of the
+    /// page passes as it is.
+    #[test]
+    fn person_view_drops_the_update_words() {
+        let word = UpdateWaitLite {
+            push_id: "6750a1b2c3d4e5f6a7b8c9d0".into(),
+            state: "waiting".into(),
+            waits_for: vec!["1 remote-control session(s)".into()],
+            ..Default::default()
+        };
+        let page = DevicesPage {
+            org: "primary".into(),
+            items: vec![
+                DeviceRowLite {
+                    id: "0123456789abcdef01234567".into(),
+                    name: "bravo-box".into(),
+                    update_wait: Some(word.clone()),
+                    ..Default::default()
+                },
+                DeviceRowLite {
+                    id: "76543210fedcba9876543210".into(),
+                    is_self: true,
+                    update_wait: Some(word),
+                    ..Default::default()
+                },
+            ],
+            total: 2,
+            ..Default::default()
+        };
+        let Response::Devices(seen) = person_view(Response::Devices(Box::new(page.clone()))) else {
+            panic!("a Devices answer stays a Devices answer");
+        };
+        let mut want = page;
+        for r in &mut want.items {
+            r.update_wait = None;
+        }
+        assert_eq!(*seen, want);
+    }
+
     /// FR-97 P2g — the Mac person socket's directory must be a real
     /// directory, root's, and writable by nobody else, or root's bind-then-
     /// chown there could be raced.
