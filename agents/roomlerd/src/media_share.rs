@@ -2090,6 +2090,105 @@ mod tests {
         drop((stuck, owner));
     }
 
+    /// #5081 — a follower whose chunker parks on its channel, as a DC send
+    /// parks on a dead path, and the owner's fan-out that fills its queue.
+    async fn a_dead_follower(
+        key: PipelineKey,
+        owner: &Pipeline,
+    ) -> (
+        FollowerGuard,
+        tokio::sync::OwnedMutexGuard<Option<Arc<RTCDataChannel>>>,
+    ) {
+        let s = sink(ObjectId::new());
+        let parked = s.video_bytes_dc.clone().lock_owned().await;
+        let dead = try_join(key, s, 60).expect("join");
+        for _ in 0..FOLLOWER_SEND_DEPTH + 4 {
+            owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+            tokio::task::yield_now().await;
+        }
+        (dead, parked)
+    }
+
+    /// #5081 — the owner's viewer and a follower's viewer vanish together (two
+    /// tabs of one killed browser), and a third viewer is healthy. The owner's
+    /// gate shuts on its own full send queue before it reads a follower
+    /// (`peer.rs`: the send channel's term comes first), and on the `dc_sink`
+    /// path its loop waits on its own sink before the gate: no read of the
+    /// owner's marks the dead follower stuck. Here the owner reads nothing and
+    /// sends nothing, as there. Before, the dead follower's full queue held the
+    /// quiet owner's release, and the healthy follower starved until the
+    /// owner's session ended.
+    #[tokio::test]
+    async fn an_owner_and_a_follower_dead_together_do_not_starve_a_healthy_follower() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-BOTH");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let healthy = try_join(key, sink(ObjectId::new()), 60).expect("join");
+        let (dead, parked) = a_dead_follower(key, &owner).await;
+        // From here the owner's own queue is full: it sends nothing.
+        owner.force_quiet();
+        let released = tokio::time::timeout(Duration::from_secs(3), healthy.detached()).await;
+        assert_eq!(
+            released.ok(),
+            Some(DetachReason::PipelineClosed),
+            "the healthy follower was held behind the dead one: a full follower refused the quiet owner's release"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), dead.detached())
+                .await
+                .ok(),
+            Some(DetachReason::Spilled),
+            "the dead follower took nothing while the owner sent nothing: it is stuck"
+        );
+        assert!(
+            registry().lock().unwrap().get(&key).is_none(),
+            "the key is free for the healthy follower's own pump"
+        );
+        drop(parked);
+        drop((dead, healthy, owner));
+    }
+
+    /// #5081 — a quiet owner is not let go at the read that finds a follower
+    /// full: that follower, which took nothing while the owner sent nothing,
+    /// is spilled, and the release waits for a later read. An owner that was
+    /// gated on that follower alone sends again once it is gone, and keeps
+    /// the rest (#5077's spill, from the follower's watch).
+    #[tokio::test]
+    async fn a_quiet_owner_spills_a_full_follower_first_and_keeps_the_rest_once_it_sends() {
+        let _s = serial();
+        let key = PipelineKey::FfmpegDc("TEST-5081-SPILL-FIRST");
+        let owner = Pipeline::register(key, ObjectId::new());
+        let healthy_id = ObjectId::new();
+        let healthy = try_join(key, sink(healthy_id), 60).expect("join");
+        let (dead, parked) = a_dead_follower(key, &owner).await;
+        owner.force_quiet();
+        // One read of the healthy follower's watch.
+        release_a_quiet_owner(&owner.inner, healthy_id);
+        assert_eq!(
+            owner.follower_sessions(),
+            vec![healthy_id],
+            "the full follower is spilled, and the healthy one stays"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), dead.detached())
+                .await
+                .ok(),
+            Some(DetachReason::Spilled)
+        );
+        assert!(
+            registry().lock().unwrap().get(&key).is_some(),
+            "no release at the read that spilled"
+        );
+        // The owner was gated on that follower alone: its gate opens, and it
+        // sends.
+        owner.fan_out(&bytes::Bytes::from_static(b"k"), true, 0, 0);
+        release_a_quiet_owner(&owner.inner, healthy_id);
+        assert_eq!(owner.follower_sessions(), vec![healthy_id]);
+        assert!(registry().lock().unwrap().get(&key).is_some());
+        drop(parked);
+        drop((dead, healthy, owner));
+    }
+
     #[tokio::test]
     async fn duplicate_owner_registration_runs_standalone() {
         let _s = serial();
