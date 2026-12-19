@@ -8989,7 +8989,7 @@ mod switch {
             tracked < joined && joined < called && called < waits,
             "the follower's call sits where try_join hands the guard, before its wait"
         );
-        let closed = &ffmpeg[ffmpeg.find("DetachReason::PipelineClosed=>{").unwrap()..];
+        let closed = &ffmpeg[ffmpeg.find("DetachReason::PipelineClosed)=>{").unwrap()..];
         let closed = &closed[..closed.find("continue;").expect("the re-dispatch")];
         assert!(
             closed.contains("entry=crate::media_probe::EntryKind::Redispatch;"),

@@ -3926,19 +3926,19 @@ async fn run_ffmpeg_dc_session(
                 crate::media_probe::Why::Follower,
             );
             match guard.detached_for(&pc).await {
-                crate::media_share::DetachReason::PipelineClosed => {
+                Some(crate::media_share::DetachReason::PipelineClosed) => {
                     info!(%session_id, codec = codec.label(), "P5: shared pipeline closed — re-dispatching");
                     entry = crate::media_probe::EntryKind::Redispatch;
                     continue;
                 }
-                crate::media_share::DetachReason::Spilled => {
+                Some(crate::media_share::DetachReason::Spilled) => {
                     info!(%session_id, codec = codec.label(), "P5: spilled from shared pipeline — starting own pump");
                     entry = crate::media_probe::EntryKind::Spilled;
                 }
+                None => return,
             }
         }
-        // FR-148 P0 step 4b-8 — the leader pump's entry: the session's end,
-        // how the session reached the pump, and its stats path.
+        // FR-148 P0 step 4b-8 — the leader's entry: the session's end, how it came, its stats path.
         let leader = crate::media_probe::Entry {
             session_end,
             session_id,
@@ -4032,13 +4032,14 @@ async fn run_vp9_444_dc_session(
             vp9_444_target_fps_from_env(),
         ) {
             match guard.detached_for(&pc).await {
-                crate::media_share::DetachReason::PipelineClosed => {
+                Some(crate::media_share::DetachReason::PipelineClosed) => {
                     info!(%session_id, "P5: shared VP9 pipeline closed — re-dispatching");
                     continue;
                 }
-                crate::media_share::DetachReason::Spilled => {
+                Some(crate::media_share::DetachReason::Spilled) => {
                     info!(%session_id, "P5: spilled from shared VP9 pipeline — starting own pump");
                 }
+                None => return,
             }
         }
         return media_pump_vp9_444_dc(
@@ -4079,9 +4080,8 @@ async fn run_vp9_444_dc_session(
 /// - DC backpressure AIMD: `dc.buffered_amount` over 1 MiB cuts the
 ///   target by 20% (MD); under 64 KiB for ≥ 5 s adds 10% (AI). Replaces
 ///   the absent REMB feedback path for the DC-transport.
-/// - Optional 60 fps via `ROOMLERD_VP9_FPS` env var (operator
-///   opt-in escape hatch — full warmup-probe / control-DC plumbing
-///   deferred to a follow-up).
+/// - Optional 60 fps via `ROOMLERD_VP9_FPS` env var (operator opt-in escape hatch — full
+///   warmup-probe / control-DC plumbing deferred to a follow-up).
 #[cfg(feature = "vp9-444")]
 #[allow(clippy::too_many_arguments)]
 async fn media_pump_vp9_444_dc(

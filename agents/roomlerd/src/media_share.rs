@@ -1244,11 +1244,14 @@ impl FollowerGuard {
     /// #5081 — [`Self::detached`], and then, before the session acts on it
     /// (re-joins, or runs a pump of its own), a wait while its own peer `pc`
     /// says its viewer cannot be served ([`a_pump_may_start`]). What both DC
-    /// session dispatchers in `peer.rs` await.
-    pub async fn detached_for(&self, pc: &RTCPeerConnection) -> DetachReason {
+    /// session dispatchers in `peer.rs` await: `Some` with the reason it left
+    /// when it may act on it, `None` when its session ends here instead, with
+    /// no join and no pump.
+    pub async fn detached_for(&self, pc: &RTCPeerConnection) -> Option<DetachReason> {
         let left = self.detached().await;
-        until_a_pump_may_start(pc, self.session_id, left).await;
-        left
+        until_a_pump_may_start(pc, self.session_id, left)
+            .await
+            .then_some(left)
     }
 }
 
@@ -1483,15 +1486,25 @@ const PUMP_RECHECK: Duration = Duration::from_millis(250);
 /// #5081 — wait until `session`, which has left its shared pipeline, may
 /// re-dispatch ([`a_pump_may_start`]), reading its peer every
 /// [`PUMP_RECHECK`]. The wait holds no lock and opens nothing. The session's
-/// teardown aborts it with the media task, and closes the peer.
+/// teardown aborts it with the media task, and closes the peer. `true`: the
+/// session goes on.
 async fn until_a_pump_may_start(
     pc: &RTCPeerConnection,
     session: bson::oid::ObjectId,
     left: DetachReason,
-) {
-    let mut waited: Option<std::time::Instant> = None;
+) -> bool {
+    until_a_pump_may_start_reading(|| pc.connection_state(), session, left).await
+}
+
+/// [`until_a_pump_may_start`], reading the peer's state from `read`.
+async fn until_a_pump_may_start_reading(
+    read: impl Fn() -> RTCPeerConnectionState,
+    session: bson::oid::ObjectId,
+    left: DetachReason,
+) -> bool {
+    let mut waited: Option<tokio::time::Instant> = None;
     loop {
-        let state = pc.connection_state();
+        let state = read();
         if a_pump_may_start(state) {
             if let Some(since) = waited {
                 tracing::info!(
@@ -1502,7 +1515,7 @@ async fn until_a_pump_may_start(
                     "media_share: the peer connection is back; the session re-dispatches (#5081)"
                 );
             }
-            return;
+            return true;
         }
         if waited.is_none() {
             tracing::info!(
@@ -1512,7 +1525,7 @@ async fn until_a_pump_may_start(
                 "media_share: the session left its shared pipeline while its peer connection is \
                  down - no pump of its own (no capture, no encoder) until it is connected again (#5081)"
             );
-            waited = Some(std::time::Instant::now());
+            waited = Some(tokio::time::Instant::now());
         }
         tokio::time::sleep(PUMP_RECHECK).await;
     }
@@ -2655,7 +2668,7 @@ mod tests {
                     "a session whose peer is closed re-dispatches to no pump of its own"
                 );
             } else {
-                assert_eq!(left, Some(DetachReason::PipelineClosed));
+                assert_eq!(left, Some(Some(DetachReason::PipelineClosed)));
             }
         }
     }
