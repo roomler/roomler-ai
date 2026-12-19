@@ -1,9 +1,10 @@
 # FR-168: A release is field-verified from the repository's own tools — an update push from the root CLI, and a revocable viewer grant in place of a person's browser
 
 **Issue:** [#5082](https://github.com/roomler/roomler-ai/issues/5082) · **Status:** claimed 2026-12-19, from the 0.4.250
-release's field verification. Nothing is built. D1 to D8 are open, each with a proposal.
+release's field verification. Reviewed the same day ([Review r1](#review-r1-2026-12-19): sound with changes, every
+finding folded in below). D1 to D8 are ruled. Nothing is built. The first build is P1 with P2, Part A.
 
-**Anchors:** master `b96ca6577` (2026-12-19). Every `file:line` below reads at that commit.
+**Anchors:** master `dc766e3748` (2026-12-19). Every `file:line` below reads at that commit.
 
 ## Goal
 
@@ -12,8 +13,24 @@ revocable and audited. No step depends on a private script, and none depends on 
 connected.
 
 Two steps of it rest outside the repository today. The first is pushing an update to a device by hand. The second is
-the remote-control read made after a release is published. This FR gives each a road inside the repository, and adds
-no right that someone does not already hold.
+the remote-control read made after a release is published. This FR gives each a road inside the repository.
+
+**What the roads give, stated as it is.** Neither part adds a permission bit, and neither gives a person a right their
+role lacks. Both give **root on a flagged host** an act it does not have today, done in the name of that host's owner:
+
+| Part | What root on a flagged origin gains | What bounds it |
+|---|---|---|
+| A, the push | pushing an update, as the origin's owner, to devices that owner may already push from a browser (`MANAGE_AGENTS`). The right is not new; the road is | the origin's own flag; named targets only; no `force` and no downgrade; a push goes only where the device waits for live work; one audit row per target |
+| B, the grant | a **view** of each device whose own row names that origin, as the origin's owner. Root on the origin has no view of another device today. Where a device also opts into unattended grant sessions, nobody at it is asked | the origin's flag **and** the device's own opt-in; view only; 1 to 8 devices, at most 2 h, 10 sessions; the device's indicator names an automated read for the owner; revocable, audited, and ended with the owner's right |
+
+A flag on an origin means something only on a **system install**, whose agent token only root or SYSTEM can read. On
+an attended install the person signed in can read the token and act as the origin, so the device page and the docs warn
+against setting either flag there (whether the server can tell the two apart is an open item).
+
+**Not a Mac, yet.** Part A pushes only a device that waits for live work, and no Mac advertises `update-wait` until
+FR-156 P2c. Until P2c ships, every Mac is refused `would_cut` and waits for its own updater (6 h for the root helper,
+FR-151). On macOS a pin is ignored as well: the helper installs the latest release
+(`agents/roomlerd/src/updater.rs:5299-5307`). FR-156 P2c is sequenced ahead of this FR's push of a Mac (D3).
 
 ## Evidence
 
@@ -41,7 +58,8 @@ connected, and both reads were **not run, twice**.
 
 FR-167's lane L6 already has a headless rig (`docs/rc-field-rig.md`): `ui/e2e/rc-browser-class.spec.ts` opens one
 session in one browser class, `scripts/rc-rig.cjs` schedules them, and `scripts/rc-pair.cjs` reads the device's
-lines. It signs in the way a person does:
+lines. It sends no input unless `RC_CLASS_INPUT=1` is set (`docs/rc-field-rig.md:128`), and it signs in the way a
+person does:
 
 | Step | Where | The credential |
 |---|---|---|
@@ -57,10 +75,10 @@ irrevocable** (`docs/known-issues.md`, no `token_epoch`).
 | Existing surface | What it gives | Why it is not the road |
 |---|---|---|
 | The push routes | the push, its pin guard (FR-2), FR-67 P7's refusal, FR-156's deadline | reachable only with a user session |
-| `roomler exec`'s CLI leg (`handle_agent_exec_request`, `crates/modules/fleet/src/socket.rs:1392-1408`) | a root CLI acting through its daemon's authenticated control socket. The principal is the origin's owner, and `can_originate` must be set on the origin (`crates/modules/fleet/src/agent_exec.rs:340-346`) | it runs commands. Using it to run a target's updater needs `EXEC_DEVICE` and exec on the target, which is a root shell for a narrower act, and it reaches no device with exec off |
-| FR-51's ephemeral enrollment keys (`TokenType::EphemeralEnrollment`, `crates/services/src/auth/mod.rs:53`) | a token type with its own audience, whose row decides on every use, minted for an issuer whose right is re-checked (`issuer_may_enroll`, `crates/modules/fleet/src/agent.rs:164`), revoked with the issuer's membership (`revoke_minted_by`, `crates/services/src/dao/enrollment_key.rs:184`) | it enrolls. It is the **pattern** the viewer credential below follows |
+| `roomler exec`'s CLI leg (`handle_agent_exec_request`, `crates/modules/fleet/src/socket.rs:1392-1408`) | a root CLI acting through its daemon's authenticated control socket. The principal is the origin's owner. `can_originate` must be set on the origin (`crates/modules/fleet/src/agent_exec.rs:338-347`), and the target's own `exec_policy` decides the target (`agent_exec.rs:306-308`) | it runs commands. Using it to run a target's updater needs `EXEC_DEVICE` and exec on the target, which is a root shell for a narrower act, and it reaches no device with exec off. Its shape, a flag on the origin and a policy on the target, is the one both parts below follow |
+| FR-51's ephemeral enrollment keys (`TokenType::EphemeralEnrollment`, `crates/services/src/auth/mod.rs:53`) | a token type with its own audience, whose row decides on every use, minted for an issuer whose right is re-checked (`issuer_may_enroll`, `crates/modules/fleet/src/agent.rs:164`), revoked with the issuer's membership (`revoke_minted_by`, `crates/services/src/dao/enrollment_key.rs:184`) | it enrolls. It is the **pattern** the field session below follows |
 | FR-52's external access (`docs/external-access.md`) | a session for someone outside the org, on a connect code and a password the device holds | a password again, a signed-in account, and a consent prompt titled "from OUTSIDE your organization" |
-| FR-163's re-check (`crates/modules/remote/src/access.rs:149`, `:224`) | every live session decided again within `rc.access_recheck_secs` (60 s) on every pod | the place where a revoked viewer credential's sessions end |
+| FR-163's re-check (`crates/modules/remote/src/access.rs:149`, `:224`) | every live session decided again within `rc.access_recheck_secs` (60 s) on every pod, **while `rc.access_ends` is on**: the re-check is not spawned with it off (`access.rs:221-228`) | it ends a person's lost access. A grant's own end cannot rest on another FR's switch, so Part B runs its own pass |
 
 ## Design
 
@@ -68,7 +86,7 @@ irrevocable** (`docs/known-issues.md`, no `token_epoch`).
 
 ```mermaid
 flowchart LR
-    subgraph host["A fleet host (one roomlerd, as everywhere)"]
+    subgraph host["A fleet host, a system install (one roomlerd, as everywhere)"]
         direction TB
         SCRIPT["scripts/release-field-read.cjs"]
         CLI["roomler (root CLI)"]
@@ -78,23 +96,26 @@ flowchart LR
     subgraph server["The server (coordinates, never carries plaintext)"]
         direction TB
         UPD["the push<br/>rc:update.request leg, beside the web route"]
-        GR["field grants<br/>mint, exchange, revoke"]
+        GR["field grants<br/>minted only over a control socket"]
+        FLD["/api/field/* and /ws?role=field<br/>all a field session reaches"]
         AUD["update_audit<br/>field_grant_audit, remote_audit"]
     end
     T["the release's devices"]
-    SCRIPT -->|"update push, field-grant mint and revoke"| CLI
-    CLI -->|"LocalAPI"| D
+    SCRIPT -->|"update push, field-grant mint, session, revoke"| CLI
+    CLI -->|"LocalAPI, the system socket"| D
     D -->|"rc:update.request, rc:grant.request"| UPD
     D --> GR
     UPD -->|"rc:agent.update with a deadline"| T
-    SCRIPT -->|"the grant, from a 0600 file"| RIG
-    RIG -->|"field session: the RC page, the logs read"| GR
+    SCRIPT -->|"a 15-min field session, in its environment"| RIG
+    RIG -->|"the field page, TURN, the logs read"| FLD
+    FLD --> GR
     RIG <-->|"the session, P2P or relayed ciphertext"| T
     UPD --> AUD
     GR --> AUD
 ```
 
-Three parts. A and B each close one gap, and C runs both end to end.
+Three parts. A and B each close one gap, and C runs both end to end. Part A is built first, alone (P1 with P2): it
+needs a server roll and a new agent on the origin only.
 
 ### Part A: `roomler update push`, the CLI leg of the existing push
 
@@ -107,20 +128,21 @@ sequenceDiagram
     participant D as roomlerd on the origin
     participant S as Server (fleet)
     participant T as Target roomlerd
-    C->>D: LocalAPI UpdatePush (targets, pin)
+    C->>D: LocalAPI UpdatePush (named targets, pin)
     D->>S: rc:update.request over its control socket
     S->>S: the switch, then the origin live in this org
     S->>S: the origin owner is a member and holds MANAGE_AGENTS
-    S->>S: the origin's OriginPolicy.update is set
-    loop each target
+    S->>S: the origin's cli_origin.update_push is set
+    loop each named target
         S->>S: resolved live in this org, else not_found
-        S->>S: pin guard with no force, FR-67 P7, the live-work rule
+        S->>S: the pin ordered against the device, no force, FR-67 P7
+        S->>S: the live-work rule
+        S->>S: one update_audit row, written before any send
         alt the push will wait
             S->>T: rc:agent.update with deadline 7 h and a push_id
-        else it would cut
-            Note over S: refused would_cut, nothing sent
+        else it would cut, or any other refusal
+            Note over S: refused with its code, nothing sent
         end
-        S->>S: one update_audit row
     end
     S-->>D: rc:update.response, one result a target
     D-->>C: the results, exit status non-zero on any refusal
@@ -128,26 +150,41 @@ sequenceDiagram
 
 | Gate | Rule | Why |
 |---|---|---|
-| The caller of the LocalAPI verb | the same bar as `Request::ExecRemote` (`crates/localapi/src/lib.rs:4480-4485`): root, SYSTEM or the daemon's own administrators | the verb acts with the origin owner's right, so a person on the host must not borrow it |
+| The caller of the LocalAPI verb | the same bar as `Request::ExecRemote`. `person_may` (`crates/localapi/src/lib.rs:3903`), exhaustive with no `_` arm, answers `false` for it (`:4004`), so only the system socket (root, SYSTEM or the daemon's own administrators) reaches it. The new verb goes on that side by hand, is listed beside it in `handle`'s exhaustive arm for async verbs (`:4233`), and is dispatched beside it (`:4480-4485`) | the verb acts with the origin owner's right, so a person on the host must not borrow it |
 | The server switch | `rc.update_request` (`ROOMLER__RC__UPDATE_REQUEST`), off by default. Off answers `disabled` | a kill without a roll of the fleet |
 | The principal | the origin device's `owner_user_id`, read from its **live** row in the socket's own org, never from the wire. A removed origin has no principal | `EXEC_DEVICE` is decided against a real person the same way (`socket.rs:1396-1406`) |
 | The right | `MANAGE_AGENTS` for that person in that org, read at each use. FR-163's rule applies: an owner who is no longer a member is no principal | the right the web route asks. **No new bit** |
-| The origin | `Agent.origin_policy.update`, a new device flag, off by default. Only a `MANAGE_AGENTS` holder sets it, through `PUT …/agent/{aid}/origin-policy`, which decides its gate before it reads the body or the id | without it, one compromised laptop of an admin's could push the admin's whole fleet. `can_originate` guards exec the same way |
-| Each target | resolved **live** within the socket's org, by hex id or exact name as `resolve_exec_target` resolves (`docs/fleet-rpc.md`, CLI). A foreign id is `not_found` | `is_member` is not authorization |
-| The pin | FR-2's guard, `pin_refusal`, with **no `force`**. The leg has no way to ask for a downgrade | a downgrade stays an admin's act in a browser |
-| The device's word | FR-67 P7's `device_refusal` | as the web route |
-| **The live-work rule** | the push goes only if it will wait: `rc.update_wait` is on **and** the target advertises `update-wait` (`RpcCap::UpdateWait`, `crates/remote_control/src/models.rs:1291`, matched by equality). Its deadline is the periodic budget, 7 × 3600 s, never shorter (D2). Otherwise the target is refused `would_cut` and nothing is sent, unless that device's `UpdatePushPolicy.may_cut` is set (D3) | below |
-| The record | one `update_audit` row per target per attempt, refusals included | below |
-| The rate | one request per origin per 60 s, at most 1,000 targets (the bulk route's page) | the agents' own 5-min install-storm cooldown stays the fleet's guard |
+| The origin | `Agent.cli_origin.update_push`, a new device flag, off by default. Only a `MANAGE_AGENTS` holder sets it, through `PUT …/agent/{aid}/cli-origin`, which decides its gate before it reads the body or the id. The device page shows it with the system-install warning. (Not named `OriginPolicy`: `crates/core/src/origin.rs:24` is the cookie-origin rule) | without it, one compromised laptop of an admin's could push the admin's whole fleet. `can_originate` guards exec the same way |
+| Each target | **named** in the request, by hex id or exact name as `resolve_exec_target` resolves (`docs/fleet-rpc.md`, CLI), and resolved **live** within the socket's org. A foreign id is `not_found`. There is no "every device" form, and no label or OS selector, in v1 | `is_member` is not authorization, and a root CLI gets no fleet-wide form |
+| The origin itself | a target only when it is the request's **only** target, else `self_not_alone`. Its daemon restarts under the caller, so the LocalAPI answer may never come and nothing after it in the same run can rely on the daemon. Part C sends it last, after its revoke | a run that pushed its own origin mid-way would lose its `finally` revoke, and its grant would live to its end |
+| The pin | FR-2's guard, `pin_refusal` (`agent.rs:2376`), with **no `force`**, and stricter than the web route's: a pin `release_ord` (`agent.rs:2332`) cannot order, or a device whose reported version it cannot order, is refused `pin_unordered`. `pin_downgrade` lets an unknown ordering through (`agent.rs:2355-2366`), which the web route keeps for an admin's judgement; a CLI must not, because a daemon that installs in process honours a pin and a Linux package installs over a newer one. (The forwarders, every Mac and a Linux per-user daemon under its root helper, drop the pin: `updater.rs:5299-5316`) | a downgrade stays an admin's act in a browser |
+| The device's word | FR-67 P7's `device_refusal` (`agent.rs:2448`) | as the web route |
+| **The live-work rule** | the push goes only if it will wait: `rc.update_wait` is on **and** the target advertises `update-wait` (`RpcCap::UpdateWait`, `crates/remote_control/src/models.rs:1291`, matched by equality). Its deadline is the periodic budget, 7 × 3600 s, always (D2). Otherwise the target is refused `would_cut` and nothing is sent. There is no override in v1 (D3) | below |
+| The record | one `update_audit` row per target per attempt, refusals included, written **before** the send and completed after it | a push that left no row cannot happen, even when the pod dies between the two |
+| The rate | one request per origin per 60 s, at most 1,000 named targets (the bulk route's page) | the agents' own 5-min install-storm cooldown stays the fleet's guard |
+
+**The result a target gets.**
+
+| Field | What it says |
+|---|---|
+| `delivered` | `true` when a live socket of the device on this pod took the frame |
+| `not_delivered` | when `delivered` is `false`: `offline` (no pod holds the device's socket) or `other_pod` (one does, not this one). `Hub::send_to_agent` sees this pod's sockets only (`crates/modules/fleet/src/hub.rs:3528-3536`), and tenant affinity makes `other_pod` a roll's window, so the script retries it after 60 s |
+| `waits` | whether the device waits for live work (the push's `deadline_secs` is above 0 and it advertises `update-wait`) |
+| `push_id` | the push's id, the join to FR-67's outcome and FR-156's word |
+| `refused` | the code, when refused: `disabled`, `forbidden`, `origin_not_allowed`, `not_found`, `self_not_alone`, `pin_downgrade`, `pin_unordered`, FR-67 P7's codes, `would_cut`, `rate_limited`, `too_many_targets` |
+
+**Waiting is reported, not waited out.** `roomler devices --json` carries each device's `update_wait` word
+(`AgentCaps::update_wait`, `crates/remote_control/src/models.rs:508`, `UpdateWaitWord` at `:2364`), so the script
+reports a row that reads `waiting`, with what it waits for, and moves on instead of blocking up to 7 h.
 
 **Why the live-work rule is the whole safety of Part A.** A push today does different things to live work on each OS:
 
 | Device | What a push does today | What the CLI leg does |
 |---|---|---|
-| Windows, a Linux system install, advertising `update-wait` (FR-156 P2b) | waits for live work up to the push's deadline, then FR-156's notice and the install. With nothing live, it installs at once | pushes, with the 7 h deadline. That is the periodic budget, so a CLI push is never harsher than the device's own updater, only sooner when the device is idle |
+| Windows, a Linux system install, advertising `update-wait` (FR-156 P2b) | waits for live work up to the push's deadline, then FR-156's notice (P3) and the install. With nothing live, it installs at once | pushes, with the 7 h deadline. That is the periodic budget, so a CLI push is never harsher than the device's own updater, only sooner when the device is idle |
 | An older agent, or `ROOMLERD_UPDATE_DEADLINE=0` (no `update-wait`) | installs at once, over everything | refuses `would_cut` |
 | `rc.update_wait` off on the server | every push carries `deadline_secs: 0` (`push_deadline`, `agent.rs:2469-2476`) | refuses `would_cut` for every target |
-| A Mac | the daemon forwards the push to the root helper's wake file (`forward_triggers_to`, `agents/roomlerd/src/updater.rs:5278`), and a push the root half recorded **forces over both halves** (`docs/installation.md`, "macOS: the root update helper's gate (FR-151)"). No Mac advertises `update-wait` until FR-156 P2c | refuses `would_cut`. A Mac is never pushed from the CLI behind its person's back. Its `may_cut`, set on purpose for a lab Mac nobody uses, is the policy that says otherwise |
+| A Mac | the daemon forwards the push to the root helper's wake file (`forward_triggers_to`, `agents/roomlerd/src/updater.rs:5278`), and a push the root half recorded **forces over both halves** (`docs/installation.md`, "macOS: the root update helper's gate (FR-151)"). No Mac advertises `update-wait` until FR-156 P2c | refuses `would_cut`. Nothing in v1 pushes a Mac from the CLI; FR-156 P2c is what will (D3) |
 
 **What Part A does not change.** The web routes keep `force` and their own deadline, and FR-156 owns their arm (D8).
 P1 makes them write `update_audit` rows too, so both roads leave the same record.
@@ -163,58 +200,133 @@ P1 makes them write `update_audit` rows too, so both roads leave the same record
 | `pin` | the pinned release, if any |
 | `deadline_secs` | the push's deadline |
 | `push_id` | the push's id |
-| `delivered` | whether a live socket of the device got the frame |
+| `delivered`, `not_delivered` | as in the result; `pending` until the send completes the row |
 | `waits` | whether the device waits for live work |
 | `refused_code` | why the target was refused, when it was |
 
 `push_id` joins it to FR-67's outcome. Reading it needs `MANAGE_AGENTS`. A failed write is logged and the push goes on,
-as for every other audit collection (`docs/permissions.md` §3's table).
+as for every other audit collection (`docs/permissions.md` §3's table). On the CLI road the row is inserted before the
+send, so a failed insert is logged and the push goes on with its tracing line, exactly as a web push does today.
 
-### Part B: the field grant, a viewer credential for the rig
+### Part B: the field grant, a view for the rig
 
-A **field grant** is a credential an issuer mints for an automated read. It is scoped to one org and a short list of
-devices, it lives hours, it opens remote-control sessions to those devices with the view ceiling, and its row decides
-on every use. It acts **for its issuer and only narrows them**. It gives no right the issuer does not hold, and it
-ends when the issuer's right ends.
+A **field grant** is a row (`field_grants`) that the root CLI mints over its origin's control socket, and nothing else
+mints (D6). It is minted for the origin's owner, its **issuer**, scoped to one org and 1 to 8 devices that each name
+that origin, and lives at most 2 h with 10 sessions (D4). It opens remote-control sessions to those devices with the
+`VIEW` ceiling, and its row decides on every use. Every authorization decision is the issuer's; the grant is the
+session's **identity** (D1).
 
 | A grant may | A grant may not |
 |---|---|
-| open a remote-control session to a listed device, decided for the issuer by `resolve_session_authz` (`crates/modules/remote/src/controller.rs:799`, with `REMOTE_CONTROL` at `:1011`), under the device's own consent mode | reach a device not on its list, or one outside its org: both 404 |
-| view (`Permissions::VIEW`, `crates/remote_control/src/permissions.rs:16`), and send input with the `rc.input` scope | clipboard, files, audio, recording or privacy mode (`permissions.rs:18-29`), whatever the issuer may |
-| read a listed device's row (online, build) | break-glass: a forced session is an `ADMINISTRATOR`'s act in a browser |
+| open a remote-control session to a listed device, decided for the issuer by `resolve_session_authz` (`crates/modules/remote/src/controller.rs:799`, with `REMOTE_CONTROL` at `:1011`), under the device's consent mode, never the owner's (below) | reach a device not on its list, or one outside its org: both 404 |
+| view (`Permissions::VIEW`, `crates/remote_control/src/permissions.rs:16`) | input in v1 (the rig sends none, `docs/rc-field-rig.md:128`), clipboard, files, audio, recording or privacy mode (`permissions.rs:17-30`), whatever the issuer may |
+| read a listed device's row (online, build, caps) and fetch TURN credentials for it | break-glass: `override_reason` is stripped server-side, so a grant session is never forced |
 | read a listed device's lines with the `agent.logs` scope, while the issuer holds `MANAGE_AGENTS` | exec, SSH, tunnels, the overlay, file transfer, chat, any write to settings, roles, members, policies or devices, an update push |
-| post the viewer's own records (`POST /api/log/browser`) | any route not on the allowlist below |
+| post the viewer's own records | any route outside `/api/field/*`, or any user socket's work |
 
-**Two tokens, and why.** The grant itself is a JWT of a new type, `TokenType::FieldGrant`, with its own audience, beside
-`EphemeralEnrollment` (`crates/services/src/auth/mod.rs:44-53`). Its `jti` is the `field_grants` row, as an FR-51 key's
-is: the JWT alone grants nothing. It is shown once at its mint, and it goes to **one** route: `POST /api/field-grant/session`.
-That route answers a `TokenType::FieldSession` of 15 minutes, as an HttpOnly, Secure, SameSite=Strict cookie named
-`field_session` and as a bearer. The page and its scripts hold only the short token. The grant stays in the rig's
-process, read from a 0600 file, never from argv, never printed.
+**Who opts in: the origin flags, the target names.** This is exec's shape (`can_originate` on the origin, the policy on
+the target, `agent_exec.rs:306-347`):
 
-**Fail closed, by type.** `AuthUser` (`crates/core/src/extractors/auth.rs:15`) reads the `access_token` cookie or a
-bearer and calls `verify_access_token` (`:49`). That refuses any token whose type is not `Access`
-(`crates/services/src/auth/mod.rs:405-411`), and the browser's `/ws` calls the same check. A unit test already holds
-it for the agent service token (`:975-991`). So **no route that takes
-`AuthUser` accepts a field token**, including a route added later by someone who never heard of grants. A grant reaches
-only the handlers that name the new extractor, `FieldViewer`:
+| Row | Field | Set by | Cleared by |
+|---|---|---|---|
+| The origin | `cli_origin.field_view`, a boolean, off by default | `MANAGE_AGENTS` and `REMOTE_CONTROL` | `MANAGE_AGENTS` alone |
+| The target | `field_view.origins`, the origin devices whose owner may mint a grant naming it. Empty by default, and empty admits none: there is no "every origin" value | `MANAGE_AGENTS` and `REMOTE_CONTROL` | `MANAGE_AGENTS` alone |
+| The target | `field_view.unattended`, off by default: a grant session runs `Auto` here instead of the device's consent mode | `MANAGE_AGENTS` and `REMOTE_CONTROL` | `MANAGE_AGENTS` alone |
 
-| Surface | With a field session |
+The split is FR-52's (`docs/external-access.md` §1): taking a door away is any device admin's. The list lives on the
+**target** because a revive keeps `_id` (`AgentDao::revive`, `crates/services/src/dao/agent.rs:335-350`,
+`.claude/rules/security.md`, #3627): a list on the origin naming a target would survive that target's removal and
+re-enrollment, while the target's own `field_view` is REPLACED with a new device's defaults. An origin's removal or
+revive drops its id from every target's `field_view.origins` in the org, as `agent_revived` drops a revived device from
+the org's tunnel policies (`crates/modules/network/src/hooks.rs:122`).
+
+**One credential type, and no bearer at rest.** The grant is a row, never a token. Its one credential is a
+`TokenType::FieldSession`, beside `EphemeralEnrollment` (`crates/services/src/auth/mod.rs:44-53`), with its own
+audience, a `sub` of the issuer and a `gid` of the grant, and 15 minutes to live. The token alone grants nothing: every
+use reads the grant's row. The root CLI asks for one per session it needs (`rc:grant.session` over the same control
+socket) and answers it on stdout to the script that called it; it refuses to print it to a terminal. The script hands
+it to the rig in the rig's environment, never in argv and never on disk, and the rig sets the `field_session` cookie
+itself (HttpOnly, Secure, SameSite=Strict) before it opens the field page. There is no web mint, no public exchange
+route, and no grant JWT.
+
+| Act | Road | Gate |
+|---|---|---|
+| Mint | `roomler field-grant mint`, LocalAPI on the system socket only (as Part A's verb), then `rc:grant.request` on the origin's control socket | the switch; the origin live in the org with `cli_origin.field_view` set; its owner a member holding `REMOTE_CONTROL` (and `MANAGE_AGENTS` for `agent.logs`); 1 to 8 named devices, each resolved live in the org and naming this origin in its `field_view.origins`; a lifetime of at most 2 h |
+| A session token | `roomler field-grant session <gid>`, then `rc:grant.session` | a live grant this origin minted, unexpired, under budget, its issuer still holding the right |
+| List and revoke, from the CLI | `roomler field-grant list\|revoke` | only the grants **this origin** minted (D5) |
+| List and revoke, from the web | `GET /api/tenant/{tid}/field-grant`, `DELETE …/field-grant/{gid}` | the issuer, or any `MANAGE_AGENTS` holder of the org (D5). The bit is decided before the id is read |
+| The flags, from the web | `PUT …/agent/{aid}/cli-origin` (the origin's booleans), `PUT …/agent/{aid}/field-view` (the target's list and its `unattended`) | the split above, decided before the body (`.claude/rules/security.md`, gate before body) |
+
+A mint notifies its issuer, as a device's owner-approval notice reaches a person: a grant was minted in their name, from
+which origin, for which devices, until when. Each release mints its own grant for two hours and revokes it at its end
+(Part C), so no standing grant needs to exist.
+
+**Fail closed, by type and by route.** `AuthUser` (`crates/core/src/extractors/auth.rs:15`) reads the `access_token`
+cookie or a bearer and calls `verify_access_token` (`:49`). That refuses any token whose type is not `Access`
+(`crates/services/src/auth/mod.rs:405-411`), and the browser's `/ws` calls the same check (`crates/api/src/ws/handler.rs:154`).
+A unit test already holds it for the agent service token (`auth/mod.rs:975-991`). So **no route that takes `AuthUser`
+accepts a field session**, including a route added later by someone who never heard of grants.
+
+A field session reaches one router subtree, `/api/field/*`, and one socket role, `role=field`. Each field route
+resolves the grant with the `FieldViewer` extractor and then calls the **same inner function** as its user twin. No
+existing handler gains a second principal, so the allowlist is the subtree and nothing else:
+
+| Route | With a field session | The inner function it shares |
+|---|---|---|
+| `GET /api/field/me` | the grant: its org, devices, scopes, expiry, and the issuer's display name | — |
+| `GET /api/field/agents`, `GET /api/field/agents/{aid}` | the grant's devices only, with the fields the viewer reads. An unlisted id answers as a foreign one, 404 | the agent list and row readers |
+| `GET /api/field/turn/credentials?agent_id=` | TURN credentials for a listed device, charged to the grant's org, its username tagged with the grant. Without it the viewer's relayed leg cannot run (#5064's read is one) | `turn_credentials` (`crates/modules/remote/src/routes.rs:565-578`), with the org taken from the grant instead of `charge_org`'s membership read (`:586`) |
+| `POST /api/field/log/browser` | the viewer's `rc.connect` records, tagged with the grant | the browser-log writer |
+| `GET /api/field/agents/{aid}/logs` | only with `agent.logs`, for a listed device, while the issuer holds `MANAGE_AGENTS` | `list_for_agent` (`crates/modules/fleet/src/agent_log.rs:249`) |
+| `/ws?role=field` | the field socket, below | — |
+| anything else under `/api` | 401 from `AuthUser`, as for no credential at all | — |
+
+P0 takes an inventory of every call the RC page makes. A call the field page needs and this table lacks becomes a row
+here, never a second principal on a user route.
+
+**The field socket.** `role=field` is a branch of its own in the role gate (`crates/api/src/ws/handler.rs:39-83`),
+beside `agent` and `tunnel-client`. It reads the `field_session` cookie under the same origin check as the session cookie
+(`:76-78`), and its upgrade does none of what makes a person's socket a person's:
+
+| A person's socket (`ws_upgrade_user`, `handler.rs:146`, then `handle_socket`, `:272`) | The field socket |
 |---|---|
-| `GET /api/field-grant/me` | the grant: its org, devices, scopes, expiry, and the issuer's display name |
-| `GET /api/tenant/{tid}/agent`, `GET …/agent/{aid}` | the grant's devices only. An unlisted id answers as a foreign one, 404 |
-| `/ws` (`crates/api/src/ws/handler.rs:154`) | the connection is marked as the grant's. Only remote-control session frames to a listed device pass. Every other tag is dropped and counted, so a new tag is closed until it is listed |
-| `POST /api/log/browser` | the viewer's `rc.connect` records, tagged with the grant |
-| `GET …/agent/{aid}/logs` | only with `agent.logs`, for a listed device, while the issuer holds `MANAGE_AGENTS` |
-| anything else | 401 from `AuthUser`, as for no credential at all |
+| takes a seat of the person's FR-162 budget (`admit_person`, `:213-228`) | takes a seat of a budget keyed by the grant, never the person's |
+| joins `ws_storage` under the user (`:327-329`) | does not: chat, presence and notifications never reach it |
+| marks the user online across pods (`:333-337`) | does not |
+| registers a controller under the user (`:344`) | registers a controller under the user **and the grant** |
+| passes every tag to its handler | passes only `rc:*` session frames to a listed device. Every other tag is dropped, counted, and written as a `field_grant_audit` row, one per tag per socket, so a new tag is closed until it is listed |
 
-**The session.** Every session request is decided as the issuer's own would be: the device's allow-list,
-`REMOTE_CONTROL`, FR-163's owner rule (`owner_admitted`, `access.rs:67`) and the consent mode the issuer's request runs
-under (`consent_mode_for`, `access.rs:105`). Then it is **capped** at the grant's ceiling: `VIEW`, plus `INPUT` with
-`rc.input`. It is never forced, and it counts in the org's session cap. A device that asks its person still asks; the
-rig cancels within 20 s of a consent panel (`docs/rc-field-rig.md` §2.2). `rc:request` carries `via: field_grant` and the
-grant's label, so the device's session indicator and its record say "an automated read for the issuer". An older agent
-must ignore the unknown field rather than fail the frame. P0 checks that on the agent's decoder before P3 sends it.
+**The hub's identity.** A controller is a party to a session by user id alone today, and rejoin and the held-session reap
+match the same way. A grant socket would then be its issuer: it could drive or end the issuer's own sessions, and the
+issuer's tab the grant's. So `LiveSession` (`crates/remote_control/src/session.rs:23`) and `DispatchCtx`
+(`crates/modules/fleet/src/hub.rs:3606`) carry `grant_id: Option<ObjectId>`, and all three checks require it to match:
+
+| Check | Today | With `grant_id` |
+|---|---|---|
+| A controller is a party to a session (`check_session_party`) | `ctx.user_id == Some(s.controller_user_id)` (`hub.rs:3702`) | and `ctx.grant_id == s.grant_id` |
+| A held session's rejoin | `held_parties(…).filter(\|p\| p.controller_user_id == v.user_id)` (`crates/modules/remote/src/rejoin.rs:269`) | and the grant ids are equal |
+| The held-session reap before a new request | `s.controller_user_id == controller_user_id` (`hub.rs:1879`) | and the grant ids are equal, so a person's new tab never reaps a grant session, nor a grant's request the person's |
+
+A person's socket carries `None`, and `None == None`, so nothing changes for anyone else.
+
+**The session's decision.** Every grant session request is decided as the issuer's own would be: the device's
+allow-list, `REMOTE_CONTROL`, and FR-163's owner rule (`owner_admitted`, `access.rs:67`). Three things differ:
+
+- **The owner shortcut does not apply.** An owner's own request runs `owner_consent_mode()`
+  (`crates/modules/remote/src/controller.rs:923-927`), which is `Auto` unless the device set `prompt_owner`
+  (`crates/remote_control/src/models.rs:1801-1807`). Taken by a grant, that would make every grant session to the
+  issuer's own devices silent. A grant session never takes it: its mode is the device's `effective_consent_mode()`
+  (`models.rs:1791`, `Prompt` when unset), and `Auto` only where the target's `field_view.unattended` is set. A device
+  that asks its person still asks, and the rig cancels within 20 s of a consent panel (`docs/rc-field-rig.md` §2.2).
+- **It is capped at `VIEW`.** Not `INPUT`, and not the owner branch's recording (`controller.rs:933`).
+- **It never holds the org's last session slot against a person.** The org's concurrent-session cap (FR-115 P3,
+  `controller.rs:161-162`) counts it, and a grant request that would take the last free slot is refused `org_cap`. A
+  person's request that meets a full org holding a grant session ends that grant session first and is admitted in its
+  place.
+
+`rc:request` carries `via: field_grant` and the grant's label, so the device's session indicator and its record say
+"an automated read for the issuer". An older agent must ignore the unknown field rather than fail the frame. P0 checks
+that on the agent's decoder before P3 sends it.
 
 ```mermaid
 sequenceDiagram
@@ -222,67 +334,68 @@ sequenceDiagram
     participant S as Server
     participant B as Rig browser
     participant T as Listed device
-    R->>S: rc:grant.request (devices, scopes, ttl, label)
-    S->>S: origin owner is a member with REMOTE_CONTROL
-    S->>S: every device is in the origin's field_grant list
-    S->>S: field_grants row, field_grant_audit mint
-    S-->>R: the grant, once, to a 0600 file
-    R->>B: start the rig with the grant file
-    B->>S: POST /api/field-grant/session with the grant
-    S->>S: the row is live, unexpired, under budget, the issuer still holds the right
-    S-->>B: field_session cookie, 15 min
-    B->>S: the RC page, Connect to a listed device
-    S->>S: resolve_session_authz for the issuer, capped at VIEW
+    R->>S: rc:grant.request (named devices, ttl, label)
+    S->>S: origin flagged, owner a member with REMOTE_CONTROL
+    S->>S: every device names this origin in field_view
+    S->>S: field_grants row, field_grant_audit mint, the issuer notified
+    S-->>R: the grant id
+    R->>S: rc:grant.session for that grant
+    S-->>R: a field session, 15 min
+    R->>B: start the rig with the field session in its environment
+    B->>B: set the field_session cookie itself
+    B->>S: /api/field/agents and /api/field/turn/credentials
+    B->>S: /ws?role=field, then rc:session.request to a listed device
+    S->>S: decided for the issuer, the device's consent mode, capped at VIEW
     S->>T: rc:request via field_grant
     T-->>B: the session, DTLS between B and T
     Note over S,T: the server carries no pixels
-    R->>S: field-grant revoke
-    S->>S: the row revoked, FR-163 re-check
-    S->>T: the session ends within 60 s on every pod
+    R->>S: rc:grant.revoke
+    S->>S: the row revoked, its sessions and field sockets on this pod end
+    Note over S: on any other pod, the grant pass ends them within 60 s
 ```
 
-**Two roads to mint one.**
-
-| Road | Who | Gate |
-|---|---|---|
-| The web UI: `POST /api/tenant/{tid}/field-grant`, with list and `DELETE …/field-grant/{gid}` | a person holding `MANAGE_AGENTS` and `REMOTE_CONTROL` | the bits are decided first, then the body (`.claude/rules/security.md`, gate before body). Every listed device is resolved live in the org |
-| The root CLI: `roomler field-grant mint\|revoke\|list`, over `rc:grant.request` on the origin's control socket | the origin device's owner, as in Part A, with `REMOTE_CONTROL` read at each use | the origin's `OriginPolicy.field_grant` names the devices this host may mint for. **An empty list, and a row from before the field, mint nothing. No value means every device.** Setting a device on that list needs `MANAGE_AGENTS` and `REMOTE_CONTROL`; clearing one needs `MANAGE_AGENTS` alone (the split FR-52 uses, `docs/external-access.md` §1) |
-
-The CLI road is why no standing grant needs to exist: each release mints its own for two hours and revokes it at its
-end (D6).
-
-**How a grant ends.**
+**How a grant ends.** None of it rests on `rc.access_ends`:
 
 | Event | What happens | Where |
 |---|---|---|
-| A revoke, from the web, the CLI, or the release script's `finally` | the next request is refused. Live sessions end at once on the pod that took the revoke, and within one FR-163 pass on every other pod | the row's `revoked_at`. FR-163's `recheck_here` (`access.rs:149`) reads the grant for a session admitted through one |
-| Expiry (at most 24 h, 2 h by default, D4) | the same | the row's `expires_at`, and the JWT's `exp` |
+| A revoke, from the web, the CLI, or the release script's `finally` | the next request and the next session token are refused. Live grant sessions and field sockets end at once on the pod that took the revoke, and within one grant pass on any other | the row's `revoked_at`, the grant pass |
+| Expiry (at most 2 h, D4) | the same | the row's `expires_at`. A field session's own `exp` is 15 min |
 | The session budget is spent | no new session; the live ones run on | the row's `sessions_used` |
 | The issuer leaves the org | the membership hook revokes their grants, as it does their enrollment keys | like `revoke_minted_by` |
-| The issuer loses `REMOTE_CONTROL` (or `MANAGE_AGENTS`, for the logs) | refused at the next use. Live sessions end in FR-163's role-change pass | read at each use |
-| The origin is removed or quarantined, or its `field_grant` list no longer names the device | a CLI-minted grant is refused for that device | read at each use |
-| The switch, `ROOMLER__AUTH__FIELD_GRANTS`, goes off | every grant is refused, and the routes answer 404 | the kill |
+| The issuer loses `REMOTE_CONTROL` (or `MANAGE_AGENTS`, for the logs) | refused at the next use. Live sessions end in the grant pass, which reads the issuer's bits again | the grant pass |
+| The origin is removed, revived or quarantined, or its `cli_origin.field_view` is cleared | every grant it minted is revoked | the device hooks and the flag's route |
+| A listed device is removed or revived, or its `field_view.origins` no longer names the origin | every grant naming that device is revoked | the device hooks and the flag's route |
+| The switch, `ROOMLER__AUTH__FIELD_GRANTS`, goes off | every grant is refused, `/api/field/*` answers 404, `role=field` is refused, and the next grant pass ends every live grant session and closes every field socket | the kill |
 
-**`field_grant_audit`.** A new collection with a 90-day TTL. It records each mint (who, which road, the origin, the
-devices, the scopes, the expiry), each exchange (the client's address and browser family), each session (with its
-`remote_audit` id), each refusal with its reason, and each revoke or expiry. `remote_audit` rows of a grant's session
-carry `grant_id`. A failed write is logged and never blocks, as for the other audit collections.
+**The grant pass.** Every pod runs it every 60 s, whatever `rc.access_ends` says (FR-163's re-check is not spawned with
+that switch off, `access.rs:221-228`), and it reads its own switch at each tick so that turning it off ends what is
+live. For each grant session and field socket the pod holds, it reads the grant's row and the issuer's bits, and ends
+what no longer stands.
+
+**`field_grant_audit`.** A new collection with a 90-day TTL. It records each mint (who, the origin, the devices, the
+scopes, the expiry), each session token issued, each session (with its `remote_audit` id), each refusal with its reason,
+each off-allowlist frame dropped, and each revoke, expiry or end. `remote_audit` rows of a grant's session carry
+`grant_id`. A failed write is logged and never blocks, as for the other audit collections.
 
 ### Part C: the release's field read, end to end
 
-`scripts/release-field-read.cjs` runs on a fleet host whose daemon carries both origin flags. It needs no password in
-its environment, and no person's browser:
+`scripts/release-field-read.cjs` runs on a fleet host, a system install, whose daemon carries both origin flags. It
+needs no password in its environment, and no person's browser:
 
-1. `roomler update push` for the release's rows. It prints each result and keeps the refusals.
-2. It waits on `roomler devices --json` until each pushed row reports the version, or until its deadline.
-3. `roomler field-grant mint` for the devices of the RC read, with a two-hour lifetime and the release as its label,
-   written to a 0600 file.
-4. One session per class with `ui/e2e/rc-browser-class.spec.ts`, which reads the grant file (`RC_CLASS_GRANT_FILE`)
-   instead of signing in.
-5. `scripts/rc-pair.cjs --api env` with the field session as its bearer, for the lines a release names (#5064's packet
-   size on a relayed session, #5039's heartbeat fields).
-6. `roomler field-grant revoke`, always, in a `finally`. It ends by printing one evidence block: versions, results,
-   the session line, the pair's read, and the grant's id.
+1. `roomler update push` for the release's rows, each named. It prints each result and keeps the refusals. If the
+   release names the origin itself, that push waits for step 7.
+2. It reads `roomler devices --json` until each pushed row reports the version. A row whose `update_wait` reads
+   `waiting` is reported with what it waits for, and not waited out; an `other_pod` row is pushed again after 60 s.
+3. `roomler field-grant mint` for the devices of the RC read, with a two-hour lifetime and the release as its label.
+4. For each class: `roomler field-grant session`, then one session with `ui/e2e/rc-browser-class.spec.ts`, which reads
+   the field session from its environment (`RC_CLASS_FIELD_SESSION`) instead of signing in, sets the cookie itself, and
+   refuses `RC_CLASS_INPUT=1` with it.
+5. `scripts/rc-pair.cjs` with a field session, over `/api/field/agents/{aid}/logs`, for the lines a release names
+   (#5064's packet size on a relayed session, #5039's heartbeat fields).
+6. `roomler field-grant revoke`, always, in a `finally`. It prints one evidence block: versions, results, waiting rows,
+   the session lines, the pair's read, and the grant's id.
+7. Only then, if the release names the origin: `roomler update push` with the origin as its only target. The daemon may
+   restart under it, so the run ends there.
 
 The `ship-it` skill's after-publication step points at it.
 
@@ -290,14 +403,15 @@ The `ship-it` skill's after-publication step points at it.
 
 | Invariant | How |
 |---|---|
-| The server coordinates and never carries plaintext | a grant changes who is admitted, not the path. The session is P2P or relayed ciphertext like every other. A push is a control frame, and the bytes come from the release feed, verified on the device |
-| `is_member(tid)` is not authorization | every target, listed device and origin is resolved **live** within the org. A foreign id 404s. The principal's bits are read at each use, never cached in a token |
+| The server coordinates and never carries plaintext | a grant changes who is admitted, not the path. The session is P2P or relayed ciphertext like every other, and the TURN credentials are the same short-lived kind. A push is a control frame, and the bytes come from the release feed, verified on the device |
+| `is_member(tid)` is not authorization | every target, listed device and origin is resolved **live** within the org. A foreign id 404s. The principal's bits are read at each use, never carried in a token |
 | One daemon per enrolled machine | both legs ride the origin's one `roomlerd` and its control socket. The rig is a browser process, not a node. There is no release agent and no second install |
-| `EXEC_DEVICE`, `SSH_DEVICE`, `RECORD_REMOTE_SCREEN` stay out of managed roles below `ADMINISTRATOR` | untouched. A grant's ceiling has no recording, no files, no exec and no SSH, whatever the issuer holds |
-| The additive reconcile (`docs/permissions.md` §3) | **no permission bit is added.** A new bit would ride `stored \| definition` into every org's managed roles at the next boot, and removing it again would revoke nothing. The new rights are a device flag, set per device, and a credential row, minted per grant |
-| `Some([])` means deny, `None` means no policy | there is no "every device" value. An origin's empty `field_grant` list mints nothing, and so does an absent one |
-| A removed thing answers nothing | the live readers everywhere: a removed origin, target or listed device acts and answers as absent |
+| `EXEC_DEVICE`, `SSH_DEVICE`, `RECORD_REMOTE_SCREEN` stay out of managed roles below `ADMINISTRATOR` | untouched. A grant's ceiling is `VIEW`: no input, no recording, no files, no exec and no SSH, whatever the issuer holds |
+| The additive reconcile (`docs/permissions.md` §3) | **no permission bit is added.** A new bit would ride `stored \| definition` into every org's managed roles at the next boot, and removing it again would revoke nothing. The new rights are device flags, set per device, and a grant row, minted per release |
+| `Some([])` means deny, `None` means no policy | there is no "every device" or "every origin" value. A target's empty `field_view.origins` admits no origin, and so does an absent one. A CLI push names its targets |
+| A removed thing answers nothing | the live readers everywhere: a removed origin, target or listed device acts and answers as absent. A removal or revive on either side revokes the grants that name it, since a revive keeps `_id` |
 | A gated write decides its gate before its body | every new write takes `Result<Json<T>, JsonRejection>` after its gate, under `gate_before_body` |
+| A hub party is who it is | a grant session is the issuer's for authorization and the grant's for identity: `grant_id` in `LiveSession` and `DispatchCtx`, matched by every party check |
 
 ### Alternatives weighed
 
@@ -307,75 +421,175 @@ The `ship-it` skill's after-publication step points at it.
 | The push | **an admin's sign-in in a script**, which is what the deleted script did | an irrevocable session with every right that admin holds, and nothing in the repository |
 | The push | **`roomler exec` running the target's own updater** | needs `EXEC_DEVICE` and exec on every target, a root shell for a narrower act. It reaches no device with exec off, and on a Mac the ask forces over both halves |
 | The viewer | **a test account's password** in the rig's key file | the problem itself: a password against production, and an irrevocable session with every right of the account |
+| The viewer | **two tokens: a long grant JWT, exchanged on a public route for a session** (this spec before r1) | a bearer at rest between releases, a public route to defend, and a web mint to gate. Minting over the control socket needs none of them |
+| The viewer | **the device list on the origin** (this spec before r1) | a revive keeps `_id`, so a list naming a target survives that target's re-enrollment. The target naming its origins is reset by the revive |
+| The viewer | **the field connection on the person's socket path**, or as a second principal on the user routes (this spec before r1) | the socket would join chat and presence under the person, take the person's FR-162 seat, and be the person in the hub. A route with two principals makes the allowlist every handler's to keep |
 | The viewer | **a viewer inside the daemon**, device to device over the overlay | it reads the wrong thing. A release's RC reads are the browser's: its SCTP packet size and the web app's paint path. It would also put a controller into a SYSTEM/root process on every host, a host-to-host road for any compromise |
 | The viewer | **FR-52's external access** | a password again (the device's), a signed-in account, and a consent prompt meant for outsiders |
+| The viewer | **a service principal** with a role of its own (D1) | a new kind of member whose bits would be a role's, and a managed one would ride the additive reconcile |
 | Both | **general personal access tokens** for the whole API | the long-term shape may be scoped tokens for every route, but the first one should be the narrowest. A grant is type-distinct, decided by its row, audited and bounded, so a later general kind can take the same shape (out of scope) |
 
 ## Phases
 
-The server phases ship before the agent phases that use them. Each phase's PR adds a `## Step log` row to #5082.
+The server phases ship before the agent phases that use them. Each phase's PR adds a `## Step log` row to #5082. Part A
+(P1 with P2) is the first build: a server roll and a new agent on the origin only.
+
+```mermaid
+flowchart LR
+    P0["P0: the spec, r1, the RED, the open items"] --> A["P1 + P2: Part A<br/>a server roll, a new agent on the origin"]
+    A --> RA["Part A's field read<br/>AC1 to AC3"]
+    F2C["FR-156 P2c<br/>a Mac waits for live work"] --> MAC["a Mac pushed from the CLI<br/>D3 decided then"]
+    RA --> MAC
+    P0 --> P3["P3: Part B on the server"]
+    P3 --> P4["P4: the CLI road"]
+    P4 --> P5["P5: the field page, the rig"]
+    P5 --> P6["P6: the script"]
+    RA --> P8["P8: a release's read<br/>AC4 to AC6"]
+    P6 --> P8
+    P8 --> CLOSE["close, with P7's docs"]
+    P7["P7: the docs"] --> CLOSE
+```
 
 | Phase | What | Kill switch | Status |
 |---|---|---|---|
-| P0 | This spec, the registry row and #5082. Then the FAILING read (AC1), an inventory of every call the RC page makes, to size the allowlist, and a check that an agent's decoder ignores an unknown field on `rc:request` | — | claimed |
-| P1 | `update_audit`, written by both web routes, and its read route | `ROOMLER__RC__UPDATE_AUDIT` (on; off writes no row) | not started |
-| P2 | Part A: `OriginPolicy.update` with its route and the device page's switch, `UpdatePushPolicy.may_cut` (D3), `rc:update.request` / `rc:update.response`, the server leg, the LocalAPI verb, `roomler update push` | `ROOMLER__RC__UPDATE_REQUEST` (off by default); the device flag (off by default) | not started |
-| P3 | Part B on the server: the two token types, `field_grants`, the web mint, list and revoke, the exchange, `FieldViewer` and its allowlist, the WS filter, the ceiling, FR-163's pass reading the grant, `field_grant_audit`, the membership hook | `ROOMLER__AUTH__FIELD_GRANTS` (off by default) | not started |
-| P4 | The CLI road: `rc:grant.request`, `OriginPolicy.field_grant` and its route, `roomler field-grant mint\|revoke\|list` | P3's switch; the device list (empty by default) | not started |
-| P5 | The web app's field-read page, which calls only the allowlisted routes. The rig: `RC_CLASS_GRANT_FILE` in the spec, the field session as `rc-pair.cjs`'s bearer, and D7's refusal | the environment: unset keeps today's sign-in | not started |
+| P0 | This spec, the registry row and #5082; review r1 folded in. Then AC1's RED, and the open items under [Review r1](#not-verified-by-the-review-carried-open): the RC page's call inventory, the agent decoder's tolerance of `via`, production's `rc.update_wait` and its `update-wait` devices, FR-156 P2b and P3's field status, the hello's install context | — | claimed; r1 folded in |
+| P1 | `update_audit`, written by both web routes, and its read route. Built with P2 | `ROOMLER__RC__UPDATE_AUDIT` (on; off writes no row) | not started |
+| P2 | Part A: `cli_origin.update_push` with `PUT …/agent/{aid}/cli-origin` and the device page's switch and system-install warning; `rc:update.request` / `rc:update.response`; the server leg with its gates, `pin_unordered`, `self_not_alone`, the row before the send and `not_delivered`; the LocalAPI verb on `person_may`'s refused side; `roomler update push`; the `update_wait` word in `roomler devices --json` | `ROOMLER__RC__UPDATE_REQUEST` (off by default); the origin flag (off by default) | not started |
+| P3 | Part B on the server: `TokenType::FieldSession`; `field_grants`; `rc:grant.request`, `rc:grant.session`, `rc:grant.revoke`; `cli_origin.field_view` and the target's `field_view` with their routes; the web list and revoke; the `/api/field/*` subtree over shared inner functions, TURN included; `role=field` with its own budget and frame filter; `grant_id` in the hub; the consent rule, the `VIEW` ceiling and the session-slot rule; the grant pass; `field_grant_audit`; the membership and device hooks; the mint's notice | `ROOMLER__AUTH__FIELD_GRANTS` (off by default; off also ends live grant sessions) | not started |
+| P4 | The agent and the CLI: `roomler field-grant mint\|session\|list\|revoke` | P3's switch; the device flags (off and empty by default) | not started |
+| P5 | The web app's field page, which mounts the RC page's viewer component and composable (`ui/src/views/remote/RemoteControl.vue`, `ui/src/composables/useRemoteControl.ts`) over `/api/field/*`. The rig: `RC_CLASS_FIELD_SESSION`, the cookie it sets, `RC_CLASS_INPUT` refused with it, `rc-pair.cjs` over the field route, and D7's refusal | the environment: unset keeps today's sign-in | not started |
 | P6 | `scripts/release-field-read.cjs` and the `ship-it` skill's step | — | not started |
-| P7 | Docs: a new `docs/release-field-verification.md`; `docs/fleet-rpc.md` (the update leg beside exec's), `docs/rc-field-rig.md` (the grant), `docs/security-baseline.md` and `.claude/rules/security.md` (the new credential kind and its rules), `docs/permissions.md` §6 (why there is no bit); a `docs/README.md` row | — | not started |
-| P8 | The field verification on a release (AC2 to AC6) | — | not started |
+| P7 | Docs: a new `docs/release-field-verification.md`; `docs/fleet-rpc.md` (the update leg beside exec's), `docs/rc-field-rig.md` (the field session), `docs/security-baseline.md` and `.claude/rules/security.md` (the new credential kind, the target-names-its-origins rule, `grant_id` in the hub), `docs/permissions.md` §6 (why there is no bit); a `docs/README.md` row | — | not started |
+| P8 | The field verification on a release (AC4 to AC6) | — | not started |
+
+**Dependencies outside this FR.** FR-156 P2c, for any Mac in Part A (D3). FR-156 P3, for the notice in AC3's deadline
+branch.
 
 ## Acceptance criteria
 
-- [ ] AC1: FAILING first. On the deploy that is current when P2 merges, the release-field-read steps, run with the
-      tools as they stand, fail: no repository tool pushes an update (the root CLI has no verb), and the rig opens no
-      session without a password in its environment. Recorded in the field log with the version.
-- [ ] AC2: `roomler update push`, from a fleet host whose origin is flagged, reaches a Windows and a Linux device
-      (`delivered: true`, `waits: true`), and each runs the pushed version within its deadline; an idle one installs at
-      once. An origin without the flag is refused `origin_not_allowed`, and a target in another org `not_found`. Each
-      attempt is one `update_audit` row, refusals included, and the web route's pushes write rows too.
-- [ ] AC3: no CLI push cuts live work by surprise. A Windows device with a live RC session waits (FR-156's look), and
-      installs only when the session ends or its deadline passes with FR-156's notice. A Mac that does not advertise
-      `update-wait` is refused `would_cut` with nothing sent, and is pushed only once its `may_cut` is set (D3) or
-      FR-156 P2c ships. A downgrade pin is refused, with no way to force it.
-- [ ] AC4: a grant minted from the root CLI opens one RC session from a headless browser on a fleet host to a listed
-      device. The rig's session line reads rank one with its `painted_by`, `rc-pair.cjs` reads the device's lines with
-      the field session, and the device's `remote_audit` row names the grant.
+- [ ] AC1: FAILING first. On the deploy that is current when P2's server half rolls, from the release host: the root CLI
+      has no `roomler update push` verb, so no repository tool pushes an update; and the rig opens no session without a
+      password in its environment. Recorded in the field log with the version.
+- [ ] AC2: Part A pushes, field-verified from the release host, with the origin flagged and `rc.update_request` on.
+      An idle Linux device and an idle Windows device each answer `delivered: true` and `waits: true`, then report the
+      pushed version. An origin without the flag is refused `origin_not_allowed`, and a device id from another org is
+      `not_found`. Each attempt is one `update_audit` row per target, refusals included, and a push from the web route
+      writes one too.
+- [ ] AC3: no CLI push cuts live work by surprise. A Windows device with a live RC session reads `waiting` in
+      `roomler devices --json`, and installs when the session ends. A Mac is refused `would_cut`, with no
+      `rc:agent.update` in its log. A downgrade pin and an unparseable pin are each refused, with no way to force them.
+      The deadline branch (live work still there at 7 h, then FR-156 P3's notice and the install) cannot be
+      field-verified as written: it takes 7 h, and its notice is FR-156 P3's. It is held by FR-156's own evidence for
+      the deadline and by an integration cell that runs the leg's wait with a deadline of seconds.
+- [ ] AC4: a grant minted from the root CLI opens one view-only RC session from a headless browser on the release host
+      to a listed device whose `field_view` names that origin. The rig's session line reads rank one with its
+      `painted_by`, `rc-pair.cjs` reads the device's lines over `/api/field/`, the device's `remote_audit` row names the
+      grant, and the issuer received the mint's notice. A tab of the issuer's own, open at the same time, neither sees
+      nor ends the grant's session.
 - [ ] AC5: the grant refuses everything outside it, each read on production with its refusal: an unlisted device and a
-      foreign one (404); a route off the allowlist (401); input without `rc.input`; clipboard, files and recording; a WS
-      frame whose tag is off the allowlist; the exchange after a revoke, after expiry and after the session budget; a
-      session after the issuer loses `REMOTE_CONTROL`. After a revoke, a live session ends within 60 s on every pod.
+      foreign one (404); a device whose `field_view` does not name the origin (refused at the mint); a route outside
+      `/api/field/*` (401); input, clipboard, files and recording; a WS frame whose tag is off the allowlist (dropped,
+      one `field_grant_audit` row); a session token after a revoke, after expiry and after the session budget; a
+      session after the issuer loses `REMOTE_CONTROL`; a grant whose listed device was removed. After a revoke, a live
+      session ends at once on the pod that took the revoke. The other-pod path cannot be field-verified as written:
+      tenant affinity puts the revoke and the session on one pod. It is held by an integration cell with two pods'
+      hubs, which also runs the grant pass with `rc.access_ends` off.
 - [ ] AC6: a release's field verification runs end to end with `scripts/release-field-read.cjs` on a release version,
-      with no password in its environment and no person's browser connected: the push, the versions, one RC read, the
-      lines the release names, the revoke. Recorded as `## Result — field-verified on <version>` on #5082.
+      with no password in its environment and no person's browser connected: the push, the versions and the waiting
+      rows, one RC read, the lines the release names, the revoke. Recorded as `## Result — field-verified on <version>`
+      on #5082.
 - [ ] AC7: no permission bit is added, `no_managed_role_below_administrator_seeds_a_root_shell`
       (`crates/db/src/models/role.rs:422`) is unchanged and green, and unit tests show that `verify_access_token`
-      refuses both new token types and that neither new type passes another's gate.
+      refuses `FieldSession` and the field extractor refuses `Access`; that `check_session_party` refuses a person's
+      socket on a grant session and a field socket on the person's; and that a grant session's consent mode is never
+      `owner_consent_mode()`.
 - [ ] AC8: Docs updated/created with diagrams: `docs/release-field-verification.md` and the docs P7 names, linked from
       `docs/README.md`.
 
+## Review r1 (2026-12-19)
+
+An architecture review read this spec at master `dc766e3748`. **Verdict: sound with changes.** Part A is the right
+shape. Part B was right in idea, but as written it gave root on a flagged host a silent screen view it lacks today, and
+left the session's identity in the hub undefined. Every finding below is folded into the design above.
+
+### Must change
+
+| # | Finding | What the spec says now |
+|---|---|---|
+| 1 | A grant connection would be its issuer in the hub: a controller is a party by user id alone (`hub.rs:3702`), and rejoin (`rejoin.rs:269`) and the held-session reap (`hub.rs:1879`) match the same way | `LiveSession` and `DispatchCtx` carry `grant_id`, all three checks match it, and `override_reason` is stripped server-side (Part B, the hub's identity) |
+| 2 | The field socket would ride `handle_socket`: `ws_storage` under the user, online, a controller under the user (`handler.rs:328-344`), and the person's FR-162 seat | `role=field` is a branch of the role gate (`handler.rs:39-83`), budgeted and registered under the grant (Part B, the field socket) |
+| 3 | The owner shortcut makes grant sessions silent: an owner gets `Auto` (`controller.rs:923-927`, `models.rs:1801`) | a grant session never takes `owner_consent_mode()`; it is `Auto` only by the target's `field_view.unattended`. The claim "adds no right" is dropped and the gain stated (Goal) |
+| 4 | The device opt-in was a list on the origin, which a target's revive (it keeps `_id`, #3627) would survive | the origin carries a boolean and the target names its origins; removal or revive on either side revokes the grants naming it |
+| 5 | CLI-minted grants carried `rc.input`, which the rig never sends | view-only in v1, `rc.input` dropped |
+| 6 | A second principal on existing handlers | field-only routes under `/api/field/*` calling shared inner functions: the allowlist is one subtree |
+| 7 | No TURN credentials (`GET /api/turn/credentials` is `AuthUser`, `routes.rs:565-578`), so the relayed read (#5064) could not run | `GET /api/field/turn/credentials`, charged to the grant's org and tagged with the grant |
+| 8 | The pin let through a tag `release_ord` cannot order (`pin_downgrade` answers `None`, `agent.rs:2358-2366`) | `pin_unordered`; a Linux package can downgrade |
+| 9 | Revocation rested on `rc.access_ends` (its re-check is not spawned with it off, `access.rs:224-228`) | the grant's own end and its own pass, which also closes field sockets; the kill switch ends live grant sessions |
+
+### Should change, all adopted
+
+| Finding | Where it went |
+|---|---|
+| One token type, minted only over the origin's control socket; the CLI returns a short field session and the rig sets the cookie; no `TokenType::FieldGrant`, no public exchange route, no web mint, no bearer at rest. The web keeps list, revoke and the policy switches | Part B, one credential type |
+| Part A does not help a Mac until FR-156 P2c, and on macOS a pin is ignored (`updater.rs:5299-5307`) | Goal; D3; the phase graph |
+| AC3's notice is FR-156 P3 | AC3; dependencies |
+| A push that targets the origin itself | `self_not_alone`; Part C step 7 |
+| `delivered: false` must tell offline from another pod (`hub.rs:3528` is same-pod); the `update_wait` word in `roomler devices --json` | the result's `not_delivered`; waiting is reported |
+| Explicit targets only; no "every device" form | Part A's target gate |
+| The CLI road's `update_audit` row before the send; off-allowlist frame drops as `field_grant_audit` rows; notify the principal on a CLI mint | Part A's record gate; the field socket; the mint's notice |
+| Origin flags mean something only on a system install | Goal; the device page's warning; P7 |
+| The LocalAPI anchor | Part A's first gate (below) |
+| A grant session never holds the org's last session slot against a person | Part B, the session's decision |
+| CLI list and revoke reach only grants this origin minted | Part B's roads; D5 |
+| The field page mounts the same viewer component and composable as the RC page | P5 |
+| Rename `OriginPolicy` (`crates/core/src/origin.rs:24` has one) | `cli_origin` |
+
+### The anchors, checked
+
+Every anchor the review cites was read at `dc766e3748`, and every one of this spec's own, which moved its pin from
+`b96ca6577` (no file under an anchor changed between the two). All hold, with one fix and two refinements:
+
+- **The session bits.** The spec cited `permissions.rs:18-29` for clipboard to privacy mode; `PRIVACY` is at `:30`
+  (`:29` ends its comment), and `INPUT`, now refused too, at `:17`. It reads `:17-30`.
+
+- **The LocalAPI gate.** The spec cited `crates/localapi/src/lib.rs:4480-4485` as the caller's bar; that is
+  `ExecRemote`'s async dispatch arm. The review pointed at the exhaustive lists near `:4004` and `:4233`. Of those,
+  `:4004` is the gate: `person_may` (`:3903`) answers `false` for `ExecRemote`. `:4233` is `handle`'s exhaustiveness arm
+  for async verbs, which a new verb must also join, but which gates nothing. Part A cites all three for what each is.
+- **Which daemons drop a pin.** Beside the Mac (`updater.rs:5299-5307`), a Linux per-user daemon whose root helper is
+  enabled forwards the push the same way and drops the pin too (`:5310-5316`, `forward_triggers`'s note at
+  `:5256-5257`). The downgrade risk `pin_unordered` closes is a daemon that installs in process.
+
+### Decisions, as ruled
+
+Each is **ruled by main under the operator's instruction of 2026-12-19 (proceed on the recommendation); the operator may
+overrule.**
+
+| D | Question | Ruling | Status |
+|---|---|---|---|
+| D1 | The grant's principal | the **issuer** for every authorization decision, the **grant** for identity in the hub (`grant_id`, must-change 1 to 3). No service principal | ruled by main (2026-12-19); the operator may overrule |
+| D2 | The CLI push's deadline | as proposed: a fixed 7 h, the periodic budget, and no `--deadline` | ruled by main (2026-12-19); the operator may overrule |
+| D3 | `UpdatePushPolicy.may_cut`, a per-device override for a device that cannot wait | **deferred.** FR-156 P2c is sequenced instead. Decided after Part A's field read shows which rows stay blocked | ruled by main (2026-12-19); the operator may overrule |
+| D4 | The grant's bounds | 1 to 8 devices, 10 sessions, a 15-minute session token. A CLI mint lives at most 2 h (2 h by default), not 24 h | ruled by main (2026-12-19); the operator may overrule |
+| D5 | Who may list and revoke | as proposed (the issuer, and any `MANAGE_AGENTS` holder of the org, from the web), and the CLI's list and revoke reach only the grants its own origin minted | ruled by main (2026-12-19); the operator may overrule |
+| D6 | The CLI road to mint | build it, as the **only** mint road in v1. No web mint | ruled by main (2026-12-19); the operator may overrule |
+| D7 | The rig's password sign-in | as proposed: once AC6 holds, the rig retires its password sign-in against production, and keeps it for a lab server | ruled by main (2026-12-19); the operator may overrule |
+| D8 | The web route's push | as proposed: not changed here; FR-156 owns its arm. P1's `update_audit` rows on the web routes stay in | ruled by main (2026-12-19); the operator may overrule |
+
+### Not verified by the review, carried open
+
+| Item | Why it matters | Read in |
+|---|---|---|
+| Production's `rc.update_wait` state, and which devices advertise `update-wait` | with the switch off, every CLI push is `would_cut` (Part A's OS table) | P0, before P2's field read |
+| FR-156 P2b and P3's field status (on master its spec reads P2b "built, in review", P2c and P3 not started) | AC2's `waits: true` needs P2b on the device; AC3's deadline branch needs P3 | P0 |
+| The agent decoder's tolerance of `via` on `rc:request` | an older agent that fails the frame would refuse every grant session | P0, before P3 sends it |
+| The RC page's full route inventory beyond TURN | a call the field page needs and `/api/field/*` lacks fails the read | P0, sizing P3's subtree |
+| Whether the hello carries install context | if it does, the server can refuse an origin flag on an attended install instead of only warning | P0, deciding P2's flag route |
+
 ## Open decisions
 
-- **D1: the grant's principal.** Proposed: **its issuer**. Every existing gate is then evaluated against a real
-  person, FR-163 ends the grant with that person's access, and the audit names someone. The other choice is a
-  non-person service principal with a role of its own. That is a new kind of member, its bits would be a role's, and a
-  managed one would ride the additive reconcile.
-- **D2: the CLI push's deadline.** Proposed: **always the periodic budget, 7 × 3600 s**, so a CLI push is never harsher
-  than the device's own updater. The other choice is a shorter `--deadline` where a device's policy allows it.
-- **D3: `UpdatePushPolicy.may_cut`.** Proposed: **a device flag, off by default**, set by `MANAGE_AGENTS` and shown on
-  the device page. It lets the CLI push a device that cannot wait (a Mac before FR-156 P2c, an older agent), for a lab
-  device nobody uses. The other choice is none: such devices wait for their own updater.
-- **D4: the grant's bounds.** Proposed: 1 to 8 devices, a lifetime of at most 24 h (2 h by default), 10 sessions by
-  default, a field session of 15 min.
-- **D5: who may revoke and list.** Proposed: the issuer, and any `MANAGE_AGENTS` holder of the org.
-- **D6: the CLI road to mint (P4).** Proposed: **build it**, so that no standing grant lives in a key file. Without it,
-  a web-minted grant of up to 24 h sits in the release host's key file between releases.
-- **D7: the rig's password sign-in.** Proposed: once AC6 holds, the spec refuses a password sign-in when its base URL is
-  the production origin, and keeps it for a lab server.
-- **D8: the web route's push.** Proposed: **not changed here.** Whether the device page's button also follows Part A's
-  live-work rule is FR-156's question, since it owns the web push's arm.
+D1 to D8 are ruled above. What stays open is D3's follow-up, a `may_cut` for a device that cannot wait, decided after
+Part A's field read, and the items carried from the review.
 
 ## Out of scope
 
@@ -384,18 +598,21 @@ The server phases ship before the agent phases that use them. Each phase's PR ad
 - Signing the updater's manifest (`docs/known-issues.md`).
 - A viewer inside the daemon, and any device-to-device control.
 - The web route's push, its `force`, and FR-156's own arms, including the Mac's (P2c).
+- In v1: input from a grant, a web mint of a grant, a CLI push to "every device", and `may_cut` (D3).
 - GitHub Actions holding any fleet credential. The read runs on a fleet host.
 - FR-100's pinned devices: a grant session to a pinned device follows FR-100's rules when they land. No device of a
   release's read is pinned today.
 
 ## Related
 
-[FR-2](FR-2-pin-update-downgrade-guard.md) (#770), [FR-51](FR-51-ephemeral-nodes.md) (#1095),
-[FR-52](FR-52-cross-org-remote-access.md) (#1100), [FR-67](FR-67-update-outcome-observability.md) (#1267),
-[FR-100](FR-100-controller-identity.md) (#2092), [FR-151](FR-151-mac-update-waits-for-live-work.md) (#4288),
+[FR-2](FR-2-pin-update-downgrade-guard.md) (#770), [FR-27](FR-27-consent-surfaces-and-desktop-companion.md) (#854),
+[FR-51](FR-51-ephemeral-nodes.md) (#1095), [FR-52](FR-52-cross-org-remote-access.md) (#1100),
+[FR-67](FR-67-update-outcome-observability.md) (#1267),
+[FR-96](FR-96-per-user-linux-installs-update-themselves.md) (#2052), [FR-100](FR-100-controller-identity.md) (#2092),
+[FR-115](FR-115-pricing-reshape.md) (#2557), [FR-151](FR-151-mac-update-waits-for-live-work.md) (#4288),
 [FR-156](FR-156-update-never-cuts-live-work-by-surprise.md) (#4491),
-[FR-163](FR-163-access-ends-with-membership.md) (#4835), [FR-167](FR-167-rc-media-pipeline-finished.md) (#4958) and its
-L6 rig (#4989), #5039, #5064.
+[FR-162](FR-162-socket-budget-per-identity.md) (#4686), [FR-163](FR-163-access-ends-with-membership.md) (#4835),
+[FR-167](FR-167-rc-media-pipeline-finished.md) (#4958) and its L6 rig (#4989), #5039, #5064.
 
 ## Field log
 
