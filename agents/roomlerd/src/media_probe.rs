@@ -8982,7 +8982,7 @@ mod switch {
         );
         let tracked = "letmutentry=crate::media_probe::EntryKind::Open;loop{";
         let joined = "ifletSome(guard)=crate::media_share::try_join(";
-        let waits = "matchguard.detached().await{";
+        let waits = "matchguard.detached_for(&pc).await{";
         let [tracked, joined, called, waits] = [tracked, joined, follower, waits]
             .map(|text| ffmpeg.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(
