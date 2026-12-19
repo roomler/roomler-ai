@@ -843,7 +843,7 @@ sequenceDiagram
         end
     end
     S-->>D: rc:update.response, one result a target
-    D-->>C: the rows; exit 1 unless every target was pushed
+    D-->>C: the rows, and exit 1 unless every target was pushed
 ```
 
 | Tag | Direction | Purpose |
