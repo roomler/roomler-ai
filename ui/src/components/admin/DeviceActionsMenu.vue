@@ -73,6 +73,15 @@
         title="Execution policy"
         @click="emit('action', 'exec-policy')"
       />
+      <!-- FR-168 — whether this device's root CLI may push updates, as its
+           owner. MANAGE_AGENTS on the server, as the update itself. -->
+      <v-list-item
+        prepend-icon="mdi-cloud-upload-outline"
+        title="Update push from this device"
+        :subtitle="agent?.cli_origin?.update_push ? 'On' : undefined"
+        data-testid="device-action-cli-origin"
+        @click="emit('action', 'cli-origin')"
+      />
       <v-list-item
         v-if="networkMounted"
         prepend-icon="mdi-console-network-outline"
@@ -181,6 +190,7 @@ export type DeviceAction =
   | 'join-org'
   | 'reassign'
   | 'exec-policy'
+  | 'cli-origin'
   | 'ssh-policy'
   | 'external-access'
   | 'remote-config'

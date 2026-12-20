@@ -401,6 +401,12 @@ export interface EnrollingProgram {
   version: string
 }
 
+/** FR-168 — a device's origin flags (`PUT …/agent/{id}/cli-origin`). */
+export interface CliOrigin {
+  /** `roomler update push` from this device's root CLI, as its owner. */
+  update_push: boolean
+}
+
 export interface Agent {
   id: string
   tenant_id: string
@@ -483,6 +489,12 @@ export interface Agent {
    *  feature. Either way consumers must read it as `mode: 'off'`, never as
    *  permissive. */
   exec_policy?: ExecPolicy
+  /** FR-168 — what this device's root CLI may originate. Absent while every
+   *  flag is off (the server omits the default), so read absent as OFF. */
+  cli_origin?: CliOrigin
+  /** FR-102 P3 — how the device was installed, as its enrollment said. A
+   *  self-claim; absent on a row from before the install trace. */
+  install?: { method: string; scope: 'system' | 'per-user' | 'attended' | 'unknown' | string }
   /** FR-94 — present when an administrator anchored this Windows device, so
    *  its commands run as SYSTEM through its service. Who and when; the
    *  credential never leaves the device. */
@@ -1621,6 +1633,15 @@ export const useAgentStore = defineStore('agents', () => {
     if (idx !== -1) agents.value[idx]!.exec_policy = policy
   }
 
+  /** FR-168 — set a device's origin flags. MANAGE_AGENTS server-side; the
+   *  answer is the flags as stored, which the row takes. */
+  async function setCliOrigin(tenantId: string, agentId: string, flags: Partial<CliOrigin>) {
+    const stored = await api.put<CliOrigin>(`/tenant/${tenantId}/agent/${agentId}/cli-origin`, flags)
+    const idx = agents.value.findIndex((a) => a.id === agentId)
+    if (idx !== -1) agents.value[idx]!.cli_origin = stored.update_push ? stored : undefined
+    return stored
+  }
+
   /** FR-94 — revoke a Windows device's SYSTEM service without removing the
    *  device: its commands go to the worker again, or are refused where the
    *  org requires SYSTEM. MANAGE_AGENTS server-side. */
@@ -2311,6 +2332,7 @@ export const useAgentStore = defineStore('agents', () => {
     orgExecRequireSystem,
     setOrgExecRequireSystem,
     updateExecPolicy,
+    setCliOrigin,
     unanchorDevice,
     orgSshEnabled,
     fetchOrgSshEnabled,

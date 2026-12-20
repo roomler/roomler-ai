@@ -28,8 +28,12 @@ use tokio::sync::watch;
 mod devices;
 pub use devices::{
     DeviceRowLite, DevicesPage, DevicesQuery, DirectoryError, MeshAgentLite, MeshCenter,
-    MeshEdgeEndLite, MeshEdgeLite, MeshNodeLite, MeshView,
+    MeshEdgeEndLite, MeshEdgeLite, MeshNodeLite, MeshView, UpdateWaitLite,
 };
+
+// FR-168 — `roomler update push`: the verb's answer, one row a target.
+mod update_push;
+pub use update_push::UpdatePushRow;
 
 // #1363 — MagicDNS's measured outcome and the words every client prints for
 // it, in one place so the CLI and the companion cannot disagree.
@@ -1794,6 +1798,25 @@ pub enum Request {
         #[serde(default)]
         timeout_ms: u64,
     },
+    /// FR-168 — push an update to OTHER devices of this device's org, as
+    /// this device's owner: `roomler update push`. The daemon relays it over
+    /// its own control socket (`rc:update.request`), so the CLI holds no user
+    /// credential, as with [`Request::ExecRemote`].
+    ///
+    /// The bar is `ExecRemote`'s: [`person_may`] refuses it, so only the
+    /// system socket (root, SYSTEM or the daemon's own administrators)
+    /// reaches it. The verb acts with the owner's right, and a person on the
+    /// host must not borrow it. The server applies every other gate: its
+    /// switch, the owner's `MANAGE_AGENTS`, this device's
+    /// `cli_origin.update_push`, and each target's. Returns
+    /// [`Response::UpdatePush`].
+    UpdatePush {
+        /// The targets, each a device name or a hex agent id. Named only.
+        targets: Vec<String>,
+        /// A release to pin; absent = latest.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+    },
     /// Roomler SSH (P6b) — ask the server for a single-use session grant on
     /// ANOTHER device, so `roomler ssh <device>` can dial it.
     ///
@@ -2213,6 +2236,18 @@ pub enum Response {
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// FR-168 — answer to [`Request::UpdatePush`]: the request's refusal
+    /// (`refused`, `reason`, no rows), or one row a named target, its
+    /// refusal included. A server that never answered is an `Error`.
+    UpdatePush {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default)]
+        results: Vec<UpdatePushRow>,
     },
     /// Answer to [`Request::SshSession`]. Either every dial field is present
     /// or `error` is — a caller must never be left with half a connection.
@@ -3449,6 +3484,14 @@ pub trait LocalApiState: Send + Sync {
         }
     }
 
+    /// FR-168 — relay an update push over this daemon's agent WS and await
+    /// the server's answer. Default: no server connection, so no push.
+    async fn update_push(&self, _targets: &[String], _pin: Option<&str>) -> Response {
+        Response::Error {
+            message: "this node cannot push updates (no server connection)".into(),
+        }
+    }
+
     /// Ask the server for a single-use SSH grant on another device (P6b).
     /// Default: this node has no server connection, so it cannot originate.
     async fn ssh_session(&self, _node: &str, _public_key: &str, _session_secs: u64) -> Response {
@@ -4002,6 +4045,8 @@ pub fn person_may(req: &Request) -> bool {
         | Request::ExternalPasswordStatus
         | Request::TailLog { .. }
         | Request::ExecRemote { .. }
+        // FR-168 — acts with the device owner's right, as `ExecRemote` does.
+        | Request::UpdatePush { .. }
         | Request::SshSession { .. }
         // FR-151 — the root update helper's read of live work, and the record
         // of a person's own ask for an update. The first lists the root
@@ -4029,6 +4074,9 @@ pub fn person_may(req: &Request) -> bool {
 /// a control and with the administrator's command, and the CLI's `config ls`
 /// marks them. The marks are the daemon's own truth about THIS connection,
 /// so no client keeps a list of its own.
+///
+/// FR-168 — a `Devices` page loses each row's `update_wait`: the word names
+/// a peer's live work, and only the root CLI that pushes needs it.
 pub fn person_view(resp: Response) -> Response {
     match resp {
         Response::Peers(mut peers) => {
@@ -4049,6 +4097,16 @@ pub fn person_view(resp: Response) -> Response {
                 }
             }
             Response::ConfigEntries(entries)
+        }
+        // FR-168 review r1 — a device's update word names its live work (what
+        // a restart would cut, in `Busy`'s words). The server gives it only
+        // to a device flagged to push, for the root CLI's `roomler update
+        // push`; the person at a flagged device does not read the fleet's.
+        Response::Devices(mut page) => {
+            for r in &mut page.items {
+                r.update_wait = None;
+            }
+            Response::Devices(page)
         }
         other => other,
     }
@@ -4231,6 +4289,7 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::ExternalPasswordStatus
         | Request::TailLog { .. }
         | Request::ExecRemote { .. }
+        | Request::UpdatePush { .. }
         | Request::SshSession { .. }
         | Request::RecordStart { .. }
         | Request::RecordStop
@@ -4483,6 +4542,9 @@ where
                     command,
                     timeout_ms,
                 }) => state.exec_remote(&node, &shell, &command, timeout_ms).await,
+                Ok(Request::UpdatePush { targets, pin }) => {
+                    state.update_push(&targets, pin.as_deref()).await
+                }
                 Ok(Request::SshSession {
                     node,
                     public_key,
@@ -10659,6 +10721,11 @@ mod tests {
             // which must never reach a root daemon from a person.
             Request::LiveWork,
             Request::AskForUpdate,
+            // FR-168 — an update push acts with the device owner's right.
+            Request::UpdatePush {
+                targets: vec!["winhost-a".into()],
+                pin: None,
+            },
         ];
         for req in refused {
             assert!(!person_may(&req), "the person socket must refuse {req:?}");
@@ -12381,6 +12448,48 @@ mod tests {
         );
         let status = Response::Status(Box::new(Mock.status()));
         assert_eq!(person_view(status.clone()), status);
+    }
+
+    /// FR-168 review r1 — a device's update word names its live work (what a
+    /// restart would cut, in `Busy`'s words), and the server gives it only to
+    /// a device flagged to push, for the root CLI that pushes. The person
+    /// socket serves the device list without it; every other field of the
+    /// page passes as it is.
+    #[test]
+    fn person_view_drops_the_update_words() {
+        let word = UpdateWaitLite {
+            push_id: "6750a1b2c3d4e5f6a7b8c9d0".into(),
+            state: "waiting".into(),
+            waits_for: vec!["1 remote-control session(s)".into()],
+            ..Default::default()
+        };
+        let page = DevicesPage {
+            org: "primary".into(),
+            items: vec![
+                DeviceRowLite {
+                    id: "0123456789abcdef01234567".into(),
+                    name: "bravo-box".into(),
+                    update_wait: Some(word.clone()),
+                    ..Default::default()
+                },
+                DeviceRowLite {
+                    id: "76543210fedcba9876543210".into(),
+                    is_self: true,
+                    update_wait: Some(word),
+                    ..Default::default()
+                },
+            ],
+            total: 2,
+            ..Default::default()
+        };
+        let Response::Devices(seen) = person_view(Response::Devices(Box::new(page.clone()))) else {
+            panic!("a Devices answer stays a Devices answer");
+        };
+        let mut want = page;
+        for r in &mut want.items {
+            r.update_wait = None;
+        }
+        assert_eq!(*seen, want);
     }
 
     /// FR-97 P2g — the Mac person socket's directory must be a real

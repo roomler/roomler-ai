@@ -7884,6 +7884,28 @@ async fn handle_server_msg(
             }
         }
 
+        // FR-168 — the answer to an update push THIS device's root CLI asked
+        // for (`roomler update push`). Handed to the LocalAPI call parked on
+        // it; an unknown id means that caller already gave up.
+        ServerMsg::UpdateResponse {
+            request_id,
+            refused,
+            reason,
+            results,
+        } => {
+            let delivered = crate::update_push::deliver_response(
+                &request_id,
+                crate::update_push::UpdatePushAnswer {
+                    refused,
+                    reason,
+                    results,
+                },
+            );
+            if !delivered {
+                debug!(%request_id, "rc:update.response for an unknown request — caller gave up");
+            }
+        }
+
         // FR-40 — retire THIS org's overlay key: mint → persist → report →
         // reconnect under the new identity
         // (`docs/fr/FR-40-overlay-key-rotation.md`).

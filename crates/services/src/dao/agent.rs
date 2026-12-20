@@ -196,6 +196,9 @@ impl AgentDao {
             // Fleet RPC off on a new device — enabling it is a deliberate
             // admin act, never a side effect of enrollment.
             exec_policy: ExecPolicy::default(),
+            // FR-168 — no origin flag either: a device's root CLI acts in its
+            // owner's name only once an admin flags it.
+            cli_origin: Default::default(),
             // FR-94 — and never anchored by enrolling: anchoring is its own
             // elevated, admin-issued act (`POST /api/agent/anchor`).
             exec_anchor: None,
@@ -1049,6 +1052,24 @@ impl AgentDao {
             .await
     }
 
+    /// FR-168 — replace a LIVE device's origin flags ([`CliOrigin`]). A
+    /// `MANAGE_AGENTS` admin action like [`Self::update_exec_policy`]; a
+    /// removed device matches nothing.
+    pub async fn update_cli_origin(
+        &self,
+        tenant_id: ObjectId,
+        agent_id: ObjectId,
+        origin: &roomler_ai_remote_control::models::CliOrigin,
+    ) -> DaoResult<bool> {
+        let origin_bson = bson::to_bson(origin).unwrap_or(bson::Bson::Null);
+        self.base
+            .update_one(
+                Self::live_row(tenant_id, agent_id),
+                doc! { "$set": { "cli_origin": origin_bson } },
+            )
+            .await
+    }
+
     /// Replace the device's roomler-SSH policy (gate 3). A `MANAGE_AGENTS`
     /// admin action, exactly like [`Self::update_exec_policy`] — and kept
     /// separate from it so enabling one can never be a side effect of
@@ -1820,6 +1841,26 @@ impl AgentDao {
             .return_document(mongodb::options::ReturnDocument::Before)
             .await?;
         Ok(before)
+    }
+
+    /// [`Self::find_live_in_tenant`] for many ids in one read: the LIVE rows
+    /// of `ids` in this tenant, in no particular order. An id of another
+    /// tenant, or a removed row, is simply absent. FR-168: the update leg
+    /// resolves a request's named ids with it, one read a request.
+    pub async fn find_live_many_in_tenant(
+        &self,
+        tenant_id: ObjectId,
+        ids: &[ObjectId],
+    ) -> DaoResult<Vec<Agent>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.base
+            .find_many(
+                doc! { "_id": { "$in": ids }, "tenant_id": tenant_id, "deleted_at": null },
+                None,
+            )
+            .await
     }
 }
 

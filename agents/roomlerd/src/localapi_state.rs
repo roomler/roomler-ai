@@ -2329,6 +2329,69 @@ impl LocalApiState for DaemonState {
         }
     }
 
+    /// FR-168 — relay `roomler update push` over this device's control WS
+    /// and hand the server's answer back, one row a named target.
+    ///
+    /// As with [`Self::exec_remote`], the pipe ACL is not the boundary: the
+    /// LocalAPI admits this verb only on the system socket (`person_may`),
+    /// and the server decides the rest against THIS device's owner and its
+    /// `cli_origin.update_push`. A push that names this device restarts it,
+    /// so its answer may never come; the server pushes it only as a
+    /// request's only target.
+    async fn update_push(&self, targets: &[String], pin: Option<&str>) -> Response {
+        if let Some(refused) = self.root_half_only("an update push") {
+            return refused;
+        }
+        let Some(sink) = self.tunnel_hub.sink_now() else {
+            return Response::Error {
+                message: "not connected to the server — an update push needs the control \
+                          connection (check `roomler status`)"
+                    .into(),
+            };
+        };
+        let request_id = bson::oid::ObjectId::new().to_hex();
+        // The waiter BEFORE the send, or a fast answer has nowhere to go.
+        let (_guard, rx) = crate::update_push::expect_response(&request_id);
+        if sink
+            .send(roomler_ai_remote_control::ClientMsg::UpdateRequest {
+                request_id: request_id.clone(),
+                targets: targets.to_vec(),
+                pin: pin.map(str::to_string),
+            })
+            .await
+            .is_err()
+        {
+            return Response::Error {
+                message: "the server connection dropped while sending the push".into(),
+            };
+        }
+        // The server reads rows and writes one audit row a target; a minute
+        // covers a request of the most targets it admits.
+        let deadline = Duration::from_secs(60);
+        match tokio::time::timeout(deadline, rx).await {
+            Ok(Ok(answer)) => Response::UpdatePush {
+                request_id,
+                refused: answer.refused,
+                reason: answer.reason,
+                results: answer
+                    .results
+                    .into_iter()
+                    .map(crate::update_push::row_for_cli)
+                    .collect(),
+            },
+            Ok(Err(_)) => Response::Error {
+                message: "the server connection dropped while awaiting the answer".into(),
+            },
+            // A server older than FR-168 drops the frame it does not know.
+            Err(_) => Response::Error {
+                message: format!(
+                    "no answer from the server within {}s: it may predate `roomler update push`",
+                    deadline.as_secs()
+                ),
+            },
+        }
+    }
+
     /// Roomler SSH (P6b) — relay a grant request over this device's control
     /// WS and hand the answer back to the local caller.
     ///

@@ -384,7 +384,7 @@ carrier types), `TimeSeriesChart`, `UptimeStrip`, `UsagePanel`, `UsageTable`,
 
 `AgentsSection` (device management: caps chips, exec policy, join-org, update) ·
 `AgentCrashesDialog` · `AgentLogsDialog` · `DeviceConsoleDialog` (fleet-RPC exec) ·
-`ExecAuditSection` · `ExecPolicyDialog` · `AclSection` + `OverlayAclSection`
+`ExecAuditSection` · `ExecPolicyDialog` · `CliOriginDialog` (FR-168: the device's *Update push from this device* flag, with the system-install warning) · `AclSection` + `OverlayAclSection`
 (overlay L3 ACL + mode) · `OverlaySubnetRoutesSection` (approved routes / exit
 nodes) · `MagicDnsSection` · `TunnelPoliciesSection` · `MembersSection` ·
 `RolesSection` · `SettingsSection`.

@@ -2897,7 +2897,7 @@ dir, go straight to `/var/run/roomler/roomler.sock`. On a **per-user** install t
 daemon's socket is that runtime dir's, and a command run without one (cron, `su`)
 answers `roomler daemon not running` with a note naming `XDG_RUNTIME_DIR`: run it with
 `XDG_RUNTIME_DIR=/run/user/$(id -u)`. Root's line names what it tried instead (#3937,
-`not_running_words_for`, `crates/localapi/src/lib.rs:5221`): `sudo roomler status` on
+`not_running_words_for`, `crates/localapi/src/lib.rs:5234`): `sudo roomler status` on
 such a host answers that there is no socket at `/var/run/roomler/roomler.sock`, the
 system daemon's, and that a per-user daemon answers only its own account, without
 `sudo`. It names the account `sudo` ran for when `SUDO_USER` holds a portable user
@@ -3855,7 +3855,7 @@ the per-user half, every key of its file, and print the "a second roomler daemon
 is running" note that `status` and `peers` already printed — a note that had
 gone silent for the console user, because the root socket's `0700` directory
 refuses their `stat`; the root half's person socket is the evidence now
-(`crates/localapi/src/lib.rs:5975`).
+(`crates/localapi/src/lib.rs:5988`).
 
 One machine key reaches the per-user half's sessions without its file:
 `ice_host_ipv6`, the IPv6 host switch. The per-user half builds its own sessions and
@@ -4586,6 +4586,30 @@ The device's word for the push (`UpdateWaitWord`,
   push installs at once. A daemon that waits then installs at once over work
   a restart would cut, and still waits out a network move.
 
+#### A push from the root CLI (FR-168)
+
+`roomler update push <devices> [--pin X]` pushes the same `rc:agent.update`
+from a fleet host's root command line, so a release script needs no browser
+and no user credential. The daemon asks the server over its own control
+socket, as `roomler exec` does, and the server gates it: its switch
+(`ROOMLER__RC__UPDATE_REQUEST`, **off** by default), the origin device's
+owner holding `MANAGE_AGENTS`, and the origin's own flag, *Update push from
+this device* in the device menu. The whole leg, its gates and its record are
+in [fleet-rpc.md](fleet-rpc.md#the-update-leg-roomler-update-push-fr-168).
+
+It differs from the web road in three ways, each on purpose:
+
+| | The web road (the devices page) | The CLI road |
+|---|---|---|
+| Deadline | the page's choice, 900 s when none, at most 25200 | always 25200 s, the periodic budget (FR-168 D2) |
+| A device that would install at once over live work (no `update-wait`, or `rc.update_wait` off) | pushed: the result says `waits: false` | **refused `would_cut`**, nothing sent; it updates on its own periodic check |
+| A pin | refused as a downgrade unless `force`; an unknown ordering goes through | a downgrade or an ordering it cannot read is refused, and there is no `force` |
+
+Both roads write one `update_audit` row per target per attempt, refusals
+included (`GET /api/tenant/{tid}/update-audit`). A device that waits says so in
+its `update_wait` word, which `roomler devices --json` shows to the flagged
+origin.
+
 #### The device's half: a push waits for live work (FR-156 P2b)
 
 From FR-156 P2b a daemon that installs its own updates, on Windows and in a
@@ -4779,7 +4803,7 @@ serves `live_work`. So the command looks where a person may. It connects to the
 person socket root serves them (`/var/run/roomler-person/<uid>.sock`, FR-97 P2g),
 keeps the connection only when root serves it, sends nothing, and gives up after
 500 ms: the evidence of a root half that `roomler status` reads
-(`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:6032-6045`). The look is
+(`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:6045-6058`). The look is
 `root_half_seen` (`agents/roomlerd/src/helper_gate.rs:503-519`), the call is in
 `self_update_cmd` (`agents/roomlerd/src/app.rs:6921-6942`), and the lines are
 `ask_recorded_says` and `NO_ASK_SAYS` (`helper_gate.rs:530-558`):

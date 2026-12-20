@@ -24,13 +24,13 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 use crate::fixtures::{seed::SeededTenant, test_app::TestApp};
 use crate::tunnel_tests::{enroll_agent, read_until, wait_agent_offline, wait_agent_online};
 
-type AgentWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type AgentWs = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 const UPDATE: &str = "rc:agent.update";
 
 /// The caps a device announces: its verbs, and its `update_wait` word when
 /// given. `update_mode: self` is a device that acts on a push.
-fn caps(rpc: &[&str], word: Option<Value>) -> Value {
+pub(crate) fn caps(rpc: &[&str], word: Option<Value>) -> Value {
     let mut caps = json!({
         "hw_encoders": [],
         "codecs": ["h264"],
@@ -48,7 +48,7 @@ fn caps(rpc: &[&str], word: Option<Value>) -> Value {
 }
 
 /// A raw device socket whose hello announces `caps`.
-async fn connect(app: &TestApp, token: &str, machine: &str, caps: Value) -> AgentWs {
+pub(crate) async fn connect(app: &TestApp, token: &str, machine: &str, caps: Value) -> AgentWs {
     let url = format!(
         "ws://{}/ws?token={}&role=agent",
         app.addr,
@@ -74,7 +74,7 @@ async fn connect(app: &TestApp, token: &str, machine: &str, caps: Value) -> Agen
 
 /// A beat that announces `caps` again (FR-43 P2c's `caps`), as a device does
 /// whenever its word changes.
-async fn beat(ws: &mut AgentWs, caps: Value) {
+pub(crate) async fn beat(ws: &mut AgentWs, caps: Value) {
     let hb = json!({
         "t": "rc:agent.heartbeat",
         "rss_mb": 0,

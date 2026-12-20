@@ -1078,6 +1078,91 @@ pub async fn exec(
     }
 }
 
+/// FR-168 — `roomler update push`: ask the local daemon to push the update
+/// to `targets` and print one line a target. Exits 1 when the request was
+/// refused or any target was not pushed (refused, or not delivered), so a
+/// release script branches on the status and reads the rows with `--json`.
+///
+/// The targets go as typed: the server resolves them (`resolve_exec_target`)
+/// and a dashboard display name is not translated, so what the server
+/// recorded is what was named.
+pub async fn update_push(targets: &[String], pin: Option<&str>, json: bool) -> Result<()> {
+    let mut client = localapi::connect().await.map_err(daemon_err)?;
+    let req = localapi::Request::UpdatePush {
+        targets: targets.to_vec(),
+        pin: pin.map(str::to_string),
+    };
+    let (request_id, refused, reason, results) =
+        match client.request(&req).await.map_err(|e| anyhow!("{e}"))? {
+            localapi::Response::UpdatePush {
+                request_id,
+                refused,
+                reason,
+                results,
+            } => (request_id, refused, reason, results),
+            localapi::Response::Error { message } => return Err(anyhow!("{message}")),
+            other => return Err(anyhow!("unexpected daemon response: {other:?}")),
+        };
+    let all_pushed = refused.is_none() && results.iter().all(|r| r.delivered);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "request_id": request_id,
+                "refused": refused,
+                "reason": reason,
+                "results": results,
+            })
+        );
+    } else if let Some(code) = &refused {
+        eprintln!(
+            "refused ({code}): {}",
+            reason.as_deref().unwrap_or("the server gave no reason")
+        );
+    } else {
+        for line in update_push_lines(&results) {
+            println!("{line}");
+        }
+    }
+    if all_pushed {
+        Ok(())
+    } else {
+        std::process::exit(1)
+    }
+}
+
+/// One line a target, its name first.
+fn update_push_lines(results: &[localapi::UpdatePushRow]) -> Vec<String> {
+    results
+        .iter()
+        .map(|r| {
+            let who = r.name.as_deref().unwrap_or(&r.target);
+            if let Some(code) = &r.refused {
+                format!(
+                    "{who}  refused ({code}): {}",
+                    r.reason.as_deref().unwrap_or("no reason given")
+                )
+            } else if r.delivered {
+                let wait = if r.waits {
+                    "waits for its live work"
+                } else {
+                    "installs now"
+                };
+                format!(
+                    "{who}  pushed, {wait} (deadline {}s, push {})",
+                    r.deadline_secs.unwrap_or(0),
+                    r.push_id.as_deref().unwrap_or("-")
+                )
+            } else {
+                format!(
+                    "{who}  not delivered: {}",
+                    r.not_delivered.as_deref().unwrap_or("offline")
+                )
+            }
+        })
+        .collect()
+}
+
 /// A named section of a diagnostic bundle.
 struct BundleSection {
     title: &'static str,
@@ -4786,6 +4871,43 @@ mod route_edit_tests {
 #[cfg(test)]
 mod devices_tests {
     use super::*;
+
+    /// FR-168 — one line a target: pushed, not delivered, or refused with
+    /// its code, by the device's name when the server resolved one.
+    #[test]
+    fn update_push_prints_one_line_a_target() {
+        let rows = vec![
+            localapi::UpdatePushRow {
+                target: "6750a1b2c3d4e5f6a7b8c9d0".into(),
+                name: Some("winhost-a".into()),
+                delivered: true,
+                waits: true,
+                push_id: Some("p1".into()),
+                deadline_secs: Some(25_200),
+                ..Default::default()
+            },
+            localapi::UpdatePushRow {
+                target: "build-box".into(),
+                name: Some("build-box".into()),
+                not_delivered: Some("other_pod".into()),
+                ..Default::default()
+            },
+            localapi::UpdatePushRow {
+                target: "nope".into(),
+                refused: Some("not_found".into()),
+                reason: Some("no device named \"nope\"".into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            update_push_lines(&rows),
+            vec![
+                "winhost-a  pushed, waits for its live work (deadline 25200s, push p1)".to_string(),
+                "build-box  not delivered: other_pod".into(),
+                "nope  refused (not_found): no device named \"nope\"".into(),
+            ]
+        );
+    }
 
     fn row(name: &str) -> localapi::DeviceRowLite {
         localapi::DeviceRowLite {

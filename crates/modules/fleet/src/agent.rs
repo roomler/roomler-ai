@@ -1455,6 +1455,10 @@ pub struct AgentResponse {
     /// where the difference has teeth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exec_policy: Option<crate::agent_exec::ExecPolicyBody>,
+    /// FR-168 — the origin's flags (`PUT …/cli-origin`), or `None` while
+    /// every flag is off, as [`Self::exec_policy`] is reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_origin: Option<crate::update_push::CliOriginView>,
     /// FR-94 — an administrator anchored this Windows device for SYSTEM
     /// exec: when, and by whom (a user id). Absent on every unanchored device.
     /// Plain strings, like every id and timestamp here.
@@ -2445,7 +2449,7 @@ impl TriggerUpdateResult {
 /// would ignore (a secondary enrollment) or drop (auto-update off) it. A
 /// frame sent anyway reached the socket, so it counted as `delivered`, while
 /// the device logged `rc:agent.update ignored` and stayed where it was.
-fn device_refusal(
+pub(crate) fn device_refusal(
     caps: &roomler_ai_remote_control::models::AgentCaps,
 ) -> Option<(&'static str, String)> {
     caps.update_refusal()
@@ -2477,12 +2481,12 @@ pub(crate) fn push_deadline(asked: Option<u32>, update_wait: bool) -> u32 {
 
 /// FR-156 P2a — one push request, as it goes to every target it reaches: the
 /// pin, the deadline and the push's id, the same for each.
-struct Push {
-    pin: Option<String>,
-    deadline_secs: u32,
+pub(crate) struct Push {
+    pub(crate) pin: Option<String>,
+    pub(crate) deadline_secs: u32,
     /// Minted once per request (an ObjectId's hex: unique without a lookup),
     /// so the word a device sends back names this push and no other.
-    push_id: String,
+    pub(crate) push_id: String,
 }
 
 impl Push {
@@ -2494,7 +2498,18 @@ impl Push {
         }
     }
 
-    fn frame(&self) -> roomler_ai_remote_control::signaling::ServerMsg {
+    /// FR-168 — a push whose deadline its caller resolved: the CLI leg's,
+    /// which is the periodic budget whatever the switch (D2). The leg sends
+    /// it only where `rc.update_wait` is on, so the switch's 0 never applies.
+    pub(crate) fn with_deadline(pin: Option<String>, deadline_secs: u32) -> Self {
+        Self {
+            pin,
+            deadline_secs,
+            push_id: ObjectId::new().to_hex(),
+        }
+    }
+
+    pub(crate) fn frame(&self) -> roomler_ai_remote_control::signaling::ServerMsg {
         roomler_ai_remote_control::signaling::ServerMsg::UpdateNow {
             pin: self.pin.clone(),
             deadline_secs: Some(self.deadline_secs),
@@ -2502,10 +2517,10 @@ impl Push {
         }
     }
 
-    /// The push to one target: `send` takes the frame and says whether it
-    /// reached a live socket of the device's; the target's result comes back.
-    /// It waits only if it was delivered and the device advertises
-    /// `update-wait`, matched by equality (`AgentCaps::has_rpc`).
+    /// One target's push as the routes made it before FR-168's batch
+    /// (`update_push::web_result` is the routes' own now), for the tests.
+    /// It waits only if delivered and `update-wait` is advertised (equality).
+    #[cfg(test)]
     fn to(
         &self,
         aid: ObjectId,
@@ -2561,25 +2576,34 @@ pub async fn trigger_agent_update(
     // update order for a removed device has nowhere to go (#1821).
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
 
+    // FR-168 P1 — this push's `update_audit` row, refusals included.
+    let row = crate::update_push::web_row(tid, auth.user_id, aid, body.pin.as_deref(), body.force);
+
     // FR-2: refuse a stale pin that would downgrade, unless forced.
     // #3565: a pin to a row with no reported version is refused unless forced.
     if let Some(pin) = body.pin.as_deref()
         && !body.force
-        && let Some((_, reason)) = pin_refusal(pin, agent.reported_version())
+        && let Some((code, reason)) = pin_refusal(pin, agent.reported_version())
     {
+        crate::update_push::record_web_refusal(&state, row, code).await;
         return Err(ApiError::Conflict(reason));
     }
     // FR-67 P7: refuse what the device said it would not act on. `force`
     // does not override this: it overrides OUR downgrade guard, and the
     // device ignores or drops the frame whatever the server sends.
-    if let Some((_, reason)) = device_refusal(&agent.capabilities) {
+    if let Some((code, reason)) = device_refusal(&agent.capabilities) {
+        crate::update_push::record_web_refusal(&state, row, code).await;
         return Err(ApiError::Conflict(reason));
     }
 
     let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
-    let result = push.to(aid, &agent.capabilities, |frame| {
-        state.rc_hub.send_to_agent(aid, frame).is_ok()
-    });
+    // The row first, pending, as the CLI leg writes it; then the send; then
+    // the row completed with what the send did. Both web routes share the
+    // CLI leg's `update_push::push_all` (review r1), so the two roads keep
+    // one order: every row of a request in one write before any frame, and
+    // the pending rows completed after, one write per outcome.
+    let result =
+        crate::update_push::push_web_one(&state, tid, row, &push, aid, &agent.capabilities).await;
     tracing::info!(
         admin = %auth.user_id, agent = %aid, pin = ?push.pin, delivered = result.delivered,
         deadline_secs = push.deadline_secs, push_id = %push.push_id, waits = result.waits,
@@ -2691,12 +2715,17 @@ pub async fn trigger_agents_update(
     };
 
     let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
-    let mut results = Vec::with_capacity(targets.len());
-    let mut delivered = 0usize;
+    // FR-168 P1 — each target's `update_audit` row, refusals included, is
+    // decided here, and `update_push::push_web` writes every row in one
+    // write before any frame is sent, then completes the pushes' rows after
+    // their sends, one write per outcome: the CLI leg's order (review r1: a
+    // row, a Redis read and a completion per target, one target after
+    // another, was some 3,000 round trips on a fleet push).
+    let mut decided = Vec::with_capacity(targets.len());
     let mut refused = 0usize;
-    // FR-156 P2a — how many of the delivered targets wait for their live work.
-    let mut waits = 0usize;
     for (aid, version, caps) in &targets {
+        let row =
+            crate::update_push::web_row(tid, auth.user_id, *aid, push.pin.as_deref(), body.force);
         // FR-2: skip (never fail the batch) targets a stale pin would
         // downgrade. #3565: skip, unless forced, targets with no reported
         // version.
@@ -2705,27 +2734,24 @@ pub async fn trigger_agents_update(
             && let Some((code, reason)) = pin_refusal(pin, version.as_deref())
         {
             refused += 1;
-            results.push(TriggerUpdateResult::refused(*aid, code, reason));
+            let result = TriggerUpdateResult::refused(*aid, code, reason);
+            decided.push(crate::update_push::web_refused(row, code, result));
             continue;
         }
         // FR-67 P7: skip (never fail the batch) a device that said it would
         // ignore or drop the push, and say why, rather than count it delivered.
         if let Some((code, reason)) = device_refusal(caps) {
             refused += 1;
-            results.push(TriggerUpdateResult::refused(*aid, code, reason));
+            let result = TriggerUpdateResult::refused(*aid, code, reason);
+            decided.push(crate::update_push::web_refused(row, code, result));
             continue;
         }
-        let result = push.to(*aid, caps, |frame| {
-            state.rc_hub.send_to_agent(*aid, frame).is_ok()
-        });
-        if result.delivered {
-            delivered += 1;
-        }
-        if result.waits {
-            waits += 1;
-        }
-        results.push(result);
+        decided.push(crate::update_push::web_pending(row, &push, *aid, caps));
     }
+    let results = crate::update_push::push_web(&state, tid, decided, &push).await;
+    let delivered = results.iter().filter(|r| r.delivered).count();
+    // FR-156 P2a — how many of the delivered targets wait for their live work.
+    let waits = results.iter().filter(|r| r.waits).count();
     tracing::info!(
         admin = %auth.user_id, tenant = %tid,
         requested = targets.len(), delivered, refused, pin = ?push.pin,
@@ -3098,6 +3124,7 @@ fn to_agent_response(
         capabilities: caps_as_served(a.capabilities, state.settings.rc.gui_worker_read),
         relay_home: a.relay_home,
         exec_policy: configured_only(a.exec_policy),
+        cli_origin: configured_only(a.cli_origin),
         exec_anchor: a.exec_anchor.map(|x| ExecAnchorView {
             anchored_at: fmt_dt(x.anchored_at),
             anchored_by: x.anchored_by.to_hex(),

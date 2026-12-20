@@ -578,6 +578,11 @@ mod tunnel_tests;
 mod turn_usage_tests;
 #[cfg(test)]
 mod tutorial_tests;
+/// FR-168 Part A — `roomler update push`: a flagged origin's request over its
+/// control socket, the gates and their codes, the live-work rule, and the
+/// `update_audit` rows both roads write.
+#[cfg(test)]
+mod update_push_tests;
 /// #3656 — a native client's credential in an `Authorization: Bearer` header
 /// on `/ws` and `/derp`, beside the query form released clients send.
 #[cfg(test)]

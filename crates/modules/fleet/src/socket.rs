@@ -841,6 +841,32 @@ pub async fn handle_agent_socket(
                                     });
                                     continue;
                                 }
+                                // FR-168 — a device asking to push an update
+                                // to OTHER devices (`roomler update push`).
+                                // Spawned: the targets' reads and rows take
+                                // time, and this is the REQUESTING agent's
+                                // read loop. `tenant_id` and `agent_id` are
+                                // this authenticated socket's, never the
+                                // frame's.
+                                ClientMsg::UpdateRequest {
+                                    request_id,
+                                    targets,
+                                    pin,
+                                } => {
+                                    let state = state.clone();
+                                    let reply_tx = registered_tx.clone();
+                                    tokio::spawn(async move {
+                                        let answer = crate::update_push::handle_request(
+                                            &state, tenant_id, agent_id, request_id, targets, pin,
+                                        )
+                                        .await;
+                                        if reply_tx.try_send(answer).is_err() {
+                                            warn!(%agent_id,
+                                                "rc:update.response undeliverable — origin WS gone");
+                                        }
+                                    });
+                                    continue;
+                                }
                                 // Remote config — the device's own account of
                                 // what it did with a pushed desired-config
                                 // (`docs/remote-config.md`). Recorded on the

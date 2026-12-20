@@ -1462,7 +1462,7 @@ session, and its account and elevation from its token. `SYSTEM` is named by its 
   [`lib.rs:2834`](../crates/localapi/src/lib.rs#L2834)).
 - **Fail closed**: a peer whose session and account the pipe could not read is refused,
   in words, with a warn line, and nothing reaches the daemon (`not_the_screens_person`,
-  [`lib.rs:4153`](../crates/localapi/src/lib.rs#L4153)).
+  [`lib.rs:4166`](../crates/localapi/src/lib.rs#L4166)).
 - **On Unix nothing changes**: the daemon's own account or root are taken, who its
   owner-only socket admits. The person socket keeps its own seat check (below).
 - The tray's Approve, Deny and Disconnect and `roomlerd consent` run as the person in their
@@ -1482,35 +1482,35 @@ session, and its account and elevation from its token. `SYSTEM` is named by its 
 
 **A LocalAPI client keeps an endpoint only when its own account or the system serves
 it (#3736).** The CLI, the companion, the wizard and the daemon's own workers all go
-through `localapi::connect()` ([`lib.rs:5868`](../crates/localapi/src/lib.rs#L5868)), and
+through `localapi::connect()` ([`lib.rs:5881`](../crates/localapi/src/lib.rs#L5881)), and
 each check runs on the connected endpoint, before the client sends anything:
 
 | OS | The endpoint is kept when | Otherwise |
 |---|---|---|
-| Linux, macOS | the server's uid, read from the kernel (`SO_PEERCRED`, `getpeereid`), is the caller's own or root's ([`lib.rs:5150`](../crates/localapi/src/lib.rs#L5150) `server_uid_trusted`) | refused with `PermissionDenied`, naming the path and the uid, and the client goes on to the next candidate, the system socket ([`lib.rs:5894`](../crates/localapi/src/lib.rs#L5894) `connect_first_trusted`) |
-| Windows | the pipe's owner, read through the client's own handle, is SYSTEM, the Administrators group or the caller's own account ([`lib.rs:6143`](../crates/localapi/src/lib.rs#L6143) `pipe_owner_trusted`). Not the server process's token: a person may not open a SYSTEM process's token, so that check would refuse the real daemon | refused with `PermissionDenied`, naming the pipe and its owner, and what to run instead ([`lib.rs:6175`](../crates/localapi/src/lib.rs#L6175) `connect_windows_checked`) |
+| Linux, macOS | the server's uid, read from the kernel (`SO_PEERCRED`, `getpeereid`), is the caller's own or root's ([`lib.rs:5163`](../crates/localapi/src/lib.rs#L5163) `server_uid_trusted`) | refused with `PermissionDenied`, naming the path and the uid, and the client goes on to the next candidate, the system socket ([`lib.rs:5907`](../crates/localapi/src/lib.rs#L5907) `connect_first_trusted`) |
+| Windows | the pipe's owner, read through the client's own handle, is SYSTEM, the Administrators group or the caller's own account ([`lib.rs:6156`](../crates/localapi/src/lib.rs#L6156) `pipe_owner_trusted`). Not the server process's token: a person may not open a SYSTEM process's token, so that check would refuse the real daemon | refused with `PermissionDenied`, naming the pipe and its owner, and what to run instead ([`lib.rs:6188`](../crates/localapi/src/lib.rs#L6188) `connect_windows_checked`) |
 
 - **Where a per-user endpoint lives.** Only in a directory private to its account: a
   real directory, not a link, owned by that account and writable by neither its group nor
-  anyone else ([`lib.rs:5124`](../crates/localapi/src/lib.rs#L5124)
+  anyone else ([`lib.rs:5137`](../crates/localapi/src/lib.rs#L5137)
   `per_user_socket_path_for`). Off macOS that is `$XDG_RUNTIME_DIR` and nothing else; on
   macOS it is the per-user temp folder (`/var/folders/…/T`), and never for root. A caller
   with no such directory (root under `sudo`, a cron job, a system service) has no
   per-user candidate and goes straight to the system socket.
 - **What a daemon serves.** A system daemon serves `/var/run/roomler/roomler.sock`
   alone. A per-user daemon serves its own per-user socket, and with no private directory
-  it serves none and logs why ([`lib.rs:5164`](../crates/localapi/src/lib.rs#L5164)
+  it serves none and logs why ([`lib.rs:5177`](../crates/localapi/src/lib.rs#L5177)
   `unix_endpoints`); `roomler`'s "not running" line then says the same
   ([`localclient.rs:2186`](../agents/roomler-cli/src/localclient.rs#L2186)).
 - **What root is told (#3937).** With no system socket, root's "not running" line names
   that socket and says that a per-user daemon answers only its own account
-  ([`lib.rs:5221`](../crates/localapi/src/lib.rs#L5221) `not_running_words_for`). It
+  ([`lib.rs:5234`](../crates/localapi/src/lib.rs#L5234) `not_running_words_for`). It
   names the account `sudo` ran for only when `SUDO_USER` is a POSIX portable user name,
   and only prints it: no path is built from it, and no other account's socket is tried.
 - **The pipe client's open.** `GENERIC_READ | FILE_WRITE_DATA`, at identification level
   (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`): read and write data, never the
   right to create an instance of the pipe, and the server may learn who the client is but
-  never act as it ([`lib.rs:6155`](../crates/localapi/src/lib.rs#L6155)). It works
+  never act as it ([`lib.rs:6168`](../crates/localapi/src/lib.rs#L6168)). It works
   against every daemon version.
 - ⚠️ **An attended Windows install whose person is a standard user.** There the worker,
   and so the pipe, runs as that person. A CLI run as another account, `SYSTEM` included
@@ -1582,7 +1582,10 @@ relayed and over what, round trip, last seen. The person socket serves it throug
 needs. That is the endpoints of either end and of a relay (`relay_local`, `relay_dst`,
 `relay_server`), the carrier snapshot (`debug`), the path decision (`why`) and the
 prober's measurements (`probes`). Those name other devices' public and LAN addresses,
-which the overlay addresses already on the Devices page do not.
+which the overlay addresses already on the Devices page do not. It drops each
+`Devices` row's `update_wait` too (FR-168): the word names a peer's live work, and
+the server gives it only to a device flagged to push, for the root CLI's
+`roomler update push` ([fleet-rpc.md](fleet-rpc.md#the-word-a-script-reads)).
 
 **A Mac's root half serves one too (FR-97 P2g).** Only root can hold a utun, so a
 two-half Mac (FR-43) is on the private network through its root half alone, and the
@@ -1617,10 +1620,10 @@ records it only in the daemon behind their own socket
 (#2871's review):
 - **who**: the connection's uid, which the kernel read, must be the person the socket was
   made for, or root (`peer_may_set_console_key`, `crates/localapi/src/lib.rs:2802`, by
-  `person_peer_ok`, `:5434`). The listener makes that check before a byte is read, and a
+  `person_peer_ok`, `:5447`). The listener makes that check before a byte is read, and a
   test drives the listener itself over a real socket: another account's connection is
   closed unanswered, although it sent nothing, and nothing it sends reaches the daemon
-  (`serve_person_listener`, `:5585`). The gate makes the check again where the decision
+  (`serve_person_listener`, `:5598`). The gate makes the check again where the decision
   is, so the rule does not rest on that one call site. An unknown peer is refused;
 - **still there**: the socket's person is seat0's on Linux and the console user on a Mac,
   and the listener follows the seat on a 5 s poll. Before a `ConfigSet` is applied the
@@ -1642,7 +1645,7 @@ records it only in the daemon behind their own socket
   `record_` and `external_` prefixes console-gate the daemon's own endpoint and never
   widen this one, so a new key reaches the person socket only by a decision.
 
-An accepted change is logged with the peer's uid (`crates/localapi/src/lib.rs:4558`),
+An accepted change is logged with the peer's uid (`crates/localapi/src/lib.rs:4571`),
 beside the daemon's own `config key updated` line, which carries the value. Its target,
 `roomler_localapi`, sits below the packaged units' `RUST_LOG=roomlerd=info,warn` and the
 default filter, so the daemon's filter keeps that crate at INFO under any spec that would

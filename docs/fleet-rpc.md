@@ -813,6 +813,166 @@ argument for shipping free-form exec before a typed verb catalog.
 Steps 1–2 and 4 are server-side; step 3 must be done by someone with access to
 the machine, on purpose.
 
+## The update leg: `roomler update push` (FR-168)
+
+The update push has two roads. The web road is the devices page's *Update* button
+(`POST …/agent/{aid}/update`, `POST …/agent/update`; [installation.md](installation.md#an-operators-push-and-its-deadline-fr-156-p2a)).
+The CLI road is `roomler update push`, built on `roomler exec`'s leg: the root
+CLI asks its own daemon over the LocalAPI, and the daemon asks the server over
+its control socket, so the CLI holds no user credential. A release script on a
+fleet host can then push the release's devices with nothing but root.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as roomler (root CLI)
+    participant D as roomlerd on the origin
+    participant S as Server (fleet)
+    participant T as Target roomlerd
+    C->>D: LocalAPI UpdatePush {targets, pin} (system socket only)
+    D->>S: rc:update.request over its control socket
+    S->>S: switch, rate, size, pin grammar, origin live, owner holds MANAGE_AGENTS, origin flagged
+    Note over S: a request refused here leaves ONE row naming it
+    S->>S: resolve every named target live in this org (ids in one read, names against one listing)
+    S->>S: decide each: self alone, pin, FR-67 P7, live-work rule
+    S->>S: every row in ONE write, refusals decided, pushes not_delivered pending (BEFORE any send)
+    loop each pushed target
+        S->>T: rc:agent.update, deadline 25200 s, one push_id
+    end
+    S->>S: ONE presence read for the undelivered, then the rows completed, one write per outcome
+    S-->>D: rc:update.response, one result a target
+    D-->>C: the rows, and exit 1 unless every target was pushed
+```
+
+| Tag | Direction | Purpose |
+|-----|-----------|---------|
+| `rc:update.request` | agent → server | the `roomler update push` leg (`ClientMsg::UpdateRequest`, `crates/remote_control/src/signaling.rs:881`) |
+| `rc:update.response` | server → agent | its answer: a request's refusal, or one row a target (`ServerMsg::UpdateResponse`, `:3246`) |
+
+A server older than FR-168 drops the request it does not know, and the daemon's
+call ends after 60 s with "it may predate `roomler update push`"
+(`agents/roomlerd/src/localapi_state.rs:2341`). The leg needs no capability gate
+in the other direction: the origin asks, and only a daemon that knows the verb
+sends it.
+
+### The gates, in order
+
+The leg is `handle_request` (`crates/modules/fleet/src/update_push.rs:834`),
+spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:851`).
+`tenant_id` and the origin are the authenticated socket's, never the frame's.
+
+| # | Gate | Refusal | Rows written | Anchor |
+|---|---|---|---|---|
+| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4049` |
+| 1 | `rc.update_request` (`ROOMLER__RC__UPDATE_REQUEST`), **off** by default | `disabled` | none | `update_push.rs:846` |
+| 2 | One request per origin per 60 s (`REQUEST_WINDOW`, `:92`), charged before anything in the request is read, keyed by the socket's own origin | `rate_limited` | one per origin per window, however many frames (`RequestLimiter`, `:111`) | `:863` |
+| 3a | At most 1,000 named targets as sent (`MAX_TARGETS`, `:95`), the bulk route's page | `too_many_targets` | one | `:879` |
+| 3b | The pin in the release grammar `(agent-)?v?N.N.N(-rc.N)?`, ASCII digits, at most 32 characters (`is_release_tag`, `:161`) | `pin_unordered` | one | `:891` |
+| 4 | The origin LIVE in the socket's org (`find_live_in_tenant`) | `origin_not_allowed` | one | `:897` |
+| 5 | The origin's owner a member holding `MANAGE_AGENTS` there, read now (FR-163: an owner who left is no principal; a failed read admits nothing) | `forbidden` | one | `:919` |
+| 6 | The origin's flag, `Agent.cli_origin.update_push` (off by default) | `origin_not_allowed` | one | `:939` |
+| 7a | Each target, named by hex id or name and resolved live within the org as `resolve_exec_target` resolves one, the request's ids in one read and its names against one listing (`resolve_all`, `:366`); a foreign id or name is not found | `not_found` | one, `target_named` only | `:967` |
+| 7b | The origin itself only as the request's only target: its daemon restarts under the caller | `self_not_alone` | one | `target_refusal`, `:273` |
+| 7c | The pin: FR-2's guard with no `force`, and stricter: a pin or a device version `release_ord` cannot order is refused | `pin_downgrade`, `pin_unordered` | one | `cli_pin_refusal`, `:202` |
+| 7d | The device's own word (FR-67 P7's `device_refusal`) | `primary_org`, `auto_update_off` | one | `:273` |
+| 7e | **The live-work rule**: `rc.update_wait` on **and** the target advertises `update-wait` (equality) | `would_cut`, nothing sent | one | `live_work_refusal`, `:247` |
+
+A request refused as a whole (gates 2 to 6) resolves no target, so it writes
+**one** row naming the request: `target_named` reads `(N named) a, b, …`, cut
+at 128 characters (`CliRequest::whole`, `:791`). A row a name held only the
+caller's strings, up to 1,000 for one frame of any enrolled device. Every gate
+after the rate runs at most once per origin per window, so the rate bounds what
+a request can write. Nothing a frame carries reaches a row or a log line
+unbounded: the request id is cut to 64 characters (the answer echoes it cut too;
+a daemon's are 24), a name to 128, a pin to 32.
+
+A device named twice (by id and by name) is pushed and answered once. A pushed
+target gets the periodic budget as its deadline, 7 × 3600 s, always
+(`CLI_PUSH_DEADLINE_SECS`, `:100`; the spec's D2): a CLI push is never harsher
+than the device's own updater, only sooner when the device is idle. One
+`push_id` a request.
+
+No permission bit is added. The right is `MANAGE_AGENTS`, the one the web
+route asks, so `no_managed_role_below_administrator_seeds_a_root_shell`
+(`crates/db/src/models/role.rs:422`) is untouched
+([permissions.md §6](permissions.md#6--permission-bits-that-are-deliberately-not-implied)).
+
+### The origin flag
+
+`PUT /api/tenant/{tid}/agent/{aid}/cli-origin` with `{"update_push": bool}`
+(`set_cli_origin`, `update_push.rs:1081`). `MANAGE_AGENTS`, decided before the
+body and the id are read; the device is loaded live within the org, so a
+foreign id is 404. An absent field leaves the stored value. The device page
+sets it from the device menu, *Update push from this device*
+(`ui/src/components/admin/CliOriginDialog.vue`), with a warning that is
+stronger when the device's stored install scope is not `system`. The scope is
+the device's own claim at enrollment (FR-102 P3) and the hello carries none, so
+the route warns and never refuses. The flag reads back on the device as
+`cli_origin` (absent while off).
+
+### The record: `update_audit`
+
+One row per target per attempt, from both roads, refusals included, and one
+row for a CLI request refused as a whole ([data-model.md](data-model.md)).
+Every row of a request is written in **one** write **before** any frame is
+sent, a push's with `not_delivered: "pending"`, then the frames go, then one
+presence read finds where the undelivered devices are, and the pending rows are
+completed, one write per outcome (`push_all`, `update_push.rs:431`). So a
+push that left no row cannot happen even when the pod dies between the two
+writes, and a request of 1,000 targets costs a handful of round trips, not
+several thousand. A row still `pending` is such a death. The web routes write
+theirs the same way (`crates/modules/fleet/src/agent.rs:2580`, `:2728`), with
+the admin as `caller` and the request's `force`; their rows keep at most 32
+characters of the pin, as the CLI's do.
+
+| Field | Says |
+|---|---|
+| `road` | `web` or `cli` |
+| `caller` | the admin (web), or the origin's owner (cli); absent when the origin was not live |
+| `origin_agent_id`, `request_id` | the CLI's origin and its request (the id cut to 64 characters) |
+| `target`, `target_named` | the resolved device; what the CLI named (clamped to 128 characters), or, on a request refused as a whole, `(N named) a, b, …` |
+| `pin`, `force`, `deadline_secs`, `push_id` | the push as sent |
+| `delivered`, `not_delivered`, `waits` | the send: `not_delivered` is `offline` (no pod holds the device's presence) or `other_pod` (one does, not this one: a roll's window, so a script retries after 60 s) |
+| `refused_code` | the refusal, when refused |
+
+`rc.update_audit` (`ROOMLER__RC__UPDATE_AUDIT`, on) off writes no row on
+either road. The rows read through `GET /api/tenant/{tid}/update-audit`
+(`MANAGE_AGENTS`; filters `agent_id`, `push_id`, `road`, `origin_agent_id`;
+newest first; `audit`, `update_push.rs:1214`, which decides its gate before it reads its query, so a caller the gate refuses is never told about the query).
+
+### The word a script reads
+
+A device that waits reports its `update_wait` word in its caps (FR-156 P2b).
+`roomler devices --json` carries each row's word, `waiting` with what it waits
+for and until when, then `installing`, `done`, `up_to_date` or `dropped`, but
+only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
+names a peer's live work, which only a push's origin needs. The rows are the
+ones the origin's netmap carries, and always its own. The daemon serves the
+words on its system socket only: the person socket's `person_view` drops them
+from every row (`crates/localapi/src/lib.rs:4105`), so `roomler devices` run
+by the person at a flagged device lists no peer's live work.
+
+### Using it
+
+```bash
+sudo roomler update push winhost-a build-box
+sudo roomler update push winhost-a --pin 0.4.251 --json
+sudo roomler devices --json        # each pushed row's update_wait word
+```
+
+One line a target: `pushed, waits for its live work (deadline 25200s, push …)`,
+`not delivered: offline`, or `refused (<code>): <reason>`. The exit status is
+1 unless every target was pushed. Targets go to the server as typed; a
+dashboard display name is not translated (`agents/roomler-cli/src/localclient.rs:1089`).
+
+Turning it on:
+
+```
+1. operator:    ROOMLER__RC__UPDATE_REQUEST=true on the server
+2. fleet admin: device menu → Update push from this device, on the release host
+3. on the box:  sudo roomler update push <devices>
+```
+
 ## Deferred
 
 - **Overlay-direct transport.** `serve_connection` over `NsTcpStream` on a

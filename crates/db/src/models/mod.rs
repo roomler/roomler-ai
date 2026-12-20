@@ -59,3 +59,7 @@ pub use newsletter_issue::*;
 
 pub mod newsletter_send;
 pub use newsletter_send::*;
+
+// FR-168 P1 — one update push to one target, from either road.
+pub mod update_audit;
+pub use update_audit::*;
