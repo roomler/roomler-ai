@@ -181,8 +181,8 @@ fn pin_grammar_refusal(pin: &str) -> Option<(&'static str, String)> {
         (
             code::PIN_UNORDERED,
             format!(
-                "the pin {:?} is not a release tag ([agent-][v]N.N.N[-rc.N], at most {} \
-                 characters), so it is refused",
+                "the pin {:?} is not a release version (N.N.N or N.N.N-rc.N, as its release \
+                 tag names it, at most {} characters), so it is refused",
                 UpdateAuditEvent::clamp(pin, UpdateAuditEvent::MAX_PIN),
                 UpdateAuditEvent::MAX_PIN
             ),
