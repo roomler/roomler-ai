@@ -478,6 +478,124 @@ async fn a_request_writes_nothing_unbounded() {
     assert_eq!(frame["pin"], "agent-v0.4.251", "{frame}");
 }
 
+/// FR-168's field read (2026-12-20), the RED: `--pin 0.4.251`, the CLI
+/// help's own example, passed the grammar and went out as asked; the device
+/// waited, then dropped it, because it looks a release up by its exact tag
+/// and every agent release is tagged `agent-vN.N.N`. Every form the grammar
+/// accepts now reaches the target, and the row, as the release tag, and a
+/// refusal after the pin's gate records the tag too.
+#[tokio::test]
+async fn a_bare_version_pin_goes_out_as_its_release_tag() {
+    let app = leg_on().await;
+    let t = app.seed_tenant("fr168-tag").await;
+    let (origin, mut origin_ws) = device_up(&app, &t, "fr168-t-origin", &["exec"]).await;
+    let (peer, mut peer_ws) = device_up(&app, &t, "fr168-t-peer", &["update-wait"]).await;
+    flag(&app, &t, &origin, true).await;
+
+    for (asked, tag) in [
+        ("0.4.251", "agent-v0.4.251"),
+        ("v0.4.251", "agent-v0.4.251"),
+        ("agent-0.4.251", "agent-v0.4.251"),
+        ("agent-v0.4.251", "agent-v0.4.251"),
+        ("0.4.251-rc.2", "agent-v0.4.251-rc.2"),
+    ] {
+        let a = ask(&mut origin_ws, json!([peer]), Some(asked)).await;
+        let r = only(&a);
+        assert_eq!(r["delivered"], true, "{asked}: {a}");
+        assert_eq!(r["waits"], true, "{asked}: {a}");
+        let frame = read_until(&mut peer_ws, UPDATE).await.expect("pushed");
+        assert_eq!(frame["pin"], tag, "{asked}: {frame}");
+        assert_eq!(frame["push_id"], r["push_id"], "{asked}: {frame}");
+        let page = audit(
+            &app,
+            &t,
+            &format!("push_id={}", r["push_id"].as_str().expect("a push id")),
+        )
+        .await;
+        let row = &items_of(&page)[0];
+        assert_eq!(row["pin"], tag, "{asked}: the row as the frame: {row}");
+        assert_eq!(row["target"], peer.as_str(), "{row}");
+        assert_eq!(row["delivered"], true, "{row}");
+    }
+
+    // A downgrade is decided on the tag, and its row keeps the tag.
+    let a = ask(&mut origin_ws, json!([peer]), Some("0.0.1")).await;
+    assert_eq!(only(&a)["refused"], "pin_downgrade", "{a}");
+    assert!(frame_within(&mut peer_ws, UPDATE).await.is_none());
+    let page = audit(&app, &t, "road=cli").await;
+    let newest = &items_of(&page)[0];
+    assert_eq!(newest["refused_code"], "pin_downgrade", "{newest}");
+    assert_eq!(newest["pin"], "agent-v0.0.1", "{newest}");
+}
+
+/// FR-168 — the web road too: the one-device route and the fleet route send
+/// a pin in the release grammar as its release tag, and their rows keep the
+/// same; a pin outside the grammar still goes out as asked, for an admin's
+/// judgement, as before.
+#[tokio::test]
+async fn the_web_routes_send_a_bare_version_pin_as_its_release_tag() {
+    let app = TestApp::spawn().await;
+    let t = app.seed_tenant("fr168-web-tag").await;
+    let (a_id, mut a_ws) = device_up(&app, &t, "fr168-wt-a", &["update-wait"]).await;
+    let post = |path: String, body: Value| {
+        let app = &app;
+        let t = &t;
+        async move {
+            let resp = app
+                .auth_post(
+                    &format!("/api/tenant/{}/agent/{path}", t.tenant_id),
+                    &t.admin.access_token,
+                )
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            (status, resp.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let row_of_push = |push_id: Value| {
+        let app = &app;
+        let t = &t;
+        async move {
+            let page = audit(
+                app,
+                t,
+                &format!("push_id={}", push_id.as_str().expect("a push id")),
+            )
+            .await;
+            items_of(&page)[0].clone()
+        }
+    };
+
+    // The one-device route.
+    let (status, r) = post(format!("{a_id}/update"), json!({ "pin": "0.4.251" })).await;
+    assert_eq!(status, 200, "{r}");
+    let frame = read_until(&mut a_ws, UPDATE).await.expect("pushed");
+    assert_eq!(frame["pin"], "agent-v0.4.251", "{frame}");
+    let row = row_of_push(r["push_id"].clone()).await;
+    assert_eq!(row["pin"], "agent-v0.4.251", "{row}");
+    assert_eq!(row["road"], "web", "{row}");
+
+    // The fleet route.
+    let (status, bulk) = post(
+        "update".into(),
+        json!({ "agent_ids": [a_id], "pin": "v0.4.251-rc.3" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{bulk}");
+    let frame = read_until(&mut a_ws, UPDATE).await.expect("pushed");
+    assert_eq!(frame["pin"], "agent-v0.4.251-rc.3", "{frame}");
+    let row = row_of_push(bulk["results"][0]["push_id"].clone()).await;
+    assert_eq!(row["pin"], "agent-v0.4.251-rc.3", "{row}");
+
+    // Outside the grammar: as asked, as before.
+    let (status, r) = post(format!("{a_id}/update"), json!({ "pin": "agent-vNEXT" })).await;
+    assert_eq!(status, 200, "{r}");
+    let frame = read_until(&mut a_ws, UPDATE).await.expect("pushed");
+    assert_eq!(frame["pin"], "agent-vNEXT", "{frame}");
+}
+
 /// The rate is kept per origin: two flagged origins each get their request
 /// in one window, and each is refused its second.
 #[tokio::test]
@@ -666,7 +784,8 @@ async fn the_web_routes_leave_rows_and_the_audit_switch_silences_both_roads() {
     assert_eq!(single["delivered"], true, "{single}");
     assert_eq!(single["waits"], true, "{single}");
     assert_eq!(rows[2]["refused_code"], "pin_downgrade", "{}", rows[2]);
-    assert_eq!(rows[2]["pin"], "0.0.1", "{}", rows[2]);
+    // The pin as the route read it: its release tag (FR-168's field read).
+    assert_eq!(rows[2]["pin"], "agent-v0.0.1", "{}", rows[2]);
     assert_eq!(row_of(&rows[..2], &b_id)["waits"], false);
 
     // The audit switch off: both roads push, and neither writes.

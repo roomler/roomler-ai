@@ -23,7 +23,9 @@
 //!    window, however many frames.
 //! 3. The request as sent: at most [`MAX_TARGETS`] named
 //!    (`too_many_targets`), and a pin in the release grammar
-//!    ([`is_release_tag`]; else `pin_unordered`).
+//!    ([`is_release_tag`]; else `pin_unordered`). From here on the pin is
+//!    its release tag, `agent-vN.N.N[-rc.N]` ([`canonical_release_tag`]):
+//!    the ordering checks, every row and the frame read that one form.
 //! 4. The origin, LIVE in the socket's org: else `origin_not_allowed`.
 //! 5. Its owner a member holding `MANAGE_AGENTS` there, read now: else
 //!    `forbidden` (FR-163's rule: an owner who left the org is no principal).
@@ -174,10 +176,53 @@ pub(crate) fn is_release_tag(pin: &str) -> bool {
     three && pre.is_none_or(|p| p.strip_prefix("rc.").is_some_and(digits))
 }
 
-/// [`is_release_tag`] as a refusal, `pin_unordered`, naming at most
-/// [`UpdateAuditEvent::MAX_PIN`] characters of the pin.
-fn pin_grammar_refusal(pin: &str) -> Option<(&'static str, String)> {
-    (!is_release_tag(pin)).then(|| {
+/// FR-168 (Part A's field read, 2026-12-20) — a pin in the release grammar
+/// as its release is tagged: `agent-vN.N.N`, or `agent-vN.N.N-rc.N`, each
+/// number in decimal with no leading zero. `None` for a pin outside the
+/// grammar ([`is_release_tag`]), one whose numbers do not fit a `u64`, or one
+/// whose tag would pass [`UpdateAuditEvent::MAX_PIN`].
+///
+/// A device looks a pinned release up by its exact tag: the update feed's
+/// `tag_name`, then GitHub's by-tag endpoint (`pin_version` and
+/// `fetch_release_from`, `agents/roomlerd/src/updater.rs`), and every agent
+/// release is tagged `agent-vN.N.N`. So a bare `0.4.251` the grammar
+/// accepted went out as asked, was delivered and waited, and then the device
+/// dropped it: no source names a release `0.4.251`. The numbers are the
+/// ones [`release_ord`] orders, so the ordering checks read the same release
+/// before and after; and the tag is the same for a tag already canonical.
+pub(crate) fn canonical_release_tag(pin: &str) -> Option<String> {
+    if !is_release_tag(pin) {
+        return None;
+    }
+    let s = pin.strip_prefix("agent-").unwrap_or(pin);
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let (core, rc) = match s.split_once('-') {
+        Some((core, pre)) => (core, Some(pre.strip_prefix("rc.")?.parse::<u64>().ok()?)),
+        None => (s, None),
+    };
+    let mut n = core.split('.').map(|p| p.parse::<u64>().ok());
+    let (major, minor, patch) = (n.next()??, n.next()??, n.next()??);
+    let tag = match rc {
+        Some(rc) => format!("agent-v{major}.{minor}.{patch}-rc.{rc}"),
+        None => format!("agent-v{major}.{minor}.{patch}"),
+    };
+    (tag.len() <= UpdateAuditEvent::MAX_PIN).then_some(tag)
+}
+
+/// The web road's pin as it goes out (FR-168): a pin in the release grammar
+/// as its release tag ([`canonical_release_tag`]), so the ordering check,
+/// the row and the frame read the tag the device fetches; any other pin as
+/// asked, as before, for an admin's judgement (the web route keeps
+/// `release_ord`'s reading and its `force`).
+pub(crate) fn web_pin(pin: Option<String>) -> Option<String> {
+    pin.map(|p| canonical_release_tag(p.trim()).unwrap_or(p))
+}
+
+/// The CLI leg's pin as its release tag ([`canonical_release_tag`]), or the
+/// refusal `pin_unordered`, naming at most [`UpdateAuditEvent::MAX_PIN`]
+/// characters of the pin.
+fn cli_release_tag(pin: &str) -> Result<String, (&'static str, String)> {
+    canonical_release_tag(pin).ok_or_else(|| {
         (
             code::PIN_UNORDERED,
             format!(
@@ -188,6 +233,11 @@ fn pin_grammar_refusal(pin: &str) -> Option<(&'static str, String)> {
             ),
         )
     })
+}
+
+/// [`cli_release_tag`]'s refusal alone.
+fn pin_grammar_refusal(pin: &str) -> Option<(&'static str, String)> {
+    cli_release_tag(pin).err()
 }
 
 /// FR-2's pin guard as the CLI leg reads it: no `force`, and stricter than
@@ -630,7 +680,8 @@ impl Devices for Live<'_> {
 
 /// A web push's row for one target, before anything is decided about it. The
 /// record keeps at most [`UpdateAuditEvent::MAX_PIN`] characters of the pin,
-/// as the CLI road's does: the push itself carries the pin as asked.
+/// as the CLI road's does: the push itself carries the pin as [`web_pin`]
+/// made it, which is the row's too wherever it fits the bound.
 pub(crate) fn web_row(
     tenant_id: ObjectId,
     admin: ObjectId,
@@ -853,7 +904,8 @@ pub async fn handle_request(
     }
     let live = Live::cli(state, tenant_id);
     let pin = pin.as_deref().map(str::trim).filter(|p| !p.is_empty());
-    let request = CliRequest {
+    // The pin as asked until its gate (3), its release tag after it.
+    let mut request = CliRequest {
         tenant_id,
         origin: origin_agent_id,
         request_id: &request_id,
@@ -888,10 +940,19 @@ pub async fn handle_request(
             ),
         );
     }
-    if let Some((c, reason)) = pin.and_then(pin_grammar_refusal) {
-        live.write(&[request.whole(None, &targets, c)]).await;
-        return refuse(&request_id, c, reason);
-    }
+    // The pin in the release grammar, and from here on its release tag: the
+    // ordering checks, every row and the frame carry `agent-vN.N.N[-rc.N]`,
+    // the tag the device looks the release up by. A bare `0.4.251` sent as
+    // asked was delivered, waited, then dropped by the device (FR-168's
+    // field read, 2026-12-20).
+    let pin = match pin.map(cli_release_tag).transpose() {
+        Ok(tag) => tag,
+        Err((c, reason)) => {
+            live.write(&[request.whole(None, &targets, c)]).await;
+            return refuse(&request_id, c, reason);
+        }
+    };
+    request.pin = pin.clone();
     let named = distinct(targets);
 
     // 4. The origin, LIVE in this org: a removed device has no principal and
@@ -955,7 +1016,7 @@ pub async fn handle_request(
     let deadline = rc
         .update_request_deadline_secs
         .unwrap_or(CLI_PUSH_DEADLINE_SECS);
-    let push = Push::with_deadline(pin.map(str::to_string), deadline);
+    let push = Push::with_deadline(pin.clone(), deadline);
     let resolved = resolve_all(&live, &named).await;
     let mut planned = Vec::with_capacity(named.len());
     let mut slots = Vec::with_capacity(named.len());
@@ -983,9 +1044,13 @@ pub async fn handle_request(
             continue;
         }
         row.target = Some(aid);
-        if let Some((c, reason)) =
-            target_refusal(origin_agent_id, named.len(), &agent, pin, rc.update_wait)
-        {
+        if let Some((c, reason)) = target_refusal(
+            origin_agent_id,
+            named.len(),
+            &agent,
+            pin.as_deref(),
+            rc.update_wait,
+        ) {
             row.refused_code = Some(c.to_string());
             planned.push(Planned { row, send: None });
             slots.push(Slot::Done(refused_result(n, Some(&agent), c, reason)));
@@ -1350,6 +1415,86 @@ mod tests {
         }
     }
 
+    /// FR-168's field read (2026-12-20) — every pin the grammar accepts goes
+    /// out as the tag its release carries, `agent-vN.N.N[-rc.N]`: the device
+    /// looks the release up by that exact tag, and dropped a bare `0.4.251`
+    /// the leg had delivered. The ordering reads the same release in either
+    /// form, a tag already canonical is unchanged, and a pin outside the
+    /// grammar, past a `u64` or past the bound as its tag has none.
+    #[test]
+    fn every_accepted_pin_goes_out_as_its_release_tag() {
+        for (pin, tag) in [
+            ("0.4.251", "agent-v0.4.251"),
+            ("v0.4.251", "agent-v0.4.251"),
+            ("agent-0.4.251", "agent-v0.4.251"),
+            ("agent-v0.4.251", "agent-v0.4.251"),
+            ("0.4.251-rc.3", "agent-v0.4.251-rc.3"),
+            ("v0.4.251-rc.3", "agent-v0.4.251-rc.3"),
+            ("agent-0.4.251-rc.3", "agent-v0.4.251-rc.3"),
+            ("agent-v0.4.251-rc.12", "agent-v0.4.251-rc.12"),
+            // Leading zeros: the numbers `release_ord` orders.
+            ("0.04.0251", "agent-v0.4.251"),
+            ("agent-v0.4.251-rc.007", "agent-v0.4.251-rc.7"),
+            // Up to the bound, the tag included.
+            (
+                "1.2.3-rc.1111111111111111",
+                "agent-v1.2.3-rc.1111111111111111",
+            ),
+        ] {
+            assert_eq!(canonical_release_tag(pin).as_deref(), Some(tag), "{pin:?}");
+            assert_eq!(
+                canonical_release_tag(tag).as_deref(),
+                Some(tag),
+                "a tag is its own: {tag:?}"
+            );
+            assert_eq!(
+                release_ord(pin),
+                release_ord(tag),
+                "{pin:?} orders as {tag:?}"
+            );
+            assert!(tag.len() <= UpdateAuditEvent::MAX_PIN, "{tag:?}");
+            assert_eq!(cli_release_tag(pin).as_deref(), Ok(tag), "{pin:?}");
+        }
+        for bad in [
+            "",
+            "latest",
+            "nightly",
+            "0.4",
+            "0.4.251.1",
+            "0.4.251-beta",
+            "0.4.251-rc.",
+            "agent-agent-v0.4.251",
+            "vv0.4.251",
+            " 0.4.251",
+            // Past a u64.
+            "0.4.99999999999999999999",
+            // In the grammar at 28 characters, its tag 35: past the bound.
+            "1.1.1-rc.1111111111111111111",
+        ] {
+            assert_eq!(canonical_release_tag(bad), None, "{bad:?}");
+            assert_eq!(
+                cli_release_tag(bad).map_err(|(c, _)| c),
+                Err(code::PIN_UNORDERED),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The web road: a pin in the grammar goes out as its release tag (the
+    /// field's RED reached a device on either road); any other pin goes out
+    /// as asked, as before, for an admin's judgement and `force`.
+    #[test]
+    fn the_web_road_sends_a_grammar_pin_as_its_release_tag_and_any_other_as_asked() {
+        let w = |p: &str| web_pin(Some(p.to_string()));
+        assert_eq!(w("0.4.251").as_deref(), Some("agent-v0.4.251"));
+        assert_eq!(w("v0.4.251").as_deref(), Some("agent-v0.4.251"));
+        assert_eq!(w(" 0.4.251-rc.2 ").as_deref(), Some("agent-v0.4.251-rc.2"));
+        assert_eq!(w("agent-v0.4.251").as_deref(), Some("agent-v0.4.251"));
+        assert_eq!(w("agent-vNEXT").as_deref(), Some("agent-vNEXT"));
+        assert_eq!(w("custom-build").as_deref(), Some("custom-build"));
+        assert_eq!(web_pin(None), None);
+    }
+
     /// The live-work rule: only a device that advertises `update-wait`, and
     /// only with `rc.update_wait` on. A Mac, an older agent, a daemon with
     /// `ROOMLERD_UPDATE_DEADLINE=0`: none of them says the verb.
@@ -1655,13 +1800,13 @@ mod tests {
     #[test]
     fn the_cli_deadline_is_the_periodic_budget() {
         assert_eq!(CLI_PUSH_DEADLINE_SECS, 7 * 3600);
-        match Push::with_deadline(Some("0.4.251".into()), CLI_PUSH_DEADLINE_SECS).frame() {
+        match Push::with_deadline(Some("agent-v0.4.251".into()), CLI_PUSH_DEADLINE_SECS).frame() {
             ServerMsg::UpdateNow {
                 pin,
                 deadline_secs,
                 push_id,
             } => {
-                assert_eq!(pin.as_deref(), Some("0.4.251"));
+                assert_eq!(pin.as_deref(), Some("agent-v0.4.251"));
                 assert_eq!(deadline_secs, Some(25_200));
                 assert!(push_id.is_some_and(|p| p.len() == 24));
             }
