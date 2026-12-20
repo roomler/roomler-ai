@@ -157,10 +157,10 @@ pub struct FleetState {
     pub exec_audit: Arc<ExecAuditDao>,
     /// FR-168 P1 — every update push to every target, from either road.
     pub update_audit: Arc<UpdateAuditDao>,
-    /// FR-168 P2 — the CLI update leg's rate: one request per origin per
-    /// window (60 s; `rc.update_request_window` in a test). Per pod, like
-    /// the exec ceiling: tenant affinity keeps an origin's socket on one.
-    pub update_request_limiter: Arc<WindowLimiter<bson::oid::ObjectId>>,
+    /// FR-168 P2 — the CLI update leg's rate (one request per origin per 60 s
+    /// window), and its `rate_limited` row once per origin per window. Per
+    /// pod, like the exec ceiling: tenant affinity keeps an origin on one.
+    pub update_request_limiter: Arc<update_push::RequestLimiter>,
     /// FR-94 — commands waiting for a Windows device's SYSTEM service to
     /// claim them, and the results it posts back. Shared through Mongo: the
     /// service's calls can land on any pod.
@@ -393,7 +393,7 @@ impl Module for FleetState {
             pairing_audit_dedupe: Arc::new(WindowLimiter::hourly()),
             exec_audit: Arc::new(ExecAuditDao::new(db)),
             update_audit: Arc::new(UpdateAuditDao::new(db)),
-            update_request_limiter: Arc::new(WindowLimiter::new(
+            update_request_limiter: Arc::new(update_push::RequestLimiter::new(
                 settings
                     .rc
                     .update_request_window

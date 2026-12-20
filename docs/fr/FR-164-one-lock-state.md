@@ -289,7 +289,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 | `off_windows_the_monitor_reads_nothing` | `lock_state.rs:3204` | AC6: off Windows the monitor reads nothing |
 | `config_set_lock_from_session_is_live_and_no_other_set_moves_it` | `agents/roomlerd/src/localapi_state.rs:4766` | D4: live, and only a set of the key moves it |
 | `lock_from_session_set_echo_clear` | `crates/agent-core/src/config_surface.rs:4007` | D4: the key on the surface |
-| `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13243` | D4, D6: the console gate, for both keys |
+| `only_the_console_user_sets_how_the_lock_is_read` | `crates/localapi/src/lib.rs:13256` | D4, D6: the console gate, for both keys |
 | `each_caller_is_a_kind_of_its_own`, `a_read_past_its_bound_reads_as_nothing_answered` | `lock_state.rs:3635`, `:3654` | AC8: a kind per caller; a caller past its bound, or after a read whose probe panicked, reads nothing answered (`source=none`) |
 | `a_wts_that_does_not_answer_leaves_one_read_in_flight_per_kind` | `lock_state.rs:3670` | AC8: eight monitors, eight callers on threads and eight on the runtime, on a stand-in that never answers: one probe entry and one reader per kind, and each caller answered within its bound |
 | `joiners_take_the_answer_of_the_one_read_in_flight` | `lock_state.rs:3804` | AC8: callers that join a read take its one answer from one probe entry, and none fails; the read is let go only once every caller holds it, each counted as it is handed the read; two monitors of different arms that join one read each hold as their own arm does (D1) |

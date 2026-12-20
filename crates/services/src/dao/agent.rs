@@ -1842,6 +1842,26 @@ impl AgentDao {
             .await?;
         Ok(before)
     }
+
+    /// [`Self::find_live_in_tenant`] for many ids in one read: the LIVE rows
+    /// of `ids` in this tenant, in no particular order. An id of another
+    /// tenant, or a removed row, is simply absent. FR-168: the update leg
+    /// resolves a request's named ids with it, one read a request.
+    pub async fn find_live_many_in_tenant(
+        &self,
+        tenant_id: ObjectId,
+        ids: &[ObjectId],
+    ) -> DaoResult<Vec<Agent>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.base
+            .find_many(
+                doc! { "_id": { "$in": ids }, "tenant_id": tenant_id, "deleted_at": null },
+                None,
+            )
+            .await
+    }
 }
 
 /// #4704 — a row as the round reads it

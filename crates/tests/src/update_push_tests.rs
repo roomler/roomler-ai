@@ -286,12 +286,13 @@ async fn the_cli_leg_refuses_with_its_codes() {
     assert_eq!(results[1]["delivered"], true, "{a}");
     read_until(&mut peer_ws, UPDATE).await.expect("pushed");
 
-    // The pin: older than the device is a downgrade, never forced; one this
-    // server cannot order is refused.
+    // The pin: older than the device is a downgrade, never forced; one
+    // outside the release grammar is refused for the whole request, before
+    // any target is read.
     let a = ask(&mut origin_ws, json!([peer]), Some("0.0.1")).await;
     assert_eq!(only(&a)["refused"], "pin_downgrade", "{a}");
     let a = ask(&mut origin_ws, json!([peer]), Some("latest-build")).await;
-    assert_eq!(only(&a)["refused"], "pin_unordered", "{a}");
+    assert_eq!(a["refused"], "pin_unordered", "{a}");
     assert!(frame_within(&mut peer_ws, UPDATE).await.is_none());
 
     // Too many targets.

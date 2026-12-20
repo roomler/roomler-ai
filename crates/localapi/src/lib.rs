@@ -4074,6 +4074,9 @@ pub fn person_may(req: &Request) -> bool {
 /// a control and with the administrator's command, and the CLI's `config ls`
 /// marks them. The marks are the daemon's own truth about THIS connection,
 /// so no client keeps a list of its own.
+///
+/// FR-168 — a `Devices` page loses each row's `update_wait`: the word names
+/// a peer's live work, and only the root CLI that pushes needs it.
 pub fn person_view(resp: Response) -> Response {
     match resp {
         Response::Peers(mut peers) => {
@@ -4094,6 +4097,16 @@ pub fn person_view(resp: Response) -> Response {
                 }
             }
             Response::ConfigEntries(entries)
+        }
+        // FR-168 review r1 — a device's update word names its live work (what
+        // a restart would cut, in `Busy`'s words). The server gives it only
+        // to a device flagged to push, for the root CLI's `roomler update
+        // push`; the person at a flagged device does not read the fleet's.
+        Response::Devices(mut page) => {
+            for r in &mut page.items {
+                r.update_wait = None;
+            }
+            Response::Devices(page)
         }
         other => other,
     }

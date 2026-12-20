@@ -2517,10 +2517,10 @@ impl Push {
         }
     }
 
-    /// The push to one target: `send` takes the frame and says whether it
-    /// reached a live socket of the device's; the target's result comes back.
-    /// It waits only if it was delivered and the device advertises
-    /// `update-wait`, matched by equality (`AgentCaps::has_rpc`).
+    /// One target's push as the routes made it before FR-168's batch
+    /// (`update_push::web_result` is the routes' own now), for the tests.
+    /// It waits only if delivered and `update-wait` is advertised (equality).
+    #[cfg(test)]
     fn to(
         &self,
         aid: ObjectId,
@@ -2597,13 +2597,13 @@ pub async fn trigger_agent_update(
     }
 
     let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
-    // The row first, pending, as the CLI leg writes it; completed below.
-    let audit_id = crate::update_push::open_web_push(&state, row, &push).await;
-    let result = push.to(aid, &agent.capabilities, |frame| {
-        state.rc_hub.send_to_agent(aid, frame).is_ok()
-    });
-    crate::update_push::close_web_push(&state, tid, audit_id, aid, result.delivered, result.waits)
-        .await;
+    // The row first, pending, as the CLI leg writes it; then the send; then
+    // the row completed with what the send did. Both web routes share the
+    // CLI leg's `update_push::push_all` (review r1), so the two roads keep
+    // one order: every row of a request in one write before any frame, and
+    // the pending rows completed after, one write per outcome.
+    let result =
+        crate::update_push::push_web_one(&state, tid, row, &push, aid, &agent.capabilities).await;
     tracing::info!(
         admin = %auth.user_id, agent = %aid, pin = ?push.pin, delivered = result.delivered,
         deadline_secs = push.deadline_secs, push_id = %push.push_id, waits = result.waits,
@@ -2715,13 +2715,15 @@ pub async fn trigger_agents_update(
     };
 
     let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
-    let mut results = Vec::with_capacity(targets.len());
-    let mut delivered = 0usize;
+    // FR-168 P1 — each target's `update_audit` row, refusals included, is
+    // decided here, and `update_push::push_web` writes every row in one
+    // write before any frame is sent, then completes the pushes' rows after
+    // their sends, one write per outcome: the CLI leg's order (review r1: a
+    // row, a Redis read and a completion per target, one target after
+    // another, was some 3,000 round trips on a fleet push).
+    let mut decided = Vec::with_capacity(targets.len());
     let mut refused = 0usize;
-    // FR-156 P2a — how many of the delivered targets wait for their live work.
-    let mut waits = 0usize;
     for (aid, version, caps) in &targets {
-        // FR-168 P1 — this target's `update_audit` row, refusals included.
         let row =
             crate::update_push::web_row(tid, auth.user_id, *aid, push.pin.as_deref(), body.force);
         // FR-2: skip (never fail the batch) targets a stale pin would
@@ -2732,39 +2734,24 @@ pub async fn trigger_agents_update(
             && let Some((code, reason)) = pin_refusal(pin, version.as_deref())
         {
             refused += 1;
-            crate::update_push::record_web_refusal(&state, row, code).await;
-            results.push(TriggerUpdateResult::refused(*aid, code, reason));
+            let result = TriggerUpdateResult::refused(*aid, code, reason);
+            decided.push(crate::update_push::web_refused(row, code, result));
             continue;
         }
         // FR-67 P7: skip (never fail the batch) a device that said it would
         // ignore or drop the push, and say why, rather than count it delivered.
         if let Some((code, reason)) = device_refusal(caps) {
             refused += 1;
-            crate::update_push::record_web_refusal(&state, row, code).await;
-            results.push(TriggerUpdateResult::refused(*aid, code, reason));
+            let result = TriggerUpdateResult::refused(*aid, code, reason);
+            decided.push(crate::update_push::web_refused(row, code, result));
             continue;
         }
-        let audit_id = crate::update_push::open_web_push(&state, row, &push).await;
-        let result = push.to(*aid, caps, |frame| {
-            state.rc_hub.send_to_agent(*aid, frame).is_ok()
-        });
-        crate::update_push::close_web_push(
-            &state,
-            tid,
-            audit_id,
-            *aid,
-            result.delivered,
-            result.waits,
-        )
-        .await;
-        if result.delivered {
-            delivered += 1;
-        }
-        if result.waits {
-            waits += 1;
-        }
-        results.push(result);
+        decided.push(crate::update_push::web_pending(row, &push, *aid, caps));
     }
+    let results = crate::update_push::push_web(&state, tid, decided, &push).await;
+    let delivered = results.iter().filter(|r| r.delivered).count();
+    // FR-156 P2a — how many of the delivered targets wait for their live work.
+    let waits = results.iter().filter(|r| r.waits).count();
     tracing::info!(
         admin = %auth.user_id, tenant = %tid,
         requested = targets.len(), delivered, refused, pin = ?push.pin,

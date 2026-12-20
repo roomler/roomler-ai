@@ -9,12 +9,15 @@ use serde::{Deserialize, Serialize};
 /// left one tracing line per request and no row, and a log line is a
 /// notification, not an audit trail (`docs/permissions.md` §3).
 ///
-/// On the CLI road the row of a push is written BEFORE the frame is sent,
-/// with [`Self::not_delivered`] reading [`Self::PENDING`], and completed
-/// after it, so a push that left no row cannot happen even when the pod dies
-/// between the two. A failed write is logged and the push goes on, as for
-/// every other audit collection. 90-day TTL on `at`, like `exec_audit`.
-/// `ROOMLER__RC__UPDATE_AUDIT=false` writes no row.
+/// On both roads every row of a request is written BEFORE any frame is
+/// sent, in one write, a push's with [`Self::not_delivered`] reading
+/// [`Self::PENDING`], and completed after the sends, so a push that left no
+/// row cannot happen even when the pod dies between the two. A CLI request
+/// refused as a whole, before its targets are resolved, leaves one row
+/// naming the request instead ([`Self::target_named`]). A failed write is
+/// logged and the push goes on, as for every other audit collection. 90-day
+/// TTL on `at`, like `exec_audit`. `ROOMLER__RC__UPDATE_AUDIT=false` writes
+/// no row.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UpdateAuditEvent {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -31,7 +34,8 @@ pub struct UpdateAuditEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_agent_id: Option<ObjectId>,
     /// The CLI road's correlation id (`rc:update.request`'s `request_id`),
-    /// shared by every row of one request.
+    /// shared by every row of one request, at most [`Self::MAX_REQUEST_ID`]
+    /// characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     /// The target device. `None` when the name resolved to no device of the
@@ -41,9 +45,11 @@ pub struct UpdateAuditEvent {
     pub target: Option<ObjectId>,
     /// The CLI road: the target as the request named it, at most
     /// [`Self::MAX_NAMED`] characters. A probe of foreign ids leaves this.
+    /// The one row of a request refused as a whole names the request:
+    /// `(N named) a, b, …`, cut at the same bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_named: Option<String>,
-    /// The pinned release, if any.
+    /// The pinned release, if any, at most [`Self::MAX_PIN`] characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
     /// The web road's `force`: the admin overrode the pin guard. Never set
@@ -94,6 +100,13 @@ impl UpdateAuditEvent {
     /// The longest target name a row keeps.
     pub const MAX_NAMED: usize = 128;
 
+    /// The longest request id a row keeps (a daemon's are 24 hex characters).
+    pub const MAX_REQUEST_ID: usize = 64;
+
+    /// The longest pin a row keeps: the CLI leg's pin grammar admits no
+    /// longer one, so only a refused pin is ever cut.
+    pub const MAX_PIN: usize = 32;
+
     /// A row of `road` for `tenant_id`, at now, with nothing decided yet.
     pub fn new(tenant_id: ObjectId, road: &str) -> Self {
         Self {
@@ -120,12 +133,19 @@ impl UpdateAuditEvent {
 
     /// A target name clamped to [`Self::MAX_NAMED`] characters.
     pub fn clamp_named(named: &str) -> String {
-        if named.chars().count() <= Self::MAX_NAMED {
-            named.to_string()
-        } else {
-            let mut s: String = named.chars().take(Self::MAX_NAMED).collect();
-            s.push('…');
-            s
+        Self::clamp(named, Self::MAX_NAMED)
+    }
+
+    /// `s` kept to `max` characters, with `…` after a cut. Reads no further
+    /// than the cut, so a frame's 8 MiB string costs what it keeps.
+    pub fn clamp(s: &str, max: usize) -> String {
+        match s.char_indices().nth(max) {
+            None => s.to_string(),
+            Some((cut, _)) => {
+                let mut kept = s[..cut].to_string();
+                kept.push('…');
+                kept
+            }
         }
     }
 }
@@ -160,5 +180,9 @@ mod tests {
         let clamped = UpdateAuditEvent::clamp_named(&long);
         assert_eq!(clamped.chars().count(), UpdateAuditEvent::MAX_NAMED + 1);
         assert_eq!(UpdateAuditEvent::clamp_named("winhost-a"), "winhost-a");
+
+        // A bound counts characters, never bytes, and cuts on one.
+        assert_eq!(UpdateAuditEvent::clamp("ééé", 2), "éé…");
+        assert_eq!(UpdateAuditEvent::clamp("ab", 2), "ab");
     }
 }

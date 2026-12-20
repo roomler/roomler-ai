@@ -41,14 +41,9 @@ impl UpdateAuditDao {
         }
     }
 
-    /// Record one row, decided or pending. The id comes back so a pending
-    /// row can be completed after its send.
-    pub async fn record(&self, event: &UpdateAuditEvent) -> DaoResult<ObjectId> {
-        self.base.insert_one(event).await
-    }
-
-    /// Record the rows of a request refused as a whole, one per named
-    /// target, in one write.
+    /// Record a request's rows, decided or pending, in one write. The caller
+    /// sets each row's `_id`, so a pending row can be completed after its
+    /// send whether or not this write answered.
     pub async fn record_many(&self, events: &[UpdateAuditEvent]) -> DaoResult<()> {
         if events.is_empty() {
             return Ok(());
@@ -57,24 +52,30 @@ impl UpdateAuditDao {
         Ok(())
     }
 
-    /// Complete a pending row after its send: whether a live socket took the
-    /// frame, why not when none did, and whether the device waits. Only a
-    /// row still pending is written, so a completion never rewrites a
-    /// decided one.
-    pub async fn complete(
+    /// Complete the pending rows of `ids` after their sends, all with one
+    /// outcome: whether a live socket took the frame, why not when none did,
+    /// and whether the device waits. Only a row still pending is written, so
+    /// a completion never rewrites a decided one. How many it wrote.
+    pub async fn complete_many(
         &self,
-        id: ObjectId,
+        ids: &[ObjectId],
         delivered: bool,
         not_delivered: Option<&str>,
         waits: bool,
-    ) -> DaoResult<bool> {
+    ) -> DaoResult<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
         let not_delivered = match not_delivered {
             Some(why) => bson::Bson::String(why.to_string()),
             None => bson::Bson::Null,
         };
         self.base
-            .update_one(
-                doc! { "_id": id, "not_delivered": UpdateAuditEvent::PENDING },
+            .update_many(
+                doc! {
+                    "_id": { "$in": ids },
+                    "not_delivered": UpdateAuditEvent::PENDING,
+                },
                 doc! { "$set": {
                     "delivered": delivered,
                     "not_delivered": not_delivered,

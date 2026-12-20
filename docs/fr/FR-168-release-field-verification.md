@@ -157,11 +157,11 @@ sequenceDiagram
 | The origin | `Agent.cli_origin.update_push`, a new device flag, off by default. Only a `MANAGE_AGENTS` holder sets it, through `PUT …/agent/{aid}/cli-origin`, which decides its gate before it reads the body or the id. The device page shows it with the system-install warning. (Not named `OriginPolicy`: `crates/core/src/origin.rs:24` is the cookie-origin rule) | without it, one compromised laptop of an admin's could push the admin's whole fleet. `can_originate` guards exec the same way |
 | Each target | **named** in the request, by hex id or exact name as `resolve_exec_target` resolves (`docs/fleet-rpc.md`, CLI), and resolved **live** within the socket's org. A foreign id is `not_found`. There is no "every device" form, and no label or OS selector, in v1 | `is_member` is not authorization, and a root CLI gets no fleet-wide form |
 | The origin itself | a target only when it is the request's **only** target, else `self_not_alone`. Its daemon restarts under the caller, so the LocalAPI answer may never come and nothing after it in the same run can rely on the daemon. Part C sends it last, after its revoke | a run that pushed its own origin mid-way would lose its `finally` revoke, and its grant would live to its end |
-| The pin | FR-2's guard, `pin_refusal` (`agent.rs:2376`), with **no `force`**, and stricter than the web route's: a pin `release_ord` (`agent.rs:2332`) cannot order, or a device whose reported version it cannot order, is refused `pin_unordered`. `pin_downgrade` lets an unknown ordering through (`agent.rs:2355-2366`), which the web route keeps for an admin's judgement; a CLI must not, because a daemon that installs in process honours a pin and a Linux package installs over a newer one. (The forwarders, every Mac and a Linux per-user daemon under its root helper, drop the pin: `updater.rs:5299-5316`) | a downgrade stays an admin's act in a browser |
+| The pin | FR-2's guard, `pin_refusal` (`agent.rs:2376`), with **no `force`**, and stricter than the web route's: a pin outside the release grammar `(agent-)?v?N.N.N(-rc.N)?` (ASCII digits, at most 32 characters; PR review r1: `release_ord` read `0.4.251-<anything>` as 0.4.251, and the pin went verbatim into the device's by-tag URL), refused as a whole before any target is read, a pin `release_ord` (`agent.rs:2332`) cannot order, or a device whose reported version it cannot order, is refused `pin_unordered`. `pin_downgrade` lets an unknown ordering through (`agent.rs:2355-2366`), which the web route keeps for an admin's judgement; a CLI must not, because a daemon that installs in process honours a pin and a Linux package installs over a newer one. (The forwarders, every Mac and a Linux per-user daemon under its root helper, drop the pin: `updater.rs:5299-5316`) | a downgrade stays an admin's act in a browser |
 | The device's word | FR-67 P7's `device_refusal` (`agent.rs:2448`) | as the web route |
 | **The live-work rule** | the push goes only if it will wait: `rc.update_wait` is on **and** the target advertises `update-wait` (`RpcCap::UpdateWait`, `crates/remote_control/src/models.rs:1291`, matched by equality). Its deadline is the periodic budget, 7 × 3600 s, always (D2). Otherwise the target is refused `would_cut` and nothing is sent. There is no override in v1 (D3) | below |
-| The record | one `update_audit` row per target per attempt, refusals included, written **before** the send and completed after it | a push that left no row cannot happen, even when the pod dies between the two |
-| The rate | one request per origin per 60 s, at most 1,000 named targets (the bulk route's page) | the agents' own 5-min install-storm cooldown stays the fleet's guard |
+| The record | one `update_audit` row per target per attempt, refusals included, every row of a request written in one write **before** any send and completed after the sends. A request refused as a whole (the rate, its size, its pin, the origin, the principal, the flag) resolves no target, so it leaves **one** row naming the request (`(N named) a, b, …`), not one per name (PR review r1) | a push that left no row cannot happen, even when the pod dies between the two |
+| The rate | one request per origin per 60 s, charged before anything in the request is read, and at most 1,000 named targets as sent (the bulk route's page). A refused request writes its `rate_limited` row only as the origin's first refusal of the window, since every frame is a task of its own (PR review r1). The request id a row keeps is cut to 64 characters, a name to 128, a pin to 32 | the agents' own 5-min install-storm cooldown stays the fleet's guard |
 
 **The result a target gets.**
 
@@ -189,7 +189,7 @@ reports a row that reads `waiting`, with what it waits for, and moves on instead
 **What Part A does not change.** The web routes keep `force` and their own deadline, and FR-156 owns their arm (D8).
 P1 makes them write `update_audit` rows too, so both roads leave the same record.
 
-**`update_audit`.** A new collection with a 90-day TTL, like `exec_audit`. It holds one row per target per attempt:
+**`update_audit`.** A new collection with a 90-day TTL, like `exec_audit`. It holds one row per target per attempt, and one row for a request refused as a whole:
 
 | Field | What it holds |
 |---|---|
@@ -473,8 +473,8 @@ branch.
 - [ ] AC2: Part A pushes, field-verified from the release host, with the origin flagged and `rc.update_request` on.
       An idle Linux device and an idle Windows device each answer `delivered: true` and `waits: true`, then report the
       pushed version. An origin without the flag is refused `origin_not_allowed`, and a device id from another org is
-      `not_found`. Each attempt is one `update_audit` row per target, refusals included, and a push from the web route
-      writes one too.
+      `not_found`. Each attempt is one `update_audit` row per target, refusals included (a request refused as a whole:
+      one row naming it), and a push from the web route writes one too.
 - [ ] AC3: no CLI push cuts live work by surprise. A Windows device with a live RC session reads `waiting` in
       `roomler devices --json`, and installs when the session ends. A Mac is refused `would_cut`, with no
       `rc:agent.update` in its log. A downgrade pin and an unparseable pin are each refused, with no way to force them.

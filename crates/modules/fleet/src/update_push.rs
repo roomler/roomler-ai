@@ -15,20 +15,29 @@
 //!
 //! 1. `rc.update_request`, off by default: `disabled`, and no row.
 //! 2. The rate: one request per origin per 60 s, charged to every request
-//!    the switch admits, before the identity gates. The key is the origin
-//!    device, which its socket authenticated, so the refusal is attributable,
-//!    and no device can grow the log faster than one request a minute.
-//! 3. At most [`MAX_TARGETS`] named targets: `too_many_targets`.
+//!    the switch admits, before anything in it is read. The key is the
+//!    origin device, which its socket authenticated, so the refusal is
+//!    attributable. Every inbound frame is a task of its own, so a refused
+//!    one writes its `rate_limited` row only when it is the origin's first
+//!    refusal of the window ([`RequestLimiter`]): one row a
+//!    window, however many frames.
+//! 3. The request as sent: at most [`MAX_TARGETS`] named
+//!    (`too_many_targets`), and a pin in the release grammar
+//!    ([`is_release_tag`]; else `pin_unordered`).
 //! 4. The origin, LIVE in the socket's org: else `origin_not_allowed`.
 //! 5. Its owner a member holding `MANAGE_AGENTS` there, read now: else
 //!    `forbidden` (FR-163's rule: an owner who left the org is no principal).
 //! 6. The origin's flag: else `origin_not_allowed`.
 //! 7. Each target, named, resolved LIVE within the org (`not_found` for a
-//!    foreign id); the origin only as the request's sole target
-//!    (`self_not_alone`); FR-2's pin guard with no `force` and stricter
-//!    (`pin_unordered`); FR-67 P7's device refusal; and the live-work rule:
-//!    the push goes only where the device will wait (`rc.update_wait` on and
-//!    `update-wait` advertised), else `would_cut`.
+//!    foreign id), the request's ids in one read and its names against one
+//!    listing ([`resolve_all`]); the origin only as the request's sole
+//!    target (`self_not_alone`); FR-2's pin guard with no `force` and
+//!    stricter (`pin_unordered`); FR-67 P7's device refusal; and the
+//!    live-work rule: the push goes only where the device will wait
+//!    (`rc.update_wait` on and `update-wait` advertised), else `would_cut`.
+//!
+//! Every gate after the rate runs at most once per origin per window, so
+//! the rate bounds what a request can write.
 //!
 //! No permission bit is added (AC7): the right is `MANAGE_AGENTS`, the one
 //! the web route asks.
@@ -36,17 +45,25 @@
 //! ## The record
 //!
 //! `update_audit` (P1): one row per target per attempt, refusals included,
-//! from both roads. The CLI road writes a push's row BEFORE the send, with
-//! `not_delivered: pending`, and completes it after ([`push_one`]), so a
-//! push that left no row cannot happen even when the pod dies between the
-//! two. A request refused as a whole writes a row per named target, except
-//! `disabled` (none), `rate_limited` and `too_many_targets` (one each).
+//! from both roads. Every row of a request is written in ONE write BEFORE
+//! any frame is sent, a push's with `not_delivered: pending`, and completed
+//! after the sends ([`push_all`]), so a push that left no row cannot happen
+//! even when the pod dies between the two. A CLI request refused as a whole
+//! (gates 2 to 6) writes ONE row naming the request (`(N named) a, b, …`),
+//! never a row per name: its targets were never resolved, so a row each held
+//! only the caller's strings. `disabled` writes none. Nothing a frame carries
+//! reaches a row or a log line unbounded: the request id is kept to 64
+//! characters (in the answer too), a name to 128, a pin to 32.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::{
     Json,
-    extract::{Path, Query, State, rejection::JsonRejection},
+    extract::{
+        Path, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
 };
 use bson::oid::ObjectId;
 use roomler_ai_db::models::{UpdateAuditEvent, role::permissions};
@@ -61,22 +78,55 @@ use roomler_ai_services::dao::{
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use roomler_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
+use roomler_core::{
+    ApiError, extractors::auth::AuthUser, guards::require_permission, rate_limit::WindowLimiter,
+};
 
 use crate::FleetState;
-use crate::agent::{PUSH_DEADLINE_MAX_SECS, Push, device_refusal, release_ord};
+use crate::agent::{
+    PUSH_DEADLINE_MAX_SECS, Push, TriggerUpdateResult, device_refusal, release_ord,
+};
 
 /// One request per origin per this window (the spec's rate). A test sets
 /// `rc.update_request_window`.
 pub const REQUEST_WINDOW: Duration = Duration::from_secs(60);
 
-/// The most targets one request may name: the bulk route's page.
+/// The most targets one request may name, as sent: the bulk route's page.
 pub const MAX_TARGETS: usize = 1000;
 
 /// The CLI leg's deadline: the periodic budget, 7 × 3600 s, always (D2). A
 /// CLI push is never harsher than the device's own updater, only sooner when
 /// the device is idle. A test sets `rc.update_request_deadline_secs`.
 pub const CLI_PUSH_DEADLINE_SECS: u32 = PUSH_DEADLINE_MAX_SECS;
+
+/// How many origins a pod remembers the `rate_limited` row of within a
+/// window. A refusal from an origin it cannot remember writes no row: the
+/// safe direction for "we cannot tell whether this origin has its row" is
+/// to write nothing more, not to write without limit (pairing's F4).
+pub(crate) const RATE_AUDIT_MAX_KEYS: usize = 50_000;
+
+/// The leg's rate, per origin device, and the origins whose `rate_limited`
+/// row this window has been written. Every inbound frame is a task of its
+/// own, so without the second a refused origin wrote a row a frame.
+pub struct RequestLimiter {
+    rate: WindowLimiter<ObjectId>,
+    audited: WindowLimiter<ObjectId>,
+}
+
+impl RequestLimiter {
+    /// Both over `window` (60 s; `rc.update_request_window` in a test).
+    pub fn new(window: Duration) -> Self {
+        Self {
+            rate: WindowLimiter::new(window),
+            audited: WindowLimiter::new(window),
+        }
+    }
+}
+
+/// The newest live devices a name is looked for among: the listing
+/// `crate::socket::resolve_exec_target` reads, so a name resolves here as
+/// it does for `roomler exec`.
+const NAME_LISTING: u64 = 500;
 
 /// The stable codes a caller branches on. A target's refusal from FR-67 P7
 /// keeps that refusal's own code (`primary_org`, `auto_update_off`).
@@ -101,15 +151,58 @@ pub mod code {
 // The decisions, pure
 // ────────────────────────────────────────────────────────────────────────────
 
+/// Review r1 — the CLI leg's pin grammar: `(agent-)?v?N.N.N(-rc.N)?`, ASCII
+/// digits, at most [`UpdateAuditEvent::MAX_PIN`] characters. A release tag
+/// and nothing else. [`release_ord`] reads more than that: it drops what
+/// follows a `-` that is not `rc.N`, strips a repeated prefix and takes a
+/// `+` sign, so `0.4.251-<anything>` ordered as 0.4.251, and the pin went
+/// verbatim into the device's by-tag release URL. The web route keeps
+/// `release_ord`'s reading, with its `force`, for an admin's judgement.
+pub(crate) fn is_release_tag(pin: &str) -> bool {
+    if pin.len() > UpdateAuditEvent::MAX_PIN {
+        return false;
+    }
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let s = pin.strip_prefix("agent-").unwrap_or(pin);
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let (core, pre) = match s.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (s, None),
+    };
+    let mut parts = core.split('.');
+    let three = (0..3).all(|_| parts.next().is_some_and(digits)) && parts.next().is_none();
+    three && pre.is_none_or(|p| p.strip_prefix("rc.").is_some_and(digits))
+}
+
+/// [`is_release_tag`] as a refusal, `pin_unordered`, naming at most
+/// [`UpdateAuditEvent::MAX_PIN`] characters of the pin.
+fn pin_grammar_refusal(pin: &str) -> Option<(&'static str, String)> {
+    (!is_release_tag(pin)).then(|| {
+        (
+            code::PIN_UNORDERED,
+            format!(
+                "the pin {:?} is not a release tag ([agent-][v]N.N.N[-rc.N], at most {} \
+                 characters), so it is refused",
+                UpdateAuditEvent::clamp(pin, UpdateAuditEvent::MAX_PIN),
+                UpdateAuditEvent::MAX_PIN
+            ),
+        )
+    })
+}
+
 /// FR-2's pin guard as the CLI leg reads it: no `force`, and stricter than
-/// the web route's [`crate::agent`] `pin_refusal`. A pin [`release_ord`]
-/// cannot order, or a device whose reported version it cannot order (or
-/// that has reported none), is refused `pin_unordered`: the web route lets
-/// an unknown ordering through for an admin's judgement, and a CLI must not,
-/// because a daemon that installs in process honours a pin and a Linux
-/// package installs over a newer one. An older pin is `pin_downgrade`; the
-/// same release is a re-install and allowed.
+/// the web route's [`crate::agent`] `pin_refusal`. A pin outside the release
+/// grammar ([`is_release_tag`]), a pin [`release_ord`] cannot order, or a
+/// device whose reported version it cannot order (or that has reported
+/// none), is refused `pin_unordered`: the web route lets an unknown ordering
+/// through for an admin's judgement, and a CLI must not, because a daemon
+/// that installs in process honours a pin and a Linux package installs over
+/// a newer one. An older pin is `pin_downgrade`; the same release is a
+/// re-install and allowed.
 pub(crate) fn cli_pin_refusal(pin: &str, reported: Option<&str>) -> Option<(&'static str, String)> {
+    if let Some(r) = pin_grammar_refusal(pin) {
+        return Some(r);
+    }
     let Some(p) = release_ord(pin) else {
         return Some((
             code::PIN_UNORDERED,
@@ -205,154 +298,328 @@ pub(crate) fn target_refusal(
 
 /// The named targets with a repeat dropped (exact strings), in order.
 fn distinct(targets: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     targets
         .into_iter()
         .filter(|t| seen.insert(t.clone()))
         .collect()
 }
 
+/// What a request refused as a whole named, for its one row: how many, then
+/// the names as far as [`UpdateAuditEvent::MAX_NAMED`] characters reach.
+/// Reads no further than that, so a request of a thousand names costs what
+/// the row keeps.
+fn named_summary(named: &[String]) -> String {
+    let mut s = format!("({} named)", named.len());
+    for (i, n) in named.iter().enumerate() {
+        if s.chars().count() > UpdateAuditEvent::MAX_NAMED {
+            break;
+        }
+        s.push_str(if i == 0 { " " } else { ", " });
+        s.push_str(&UpdateAuditEvent::clamp_named(n));
+    }
+    UpdateAuditEvent::clamp_named(&s)
+}
+
 // ────────────────────────────────────────────────────────────────────────────
-// The record and the send
+// The record, the send and the directory
 // ────────────────────────────────────────────────────────────────────────────
 
 /// Where `update_audit` rows go. Best-effort: a failed write is logged and
 /// the push goes on, as for every other audit collection.
 pub(crate) trait Ledger {
-    /// Write one row; its id, when it was written.
-    async fn open(&self, row: &UpdateAuditEvent) -> Option<ObjectId>;
-    /// Complete a pending row after its send.
-    async fn close(
-        &self,
-        id: ObjectId,
-        delivered: bool,
-        not_delivered: Option<&'static str>,
-        waits: bool,
-    );
-    /// The rows of a request refused as a whole.
-    async fn refused(&self, rows: &[UpdateAuditEvent]);
+    /// Write a request's rows in one write, each with its `_id` set.
+    async fn write(&self, rows: &[UpdateAuditEvent]);
+    /// Complete the pending rows of `ids` after their sends, all with one
+    /// outcome.
+    async fn complete(&self, ids: &[ObjectId], outcome: Delivery);
 }
 
-/// How a frame reaches a device, and where it is when it did not.
+/// How a frame reaches a device, and where the devices are that it did not
+/// reach.
 pub(crate) trait Courier {
     /// Whether a live socket of the device's on this pod took the frame.
     fn send(&self, target: ObjectId, frame: ServerMsg) -> bool;
-    /// For a frame no socket here took: [`code::OTHER_POD`] when another
-    /// pod holds the device's presence, else [`code::OFFLINE`].
-    async fn whereabouts(&self, target: ObjectId) -> &'static str;
+    /// Of `targets`, frames no socket here took, the ones whose presence
+    /// another pod holds ([`code::OTHER_POD`]), in one read; the rest are
+    /// [`code::OFFLINE`].
+    async fn on_other_pods(&self, targets: &[ObjectId]) -> HashSet<ObjectId>;
+}
+
+/// The org's devices, as a request's names are looked up in them.
+pub(crate) trait Devices {
+    /// The live rows of `ids` in the org, in one read.
+    async fn live_by_ids(&self, ids: &[ObjectId]) -> Vec<Agent>;
+    /// The org's newest live rows ([`NAME_LISTING`]), the ones a name is
+    /// looked for among.
+    async fn newest(&self) -> Vec<Agent>;
+}
+
+/// Review r1 — a request's named targets, resolved as
+/// `crate::socket::resolve_exec_target` resolves one (a live hex id of the
+/// org first, then an exact, then a case-insensitive name among the newest
+/// live devices), with its reads once a request instead of once a name: the
+/// ids in one read, and one listing, read the first time a name needs it.
+/// Before, every name read its own listing of 500 rows, so a request of
+/// 1,000 names could outrun the daemon's 60 s wait. One answer a name, in
+/// order: `None` is `not_found`.
+pub(crate) async fn resolve_all<D: Devices>(devices: &D, named: &[String]) -> Vec<Option<Agent>> {
+    let ids: Vec<ObjectId> = named
+        .iter()
+        .filter_map(|n| ObjectId::parse_str(n).ok())
+        .collect();
+    let by_id: HashMap<ObjectId, Agent> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        devices
+            .live_by_ids(&ids)
+            .await
+            .into_iter()
+            .filter_map(|a| Some((a.id?, a)))
+            .collect()
+    };
+    let mut listing: Option<Vec<Agent>> = None;
+    let mut out = Vec::with_capacity(named.len());
+    for n in named {
+        if let Ok(id) = ObjectId::parse_str(n)
+            && let Some(a) = by_id.get(&id)
+        {
+            out.push(Some(a.clone()));
+            continue;
+        }
+        if listing.is_none() {
+            listing = Some(devices.newest().await);
+        }
+        let rows = listing.as_deref().unwrap_or_default();
+        out.push(
+            rows.iter()
+                .find(|a| a.name == *n)
+                .or_else(|| rows.iter().find(|a| a.name.eq_ignore_ascii_case(n)))
+                .cloned(),
+        );
+    }
+    out
 }
 
 /// What one push did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Delivery {
     pub delivered: bool,
     pub not_delivered: Option<&'static str>,
     pub waits: bool,
 }
 
-/// One push to one target: the row FIRST, pending; then the send; then the
-/// row completed. The order is the point (the spec's record gate): a push
-/// that left no row cannot happen, even when the pod dies between the two.
-/// `waits_if_delivered`: the device advertises `update-wait`.
-pub(crate) async fn push_one<L: Ledger, C: Courier>(
-    ledger: &L,
-    courier: &C,
-    mut row: UpdateAuditEvent,
-    target: ObjectId,
-    frame: ServerMsg,
-    waits_if_delivered: bool,
-) -> Delivery {
-    row.not_delivered = Some(UpdateAuditEvent::PENDING.to_string());
-    let id = ledger.open(&row).await;
-    let delivered = courier.send(target, frame);
-    let not_delivered = if delivered {
-        None
-    } else {
-        Some(courier.whereabouts(target).await)
-    };
-    let waits = delivered && waits_if_delivered;
-    if let Some(id) = id {
-        ledger.close(id, delivered, not_delivered, waits).await;
-    }
-    Delivery {
-        delivered,
-        not_delivered,
-        waits,
-    }
+/// One row of a request, decided or about to be pushed.
+pub(crate) struct Planned {
+    pub row: UpdateAuditEvent,
+    /// A push: its target, and whether the target advertises `update-wait`.
+    /// `None`: the row is a refusal, and nothing is sent.
+    pub send: Option<(ObjectId, bool)>,
 }
 
-/// The ledger and the courier of a running server, for one org.
+/// The record gate, for a whole request on either road: every row FIRST, in
+/// one write (the refusals as decided, the pushes pending), then each push's
+/// frame, then ONE read of where the devices are that no socket here took,
+/// then the pending rows completed, one write per outcome. The order is the
+/// point (the spec's record gate): a push that left no row cannot happen,
+/// even when the pod dies between the two writes. Each row's `_id` is set
+/// here, before the write, so its completion never waits on the write's
+/// answer. Review r1: a row, a send, a Redis read and a completion per
+/// target, one after another, was 1,000 round trips each on a fleet push.
+///
+/// Each planned row's delivery, in order: `None` for a refusal.
+pub(crate) async fn push_all<L: Ledger, C: Courier>(
+    ledger: &L,
+    courier: &C,
+    planned: Vec<Planned>,
+    frame: &ServerMsg,
+) -> Vec<Option<Delivery>> {
+    let (mut rows, sends): (Vec<UpdateAuditEvent>, Vec<Option<(ObjectId, bool)>>) =
+        planned.into_iter().map(|p| (p.row, p.send)).unzip();
+    for (row, send) in rows.iter_mut().zip(&sends) {
+        row.id = Some(ObjectId::new());
+        if send.is_some() {
+            row.not_delivered = Some(UpdateAuditEvent::PENDING.to_string());
+        }
+    }
+    ledger.write(&rows).await;
+    let took: Vec<Option<bool>> = sends
+        .iter()
+        .map(|s| s.map(|(target, _)| courier.send(target, frame.clone())))
+        .collect();
+    let missed: Vec<ObjectId> = sends
+        .iter()
+        .zip(&took)
+        .filter_map(|(s, t)| match (s, t) {
+            (Some((target, _)), Some(false)) => Some(*target),
+            _ => None,
+        })
+        .collect();
+    let elsewhere = if missed.is_empty() {
+        HashSet::new()
+    } else {
+        courier.on_other_pods(&missed).await
+    };
+    let mut outcomes: Vec<(Delivery, Vec<ObjectId>)> = Vec::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for ((row, send), took) in rows.iter().zip(&sends).zip(took) {
+        let (Some((target, waits_if_delivered)), Some(delivered), Some(id)) = (send, took, row.id)
+        else {
+            out.push(None);
+            continue;
+        };
+        let d = Delivery {
+            delivered,
+            not_delivered: (!delivered).then(|| {
+                if elsewhere.contains(target) {
+                    code::OTHER_POD
+                } else {
+                    code::OFFLINE
+                }
+            }),
+            waits: delivered && *waits_if_delivered,
+        };
+        match outcomes.iter_mut().find(|(o, _)| *o == d) {
+            Some((_, ids)) => ids.push(id),
+            None => outcomes.push((d, vec![id])),
+        }
+        out.push(Some(d));
+    }
+    for (d, ids) in &outcomes {
+        ledger.complete(ids, *d).await;
+    }
+    out
+}
+
+/// The ledger, the courier and the directory of a running server, for one
+/// org.
 pub(crate) struct Live<'a> {
     pub state: &'a FleetState,
     pub tenant_id: ObjectId,
+    /// The CLI leg sends within the org (`send_to_agent_in_tenant`); the web
+    /// routes send as they always have (`send_to_agent`), to a target they
+    /// resolved live in the org.
+    pub in_tenant: bool,
+}
+
+impl<'a> Live<'a> {
+    pub(crate) fn cli(state: &'a FleetState, tenant_id: ObjectId) -> Self {
+        Self {
+            state,
+            tenant_id,
+            in_tenant: true,
+        }
+    }
+
+    pub(crate) fn web(state: &'a FleetState, tenant_id: ObjectId) -> Self {
+        Self {
+            state,
+            tenant_id,
+            in_tenant: false,
+        }
+    }
 }
 
 impl Ledger for Live<'_> {
-    async fn open(&self, row: &UpdateAuditEvent) -> Option<ObjectId> {
-        if !self.state.settings.rc.update_audit {
-            return None;
-        }
-        match self.state.update_audit.record(row).await {
-            Ok(id) => Some(id),
-            Err(e) => {
-                warn!(tenant = %self.tenant_id, target = ?row.target, road = %row.road, %e,
-                    alert = "update_audit_write", "update push: the audit row could not be written; the push goes on");
-                None
-            }
-        }
-    }
-
-    async fn close(
-        &self,
-        id: ObjectId,
-        delivered: bool,
-        not_delivered: Option<&'static str>,
-        waits: bool,
-    ) {
-        if let Err(e) = self
-            .state
-            .update_audit
-            .complete(id, delivered, not_delivered, waits)
-            .await
-        {
-            warn!(tenant = %self.tenant_id, row = %id, %e,
-                alert = "update_audit_write", "update push: the audit row could not be completed");
-        }
-    }
-
-    async fn refused(&self, rows: &[UpdateAuditEvent]) {
-        if !self.state.settings.rc.update_audit {
+    async fn write(&self, rows: &[UpdateAuditEvent]) {
+        if !self.state.settings.rc.update_audit || rows.is_empty() {
             return;
         }
         if let Err(e) = self.state.update_audit.record_many(rows).await {
             warn!(tenant = %self.tenant_id, rows = rows.len(), %e,
-                alert = "update_audit_write", "update push: the refusal rows could not be written");
+                alert = "update_audit_write", "update push: the audit rows could not be written; the push goes on");
+        }
+    }
+
+    async fn complete(&self, ids: &[ObjectId], d: Delivery) {
+        if !self.state.settings.rc.update_audit {
+            return;
+        }
+        if let Err(e) = self
+            .state
+            .update_audit
+            .complete_many(ids, d.delivered, d.not_delivered, d.waits)
+            .await
+        {
+            warn!(tenant = %self.tenant_id, rows = ids.len(), %e,
+                alert = "update_audit_write", "update push: the audit rows could not be completed");
         }
     }
 }
 
 impl Courier for Live<'_> {
     fn send(&self, target: ObjectId, frame: ServerMsg) -> bool {
-        // Tenant-scoped: a device another org borrowed is not reachable from
-        // this org's request because both know its id.
-        self.state
-            .rc_hub
-            .send_to_agent_in_tenant(target, self.tenant_id, frame)
-            .is_ok()
+        if self.in_tenant {
+            // Tenant-scoped: a device another org borrowed is not reachable
+            // from this org's request because both know its id.
+            self.state
+                .rc_hub
+                .send_to_agent_in_tenant(target, self.tenant_id, frame)
+                .is_ok()
+        } else {
+            self.state.rc_hub.send_to_agent(target, frame).is_ok()
+        }
     }
 
-    async fn whereabouts(&self, target: ObjectId) -> &'static str {
+    async fn on_other_pods(&self, targets: &[ObjectId]) -> HashSet<ObjectId> {
         let Some(redis) = &self.state.redis_pubsub else {
-            return code::OFFLINE;
+            return HashSet::new();
         };
+        let hexes: Vec<String> = targets.iter().map(|t| t.to_hex()).collect();
+        let here = redis.instance_id();
         match tokio::time::timeout(
             Duration::from_millis(200),
-            redis.agent_presence_foreign(&target.to_hex()),
+            redis.agent_presence_get_many(&hexes),
         )
         .await
         {
-            Ok(Ok(Some(_))) => code::OTHER_POD,
-            _ => code::OFFLINE,
+            Ok(Ok(owners)) => targets
+                .iter()
+                .zip(owners)
+                .filter_map(|(t, owner)| owner.filter(|o| !o.starts_with(here)).map(|_| *t))
+                .collect(),
+            _ => HashSet::new(),
+        }
+    }
+}
+
+impl Devices for Live<'_> {
+    async fn live_by_ids(&self, ids: &[ObjectId]) -> Vec<Agent> {
+        match self
+            .state
+            .agents
+            .find_live_many_in_tenant(self.tenant_id, ids)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(tenant = %self.tenant_id, %e,
+                    "update push (cli): the named ids could not be read; each is looked for by name");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn newest(&self) -> Vec<Agent> {
+        match self
+            .state
+            .agents
+            .list_for_tenant(
+                self.tenant_id,
+                &PaginationParams {
+                    page: 1,
+                    per_page: NAME_LISTING,
+                    before: None,
+                },
+            )
+            .await
+        {
+            Ok(page) => page.items,
+            Err(e) => {
+                warn!(tenant = %self.tenant_id, %e,
+                    "update push (cli): the org's devices could not be listed; a name resolves to none");
+                Vec::new()
+            }
         }
     }
 }
@@ -361,7 +628,9 @@ impl Courier for Live<'_> {
 // The web road's record (P1)
 // ────────────────────────────────────────────────────────────────────────────
 
-/// A web push's row for one target, before anything is decided about it.
+/// A web push's row for one target, before anything is decided about it. The
+/// record keeps at most [`UpdateAuditEvent::MAX_PIN`] characters of the pin,
+/// as the CLI road's does: the push itself carries the pin as asked.
 pub(crate) fn web_row(
     tenant_id: ObjectId,
     admin: ObjectId,
@@ -372,54 +641,115 @@ pub(crate) fn web_row(
     let mut row = UpdateAuditEvent::new(tenant_id, UpdateAuditEvent::WEB);
     row.caller = Some(admin);
     row.target = Some(target);
-    row.pin = pin.map(str::to_string);
+    row.pin = pin.map(|p| UpdateAuditEvent::clamp(p, UpdateAuditEvent::MAX_PIN));
     row.force = force;
     row
 }
 
-/// A web push the route refused for this target, as its row.
+/// A web push the route refused for this target, its row written alone (the
+/// one-device route, which answers the refusal at once).
 pub(crate) async fn record_web_refusal(state: &FleetState, mut row: UpdateAuditEvent, code: &str) {
     row.refused_code = Some(code.to_string());
-    let live = Live {
-        state,
-        tenant_id: row.tenant_id,
-    };
-    live.open(&row).await;
+    Live::web(state, row.tenant_id).write(&[row]).await;
 }
 
-/// A web push about to be sent: its row, pending. The id, when written.
-pub(crate) async fn open_web_push(
-    state: &FleetState,
+/// One target of a web push, decided: refused, with its row and its result,
+/// or to be pushed, with its row, its id and whether it advertises
+/// `update-wait`.
+pub(crate) enum WebTarget {
+    Refused(UpdateAuditEvent, TriggerUpdateResult),
+    Push(UpdateAuditEvent, ObjectId, bool),
+}
+
+/// A web push the route refused for this target (`code`, with `result`).
+pub(crate) fn web_refused(
+    mut row: UpdateAuditEvent,
+    code: &str,
+    result: TriggerUpdateResult,
+) -> WebTarget {
+    row.refused_code = Some(code.to_string());
+    WebTarget::Refused(row, result)
+}
+
+/// A web push about to be sent to `target`.
+pub(crate) fn web_pending(
     mut row: UpdateAuditEvent,
     push: &Push,
-) -> Option<ObjectId> {
+    target: ObjectId,
+    caps: &AgentCaps,
+) -> WebTarget {
     row.deadline_secs = Some(push.deadline_secs);
     row.push_id = Some(push.push_id.clone());
-    row.not_delivered = Some(UpdateAuditEvent::PENDING.to_string());
-    let live = Live {
-        state,
-        tenant_id: row.tenant_id,
-    };
-    live.open(&row).await
+    WebTarget::Push(row, target, caps.has_rpc(RpcCap::UpdateWait))
 }
 
-/// A web push sent: its row completed.
-pub(crate) async fn close_web_push(
+/// A web route's targets, through the record gate ([`push_all`]): every row
+/// in one write before any frame is sent, the frames, then the pushes' rows
+/// completed. Each target's result, in order.
+pub(crate) async fn push_web(
     state: &FleetState,
     tenant_id: ObjectId,
-    id: Option<ObjectId>,
+    targets: Vec<WebTarget>,
+    push: &Push,
+) -> Vec<TriggerUpdateResult> {
+    let mut planned = Vec::with_capacity(targets.len());
+    // A refusal's result, or a push's target until its send says.
+    let mut slots: Vec<Result<TriggerUpdateResult, ObjectId>> = Vec::with_capacity(targets.len());
+    for t in targets {
+        match t {
+            WebTarget::Refused(row, result) => {
+                planned.push(Planned { row, send: None });
+                slots.push(Ok(result));
+            }
+            WebTarget::Push(row, aid, waits_if_delivered) => {
+                planned.push(Planned {
+                    row,
+                    send: Some((aid, waits_if_delivered)),
+                });
+                slots.push(Err(aid));
+            }
+        }
+    }
+    let live = Live::web(state, tenant_id);
+    let deliveries = push_all(&live, &live, planned, &push.frame()).await;
+    slots
+        .into_iter()
+        .zip(deliveries)
+        .map(|(slot, d)| match slot {
+            Ok(result) => result,
+            Err(aid) => web_result(push, aid, d.unwrap_or_default()),
+        })
+        .collect()
+}
+
+/// [`push_web`] for the one-device route's one target, about to be pushed.
+pub(crate) async fn push_web_one(
+    state: &FleetState,
+    tenant_id: ObjectId,
+    row: UpdateAuditEvent,
+    push: &Push,
     target: ObjectId,
-    delivered: bool,
-    waits: bool,
-) {
-    let Some(id) = id else { return };
-    let live = Live { state, tenant_id };
-    let not_delivered = if delivered {
-        None
-    } else {
-        Some(live.whereabouts(target).await)
-    };
-    live.close(id, delivered, not_delivered, waits).await;
+    caps: &AgentCaps,
+) -> TriggerUpdateResult {
+    let one = web_pending(row, push, target, caps);
+    push_web(state, tenant_id, vec![one], push)
+        .await
+        .pop()
+        .unwrap_or_else(|| web_result(push, target, Delivery::default()))
+}
+
+/// A pushed web target's result, from what its send did: it waits only if
+/// it was delivered and the device advertises `update-wait` (equality).
+fn web_result(push: &Push, aid: ObjectId, d: Delivery) -> TriggerUpdateResult {
+    TriggerUpdateResult {
+        agent_id: aid.to_hex(),
+        delivered: d.delivered,
+        waits: d.waits,
+        push_id: d.delivered.then(|| push.push_id.clone()),
+        deadline_secs: d.delivered.then_some(push.deadline_secs),
+        refused: None,
+        refused_code: None,
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -436,42 +766,34 @@ fn refuse(request_id: &str, code: &str, reason: impl Into<String>) -> ServerMsg 
     }
 }
 
-/// A CLI row for one named target, before anything is decided about it.
-fn cli_row(
+/// What every row of one CLI request shares. `request_id` and `pin` are
+/// already cut to their bounds.
+struct CliRequest<'a> {
     tenant_id: ObjectId,
-    caller: Option<ObjectId>,
     origin: ObjectId,
-    request_id: &str,
-    named: &str,
-    pin: Option<&str>,
-) -> UpdateAuditEvent {
-    let mut row = UpdateAuditEvent::new(tenant_id, UpdateAuditEvent::CLI);
-    row.caller = caller;
-    row.origin_agent_id = Some(origin);
-    row.request_id = Some(request_id.to_string());
-    row.target_named = Some(UpdateAuditEvent::clamp_named(named));
-    row.pin = pin.map(str::to_string);
-    row
+    request_id: &'a str,
+    pin: Option<String>,
 }
 
-/// Rows for a request refused as a whole, one per named target.
-fn refused_rows(
-    tenant_id: ObjectId,
-    caller: Option<ObjectId>,
-    origin: ObjectId,
-    request_id: &str,
-    named: &[String],
-    pin: Option<&str>,
-    code: &str,
-) -> Vec<UpdateAuditEvent> {
-    named
-        .iter()
-        .map(|n| {
-            let mut row = cli_row(tenant_id, caller, origin, request_id, n, pin);
-            row.refused_code = Some(code.to_string());
-            row
-        })
-        .collect()
+impl CliRequest<'_> {
+    /// A row for one named target, before anything is decided about it.
+    fn row(&self, caller: Option<ObjectId>, named: &str) -> UpdateAuditEvent {
+        let mut row = UpdateAuditEvent::new(self.tenant_id, UpdateAuditEvent::CLI);
+        row.caller = caller;
+        row.origin_agent_id = Some(self.origin);
+        row.request_id = Some(self.request_id.to_string());
+        row.target_named = Some(UpdateAuditEvent::clamp_named(named));
+        row.pin = self.pin.clone();
+        row
+    }
+
+    /// The ONE row of a request refused as a whole: it names the request.
+    fn whole(&self, caller: Option<ObjectId>, named: &[String], code: &str) -> UpdateAuditEvent {
+        let mut row = self.row(caller, "");
+        row.target_named = Some(named_summary(named));
+        row.refused_code = Some(code.to_string());
+        row
+    }
 }
 
 /// One target's refusal, as its result.
@@ -491,6 +813,17 @@ fn refused_result(
     }
 }
 
+/// One named target's place in the answer: decided, or a push whose send
+/// decides it.
+enum Slot {
+    Done(UpdatePushResult),
+    Pushed {
+        named: String,
+        aid: ObjectId,
+        name: String,
+    },
+}
+
 /// FR-168 P2 — a device asked to push an update to named devices
 /// (`rc:update.request`). Every request is answered: the caller is blocked
 /// on [`ServerMsg::UpdateResponse`].
@@ -507,6 +840,9 @@ pub async fn handle_request(
     pin: Option<String>,
 ) -> ServerMsg {
     let rc = &state.settings.rc;
+    // The request id as every row, log line and the answer keep it: a
+    // daemon's are 24 characters, so its waiter still matches.
+    let request_id = UpdateAuditEvent::clamp(&request_id, UpdateAuditEvent::MAX_REQUEST_ID);
     // 1. The switch. Off writes no row: the leg does not exist.
     if !rc.update_request {
         return refuse(
@@ -515,22 +851,23 @@ pub async fn handle_request(
             "the server's update push from the CLI is off (rc.update_request)",
         );
     }
-    let live = Live { state, tenant_id };
-    let pin = pin.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
-    let named = distinct(targets);
+    let live = Live::cli(state, tenant_id);
+    let pin = pin.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let request = CliRequest {
+        tenant_id,
+        origin: origin_agent_id,
+        request_id: &request_id,
+        pin: pin.map(|p| UpdateAuditEvent::clamp(p, UpdateAuditEvent::MAX_PIN)),
+    };
 
-    // 2. The rate, charged to every request the switch admits.
-    if !state.update_request_limiter.check(origin_agent_id, 1) {
-        let mut row = cli_row(
-            tenant_id,
-            None,
-            origin_agent_id,
-            &request_id,
-            &format!("({} named)", named.len()),
-            pin.as_deref(),
-        );
-        row.refused_code = Some(code::RATE_LIMITED.to_string());
-        live.refused(std::slice::from_ref(&row)).await;
+    // 2. The rate, charged to every request the switch admits, before
+    //    anything in it is read. Its row once a window, however many frames.
+    let limiter = &state.update_request_limiter;
+    if !limiter.rate.check(origin_agent_id, 1) {
+        if limiter.audited.once(origin_agent_id, RATE_AUDIT_MAX_KEYS) {
+            live.write(&[request.whole(None, &targets, code::RATE_LIMITED)])
+                .await;
+        }
         return refuse(
             &request_id,
             code::RATE_LIMITED,
@@ -538,27 +875,24 @@ pub async fn handle_request(
         );
     }
 
-    // 3. The size.
-    if named.len() > MAX_TARGETS {
-        let mut row = cli_row(
-            tenant_id,
-            None,
-            origin_agent_id,
-            &request_id,
-            &format!("({} named)", named.len()),
-            pin.as_deref(),
-        );
-        row.refused_code = Some(code::TOO_MANY_TARGETS.to_string());
-        live.refused(std::slice::from_ref(&row)).await;
+    // 3. The request as sent: its size, then its pin.
+    if targets.len() > MAX_TARGETS {
+        live.write(&[request.whole(None, &targets, code::TOO_MANY_TARGETS)])
+            .await;
         return refuse(
             &request_id,
             code::TOO_MANY_TARGETS,
             format!(
                 "{} targets named, at most {MAX_TARGETS} a request",
-                named.len()
+                targets.len()
             ),
         );
     }
+    if let Some((c, reason)) = pin.and_then(pin_grammar_refusal) {
+        live.write(&[request.whole(None, &targets, c)]).await;
+        return refuse(&request_id, c, reason);
+    }
+    let named = distinct(targets);
 
     // 4. The origin, LIVE in this org: a removed device has no principal and
     //    no flag, whatever its tombstone says.
@@ -569,16 +903,8 @@ pub async fn handle_request(
     {
         Ok(a) => a,
         Err(e) => {
-            live.refused(&refused_rows(
-                tenant_id,
-                None,
-                origin_agent_id,
-                &request_id,
-                &named,
-                pin.as_deref(),
-                code::ORIGIN_NOT_ALLOWED,
-            ))
-            .await;
+            live.write(&[request.whole(None, &named, code::ORIGIN_NOT_ALLOWED)])
+                .await;
             warn!(tenant = %tenant_id, origin = %origin_agent_id, %e,
                 "update push (cli): the origin is not a live device of this org");
             return refuse(
@@ -603,16 +929,8 @@ pub async fn handle_request(
         }
     };
     if let Some(reason) = refusal {
-        live.refused(&refused_rows(
-            tenant_id,
-            Some(owner),
-            origin_agent_id,
-            &request_id,
-            &named,
-            pin.as_deref(),
-            code::FORBIDDEN,
-        ))
-        .await;
+        live.write(&[request.whole(Some(owner), &named, code::FORBIDDEN)])
+            .await;
         info!(tenant = %tenant_id, origin = %origin_agent_id, owner = %owner, %reason,
             "update push (cli): refused, forbidden");
         return refuse(&request_id, code::FORBIDDEN, reason);
@@ -620,16 +938,8 @@ pub async fn handle_request(
 
     // 6. The origin's flag.
     if !origin.cli_origin.update_push {
-        live.refused(&refused_rows(
-            tenant_id,
-            Some(owner),
-            origin_agent_id,
-            &request_id,
-            &named,
-            pin.as_deref(),
-            code::ORIGIN_NOT_ALLOWED,
-        ))
-        .await;
+        live.write(&[request.whole(Some(owner), &named, code::ORIGIN_NOT_ALLOWED)])
+            .await;
         info!(tenant = %tenant_id, origin = %origin_agent_id, owner = %owner,
             "update push (cli): refused, the origin is not flagged");
         return refuse(
@@ -640,74 +950,89 @@ pub async fn handle_request(
         );
     }
 
-    // 7. Each target.
+    // 7. Each target: resolved in one pass, decided, then every row written
+    //    and every push sent together (`push_all`).
     let deadline = rc
         .update_request_deadline_secs
         .unwrap_or(CLI_PUSH_DEADLINE_SECS);
-    let push = Push::with_deadline(pin.clone(), deadline);
-    let mut results = Vec::with_capacity(named.len());
-    let mut pushed = std::collections::HashSet::new();
-    let (mut delivered, mut refused) = (0usize, 0usize);
-    for n in &named {
-        let mut row = cli_row(
-            tenant_id,
-            Some(owner),
-            origin_agent_id,
-            &request_id,
-            n,
-            pin.as_deref(),
-        );
-        let Some(agent) = crate::socket::resolve_exec_target(state, tenant_id, n).await else {
+    let push = Push::with_deadline(pin.map(str::to_string), deadline);
+    let resolved = resolve_all(&live, &named).await;
+    let mut planned = Vec::with_capacity(named.len());
+    let mut slots = Vec::with_capacity(named.len());
+    let mut pushed = HashSet::new();
+    for (n, found) in named.iter().zip(resolved) {
+        let mut row = request.row(Some(owner), n);
+        // Not a live device of this org. (A row read back with no id is the
+        // same answer, recorded, never a result dropped.)
+        let Some((agent, aid)) = found.and_then(|a| a.id.map(|id| (a, id))) else {
             row.refused_code = Some(code::NOT_FOUND.to_string());
-            live.open(&row).await;
-            refused += 1;
-            results.push(refused_result(
+            planned.push(Planned { row, send: None });
+            slots.push(Slot::Done(refused_result(
                 n,
                 None,
                 code::NOT_FOUND,
-                format!("no device named {n:?} in this organization"),
-            ));
+                format!(
+                    "no device named {:?} in this organization",
+                    UpdateAuditEvent::clamp_named(n)
+                ),
+            )));
             continue;
         };
-        let Some(aid) = agent.id else { continue };
         // A device named twice (by id and by name) is pushed once.
         if !pushed.insert(aid) {
             continue;
         }
         row.target = Some(aid);
-        if let Some((c, reason)) = target_refusal(
-            origin_agent_id,
-            named.len(),
-            &agent,
-            pin.as_deref(),
-            rc.update_wait,
-        ) {
+        if let Some((c, reason)) =
+            target_refusal(origin_agent_id, named.len(), &agent, pin, rc.update_wait)
+        {
             row.refused_code = Some(c.to_string());
-            live.open(&row).await;
-            refused += 1;
-            results.push(refused_result(n, Some(&agent), c, reason));
+            planned.push(Planned { row, send: None });
+            slots.push(Slot::Done(refused_result(n, Some(&agent), c, reason)));
             continue;
         }
         row.deadline_secs = Some(push.deadline_secs);
         row.push_id = Some(push.push_id.clone());
-        let waits_if_delivered = agent.capabilities.has_rpc(RpcCap::UpdateWait);
-        let d = push_one(&live, &live, row, aid, push.frame(), waits_if_delivered).await;
-        if d.delivered {
-            delivered += 1;
-        }
-        results.push(UpdatePushResult {
-            target: n.clone(),
-            agent_id: Some(aid.to_hex()),
-            name: Some(agent.name.clone()),
-            delivered: d.delivered,
-            not_delivered: d.not_delivered.map(str::to_string),
-            waits: d.waits,
-            push_id: Some(push.push_id.clone()),
-            deadline_secs: Some(push.deadline_secs),
-            refused: None,
-            reason: None,
+        planned.push(Planned {
+            row,
+            send: Some((aid, agent.capabilities.has_rpc(RpcCap::UpdateWait))),
+        });
+        slots.push(Slot::Pushed {
+            named: n.clone(),
+            aid,
+            name: agent.name,
         });
     }
+    let deliveries = push_all(&live, &live, planned, &push.frame()).await;
+    let (mut delivered, mut refused) = (0usize, 0usize);
+    let results: Vec<UpdatePushResult> = slots
+        .into_iter()
+        .zip(deliveries)
+        .map(|(slot, d)| match slot {
+            Slot::Done(r) => {
+                refused += 1;
+                r
+            }
+            Slot::Pushed { named, aid, name } => {
+                let d = d.unwrap_or_default();
+                if d.delivered {
+                    delivered += 1;
+                }
+                UpdatePushResult {
+                    target: named,
+                    agent_id: Some(aid.to_hex()),
+                    name: Some(name),
+                    delivered: d.delivered,
+                    not_delivered: d.not_delivered.map(str::to_string),
+                    waits: d.waits,
+                    push_id: Some(push.push_id.clone()),
+                    deadline_secs: Some(push.deadline_secs),
+                    refused: None,
+                    reason: None,
+                }
+            }
+        })
+        .collect();
     info!(
         tenant = %tenant_id, origin = %origin_agent_id, owner = %owner, %request_id,
         requested = named.len(), delivered, refused, pin = ?push.pin,
@@ -882,12 +1207,15 @@ pub struct UpdateAuditResponse {
 }
 
 /// `GET /api/tenant/{tenant_id}/update-audit` — the org's update pushes,
-/// newest first, from both roads. `MANAGE_AGENTS`, the right a push needs.
+/// newest first, from both roads. `MANAGE_AGENTS`, the right a push needs,
+/// decided before the query is read (review r1): `Query<T>` as an extractor
+/// answers a query that does not parse 400 before the handler runs, so a
+/// caller the gate refuses was told about the query instead.
 pub async fn audit(
     State(state): State<FleetState>,
     auth: AuthUser,
     Path(tenant_id): Path<String>,
-    Query(q): Query<UpdateAuditQuery>,
+    q: Result<Query<UpdateAuditQuery>, QueryRejection>,
 ) -> Result<Json<UpdateAuditResponse>, ApiError> {
     let tid = ObjectId::parse_str(&tenant_id)
         .map_err(|_| ApiError::BadRequest("Invalid tenant_id".into()))?;
@@ -899,6 +1227,7 @@ pub async fn audit(
         "MANAGE_AGENTS",
     )
     .await?;
+    let Query(q) = q.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let oid = |v: &Option<String>, what: &str| -> Result<Option<ObjectId>, ApiError> {
         v.as_deref()
             .map(|s| {
@@ -1084,6 +1413,20 @@ mod tests {
         assert_eq!(d, vec!["a".to_string(), "b".to_string()]);
     }
 
+    /// A request refused as a whole is named on its one row: how many, then
+    /// the names as far as the bound reaches, never further.
+    #[test]
+    fn a_whole_requests_row_names_it_within_the_bound() {
+        assert_eq!(named_summary(&[]), "(0 named)");
+        assert_eq!(named_summary(&["a".into(), "b".into()]), "(2 named) a, b");
+        let many: Vec<String> = (0..1000).map(|i| format!("device-{i}")).collect();
+        let s = named_summary(&many);
+        assert!(s.starts_with("(1000 named) device-0, device-1, "), "{s}");
+        assert!(s.chars().count() <= UpdateAuditEvent::MAX_NAMED + 1, "{s}");
+        let huge = vec!["x".repeat(1 << 20)];
+        assert!(named_summary(&huge).chars().count() <= UpdateAuditEvent::MAX_NAMED + 1);
+    }
+
     /// What happened, in order, to the fakes below.
     #[derive(Default)]
     struct Trace(Mutex<Vec<String>>);
@@ -1097,40 +1440,51 @@ mod tests {
         }
     }
 
-    struct FakeLedger<'a>(&'a Trace, bool);
+    /// A ledger that notes each write: how many rows, and of those how many
+    /// pending; and each completion with its outcome.
+    struct FakeLedger<'a>(&'a Trace);
     impl Ledger for FakeLedger<'_> {
-        async fn open(&self, row: &UpdateAuditEvent) -> Option<ObjectId> {
-            self.0.note(format!(
-                "open {}",
-                row.not_delivered.as_deref().unwrap_or("-")
-            ));
-            self.1.then(ObjectId::new)
+        async fn write(&self, rows: &[UpdateAuditEvent]) {
+            assert!(rows.iter().all(|r| r.id.is_some()), "ids set first");
+            let pending = rows
+                .iter()
+                .filter(|r| r.not_delivered.as_deref() == Some(UpdateAuditEvent::PENDING))
+                .count();
+            self.0
+                .note(format!("write {} rows, {pending} pending", rows.len()));
         }
-        async fn close(
-            &self,
-            _id: ObjectId,
-            delivered: bool,
-            not_delivered: Option<&'static str>,
-            waits: bool,
-        ) {
+        async fn complete(&self, ids: &[ObjectId], d: Delivery) {
             self.0.note(format!(
-                "close delivered={delivered} not_delivered={} waits={waits}",
-                not_delivered.unwrap_or("-")
+                "complete {} delivered={} not_delivered={} waits={}",
+                ids.len(),
+                d.delivered,
+                d.not_delivered.unwrap_or("-"),
+                d.waits
             ));
         }
-        async fn refused(&self, _rows: &[UpdateAuditEvent]) {}
     }
 
-    struct FakeCourier<'a>(&'a Trace, bool, &'static str);
+    /// A courier whose sockets here hold `here`, and whose other pods hold
+    /// `there`.
+    struct FakeCourier<'a> {
+        trace: &'a Trace,
+        here: Vec<ObjectId>,
+        there: Vec<ObjectId>,
+    }
     impl Courier for FakeCourier<'_> {
-        fn send(&self, _target: ObjectId, frame: ServerMsg) -> bool {
+        fn send(&self, target: ObjectId, frame: ServerMsg) -> bool {
             assert!(matches!(frame, ServerMsg::UpdateNow { .. }));
-            self.0.note("send");
-            self.1
+            self.trace.note("send");
+            self.here.contains(&target)
         }
-        async fn whereabouts(&self, _target: ObjectId) -> &'static str {
-            self.0.note("whereabouts");
-            self.2
+        async fn on_other_pods(&self, targets: &[ObjectId]) -> HashSet<ObjectId> {
+            self.trace
+                .note(format!("where are {} undelivered", targets.len()));
+            targets
+                .iter()
+                .filter(|t| self.there.contains(t))
+                .copied()
+                .collect()
         }
     }
 
@@ -1138,84 +1492,163 @@ mod tests {
         Push::with_deadline(None, 25_200).frame()
     }
 
-    /// The record gate: the row is written, pending, BEFORE the frame is
-    /// sent, and completed after it with what the send did.
+    fn pushing(target: ObjectId, waits: bool) -> Planned {
+        Planned {
+            row: UpdateAuditEvent::new(ObjectId::new(), UpdateAuditEvent::CLI),
+            send: Some((target, waits)),
+        }
+    }
+
+    fn refusing() -> Planned {
+        let mut row = UpdateAuditEvent::new(ObjectId::new(), UpdateAuditEvent::CLI);
+        row.refused_code = Some(code::NOT_FOUND.into());
+        Planned { row, send: None }
+    }
+
+    /// The record gate, for a whole request: every row in ONE write, the
+    /// pushes' pending, BEFORE any frame is sent; ONE read of where the
+    /// undelivered devices are; then one completion per outcome.
     #[tokio::test]
-    async fn the_row_is_written_pending_before_the_send() {
+    async fn every_row_is_written_before_any_frame_and_completed_per_outcome() {
         let t = Trace::default();
-        let row = UpdateAuditEvent::new(ObjectId::new(), UpdateAuditEvent::CLI);
-        let d = push_one(
-            &FakeLedger(&t, true),
-            &FakeCourier(&t, true, code::OFFLINE),
-            row,
+        let (a, b, c, d) = (
             ObjectId::new(),
-            frame(),
-            true,
+            ObjectId::new(),
+            ObjectId::new(),
+            ObjectId::new(),
+        );
+        let courier = FakeCourier {
+            trace: &t,
+            here: vec![a, b],
+            there: vec![c],
+        };
+        let got = push_all(
+            &FakeLedger(&t),
+            &courier,
+            vec![
+                pushing(a, true),
+                refusing(),
+                pushing(b, true),
+                pushing(c, true),
+                pushing(d, false),
+            ],
+            &frame(),
         )
         .await;
         assert_eq!(
             t.read(),
             vec![
-                "open pending".to_string(),
+                "write 5 rows, 4 pending".to_string(),
                 "send".into(),
-                "close delivered=true not_delivered=- waits=true".into(),
+                "send".into(),
+                "send".into(),
+                "send".into(),
+                "where are 2 undelivered".into(),
+                "complete 2 delivered=true not_delivered=- waits=true".into(),
+                "complete 1 delivered=false not_delivered=other_pod waits=false".into(),
+                "complete 1 delivered=false not_delivered=offline waits=false".into(),
             ]
         );
-        assert_eq!(
-            d,
-            Delivery {
-                delivered: true,
-                not_delivered: None,
-                waits: true
-            }
-        );
+        let delivered = Delivery {
+            delivered: true,
+            not_delivered: None,
+            waits: true,
+        };
+        assert_eq!(got[0], Some(delivered));
+        assert_eq!(got[1], None, "a refusal sends nothing");
+        assert_eq!(got[2], Some(delivered));
+        assert_eq!(got[3].and_then(|d| d.not_delivered), Some(code::OTHER_POD));
+        assert_eq!(got[4].and_then(|d| d.not_delivered), Some(code::OFFLINE));
     }
 
-    /// A frame no socket here took: where the device is, on the row and in
-    /// the answer, and nothing waits.
+    /// A request of refusals only, or of pushes every socket here took, asks
+    /// nothing of the other pods.
     #[tokio::test]
-    async fn a_push_no_socket_took_says_where_the_device_is() {
+    async fn no_read_of_other_pods_when_nothing_was_missed() {
         let t = Trace::default();
-        let row = UpdateAuditEvent::new(ObjectId::new(), UpdateAuditEvent::CLI);
-        let d = push_one(
-            &FakeLedger(&t, true),
-            &FakeCourier(&t, false, code::OTHER_POD),
-            row,
-            ObjectId::new(),
-            frame(),
-            true,
+        let a = ObjectId::new();
+        let courier = FakeCourier {
+            trace: &t,
+            here: vec![a],
+            there: Vec::new(),
+        };
+        push_all(
+            &FakeLedger(&t),
+            &courier,
+            vec![refusing(), pushing(a, false)],
+            &frame(),
         )
         .await;
         assert_eq!(
             t.read(),
             vec![
-                "open pending".to_string(),
+                "write 2 rows, 1 pending".to_string(),
                 "send".into(),
-                "whereabouts".into(),
-                "close delivered=false not_delivered=other_pod waits=false".into(),
+                "complete 1 delivered=true not_delivered=- waits=false".into(),
             ]
         );
-        assert_eq!(d.not_delivered, Some(code::OTHER_POD));
-        assert!(!d.waits);
     }
 
-    /// A row that could not be written does not stop the push: the push
-    /// goes on with its tracing line, as every audit write does.
+    /// A directory that counts its reads.
+    struct FakeDevices {
+        rows: Vec<Agent>,
+        by_ids: Mutex<usize>,
+        listings: Mutex<usize>,
+    }
+    impl Devices for FakeDevices {
+        async fn live_by_ids(&self, ids: &[ObjectId]) -> Vec<Agent> {
+            *self.by_ids.lock().unwrap() += 1;
+            self.rows
+                .iter()
+                .filter(|a| a.id.is_some_and(|i| ids.contains(&i)))
+                .cloned()
+                .collect()
+        }
+        async fn newest(&self) -> Vec<Agent> {
+            *self.listings.lock().unwrap() += 1;
+            self.rows.clone()
+        }
+    }
+
+    /// Review r1 — a request's names resolve as `resolve_exec_target`
+    /// resolves one (an id, then an exact, then a case-insensitive name),
+    /// with ONE read of the ids and ONE listing however many it names.
     #[tokio::test]
-    async fn a_failed_row_does_not_stop_the_push() {
-        let t = Trace::default();
-        let row = UpdateAuditEvent::new(ObjectId::new(), UpdateAuditEvent::CLI);
-        let d = push_one(
-            &FakeLedger(&t, false),
-            &FakeCourier(&t, true, code::OFFLINE),
-            row,
-            ObjectId::new(),
-            frame(),
-            false,
-        )
-        .await;
-        assert_eq!(t.read(), vec!["open pending".to_string(), "send".into()]);
-        assert!(d.delivered && !d.waits);
+    async fn a_request_reads_its_ids_once_and_lists_once() {
+        let (x, y) = (ObjectId::new(), ObjectId::new());
+        let mut named_like_an_id = agent(y, Some("0.4.250"), &[]);
+        let foreign = ObjectId::new().to_hex();
+        named_like_an_id.name = foreign.clone();
+        let devices = FakeDevices {
+            rows: vec![agent(x, Some("0.4.250"), &[]), named_like_an_id],
+            by_ids: Mutex::new(0),
+            listings: Mutex::new(0),
+        };
+        let mut named: Vec<String> = vec![
+            x.to_hex(),
+            "winhost-a".into(),
+            "WINHOST-A".into(),
+            foreign.clone(),
+        ];
+        named.extend((0..996).map(|i| format!("nobody-{i}")));
+        let got = resolve_all(&devices, &named).await;
+        assert_eq!(*devices.by_ids.lock().unwrap(), 1);
+        assert_eq!(*devices.listings.lock().unwrap(), 1);
+        let id_of = |i: usize| got[i].as_ref().and_then(|a| a.id);
+        assert_eq!(id_of(0), Some(x), "by id");
+        assert_eq!(id_of(1), Some(x), "by name");
+        assert_eq!(id_of(2), Some(x), "by name, in another case");
+        assert_eq!(id_of(3), Some(y), "an id nobody has, then a name");
+        assert!(got[4..].iter().all(Option::is_none));
+
+        // Ids alone list nothing.
+        let devices = FakeDevices {
+            rows: vec![agent(x, Some("0.4.250"), &[])],
+            by_ids: Mutex::new(0),
+            listings: Mutex::new(0),
+        };
+        resolve_all(&devices, &[x.to_hex()]).await;
+        assert_eq!(*devices.listings.lock().unwrap(), 0);
     }
 
     /// The CLI's deadline is the periodic budget, never more, never less (D2).

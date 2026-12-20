@@ -241,7 +241,7 @@ duplicate-delivery race below. Any report about a *different* order, and any
 Resolved **once, server-side**, from the order, the claim and the proof
 (`crates/modules/fleet/src/agent.rs:1581-1742`); the grid only names the states
 (`AgentsSection.vue:2341-2403`). The device row also carries `overlay_public_key` and
-`overlay_key_epoch` straight from the proof (`agent.rs:3064-3065`), so an operator
+`overlay_key_epoch` straight from the proof (`agent.rs:3051-3052`), so an operator
 can *see* the key change instead of trusting a chip.
 
 ```mermaid
@@ -498,7 +498,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | report ingest | `crates/modules/network/src/agent_socket.rs:258` → `agent_arms.rs:81-125` |
 | identity stamp at the join | `crates/modules/network/src/overlay.rs:694-717`; `crates/services/src/dao/agent.rs:1377` |
 | the conditional report write | `crates/services/src/dao/agent.rs:1342-1372` |
-| state resolver + grid view | `crates/modules/fleet/src/agent.rs:1581-1742`, `:3057-3065` |
+| state resolver + grid view | `crates/modules/fleet/src/agent.rs:1581-1742`, `:3044-3052` |
 | audit DAO + index plan | `crates/services/src/dao/key_rotation_audit.rs`; `crates/modules/network/src/lib.rs:917-925` |
 | device handler · re-send · ceiling · adoption on reconnect | `agents/roomlerd/src/signaling.rs:7905-7948` → `key_order()` `:4754-4964`, `:4465-4507`, `:4509-4530`, `:1906-1933` |
 | the socket's end (#4780): `end_on_key_rotation` · `close_control_socket` · its answer's bound · the cells | `agents/roomlerd/src/signaling.rs:10363-10369`, `:10398-10412`, `:10377`; `control_close_tests` `:17261` |
