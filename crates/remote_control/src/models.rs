@@ -6180,9 +6180,22 @@ pub struct ExecAuditEvent {
     pub request_id: String,
     /// `cli` | `ui` | `api`.
     pub source: String,
+    /// The shell, as resolved: at most [`Self::SHELL_BYTES`] bytes of it.
     pub shell: String,
-    /// The command verbatim, as submitted.
+    /// The command as submitted, up to its first [`Self::COMMAND_BYTES`]
+    /// bytes (cut on a character boundary). [`Self::command_bytes`] and
+    /// [`Self::command_sha256`] describe the whole of it, so a cut command
+    /// still ties to what was asked. Whole on a row written before them.
     pub command: String,
+    /// The length in bytes of the whole command. More than `command`'s own
+    /// length when the row keeps only its start; 0 on a row written before
+    /// the field, and on a row that names no command.
+    #[serde(default)]
+    pub command_bytes: u64,
+    /// SHA-256 (lowercase hex) of the whole command. Empty on a row written
+    /// before the field, and on a row that names no command.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command_sha256: String,
     pub at: DateTime,
     /// `None` when the request never ran or ended before its result (see
     /// [`Self::denied`]), or the agent failed to report one.
@@ -6221,6 +6234,17 @@ impl ExecAuditEvent {
     /// Cap on the persisted output sample. Keeps a busy fleet's audit
     /// collection bounded while retaining enough to read at a glance.
     pub const SAMPLE_BYTES: usize = 4096;
+    /// Cap on the persisted command, for the same reason: what a row keeps
+    /// is bounded whatever a request carries. The device still receives the
+    /// whole command; only the record of it is cut.
+    pub const COMMAND_BYTES: usize = 4096;
+    /// Cap on the persisted shell name. Every shell a device runs is a short
+    /// word (`powershell` is the longest), so only a name no device runs is
+    /// ever cut.
+    pub const SHELL_BYTES: usize = 64;
+    /// Cap on a request id the row takes from outside the server (a SYSTEM
+    /// service's claim names one in its path). The server's own are 24.
+    pub const REQUEST_ID_BYTES: usize = 64;
 }
 
 /// FR-94 — the record that an administrator anchored a Windows device for

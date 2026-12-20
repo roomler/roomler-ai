@@ -29,6 +29,19 @@
 //! interesting one — without the row, someone probing which devices will run
 //! things for them leaves no trace at all.
 //!
+//! ## What a row keeps
+//!
+//! A row is bounded whatever the request carried: the command's first
+//! [`ExecAuditEvent::COMMAND_BYTES`] bytes with its whole length and a
+//! SHA-256 of the whole, the shell to [`ExecAuditEvent::SHELL_BYTES`], the
+//! output to its sample and hash. The device still receives the whole
+//! command; only its record is cut. A refusal at the gates on the CLI leg
+//! (a device's `rc:rpc.request`) writes its row once per origin device per
+//! [`CLI_REFUSAL_WINDOW`] ([`FleetState::exec_cli_refusal_audited`]), as the
+//! update push's CLI leg records its `rate_limited` refusal: every inbound
+//! frame is a task of its own, so without it each refused frame wrote a row.
+//! Every request that passes the gates writes its row, as before.
+//!
 //! ## Privilege
 //!
 //! Root under systemd. On Windows, SYSTEM through the device's service once
@@ -55,7 +68,7 @@ use roomler_ai_remote_control::{
 use roomler_ai_services::dao::base::PaginationParams;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use roomler_core::{ApiError, extractors::auth::AuthUser, guards::require_permission};
 
@@ -77,6 +90,17 @@ const RESULT_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 /// false "no answer within Ns" while the command was in fact running — the
 /// worst kind of diagnostic, one that lies about the thing being diagnosed.
 const CONSENT_GRACE: std::time::Duration = std::time::Duration::from_secs(35);
+
+/// The window in which a CLI origin's refusals at the gates write one row:
+/// its first refusal of the window. The update push's CLI leg keeps the same
+/// window for its `rate_limited` row (`update_push::REQUEST_WINDOW`).
+pub const CLI_REFUSAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many origins a pod remembers the refusal row of within a window. A
+/// refusal from an origin it cannot remember writes no row: the safe
+/// direction for "we cannot tell whether this origin has its row" is to
+/// write nothing more (`update_push::RATE_AUDIT_MAX_KEYS`, the same bound).
+pub(crate) const CLI_REFUSAL_AUDIT_MAX_KEYS: usize = 50_000;
 
 /// Cap on a bulk fan-out, so one request can't tie up every worker.
 const MAX_BULK_TARGETS: usize = 64;
@@ -201,7 +225,14 @@ pub struct ExecAuditRow {
     pub request_id: String,
     pub source: String,
     pub shell: String,
+    /// At most [`ExecAuditEvent::COMMAND_BYTES`] bytes of the command.
     pub command: String,
+    /// The whole command's length in bytes; more than `command`'s when the
+    /// row keeps only its start. 0 on a row written before the field.
+    pub command_bytes: u64,
+    /// SHA-256 of the whole command; absent on a row written before it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub command_sha256: String,
     pub at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
@@ -231,6 +262,8 @@ impl From<ExecAuditEvent> for ExecAuditRow {
             source: e.source,
             shell: e.shell,
             command: e.command,
+            command_bytes: e.command_bytes,
+            command_sha256: e.command_sha256,
             at: e.at.try_to_rfc3339_string().unwrap_or_default(),
             exit_code: e.exit_code,
             duration_ms: e.duration_ms,
@@ -425,8 +458,12 @@ pub async fn dispatch(
         origin_agent_id: caller.origin_agent_id,
         request_id: request_id.clone(),
         source: caller.source.to_string(),
-        shell: shell.clone(),
-        command: body.command.clone(),
+        shell: clamp_bytes(&shell, ExecAuditEvent::SHELL_BYTES),
+        // Filled where the row is written (`note_command`), so a refusal
+        // whose row is not written never hashes the command.
+        command: String::new(),
+        command_bytes: 0,
+        command_sha256: String::new(),
         at: DateTime::now(),
         exit_code: None,
         duration_ms: None,
@@ -450,13 +487,12 @@ pub async fn dispatch(
         )
     };
 
-    let (audit, outcome) = match authorize(state, tenant_id, agent, caller, &shell).await {
+    let gates = authorize(state, tenant_id, agent, caller, &shell).await;
+    let refused_at_gates = gates.as_ref().err().copied();
+    let (mut audit, outcome) = match gates {
+        // Logged below, where it is decided whether its row is written.
         Err(reason) => {
             let message = deny_message(reason, agent.os);
-            warn!(
-                %agent_id, user = %caller.user_id, ?reason,
-                "fleet-rpc: refused"
-            );
             deny(audit, reason, message)
         }
         Ok(org_name) => {
@@ -598,11 +634,32 @@ pub async fn dispatch(
         }
     };
 
+    // Every request that passed the gates writes its row. A refusal at them
+    // writes its row unless it is a CLI origin's refusal past its first of
+    // the window, decided in memory before any write.
+    let write = refused_at_gates.is_none() || refusal_row_due(state, caller);
+    if let Some(reason) = refused_at_gates {
+        if write {
+            warn!(
+                %agent_id, user = %caller.user_id, ?reason,
+                "fleet-rpc: refused"
+            );
+        } else {
+            debug!(
+                %agent_id, user = %caller.user_id, origin = ?caller.origin_agent_id, ?reason,
+                "fleet-rpc: refused; the origin's refusal row of this window is already written"
+            );
+        }
+    }
+
     // Best-effort: the audit write must never gate the command's result. A
     // dropped row is logged loudly because it is the record someone will look
     // for later.
-    if let Err(e) = state.exec_audit.record(audit).await {
-        warn!(%agent_id, %e, "fleet-rpc: audit write failed");
+    if write {
+        note_command(&mut audit, &body.command);
+        if let Err(e) = state.exec_audit.record(audit).await {
+            warn!(%agent_id, %e, "fleet-rpc: audit write failed");
+        }
     }
 
     ExecResponse {
@@ -784,14 +841,52 @@ fn drops_to_console_user(state: &FleetState, agent: &Agent) -> bool {
 /// UTF-8 output would panic the moment a command prints anything non-ASCII,
 /// which on a German-locale Windows host is immediately.
 fn truncate_sample(s: &str) -> String {
-    if s.len() <= ExecAuditEvent::SAMPLE_BYTES {
+    clamp_bytes(s, ExecAuditEvent::SAMPLE_BYTES)
+}
+
+/// At most the first `max` bytes of `s`, cut on a character boundary.
+pub(crate) fn clamp_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
         return s.to_string();
     }
-    let mut end = ExecAuditEvent::SAMPLE_BYTES;
+    let mut end = max;
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
     s[..end].to_string()
+}
+
+/// A row's command fields, from the command as submitted: its first
+/// [`ExecAuditEvent::COMMAND_BYTES`] bytes, its whole length and a SHA-256
+/// of the whole, so a cut command still ties to what was asked.
+fn note_command(audit: &mut ExecAuditEvent, command: &str) {
+    let (kept, bytes, sha256) = command_record(command);
+    audit.command = kept;
+    audit.command_bytes = bytes;
+    audit.command_sha256 = sha256;
+}
+
+/// What a row keeps of a command: its start, its whole length in bytes, and
+/// the lowercase-hex SHA-256 of the whole.
+fn command_record(command: &str) -> (String, u64, String) {
+    (
+        clamp_bytes(command, ExecAuditEvent::COMMAND_BYTES),
+        command.len() as u64,
+        hex::encode(Sha256::digest(command.as_bytes())),
+    )
+}
+
+/// Whether a refusal at the gates writes its row. Always on the HTTP leg,
+/// where the caller is a person's session. On the CLI leg, the origin
+/// device's first refusal of [`CLI_REFUSAL_WINDOW`] only: the key is the
+/// origin its socket authenticated, never anything the frame says.
+fn refusal_row_due(state: &FleetState, caller: &Caller) -> bool {
+    match caller.origin_agent_id {
+        None => true,
+        Some(origin) => state
+            .exec_cli_refusal_audited
+            .once(origin, CLI_REFUSAL_AUDIT_MAX_KEYS),
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -1288,6 +1383,40 @@ mod tests {
         assert!(out.chars().all(|c| c == 'ä'));
         // Round-trips as valid UTF-8 by construction — the point of the test.
         assert_eq!(out, String::from_utf8(out.clone().into_bytes()).unwrap());
+    }
+
+    /// A row keeps a long command's start, cut on a character boundary, with
+    /// the whole command's length and hash; a short one whole, with both.
+    #[test]
+    fn a_row_keeps_a_commands_start_its_length_and_its_hash() {
+        // An odd byte count before the two-byte chars, so the cap falls
+        // inside one of them.
+        let long = format!("x{}", "ä".repeat(ExecAuditEvent::COMMAND_BYTES));
+        let (kept, bytes, sha256) = command_record(&long);
+        assert!(kept.len() <= ExecAuditEvent::COMMAND_BYTES);
+        assert!(kept.len() >= ExecAuditEvent::COMMAND_BYTES - 1);
+        assert!(long.starts_with(&kept));
+        assert_eq!(bytes, long.len() as u64);
+        assert_eq!(sha256, hex::encode(Sha256::digest(long.as_bytes())));
+        assert_eq!(sha256.len(), 64);
+
+        let (kept, bytes, sha256) = command_record("echo hello");
+        assert_eq!(kept, "echo hello");
+        assert_eq!(bytes, 10);
+        assert_eq!(sha256, hex::encode(Sha256::digest(b"echo hello")));
+    }
+
+    #[test]
+    fn a_short_value_is_kept_whole_and_a_long_one_cut_to_its_bound() {
+        assert_eq!(clamp_bytes("pwsh", ExecAuditEvent::SHELL_BYTES), "pwsh");
+        assert_eq!(clamp_bytes("", 4), "");
+        let long = "s".repeat(10_000);
+        assert_eq!(
+            clamp_bytes(&long, ExecAuditEvent::SHELL_BYTES).len(),
+            ExecAuditEvent::SHELL_BYTES
+        );
+        // A cap inside a three-byte char keeps the chars before it.
+        assert_eq!(clamp_bytes("a€", 2), "a");
     }
 
     #[test]

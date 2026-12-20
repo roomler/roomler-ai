@@ -217,8 +217,8 @@ flowchart LR
   `crates/services/src/dao/tenant.rs:808`, `:879`; `find_live_in_tenant_on_the_primary`,
   `crates/services/src/dao/agent.rs:562`; `granted_pairs`, `granted_rows`).
 - **The triggers.** P1's; an edit of a device's exec allow-list (`set_policy`,
-  `crates/modules/fleet/src/agent_exec.rs:980`), which queues fleet's own pass over the org's exec calls when its
-  allowed users or roles change, and only while `rc.device_access_ends` is on (`:1054`); and an edit of its SSH
+  `crates/modules/fleet/src/agent_exec.rs:1075`), which queues fleet's own pass over the org's exec calls when its
+  allowed users or roles change, and only while `rc.device_access_ends` is on (`:1149`); and an edit of its SSH
   allow-list (`set_policy`, `crates/modules/network/src/routes/agent_ssh.rs:935`), which queues network's own pass
   over the org's SSH grants when its allowed users or roles change (`:1033`), and only while
   `rc.device_access_ends` is on (`ssh_roles_changed`, `crates/modules/network/src/access.rs:422`).

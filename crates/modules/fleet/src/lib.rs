@@ -155,6 +155,11 @@ pub struct FleetState {
     pub pairing_audit_dedupe: Arc<WindowLimiter<(&'static str, &'static str, std::net::IpAddr)>>,
     /// Fleet-RPC attempt log — every exec, allowed or denied.
     pub exec_audit: Arc<ExecAuditDao>,
+    /// The CLI origins whose refusal row at the exec gates this window has
+    /// been written: one a window per origin device, however many frames
+    /// (`agent_exec::CLI_REFUSAL_WINDOW`). Per pod, like the exec ceiling:
+    /// tenant affinity keeps an origin on one.
+    pub exec_cli_refusal_audited: Arc<WindowLimiter<ObjectId>>,
     /// FR-168 P1 — every update push to every target, from either road.
     pub update_audit: Arc<UpdateAuditDao>,
     /// FR-168 P2 — the CLI update leg's rate (one request per origin per 60 s
@@ -392,6 +397,7 @@ impl Module for FleetState {
             pairing_miss_limiter: Arc::new(WindowLimiter::hourly()),
             pairing_audit_dedupe: Arc::new(WindowLimiter::hourly()),
             exec_audit: Arc::new(ExecAuditDao::new(db)),
+            exec_cli_refusal_audited: Arc::new(WindowLimiter::new(agent_exec::CLI_REFUSAL_WINDOW)),
             update_audit: Arc::new(UpdateAuditDao::new(db)),
             update_request_limiter: Arc::new(update_push::RequestLimiter::new(
                 settings

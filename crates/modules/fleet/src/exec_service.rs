@@ -362,6 +362,10 @@ pub async fn claim(
             }))
         }
         Ok(None) => {
+            // The path's id, kept to a bound in the log line and the row,
+            // like everything either takes from outside the server.
+            let request_id =
+                crate::agent_exec::clamp_bytes(&request_id, ExecAuditEvent::REQUEST_ID_BYTES);
             warn!(
                 agent = %svc.agent_id, %request_id,
                 "fleet-rpc: SYSTEM service claimed a command that is not pending for it"
@@ -373,10 +377,12 @@ pub async fn claim(
                 // No user asked for this: the device's service did.
                 user_id: ObjectId::from_bytes([0; 12]),
                 origin_agent_id: None,
-                request_id: request_id.clone(),
+                request_id,
                 source: "service-claim".to_string(),
                 shell: String::new(),
                 command: String::new(),
+                command_bytes: 0,
+                command_sha256: String::new(),
                 at: DateTime::now(),
                 exit_code: None,
                 duration_ms: None,
