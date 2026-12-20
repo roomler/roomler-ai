@@ -8982,14 +8982,14 @@ mod switch {
         );
         let tracked = "letmutentry=crate::media_probe::EntryKind::Open;loop{";
         let joined = "ifletSome(guard)=crate::media_share::try_join(";
-        let waits = "matchguard.detached().await{";
+        let waits = "matchguard.detached_for(&pc).await{";
         let [tracked, joined, called, waits] = [tracked, joined, follower, waits]
             .map(|text| ffmpeg.find(text).unwrap_or_else(|| panic!("{text}")));
         assert!(
             tracked < joined && joined < called && called < waits,
             "the follower's call sits where try_join hands the guard, before its wait"
         );
-        let closed = &ffmpeg[ffmpeg.find("DetachReason::PipelineClosed=>{").unwrap()..];
+        let closed = &ffmpeg[ffmpeg.find("DetachReason::PipelineClosed)=>{").unwrap()..];
         let closed = &closed[..closed.find("continue;").expect("the re-dispatch")];
         assert!(
             closed.contains("entry=crate::media_probe::EntryKind::Redispatch;"),
@@ -9255,7 +9255,7 @@ mod leader {
         }
         let wrapper = squeezed(&peer_fn("run_ffmpeg_dc_session"));
         let spill = &wrapper[wrapper
-            .find("DetachReason::Spilled=>{")
+            .find("DetachReason::Spilled)=>{")
             .expect("the spill arm")..];
         let spill = &spill[..spill.find('}').expect("its end")];
         assert!(
