@@ -646,7 +646,7 @@ their role. In short:
 - AC2 and AC3 stay unticked: their pushes of a device that is behind ran from a lab origin, and both say "from the
   release host".
 - One RED: a bare-version pin was accepted and delivered, then dropped by the device (22:34:39Z below). Fixed by
-  #PRNUM.
+  #5090.
 
 | Clause | Read | Where |
 |---|---|---|
@@ -659,7 +659,7 @@ their role. In short:
 | AC3(a), a Windows device with a live RC session | `waiting`, then installed at the session's end; the word read on the server and in the target's own `roomler devices --json` | 22:18:01Z, 22:31:36Z, from a lab origin |
 | AC3(b), a Mac | `would_cut`, nothing sent (its own log not read) | 21:47:56Z from the release host |
 | AC3(c), a downgrade pin and an unparseable pin | `pin_downgrade`, `pin_unordered`; no option forces either | 21:27:30Z, 21:28:33Z |
-| (none) | **RED**: a bare-version pin accepted, delivered, then dropped by the device | 22:31:36Z to 22:34:39Z; fixed by #PRNUM |
+| (none) | **RED**: a bare-version pin accepted, delivered, then dropped by the device | 22:31:36Z to 22:34:39Z; fixed by #5090 |
 
 - 2026-12-20 21:00:17Z, **AC2's web clause.** An admin's web push (the fleet route, `deadline_secs` 0) to the 27
   devices of the release host's org left 27 `road: web` rows, one per target, refusals included: 26 under one push id
@@ -750,7 +750,7 @@ their role. In short:
     and the pin went out as asked (`:958`). The device looks a pinned release up by that exact tag (`pin_version`,
     `agents/roomlerd/src/updater.rs:1861-1866`), and agent releases are tagged `agent-vN.N.N`. The web routes
     forwarded a pin as asked too.
-  - **Fixed by #PRNUM**: on both roads the server sends a pin in the grammar as its release tag,
+  - **Fixed by #5090**: on both roads the server sends a pin in the grammar as its release tag,
     `agent-vN.N.N[-rc.N]`, decided once before the ordering checks, the row and the frame (`canonical_release_tag`;
     the web routes through `web_pin`). So `--pin 0.4.251` reaches the device as `agent-v0.4.251`, and the row says the
     same. The field read that proves it is a bare-pin push from the release host to a device that is behind, at
