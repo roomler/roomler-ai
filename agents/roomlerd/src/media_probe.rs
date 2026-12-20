@@ -9255,7 +9255,7 @@ mod leader {
         }
         let wrapper = squeezed(&peer_fn("run_ffmpeg_dc_session"));
         let spill = &wrapper[wrapper
-            .find("DetachReason::Spilled=>{")
+            .find("DetachReason::Spilled)=>{")
             .expect("the spill arm")..];
         let spill = &spill[..spill.find('}').expect("its end")];
         assert!(
