@@ -299,7 +299,7 @@ sequenceDiagram
 
 ### The route: `POST /api/agent/self/rotate`
 
-The device trades its agent token for one of the row's next generation (`self_rotate`, `crates/modules/fleet/src/agent.rs:994`, routed at `crates/modules/fleet/src/lib.rs:624`). Its body is `{"rotation_key": "<base64 of 32 random bytes>"}`, of which the server keeps only the sha256. Admission is a path of its own (`authenticate_for_rotation`, `crates/modules/fleet/src/auth_agent.rs:154`): the agent audience and the signature, `exp` with no grace (an expired token renews first), a live row that is not quarantined, then the call's kind (`rotation_admission`, `:231`):
+The device trades its agent token for one of the row's next generation (`self_rotate`, `crates/modules/fleet/src/agent.rs:994`, routed at `crates/modules/fleet/src/lib.rs:630`). Its body is `{"rotation_key": "<base64 of 32 random bytes>"}`, of which the server keeps only the sha256. Admission is a path of its own (`authenticate_for_rotation`, `crates/modules/fleet/src/auth_agent.rs:154`): the agent audience and the signature, `exp` with no grace (an expired token renews first), a live row that is not quarantined, then the call's kind (`rotation_admission`, `:231`):
 
 | The call | What the server does | Answer |
 |---|---|---|

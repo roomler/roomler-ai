@@ -624,7 +624,9 @@ constants were dead and the variant was built only in tests. The HTTP
 `rc:rpc.request` / `rc:ssh.request` WS legs, so those had no ceiling at all.
 
 ⚠️ Enforcement sits **after** the identity gates on purpose: a refusal is then
-attributable and lands in `exec_audit`/`ssh_audit` like any other.
+attributable and lands in `exec_audit`/`ssh_audit` like any other. On the exec
+CLI leg that is the origin device's first refusal of each 60 s window, as for
+every refusal at its gates ([fleet-rpc.md](fleet-rpc.md#audit)).
 ⚠️ It also protects the **target** — the device's pending-grant table holds 16 and
 evicts the oldest, so an unthrottled caller could burst a legitimate caller's
 un-redeemed grant out of existence.

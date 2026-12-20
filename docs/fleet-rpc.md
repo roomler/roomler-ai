@@ -101,7 +101,7 @@ answered:
 | Where the answer comes from | The device it passes |
 |---|---|
 | The device's control connection: fleet's read loop, on `rc:rpc.result` ([`socket.rs:802-819`](../crates/modules/fleet/src/socket.rs#L802)) | the connection's own agent id, from its authenticated socket |
-| The device's SYSTEM service: `POST /api/agent/service/rpc/{request_id}/result` ([`exec_service.rs:410-441`](../crates/modules/fleet/src/exec_service.rs#L410)) | the service credential's device, once `complete` matched the shared row to it |
+| The device's SYSTEM service: `POST /api/agent/service/rpc/{request_id}/result` ([`exec_service.rs:416-447`](../crates/modules/fleet/src/exec_service.rs#L416)) | the service credential's device, once `complete` matched the shared row to it |
 
 `Hub::deliver_exec_result`
 ([`hub.rs:3507`](../crates/modules/fleet/src/hub.rs#L3507)) resolves a waiter
@@ -212,7 +212,7 @@ holds it lists its calls without a read (`exec_holders`,
 | What changes | Where and when the calls are decided | Which calls |
 |---|---|---|
 | a removal from the org | at once on the pod that took the removal (`member_removed`, [`access.rs:419`](../crates/modules/fleet/src/access.rs#L419)); every other pod that holds a socket of one of the org's devices is asked over `PodBus` (`rc.exec_access_recheck`), answers at once and runs its pass 750 ms later (`wire_exec_recheck`, [`access.rs:469`](../crates/modules/fleet/src/access.rs#L469)) | the person's, on the org's devices |
-| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's exec allow-list edited in its users or roles ([`agent_exec.rs:1054`](../crates/modules/fleet/src/agent_exec.rs#L1054), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`roles_changed`, [`access.rs:442`](../crates/modules/fleet/src/access.rs#L442)) | every call on the org's devices |
+| a role given or taken, a role's permissions edited, a device's allow-list or owner edited, or a device's exec allow-list edited in its users or roles ([`agent_exec.rs:1149`](../crates/modules/fleet/src/agent_exec.rs#L1149), which queues this pass alone and fires no hook of another module) | one pass per org at a time on each pod, 750 ms after the change, through one queue for all of these changes (`roles_changed`, [`access.rs:442`](../crates/modules/fleet/src/access.rs#L442)) | every call on the org's devices |
 | every `rc.access_recheck_secs` (60 s) | each pod's own pass, from the database (`spawn_exec_recheck`, [`access.rs:506`](../crates/modules/fleet/src/access.rs#L506)) | every call its hub holds |
 
 A pass reads the person's membership and roles and the device's row from the
@@ -239,7 +239,7 @@ An end (`end_call`, [`access.rs:356`](../crates/modules/fleet/src/access.rs#L356
    `EXEC_DEVICE`) or `caller_not_allowed` (the allow-list). The call's audit row
    holds that reason in `denied`, with `ran_as`, the identity the command was
    sent to, and `duration_ms`, the time from the push to the end
-   ([`agent_exec.rs:590`](../crates/modules/fleet/src/agent_exec.rs#L590)). A row
+   ([`agent_exec.rs:626`](../crates/modules/fleet/src/agent_exec.rs#L626)). A row
    with both `denied` and `ran_as` set is a call that was sent to the device and
    ended before its result: the command may have run until the device stopped
    it. The admin list reads it as "access ended", the gate's label after it. The
@@ -249,17 +249,17 @@ An end (`end_call`, [`access.rs:356`](../crates/modules/fleet/src/access.rs#L356
    whichever takes it answers the caller, and only it. The caller of a command
    for the device's SYSTEM service is answered the same way, through its wait
    (`await_service_result`,
-   [`exec_service.rs:513`](../crates/modules/fleet/src/exec_service.rs#L513)).
+   [`exec_service.rs:519`](../crates/modules/fleet/src/exec_service.rs#L519)).
    When the service claimed the command and the worker answered first, the
    caller waits for the row's result, parked again for its person on that device
    (`park_service_exec_again`,
    [`hub/access.rs:162`](../crates/modules/fleet/src/hub/access.rs#L162)), so a
    pass still ends the call. It is parked again once
-   ([`exec_service.rs:495`](../crates/modules/fleet/src/exec_service.rs#L495)).
+   ([`exec_service.rs:501`](../crates/modules/fleet/src/exec_service.rs#L501)).
    A pass that runs between the worker's answer and that re-park finds no call
    to end, and the next pass or the periodic re-check (`rc.access_recheck_secs`)
    ends it. After a second worker answer the call is not parked again
-   ([`exec_service.rs:510`](../crates/modules/fleet/src/exec_service.rs#L510)),
+   ([`exec_service.rs:516`](../crates/modules/fleet/src/exec_service.rs#L516)),
    and it then ends at the row's result or its deadline;
 2. withdraws a command for the device's SYSTEM service from its queue
    (`exec_pending.cancel`), so a claim after the withdrawal does not start it;
@@ -691,8 +691,8 @@ run the command as root:
 
 | Where | What is checked | Source |
 |---|---|---|
-| The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1013`](../crates/modules/fleet/src/agent_exec.rs#L1013) |
-| Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:374`](../crates/modules/fleet/src/agent_exec.rs#L374) |
+| The policy `PUT` | `console_user` off Windows needs the agent's stored `console-user` word | [`agent_exec.rs:1108`](../crates/modules/fleet/src/agent_exec.rs#L1108) |
+| Every command (`authorize`) | the connection on this pod advertises `console-user`, else `run_as_unavailable` | [`agent_exec.rs:407`](../crates/modules/fleet/src/agent_exec.rs#L407) |
 | The push itself | the hub refuses a frame carrying `run_as` to a connection without the word, whoever the caller | [`hub.rs:3439`](../crates/modules/fleet/src/hub.rs#L3439) |
 | The device | `run_as` is honoured through `exec_service::run_as_of`; an unknown word is refused before the consent prompt | [`signaling.rs:7315`](../agents/roomlerd/src/signaling.rs#L7315) |
 
@@ -760,9 +760,57 @@ the session.
 `exec_audit`, 90-day TTL, one row per **attempt** — including refusals. A
 denied exec is the interesting one: without the row, someone probing which
 devices will run things for them leaves no trace. Rows carry the caller, the
-device, the origin device (CLI leg), the full command, the deny reason if any,
+device, the origin device (CLI leg), the command, the deny reason if any,
 a capped output sample, and a SHA-256 of the full redacted output so a
 truncated sample still ties to what ran.
+
+A row is bounded, whatever the request carried. The device still receives the
+whole command; only the record of it is cut.
+
+| Field | What the row keeps | Anchor |
+|---|---|---|
+| `command` | the first 4,096 bytes, cut on a character boundary (`COMMAND_BYTES`) | `crates/remote_control/src/models.rs:6240` |
+| `command_bytes` | the whole command's length in bytes: more than `command`'s own when the row keeps only its start | `note_command`, `crates/modules/fleet/src/agent_exec.rs:862` |
+| `command_sha256` | the SHA-256 of the whole command, so a cut command still ties to what was asked | `command_record`, `agent_exec.rs:871` |
+| `shell` | at most 64 bytes (`SHELL_BYTES`); every shell a device runs is a short word | `models.rs:6244` |
+| `output_sample`, `output_sha256`, `output_bytes` | the first 4,096 bytes of the redacted output, its hash and its length | `agent_exec.rs:581` |
+| `request_id` | the server's own id; on a SYSTEM service's refused claim, the path's id cut to 64 bytes (`REQUEST_ID_BYTES`) | `crates/modules/fleet/src/exec_service.rs:368` |
+
+A row written before `command_bytes` and `command_sha256` keeps its command
+whole and reads `command_bytes: 0` with no hash.
+
+How often a refusal is recorded depends on the leg:
+
+```mermaid
+flowchart TD
+    A["dispatch: the gates decide"] -->|passed| W["write the row"]
+    A -->|refused| L{"the leg"}
+    L -->|"HTTP, a person's session"| W
+    L -->|"CLI, a device's rc:rpc.request"| O{"the origin's first refusal<br/>in this 60 s window?"}
+    O -->|yes| W
+    O -->|no| N["no row, and the frame is still answered"]
+```
+
+- **Every request that passes the gates writes its row**, as before, the ones
+  that end offline, unsupported or with access ended included. The
+  per-(caller, device) ceiling (`exec_limits::RATE_LIMIT_PER_MINUTE`, 30 a
+  minute) bounds how many there are.
+- **A refusal at the gates on the HTTP leg writes its row**, each time.
+- **A refusal at the gates on the CLI leg writes one row per origin device per
+  60 s window**, the origin's first of the window (`CLI_REFUSAL_WINDOW`,
+  `agent_exec.rs:97`; `refusal_row_due`, `:883`). The key is the origin its
+  socket authenticated, never anything in the frame. Every inbound frame is a
+  task of its own (`crates/modules/fleet/src/socket.rs:826`), so without the
+  window each refused frame wrote a row. The decision is made in memory
+  (`FleetState::exec_cli_refusal_audited`, `crates/modules/fleet/src/lib.rs:162`)
+  before the write (`agent_exec.rs:640`), so a refusal past the first costs
+  no write, and its log line is at `debug`. The update push's CLI leg keeps
+  its `rate_limited` row the same way
+  ([The gates, in order](#the-gates-in-order)).
+- The window is per pod, like the exec ceiling: tenant affinity keeps an
+  origin's socket on one. A pod remembers at most 50,000 origins in a window
+  (`CLI_REFUSAL_AUDIT_MAX_KEYS`, `agent_exec.rs:103`), and a refusal from one it cannot
+  remember writes no row.
 
 ## Using it
 

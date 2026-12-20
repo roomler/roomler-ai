@@ -877,3 +877,220 @@ async fn a_holder_is_answered_an_exec_write_that_does_not_parse_as_the_json_extr
     );
     assert_no_problems("the org's owner", &wrong);
 }
+
+// ────────────────────────────────────────────────────────────────────────────
+// What a row keeps, and the CLI leg's refusal row
+// ────────────────────────────────────────────────────────────────────────────
+
+/// The CLI leg's answer to an origin's `rc:rpc.request`.
+const CLI_RESPONSE: &str = "rc:rpc.response";
+
+/// A raw device socket enrolled in `seeded` and online, whose hello says it
+/// runs `exec`. What the server sends it is read off the wire.
+async fn raw_device(
+    app: &TestApp,
+    seeded: &crate::fixtures::seed::SeededTenant,
+    machine: &str,
+) -> (String, crate::push_deadline_tests::AgentWs) {
+    use crate::push_deadline_tests::{caps, connect};
+    use crate::tunnel_tests::{enroll_agent, wait_agent_online};
+    let (id, token) = enroll_agent(app, seeded, machine, machine).await;
+    let ws = connect(app, &token, machine, caps(&["exec"], None)).await;
+    wait_agent_online(app, seeded, &id).await;
+    (id, ws)
+}
+
+/// The origin's `rc:rpc.request`, as its daemon sends one for `roomler exec`,
+/// sent and not waited on.
+async fn send_cli_exec(
+    ws: &mut crate::push_deadline_tests::AgentWs,
+    request_id: &str,
+    target: &str,
+    command: &str,
+) {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let frame = json!({
+        "t": "rc:rpc.request",
+        "request_id": request_id,
+        "target": target,
+        "shell": "",
+        "command": command,
+        "timeout_ms": 20_000,
+    });
+    ws.send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+}
+
+/// The lowercase-hex SHA-256 of `s`.
+fn sha256_hex(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
+/// A burst of `rc:rpc.request` frames the gates refuse writes ONE row for
+/// the origin in the window, not one a frame: every inbound frame is a task
+/// of its own. Every frame is still answered with its refusal, another
+/// origin has its own row, and the HTTP leg's refusals each keep theirs.
+#[tokio::test]
+async fn a_burst_of_refused_cli_requests_writes_one_row_a_window() {
+    use crate::tunnel_tests::read_until;
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("exec-cli-burst").await;
+    let (origin, mut origin_ws) = raw_device(&app, &seeded, "exec-burst-origin").await;
+    let (target, _target_ws) = raw_device(&app, &seeded, "exec-burst-target").await;
+    // The org switch stays off, a fresh org's default: gate 1 refuses all.
+
+    const BURST: usize = 12;
+    for i in 0..BURST {
+        send_cli_exec(&mut origin_ws, &format!("burst-{i}"), &target, "echo hello").await;
+    }
+    for _ in 0..BURST {
+        let a = read_until(&mut origin_ws, CLI_RESPONSE)
+            .await
+            .expect("every frame is answered");
+        assert!(
+            a["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("organization"),
+            "{a}"
+        );
+    }
+    let rows = audit_rows(&app, &seeded).await;
+    assert_eq!(rows.len(), 1, "one refusal row a window: {rows:?}");
+    assert_eq!(rows[0]["denied"], json!("org_disabled"));
+    assert_eq!(rows[0]["source"], json!("cli"));
+    assert_eq!(rows[0]["origin_agent_id"], json!(origin));
+    assert_eq!(rows[0]["agent_id"], json!(target));
+
+    // Another origin's refusal is its own row.
+    let (other, mut other_ws) = raw_device(&app, &seeded, "exec-burst-other").await;
+    send_cli_exec(&mut other_ws, "other-1", &target, "echo hello").await;
+    read_until(&mut other_ws, CLI_RESPONSE)
+        .await
+        .expect("answered");
+    let rows = audit_rows(&app, &seeded).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["origin_agent_id"], json!(other));
+
+    // The HTTP leg is a person's session: each refusal keeps its row.
+    for _ in 0..2 {
+        let out = run_exec(
+            &app,
+            &seeded,
+            &seeded.admin.access_token,
+            &target,
+            echo_hello(),
+        )
+        .await;
+        assert!(out["error"].is_string(), "{out}");
+    }
+    assert_eq!(audit_rows(&app, &seeded).await.len(), 4);
+}
+
+/// A row keeps at most `COMMAND_BYTES` (4096) bytes of the command, cut on a
+/// character boundary, with the whole command's length and SHA-256, so a
+/// cut command still ties to what was asked. A refusal's row too.
+#[tokio::test]
+async fn an_over_long_command_is_kept_cut_with_its_length_and_hash() {
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("exec-long-cmd").await;
+    let (target, _target_ws) = raw_device(&app, &seeded, "exec-long-target").await;
+
+    // An odd byte count before the two-byte chars, so the cap falls inside one.
+    let command = format!("echo {}", "ä".repeat(6_000));
+    let out = run_exec(&app, &seeded, &seeded.admin.access_token, &target, &command).await;
+    assert!(out["error"].is_string(), "the org switch is off: {out}");
+
+    let rows = audit_rows(&app, &seeded).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let kept = rows[0]["command"].as_str().expect("command");
+    assert!(kept.len() <= 4096, "kept {} bytes", kept.len());
+    assert!(kept.len() >= 4095, "kept only {} bytes", kept.len());
+    assert!(
+        command.starts_with(kept),
+        "the row keeps the command's start"
+    );
+    assert_eq!(rows[0]["command_bytes"], json!(command.len()));
+    assert_eq!(rows[0]["command_sha256"], json!(sha256_hex(&command)));
+}
+
+/// A request that passes the gates on the CLI leg still writes its row, a
+/// refusal in the same window notwithstanding, and the device receives the
+/// whole command: only the record of it is cut.
+#[tokio::test]
+async fn an_authorized_cli_exec_still_writes_its_row() {
+    use crate::tunnel_tests::read_until;
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let app = TestApp::spawn().await;
+    let seeded = app.seed_tenant("exec-cli-ok").await;
+    let (origin, mut origin_ws) = raw_device(&app, &seeded, "exec-ok-origin").await;
+    let (target, mut target_ws) = raw_device(&app, &seeded, "exec-ok-target").await;
+
+    // First a refusal (the org switch is off): the window's refusal row.
+    send_cli_exec(&mut origin_ws, "refused-1", &target, "echo hello").await;
+    let a = read_until(&mut origin_ws, CLI_RESPONSE)
+        .await
+        .expect("answered");
+    assert!(a["error"].is_string(), "{a}");
+    assert_eq!(audit_rows(&app, &seeded).await.len(), 1);
+
+    // Then every gate open: the org, the target's policy, the origin's flag.
+    set_org_exec(&app, &seeded, true).await;
+    set_device_policy(
+        &app,
+        &seeded,
+        &target,
+        json!({ "mode": "on", "consent_mode": "auto" }),
+    )
+    .await;
+    set_device_policy(&app, &seeded, &origin, json!({ "can_originate": true })).await;
+
+    let command = format!("echo {}", "y".repeat(6_000));
+    send_cli_exec(&mut origin_ws, "ok-1", &target, &command).await;
+    let exec = read_until(&mut target_ws, "rc:rpc.exec")
+        .await
+        .expect("the target is asked");
+    assert_eq!(
+        exec["command"],
+        json!(command),
+        "the device receives the whole command"
+    );
+    let result = json!({
+        "t": "rc:rpc.result",
+        "request_id": exec["request_id"],
+        "exit_code": 0,
+        "stdout": "hello\n",
+        "duration_ms": 5,
+    });
+    target_ws
+        .send(Message::Text(result.to_string().into()))
+        .await
+        .unwrap();
+    let a = read_until(&mut origin_ws, CLI_RESPONSE)
+        .await
+        .expect("answered");
+    assert_eq!(a["request_id"], json!("ok-1"), "{a}");
+    assert_eq!(a["error"], Value::Null, "{a}");
+    assert_eq!(a["exit_code"], json!(0), "{a}");
+
+    let rows = audit_rows(&app, &seeded).await;
+    assert_eq!(rows.len(), 2, "the refusal's row and the run's: {rows:?}");
+    let ran = rows
+        .iter()
+        .find(|r| r["denied"].is_null())
+        .expect("the run's row");
+    assert_eq!(ran["exit_code"], json!(0));
+    assert_eq!(ran["source"], json!("cli"));
+    assert_eq!(ran["origin_agent_id"], json!(origin));
+    assert_eq!(ran["agent_id"], json!(target));
+    assert_eq!(ran["ran_as"], json!("worker"));
+    assert_eq!(ran["output_sample"], json!("hello\n"));
+    assert_eq!(ran["command"], json!(&command[..4096]));
+    assert_eq!(ran["command_bytes"], json!(command.len()));
+    assert_eq!(ran["command_sha256"], json!(sha256_hex(&command)));
+}
