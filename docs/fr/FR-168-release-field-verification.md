@@ -6,7 +6,8 @@ finding folded in below). D1 to D8 are ruled. P1 with P2, Part A, is built and l
 read ran on 2026-12-20 ([field log](#field-log)). Parts B and C are not started.
 
 **Anchors:** master `dc766e3748` (2026-12-19). Every `file:line` below reads at that commit, except in the field log's
-entries of 2026-12-20, which read at master `1cd2b06379`, the code of the deploy they read.
+entries of 2026-12-20, which read at master `1cd2b06379`, the code of the deploy they read, and in its entry of
+2026-12-21, which reads at master `b019cc4bb1`, the code of the deploy it read.
 
 ## Goal
 
@@ -137,11 +138,14 @@ sequenceDiagram
     S->>S: the origin's cli_origin.update_push is set
     loop each named target
         S->>S: resolved live in this org, else not_found
-        S->>S: the pin ordered against the device, no force, FR-67 P7
-        S->>S: the live-work rule
+        S->>S: the pin ordered against the device, no force
+        S->>S: a pin the device already runs: up_to_date
+        S->>S: FR-67 P7, the live-work rule
         S->>S: one update_audit row, written before any send
         alt the push will wait
             S->>T: rc:agent.update with deadline 7 h and a push_id
+        else the device already runs the pin
+            Note over S: up_to_date, not a refusal, nothing sent
         else it would cut, or any other refusal
             Note over S: refused with its code, nothing sent
         end
@@ -159,7 +163,7 @@ sequenceDiagram
 | The origin | `Agent.cli_origin.update_push`, a new device flag, off by default. Only a `MANAGE_AGENTS` holder sets it, through `PUT …/agent/{aid}/cli-origin`, which decides its gate before it reads the body or the id. The device page shows it with the system-install warning. (Not named `OriginPolicy`: `crates/core/src/origin.rs:24` is the cookie-origin rule) | without it, one compromised laptop of an admin's could push the admin's whole fleet. `can_originate` guards exec the same way |
 | Each target | **named** in the request, by hex id or exact name as `resolve_exec_target` resolves (`docs/fleet-rpc.md`, CLI), and resolved **live** within the socket's org. A foreign id is `not_found`. There is no "every device" form, and no label or OS selector, in v1 | `is_member` is not authorization, and a root CLI gets no fleet-wide form |
 | The origin itself | a target only when it is the request's **only** target, else `self_not_alone`. Its daemon restarts under the caller, so the LocalAPI answer may never come and nothing after it in the same run can rely on the daemon. Part C sends it last, after its revoke | a run that pushed its own origin mid-way would lose its `finally` revoke, and its grant would live to its end |
-| The pin | FR-2's guard, `pin_refusal` (`agent.rs:2376`), with **no `force`**, and stricter than the web route's: a pin outside the release grammar `(agent-)?v?N.N.N(-rc.N)?` (ASCII digits, at most 32 characters; PR review r1: `release_ord` read `0.4.251-<anything>` as 0.4.251, and the pin went verbatim into the device's by-tag URL), refused as a whole before any target is read, a pin `release_ord` (`agent.rs:2332`) cannot order, or a device whose reported version it cannot order, is refused `pin_unordered`. `pin_downgrade` lets an unknown ordering through (`agent.rs:2355-2366`), which the web route keeps for an admin's judgement; a CLI must not, because a daemon that installs in process honours a pin and a Linux package installs over a newer one. (The forwarders, every Mac and a Linux per-user daemon under its root helper, drop the pin: `updater.rs:5299-5316`) | a downgrade stays an admin's act in a browser |
+| The pin | FR-2's guard, `pin_refusal` (`agent.rs:2376`), with **no `force`**, and stricter than the web route's: a pin outside the release grammar `(agent-)?v?N.N.N(-rc.N)?` (ASCII digits, at most 32 characters; PR review r1: `release_ord` read `0.4.251-<anything>` as 0.4.251, and the pin went verbatim into the device's by-tag URL), refused as a whole before any target is read, a pin `release_ord` (`agent.rs:2332`) cannot order, or a device whose reported version it cannot order, is refused `pin_unordered`. `pin_downgrade` lets an unknown ordering through (`agent.rs:2355-2366`), which the web route keeps for an admin's judgement; a CLI must not, because a daemon that installs in process honours a pin and a Linux package installs over a newer one. (The forwarders, every Mac and a Linux per-user daemon under its root helper, drop the pin: `updater.rs:5299-5316`). FR-2's guard lets an equal pin through as a re-install; the CLI does not since 2026-12-21: a pin that `release_ord` orders equal to the device's reported version (`0.4.251`, `v0.4.251` and `agent-v0.4.251` all equal a reported `0.4.251`; an `-rc.N` pin equals only the same rc) is answered `up_to_date`, after the pin's refusals and before FR-67 P7's word and the live-work rule, and nothing is sent. A daemon takes a pinned push without its own up-to-date check, so the same release was installed again, a restart (the operator's ruling of 2026-12-21; [field log](#2026-12-21-5090s-field-read-a-pinned-push-to-a-device-already-on-it)) | a downgrade stays an admin's act in a browser, and a release script that pins the fleet restarts nobody who is current |
 | The device's word | FR-67 P7's `device_refusal` (`agent.rs:2448`) | as the web route |
 | **The live-work rule** | the push goes only if it will wait: `rc.update_wait` is on **and** the target advertises `update-wait` (`RpcCap::UpdateWait`, `crates/remote_control/src/models.rs:1291`, matched by equality). Its deadline is the periodic budget, 7 × 3600 s, always (D2). Otherwise the target is refused `would_cut` and nothing is sent. There is no override in v1 (D3) | below |
 | The record | one `update_audit` row per target per attempt, refusals included, every row of a request written in one write **before** any send and completed after the sends. A request refused as a whole (the rate, its size, its pin, the origin, the principal, the flag) resolves no target, so it leaves **one** row naming the request (`(N named) a, b, …`), not one per name (PR review r1) | a push that left no row cannot happen, even when the pod dies between the two |
@@ -173,7 +177,7 @@ sequenceDiagram
 | `not_delivered` | when `delivered` is `false`: `offline` (no pod holds the device's socket) or `other_pod` (one does, not this one). `Hub::send_to_agent` sees this pod's sockets only (`crates/modules/fleet/src/hub.rs:3528-3536`), and tenant affinity makes `other_pod` a roll's window, so the script retries it after 60 s |
 | `waits` | whether the device waits for live work (the push's `deadline_secs` is above 0 and it advertises `update-wait`) |
 | `push_id` | the push's id, the join to FR-67's outcome and FR-156's word |
-| `refused` | the code, when refused: `disabled`, `forbidden`, `origin_not_allowed`, `not_found`, `self_not_alone`, `pin_downgrade`, `pin_unordered`, FR-67 P7's codes, `would_cut`, `rate_limited`, `too_many_targets` |
+| `refused` | the code, when refused: `disabled`, `forbidden`, `origin_not_allowed`, `not_found`, `self_not_alone`, `pin_downgrade`, `pin_unordered`, FR-67 P7's codes, `would_cut`, `rate_limited`, `too_many_targets`. Since 2026-12-21 also `up_to_date`, which is not a refusal: the device already runs the pinned release, and nothing was sent. It rides this field, with its `reason` naming the version, because a 0.4.251 CLI prints `refused` and `reason` and drops a field it does not know |
 
 **Waiting is reported, not waited out.** `roomler devices --json` carries each device's `update_wait` word
 (`AgentCaps::update_wait`, `crates/remote_control/src/models.rs:508`, `UpdateWaitWord` at `:2364`), so the script
@@ -204,7 +208,7 @@ P1 makes them write `update_audit` rows too, so both roads leave the same record
 | `push_id` | the push's id |
 | `delivered`, `not_delivered` | as in the result; `pending` until the send completes the row |
 | `waits` | whether the device waits for live work |
-| `refused_code` | why the target was refused, when it was |
+| `refused_code` | why the target was refused, when it was; `up_to_date` (since 2026-12-21) when it already ran the pinned release and nothing was sent |
 
 `push_id` joins it to FR-67's outcome. Reading it needs `MANAGE_AGENTS`. A failed write is logged and the push goes on,
 as for every other audit collection (`docs/permissions.md` §3's table). On the CLI road the row is inserted before the
@@ -760,3 +764,28 @@ their role. In short:
   its console left locked (above). The lab org's `update_audit`: 9 `road: cli` rows, one per request: 4 refusals
   (`origin_not_allowed` and `pin_unordered` refused as a whole, `not_found`, `pin_downgrade`) and 5 deliveries
   (21:37:03Z, 21:56:06Z, 22:18:01Z, 22:31:37Z with pin `0.4.251`, 22:38:40Z with pin `agent-v0.4.251`).
+
+### 2026-12-21: #5090's field read, a pinned push to a device already on it
+
+On production, server `hosted-20261221-b019cc4` (rolled about 00:25Z), `rc.update_request` on. The origin is the release
+host (root CLI and daemon 0.4.251, its org's one flagged origin); the target is a Linux server of the same org, on
+0.4.251, idle, a system service. Times are UTC from the hosts' own clocks; the rows were read from production at 02:07Z.
+
+- 00:44:49Z and 00:56:08Z, **#5090 holds, and a finding.** `roomler update push <the server> --pin 0.4.251 --json`,
+  then the same with `--pin v0.4.251`: each answered `delivered: true`, `waits: true`, `deadline_secs` 25200, exit 0,
+  and each `update_audit` row and each frame in the device's log carried `pin: agent-v0.4.251`. Each push also
+  **installed 0.4.251 again**: the device logged `spawning installer … current=0.4.251 latest=agent-v0.4.251`
+  (00:44:53Z, 00:56:09Z) and came back on 0.4.251 about 6 s later (00:44:58Z, 00:56:15Z), its word `done`.
+  - The cause: a daemon takes a pinned push without the up-to-date check an unpinned push makes. `pin_version`
+    (`agents/roomlerd/src/updater.rs:1861-1885`) fetches the pinned release and hands it to the installer with no
+    version compare. The leg let an equal pin through on purpose (`cli_pin_refusal`,
+    `crates/modules/fleet/src/update_push.rs:243-289`: "the same release is a re-install and allowed"). The live-work
+    rule still held such a push; this device was idle.
+  - **The operator's ruling (2026-12-21):** the server answers `up_to_date` when the pin equals the target's reported
+    version, so a release script that pins the fleet restarts nobody who is current.
+  - **Fixed on the CLI road by #5091**: a pin that `release_ord` orders equal to the target's reported version,
+    in any spelling, is answered `up_to_date` after the pin's refusals, and no `rc:agent.update` is sent. The result
+    reads `refused: up_to_date` with a reason naming the version (a 0.4.251 CLI prints it as `refused (up_to_date):`
+    and exits 1, since nothing was pushed), and the row `refused_code: up_to_date`, never `pending`. The web routes keep
+    FR-2's re-install and their `force`, and the daemon is unchanged. The field read that proves it is a pinned push to
+    a device already on the pin, after the next server roll: `up_to_date`, and no restart in the device's log.

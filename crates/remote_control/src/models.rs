@@ -2059,9 +2059,9 @@ pub struct UpdatePushResult {
     /// The deadline the frame carried, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_secs: Option<u32>,
-    /// Why nothing was sent, as a stable code (`not_found`, `self_not_alone`,
-    /// `pin_unordered`, `pin_downgrade`, `primary_org`, `auto_update_off`,
-    /// `would_cut`).
+    /// Why nothing was sent, as a stable code: a refusal (`not_found`, `self_not_alone`,
+    /// `pin_unordered`, `pin_downgrade`, `primary_org`, `auto_update_off`, `would_cut`),
+    /// or `up_to_date`, not one: the device already runs the pinned release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
     /// The refusal's words, for a person.
