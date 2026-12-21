@@ -6859,6 +6859,9 @@ async fn media_pump_ffmpeg_dc(
     // `video-bytes` mutex on the encode path. `None`: the old path.
     let dc_sink_on = media_paths.is_new(crate::media_paths::MediaPath::DcSink);
     let mut dc_sink: Option<crate::media_sink::DcSink> = None;
+    // FR-167 D37 — `fresh_park`, which stands on `dc_sink`: on a relayed path
+    // the pass also waits out the frame on the wire before it takes the next.
+    let fresh_park_on = dc_sink_on && media_paths.is_new(crate::media_paths::MediaPath::FreshPark);
     let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
     let pump_started = std::time::Instant::now();
     let mut first_frame_noted = false;
@@ -7831,6 +7834,15 @@ async fn media_pump_ffmpeg_dc(
         if !encode_stage::refused(session_id, codec_label, stands)
             && let (Some(capture), Some(sink)) = (stage.take(), dc_sink.take())
         {
+            // FR-167 D37 — the fresh park is this pump's loop's; the stage
+            // parks by `DcSink::state`, which it does not change.
+            if fresh_park_on {
+                info!(
+                    %session_id,
+                    codec_label,
+                    "FR-167 D37 — fresh_park does nothing on encode_stage: the stage keeps dc_sink's park"
+                );
+            }
             let high_refresh = plan_knobs.high_refresh;
             let capture_backend = capturer.backend();
             let sink_facts = sink.facts().clone();
@@ -7953,6 +7965,18 @@ async fn media_pump_ffmpeg_dc(
             encode_stage::after_exit(&why, session_id, &control_dc, &pipeline, &rc_sessions).await;
             return;
         }
+    }
+    // FR-167 D37 — on this loop only (the stage keeps `dc_sink`'s wakes): the
+    // sink also wakes the pass at each send's end, which the fresh park below
+    // waits for. Armed before the loop's first frame.
+    if fresh_park_on && let Some(sink) = dc_sink.as_ref() {
+        sink.wake_at_send_end();
+        info!(
+            %session_id,
+            codec_label,
+            "FR-167 D37 — fresh_park: on a relayed path the pump takes its next frame \
+             only once the wire is empty (none queued, none on the wire)"
+        );
     }
     capturer = capture::stage::at_own_loop(capturer, "FFmpeg DC", session_id);
     loop {
@@ -8770,6 +8794,26 @@ async fn media_pump_ffmpeg_dc(
         // Not congested: the gate cost only its own predicate, but record it so
         // the accounting is complete on every pass, not only on the skips.
         PassWatch::stop(gate_start, &mut gate_us);
+        // FR-167 D37 — the fresh park (`fresh_park`), on a relayed path only:
+        // the gate open, on the same facts `dc_sink`'s gate reads, the pass
+        // also waits out the frame on the wire, so the frame it takes next is
+        // never one that waits encoded behind a slow send. Nothing is dropped
+        // and no key frame asked. Timed as the park is: the `sink` phase, pass
+        // work (D26), and `sink_wait_ms` holds it.
+        if fresh_park_on
+            && constrained
+            && let Some(sink) = dc_sink.as_ref()
+        {
+            let t = watch.start();
+            let from = std::time::Instant::now();
+            let state = sink.wire_empty().await;
+            PassWatch::stop(t, &mut sink_us);
+            park += from.elapsed();
+            if state == crate::media_sink::SinkState::Closed {
+                tracing::warn!(%session_id, codec_label, "FFmpeg DC pump: the sink's task gone — exiting pump");
+                return;
+            }
+        }
         delivery.on_frame(&pc, &mut governor, encoder.as_ref()); // FR-148 D46, P4b-4
 
         // P5 (FR-1) — cadence pacing: when the HW encoder can't hold
@@ -16466,6 +16510,69 @@ mod tests {
         let src = include_str!("peer.rs").replace("\r\n", "\n");
         let faults = uncounted_exits(ffmpeg_dc_pump(&src));
         assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+
+    /// FR-167 D37 — the fresh park's place in the FFmpeg pump, proved on its
+    /// text, as the chain rule's wiring is above (the pump compiles only with
+    /// `ffmpeg-encoder`). `dc_sink`'s park comes first and the gate with its
+    /// skip after it, as before. Then, with the gate open and only under
+    /// `fresh_park` on a relayed path, the wait for an empty wire, timed into
+    /// the `sink` phase and the window's park; then the capture; and the old
+    /// arm's one take of the mutex stays after the encode. The sink is armed
+    /// to wake at a send's end only on this loop, after the encode stage's
+    /// branch, so a session the stage runs keeps `dc_sink`'s wakes; and the
+    /// switch reads `fresh_park` beside `dc_sink`, never `dc_sink` alone.
+    #[test]
+    fn the_fresh_park_waits_after_the_gate_and_before_the_capture() {
+        let src = include_str!("peer.rs").replace("\r\n", "\n");
+        let pump = ffmpeg_dc_pump(&src);
+        let at = |needle: &str| {
+            assert_eq!(
+                pump.matches(needle).count(),
+                1,
+                "one `{needle}` in the pump"
+            );
+            pump.find(needle).unwrap()
+        };
+        let park = at("let state = sink.ready().await;");
+        let gate = at(
+            "if send_tx.capacity() == 0 || pipeline.followers_congested() || delivery.shuts() {",
+        );
+        let open = at("// Not congested: the gate cost only its own predicate");
+        let fresh = at("let state = sink.wire_empty().await;");
+        let capture = at("let next = capturer.next_frame().await;");
+        let mutex = at("let dc_arc = video_bytes_dc.lock().await.clone();");
+        assert!(
+            park < gate && gate < open && open < fresh && fresh < capture && capture < mutex,
+            "park {park}, gate {gate}, open {open}, fresh {fresh}, capture {capture}, mutex {mutex}"
+        );
+        let guard = &pump[open..fresh];
+        assert!(
+            guard.contains("if fresh_park_on\n            && constrained\n            && let Some(sink) = dc_sink.as_ref()\n"),
+            "the wait runs under fresh_park on a relayed path only: {guard}"
+        );
+        let wait = &pump[fresh..capture];
+        let wait = &wait[..wait.find("delivery.on_frame(").unwrap()];
+        for timed in [
+            "PassWatch::stop(t, &mut sink_us);",
+            "park += from.elapsed();",
+        ] {
+            assert!(wait.contains(timed), "{timed}: {wait}");
+        }
+        assert!(
+            pump.contains(
+                "let fresh_park_on = dc_sink_on && media_paths.is_new(crate::media_paths::MediaPath::FreshPark);"
+            ),
+            "fresh_park's own word, beside dc_sink"
+        );
+        let stage = at("if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {");
+        let armed = at("sink.wake_at_send_end();");
+        let own_loop =
+            at("capturer = capture::stage::at_own_loop(capturer, \"FFmpeg DC\", session_id);");
+        assert!(
+            stage < armed && armed < own_loop,
+            "stage {stage}, armed {armed}, own loop {own_loop}"
+        );
     }
 
     /// #5039's review, m3 — the cell above fails on each regression it is

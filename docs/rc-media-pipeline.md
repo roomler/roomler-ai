@@ -89,6 +89,7 @@ a viewer part reaches a browser with the server image named, or at the promote a
 | R12 PR 2 (FR-167) | The capture's pace above 60: the stage's cadence is the capture's one gate, its last 2 ms on a high-resolution timer, a Mac woken by its stream's delivery, and N18's marker in the lock frame in bench mode (§12) | #5011 | the agent release after its merge | `high_refresh`, as its first PR | off |
 | D34 (FR-167) | One clock wherever a stage paces the capture, at every rate: R12's handover moves to a path of its own, which `high_refresh` stands on and brings; a capture opened for a stage's pace that reaches a pump's own loop is let go there (§12) | #5040 | the agent release after its merge | `one_clock`, which stands on `capture_wait` and `capture_stage` | off |
 | D36 (FR-167) | A data channel's SCTP packet sized for the smallest relayed path: at most 1,188 B, counted as it marshals, so a full DATA packet crosses a 1,280 B IPv6 path through TURN (#5043; `docs/remote-control.md` §11.25) | #5043's fix PR | the agent release after its merge | `dc_packet`, which stands on nothing | on, after its lab canary on the PR's build |
+| D37 (FR-167) | On a relayed path, R7's park also waits out the frame on the wire, so no frame waits encoded behind a slow send; nothing dropped, no key frame asked (§9) | this decision's PR (#4958's lead) | the agent release after its merge | `fresh_park`, which stands on `dc_sink` | off |
 
 FR-148's P4b-6 (#4626, #4644) is not FR-135's, and it moved R1's rule (§4).
 
@@ -119,9 +120,10 @@ default. Two keys of the device's config move a session between the two, as list
   by its entry or its flipped default, brings `one_clock` when it takes only with it (FR-167 D34,
   §12), listed `brought`, not `canary`.
 - **What this build has and turns on** is one table (`THIS_BUILD`, `media_paths.rs:190-198`):
-  thirteen paths built, and `stats`, `media_plan` and D36's `dc_packet` new by default. R7's `dc_sink` (§9), R12's
+  fourteen paths built, and `stats`, `media_plan` and D36's `dc_packet` new by default. R7's `dc_sink` and
+  D37's `fresh_park` (§9), R12's
   `high_refresh` and D34's `one_clock` (§12), R5's `zero_copy_shared` (§13), R8's `encode_stage`
-  (§14) and R10's `cell_table` (§15) are six of the ten built and off.
+  (§14) and R10's `cell_table` (§15) are seven of the eleven built and off.
 - **The session says what the keys did**: its `rc:media-plan` lists `legacy` (named or implied)
   and `refused` (`path:why`), so a reader sees it without the device's file. Since R12's first
   PR it also lists `new`: every path the session runs on its new code, the defaults included.
@@ -133,6 +135,7 @@ default. Two keys of the device's config move a session between the two, as list
 | `capture_wait` | R4a | the capture waits; no pump sleeps on an empty | off | the DC pumps' own sleeps |
 | `capture_stage` | R4b | the capture on a stage of its own | off | the raw capturer on the pump's clock |
 | `dc_sink` | R7 | the data-channel sink: no mutex on the encode path, the stamp at encode end (§9) | off | the mutex after encode, and the stamp after it |
+| `fresh_park` | FR-167 D37 | on a relayed path, the pump takes its next frame only once the wire is empty, none queued and none on the wire (§9) | off; a canary takes it only with `dc_sink` (`dc_sink,fresh_park`), and `rc_media_legacy=dc_sink` sends it back too | `dc_sink`'s park, which ends once nothing is queued, one frame still on the wire |
 | `copy_readback` | R17 | the COPY-queue readback on the SYSTEM arm | off | D3D11's `CopyResource` and `Map` |
 | `cross_adapter` | R17 | the route across adapters | off | GPU frames on the panel's adapter, which NVENC refuses, so the CPU path |
 | `one_clock` | FR-167 D34 | a capture a stage paces is paced by the stage's cadence alone, at every rate, on a high-resolution wait (§12) | off; a canary takes it only with `capture_wait` and `capture_stage`, and `high_refresh`'s entry brings it | the stage's cadence and, inside each ask, each backend's own gate: two clocks |
@@ -399,7 +402,7 @@ flowchart LR
 |---|---|---|
 | Where the encode stage waits | after encode, at the mutex (`dc_lock`) | before capture, while anything is queued (`DcSink::ready` in `media_sink.rs`; the pump parks right after its `send_tx.is_closed()` exit) |
 | The stamp, and `send_wait`'s start | after the mutex | at encode end, so `send_wait`, the viewer's age and the direct gate's head age contain the wait |
-| Depth | one frame on the wire, one waiting at the mutex | one on the wire, one queued: the same, so lag does not change |
+| Depth | one frame on the wire, one waiting at the mutex | one on the wire, one queued: the same, so lag does not change. Under `fresh_park` on a relayed path, none queued (D37, below) |
 | Who reads `video-bytes`' state | the pump after encode and its heartbeat, each under the mutex | the sink's task, between frames and at most `POLL` (5 ms) old, published lock-free (`Shared::publish`) |
 | FR-35's stall input, the opener's probe, goodput | the frame's own send | the frame's own send, from the sink's dequeue (`Measured`), so no queue wait reaches the stall law or the pair memory |
 | The AIMD's occupancy sample | depth − capacity, about 0 | the same channel and slots (4 relay, 6 direct), empty at the pre-encode tick because the park ran first: 0 |
@@ -425,11 +428,57 @@ flowchart LR
 | | |
 |---|---|
 | Pumps | the FFmpeg DC pump |
-| Stands on | nothing; `encode_stage` and `high_refresh` stand on it |
+| Stands on | nothing; `encode_stage`, `high_refresh` and `fresh_park` stand on it |
 | In the heartbeat | `sink_wait_ms` beside `dc_lock_ms`; each reads empty on the other's arm. The STALL line names `sink_ms` |
 | Turn it on | `rc_media_canary=dc_sink`; `rc_media_legacy=dc_sink` keeps the old path |
 
 Detail: [remote-control.md §11.13a](remote-control.md#1113a-the-data-channel-sink-fr-135-r7).
+
+### `fresh_park`: an empty wire before the next frame, on a relayed path (FR-167 D37)
+
+On both arms above, one frame waits, encoded, behind the one on the wire, and starts out one send
+late: at the mutex on the old path, in the queue on the sink. On a relayed link whose sends block
+for seconds, its picture is seconds old when it does. The old path stamps that frame after its
+wait, so its age pill leaves the wait out; the sink stamps it at encode end, so its age holds it.
+Comparing the two arms' age therefore reads R7's move, not a regression (D27's correction; the
+lead on #4958 that D37 answers). `fresh_park` removes the waiting frame on a relayed path.
+
+```mermaid
+flowchart LR
+  subgraph sink["rc_media_canary=dc_sink"]
+    A1["park: nothing queued<br/>(k−1 on the wire)"] --> A2[gate] --> A3["capture k, encode k"] --> A4["queued behind k−1:<br/>waits out its send"]
+  end
+  subgraph fresh["rc_media_canary=dc_sink,fresh_park, relayed"]
+    B1["park: nothing queued"] --> B2[gate] --> B3["wait: k−1's send ends<br/>(the wire is empty)"] --> B4["capture k, encode k"] --> B5["on the wire at once"]
+  end
+```
+
+| | `dc_sink` | `dc_sink,fresh_park`, on a relayed path |
+|---|---|---|
+| Where the pass waits | before the gate, while a frame is queued (`DcSink::ready`) | the same, then, the gate open, while anything handed is unsent (`DcSink::wire_empty`) |
+| Depth | one on the wire, one waiting encoded | one on the wire, none waiting |
+| A frame's picture when its send starts | the previous frame's send old, plus capture and encode | capture and encode old |
+| The byte-budget gate | reads the frame on the wire | the same, at the same instant, so its skip and its AIMD decrease fire as on `dc_sink` |
+| Frames on a saturated link | capture and encode overlap the previous send | they do not: a cycle is the send plus capture and encode (about 13 % fewer frames at 100 ms sends and 15 ms of capture and encode, about 31 % at 33 ms sends [reasoned]) |
+| What wakes the pass | each dequeue, and the task's exit | also each send's end (`DcSink::wake_at_send_end`, armed by the pump before its loop's first frame) |
+| A direct session | `dc_sink`'s park | `dc_sink`'s park: the cost is largest where the link is fast |
+
+- **It reads the sink's byte ledger** (`inflight_bytes`): the pump adds a frame's bytes at its
+  hand-over, and the sink's task takes them away when the frame's send ends, sent or not, then
+  wakes the pass (`Shared::send_ended`). The pump's add is behind it by the time it waits, so 0 is
+  "nothing handed is unsent", and a send's end always comes with a wake: none is lost.
+- **Nothing is dropped and no key frame is asked**, so the viewer's decoder sees the chain it saw.
+- **The wait is the park's**: the pass's `sink` phase, pass work (FR-167 D26), so FR-79's proxy
+  reads a blocked send as on `dc_sink`, and `sink_wait_ms` and the age hold it.
+- **R7's pump only.** R8's encode stage parks by `DcSink::state`, which `fresh_park` does not
+  change: on a session the stage runs, the pump says once that `fresh_park` does nothing there.
+  The VP9-444 pump is not touched.
+
+| | |
+|---|---|
+| Stands on | `dc_sink`; nothing stands on it |
+| In the log | `FR-167 D37 — fresh_park: …` once a session, from the pump, before its first frame |
+| Turn it on | `rc_media_canary=dc_sink,fresh_park`; `rc_media_legacy=fresh_park` keeps `dc_sink`'s park, and `rc_media_legacy=dc_sink` sends both back |
 
 ---
 

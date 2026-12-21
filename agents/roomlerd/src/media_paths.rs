@@ -25,7 +25,7 @@
 //! entry whose requirement is on the old path is refused. The session's
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
-//! ⚠️ The vocabulary is the spec's, all sixteen names, though only the paths
+//! ⚠️ The vocabulary is the spec's, all seventeen names, though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -86,6 +86,12 @@ pub enum MediaPath {
     /// webrtc-sctp's fixed 1,228 and its upstream count, byte for byte, whose
     /// full packet is a 1,265 B DTLS record that no such path carries.
     DcPacket,
+    /// FR-167 D37 — on a relayed path, R7's park also waits out the frame on
+    /// the wire, so no frame waits encoded behind a slow send
+    /// (`crate::media_sink::DcSink::wire_empty`). It stands on `dc_sink`. Old
+    /// code: `dc_sink`'s park, which ends once nothing is queued, one frame
+    /// still on the wire.
+    FreshPark,
 }
 
 use MediaPath::*;
@@ -94,7 +100,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 16] = [
+    pub const ALL: [MediaPath; 17] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -111,6 +117,7 @@ impl MediaPath {
         CrossAdapter,
         CopyReadback,
         DcPacket,
+        FreshPark,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -132,6 +139,7 @@ impl MediaPath {
             CrossAdapter => "cross_adapter",
             CopyReadback => "copy_readback",
             DcPacket => "dc_packet",
+            FreshPark => "fresh_park",
         }
     }
 
@@ -147,7 +155,9 @@ impl MediaPath {
         match self {
             CaptureWait => &[CaptureStage, EncodeStage, OneClock, HighRefresh],
             CaptureStage => &[EncodeStage, OneClock, HighRefresh],
-            DcSink => &[EncodeStage, HighRefresh],
+            // FR-167 D37: `fresh_park` changes `dc_sink`'s park, so it stands
+            // on `dc_sink`.
+            DcSink => &[EncodeStage, HighRefresh, FreshPark],
             // FR-167 D34: `high_refresh` lifts the rate where one clock paces
             // the capture, so it stands on `one_clock`.
             OneClock => &[HighRefresh],
@@ -177,10 +187,11 @@ impl MediaPath {
         Rules::THIS_BUILD.new_by_default & self.bit() != 0
     }
 
-    /// ⚠️ Sixteen names fill the `u16`: a seventeenth widens this, [`Rules`]
-    /// and [`MediaPaths`]' `old` to `u32` (FR-167 D36).
-    const fn bit(self) -> u16 {
-        1 << self as u16
+    /// Sixteen names filled a `u16` (FR-167 D36); the seventeenth, D37's
+    /// `fresh_park`, widened this, [`Rules`] and [`MediaPaths`]' `old` to `u32`,
+    /// which has room for fifteen more.
+    const fn bit(self) -> u32 {
+        1 << self as u32
     }
 }
 
@@ -191,9 +202,9 @@ impl MediaPath {
 pub struct Rules {
     /// Paths with new code. A canary entry for a path without it is refused,
     /// so a later phase's name reads on an earlier agent as a typo does.
-    pub built: u16,
+    pub built: u32,
     /// Paths whose built-in default is the new code: a phase that has flipped.
-    pub new_by_default: u16,
+    pub new_by_default: u32,
 }
 
 impl Rules {
@@ -278,6 +289,12 @@ impl Rules {
     /// nothing and nothing stands on it. `rc_media_legacy=dc_packet` sends a
     /// session back to webrtc-sctp's own packet and count, byte for byte, and
     /// is pushable: it only takes the new size away.
+    ///
+    /// FR-167 D37 — `fresh_park` is built and off by default: on a relayed
+    /// path, R7's pump takes its next frame only once nothing it handed to the
+    /// sink is unsent (`crate::media_sink::DcSink::wire_empty`). It stands on
+    /// `dc_sink`, so its canary is `rc_media_canary=dc_sink,fresh_park`, and
+    /// `rc_media_legacy=dc_sink` sends it back too. Nothing stands on it.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -291,7 +308,8 @@ impl Rules {
             | HighRefresh.bit()
             | CrossAdapter.bit()
             | CopyReadback.bit()
-            | DcPacket.bit(),
+            | DcPacket.bit()
+            | FreshPark.bit(),
         new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit(),
     };
 }
@@ -373,7 +391,7 @@ pub fn parse(value: Option<&str>) -> Entries {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaPaths {
     /// The paths on their old code, one bit each.
-    old: u16,
+    old: u32,
     /// `rc_media_legacy`'s entries this build knows, in [`MediaPath::ALL`]'s
     /// order (the environment's included, which `from_env` names apart).
     legacy: Vec<MediaPath>,
@@ -617,7 +635,7 @@ fn resolve_pass(
     // Old because `rc_media_legacy` says so, directly or through a path it
     // stands on. ALL's order puts every requirement first, so one pass closes
     // the set.
-    let mut forced = 0u16;
+    let mut forced = 0u32;
     for p in MediaPath::ALL {
         if legacy.paths.contains(&p) || p.requires().any(|r| forced & r.bit() != 0) {
             forced |= p.bit();
@@ -738,8 +756,8 @@ mod tests {
 
     /// The closure of `listed` under `needed_by`, computed apart from
     /// `resolve`, by fixpoint rather than by ALL's order.
-    fn closure(listed: &[MediaPath]) -> u16 {
-        let mut set = listed.iter().fold(0u16, |a, p| a | p.bit());
+    fn closure(listed: &[MediaPath]) -> u32 {
+        let mut set = listed.iter().fold(0u32, |a, p| a | p.bit());
         loop {
             let next = MediaPath::ALL.into_iter().fold(set, |a, p| {
                 if set & p.bit() != 0 {
@@ -755,16 +773,16 @@ mod tests {
         }
     }
 
-    const EVERY: u16 = u16::MAX;
+    const EVERY: u32 = (1 << MediaPath::ALL.len()) - 1;
 
-    fn subset(mask: u16) -> Vec<MediaPath> {
+    fn subset(mask: u32) -> Vec<MediaPath> {
         MediaPath::ALL
             .into_iter()
             .filter(|p| mask & p.bit() != 0)
             .collect()
     }
 
-    /// The vocabulary is sixteen whole names, each one way round, and none is a
+    /// The vocabulary is seventeen whole names, each one way round, and none is a
     /// prefix of another: the match is equality, so a prefix would still not
     /// match, but a reader of a list must not have to know that.
     #[test]
@@ -934,7 +952,7 @@ mod tests {
         let s = resolve(&entries(&[DcSink]), &Entries::default());
         assert_eq!(
             s.implied,
-            vec![EncodeStage, CellTable, RtpSink, HighRefresh]
+            vec![EncodeStage, CellTable, RtpSink, HighRefresh, FreshPark]
         );
     }
 
@@ -948,6 +966,10 @@ mod tests {
 
         let s = resolve(&Entries::default(), &entries(&[DcSink]));
         assert!(s.is_new(DcSink));
+        assert!(
+            !s.is_new(FreshPark),
+            "FR-167 D37: its own word, never dc_sink's"
+        );
         assert_eq!(s.canary, vec![DcSink]);
         assert!(s.refused_wire().is_empty() && s.any_key());
 
@@ -961,9 +983,49 @@ mod tests {
                 "encode_stage",
                 "cell_table",
                 "rtp_sink",
-                "high_refresh"
+                "high_refresh",
+                "fresh_park"
             ]
         );
+    }
+
+    /// FR-167 D37 — `fresh_park` is built and off by default, and stands on
+    /// `dc_sink`: a canary takes it only beside `dc_sink`, `rc_media_legacy`
+    /// naming `dc_sink` sends it back too, and naming `fresh_park` alone keeps
+    /// `dc_sink`. Its name is whole: neither `dc_sink` nor a prefix of it
+    /// turns it on.
+    #[test]
+    fn fresh_park_is_built_and_off_and_takes_only_beside_dc_sink() {
+        assert!(FreshPark.built());
+        assert!(!FreshPark.new_by_default());
+        assert!(!MediaPaths::default().is_new(FreshPark));
+        assert_eq!(MediaPath::from_wire("fresh_park"), Some(FreshPark));
+        for not_it in ["fresh", "fresh_park_v2", "dc_sink_fresh", "FRESH_PARK"] {
+            assert_eq!(MediaPath::from_wire(not_it), None, "{not_it}");
+        }
+        assert_eq!(FreshPark.requires().collect::<Vec<_>>(), vec![DcSink]);
+
+        let s = resolve(&Entries::default(), &entries(&[DcSink, FreshPark]));
+        assert!(s.is_new(DcSink) && s.is_new(FreshPark));
+        assert_eq!(s.canary, vec![DcSink, FreshPark]);
+        assert!(s.refused_wire().is_empty());
+
+        let s = resolve(&Entries::default(), &entries(&[FreshPark]));
+        assert!(!s.is_new(FreshPark) && !s.is_new(DcSink));
+        assert_eq!(s.refused_wire(), vec!["fresh_park:requires:dc_sink"]);
+
+        let s = resolve(&entries(&[DcSink]), &entries(&[DcSink, FreshPark]));
+        assert!(!s.is_new(FreshPark) && !s.is_new(DcSink));
+        assert_eq!(
+            s.refused_wire(),
+            vec!["dc_sink:legacy", "fresh_park:legacy"]
+        );
+
+        let s = resolve(&entries(&[FreshPark]), &entries(&[DcSink, FreshPark]));
+        assert!(s.is_new(DcSink) && !s.is_new(FreshPark));
+        assert_eq!(s.canary, vec![DcSink]);
+        assert_eq!(s.refused_wire(), vec!["fresh_park:legacy"]);
+        assert!(s.implied.is_empty(), "nothing stands on fresh_park");
     }
 
     /// FR-167 R5 PR 2 (#4987, the hub's condition 5) — `zero_copy_shared` is
@@ -1372,16 +1434,16 @@ mod tests {
         rules: Rules,
         legacy: &[MediaPath],
         canary: &[MediaPath],
-    ) -> (u16, Vec<(MediaPath, Refusal)>, Vec<MediaPath>) {
+    ) -> (u32, Vec<(MediaPath, Refusal)>, Vec<MediaPath>) {
         let req = |p: MediaPath| p.requires().filter(|r| *r != OneClock).collect::<Vec<_>>();
         let all = || MediaPath::ALL.into_iter().filter(|p| *p != OneClock);
-        let mut forced = 0u16;
+        let mut forced = 0u32;
         for p in all() {
             if legacy.contains(&p) || req(p).iter().any(|r| forced & r.bit() != 0) {
                 forced |= p.bit();
             }
         }
-        let (mut old, mut refused) = (0u16, Vec::new());
+        let (mut old, mut refused) = (0u32, Vec::new());
         for p in all() {
             let asked = canary.contains(&p);
             let new = if forced & p.bit() != 0 {
@@ -1410,14 +1472,14 @@ mod tests {
             .filter(|p| forced & p.bit() != 0 && !legacy.contains(p))
             .collect();
         let new = all().fold(
-            0u16,
+            0u32,
             |a, p| if old & p.bit() == 0 { a | p.bit() } else { a },
         );
         (new, refused, implied)
     }
 
     /// FR-167 D34 (n3), the proof: under this build, every pair of lists that
-    /// names no `one_clock` (every subset of the other fourteen as the canary
+    /// names no `one_clock` (every subset of the other sixteen as the canary
     /// against no legacy, and as the legacy against no canary and against
     /// R12's canary) resolves every other path as it did before D34, with the
     /// same refusals, the same canary entries taken and the same implied paths
@@ -1471,7 +1533,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         };
-        for mask in 0u16..=EVERY {
+        for mask in 0u32..=EVERY {
             if mask & OneClock.bit() != 0 {
                 continue;
             }
@@ -1611,9 +1673,10 @@ mod tests {
     /// every path built and on, one where a path flips before the paths it
     /// stands on, and one where `high_refresh` flips with the three under it
     /// and `one_clock` does not, so it brings `one_clock` by its default,
-    /// FR-167 D34): every legacy subset of the sixteen, against no canary, each
-    /// single canary entry, and every canary subset against no legacy. About a
-    /// million sessions, each held to the rules.
+    /// FR-167 D34): every legacy subset of the seventeen, against no canary, each
+    /// single canary entry, and every canary subset against no legacy. About
+    /// twelve million sessions since D37's seventeenth name (5 builds × 131,072
+    /// subsets × 19 lists), each held to the rules.
     #[test]
     fn every_combination_keeps_the_rules() {
         let builds = [
@@ -1765,7 +1828,7 @@ mod tests {
                 .legacy
                 .iter()
                 .chain(&s.implied)
-                .fold(0u16, |a, p| a | p.bit());
+                .fold(0u32, |a, p| a | p.bit());
             assert_eq!(reported, closure(legacy), "{rules:?} {legacy:?}");
             for p in MediaPath::ALL {
                 // 1. A listed legacy entry is always on the old path.
@@ -1809,7 +1872,7 @@ mod tests {
                 }
             }
         };
-        for mask in 0u16..=EVERY {
+        for mask in 0u32..=EVERY {
             let legacy = subset(mask);
             check(&legacy, &[]);
             for c in MediaPath::ALL {
