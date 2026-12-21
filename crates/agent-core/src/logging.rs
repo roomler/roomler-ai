@@ -680,10 +680,10 @@ fn step_slot() -> std::sync::MutexGuard<'static, Option<Step>> {
 ///
 /// FR-169 — the line also says whether the step's console has a window
 /// ([`console_window`]): `no` for a step the MSI runs through the launcher
-/// (`roomlerdw.exe`), `yes` for one msiexec started as `roomlerd.exe` itself,
-/// whose console then showed on the screen of whoever was signed in to the
-/// session msiexec ran in. A fleet host's own log answers whether an update
-/// opened a window, with no sampler.
+/// (`roomlerdw.exe`), `yes` for one started as `roomlerd.exe` itself, as every
+/// step was before FR-169, when an update opened terminal windows on the
+/// person's screen. A fleet host's own log answers whether an update opened a
+/// window, with no sampler.
 pub fn begin_step(command: &str, version: &str, account: Option<&str>) {
     tracing::info!(
         target: STEP_TARGET,

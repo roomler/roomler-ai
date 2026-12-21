@@ -1,8 +1,8 @@
 # FR-169: An update opens no window — the per-Machine MSI runs its installer steps through the windowless launcher
 
 **Issue:** [#5095](https://github.com/roomler/roomler-ai/issues/5095) · **Status:** claimed 2026-12-21, from a
-read-only field read of two per-Machine SystemContext hosts the same day. P1 to P3 are in one PR; P4's lab cells
-and P5's fleet read follow it.
+read-only field read of two per-Machine SystemContext hosts the same day. P1 to P3 are in one PR; P4's
+SystemContext cell is read (Field log), and its attended cell and P5's fleet read follow.
 
 **Anchors:** master `383d279ea3` (2026-12-21). Every `file:line` below reads at that commit.
 
@@ -10,16 +10,9 @@ and P5's fleet read follow it.
 
 An update of a per-Machine install opens no window on the screen of the person at the machine.
 
-Today every self-update of the per-Machine MSI opens a terminal window for each of its installer steps, in the
-signed-in person's session:
-
-- a person sees up to four terminal windows open and close, with log lines scrolling in them, and reasonably takes
-  it for something wrong with the machine;
-- closing one of those windows ends that step: closed during `enable-system-context` (`Return='check'`), the install
-  fails and rolls back; closed during `service install --as-service` (`Return='ignore'`), the step is left half done
-  and the install carries on;
-- clicking into one starts a QuickEdit selection, which holds the console's output; the step blocks on its next log
-  line, and the whole install with it, until a key is pressed.
+Today an update opens terminal windows on the person's screen, up to four of them; closing one ends its step and can
+roll the install back: closed during `enable-system-context` (`Return='check'`), the install fails and rolls back, and
+closed during `service install --as-service` (`Return='ignore'`), the step is left half done and the install carries on.
 
 The per-user MSI solved the same thing in #3292 and #3296 with the windowless launcher `roomlerdw.exe`. The
 per-Machine MSI never shipped it.
@@ -103,11 +96,13 @@ flowchart LR
 - What each step logs, and where, is unchanged: the step is still `roomlerd.exe` with the same verb. Its stdout and
   stderr are `NUL` under the launcher, so nothing reaches a console; the start and end lines, the answer and any
   error were in the log already (`logging::begin_step`, `end_step`), and a panic reaches it through the panic hook.
-- Each step's start line says whether its console has a window, and which session it runs in, so the fleet's own
-  installer log answers AC4 with no sampler.
+- Each step's start line says whether its console has a window (`console_window=yes` or `no`), so the fleet's own
+  installer log answers AC4 with no sampler. It does not name the session the step runs in.
 - The release lane's payload audit requires the launcher in BOTH MSIs, and `installer-smoke` reads the built
   per-Machine MSI: every EXE custom action's source is `roomlerdw_exe`, `EnableSystemContext` can still fail the
-  install, and the built launcher passes an exit code through.
+  install, and the built launcher passes an exit code through. Over its seven per-Machine installer runs it holds the
+  count of start lines per verb (26 in all) and `console_window=no` on each, and a `roomlerd.exe` started in a console
+  of its own has to say `console_window=yes`.
 
 **The UAC rule.** `roomlerdw` holds none of "install", "setup", "update" or "patch", and the crate has no lib target.
 
@@ -132,7 +127,8 @@ has none get `CREATE_NO_WINDOW` of their own, so a future caller without a hidde
 | the WinNAT and forwarding reverts, `crates/tunnel-core/src/overlay/nat.rs:1176`, `:1227`, `:1361` | `powershell` |
 
 Left as they are: `version_sweep.rs:235` (`msiexec` is a windows-subsystem program and opens no console), and the
-test helpers at `install_cleanup.rs:1306`, `recording_dir.rs:139` and `dns.rs:1206`.
+test helpers at `install_cleanup.rs:1306`, `recording_dir.rs:139` and `dns.rs:1206`. The spawns off the installer's
+path that still have no flag of their own are listed in [#5098](https://github.com/roomler/roomler-ai/issues/5098).
 
 ### P3: docs
 
@@ -163,7 +159,7 @@ SystemContext host (WINHOST-J): every step's start line in `roomlerd-installer.l
   would also keep the steps off the screen. It is not taken:
   - it cannot remove the first hop's window either: the old release's updater starts that msiexec;
   - from a release with the launcher, no step opens a window anyway;
-  - it needs the right to set a token's session, which only the SystemContext worker (LocalSystem) holds; the
+  - it needs the right to set a token's session, which only the SystemContext worker holds; the
     attended worker runs as the signed-in person;
   - it moves every SystemContext host's installer into another session, under Restart Manager behaviour this repo
     measured with msiexec in the person's session (#4302's watcher, #4196's held file), for no window the launcher
@@ -179,7 +175,7 @@ SystemContext host (WINHOST-J): every step's start line in `roomlerd-installer.l
 | P1 | the per-Machine MSI ships `roomlerdw.exe` and runs every EXE custom action through it; the start line names the console | the MSI's FileKeys back to `roomlerd.exe`'s File Id | in the PR |
 | P2 | `CREATE_NO_WINDOW` on the spawns above | revert | in the PR |
 | P3 | docs | — | in the PR |
-| P4 | lab cells | — | after CI is green |
+| P4 | lab cells | — | the SystemContext cell read 2026-12-21; the attended cell open |
 | P5 | fleet read after the release | — | after the roll |
 
 ## Acceptance criteria
@@ -200,9 +196,13 @@ SystemContext host (WINHOST-J): every step's start line in `roomlerd-installer.l
 
 - The per-user MSI, windowless since #3292.
 - A downgrade to a release before the fix: its steps run its own binary directly, as today.
+- An update whose `RegisterService` could not run leaves the device without its service, and the watcher does nothing
+  about it. That, the launcher keeping no reason for a failed start, and a CI cell that fails a step through the launcher
+  in a real install are [#5098](https://github.com/roomler/roomler-ai/issues/5098).
 
 ## Field log
 
 | Date | Where | Read | Result |
 |---|---|---|---|
 | 2026-12-21 | two fleet per-Machine SystemContext hosts, read-only | the installer log of the last self-update | four steps on one hop, each reporting the session's real display and none the #3438 line (Evidence §1) |
+| 2026-12-21 | a throwaway Windows 11 lab guest (build 26200), per-Machine, P4's SystemContext cell: three self-updates, a sampler of console windows every 11 ms or so ([the full read](https://github.com/roomler/roomler-ai/issues/5095#issuecomment-7929094681)) | the console windows on the desktop, hop by hop | released 0.4.251 → released 0.4.252: 4, one per step; released 0.4.252 → candidate 0.4.951: 1, the old product's removal; candidate 0.4.951 → candidate 0.4.952: 0, and all four steps say `console_window=no` |

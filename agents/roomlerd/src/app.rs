@@ -8431,9 +8431,9 @@ mod tests {
     }
 
     /// FR-169 — every custom action of the per-Machine MSI runs the windowless
-    /// launcher, so no installer step opens a terminal window on the screen of
-    /// whoever is signed in: msiexec runs in the updater's session, and a step
-    /// started as `roomlerd.exe` got a console with a window there. The per-user
+    /// launcher. While they ran `roomlerd.exe`, an update opened terminal windows
+    /// on the person's screen; closing one ends its step and can roll the install
+    /// back (`EnableSystemContext` is `Return='check'`). The per-user
     /// MSI's do too (#3292), except its two rollback actions, which run once the
     /// OLD product's files are back and so run `roomlerd.exe`, the one file every
     /// release has. Both MSIs ship the launcher. installer-smoke reads the same

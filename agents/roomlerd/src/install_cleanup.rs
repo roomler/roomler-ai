@@ -5,8 +5,8 @@
 // name in it is something it must still recognise on a host that has one: the
 // legacy SCM service `RoomlerAgentService`, the legacy Scheduled Task
 // `RoomlerAgent`, the pre-P4b `roomler-agent` install folders, the
-// `roomler-agent` app segment, the inert `roomler-agent.exe` alias and the
-// `roomler_agent_exe` MSI FileKey.
+// `roomler-agent` app segment, and the inert `roomler-agent.exe` alias that
+// earlier MSIs shipped.
 // INVARIANT: a retired name here must be one this cleanup has to FIND. If you add
 // one that is not, that is a bug, not a new exemption. docs/fr/FR-21
 //! Cross-flavour install cleanup (Plan rc.18 P2).
@@ -115,8 +115,8 @@
 //!
 //! NB the flavour probe is `updater::current_install_flavour()`,
 //! which classifies **this process's own exe path**. The MSI custom
-//! actions shell the freshly-laid TARGET exe
-//! (`FileKey='roomler_agent_exe'`), so in CA context current ==
+//! actions run the freshly-laid launcher (`FileKey='roomlerdw_exe'`), which
+//! starts its sibling, the TARGET `roomlerd.exe`, so in CA context current ==
 //! target ALWAYS and the fast path fires on every CA invocation —
 //! including genuine cross-flavour switches. The cross-flavour arms
 //! below are therefore reachable ONLY via an operator manually

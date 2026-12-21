@@ -183,13 +183,13 @@
                             Action='set'
                             System='yes' />
                     </Component>
-                    <!-- FR-169: what every custom action below runs, so that no
-                         installer step opens a terminal window. The updater
-                         starts msiexec in the signed-in person's session, and
-                         Windows Installer starts each step there: run as
-                         roomlerd.exe, a console program, each got a console WITH a
-                         window on that person's screen, which closing ended and
-                         clicking into stalled. roomlerdw.exe is a windows-subsystem
+                    <!-- FR-169: what every custom action below runs. They ran
+                         roomlerd.exe before, which is a console program, so
+                         an update opened terminal windows on the person's
+                         screen; closing one ends its step and can roll the
+                         install back (EnableSystemContext is
+                         Return='check').
+                         roomlerdw.exe is a windows-subsystem
                          program, so it gets no console; it starts its sibling
                          roomlerd.exe with CREATE_NO_WINDOW and leaves with that
                          step's exit code (agents/roomlerdw/src/ends.rs, wait_once),

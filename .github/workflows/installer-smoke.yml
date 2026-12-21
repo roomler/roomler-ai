@@ -42,6 +42,7 @@ on:
       - 'agents/roomlerd/**'
       - 'agents/roomlerdw/**'
       - 'agents/roomler-msi-ca/**'
+      - 'crates/agent-core/src/logging.rs'
       - '.github/workflows/installer-smoke.yml'
       - 'scripts/macos-productbuild-gated.sh'
   # Also on PRs — but only those touching the INSTALLER surface, not the whole
@@ -90,6 +91,9 @@ on:
       # #3375 — the custom-action DLL the per-Machine MSI loads on every
       # upgrade: a change to it changes what an update keeps.
       - 'agents/roomler-msi-ca/**'
+      # FR-169 — writes the installer step's start line, whose words and
+      # `console_window` the per-Machine cells below read.
+      - 'crates/agent-core/src/logging.rs'
       - '.github/workflows/installer-smoke.yml'
       - 'scripts/macos-productbuild-gated.sh'
   workflow_dispatch: {}
@@ -1020,10 +1024,10 @@ jobs:
           if (-not $msi) { throw 'per-Machine MSI not produced by cargo-wix' }
           Write-Host "per-Machine MSI compiles clean: $($msi.Name) ($([math]::Round($msi.Length / 1MB, 2)) MiB)"
 
-      # FR-169: the updater starts msiexec in the signed-in person's session, and
-      # Windows Installer starts each custom action there. Run as roomlerd.exe, a
-      # console program, every step got a console WITH a window on that person's
-      # screen. So every EXE action runs the windowless launcher, read here from
+      # FR-169: while the custom actions ran roomlerd.exe, a console program, an
+      # update opened terminal windows on the person's screen; closing one ends
+      # its step and can roll the install back.
+      # So every EXE action runs the windowless launcher, read here from
       # the BUILT MSI (WiX writes the table, not the wxs), and the launcher has to
       # hand a step's exit code back, or EnableSystemContext's Return='check'
       # would stop seeing a failure. The launcher is run as built, three ways.
@@ -1540,9 +1544,43 @@ jobs:
               Where-Object { $_.Line -match '^(\d{4}-\d\d-\d\dT[\d:.]+Z)\s' -and [datetime]::Parse($Matches[1]).ToUniversalTime() -ge $firstStart })
             Write-Host "FR-169: $($starts.Count) installer steps started since the first per-Machine install:"
             $starts | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
-            if ($starts.Count -lt 7) { throw "FR-169: want at least one installer step per installer run (7), found $($starts.Count)" }
+            # How often each verb starts is the sequence above: every one of the
+            # seven runs cleans up and registers; the five upgrades (v2 to v6)
+            # remove the old product first; v1 and its reinstall enable
+            # SystemContext, v3 disables it, and v2, v4, v5 and v6 keep it. A
+            # step that vanished, or one more, is a count that differs.
+            $want = [ordered]@{
+              'service uninstall --as-service'                     = 5
+              'cleanup-legacy-install --target-flavour perMachine' = 7
+              'service install --as-service'                       = 7
+              'enable-system-context'                              = 2
+              'disable-system-context'                             = 1
+              'keep-system-context'                                = 4
+            }
+            $found = @{}
+            foreach ($s in $starts) {
+              $verb = if ($s.Line -match 'installer step started: roomlerd (.+?) version=') { $Matches[1] } else { 'a start line with no verb' }
+              $found[$verb] = 1 + [int]$found[$verb]
+            }
+            $verbs = @($want.Keys) + @($found.Keys | Where-Object { $want.Keys -notcontains $_ })
+            $counts = ($verbs | ForEach-Object { "$_ = $([int]$found[$_]) (want $([int]$want[$_]))" }) -join '; '
+            Write-Host "FR-169: start lines per verb: $counts"
+            if (@($verbs | Where-Object { [int]$found[$_] -ne [int]$want[$_] })) { throw "FR-169: the seven installer runs did not start the steps the sequence says: $counts" }
             $shown = @($starts | Where-Object { $_.Line -notmatch '\bconsole_window=no\b' })
-            if ($shown) { throw "FR-169: $($shown.Count) of $($starts.Count) installer steps did not run in a console with no window" }
+            if ($shown) { throw "FR-169: $($shown.Count) of $($starts.Count) installer steps did not run in a console with no window; start lines per verb: $counts" }
+            # Negative control: the field can say yes, or "no" above proves
+            # nothing. The installed roomlerd.exe itself, in a console of its
+            # own (what a step got before FR-169), with a verb and flag that change nothing.
+            # After the counts, which it is not part of.
+            $direct = Start-Process -FilePath "$env:ProgramFiles\Roomler\roomlerd.exe" -ArgumentList 'cleanup-legacy-install', '--target-flavour', 'perMachine', '--dry-run' -PassThru
+            $null = $direct.Handle
+            if (-not $direct.WaitForExit(60000)) { $direct.Kill(); throw 'FR-169: the direct cleanup-legacy-install --dry-run did not end in 60 s' }
+            $line = @(Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-installer.log*' -File |
+              Select-String -SimpleMatch 'installer step started: roomlerd cleanup-legacy-install --target-flavour perMachine --dry-run ' |
+              Where-Object { $_.Line -match "\bpid=$($direct.Id)\b" } | ForEach-Object { $_.Line.Trim() })
+            Write-Host "FR-169: started directly, in a console of its own (exit $($direct.ExitCode)): $($line -join ' | ')"
+            if ($direct.ExitCode -ne 0) { throw "FR-169: the direct cleanup-legacy-install --dry-run exited $($direct.ExitCode)" }
+            if ($line.Count -ne 1 -or $line[0] -notmatch '\bconsole_window=yes\b') { throw "FR-169: want one start line that says console_window=yes from the direct run (pid $($direct.Id)), found: $($line -join ' | ')" }
           } finally {
             Copy-Item "$env:ProgramData\roomler\roomler\service-logs" (Join-Path $logDir 'service-logs') -Recurse -Force -ErrorAction SilentlyContinue
             Copy-Item "$env:ProgramData\roomler\last-system-context-attempt.json" $logDir -Force -ErrorAction SilentlyContinue

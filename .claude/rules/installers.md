@@ -100,8 +100,8 @@ paths:
 
 ⚠️ **The per-user task, BOTH MSIs' custom actions and the Start menu entry run `roomlerdw.exe`, never `roomlerd.exe`** (#3292, FR-169, `docs/installation.md`).
 - Windows opens a terminal for a console program started from any of those, on the person's desktop, and closing it stopped the device.
-- The per-Machine MSI's too (FR-169): the updater starts msiexec in the signed-in person's session, so every step of every self-update got a terminal on their screen; closing one ended its step (`EnableSystemContext` is `Return='check'`: a rollback), clicking into one stalled the install.
-  - A new per-Machine EXE custom action takes FileKey `roomlerdw_exe`; its rollback partner too, since it runs before the files are put back. Only the per-user rollback actions, which run once the OLD files are back, run `roomlerd.exe`. `every_msi_step_runs_the_windowless_launcher` and installer-smoke (the built `CustomAction` table, `console_window=no` on every step's start line) hold it.
+- The per-Machine MSI's too (FR-169): an update opened terminal windows on the person's screen; closing one ends its step and can roll the install back (`EnableSystemContext` is `Return='check'`).
+  - A new per-Machine EXE custom action takes FileKey `roomlerdw_exe`; its rollback partner too, since it runs before the files are put back. Only the per-user rollback actions, which run once the OLD files are back, run `roomlerd.exe`. `every_msi_step_runs_the_windowless_launcher` and installer-smoke (the built `CustomAction` table; how many times each step starts over seven installer runs, each start line with `console_window=no`) hold it. A new step, or a new installer run in that cell, changes its counts.
   - The first hop onto a release with the launcher still opens one window: the old product's removal runs from the OLD cached MSI.
 - `FreeConsole` first thing does not help (the console exists before `main`), and `conhost --headless` is an EDR rule.
 - The launcher leaves with the daemon's exit code and holds it in a kill-on-close job, because `schtasks /End` kills the launcher alone (measured).
