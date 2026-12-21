@@ -783,7 +783,7 @@ host (root CLI and daemon 0.4.251, its org's one flagged origin); the target is 
     rule still held such a push; this device was idle.
   - **The operator's ruling (2026-12-21):** the server answers `up_to_date` when the pin equals the target's reported
     version, so a release script that pins the fleet restarts nobody who is current.
-  - **Fixed on the CLI road by this change**: a pin that `release_ord` orders equal to the target's reported version,
+  - **Fixed on the CLI road by #5091**: a pin that `release_ord` orders equal to the target's reported version,
     in any spelling, is answered `up_to_date` after the pin's refusals, and no `rc:agent.update` is sent. The result
     reads `refused: up_to_date` with a reason naming the version (a 0.4.251 CLI prints it as `refused (up_to_date):`
     and exits 1, since nothing was pushed), and the row `refused_code: up_to_date`, never `pending`. The web routes keep
