@@ -1507,7 +1507,7 @@ fn is_installer_step(command: &Command) -> bool {
 /// FR-150 P1a — a step the per-user MSI runs as the person: each of its custom
 /// actions (`wix/main.wxs`). It keeps the profile's log and its role (none),
 /// and writes the same start and end lines as an installer step there, because
-/// Windows Installer throws its output away and a refused registration left
+/// Windows Installer keeps none of its output and a refused registration left
 /// nothing but `returned actual error code 1` (#3507). The same verb run by
 /// hand writes them too. `every_per_user_msi_step_writes_its_record` holds
 /// every per-user custom action to this rule.
@@ -8426,6 +8426,73 @@ mod tests {
             assert!(
                 !cli.command.as_ref().is_some_and(is_per_user_step),
                 "{argv}"
+            );
+        }
+    }
+
+    /// FR-169 — every custom action of the per-Machine MSI runs the windowless
+    /// launcher, so no installer step opens a terminal window on the screen of
+    /// whoever is signed in: msiexec runs in the updater's session, and a step
+    /// started as `roomlerd.exe` got a console with a window there. The per-user
+    /// MSI's do too (#3292), except its two rollback actions, which run once the
+    /// OLD product's files are back and so run `roomlerd.exe`, the one file every
+    /// release has. Both MSIs ship the launcher. installer-smoke reads the same
+    /// from the built per-Machine MSI.
+    #[test]
+    fn every_msi_step_runs_the_windowless_launcher() {
+        /// `(Id, FileKey, Execute)` of each custom action that runs a file.
+        fn file_actions(wxs: &str) -> Vec<(String, String, String)> {
+            wxs.split("<CustomAction")
+                .skip(1)
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+                .filter_map(|element| {
+                    let element = &element[..element.find("/>")?];
+                    let attr = |name: &str| -> Option<String> {
+                        let key = format!("{name}='");
+                        let (at, _) = element.match_indices(&key).find(|(i, _)| {
+                            *i == 0 || element[..*i].ends_with(char::is_whitespace)
+                        })?;
+                        let value = &element[at + key.len()..];
+                        Some(value[..value.find('\'')?].to_string())
+                    };
+                    Some((
+                        attr("Id")?,
+                        attr("FileKey")?,
+                        attr("Execute").unwrap_or_else(|| "immediate".into()),
+                    ))
+                })
+                .collect()
+        }
+        let per_machine_wxs = include_str!("../wix-perMachine/main.wxs");
+        let per_user_wxs = include_str!("../wix/main.wxs");
+        let per_machine = file_actions(per_machine_wxs);
+        let per_user = file_actions(per_user_wxs);
+        assert_eq!(per_machine.len(), 7, "{per_machine:?}");
+        assert!(per_user.len() >= 7, "{per_user:?}");
+        let mut wrong: Vec<String> = per_machine
+            .iter()
+            .filter(|(_, key, _)| key != "roomlerdw_exe")
+            .map(|(id, key, _)| format!("per-Machine {id}: {key}"))
+            .collect();
+        for (id, key, execute) in &per_user {
+            let want = if execute == "rollback" {
+                "roomler_agent_exe"
+            } else {
+                "roomlerdw_exe"
+            };
+            if key != want {
+                wrong.push(format!("per-user {id} ({execute}): {key}, want {want}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for (flavour, wxs) in [("per-Machine", per_machine_wxs), ("per-user", per_user_wxs)] {
+            assert!(
+                wxs.contains("Id='roomlerdw_exe'") && wxs.contains("Name='roomlerdw.exe'"),
+                "{flavour}: the launcher is not shipped"
+            );
+            assert!(
+                wxs.contains("<ComponentRef Id='LauncherExe' />"),
+                "{flavour}: the launcher's component is in no feature"
             );
         }
     }

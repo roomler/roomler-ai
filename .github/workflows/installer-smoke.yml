@@ -64,7 +64,8 @@ on:
     paths:
       - 'agents/roomlerd/wix/**'
       - 'agents/roomlerd/wix-perMachine/**'
-      # #3292 — what the per-user MSI's task, custom actions and shortcut run,
+      # #3292 — what the per-user MSI's task, custom actions and shortcut run
+      # (and, FR-169, every per-Machine custom action),
       # and what the registration writes.
       - 'agents/roomlerdw/**'
       - 'agents/roomlerd/src/service.rs'
@@ -356,7 +357,8 @@ jobs:
           }
           $kb = [math]::Round((Get-Item target\release\roomler-shim.exe).Length/1KB, 0)
           Write-Host "Staged roomler-shim.exe ($kb KB, installs as roomler.exe) for the TunnelExe component"
-          # #3292: the windowless launcher the per-user Scheduled Task runs.
+          # #3292: the windowless launcher the per-user Scheduled Task runs, and
+          # (FR-169) what every custom action of both MSIs runs.
           cargo build -p roomlerdw --release; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path target\release\roomlerdw.exe)) {
             Write-Host "::error::roomlerdw.exe not produced — LauncherExe harvest would fail (LGHT0103)"
@@ -1018,6 +1020,72 @@ jobs:
           if (-not $msi) { throw 'per-Machine MSI not produced by cargo-wix' }
           Write-Host "per-Machine MSI compiles clean: $($msi.Name) ($([math]::Round($msi.Length / 1MB, 2)) MiB)"
 
+      # FR-169: the updater starts msiexec in the signed-in person's session, and
+      # Windows Installer starts each custom action there. Run as roomlerd.exe, a
+      # console program, every step got a console WITH a window on that person's
+      # screen. So every EXE action runs the windowless launcher, read here from
+      # the BUILT MSI (WiX writes the table, not the wxs), and the launcher has to
+      # hand a step's exit code back, or EnableSystemContext's Return='check'
+      # would stop seeing a failure. The launcher is run as built, three ways.
+      - name: "Every per-Machine custom action runs the windowless launcher, and the launcher hands back the step's exit code (FR-169)"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Get-ChildItem 'target/wix/*.msi' | Select-Object -First 1).FullName
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($msi, 0))
+          function Get-Field($row, [int]$i, [string]$kind) {
+            $row.GetType().InvokeMember($kind, 'GetProperty', $null, $row, ([object[]]@([int32]$i)))
+          }
+          $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @('SELECT Action, Type, Source, Target FROM CustomAction'))
+          [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+          $exe = @()
+          while ($null -ne ($row = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null))) {
+            $type = [int](Get-Field $row 2 'IntegerData')
+            # msidbCustomActionTypeExe (2) with msidbCustomActionTypeSourceFile (0x10):
+            # an EXE this install placed, named by its File key.
+            if (($type -band 0x3F) -eq 0x12) {
+              $exe += [pscustomobject]@{
+                Action = Get-Field $row 1 'StringData'; Type = $type
+                Source = Get-Field $row 3 'StringData'; Target = Get-Field $row 4 'StringData'
+              }
+            }
+          }
+          $exe | ForEach-Object { Write-Host ("  {0,-24} Type {1,5}  {2}  {3}" -f $_.Action, $_.Type, $_.Source, $_.Target) }
+          if ($exe.Count -ne 7) { throw "want the seven EXE custom actions, found $($exe.Count)" }
+          $other = @($exe | Where-Object { $_.Source -ne 'roomlerdw_exe' })
+          if ($other) { throw "custom actions that run another file than the launcher: $(($other | ForEach-Object { "$($_.Action) ($($_.Source))" }) -join ', ')" }
+          # msidbCustomActionTypeContinue (0x40) would let a failed step pass.
+          $enable = $exe | Where-Object { $_.Action -eq 'EnableSystemContext' }
+          if (-not $enable -or ($enable.Type -band 0x40)) { throw "EnableSystemContext can no longer fail the install: Type $($enable.Type)" }
+          $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @("SELECT FileName FROM File WHERE File='roomlerdw_exe'"))
+          [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+          $row = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+          if ($null -eq $row -or (Get-Field $row 1 'StringData') -notmatch 'roomlerdw\.exe$') { throw 'the MSI ships no roomlerdw.exe under the roomlerdw_exe key' }
+          $db = $null
+          [GC]::Collect()
+          Write-Host 'OK: all seven EXE custom actions run roomlerdw.exe, and EnableSystemContext can still fail the install'
+
+          # The launcher as built, beside the roomlerd.exe it starts. A
+          # windows-subsystem program: Start-Process -Wait, or nothing waits.
+          function Invoke-Launcher([string]$path, [string[]]$argv) {
+            (Start-Process -FilePath $path -ArgumentList $argv -Wait -PassThru -WindowStyle Hidden).ExitCode
+          }
+          $launcher = (Resolve-Path 'target\release\roomlerdw.exe').Path
+          $ok = Invoke-Launcher $launcher @('--version')
+          # clap refuses a verb it does not know with 2: the step's own code.
+          $refused = Invoke-Launcher $launcher @('no-such-verb-fr169')
+          # Alone, it cannot start the step, and leaves with its own non-zero
+          # code (ends::NO_DAEMON).
+          $alone = Join-Path $env:RUNNER_TEMP 'launcher-alone'
+          New-Item -ItemType Directory -Path $alone -Force | Out-Null
+          Copy-Item $launcher $alone -Force
+          $none = Invoke-Launcher (Join-Path $alone 'roomlerdw.exe') @('--version')
+          Write-Host "launcher exit codes: --version $ok, an unknown verb $refused, with no roomlerd.exe beside it $none"
+          if ($ok -ne 0) { throw "the launcher's --version exited $ok, want 0" }
+          if ($refused -ne 2) { throw "an unknown verb through the launcher exited $refused, want the step's 2" }
+          if ($none -ne 127) { throw "the launcher with no roomlerd.exe beside it exited $none, want 127" }
+
       - name: "The per-Machine MSI carries the service's Environment: its tables and its DLL (#3375)"
         # Read from the BUILT MSI, not the wxs: the order the carry depends on,
         # that neither action can fail an upgrade, that the values stay out of
@@ -1463,6 +1531,18 @@ jobs:
             Invoke-Msi '/i' (Join-Path $out 'pm-6.msi') (Join-Path $logDir 'pm-6.log') ''
             Assert-Mode 'v6, hand-run upgrade with no property' $false '0.0.6.1'
             Assert-Carried 'v6, after the two failures' $true
+            # FR-169 — every step these seven installer runs started went through
+            # the launcher: its start line says its console has no window. Run as
+            # roomlerd.exe by msiexec itself, a step's console has one
+            # (console_window=yes), and a build before FR-169 says nothing.
+            $starts = @(Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-installer.log*' -File |
+              Select-String -SimpleMatch 'installer step started:' |
+              Where-Object { $_.Line -match '^(\d{4}-\d\d-\d\dT[\d:.]+Z)\s' -and [datetime]::Parse($Matches[1]).ToUniversalTime() -ge $firstStart })
+            Write-Host "FR-169: $($starts.Count) installer steps started since the first per-Machine install:"
+            $starts | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
+            if ($starts.Count -lt 7) { throw "FR-169: want at least one installer step per installer run (7), found $($starts.Count)" }
+            $shown = @($starts | Where-Object { $_.Line -notmatch '\bconsole_window=no\b' })
+            if ($shown) { throw "FR-169: $($shown.Count) of $($starts.Count) installer steps did not run in a console with no window" }
           } finally {
             Copy-Item "$env:ProgramData\roomler\roomler\service-logs" (Join-Path $logDir 'service-logs') -Recurse -Force -ErrorAction SilentlyContinue
             Copy-Item "$env:ProgramData\roomler\last-system-context-attempt.json" $logDir -Force -ErrorAction SilentlyContinue

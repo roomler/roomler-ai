@@ -1740,8 +1740,9 @@ jobs:
           }
           $kb = [math]::Round((Get-Item target\release\roomler-shim.exe).Length/1KB, 0)
           Write-Host "Staged roomler-shim.exe ($kb KB, installs as roomler.exe) for the TunnelExe component"
-          # #3292: the windowless launcher the per-user Scheduled Task runs. The
-          # per-user wxs references it at harvest time.
+          # #3292: the windowless launcher the per-user Scheduled Task runs, and
+          # (FR-169) what every custom action of BOTH MSIs runs. Both wxs files
+          # reference it at harvest time.
           cargo build -p roomlerdw --release; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path target\release\roomlerdw.exe)) {
             Write-Host "::error::roomlerdw.exe not produced — the LauncherExe wxs component would fail the MSI harvest (LGHT0103)"
@@ -1858,7 +1859,8 @@ jobs:
       #
       # Both wxs files reference target\release\{roomlerd,roomler-shim}.exe by
       # literal path and BOTH cargo-wix runs are --no-build, so signing once
-      # here covers the perUser AND perMachine MSIs. roomlerdw.exe is perUser's.
+      # here covers the perUser AND perMachine MSIs. roomlerdw.exe ships in both
+      # (FR-169: every per-Machine custom action runs it).
       #
       # Placement is load-bearing on both sides:
       #   * AFTER encoder-smoke, so a broken FFmpeg link fails the job before
@@ -2103,8 +2105,7 @@ jobs:
             $appLocal = @()
             foreach ($exe in @('roomlerd.exe', 'roomler.exe', 'roomlerdw.exe')) {
               $path = Join-Path $Dir $exe
-              # #3292: the launcher is per-User's alone, and the loop below requires it there.
-              if ($exe -eq 'roomlerdw.exe' -and -not (Test-Path $path)) { continue }
+              # #3292, FR-169: both MSIs ship the launcher, and every custom action runs it.
               if (-not (Test-Path $path)) { $found += "$exe missing from the MSI payload"; continue }
               $imports = & $dumpbin /dependents $path |
                 Select-String -Pattern '^\s{4}(\S+\.dll)$' |
@@ -2151,8 +2152,8 @@ jobs:
             if (-not $hit) { throw "roomlerd.exe not found in the extracted $($f.Name) payload" }
             $installDir = $hit.DirectoryName
             Write-Host "  payload dir: $($installDir.Substring($out.Length))"
-            if ($f.Name -eq 'per-User' -and -not (Test-Path (Join-Path $installDir 'roomlerdw.exe'))) {
-              throw "roomlerdw.exe not found in the per-User payload: the Scheduled Task would open a terminal (#3292)"
+            if (-not (Test-Path (Join-Path $installDir 'roomlerdw.exe'))) {
+              throw "roomlerdw.exe not found in the $($f.Name) payload: its custom actions would open terminal windows (#3292, FR-169)"
             }
 
             $r = Audit-Dir -Dir $installDir

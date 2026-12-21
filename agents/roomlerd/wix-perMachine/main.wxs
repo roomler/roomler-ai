@@ -112,10 +112,10 @@
             <Directory Id='ProgramFiles64Folder'>
                 <Directory Id='APPLICATIONFOLDER' Name='Roomler'>
                     <!-- P3d Slice B: the daemon EXE is now `roomlerd.exe`. File
-                         Id stays `roomler_agent_exe` so every <CustomAction
-                         FileKey='roomler_agent_exe'> (RegisterService,
-                         EnableSystemContext, cleanup, ...) still resolves to THIS
-                         real daemon file. Component Id + Guid unchanged for
+                         Id stays `roomler_agent_exe`, installer identity. Since
+                         FR-169 no custom action names it: each runs the launcher
+                         (`roomlerdw_exe`, below), which starts THIS file with the
+                         action's verb. Component Id + Guid unchanged for
                          stable identity across upgrade; perMachine keys off the
                          file itself (KeyPath='yes'), Win64='yes' like siblings. -->
                     <Component Id='AgentExe' Guid='6E4F5B23-7A3D-4F2C-8E5D-9F2C3E5F7A04' Win64='yes'>
@@ -182,6 +182,30 @@
                             Part='last'
                             Action='set'
                             System='yes' />
+                    </Component>
+                    <!-- FR-169: what every custom action below runs, so that no
+                         installer step opens a terminal window. The updater
+                         starts msiexec in the signed-in person's session, and
+                         Windows Installer starts each step there: run as
+                         roomlerd.exe, a console program, each got a console WITH a
+                         window on that person's screen, which closing ended and
+                         clicking into stalled. roomlerdw.exe is a windows-subsystem
+                         program, so it gets no console; it starts its sibling
+                         roomlerd.exe with CREATE_NO_WINDOW and leaves with that
+                         step's exit code (agents/roomlerdw/src/ends.rs, wait_once),
+                         so EnableSystemContext's Return='check' still fails a step
+                         that fails. The per-user MSI has run its steps this way
+                         since #3292. The workflow builds target\release\roomlerdw.exe
+                         and signs it with the rest of the payload. A new Guid of its
+                         own (the per-user LauncherExe's names a per-user path); keyed
+                         off the file itself like its siblings. -->
+                    <Component Id='LauncherExe' Guid='B337185A-D35B-4B15-89DD-4FF1E2567389' Win64='yes'>
+                        <File
+                            Id='roomlerdw_exe'
+                            Name='roomlerdw.exe'
+                            DiskId='1'
+                            KeyPath='yes'
+                            Source='target\release\roomlerdw.exe' />
                     </Component>
                     <Component Id='LicenseTxt' Guid='7F506C34-8B4E-503D-9F6E-AF3D4F607B15' Win64='yes'>
                         <File
@@ -316,6 +340,8 @@
             <ComponentRef Id='AgentExe' />
             <!-- P4b: tunnel CLI + system-PATH append. -->
             <ComponentRef Id='TunnelExe' />
+            <!-- FR-169: the windowless launcher every custom action runs. -->
+            <ComponentRef Id='LauncherExe' />
             <ComponentRef Id='LicenseTxt' />
             <ComponentRef Id='ReadmeTxt' />
             <ComponentRef Id='WintunDll' />
@@ -356,10 +382,19 @@
           which names the missing service. The operator can also
           recover with `roomlerd service install as-service` from an
           elevated shell (the flag takes two leading dashes).
+
+          FR-169: this and every other EXE custom action here runs the
+          launcher (FileKey roomlerdw_exe, the LauncherExe component),
+          which starts roomlerd.exe with the same arguments and no
+          window, and leaves with its exit code. The service it
+          registers still names roomlerd.exe: the step is that file, so
+          its current_exe is. installer-smoke reads the built MSI's
+          CustomAction table and fails on an EXE action of another
+          source.
         -->
         <CustomAction
             Id='RegisterService'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='service install --as-service'
             Execute='deferred'
             Impersonate='no'
@@ -377,7 +412,7 @@
         -->
         <CustomAction
             Id='UnregisterService'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='service uninstall --as-service'
             Execute='deferred'
             Impersonate='no'
@@ -402,7 +437,7 @@
         -->
         <CustomAction
             Id='CleanupLegacyPerUser'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='cleanup-legacy-install --target-flavour perMachine'
             Execute='deferred'
             Impersonate='no'
@@ -442,10 +477,13 @@
           attempt.json on every invocation so the wizard can surface
           actionable errors). Return="check" so a CA failure surfaces
           as MSI failure → wizard's MsiExitDecoded::FatalError branch.
+          FR-169: the step runs through the launcher, which leaves with
+          the step's own exit code, or with a non-zero code of its own
+          when it cannot start the step, so "check" still sees a failure.
         -->
         <CustomAction
             Id='EnableSystemContext'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='enable-system-context'
             Execute='deferred'
             Impersonate='no'
@@ -460,10 +498,17 @@
           system crashes), this CA runs and reverts the env-var write.
           Return="ignore" because a rollback failure shouldn't mask the
           original CA's error.
+
+          FR-169: it runs the launcher too, unlike the per-user MSI's
+          rollback actions, which run roomlerd.exe because they run once
+          the OLD product's files are back (wix/main.wxs). This one is
+          scheduled after InstallFiles, and a rollback plays the script
+          backwards, so it runs while THIS product's files, the launcher
+          among them, are still in place.
         -->
         <CustomAction
             Id='RollbackSystemContext'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='disable-system-context'
             Execute='rollback'
             Impersonate='no'
@@ -482,7 +527,7 @@
         -->
         <CustomAction
             Id='DisableSystemContext'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='disable-system-context'
             Execute='deferred'
             Impersonate='no'
@@ -506,7 +551,7 @@
         -->
         <CustomAction
             Id='KeepSystemContext'
-            FileKey='roomler_agent_exe'
+            FileKey='roomlerdw_exe'
             ExeCommand='keep-system-context'
             Execute='deferred'
             Impersonate='no'

@@ -1183,8 +1183,13 @@ fn cleanup_per_machine_service_logs(
 
 #[cfg(target_os = "windows")]
 fn service_exists(name: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    // FR-169 — a console of its own with no window: run from a process with no
+    // console, `sc` would open one on the signed-in person's screen.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     std::process::Command::new("sc")
         .args(["query", name])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()

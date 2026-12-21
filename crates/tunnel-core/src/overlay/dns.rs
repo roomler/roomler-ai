@@ -587,6 +587,10 @@ impl Drop for DnsOsGuard {
         }
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
+            // FR-169 — a console of its own with no window, whatever console
+            // this process has.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let ns = format!(".{}", self.magic_domain);
             let _ = std::process::Command::new("powershell")
                 .args([
@@ -597,6 +601,7 @@ impl Drop for DnsOsGuard {
                          Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
                     ),
                 ])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
         }
         #[cfg(target_os = "linux")]
@@ -850,6 +855,10 @@ pub fn purge_exit_dns() {
 fn spawn_exit_dns_purge() -> Option<std::process::Child> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        // FR-169 — a console of its own with no window, whatever console this
+        // process has.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut cmd = std::process::Command::new("powershell");
         cmd.args([
             "-NoProfile",
@@ -859,6 +868,7 @@ fn spawn_exit_dns_purge() -> Option<std::process::Child> {
                  Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
             ),
         ]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
     };
     #[cfg(target_os = "linux")]

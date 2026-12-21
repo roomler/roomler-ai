@@ -2063,36 +2063,42 @@ Windows lane's `logging::tests::stderr_capture` step.
 
 ```mermaid
 flowchart LR
-    M["msiexec<br/>the per-Machine MSI"] -->|"deferred custom action<br/>Impersonate='no'"| V["roomlerd, one verb<br/>as LocalSystem"]
+    M["msiexec<br/>the per-Machine MSI"] -->|"deferred custom action<br/>Impersonate='no'"| W["roomlerdw.exe, the launcher<br/>windows subsystem, no console"]
+    W -->|"CREATE_NO_WINDOW, stdio NUL,<br/>its exit code back"| V["roomlerd.exe, one verb<br/>as LocalSystem"]
     V -->|"tracing: its start, its lines,<br/>its answers, its end"| L[("roomlerd-installer.log.YYYY-MM-DD<br/>in service-logs")]
-    V -.->|"stdout and stderr"| X["thrown away<br/>by Windows Installer"]
+    M -.->|"keeps only the return code"| ML[("msiexec /l*v log")]
 ```
 
 Each step of its own that the per-Machine MSI runs is a deferred custom action with
-`Impersonate='no'`: one `roomlerd` verb, run as LocalSystem. Windows Installer throws away
-what such a process prints on stdout and stderr, and `msiexec /l*v` records only its return
-code. Until #3230 a step logged, like any command without a role, into its profile's data
-folder, and its answer and its error reached no file. Under a hand-run `msiexec` that profile
-was not LocalSystem's: the field read found 0.4.208's steps in the log of the account that ran
-msiexec (`%LOCALAPPDATA%\roomler\roomler\data\logs\roomlerd.log.*`), and only a step started as
+`Impersonate='no'`: one `roomlerd` verb, run as LocalSystem, through the windowless launcher
+since FR-169 ([below](#no-installer-step-opens-a-window-fr-169)). Windows Installer keeps
+none of what such a process prints: `msiexec /l*v` records only its return code. Until
+FR-169, what a step printed went to the console it was given, and on an update that console
+had a window on the signed-in person's screen; under the launcher it goes to `NUL`. Until
+#3230 a step logged, like any command without a role, into its profile's data folder, and its
+answer and its error reached no file. Under a hand-run `msiexec` that profile was not
+LocalSystem's: the field read found 0.4.208's steps in the log of the account that ran msiexec
+(`%LOCALAPPDATA%\roomler\roomler\data\logs\roomlerd.log.*`), and only a step started as
 LocalSystem itself, from a scheduled task, in LocalSystem's
 ([#3230](https://github.com/gjovanov/roomler-ai/issues/3230#issuecomment-6775283704)). An upgrade
-by the updater, where msiexec runs as LocalSystem, was not run. Each step now logs into
+by the updater runs the same steps as LocalSystem, and every fleet self-update is one: FR-169
+read them in the installer log of two per-Machine SystemContext hosts. Each step logs into
 `%PROGRAMDATA%\Roomler\roomler\service-logs\roomlerd-installer.log`, beside the service's
 own log (`ServiceLogRole::Installer`, `crates/agent-core/src/logging.rs:134`). Since FR-145 P2
 a step writes it as the service writes its own: below `service-logs`, held by handle for the
 step's whole run and never reached through a link
 (`crates/agent-core/src/logging/held_logs.rs:339`). A link above `service-logs` sends the
-step's log to LocalSystem's profile instead, its first line naming the link (#3073). The steps:
+step's log to LocalSystem's profile instead, its first line naming the link (#3073). The steps,
+each of which runs the launcher (FileKey `roomlerdw_exe`) with its verb:
 
 | Custom action | The verb | When it runs |
 |---|---|---|
-| `CleanupLegacyPerUser` (`agents/roomlerd/wix-perMachine/main.wxs:404`, sequenced at `:666`) | `cleanup-legacy-install --target-flavour perMachine` | every install, repair and upgrade, first after `InstallFiles` |
-| `RegisterService` (`agents/roomlerd/wix-perMachine/main.wxs:361`, `:650`) | `service install --as-service` | every install, repair and upgrade, right after `CleanupLegacyPerUser` |
-| `EnableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:447`, `:689`), and its rollback partner `RollbackSystemContext` (`:465`) | `enable-system-context`; the rollback runs `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on |
-| `DisableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:484`, `:692`) | `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=0` |
-| `KeepSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:508`, `:695`) | `keep-system-context` | no `ENABLE_SYSTEM_CONTEXT`, as in a hand-run install or upgrade |
-| `UnregisterService` (`agents/roomlerd/wix-perMachine/main.wxs:379`, `:698`) | `service uninstall --as-service` | `REMOVE="ALL"`, before `RemoveFiles`: an uninstall, and in an upgrade the old product's removal, which runs the OLD product's binary. Its lines are here only when the old build has #3230 too |
+| `CleanupLegacyPerUser` (`agents/roomlerd/wix-perMachine/main.wxs:439`, sequenced at `:711`) | `cleanup-legacy-install --target-flavour perMachine` | every install, repair and upgrade, first after `InstallFiles` |
+| `RegisterService` (`agents/roomlerd/wix-perMachine/main.wxs:396`, `:695`) | `service install --as-service` | every install, repair and upgrade, right after `CleanupLegacyPerUser` |
+| `EnableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:485`, `:734`), and its rollback partner `RollbackSystemContext` (`:510`) | `enable-system-context`; the rollback runs `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on |
+| `DisableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:529`, `:737`) | `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=0` |
+| `KeepSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:553`, `:740`) | `keep-system-context` | no `ENABLE_SYSTEM_CONTEXT`, as in a hand-run install or upgrade |
+| `UnregisterService` (`agents/roomlerd/wix-perMachine/main.wxs:414`, `:743`) | `service uninstall --as-service` | `REMOVE="ALL"`, before `RemoveFiles`: an uninstall, and in an upgrade the old product's removal, which runs the OLD product's binary, the way the OLD product's table says. Its lines are here only when the old build has #3230 too |
 
 The order is the built MSI's `InstallExecuteSequence`, not the order of the file.
 `CleanupLegacyPerUser` and `RegisterService` are both `After='InstallFiles'`, and WiX v3 (which
@@ -2122,13 +2128,13 @@ What a step writes, in order. Its own lines have the target `roomler_node_core::
 
 | Line | Fields | Written by |
 |---|---|---|
-| `installer step started: roomlerd <verb and arguments>` | `version`, `pid`, `account` (the process's SID, `S-1-5-18` for LocalSystem) | `begin_step` (`crates/agent-core/src/logging.rs:680`), right after `logging::init` (`agents/roomlerd/src/app.rs:1699`) |
+| `installer step started: roomlerd <verb and arguments>` | `version`, `pid`, `account` (the process's SID, `S-1-5-18` for LocalSystem), `console_window` (`no` through the launcher, `yes` for a console with a window; FR-169) | `begin_step` (`crates/agent-core/src/logging.rs:687`), right after `logging::init` (`agents/roomlerd/src/app.rs:1699`) |
 | everything the verb logs | as the verb logs it | the verb |
-| each answer: `Service registered…`, `Service reconfigured in place…`, `Service deregistered`, the cleanup's summary, the SystemContext verbs' answers | none | `answer` (`crates/agent-core/src/logging.rs:698`): on stdout as before, and inside a step in the log |
-| `installer step ended: roomlerd <verb and arguments>`, INFO | `exit_code`, `elapsed_ms`, `result` (the last answer) | `end_step` (`crates/agent-core/src/logging.rs:717`), from `main` (`agents/roomlerd/src/app.rs:1462`) |
+| each answer: `Service registered…`, `Service reconfigured in place…`, `Service deregistered`, the cleanup's summary, the SystemContext verbs' answers | none | `answer` (`crates/agent-core/src/logging.rs:728`): on stdout as before, and inside a step in the log |
+| `installer step ended: roomlerd <verb and arguments>`, INFO | `exit_code`, `elapsed_ms`, `result` (the last answer) | `end_step` (`crates/agent-core/src/logging.rs:747`), from `main` (`agents/roomlerd/src/app.rs:1462`) |
 | `installer step failed: roomlerd <verb and arguments>`, ERROR | `exit_code`, `elapsed_ms`, `error` (the whole cause chain) | the same |
 
-`end_step` ends with `logging::finish` (`crates/agent-core/src/logging.rs:749`). It drops the
+`end_step` ends with `logging::finish` (`crates/agent-core/src/logging.rs:779`). It drops the
 file writer's guard, which writes every queued line before the process exits. The guard lives
 in a static, and no exit drops a static: without the flush, one run in six of the test below
 lost the last 1,101 of its 20,000 lines, and the answer and the end line with them. A restart
@@ -2177,6 +2183,83 @@ beside `stderr_capture` (`.github/workflows/ci.yml:2070`). In `roomlerd`,
 `the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8437`) and
 `a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8470`)
 pin the role per command and the end line of a failure.
+
+### No installer step opens a window (FR-169)
+
+The updater runs in the worker, and the worker runs in the signed-in person's session
+([`update-outcome.md`](update-outcome.md) §5). On a per-Machine install it starts `msiexec /qn`
+there (`spawn_msiexec_elevated`, `agents/roomlerd/src/updater.rs:2399-2408`, `:2793`), and Windows
+Installer starts each deferred custom action in the session of the msiexec that asked for the
+install. Up to FR-169 each action ran `roomlerd.exe`, a console program, so every step of every
+self-update got a console of its own WITH a window on that person's screen, and kept its log
+lines there (`console_nobody_reads` asks for a console with no window,
+`crates/agent-core/src/logging.rs:337-351`). A person saw up to four terminal windows open and
+close. Closing one ended its step: `EnableSystemContext` (`Return='check'`) then failed the
+install and rolled it back, and a `Return='ignore'` step was left half done. Clicking into one
+started a QuickEdit selection, which holds the console's output, so the step stalled on its next
+line, and the install with it, until a key was pressed.
+
+```mermaid
+sequenceDiagram
+    participant U as updater (worker, person's session)
+    participant M as Windows Installer
+    participant W as roomlerdw.exe (no console)
+    participant D as roomlerd.exe, one verb
+    U->>M: msiexec /qn (runas)
+    M->>M: the OLD product's removal, from ITS cached MSI
+    M->>W: each deferred custom action, as LocalSystem
+    W->>D: CREATE_NO_WINDOW, stdio NUL
+    D-->>W: exit code
+    W-->>M: the same exit code (127 if it could not start the step)
+    M->>M: Return='check' fails the install on a non-zero code
+```
+
+Since FR-169 the per-Machine MSI ships the launcher the per-user MSI has run since #3292
+(`LauncherExe`, `agents/roomlerd/wix-perMachine/main.wxs:202`, in the feature at `:344`), and
+all seven of its EXE custom actions run it. `roomlerdw.exe` is a windows-subsystem program, so it
+gets no console; it starts its sibling `roomlerd.exe` with `CREATE_NO_WINDOW` and `NUL` for stdio
+(`agents/roomlerdw/src/main.rs:111-137`), waits for it once, and leaves with its exit code
+(`wait_once`, `agents/roomlerdw/src/ends.rs:139-144`). The step is still `roomlerd.exe` with the
+same verb, so its role, its log, the service's image path (`current_exe`) and what it answers are
+as before. Each step's start line says whether its console has a window (`console_window`,
+`crates/agent-core/src/logging.rs:708`), so a device's own installer log shows what an update
+did.
+
+| Hop | Windows on the person's screen | Why |
+|---|---|---|
+| a release before FR-169 → a release before FR-169 | one per step, up to four | every step runs `roomlerd.exe` |
+| a release before FR-169 → the first with FR-169 | one: `service uninstall --as-service` | an upgrade removes the old product first, with the OLD product's tables, which run `roomlerd.exe` |
+| a release with FR-169 → a later one | none | the old product's removal runs the launcher too |
+| a downgrade to a release before FR-169, or a repair of one | one per step | its own tables run `roomlerd.exe` |
+
+The rollback partner `RollbackSystemContext` runs the launcher as well, unlike the per-user MSI's
+two rollback actions, which run `roomlerd.exe` because they run once the OLD product's files are
+back. `RollbackSystemContext` is scheduled after `InstallFiles`, and a rollback plays the script
+backwards, so it runs while this product's files, the launcher among them, are still in place.
+
+Starting msiexec outside the person's session would keep the steps off the screen too, and was
+weighed and not taken (FR-169 D1). It cannot remove the first hop's window either: the old
+release's updater starts that msiexec. It needs the right to set a token's session, which only
+the SystemContext worker (LocalSystem) holds, not the attended worker, which runs as the person.
+And it would move every SystemContext host's installer into another session, under Restart
+Manager behaviour this repository measured with msiexec in the person's session (#4302's watcher,
+#4196's held file), for no window the launcher leaves.
+
+What holds it:
+
+| Check | Where |
+|---|---|
+| every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8442` |
+| the BUILT per-Machine MSI's `CustomAction` table: seven EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, and its own 127 with no `roomlerd.exe` beside it | installer-smoke, `.github/workflows/installer-smoke.yml:1030` |
+| every step of the seven per-Machine installer runs on the hosted runner says `console_window=no` | installer-smoke, `.github/workflows/installer-smoke.yml:1534` |
+| a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2278` |
+| the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
+
+The console programs the daemon itself starts on these paths (`sc`, `taskkill`, `powershell`, the
+watcher's `roomlerd --version`) each get `CREATE_NO_WINDOW` of their own too, so a caller with no
+console cannot open one: `install_cleanup::service_exists`, `post_install::verify_new_binary` and
+`run_recovery_cmd`, the NRPT clean-up and the exit-DNS purge in `overlay/dns.rs`, and
+`hidden_powershell` in `overlay/nat.rs`.
 
 ### Where a step on the service account finds its folders (#3702)
 

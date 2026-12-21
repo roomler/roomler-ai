@@ -1173,20 +1173,28 @@ pub(crate) fn remove_nat_instances(names: &[String]) {
             "overlay: a router left its WinNAT instance (an exit that skipped its revert) — \
              removing it"
         );
-        let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "foreach ($n in @({})) {{ Remove-NetNat -Name $n -Confirm:$false \
-                     -ErrorAction SilentlyContinue }}",
-                    names.join(",")
-                ),
-            ])
-            .output();
+        let _ = hidden_powershell(&format!(
+            "foreach ($n in @({})) {{ Remove-NetNat -Name $n -Confirm:$false \
+             -ErrorAction SilentlyContinue }}",
+            names.join(",")
+        ));
     }
     #[cfg(not(target_os = "windows"))]
     let _ = names;
+}
+
+/// FR-169 — `powershell -NoProfile -Command <script>`, waited for, in a console
+/// of its own with no window, whatever console this process has: a console
+/// program started from a process with none opens one on the signed-in person's
+/// screen. The caller decides what its result means.
+#[cfg(target_os = "windows")]
+fn hidden_powershell(script: &str) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
 }
 
 /// FR-97 P0b-2b — switch IPv4 forwarding back off on the given interfaces:
@@ -1224,9 +1232,7 @@ pub(crate) fn restore_forwarding(identities: &[String]) {
         guids = guids.join(","),
         indexes = indexes.join(","),
     );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
-        .output();
+    let _ = hidden_powershell(&script);
     info!(
         interfaces = identities.len(),
         "overlay: IPv4 forwarding switched back off where the router had turned it on"
@@ -1358,16 +1364,9 @@ impl Drop for SubnetRouterGuard {
             // absent NAT is a no-op, so a partial setup still reverts.
             let names = nat_names(self.overlay_cidrs.len());
             for name in &names {
-                let _ = std::process::Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-Command",
-                        &format!(
-                            "Remove-NetNat -Name {name} -Confirm:$false \
-                             -ErrorAction SilentlyContinue"
-                        ),
-                    ])
-                    .output();
+                let _ = hidden_powershell(&format!(
+                    "Remove-NetNat -Name {name} -Confirm:$false -ErrorAction SilentlyContinue"
+                ));
             }
             // FR-97 P0b-2c — gone, so the boot purge has none to remove.
             super::host_ledger::forget_nat(&names);
