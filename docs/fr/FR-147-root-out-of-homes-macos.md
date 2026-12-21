@@ -158,7 +158,7 @@ sequenceDiagram
 |---|---|---|
 | Program | `/Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd`, the package's binary (`scripts/install.sh:134`), never `current_exe()`. Started only when `lstat` reads a regular file of uid 0 that group and others cannot write | the binary of root's own tree, whatever path the command was typed by |
 | Arguments | `one-row-home <verb> --uid <uid> --gid <pw_gid> --version <its version> [the verb's]` | the child checks itself against them |
-| Dispatch | read from the raw argv as the first statement of the binary's `main` (`agents/roomlerd/src/bin/roomlerd.rs:20`), before it calls `app::main` (`agents/roomlerd/src/app.rs:1337`, `:1428`) and so before `answer_stall_watch_cost` (`:1338`, `:1442`), any runtime and AppKit (`:1353-1391`). Synchronous: no tokio, no `logging::init` (`:1685`), no legacy-tree migration (`:1646`) | the Mac build's `main` is the AppKit one (`release-agent.yml:2915` builds `viewer-indicator-macos`), and the child starts no daemon, no log file and no window. Its stderr is its log |
+| Dispatch | read from the raw argv as the first statement of the binary's `main` (`agents/roomlerd/src/bin/roomlerd.rs:20`), before it calls `app::main` (`agents/roomlerd/src/app.rs:1337`, `:1428`) and so before `answer_stall_watch_cost` (`:1338`, `:1442`), any runtime and AppKit (`:1353-1391`). Synchronous: no tokio, no `logging::init` (`:1685`), no legacy-tree migration (`:1646`) | the Mac build's `main` is the AppKit one (`release-agent.yml:2916` builds `viewer-indicator-macos`), and the child starts no daemon, no log file and no window. Its stderr is its log |
 | Credentials | set by our own `pre_exec` hook, not by `Command::uid` and `Command::gid` | std empties the group list, and macOS turns an empty list into `[0]`: the child would keep group 0 |
 | Environment | `env_clear()` | the child reads no `HOME` and no knob. Its home is `appdirs::own_home()` (`appdirs.rs:1052`), the account database's home for its own uid |
 | Working directory | `/` | a folder of root's, whatever the caller's was |
@@ -231,7 +231,7 @@ The no-command text, for R1 and R3 when a condition fails:
       It has to be <name>'s own before `sudo roomlerd one-row` can make this Mac one row;
       see docs/installation.md, section "Which account each step of the package's script writes as".
 
-That section is `docs/installation.md:3585`; P1 adds one-row's row to it. The lines are `chown_words`
+That section is `docs/installation.md:3668`; P1 adds one-row's row to it. The lines are `chown_words`
 (`one_row.rs:1514`) and `folder_words` (`:1647`), with `r5_words` (`:1693`); `refusals` (`:2136`) says them.
 
 ### Refusals at Plan
@@ -645,7 +645,7 @@ or removal is its own issue and pull request, designed there; P1 does not touch 
 |---|---|---|
 | `crates/agent-core/src/logging.rs:239-258`, through appdirs | a root command made `<F>/logs` under its caller's `HOME` (#3802) | write; fixed by #3825 (`appdirs.rs:327-361`) |
 | `agents/roomlerd/src/instance_lock.rs:393-409` | the lock's path from `BaseDirs`, which reads `$HOME` (`:402-403`); reached by `run`. Typed by hand as `sudo roomlerd run`, the daemon takes its lock under the CALLER's `~/Library/Caches`. That is not the file the launchd daemon holds for the same config (`/var/root/Library/Caches`; the name is a hash of the config path, `lock_id`, `:108-112`, held by `flock`, `unix_acquire`, `:317-385`), so the second daemon is not refused as a second instance | write |
-| `agents/roomlerd/src/service.rs:2805-2837` | `plist_path()` from `BaseDirs`, then `create_dir_all` and `write` (`:2835-2837`): typed as `sudo roomlerd service install` (or `uninstall`), a root-owned `<L>` and plist in the caller's home, the #3763 state | write |
+| `agents/roomlerd/src/service.rs:2806-2838` | `plist_path()` from `BaseDirs`, then `create_dir_all` and `write` (`:2836-2838`): typed as `sudo roomlerd service install` (or `uninstall`), a root-owned `<L>` and plist in the caller's home, the #3763 state | write |
 | `scripts/install.sh:2061-2082` | the uninstall removes every account's `<L>/com.roomler.agent.plist` and `com.roomler.desktop.plist` as root (`remove_paths`, `:1616-1624`) | remove |
 | `scripts/install.sh:2095-2102` | the uninstall removes every account's roomler folders (`account_config_paths`, `:1664`) as root | remove |
 | `scripts/install.sh:1115` | `as_root grep` of the console person's `config.toml` | read |
@@ -745,7 +745,7 @@ where macOS does not. Cell C8 reads it.
 
 The docs:
 
-- `docs/installation.md`, "The migration (FR-43 P3c)" (`docs/installation.md:3220`, its sequence at `:3312`): the
+- `docs/installation.md`, "The migration (FR-43 P3c)" (`docs/installation.md:3303`, its sequence at `:3395`): the
   person's child, root's records, the refusals and the revert of older Macs, with the conversion as a mermaid
   sequence.
 - `docs/installation.md`, "Which account each step of the package's script writes as" (`:3320`): one-row's row, and

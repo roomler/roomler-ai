@@ -92,7 +92,7 @@ loaded and elevated or not, and marks, saves and counts nothing.
   answer the guard must never give.
 - A daemon that runs unprivileged holds no guard, so a privileged start beside it still runs. That
   is a per-user install's daemon on Linux, and two daemons on Windows: every per-user install's,
-  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1506`), and
+  because its scheduled task runs at `LeastPrivilege` (`agents/roomlerd/src/service.rs:1507`), and
   the service's user-context worker whenever the service starts it with the person's standard
   rights: a standard user, `ROOMLERD_ELEVATE_WORKER=0`, or SystemContext waiting for a machine
   enrollment (`user_arm_elevates`, `agents/roomlerd/src/win_service/supervisor.rs:1053`). None of
