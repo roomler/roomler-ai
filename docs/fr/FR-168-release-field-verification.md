@@ -476,19 +476,20 @@ branch.
 - [ ] AC1: FAILING first. On the deploy that is current when P2's server half rolls, from the release host: the root CLI
       has no `roomler update push` verb, so no repository tool pushes an update; and the rig opens no session without a
       password in its environment. Recorded in the field log with the version.
-- [ ] AC2: Part A pushes, field-verified from the release host, with the origin flagged and `rc.update_request` on.
+- [x] AC2: Part A pushes, field-verified from the release host, with the origin flagged and `rc.update_request` on.
       An idle Linux device and an idle Windows device each answer `delivered: true` and `waits: true`, then report the
       pushed version. An origin without the flag is refused `origin_not_allowed`, and a device id from another org is
       `not_found`. Each attempt is one `update_audit` row per target, refusals included (a request refused as a whole:
       one row naming it), and a push from the web route writes one too.
-- [ ] AC3: no CLI push cuts live work by surprise. A Windows device with a live RC session reads `waiting` in
+- [x] AC3: no CLI push cuts live work by surprise. A Windows device with a live RC session reads `waiting` in
       `roomler devices --json`, and installs when the session ends. A Mac is refused `would_cut`, with no
       `rc:agent.update` in its log. A downgrade pin and an unparseable pin are each refused, with no way to force them.
       The deadline branch (live work still there at 7 h, then FR-156 P3's notice and the install) cannot be
       field-verified as written: it takes 7 h, and its notice is FR-156 P3's. It is held by FR-156's own evidence for
       the deadline and by an integration cell that runs the leg's wait with a deadline of seconds.
-- AC2 and AC3, as read on 2026-12-20 ([field log](#field-log)): Part A's leg proven end to end from a lab origin; the
-  release-host pushes of devices that are behind follow at 0.4.252, from the release host.
+- AC2 and AC3, field-verified on 2026-12-21 at agent 0.4.252 ([field log](#field-log)): the release-host pushes of an
+  idle Linux device, an idle Windows device and a Windows device with a live RC session, and a Mac's `would_cut` with
+  its own log read; the clauses read on 2026-12-20 stand.
 - [ ] AC4: a grant minted from the root CLI opens one view-only RC session from a headless browser on the release host
       to a listed device whose `field_view` names that origin. The rig's session line reads rank one with its
       `painted_by`, `rc-pair.cjs` reads the device's lines over `/api/field/`, the device's `remote_audit` row names the
@@ -789,3 +790,32 @@ host (root CLI and daemon 0.4.251, its org's one flagged origin); the target is 
     and exits 1, since nothing was pushed), and the row `refused_code: up_to_date`, never `pending`. The web routes keep
     FR-2's re-install and their `force`, and the daemon is unchanged. The field read that proves it is a pinned push to
     a device already on the pin, after the next server roll: `up_to_date`, and no restart in the device's log.
+
+### 2026-12-21: #5091 on production, then AC2 and AC3 from the release host
+
+- 11:14:24Z, **#5091 holds** (server `hosted-20261221-a5a0775`, rolled 11:11:08Z; root CLI 0.4.251). From the release
+  host to an idle Linux server of its org already on 0.4.251: `--pin 0.4.251 --json` answered `refused: up_to_date`
+  with no push id, exit 1; at 11:16:28Z `--pin v0.4.251` in text mode printed `refused (up_to_date): …`, exit 1. The
+  device's daemon kept its pid and its journal has no update or start line; the two `update_audit` rows read
+  `refused_code: up_to_date`, `delivered: false`, `pin: agent-v0.4.251`.
+
+On production, server `hosted-20261221-a5a0775`, `rc.update_request` on and the release host the only flagged origin.
+`agent-v0.4.252` was published at 14:44:25Z; every push below ran from the release host's root CLI
+(`sudo -n roomler update push <device> --pin 0.4.252 --json`) to a device of its own org still on 0.4.251. Times are
+the release host's clock.
+
+| Clause | Read | When |
+|---|---|---|
+| AC2(a), an idle Linux device | `delivered: true`, `waits: true`, `deadline_secs` 25200; online on 0.4.252 10 s later, `update_wait` `done` | 14:46:11Z |
+| AC2(a), an idle Windows device | `delivered: true`, `waits: true` (its `update_audit` row; the CLI's printed answer was lost to a local timeout of the caller); then 0.4.252, `update_wait` `done` | 14:47:27Z |
+| AC2(d), the rows | 3 rows, one per target per attempt: `road: cli`, the release host as origin, `pin: agent-v0.4.252` (the release tag, #5090), `delivered: true`, `waits: true` | read 15:16Z |
+| AC3(a), a Windows device with a live RC session | a session opened from a browser and painting; the push answered `delivered: true`, `waits: true`; 20 s later `roomler devices --json` read `update_wait: {state: waiting, waits_for: ["1 remote-control session(s)"], version: 0.4.252}`. The session ended at about 15:07:45Z; by 15:13:02Z the device read 0.4.252, `update_wait` `done` | 15:07:11Z |
+| AC3(b), a Mac | `refused: would_cut`, `delivered: false`, exit 1; it stayed on 0.4.251 for the 170 s watched. Its own log (the root daemon's `roomlerd.log.2026-12-21`, read at 15:25:47Z): no `agent.update` line | 15:19:42Z |
+
+- The clauses read on 2026-12-20 stand: AC2(b), AC2(c), the row of a request refused as a whole, AC2(e), AC3(c).
+  AC3's deadline branch is held as the AC says: FR-156's evidence, the cells
+  `a_push_at_its_deadline_installs_with_the_warning` and `a_push_deadline_runs_on_the_host_clock`
+  (`agents/roomlerd/src/updater.rs`), and the server half in `crates/tests/src/push_deadline_tests.rs`.
+- A read, not a finding: the Mac's own update helper deferred its periodic install at 15:11:33Z with
+  `busy=1 SSH connection(s)`, `next_check_secs=3600`, as FR-156 P2c designs it.
+- AC2 and AC3 ticked on #5082 (15:2xZ).
