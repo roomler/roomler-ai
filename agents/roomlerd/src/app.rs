@@ -8476,6 +8476,8 @@ mod tests {
             .collect();
         for (id, key, execute) in &per_user {
             let want = if execute == "rollback" {
+                // RETIRED-NAME-ANCHOR(2): an MSI FileKey is installer identity, frozen; the
+                // per-user rollback actions run roomlerd.exe by it, after the old files are back.
                 "roomler_agent_exe"
             } else {
                 "roomlerdw_exe"
