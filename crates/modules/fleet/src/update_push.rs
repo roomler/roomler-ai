@@ -34,9 +34,11 @@
 //!    foreign id), the request's ids in one read and its names against one
 //!    listing ([`resolve_all`]); the origin only as the request's sole
 //!    target (`self_not_alone`); FR-2's pin guard with no `force` and
-//!    stricter (`pin_unordered`); FR-67 P7's device refusal; and the
-//!    live-work rule: the push goes only where the device will wait
-//!    (`rc.update_wait` on and `update-wait` advertised), else `would_cut`.
+//!    stricter (`pin_unordered`); a pin the device already runs, answered
+//!    `up_to_date` with nothing sent ([`pin_up_to_date`]: not a refusal);
+//!    FR-67 P7's device refusal; and the live-work rule: the push goes only
+//!    where the device will wait (`rc.update_wait` on and `update-wait`
+//!    advertised), else `would_cut`.
 //!
 //! Every gate after the rate runs at most once per origin per window, so
 //! the rate bounds what a request can write.
@@ -47,10 +49,12 @@
 //! ## The record
 //!
 //! `update_audit` (P1): one row per target per attempt, refusals included,
-//! from both roads. Every row of a request is written in ONE write BEFORE
-//! any frame is sent, a push's with `not_delivered: pending`, and completed
-//! after the sends ([`push_all`]), so a push that left no row cannot happen
-//! even when the pod dies between the two. A CLI request refused as a whole
+//! from both roads; a CLI target already on the pin has one too, decided
+//! when written (`refused_code: up_to_date`, nothing sent). Every row of a
+//! request is written in ONE write BEFORE any frame is sent, a push's with
+//! `not_delivered: pending`, and completed after the sends ([`push_all`]),
+//! so a push that left no row cannot happen even when the pod dies between
+//! the two. A CLI request refused as a whole
 //! (gates 2 to 6) writes ONE row naming the request (`(N named) a, b, …`),
 //! never a row per name: its targets were never resolved, so a row each held
 //! only the caller's strings. `disabled` writes none. Nothing a frame carries
@@ -143,6 +147,10 @@ pub mod code {
     pub const WOULD_CUT: &str = "would_cut";
     pub const RATE_LIMITED: &str = "rate_limited";
     pub const TOO_MANY_TARGETS: &str = "too_many_targets";
+    /// Not a refusal: the device already runs the pinned release, so nothing
+    /// is sent ([`super::pin_up_to_date`]). It rides the result's `refused`
+    /// and the row's `refused_code`, the fields a 0.4.251 CLI prints.
+    pub const UP_TO_DATE: &str = roomler_ai_db::models::UpdateAuditEvent::UP_TO_DATE;
     /// `not_delivered`: no pod holds the device's socket.
     pub const OFFLINE: &str = "offline";
     /// `not_delivered`: a pod holds it, not the one that answered.
@@ -247,8 +255,8 @@ fn pin_grammar_refusal(pin: &str) -> Option<(&'static str, String)> {
 /// none), is refused `pin_unordered`: the web route lets an unknown ordering
 /// through for an admin's judgement, and a CLI must not, because a daemon
 /// that installs in process honours a pin and a Linux package installs over
-/// a newer one. An older pin is `pin_downgrade`; the same release is a
-/// re-install and allowed.
+/// a newer one. An older pin is `pin_downgrade`. The same release is not
+/// refused here: [`pin_up_to_date`] answers it, and sends nothing.
 pub(crate) fn cli_pin_refusal(pin: &str, reported: Option<&str>) -> Option<(&'static str, String)> {
     if let Some(r) = pin_grammar_refusal(pin) {
         return Some(r);
@@ -288,6 +296,35 @@ pub(crate) fn cli_pin_refusal(pin: &str, reported: Option<&str>) -> Option<(&'st
     })
 }
 
+/// FR-168 (the operator's ruling of 2026-12-21) — a pin that is the release
+/// the device already reports is answered `up_to_date`, and nothing is sent.
+/// A daemon takes a pinned push without its own up-to-date check: it fetches
+/// the pinned release and installs it, so `--pin 0.4.251` to a device on
+/// 0.4.251 restarted it for a re-install of the same release (field read,
+/// 2026-12-21: twice, about 6 s offline each). A release script that pins
+/// the fleet must restart nobody who is current.
+///
+/// The two are ordered as [`release_ord`] orders them, the tuple the
+/// daemon's own `parse_version` reads: `0.4.251`, `v0.4.251` and
+/// `agent-v0.4.251` all equal a reported `0.4.251`, and an `-rc.N` pin
+/// equals only the same rc. `None` (no answer here) for a pin or a version
+/// it cannot order, or no version: [`cli_pin_refusal`] has refused those
+/// already, and they never reach this. Not a refusal of anything: the code
+/// rides the result's `refused` because a 0.4.251 CLI prints that field
+/// with its reason, and drops a field it does not know.
+pub(crate) fn pin_up_to_date(pin: &str, reported: Option<&str>) -> Option<(&'static str, String)> {
+    let current = reported?;
+    (release_ord(pin)? == release_ord(current)?).then(|| {
+        (
+            code::UP_TO_DATE,
+            format!(
+                "this device already runs {current}, the pinned release {pin}: there is nothing \
+                 to install, so nothing was sent"
+            ),
+        )
+    })
+}
+
 /// The live-work rule: the push goes only where it will wait. `update_wait`
 /// is the server's `rc.update_wait`; the device must advertise
 /// `update-wait`, matched by equality (`AgentCaps::has_rpc`). Otherwise the
@@ -317,9 +354,20 @@ pub(crate) fn live_work_refusal(
     None
 }
 
-/// Every refusal of one resolved target, in order: the origin as one of
-/// several targets, the pin, the device's own word (FR-67 P7), and the
+/// Every reason one resolved target is sent nothing, in order: the origin as
+/// one of several targets, the pin's refusals, a pin the device already runs
+/// (`up_to_date`, not a refusal), the device's own word (FR-67 P7), and the
 /// live-work rule. `None`: push it.
+///
+/// `self_not_alone` stays first: it is a rule about the request's shape, so
+/// it answers the same whatever the versions, and a script that names its
+/// own origin among others hears it on every run, not only on the runs where
+/// the origin is behind. `up_to_date` comes after the pin's own refusals,
+/// which it needs (an ordered pin, an ordered version, no downgrade), and
+/// before the device's word and the live-work rule, which decide whether a
+/// push would be honoured or would cut live work: nothing is sent to a
+/// device that is current, so neither applies, and the answer that is true
+/// whatever the device does is that it is up to date.
 pub(crate) fn target_refusal(
     origin: ObjectId,
     distinct_named: usize,
@@ -337,6 +385,7 @@ pub(crate) fn target_refusal(
     }
     if let Some(pin) = pin
         && let Some(r) = cli_pin_refusal(pin, agent.reported_version())
+            .or_else(|| pin_up_to_date(pin, agent.reported_version()))
     {
         return Some(r);
     }
@@ -1069,13 +1118,19 @@ pub async fn handle_request(
         });
     }
     let deliveries = push_all(&live, &live, planned, &push.frame()).await;
-    let (mut delivered, mut refused) = (0usize, 0usize);
+    // A target already on the pin is counted apart: it was sent nothing, and
+    // nothing refused it.
+    let (mut delivered, mut refused, mut up_to_date) = (0usize, 0usize, 0usize);
     let results: Vec<UpdatePushResult> = slots
         .into_iter()
         .zip(deliveries)
         .map(|(slot, d)| match slot {
             Slot::Done(r) => {
-                refused += 1;
+                if r.refused.as_deref() == Some(code::UP_TO_DATE) {
+                    up_to_date += 1;
+                } else {
+                    refused += 1;
+                }
                 r
             }
             Slot::Pushed { named, aid, name } => {
@@ -1100,7 +1155,7 @@ pub async fn handle_request(
         .collect();
     info!(
         tenant = %tenant_id, origin = %origin_agent_id, owner = %owner, %request_id,
-        requested = named.len(), delivered, refused, pin = ?push.pin,
+        requested = named.len(), delivered, refused, up_to_date, pin = ?push.pin,
         deadline_secs = push.deadline_secs, push_id = %push.push_id,
         "update push (cli): operator-triggered agent self-update from a device's root CLI"
     );
@@ -1363,8 +1418,10 @@ mod tests {
 
     /// The pin as the CLI reads it: an unparseable pin, a device with no
     /// version or one that cannot be ordered are `pin_unordered`; an older
-    /// pin is `pin_downgrade`; the same or a newer one is allowed. The web
-    /// route's guard lets the first three through; the CLI's never does.
+    /// pin is `pin_downgrade`; the same or a newer one is not refused (the
+    /// same is answered `up_to_date` after this guard, `pin_up_to_date`).
+    /// The web route's guard lets the first three through; the CLI's never
+    /// does.
     #[test]
     fn the_cli_pin_is_ordered_or_refused_and_never_forced() {
         let c = |pin, reported| cli_pin_refusal(pin, reported).map(|(c, _)| c);
@@ -1376,7 +1433,7 @@ mod tests {
             c("agent-v0.4.100", Some("0.4.250")),
             Some(code::PIN_DOWNGRADE)
         );
-        assert_eq!(c("0.4.250", Some("0.4.250")), None, "a re-install");
+        assert_eq!(c("0.4.250", Some("0.4.250")), None, "not refused");
         assert_eq!(c("agent-v0.4.251", Some("0.4.250")), None);
     }
 
@@ -1478,6 +1535,114 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// FR-168 (the operator's ruling of 2026-12-21) — a pin the device
+    /// already runs, in any spelling the grammar accepts, is answered
+    /// `up_to_date` and sent nothing: `--pin 0.4.251` and `--pin v0.4.251`
+    /// to a device on 0.4.251 re-installed it twice in the field. A newer
+    /// pin is pushed as before, an older one is `pin_downgrade` as before.
+    /// The pin is read as the leg reads it, as its release tag.
+    #[test]
+    fn a_pin_the_device_already_runs_is_up_to_date_and_sends_nothing() {
+        let origin = ObjectId::new();
+        let on = |version: &str| agent(ObjectId::new(), Some(version), &["update-wait"]);
+        let leg = |pin: &str, a: &Agent| {
+            let tag = cli_release_tag(pin).expect("a pin in the grammar");
+            target_refusal(origin, 1, a, Some(&tag), true)
+        };
+        let current = on("0.4.251");
+        for pin in ["0.4.251", "v0.4.251", "agent-0.4.251", "agent-v0.4.251"] {
+            let (c, reason) = leg(pin, &current).expect("answered, not pushed");
+            assert_eq!(c, code::UP_TO_DATE, "{pin:?}");
+            assert!(
+                reason.contains("0.4.251") && reason.contains("agent-v0.4.251"),
+                "names the version and the pin: {reason}"
+            );
+            assert!(reason.contains("nothing was sent"), "{reason}");
+        }
+        assert_eq!(leg("0.4.252", &current), None, "a newer pin is pushed");
+        assert_eq!(
+            leg("0.4.250", &current).map(|(c, _)| c),
+            Some(code::PIN_DOWNGRADE),
+            "an older pin is a downgrade, as before"
+        );
+        // The pure check alone: no version, or one it cannot order, is no
+        // answer here (the pin guard has refused it already).
+        assert_eq!(pin_up_to_date("agent-v0.4.251", None), None);
+        assert_eq!(pin_up_to_date("agent-v0.4.251", Some("dev-build")), None);
+        assert_eq!(pin_up_to_date("agent-v0.4.252", Some("0.4.251")), None);
+        assert_eq!(
+            leg("0.4.251", &agent(ObjectId::new(), None, &["update-wait"])).map(|(c, _)| c),
+            Some(code::PIN_UNORDERED),
+            "a device with no version is still refused, never up to date"
+        );
+    }
+
+    /// An `-rc.N` pin equals only the same rc: the same rc is `up_to_date`,
+    /// a later rc or the final is pushed, an earlier rc is a downgrade, and
+    /// an rc pin to the final of its release is a downgrade (the final ranks
+    /// above every rc of it).
+    #[test]
+    fn an_rc_pin_is_up_to_date_only_on_the_same_rc() {
+        let origin = ObjectId::new();
+        let leg = |pin: &str, version: &str| {
+            let a = agent(ObjectId::new(), Some(version), &["update-wait"]);
+            let tag = cli_release_tag(pin).expect("a pin in the grammar");
+            target_refusal(origin, 1, &a, Some(&tag), true).map(|(c, _)| c)
+        };
+        assert_eq!(leg("0.4.251-rc.2", "0.4.251-rc.2"), Some(code::UP_TO_DATE));
+        assert_eq!(
+            leg("agent-v0.4.251-rc.02", "0.4.251-rc.2"),
+            Some(code::UP_TO_DATE)
+        );
+        assert_eq!(leg("0.4.251-rc.3", "0.4.251-rc.2"), None, "a later rc");
+        assert_eq!(leg("0.4.251", "0.4.251-rc.2"), None, "the final");
+        assert_eq!(
+            leg("0.4.251-rc.1", "0.4.251-rc.2"),
+            Some(code::PIN_DOWNGRADE)
+        );
+        assert_eq!(leg("0.4.251-rc.2", "0.4.251"), Some(code::PIN_DOWNGRADE));
+    }
+
+    /// Where `up_to_date` sits among a target's answers: after the request's
+    /// shape (`self_not_alone`) and the pin's refusals, before the device's
+    /// own word and the live-work rule, which decide what a push would do,
+    /// and nothing is sent to a device that is current. So a device on the
+    /// pin with auto-update off, one that cannot wait (a Mac), and any with
+    /// the server's wait off are each `up_to_date`; the origin on the pin is
+    /// `up_to_date` alone and `self_not_alone` among others.
+    #[test]
+    fn up_to_date_comes_after_the_pins_refusals_and_before_the_devices_rules() {
+        let origin = ObjectId::new();
+        let pin = Some("agent-v0.4.251");
+        let r = |n, a: &Agent, update_wait| {
+            target_refusal(origin, n, a, pin, update_wait).map(|(c, _)| c)
+        };
+        let mut off = agent(ObjectId::new(), Some("0.4.251"), &["update-wait"]);
+        off.capabilities.update_mode = Some("off".into());
+        assert!(
+            device_refusal(&off.capabilities).is_some(),
+            "the device's own word would refuse a push"
+        );
+        assert_eq!(r(1, &off, true), Some(code::UP_TO_DATE));
+        let mac = agent(ObjectId::new(), Some("0.4.251"), &["exec"]);
+        assert_eq!(r(1, &mac, true), Some(code::UP_TO_DATE), "no would_cut");
+        let waits = agent(ObjectId::new(), Some("0.4.251"), &["update-wait"]);
+        assert_eq!(r(1, &waits, false), Some(code::UP_TO_DATE));
+        let me = agent(origin, Some("0.4.251"), &["update-wait"]);
+        assert_eq!(r(1, &me, true), Some(code::UP_TO_DATE), "the origin alone");
+        assert_eq!(r(2, &me, true), Some(code::SELF_NOT_ALONE));
+        // A device behind the pin keeps its rules, as before.
+        let mut behind_off = agent(ObjectId::new(), Some("0.4.250"), &["update-wait"]);
+        behind_off.capabilities.update_mode = Some("off".into());
+        let got = r(1, &behind_off, true);
+        assert!(
+            got.is_some() && got != Some(code::UP_TO_DATE) && got != Some(code::WOULD_CUT),
+            "auto-update off answers its own code: {got:?}"
+        );
+        let behind_mac = agent(ObjectId::new(), Some("0.4.250"), &["exec"]);
+        assert_eq!(r(1, &behind_mac, true), Some(code::WOULD_CUT));
     }
 
     /// The web road: a pin in the grammar goes out as its release tag (the

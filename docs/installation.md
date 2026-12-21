@@ -4603,7 +4603,7 @@ It differs from the web road in three ways, each on purpose:
 |---|---|---|
 | Deadline | the page's choice, 900 s when none, at most 25200 | always 25200 s, the periodic budget (FR-168 D2) |
 | A device that would install at once over live work (no `update-wait`, or `rc.update_wait` off) | pushed: the result says `waits: false` | **refused `would_cut`**, nothing sent; it updates on its own periodic check |
-| A pin | refused as a downgrade unless `force`; an unknown ordering goes through | a downgrade or an ordering it cannot read is refused, and there is no `force` |
+| A pin | refused as a downgrade unless `force`; an unknown ordering goes through | a downgrade or an ordering it cannot read is refused, and there is no `force`; a pin the device already runs is answered `up_to_date`, and nothing is sent (the web road re-installs it) |
 
 Both roads write one `update_audit` row per target per attempt, refusals
 included (`GET /api/tenant/{tid}/update-audit`). A device that waits says so in

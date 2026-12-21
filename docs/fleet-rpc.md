@@ -882,7 +882,7 @@ sequenceDiagram
     S->>S: switch, rate, size, pin grammar, origin live, owner holds MANAGE_AGENTS, origin flagged
     Note over S: a request refused here leaves ONE row naming it
     S->>S: resolve every named target live in this org (ids in one read, names against one listing)
-    S->>S: decide each: self alone, pin, FR-67 P7, live-work rule
+    S->>S: decide each: self alone, pin, already on the pin (up_to_date), FR-67 P7, live-work rule
     S->>S: every row in ONE write, refusals decided, pushes not_delivered pending (BEFORE any send)
     loop each pushed target
         S->>T: rc:agent.update, deadline 25200 s, one push_id
@@ -905,29 +905,30 @@ sends it.
 
 ### The gates, in order
 
-The leg is `handle_request` (`crates/modules/fleet/src/update_push.rs:885`),
+The leg is `handle_request` (`crates/modules/fleet/src/update_push.rs:934`),
 spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:851`).
 `tenant_id` and the origin are the authenticated socket's, never the frame's.
 
 | # | Gate | Refusal | Rows written | Anchor |
 |---|---|---|---|---|
 | 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4049` |
-| 1 | `rc.update_request` (`ROOMLER__RC__UPDATE_REQUEST`), **off** by default | `disabled` | none | `update_push.rs:897` |
-| 2 | One request per origin per 60 s (`REQUEST_WINDOW`, `:94`), charged before anything in the request is read, keyed by the socket's own origin | `rate_limited` | one per origin per window, however many frames (`RequestLimiter`, `:113`) | `:915` |
-| 3a | At most 1,000 named targets as sent (`MAX_TARGETS`, `:97`), the bulk route's page | `too_many_targets` | one | `:931` |
-| 3b | The pin in the release grammar `(agent-)?v?N.N.N(-rc.N)?`, ASCII digits, at most 32 characters (`is_release_tag`, `:163`), then normalized once to its canonical release tag `agent-vN.N.N[-rc.N]` (`canonical_release_tag`, `:193`): `0.4.251`, `v0.4.251`, `agent-0.4.251` and `agent-v0.4.251` all go on as `agent-v0.4.251`. The ordering checks, every row after this gate and the frame carry that one form, because a device looks a pinned release up by its exact tag (FR-168's field read: a bare `0.4.251` was delivered, then dropped) | `pin_unordered` | one | `:948` |
-| 4 | The origin LIVE in the socket's org (`find_live_in_tenant`) | `origin_not_allowed` | one | `:958` |
-| 5 | The origin's owner a member holding `MANAGE_AGENTS` there, read now (FR-163: an owner who left is no principal; a failed read admits nothing) | `forbidden` | one | `:980` |
-| 6 | The origin's flag, `Agent.cli_origin.update_push` (off by default) | `origin_not_allowed` | one | `:1000` |
-| 7a | Each target, named by hex id or name and resolved live within the org as `resolve_exec_target` resolves one, the request's ids in one read and its names against one listing (`resolve_all`, `:416`); a foreign id or name is not found | `not_found` | one, `target_named` only | `:1028` |
-| 7b | The origin itself only as the request's only target: its daemon restarts under the caller | `self_not_alone` | one | `target_refusal`, `:323` |
-| 7c | The pin, as its canonical release tag (3b): FR-2's guard with no `force`, and stricter: a pin or a device version `release_ord` cannot order is refused | `pin_downgrade`, `pin_unordered` | one | `cli_pin_refusal`, `:252` |
-| 7d | The device's own word (FR-67 P7's `device_refusal`) | `primary_org`, `auto_update_off` | one | `:323` |
-| 7e | **The live-work rule**: `rc.update_wait` on **and** the target advertises `update-wait` (equality) | `would_cut`, nothing sent | one | `live_work_refusal`, `:297` |
+| 1 | `rc.update_request` (`ROOMLER__RC__UPDATE_REQUEST`), **off** by default | `disabled` | none | `update_push.rs:946` |
+| 2 | One request per origin per 60 s (`REQUEST_WINDOW`, `:98`), charged before anything in the request is read, keyed by the socket's own origin | `rate_limited` | one per origin per window, however many frames (`RequestLimiter`, `:117`) | `:964` |
+| 3a | At most 1,000 named targets as sent (`MAX_TARGETS`, `:101`), the bulk route's page | `too_many_targets` | one | `:980` |
+| 3b | The pin in the release grammar `(agent-)?v?N.N.N(-rc.N)?`, ASCII digits, at most 32 characters (`is_release_tag`, `:171`), then normalized once to its canonical release tag `agent-vN.N.N[-rc.N]` (`canonical_release_tag`, `:201`): `0.4.251`, `v0.4.251`, `agent-0.4.251` and `agent-v0.4.251` all go on as `agent-v0.4.251`. The ordering checks, every row after this gate and the frame carry that one form, because a device looks a pinned release up by its exact tag (FR-168's field read: a bare `0.4.251` was delivered, then dropped) | `pin_unordered` | one | `:997` |
+| 4 | The origin LIVE in the socket's org (`find_live_in_tenant`) | `origin_not_allowed` | one | `:1007` |
+| 5 | The origin's owner a member holding `MANAGE_AGENTS` there, read now (FR-163: an owner who left is no principal; a failed read admits nothing) | `forbidden` | one | `:1029` |
+| 6 | The origin's flag, `Agent.cli_origin.update_push` (off by default) | `origin_not_allowed` | one | `:1049` |
+| 7a | Each target, named by hex id or name and resolved live within the org as `resolve_exec_target` resolves one, the request's ids in one read and its names against one listing (`resolve_all`, `:465`); a foreign id or name is not found | `not_found` | one, `target_named` only | `:1077` |
+| 7b | The origin itself only as the request's only target: its daemon restarts under the caller | `self_not_alone` | one | `target_refusal`, `:371` |
+| 7c | The pin, as its canonical release tag (3b): FR-2's guard with no `force`, and stricter: a pin or a device version `release_ord` cannot order is refused | `pin_downgrade`, `pin_unordered` | one | `cli_pin_refusal`, `:260` |
+| 7d | **A pin the device already runs** (since 2026-12-21, the operator's ruling): the pin's release tag ordered equal to the device's reported version by `release_ord`, so `0.4.251`, `v0.4.251` and `agent-v0.4.251` all equal a reported `0.4.251`, and an `-rc.N` pin only the same rc. A daemon takes a pinned push without its own up-to-date check and installs the same release again, a restart. Not a refusal: nothing is sent, so the device's word and the live-work rule below do not apply | `up_to_date`, nothing sent | one, `refused_code: up_to_date`, decided when written | `pin_up_to_date`, `:315`; called at `:388` |
+| 7e | The device's own word (FR-67 P7's `device_refusal`) | `primary_org`, `auto_update_off` | one | `:392` |
+| 7f | **The live-work rule**: `rc.update_wait` on **and** the target advertises `update-wait` (equality) | `would_cut`, nothing sent | one | `live_work_refusal`, `:334` |
 
 A request refused as a whole (gates 2 to 6) resolves no target, so it writes
 **one** row naming the request: `target_named` reads `(N named) a, b, …`, cut
-at 128 characters (`CliRequest::whole`, `:842`). A row a name held only the
+at 128 characters (`CliRequest::whole`, `:891`). A row a name held only the
 caller's strings, up to 1,000 for one frame of any enrolled device. Every gate
 after the rate runs at most once per origin per window, so the rate bounds what
 a request can write. Nothing a frame carries reaches a row or a log line
@@ -936,9 +937,27 @@ a daemon's are 24), a name to 128, a pin to 32.
 
 A device named twice (by id and by name) is pushed and answered once. A pushed
 target gets the periodic budget as its deadline, 7 × 3600 s, always
-(`CLI_PUSH_DEADLINE_SECS`, `:102`; the spec's D2): a CLI push is never harsher
+(`CLI_PUSH_DEADLINE_SECS`, `:106`; the spec's D2): a CLI push is never harsher
 than the device's own updater, only sooner when the device is idle. One
 `push_id` a request.
+
+**A target already on the pin (7d)** is sent nothing, and its result reads
+`refused: "up_to_date"` with a `reason` that names the version (`this device
+already runs 0.4.251, the pinned release agent-v0.4.251: there is nothing to
+install, so nothing was sent`), `delivered: false`, and no `push_id`,
+`deadline_secs` or `not_delivered`. It is not a refusal. The code rides
+`refused` because that is the field a 0.4.251 CLI prints: the daemon copies the
+wire row onto the LocalAPI's row field by field (`row_for_cli`,
+`agents/roomlerd/src/update_push.rs:77`), so a field the server added would
+never reach that CLI, which prints the row as `refused (up_to_date): …` and
+exits 1, as for any target it did not push. `self_not_alone` still comes before
+it, being a rule about the request's shape that answers the same whatever the
+versions, and so do the pin's own refusals, which it needs. The request's log
+line counts these targets apart, `up_to_date` beside `delivered` and `refused`
+(`crates/modules/fleet/src/update_push.rs:1156`). An unpinned push is unchanged:
+the device answers `up_to_date` itself, in its `update_wait` word. The web
+routes are unchanged too: FR-2 lets an equal pin through there as a re-install,
+beside their `force`.
 
 No permission bit is added. The right is `MANAGE_AGENTS`, the one the web
 route asks, so `no_managed_role_below_administrator_seeds_a_root_shell`
@@ -948,7 +967,7 @@ route asks, so `no_managed_role_below_administrator_seeds_a_root_shell`
 ### The origin flag
 
 `PUT /api/tenant/{tid}/agent/{aid}/cli-origin` with `{"update_push": bool}`
-(`set_cli_origin`, `update_push.rs:1146`). `MANAGE_AGENTS`, decided before the
+(`set_cli_origin`, `update_push.rs:1201`). `MANAGE_AGENTS`, decided before the
 body and the id are read; the device is loaded live within the org, so a
 foreign id is 404. An absent field leaves the stored value. The device page
 sets it from the device menu, *Update push from this device*
@@ -965,7 +984,7 @@ row for a CLI request refused as a whole ([data-model.md](data-model.md)).
 Every row of a request is written in **one** write **before** any frame is
 sent, a push's with `not_delivered: "pending"`, then the frames go, then one
 presence read finds where the undelivered devices are, and the pending rows are
-completed, one write per outcome (`push_all`, `update_push.rs:481`). So a
+completed, one write per outcome (`push_all`, `update_push.rs:530`). So a
 push that left no row cannot happen even when the pod dies between the two
 writes, and a request of 1,000 targets costs a handful of round trips, not
 several thousand. A row still `pending` is such a death. The web routes write
@@ -973,7 +992,7 @@ theirs the same way (`crates/modules/fleet/src/agent.rs:2587`, `:2742`), with
 the admin as `caller` and the request's `force`; their rows keep at most 32
 characters of the pin, as the CLI's do. Both web routes send a pin in the
 release grammar as its canonical release tag too (`web_pin`,
-`update_push.rs:217`), before their FR-2 guard, their rows and the frame; a
+`update_push.rs:225`), before their FR-2 guard, their rows and the frame; a
 pin outside the grammar goes as asked, for an admin's judgement.
 
 | Field | Says |
@@ -984,12 +1003,12 @@ pin outside the grammar goes as asked, for an admin's judgement.
 | `target`, `target_named` | the resolved device; what the CLI named (clamped to 128 characters), or, on a request refused as a whole, `(N named) a, b, …` |
 | `pin`, `force`, `deadline_secs`, `push_id` | the push as sent |
 | `delivered`, `not_delivered`, `waits` | the send: `not_delivered` is `offline` (no pod holds the device's presence) or `other_pod` (one does, not this one: a roll's window, so a script retries after 60 s) |
-| `refused_code` | the refusal, when refused |
+| `refused_code` | the refusal, when refused; on the CLI road, `up_to_date` for a target already on the pin (7d): nothing sent, so the row is decided when written, never `pending` (`UpdateAuditEvent::UP_TO_DATE`, `crates/db/src/models/update_audit.rs:108`) |
 
 `rc.update_audit` (`ROOMLER__RC__UPDATE_AUDIT`, on) off writes no row on
 either road. The rows read through `GET /api/tenant/{tid}/update-audit`
 (`MANAGE_AGENTS`; filters `agent_id`, `push_id`, `road`, `origin_agent_id`;
-newest first; `audit`, `update_push.rs:1279`, which decides its gate before it reads its query, so a caller the gate refuses is never told about the query).
+newest first; `audit`, `update_push.rs:1334`, which decides its gate before it reads its query, so a caller the gate refuses is never told about the query).
 
 ### The word a script reads
 
@@ -1012,8 +1031,11 @@ sudo roomler devices --json        # each pushed row's update_wait word
 ```
 
 One line a target: `pushed, waits for its live work (deadline 25200s, push …)`,
-`not delivered: offline`, or `refused (<code>): <reason>`. The exit status is
-1 unless every target was pushed. Targets go to the server as typed; a
+`not delivered: offline`, or `refused (<code>): <reason>`; a target already on
+the pin reads `refused (up_to_date): this device already runs …` (7d), and was
+sent nothing. The exit status is 1 unless every target was pushed, so a release
+script that pins the fleet reads `--json` and takes `up_to_date` as current, not
+as a failure. Targets go to the server as typed; a
 dashboard display name is not translated (`agents/roomler-cli/src/localclient.rs:1089`).
 
 Turning it on:

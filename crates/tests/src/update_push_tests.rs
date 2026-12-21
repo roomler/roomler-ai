@@ -528,6 +528,78 @@ async fn a_bare_version_pin_goes_out_as_its_release_tag() {
     assert_eq!(newest["pin"], "agent-v0.0.1", "{newest}");
 }
 
+/// FR-168 (the operator's ruling of 2026-12-21) — a pin the target already
+/// runs is answered `up_to_date`, in every spelling the grammar accepts, and
+/// no frame reaches the target's socket. In the field, `--pin 0.4.251` and
+/// `--pin v0.4.251` to a device on 0.4.251 were delivered and re-installed
+/// it, a restart each. The row is decided when written: `refused_code:
+/// up_to_date`, not delivered, never pending, no push id and no deadline.
+/// A newer pin, and no pin, still push the same device as before.
+#[tokio::test]
+async fn a_pin_the_target_already_runs_is_up_to_date_and_sends_nothing() {
+    let app = leg_on().await;
+    let t = app.seed_tenant("fr168-utd").await;
+    let (origin, mut origin_ws) = device_up(&app, &t, "fr168-u-origin", &["exec"]).await;
+    let (peer, mut peer_ws) = device_up(&app, &t, "fr168-u-peer", &["update-wait"]).await;
+    flag(&app, &t, &origin, true).await;
+
+    // Every device of this harness says `agent_version: 0.4.243` in its hello.
+    for asked in ["0.4.243", "v0.4.243", "agent-0.4.243", "agent-v0.4.243"] {
+        let a = ask(&mut origin_ws, json!([peer]), Some(asked)).await;
+        assert!(
+            a["refused"].is_null(),
+            "{asked}: not refused as a whole: {a}"
+        );
+        let r = only(&a);
+        assert_eq!(r["refused"], "up_to_date", "{asked}: {a}");
+        assert_eq!(r["agent_id"], peer.as_str(), "{asked}: {a}");
+        assert_eq!(r["delivered"], false, "{asked}: {a}");
+        assert_eq!(r["waits"], false, "{asked}: {a}");
+        for absent in ["not_delivered", "push_id", "deadline_secs"] {
+            assert!(r.get(absent).is_none(), "{asked}: {absent}: {a}");
+        }
+        let reason = r["reason"].as_str().expect("a reason");
+        assert!(
+            reason.contains("0.4.243") && reason.contains("nothing was sent"),
+            "{asked}: {reason}"
+        );
+        assert!(
+            frame_within(&mut peer_ws, UPDATE).await.is_none(),
+            "{asked}: no frame reaches the target"
+        );
+        let page = audit(&app, &t, &format!("agent_id={peer}")).await;
+        let row = &items_of(&page)[0];
+        assert_eq!(row["road"], "cli", "{asked}: {row}");
+        assert_eq!(row["refused_code"], "up_to_date", "{asked}: {row}");
+        assert_eq!(row["pin"], "agent-v0.4.243", "{asked}: {row}");
+        assert_eq!(row["delivered"], false, "{asked}: {row}");
+        for absent in ["not_delivered", "push_id", "deadline_secs"] {
+            assert!(
+                row.get(absent).is_none(),
+                "{asked}: {absent}, never pending: {row}"
+            );
+        }
+    }
+    // Four requests, four rows for the device, each up to date.
+    let page = audit(&app, &t, &format!("agent_id={peer}")).await;
+    assert_eq!(page["total"], 4, "{page}");
+
+    // A newer pin is pushed as before, as its release tag.
+    let a = ask(&mut origin_ws, json!([peer]), Some("0.4.244")).await;
+    let r = only(&a);
+    assert_eq!(r["delivered"], true, "{a}");
+    assert!(r.get("refused").is_none(), "{a}");
+    let frame = read_until(&mut peer_ws, UPDATE).await.expect("pushed");
+    assert_eq!(frame["pin"], "agent-v0.4.244", "{frame}");
+    assert_eq!(frame["push_id"], r["push_id"], "{frame}");
+
+    // No pin: unchanged, pushed; the device answers for itself.
+    let a = ask(&mut origin_ws, json!([peer]), None).await;
+    assert_eq!(only(&a)["delivered"], true, "{a}");
+    let frame = read_until(&mut peer_ws, UPDATE).await.expect("pushed");
+    assert!(frame["pin"].is_null(), "{frame}");
+}
+
 /// FR-168 — the web road too: the one-device route and the fleet route send
 /// a pin in the release grammar as its release tag, and their rows keep the
 /// same; a pin outside the grammar still goes out as asked, for an admin's

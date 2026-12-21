@@ -74,7 +74,9 @@ pub struct UpdateAuditEvent {
     /// Whether the device waits for its live work before it installs.
     #[serde(default)]
     pub waits: bool,
-    /// Why the target was refused, as the result's code.
+    /// Why nothing was sent to the target, as the result's code: a refusal,
+    /// or, on the CLI road, [`Self::UP_TO_DATE`] (the device already runs the
+    /// pinned release), which is not one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused_code: Option<String>,
     pub at: DateTime,
@@ -96,6 +98,14 @@ impl UpdateAuditEvent {
 
     /// `not_delivered` from the insert until the send completes the row.
     pub const PENDING: &'static str = "pending";
+
+    /// FR-168 (the operator's ruling of 2026-12-21) — `refused_code` of a CLI
+    /// target whose pin is the release it already reports: nothing was sent,
+    /// so the row is decided when written, never `pending`, and reads
+    /// `delivered: false` with no `not_delivered`. Not a refusal: the result
+    /// carries the same code, and a pinned push that restarts nobody who is
+    /// current is the point.
+    pub const UP_TO_DATE: &'static str = "up_to_date";
 
     /// The longest target name a row keeps.
     pub const MAX_NAMED: usize = 128;
