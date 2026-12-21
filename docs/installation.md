@@ -4491,18 +4491,18 @@ sequenceDiagram
 ```
 
 The deadline the frame carries (`push_deadline`,
-`crates/modules/fleet/src/agent.rs:2469`):
+`crates/modules/fleet/src/agent.rs:2475`):
 
 | The body's `deadline_secs` | `rc.update_wait` | The frame's `deadline_secs` |
 |---|---|---|
-| absent: a script, a release's push, a page older than P2a | on | 900, 15 min (`PUSH_DEADLINE_DEFAULT_SECS`, `:2413`) |
+| absent: a script, a release's push, a page older than P2a | on | 900, 15 min (`PUSH_DEADLINE_DEFAULT_SECS`, `:2464`) |
 | `0` | on | 0: install at once, over live work; a daemon from P2b still waits out a network move or an install in flight (W4) |
 | 1 to 25200 | on | as asked |
-| over 25200 | on | 25200, 7 h (`PUSH_DEADLINE_MAX_SECS`, `:2418`): the periodic budget, seven defers of an hour. Whichever budget ends first installs, so a longer deadline buys nothing |
+| over 25200 | on | 25200, 7 h (`PUSH_DEADLINE_MAX_SECS`, `:2469`): the periodic budget, seven defers of an hour. Whichever budget ends first installs, so a longer deadline buys nothing |
 | anything | off | 0: every push at once, as before P2a |
 
 Each target's result (`TriggerUpdateResult`,
-`crates/modules/fleet/src/agent.rs:2390`; `Push::to`, `:2509`), and the line
+`crates/modules/fleet/src/agent.rs:2396`; `Push::to`, `:2526`), and the line
 the page shows for it (`pushLine`, `ui/src/utils/updateWait.ts:125`):
 
 | `delivered` | `waits` | `push_id`, `deadline_secs` | The page's line |
@@ -4529,8 +4529,8 @@ The device's word for the push (`UpdateWaitWord`,
 
 | What | Where |
 |---|---|
-| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2536`; `trigger_agents_update`, `:2630` |
-| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2480` |
+| the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2553`; `trigger_agents_update`, `:2661` |
+| one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2486` |
 | the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2875` |
 | the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1512`) |
 | the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |

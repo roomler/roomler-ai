@@ -2,9 +2,11 @@
 
 **Issue:** [#5082](https://github.com/roomler/roomler-ai/issues/5082) · **Status:** claimed 2026-12-19, from the 0.4.250
 release's field verification. Reviewed the same day ([Review r1](#review-r1-2026-12-19): sound with changes, every
-finding folded in below). D1 to D8 are ruled. Nothing is built. The first build is P1 with P2, Part A.
+finding folded in below). D1 to D8 are ruled. P1 with P2, Part A, is built and live in 0.4.251 (#5086); its field
+read ran on 2026-12-20 ([field log](#field-log)). Parts B and C are not started.
 
-**Anchors:** master `dc766e3748` (2026-12-19). Every `file:line` below reads at that commit.
+**Anchors:** master `dc766e3748` (2026-12-19). Every `file:line` below reads at that commit, except in the field log's
+entries of 2026-12-20, which read at master `1cd2b06379`, the code of the deploy they read.
 
 ## Goal
 
@@ -453,8 +455,8 @@ flowchart LR
 | Phase | What | Kill switch | Status |
 |---|---|---|---|
 | P0 | This spec, the registry row and #5082; review r1 folded in. Then AC1's RED, and the open items under [Review r1](#not-verified-by-the-review-carried-open): the RC page's call inventory, the agent decoder's tolerance of `via`, production's `rc.update_wait` and its `update-wait` devices, FR-156 P2b and P3's field status, the hello's install context | — | done 2026-12-19: AC1's RED and the five open items read ([below](#not-verified-by-the-review-carried-open), [field log](#field-log)) |
-| P1 | `update_audit`, written by both web routes, and its read route. Built with P2 | `ROOMLER__RC__UPDATE_AUDIT` (on; off writes no row) | built with P2, in review |
-| P2 | Part A: `cli_origin.update_push` with `PUT …/agent/{aid}/cli-origin` and the device page's switch and system-install warning; `rc:update.request` / `rc:update.response`; the server leg with its gates, `pin_unordered`, `self_not_alone`, the row before the send and `not_delivered`; the LocalAPI verb on `person_may`'s refused side; `roomler update push`; the `update_wait` word in `roomler devices --json` | `ROOMLER__RC__UPDATE_REQUEST` (off by default); the origin flag (off by default) | built with P1, in review ([fleet-rpc.md](../fleet-rpc.md#the-update-leg-roomler-update-push-fr-168)) |
+| P1 | `update_audit`, written by both web routes, and its read route. Built with P2 | `ROOMLER__RC__UPDATE_AUDIT` (on; off writes no row) | built and live with P2 (0.4.251); its web rows read 2026-12-20, see the [field log](#field-log) |
+| P2 | Part A: `cli_origin.update_push` with `PUT …/agent/{aid}/cli-origin` and the device page's switch and system-install warning; `rc:update.request` / `rc:update.response`; the server leg with its gates, `pin_unordered`, `self_not_alone`, the row before the send and `not_delivered`; the LocalAPI verb on `person_may`'s refused side; `roomler update push`; the `update_wait` word in `roomler devices --json` | `ROOMLER__RC__UPDATE_REQUEST` (off by default); the origin flag (off by default) | built and live (0.4.251); field read 2026-12-20, see the [field log](#field-log) ([fleet-rpc.md](../fleet-rpc.md#the-update-leg-roomler-update-push-fr-168)) |
 | P3 | Part B on the server: `TokenType::FieldSession`; `field_grants`; `rc:grant.request`, `rc:grant.session`, `rc:grant.revoke`; `cli_origin.field_view` and the target's `field_view` with their routes; the web list and revoke; the `/api/field/*` subtree over shared inner functions, TURN included; `role=field` with its own budget and frame filter; `grant_id` in the hub; the consent rule, the `VIEW` ceiling and the session-slot rule; the grant pass; `field_grant_audit`; the membership and device hooks; the mint's notice | `ROOMLER__AUTH__FIELD_GRANTS` (off by default; off also ends live grant sessions) | not started |
 | P4 | The agent and the CLI: `roomler field-grant mint\|session\|list\|revoke` | P3's switch; the device flags (off and empty by default) | not started |
 | P5 | The web app's field page, which mounts the RC page's viewer component and composable (`ui/src/views/remote/RemoteControl.vue`, `ui/src/composables/useRemoteControl.ts`) over `/api/field/*`. The rig: `RC_CLASS_FIELD_SESSION`, the cookie it sets, `RC_CLASS_INPUT` refused with it, `rc-pair.cjs` over the field route, and D7's refusal | the environment: unset keeps today's sign-in | not started |
@@ -481,6 +483,8 @@ branch.
       The deadline branch (live work still there at 7 h, then FR-156 P3's notice and the install) cannot be
       field-verified as written: it takes 7 h, and its notice is FR-156 P3's. It is held by FR-156's own evidence for
       the deadline and by an integration cell that runs the leg's wait with a deadline of seconds.
+- AC2 and AC3, as read on 2026-12-20 ([field log](#field-log)): Part A's leg proven end to end from a lab origin; the
+  release-host pushes of devices that are behind follow at 0.4.252, from the release host.
 - [ ] AC4: a grant minted from the root CLI opens one view-only RC session from a headless browser on the release host
       to a listed device whose `field_view` names that origin. The rig's session line reads rank one with its
       `painted_by`, `rc-pair.cjs` reads the device's lines over `/api/field/`, the device's `remote_audit` row names the
@@ -631,3 +635,128 @@ Part A's field read, and the items carried from the review.
 - 2026-12-19, the same release. Its only after-publication RC reads, #5064's `sctp_packet=1188` on a relayed session
   and #5039's heartbeat fields, were **not run**, twice. The one signed-in browser they need was not connected. The L6
   rig could not stand in without a password in its environment.
+
+### 2026-12-20: Part A's field read (AC2, AC3)
+
+On production, server `hosted-20261220-1cd2b06`, every root CLI and daemon on 0.4.251. Times are UTC; hosts are named by
+their role. In short:
+
+- Part A's leg proven end to end from a lab origin; the release-host pushes of devices that are behind follow at
+  0.4.252, from the release host.
+- AC2 and AC3 stay unticked: their pushes of a device that is behind ran from a lab origin, and both say "from the
+  release host".
+- One RED: a bare-version pin was accepted and delivered, then dropped by the device (22:34:39Z below). Fixed by
+  #5090.
+
+| Clause | Read | Where |
+|---|---|---|
+| AC2(a), an idle Windows device | pushed, `delivered` and `waits`, then on the pushed version | 21:37:03Z, from a lab origin |
+| AC2(a), an idle Linux device | the same | 21:56:05Z, from a lab origin |
+| AC2(b), an origin without the flag | `origin_not_allowed`, exit 1 | 21:23:41Z from the release host; 21:23:43Z from a lab guest; 21:49:04Z through `roomler exec` |
+| AC2(c), a device of another org | `not_found`, exit 1 | 21:26:26Z from a lab guest; 21:48:59Z from the release host |
+| AC2(d), the rows | one row per target per attempt, one per request refused as a whole | 21:50Z (the release host's org), 22:39Z (the lab org) |
+| AC2(e), the web road's rows | 27 `road: web` rows of an admin's web push | 21:00:17Z |
+| AC3(a), a Windows device with a live RC session | `waiting`, then installed at the session's end; the word read on the server and in the target's own `roomler devices --json` | 22:18:01Z, 22:31:36Z, from a lab origin |
+| AC3(b), a Mac | `would_cut`, nothing sent (its own log not read) | 21:47:56Z from the release host |
+| AC3(c), a downgrade pin and an unparseable pin | `pin_downgrade`, `pin_unordered`; no option forces either | 21:27:30Z, 21:28:33Z |
+| (none) | **RED**: a bare-version pin accepted, delivered, then dropped by the device | 22:31:36Z to 22:34:39Z; fixed by #5090 |
+
+- 2026-12-20 21:00:17Z, **AC2's web clause.** An admin's web push (the fleet route, `deadline_secs` 0) to the 27
+  devices of the release host's org left 27 `road: web` rows, one per target, refusals included: 26 under one push id
+  (11 delivered, 9 of them `waits: true` and two Macs `false`; 15 not delivered, `offline`), and one refused
+  `auto_update_off`, with no push id. After it every online device of that org read 0.4.251 except the one with
+  auto-update off, so none there was behind for AC2(a) or AC3(a).
+- 2026-12-20 21:15:59Z, **the failing read before the switch.** From the release host (root CLI 0.4.251),
+  `roomler update push <a name nobody has>` answered `refused (disabled): the server's update push from the CLI is off
+  (rc.update_request)`, exit 1. Then the switch went on: `ROOMLER__RC__UPDATE_REQUEST=true` in the deploy
+  configuration and `kubectl rollout restart deploy/roomler2` at 21:19:39Z. Both new pods were ready with 0 restarts,
+  the variable set in both, no WARN or ERROR line in their logs by 21:21:45Z, and the online counts were as before.
+- 2026-12-20 21:23:41Z, **AC2(b) holds.** The switch on, nothing flagged. From the release host, `roomler update push
+  <a name nobody has>` answered `refused (origin_not_allowed): the device you are calling from may not push updates:
+  an admin turns this on in its device menu (Update push from this device)`, exit 1. A Windows lab guest naming a
+  Linux lab guest at 21:23:43Z got the same. Each was a request refused as a whole, with one row. At 21:49:04Z the
+  release host ran it through `roomler exec` on an unflagged Linux server of its org: `origin_not_allowed`, the exit
+  status 1 mirrored.
+- **The lab origin, and why.** The two lab guests, a Linux one and a Windows one, are system installs in the lab org.
+  The CLI leg rides the origin daemon's primary control socket, and the server resolves every target within that
+  socket's org (`crates/modules/fleet/src/update_push.rs:959-980`). So the release host cannot name a lab guest
+  (`not_found`, below), and after 21:00Z no device of the release host's org was behind. The pushes of a device that
+  is behind therefore ran from one lab guest, flagged for it, to the other, put back on 0.4.250.
+- 2026-12-20 21:26:26Z, **AC2(c) holds.** From the Linux lab guest (flagged), the release host's device id answered
+  `not_found` "no device named … in this organization", exit 1. At 21:48:59Z the release host (flagged in its own org)
+  named the Linux lab guest's id: `not_found`, exit 1.
+- 2026-12-20 21:27:30Z, **AC3(c) holds.** From the Linux lab guest, naming the Windows lab guest (0.4.251):
+  `--pin 0.4.249` answered `pin_downgrade` "the pin 0.4.249 is older than this device's version 0.4.251: a downgrade
+  is an admin's act in a browser, never the CLI's", exit 1. At 21:28:33Z `--pin 0.4.x` was refused as a whole,
+  `pin_unordered`, with no result, exit 1. The target stayed on 0.4.251. `roomler update push --help` offers
+  `--config`, `--pin` and `--json`: nothing forces either pin.
+- **Finding: a device with auto-update off refuses a push.** Its daemon installs no trigger, so its hello says
+  `update_mode: off` (`agents/roomlerd/src/updater.rs:3388-3400`), and the server refuses the push `auto_update_off`
+  on both roads (`AgentCaps::update_refusal`, `crates/remote_control/src/models.rs:1497-1503`; read on the 21:00:17Z
+  web push). A 0.4.250 daemon with auto-update on installs 0.4.251 at its start, so the lab put each target on 0.4.250
+  with auto-update on and the install-storm marker touched just before its start (`recent_update_attempt`,
+  `updater.rs:292-310`, 5 min), which skips the start's check. The same marker reads as an install in flight for
+  10 min (`update_in_flight`, `UPDATE_STOP_WINDOW`, `updater.rs:461-470`), so a push inside that window waits for it:
+  a lab artifact, not live work.
+- 2026-12-20 21:37:03Z, **AC2(a), Windows, holds from a lab origin.** The Windows lab guest ran 0.4.250 (the published
+  MSI, its signature valid; `agent starting version="0.4.250"` at 21:31:27Z). From the Linux lab guest (flagged),
+  `roomler update push <the Windows lab guest> --json` answered `delivered: true`, `waits: true`, `deadline_secs`
+  25200, exit 0. Its word read `waiting` ("an install of this daemon's own is in flight": the marker) until the
+  marker's window ended. It went offline at 21:42:06Z and came back on 0.4.251 at 21:42:11Z, its word `done`, its
+  `last_install` `SucceededVerified agent-v0.4.251`. Its `update_audit` row: `road: cli`, the origin, the request, the
+  target, deadline 25200, delivered, waits.
+- 2026-12-20 21:47:56Z, **AC3(b) holds on the server's side.** A Mac on 0.4.251 (`update_mode: self`, no
+  `update-wait`), named from the release host (flagged), answered `would_cut` "this device does not wait for its live
+  work (no update-wait): a push would cut it; it updates on its own periodic check", `delivered: false`, exit 1. A
+  refused target is sent nothing (`live_work_refusal`, `update_push.rs:247-268`); the Mac's own log was not read.
+- 2026-12-20 21:50Z, **AC2(d), the release host's org.** 31 rows: the 27 `road: web` rows above and 4 `road: cli`,
+  one per request (the release host's three refusals above and the exec'd server's one), each refusal one row.
+- 2026-12-20 21:56:05Z, **AC2(a), Linux, holds from a lab origin.** The Linux lab guest ran 0.4.250 (the published
+  packages, `dpkg --verify` clean; `agent starting version="0.4.250"` at 21:44:47Z). From the Windows lab guest
+  (flagged, elevated), `roomler update push <the Linux lab guest> --json` answered `delivered: true`, `waits: true`,
+  `deadline_secs` 25200, exit 0. It went offline at 21:56:16Z and came back on 0.4.251 at 21:56:21Z: idle and past its
+  marker's window, it installed at once.
+- **Finding: the CLI's device list cannot show a device with no overlay node.** `GET /api/agent/self/devices` keeps the
+  caller and the devices whose overlay node the caller's netmap carries (`crates/api/src/routes/agent_self.rs:293-300`).
+  The Windows lab guest has no overlay key, so no other origin's `roomler devices --json` lists it (19 rows on the Linux
+  lab guest, without it). Its `update_wait` word is readable there only by itself, so AC3(a)'s word was read twice: on
+  the server for a push from another origin, and in the target's own list for a push from itself.
+- 2026-12-20 22:18:01Z, **AC3(a), cell 1, holds on the server's word.** The Windows lab guest back on 0.4.250
+  (22:00:43Z), with one RC session to it from a browser (its consent mode set to `auto` for the read, restored at the
+  end). From the Linux lab guest, `roomler update push <the Windows lab guest> --json` answered `delivered: true`,
+  `waits: true`, exit 0. Its word at 22:18:20Z: `waiting`, `waits_for: ["1 remote-control session(s)"]`, version
+  0.4.251, its row still on 0.4.250. Its log: `rc:agent.update — operator-triggered self-update pin=None
+  deadline_secs=25200` (22:18:01Z), then `the operator's push waits — for live work a restart would cut, until its
+  deadline … busy=1 remote-control session(s)` (22:18:03Z). The session ended at about 22:20:07Z. At 22:21:04Z the
+  guest logged `new release available — spawning installer`, the MSI's signature verified, and it went offline at
+  22:21:07Z and came back on 0.4.251 at 22:21:12Z, its word `done`.
+- **Finding: a device's `lock_on_end` locks its console when a session ends.** At 22:20:13Z the Windows lab guest
+  logged `lock_on_end: the last session ended; the computer is locked` (`agents/roomlerd/src/lock_on_end.rs:451-465`):
+  its own policy (`auto`) locked the console the read had found unlocked. A field read that opens and ends a session
+  on such a device leaves its console locked, and unlocking it takes its password at the lock screen.
+- 2026-12-20 22:31:36Z, **AC3(a), cell 2: the target's own list reads `waiting`.** The Windows lab guest (0.4.251,
+  flagged) pushed itself alone, `--pin 0.4.251`, with one session live: `delivered: true`, `waits: true`, exit 0. Its
+  own `roomler devices --json` at 22:31:47Z: its row `is_self: true`, version 0.4.251, `update_wait {state: waiting,
+  waits_for: ["1 remote-control session(s)"]}`. The server's word was the same.
+- 2026-12-20 22:34:39Z, **RED: a bare-version pin is accepted, delivered, then dropped by the device.** After cell 2's
+  session ended (22:33:41Z in its log), the Windows lab guest logged `release lookup: a source could not name the
+  release; asking the next tag=0.4.251 source="the update feed" next="GitHub by tag"`, then `update check skipped
+  reason=pin fetch 0.4.251: the update feed: release 0.4.251 is not in the update feed …; GitHub by tag: GitHub
+  returned 40…` (the line as read, cut there). Its word went `dropped` and nothing installed, while the CLI's answer and
+  the `update_audit` row (22:31:37Z, pin `0.4.251`, delivered, waits) both read success. The same push with
+  `--pin agent-v0.4.251` at 22:38:39Z (idle) read `done` within 11 s, `last_install` `SucceededVerified
+  agent-v0.4.251`.
+  - The cause: the leg's grammar accepts `(agent-)?v?N.N.N(-rc.N)?` (`crates/modules/fleet/src/update_push.rs:161-175`)
+    and the pin went out as asked (`:958`). The device looks a pinned release up by that exact tag (`pin_version`,
+    `agents/roomlerd/src/updater.rs:1861-1866`), and agent releases are tagged `agent-vN.N.N`. The web routes
+    forwarded a pin as asked too.
+  - **Fixed by #5090**: on both roads the server sends a pin in the grammar as its release tag,
+    `agent-vN.N.N[-rc.N]`, decided once before the ordering checks, the row and the frame (`canonical_release_tag`;
+    the web routes through `web_pin`). So `--pin 0.4.251` reaches the device as `agent-v0.4.251`, and the row says the
+    same. The field read that proves it is a bare-pin push from the release host to a device that is behind, at
+    0.4.252.
+- 2026-12-20 22:39Z to 22:43Z, **the end state.** Both lab guests unflagged; the release host keeps its flag in its org;
+  the switch stays on. Both lab guests on 0.4.251 with auto-update on; the Windows lab guest's consent policy as found,
+  its console left locked (above). The lab org's `update_audit`: 9 `road: cli` rows, one per request: 4 refusals
+  (`origin_not_allowed` and `pin_unordered` refused as a whole, `not_found`, `pin_downgrade`) and 5 deliveries
+  (21:37:03Z, 21:56:06Z, 22:18:01Z, 22:31:37Z with pin `0.4.251`, 22:38:40Z with pin `agent-v0.4.251`).

@@ -2307,7 +2307,9 @@ pub async fn delete_agent(
 #[derive(Debug, Deserialize, Default)]
 pub struct TriggerUpdateRequest {
     /// Optional release tag to pin (e.g. `agent-v0.3.0-rc.260`); omitted =
-    /// latest. Forwarded verbatim to the agent.
+    /// latest. FR-168: a pin in the release grammar goes to the agent as its
+    /// release tag (`update_push::web_pin`: `0.4.251` as `agent-v0.4.251`,
+    /// the tag the device looks the release up by); any other as asked.
     #[serde(default)]
     pub pin: Option<String>,
     /// A pin that is strictly OLDER than what the agent runs is refused with
@@ -2576,12 +2578,17 @@ pub async fn trigger_agent_update(
     // update order for a removed device has nowhere to go (#1821).
     let agent = state.agents.find_live_in_tenant(tid, aid).await?;
 
+    // FR-168 — a pin in the release grammar as its release tag, once, before
+    // the guard, the row and the frame: a bare `0.4.251` went out as asked
+    // and the device, which looks the release up by its exact tag, dropped it.
+    let pin = crate::update_push::web_pin(body.pin);
+
     // FR-168 P1 — this push's `update_audit` row, refusals included.
-    let row = crate::update_push::web_row(tid, auth.user_id, aid, body.pin.as_deref(), body.force);
+    let row = crate::update_push::web_row(tid, auth.user_id, aid, pin.as_deref(), body.force);
 
     // FR-2: refuse a stale pin that would downgrade, unless forced.
     // #3565: a pin to a row with no reported version is refused unless forced.
-    if let Some(pin) = body.pin.as_deref()
+    if let Some(pin) = pin.as_deref()
         && !body.force
         && let Some((code, reason)) = pin_refusal(pin, agent.reported_version())
     {
@@ -2596,7 +2603,7 @@ pub async fn trigger_agent_update(
         return Err(ApiError::Conflict(reason));
     }
 
-    let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
+    let push = Push::new(pin, body.deadline_secs, state.settings.rc.update_wait);
     // The row first, pending, as the CLI leg writes it; then the send; then
     // the row completed with what the send did. Both web routes share the
     // CLI leg's `update_push::push_all` (review r1), so the two roads keep
@@ -2714,7 +2721,14 @@ pub async fn trigger_agents_update(
         }
     };
 
-    let push = Push::new(body.pin, body.deadline_secs, state.settings.rc.update_wait);
+    // FR-168 — the pin as `update_push::web_pin` makes it (a pin in the
+    // release grammar as its release tag), so the guard, every row and the
+    // frame below read `push.pin` in the one form.
+    let push = Push::new(
+        crate::update_push::web_pin(body.pin),
+        body.deadline_secs,
+        state.settings.rc.update_wait,
+    );
     // FR-168 P1 — each target's `update_audit` row, refusals included, is
     // decided here, and `update_push::push_web` writes every row in one
     // write before any frame is sent, then completes the pushes' rows after

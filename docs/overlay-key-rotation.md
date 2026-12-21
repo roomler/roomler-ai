@@ -241,7 +241,7 @@ duplicate-delivery race below. Any report about a *different* order, and any
 Resolved **once, server-side**, from the order, the claim and the proof
 (`crates/modules/fleet/src/agent.rs:1581-1742`); the grid only names the states
 (`AgentsSection.vue:2341-2403`). The device row also carries `overlay_public_key` and
-`overlay_key_epoch` straight from the proof (`agent.rs:3051-3052`), so an operator
+`overlay_key_epoch` straight from the proof (`agent.rs:3104-3105`), so an operator
 can *see* the key change instead of trusting a chip.
 
 ```mermaid
