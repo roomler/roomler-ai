@@ -5951,28 +5951,50 @@ the wait `dc_lock_ms` shows and `send_wait` and the age miss (FR-135 §2.5). Und
 
 | Step | What the pump does | Where |
 |---|---|---|
-| The park | before the plan and the gate read their facts, `DcSink::ready` waits while a frame is queued behind the one on the wire; the wait is the pass's `sink` phase, which is work | `peer.rs:8509`, `media_sink.rs:326` |
+| The park | before the plan and the gate read their facts, `DcSink::ready` waits while a frame is queued behind the one on the wire; the wait is the pass's `sink` phase, which is work | `peer.rs:8533`, `media_sink.rs:350` |
 | Capture, encode | as on the old path | |
-| The open check | `DcSink::state`, from the stash state the sink's task publishes between frames (at most 5 ms old): `NotOpen` forces a key frame and drops the frame, as the mutex's `None` and not-`Open` arms do | `peer.rs:10471`, `media_sink.rs:309` |
+| The open check | `DcSink::state`, from the stash state the sink's task publishes between frames (at most 5 ms old): `NotOpen` forces a key frame and drops the frame, as the mutex's `None` and not-`Open` arms do | `peer.rs:10515`, `media_sink.rs:333` |
 | The hand-over | the same `try_send` into the same channel, now at encode end with no lock in front of it, so the record's stamp and `send_wait`'s start are the encode's end | `peer.rs`, the `send_tx.try_send` after the open check |
-| The send | the sink's task: the old send task's body (the lane, the chunks, the epoch discard, the ledgers), started instead of it | `media_sink.rs:472-563`, `peer.rs:7670` |
+| The send | the sink's task: the old send task's body (the lane, the chunks, the epoch discard, the ledgers), started instead of it | `media_sink.rs:527-620`, `peer.rs:7673` |
 
 - ⚠️ **The park is pass work, never `capture` or `pace` (FR-167 D26).** A send that blocks stalls
   the pass that parks for it, as it stalled the pass that waited at the mutex, so FR-79's
   `AgentStalled` keeps rejecting the window that 2026-09-08 12:15 cut on (`encode/stall.rs:183`).
 - ⚠️ **The stall law's inputs stay the frame's own send.** `send_stall_us`, the opener's longest
-  wait and goodput are measured from the sink's dequeue (`Measured`, `media_sink.rs:418`); only
+  wait and goodput are measured from the sink's dequeue (`Measured`, `media_sink.rs:473`); only
   `send_wait`, the head's age and the frame's age run from the stamp. The pair memory never
   receives a queue wait.
 - ⚠️ **The sink's `Full` is not congestion.** The park emits no gate skip and no AIMD sample, and
   the AIMD's occupancy sample is the same channel's depth − capacity, which reads 0 at the
   pre-encode tick because the park ran first (FR-167 D25's conditions).
 - ⚠️ **The heartbeat takes no lock either**: `video_dc_ordered` comes from the sink's published
-  state (`peer.rs:10691`).
+  state (`peer.rs:10735`).
 - The VP9 4:4:4 pump keeps its per-frame take of the mutex on its old loop, and a follower's
   congestion check still takes the pipeline's mutex there. On `encode_stage` both moved (R8
   part 2, #5004): the libvpx session submits to this sink, its buffered-amount watermark a
   fact of the sink (`DcSink::set_watermark`), and its followers go through `FanOutSink`.
+- ⚠️ **On both arms one frame waits, encoded, behind the one on the wire**, and starts out one
+  send late; nothing drops or supersedes it on either. The old arm stamps it after its wait at the
+  mutex, so its age pill leaves the wait out: on 2026-12-19 a relayed session read ~98 ms there
+  while `dc_lock_ms` reached 8.6 s (#4958). The sink stamps it at encode end, so its age holds the
+  wait. Compare the two arms' age only with FR-167 D27's correction.
+
+**`fresh_park` (FR-167 D37, off).** On a relayed path, the pass also waits out the frame on the
+wire before it takes the next, so none waits encoded; nothing is dropped and no key frame asked.
+Its cost is the capture and encode no longer overlapping the send: fewer frames on a saturated
+relayed link. On with `rc_media_canary=dc_sink,fresh_park`, since it stands on `dc_sink`.
+
+| Step | What the pump does under it | Where |
+|---|---|---|
+| The park | as above: before the gate, while a frame is queued | `DcSink::ready` |
+| The gate | as above, on the same facts at the same instant, so its skip and its AIMD decrease fire as on `dc_sink` | the pump's byte-budget gate |
+| The fresh park | the gate open, on a relayed session (`constrained`), waits until nothing handed to the sink is unsent: the byte ledger at 0, none queued and none on the wire. Timed as the park is, the `sink` phase (D26), and `sink_wait_ms` holds it | `DcSink::wire_empty`, after the gate's skip and before `delivery.on_frame` |
+| Its wake | the sink's task wakes the pass at each send's end, after the ledger's release, only once the pump armed it, before its loop's first frame | `Shared::send_ended`, `DcSink::wake_at_send_end` |
+| Capture, encode, hand-over | as above; the frame goes on the wire at once | |
+
+- A direct session keeps `dc_sink`'s park: the cost is largest where the link is fast.
+- R8's encode stage parks by `DcSink::state`, which this does not change: on a session the stage
+  runs, `fresh_park` does nothing, and the pump says so once.
 
 ### 11.13b The encode stage and the session controller (FR-135 R8, first part)
 

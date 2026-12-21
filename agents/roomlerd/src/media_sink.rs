@@ -22,6 +22,16 @@
 //! The depth is the same, so lag does not change; what moves is where the wait
 //! is measured (FR-135 §6.6: "R7 changes what B1 reads").
 //!
+//! FR-167 D37 — **`fresh_park`**, beside `dc_sink`, on a relayed path only: the
+//! pump also waits, after its gate and before capture, until nothing it handed
+//! over is unsent ([`DcSink::wire_empty`]), so no frame waits encoded behind
+//! the one on the wire (depth one on the wire, none waiting). On both arms
+//! above, that waiting frame starts out one send late; on the old one its stamp
+//! hides it. Nothing is dropped and no key frame is asked; the cost is the
+//! capture and encode no longer overlapping the send, in frames on a saturated
+//! relayed link. The task wakes at each send's end only under it
+//! ([`DcSink::wake_at_send_end`]).
+//!
 //! ⚠️ **The park counts as pass work (FR-167 D26).** A send that blocks makes
 //! the encode stage wait once, at the mutex on the old path and at the park on
 //! this one, and either wait overruns the pass: FR-79's `AgentStalled` reads it
@@ -115,6 +125,11 @@ pub struct Shared {
     buffered: AtomicU64,
     /// #5004 — access units [`DcSink::submit`] refused over the watermark.
     watermark_sheds: AtomicU64,
+    /// FR-167 D37 — `fresh_park`: the task also wakes the park when a frame's
+    /// send ends ([`Shared::send_ended`]), so [`DcSink::wire_empty`] can wait
+    /// for an empty wire. Off, the only wakes are the dequeue's and the exit's,
+    /// as before. Set once, before the pump hands over its first frame.
+    wake_at_send_end: AtomicBool,
 }
 
 impl Shared {
@@ -140,6 +155,15 @@ impl Shared {
             .clone();
         if let Some(t) = stage {
             t.unpark();
+        }
+    }
+
+    /// FR-167 D37 — a frame's send ended, its bytes out of the ledger: under
+    /// `fresh_park`, end the park that waits for an empty wire. Without it,
+    /// nothing: `dc_sink`'s park wakes at the dequeue alone, as it did.
+    fn send_ended(&self) {
+        if self.wake_at_send_end.load(Relaxed) {
+            self.wake();
         }
     }
 
@@ -339,6 +363,37 @@ impl DcSink {
         }
     }
 
+    /// FR-167 D37 — `fresh_park`: from here on the sink's task wakes the park
+    /// at the end of each frame's send too ([`Self::wire_empty`]'s wake). Call
+    /// it once, before the pump hands over its first frame; a session without
+    /// `fresh_park` never does, and its task wakes as `dc_sink`'s always has.
+    pub fn wake_at_send_end(&self) {
+        self.facts.shared.wake_at_send_end.store(true, Relaxed);
+    }
+
+    /// FR-167 D37 — the fresh park: resolves once nothing handed to the sink
+    /// is unsent, none queued and none on the wire ([`SinkState::Ready`]), or
+    /// once the task has gone ([`SinkState::Closed`]). It reads the byte
+    /// ledger, which the pump adds to at the hand-over and the task takes from
+    /// when a frame's send ends, sent or not; the pump's own add is behind it
+    /// by the time it waits, so 0 is an empty wire. Needs
+    /// [`Self::wake_at_send_end`], or nothing wakes it at a send's end.
+    pub async fn wire_empty(&self) -> SinkState {
+        let f = &self.facts;
+        loop {
+            if f.tx.is_closed() {
+                return SinkState::Closed;
+            }
+            if f.inflight_bytes() == 0 {
+                return SinkState::Ready;
+            }
+            tokio::select! {
+                () = f.shared.woke.notified() => {}
+                () = f.tx.closed() => return SinkState::Closed,
+            }
+        }
+    }
+
     /// FR-135 §6.7's thread form (FR-167 L1's I1), for R8's encode thread,
     /// which cannot await [`Self::ready`]: the sink unparks `stage` at every
     /// dequeue and when its task ends. Register, read [`Self::state`] again,
@@ -486,6 +541,8 @@ async fn run(mut p: Parts, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>) {
         let taken_at = Instant::now();
         shared.wake();
         send_one(&mut p, epoch, stamped_at, taken_at, wire).await;
+        // FR-167 D37 — after `send_one`'s ledger release, never before it.
+        shared.send_ended();
         note_buffered(&shared, &p.stash).await;
     }
     tracing::debug!(session = %p.session_id, "FFmpeg DC sink task exiting (channel closed)");
@@ -751,6 +808,152 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), shared.woke.notified())
             .await
             .expect("the exit left a wake");
+    }
+
+    /// FR-167 D37 — a send's end wakes the park only under `fresh_park`:
+    /// `dc_sink` alone keeps its wakes as they were, the dequeue's and the
+    /// exit's.
+    #[tokio::test]
+    async fn a_send_s_end_wakes_the_park_only_under_fresh_park() {
+        let (s, _rx) = sink(4);
+        let shared = &s.facts.shared;
+        shared.send_ended();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), shared.woke.notified())
+                .await
+                .is_err(),
+            "dc_sink alone: no wake at a send's end"
+        );
+        s.wake_at_send_end();
+        shared.send_ended();
+        tokio::time::timeout(Duration::from_secs(1), shared.woke.notified())
+            .await
+            .expect("fresh_park: the send's end wakes the park");
+    }
+
+    /// FR-167 D37 — the fresh park ends at the send's end, not at the dequeue
+    /// that ends `dc_sink`'s park; with nothing handed it does not wait.
+    #[tokio::test]
+    async fn the_fresh_park_waits_for_the_send_s_end_not_the_dequeue() {
+        let (s, mut rx) = sink(4);
+        s.facts.shared.publish(Some((true, true)));
+        s.wake_at_send_end();
+        assert_eq!(s.wire_empty().await, SinkState::Ready, "nothing handed");
+        // The pump's hand-over: the channel, then the ledger's add.
+        s.submit(item(0)).unwrap();
+        s.facts.inflight_bytes.fetch_add(2, Relaxed);
+        let parked = tokio::spawn({
+            let s = s.clone();
+            async move { s.wire_empty().await }
+        });
+        tokio::task::yield_now().await;
+        // The task's dequeue, and its wake.
+        rx.recv().await.unwrap();
+        s.facts.shared.wake();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            s.state(),
+            SinkState::Ready,
+            "nothing queued: dc_sink's park would end here"
+        );
+        assert!(!parked.is_finished(), "the frame is still on the wire");
+        // The send's end: the ledger's release, then the wake.
+        s.facts.inflight_bytes.fetch_sub(2, Relaxed);
+        s.facts.shared.send_ended();
+        assert_eq!(parked.await.unwrap(), SinkState::Ready);
+    }
+
+    /// FR-167 D37 — the fresh park ends when the task goes, a frame unsent.
+    #[tokio::test]
+    async fn the_fresh_park_ends_when_the_task_goes() {
+        let (s, rx) = sink(4);
+        s.wake_at_send_end();
+        s.facts.inflight_bytes.fetch_add(2, Relaxed);
+        let parked = tokio::spawn({
+            let s = s.clone();
+            async move { s.wire_empty().await }
+        });
+        tokio::task::yield_now().await;
+        drop(rx);
+        assert_eq!(parked.await.unwrap(), SinkState::Closed);
+    }
+
+    /// The sink's task in `run`'s order, with the wire a sleep of `send`: the
+    /// dequeue, its wake, the send, the ledger's release (`send_one`'s last
+    /// step), then [`Shared::send_ended`].
+    async fn task_with_a_wire(
+        shared: Arc<Shared>,
+        inflight: Arc<AtomicUsize>,
+        mut rx: mpsc::Receiver<Item>,
+        send: Duration,
+    ) {
+        while let Some((_, _, wire)) = rx.recv().await {
+            shared.wake();
+            tokio::time::sleep(send).await;
+            inflight.fetch_sub(wire.len(), Relaxed);
+            shared.send_ended();
+        }
+    }
+
+    /// R7's pump's order for `frames` frames: the park, then, under
+    /// `fresh_park`, the wait for an empty wire, then the take, then the
+    /// hand-over (`try_send`, then the ledger's add, as `peer.rs` hands over).
+    /// Returns the bytes still unsent at each take, and each take's instant.
+    async fn takes(s: &DcSink, fresh: bool, frames: usize) -> Vec<(usize, tokio::time::Instant)> {
+        let mut out = Vec::new();
+        for _ in 0..frames {
+            assert_eq!(s.ready().await, SinkState::Ready);
+            if fresh {
+                assert_eq!(s.wire_empty().await, SinkState::Ready);
+            }
+            out.push((s.facts().inflight_bytes(), tokio::time::Instant::now()));
+            let au = item(0);
+            let len = au.2.len();
+            s.submit(au).unwrap();
+            s.facts.inflight_bytes.fetch_add(len, Relaxed);
+        }
+        out
+    }
+
+    /// FR-167 D37 — under `fresh_park` the next frame is taken only once the
+    /// wire is empty, one whole send after the last; with `dc_sink` alone it is
+    /// taken at the dequeue, the previous frame still on the wire, as before.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_frame_is_taken_only_once_the_wire_is_empty() {
+        const SEND: Duration = Duration::from_millis(400);
+        for fresh in [false, true] {
+            let (s, rx) = sink(4);
+            s.facts.shared.publish(Some((true, true)));
+            if fresh {
+                s.wake_at_send_end();
+            }
+            let task = tokio::spawn(task_with_a_wire(
+                Arc::clone(&s.facts.shared),
+                Arc::clone(&s.facts.inflight_bytes),
+                rx,
+                SEND,
+            ));
+            let at = takes(&s, fresh, 5).await;
+            if fresh {
+                for (i, (unsent, _)) in at.iter().enumerate() {
+                    assert_eq!(*unsent, 0, "frame {i} taken over an unsent frame");
+                }
+                for w in at.windows(2) {
+                    assert!(w[1].1 - w[0].1 >= SEND, "a take inside a send");
+                }
+            } else {
+                assert_eq!(at[0].0, 0, "the first frame finds an empty wire");
+                for (i, (unsent, _)) in at.iter().enumerate().skip(1) {
+                    assert_eq!(*unsent, 2, "frame {i}: dc_sink's park ends at the dequeue");
+                }
+                assert!(
+                    at[1].1 - at[0].1 < SEND,
+                    "the second take overlaps the first send"
+                );
+            }
+            drop(s);
+            task.await.unwrap();
+        }
     }
 
     /// `send_wait` runs from the stamp and contains the queue wait; the

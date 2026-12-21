@@ -29,6 +29,7 @@ Both fixes are queued for 0.4.248. The numbers go into FR-135 §14's rows, and t
   - R7 lands before FR-70's M3b, and R8 builds M3b (D25);
   - R7 keeps FR-79's stall proxy, and FR-71 T2's discriminator goes to FR-148 with B2 (D26);
   - R7's pair reads R7's two claims, each red at its RED's figure, and four reads of what the user sees, none of which may regress (D27). The bar was set after the RED and before any GREEN.
+- **D37**, taken at B by the operator on 2026-12-21 (§5.1): on a relayed path, the park also waits out the frame on the wire, so no frame waits encoded behind a slow send. It is behind its own media path, `fresh_park`, built and off, and costs frames on a saturated relayed link.
 
 ## 1. Goal
 
@@ -122,7 +123,7 @@ A phase's kill switch is the `rc_media_legacy` entry FR-135 §7.1 names. A devic
 | Phase | FR-135 | Kill switch | Gate (FR-135 §7.3) | RED → GREEN, in short |
 |---|---|---|---|---|
 | **R5** `gpu-shared` child, then two D3D11 devices | §6.2, §6.3 | `zero_copy_shared` | S13, unread on Intel: R5's own Intel canary answers it before a QSV cell moves. Its `hevc_qsv` and `h264_qsv` flips wait for D2 and D16 | About 15,500 calls per 30 s and a 0.6-0.9 s reopen at a lock edge → ≤ 2,000 calls, encode p90 within ±0.5 ms, no reopen, a planted fault costing the form and not the daemon |
-| **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink` | R0's first week, met. Not M3b: R7 lands before it, and M3b is built inside R8 (D25) | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds, by its proxy (D26); a week's compare |
+| **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink`; on a relayed path, `fresh_park` beside it (D37) | R0's first week, met. Not M3b: R7 lands before it, and M3b is built inside R8 (D25) | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds, by its proxy (D26); a week's compare. Under `fresh_park` no frame waits encoded behind the one on the wire: the age falls by that wait on a relayed path, at a cost in frames (D37) |
 | **R14** SCTP RTO floor, cursor class: **dropped 2026-12-15** | §6.8 | `sctp_rto` | R7, and S5's RED. If S5 does not read red, R14 is dropped, and §8 says why. **S5 did not read red (§8)**: a lossy UDP relay's freezes are sub-second waits behind a fast retransmit, and on a TCP-carried relay a lower floor fires spuriously | A lost chunk's stall on S5's rig → the freeze SLO, a lower floor only on an arm that reads clean |
 | **R8** `EncodeStage`, one loop | §6.1, §6.4 | `encode_stage` | R4b (built) and R7. B2 is not waited for: it lands on the new loop (D4, as D21 amends it). Field time 2 weeks (D21). R8 also builds FR-70's M3b, a controller off the frame path that publishes the `Plan`, read by the stage. Its first canary waits for FR-70's owed driven reads (D25) | VP9's rebuild stall and a silent encoder exit → neither; before the delete, each `S` cell on the new loop or the signed list; and M3b's proof: the stage's loop decides nothing, and the B0 cells give the old pump's targets, skips and dims frame for frame (D25) |
 | **R10** readers flip to `CellTable`, MF out (D3, taken now) | §6.5 | `cell_table` | R9 (built) and R8 | A session advertises what it cannot open → one row for probe, advertise, pick and open; a fleet week with no refused cell opened |
@@ -280,6 +281,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 - D34, proposed on 2026-12-16 from #5033's reading, was **taken on 2026-12-16 at B** by the hub under D21 (the operator was told and may veto), and is built behind `one_clock` (#5035). It is written in full in §5.1 too.
 - D35, from R12's RED at 120 on the MacBook (#4986), is written in §5.1 in two parts: **D35a is proposed** (2026-12-16: the hub's recommendation, the operator's to confirm, since by D34's rule a change to R4b's or R12's shipped semantics is the operator's) and **D35b is open** for the operator. #5036 counts the frames that RED lost, and lands first.
 - D36, from #5043's cause (a data channel's full SCTP packet is 37 B too large for a 1,280 B IPv6 path through TURN), was **taken on 2026-12-17 at A, with the packetizer at b(ii)**, by the hub under D21 after an independent design review (the operator was told and may veto). It is built behind `dc_packet`, on by default once its lab canary reads clean on the PR's own build, else merged off (C). It is written in full in §5.1. **Its canary ran on 2026-12-17: bar 1 failed on its letter** (TURN Data indications of a 1,188 B packet crossed the capped path), and the hub ruled it **met in substance**, so `dc_packet` merges on (§8; the edge is #5067).
+- D37, from R7's latency lead on #4958, was **taken on 2026-12-21 at B by the operator**: on a relayed path, the park also waits out the frame on the wire, behind the media path `fresh_park`, built and off. It gives up R7's claim of the old path's depth and lag, and costs frames on a saturated relayed link. It is written in full in §5.1.
 
 | # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
 |---|---|---|---|
@@ -306,6 +308,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D34** | Without `high_refresh`, every staged capture runs two clocks: the stage's cadence and its backend's own gate. Does `staged` alone hand the pace to the stage, at every rate, with `high_refresh` lifting only the rate cap above 60? | **taken 2026-12-16 at B** (§5.1), by the hub under D21, the operator told: #5033's reading is RED for two clocks on FFmpeg's staged path at 30 and 60 (scrap on DXGI 85-92 %, X11 94 % at 60 in one round, WGC's default gate 96-98 %). Built behind `one_clock`, off (#5035): `high_refresh` stands on it, and its canary entry brings it | a pair at 30 and 60 on the FFmpeg arms before `one_clock` merges on. Holds nothing |
 | **D35** | R12's RED at 120 lost a quarter of its captured frames (19,302 of 76,776), nearly all to rc.188's viewer-rate skip, whose integer divisor sends 60 for every viewer cap from 61 to 119. **a:** how does the viewer's cap reach the rate? **b:** does a 120 session hold its rate by sizing the stream to the viewer's decoder? | **a proposed 2026-12-16** (§5.1), the hub's recommendation and the operator's to confirm: the viewer's cap is an input to the capture clock's rate, with no divisor and no skip after the capture. **b open** (§5.1): the operator's, since it trades resolution for rate | a: #5036's counter first, then its own issue and switch, red first. b: the operator's ruling; holds any sizing to the viewer's decoder |
 | **D36** | #5043: a data channel's SCTP packet is fixed at 1,228 B, a 1,265 B DTLS record, so every full DATA packet is lost on a 1,280 B IPv6 path through TURN while everything small passes. How does a session size it, and behind what switch? | **taken 2026-12-17 at A + b(ii)** (§5.1), by the hub under D21 after a design review: 1,188 B, counted exactly, behind the media path `dc_packet`, on by default; `rc_media_legacy=dc_packet` is webrtc-sctp's own packet and count, byte for byte | its lab canary on the PR's build, both arms, before it merges on (else C: merged off); FR-148's owner told first. Holds nothing. **The canary ran on 2026-12-17:** bar 1 failed on its letter, ruled met in substance by the hub (§8), so it merges on; the Data-indication edge is #5067 |
+| **D37** | R7's latency lead (#4958): on both arms one frame waits, encoded, behind the one on the wire, and the old arm's age leaves that wait out. Does a relayed session keep the waiting frame? | **taken 2026-12-21 at B by the operator** (§5.1): on a relayed path, behind the media path `fresh_park` (built, off, standing on `dc_sink`), the park also waits out the frame on the wire; nothing dropped, no key frame asked. It gives up R7's claim of the old path's depth and lag, and costs frames on a saturated relayed link | its three-arm read on CORPLAP-1 (off, `dc_sink`, `dc_sink,fresh_park`), against the bar D37 sets, before any default. Holds nothing |
 
 ### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, R7's stall verdict and its pair's bar
 
@@ -1145,6 +1148,64 @@ It trades sharpness for rate, a product choice, so it is the operator's. D21 rul
 `dc_packet` therefore merges on. Two items stay open:
 - **#5067** owns the Data-indication edge: a size that covers it, PLPMTUD, and the agent's own TURN client, whose failed binding is never retried.
 - **The held lossy session's over-size datagrams came mid-session.** That drive had no class rules, but the code leaves one reading: they were Data indications of 1,188 B packets. No SCTP packet is 1,231 B, since every one is whole words, and the relay does not pad ChannelData (the legacy control's was 1,297 B). So the Data-indication phase can recur mid-session under loss, for a cause not yet known. #5067 covers it. AC4's field read counts paints and recreates on a held session.
+
+#### D37: on a relayed path, the park waits for an empty wire (`fresh_park`)
+
+> **Taken on 2026-12-21 at B by the operator**, on R7's latency lead (#4958, the two reads of 2026-12-19 on CORPLAP-1). Its line anchors read at master `b019cc4bb1`, the master the lead was read against; the code this decision adds came after that pin and is named by name.
+
+**The lead.** Two sessions on one corporate laptop over TURN/UDP, H.265 on `hevc_qsv` at 1920×1200, n = 1 each: the `dc_sink` arm's age pill read ~3,577, ~410, ~1,180 and ~42 ms, the old arm's ~98 and ~71 ms, with the same total stall time (Σ ≈ 23.4 s and ≈ 24.6 s) and the gate's skips at 0 against 357. The reading offered was that the park comes before the byte-budget gate, so the gate never skips and frames that waited behind the slow link go out late. The code reads it otherwise:
+
+| Claim | What the code does |
+|---|---|
+| The park comes before the gate, so the gate never skips | The gate runs after the park, in the same pass, every pass (`agents/roomlerd/src/peer.rs:8513`, then `:8601`, `:8637` and `:8679`). The park ends when nothing is queued, at the dequeue of the frame now going out (`agents/roomlerd/src/media_sink.rs:326`, `:487`), so the gate reads the ledger of that one frame, as the old arm's gate does after its hand-over (`peer.rs:10572-10580`). 357 against 0 is a difference of inputs (a frame on the wire larger than the budget), not of code |
+| Frames that waited behind the slow link go out late | True on both arms, and nothing drops or supersedes such a frame on either. The old arm holds it encoded at the mutex (`peer.rs:10483`) and stamps it after (`agent_epoch_us()`, `:10545`), so its age leaves the wait out. The sink stamps at encode end, so its age holds the wait. The seconds are the honest number, which D27's correction names |
+| The 4-deep sink holds up to four stale frames | The park lets one access unit queue behind the wire; the other slots take an AU's extra packets |
+
+So on both arms one frame waits, encoded, behind the one on the wire, and starts out one send late. On a relayed link whose sends block for seconds, its picture is seconds old when it does.
+
+| Option | What it does |
+|---|---|
+| A | No change: correct the reading (D27), and decide `dc_sink`'s default on D27's pair |
+| **B, taken** | On a relayed path, behind a path of its own, the park also waits out the frame on the wire. No frame waits encoded, none is dropped, and no key frame is asked |
+| C | The sink drops a queued delta older than the path's queue window, and the chain rule asks for a key frame: the largest frame, on the slowest link (rc.111's shape) |
+
+**The rule.** Under `fresh_park`, on a session whose transport is relayed (the pump's `constrained`), R7's pump takes the next frame only once nothing it handed to the sink is unsent: none queued, none on the wire.
+
+| Part | What it does | Where |
+|---|---|---|
+| Where it waits | After the byte-budget gate opens and before the capture. The gate keeps `dc_sink`'s verdict, on the same facts at the same instant, so its skip and its AIMD decrease fire as on `dc_sink` while a frame larger than the budget is on the wire | `media_pump_ffmpeg_dc`, after the gate's `continue` and before `delivery.on_frame` |
+| What it reads | The sink's byte ledger, `inflight_bytes`: the pump adds a frame's bytes at its hand-over, and the sink's task takes them away when the frame's send ends, sent or not. The pump's add is behind it by the time it waits, so 0 is "nothing handed is unsent" | `DcSink::wire_empty` |
+| What wakes it | The sink's task, after each send ends, on a session with `fresh_park` only. `dc_sink` alone wakes the park at each dequeue, as before | `Shared::send_ended`, armed by `DcSink::wake_at_send_end` |
+| How it counts | The pass's `sink` phase, as the park is (D26): pass work, so FR-79's proxy reads a blocked send as on `dc_sink`. `sink_wait_ms` and the age hold it | `PassTiming::sink_us` |
+| Where it acts | Relayed sessions only. A direct session keeps `dc_sink`'s park, since the cost below is largest where the link is fast | the pump's `constrained`, read each pass |
+
+**What it gives up.**
+
+- **R7's claim that the depth, and so the lag, are the old path's** (`docs/rc-media-pipeline.md` §9). On this arm one frame is on the wire and none waits.
+- **Frames on a saturated relayed link.** The capture and the encode no longer run while the previous frame is sent, so a frame's cycle is its send plus its capture and encode, not its send alone [reasoned]. At 15 ms of capture and encode, that is about 13 % fewer frames where a send takes 100 ms, and about 31 % where it takes 33 ms. D27's fps read ("at most 5 % below") does not bind this arm against `dc_sink`: its loss is read and stated beside its gain.
+
+**What it gains.** A frame's picture is at most its capture and encode old when its send starts, whatever the send before it took [reasoned].
+
+**The switch.** `fresh_park`, the seventeenth media path, built and off.
+
+- It stands on `dc_sink`. A canary takes it only beside it (`rc_media_canary=dc_sink,fresh_park`), and `rc_media_legacy=dc_sink` sends it back too. `rc_media_legacy=fresh_park` keeps `dc_sink`'s park.
+- It is matched by equality, as every name is, and is neither a prefix of another name nor prefixed by one.
+- The masks widen to `u32` (`MediaPath::bit`, `Rules`, `MediaPaths::old`), and the cells that walk every subset now walk 131,072.
+
+**Scope.** R7's FFmpeg data-channel pump. R8's encode stage parks by `DcSink::state`, which is unchanged: on a session the stage runs, `fresh_park` does nothing, and the pump says so once. The VP9-444 pump is not touched.
+
+**Its read: the bar, set before any data.** Three arms on CORPLAP-1 over TURN/UDP, interleaved: off, `dc_sink`, and `dc_sink,fresh_park`, at least three sessions each, on the same screen (the plan is in the PR that builds this). GREEN, against `dc_sink` and against the old arm's age corrected as D27 says:
+
+- `viewer_age_ms` at p50 and at p90 below both;
+- STALL episodes per 5 min, counted as D27 counts them, no more than `dc_sink`'s;
+- `frames_dropped_backpressure` 0 where the other arms read 0;
+- the delivered fps read and stated beside the cost above.
+
+**The tests.**
+
+- `media_sink`: `wire_empty` waits for the send's end, not the dequeue; the send's end wakes the park only under `fresh_park`; and a simulated pump takes its next frame only once the wire is empty, or at the dequeue with `dc_sink` alone.
+- `media_paths`: the word, its requirement, and the widened masks.
+- `peer`, on the pump's text: the wait's place after the gate and before the capture, on `fresh_park` and a relayed path only, with `dc_sink`'s park and the old arm's mutex where they were.
 
 ## 6. Out of scope
 
