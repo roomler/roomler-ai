@@ -256,7 +256,7 @@ a record older than that (`never_reported`, `:712`).
 
 The reader has to look where the watcher wrote. On every platform's plain
 daemon that is the reader's own `<log_dir>`. It reads two places
-(`post_install::last_install_status`, `post_install.rs:2262`, through
+(`post_install::last_install_status`, `post_install.rs:2266`, through
 `outcome_paths`, #3302): its own `<log_dir>` first, then its account's
 profile data dir. It reports the record written last, and `path` names that
 record's file. Two topologies split roles:
@@ -318,11 +318,11 @@ $ roomler status
   the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2575`;
   the sentence per word, `last_install_line`, `:2987`).
 - **The startup log**: one line, always prefixed `last install:`, right after
-  `agent starting` (`post_install::log_at_startup`, `post_install.rs:2340`,
+  `agent starting` (`post_install::log_at_startup`, `post_install.rs:2344`,
   called from `run_cmd`, `agents/roomlerd/src/app.rs:4594`). `journalctl -u
   roomlerd -g "last install"`, `roomler logs --grep "last install"`, or the
   dashboard's log viewer, since WARN lines ride the centralized upload. The
-  level is `startup_level`'s (`post_install.rs:2324`): the two quiet states and a watcher
+  level is `startup_level`'s (`post_install.rs:2328`): the two quiet states and a watcher
   still at work are INFO; everything else is WARN.
 - **The watcher's own line — a surface that ends at 0.4.176.** Written as
   the verdict lands: `post-install verdict: SucceededVerified (new binary at

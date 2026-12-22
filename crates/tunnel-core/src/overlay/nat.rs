@@ -745,32 +745,37 @@ async fn probe() -> Result<(), String> {
     )
 }
 
+/// `args` as a command. On Windows it gets a console of its own with no window,
+/// whatever console this process has (#5098).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn hidden_command(args: &[String]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(&args[0]);
+    cmd.args(&args[1..]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Run a probe off the reactor, hidden on Windows. `Err` carries the first
 /// line of its stderr (bounded: it travels into the status and the join).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn probe_cmd(args: &[&str]) -> Result<(), String> {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new(&args[0]);
-        cmd.args(&args[1..]);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+    tokio::task::spawn_blocking(move || match hidden_command(&args).output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stderr);
+            let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+            Err(match line {
+                Some(l) => l.chars().take(200).collect(),
+                None => format!("{} exited with {}", args[0], o.status),
+            })
         }
-        match cmd.output() {
-            Ok(o) if o.status.success() => Ok(()),
-            Ok(o) => {
-                let text = String::from_utf8_lossy(&o.stderr);
-                let line = text.lines().map(str::trim).find(|l| !l.is_empty());
-                Err(match line {
-                    Some(l) => l.chars().take(200).collect(),
-                    None => format!("{} exited with {}", args[0], o.status),
-                })
-            }
-            Err(e) => Err(format!("{} could not start: {e}", args[0])),
-        }
+        Err(e) => Err(format!("{} could not start: {e}", args[0])),
     })
     .await
     .unwrap_or_else(|e| Err(format!("the probe task failed: {e}")))
@@ -1410,7 +1415,7 @@ async fn run(args: Vec<String>) -> bool {
 async fn run_step(args: Vec<String>) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let prog = args[0].clone();
-        match std::process::Command::new(&prog).args(&args[1..]).output() {
+        match hidden_command(&args).output() {
             Ok(o) if o.status.success() => Ok(()),
             Ok(o) => {
                 let stderr = String::from_utf8_lossy(&o.stderr);
@@ -1441,7 +1446,7 @@ async fn run_step(args: Vec<String>) -> Result<(), String> {
 async fn run_capture(args: Vec<String>) -> (bool, String) {
     tokio::task::spawn_blocking(move || {
         let prog = args[0].clone();
-        match std::process::Command::new(&prog).args(&args[1..]).output() {
+        match hidden_command(&args).output() {
             Ok(o) => {
                 if !o.status.success() {
                     warn!(%prog, stderr = %String::from_utf8_lossy(&o.stderr).trim(),

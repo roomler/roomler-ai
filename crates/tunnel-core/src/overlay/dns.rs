@@ -624,6 +624,9 @@ impl Drop for DnsOsGuard {
 /// #3291 — every DNS change goes through here, and each waits first for an
 /// exit-DNS purge that is still running ([`purge_exit_dns_within`]): a purge
 /// that ended after a steer would delete the steer.
+///
+/// #5098 — on Windows in a console of its own with no window, whatever console
+/// this process has.
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 async fn run_cmd(args: Vec<String>) -> bool {
     tokio::task::spawn_blocking(move || {
@@ -634,7 +637,15 @@ async fn run_cmd(args: Vec<String>) -> bool {
             );
         }
         let prog = args[0].clone();
-        match std::process::Command::new(&prog).args(&args[1..]).output() {
+        let mut cmd = std::process::Command::new(&prog);
+        cmd.args(&args[1..]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match cmd.output() {
             Ok(o) if o.status.success() => true,
             Ok(o) => {
                 warn!(%prog, stderr = %String::from_utf8_lossy(&o.stderr).trim(),

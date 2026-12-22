@@ -1888,8 +1888,12 @@ fn try_renamed_dir_fallback(
     if Some(candidate.as_path()) == own || !candidate.is_file() {
         return;
     }
+    use std::os::windows::process::CommandExt;
+    // #5098 — as the own-path probe: a console of its own with no window.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if let Ok(out) = std::process::Command::new(&candidate)
         .arg("--version")
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         && out.status.success()
     {

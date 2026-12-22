@@ -483,7 +483,7 @@ flowchart TD
 |---|---|---|
 | `rc ICE: carrier rank (FR-148 P4)` | once, at the offer, in rank mode (`log_rank`, `rc_overlay.rs:342`) | `session`, `carrier_rank`, `link`, `upgrading`, `stalled`, `viewers`, `viewers_from`, `read_ms`, `ranked_last`, `mesh_blocks` |
 | `ICE: gathered local candidate` | every local candidate, under every switch (`gathered`, `carrier_rank.rs:61`) | `session_id`, `typ`, `protocol`, `address`, `port`, `related`, then P4's `priority` and `ranked_last` |
-| `per-session ICE path detected (adaptive bitrate)` | once a data-channel pump, at its opening, under every switch (`path_detected`, `carrier_rank.rs:264`; under `route`, `log_path`, `:388`) | `relay`, `local_typ`, `local_proto`, `local_addr`, `remote_typ`, `remote_proto`, `remote_addr`, then P4's `waited_ms` and `opening` (`none`, `moved`, `nothing-to-wait-for` or `deadline`; `route` under `route`). Under `route` alone, then `route`, `hold_ms` and `hold_exit` ([below](#the-route-rank-fr-148-p4-step-2)) |
+| `per-session ICE path detected (adaptive bitrate)` | once a data-channel pump, at its opening, under every switch (`path_detected`, `carrier_rank.rs:264`; under `route`, `log_path`, `:390`) | `relay`, `local_typ`, `local_proto`, `local_addr`, `remote_typ`, `remote_proto`, `remote_addr`, then P4's `waited_ms` and `opening` (`none`, `moved`, `nothing-to-wait-for` or `deadline`; `route` under `route`). Under `route` alone, then `route`, `hold_ms` and `hold_exit` ([below](#the-route-rank-fr-148-p4-step-2)) |
 | `rc ICE: carrier rank, the mesh link 10 s on (FR-148 P4)` | about 10 s after the offer, when a viewer device was known (`log_link_again`, `rc_overlay.rs:744`) | `session`, `link_at_offer`, `link`, `upgrading`, `stalled`, `read_ms` |
 
 A session that **moved** to TURN: its mesh link was relayed, its mesh candidates went out at 255, and the browser renominated onto TURN 412 ms into the opening. The lines below show the shape the cells pin, with documentation addresses:
@@ -521,12 +521,12 @@ How to read them:
 | D49 | Under `route` | Where |
 |---|---|---|
 | **1. One predicate** | A pair rides the mesh when its local candidate is ranked last or sits on a mesh address, or its remote sits on one. "Mesh" is the carried v4 blocks and the derived-v6 ULA, the addresses the carrier order reads, never the whole `100.64.0.0/10`. A name (an mDNS `.local`) is not the mesh's | `rides_the_mesh`, `crates/vendored/webrtc-ice/src/agent/agent_config.rs:183`, with the addresses `RcOverlay::ice_rank` hands it (`agents/roomlerd/src/rc_overlay.rs:318`) |
-| **A2. Every reader reads it** | the follow gate, the checks above the selection, the opening and the carrier record. An address of the `/10` outside the blocks (a carrier's CGNAT, a corporate VPN) is a real path, and a pair whose local socket the mesh carries is not. Under `0`, `prio` and `1` each reads as built | `outranks_off_the_mesh`, `crates/vendored/webrtc-ice/src/agent/agent_selector.rs:106`, through `AgentInternal::outranks` and `follows_renomination` (`:152`, `:162`); `RTCIceTransport::route_read`, `crates/vendored/webrtc/src/ice_transport/mod.rs:106`, read by the opening (`agents/roomlerd/src/carrier_rank.rs:188`) and the carrier record (`agents/roomlerd/src/session_carrier.rs:765`) |
+| **A2. Every reader reads it** | the follow gate, the checks above the selection, the opening and the carrier record. An address of the `/10` outside the blocks (a carrier's CGNAT, a corporate VPN) is a real path, and a pair whose local socket the mesh carries is not. Under `0`, `prio` and `1` each reads as built | `outranks_off_the_mesh`, `crates/vendored/webrtc-ice/src/agent/agent_selector.rs:106`, through `AgentInternal::outranks` and `follows_renomination` (`:152`, `:162`); `RTCIceTransport::route_read`, `crates/vendored/webrtc/src/ice_transport/mod.rs:106`, read by the opening (`agents/roomlerd/src/carrier_rank.rs:188`) and the carrier record (`agents/roomlerd/src/session_carrier.rs:835`) |
 | **2. No cross pair beside a sibling** | no pair from a local candidate off the mesh to a remote on it while the session has a local candidate on the mesh or a TURN URL on the mesh. That route is then also a pair of the agent's own mesh candidates, which the rank ranks | `add_pair`, `crates/vendored/webrtc-ice/src/agent/agent_internal.rs:538`; `refuses_pair`, `:579` |
 | **R1. No sibling** | a session with neither forms the cross pair: it is the route's only pair, and rule 3 holds it like any pair on the mesh. Such a session is a Linux agent (the name rule keeps `roomler0` out of its host candidates) given no relay of the viewer's | `settle_sibling`, `agent_internal.rs:593` |
 | **3. The silent hold** | the controlled agent neither checks nor answers its pairs on the mesh while all three hold: less than 2.5 s since its checks started, no pair off the mesh selected, and a relay off the mesh can still come (an allocation on a TURN server off the mesh is still running, or a pair off the mesh has not failed). Every candidate is still signalled, and nothing restarts ICE | `holds_mesh_route`, `agent_internal.rs:672`; its checks skipped, `:498`; an inbound check dropped unanswered, `agent_selector.rs:876` |
 | **4. The opening reads at once** | `opening=route`, `waited_ms=0`: ICE has held already, and a wait would only add to AC23 | `opening_pair`, `agents/roomlerd/src/carrier_rank.rs:183` |
-| **5. The path line names the route** | `route`, `hold_ms` and `hold_exit`, read from the agent once, at the opening (`Agent::route_read`, `crates/vendored/webrtc-ice/src/agent/mod.rs:409`) | `log_path`, `carrier_rank.rs:388` |
+| **5. The path line names the route** | `route`, `hold_ms` and `hold_exit`, read from the agent once, at the opening (`Agent::route_read`, `crates/vendored/webrtc-ice/src/agent/mod.rs:409`) | `log_path`, `carrier_rank.rs:390` |
 
 **Where it acts.** The refusal and the hold need a mesh link that is not direct, the case in which the carrier order ranks the mesh last (`CarrierRank::route_engaged`, `agent_config.rs:215`). On a direct link `route` only keeps the follow gate and the checks above the selection off the mesh, and a session the mesh carries direct stays on it, as under `prio`.
 
@@ -567,9 +567,9 @@ AC23's case, TURN blackholed: the hold ran to its bound, and the session opened 
 INFO per-session ICE path detected (adaptive bitrate) session_id=<id> relay=false local_typ=Host local_proto=Udp local_addr=100.64.0.12:50123 remote_typ=Relay remote_proto=Udp remote_addr=100.64.0.9:50200 waited_ms=0 opening=route route=mesh-relayed hold_ms=2500 hold_exit=bound
 ```
 
-`route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:324`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:374`, `rc-path-timeline.cjs:399`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21), with one field added last since FR-148 AC33, `viewer_relay`; under `route` it decides "rides the overlay" by the same predicate. Beside it, one `session carrier reconciled (FR-148 P4)` line names each change that the viewer's report of its own leg makes to the recorded carrier, on the same pair, and both scripts read it as no path change (`scripts/rc-path-report.cjs:976`, `rc-path-timeline.cjs:1101`) ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
+`route` is the agent's read of the pair and, on the mesh, the overlay's carrier to the remote's peer, in the carrier record's words (`path_route`, `carrier_rank.rs:326`): `native` (off the mesh, no relay), `turn` (off the mesh, a relay at either end, one learnt as peer-reflexive included), `mesh-direct`, `mesh-relayed` (TURN or DERP), `mesh-org`, and `mesh-unknown` when the overlay cannot say. Under every other value the line is the one above, byte for byte (the cell `the_path_line_names_the_route_under_route_only`). The readers match it by its message and read its fields by name (`scripts/rc-path-report.cjs:374`, `rc-path-timeline.cjs:399`, `rc-shadow-report.cjs:124`), so the added fields change nothing for them. The carrier line keeps its words (D21), with one field added last since FR-148 AC33, `viewer_relay`; under `route` it decides "rides the overlay" by the same predicate. Beside it, one `session carrier reconciled (FR-148 P4)` line names each change that the viewer's report of its own leg makes to the recorded carrier, on the same pair, and both scripts read it as no path change (`scripts/rc-path-report.cjs:976`, `rc-path-timeline.cjs:1101`) ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)).
 
-**The path line and the carrier record can name different pairs, as built.** The path line names the pair the pump opened on, which is the first selection (`path_detected`, `agents/roomlerd/src/carrier_rank.rs:264`). The carrier record reads the pair again after its 2 s settle (`observe`, `agents/roomlerd/src/session_carrier.rs:892`), because the controlling browser nominates each better pair as its check passes. In one lab session on 0.4.240 the agent selected four pairs in 520 ms, so its path line named the first and its carrier record the fourth. The agent's `selected pair changed: <from> -> <to>` lines, at WARN, name every move between the two (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:441`). For the pair the session settled on, read the carrier record, and after it any `session carrier reconciled` line: that line keeps the record's pair and changes only its carrier, by the viewer's report ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)). For the pair whose type fixed the pump's constrained flag at its opening, read the path line.
+**The path line and the carrier record can name different pairs, as built.** The path line names the pair the pump opened on, which is the first selection (`path_detected`, `agents/roomlerd/src/carrier_rank.rs:264`). The carrier record reads the pair again after its 2 s settle (`observe`, `agents/roomlerd/src/session_carrier.rs:994`), because the controlling browser nominates each better pair as its check passes. In one lab session on 0.4.240 the agent selected four pairs in 520 ms, so its path line named the first and its carrier record the fourth. The agent's `selected pair changed: <from> -> <to>` lines, at WARN, name every move between the two (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:441`). For the pair the session settled on, read the carrier record, and after it any `session carrier reconciled` line: that line keeps the record's pair and changes only its carrier, by the viewer's report ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)). For the pair whose type fixed the pump's constrained flag at its opening, read the path line.
 
 **The kill switch.** `rc_carrier_rank` back to `1`, `prio` or `0` (or `ROOMLERD_RC_CARRIER_RANK`), then a restart; it is read once per session. Under every value but `route` the agent gets no route rank, and every branch above is a no-op: the vnet cells `kill_switch_under_prio_and_1_every_pair_is_formed_and_nothing_is_held` and `kill_switch_under_prio_shapes_a_and_b_still_open_on_the_mesh` hold that.
 
@@ -602,7 +602,7 @@ Phase A opens a session on the mesh when no TURN pair connects inside the hold: 
 |---|---|---|
 | **B1. A budget of its own** | every pair the follow gate would follow is checked on each tick of the agent's loop, 200 ms, up to 13 checks counted on the pair, then it fails. 13 checks span 2.4 s, inside the hold's 2.5 s bound: a pair that forms after the selection gets the hold's own time again for its far side to answer (the candidate's trip through signalling, the far TURN's permission for the agent's relayed address). A dead pair costs 13 checks, once. The browser's checks still reopen a failed pair: each is answered or nominates (B2), and triggers a check of the agent's | `check_pairs_above_selection`, `crates/vendored/webrtc-ice/src/agent/agent_selector.rs:249`, the budget at `:273`; `ROUTE_MOVE_CHECKS`, `crates/vendored/webrtc-ice/src/agent/agent_config.rs:130`; `CandidatePair::move_checks`, `crates/vendored/webrtc-ice/src/candidate/mod.rs:249` |
 | **B2. Answer the nomination, move on the agent's own check** | a check of the browser's with USE-CANDIDATE on a pair the agent has not validated is answered with a success, and triggers the agent's own check (RFC 8445 §7.3.1.4), when the pair is off the mesh, its remote is an address, and the follow gate would follow it: one decision for the answer and for the move. The agent takes the nomination only when its own check of the pair succeeds (§7.3.1.5), so it never sends media on a pair it has not validated. Following nominations it had not validated is how Chrome steered the agent onto a half-blackholed pair on 2026-07-27, and SCTP died in every session. A later check of the browser's on the pair without USE-CANDIDATE withdraws the nomination. A pair on the mesh is never answered this way: during the hold, silence stays its only answer (rule 3) | `answers_before_validating`, `agent_selector.rs:221`; the answer, `:963`; the move, `:848`; the withdrawal, `:980`; `CandidatePair::nomination_pending`, `candidate/mod.rs:254` |
-| **B3. The move is named** | one `session carrier moved` line at each change of the agent's selection after the opening | `follow_moves`, `agents/roomlerd/src/session_carrier.rs:1027`; the line, `emit_moved`, `:1101` |
+| **B3. The move is named** | one `session carrier moved` line at each change of the agent's selection after the opening | `follow_moves`, `agents/roomlerd/src/session_carrier.rs:1129`; the line, `emit_moved`, `:1203` |
 
 **The checks already ran at 200 ms.** A connected agent does not wait for its 2 s keepalive to check: its loop starts each round at the check interval, 200 ms, and the keepalive interval can only shorten it (`crates/vendored/webrtc-ice/src/agent/agent_internal.rs:354`, `:356`). roomlerd sets no ICE interval of its own. So phase A's checks above the selection already ran every 200 ms. What they lacked was a budget: they spent the opening's, 8 checks (`max_binding_requests` is 7), and a pair whose far side had not answered by then failed until a check of the browser's reopened it. B1 adds the budget and no cadence code. As built, the cell `b1_a_dead_pair_above_a_selection_on_the_mesh_is_checked_at_the_check_cadence_within_the_budget` counted 8 checks about 215 ms apart; with B1 it counts 13, the last 2.6 s after the candidate arrived.
 
@@ -628,7 +628,7 @@ sequenceDiagram
     Note over A: within 5 s the pumps re-read the pair (relay-escape)
 ```
 
-**The moved line.** Under `route` the observation that records the carrier also follows the session from its first pair (`observe`, `session_carrier.rs:892`, which starts `follow` at `:903`). It reads the selection every second (`MOVE_TICK`, `:125`), holding the peer weakly, until the peer is gone, closed or failed, and at each change of pair writes one line at `info`. The line's latency is never the media's: nothing waits on it, and no wire carries it. The recorded carrier, sent on `rc:session.stats`, stays the one read after the settle: a move never changes it, and since FR-148 AC33 only the viewer's report of its own leg reconciles it ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)). The moved line's `from` and `to` are the agent's own reads, without that report.
+**The moved line.** Under `route` the observation that records the carrier also follows the session from its first pair (`observe`, `session_carrier.rs:994`, which starts `follow` at `:1005`). It reads the selection every second (`MOVE_TICK`, `:131`), holding the peer weakly, until the peer is gone, closed or failed, and at each change of pair writes one line at `info`. The line's latency is never the media's: nothing waits on it, and no wire carries it. The recorded carrier, sent on `rc:session.stats`, stays the one read after the settle: a move never changes it, and since FR-148 AC33 only the viewer's report of its own leg reconciles it ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)). The moved line's `from` and `to` are the agent's own reads, without that report.
 
 ```text
 INFO session carrier moved session_id=<id> from="derp" to="turn" route=turn relay_transport="udp" local_typ=Relay local_addr=203.0.113.7:61002 remote_typ=Srflx remote_addr=198.51.100.4:50000 overlay=None
@@ -637,12 +637,12 @@ INFO session carrier moved session_id=<id> from="derp" to="turn" route=turn rela
 | Field | What it says |
 |---|---|
 | `from`, `to` | the carrier the session left and the one it moved to, in the carrier record's words (D21): each by `carrier_on` with the agent's read of its pair and, for a pair on the mesh, the overlay's carrier for the remote's peer, asked at the move |
-| `route` | the new pair's route, in the path line's words (`path_route`, `agents/roomlerd/src/carrier_rank.rs:324`) |
+| `route` | the new pair's route, in the path line's words (`path_route`, `agents/roomlerd/src/carrier_rank.rs:326`) |
 | `relay_transport`, `local_typ`, `local_addr`, `remote_typ`, `remote_addr`, `overlay` | the carrier line's fields, for the new pair, with its ports |
 
 A pair the agent reads no route for ends the follow without a line, and under `0`, `prio` and `1` no follow starts.
 
-**The constrained flag follows on its own.** Phase B builds the line only. A data-channel pump reads its constrained flag at its opening (`detect_constrained_transport`, `agents/roomlerd/src/peer.rs:2173`) and again every 5 s (`TRANSPORT_RECHECK_INTERVAL`, `:2238`; `current_pair_is_relay`, `:2299`), by one predicate: a relay at either end that is not the device's own fast TURN, or a remote on the mesh whose overlay carrier is not direct. A change writes `transport path changed mid-session — updating bitrate clamp (relay-escape)` with `was_relay` and `now_relay`. So within 5 s of a move, the flag is what the opening would have read on the new pair:
+**The constrained flag follows on its own.** Phase B builds the line only. A data-channel pump reads its constrained flag at its opening (`detect_constrained_transport`, `agents/roomlerd/src/peer.rs:2173`) and again every 5 s (`TRANSPORT_RECHECK_INTERVAL`, `:2238`; `current_pair_is_relay`, `:2299`), by one predicate: a relay at either end that is not the device's own fast TURN, one learnt as peer-reflexive included ([§11.9](#119-the-carrier-a-session-rides-fr-102-p9c)), or a remote on the mesh whose overlay carrier is not direct. A change writes `transport path changed mid-session — updating bitrate clamp (relay-escape)` with `was_relay` and `now_relay`. So within 5 s of a move, the flag is what the opening would have read on the new pair:
 
 | The move | The flag before | After | What changes |
 |---|---|---|---|
@@ -1077,7 +1077,7 @@ after. The sentence:
 `capture::wayland_reason_tests::a_one_row_macs_no_display_hint_sends_the_viewer_to_no_row`
 (`agents/roomlerd/src/capture/mod.rs:4496`), and the files channel's:
 `peer::files_channel_tests::a_one_row_macs_declined_files_channel_names_no_row`
-(`agents/roomlerd/src/peer.rs:18696`).
+(`agents/roomlerd/src/peer.rs:18700`).
 
 ⚠️ **A sleeping macOS display streams nothing, and fails nothing either.** The
 stream opens, `capture: backend=scrap` logs, and then no frame ever arrives:
@@ -5440,13 +5440,13 @@ so `mark_ended`'s whole-`stats` write cannot reset it, only when the value is a 
 device is the only writer). Absent is unknown, never direct. The P9a freeze splits the day's
 Active sessions by carrier, and the Quality tab and weekly roll-up show it. Rules, storage and
 the field plan: [growth-observability.md](growth-observability.md#remote-desktop-quality-from-what-is-recorded-p9a).
-Whether the pair rides the overlay is its remote's range (`carrier_of`, `agents/roomlerd/src/session_carrier.rs:382`),
+Whether the pair rides the overlay is its remote's range (`carrier_of`, `agents/roomlerd/src/session_carrier.rs:455`),
 except under `rc_carrier_rank=route` (FR-148 P4 step 2). There it is the ICE agent's own read of the pair, the route
-rank's predicate with the mesh's own blocks (`carrier_on`, `:396`, fed at `:765`): a remote in the `/10` outside
+rank's predicate with the mesh's own blocks (`carrier_on`, `:469`, fed at `:835`): a remote in the `/10` outside
 them is recorded as the TURN or direct path it is, and a pair whose local socket the mesh carries asks the overlay,
 whatever its remote ([§4.4](#the-route-rank-fr-148-p4-step-2)). The vocabulary is the same under every value.
 Under `route` a later change of pair is still not recorded, but it is named: one `session carrier moved` line, from
-the last pair's carrier to the new pair's, in the same words (`follow_moves`, `:1027`;
+the last pair's carrier to the new pair's, in the same words (`follow_moves`, `:1129`;
 [§4.4](#the-move-off-the-mesh-fr-148-p4-step-2-phase-b)).
 Since FR-148 P0 the agent's carrier line also names what carries its own TURN allocation,
 `relay_transport` (`udp`, `tcp`, `tls`, `none` or `unknown`). It is a log field only, never sent
@@ -5462,8 +5462,8 @@ after it, webrtc-ice keeps it beside the prflx and keeps the prflx selected. The
 (`host`, `prflx`), which the rule above records as `direct`. Since #3259 such a remote counts as
 the far end's relay exactly when the agent holds a relay candidate the far end signalled at the
 prflx's address, port and transport (`remote_relay_of`,
-`agents/roomlerd/src/session_carrier.rs:332`). It then records `turn`, or `turn_local` by the
-address rule a signalled relay remote takes (`carrier_on`, `:415`). Packets from a TURN
+`agents/roomlerd/src/session_carrier.rs:405`). It then records `turn`, or `turn_local` by the
+address rule a signalled relay remote takes (`carrier_on`, `:493`). Packets from a TURN
 allocation's relayed address and port come from that relay alone, so the rule needs no timing. A
 prflx that nothing shows to be a relay stays `direct`, because a direct session behind a symmetric
 NAT learns its peer as prflx too.
@@ -5483,10 +5483,10 @@ A remote whose type webrtc-rs could not name records `unknown` in both columns, 
 The relay candidates come from the ICE agent itself, through a patch of the vendored webrtc
 (`RTCIceTransport::remote_candidates_stats`, `crates/vendored/webrtc/src/ice_transport/mod.rs:140`),
 and not from the peer's `get_stats`, which can wait for minutes on a network that was just captured.
-Only a `prflx` remote is read this way (`signalled_relays`, `agents/roomlerd/src/session_carrier.rs:797`);
+Only a `prflx` remote is read this way (`signalled_relays`, `agents/roomlerd/src/session_carrier.rs:899`);
 every other remote reads by its type alone. How long the read may wait depends on where it runs
-(`relays_within`, `session_carrier.rs:808`). A read on a task of its own waits 250 ms at most
-(`REMOTE_READ_BUDGET`, `session_carrier.rs:136`). A read on the pump's own path waits for nothing: it
+(`relays_within`, `session_carrier.rs:910`). A read on a task of its own waits 250 ms at most
+(`REMOTE_READ_BUDGET`, `session_carrier.rs:143`). A read on the pump's own path waits for nothing: it
 polls the ICE agent's list once, outside the task's coop budget, and reads `unknown` if it would wait
 on a lock. The path memory is a shadow on every device, and a shadow's read must never put a wait on
 the live path, the session's first frame included. Neither lock is held across I/O once the agent
@@ -5494,8 +5494,9 @@ is made, so a zero-wait read answers in practice.
 
 | Where the pair is read | When | The read's wait |
 |---|---|---|
-| the carrier record (`observe`): the first nomination (`session_carrier.rs:897`) and the settle read (`:907`) | once a session, on a task of its own | 250 ms at most |
-| the moved line (`follow`, `session_carrier.rs:989`) | every second, under `rc_carrier_rank = route` only, on a task of its own | 250 ms at most |
+| the pumps' constrained flag (`view_on_a_pumps_path`, `session_carrier.rs:878`; #5099, below) | on the pump's own path, at its opening and at each 5 s transport re-check, on every session of the two data-channel pumps | none: `unknown` if it would wait |
+| the carrier record (`observe`): the first nomination (`session_carrier.rs:999`) and the settle read (`:1009`) | once a session, on a task of its own | 250 ms at most |
+| the moved line (`follow`, `session_carrier.rs:1091`) | every second, under `rc_carrier_rank = route` only, on a task of its own | 250 ms at most |
 | FR-148's deadline lane (`Lane::read`, `agents/roomlerd/src/media_deadline.rs:1214-1219`) | on the pump's own path, at its start and at each 5 s transport re-check, under the lane's `shadow` and `on` only; under `off`, the fleet's value, nothing is read | none: `unknown` if it would wait |
 | the path memory's open (`model_open`, `agents/roomlerd/src/media_pair_memory.rs:578`) | on the pump's own path, once at its open, on a constrained session the memory samples | none: `unknown` if it would wait |
 
@@ -5505,11 +5506,11 @@ remote, and such a read knows nothing, as `relay_transport` reads `unknown` wher
 say. Neither value shows a relay, so the carrier stays `direct`, today's reading.
 
 The carrier line names the reason in one more field, last on the line, `remote_relay`
-(`emit`, `session_carrier.rs:945`): `signalled` when the remote is the far end's relay by a
+(`emit`, `session_carrier.rs:1047`): `signalled` when the remote is the far end's relay by a
 candidate the far end signalled (a `relay` remote, or a prflx at one), `unknown` when the agent
 cannot say, and `none` otherwise. `remote_typ` keeps the candidate's own type, so a field read keys
 a relayed session on `carrier` with `remote_relay`. Like `relay_transport`, it is a log field only.
-Since FR-148 AC33 one more field follows it, last, `viewer_relay` (`session_carrier.rs:946`): the
+Since FR-148 AC33 one more field follows it, last, `viewer_relay` (`session_carrier.rs:1048`): the
 viewer's report that the record took, `udp`, `tcp` or `tls`, and `none` when it took none. The record
 takes the newest report only if that report arrived after the settle began (below). It is a log
 field too.
@@ -5519,21 +5520,51 @@ FR-148's readers follow the label, since they read the pair through the carrier 
 relay transport is `none` (`media_deadline.rs:412`), as a signalled relay remote gives. The video
 channel's end is the same for `unknown` as for `direct`. The path memory keys such a pair by its
 carrier's word (`selected_pair`, `agents/roomlerd/src/media_pair_memory.rs:189`, reads the pair as
-the carrier line does), on the sessions it opens a key for. **The bitrate clamp does not follow the
-label.** `current_pair_is_relay` (`agents/roomlerd/src/peer.rs:2299`) and the opening's
-`detect_constrained_transport` (`peer.rs:2173`) read the selected pair's candidate types
-themselves, so a session on a relay learnt as prflx keeps today's clamp. Whether it should follow
-is the rate path's own question (#3259's out of scope). FR-148 AC33's reconciliation (below) moves
-none of these readers: the class and the path memory's key read the pair themselves, and the clamps
-read the constrained flag, so a reconciled `turn` is a record that no decision reads. Whether the
-clamp should follow it is the rate path's question too.
+the carrier line does), on the sessions it opens a key for, and takes the relay's address for a
+relay's, never for the viewer's network (`PairView::far_end_kind`, `session_carrier.rs:256`).
+
+**The constrained flag follows the label (#5099).** The flag gives a data-channel pump its relayed
+rate control: the ceiling, the queue budget, the 30 fps ([§4.4](#the-move-off-the-mesh-fr-148-p4-step-2-phase-b)
+lists what reads it). It is read at the pump's opening (`detect_constrained_transport`,
+`agents/roomlerd/src/peer.rs:2173`) and at each 5 s re-check (`current_pair_is_relay`,
+`peer.rs:2299`). Until #5099 both compared the two candidates' types themselves, so a session on a
+relay learnt as prflx ran its whole life with a direct path's rate control, under a carrier line that
+said `turn`. On a lab relay throttled to 1.7 Mbit/s it opened at 39.7 Mbit/s and sent 3 fps, 1.2 s old
+at the median; with the flag on it opens at 2.55 Mbit/s and sends 15 fps, 0.3 s old. Both reads now
+ask the carrier's rule (`PairView::on_a_far_relay`, `session_carrier.rs:285`), and so do the path
+line's `relay` and `route`:
+
+| The selected pair, off the mesh | The flag |
+|---|---|
+| a relay at either end, the agent's own or a `relay` candidate | on |
+| the same at a loopback or overlay address, the device's own fast TURN | off |
+| host, a `prflx` at a relay candidate the far end signalled | as that relay candidate |
+| host, a `prflx` that no signalled relay candidate is at | off |
+| host, a `prflx` whose read of the held candidates would have waited | off at the opening; at a re-check the last value stands |
+
+A pair on the mesh takes the overlay's tier, as before. The flag and the label come from one rule, so
+off the mesh a `turn` that the agent's own read gives is a session whose flag is on.
+
+- **The candidate can come after the opening's read too.** In the lab the pump read the pair about
+  40 ms after its first selection. A relay candidate that is not held by then turns the flag on at the
+  next re-check, with the relay-escape line, so such a session runs unconstrained for its first 5 s
+  (`a_relay_learnt_as_prflx_is_constrained_once_its_candidate_is_held`,
+  `agents/roomlerd/src/peer/prflx_relay_tests.rs`).
+- **A direct peer is not read as a relay.** The rule takes the exact address, port and transport of a
+  relay candidate that the session's own far end signalled. A viewer behind a NAT whose public address
+  is also a TURN server's has another port there, and stays direct
+  (`a_direct_peer_learnt_as_prflx_is_never_constrained`).
+- **FR-148 AC33's reconciliation (below) still moves none of these readers.** The class and the path
+  memory's key read the pair themselves, and the flag does too, so a `turn` that only the viewer's
+  report gives is a record that no decision reads. That is the relay reached from its private side,
+  whose prflx address nobody signalled. Whether the flag should follow it is the rate path's question.
 
 The agent still reads the pair once, after the settle. A relay candidate that reaches the agent
 after that read changes no recorded value and writes no second carrier line, so it moves neither
 the recorded carrier nor the path memory's key, fixed at the pump's open. What follows the
-later candidate is FR-148's class at the pump's next re-check (`direct` to `unknown`) and, under
-`route`, the `from` of a later move: a read of the same pair that shows its relay becomes the last
-pair, and a read that says `unknown` changes nothing (`follow_moves`, `session_carrier.rs:1053`).
+later candidate is, at the pump's next re-check, the constrained flag and FR-148's class (`direct` to
+`unknown`) and, under `route`, the `from` of a later move: a read of the same pair that shows its relay becomes the last
+pair, and a read that says `unknown` changes nothing (`follow_moves`, `session_carrier.rs:1155`).
 #3259's first lab case is not covered by this rule. Since FR-148 AC33 it is covered when its viewer
 reports its own relay (below), as the unit cell `a_relay_learnt_as_prflx_reads_relay` holds; it
 stays open on #3259.
@@ -5542,7 +5573,7 @@ stays open on #3259.
 The viewer reports its own end on each `rc:decodestat`: `relay`, the transport of its own TURN relay
 when the pair its browser selected starts at one (`udp`, `tcp` or `tls`;
 [§11.20](#1120-two-video-channels-and-the-lane-rule-fr-148-p4b-3-p4b-6)). The session's carrier joins
-the two (`reconciled`, `agents/roomlerd/src/session_carrier.rs:463`): off the mesh, a `direct` record
+the two (`reconciled`, `agents/roomlerd/src/session_carrier.rs:533`): off the mesh, a `direct` record
 on a `prflx` remote reads `turn`, or `turn_local` at a loopback or overlay address by the address rule
 above, while the viewer's newest report names a relay. It only ever raises `direct`, so `turn` keeps
 its meaning. On the mesh the overlay names the carrier and the report is ignored, as the deadline lane
@@ -5551,12 +5582,12 @@ unchanged, so FR-148's class and the path memory's key read the pair as before.
 
 | When | What the record does with the viewer's report | Where |
 |---|---|---|
-| before the record | keeps the newest, with the instant it arrived | `CarrierRecord::note`, `session_carrier.rs:592` |
+| before the record | keeps the newest, with the instant it arrived | `CarrierRecord::note`, `session_carrier.rs:662` |
 | at the record | takes the newest only if it arrived after the settle began, so a report from before the settle, which can name a relay the browser leaves within it, never reaches the carrier line; the line names the report it took in `viewer_relay`. A later report that still names a relay the browser left is undone by the next one, with one reconciled line each way | `CarrierRecord::record`, `:563`, from `observe`, `:892` |
 | after the record | recomputes the carrier at each report, the newest winning, so a report without `relay` gives `direct` back; a change writes one `session carrier reconciled (FR-148 P4)` line, asks for one more `rc:session.stats` (below) and sends `rc:carrier` | `CarrierRecord::note`, `:592`, from the control channel's `rc:decodestat` arm, `agents/roomlerd/src/peer.rs:11997-12005` |
 
 The record keeps the report under every `video_deadline` value, in a slot of its own
-(`CarrierRecord`, `session_carrier.rs:512`). The deadline lane's `ViewerRelayReport` keeps nothing
+(`CarrierRecord`, `session_carrier.rs:582`). The deadline lane's `ViewerRelayReport` keeps nothing
 under `off`, and it is unchanged. The record's other facts are set once, by the first observation to
 finish, as the set-once slot it replaced kept its first value.
 
@@ -5564,7 +5595,7 @@ finish, as the set-once slot it replaced kept its first value.
 INFO session carrier reconciled (FR-148 P4) session_id=<id> from="direct" to="turn" viewer_relay="udp" remote_typ=Prflx remote_addr=<addr>
 ```
 
-The line's fields, in order (`emit_reconciled`, `session_carrier.rs:956`): `from` and `to`, the
+The line's fields, in order (`emit_reconciled`, `session_carrier.rs:1058`): `from` and `to`, the
 carrier before and after; `viewer_relay`, the report that made the change, `none` when it names no
 relay; and `remote_typ` and `remote_addr`, the remote of the pair the record read. It names no new
 pair, so the path scripts read it as no change of path.
@@ -5574,7 +5605,7 @@ channel, `{"t":"rc:carrier","carrier":"<code>"}`, with `null` while the record i
 (`carrier_payload`, `agents/roomlerd/src/peer.rs:5919`). It sends it when the control channel opens,
 after the channel is stashed (`peer.rs:1323`); after the record, from the observe task (`:994`); and
 at each change (`:11999`). Each send reads the carrier inside one per-session lock held across the
-read and the write (`CarrierRecord::tell`, `session_carrier.rs:621`; `send_carrier`, `peer.rs:5932`),
+read and the write (`CarrierRecord::tell`, `session_carrier.rs:691`; `send_carrier`, `peer.rs:5932`),
 so the viewer's newest `rc:carrier` holds the newest value, and a repeat is harmless. None of these
 sites is in a media pump. `rc:video-info`'s `transport` stays the constrained flag, byte for byte. A
 viewer that reads `rc:carrier` shows the carrier as its relay or direct word instead. The message is
@@ -7189,10 +7220,10 @@ the control channel only call.
 
 **The classes.** The pair, what carries the agent's own relay and whether the pair rides the mesh are
 the carrier line's own reads (§11.9): `session_carrier::nominated_pair`
-(`agents/roomlerd/src/session_carrier.rs:853`), `relay_transport_of` (`:690`), and the ICE agent's
+(`agents/roomlerd/src/session_carrier.rs:955`), `relay_transport_of` (`:760`), and the ICE agent's
 route read where it has one, else a remote in the mesh's ranges (`addr_is_overlay_range`,
 `agents/roomlerd/src/peer.rs:2403`). The overlay's tier for the remote's peer comes from one LocalAPI
-`peers` call within 400 ms (`overlay_path`, `session_carrier.rs:864`), asked only for a pair on the
+`peers` call within 400 ms (`overlay_path`, `session_carrier.rs:966`), asked only for a pair on the
 mesh.
 
 | Class | The selected pair | `tcp_end`, the viewer reporting nothing or `udp` | `tcp_end`, the viewer reporting `tcp` or `tls` (P4b-3b) |
@@ -7224,8 +7255,8 @@ AC33 the session's carrier reads it too, from a copy of its own
 | the read | a pure function over the report of the viewer's 500 ms stats poll, with no `getStats()` of its own. The pair is the one the `transport` report's `selectedCandidatePairId` names, else the `candidate-pair` whose `selected` is `true` (Firefox's shape), else none | `selectedRelayProtocol`, `ui/src/composables/useRemoteControl.ts:15341`; read by the poll, `:9674` |
 | onto `rc:decodestat` | the poll's newest value, on each message, whatever the agent's mode. The poll's stop clears it | `decodeStatWireMessage`, `useRemoteControl.ts:2697`; `sendDecodeStat`, `:8368`; `stopStatsPoll`, `:9735` |
 | the parse | exact equality with `udp`, `tcp` or `tls`; anything else, a non-string included, is no report | `ViewerRelay::of_decodestat`, `agents/roomlerd/src/media_deadline.rs:275` |
-| where it is kept | in the session's `Session`: the newest report, with its arrival time. Each `rc:decodestat` overwrites it, so one without the key clears an earlier report, and it has no age bound. Under `off` nothing is kept: the slot keeps reports once a pump starts under `shadow` or `on`. The session's carrier keeps its own copy beside it under every value, by the same newest-wins rule | `ViewerRelayReport`, `media_deadline.rs:827`; noted by the control channel's `rc:decodestat` arm, `agents/roomlerd/src/peer.rs:11991`; the carrier's copy, `CarrierRecord::note`, `agents/roomlerd/src/session_carrier.rs:592`, noted at `peer.rs:11997` |
-| where it is read | with the class, at the pump's start and at each re-check, so a pump's lines read one report. The session's carrier reads its copy at the record and at each report, and nothing decides by it | `Pump::note`, `media_deadline.rs:1227`; `CarrierRecord::record`, `session_carrier.rs:563` |
+| where it is kept | in the session's `Session`: the newest report, with its arrival time. Each `rc:decodestat` overwrites it, so one without the key clears an earlier report, and it has no age bound. Under `off` nothing is kept: the slot keeps reports once a pump starts under `shadow` or `on`. The session's carrier keeps its own copy beside it under every value, by the same newest-wins rule | `ViewerRelayReport`, `media_deadline.rs:827`; noted by the control channel's `rc:decodestat` arm, `agents/roomlerd/src/peer.rs:11991`; the carrier's copy, `CarrierRecord::note`, `agents/roomlerd/src/session_carrier.rs:662`, noted at `peer.rs:11997` |
+| where it is read | with the class, at the pump's start and at each re-check, so a pump's lines read one report. The session's carrier reads its copy at the record and at each report, and nothing decides by it | `Pump::note`, `media_deadline.rs:1227`; `CarrierRecord::record`, `session_carrier.rs:633` |
 
 Until P4b-6 the report also moved the stream: a viewer that reaches TURN only over TCP or TLS, such as
 a browser behind a proxy that passes only 443, put its session on `video-deadline` as an agent whose
@@ -9879,7 +9910,7 @@ to-activate, so the browser never sees a bait-and-switch.
   answer, ends the dropping, and an accepted one takes its id off the list. A
   chunk or an end for an upload never begun is answered as before, and so is
   everything on the declined (#3757) and FILES-denied channels. Tests:
-  `peer::refused_upload_tests` (`agents/roomlerd/src/peer.rs:19153`), over
+  `peer::refused_upload_tests` (`agents/roomlerd/src/peer.rs:19157`), over
   a real channel through the production router, and
   `files::refused_begin_tests` (`files.rs:14126`).
   **A refused folder is said, not hidden** (#2930). The agent falls back to
@@ -11695,8 +11726,8 @@ sequenceDiagram
   wall clock. On the vmtest guest whose clock had been corrected backwards by
   nine hours, the 0.4.132 orphan read as nine hours *younger* than the host that
   replaced it, so an "older than this host" rule would have left it running.
-- **When it runs.** Once before the first spawn (`supervisor.rs:1626`). Again in
-  the `Stop` arm (`supervisor.rs:1782`) before it gives up: if that pass ended an
+- **When it runs.** Once before the first spawn (`supervisor.rs:1633`). Again in
+  the `Stop` arm (`supervisor.rs:1789`) before it gives up: if that pass ended an
   orphan, the supervisor respawns instead of stopping.
 - **How the orphan ends.** `TerminateProcess` through the handle it was read
   with, waited on for up to 5 s (`terminate_and_wait`, `orphan.rs:353`).

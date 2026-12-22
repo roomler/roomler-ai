@@ -30,11 +30,11 @@ use webrtc::api::APIBuilder;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
-// Only the VP9-444 DC pump consumes the per-session transport detection today
-// (the FFmpeg pump joins in Phase B); keep the import off the signalling-only
-// / FFmpeg-only builds so `clippy -D warnings` stays clean.
-#[cfg(any(feature = "vp9-444", feature = "ffmpeg-encoder"))]
-use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
+// #5099: no `RTCIceCandidateType` import, on purpose. What counts as a relay is
+// the carrier rule's to say (`crate::session_carrier::PairView`). The pumps'
+// reads here compared the types themselves, and missed a relay that the agent
+// had learnt as peer-reflexive. `GatherTally` below names the type in full: it
+// counts what gathering found, and decides nothing.
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -2185,18 +2185,18 @@ async fn detect_constrained_transport(
         if let Some(pair) = ice.get_selected_candidate_pair().await {
             // FR-148 P4 — a ranked-last pair waits up to 1.5 s for the move; never under `route`.
             let (pair, opening) = crate::carrier_rank::opening_pair(pc, ice, pair).await;
-            let local = pair.local();
-            let remote = pair.remote();
             // Loopback-TURN corp-relay (Phase 3): a relay candidate at a
             // loopback/overlay address is the local agent's own fast TURN (the
             // loopback-TURN), NOT the capped far coturn — so it must not count
-            // as constrained. A public relay (real coturn) still does.
-            let relay = (local.typ == RTCIceCandidateType::Relay
-                && !crate::encode::relay_addr_is_fast_local(&local.address))
-                || (remote.typ == RTCIceCandidateType::Relay
-                    && !crate::encode::relay_addr_is_fast_local(&remote.address));
-            crate::carrier_rank::log_path(session_id, relay, local, remote, opening).await;
-            return relay || overlay_remote_is_relay_tier(&remote.address, session_id).await;
+            // as constrained. A public relay (real coturn) still does, and so does
+            // one learnt as peer-reflexive, its candidate having come after the
+            // first check through it (#5099). A candidate that is not held yet at
+            // this read is `current_pair_is_relay`'s to find.
+            let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair).await;
+            let relay = view.on_a_far_relay().unwrap_or(false);
+            let (local, remote) = (pair.local(), pair.remote());
+            crate::carrier_rank::log_path(session_id, relay, &view, local, remote, opening).await;
+            return relay || overlay_remote_is_relay_tier(&view.remote_addr, session_id).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -2250,10 +2250,10 @@ struct GatherTally {
 }
 
 impl GatherTally {
-    // Fully qualified: the `RTCIceCandidateType` import at the top of this
-    // file is cfg-gated to the vp9-444 / ffmpeg-encoder builds (it keeps
-    // `clippy -D warnings` clean on FFmpeg-only builds), and this tally is
-    // unconditional.
+    // Fully qualified: this file imports no candidate type, on purpose (#5099,
+    // the note at the imports). This tally counts by type alone, on every
+    // build; whether a PAIR rides a relay is `session_carrier::PairView`'s rule,
+    // which also knows a relay learnt as peer-reflexive.
     fn note(&self, typ: webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType) {
         use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType as T;
         let slot = match typ {
@@ -2307,13 +2307,13 @@ async fn current_pair_is_relay(
     let pair = ice.get_selected_candidate_pair().await?;
     let local = pair.local();
     let remote = pair.remote();
-    // Loopback-TURN corp-relay (Phase 3): a loopback/overlay relay is the local
-    // agent's own fast TURN, not the capped far coturn — see
-    // `relay_addr_is_fast_local`. Mirrors `detect_constrained_transport`.
-    let relay = (local.typ == RTCIceCandidateType::Relay
-        && !crate::encode::relay_addr_is_fast_local(&local.address))
-        || (remote.typ == RTCIceCandidateType::Relay
-            && !crate::encode::relay_addr_is_fast_local(&remote.address));
+    // The opening's rule (`detect_constrained_transport`), the device's own fast
+    // TURN included. `None` keeps the pump's last value: the remote is
+    // peer-reflexive and the relays the far end signalled could not be read at
+    // once (#5099). A flip on a read that knows nothing would lift a relayed
+    // session's clamp for 5 s.
+    let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair).await;
+    let relay = view.on_a_far_relay()?;
     let relay = relay || overlay_remote_is_relay_tier(&remote.address, session_id).await;
     if relay != previous {
         info!(
@@ -16326,6 +16326,10 @@ mod encode_stage_ffmpeg;
 // FR-167 D33 row 4 (R10b) — the DataChannel dispatcher with `cell_table` on,
 // at the pump's spawn: the binding's pump, its pre-open, the binding held.
 mod dc_on;
+// #5099 — the pumps' two reads of the constrained flag, on a relay learnt as
+// peer-reflexive, through real peers.
+#[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+mod prflx_relay_tests;
 
 #[cfg(test)]
 mod tests {
