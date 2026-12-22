@@ -29,6 +29,35 @@ fn registered_before() -> ServiceBefore {
     ServiceBefore::new(Before::Registered, Some(environment()))
 }
 
+/// One try at registering: what the child answers and says, and what is there
+/// after it (`None`: whatever is there by itself).
+#[derive(Clone)]
+struct Try {
+    answer: Result<(), String>,
+    created: Option<bool>,
+    leaves: Option<ServiceLook>,
+}
+
+impl Try {
+    /// It registers the service and says so.
+    fn registers() -> Self {
+        Self {
+            answer: Ok(()),
+            created: Some(true),
+            leaves: Some(ServiceLook::Stopped),
+        }
+    }
+
+    /// It answers an error, says nothing else and registers nothing.
+    fn refused(why: &str) -> Self {
+        Self {
+            answer: Err(why.to_string()),
+            created: None,
+            leaves: None,
+        }
+    }
+}
+
 /// A machine: its SCM entry, its installer, and the installed binary.
 struct Host {
     clock: Rc<Cell<Duration>>,
@@ -37,16 +66,20 @@ struct Host {
     later: Vec<(Duration, ServiceLook)>,
     /// Windows Installer runs until then.
     installer_until: Duration,
+    /// And again, from one instant to the next.
+    installer_again: Option<(Duration, Duration)>,
+    /// What asking takes, as every call does on a real clock.
+    asking_takes: Duration,
     may_create: Result<(), u32>,
     exe: bool,
     /// The installed files go at that instant (an uninstall).
     exe_gone_at: Option<Duration>,
-    /// What each registration answers, and whether the service is there after
-    /// it; once empty, it registers.
-    registers: Vec<(Result<(), String>, bool)>,
+    /// What each try comes to; once empty, it registers.
+    registers: Vec<Try>,
     /// How long one takes.
     register_takes: Duration,
     environment: Vec<(String, String)>,
+    restore: Result<(), String>,
     enable: Result<(), String>,
     /// Every act on the machine, in order, with its instant in seconds.
     did: Rc<RefCell<Vec<(u64, String)>>>,
@@ -60,12 +93,15 @@ impl Host {
             entry: ServiceLook::Missing,
             later: Vec::new(),
             installer_until: Duration::ZERO,
+            installer_again: None,
+            asking_takes: Duration::from_millis(3),
             may_create: Ok(()),
             exe: true,
             exe_gone_at: None,
             registers: Vec::new(),
             register_takes: secs(1),
             environment: Vec::new(),
+            restore: Ok(()),
             enable: Ok(()),
             did: Rc::default(),
         }
@@ -78,6 +114,13 @@ impl Host {
 
     fn acts(&self) -> Vec<String> {
         self.did.borrow().iter().map(|(_, a)| a.clone()).collect()
+    }
+
+    /// The instants of the tries, in seconds.
+    fn tried_at(&self) -> Vec<u64> {
+        let did = self.did.borrow();
+        let tries = did.iter().filter(|(_, a)| a.starts_with("register"));
+        tries.map(|(at, _)| *at).collect()
     }
 
     fn take(&mut self, d: Duration) {
@@ -110,7 +153,12 @@ impl ServiceHandle for Host {
 
 impl RegisterHandle for Host {
     fn installer_running(&mut self) -> bool {
-        self.clock.get() < self.installer_until
+        self.take(self.asking_takes);
+        let now = self.clock.get();
+        now < self.installer_until
+            || self
+                .installer_again
+                .is_some_and(|(from, to)| (from..to).contains(&now))
     }
 
     fn may_create(&mut self) -> Result<(), u32> {
@@ -122,25 +170,30 @@ impl RegisterHandle for Host {
         (self.exe && !gone).then(|| PathBuf::from(EXE))
     }
 
-    fn register(&mut self, exe: &Path) -> Result<(), String> {
+    fn register(&mut self, exe: &Path) -> Tried {
         self.did(format!("register {}", exe.display()));
         self.take(self.register_takes);
-        let (answer, there) = if self.registers.is_empty() {
-            (Ok(()), true)
+        let what = if self.registers.is_empty() {
+            Try::registers()
         } else {
             self.registers.remove(0)
         };
-        if there {
-            self.entry = ServiceLook::Stopped;
+        if let Some(look) = what.leaves {
+            self.entry = look;
             self.later.clear();
         }
-        answer
+        Tried {
+            answer: what.answer,
+            created: what.created,
+        }
     }
 
     fn restore_environment(&mut self, entries: &[(String, String)]) -> Result<(), String> {
         self.did("restore");
-        self.environment = entries.to_vec();
-        Ok(())
+        if self.restore.is_ok() {
+            self.environment = entries.to_vec();
+        }
+        self.restore.clone()
     }
 
     fn enable_system_context(&mut self, exe: &Path) -> Result<(), String> {
@@ -269,6 +322,30 @@ fn an_environment_nobody_read_is_said_and_none_is_put_back() {
     );
 }
 
+/// The entries could not be put back: SystemContext is switched on all the
+/// same, by the verb, and the record has both answers.
+#[test]
+fn a_failed_restore_still_switches_the_mode_on() {
+    let mut host = Host::without_service();
+    host.restore = Err("Access is denied. (os error 5)".to_string());
+    let ended = run(&mut host, &registered_before());
+    assert_eq!(
+        host.acts(),
+        [
+            format!("register {EXE}"),
+            "restore".to_string(),
+            format!("enable {EXE}"),
+        ]
+    );
+    assert!(
+        ended.steps().ends_with(
+            "ROOMLERD_SFTP_AS_USER): Access is denied. (os error 5); enable-system-context: done"
+        ),
+        "{}",
+        ended.steps()
+    );
+}
+
 /// The verb failed: the switch was put back with the rest, so the settle still
 /// starts the service in its mode, and the record says what the verb answered.
 #[test]
@@ -308,7 +385,7 @@ fn an_entry_held_for_good_ends_the_tries() {
     let mut host = Host::without_service();
     host.entry = ServiceLook::Marked;
     let refused = "exit 1: still marked for deletion";
-    host.registers = vec![(Err(refused.to_string()), false); 10];
+    host.registers = vec![Try::refused(refused); 10];
     let ended = run(&mut host, &registered_before());
 
     assert_eq!(host.acts().len(), MAX_REGISTERS as usize);
@@ -323,25 +400,177 @@ fn an_entry_held_for_good_ends_the_tries() {
     assert!(host.clock.get() <= tried_for, "{:?}", host.clock.get());
 }
 
+/// Between two tries whatever refused the first one gets its moment.
+#[test]
+fn a_moment_passes_between_two_tries() {
+    let mut host = Host::without_service();
+    host.registers = vec![Try::refused("exit 1: access is denied"); 2];
+    let ended = run(&mut host, &registered_before());
+    let every = 1 + REGISTER_PAUSE.as_secs();
+    assert_eq!(host.tried_at(), [0, every, 2 * every]);
+    assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
+}
+
 /// The service decides, not the child's exit: one ended at its budget may have
 /// registered it, and one that answered well may not.
 #[test]
 fn the_service_itself_says_whether_it_is_registered() {
     let mut host = Host::without_service();
     host.registers = vec![
-        (Ok(()), false),
-        (Err("no answer in 60 s".to_string()), true),
+        Try {
+            leaves: None,
+            ..Try::registers()
+        },
+        Try {
+            answer: Err("no answer in 120 s".to_string()),
+            ..Try::registers()
+        },
     ];
     let ended = run(&mut host, &registered_before());
-    assert_eq!(
-        host.acts()
-            .iter()
-            .filter(|a| a.starts_with("register"))
-            .count(),
-        2
-    );
+    assert_eq!(host.tried_at().len(), 2);
     assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
     assert_eq!(host.environment, environment());
+}
+
+/// The SCM stops answering after a try: the child's answer is all there is, and
+/// it counts.
+#[test]
+fn a_try_nobody_can_check_counts_by_its_answer() {
+    for (answer, created) in [
+        (Ok(()), Some(true)),
+        (Ok(()), None),
+        (Err("no answer in 120 s".to_string()), Some(true)),
+    ] {
+        let mut host = Host::without_service();
+        host.registers = vec![Try {
+            answer,
+            created,
+            leaves: Some(ServiceLook::Unreadable),
+        }];
+        let ended = run(&mut host, &registered_before());
+        assert_eq!(host.tried_at().len(), 1, "{:?}", host.acts());
+        assert_eq!(host.environment, environment());
+        assert!(ended.missing.unwrap().registered);
+    }
+}
+
+/// Whose is the service that is there after a try? The child's own word says,
+/// however it ended: it created it, so it gets back what the removed one had.
+#[test]
+fn a_try_that_registered_the_service_counts_however_it_ended() {
+    for (answer, created) in [
+        (Err("no answer in 120 s".to_string()), Some(true)),
+        (Err("exit 1: the log is full".to_string()), Some(true)),
+        // A release that says it in other words: its exit code is left.
+        (Ok(()), None),
+    ] {
+        let mut host = Host::without_service();
+        host.registers = vec![Try {
+            answer: answer.clone(),
+            created,
+            leaves: Some(ServiceLook::Stopped),
+        }];
+        let ended = run(&mut host, &registered_before());
+        assert_eq!(
+            host.acts(),
+            [
+                format!("register {EXE}"),
+                "restore".to_string(),
+                format!("enable {EXE}"),
+            ],
+            "{answer:?}"
+        );
+        assert_eq!(host.environment, environment());
+        assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
+        assert!(!ended.steps().contains("left as they are"));
+    }
+}
+
+/// The other way: somebody else registered the service during the try. The child
+/// says that it found one, or ended in an error and said nothing: it is settled,
+/// and its `Environment` and its mode stay as they are.
+#[test]
+fn a_service_somebody_else_registers_during_a_try_is_only_settled() {
+    let refused = || Err("exit 1: still marked for deletion".to_string());
+    for (answer, created, why) in [
+        (Ok(()), Some(false), "that try found it registered"),
+        (refused(), Some(false), "that try found it registered"),
+        (refused(), None, "did not say that it registered it"),
+        (
+            Err("no answer in 120 s".to_string()),
+            None,
+            "did not say that it registered it",
+        ),
+    ] {
+        let mut host = Host::without_service();
+        host.registers = vec![Try {
+            answer: answer.clone(),
+            created,
+            leaves: None,
+        }];
+        host.register_takes = secs(45);
+        host.later = vec![(secs(30), ServiceLook::Stopped)];
+        let ended = run(&mut host, &registered_before());
+        assert_eq!(
+            host.acts(),
+            [format!("register {EXE}"), "start".to_string()],
+            "{answer:?} {created:?}"
+        );
+        assert!(host.environment.is_empty());
+        assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
+        let steps = ended.steps();
+        assert!(steps.contains(why), "{steps}");
+        assert!(steps.contains("left as they are"), "{steps}");
+        assert!(ended.missing.unwrap().registered);
+    }
+}
+
+/// Before every try, not only the first: the service is looked for again.
+#[test]
+fn a_service_somebody_else_registers_between_two_tries_is_only_settled() {
+    let mut host = Host::without_service();
+    host.registers = vec![Try::refused("exit 1: still marked for deletion"); 3];
+    host.later = vec![(secs(6), ServiceLook::Stopped)];
+    let ended = run(&mut host, &registered_before());
+    assert_eq!(
+        host.acts(),
+        [format!("register {EXE}"), "start".to_string()]
+    );
+    assert!(host.environment.is_empty());
+    assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
+    assert!(
+        ended
+            .steps()
+            .ends_with("registered by somebody else 11 s later: its Environment and its SystemContext mode are left as they are"),
+        "{}",
+        ended.steps()
+    );
+}
+
+/// And an installer somebody started after the first try is waited for: the
+/// service it registers is its own.
+#[test]
+fn an_installer_at_work_before_a_later_try_is_waited_for() {
+    let mut host = Host::without_service();
+    host.registers = vec![Try::refused("exit 1: still marked for deletion"); 3];
+    host.installer_again = Some((secs(5), secs(40)));
+    host.later = vec![(secs(30), ServiceLook::Stopped)];
+    let ended = run(&mut host, &registered_before());
+    assert_eq!(
+        host.acts(),
+        [format!("register {EXE}"), "start".to_string()]
+    );
+    assert!(host.environment.is_empty());
+    assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
+
+    // One that registers nothing is waited out, and the tries go on.
+    let mut host = Host::without_service();
+    host.registers = vec![Try::refused("exit 1: still marked for deletion")];
+    host.installer_again = Some((secs(5), secs(40)));
+    let ended = run(&mut host, &registered_before());
+    assert_eq!(host.tried_at(), [0, 40]);
+    assert_eq!(host.environment, environment());
+    assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
 }
 
 /// Row 4: a watcher whose account may not create a service says so, and starts
@@ -387,6 +616,38 @@ fn a_service_a_person_did_without_stays_away() {
     }
 }
 
+/// The off switch where a per-Machine device keeps it, the service's own
+/// `Environment`: an attended worker's watcher does not inherit that block, and
+/// finds the switch only in what the updater read. A block too large to hand on
+/// does not lose it.
+#[test]
+fn the_off_switch_in_the_services_own_environment_counts() {
+    let with = |value: &str, more: &str| {
+        ServiceBefore::new(
+            Before::Registered,
+            Some(vec![
+                pair(SYSTEM_CONTEXT_SWITCH, "1"),
+                pair("roomlerd_Watcher_Relaunch", value),
+                pair("ROOMLERD_BIG", more),
+            ]),
+        )
+    };
+    let large = with("0", &"x".repeat(BEFORE_MAX));
+    let handed_on = ServiceBefore::decode(&large.encode().unwrap()).unwrap();
+    assert_eq!(handed_on.environment, None);
+    for before in [with("0", ""), with(" 0 ", ""), handed_on] {
+        let mut host = Host::without_service();
+        let ended = run(&mut host, &before);
+        assert!(host.acts().is_empty(), "{:?}", host.acts());
+        let steps = ended.steps();
+        assert!(steps.contains("ROOMLERD_WATCHER_RELAUNCH=0"), "{steps}");
+        assert!(!ended.missing.unwrap().registered);
+    }
+    // Any other value is no switch, here as in the watcher's own environment.
+    let mut host = Host::without_service();
+    assert!(run(&mut host, &with("1", "")).missing.unwrap().registered);
+}
+
 /// `service uninstall` by a person while the watcher looks on: it was there
 /// after the install, so the install did register it.
 #[test]
@@ -419,7 +680,14 @@ fn the_msis_own_registration_is_waited_for() {
     assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
     let missing = ended.missing.clone().unwrap();
     assert!(missing.registered);
-    assert_eq!(missing.steps, ["registered by somebody else 20 s later"]);
+    assert_eq!(
+        missing.steps,
+        [
+            "registered by somebody else 20 s later: its Environment and its SystemContext mode are left as they are"
+        ]
+    );
+    // The record a watcher ended in the settle leaves says it too.
+    assert_eq!(ended.kept.last(), Some(&missing));
 }
 
 /// An uninstall at work: it has removed the service and not yet the files. The
@@ -439,19 +707,30 @@ fn an_uninstall_at_work_is_waited_out_and_leaves_nothing_to_register() {
     assert!(steps.contains("roomlerd.exe is not there"), "{steps}");
 }
 
-/// Another product's installs never keep the device offline past the bound.
+/// No installer runs: asking takes its milliseconds on a real clock, and that is
+/// no wait to put in the record.
+#[test]
+fn a_wait_under_a_second_is_not_in_the_record() {
+    let mut host = Host::without_service();
+    let ended = run(&mut host, &registered_before());
+    assert!(host.clock.get() > Duration::ZERO);
+    assert!(!ended.steps().contains("waited"), "{}", ended.steps());
+}
+
+/// Another product's installs never keep the device offline past the bound,
+/// which all the tries share: the later ones do not wait it out again.
 #[test]
 fn an_installer_that_never_ends_is_waited_for_within_its_bound() {
     let mut host = Host::without_service();
     host.installer_until = secs(100_000);
+    host.registers = vec![Try::refused("exit 1: access is denied"); 2];
     let ended = run(&mut host, &registered_before());
     assert_eq!(ended.settle.verdict, ServiceVerdict::Running);
-    let first = host.did.borrow()[0].clone();
-    assert_eq!(
-        first,
-        (INSTALLER_QUIET_BUDGET.as_secs(), format!("register {EXE}"))
-    );
-    assert!(ended.steps().contains("still ran 180 s later"));
+    let bound = INSTALLER_QUIET_BUDGET.as_secs();
+    let every = 1 + REGISTER_PAUSE.as_secs();
+    assert_eq!(host.tried_at(), [bound, bound + every, bound + 2 * every]);
+    let said = ended.steps().matches("still ran 180 s later").count();
+    assert_eq!(said, 1, "{}", ended.steps());
 }
 
 /// A healthy install is settled exactly as before, and its record says nothing

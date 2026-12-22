@@ -187,9 +187,12 @@ sequenceDiagram
     I->>I: RegisterService fails, the install goes on or rolls back
     W->>I: wait for its end, then the verdict
     W->>S: look, no service
-    W->>I: wait until Windows Installer runs nothing, at most 3 min
-    W->>X: service install --as-service, at most three tries
-    X->>S: wait out a 1072, then create
+    loop at most three tries
+        W->>I: look again, and wait until Windows Installer runs nothing, 3 min in all
+        W->>X: service install --as-service
+        X->>S: wait out a 1072, then create
+        X-->>W: created it, or found one
+    end
     W->>S: the Environment back
     W->>X: enable-system-context, when it was on
     W->>S: settle, as after every install
@@ -198,16 +201,23 @@ sequenceDiagram
 | Question | Answer |
 |---|---|
 | Was the service there? | Only the updater can say, before the installer runs. It hands on what it read in one variable (`ROOMLERD_WATCH_SERVICE_BEFORE`), set or removed at every spawn: no file another account could write, and no value on a command line or in a log |
-| When is it not registered? | It was absent, marked for deletion or disabled before the install; nobody read it (a watcher started by hand, or by an older updater); the watcher saw it registered after the install and then removed; the installed `roomlerd.exe` is gone, as after an uninstall; `ROOMLERD_WATCHER_RELAUNCH=0` |
-| When is a missing service final? | Once Windows Installer runs nothing (`Global\_MSIExecute`): between the old product's removal and `RegisterService` it is normal, and an uninstall removes the service before the files. After 3 min it is registered anyway, so another product's installs do not keep the device offline. That is safe against an install still at work: `service install` rewrites an entry it finds in place (#3115) |
+| When is it not registered? | It was absent, marked for deletion or disabled before the install; nobody read it (a watcher started by hand, or by an older updater); the watcher saw it registered after the install and then removed; the installed `roomlerd.exe` is gone, as after an uninstall; `ROOMLERD_WATCHER_RELAUNCH=0`, in the watcher's own environment or in the service's `Environment`, where `roomlerd set-service-env-var` puts it: an attended worker does not inherit that block, so it is read from what the updater handed on |
+| When is a missing service final? | Once Windows Installer runs nothing (`Global\_MSIExecute`), asked before every try: between the old product's removal and `RegisterService` it is normal, and an uninstall removes the service before the files. After 3 min in all it is registered anyway, so another product's installs do not keep the device offline. That is safe against an install still at work: `service install` rewrites an entry it finds in place (#3115) |
 | Which program registers it? | `roomlerd.exe` in the machine's own `Program Files\Roomler`, as Windows names that folder. Never the path the watcher was handed, its staged copy, or a name found on `PATH` |
+| Is the service that is there now the watcher's own? | When a try says that it created it, also one that then ended in an error or at its budget: the answer of `service install` tells that apart from an entry it found (`Registered::answer`, `agents/roomlerd/src/win_service/lifecycle.rs`). A try that says neither counts by its exit code. A service somebody else registered, before a try or during one, is settled and nothing more, and the record says that its `Environment` and its SystemContext mode were left as they are |
 | What comes back? | The whole `Environment`, an operator's kill switches with it, then SystemContext through the MSI's own verb. That also sets the product's record of the last switch right, which a rollback's `disable-system-context` had set to off and the next hand-run MSI would have followed |
-| How long can it take? | Each `service install` has 120 s, with the 45 s it waits for a 1072 inside; `enable-system-context` has 270 s. A child past its time is ended, and the record says so. The verdict itself is on disk before any of it |
-| Who can do it? | A watcher that may create a service: a SystemContext host's runs as LocalSystem. An attended worker's watcher has the signed-in person's rights, and writes that it may not, with the command to run |
+| How long can it take? | About 16 min at the very most. Each `service install` has 120 s, with the 45 s it waits for a 1072 inside, and there are 10 s between two; `enable-system-context` has 270 s, and the last settle 2 min. A child past its time is ended, and the record says so. The verdict itself is on disk before any of it |
+| Who can do it? | A watcher that may create a service. A SystemContext host's runs as LocalSystem. An attended worker's has that worker's rights: a signed-in administrator's may (the worker is elevated by default), a standard user's may not, and writes so, with the command to run |
 
 ⚠️ The updater and the watcher are the OUTGOING release's, so the first update that is protected is
 the first one FROM a release with #5098. A person's own `service uninstall` in the seconds between the
 installer's end and the watcher's first look cannot be told from a registration that failed.
+
+⚠️ What the updater read lives in the watcher's process alone. A reboot, or a watcher ended between the
+installer's end and the registration, leaves the device without its service, as before #5098, and so do
+three tries against a handle that never closes: `roomlerd service install --as-service` from an elevated
+shell registers it. And an old host that did not stop in time is deleted all the same and reads as
+Running until it exits (`Retired::DeletedWhileRunning`), so the watcher takes it for the service.
 
 `installer-smoke` runs both ends of this on a real install: the installed daemon's own `self-update`
 installs an MSI whose `RegisterService` was made to fail in its built table, once with SystemContext
@@ -236,9 +246,11 @@ say:
 | `Unreadable` | a file is there and does not parse; `note` carries the error chain | `record UNREADABLE — <error> (<path>)` | WARN |
 
 The 25 min line is `LastInstallStatus::STALE_AFTER_SECS` (`crates/localapi/src/lib.rs:702`): the
-watcher's whole life is bounded — 10 min on the installer, 10 more on a
-Windows wedge retry, 2 min settling the service — so nothing is still writing
-a record older than that (`never_reported`, `:712`).
+watcher has 10 min on the installer and 10 more on a Windows wedge retry, and
+writes its verdict then. What follows is bounded too, 2 min settling the
+service and about 16 more when the install left none (§3), but the verdict is
+on disk before it, so no watcher writes one for an `InProgress` older than
+that (`never_reported`, `:712`).
 
 > ⚠️ **Three states must stay apart, and they do by construction.** A daemon
 > that predates the field sends no `last_install` key, and the CLI prints
@@ -256,7 +268,7 @@ a record older than that (`never_reported`, `:712`).
 
 The reader has to look where the watcher wrote. On every platform's plain
 daemon that is the reader's own `<log_dir>`. It reads two places
-(`post_install::last_install_status`, `post_install.rs:2266`, through
+(`post_install::last_install_status`, `post_install.rs:2341`, through
 `outcome_paths`, #3302): its own `<log_dir>` first, then its account's
 profile data dir. It reports the record written last, and `path` names that
 record's file. Two topologies split roles:
@@ -318,11 +330,11 @@ $ roomler status
   the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2575`;
   the sentence per word, `last_install_line`, `:2987`).
 - **The startup log**: one line, always prefixed `last install:`, right after
-  `agent starting` (`post_install::log_at_startup`, `post_install.rs:2344`,
+  `agent starting` (`post_install::log_at_startup`, `post_install.rs:2419`,
   called from `run_cmd`, `agents/roomlerd/src/app.rs:4594`). `journalctl -u
   roomlerd -g "last install"`, `roomler logs --grep "last install"`, or the
   dashboard's log viewer, since WARN lines ride the centralized upload. The
-  level is `startup_level`'s (`post_install.rs:2328`): the two quiet states and a watcher
+  level is `startup_level`'s (`post_install.rs:2403`): the two quiet states and a watcher
   still at work are INFO; everything else is WARN.
 - **The watcher's own line — a surface that ends at 0.4.176.** Written as
   the verdict lands: `post-install verdict: SucceededVerified (new binary at

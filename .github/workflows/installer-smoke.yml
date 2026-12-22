@@ -2303,13 +2303,16 @@ jobs:
       # exactly these. No step after the build moves or deletes them. Only on
       # a pull request from a `lab/` branch, the one that asks for them: at
       # about 20 MB a file, every other run would only fill the account's
-      # Actions storage.
+      # Actions storage. Not pm-8.msi: the #5098 cell broke its RegisterService
+      # on purpose and signed it with a throwaway certificate.
       - name: Upload the per-Machine MSIs for a lab replay (#3810)
         if: ${{ !cancelled() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'lab/') }}
         uses: actions/upload-artifact@v4
         with:
           name: installer-smoke-pm-msis${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
-          path: ${{ runner.temp }}/pm-msi/pm-*.msi
+          path: |
+            ${{ runner.temp }}/pm-msi/pm-*.msi
+            !${{ runner.temp }}/pm-msi/pm-8.msi
           if-no-files-found: warn
           retention-days: 3
 

@@ -25,12 +25,17 @@
 //!
 //! - **Never undo a person** ([`not_ours`]). Only a service that was registered
 //!   and not disabled before the install is registered again, and not when the
-//!   watcher saw it registered after the install and then removed.
+//!   watcher saw it registered after the install and then removed. The off
+//!   switch counts in the service's own `Environment` too, where a per-Machine
+//!   device keeps it. A service somebody else registered meanwhile is only
+//!   settled: its `Environment` and its mode are theirs ([`Tried::is_its_own`]).
 //! - **Never race an uninstall.** While Windows Installer runs, a missing
-//!   service is normal: the watcher waits, within [`INSTALLER_QUIET_BUDGET`].
-//!   After it, another product's installs must not keep the device offline.
+//!   service is normal: the watcher waits, before every try, within
+//!   [`INSTALLER_QUIET_BUDGET`] for all of them together. After it, another
+//!   product's installs must not keep the device offline.
 //!   Racing an INSTALL is harmless: `service install` rewrites an entry it finds
-//!   in place, whichever of the two comes first (#3115).
+//!   in place, whichever of the two comes first (#3115), and says that it did,
+//!   so nothing more is done to a service the install registered.
 //! - **Only the installed binary registers it**: `roomlerd.exe` in the
 //!   machine's own `Program Files\Roomler`, as the system names that folder.
 //!   Never the path the watcher was handed, never its own staged copy, never a
@@ -42,7 +47,8 @@
 //! ([`RegisterHandle`] is the seam).
 
 use super::{
-    MissingService, ServiceHandle, ServiceLook, ServiceSettle, ServiceVerdict, settle_service,
+    MissingService, ServiceHandle, ServiceLook, ServiceSettle, ServiceVerdict,
+    WATCHER_RELAUNCH_ENV, settle_service, watcher_relaunch_wanted,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -60,7 +66,8 @@ const BEFORE_MAX: usize = 30_000;
 /// The switch in the service's `Environment` that `enable-system-context` sets.
 const SYSTEM_CONTEXT_SWITCH: &str = "ROOMLERD_ENABLE_SYSTEM_SWAP";
 
-/// How long a missing service waits for Windows Installer to finish.
+/// How long a missing service waits for Windows Installer to finish, all the
+/// tries together.
 const INSTALLER_QUIET_BUDGET: Duration = Duration::from_secs(180);
 
 /// Between two looks while it runs.
@@ -96,6 +103,10 @@ pub(crate) struct ServiceBefore {
     /// it is too large to hand on.
     #[serde(default)]
     pub(crate) environment: Option<Vec<(String, String)>>,
+    /// [`WATCHER_RELAUNCH_ENV`] `=0` was in that `Environment`. An attended
+    /// worker does not get the block, so neither does the watcher it starts.
+    #[serde(default)]
+    pub(crate) turned_off: bool,
 }
 
 /// The names of the entries, never a value: an operator's entry may hold a
@@ -106,6 +117,7 @@ impl std::fmt::Debug for ServiceBefore {
             .field("state", &self.state)
             .field("system_context", &self.system_context)
             .field("environment", &self.environment.as_deref().map(names_of))
+            .field("turned_off", &self.turned_off)
             .finish()
     }
 }
@@ -125,10 +137,14 @@ impl ServiceBefore {
                 .iter()
                 .any(|(n, v)| n.eq_ignore_ascii_case(SYSTEM_CONTEXT_SWITCH) && v == "1")
         });
+        let turned_off = environment.iter().flatten().any(|(n, v)| {
+            n.eq_ignore_ascii_case(WATCHER_RELAUNCH_ENV) && !watcher_relaunch_wanted(Some(v))
+        });
         Self {
             state,
             system_context,
             environment,
+            turned_off,
         }
     }
 
@@ -163,6 +179,27 @@ pub(crate) fn hand_over(cmd: &mut std::process::Command, before: Option<&str>) {
     };
 }
 
+/// One try at registering the service, by the child that made it.
+pub(super) struct Tried {
+    /// How the child ended. `Err` is its own error, or that it was ended at its
+    /// budget.
+    pub(super) answer: Result<(), String>,
+    /// What it had said by then: it created the service (`true`), or found one
+    /// and rewrote it in place (`false`). `None`: neither.
+    pub(super) created: Option<bool>,
+}
+
+impl Tried {
+    /// Whether the service that is there after this try is the one it
+    /// registered. The child's own word decides, however it ended: one ended at
+    /// its budget may have created the service first, and one that ended well
+    /// may have found somebody else's. Without a word its exit code is all there
+    /// is, and an error is no proof that it registered anything.
+    fn is_its_own(&self) -> bool {
+        self.created.unwrap_or(self.answer.is_ok())
+    }
+}
+
 /// What registering asks of the host besides the service itself:
 /// [`Registrar`] on Windows, a scripted host in the tests.
 pub(super) trait RegisterHandle: ServiceHandle {
@@ -173,7 +210,7 @@ pub(super) trait RegisterHandle: ServiceHandle {
     /// The installed daemon, if it is there.
     fn installed_exe(&mut self) -> Option<PathBuf>;
     /// `<exe> service install --as-service`, bounded.
-    fn register(&mut self, exe: &Path) -> Result<(), String>;
+    fn register(&mut self, exe: &Path) -> Tried;
     /// Put `entries` back into the registered service's `Environment`.
     fn restore_environment(&mut self, entries: &[(String, String)]) -> Result<(), String>;
     /// `<exe> enable-system-context`, bounded: the switch, a restart, and the
@@ -188,7 +225,7 @@ fn not_ours(
     wanted: bool,
     seen: &[ServiceLook],
 ) -> Option<&'static str> {
-    if !wanted {
+    if !wanted || before.is_some_and(|b| b.turned_off) {
         return Some("ROOMLERD_WATCHER_RELAUNCH=0 turned this off");
     }
     match before.map(|b| b.state) {
@@ -255,91 +292,137 @@ pub(super) fn settle_or_register(
         }
     };
 
-    // A missing service is final only once no installer runs. Asked in this
-    // order: a service that is missing after "no installer runs" was registered
-    // by none.
-    let from = elapsed();
-    loop {
-        let running = host.installer_running();
-        let waited = elapsed().saturating_sub(from);
-        if host.look().registered() {
+    match register_again(host, &elapsed, &pause, |said| step(&mut missing, said)) {
+        Tries::Failed => return (settled, Some(missing)),
+        Tries::Registered(exe) => {
+            missing.registered = true;
+            keep_what_it_had(host, &exe, ours, |said| step(&mut missing, said));
+        }
+        Tries::SomebodyElses(how) => {
             missing.registered = true;
             step(
                 &mut missing,
-                format!("registered by somebody else {} s later", waited.as_secs()),
+                format!("{how}: its Environment and its SystemContext mode are left as they are"),
             );
-            return (watch_service(name, host, &elapsed, &pause), Some(missing));
         }
-        if !running {
-            if !waited.is_zero() {
-                step(
-                    &mut missing,
-                    format!("waited {} s for Windows Installer", waited.as_secs()),
-                );
-            }
-            break;
-        }
-        if waited >= INSTALLER_QUIET_BUDGET {
-            step(
-                &mut missing,
-                format!(
-                    "Windows Installer still ran {} s later; waiting no longer",
-                    waited.as_secs()
-                ),
-            );
-            break;
-        }
-        pause(INSTALLER_POLL);
     }
+    (watch_service(name, host, &elapsed, &pause), Some(missing))
+}
 
-    if let Err(code) = host.may_create() {
-        step(
-            &mut missing,
-            format!(
-                "not registered: this watcher's account may not create a service (error {code}); \
-                 run `roomlerd service install --as-service` from an elevated shell"
-            ),
-        );
-        return (settled, Some(missing));
-    }
+/// What [`register_again`] ended on.
+enum Tries {
+    /// No service, and why is in the steps.
+    Failed,
+    /// Registered by one of the tries, with this binary.
+    Registered(PathBuf),
+    /// Registered, and by none of the tries as far as they said: how it was
+    /// found.
+    SomebodyElses(String),
+}
 
-    let mut registered_with = None;
+/// Have the installed binary register the service, at most [`MAX_REGISTERS`]
+/// times, and tell its registration from somebody else's.
+fn register_again(
+    host: &mut impl RegisterHandle,
+    elapsed: &impl Fn() -> Duration,
+    pause: &impl Fn(Duration),
+    mut step: impl FnMut(String),
+) -> Tries {
+    let from = elapsed();
+    let mut left = INSTALLER_QUIET_BUDGET;
     for attempt in 1..=MAX_REGISTERS {
         if attempt > 1 {
             pause(REGISTER_PAUSE);
         }
+        if registered_meanwhile(host, &mut left, elapsed, pause, &mut step) {
+            let later = elapsed().saturating_sub(from).as_secs();
+            return Tries::SomebodyElses(format!("registered by somebody else {later} s later"));
+        }
+        if let Err(code) = host.may_create() {
+            step(format!(
+                "not registered: this watcher's account may not create a service (error {code}); \
+                 run `roomlerd service install --as-service` from an elevated shell"
+            ));
+            return Tries::Failed;
+        }
         let Some(exe) = host.installed_exe() else {
-            step(
-                &mut missing,
-                "not registered: the installed roomlerd.exe is not there".to_string(),
-            );
-            break;
+            step("not registered: the installed roomlerd.exe is not there".to_string());
+            return Tries::Failed;
         };
-        let answer = host.register(&exe);
-        step(
-            &mut missing,
-            answered("service install --as-service", &answer),
-        );
-        // The service itself decides, not the exit code: a child ended at its
-        // budget may have registered it, and an answer nobody can check counts.
+        let tried = host.register(&exe);
+        step(answered("service install --as-service", &tried.answer));
+        // The service itself says whether it is there, not the exit code: a child
+        // ended at its budget may have registered it. Where nobody can check, the
+        // child's answer counts.
         let look = host.look();
-        if look.registered() || (answer.is_ok() && look == ServiceLook::Unreadable) {
-            missing.registered = true;
-            registered_with = Some(exe);
-            break;
+        let unchecked =
+            look == ServiceLook::Unreadable && (tried.answer.is_ok() || tried.created.is_some());
+        if look.registered() || unchecked {
+            return match tried.created {
+                _ if tried.is_its_own() => Tries::Registered(exe),
+                Some(_) => Tries::SomebodyElses("that try found it registered".to_string()),
+                None => Tries::SomebodyElses(
+                    "the service is there, and that try did not say that it registered it"
+                        .to_string(),
+                ),
+            };
         }
     }
-    let Some(exe) = registered_with else {
-        return (settled, Some(missing));
-    };
-    keep_what_it_had(host, &exe, ours, |said| step(&mut missing, said));
-    (watch_service(name, host, &elapsed, &pause), Some(missing))
+    Tries::Failed
+}
+
+/// Whether the service is registered by now, which is somebody else's doing:
+/// asked before every try. A missing service is final only once no installer
+/// runs, so this waits for Windows Installer, within what is `left` of
+/// [`INSTALLER_QUIET_BUDGET`].
+fn registered_meanwhile(
+    host: &mut impl RegisterHandle,
+    left: &mut Duration,
+    elapsed: &impl Fn() -> Duration,
+    pause: &impl Fn(Duration),
+    step: &mut impl FnMut(String),
+) -> bool {
+    let from = elapsed();
+    let had = *left;
+    loop {
+        // Asked in this order: a service that is missing after "no installer
+        // runs" was registered by none.
+        let running = host.installer_running();
+        let waited = elapsed().saturating_sub(from);
+        *left = had.saturating_sub(waited);
+        if host.look().registered() {
+            return true;
+        }
+        if !running {
+            // Asking takes its milliseconds: that is no wait.
+            if waited.as_secs() > 0 {
+                step(format!(
+                    "waited {} s for Windows Installer",
+                    waited.as_secs()
+                ));
+            }
+            return false;
+        }
+        if left.is_zero() {
+            // Said by the try that used the last of it up.
+            if !had.is_zero() {
+                step(format!(
+                    "Windows Installer still ran {} s later; waiting no longer",
+                    waited.as_secs()
+                ));
+            }
+            return false;
+        }
+        pause(INSTALLER_POLL);
+    }
 }
 
 /// The registered service gets back what the removed one had: its whole
-/// `Environment`, as the MSI's own carry puts it back, then SystemContext
-/// through the verb the MSI uses, which restarts the service and leaves the
-/// product's record saying ON (a rollback had written OFF over it).
+/// `Environment`, then SystemContext through the verb the MSI uses, which
+/// restarts the service and leaves the product's record saying ON (a rollback
+/// had written OFF over it). The MSI's own carry leaves the entries the
+/// installer owns to the installer's actions; here nothing runs after this but
+/// that verb, so every entry comes back as the live service had it.
 fn keep_what_it_had(
     host: &mut impl RegisterHandle,
     exe: &Path,
@@ -374,9 +457,10 @@ pub(super) use on_windows::{Registrar, handed_over};
 
 #[cfg(target_os = "windows")]
 mod on_windows {
-    use super::super::{ScmService, run_bounded, win32_code};
+    use super::super::{ScmService, run_and_read, run_bounded, win32_code};
     use super::*;
     use crate::win_service::{self, Registration, environment, lifecycle};
+    use std::process::Stdio;
     use windows_service::service::{ServiceAccess, ServiceStartType};
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
@@ -479,12 +563,17 @@ mod on_windows {
             .filter(|exe| exe.is_absolute() && exe.is_file())
         }
 
-        fn register(&mut self, exe: &Path) -> Result<(), String> {
-            run_bounded(
+        fn register(&mut self, exe: &Path) -> Tried {
+            let (answer, said) = run_and_read(
                 exe,
                 &["service", "install", "--as-service"],
                 REGISTER_BUDGET,
-            )
+                Stdio::piped(),
+            );
+            Tried {
+                answer,
+                created: lifecycle::Registered::created_in(&said),
+            }
         }
 
         fn restore_environment(&mut self, entries: &[(String, String)]) -> Result<(), String> {

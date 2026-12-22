@@ -185,6 +185,8 @@ paths:
 ⚠️ **The watcher registers a per-Machine service an update left unregistered, and never undoes a person** (#5098, `agents/roomlerd/src/post_install/missing_service.rs`, `docs/update-outcome.md` §3).
 - What the service was is read by the UPDATER, before the installer starts, and handed on in the watcher's own environment. Read later it is gone, and the record of the last switch says OFF after a rollback.
 - Only a service that was registered and not disabled comes back, and not one the watcher saw removed after the install. A new reason to register needs its own proof that the service was there.
+- `ROOMLERD_WATCHER_RELAUNCH=0` counts in the service's own `Environment` too, read from what the updater handed on: an attended worker does not inherit that block, so a switch read from the watcher's environment alone is dead there.
+- Its `Environment` and its mode go back only into a service one of the watcher's own tries created. The answer of `service install` is the evidence (`Registered::answer` and `created_in`, `win_service/lifecycle.rs`), and the child can be another release's: those words are a contract.
 - Only `Program Files\Roomler\roomlerd.exe`, as Windows names the folder, registers it: the watcher runs as LocalSystem on a SystemContext host, so never the `--origin-exe` path, the staged copy or a bare name.
 - Names of `Environment` entries go into the record and the log, never a value.
 - `installer-smoke` makes `RegisterService` fail by editing the built MSI's table. No property or variable of the product may do it.

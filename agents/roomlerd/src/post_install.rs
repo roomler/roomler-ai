@@ -1218,7 +1218,10 @@ fn user_daemon_needs_a_start(status: &InstallStatus) -> bool {
 /// FR-150 P1b's kill switch: `ROOMLERD_WATCHER_RELAUNCH=0` in the daemon's
 /// environment, which the watcher inherits, keeps the per-user arm master's:
 /// a start only after a failure ([`start_user_daemon_after_a_failure`]).
-/// #5098: and the per-Machine arm registers no missing service.
+/// #5098: and the per-Machine arm registers no missing service. There it counts
+/// in the service's own `Environment` as well
+/// ([`missing_service::ServiceBefore`]): an attended worker's watcher does not
+/// inherit that block.
 pub const WATCHER_RELAUNCH_ENV: &str = "ROOMLERD_WATCHER_RELAUNCH";
 
 /// Past the first one-shot, which fires 60 s after `RegisterAutostart`
@@ -1356,41 +1359,109 @@ fn relaunch_user_daemon(
 /// start, how long it was given, or its exit code with the last line it wrote.
 #[cfg(target_os = "windows")]
 fn run_bounded(exe: &Path, args: &[&str], budget: Duration) -> Result<(), String> {
+    run_and_read(exe, args, budget, std::process::Stdio::null()).0
+}
+
+/// [`run_bounded`], and what the child wrote on its stdout, when `stdout` is a
+/// pipe: also what it wrote before it was ended. It runs in the folder of its own
+/// exe.
+#[cfg(target_os = "windows")]
+fn run_and_read(
+    exe: &Path,
+    args: &[&str],
+    budget: Duration,
+    stdout: std::process::Stdio,
+) -> (Result<(), String>, String) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut child = std::process::Command::new(exe)
-        .args(args)
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run {}: {e}", exe.display()))?;
+        .stdout(stdout)
+        .stderr(std::process::Stdio::piped());
+    if let Some(dir) = exe.parent().filter(|dir| dir.is_absolute()) {
+        cmd.current_dir(dir);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let why = format!("could not run {}: {e}", exe.display());
+            return (Err(why), String::new());
+        }
+    };
+    let out = child.stdout.take().map(ReadAside::start);
+    let err = child.stderr.take().map(ReadAside::start);
     let began = std::time::Instant::now();
-    let status = loop {
+    let ended = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => break Ok(status),
             Ok(None) if began.elapsed() < budget => std::thread::sleep(Duration::from_millis(250)),
             Ok(None) => {
                 let _ = child.kill();
-                return Err(format!("no answer in {} s", budget.as_secs()));
+                break Err(format!("no answer in {} s", budget.as_secs()));
             }
-            Err(e) => return Err(format!("waiting for it: {e}")),
+            Err(e) => break Err(format!("waiting for it: {e}")),
         }
     };
-    if status.success() {
-        return Ok(());
+    let said = out.map(ReadAside::said).unwrap_or_default();
+    let answer = ended.and_then(|status| {
+        if status.success() {
+            return Ok(());
+        }
+        let wrote = err.map(ReadAside::said).unwrap_or_default();
+        let last = wrote
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .unwrap_or("");
+        Err(format!("exit {}: {last}", status.code().unwrap_or(-1)))
+    });
+    (answer, said)
+}
+
+/// A child's pipe, read on a thread of its own as it fills: a full one would hold
+/// the child up, and a process the child started can keep it open after the child
+/// has ended.
+#[cfg(target_os = "windows")]
+struct ReadAside {
+    thread: std::thread::JoinHandle<()>,
+    so_far: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+#[cfg(target_os = "windows")]
+impl ReadAside {
+    /// How long [`Self::said`] waits for the pipe's end.
+    const REST: Duration = Duration::from_secs(2);
+
+    fn start(mut pipe: impl std::io::Read + Send + 'static) -> Self {
+        let so_far = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = so_far.clone();
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut all) = into.lock() {
+                    all.extend_from_slice(&buf[..n]);
+                }
+            }
+        });
+        Self { thread, so_far }
     }
-    let mut said = String::new();
-    if let Some(mut err) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut err, &mut said);
+
+    /// Everything the child wrote, once it has ended.
+    fn said(self) -> String {
+        let began = std::time::Instant::now();
+        while !self.thread.is_finished() && began.elapsed() < Self::REST {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.so_far
+            .lock()
+            .map(|all| String::from_utf8_lossy(&all).into_owned())
+            .unwrap_or_default()
     }
-    let last = said
-        .lines()
-        .map(str::trim)
-        .rfind(|l| !l.is_empty())
-        .unwrap_or("");
-    Err(format!("exit {}: {last}", status.code().unwrap_or(-1)))
 }
 
 /// The Windows host of the ladder: this person's daemon for the default
@@ -1821,9 +1892,13 @@ impl ServiceHandle for ScmService {
             Ok(status) => match status.current_state {
                 // #5098 — the SCM opens an entry an earlier delete marked, and
                 // reports the state its host is in (`lifecycle::Scm::open`). Asked
-                // only of one that is stopping or stopped: a delete that waited
-                // for the stop leaves no other, and a context that may not ask
-                // (it needs CHANGE_CONFIG) keeps the state it read.
+                // only of one that is stopping or stopped, which is what a delete
+                // that waited for the stop leaves; a context that may not ask (it
+                // needs CHANGE_CONFIG) keeps the state it read. A host that did not
+                // stop in time is deleted all the same
+                // (`lifecycle::Retired::DeletedWhileRunning`) and reads Running
+                // until it exits. Not asked there: a healthy update reads Running
+                // every half second, and asking is a change that changes nothing.
                 ServiceState::Stopped | ServiceState::StopPending
                     if crate::win_service::marked_for_delete(self.name) == Some(true) =>
                 {
@@ -4293,5 +4368,51 @@ mod tests {
         assert_eq!(read("msi-wedged.log"), "second wedge");
         assert_eq!(read("msi-wedged.prev.log"), "first wedge");
         println!("{CHECKED}");
+    }
+
+    #[cfg(target_os = "windows")]
+    fn cmd_exe() -> PathBuf {
+        PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\cmd.exe")
+    }
+
+    /// #5098 — a verb of the installed binary runs in that binary's own folder,
+    /// whatever folder the watcher runs in.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_verb_runs_in_the_folder_of_its_own_exe() {
+        let exe = cmd_exe();
+        let (answer, said) = run_and_read(
+            &exe,
+            &["/c", "cd"],
+            Duration::from_secs(60),
+            std::process::Stdio::piped(),
+        );
+        assert_eq!(answer, Ok(()));
+        let folder = exe.parent().unwrap().display().to_string();
+        assert!(said.trim().eq_ignore_ascii_case(&folder), "{said:?}");
+    }
+
+    /// #5098 — what a child said before it was ended is read, though a process it
+    /// started still holds its stdout, and so are its error and its exit code.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn what_a_child_said_before_it_was_ended_is_read() {
+        let began = std::time::Instant::now();
+        let (answer, said) = run_and_read(
+            &cmd_exe(),
+            &["/c", "echo Service registered: x& ping -n 60 127.0.0.1 >&2"],
+            Duration::from_secs(1),
+            std::process::Stdio::piped(),
+        );
+        assert_eq!(answer, Err("no answer in 1 s".to_string()));
+        assert!(said.starts_with("Service registered: x"), "{said:?}");
+        assert!(began.elapsed() < Duration::from_secs(40));
+
+        let refused = run_bounded(
+            &cmd_exe(),
+            &["/c", "echo first>&2& echo access is denied>&2& exit 7"],
+            Duration::from_secs(60),
+        );
+        assert_eq!(refused, Err("exit 7: access is denied".to_string()));
     }
 }

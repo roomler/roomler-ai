@@ -6512,24 +6512,7 @@ fn service_install_as_service() -> Result<()> {
     let exe = std::env::current_exe().context("locating current_exe for service install")?;
     let registered = win_service::install(&exe).context("registering Roomler with the SCM")?;
     // #3230 — the answer reaches the installer log as well as the terminal.
-    match registered {
-        // #3115 — an existing service is reconfigured, never deleted: it keeps
-        // running on its old configuration until its next start.
-        win_service::lifecycle::Registered::Reconfigured => logging::answer(format!(
-            "Service reconfigured in place: {} ({}). A running service keeps running; \
-             the change applies from its next start.",
-            win_service::NEW_SERVICE_NAME,
-            win_service::SERVICE_DISPLAY_NAME
-        )),
-        win_service::lifecycle::Registered::Created
-        | win_service::lifecycle::Registered::CreatedAfterDelete => logging::answer(format!(
-            "Service registered: {} ({}). Launching `sc start {}` will run the service \
-             under LocalSystem; AutoStart fires on next boot.",
-            win_service::NEW_SERVICE_NAME,
-            win_service::SERVICE_DISPLAY_NAME,
-            win_service::NEW_SERVICE_NAME
-        )),
-    }
+    logging::answer(registered.answer());
     // FR-84 D6 — the machine-wide companion login start (`HKLM\…\Run`),
     // written here because this is the elevated step every perMachine install
     // and upgrade runs (the MSI's RegisterService CA, as LocalSystem). A fresh
