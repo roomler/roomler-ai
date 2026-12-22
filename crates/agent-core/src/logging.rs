@@ -674,15 +674,23 @@ fn step_slot() -> std::sync::MutexGuard<'static, Option<Step>> {
 
 /// #3230 — begin the record of a step the per-Machine MSI runs: one line with
 /// the command, the version and the account, before the step does anything.
-/// Windows Installer throws away a custom action's stdout and stderr, so this
-/// log is the only place that says which step ran and how it ended. Call it
-/// after [`init`].
+/// Windows Installer keeps none of what a custom action prints (msiexec's own
+/// log has its return code alone), so this log is the only place that says
+/// which step ran and how it ended. Call it after [`init`].
+///
+/// FR-169 — the line also says whether the step's console has a window
+/// ([`console_window`]): `no` for a step the MSI runs through the launcher
+/// (`roomlerdw.exe`), `yes` for one started as `roomlerd.exe` itself, as every
+/// step was before FR-169, when an update opened terminal windows on the
+/// person's screen. A fleet host's own log answers whether an update opened a
+/// window, with no sampler.
 pub fn begin_step(command: &str, version: &str, account: Option<&str>) {
     tracing::info!(
         target: STEP_TARGET,
         %version,
         pid = std::process::id(),
         account = %account.unwrap_or("unknown"),
+        console_window = %console_window(),
         "installer step started: roomlerd {command}"
     );
     *step_slot() = Some(Step {
@@ -690,6 +698,28 @@ pub fn begin_step(command: &str, version: &str, account: Option<&str>) {
         started: Instant::now(),
         answer: None,
     });
+}
+
+/// FR-169 — whether this process's console has a window: `yes` or `no`, and
+/// `n/a` off Windows. A console started with `CREATE_NO_WINDOW` (the launcher's
+/// spawn, the supervisor's worker) has none, and neither has a process with no
+/// console at all; a console program started by msiexec, or in a terminal, has
+/// one.
+fn console_window() -> &'static str {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        // SAFETY: no arguments; reads this process's own console.
+        if unsafe { GetConsoleWindow() }.is_null() {
+            "no"
+        } else {
+            "yes"
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "n/a"
+    }
 }
 
 /// #3230 — a verb's answer: on stdout, as it always was, and inside a step, in
@@ -2236,6 +2266,42 @@ mod tests {
             let start = log.lines().nth(started.unwrap()).unwrap();
             assert!(start.contains("version=9.9.9-test"), "{start}");
             assert!(start.contains("account=S-1-5-18"), "{start}");
+            // FR-169 — the start line says whether the console has a window.
+            assert!(start.contains("console_window="), "{start}");
+        }
+
+        /// FR-169 — a step started as the launcher (`roomlerdw.exe`) starts it,
+        /// with `CREATE_NO_WINDOW` and `NUL` for its stdio, says on its start
+        /// line that its console has no window, and still leaves its whole record.
+        #[cfg(windows)]
+        #[test]
+        fn a_step_the_launcher_starts_says_its_console_has_no_window() {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let tmp = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "logging::tests::installer_log::child_runs_a_step_that_fails",
+                    "--nocapture",
+                ])
+                .env(CHILD, "3")
+                .env("ROOMLER_TEST_LOG_DIR", tmp.path())
+                .env_remove("RUST_LOG")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let log = installer_log_text(tmp.path());
+            let start = log
+                .lines()
+                .find(|l| l.contains(&format!("installer step started: roomlerd {COMMAND}")))
+                .unwrap_or_else(|| panic!("no start line: {log}"));
+            assert!(start.contains("console_window=no"), "{start}");
+            assert!(log.contains("installer step failed"), "{log}");
         }
 
         /// #3230 — a person who runs the same verb in a terminal sees what it always

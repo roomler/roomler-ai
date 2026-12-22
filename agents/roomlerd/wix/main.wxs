@@ -217,10 +217,11 @@
                              terminal opens on the person's desktop. The workflow
                              builds target\release\roomlerdw.exe via
                              `cargo build -p roomlerdw [dash][dash]release` and signs
-                             it with the rest of the payload. Per-user only: the
-                             service's supervisor starts its worker windowless by
-                             itself. HKCU KeyPath like siblings (ICE38,
-                             user-profile dir). -->
+                             it with the rest of the payload. The per-Machine MSI
+                             ships it too since FR-169, for its custom actions
+                             alone: the service's supervisor starts its worker
+                             windowless by itself. HKCU KeyPath like siblings
+                             (ICE38, user-profile dir). -->
                         <Component Id='LauncherExe' Guid='5EB7791A-B52B-4E33-ADE3-2026B3AAA188'>
                             <RegistryValue
                                 Root='HKCU'

@@ -1335,9 +1335,10 @@ mod windows {
         })
     }
 
-    /// #3292 — what the task runs: the windowless launcher the per-user MSI puts
-    /// beside this EXE. Without one (the per-machine folder, a developer's build)
-    /// it is this EXE, as it always was, and a console window with it. The launcher
+    /// #3292 — what the task runs: the windowless launcher the MSI puts beside
+    /// this EXE (both MSIs since FR-169). Without one (a developer's build, a
+    /// per-Machine install from before FR-169) it is this EXE, as it always was,
+    /// and a console window with it. The launcher
     /// starts its own sibling, so `current_exe` is `roomlerd.exe` either way when
     /// an MSI's custom action runs this through the launcher.
     fn task_command(exe: &Path) -> PathBuf {

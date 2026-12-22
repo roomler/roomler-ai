@@ -4,9 +4,9 @@ license = "MPL-2.0"
 publish = false
 version.workspace = true
 edition.workspace = true
-description = "Windowless launcher the per-user Scheduled Task runs, so the daemon opens no console on the desktop (#3292)."
+description = "Windowless launcher the per-user Scheduled Task and both MSIs' installer steps run, so the daemon opens no console on the desktop (#3292, FR-169)."
 
-# The per-user MSI installs this beside roomlerd.exe. The name carries the `w`
+# Both MSIs install this beside roomlerd.exe (the per-Machine one since FR-169). The name carries the `w`
 # of pythonw.exe and javaw.exe, and it must keep dodging "install", "setup",
 # "update" and "patch": Windows UAC's installer detection elevates by file name.
 [[bin]]

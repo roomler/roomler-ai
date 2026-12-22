@@ -832,7 +832,18 @@ fn verify_new_binary(
         .or_else(|| std::env::current_exe().ok());
     if let Some(p) = &exe {
         outcome.new_binary_path = Some(p.display().to_string());
-        match std::process::Command::new(p).arg("--version").output() {
+        let mut probe = std::process::Command::new(p);
+        probe.arg("--version");
+        // FR-169 — a console of its own with no window, whatever console the
+        // watcher has: a console program started from a process with none opens
+        // one on the signed-in person's screen.
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            probe.creation_flags(CREATE_NO_WINDOW);
+        }
+        match probe.output() {
             Ok(out) if out.status.success() => {
                 let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 outcome.new_binary_version = Some(version.clone());
@@ -1028,8 +1039,14 @@ fn recovery_program(tool: &str) -> PathBuf {
 /// no such process — already gone, which is fine).
 #[cfg(target_os = "windows")]
 fn run_recovery_cmd(cmd: &str, args: &[&str]) {
+    use std::os::windows::process::CommandExt;
+    // FR-169 — a console of its own with no window, whatever console the
+    // watcher has (#4302 gives it one with no window; a tool started from a
+    // process with none would open one on the signed-in person's screen).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     match std::process::Command::new(recovery_program(cmd))
         .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
     {
         Ok(out) => {

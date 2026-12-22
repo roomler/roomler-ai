@@ -98,8 +98,11 @@ paths:
 `agents/roomler-tunnel-installer` (rc.59) were retired in P4c-2.
 - **The tunnel CLI's `self-update` is kept.** It is the sole updater for tunnel-only hosts ("one updater" is per-role; daemon hosts get `roomler.exe` refreshed by the MSI).
 
-⚠️ **The per-user task, the MSI's custom actions and the Start menu entry run `roomlerdw.exe`, never `roomlerd.exe`** (#3292, `docs/installation.md`).
+⚠️ **The per-user task, BOTH MSIs' custom actions and the Start menu entry run `roomlerdw.exe`, never `roomlerd.exe`** (#3292, FR-169, `docs/installation.md`).
 - Windows opens a terminal for a console program started from any of those, on the person's desktop, and closing it stopped the device.
+- The per-Machine MSI's too (FR-169): an update opened terminal windows on the person's screen; closing one ends its step and can roll the install back (`EnableSystemContext` is `Return='check'`).
+  - A new per-Machine EXE custom action takes FileKey `roomlerdw_exe`; its rollback partner too, since it runs before the files are put back. Only the per-user rollback actions, which run once the OLD files are back, run `roomlerd.exe`. `every_msi_step_runs_the_windowless_launcher` and installer-smoke (the built `CustomAction` table; how many times each step starts over seven installer runs, each start line with `console_window=no`) hold it. A new step, or a new installer run in that cell, changes its counts.
+  - The first hop onto a release with the launcher still opens one window: the old product's removal runs from the OLD cached MSI.
 - `FreeConsole` first thing does not help (the console exists before `main`), and `conhost --headless` is an EDR rule.
 - The launcher leaves with the daemon's exit code and holds it in a kill-on-close job, because `schtasks /End` kills the launcher alone (measured).
 - What the daemon spawns stays out of that job, or `msiexec` dies with it on an update.
@@ -117,7 +120,7 @@ paths:
 - The SDDL stays exactly `O:<sid>D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;<sid>)`: the owner and access a medium registration already gives, never a grant to anyone else.
 - The start task is no account's autostart, so `account_of` must keep reading no account in its name.
 
-⚠️ **Every custom action of the per-user MSI runs a step that writes its start and end lines in the person's log** (FR-150, `is_per_user_step` in `agents/roomlerd/src/app.rs`), because Windows Installer throws a custom action's output away.
+⚠️ **Every custom action of the per-user MSI runs a step that writes its start and end lines in the person's log** (FR-150, `is_per_user_step` in `agents/roomlerd/src/app.rs`), because Windows Installer keeps none of a custom action's output (msiexec's log has its return code alone).
 - `every_per_user_msi_step_writes_its_record` holds a new per-user action to it, as `the_installer_role_is_what_each_msi_runs_as_local_system` holds the per-Machine ones.
 
 ⚠️ **The per-user arm of `cleanup-legacy-install` ends a task before it deletes it, and stops the account's daemon only after the delete** (#3885, `docs/installation.md`).
@@ -175,7 +178,7 @@ paths:
 - The installer's Restart Manager session ends a console program that holds a file the install replaces, and one that shares a console with such a program.
 - So the staged watcher has everything it loads beside it, in the updater's own staging folder, and a console of its own: `CREATE_NO_WINDOW` alone (`watcher_creation_flags`, `agents/roomlerd/src/updater.rs`).
 - Never `CREATE_NEW_PROCESS_GROUP` (it turns Ctrl+C off for the watcher) and never a console handler that answers TRUE (it keeps the watcher through every event): the installer must still be able to stop it.
-- Never `DETACHED_PROCESS`: a console tool the watcher runs (`taskkill` on a wedge, spawned by `run_recovery_cmd` with no flags of its own) would open a window on the signed-in desktop.
+- Never `DETACHED_PROCESS`: a console tool the watcher runs without `CREATE_NO_WINDOW` of its own would open a window on the signed-in desktop (`run_recovery_cmd`'s `taskkill` has had one since FR-169; a future spawn may not).
 - Its handler only notes the stop in `last-install.json`, waiting at most 200 ms for the record (`console_event_answer`, `agents/roomlerd/src/post_install.rs`). `docs/update-outcome.md` §3.
 
 ⚠️ **`<RestartOnFailure>` is not a supervisor**: it restarted nothing after exit 1 or `0xC000013A`.

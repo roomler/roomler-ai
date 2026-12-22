@@ -159,12 +159,12 @@ exec roomlerd run
   ([`updater.rs:2031`](../agents/roomlerd/src/updater.rs#L2031)). Every run that
   is not a full removal restarts the service through the SCM
   (`EnableSystemContext`, `DisableSystemContext` or `KeepSystemContext`,
-  [`wix-perMachine/main.wxs:689-697`](../agents/roomlerd/wix-perMachine/main.wxs#L689-L697)),
+  [`wix-perMachine/main.wxs:734-742`](../agents/roomlerd/wix-perMachine/main.wxs#L734-L742)),
   which stops it when it is running and then starts it
   ([`win_service/environment.rs:401-408`](../agents/roomlerd/src/win_service/environment.rs#L401-L408)).
   A major upgrade stops it earlier, when the old product's removal runs
   `service uninstall --as-service`
-  ([`wix-perMachine/main.wxs:698-700`](../agents/roomlerd/wix-perMachine/main.wxs#L698-L700),
+  ([`wix-perMachine/main.wxs:743-745`](../agents/roomlerd/wix-perMachine/main.wxs#L743-L745),
   [`win_service/lifecycle.rs:293`](../agents/roomlerd/src/win_service/lifecycle.rs#L293)).
   The worker takes either stop as an OS-initiated stop
   ([`app.rs:6201-6208`](../agents/roomlerd/src/app.rs#L6201-L6208)), finds no

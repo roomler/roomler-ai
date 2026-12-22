@@ -205,7 +205,7 @@ then shows today's two rows.
   on an explicit App ID `com.roomler.agent`. Apple's answer and its timing are not ours.
 - **If granted:** a Developer ID provisioning profile for that App ID carrying the entitlement; the profile
   embedded as `roomlerd.app/Contents/embedded.provisionprofile` before the bundle is sealed; the key added to
-  `entitlements.plist`; the release's assertion (`release-agent.yml:3383-3397`) extended to the key and the
+  `entitlements.plist`; the release's assertion (`release-agent.yml:3384-3398`) extended to the key and the
   profile. ⚠️ A binary that claims a restricted entitlement without a valid profile does not launch, which would
   take every Mac's daemon down at its next update. Hence the kill switch: the profile step behind a repository
   variable, a lab-only build first, and a release that can be withdrawn. Whether the entitlement covers the capture
@@ -222,7 +222,7 @@ itself. Turning the mDNS resolver off would move the prompt to the first local c
 candidates the OS resolver did not answer. Moving the peer into the root half is FR-43-sized ICE work on a
 field-sensitive path that removes one prompt of four. So the session's paths stay as they are; the prompt is
 answered at install (c) or by one click through the picture (d). One change: the bundle gains an
-`NSLocalNetworkUsageDescription` (`release-agent.yml:3209-3230`), so the prompt says why: "roomlerd connects
+`NSLocalNetworkUsageDescription` (`release-agent.yml:3210-3231`), so the prompt says why: "roomlerd connects
 directly to a controller on this network, so remote control from the same network does not go through the
 internet."
 

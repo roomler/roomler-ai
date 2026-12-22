@@ -2,7 +2,11 @@
 // Copyright (C) 2026 G ROX EOOD
 //! `roomlerdw.exe` — what the per-user Scheduled Task runs, so the daemon has
 //! no window (#3292), and since FR-150 P2 (#3295) its supervisor. The `w` is the
-//! one in `pythonw.exe` and `javaw.exe`.
+//! one in `pythonw.exe` and `javaw.exe`. Every custom action of both MSIs runs
+//! it too (the per-Machine one since FR-169): the updater starts msiexec in the
+//! signed-in person's session, and a step started as `roomlerd.exe` got a
+//! terminal on that person's screen. Those verbs are waited for once, and the
+//! launcher leaves with the step's exit code, which `Return='check'` reads.
 //!
 //! # Why
 //!
@@ -68,7 +72,7 @@ fn main() -> ! {
 
 #[cfg(not(windows))]
 fn main() {
-    // The workspace builds on every OS; only the Windows per-user MSI ships this.
+    // The workspace builds on every OS; only the Windows MSIs ship this.
     eprintln!("roomlerdw is the Windows Scheduled Task's launcher: nothing to do here");
     std::process::exit(2);
 }
