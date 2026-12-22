@@ -2538,15 +2538,15 @@ control-channel JSON, and the baseline holds no verbs.
 
 **The media paths (FR-135 §7.1).** Each FR-135 phase adds a media path's new code beside
 the old, and two temporary keys choose between them per session:
-`rc_media_legacy` sends a session back to old code, and `rc_media_canary`, local only,
-turns new code on before its default does. Precedence is legacy, then canary, then the
+`rc_media_legacy` sends a session back to old code, and `rc_media_canary`
+turns new code on before its default does (set on the device, or pushed within FR-167 D23's line). Precedence is legacy, then canary, then the
 built-in default. Entries match whole names. The one read is each session's open
 (`RemoteConfigServices::media_paths`), and the session keeps what it read until it ends.
 
 ```mermaid
 flowchart LR
   L["rc_media_legacy<br/>pushable, live"] --> R{"resolve, per path,<br/>in dependency order"}
-  C["rc_media_canary<br/>this device only"] --> R
+  C["rc_media_canary<br/>the device, or an administrator's push"] --> R
   D["built-in default"] --> R
   R -->|old| O["the path's old code"]
   R -->|new| N["the path's new code"]
@@ -2559,7 +2559,8 @@ flowchart LR
 | `media_plan` | R2 | yes | new |
 | `capture_wait` | R4a | yes | old. On with `rc_media_canary=capture_wait` ([§5.1g](#the-datachannel-pumps-wait-behind-capture_wait-fr-135-r4a)) |
 | `capture_stage` | R4b | yes, the FFmpeg DC pump only | old. On with `rc_media_canary=capture_wait,capture_stage` ([§5.1g](#the-ffmpeg-datachannel-pump-captures-on-a-stage-behind-capture_stage-fr-135-r4b)) |
-| `dc_sink`, `high_refresh`, `zero_copy_shared`, `encode_stage`, `cell_table`; `sctp_rto`, `rtp_sink`, `recording_door` | R5 to R14 | the first five (R7, R12, R5, R8, R10) yes, each behind a device's canary that names what it stands on ([rc-media-pipeline.md §2](rc-media-pipeline.md)); `cell_table` also waits for a hello rendered from the rows ([rc-media-pipeline.md §15](rc-media-pipeline.md#15-r10-first-part-the-hello-the-pick-and-the-rtp-track-read-the-cell-table-fr-167)); the other three not yet | old |
+| `dc_sink` | R7 | yes, the FFmpeg DC pump ([§11.13a](#1113a-the-data-channel-sink-fr-135-r7)) | **new** since FR-167 D38. A pushed `rc_media_legacy=dc_sink` sends the device's next session back |
+| `high_refresh`, `zero_copy_shared`, `encode_stage`, `cell_table`; `sctp_rto`, `rtp_sink`, `recording_door` | R5 to R14 | the first four (R12, R5, R8, R10) yes, each behind a device's canary that names what it stands on ([rc-media-pipeline.md §2](rc-media-pipeline.md)); `cell_table` also waits for a hello rendered from the rows ([rc-media-pipeline.md §15](rc-media-pipeline.md#15-r10-first-part-the-hello-the-pick-and-the-rtp-track-read-the-cell-table-fr-167)); the other three not yet | old |
 | `cross_adapter` | R17 | the proof, and the SYSTEM arm's route across adapters on a host in its class ([below](#the-system-arms-route-across-adapters-fr-135-r17)) | old. In `rc_media_canary` it runs the proof ([below](#the-cross-adapter-proof-fr-135-r17)), and the route where the proof passed and `zero_copy` is on. A pushed `rc_media_legacy` naming it sends the device's next session back |
 | `copy_readback` | R17 | the proof, and the SYSTEM arm's readback through the COPY queue ([below](#the-system-arms-readback-through-the-copy-queue-fr-135-r17)) | old. In `rc_media_canary` it runs the proof, and the readback where the proof passed |
 
@@ -3146,10 +3147,10 @@ MacBook proves what it buys.
 ⚠️ **Only a device's canary runs it, by construction.** `high_refresh` stands on four paths:
 `capture_wait`, `capture_stage`, R7's `dc_sink` (FR-135 §7.1) and D34's `one_clock` (FR-167 D34).
 A device turns it on with `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`, and
-the entry brings `one_clock` (`media_paths::resolve_guarded`, below). A canary that leaves one of
-the first three out is refused `high_refresh:requires:<path>` ([`media_paths.rs:680`](../agents/roomlerd/src/media_paths.rs#L680)).
-A flipped default takes only where the first three are new (`:692`), so R12's flip waits for
-R7's, and there it brings `one_clock` as a canary entry does (#5040's review, m1). So a release
+the entry brings `one_clock` (`media_paths::resolve_guarded`, below). A canary that leaves the wait or
+the stage out is refused `high_refresh:requires:<path>` ([`media_paths.rs:680`](../agents/roomlerd/src/media_paths.rs#L680)).
+A flipped default takes only where the first three are new (`:692`), so R12's flip waits for the
+wait's and the stage's (R7's is on: FR-167 D38), and there it brings `one_clock` as a canary entry does (#5040's review, m1). So a release
 that flips `high_refresh`'s default takes it with `one_clock`'s default still off, and it can never
 run new code over an old `one_clock`.
 The viewer's half, the pointer-move gap per rate tier and the MediaCapabilities query from the
@@ -5943,8 +5944,8 @@ short session's reading carries its first window only, as above.
 
 ### 11.13a The data-channel sink (FR-135 R7)
 
-`dc_sink` (#4985, off by default, `rc_media_canary=dc_sink`) gives the FFmpeg data-channel pump's
-send side to a sink that owns the channel (`agents/roomlerd/src/media_sink.rs`). On the old path
+`dc_sink` (#4985, on by default since FR-167 D38; `rc_media_legacy=dc_sink` is its kill switch)
+gives the FFmpeg data-channel pump's send side to a sink that owns the channel (`agents/roomlerd/src/media_sink.rs`). On the old path
 the send task holds the `video-bytes` mutex through each frame's chunked send, and the pump takes
 the same mutex after every encode, so a frame waits out the previous send before it is stamped:
 the wait `dc_lock_ms` shows and `send_wait` and the age miss (FR-135 §2.5). Under the sink:
@@ -5979,10 +5980,10 @@ the wait `dc_lock_ms` shows and `send_wait` and the age miss (FR-135 §2.5). Und
   while `dc_lock_ms` reached 8.6 s (#4958). The sink stamps it at encode end, so its age holds the
   wait. Compare the two arms' age only with FR-167 D27's correction.
 
-**`fresh_park` (FR-167 D37, off).** On a relayed path, the pass also waits out the frame on the
+**`fresh_park` (FR-167 D37, off; D38 keeps it off on its read of 2026-12-22).** On a relayed path, the pass also waits out the frame on the
 wire before it takes the next, so none waits encoded; nothing is dropped and no key frame asked.
 Its cost is the capture and encode no longer overlapping the send: fewer frames on a saturated
-relayed link. On with `rc_media_canary=dc_sink,fresh_park`, since it stands on `dc_sink`.
+relayed link. On with `rc_media_canary=fresh_park`: it stands on `dc_sink`, which is on.
 
 | Step | What the pump does under it | Where |
 |---|---|---|

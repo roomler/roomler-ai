@@ -7,8 +7,8 @@
 //!   through remote config: it can only ever take a new path away, which is why
 //!   `MANAGE_AGENTS` is enough (FR-132 decision 1's reasoning).
 //! - `rc_media_canary` turns a path's new code ON before its built-in default
-//!   does. Local only, and absent from `DesiredConfig`: turning a path on stays
-//!   a decision made on the device or by a release, as `zero_copy` is.
+//!   does. Set on the device, or pushed within FR-167 D23's line (an
+//!   administrator's, to a device that opted in), behind the crash guard.
 //!
 //! Precedence: legacy beats canary, which beats the built-in default. Both are
 //! comma lists matched by EQUALITY, never by prefix, and `none` names nothing.
@@ -230,25 +230,25 @@ impl Rules {
     /// adapters there, on a host in its class (PR 3,
     /// `system_context::cross_adapter`).
     ///
-    /// R7's data-channel sink likewise (#4985), on the FFmpeg DataChannel
-    /// pump (`crate::media_sink`): built and off by default, on with
-    /// `rc_media_canary=dc_sink`. It stands on nothing, and `encode_stage` and
-    /// `high_refresh` stand on it, so `rc_media_legacy=dc_sink` keeps those on
-    /// their old paths too.
+    /// R7's data-channel sink (#4985), on the FFmpeg DataChannel pump
+    /// (`crate::media_sink`), is built and ON by default since FR-167 D38. It
+    /// stands on nothing, and `encode_stage`, `high_refresh` and `fresh_park`
+    /// stand on it, so its kill switch, `rc_media_legacy=dc_sink`, keeps those
+    /// on their old paths too.
     ///
-    /// R12's `high_refresh` is built and off by default too (FR-167, #4995).
+    /// R12's `high_refresh` is built and off by default (FR-167, #4995).
     /// It stands on `capture_wait`, `capture_stage` and `dc_sink` (§7.1's
     /// second table), so a device turns it on with
     /// `rc_media_canary=capture_wait,capture_stage,dc_sink,high_refresh`, and
     /// its default, once flipped, takes only where the three under it are new:
-    /// R12's flip waits for R7's by construction. Its first part is the ladder
+    /// it waits for the wait's and the stage's. Its first part is the ladder
     /// above 25 M (`encode::aimd::Ladder`) and VideoToolbox's low-delay flag
     /// above 60 fps.
     ///
     /// FR-135 R8 (#5003, FR-167 D25) — `encode_stage` is built and off by
     /// default: the FFmpeg data-channel pump's frame path on a stage thread,
     /// with the rate law on a controller task. It stands on the same three as
-    /// `high_refresh`, so a canary takes it only with all three, and
+    /// `high_refresh`, so a canary takes it only where they are new, and
     /// `rc_media_legacy=encode_stage` sends a session back to the old pump.
     ///
     /// R5's `zero_copy_shared` is built and off by default too (FR-167, #4987,
@@ -293,8 +293,8 @@ impl Rules {
     /// FR-167 D37 — `fresh_park` is built and off by default: on a relayed
     /// path, R7's pump takes its next frame only once nothing it handed to the
     /// sink is unsent (`crate::media_sink::DcSink::wire_empty`). It stands on
-    /// `dc_sink`, so its canary is `rc_media_canary=dc_sink,fresh_park`, and
-    /// `rc_media_legacy=dc_sink` sends it back too. Nothing stands on it.
+    /// `dc_sink`, which is on, so its canary is `rc_media_canary=fresh_park`,
+    /// and `rc_media_legacy=dc_sink` sends it back too. D38 keeps it off.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -310,7 +310,7 @@ impl Rules {
             | CopyReadback.bit()
             | DcPacket.bit()
             | FreshPark.bit(),
-        new_by_default: Stats.bit() | MediaPlan.bit() | DcPacket.bit(),
+        new_by_default: Stats.bit() | MediaPlan.bit() | DcSink.bit() | DcPacket.bit(),
     };
 }
 
@@ -887,6 +887,11 @@ mod tests {
             "a session with no key names its defaults"
         );
         assert!(!d.new_wire().contains(&"high_refresh"));
+        assert_eq!(
+            d.new_wire(),
+            vec!["stats", "media_plan", "dc_sink", "dc_packet"],
+            "this build's defaults by name: a flip changes this line"
+        );
     }
 
     /// `new` names what a canary turned on beside the defaults, in ALL's order,
@@ -899,7 +904,13 @@ mod tests {
         );
         assert_eq!(
             s.new_wire(),
-            vec!["stats", "capture_wait", "copy_readback", "dc_packet"]
+            vec![
+                "stats",
+                "capture_wait",
+                "dc_sink",
+                "copy_readback",
+                "dc_packet"
+            ]
         );
     }
 
@@ -956,46 +967,131 @@ mod tests {
         );
     }
 
-    /// FR-135 R7 (#4985) — `dc_sink` is built and off by default. A device's
-    /// canary turns it on alone, since it stands on nothing; a pushed legacy
-    /// entry wins, and sends back what stands on it.
+    /// FR-135 R7 (#4985), new by default since FR-167 D38. A session with no
+    /// key runs it and logs no paths line; `dc_sink` in a canary is still an
+    /// entry, which changes nothing but the line. The kill switch is
+    /// `rc_media_legacy=dc_sink`: it wins over a canary, and sends back every
+    /// path that stands on `dc_sink`, asked for or not.
     #[test]
-    fn dc_sink_is_built_and_off_until_a_device_s_canary_asks() {
-        assert!(DcSink.built());
-        assert!(!MediaPaths::default().is_new(DcSink));
-
-        let s = resolve(&Entries::default(), &entries(&[DcSink]));
-        assert!(s.is_new(DcSink));
+    fn dc_sink_is_new_by_default_and_legacy_sends_it_back_with_what_stands_on_it() {
+        assert!(DcSink.built() && DcSink.new_by_default());
+        let d = MediaPaths::default();
+        assert!(d.is_new(DcSink));
         assert!(
-            !s.is_new(FreshPark),
+            !d.is_new(FreshPark),
             "FR-167 D37: its own word, never dc_sink's"
         );
+        assert!(!d.any_key(), "a default alone logs no line");
+
+        let s = resolve(&Entries::default(), &entries(&[DcSink]));
+        assert!(s.is_new(DcSink) && !s.is_new(FreshPark));
         assert_eq!(s.canary, vec![DcSink]);
         assert!(s.refused_wire().is_empty() && s.any_key());
 
-        let s = resolve(&entries(&[DcSink]), &entries(&[DcSink]));
-        assert!(!s.is_new(DcSink));
-        assert_eq!(s.refused_wire(), vec!["dc_sink:legacy"]);
+        let back = vec![
+            "dc_sink",
+            "encode_stage",
+            "cell_table",
+            "rtp_sink",
+            "high_refresh",
+            "fresh_park",
+        ];
+        let s = resolve(&entries(&[DcSink]), &Entries::default());
+        assert!(!s.is_new(DcSink), "the kill switch, alone");
+        assert_eq!(s.legacy_wire(), back);
+        assert!(s.refused_wire().is_empty() && s.any_key());
+
+        let everything = parse(Some(
+            "capture_wait,capture_stage,dc_sink,encode_stage,cell_table,one_clock,high_refresh,\
+             fresh_park",
+        ));
+        let s = resolve(&entries(&[DcSink]), &everything);
+        for p in [DcSink, EncodeStage, CellTable, HighRefresh, FreshPark] {
+            assert!(!s.is_new(p), "{p} goes back with the sink");
+        }
+        assert!(s.is_new(CaptureStage) && s.is_new(OneClock));
+        assert_eq!(s.legacy_wire(), back);
         assert_eq!(
-            s.legacy_wire(),
+            s.refused_wire(),
             vec![
-                "dc_sink",
-                "encode_stage",
-                "cell_table",
-                "rtp_sink",
-                "high_refresh",
-                "fresh_park"
+                "dc_sink:legacy",
+                "encode_stage:legacy",
+                "cell_table:legacy",
+                "high_refresh:legacy",
+                "fresh_park:legacy"
             ]
         );
     }
 
-    /// FR-167 D37 — `fresh_park` is built and off by default, and stands on
-    /// `dc_sink`: a canary takes it only beside `dc_sink`, `rc_media_legacy`
-    /// naming `dc_sink` sends it back too, and naming `fresh_park` alone keeps
-    /// `dc_sink`. Its name is whole: neither `dc_sink` nor a prefix of it
-    /// turns it on.
+    /// FR-167 D38 — what `dc_sink`'s default moves by construction, beside
+    /// itself: a canary list that left `dc_sink` out, and was refused
+    /// `requires:dc_sink` for it, takes now. No other list changes: every
+    /// subset of the other names resolves as the same list with `dc_sink`
+    /// added did on the build before, apart from the entry itself.
     #[test]
-    fn fresh_park_is_built_and_off_and_takes_only_beside_dc_sink() {
+    fn a_canary_list_without_dc_sink_resolves_as_one_that_named_it_before_the_flip() {
+        for (list, takes) in [
+            ("fresh_park", FreshPark),
+            ("capture_wait,capture_stage,encode_stage", EncodeStage),
+            ("capture_wait,capture_stage,high_refresh", HighRefresh),
+            (
+                "capture_wait,capture_stage,encode_stage,cell_table",
+                CellTable,
+            ),
+        ] {
+            let s = resolve(&Entries::default(), &parse(Some(list)));
+            assert!(s.is_new(takes) && s.refused.is_empty(), "{list}");
+            assert!(!s.canary().contains(&DcSink), "{list}: no entry named it");
+        }
+
+        let before = Rules {
+            new_by_default: Rules::THIS_BUILD.new_by_default & !DcSink.bit(),
+            ..Rules::THIS_BUILD
+        };
+        for mask in (0u32..=EVERY).filter(|m| m & DcSink.bit() == 0) {
+            let list = subset(mask);
+            let now = resolve(&Entries::default(), &entries(&list));
+            let named: Vec<_> = list.iter().copied().chain([DcSink]).collect();
+            let then = resolve_with(&Entries::default(), &entries(&named), before);
+            assert_eq!(now.new_wire(), then.new_wire(), "{list:?}");
+            assert_eq!(now.refused, then.refused, "{list:?}");
+            let entries_then: Vec<_> = then
+                .canary()
+                .iter()
+                .copied()
+                .filter(|p| *p != DcSink)
+                .collect();
+            assert_eq!(now.canary(), &entries_then[..], "{list:?}");
+        }
+    }
+
+    /// FR-167 D38 with D23's crash guard: a `dc_sink` entry the guard holds
+    /// from a build that had it off is refused `crashed`, and the session runs
+    /// the sink all the same, since its default is the release's. What stands
+    /// on the sink is no longer held back by that entry. The way back is
+    /// `rc_media_legacy=dc_sink`.
+    #[test]
+    fn a_held_dc_sink_entry_leaves_the_flipped_default() {
+        let r12 = entries(&[CaptureWait, CaptureStage, DcSink, HighRefresh]);
+        for why in [Refusal::Crashed, Refusal::Unguarded] {
+            let held = [(DcSink, why)];
+            let s = resolve_guarded(&Entries::default(), &r12, &held, Rules::THIS_BUILD);
+            assert!(s.is_new(DcSink) && s.is_new(HighRefresh), "{why}");
+            assert!(!s.canary().contains(&DcSink), "{why}");
+            assert_eq!(s.refused_wire(), vec![format!("dc_sink:{why}")]);
+
+            let s = resolve_guarded(&entries(&[DcSink]), &r12, &held, Rules::THIS_BUILD);
+            assert!(!s.is_new(DcSink) && !s.is_new(HighRefresh), "{why}");
+        }
+    }
+
+    /// FR-167 D37 — `fresh_park` is built and off by default (D38 keeps it
+    /// off), and stands on `dc_sink`: its canary entry takes alone, since
+    /// `dc_sink` is new by default, `rc_media_legacy` naming `dc_sink` sends it
+    /// back too, and naming `fresh_park` alone keeps `dc_sink`. Its name is
+    /// whole: neither `dc_sink` nor a prefix of it turns it on.
+    #[test]
+    fn fresh_park_is_built_and_off_and_takes_only_over_dc_sink() {
         assert!(FreshPark.built());
         assert!(!FreshPark.new_by_default());
         assert!(!MediaPaths::default().is_new(FreshPark));
@@ -1011,8 +1107,13 @@ mod tests {
         assert!(s.refused_wire().is_empty());
 
         let s = resolve(&Entries::default(), &entries(&[FreshPark]));
+        assert!(s.is_new(FreshPark) && s.is_new(DcSink));
+        assert_eq!(s.canary, vec![FreshPark]);
+        assert!(s.refused_wire().is_empty());
+
+        let s = resolve(&entries(&[DcSink]), &entries(&[FreshPark]));
         assert!(!s.is_new(FreshPark) && !s.is_new(DcSink));
-        assert_eq!(s.refused_wire(), vec!["fresh_park:requires:dc_sink"]);
+        assert_eq!(s.refused_wire(), vec!["fresh_park:legacy"]);
 
         let s = resolve(&entries(&[DcSink]), &entries(&[DcSink, FreshPark]));
         assert!(!s.is_new(FreshPark) && !s.is_new(DcSink));
@@ -1151,7 +1252,8 @@ mod tests {
 
     /// FR-135 R8 (FR-167 #5003) — `encode_stage` is built and off by default.
     /// It stands on the same three as `high_refresh`, so a device's canary
-    /// takes it only with all three, the one left out named in its refusal, and
+    /// takes it only where all three are new, the one left out named in its
+    /// refusal (`dc_sink` is new by default: FR-167 D38), and
     /// `rc_media_legacy=encode_stage`, or a legacy entry for any path under it,
     /// sends the session back to the old pump.
     #[test]
@@ -1167,10 +1269,13 @@ mod tests {
 
         let s = resolve(
             &Entries::default(),
-            &entries(&[CaptureWait, CaptureStage, EncodeStage]),
+            &entries(&[CaptureWait, DcSink, EncodeStage]),
         );
         assert!(!s.is_new(EncodeStage));
-        assert_eq!(s.refused_wire(), vec!["encode_stage:requires:dc_sink"]);
+        assert_eq!(
+            s.refused_wire(),
+            vec!["encode_stage:requires:capture_stage"]
+        );
 
         // The kill switch: a pushed legacy entry for it, or for any path under
         // it, sends the session back to the old pump.
@@ -1182,11 +1287,12 @@ mod tests {
 
     /// FR-135 R12 (FR-167 #4995) — `high_refresh` is built and off by default.
     /// It stands on the wait, the stage and R7's sink (#4994), so a device's
-    /// canary takes it only with all three, and one left out is the
-    /// requirement its refusal names. A pushed legacy entry for it, or for any
-    /// path under it, sends it back. Its default, once flipped, stands on the
-    /// three as well: it takes only where they are new, so R12's flip waits
-    /// for R7's. FR-167 D34: it stands on `one_clock` too, which its canary
+    /// canary takes it only where all three are new, and one left out is the
+    /// requirement its refusal names (`dc_sink` is new by default: FR-167
+    /// D38). A pushed legacy entry for it, or for any path under it, sends it
+    /// back. Its default, once flipped, stands on the three as well: it takes
+    /// only where they are new, so R12's flip waits for the wait's and the
+    /// stage's. FR-167 D34: it stands on `one_clock` too, which its canary
     /// entry brings (`r12_s_canary_strings_resolve_as_before_and_bring_one_clock`),
     /// and so does its flipped default
     /// (`a_flipped_high_refresh_default_brings_one_clock_where_the_three_under_it_are_new`).
@@ -1204,10 +1310,13 @@ mod tests {
 
         let s = resolve(
             &Entries::default(),
-            &entries(&[CaptureWait, CaptureStage, HighRefresh]),
+            &entries(&[CaptureWait, DcSink, HighRefresh]),
         );
         assert!(!s.is_new(HighRefresh));
-        assert_eq!(s.refused_wire(), vec!["high_refresh:requires:dc_sink"]);
+        assert_eq!(
+            s.refused_wire(),
+            vec!["high_refresh:requires:capture_stage"]
+        );
 
         for legacy in all_below.into_iter().chain([OneClock]) {
             let s = resolve(&entries(&[legacy]), &entries(&all_below));
@@ -1221,7 +1330,7 @@ mod tests {
         let s = resolve_with(&Entries::default(), &Entries::default(), flipped);
         assert!(
             !s.is_new(HighRefresh),
-            "a flipped default waits for the sink's"
+            "a flipped default waits for the wait's and the stage's"
         );
         let s = resolve_with(
             &Entries::default(),
@@ -1244,8 +1353,8 @@ mod tests {
     /// release that flips `high_refresh`'s default alone, with `one_clock`'s
     /// still off, takes it where the three under it are new, as before
     /// `one_clock` existed, and brings `one_clock` there (`brought`, never
-    /// `canary`). Everything that held the default back holds it still: a
-    /// sink still off, a legacy entry for `one_clock`, `high_refresh` or a
+    /// `canary`). Everything that held the default back holds it still: a wait
+    /// and a stage still off, a legacy entry for `one_clock`, `high_refresh` or a
     /// path under them, and a crash guard's hold on a `one_clock` entry. A
     /// held `high_refresh` entry falls to its default, which brings, as any
     /// withheld entry's path goes to its default (D23).
@@ -1263,7 +1372,7 @@ mod tests {
         };
         assert_eq!(all_four.new_by_default & OneClock.bit(), 0);
 
-        // The three under it off: nothing takes, nothing is brought.
+        // The wait and the stage off: nothing takes, nothing is brought.
         let s = resolve_with(&none, &none, flipped);
         assert!(!s.is_new(HighRefresh) && !s.is_new(OneClock));
         assert!(s.brought.is_empty() && s.refused.is_empty());
@@ -1336,7 +1445,7 @@ mod tests {
             &Entries::default(),
             &parse(Some("capture_wait,capture_stage,one_clock")),
         );
-        assert!(s.is_new(OneClock) && !s.is_new(HighRefresh) && !s.is_new(DcSink));
+        assert!(s.is_new(OneClock) && !s.is_new(HighRefresh));
         assert_eq!(s.canary(), &three);
         assert!(s.brought.is_empty() && s.refused.is_empty());
         assert!(s.new_wire().contains(&"one_clock"));
@@ -1365,7 +1474,9 @@ mod tests {
     /// its entry brings it: `one_clock` is new, named `brought` and never
     /// `canary`, so the crash guard records `high_refresh` alone. Every other
     /// string resolves as it did before, its refusals included: one missing
-    /// the sink, one a legacy entry sends back, one the crash guard holds.
+    /// the stage, one a legacy entry sends back, one the crash guard holds.
+    /// One that leaves out the sink takes as R12's own string does, since the
+    /// sink is new by default (D38).
     #[test]
     fn r12_s_canary_strings_resolve_as_before_and_bring_one_clock() {
         let none = Entries::default();
@@ -1394,8 +1505,21 @@ mod tests {
 
         let no_sink = parse(Some("capture_wait,capture_stage,high_refresh"));
         let s = resolve(&none, &no_sink);
+        assert!(s.is_new(HighRefresh) && s.is_new(OneClock) && s.is_new(DcSink));
+        assert_eq!(
+            s.brought,
+            vec![OneClock],
+            "the sink is a default, not brought"
+        );
+        assert!(s.refused.is_empty());
+
+        let no_stage = parse(Some("capture_wait,dc_sink,high_refresh"));
+        let s = resolve(&none, &no_stage);
         assert!(!s.is_new(HighRefresh) && !s.is_new(OneClock));
-        assert_eq!(s.refused_wire(), vec!["high_refresh:requires:dc_sink"]);
+        assert_eq!(
+            s.refused_wire(),
+            vec!["high_refresh:requires:capture_stage"]
+        );
         assert!(s.brought.is_empty());
 
         let s = resolve(&none, &parse(Some("high_refresh")));
@@ -1759,18 +1883,21 @@ mod tests {
             );
             assert!(s.is_new(CopyReadback) && s.refused_wire().is_empty());
 
-            // R12's `high_refresh` stands on `dc_sink` (and the two capture
-            // paths): a held sink holds it back, and a held `high_refresh`
-            // leaves the three under it running.
+            // R12's `high_refresh` stands on `capture_stage` (and the wait and
+            // the sink): a held stage holds it back, and a held `high_refresh`
+            // leaves the three under it running. A held `dc_sink` holds nothing
+            // back since its default is new
+            // (`a_held_dc_sink_entry_leaves_the_flipped_default`).
             let all_four = entries(&[CaptureWait, CaptureStage, DcSink, HighRefresh]);
-            let s = resolve_guarded(&none, &all_four, &[(DcSink, why)], Rules::THIS_BUILD);
-            assert!(!s.is_new(DcSink) && !s.is_new(HighRefresh), "{why}");
-            assert!(s.is_new(CaptureWait) && s.is_new(CaptureStage), "{why}");
+            let held = [(CaptureStage, why)];
+            let s = resolve_guarded(&none, &all_four, &held, Rules::THIS_BUILD);
+            assert!(!s.is_new(CaptureStage) && !s.is_new(HighRefresh), "{why}");
+            assert!(s.is_new(CaptureWait) && s.is_new(DcSink), "{why}");
             assert_eq!(
                 s.refused_wire(),
                 vec![
-                    format!("dc_sink:{why}"),
-                    "high_refresh:requires:dc_sink".to_string()
+                    format!("capture_stage:{why}"),
+                    "high_refresh:requires:capture_stage".to_string()
                 ]
             );
             let s = resolve_guarded(&none, &all_four, &[(HighRefresh, why)], Rules::THIS_BUILD);
