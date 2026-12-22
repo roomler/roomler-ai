@@ -32,6 +32,15 @@
 //! relayed link. The task wakes at each send's end only under it
 //! ([`DcSink::wake_at_send_end`]).
 //!
+//! **LAB ONLY, never to ship: `lab_take_stamp`**, beside `dc_sink`
+//! ([`DcSink::stamp_at_take`]). The task writes the header's timestamp again as it
+//! takes a frame, so the viewer's `queue_ms` and age leave the queue wait out, as
+//! they do on the old path, whose stamp comes after the mutex. It tests one
+//! question: does the wait inside the timestamp explain the rate law's fewer link
+//! cuts on this path? It hides from the viewer the wait R7 made visible (D27's
+//! claim 2), which is why it must not ship. The item's `Instant`, and with it
+//! `send_wait` and the head's age, stays the encode end's.
+//!
 //! ⚠️ **The park counts as pass work (FR-167 D26).** A send that blocks makes
 //! the encode stage wait once, at the mutex on the old path and at the park on
 //! this one, and either wait overruns the pass: FR-79's `AgentStalled` reads it
@@ -54,7 +63,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::
 use std::time::{Duration, Instant};
 
 use bson::oid::ObjectId;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::sync::{Mutex, Notify, mpsc};
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
@@ -77,6 +86,11 @@ pub const POLL: Duration = Duration::from_millis(5);
 
 /// The 16 KiB SCTP message the browser's reassembler takes (rc.85).
 const SCTP_CHUNK_SIZE: usize = 16 * 1024;
+
+/// Where a `video-bytes` record holds its timestamp
+/// ([`crate::peer::frame_video_bytes`]): after the u32 size and the flags byte,
+/// a u64 of µs on the agent's epoch, little-endian.
+const STAMP: std::ops::Range<usize> = 5..13;
 
 /// The sink's state, as the encode stage reads it between frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +144,14 @@ pub struct Shared {
     /// for an empty wire. Off, the only wakes are the dequeue's and the exit's,
     /// as before. Set once, before the pump hands over its first frame.
     wake_at_send_end: AtomicBool,
+    /// LAB ONLY (`lab_take_stamp`) — the task writes each frame's header
+    /// timestamp again as it takes it. Set once, before the first frame.
+    stamp_at_take: AtomicBool,
+    /// LAB ONLY — how far those stamps moved since the last read: frames, their
+    /// sum and the longest, µs. The queue wait the header no longer shows.
+    moved_frames: AtomicU64,
+    moved_us: AtomicU64,
+    moved_us_max: AtomicU64,
 }
 
 impl Shared {
@@ -165,6 +187,27 @@ impl Shared {
         if self.wake_at_send_end.load(Relaxed) {
             self.wake();
         }
+    }
+
+    /// The task takes a frame off the queue: the instant, and the wake for the
+    /// encode stage. LAB ONLY, under `lab_take_stamp`: the header's timestamp
+    /// becomes `now_us`, the agent's epoch now, and the move is counted. Off, the
+    /// record goes out as the pump framed it, byte for byte.
+    fn take(&self, wire: Bytes, now_us: impl FnOnce() -> u64) -> (Instant, Bytes) {
+        let taken_at = Instant::now();
+        let wire = if self.stamp_at_take.load(Relaxed) {
+            let now_us = now_us();
+            let (wire, was_us) = restamped(wire, now_us);
+            let moved = now_us.saturating_sub(was_us);
+            self.moved_frames.fetch_add(1, Relaxed);
+            self.moved_us.fetch_add(moved, Relaxed);
+            self.moved_us_max.fetch_max(moved, Relaxed);
+            wire
+        } else {
+            wire
+        };
+        self.wake();
+        (taken_at, wire)
     }
 
     fn open(&self) -> bool {
@@ -277,6 +320,23 @@ impl SinkFacts {
         self.shared.ordered()
     }
 
+    /// LAB ONLY (`lab_take_stamp`) — how far the header stamps moved since the
+    /// last call: frames, and the mean and the longest move, ms. `None` where the
+    /// path is off. One reader: the pump, beside its heartbeat.
+    pub fn take_stamp_moves(&self) -> Option<(u64, f64, f64)> {
+        let s = &self.shared;
+        s.stamp_at_take.load(Relaxed).then(|| {
+            let n = s.moved_frames.swap(0, Relaxed);
+            let sum = s.moved_us.swap(0, Relaxed);
+            let max = s.moved_us_max.swap(0, Relaxed);
+            (
+                n,
+                sum as f64 / 1000.0 / n.max(1) as f64,
+                max as f64 / 1000.0,
+            )
+        })
+    }
+
     /// #5004 — access units refused over the watermark, a total: the VP9
     /// loop's controller tells them from the channel's own `Full` by this
     /// (FR-148 D46's `Watermark` and `ChannelFull` bounds).
@@ -369,6 +429,13 @@ impl DcSink {
     /// `fresh_park` never does, and its task wakes as `dc_sink`'s always has.
     pub fn wake_at_send_end(&self) {
         self.facts.shared.wake_at_send_end.store(true, Relaxed);
+    }
+
+    /// LAB ONLY (`lab_take_stamp`) — from here on the task writes each frame's
+    /// header timestamp again as it takes it ([`Shared::take`]). Call it once,
+    /// before the pump hands over its first frame; no other session calls it.
+    pub fn stamp_at_take(&self) {
+        self.facts.shared.stamp_at_take.store(true, Relaxed);
     }
 
     /// FR-167 D37 — the fresh park: resolves once nothing handed to the sink
@@ -538,14 +605,29 @@ async fn run(mut p: Parts, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>) {
             Ok(None) => break,
             Err(_) => continue,
         };
-        let taken_at = Instant::now();
-        shared.wake();
+        let (taken_at, wire) = shared.take(wire, crate::peer::agent_epoch_us);
         send_one(&mut p, epoch, stamped_at, taken_at, wire).await;
         // FR-167 D37 — after `send_one`'s ledger release, never before it.
         shared.send_ended();
         note_buffered(&shared, &p.stash).await;
     }
     tracing::debug!(session = %p.session_id, "FFmpeg DC sink task exiting (channel closed)");
+}
+
+/// LAB ONLY (`lab_take_stamp`) — `wire` with `now_us` as its header's timestamp,
+/// and the timestamp it had. In place where the pump's was the only handle; a
+/// record a shared pipeline's followers hold too is copied, so theirs keeps its
+/// own. A record too short for a header is left as it is.
+fn restamped(wire: Bytes, now_us: u64) -> (Bytes, u64) {
+    let Some(was) = wire.get(STAMP) else {
+        return (wire, now_us);
+    };
+    let was_us = u64::from_le_bytes(was.try_into().expect("eight bytes"));
+    let mut own = wire
+        .try_into_mut()
+        .unwrap_or_else(|held| BytesMut::from(&held[..]));
+    own[STAMP].copy_from_slice(&now_us.to_le_bytes());
+    (own.freeze(), was_us)
 }
 
 /// One frame, as the old send task writes it (`peer.rs`, the FFmpeg pump's
@@ -829,6 +911,61 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), shared.woke.notified())
             .await
             .expect("fresh_park: the send's end wakes the park");
+    }
+
+    /// LAB ONLY (`lab_take_stamp`) — the frame the task takes carries the take's
+    /// timestamp in its header, and nothing else of it moves: the size, the flags
+    /// and the payload are the pump's, a handle a follower holds keeps its own
+    /// stamp, and the encode stage is woken as before. The move is counted, and
+    /// the read starts the count over.
+    #[test]
+    fn under_the_lab_path_the_header_is_stamped_again_at_the_take() {
+        let framed = |us| Bytes::from(crate::peer::frame_video_bytes(b"payload", true, us));
+        let (s, _rx) = sink(4);
+        s.stamp_at_take();
+        let (_, sent) = s.facts.shared.take(framed(1_000), || 251_000);
+        assert_eq!(
+            sent,
+            framed(251_000),
+            "the take's stamp, all else as framed"
+        );
+        assert!(crate::peer::video_bytes_is_keyframe(&sent));
+
+        let followers = framed(300_000);
+        let (_, sent) = s.facts.shared.take(followers.clone(), || 350_000);
+        assert_eq!(sent, framed(350_000));
+        assert_eq!(followers, framed(300_000), "a follower's record is its own");
+
+        assert_eq!(s.facts().take_stamp_moves(), Some((2, 150.0, 250.0)));
+        assert_eq!(s.facts().take_stamp_moves(), Some((0, 0.0, 0.0)));
+        // Too short for a header, or a clock behind the stamp: no panic, no wrap.
+        let (_, sent) = s.facts.shared.take(Bytes::from_static(b"au"), || 7);
+        assert_eq!(&sent[..], b"au");
+        s.facts.shared.take(framed(9), || 5);
+        assert_eq!(s.facts().take_stamp_moves(), Some((2, 0.0, 0.0)));
+    }
+
+    /// `dc_sink` alone sends the record as the pump framed it, byte for byte:
+    /// the stamp stays the encode end's, the clock is not read, and there is no
+    /// move to report. Either way the take wakes the encode stage.
+    #[tokio::test]
+    async fn dc_sink_alone_sends_the_encode_end_s_stamp() {
+        for lab in [false, true] {
+            let (s, _rx) = sink(4);
+            if lab {
+                s.stamp_at_take();
+            }
+            let framed = Bytes::from(crate::peer::frame_video_bytes(b"p", false, 1_000));
+            let (_, sent) = s.facts.shared.take(framed.clone(), || {
+                assert!(lab, "dc_sink alone reads no clock at the take");
+                2_000
+            });
+            assert_eq!(sent == framed, !lab);
+            assert_eq!(s.facts().take_stamp_moves().is_some(), lab);
+            tokio::time::timeout(Duration::from_secs(1), s.facts.shared.woke.notified())
+                .await
+                .expect("the take wakes the encode stage");
+        }
     }
 
     /// FR-167 D37 — the fresh park ends at the send's end, not at the dequeue
