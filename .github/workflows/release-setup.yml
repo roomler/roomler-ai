@@ -220,8 +220,8 @@ jobs:
         # a master rehearsal after every release.
         continue-on-error: true
         uses: ./.github/actions/seed-cache-restore
-        env:
-          GH_TOKEN: ${{ github.token }}
+        # FR-6 wave 41: a release adds 340-430 MB, so the 3000 default dropped this seed every 1-2 releases.
+        env: { GH_TOKEN: "${{ github.token }}", SEED_TARGET_MAX_MB: "4500" }
         with:
           shared-key: setup-linux
       - name: Install Tauri Linux system deps (apt seed)
@@ -311,8 +311,8 @@ jobs:
         # FR-6 wave 26: see build-linux.
         continue-on-error: true
         uses: ./.github/actions/seed-cache-restore
-        env:
-          GH_TOKEN: ${{ github.token }}
+        # FR-6 wave 41: a release adds 340-430 MB, so the 3000 default dropped this seed every 1-2 releases.
+        env: { GH_TOKEN: "${{ github.token }}", SEED_TARGET_MAX_MB: "4500" }
         with:
           shared-key: setup-linux-arm64
       - name: Install Tauri Linux system deps (apt seed)
@@ -556,8 +556,8 @@ jobs:
         # FR-6 wave 26: see build-linux.
         continue-on-error: true
         uses: ./.github/actions/seed-cache-restore
-        env:
-          GH_TOKEN: ${{ github.token }}
+        # FR-6 wave 41: a release adds 340-430 MB, so the 3000 default dropped this seed every 1-2 releases.
+        env: { GH_TOKEN: "${{ github.token }}", SEED_TARGET_MAX_MB: "4500" }
         with:
           shared-key: setup-windows
       - name: Build wizard (release)
