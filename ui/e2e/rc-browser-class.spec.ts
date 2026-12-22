@@ -79,7 +79,7 @@
  *                         Connect met a warm device holding a session already, so
  *                         the first-attempt rate keeps it apart
  */
-import { test, expect, type Page, type BrowserContext } from '@playwright/test'
+import { test, expect, type Page, type BrowserContext, type Locator } from '@playwright/test'
 import { cpus } from 'node:os'
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
 
@@ -467,7 +467,7 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
     const connect = page.getByRole('button', { name: /^connect$/i }).first()
     await expect(connect).toBeVisible({ timeout: 30_000 })
     const clickedAt = new Date()
-    await connect.click()
+    await clickThrough(connect, `${project} Connect`)
     // A Connect that never reaches `connected` is a line of the rig's log too,
     // with what its attempts recorded: the first-attempt rate counts it (#5012).
     const logFailedConnect = async (why: string) => {
@@ -546,7 +546,7 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
     // The page's own Disconnect: a `<video>` session's `painted_by` rides the
     // record that closes its attempt.
     const disconnect = page.getByRole('button', { name: 'Disconnect' }).first()
-    if (await disconnect.isVisible().catch(() => false)) await disconnect.click()
+    if (await disconnect.isVisible().catch(() => false)) await clickThrough(disconnect, `${project} Disconnect`)
     const recDeadline = Date.now() + 15_000
     for (;;) {
       await pageBodies()
@@ -623,3 +623,20 @@ test.describe('FR-167 L6: one session per browser class (#4943 gate 1)', () => {
     expect(moving.length, 'the viewer never reported fps').toBeGreaterThan(0)
   })
 })
+
+/** A click that a snackbar over the button cannot hold up. A `role=status`
+ *  snackbar on top of the page's Disconnect took the pointer on every retry
+ *  until the test's timeout ended the run: no Disconnect was sent and no summary
+ *  line written (#5077). So: a real click for 10 s, then the click dispatched on
+ *  the button itself, which no overlay intercepts. If that fails too, it throws.
+ *  Down here, hoisted, so that the line anchors into this file stay true. */
+async function clickThrough(target: Locator, what: string): Promise<void> {
+  try {
+    await target.click({ timeout: 10_000 })
+  } catch (e) {
+    const why = String((e as Error)?.message ?? e).split('\n')[0].slice(0, 200)
+    say(`${what}: the click did not land in 10 s (${why}): dispatching it on the button`)
+    await target.dispatchEvent('click', undefined, { timeout: 10_000 })
+    say(`${what}: dispatched`)
+  }
+}
