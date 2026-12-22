@@ -30,6 +30,7 @@ Both fixes are queued for 0.4.248. The numbers go into FR-135 §14's rows, and t
   - R7 keeps FR-79's stall proxy, and FR-71 T2's discriminator goes to FR-148 with B2 (D26);
   - R7's pair reads R7's two claims, each red at its RED's figure, and four reads of what the user sees, none of which may regress (D27). The bar was set after the RED and before any GREEN.
 - **D37**, taken at B by the operator on 2026-12-21 (§5.1): on a relayed path, the park also waits out the frame on the wire, so no frame waits encoded behind a slow send. It is behind its own media path, `fresh_park`, built and off, and costs frames on a saturated relayed link.
+- **D38** (§5.1), **held on 2026-12-22; the operator decides**: whether R7's `dc_sink` becomes new by default. It stays built and off. `fresh_park` stays built and off too, since its read came out RED.
 
 ## 1. Goal
 
@@ -123,7 +124,7 @@ A phase's kill switch is the `rc_media_legacy` entry FR-135 §7.1 names. A devic
 | Phase | FR-135 | Kill switch | Gate (FR-135 §7.3) | RED → GREEN, in short |
 |---|---|---|---|---|
 | **R5** `gpu-shared` child, then two D3D11 devices | §6.2, §6.3 | `zero_copy_shared` | S13, unread on Intel: R5's own Intel canary answers it before a QSV cell moves. Its `hevc_qsv` and `h264_qsv` flips wait for D2 and D16 | About 15,500 calls per 30 s and a 0.6-0.9 s reopen at a lock edge → ≤ 2,000 calls, encode p90 within ±0.5 ms, no reopen, a planted fault costing the form and not the daemon |
-| **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink`; on a relayed path, `fresh_park` beside it (D37) | R0's first week, met. Not M3b: R7 lands before it, and M3b is built inside R8 (D25) | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds, by its proxy (D26); a week's compare. Under `fresh_park` no frame waits encoded behind the one on the wire: the age falls by that wait on a relayed path, at a cost in frames (D37) |
+| **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink`, built and off, its default held (D38); on a relayed path, `fresh_park` beside it (D37), which stays off | R0's first week, met. Not M3b: R7 lands before it, and M3b is built inside R8 (D25) | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds, by its proxy (D26); a week's compare. Under `fresh_park` no frame waits encoded behind the one on the wire: the age falls by that wait on a relayed path, at a cost in frames (D37) |
 | **R14** SCTP RTO floor, cursor class: **dropped 2026-12-15** | §6.8 | `sctp_rto` | R7, and S5's RED. If S5 does not read red, R14 is dropped, and §8 says why. **S5 did not read red (§8)**: a lossy UDP relay's freezes are sub-second waits behind a fast retransmit, and on a TCP-carried relay a lower floor fires spuriously | A lost chunk's stall on S5's rig → the freeze SLO, a lower floor only on an arm that reads clean |
 | **R8** `EncodeStage`, one loop | §6.1, §6.4 | `encode_stage` | R4b (built) and R7. B2 is not waited for: it lands on the new loop (D4, as D21 amends it). Field time 2 weeks (D21). R8 also builds FR-70's M3b, a controller off the frame path that publishes the `Plan`, read by the stage. Its first canary waits for FR-70's owed driven reads (D25) | VP9's rebuild stall and a silent encoder exit → neither; before the delete, each `S` cell on the new loop or the signed list; and M3b's proof: the stage's loop decides nothing, and the B0 cells give the old pump's targets, skips and dims frame for frame (D25) |
 | **R10** readers flip to `CellTable`, MF out (D3, taken now) | §6.5 | `cell_table` | R9 (built) and R8 | A session advertises what it cannot open → one row for probe, advertise, pick and open; a fleet week with no refused cell opened |
@@ -135,7 +136,7 @@ A phase's kill switch is the `rc_media_legacy` entry FR-135 §7.1 names. A devic
 
 ### 3.2 The steps FR-135's built phases still owe
 
-On master, six entries have code, and only `stats` and `media_plan` are on by default (`agents/roomlerd/src/media_paths.rs:190-198`).
+On the master of 2026-12-13, six entries had code, and only `stats` and `media_plan` were on by default (`agents/roomlerd/src/media_paths.rs:190-198`).
 
 | Phase built in FR-135 | Entry | Left here |
 |---|---|---|
@@ -282,6 +283,7 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 - D35, from R12's RED at 120 on the MacBook (#4986), is written in §5.1 in two parts: **D35a is proposed** (2026-12-16: the hub's recommendation, the operator's to confirm, since by D34's rule a change to R4b's or R12's shipped semantics is the operator's) and **D35b is open** for the operator. #5036 counts the frames that RED lost, and lands first.
 - D36, from #5043's cause (a data channel's full SCTP packet is 37 B too large for a 1,280 B IPv6 path through TURN), was **taken on 2026-12-17 at A, with the packetizer at b(ii)**, by the hub under D21 after an independent design review (the operator was told and may veto). It is built behind `dc_packet`, on by default once its lab canary reads clean on the PR's own build, else merged off (C). It is written in full in §5.1. **Its canary ran on 2026-12-17: bar 1 failed on its letter** (TURN Data indications of a 1,188 B packet crossed the capped path), and the hub ruled it **met in substance**, so `dc_packet` merges on (§8; the edge is #5067).
 - D37, from R7's latency lead on #4958, was **taken on 2026-12-21 at B by the operator**: on a relayed path, the park also waits out the frame on the wire, behind the media path `fresh_park`, built and off. It gives up R7's claim of the old path's depth and lag, and costs frames on a saturated relayed link. It is written in full in §5.1.
+- D38 is **held; the operator decides**. On the three-arm read of 2026-12-22 (#4958) he took `dc_sink` new by default and `fresh_park` off; the reads that followed the same day put the first half on hold. It is written in full in §5.1.
 
 | # | The question, in short (D2 to D17: FR-135 §10's) | State on 2026-12-15 | Waits for; holds |
 |---|---|---|---|
@@ -308,7 +310,8 @@ FR-135 §10 holds each of its questions, with its options, its recommendation an
 | **D34** | Without `high_refresh`, every staged capture runs two clocks: the stage's cadence and its backend's own gate. Does `staged` alone hand the pace to the stage, at every rate, with `high_refresh` lifting only the rate cap above 60? | **taken 2026-12-16 at B** (§5.1), by the hub under D21, the operator told: #5033's reading is RED for two clocks on FFmpeg's staged path at 30 and 60 (scrap on DXGI 85-92 %, X11 94 % at 60 in one round, WGC's default gate 96-98 %). Built behind `one_clock`, off (#5035): `high_refresh` stands on it, and its canary entry brings it | a pair at 30 and 60 on the FFmpeg arms before `one_clock` merges on. Holds nothing |
 | **D35** | R12's RED at 120 lost a quarter of its captured frames (19,302 of 76,776), nearly all to rc.188's viewer-rate skip, whose integer divisor sends 60 for every viewer cap from 61 to 119. **a:** how does the viewer's cap reach the rate? **b:** does a 120 session hold its rate by sizing the stream to the viewer's decoder? | **a proposed 2026-12-16** (§5.1), the hub's recommendation and the operator's to confirm: the viewer's cap is an input to the capture clock's rate, with no divisor and no skip after the capture. **b open** (§5.1): the operator's, since it trades resolution for rate | a: #5036's counter first, then its own issue and switch, red first. b: the operator's ruling; holds any sizing to the viewer's decoder |
 | **D36** | #5043: a data channel's SCTP packet is fixed at 1,228 B, a 1,265 B DTLS record, so every full DATA packet is lost on a 1,280 B IPv6 path through TURN while everything small passes. How does a session size it, and behind what switch? | **taken 2026-12-17 at A + b(ii)** (§5.1), by the hub under D21 after a design review: 1,188 B, counted exactly, behind the media path `dc_packet`, on by default; `rc_media_legacy=dc_packet` is webrtc-sctp's own packet and count, byte for byte | its lab canary on the PR's build, both arms, before it merges on (else C: merged off); FR-148's owner told first. Holds nothing. **The canary ran on 2026-12-17:** bar 1 failed on its letter, ruled met in substance by the hub (§8), so it merges on; the Data-indication edge is #5067 |
-| **D37** | R7's latency lead (#4958): on both arms one frame waits, encoded, behind the one on the wire, and the old arm's age leaves that wait out. Does a relayed session keep the waiting frame? | **taken 2026-12-21 at B by the operator** (§5.1): on a relayed path, behind the media path `fresh_park` (built, off, standing on `dc_sink`), the park also waits out the frame on the wire; nothing dropped, no key frame asked. It gives up R7's claim of the old path's depth and lag, and costs frames on a saturated relayed link | its three-arm read on CORPLAP-1 (off, `dc_sink`, `dc_sink,fresh_park`), against the bar D37 sets, before any default. Holds nothing |
+| **D37** | R7's latency lead (#4958): on both arms one frame waits, encoded, behind the one on the wire, and the old arm's age leaves that wait out. Does a relayed session keep the waiting frame? | **taken 2026-12-21 at B by the operator** (§5.1): on a relayed path, behind the media path `fresh_park` (built, off, standing on `dc_sink`), the park also waits out the frame on the wire; nothing dropped, no key frame asked. It gives up R7's claim of the old path's depth and lag, and costs frames on a saturated relayed link | its three-arm read (off, `dc_sink`, `dc_sink,fresh_park`), against the bar D37 sets, before any default. **Read on 2026-12-21 and 2026-12-22 (§8): RED** where the relay blocked, so it stays off (D38). Holds nothing |
+| **D38** | Does `dc_sink` become new by default, and does `fresh_park`? | `fresh_park`: no, it stays built and off (the operator, 2026-12-22). `dc_sink`: **held, the operator decides** (§5.1). He took it that day, and the canary and the longer read then came out as §5.1 says | the operator's word on `dc_sink`; the stamp lead (§5.1), unproven, is what a next read would test. If it flips, R7's delete gate (D21) counts from the release that carries it |
 
 ### 5.1 Taken on 2026-12-15: the pace, the ways to finish sooner, R7's stall verdict and its pair's bar
 
@@ -1207,6 +1210,100 @@ So on both arms one frame waits, encoded, behind the one on the wire, and starts
 - `media_paths`: the word, its requirement, and the widened masks.
 - `peer`, on the pump's text: the wait's place after the gate and before the capture, on `fresh_park` and a relayed path only, with `dc_sink`'s park and the old arm's mutex where they were.
 
+**Its outcome (2026-12-22): RED, and it stays off (D38).** Three reads, on agent 0.4.252 (§8):
+
+| Read | Did a relayed send block? | By the bar |
+|---|---|---|
+| CORPLAP-1, a screen that hardly moved, 2026-12-21 | no | RED on equal numbers: 37 against 37 ms at p50 |
+| CORPLAP-1, a window dragged throughout, 2026-12-21 | no: every one of 88,090 waits was under 1 ms | GREEN by 0.5-2.5 ms, inside one arm's spread, on a cell where its case did not occur |
+| The lab, a throttled relay, 2026-12-22 | yes, in every session | **RED**: age p50 496 ms against `dc_sink`'s 303, and 19.7 STALL episodes per 5 min against 14.2 |
+
+- **Why it could not help: its wire is not the wire.** A send ends when SCTP has taken the bytes into its own queue, up to 128 KiB (`QUEUE_BYTES_LIMIT`, `crates/vendored/webrtc-sctp/src/queue/pending_queue.rs`). At the 1.5 Mbit/s that path drained, that is about 0.7 s, and the age is there. The park can save at most one frame's send, about 50 ms.
+- **What to read next on that cell** is FR-148's in-flight budget (its D46), which bounds what SCTP holds.
+
+#### D38: `dc_sink` as the default is held; `fresh_park` stays off
+
+> **Held on 2026-12-22; the operator decides.** No default changed. The flip is built in [#5101](https://github.com/roomler/roomler-ai/pull/5101), a draft. This section names its code by name.
+
+**The question.** R7's sink merged off on every arm (#4994, agent 0.4.249), as D22 condition 3 asks where the lab cannot run an arm. Its reads on 0.4.252 are in. Does its default flip, and does D37's `fresh_park` flip with it?
+
+| | Where it stands |
+|---|---|
+| `fresh_park` | **Stays built and off** (the operator, 2026-12-22). It read RED where its case occurred (D37's outcome, above) |
+| `dc_sink` | **Built and off; the flip is held.** The operator took it on 2026-12-22 on [#4958](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7932562755)'s three-arm read. The canary on the flip's own build then missed a clause in its planned read, and a longer read came out undecided on the same clause. The recommendation to him is to hold until the stamp lead (below) is tested |
+
+**What each encoder was read on.** The flip acts in one pump, `media_pump_ffmpeg_dc`, so its arms are FFmpeg's encoders. Every read is `dc_sink` against the old path by D27's four "none may regress" reads.
+
+| Encoder (OS) | Read | Verdict | What it does not show |
+|---|---|---|---|
+| VAAPI (Linux) | the lab, a throttled relay that blocked in every session: three sessions an arm on 0.4.252; the canary, two an arm and two extra; the longer read, 16 an arm. All 2026-12-22 | The 0.4.252 read **passes every clause**. The canary's planned read **misses p99 by 3 ms**. The longer read is **undecided on p99**, and inside every other limit | how often a real user's relay blocks: the throttle was synthetic |
+| QSV (Windows) | CORPLAP-1, 0.4.252, 2026-12-21, three sessions an arm, twice | **static screen: passes** (37 against 37.5 ms, 46 against 50.5, 71 against 92.5). **Motion: misses, pooled**, at p90 (67 against 64.2 ms allowed), p99 (101 against 79.8) and fps (5.9 % below against 5 %), through one session | the relay never blocked there. The miss is one `dc_sink` session (59 / 81 / 118 ms) on a slower path, its sink waits all under 1 ms; the other two pass every clause, and pool at 40 / 53 / 66 ms |
+| VideoToolbox (macOS) | none. The viewer's own box was too busy for a fair read: between 10:37Z and 13:48Z on 2026-12-22, 3 of 356 CPU samples were under 60 %, never two minutes running. The one session tried before that is void for the same reason | **unread** | everything about the sink on this encoder |
+| NVENC (Windows) | none with `dc_sink` on. R7's RED of 2026-12-15 (neo16, agent 0.4.248) is the old path alone | **unread** | everything about the sink on this encoder |
+| AMF (Windows) | none: no enrolled device advertised an FFmpeg AMF cell on 2026-12-22 | **unread** | everything about the sink on this encoder |
+
+- **The sink does not know the encoder.** `media_sink.rs` names none, and it starts before the session's first encoder opens. What an arm can differ in is when it returns a frame: the old path waits after the encode, the sink before the capture, so on the sink an encoder is given its next frame only once the queue is empty.
+- **R7's two claims (D27) are 0 on the new arm** in every lab read, against 36.5-36.8 % and 40.7-42.4 % on the old.
+
+**The canary, on the flip's own build.** `h264_vaapi` at 1920×1080, a lab TURN over UDP throttled to 1.7 Mbit/s, 180 s a session, the arms interleaved. Commit `433e35e9d5`: the relay flag it read is the one before #5103.
+
+- **The arms resolve as designed.** With no key the sink ran in every session. `rc_media_legacy=dc_sink` gave the old path. `fresh_park` alone in the canary list took.
+- **D27's "none may regress"** (read / limit):
+
+| | Age p50, ms | p90, ms | p99, ms | fps | STALL episodes per 5 min | Longest, s | Drops |
+|---|---|---|---|---|---|---|---|
+| **The planned read**, two rounds | 296 / 441 | 941 / 1,096 | **1,401 / 1,398: misses** | 14.76 / 14.41 | 17.8 / 26 | 1.36 / 1.88 | 0 |
+| Two extra rounds, decided after that miss, alone | 322 / 399 | 941 / 1,052 | **1,378 / 1,282: misses** | 14.98 / 14.32 | 14.4 / 24 | 1.46 / 1.88 | 0 |
+| All four rounds: a second look, not the planned read | 304 / 435 | 941 / 1,072 | 1,396 / 1,398: inside by 2 ms | 14.87 / 14.36 | 16.1 / 25 | 1.46 / 1.88 | 0 |
+
+- **What p99 can tell at this size:** little. Its value in each session, in ms:
+
+| Run | The old path | `dc_sink` | Largest gap inside one arm |
+|---|---|---|---|
+| The read on 0.4.252 | 1,005 / 1,396 / 1,142 | 1,204 / 1,375 / 1,025 | 39 % and 34 % |
+| The canary, all four rounds | 1,165 / 1,071 / 1,033 / 1,128 | 1,673 / 1,082 / 1,072 / 1,379 | 13 % and 56 % |
+
+- Two sessions of one arm differ by more than the clause's 20 % in 8 of the 36 ordered pairs, so a few ms either way say nothing. The canary's miss stands as it was read.
+
+**The longer read, its size fixed beforehand.** The same cell and setting, commit `96732973db` (with #5103; #5102, #5104 and #5105 are later and touch none of the sink's code). 16 sessions an arm of 180 s in randomised pairs; the void rule, the verdict and one secondary test were written down before the first session. None was void, and every heartbeat read constrained.
+
+| D27, the default against legacy | Read | Limit | |
+|---|---|---|---|
+| Age p50 / p90, ms | 297 / 920 | 362.6 / 1,086.5 | inside |
+| Age p99, ms | 1,374 | 1,668 | inside at the point, **undecided**: the ratio is 0.99 with a 95 % interval of 0.79-1.22 by session, and the limit is 1.20 |
+| fps | 14.71 | 14.25 | inside |
+| STALL episodes per 5 min; longest, s | 17.8; 1.66 | 22; 3.04 | inside |
+| Drops | 0 | 0 | inside |
+
+- **The secondary test: delivery stops.** In both arms most of the slowest windows follow a stop in the delivery. The stops go with SCTP's retransmission timeouts; the frames then arrive in a burst, and the viewer sheds deltas and asks for a key frame. The earlier 14 sessions had shown more stops on the sink (3.7 a session against 2.1), which is why this was tested on new sessions only.
+- **Result: no difference shown at 5 %.** 3.69 stops a session on the sink against 2.75, one-sided exact p = 0.0715 over the 16 pairs. That is not proof of no difference: the interval of the gap, computed afterwards, is −0.25 to +2.13 stops a session.
+
+**The stamp lead (UNPROVEN).** A frame's header timestamp is set after the mutex wait on the old path, and before the queue wait on the sink. The viewer's queue-growth figure (`QueueDrift`), which the controller turns into a "link" rate cut (`LinkLoop::observe`), is counted from that timestamp.
+
+- So that figure is the path's queue on the old path, and the path's queue plus the sender's wait on the sink. D26's sentence that the law's inputs stay as they are on both arms does not hold for this one.
+- Whether it makes the sink cut less, overshoot and stop more often is a guess. The code does not settle the direction. Link cuts a session read 4.3 on the sink against 6.2 in the longer read, looked at afterwards.
+- A read that tests it compares the sink with itself plus the old path's timestamp, on link cuts a session, with its size fixed first. Nothing of it is built.
+
+**D22's conditions, if the flip is taken up again.**
+
+| Condition | Where it stands |
+|---|---|
+| 1, 2: the canary on the PR's own build, for each arm a lab host can run | VAAPI: run, with the results above |
+| 3: an arm no lab host can run merges off, canaries on the release that carries it, and flips in a later one | QSV is read on a release, with the motion miss above. **VideoToolbox, NVENC and AMF have had no canary**, so by this condition they stay on the old path until they have one or the operator rules otherwise |
+| 4: the kill switch | `rc_media_legacy=dc_sink`, pushed to a device that opted in; every other device by its own setting, or a forward release |
+| 5: RED first | R7's RED of 2026-12-15 (§8) |
+
+**What a flip would move by construction** (built and tested in #5101, not merged).
+
+| | Today | With the flip |
+|---|---|---|
+| A session with no key | the mutex | the sink, with no `FR-135 media paths` line: the pump's `FR-135 R7 — dc_sink` line says it ran |
+| A canary list that leaves `dc_sink` out (`capture_wait,capture_stage,encode_stage`, or `high_refresh`, or `fresh_park`) | refused, `requires:dc_sink` | takes, as the same list with `dc_sink` in it does today |
+| `rc_media_legacy=dc_sink` | the old path, and with it `encode_stage`, `cell_table`, `rtp_sink`, `high_refresh` and `fresh_park` | the same |
+| A `dc_sink` entry that D23's crash guard holds | the old path | the sink: the guard takes an entry away, never a release's default |
+
+**What is still owed on R7.** The operator's word on this decision; the week's compare by switch (freezes, IDRs and L4); and the delete, on D21's gate, which starts only with a release whose default is the sink.
+
 ## 6. Out of scope
 
 FR-135 §11 binds here unchanged:
@@ -1260,6 +1357,11 @@ The first reads are FR-135's owed ones, on agent 0.4.248 (§3.4). Their numbers 
 | 2026-12-16 | #5043 A-U (lab, A1's rig): the UDP relay leg policed both ways, down to 128 kbit/s | **NOT RED:** every open painted on its first attempt, within 4 s. The suspect moved to the agent's SCTP packet size | [#5043](https://github.com/roomler/roomler-ai/issues/5043#issuecomment-7809506233) |
 | 2026-12-17 | #5043 A-M (lab, A1's rig with a headless Chrome 159, no policer): the viewer guest drops UDP from the relay above an IP length of 1,260 B (a 1,280 B IPv6 path on the lab's IPv4 wire), with a 1,320 B control, a TCP arm and two RTP arms; bar and prediction written before the first open | **RED:** at 1,260 B 0 of 5 painted (15 attempts, each opening its channels in 0.25-0.45 s and carrying 0 B, `stall: transport`); at 1,320 B 5 of 5 within 1 s; over TCP 5 of 5; RTP 3 of 3; the controls 5 of 5. The rule's drops average 1,298 B, the agent's full DATA packet. The fix sizes it to 1,188 B behind `dc_packet` (D36, [remote-control.md §11.25](../remote-control.md#1125-a-data-channels-packet-fits-the-smallest-relayed-path-5043-fr-167-d36)) | [#5043](https://github.com/roomler/roomler-ai/issues/5043#issuecomment-7810730862) |
 | 2026-12-17 | D36's canary (D22), A-M's shape on #5064's CI-built agent, both arms on that one build. A lab guest whose only data-channel transport is libvpx VP9 4:4:4, and a headless Chrome 159 on the production web build, relay-only over UDP. The viewer guest drops UDP from the relay above an IP length of 1,260 B. Cells: unshaped, capped (5 opens an arm), and capped with 1 % loss held 3 min. A diagnostic drive added count-only rules ahead of the drop, which class each over-size datagram as TURN ChannelData or a Data indication. Bar written before the first open: the default paints, legacy stalls as on master, and the drop counter reads zero on the default arm; a fail flips the default off (C) | **Bar 1 FAILED on its letter; bars 2 to 4 PASS; the hub ruled bar 1 met in substance, so `dc_packet` merges on, not off (C) as the bar's letter would have it.**<br>**Default arm:** unshaped 5/5 twice; capped 5/5 with **1** datagram dropped over 1,260 B; the diagnostic drive 15/15 with **13**; capped with loss, held 3 min with no stall and no recreate, with **15**. Every dropped datagram was 1,300 B. Every open painted on attempt 1 within 0.95 s. Every default open's `sctp_packet` read 1188, every legacy open's 0.<br>**Legacy arm:** capped 0/5 (retried, retried, closed each), as on master.<br>**Classified:** the diagnostic drive's 13 were all TURN **Data indications**, a 1,188 B packet framed 40 B larger than in ChannelData, and none was ChannelData. They rode 4 of 15 opens, 0.86 to 0.91 s after the click, in the first key-frame burst before a bound channel was in use, and those opens painted on attempt 1 in the clean opens' spread. The legacy control's rules counted ChannelData at 1,297 B and Data indications at 1,340 B.<br>**The ruling's reason:** the agent's own packets never passed 1,188 B, which is what D36 controls; legacy fails as #5043 does; 1,228 B fails these paths 0/5 where 1,188 B paints them; and `rc_media_legacy=dc_packet` is a pushable way back.<br>**Open:** the lossy session's 15 came mid-session, with no class rules, but the code leaves one reading. In ChannelData, 1,300 B would carry a 1,231 B SCTP packet, which no association builds, since every packet is whole 4-byte words, and the relay does not pad ChannelData (the legacy control's was 1,297 B). So they were Data indications of 1,188 B packets, and that phase can recur mid-session under loss, for a cause not yet known. AC4's field read counts paints and recreates on a held session. The Data-indication edge is #5067 | [#5064](https://github.com/roomler/roomler-ai/pull/5064), [#5043](https://github.com/roomler/roomler-ai/issues/5043), [#5067](https://github.com/roomler/roomler-ai/issues/5067) |
+| 2026-12-21 | `dc_sink` and `fresh_park` against the old path, on agent 0.4.252: CORPLAP-1, `hevc_qsv` at 1920×1200, relayed over UDP, three sessions of about 210 s an arm, order rotated, a screen that hardly moved | **`dc_sink` passes D27:** age 37 / 46 / 71 ms against 37.5 / 50.5 / 92.5, 0 drops. **`fresh_park` RED** on equal numbers. No arm had a frame behind a slow send, so D37's case did not occur | [#4958](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7925679637) |
+| 2026-12-21 | The same cell and arms with a window dragged through every session | **`dc_sink` misses D27, pooled**, at p90 (67 against 64.2 ms allowed), p99 (101 against 79.8) and fps (5.9 % below against 5 %), through one session on a slower path; the other two pass every clause. **`fresh_park` GREEN by the bar's numbers** (38 / 51 ms), with its case still absent: all 88,090 waits were under 1 ms | [#4958](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7928210781) |
+| 2026-12-22 | The same three arms on the lab's hardware cell: `h264_vaapi`, 1920×1080, the viewer forced onto a lab TURN over UDP throttled to 1.7 Mbit/s, 180 s a session, three an arm. The off arm met D27's condition (claim 1 at 36.5 %, claim 2 at 41.8 %) | **`dc_sink` passes every clause of D27**, pooled and in each round: age 303 / 946 / 1,333 ms against 331 / 872 / 1,142, fps −1.3 %, 14.2 STALL episodes per 5 min against 17.4, 0 drops. **`fresh_park` RED:** p50 496 ms, 19.7 episodes. D38 was asked on it | [#4958](https://github.com/roomler/roomler-ai/issues/4958#issuecomment-7932562755) |
+| 2026-12-22 | D38's canary (D22) on the flip's own build (`433e35e9d5`), the same cell, throttle and session length: no key against `rc_media_legacy=dc_sink`, two rounds planned. Two more rounds were added after the planned read missed. One run before it is void: installing the package had closed the test page, and the screen was still (11 kbit/s) | **Planned read: `dc_sink` misses D27 on the age's p99**, 1,401 ms against 1,398 allowed, and passes every other clause: age 296 / 941 ms against 401 / 913, fps −2.7 %, 17.8 STALL episodes per 5 min against 22.8, 0 drops. **The extra rounds, a second look:** alone they miss p99 too (1,378 against 1,282); all four pooled are inside it by 2 ms. One arm's own sessions differ by up to 56 % at p99 (§5.1, D38) | [#4958](https://github.com/roomler/roomler-ai/issues/4958) |
+| 2026-12-22 | D38's longer read, on commit `96732973db`: the same cell, throttle and session length, no key against `rc_media_legacy=dc_sink`, 16 sessions an arm in randomised pairs. Its size, void rule, verdict and one secondary test were written down before the first session; the 14 sessions before it are not pooled in | **Undecided on p99:** `dc_sink` is inside every limit of D27 at the point read (age 297 / 920 / 1,374 ms against 330 / 905 / 1,390, fps −1.9 %, 17.8 STALL episodes per 5 min against 19.1, 0 drops), and the p99 ratio's 95 % interval, 0.79-1.22, spans the limit of 1.20. **Delivery stops: no difference shown** (3.69 a session against 2.75, one-sided exact p = 0.0715). The flip is held; the stamp lead is unproven (§5.1, D38) | [#4958](https://github.com/roomler/roomler-ai/issues/4958) |
 
 - **The two field REDs show D27's episode on a host outside the lab.** neo16's self-sessions are not the only place a pass waits hundreds of ms at the mutex: a held session to a corporate laptop does it too.
 - **They are single STALL lines, not an arm's totals.** So they set no figure for D27's two claims, and D27's bar stands as written. They are recorded here, with their build and switch state, before any GREEN read exists. D27's pair is read after 0.4.249 publishes, on a Windows lab host.
@@ -1276,7 +1378,7 @@ AC26 closes on this section, in AC25's form. A pair is read by FR-135 §14's "Ho
 | Phase | Expected gain (FR-135 §7.4) | Pair, by its switch (FR-135 §14's row) | Before | After | Change |
 |---|---|---|---|---|---|
 | **R5** | About 1.5 ms mean net wake; no reopen at a lock edge; 15,500 → 2,000 calls per 30 s [reasoned] | `zero_copy_shared`: calls per 30 s, encode p90, a reopen across a lock edge | owed | owed | — |
-| **R7** | Numbers the controller can trust; lag unchanged | `dc_sink`, by D27: the share of the sender-side wait outside `send_wait` (RED 26-47 %) and a window's time at the mutex (RED p90 about 32 %), with D27's four reads of what the user sees; a week's freezes, IDRs and L4 | owed | owed | — |
+| **R7** | Numbers the controller can trust; lag unchanged | `dc_sink`, by D27: the share of the sender-side wait outside `send_wait` (RED 26-47 %) and a window's time at the mutex (RED p90 about 32 %), with D27's four reads of what the user sees; a week's freezes, IDRs and L4 | D27's pair, on the lab's throttled relay (`h264_vaapi`, 0.4.252, 2026-12-22, §8): 36.5 % outside `send_wait`, and 41.8 % of a window at the mutex. The week: owed | 0 % and 0 %. The week: owed, with the switch on a class | −36.5 and −41.8 points (−100 %). What the user sees did not regress: age −9 % / +8 % / +17 % at p50 / p90 / p99, fps −1.3 % |
 | **R14** | Fewer and shorter relay freezes [unmeasured] | `sctp_rto`: freezes per 5 min relayed, on S5's rig | dropped: S5 did not read red (§8, 2026-12-15) | none: not built | — |
 | **R8** | −4,040 lines net; VP9's rebuild stall gone | `encode_stage`: the stall at a dims change on a VP9-only Linux host; N16 on an FFmpeg pair | owed | owed | — |
 | **R10** | The #3245 class unreachable; −2,618 lines with D3 | `cell_table`: sessions advertising what they cannot open | owed | owed | — |
