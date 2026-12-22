@@ -69,8 +69,8 @@ These do not error. They make every device quietly stop updating.
 - ⚠️ **The release body lists the PRs since the previous `agent-v*` release; never put `generate_release_notes` back** (#4973).
   - That option lists from the newest tag on the tagged commit's ancestry, and an agent tag on its own bump commit never moves it: it stayed `tunnel-v0.4.215`, and the list grew by every PR until `agent-v0.4.247`'s notes no longer fitted GitHub's 125,000 characters. Past that, the action cuts the body at 124,999 characters and the list loses its tail.
   - `scripts/release-notes-prev.sh` writes the body (release-agent.yml's "Release notes since the previous agent release"). A failed call, or a list over 100,000 characters, gives a one-line compare link and a `::warning::`, never a red step; the 25,000 left are for the notes above the list. Details: `docs/deployment.md`, "Release pipelines (native fleet)".
-- ⚠️ **A tag run reuses its rehearsal's compile** when both built the same git tree (FR-6 wave 29): its build steps finish in seconds, and the run page shows the notice "Reusing a same-tree build".
-  - A reused daemon must report the tag's version, or the job fails.
+- ⚠️ **A tag run reuses its rehearsal's compile** when both built the same git tree (FR-6 wave 29; the wizard's `setup-v*` run too since wave 39): its build steps finish in seconds, and the run page shows the notice "Reusing a same-tree build".
+  - A reused daemon must report the tag's version, and a reused wizard must contain it, or the job fails.
   - If you suspect a reused build, set the repository variable `SEED_REUSE_SAME_TREE=off` and re-run; every job then recompiles from source.
 
 ## 3 · The updater's trust chain
