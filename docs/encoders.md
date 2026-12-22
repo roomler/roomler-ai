@@ -868,7 +868,7 @@ variable, `zero_copy` reads as unset and no cell is listed (`zero_copy_admits`,
 `cross_adapter` form is refused as `default_off`, while `copy_readback` still proves.
 
 The service's own runs are not affected. Its SYSTEM worker starts as `run`
-(`agents/roomlerd/src/win_service/mod.rs:664-670`), which registers its config's fallbacks at
+(`agents/roomlerd/src/win_service/mod.rs:678-684`), which registers its config's fallbacks at
 start (`agents/roomlerd/src/app.rs:4362-4370`), and the session-start trigger spawns its child
 through the same `child_command`, which hands them on as `ROOMLERD_*` variables, an operator's
 variable still winning (`agents/roomlerd/src/encode/caps.rs:1525`). Read on neo16 on 0.4.244:

@@ -1293,10 +1293,10 @@ daemon still holding its event, is stopped as before.
 
 **After every update the daemon runs, or the record says why not (FR-150 P1b).** The
 post-install watcher has always settled a per-Machine service after every verdict
-(`settle_service`, `agents/roomlerd/src/post_install.rs:1658`). Its per-user arm started the
+(`settle_service`, `agents/roomlerd/src/post_install.rs:1736`). Its per-user arm started the
 task only after a failed install, because an exit 0 means the new task's one-shots do it, and
 #3507 was an exit 0 that had registered nothing. So the per-user arm is now a ladder
-(`relaunch_user_daemon`, `post_install.rs:1249`, run by `settle_user_daemon`, `:1402`). "Up"
+(`relaunch_user_daemon`, `post_install.rs:1301`, run by `settle_user_daemon`, `:1460`). "Up"
 is the daemon's stop event held for this config (`user_stop_event_held`,
 `agents/roomlerd/src/win_service/stop_event.rs:514`), in the person's session, where the
 watcher runs too:
@@ -1332,18 +1332,18 @@ flowchart TD
   of the watcher's races Restart Manager's late stop (#2711). A failed install starts at the
   first rung, as #3292's start did.
 - **The rungs run the binary the install laid down** (`--origin-exe`; `UserDaemon::resolve`,
-  `post_install.rs:1317`), never the watcher's own image. That is a copy in the staging
+  `post_install.rs:1411`), never the watcher's own image. That is a copy in the staging
   folder, and a task registered from it would name a launcher in `%TEMP%`. The launcher is
-  spawned with no handle of the watcher's (`:1381`).
+  spawned with no handle of the watcher's (`:1439`).
 - **The record says it in three places.** The field sits in `last-install.json`, in
   `NodeStatus.last_install` (`InstallDaemon`, `crates/localapi/src/lib.rs:663`, additive both
   ways), and in the next daemon's `last install:` line, a WARN when the watcher left no daemon
-  running (`post_install.rs:2309`).
+  running (`post_install.rs:2399`).
 - **The first update onto P1b runs the old release's watcher**, so P1b protects the hops after
   it. P1a's `Roomler start-<SID>` protects that one.
 - `ROOMLERD_WATCHER_RELAUNCH=0` in the daemon's environment, which the watcher inherits, keeps
   the old arm: a start only after a failure (`start_user_daemon_after_a_failure`,
-  `post_install.rs:1123`; the switch, `:1170`).
+  `post_install.rs:1174`; the switch, `:1222`).
 
 **The first update onto the launcher looks a little different.** It runs the old
 product's table and the old daemon's own console: one terminal can flash when the old
@@ -1443,7 +1443,7 @@ flowchart TD
 |---|---|---|
 | A hand upgrade while the daemon is still starting | The stop event does not exist yet, so nothing stops it: the daemon runs on renamed files, and the one-shots exit 8, until the next sign-in | The window is the seconds before `run_cmd`'s last `select!`. `installer-smoke` waits 45 s for it |
 | A disk that is full at the day's log roll | The file log stays silent until the next start | `tracing-appender` prints that failure on stderr, which is now a file on the same disk, and its thread dies of it |
-| WDAC, or an EDR that quarantines the launcher | Per-user: the AppLocker check answers nothing for them, so the launcher stays, and the row is offline. Per-Machine, since FR-169 (read from the code, not measured): every step of the new product runs the launcher, so none can start. An upgrade from a release before FR-169 has by then deleted the service, in the old product's removal, which runs `roomlerd.exe`. `RegisterService`'s failure is ignored (`Return='ignore'`, `agents/roomlerd/wix-perMachine/main.wxs:396`), so nothing creates the service again. With SystemContext on, `EnableSystemContext` (`Return='check'`, `:485`) then fails the install, which rolls back to the old files with no service. The row is offline until an elevated `roomlerd service install --as-service`. From a release with FR-169, the old product's removal cannot start its step either, so the service stays registered | The check reads AppLocker's rules; a second kind of probe is not worth its code before one is seen in the field. That the watcher leaves a missing service alone is #5098 |
+| WDAC, or an EDR that quarantines the launcher | Per-user: the AppLocker check answers nothing for them, so the launcher stays, and the row is offline. Per-Machine, since FR-169 (read from the code, not measured): every step of the new product runs the launcher, so none can start. An upgrade from a release before FR-169 has by then deleted the service, in the old product's removal, which runs `roomlerd.exe`. `RegisterService`'s failure is ignored (`Return='ignore'`, `agents/roomlerd/wix-perMachine/main.wxs:399`), so nothing creates the service again. With SystemContext on, `EnableSystemContext` (`Return='check'`, `:488`) then fails the install, which rolls back to the old files with no service. The row is offline until an elevated `roomlerd service install --as-service`. From a release with FR-169, the old product's removal cannot start its step either, so the service stays registered | The check reads AppLocker's rules; a second kind of probe is not worth its code before one is seen in the field. That the watcher leaves a missing service alone is #5098 |
 | The Start menu entry on a machine that refuses the launcher | "Blocked by group policy" | It names the launcher, and the MSI cannot tell at build time |
 
 **Unread: Windows 10.** Every read above is on Windows 11. An older `ucrtbase.dll` may buffer a
@@ -1678,7 +1678,7 @@ stops the daemon. `--dry-run` reads the list, ends and stops nothing, and adds
 
 Every perMachine MSI run that is not an uninstall runs **RegisterService**
 (`roomlerd service install --as-service`, deferred, as LocalSystem,
-`agents/roomlerd/wix-perMachine/main.wxs:396`). One of the SystemContext actions
+`agents/roomlerd/wix-perMachine/main.wxs:399`). One of the SystemContext actions
 follows it (Enable, Disable or Keep), which restarts the service, and then the
 MSI's own StartServices. On an upgrade the carried `Environment` is written back
 between RegisterService and that action
@@ -1690,7 +1690,7 @@ depends on the run (#3115):
 | A fresh install | nothing is running | created (`agents/roomlerd/src/win_service/lifecycle.rs:436`, `register`) |
 | A **reinstall** of the installed version: a maintenance run, such as the wizard over the same release or a hand-run `msiexec /i` of the same MSI | the SystemContext action's restart | **reconfigured in place**: `ChangeServiceConfigW`, the description and the recovery actions. It keeps running until that restart, and its `Environment` survives whole: the SystemContext switch and every entry `set-service-env-var` wrote |
 | A **major upgrade** to a newer release: the auto-updater, the wizard, a hand-run install | Windows Installer's Restart Manager, at InstallValidate: `roomlerd.exe` is in use and the run has no UI, so it shuts down what holds it. Where Restart Manager is off (the "Prohibit use of Restart Manager" policy), the OLD product's `UnregisterService` does, because `MajorUpgrade` is `afterInstallInitialize` (`main.wxs:90`) and the old product is removed before the new files land | retired by the old binary, then created by the new one. If the old binary deleted it while it was still stopping (1072), the new one waits for the entry to go first. From 0.4.200 its `Environment` comes back: the new package reads it before the removal and writes it into the new entry ([below](#what-the-services-environment-keeps-3375)) |
-| An uninstall | `UnregisterService` (`main.wxs:698`) | retired (`lifecycle.rs:384`, `retire`), its `Environment` with it |
+| An uninstall | `UnregisterService` (`main.wxs:701`) | retired (`lifecycle.rs:384`, `retire`), its `Environment` with it |
 
 **The waits are derived from the host's own shutdown**, so the two cannot drift
 apart (`lifecycle.rs:81`, pinned by the test
@@ -1698,10 +1698,10 @@ apart (`lifecycle.rs:81`, pinned by the test
 
 | Bound | Value | What it covers |
 |---|---|---|
-| `HOST_STOP_BOUND` | 14.5 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:693`: a 0.5 s poll tick, the worker's 8 s graceful budget at `:681`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:30`) |
-| `STOP_WAIT_BOUND` | 29 s | twice that, for a loaded box. A retire waits this long for STOPPED **and** for the host process to exit (`lifecycle.rs:275`), and only then deletes |
+| `HOST_STOP_BOUND` | 17.5 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:693`: a 0.5 s poll tick, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:681`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:30`) |
+| `STOP_WAIT_BOUND` | 35 s | twice that, for a loaded box. A retire waits this long for STOPPED **and** for the host process to exit (`lifecycle.rs:275`), and only then deletes |
 | `GONE_WAIT_BOUND` | 10 s | after the delete, for the SCM to answer 1060. A handle held elsewhere (services.msc on the service's properties) outlasts it, and the retire says so |
-| `MARKED_WAIT_BOUND` | 39 s | how long an install waits for an entry that an earlier delete marked (1072) before it creates the service |
+| `MARKED_WAIT_BOUND` | 45 s | how long an install waits for an entry that an earlier delete marked (1072) before it creates the service |
 
 ⚠️ Up to 0.4.189, every run but an uninstall deleted the service and created it
 again, after waiting at most **5 s** for its stop. That is less than the
@@ -1717,9 +1717,14 @@ Win11 laptop in the field, 3.4–6.2 s on a vmtest cell) went like this:
 
 An MSI rollback never re-creates the service. No action has a rollback partner
 that would, and the service is not in the MSI's `ServiceInstall` table. So
-`RegisterService` stays `Return="ignore"` on purpose (`main.wxs:346`): under
+`RegisterService` stays `Return="ignore"` on purpose (`main.wxs:399`): under
 `"check"`, a failure there would roll a major upgrade back to the old files
-with no service at all.
+with no service at all. After an update the daemon's own updater ran, the
+post-install watcher registers a service the MSI left unregistered, in the mode
+and with the entries it had (#5098,
+[update-outcome.md](update-outcome.md#on-a-per-machine-hop-a-service-the-install-left-unregistered-5098)).
+After an MSI run by hand nobody watches: `roomlerd service install --as-service`
+from an elevated shell, then `roomlerd enable-system-context` where it was on.
 
 The env-block paths now name the service that is actually missing (`the Roomler
 service is not registered`, or `… is marked for deletion (1072)`). They used to
@@ -1739,10 +1744,10 @@ sequenceDiagram
     Note over W: the worker exits 0, the host stays up and spawns a fresh worker
     M->>S: InstallValidate, Restart Manager stops it (roomlerd.exe is in use)
     M->>Old: UnregisterService, the old product's removal
-    Old->>S: wait for STOPPED (5 s up to 0.4.189, 29 s after), delete
+    Old->>S: wait for STOPPED (5 s up to 0.4.189, 35 s now), delete
     M->>New: RegisterService
     New->>S: open answers 1072 while the old host still stops
-    New->>S: wait for 1060 (up to 39 s), then create
+    New->>S: wait for 1060 (up to 45 s), then create
     M->>New: EnableSystemContext writes the Environment and restarts it
     M->>S: StartServices
 ```
@@ -1750,7 +1755,7 @@ sequenceDiagram
 **Auto-updates and upgrades** (the open question in #3115). The updater does
 not stop the service before it runs msiexec. `spawn_installer_with_watch`
 (`agents/roomlerd/src/updater.rs:2004`) launches `msiexec /i … /qn` elevated
-(`:2127`, `:2527`) while the service runs; the worker that launched it exits 0,
+(`:2136`, `:2536`) while the service runs; the worker that launched it exits 0,
 and its host stays up (`:442`). Measured on a vmtest Win11 cell, released code,
 with each stop held to the field's 7.8 s:
 
@@ -1778,20 +1783,20 @@ whatever an operator set there, such as the SFTP kill switch
 `ROOMLERD_SFTP_AS_USER=0` ([roomler-ssh.md](roomler-ssh.md)).
 
 Up to 0.4.199 a major upgrade kept the switch alone. The old product's removal
-ran its `UnregisterService` (`main.wxs:698`), which deleted the service, its
+ran its `UnregisterService` (`main.wxs:701`), which deleted the service, its
 registry key and the `Environment` in it. The new `RegisterService` created an
 entry with none, and the SystemContext action after it wrote the switch back.
 Every other entry lapsed at the next release, and nothing said so.
 
 From 0.4.200 the per-Machine MSI carries the block across with three actions
-(`agents/roomlerd/wix-perMachine/main.wxs:605`), two of them in a custom-action
+(`agents/roomlerd/wix-perMachine/main.wxs:608`), two of them in a custom-action
 DLL, `agents/roomler-msi-ca`:
 
 | Action | Runs | Does |
 |---|---|---|
-| `CaptureServiceEnvironment` (`agents/roomler-msi-ca/src/msi.rs:359`) | immediate, before `InstallInitialize`, on an upgrade (`main.wxs:640`): before the old product's removal | reads the old service's `Environment` into the hidden private property `RoomlerServiceEnvironment` |
-| `SetRestoreServiceEnvironment` (`main.wxs:680`) | after `RegisterService` | hands that value to the restore as its `CustomActionData` |
-| `RestoreServiceEnvironment` (`msi.rs:369`) | deferred, as LocalSystem, before every SystemContext action (`main.wxs:683`) | puts the carried entries back into the new service's `Environment` and writes it once |
+| `CaptureServiceEnvironment` (`agents/roomler-msi-ca/src/msi.rs:359`) | immediate, before `InstallInitialize`, on an upgrade (`main.wxs:643`): before the old product's removal | reads the old service's `Environment` into the hidden private property `RoomlerServiceEnvironment` |
+| `SetRestoreServiceEnvironment` (`main.wxs:683`) | after `RegisterService` | hands that value to the restore as its `CustomActionData` |
+| `RestoreServiceEnvironment` (`msi.rs:369`) | deferred, as LocalSystem, before every SystemContext action (`main.wxs:686`) | puts the carried entries back into the new service's `Environment` and writes it once |
 
 Each SystemContext action restarts the service, so what was carried is in
 effect from its first start. The capture belongs to the NEW package, so the
@@ -1810,7 +1815,7 @@ Windows compares environment names, and is added where there is none. The
 exceptions are `ROOMLERD_ENABLE_SYSTEM_SWAP` and `ROOMLER_NODE_ENABLE_SYSTEM_SWAP`,
 both spellings the daemon reads (`crates/tunnel-core/src/env.rs:177`,
 `carry.rs:37`). The installer decides the switch: the updater passes
-`ENABLE_SYSTEM_CONTEXT=1` while it is on (`agents/roomlerd/src/updater.rs:2265`;
+`ENABLE_SYSTEM_CONTEXT=1` while it is on (`agents/roomlerd/src/updater.rs:2274`;
 it reads the service's environment for a per-Machine install only, so a per-user
 install's update, which has no service, logs nothing about the switch, #3889),
 and otherwise KeepSystemContext follows the record of the last
@@ -1825,7 +1830,7 @@ No value reaches a command line or the MSI's log:
 
 - the restore runs in the DLL and reads `CustomActionData`, so `roomlerd.exe`
   never gets the values as arguments;
-- both properties are in `MsiHiddenProperties` (`main.wxs:561`), the restore's
+- both properties are in `MsiHiddenProperties` (`main.wxs:564`), the restore's
   under the action's own name, which is the name Windows Installer logs
   `CustomActionData` under, and the restore is `HideTarget`;
 - the DLL's log lines name entries, never values:
@@ -1843,7 +1848,7 @@ CRT (`+crt-static`) and imports only what Windows ships, so it loads on a
 machine with no VC++ runtime. The release lane reads it out of the built MSI,
 checks its imports with a negative control, and checks that it carries the
 payload's signature (`.github/workflows/release-agent.yml:2203`). `ROOMLER_TEST_CA_FAIL=capture` or
-`=restore` (`main.wxs:563`) fails one of the two on purpose; installer-smoke uses
+`=restore` (`main.wxs:566`) fails one of the two on purpose; installer-smoke uses
 it to show an upgrade completing through either failure
 (`.github/workflows/installer-smoke.yml:1211`). Its only effect is that nothing is
 carried.
@@ -1886,11 +1891,11 @@ restore writes only the new entry's `Environment`.
 the new one cannot start with used to be dropped, and the upgrade succeeded. Now
 it is carried, and every SystemContext action restarts the service and waits up
 to 120 s for RUNNING (`agents/roomlerd/src/app.rs:6650`,
-`agents/roomlerd/src/win_service/environment.rs:409`):
+`agents/roomlerd/src/win_service/environment.rs:431`):
 
 | The run | The action that runs | What that entry does to the upgrade |
 |---|---|---|
-| `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on | `EnableSystemContext`, `Return="check"` (`main.wxs:452`) | fails it, and the MSI rolls the upgrade back |
+| `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on | `EnableSystemContext`, `Return="check"` (`main.wxs:455`) | fails it, and the MSI rolls the upgrade back |
 | `ENABLE_SYSTEM_CONTEXT=0`, or no property (a hand-run upgrade, or the updater while SystemContext is off) | `DisableSystemContext` or `KeepSystemContext`, both `Return="ignore"` | the upgrade completes, and the service does not reach RUNNING |
 
 The cure in both cases is to remove the entry with
@@ -1928,8 +1933,8 @@ the file to read it, sharing read only, from the old product's
 
 **The spare.** The per-Machine MSI takes those deletes out again, with two more
 actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps-3375)
-(declared at `agents/roomlerd/wix-perMachine/main.wxs:666` and `:672`, sequenced at
-`:689` and `:692`):
+(declared at `agents/roomlerd/wix-perMachine/main.wxs:669` and `:675`, sequenced at
+`:692` and `:695`):
 
 | Action | Runs | Does |
 |---|---|---|
@@ -2093,12 +2098,12 @@ each of which runs the launcher (FileKey `roomlerdw_exe`) with its verb:
 
 | Custom action | The verb | When it runs |
 |---|---|---|
-| `CleanupLegacyPerUser` (`agents/roomlerd/wix-perMachine/main.wxs:439`, sequenced at `:711`) | `cleanup-legacy-install --target-flavour perMachine` | every install, repair and upgrade, first after `InstallFiles` |
-| `RegisterService` (`agents/roomlerd/wix-perMachine/main.wxs:396`, `:695`) | `service install --as-service` | every install, repair and upgrade, right after `CleanupLegacyPerUser` |
-| `EnableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:485`, `:734`), and its rollback partner `RollbackSystemContext` (`:510`) | `enable-system-context`; the rollback runs `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on |
-| `DisableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:529`, `:737`) | `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=0` |
-| `KeepSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:553`, `:740`) | `keep-system-context` | no `ENABLE_SYSTEM_CONTEXT`, as in a hand-run install or upgrade |
-| `UnregisterService` (`agents/roomlerd/wix-perMachine/main.wxs:414`, `:743`) | `service uninstall --as-service` | `REMOVE="ALL"`, before `RemoveFiles`: an uninstall, and in an upgrade the old product's removal, which runs the OLD product's binary, the way the OLD product's table says. Its lines are here only when the old build has #3230 too |
+| `CleanupLegacyPerUser` (`agents/roomlerd/wix-perMachine/main.wxs:442`, sequenced at `:714`) | `cleanup-legacy-install --target-flavour perMachine` | every install, repair and upgrade, first after `InstallFiles` |
+| `RegisterService` (`agents/roomlerd/wix-perMachine/main.wxs:399`, `:698`) | `service install --as-service` | every install, repair and upgrade, right after `CleanupLegacyPerUser` |
+| `EnableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:488`, `:737`), and its rollback partner `RollbackSystemContext` (`:513`) | `enable-system-context`; the rollback runs `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on |
+| `DisableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:532`, `:740`) | `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=0` |
+| `KeepSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:556`, `:743`) | `keep-system-context` | no `ENABLE_SYSTEM_CONTEXT`, as in a hand-run install or upgrade |
+| `UnregisterService` (`agents/roomlerd/wix-perMachine/main.wxs:417`, `:746`) | `service uninstall --as-service` | `REMOVE="ALL"`, before `RemoveFiles`: an uninstall, and in an upgrade the old product's removal, which runs the OLD product's binary, the way the OLD product's table says. Its lines are here only when the old build has #3230 too |
 
 The order is the built MSI's `InstallExecuteSequence`, not the order of the file.
 `CleanupLegacyPerUser` and `RegisterService` are both `After='InstallFiles'`, and WiX v3 (which
@@ -2190,7 +2195,7 @@ Up to FR-169 an update opened terminal windows on the person's screen; closing o
 and can roll the install back (`EnableSystemContext` is `Return='check'`; a `Return='ignore'` step
 is left half done). The updater starts `msiexec /qn` in that person's session
 ([`update-outcome.md`](update-outcome.md) §5; `spawn_msiexec_elevated`,
-`agents/roomlerd/src/updater.rs:2399-2408`, `:2793`), Windows Installer starts each deferred
+`agents/roomlerd/src/updater.rs:2408-2417`, `:2802`), Windows Installer starts each deferred
 custom action there, and each ran `roomlerd.exe`, a console program, which gets a console window of
 its own. Now each runs the launcher:
 
@@ -2329,7 +2334,7 @@ lies outside its root (the profile) or is reached through a link below it (`kept
   wins because the tree a copy sits in does not say which one is live: a device whose config
   stayed in the OLD tree writes its state there (#3747). The update marker's age is what it says
   (`recent_update_attempt_at`, `agents/roomlerd/src/updater.rs:299`), the newest install record
-  is the one its reader takes (`newest_record_path`, `agents/roomlerd/src/post_install.rs:349`),
+  is the one its reader takes (`newest_record_path`, `agents/roomlerd/src/post_install.rs:371`),
   and the host-mute, privacy-curtain and keep-busy files hold the latest state. A move keeps a
   file's modification time. Of two fragments of one day's log both are kept: a kept-beside log
   ages out with the logs (`prune_old_logs_at`, `crates/agent-core/src/logging.rs:1231`), and the
@@ -2680,7 +2685,7 @@ alternative is no better there. 1.0.29 is the floor `dpkg-shlibdeps` derives fro
 the binary's symbols.
 
 Neither floor can strand a running daemon on the updater's offline `dpkg --install`
-rung (`agents/roomlerd/src/updater.rs:2450-2452`), which is the reason libva and
+rung (`agents/roomlerd/src/updater.rs:2459-2461`), which is the reason libva and
 `iproute2` stay out of `depends`. A host where the daemon runs already has the real
 library and OpenSSL, because without them it cannot start. A healthy install
 upgrades on every rung with no mirror reachable. A stub host stops on that rung, half-configured,
@@ -4265,12 +4270,12 @@ flowchart TD
 
 | What is live | What the periodic check does | Where |
 |---|---|---|
-| nothing | checks, and installs a newer release | `periodic_gate_with`, `agents/roomlerd/src/updater.rs:4207` |
+| nothing | checks, and installs a newer release | `periodic_gate_with`, `agents/roomlerd/src/updater.rs:4222` |
 | a remote-control session, an SSH connection, a tunnel flow, a Fleet RPC run, a transfer or a recording | defers, and checks again in 1 h | `TRANSFER_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:77` |
 | only a move of the control path in the last 10 min ([what counts](#what-counts-as-a-network-move-fr-156-d6)), or an install of the daemon's own in flight (FR-156 P2b) | defers, and checks again in 2 min (R5b) | `NET_DEFER_RECHECK`, `agents/roomlerd/src/updater.rs:98` |
 | live work alone, after 7 defers in a row | installs anyway, and warns what it cuts: a device that is never idle still takes a release about 7 h after it was due | `MAX_CONSECUTIVE_DEFERS`, `agents/roomlerd/src/updater.rs:84` |
-| a move of the control path or an install in flight, after 7 defers in a row | defers again, and checks again in 2 min, live work counted or not; after a day of them, installs at the first look whose control path has been still for 2 min, with the warning (FR-156 P2b, D6's backstop, [below](#the-devices-half-a-push-waits-for-live-work-fr-156-p2b)) | `decide_defer`, `agents/roomlerd/src/updater.rs:187`; `WedgeClock::due`, `:4673` |
-| live work beside a move of the control path, at the recheck after a long outage, under the cap | holds once, counts no defer, and reads again in 10 min (#4407, below) | `OUTAGE_RECHECK_HOLD`, `agents/roomlerd/src/updater.rs:4261` |
+| a move of the control path or an install in flight, after 7 defers in a row | defers again, and checks again in 2 min, live work counted or not; after a day of them, installs at the first look whose control path has been still for 2 min, with the warning (FR-156 P2b, D6's backstop, [below](#the-devices-half-a-push-waits-for-live-work-fr-156-p2b)) | `decide_defer`, `agents/roomlerd/src/updater.rs:187`; `WedgeClock::due`, `:4688` |
+| live work beside a move of the control path, at the recheck after a long outage, under the cap | holds once, counts no defer, and reads again in 10 min (#4407, below) | `OUTAGE_RECHECK_HOLD`, `agents/roomlerd/src/updater.rs:4276` |
 
 - **What counts.** A session in the daemon's registry. An SSH connection the
   daemon serves, or carries to the Windows service on port 2223 (FR-105,
@@ -4349,9 +4354,9 @@ flowchart TD
   outlives an hour without its socket (FR-138 keeps one for 120 s at most), but
   an SSH session on the mesh does, and so does a session another enrollment of
   the daemon serves; and a long outage often ends on a network that just moved.
-  Each ask names who asked (`UpdateAsk`, `agents/roomlerd/src/updater.rs:3275`),
+  Each ask names who asked (`UpdateAsk`, `agents/roomlerd/src/updater.rs:3290`),
   and one function picks the cycle's way (`cycle_arm_with`,
-  `agents/roomlerd/src/updater.rs:4344`).
+  `agents/roomlerd/src/updater.rs:4359`).
 - **A recheck that finds live work beside a network move holds once (#4407).**
   The move can end an SSH session on the mesh that the daemon still counts.
   The daemon hears the end only once the mesh carries it: within about a
@@ -4362,15 +4367,15 @@ flowchart TD
   than that does not hold for it. So a recheck that the gate would defer
   for live work beside a move in the last 10 min holds instead. It runs no
   check, counts no defer, and reads `Busy` again after `OUTAGE_RECHECK_HOLD`,
-  the move's own 10 min (`agents/roomlerd/src/updater.rs:4261`; the hold,
-  `:4367-4387`; the loop's arm, `:3817-3832`). The move came before the
+  the move's own 10 min (`agents/roomlerd/src/updater.rs:4276`; the hold,
+  `:4382-4402`; the loop's arm, `:3832-3847`). The move came before the
   recheck, so that read is the first check after R5b's window. A session the
   move ended is gone by then, and the check installs. A session still live
   defers by the hour and counts, as the recheck did before, so a device that
   is never idle is forced 10 min later than before, never sooner. There is
   one hold per recheck: the read after it is the timer's cycle, which never
   holds, and a recheck right after a hold takes the rule above (`after_hold`,
-  `:3614`). At the cap the recheck takes the timer's rule and never holds:
+  `:3629`). At the cap the recheck takes the timer's rule and never holds:
   live work alone forces, as before, and since FR-156 P2b a move defers
   again, rechecked in 2 min. The timer's cycle, a
   push and the boot path are unchanged. A Mac is not on this path: its helper
@@ -4428,7 +4433,7 @@ such a move apart from its Major, from the same change
 (`last_control_path_move_within`,
 `crates/tunnel-core/src/overlay/netstate.rs:571`), and
 `net_transition_recent` reads that stamp (`agents/roomlerd/src/updater.rs:232`;
-`gate_moved`, `:6277`). `busy::now` fills `Busy`'s move from it
+`gate_moved`, `:6292`). `busy::now` fills `Busy`'s move from it
 (`agents/roomlerd/src/busy.rs:139`), so every gate that reads `Busy` waits out
 the same move: the periodic check and its cap, the recheck's hold after a long
 outage, the warning an operator's push logs, the per-user Linux daemon's
@@ -4724,7 +4729,7 @@ flowchart TD
     G -- install --> I([the record kept, the installer runs])
 ```
 
-What one look does (`push_step`, `agents/roomlerd/src/updater.rs:4580`), on
+What one look does (`push_step`, `agents/roomlerd/src/updater.rs:4595`), on
 what `Busy` reads at that look:
 
 | `Busy` reads | Before the deadline | At or past the deadline |
@@ -4736,35 +4741,35 @@ what `Busy` reads at that look:
 
 | What | Where |
 |---|---|
-| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:7115`; `Push`, `agents/roomlerd/src/updater.rs:4440`, `from_frame_at`, `:4470` |
-| the push's arm, chosen per cycle | `cycle_arm_with`, `agents/roomlerd/src/updater.rs:4344` |
-| one look, the download, the gate again, the install | `look_at_push`, `:3953`; `push_ends`, `:4093`; `keep_waiting`, `:4117` |
-| the periodic gate and its cap | `periodic_gate_with`, `:4207`; `decide_defer`, `:187` |
-| D6's backstop | `WedgeClock::due`, `:4673`; the quiet control path, `moved_within`, `:6296` |
-| the report | `report`, `:4702`; `update_wait_word`, `:4709`; on the caps, `agents/roomlerd/src/signaling.rs:9537` |
-| the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4809`; `done_word`, `:4865` |
-| the verb | `update_wait_verb`, `:4901`; `advertises_update_wait`, `:4924`; on the caps, `agents/roomlerd/src/signaling.rs:9523` |
+| the frame read into a push | the `UpdateNow` arm, `agents/roomlerd/src/signaling.rs:7115`; `Push`, `agents/roomlerd/src/updater.rs:4455`, `from_frame_at`, `:4485` |
+| the push's arm, chosen per cycle | `cycle_arm_with`, `agents/roomlerd/src/updater.rs:4359` |
+| one look, the download, the gate again, the install | `look_at_push`, `:3968`; `push_ends`, `:4108`; `keep_waiting`, `:4132` |
+| the periodic gate and its cap | `periodic_gate_with`, `:4222`; `decide_defer`, `:187` |
+| D6's backstop | `WedgeClock::due`, `:4688`; the quiet control path, `moved_within`, `:6311` |
+| the report | `report`, `:4717`; `update_wait_word`, `:4724`; on the caps, `agents/roomlerd/src/signaling.rs:9537` |
+| the record behind `done` | `record_push`, `agents/roomlerd/src/updater.rs:4824`; `done_word`, `:4880` |
+| the verb | `update_wait_verb`, `:4916`; `advertises_update_wait`, `:4939`; on the caps, `agents/roomlerd/src/signaling.rs:9523` |
 | the switch | `UPDATE_DEADLINE`, `crates/tunnel-core/src/env.rs:305`; handed on with `LIVE_WORK_SWITCHES`, `:341` |
 
 - **The push.** A frame with no number reads as 900 s (Decision 12:
-  `PUSH_DEADLINE_DEFAULT`, `agents/roomlerd/src/updater.rs:4408`), and a number
-  over 25200 s as 7 h (`PUSH_DEADLINE_MAX`, `:4413`). The deadline runs on the
-  host clock (`PUSH_CLOCK`, `:4435`), which counts the time the host slept, so a
+  `PUSH_DEADLINE_DEFAULT`, `agents/roomlerd/src/updater.rs:4423`), and a number
+  over 25200 s as 7 h (`PUSH_DEADLINE_MAX`, `:4428`). The deadline runs on the
+  host clock (`PUSH_CLOCK`, `:4450`), which counts the time the host slept, so a
   laptop that slept past its deadline installs at its next look. The daemon
   keeps the push's id only if it is 1 to 64 letters, digits, `-` and `_`, as
   the server mints it; a push with no such id gets no word.
-- **One pending push** (`take_push`, `:4642`). A later push replaces the one
+- **One pending push** (`take_push`, `:4657`). A later push replaces the one
   that waits, its deadline and its pin with it, and its first look reads the
   feed again.
 - **The first look.** A pin names what it installs. Otherwise the daemon reads
   the feed: a device already up to date answers `up_to_date`, and a check that
   fails answers `dropped`. Either ends the push. A check that failed on the
   network brings the timer's next check forward, as after any check (#1755).
-- **The looks.** Every 60 s (`PUSH_LOOK`, `:4417`), beside the timer's own
+- **The looks.** Every 60 s (`PUSH_LOOK`, `:4432`), beside the timer's own
   cycle. A push's looks leave the timer's next check and its defer count as
   they were, so neither budget spends the other's (W6). An install by either
   ends both: the timer's install records the waiting push too, unless it pins
-  another version (`record_the_waiting_push`, `:4150`).
+  another version (`record_the_waiting_push`, `:4165`).
 - **The gate again** (W15). An install first downloads and verifies, then
   reads `Busy` again: a session that started during the download, before the
   deadline, or a move sends the push back to waiting, and the download is
@@ -4777,15 +4782,15 @@ what `Busy` reads at that look:
   Live work alone is still forced over at the cap, with the warning. Since an
   install in flight is a wedge, it now holds the periodic check too.
 - **D6's backstop.** Each look notes whether it read a wedge, and a look that
-  reads none starts the day again. After 24 h (`WEDGE_BACKSTOP`, `:4421`), the
+  reads none starts the day again. After 24 h (`WEDGE_BACKSTOP`, `:4436`), the
   push and the cap install at the first look whose control path has not moved
-  for 2 min (`BACKSTOP_QUIET`, `:4425`), with the warning. The log names the
+  for 2 min (`BACKSTOP_QUIET`, `:4440`), with the warning. The log names the
   backstop. The word says `installing`, as for any install.
 - **The report.** The word for the push rides every announcement of the
   primary enrollment's caps, the hello's and each beat's (W17), so a new state
   reaches the row within a beat, 30 s. A word that ends its push (`up_to_date`,
   `done`, `dropped`) leaves the caps an hour after it was said
-  (`ENDED_WORD_KEPT`, `:4430`).
+  (`ENDED_WORD_KEPT`, `:4445`).
 - **`done`.** Before the installer starts, the daemon writes `update-push`
   beside the `update-attempt` marker: the push's id and the version it
   installs. The next start says `done` for that push when it runs that version
@@ -4798,7 +4803,7 @@ what `Busy` reads at that look:
   announcement, never in the probe's memoized answer: on the primary
   enrollment, with auto-update on and the switch on, where this daemon
   installs itself. That is Windows, and on Linux what the daemon decided at
-  its start (`linux_owner`, `:5172`): a root daemon, or a per-user daemon that
+  its start (`linux_owner`, `:5187`): a root daemon, or a per-user daemon that
   installs in-process (the helper's kill switch is set, or there is no helper
   and the daemon can elevate). A per-user daemon under its helper, or one that
   waits for a helper, says no `update-wait`, and neither does a Mac.
@@ -4824,10 +4829,10 @@ what `Busy` reads at that look:
 
 A daemon on a Mac installs nothing. It forwards an operator's push and its
 outage recheck to the helper's wake file (`run_periodic`,
-`agents/roomlerd/src/updater.rs:3547-3548`; `forward_triggers_to`, `:5278`),
+`agents/roomlerd/src/updater.rs:3562-3563`; `forward_triggers_to`, `:5293`),
 and the root LaunchDaemon `com.roomler.update` runs `roomlerd update-helper`,
 which checks the feed, downloads, verifies and runs `installer -pkg … -target /`
-(`mac_gate::run`, `:5613`). From 0.4.235 the helper first reads what each half
+(`mac_gate::run`, `:5628`). From 0.4.235 the helper first reads what each half
 that the install restarts is serving, and waits while either serves live work.
 Its cycle:
 
@@ -4852,15 +4857,15 @@ flowchart TD
 
 | Step | What the helper does | Where |
 |---|---|---|
-| the wake file | first, before every gate: the helper keeps its own file at the wake path (root's, mode 0666, one link) and takes its stamp (device, inode, size, modify and change times) as the wait's baseline. Where nothing is, it makes that file; anything else at the path is replaced once. It never removes the file and never reads it, so its own run changes nothing launchd watches, and one wake is one run (#4372). Making or replacing the file is a change at the path too, so that run may be followed by one more | `settle`, `agents/roomlerd/src/helper_gate.rs:751`; its call, `updater.rs:5457-5463` |
-| start | holds `update-helper.lock` (`flock`) beside the budget, so one helper runs at a time. The opt-out and the 5-min install-storm cooldown end the run before the feed is asked | `mac_gate::run`, `updater.rs:5613-5627`; `take_lock`, `:5893`; `cycle`, `:5682-5697` |
-| the probe | asks the release feed before it reads a half. Up to date resets the budget, and a failed probe keeps it; either ends the run | `updater.rs:5701-5724`; `budget_after_probe`, `agents/roomlerd/src/helper_gate.rs:367` |
-| the readings | `live_work` from the root half, over `/var/run/roomler/roomler.sock` and kept only when root serves it, then from the console person's half, through FR-147's child `roomlerd one-row-home live-work`, which asks the daemon behind that person's own socket. Each answer is bounded at 5 s, and the child at 30 s | `read_halves`, `updater.rs:5830`; `read_root_half`, `:5840`; `read_persons_half`, `:5858`; `ASK_TIMEOUT`, `helper_gate.rs:50`; the child's verb, `agents/roomlerd/src/one_row_home.rs:21`; `CHILD_DEADLINE`, `agents/roomlerd/src/one_row.rs:1718` |
-| the arm | a fresh ask recorded by the root half (a push to its row) forces over both halves. One recorded by the person's half (a push to their row, or their "Apply update") forces over everything their half serves and the root half's remote-control sessions, never over the root half's SSH connections, tunnel flows, runs, transfers, recording or network transition, or a root half it could not read. A wake inside a chain installs only when nothing is live, and never counts. A due cycle takes #3429's rule, with each half it could not read as one unit of live work. An ask the root half held lapses: it is fresh for 10 minutes, and the recheck after a defer for live work comes an hour later, so that cycle and the ones after it are a plain wake's, the person's own work included (#4423) | `helper_arm`, `helper_gate.rs:206`; `ASK_FRESH` (10 min), `:48`; `Budget::due`, `:179`; `periodic_gate_with`, `updater.rs:4207`; `TRANSFER_DEFER_RECHECK` (1 h), `:77` |
-| the second reading | after the download, unless the arm was forced: work that came meanwhile drops the download, on the same budget | `second_arm`, `helper_gate.rs:288`; `updater.rs:5782-5808` |
-| the budget | `update-defers.json` in root's log folder: 0600, at most 4 KiB, parsed strictly, written as a new file and renamed over. It resets just before `installer(8)` runs | `read_budget`, `updater.rs:5915`; `write_budget`, `:5945`; `Budget::parse`, `helper_gate.rs:153`; `budget_for`, `:462` |
-| the wait | after a defer, a look every 5 s, in this order: SIGTERM, the opt-out, the kill switch, its own program, 8 h awake, the due time, a wake at least 60 s after the last cycle. A wake is a change to what is at the wake path since the look that decided the last cycle, its removal included; the file stays as it is, so a write during a cycle is the next look's wake | the loop, `updater.rs:5634-5677`; `next_step`, `helper_gate.rs:432`; `TICK`, `:52`; `AWAKE_CEILING`, `:56`; `woke`, `:650`; `Watch::cycled`, `:687`; `UPDATE_HELPER_MIN_GAP`, `updater.rs:326` |
-| the install | `installer -pkg … -target /`, as before FR-151 | `install_from_helper`, `updater.rs:5987` |
+| the wake file | first, before every gate: the helper keeps its own file at the wake path (root's, mode 0666, one link) and takes its stamp (device, inode, size, modify and change times) as the wait's baseline. Where nothing is, it makes that file; anything else at the path is replaced once. It never removes the file and never reads it, so its own run changes nothing launchd watches, and one wake is one run (#4372). Making or replacing the file is a change at the path too, so that run may be followed by one more | `settle`, `agents/roomlerd/src/helper_gate.rs:751`; its call, `updater.rs:5472-5478` |
+| start | holds `update-helper.lock` (`flock`) beside the budget, so one helper runs at a time. The opt-out and the 5-min install-storm cooldown end the run before the feed is asked | `mac_gate::run`, `updater.rs:5628-5642`; `take_lock`, `:5908`; `cycle`, `:5697-5712` |
+| the probe | asks the release feed before it reads a half. Up to date resets the budget, and a failed probe keeps it; either ends the run | `updater.rs:5716-5739`; `budget_after_probe`, `agents/roomlerd/src/helper_gate.rs:367` |
+| the readings | `live_work` from the root half, over `/var/run/roomler/roomler.sock` and kept only when root serves it, then from the console person's half, through FR-147's child `roomlerd one-row-home live-work`, which asks the daemon behind that person's own socket. Each answer is bounded at 5 s, and the child at 30 s | `read_halves`, `updater.rs:5845`; `read_root_half`, `:5855`; `read_persons_half`, `:5873`; `ASK_TIMEOUT`, `helper_gate.rs:50`; the child's verb, `agents/roomlerd/src/one_row_home.rs:21`; `CHILD_DEADLINE`, `agents/roomlerd/src/one_row.rs:1718` |
+| the arm | a fresh ask recorded by the root half (a push to its row) forces over both halves. One recorded by the person's half (a push to their row, or their "Apply update") forces over everything their half serves and the root half's remote-control sessions, never over the root half's SSH connections, tunnel flows, runs, transfers, recording or network transition, or a root half it could not read. A wake inside a chain installs only when nothing is live, and never counts. A due cycle takes #3429's rule, with each half it could not read as one unit of live work. An ask the root half held lapses: it is fresh for 10 minutes, and the recheck after a defer for live work comes an hour later, so that cycle and the ones after it are a plain wake's, the person's own work included (#4423) | `helper_arm`, `helper_gate.rs:206`; `ASK_FRESH` (10 min), `:48`; `Budget::due`, `:179`; `periodic_gate_with`, `updater.rs:4222`; `TRANSFER_DEFER_RECHECK` (1 h), `:77` |
+| the second reading | after the download, unless the arm was forced: work that came meanwhile drops the download, on the same budget | `second_arm`, `helper_gate.rs:288`; `updater.rs:5797-5823` |
+| the budget | `update-defers.json` in root's log folder: 0600, at most 4 KiB, parsed strictly, written as a new file and renamed over. It resets just before `installer(8)` runs | `read_budget`, `updater.rs:5930`; `write_budget`, `:5960`; `Budget::parse`, `helper_gate.rs:153`; `budget_for`, `:462` |
+| the wait | after a defer, a look every 5 s, in this order: SIGTERM, the opt-out, the kill switch, its own program, 8 h awake, the due time, a wake at least 60 s after the last cycle. A wake is a change to what is at the wake path since the look that decided the last cycle, its removal included; the file stays as it is, so a write during a cycle is the next look's wake | the loop, `updater.rs:5649-5692`; `next_step`, `helper_gate.rs:432`; `TICK`, `:52`; `AWAKE_CEILING`, `:56`; `woke`, `:650`; `Watch::cycled`, `:687`; `UPDATE_HELPER_MIN_GAP`, `updater.rs:326` |
+| the install | `installer -pkg … -target /`, as before FR-151 | `install_from_helper`, `updater.rs:6002` |
 
 **The Macs it covers.** The field cells are FR-151's, read on 0.4.235 on lab
 Macs on 2026-11-24 ([field log](fr/FR-151-mac-update-waits-for-live-work.md#field-log)):
@@ -4907,36 +4912,36 @@ that comes later, never toward a wait the helper does not keep.
 
 | Line | What it means | Where |
 |---|---|---|
-| `update-helper: deferring the install: busy=1 remote-control session(s) consecutive_defers=1 next_check_secs=3600 cycle=due root=not_running person=answered` | live work in a half, or a half it could not read: no install now. `busy=` names the work, and an unread half as `the root half, unread (no_answer)`. `cycle=due` counts, and `consecutive_defers` is the count so far; `cycle=wake` is a wake inside a chain, which keeps the count and the due time. `next_check_secs` is the time to the next counted cycle. Each half reads `answered`, `not_running` (no socket, a refused one, or nobody at the console), `older` (a daemon from before FR-151) or `no_answer` (no answer within the bound, an error, or a child that failed) | `defer_line`, `helper_gate.rs:338`; `updater.rs:5737-5740` |
-| `update-helper: deferring the install after the download: …` | the same, from the second reading: work came during the download, which is dropped | `updater.rs:5798-5804` |
-| `update-helper: the install goes ahead root="not_running" person="answered"` | the first reading lets the install go: nothing live, a fresh ask it may honour, or the cap | `updater.rs:5744-5748` |
-| `update-helper: forced update proceeding despite: 1 remote-control session(s)` | a forced install, and what it cuts: the root half's push, the person's ask, or the cap after 7 counted defers. A forced install that cuts nothing logs no warning | `forced_warning`, `helper_gate.rs:332`; `updater.rs:5809-5815` |
-| `update-helper: installing (installer -pkg … -target /)`, then `update-helper: installer(8) exited 0; …` | the install, as before FR-151. The budget reset just before it | `updater.rs:5823-5825`; `install_from_helper`, `:5987` |
-| `update-helper: installing over live work with no reading (the kill switch)` | `/etc/roomler/install-over-live-work` is there: no reading, as before FR-151. A waiting helper takes it up within 5 s | `updater.rs:5751-5754` |
-| `update-helper: stops waiting without installing; the budget stays for the next run why=Stopped consecutive_defers=1` | a waiting helper exits: `Stopped` (SIGTERM: a bootout, `install.sh --uninstall`, a shutdown), `OptedOut`, `Replaced` (an install replaced its program) or `Ceiling` (8 h awake) | `updater.rs:5652-5660`; `ExitWhy`, `helper_gate.rs:409` |
-| `update-helper: check skipped` | the feed could not be read, or gave no answer it could use: the run ends with the budget kept. At a waiting helper's due minute, the next counted cycle then waits for launchd (below) | `updater.rs:5719-5721` |
-| `update-helper: up to date` | this Mac runs the newest release: the budget resets, and the run ends | `updater.rs:5713-5718` |
-| `update-helper: download skipped` | the download, or its verification, failed: the run ends with the budget kept | `updater.rs:5776-5778` |
-| `update-helper: SIGTERM while checking; exiting without installing`, and the same `while reading`, `while downloading` and `before installing` | SIGTERM ended a cycle: nothing installs | `updater.rs:5705`, `:5728`, `:5764`, `:5787`, `:5819` |
+| `update-helper: deferring the install: busy=1 remote-control session(s) consecutive_defers=1 next_check_secs=3600 cycle=due root=not_running person=answered` | live work in a half, or a half it could not read: no install now. `busy=` names the work, and an unread half as `the root half, unread (no_answer)`. `cycle=due` counts, and `consecutive_defers` is the count so far; `cycle=wake` is a wake inside a chain, which keeps the count and the due time. `next_check_secs` is the time to the next counted cycle. Each half reads `answered`, `not_running` (no socket, a refused one, or nobody at the console), `older` (a daemon from before FR-151) or `no_answer` (no answer within the bound, an error, or a child that failed) | `defer_line`, `helper_gate.rs:338`; `updater.rs:5752-5755` |
+| `update-helper: deferring the install after the download: …` | the same, from the second reading: work came during the download, which is dropped | `updater.rs:5813-5819` |
+| `update-helper: the install goes ahead root="not_running" person="answered"` | the first reading lets the install go: nothing live, a fresh ask it may honour, or the cap | `updater.rs:5759-5763` |
+| `update-helper: forced update proceeding despite: 1 remote-control session(s)` | a forced install, and what it cuts: the root half's push, the person's ask, or the cap after 7 counted defers. A forced install that cuts nothing logs no warning | `forced_warning`, `helper_gate.rs:332`; `updater.rs:5824-5830` |
+| `update-helper: installing (installer -pkg … -target /)`, then `update-helper: installer(8) exited 0; …` | the install, as before FR-151. The budget reset just before it | `updater.rs:5838-5840`; `install_from_helper`, `:6002` |
+| `update-helper: installing over live work with no reading (the kill switch)` | `/etc/roomler/install-over-live-work` is there: no reading, as before FR-151. A waiting helper takes it up within 5 s | `updater.rs:5766-5769` |
+| `update-helper: stops waiting without installing; the budget stays for the next run why=Stopped consecutive_defers=1` | a waiting helper exits: `Stopped` (SIGTERM: a bootout, `install.sh --uninstall`, a shutdown), `OptedOut`, `Replaced` (an install replaced its program) or `Ceiling` (8 h awake) | `updater.rs:5667-5675`; `ExitWhy`, `helper_gate.rs:409` |
+| `update-helper: check skipped` | the feed could not be read, or gave no answer it could use: the run ends with the budget kept. At a waiting helper's due minute, the next counted cycle then waits for launchd (below) | `updater.rs:5734-5736` |
+| `update-helper: up to date` | this Mac runs the newest release: the budget resets, and the run ends | `updater.rs:5728-5733` |
+| `update-helper: download skipped` | the download, or its verification, failed: the run ends with the budget kept | `updater.rs:5791-5793` |
+| `update-helper: SIGTERM while checking; exiting without installing`, and the same `while reading`, `while downloading` and `before installing` | SIGTERM ended a cycle: nothing installs | `updater.rs:5720`, `:5743`, `:5779`, `:5802`, `:5834` |
 | `update-helper: made its own wake file step=Create` | the run's start found nothing at the wake path, as on the first run after an install, and made the helper's own file. `step=Replace` or `step=MoveAside`: something else was there, and the helper's file took its place | `settle`, `helper_gate.rs:761` |
 | `update-helper: its own wake file could not be made; a wake is a change to what is there`, `update-helper: what was moved aside from the wake path could not be removed` | the start could not put its file at the wake path, or could not remove what it moved away. The run goes on, and the wait reads a change to whatever is there | `helper_gate.rs:765`, `:830` |
-| `update-helper: another update helper runs; exiting` | another helper holds the lock | `updater.rs:5619` |
-| `update-helper: suppressed by recent-install cooldown` | an install was tried in the last 5 min: the run ends | `updater.rs:5550-5556`, `:5691-5696` |
-| `auto-update opted out — exiting` | the opt-out marker is there | `updater.rs:5687-5689` |
-| `update-helper: who is at the console could not be read`, `… the console's account could not be read`, `… the person's live-work child did not run`, `… the person's live-work reply was not read` | the person's half reads `no_answer`, which counts as live work | `read_persons_half`, `updater.rs:5858-5889` |
-| `update-helper: the defer budget could not be read; no chain is pending`, `… is not one root wrote; no chain is pending`, `… was not written; it counts in memory for this run` | the budget file is unreadable, or not root's own: the run starts with no chain. A failed write keeps the count for this run only | `updater.rs:5924`, `:5938`, `:5969` |
+| `update-helper: another update helper runs; exiting` | another helper holds the lock | `updater.rs:5634` |
+| `update-helper: suppressed by recent-install cooldown` | an install was tried in the last 5 min: the run ends | `updater.rs:5565-5571`, `:5706-5711` |
+| `auto-update opted out — exiting` | the opt-out marker is there | `updater.rs:5702-5704` |
+| `update-helper: who is at the console could not be read`, `… the console's account could not be read`, `… the person's live-work child did not run`, `… the person's live-work reply was not read` | the person's half reads `no_answer`, which counts as live work | `read_persons_half`, `updater.rs:5873-5904` |
+| `update-helper: the defer budget could not be read; no chain is pending`, `… is not one root wrote; no chain is pending`, `… was not written; it counts in memory for this run` | the budget file is unreadable, or not root's own: the run starts with no chain. A failed write keeps the count for this run only | `updater.rs:5939`, `:5953`, `:5984` |
 
 - **`check skipped` at a due minute.** When a waiting helper's due time comes,
   it runs a whole cycle, and the cycle asks the release feed before it reads a
-  half (`cycle`, `updater.rs:5682`; the probe, `:5701-5724`). If that probe
+  half (`cycle`, `updater.rs:5697`; the probe, `:5716-5739`). If that probe
   fails, during a server roll or a network drop, the helper logs
   `update-helper: check skipped`, and the run ends with the budget kept
-  (`:5719-5721`). The next run is launchd's: the plist's `StartInterval` of
+  (`:5734-5736`). The next run is launchd's: the plist's `StartInterval` of
   21600 s (`agents/roomlerd/packaging/macos/com.roomler.update.plist:66-67`),
   unless a push, the person's ask, a boot or a daemon's outage recheck writes
   the wake file first. A daemon's own timer never wakes the helper on a Mac:
   it forwards only pushes and the outage recheck (`forward_triggers`,
-  `updater.rs:5260`). So a counted cycle that meets a failed probe can come up
+  `updater.rs:5275`). So a counted cycle that meets a failed probe can come up
   to 6 h later instead of within the hour. The count is kept, the next run is a
   counted cycle, and nothing installs over live work in between. This is a
   reading of the code: the lab lane that read the recheck kept server rolls
@@ -4947,11 +4952,11 @@ that comes later, never toward a wait the helper does not keep.
   helper whose own `installer` child runs it (`postinstall:750-753`;
   `install.log` says `roomler update helper is running (this very install)`
   for both). The helper took its program's device and inode when it started
-  (`program_id`, `updater.rs:5973-5976`, taken at `:5632`) and compares them
-  at each look (`program_replaced`, `:5645-5646`). Once the install has
+  (`program_id`, `updater.rs:5988-5991`, taken at `:5647`) and compares them
+  at each look (`program_replaced`, `:5660-5661`). Once the install has
   replaced the program, it logs `… why=Replaced` and exits without installing,
   with the budget kept (`next_step`, `helper_gate.rs:442-443`;
-  `updater.rs:5652-5660`). So leaving it alone costs one 5 s look at most, and
+  `updater.rs:5667-5675`). So leaving it alone costs one 5 s look at most, and
   the next run is the new program's. No field cell has run such an install
   during a chain: this is the code's reading, and the unit cell C16
   (`next_wake_spaces_wakes_and_exits_on_markers`, `helper_gate.rs:1445`) holds
@@ -4989,7 +4994,7 @@ sequenceDiagram
 
 - **Read at the decision.** The gate reads it once a cycle, with the rest of
   `Busy` (`busy::gate_now`, `agents/roomlerd/src/busy.rs:170`, read at
-  `agents/roomlerd/src/updater.rs:3700`): one health exchange, bounded at 5 s
+  `agents/roomlerd/src/updater.rs:3715`): one health exchange, bounded at 5 s
   (`RUNS_ASK_TIMEOUT`, `agents/roomlerd/src/exec_service.rs:886`). The
   service's answer stands over the worker's record: a service started again
   since a run was handed to it holds nothing and says 0, and nothing is
@@ -5110,7 +5115,7 @@ session.** `roomler ssh` and `roomler exec` reach such a Mac through the root
 daemon, which holds the SSH server and the exec channel, and the script reloads
 it. On the signed-in road it always did; on the login-window road it does since
 #3783. To update a Mac from afar, send the fleet's update order, which has the
-agent touch the helper's trigger file (`agents/roomlerd/src/updater.rs:4958`,
+agent touch the helper's trigger file (`agents/roomlerd/src/updater.rs:4973`,
 `WatchPaths` in `com.roomler.update.plist:69-72`) so that the update helper runs
 the install, or install over macOS Remote Login. The lab drives its macOS cells
 that way. Since FR-151 the helper reads such work first: an order to the root

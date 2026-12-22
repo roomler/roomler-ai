@@ -159,12 +159,12 @@ exec roomlerd run
   ([`updater.rs:2031`](../agents/roomlerd/src/updater.rs#L2031)). Every run that
   is not a full removal restarts the service through the SCM
   (`EnableSystemContext`, `DisableSystemContext` or `KeepSystemContext`,
-  [`wix-perMachine/main.wxs:734-742`](../agents/roomlerd/wix-perMachine/main.wxs#L734-L742)),
+  [`wix-perMachine/main.wxs:737-745`](../agents/roomlerd/wix-perMachine/main.wxs#L734-L742)),
   which stops it when it is running and then starts it
-  ([`win_service/environment.rs:401-408`](../agents/roomlerd/src/win_service/environment.rs#L401-L408)).
+  ([`win_service/environment.rs:423-430`](../agents/roomlerd/src/win_service/environment.rs#L401-L408)).
   A major upgrade stops it earlier, when the old product's removal runs
   `service uninstall --as-service`
-  ([`wix-perMachine/main.wxs:743-745`](../agents/roomlerd/wix-perMachine/main.wxs#L743-L745),
+  ([`wix-perMachine/main.wxs:746-748`](../agents/roomlerd/wix-perMachine/main.wxs#L743-L745),
   [`win_service/lifecycle.rs:293`](../agents/roomlerd/src/win_service/lifecycle.rs#L293)).
   The worker takes either stop as an OS-initiated stop
   ([`app.rs:6201-6208`](../agents/roomlerd/src/app.rs#L6201-L6208)), finds no
@@ -226,7 +226,7 @@ flowchart LR
   row ([above](#the-ci--container-recipe),
   [#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). The
   auto-updater's own exit is the internal arm, which never unenrolls
-  ([`updater.rs:3503`](../agents/roomlerd/src/updater.rs#L3503)). A stop its
+  ([`updater.rs:3518`](../agents/roomlerd/src/updater.rs#L3503)). A stop its
   installer issues after that takes the OS-initiated arm, and the
   `update-attempt` marker written before the spawn is what keeps the row
   ([`updater.rs:2031`](../agents/roomlerd/src/updater.rs#L2031)).
@@ -329,7 +329,7 @@ and `ephemeral` (`updater::RunRow`, taken at
 `agents/roomlerd/src/app.rs:4945`). On an OS stop the gate
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:477-483`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
-own row (`updater::stop_removal`, `:6203-6232`, at
+own row (`updater::stop_removal`, `:6218-6247`, at
 `agents/roomlerd/src/app.rs:6323-6351`):
 
 | The file at the stop | The stop removes |
