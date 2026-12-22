@@ -1026,17 +1026,17 @@ pub(crate) fn relay_res_cap_long_edge() -> Option<u32> {
 /// Loopback-TURN corp-relay (Phase 3): is a relay candidate's ADDRESS the local
 /// agent's own fast TURN rather than the far capped coturn? The loopback-TURN
 /// hands out its relay candidates on loopback (127.0.0.0/8, ::1) or the overlay
-/// CGNAT/ULA range (100.64.0.0/10, fc00::/7); a real coturn relay lives at a
-/// public IP. When `true` the relay classifier ([`crate::peer`]) must NOT flag
-/// the pair as constrained — the whole point of routing a corp-Chrome viewer
-/// through the local overlay TURN is full-quality video, not the coturn caps.
-/// A public relay address (real coturn) still returns `false` ⇒ still capped.
+/// CGNAT/ULA range (100.64.0.0/10, fc00::/7), an IPv4-mapped address read as its
+/// IPv4 one; a real coturn relay lives at a public IP. When `true` the carrier's
+/// rule ([`crate::session_carrier::PairView::on_a_far_relay`]) must NOT flag the
+/// pair as constrained: a corp-Chrome viewer goes through the local overlay TURN
+/// for full-quality video, not the coturn caps. A public relay is still capped.
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
 )]
 pub(crate) fn relay_addr_is_fast_local(addr: &str) -> bool {
-    match addr.parse::<std::net::IpAddr>() {
+    match addr.parse::<std::net::IpAddr>().map(|ip| ip.to_canonical()) {
         Ok(std::net::IpAddr::V4(v4)) => {
             let o = v4.octets();
             v4.is_loopback() || (o[0] == 100 && (64..=127).contains(&o[1]))
@@ -2589,6 +2589,10 @@ mod tests {
         assert!(relay_addr_is_fast_local("100.64.0.7"));
         assert!(relay_addr_is_fast_local("100.127.255.255"));
         assert!(relay_addr_is_fast_local("fd00::1"));
+        // The same addresses as a dual-stack socket names them.
+        assert!(relay_addr_is_fast_local("::ffff:127.0.0.1"));
+        assert!(relay_addr_is_fast_local("::ffff:100.64.0.7"));
+        assert!(!relay_addr_is_fast_local("::ffff:8.8.8.8"));
         // Public / other-private / garbage → still capped (not fast-local).
         assert!(!relay_addr_is_fast_local("100.63.255.255")); // below /10
         assert!(!relay_addr_is_fast_local("100.128.0.0")); // above /10
