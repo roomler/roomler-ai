@@ -284,9 +284,23 @@ async fn both_reads(agent: &Arc<Peer>) -> (bool, Option<bool>, Option<bool>) {
     let session = ObjectId::new();
     (
         detect_constrained_transport(agent, session).await,
-        current_pair_is_relay(agent, session, false).await,
-        current_pair_is_relay(agent, session, true).await,
+        re_check(agent, session, false).await,
+        re_check(agent, session, true).await,
     )
+}
+
+/// A re-check's answer from `previous`. One that finds the ICE agent's list
+/// busy says `None`, and the pump keeps its value until the next one: so this
+/// asks again, as the pump does, 5 s at most.
+async fn re_check(agent: &Arc<Peer>, session: ObjectId, previous: bool) -> Option<bool> {
+    for _ in 0..100 {
+        let read = current_pair_is_relay(agent, session, previous).await;
+        if read.is_some() {
+            return read;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
 }
 
 /// Closes what a cell opened: dropping a peer frees none of its sockets.
@@ -331,6 +345,44 @@ async fn a_relay_learnt_as_prflx_is_constrained_once_its_candidate_is_held() {
         after, CONSTRAINED,
         "{kept:?} is a relay the viewer signalled ({held_back:?})"
     );
+}
+
+/// #5099 — the opening waits for the ICE agent's list. The agent's own work
+/// holds that list for microseconds at a time, and an opening that gave up on a
+/// busy one took a relayed session as direct until the first re-check. Here
+/// four tasks read the list without a pause, and every opening still finds the
+/// relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opening_finds_the_relay_while_the_agents_list_is_busy() {
+    let world = World::public().await;
+    let (server, port) = world.turn_server().await;
+    let viewer = world.viewer(Some(port)).await;
+    let agent = world.agent().await;
+    let held_back = connect_with_the_viewers_candidates_held(&viewer, &agent).await;
+    trickle_the_relay(&agent, &held_back).await;
+    let busy: Vec<_> = (0..4)
+        .map(|_| {
+            let agent = Arc::clone(&agent);
+            tokio::spawn(async move {
+                let dtls = agent.sctp().transport();
+                loop {
+                    let _ = dtls.ice_transport().remote_candidates_stats().await;
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+    let mut direct = 0;
+    for _ in 0..200 {
+        if !detect_constrained_transport(&agent, ObjectId::new()).await {
+            direct += 1;
+        }
+    }
+    for task in &busy {
+        task.abort();
+    }
+    close([&agent, &viewer], Some(server)).await;
+    assert_eq!(direct, 0, "of 200 openings, taken as direct");
 }
 
 /// #5099 — the device's own fast TURN stays unconstrained when it is learnt as
