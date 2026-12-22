@@ -1083,8 +1083,8 @@ jobs:
           $ok = Invoke-Launcher $launcher @('--version')
           # clap refuses a verb it does not know with 2: the step's own code.
           $refused = Invoke-Launcher $launcher @('no-such-verb-fr169')
-          # Alone, it cannot start the step, and leaves with its own non-zero
-          # code (ends::NO_DAEMON).
+          # Alone, it leaves with 127, then Windows' error 2 (#5098, ends::no_daemon). Never
+          # a file that is no program here: Windows opens a dialog, and the launcher waits.
           $alone = Join-Path $env:RUNNER_TEMP 'launcher-alone'
           New-Item -ItemType Directory -Path $alone -Force | Out-Null
           Copy-Item $launcher $alone -Force
@@ -1092,7 +1092,7 @@ jobs:
           Write-Host "launcher exit codes: --version $ok, an unknown verb $refused, with no roomlerd.exe beside it $none"
           if ($ok -ne 0) { throw "the launcher's --version exited $ok, want 0" }
           if ($refused -ne 2) { throw "an unknown verb through the launcher exited $refused, want the step's 2" }
-          if ($none -ne 127) { throw "the launcher with no roomlerd.exe beside it exited $none, want 127" }
+          if ($none -ne 127000002) { throw "the launcher with no roomlerd.exe beside it exited $none, want 127000002" }
 
       - name: "The per-Machine MSI carries the service's Environment: its tables and its DLL (#3375)"
         # Read from the BUILT MSI, not the wxs: the order the carry depends on,

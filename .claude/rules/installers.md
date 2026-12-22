@@ -106,6 +106,7 @@ paths:
   - The first hop onto a release with the launcher still opens one window: the old product's removal runs from the OLD cached MSI.
 - `FreeConsole` first thing does not help (the console exists before `main`), and `conhost --headless` is an EDR rule.
 - The launcher leaves with the daemon's exit code and holds it in a kill-on-close job, because `schtasks /End` kills the launcher alone (measured).
+- A start that failed leaves with 127000000 plus Windows' error number (127000005 is error 5), or the plain 127 without one (#5098, `ends::no_daemon`). The exit code is the only place for it, because the launcher writes nothing: never a log file for it.
 - What the daemon spawns stays out of that job, or `msiexec` dies with it on an update.
 - **The launcher must not touch the data tree.** Where neither tree holds a config folder, a new local data folder decides the tree (`appdirs::use_old_segment`), so a log folder made from outside the daemon moves a legacy host's logs, markers and stores to the empty new tree. That is why stderr capture lives in the daemon.
 
