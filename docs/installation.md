@@ -1852,7 +1852,7 @@ checks its imports with a negative control, and checks that it carries the
 payload's signature (`.github/workflows/release-agent.yml:2203`). `ROOMLER_TEST_CA_FAIL=capture` or
 `=restore` (`main.wxs:566`) fails one of the two on purpose; installer-smoke uses
 it to show an upgrade completing through either failure
-(`.github/workflows/installer-smoke.yml:1211`). Its only effect is that nothing is
+(`.github/workflows/installer-smoke.yml:1215`). Its only effect is that nothing is
 carried.
 
 ```mermaid
@@ -2015,12 +2015,12 @@ The MSI log says what it did, by path, in lines that start
 **How it is tested.** installer-smoke upgrades pm-6 to pm-7 (one binary, one
 version apart) while a test process holds `roomlerd.exe` open the way the lab's
 did, and fails on any boot-time delete of a file in the install folder
-(`.github/workflows/installer-smoke.yml:1651`). A runner cannot boot again, so the
+(`.github/workflows/installer-smoke.yml:1655`). A runner cannot boot again, so the
 cell reads what the next boot would run. Its positive control is the log's own
 1903 line for the file: without it the hold did nothing, and the cell fails. The
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
-(`installer-smoke.yml:1130`). The parsing and the plan are unit-tested on every
+(`installer-smoke.yml:1134`). The parsing and the plan are unit-tested on every
 platform (`pending_ops.rs:260`), on the value as Windows 11 writes it.
 
 ### What the SYSTEM worker's console carries (#3438)
@@ -2257,8 +2257,8 @@ What holds it:
 | Check | Where |
 |---|---|
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8425` |
-| the BUILT per-Machine MSI's `CustomAction` table: seven EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, and its own 127 with no `roomlerd.exe` beside it | installer-smoke, `.github/workflows/installer-smoke.yml:1034` |
-| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 5 `service uninstall`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1538` |
+| the BUILT per-Machine MSI's `CustomAction` table: seven EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, and its own 127 with no `roomlerd.exe` beside it | installer-smoke, `.github/workflows/installer-smoke.yml:1038` |
+| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 5 `service uninstall`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1542` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2278` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 
