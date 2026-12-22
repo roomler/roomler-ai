@@ -2189,10 +2189,10 @@ async fn detect_constrained_transport(
             // loopback/overlay address is the local agent's own fast TURN (the
             // loopback-TURN), NOT the capped far coturn — so it must not count
             // as constrained. A public relay (real coturn) still does, and so does
-            // one learnt as peer-reflexive, its candidate having come after the
-            // first check through it (#5099). A candidate that is not held yet at
-            // this read is `current_pair_is_relay`'s to find.
-            let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair).await;
+            // one learnt as peer-reflexive (#5099). No frame waits here yet, so the
+            // read may; a candidate not held yet is `current_pair_is_relay`'s to find.
+            let budget = crate::session_carrier::REMOTE_READ_BUDGET;
+            let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair, budget).await;
             let relay = view.on_a_far_relay().unwrap_or(false);
             let (local, remote) = (pair.local(), pair.remote());
             crate::carrier_rank::log_path(session_id, relay, &view, local, remote, opening).await;
@@ -2312,7 +2312,7 @@ async fn current_pair_is_relay(
     // peer-reflexive and the relays the far end signalled could not be read at
     // once (#5099). A flip on a read that knows nothing would lift a relayed
     // session's clamp for 5 s.
-    let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair).await;
+    let view = crate::session_carrier::view_on_a_pumps_path(ice, &pair, Duration::ZERO).await;
     let relay = view.on_a_far_relay()?;
     let relay = relay || overlay_remote_is_relay_tier(&remote.address, session_id).await;
     if relay != previous {
