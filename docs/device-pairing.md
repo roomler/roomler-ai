@@ -297,8 +297,8 @@ an `approve` with an unparseable `tenant_id` (400), and the empty 404s of the ki
 **Never in it**: the device code, a token, an email address. The pairing is named by its row
 id, the person by theirs. Rows live **90 days** from `at` (`TTL_SECS`,
 `pairing_audit.rs:50`), indexed by `(pairing_id, at)`, `(tenant_id, at)` and `(user_id, at)`
-(`lib.rs:701-713`). Writes are best-effort — a failed insert is logged and the request
-proceeds (`:497-499`) — so the audit never gates a pairing. The server's own `info!` lines
+(`lib.rs:699-711`). Writes are best-effort — a failed insert is logged and the request
+proceeds (`:495-497`) — so the audit never gates a pairing. The server's own `info!` lines
 (`pairing: started` · `approved` · `delivered` · `denied`) name the pairing id, the org and the
 user id, never a code.
 
@@ -335,12 +335,12 @@ looks up, approves and polls on another over one database, and checks delivery i
 across both (`pairing_tests.rs:510`).
 
 What *is* per pod, on purpose: the three `WindowLimiter`s (the start ceiling, the account
-misses, the audit de-duplication; `lib.rs:130-142`, built `:340-342`). They are abuse
+misses, the audit de-duplication; `lib.rs:128-140`, built `:338-340`). They are abuse
 ceilings, not the boundary (§5), and a flood can therefore leave up to one audit row per pod
 per hour rather than one.
 
 The clock is the authority on a pairing's life, not the TTL sweep: the TTL index on
-`expires_at` (`lib.rs:696`) only tidies, because its monitor passes every 60 s (an expired row lingers up to a minute, or goes at once), and
+`expires_at` (`lib.rs:694`) only tidies, because its monitor passes every 60 s (an expired row lingers up to a minute, or goes at once), and
 **every reader compares `expires_at` to now** (`live_pending`; `decide_poll`; the CAS filters
 `expires_at > now` on `approve` and `deliver`). A row found past its life is flipped to
 `expired` by whichever reader found it, so the expiry is audited exactly once.
@@ -455,9 +455,9 @@ enrolls unchanged (test `:1198-1216`). Nothing is unmounted and no index moves: 
 collections stay, empty.
 
 **`GET /api/setup/features`** (B1-s; `setup_features`,
-`crates/modules/fleet/src/setup_release.rs:148-200`; route `lib.rs:612`) is the server's
+`crates/modules/fleet/src/setup_release.rs:148-200`; route `lib.rs:610`) is the server's
 word on which install paths a client may offer, a public JSON object with every key present
-(`SetupFeatures`, `:131-148`):
+(`SetupFeatures`, `:129-146`):
 
 | Key | Reads | Meaning |
 |---|---|---|
@@ -595,10 +595,10 @@ device-paired notice failed` says why when the whole notice failed.
 
 | Layer | Where |
 |---|---|
-| The routes and every invariant | `crates/modules/fleet/src/pairing.rs` (`start` `:702`, `poll` `:847`, `deliver` `:928`, `lookup` `:1068`, `approve` `:1135`, `deny` `:1293`); mounted at `lib.rs:635-640`, `:664` |
+| The routes and every invariant | `crates/modules/fleet/src/pairing.rs` (`start` `:702`, `poll` `:847`, `deliver` `:928`, `lookup` `:1068`, `approve` `:1135`, `deny` `:1293`); mounted at `lib.rs:633-638`, `:662` |
 | The notice | `crates/modules/fleet/src/pairing_notice.rs`; the mail `crates/services/src/email.rs:605-667` |
-| The rows and their DAOs | `crates/db/src/models/device_pairing.rs`, `pairing_audit.rs`; `crates/services/src/dao/device_pairing.rs`, `pairing_audit.rs`; the index sets `lib.rs:687-713` |
-| The ceilings | `crates/core/src/rate_limit.rs:109-220` (`WindowLimiter`); the state `lib.rs:130-142` |
+| The rows and their DAOs | `crates/db/src/models/device_pairing.rs`, `pairing_audit.rs`; `crates/services/src/dao/device_pairing.rs`, `pairing_audit.rs`; the index sets `lib.rs:685-711` |
+| The ceilings | `crates/core/src/rate_limit.rs:109-220` (`WindowLimiter`); the state `lib.rs:128-140` |
 | The settings | `crates/config/src/settings.rs:78-198` (`SetupSettings`, `PairingSettings`) |
 | The features route | `crates/modules/fleet/src/setup_release.rs:129-187` |
 | The integration tests | `crates/tests/src/pairing_tests.rs` — the happy paths, the codes, the clocks, the decisions, the downstream refusals, the limits, the switches |

@@ -670,7 +670,7 @@ goes: `source` → `medium` → `campaign` → `content`, each one UTM dimension
 ### The puller — `saas`, hosted-only
 
 [`crates/modules/saas/src/purestat_pull.rs`](../crates/modules/saas/src/purestat_pull.rs),
-spawned from the module's `init` ([`lib.rs:113`](../crates/modules/saas/src/lib.rs)). No
+spawned from the module's `init` ([`lib.rs:111`](../crates/modules/saas/src/lib.rs)). No
 self-host profile compiles `saas`, and without `ROOMLER__GROWTH__PURESTAT_API_KEY` (or with
 `growth.enabled = false`) it starts nothing and logs that once.
 
@@ -964,7 +964,7 @@ flowchart LR
 ### The public counters — cumulative snapshots
 
 [`crates/modules/saas/src/github_pull.rs`](../crates/modules/saas/src/github_pull.rs), spawned
-from the module's `init` ([`lib.rs:124`](../crates/modules/saas/src/lib.rs)). No self-host
+from the module's `init` ([`lib.rs:122`](../crates/modules/saas/src/lib.rs)). No self-host
 profile compiles `saas`; `growth.enabled = false` or an empty `growth.github_repo` starts
 nothing and says so once. The counters need **no credential and never carry one**, so a
 token that expired, was revoked or was sealed wrong costs the traffic and never a snapshot. A

@@ -367,7 +367,7 @@ no use of the key spent (AC8). The cells of AC1 to AC3 read both a re-run with n
 | Path | Recommended | Why |
 |---|---|---|
 | W1, W3 | M | R restarts only the worker and cannot apply a changed switch. The stopper (an MSI action as LocalSystem, or an administrator's verb) marks in one call, in the folder a SystemContext worker of every release since `service-logs` existed already reads. |
-| W2 | M: an immediate action of the new product before the removal, plus the old product's `UPGRADINGPRODUCTCODE` twin (D8) | The service is deleted, so there is nothing to restart through. |
+| W2 | M: an immediate action of the new product before the removal, plus the old product's `UPGRADINGPRODUCTCODE` twin (D8) | Up to #5110 the service was deleted, so there was nothing to restart through; since then it is kept, stopped. |
 | W4 | R, with D6's fallback | A worker restart loads the new config. The wizard already does this. |
 | W5 | none of its own | Covered by W1 and W2. |
 | L1, L2 | R, with D6's fallback | One account and a restart policy the daemon can read. |

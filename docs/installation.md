@@ -975,8 +975,8 @@ Details worth knowing:
   **leaving it out keeps the mode the machine was last switched to** (#1727).
   The installer runs `roomlerd keep-system-context`, which follows the product's
   own record of the last `enable-system-context` / `disable-system-context`
-  (`%PROGRAMDATA%\roomler\last-system-context-attempt.json`). A major upgrade
-  re-creates the service, so the switch itself does not survive one; since
+  (`%PROGRAMDATA%\roomler\last-system-context-attempt.json`). An upgrade
+  from a release before #5110 re-creates the service, so the switch itself is lost; since
   #3115 a reinstall of the same version keeps the service, switch included
   ([below](#what-an-msi-run-does-to-the-roomler-service)). From 0.4.200 an
   upgrade carries every other entry of the service's `Environment` across

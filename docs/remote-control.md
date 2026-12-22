@@ -11649,7 +11649,7 @@ flowchart LR
   reset after a day without failures. It also turns failure actions on for
   **non-crash failures**. Restart is the only action: never a reboot, never a
   command. The MSI's `RegisterService` runs the newly installed binary's `service
-  install --as-service`, and a major upgrade recreates the service, so every
+  install --as-service`, which writes them on a kept entry too, so every
   device gets the actions with its next update.
 - `exit_code_for` decides the code reported with `STOPPED`:
 

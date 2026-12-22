@@ -336,7 +336,7 @@ caches `never`, and a capture on the test's own thread then never sees that line
 #3317's extauth capture, #4351's timeout lines, the node core's config saves). The fix was copied
 by hand into every capture, a second registered dispatcher beside it, and a capture that forgot it
 lost lines. The helper's `Scope` holds that second dispatcher for the capture's whole life and drops
-its scope first ([`lib.rs:87`](../crates/log-capture/src/lib.rs#L85)). `Dispatch::none()` is
+its scope first ([`lib.rs:85`](../crates/log-capture/src/lib.rs#L85)). `Dispatch::none()` is
 no second dispatcher, because it never registers: the probe
 ([`another_thread_first.rs`](../crates/log-capture/tests/another_thread_first.rs)) turns red with
 it. If a `tracing` upgrade changes how interest is cached, the helper is the one file to change,

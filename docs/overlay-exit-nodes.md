@@ -853,7 +853,7 @@ flowchart LR
 | DNS | never steered | below |
 
 `roomler status` says so, from `ExitNodeStatus.socks5_port`
-([`lib.rs:119`](../crates/localapi/src/lib.rs#L117)):
+([`lib.rs:117`](../crates/localapi/src/lib.rs#L117)):
 
 ```text
   exit node   <exit> (active for SOCKS5 clients of 127.0.0.1:1080 only — IPv4 destinations; nothing else on this host uses it)
