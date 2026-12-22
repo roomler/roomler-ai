@@ -473,7 +473,7 @@ keepalive and counts every open connection, as before. On Windows the service
 hands the switch it reads to the worker it starts as the person (FR-156 P1c:
 `worker_switches` and `start_handing_on`, `crates/tunnel-core/src/env.rs:362`,
 `:387`, called at the worker's spawn,
-`agents/roomlerd/src/win_service/supervisor.rs:2094-2118`), so the two
+`agents/roomlerd/src/win_service/supervisor.rs:2101-2125`), so the two
 servers agree, and `roomlerd set-service-env-var` sets it for both
 ([installation.md](installation.md#an-update-waits-for-live-work-3429)).
 
