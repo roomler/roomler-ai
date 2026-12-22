@@ -1798,8 +1798,9 @@ jobs:
 
       # #5098 — THE cell for "an update could not register the service". The real
       # updater of the installed daemon (`self-update`, from a feed on this
-      # runner) installs an MSI whose RegisterService fails, and the device has
-      # to end with its service, in the mode and with the entries it had:
+      # runner) installs an MSI whose RegisterService fails (1 and 2), or whose
+      # EnableSystemContext does (3), and the device has to end with its service,
+      # in the mode and with the entries it had:
       #
       #   1. SystemContext on: EnableSystemContext (Return='check') fails on the
       #      missing service, so the install rolls back. The first installer run
@@ -1809,10 +1810,13 @@ jobs:
       #      one, so the entry the removal deleted is only MARKED (1072) until
       #      the watcher has its verdict, and has to be waited out.
       #   2. SystemContext off: the install goes on with no service.
+      #   3. SystemContext on, the service registered and EnableSystemContext
+      #      refused: the install rolls back, and the rollback's own step leaves
+      #      the service there with SystemContext off.
       #
       # No hook in the product, and none in the shipped MSI: the built MSI is
-      # edited here, in its CustomAction table, so that RegisterService asks for
-      # a flag `service install` does not have. The updater installs only what
+      # edited here, in its CustomAction table, so that the one step asks for a
+      # flag its verb does not have. The updater installs only what
       # its own publisher signed, so the edited MSI is signed with a throwaway
       # certificate in that name, which only this runner trusts, and only here.
       #
@@ -1820,8 +1824,9 @@ jobs:
       # runner's administrator token, with the same right to create a service),
       # and one that may not create a service (an attended worker's).
       #
-      # Negative control: without #5098 both cells end with no Roomler service.
-      - name: "A per-Machine update whose RegisterService fails leaves the device its service, in the mode it had (#5098)"
+      # Negative control: without #5098 the first two end with no Roomler
+      # service, and the third with SystemContext off.
+      - name: "A per-Machine update whose RegisterService or EnableSystemContext fails leaves the device its service, in the mode it had (#5098)"
         timeout-minutes: 10
         shell: pwsh
         run: |
@@ -1833,6 +1838,7 @@ jobs:
           # A plain string: the COM call below refuses the wrapped one Join-Path
           # returns (DISP_E_TYPEMISMATCH).
           $msi = [string](Join-Path $out 'pm-8.msi')
+          $msiMode = [string](Join-Path $out 'pm-9.msi')
 
           # The MSI, above both the installed product and this build's own version.
           Remove-Item target\wix\*.msi -Force -ErrorAction SilentlyContinue
@@ -1847,18 +1853,22 @@ jobs:
             Move-Item "$wixDir\main.wxs.bak" "$wixDir\main.wxs" -Force
           }
 
-          # RegisterService, and nothing else, fails: clap refuses the flag before
-          # the step does anything (exit 2).
-          $refused = 'service install --as-service --refused-by-installer-smoke'
-          $wi = New-Object -ComObject WindowsInstaller.Installer
-          $db = $wi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $wi, @([string]$msi, 1))
-          $sql = "UPDATE ``CustomAction`` SET ``Target``='$refused' WHERE ``Action``='RegisterService'"
-          $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($sql))
-          [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
-          [void]$view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
-          [void]$db.GetType().InvokeMember('Commit', 'InvokeMethod', $null, $db, $null)
-          foreach ($o in $view, $db, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
-          [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+          # One step, and nothing else, fails: clap refuses the flag before the
+          # step does anything (exit 2).
+          function Set-RefusedStep([string]$path, [string]$action, [string]$verb) {
+            $wi = New-Object -ComObject WindowsInstaller.Installer
+            $db = $wi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $wi, @([string]$path, 1))
+            $sql = "UPDATE ``CustomAction`` SET ``Target``='$verb --refused-by-installer-smoke' WHERE ``Action``='$action'"
+            $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @([string]$sql))
+            [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+            [void]$view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
+            [void]$db.GetType().InvokeMember('Commit', 'InvokeMethod', $null, $db, $null)
+            foreach ($o in $view, $db, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+          }
+          Copy-Item -LiteralPath $msi -Destination $msiMode -Force
+          Set-RefusedStep $msi 'RegisterService' 'service install --as-service'
+          Set-RefusedStep $msiMode 'EnableSystemContext' 'enable-system-context'
 
           $source = Get-Content 'agents/roomlerd/src/code_signature.rs' -Raw
           if ($source -notmatch 'pub const EXPECTED_PUBLISHER: &str = "([^"]+)"') { throw 'EXPECTED_PUBLISHER is not where this cell reads it' }
@@ -1935,7 +1945,7 @@ jobs:
               if ($r) {
                 Write-Host "${label}: the record:"; Get-Content -LiteralPath $record -Raw | Write-Host
                 Copy-Item -LiteralPath $record -Destination (Join-Path $logDir "last-install-$label.json") -Force
-                Copy-Item -LiteralPath "$($r.installer_path).log" -Destination (Join-Path $logDir "pm-8-$label.log") -Force -ErrorAction SilentlyContinue
+                Copy-Item -LiteralPath "$($r.installer_path).log" -Destination (Join-Path $logDir "update-$label.log") -Force -ErrorAction SilentlyContinue
               }
             }
             $r
@@ -1944,7 +1954,7 @@ jobs:
           # The device has its service: Running, this mode, these entries, the
           # installed binary, starting with Windows. And the record says why.
           function Assert-ServiceBack([string]$label, [bool]$mode, [string]$product, $r) {
-            $log = Join-Path $logDir "pm-8-$label.log"
+            $log = Join-Path $logDir "update-$label.log"
             # The positive control: RegisterService did fail, or this proves nothing.
             $failed = @(Select-String -LiteralPath $log -Pattern 'CustomAction RegisterService returned actual error code (\d+)')
             if (-not $failed) { throw "${label}: RegisterService did not fail, so this cell proves nothing" }
@@ -1978,23 +1988,28 @@ jobs:
             foreach ($store in 'Root', 'TrustedPublisher') {
               $trusted += Import-Certificate -FilePath $public -CertStoreLocation "Cert:\LocalMachine\$store"
             }
-            $signed = Set-AuthenticodeSignature -FilePath $msi -Certificate $cert -HashAlgorithm SHA256
-            if ($signed.Status -ne 'Valid') { throw "signing pm-8.msi: $($signed.Status) $($signed.StatusMessage)" }
+            foreach ($m in $msi, $msiMode) {
+              $signed = Set-AuthenticodeSignature -FilePath $m -Certificate $cert -HashAlgorithm SHA256
+              if ($signed.Status -ne 'Valid') { throw "signing ${m}: $($signed.Status) $($signed.StatusMessage)" }
+            }
 
-            # The feed: GitHub's release list, with one release.
+            # The feed: GitHub's release list, with one release, and one MSI in it.
             $feedDir = Join-Path $env:RUNNER_TEMP 'smoke-5098-feed'
             New-Item -ItemType Directory -Path $feedDir -Force | Out-Null
             $asset = "roomlerd-$version-perMachine-x86_64-pc-windows-msvc.msi"
-            Copy-Item -LiteralPath $msi -Destination (Join-Path $feedDir $asset) -Force
             $port = 18098
             $feed = "http://127.0.0.1:$port"
-            ConvertTo-Json -Depth 5 -InputObject @(@{
-              tag_name = "agent-v$version"; draft = $false; prerelease = $false
-              assets = @(@{
-                name = $asset; browser_download_url = "$feed/$asset"; size = (Get-Item -LiteralPath $msi).Length
-                digest = 'sha256:' + (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLowerInvariant()
-              })
-            }) | Set-Content -LiteralPath (Join-Path $feedDir 'releases') -Encoding utf8NoBOM
+            function Publish-Update([string]$path) {
+              Copy-Item -LiteralPath $path -Destination (Join-Path $feedDir $asset) -Force
+              ConvertTo-Json -Depth 5 -InputObject @(@{
+                tag_name = "agent-v$version"; draft = $false; prerelease = $false
+                assets = @(@{
+                  name = $asset; browser_download_url = "$feed/$asset"; size = (Get-Item -LiteralPath $path).Length
+                  digest = 'sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+                })
+              }) | Set-Content -LiteralPath (Join-Path $feedDir 'releases') -Encoding utf8NoBOM
+            }
+            Publish-Update $msi
             $server = Start-Process python -ArgumentList '-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', "`"$feedDir`"" -PassThru -WindowStyle Hidden
             foreach ($i in 1..40) {
               try { $null = Invoke-WebRequest "$feed/releases" -TimeoutSec 5; break } catch { if ($i -eq 40) { throw "the feed does not answer: $($_.Exception.Message)" }; Start-Sleep -Milliseconds 500 }
@@ -2010,7 +2025,7 @@ jobs:
               # The rollback, read through the launcher: it handed the failed
               # step's own exit code to Windows Installer, which then ran the
               # rollback's step, in a console with no window.
-              $said = @(Select-String -LiteralPath (Join-Path $logDir 'pm-8-rollback.log') -Pattern 'CustomAction EnableSystemContext returned actual error code (\d+)')
+              $said = @(Select-String -LiteralPath (Join-Path $logDir 'update-rollback.log') -Pattern 'CustomAction EnableSystemContext returned actual error code (\d+)')
               if (-not $said) { throw 'rollback: the MSI log does not say how EnableSystemContext ended' }
               Write-Host "rollback: $($said[0].Line.Trim())"
               if ($said[0].Matches[0].Groups[1].Value -ne '1') { throw 'rollback: want the exit code 1 of enable-system-context itself, not one of the launcher''s own' }
@@ -2027,6 +2042,39 @@ jobs:
             } catch {
               $failures += "rolled back: $($_.Exception.Message)"
               Write-Host "::error title=#5098, the rolled-back update::$($_.Exception.Message)"
+            }
+
+            # 3, before 2 replaces the product: SystemContext on, and the switch
+            # refused. The service is registered, and the rollback turns the mode
+            # off.
+            try {
+              Restore-ByHand $true
+              Assert-Mode 'v7, before the refused switch' $true '0.0.7.1'
+              Publish-Update $msiMode
+              $since = [DateTime]::UtcNow
+              $r = Invoke-SelfUpdate 'mode-refused'
+              if ($r.installer_exit_code -ne 1603) { throw "mode refused: the installer exited $($r.installer_exit_code), want 1603" }
+              # The positive control: the switch did fail, the registration did
+              # not, and the rollback's own step ran.
+              $log = Join-Path $logDir 'update-mode-refused.log'
+              $said = @(Select-String -LiteralPath $log -Pattern 'CustomAction (EnableSystemContext|RegisterService) returned actual error code (\d+)')
+              $said | ForEach-Object { Write-Host "mode refused: $($_.Line.Trim())" }
+              if ($said.Count -ne 1 -or $said[0].Matches[0].Groups[1].Value -ne 'EnableSystemContext') { throw 'mode refused: want EnableSystemContext to fail and RegisterService not to, so this cell proves nothing' }
+              $steps = Get-Steps $since
+              $steps | ForEach-Object { Write-Host "  $_" }
+              if (-not ($steps | Where-Object { $_ -like '*installer step started: roomlerd disable-system-context *' })) { throw "mode refused: the rollback's disable-system-context did not run, so this cell proves nothing" }
+              Assert-Carried 'mode refused' $true
+              Assert-Mode 'mode refused' $true '0.0.7.1'
+              if ($r.missing_service) { throw 'mode refused: the record says that the service was missing' }
+              if ($r.note -notlike '*enable-system-context: done*') { throw "mode refused: the record's note does not say it: $($r.note)" }
+              $last = Get-Content "$env:ProgramData\roomler\last-system-context-attempt.json" -Raw | ConvertFrom-Json
+              if ($last.command -ne 'enable-system-context' -or $last.stage -ne 'ok') { throw "mode refused: the last recorded switch is $($last.command)/$($last.stage)" }
+              Write-Host 'OK: rolled back with its service, and SystemContext is on again'
+            } catch {
+              $failures += "mode refused: $($_.Exception.Message)"
+              Write-Host "::error title=#5098, the refused switch::$($_.Exception.Message)"
+            } finally {
+              Publish-Update $msi
             }
 
             # 2. SystemContext off: the install goes on.
@@ -2303,8 +2351,8 @@ jobs:
       # exactly these. No step after the build moves or deletes them. Only on
       # a pull request from a `lab/` branch, the one that asks for them: at
       # about 20 MB a file, every other run would only fill the account's
-      # Actions storage. Not pm-8.msi: the #5098 cell broke its RegisterService
-      # on purpose and signed it with a throwaway certificate.
+      # Actions storage. Not pm-8.msi and pm-9.msi: the #5098 cell broke a step
+      # of each on purpose and signed them with a throwaway certificate.
       - name: Upload the per-Machine MSIs for a lab replay (#3810)
         if: ${{ !cancelled() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'lab/') }}
         uses: actions/upload-artifact@v4
@@ -2313,6 +2361,7 @@ jobs:
           path: |
             ${{ runner.temp }}/pm-msi/pm-*.msi
             !${{ runner.temp }}/pm-msi/pm-8.msi
+            !${{ runner.temp }}/pm-msi/pm-9.msi
           if-no-files-found: warn
           retention-days: 3
 
