@@ -2858,8 +2858,12 @@ where
 /// die, and `TerminateProcess` on the parent alone leaves grandchildren behind.
 #[cfg(windows)]
 async fn kill_tree_pid(pid: u32) {
+    // No console of its own: started from a process without one, it would open a
+    // window (#5098).
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = tokio::process::Command::new("taskkill.exe")
         .args(["/T", "/F", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

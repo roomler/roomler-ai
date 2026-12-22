@@ -68,10 +68,10 @@ const SYSTEM_CONTEXT_SWITCH: &str = "ROOMLERD_ENABLE_SYSTEM_SWAP";
 
 /// How long a missing service waits for Windows Installer to finish, all the
 /// tries together.
-const INSTALLER_QUIET_BUDGET: Duration = Duration::from_secs(180);
+pub(super) const INSTALLER_QUIET_BUDGET: Duration = Duration::from_secs(180);
 
 /// Between two looks while it runs.
-const INSTALLER_POLL: Duration = Duration::from_secs(1);
+pub(super) const INSTALLER_POLL: Duration = Duration::from_secs(1);
 
 /// How often the watcher asks the installed binary to register the service.
 const MAX_REGISTERS: u32 = 3;
@@ -241,7 +241,7 @@ fn not_ours(
 }
 
 /// One step's answer, as the record keeps it.
-fn answered(step: &str, answer: &Result<(), String>) -> String {
+pub(super) fn answered(step: &str, answer: &Result<(), String>) -> String {
     match answer {
         Ok(()) => format!("{step}: done"),
         Err(e) => format!("{step}: {e}"),
@@ -249,7 +249,7 @@ fn answered(step: &str, answer: &Result<(), String>) -> String {
 }
 
 /// [`settle_service`] on a clock of its own.
-fn watch_service(
+pub(super) fn watch_service(
     name: &str,
     host: &mut impl RegisterHandle,
     elapsed: &impl Fn() -> Duration,
@@ -453,12 +453,14 @@ fn keep_what_it_had(
 #[cfg(target_os = "windows")]
 pub(crate) use on_windows::read_before;
 #[cfg(target_os = "windows")]
-pub(super) use on_windows::{Registrar, handed_over};
+pub(super) use on_windows::{Registrar, handed_over, last_switch};
 
 #[cfg(target_os = "windows")]
 mod on_windows {
+    use super::super::rolled_back_mode::{LastSwitch, ModeHandle};
     use super::super::{ScmService, run_and_read, run_bounded, win32_code};
     use super::*;
+    use crate::win_service::system_context_attempt as attempt;
     use crate::win_service::{self, Registration, environment, lifecycle};
     use std::process::Stdio;
     use windows_service::service::{ServiceAccess, ServiceStartType};
@@ -475,24 +477,53 @@ mod on_windows {
     /// 120 s for the start (`DEFAULT_RESTART_TIMEOUT_SECS`, `app.rs`).
     const ENABLE_BUDGET: Duration = Duration::from_secs(270);
 
+    /// Either child can start the service, and the record is written right before
+    /// it. The worker that comes up reads that as moments ago
+    /// ([`super::super::failed_lately`]) only while no child has as long as the
+    /// updater's cooldown.
+    const _: () = {
+        let cooldown = crate::updater::STARTUP_UPDATE_COOLDOWN.as_secs();
+        assert!(REGISTER_BUDGET.as_secs() < cooldown && ENABLE_BUDGET.as_secs() < cooldown);
+    };
+
     /// The per-Machine service as it is now, for the watcher of the install that
     /// is about to start.
     pub(crate) fn read_before() -> ServiceBefore {
+        let before = read_now();
+        tracing::info!(?before, "the per-Machine service before the install");
+        before
+    }
+
+    fn read_now() -> ServiceBefore {
         let state = read_state();
         let environment = match state {
             Before::Registered | Before::Disabled => environment::read_service_env()
                 .inspect_err(|e| {
                     tracing::warn!(
                         error = %format!("{e:#}"),
-                        "could not read the service's Environment before the install"
+                        "could not read the service's Environment"
                     );
                 })
                 .ok(),
             Before::Absent | Before::Unreadable => None,
         };
-        let before = ServiceBefore::new(state, environment);
-        tracing::info!(?before, "the per-Machine service before the install");
-        before
+        ServiceBefore::new(state, environment)
+    }
+
+    /// The product's record of the last SystemContext switch, as
+    /// `keep-system-context` trusts it.
+    pub(in super::super) fn last_switch() -> Option<LastSwitch> {
+        let last = attempt::read_last_private()
+            .inspect_err(|e| {
+                tracing::warn!(error = %e, "could not read the record of the last SystemContext switch");
+            })
+            .ok()
+            .flatten()?;
+        let at = chrono::DateTime::parse_from_rfc3339(&last.ts).ok()?;
+        Some(LastSwitch {
+            turned_off: attempt::last_switched_off(&last),
+            at_unix: at.timestamp(),
+        })
     }
 
     fn read_state() -> Before {
@@ -581,11 +612,17 @@ mod on_windows {
         }
 
         fn enable_system_context(&mut self, exe: &Path) -> Result<(), String> {
-            run_bounded(
-                exe,
-                &[win_service::system_context_attempt::ENABLE_COMMAND],
-                ENABLE_BUDGET,
-            )
+            run_bounded(exe, &[attempt::ENABLE_COMMAND], ENABLE_BUDGET)
+        }
+    }
+
+    impl ModeHandle for Registrar {
+        fn service_now(&mut self) -> ServiceBefore {
+            read_now()
+        }
+
+        fn last_switch(&mut self) -> Option<LastSwitch> {
+            last_switch()
         }
     }
 }

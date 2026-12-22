@@ -187,9 +187,11 @@ paths:
 - Only a service that was registered and not disabled comes back, and not one the watcher saw removed after the install. A new reason to register needs its own proof that the service was there.
 - `ROOMLERD_WATCHER_RELAUNCH=0` counts in the service's own `Environment` too, read from what the updater handed on: an attended worker does not inherit that block, so a switch read from the watcher's environment alone is dead there.
 - Its `Environment` and its mode go back only into a service one of the watcher's own tries created. The answer of `service install` is the evidence (`Registered::answer` and `created_in`, `win_service/lifecycle.rs`), and the child can be another release's: those words are a contract.
+- A rollback that kept the service and turned SystemContext off gets the mode back too, after an install that ended with 1603 alone: no other end of `msiexec` is a rollback's (`rolled_back_mode.rs`). The proof that the rollback did it, and no person, is the product's record of the last switch: read the moment the failure is known, and unchanged when the watcher acts.
+- What restarts the service after a failed install writes `last-install.json` right before it: the worker that comes up leaves its first update check to the timer by when that record was last written (`failed_lately.rs`), and without it installs the same release again, in a loop. A new step keeps both, the write and a budget under `STARTUP_UPDATE_COOLDOWN`.
 - Only `Program Files\Roomler\roomlerd.exe`, as Windows names the folder, registers it: the watcher runs as LocalSystem on a SystemContext host, so never the `--origin-exe` path, the staged copy or a bare name.
 - Names of `Environment` entries go into the record and the log, never a value.
-- `installer-smoke` makes `RegisterService` fail by editing the built MSI's table. No property or variable of the product may do it.
+- `installer-smoke` makes `RegisterService` or `EnableSystemContext` fail by editing the built MSI's table. No property or variable of the product may do it.
 
 ⚠️ **`<RestartOnFailure>` is not a supervisor**: it restarted nothing after exit 1 or `0xC000013A`.
 - The launcher the task runs is one, since FR-150 P2 (#3295): `roomlerdw.exe` starts a daemon that crashed, or whose start failed, again with the service supervisor's backoff, and leaves on the deliberate ends (0, 7, 8, 9, 75, 78, or the session ending), which stay down (`end_of`, `agents/roomlerdw/src/ends.rs`).
