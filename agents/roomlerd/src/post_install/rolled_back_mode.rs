@@ -4,11 +4,16 @@
 //! gets it back.
 //!
 //! `RegisterService` works, `EnableSystemContext` does not (the service did not
-//! come up in time), and the MSI rolls back. Its `RollbackSystemContext` runs
-//! `disable-system-context`: the service stays registered, its switch is gone,
-//! and the product's record of the last switch says OFF. The device runs on in
-//! the wrong mode, and stays there: the next update reads the live switch, finds
-//! it off, and keeps it off.
+//! come up in time), and the MSI rolls back. Up to #5113 its
+//! `RollbackSystemContext` always ran `disable-system-context`: the service stays
+//! registered, its switch is gone, and the product's record of the last switch
+//! says OFF. The device runs on in the wrong mode, and stays there: the next
+//! update reads the live switch, finds it off, and keeps it off.
+//!
+//! Since #5113 the rollback puts back the mode from before the install, so this
+//! finds the switch on and does nothing. It stays for an MSI that could not read
+//! the mode (its DLL did not load), and for one from before #5113, as a
+//! downgrade installs.
 //!
 //! ## Whose doing it was
 //!

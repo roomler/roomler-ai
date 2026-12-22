@@ -986,6 +986,11 @@ fn recover_wedged_install(
     // staged-copy watcher's own path would classify PerUser and take
     // the non-elevated msiexec path, which a perMachine MSI rejects
     // (the 2026-05-15 wizard-class 1625 failure).
+    //
+    // #5113 — it reads the live SystemContext switch again, and is not told
+    // what it was before the first try. The removal keeps the switch (#5110)
+    // and a rollback puts it back, so one that is off by now was turned off by
+    // a person, and stays off.
     let retry_pid =
         match crate::updater::spawn_installer_as_flavour(installer_path, install_flavour(origin)) {
             Ok(pid) => pid,

@@ -8343,6 +8343,17 @@ mod tests {
         );
     }
 
+    /// What an `ExeCommand` is when the action runs. #5113 — the per-Machine
+    /// `RollbackSystemContext` runs the verb a property holds: the one the MSI
+    /// declares, or the one its DLL writes there when SystemContext was on
+    /// (`UNDO_OFF` and `UNDO_ON`, `agents/roomler-msi-ca/src/carry.rs`).
+    fn commands_of(exe: &str) -> Vec<&str> {
+        match exe {
+            "[RoomlerSystemContextUndo]" => vec!["disable-system-context", "enable-system-context"],
+            exe => vec![exe],
+        }
+    }
+
     /// #3230, #3640 — the installer role is exactly what each MSI runs as
     /// LocalSystem. Every custom action that runs the daemon, in both WiX files,
     /// is parsed as the daemon parses it: one that runs as LocalSystem
@@ -8382,12 +8393,15 @@ mod tests {
         assert!(per_user.iter().all(|a| a.2 == "yes"), "{per_user:?}");
         let mut wrong = Vec::new();
         for (id, exe, impersonate) in per_machine.iter().chain(&per_user) {
-            let argv = std::iter::once("roomlerd").chain(exe.split_whitespace());
-            let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{id}: `{exe}`: {e}"));
-            let want = (impersonate == "no").then_some(logging::ServiceLogRole::Installer);
-            let got = service_log_role(cli.command.as_ref());
-            if got != want {
-                wrong.push(format!("{id} `{exe}`: {got:?}, want {want:?}"));
+            for exe in commands_of(exe) {
+                let argv = std::iter::once("roomlerd").chain(exe.split_whitespace());
+                let cli =
+                    Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{id}: `{exe}`: {e}"));
+                let want = (impersonate == "no").then_some(logging::ServiceLogRole::Installer);
+                let got = service_log_role(cli.command.as_ref());
+                if got != want {
+                    wrong.push(format!("{id} `{exe}`: {got:?}, want {want:?}"));
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -8424,7 +8438,7 @@ mod tests {
                 wrong.push(format!("per-user `{exe}`"));
             }
         }
-        for exe in &per_machine {
+        for exe in per_machine.iter().flat_map(|exe| commands_of(exe)) {
             let cli = parse(exe);
             if cli.command.as_ref().is_some_and(is_per_user_step) {
                 wrong.push(format!("per-Machine `{exe}`"));

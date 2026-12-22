@@ -560,6 +560,17 @@
           Return="ignore" because a rollback failure shouldn't mask the
           original CA's error.
 
+          #5113: it puts back the mode from BEFORE this install, so its
+          verb comes from the private property RoomlerSystemContextUndo:
+          disable-system-context, unless CaptureSystemContext below found
+          SystemContext on, then enable-system-context. Up to #5113 it
+          always disabled: an upgrade that failed took a SystemContext host
+          out of the mode it ran in, live and in the product's own record,
+          and the next install went by both. Enabled again, and not left
+          alone, because the removal of an old product from before #5110
+          takes the switch with the service, and because the service has to
+          run again either way.
+
           FR-169: it runs the launcher too, unlike the per-user MSI's
           rollback actions, which run roomlerd.exe because they run once
           the OLD product's files are back (wix/main.wxs). This one is
@@ -570,9 +581,29 @@
         <CustomAction
             Id='RollbackSystemContext'
             FileKey='roomlerdw_exe'
-            ExeCommand='disable-system-context'
+            ExeCommand='[RoomlerSystemContextUndo]'
             Execute='rollback'
             Impersonate='no'
+            Return='ignore' />
+
+        <!--
+          #5113: CaptureSystemContext (immediate, before InstallInitialize, so
+          before anything of this install touches the service) reads the switch
+          in the live service's Environment, and writes enable-system-context
+          into the property when it is on. In the DLL for the reason the carry
+          below gives: no other action that runs this early can read it. It
+          runs where RollbackSystemContext is scheduled, a reinstall among
+          them. Return="ignore", and success after a logged miss: where it
+          cannot read the switch, or the DLL does not load, the rollback
+          disables, as it did before, and after a self-update the watcher
+          still puts the mode back (src/post_install/rolled_back_mode.rs).
+        -->
+        <Property Id='RoomlerSystemContextUndo' Value='disable-system-context' />
+        <CustomAction
+            Id='CaptureSystemContext'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='CaptureSystemContext'
+            Execute='immediate'
             Return='ignore' />
 
         <!--
@@ -717,8 +748,8 @@
             this install wants). Every other entry stays as it was.
 
           Not on an uninstall, whose deletes are wanted. No rollback partner:
-          completed or rolled back, the file at a listed path is one that must
-          stay, so a delete of it is wrong either way. Both are
+          a rollback takes the delete back by itself (Windows Installer writes
+          a FileUndoRebootReplace beside it, measured in #5113). Both are
           Return="ignore" and return success after logging a miss, like the
           carry's: an action failing here would stop updates.
           SpareInstalledFiles sorts after RegisterService, so WiX numbers it
@@ -748,6 +779,10 @@
             -->
             <Custom Action='CaptureServiceEnvironment' Before='InstallInitialize'>
                 WIX_UPGRADE_DETECTED AND NOT (REMOVE="ALL")
+            </Custom>
+            <!-- #5113: the mode RollbackSystemContext puts back. -->
+            <Custom Action='CaptureSystemContext' Before='InstallInitialize'>
+                ENABLE_SYSTEM_CONTEXT="1" AND NOT (REMOVE="ALL")
             </Custom>
             <!-- #4196: the files that stay, then their boot-time deletes out. -->
             <Custom Action='ListInstalledFiles' After='InstallValidate'>

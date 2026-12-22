@@ -205,7 +205,7 @@ sequenceDiagram
 | When is a missing service final? | Once Windows Installer runs nothing (`Global\_MSIExecute`), asked before every try: between the old product's removal and `RegisterService` it is normal, and an uninstall removes the service before the files. After 3 min in all it is registered anyway, so another product's installs do not keep the device offline. That is safe against an install still at work: `service install` rewrites an entry it finds in place (#3115) |
 | Which program registers it? | `roomlerd.exe` in the machine's own `Program Files\Roomler`, as Windows names that folder. Never the path the watcher was handed, its staged copy, or a name found on `PATH` |
 | Is the service that is there now the watcher's own? | When a try says that it created it, also one that then ended in an error or at its budget: the answer of `service install` tells that apart from an entry it found (`Registered::answer`, `agents/roomlerd/src/win_service/lifecycle.rs`). A try that says neither counts by its exit code. A service somebody else registered, before a try or during one, is settled and nothing more, and the record says that its `Environment` and its SystemContext mode were left as they are |
-| What comes back? | The whole `Environment`, an operator's kill switches with it, then SystemContext through the MSI's own verb. That also sets the product's record of the last switch right, which a rollback's `disable-system-context` had set to off and the next hand-run MSI would have followed |
+| What comes back? | The whole `Environment`, an operator's kill switches with it, then SystemContext through the MSI's own verb. That also sets the product's record of the last switch right: one tried on a service that was gone reads as off, and the next hand-run MSI would have followed it |
 | How long can it take? | About 16 min at the very most. Each `service install` has 120 s, with the 45 s it waits for a 1072 inside, and there are 10 s between two; `enable-system-context` has 270 s, and the last settle 2 min. A child past its time is ended, and the record says so. The verdict itself is on disk before any of it |
 | Who can do it? | A watcher that may create a service. A SystemContext host's runs as LocalSystem. An attended worker's has that worker's rights: a signed-in administrator's may (the worker is elevated by default), a standard user's may not, and writes so, with the command to run |
 
@@ -225,9 +225,13 @@ shell registers it. And an old host that did not stop in time is deleted all the
 Running until it exits (`Retired::DeletedWhileRunning`), so the watcher takes it for the service.
 
 **A rollback that kept the service and lost its mode.** `RegisterService` can work and
-`EnableSystemContext` fail, when the service does not come up in time. The MSI then rolls back, its
-`disable-system-context` turns the switch off, and nothing removes the registration: the device
-runs, but no longer in SystemContext, and every later update reads the live switch and keeps it off.
+`EnableSystemContext` fail, when the service does not come up in time. The MSI then rolls back, and
+nothing removes the registration. Up to #5113 its rollback always turned the switch off: the device
+ran on, but no longer in SystemContext, and every later update read the live switch and kept it off.
+Now the rollback puts back the mode from before the install
+([installation.md](installation.md#the-mode-a-rollback-puts-back-5113)), the watcher finds the switch
+on, and does nothing. What follows is for a rollback that could not know it (the MSI's DLL did not
+load), and for one into a release before #5113.
 (From a release with #5110 the rollback then restarts the service once more, on the old file it has put
 back. That changes neither the switch nor the record.)
 After an install that ended with 1603, which is how `msiexec` ends when it has rolled back, and once
@@ -254,6 +258,10 @@ rollback: the record holds one entry, to the second, and 1603 is also the end of
 failed before they changed anything. After a wedge and its retry that stretch is the watcher's whole
 time, up to 20 min.
 
+The retry itself reads the live switch again and passes `ENABLE_SYSTEM_CONTEXT=1` only when it is on.
+It is not told what the updater read before the first try: since #5113 a rollback leaves the switch on
+where it was on (unless it could not read it), so one that is off by then was turned off by a person.
+
 **The worker that comes up does not install the same release again at once.** A worker checks for an
 update when it starts, and what follows a failed install starts one: the rollback, the settle, the
 verbs above. The `update-attempt` marker keeps a worker that starts within 5 min of it from trying
@@ -274,14 +282,17 @@ last install, which failed moments ago or is still at work`. An operator's push 
 ask the record and go as before. A device whose update fails every time therefore tries at each timer
 cycle and at a later start, not in a loop. The record is the one §5 describes, so a worker that comes
 up in the other mode, under another account, does not find it and checks as before; its update no
-longer passes `ENABLE_SYSTEM_CONTEXT`, so it does not run the step that failed. Linux and macOS have
+longer passes `ENABLE_SYSTEM_CONTEXT`, so it does not run the step that failed. Since #5113 a failed
+install brings no worker up in the other mode, except where the rollback could not know the one before
+it. Linux and macOS have
 no such rule: a failed install on Linux is an error inside the daemon, which goes on running, and on a
 Mac the daemon installs nothing.
 
 `installer-smoke` runs all three ends on a real install: the installed daemon's own `self-update` installs
 an MSI with one step made to fail in its built table. `RegisterService`, once with SystemContext on and
 a handle held on the service, and once with it off, both from a product with the removal of a release before
-#5110; and `EnableSystemContext`, with the service registered. One more `self-update`, with the same handle
+#5110; and `EnableSystemContext`, with the service registered, from an MSI whose read of the mode is
+turned off as well, so that the watcher has something to put back. One more `self-update`, with the same handle
 held and nothing made to fail, ends with the same service and nothing for the watcher to register (#5110).
 
 ## 4. The eight words
@@ -329,7 +340,7 @@ that (`never_reported`, `:712`).
 
 The reader has to look where the watcher wrote. On every platform's plain
 daemon that is the reader's own `<log_dir>`. It reads two places
-(`post_install::last_install_status`, `post_install.rs:2386`, through
+(`post_install::last_install_status`, `post_install.rs:2391`, through
 `outcome_paths`, #3302): its own `<log_dir>` first, then its account's
 profile data dir. It reports the record written last, and `path` names that
 record's file. Two topologies split roles:
@@ -391,11 +402,11 @@ $ roomler status
   the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2575`;
   the sentence per word, `last_install_line`, `:2987`).
 - **The startup log**: one line, always prefixed `last install:`, right after
-  `agent starting` (`post_install::log_at_startup`, `post_install.rs:2464`,
+  `agent starting` (`post_install::log_at_startup`, `post_install.rs:2469`,
   called from `run_cmd`, `agents/roomlerd/src/app.rs:4611`). `journalctl -u
   roomlerd -g "last install"`, `roomler logs --grep "last install"`, or the
   dashboard's log viewer, since WARN lines ride the centralized upload. The
-  level is `startup_level`'s (`post_install.rs:2448`): the two quiet states and a watcher
+  level is `startup_level`'s (`post_install.rs:2453`): the two quiet states and a watcher
   still at work are INFO; everything else is WARN.
 - **The watcher's own line — a surface that ends at 0.4.176.** Written as
   the verdict lands: `post-install verdict: SucceededVerified (new binary at

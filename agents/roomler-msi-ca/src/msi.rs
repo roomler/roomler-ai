@@ -352,6 +352,42 @@ fn restore(install: MSIHANDLE) -> u32 {
     ERROR_SUCCESS
 }
 
+/// #5113 — the verb [`carry::UNDO_PROPERTY`] holds for the rollback.
+fn capture_mode(install: MSIHANDLE) -> u32 {
+    let entries = match read_environment() {
+        Ok(entries) => entries.unwrap_or_default(),
+        Err(code) => {
+            log(
+                install,
+                &format!(
+                    "mode: reading the service's Environment failed (error {code}); a rollback turns SystemContext off"
+                ),
+            );
+            return ERROR_SUCCESS;
+        }
+    };
+    if !carry::system_context_on(&entries) {
+        log(
+            install,
+            "mode: SystemContext is off before this install; a rollback turns it off again",
+        );
+        return ERROR_SUCCESS;
+    }
+    match set_property(install, carry::UNDO_PROPERTY, carry::UNDO_ON) {
+        ERROR_SUCCESS => log(
+            install,
+            "mode: SystemContext is on before this install; a rollback turns it on again",
+        ),
+        rc => log(
+            install,
+            &format!(
+                "mode: SystemContext is on before this install, and handing that on failed (error {rc}); a rollback turns it off"
+            ),
+        ),
+    }
+    ERROR_SUCCESS
+}
+
 /// #3375 — immediate, before `InstallInitialize`, on an upgrade: the old
 /// service's `Environment` into [`carry::CARRY_PROPERTY`]. msiexec calls it
 /// with the install session's handle.
@@ -368,6 +404,20 @@ pub extern "system" fn CaptureServiceEnvironment(install: MSIHANDLE) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn RestoreServiceEnvironment(install: MSIHANDLE) -> u32 {
     guarded(install, "restore", "nothing carried", || restore(install))
+}
+
+/// #5113 — immediate, before `InstallInitialize`, on every run that turns
+/// SystemContext on: whether it is on already, as the verb the rollback runs
+/// ([`carry::UNDO_PROPERTY`]). msiexec calls it with the install session's
+/// handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn CaptureSystemContext(install: MSIHANDLE) -> u32 {
+    guarded(
+        install,
+        "mode",
+        "a rollback turns SystemContext off",
+        || capture_mode(install),
+    )
 }
 
 /// An MSI handle, closed when it goes.
