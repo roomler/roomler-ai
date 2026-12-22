@@ -2194,12 +2194,16 @@ jobs:
               Assert-Kept 'by hand, rolled back' $was
               # The service was restarted on the FAILED product's roomlerd.exe
               # first, a file Windows Installer then moves away; the process that
-              # runs now has to be a later one, of the old product's file.
+              # runs now has to be a later one, of the old product's file. Its
+              # path says roomlerd.exe either way, so the file is asked: Windows
+              # opens one that runs for no writer. Negative control: without
+              # RestartServiceOnRollback nothing runs the installed file.
               $hostPid = (Get-CimInstance Win32_Service -Filter "Name='Roomler'" -OperationTimeoutSec 30).ProcessId
               $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$hostPid" -OperationTimeoutSec 30
               $restarted = [datetime]::Parse(($undo[1] -split ' ')[0]).ToUniversalTime()
-              Write-Host "by hand: the service runs $($proc.ExecutablePath) since $($proc.CreationDate.ToUniversalTime().ToString('HH:mm:ss.fff')); the rollback's restart began at $($restarted.ToString('HH:mm:ss.fff'))"
-              if ($proc.ExecutablePath -ne $exe -or $proc.CreationDate.ToUniversalTime() -lt $restarted) { throw 'by hand: the service does not run the old product''s file' }
+              $free = try { [IO.File]::Open($exe, 'Open', 'Write', 'ReadWrite, Delete').Dispose(); $true } catch { Write-Host "by hand: $($_.Exception.Message)"; $false }
+              Write-Host "by hand: the service's process is from $($proc.CreationDate.ToUniversalTime().ToString('HH:mm:ss.fff')), the rollback's restart began at $($restarted.ToString('HH:mm:ss.fff')); the installed roomlerd.exe runs: $(-not $free)"
+              if ($free -or $proc.CreationDate.ToUniversalTime() -lt $restarted) { throw 'by hand: the service does not run the old product''s file' }
               Write-Host 'OK: the upgrade failed, and the old product is back with its own service'
             } catch {
               $failures += "by hand: $($_.Exception.Message)"
