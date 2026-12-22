@@ -910,6 +910,15 @@ jobs:
   # for the agent: the next release restores today's dependencies instead of
   # building them. signing_mode=off: a seed needs no signature, and an
   # unsigned rehearsal publishes nothing (publish_release=false).
+  #
+  # FR-6 wave 40: no dispatch when this release's own rehearsal has already
+  # published every wizard seed. It built the very commit this tag names, so
+  # the seeds hold today's dependencies; the wizard goes out before the
+  # agent's bump merges, so a master rehearsal here would rebuild the PREVIOUS
+  # version for ~20 min and overwrite them. The cutter's agent tag waited for
+  # that run, 17-33 min on each of 0.4.245 to 0.4.252. Any doubt (no green
+  # rehearsal at this commit, a seed older than it, a call that fails)
+  # dispatches, as before.
   reseed:
     name: Re-seed the wizard's cargo caches (post-release)
     if: needs.validate-version.outputs.is_release == 'true'
@@ -926,8 +935,23 @@ jobs:
       - name: Dispatch the seed rehearsal
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.validate-version.outputs.commit }}
         run: |
           set -euo pipefail
+          # A run on a tag saves no seed, so a rehearsal is a green dispatch at
+          # this commit on any other ref.
+          reh=$(gh run list --workflow release-setup.yml --commit "$COMMIT" \
+                  --event workflow_dispatch --status success --limit 20 --json createdAt,headBranch \
+                  --jq '[.[] | select(.headBranch | startswith("setup-v") | not) | .createdAt] | max // empty') || reh=""
+          if [ -n "$reh" ]; then
+            fresh=$(gh release view seed-cache --json assets --jq "
+                      [.assets[] | select(.name | test(\"^seed-setup-.*-target[.]tar[.]zst\$\")) | .updatedAt > \"$reh\"]
+                      | length >= 4 and all") || fresh=""
+            if [ "$fresh" = "true" ]; then
+              echo "::notice title=No reseed needed::this commit's rehearsal of $reh published every wizard seed; none is older"
+              exit 0
+            fi
+          fi
           # The rehearsal validates its version against master's Cargo.toml,
           # which may have moved on since this tag: read it there.
           version=$(awk '
