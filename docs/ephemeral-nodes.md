@@ -159,18 +159,19 @@ exec roomlerd run
   ([`updater.rs:2031`](../agents/roomlerd/src/updater.rs#L2031)). Every run that
   is not a full removal restarts the service through the SCM
   (`EnableSystemContext`, `DisableSystemContext` or `KeepSystemContext`,
-  [`wix-perMachine/main.wxs:737-745`](../agents/roomlerd/wix-perMachine/main.wxs#L734-L742)),
+  [`wix-perMachine/main.wxs:798-806`](../agents/roomlerd/wix-perMachine/main.wxs#L798-L806)),
   which stops it when it is running and then starts it
-  ([`win_service/environment.rs:423-430`](../agents/roomlerd/src/win_service/environment.rs#L401-L408)).
+  ([`win_service/environment.rs:424-440`](../agents/roomlerd/src/win_service/environment.rs#L424-L440)).
   A major upgrade stops it earlier, when the old product's removal runs
-  `service uninstall --as-service`
-  ([`wix-perMachine/main.wxs:746-748`](../agents/roomlerd/wix-perMachine/main.wxs#L743-L745),
-  [`win_service/lifecycle.rs:293`](../agents/roomlerd/src/win_service/lifecycle.rs#L293)).
+  `service stop --as-service --for-upgrade`, or `service uninstall --as-service`
+  from a release before #5110
+  ([`wix-perMachine/main.wxs:807-819`](../agents/roomlerd/wix-perMachine/main.wxs#L807-L819),
+  [`win_service/lifecycle.rs:299`](../agents/roomlerd/src/win_service/lifecycle.rs#L299)).
   The worker takes either stop as an OS-initiated stop
-  ([`app.rs:6201-6208`](../agents/roomlerd/src/app.rs#L6201-L6208)), finds no
+  ([`app.rs:6218-6225`](../agents/roomlerd/src/app.rs#L6218-L6225)), finds no
   update in flight, and an ephemeral device deletes its own row, the one its
   run started as
-  ([`app.rs:6323-6332`](../agents/roomlerd/src/app.rs#L6323-L6332)).
+  ([`app.rs:6340-6349`](../agents/roomlerd/src/app.rs#L6340-L6349)).
 - `roomler status` on an ephemeral device says so
   (`ephemeral   yes — removes itself after inactivity, or on clean stop`).
 
@@ -226,7 +227,7 @@ flowchart LR
   row ([above](#the-ci--container-recipe),
   [#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). The
   auto-updater's own exit is the internal arm, which never unenrolls
-  ([`updater.rs:3518`](../agents/roomlerd/src/updater.rs#L3503)). A stop its
+  ([`updater.rs:3518`](../agents/roomlerd/src/updater.rs#L3518)). A stop its
   installer issues after that takes the OS-initiated arm, and the
   `update-attempt` marker written before the spawn is what keeps the row
   ([`updater.rs:2031`](../agents/roomlerd/src/updater.rs#L2031)).
@@ -274,7 +275,7 @@ nature is fixed when the row is made:
 | A standard token, and the machine id's row is live and **ephemeral** | none: **409**, decided before the single-use token is spent, as the plan cap is (#4352: `refuse_live_ephemeral`, `crates/modules/fleet/src/agent.rs:642-656`, at `:408-410`, and again in every later round of `enroll_row`, `:568`) | nothing; the file is not written |
 
 A re-enrollment keeps the config's machine id
-(`agents/roomlerd/src/app.rs:3005-3012`), so the live row is the one it finds.
+(`agents/roomlerd/src/app.rs:3022-3029`), so the live row is the one it finds.
 An ephemeral device that enrolls again with a standard token while its row
 lives is therefore refused, and the token stays unused. Refreshed, the row
 would stay ephemeral, and the device, which records the row's kind, would
@@ -287,7 +288,7 @@ which stayed ephemeral; before #4331 the server also answered permanent for it,
 the token's kind rather than the row's.
 
 `--ephemeral` beside an existing config is still refused
-(`agents/roomlerd/src/app.rs:2996-3004`): the flag mints a random machine id,
+(`agents/roomlerd/src/app.rs:3013-3021`): the flag mints a random machine id,
 and a fold would put it on a real device's row.
 
 ### A second organization is never ephemeral (#4352)
@@ -326,11 +327,11 @@ that swap would put an ephemeral row beside another org.
 
 The daemon keeps the row it started as: its primary's server, org, `agent_id`
 and `ephemeral` (`updater::RunRow`, taken at
-`agents/roomlerd/src/app.rs:4945`). On an OS stop the gate
+`agents/roomlerd/src/app.rs:4962`). On an OS stop the gate
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:477-483`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
 own row (`updater::stop_removal`, `:6223-6252`, at
-`agents/roomlerd/src/app.rs:6323-6351`):
+`agents/roomlerd/src/app.rs:6340-6368`):
 
 | The file at the stop | The stop removes |
 |---|---|

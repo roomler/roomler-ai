@@ -468,11 +468,13 @@
           where RollbackSystemContext restarted it; so this is a restart, not a
           start. Restart Manager starts what it stopped after a rollback too,
           but only where it is on, and it leaves a running service alone.
+          The bound is a transition's: the steps before it may have used most of
+          the 10 min after which a self-update's watcher ends msiexec.
         -->
         <CustomAction
             Id='RestartServiceOnRollback'
             FileKey='roomlerdw_exe'
-            ExeCommand='restart-service'
+            ExeCommand='restart-service --timeout-secs 60'
             Execute='rollback'
             Impersonate='no'
             Return='ignore' />

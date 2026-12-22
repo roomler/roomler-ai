@@ -649,7 +649,7 @@ is a tribool carried as a word, which the server reads with `pushed_tribool` and
 keeps in one spelling (`crates/modules/fleet/src/remote_config.rs:452`).
 It needs `MANAGE_AGENTS` alone. It reports `needs_restart`, because that read
 reaches it through the config fallbacks, registered once per process
-(`agents/roomlerd/src/app.rs:4369`).
+(`agents/roomlerd/src/app.rs:4386`).
 
 | pushed `ice_host_ipv6` | what the device's key becomes | what its sessions and tunnels offer after the restart |
 |---|---|---|
@@ -766,8 +766,8 @@ restart` under exec's own gates.
 
 **After the restart, a pushed value reaches what a local edit reaches.** A push
 writes the file that the daemon holding the control socket loaded at its start
-(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5161`, in the `run_cmd`
-that registered that file's fallbacks at `:4369`). `roomler config set` writes the
+(`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5178`, in the `run_cmd`
+that registered that file's fallbacks at `:4386`). `roomler config set` writes the
 same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1656`), so the
 next start reads either the same way:
 
@@ -779,7 +779,7 @@ next start reads either the same way:
   `agents/roomlerd/src/macos_supervisor.rs:478`);
 - on Windows the worker the service starts is that daemon, and it reads its own
   file: the machine's for a SYSTEM worker, the person's for the person's
-  (`pick_config_path`, `agents/roomlerd/src/app.rs:1165`). The service hands on
+  (`pick_config_path`, `agents/roomlerd/src/app.rs:1172`). The service hands on
   only a value its own environment sets
   (`agents/roomlerd/src/win_service/supervisor.rs:2101`);
 - on a two-row Mac, the default, each half is its own enrollment with its own

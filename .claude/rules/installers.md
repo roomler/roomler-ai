@@ -102,7 +102,7 @@ paths:
 ⚠️ **The per-user task, BOTH MSIs' custom actions and the Start menu entry run `roomlerdw.exe`, never `roomlerd.exe`** (#3292, FR-169, `docs/installation.md`).
 - Windows opens a terminal for a console program started from any of those, on the person's desktop, and closing it stopped the device.
 - The per-Machine MSI's too (FR-169): an update opened terminal windows on the person's screen; closing one ends its step and can roll the install back (`EnableSystemContext` is `Return='check'`).
-  - A new per-Machine EXE custom action takes FileKey `roomlerdw_exe`; its rollback partner too, since it runs before the files are put back. Only the per-user rollback actions, which run once the OLD files are back, run `roomlerd.exe`. `every_msi_step_runs_the_windowless_launcher` and installer-smoke (the built `CustomAction` table; how many times each step starts over seven installer runs, each start line with `console_window=no`) hold it. A new step, or a new installer run in that cell, changes its counts.
+  - A new per-Machine EXE custom action takes FileKey `roomlerdw_exe`; its rollback partner too, since it runs while files that have the launcher are in place. Only the per-user rollback actions, which run once the OLD files are back, run `roomlerd.exe`. `every_msi_step_runs_the_windowless_launcher` and installer-smoke (the built `CustomAction` table; how many times each step starts over seven installer runs, each start line with `console_window=no`) hold it. A new step, or a new installer run in that cell, changes its counts.
   - The first hop onto a release with the launcher still opens one window: the old product's removal runs from the OLD cached MSI.
 - `FreeConsole` first thing does not help (the console exists before `main`), and `conhost --headless` is an EDR rule.
 - The launcher leaves with the daemon's exit code and holds it in a kill-on-close job, because `schtasks /End` kills the launcher alone (measured).
@@ -132,8 +132,14 @@ paths:
 - It never stops this step (it is `roomlerd.exe` too), its parent (a launcher's job would end this step), the per-Machine daemon, another account's, or one it cannot read.
 - Every stop re-reads the process through the handle that ends it (`companion_procs::terminate_checked`), and a test ends only a child it spawned.
 
+⚠️ **A per-Machine upgrade never deletes the `Roomler` service: `UnregisterService` runs on `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE` alone** (#5110, `docs/installation.md`).
+- A handle held on a deleted service, as an open Services window can hold one, keeps it marked for deletion. The new product could not register it, and the device ended with no service.
+- The old product's removal runs `StopServiceForUpgrade` instead: with Restart Manager off by policy nothing else stops the service before its files go.
+- `RestartServiceOnRollback` stays right before it in the sequence, so that a rollback runs it once the old files are back. Until then the service can run the failed product's file, where `RollbackSystemContext` started it.
+- The removal runs from the OLD product's MSI, so a change to it counts from the first update FROM the release that has it. Keep what serves an update from an older one: the carry, the 1072 wait, the watcher's registration.
+
 ⚠️ **The per-Machine MSI carries the service's `Environment` across an upgrade, and that may never fail one** (#3375, `docs/installation.md`).
-- The old product's removal deletes the service, so `CaptureServiceEnvironment` (`agents/roomler-msi-ca`) reads the block before `InstallInitialize`.
+- The removal of an old product from before #5110 deletes the service, so `CaptureServiceEnvironment` (`agents/roomler-msi-ca`) reads the block before `InstallInitialize`.
 - `RestoreServiceEnvironment` writes it back after `RegisterService` and before every SystemContext action: those restart the service and decide the switch, which is never carried.
 - Both stay `Return="ignore"` and return success after a logged miss. A DLL that cannot load is no exception: it carries nothing and the upgrade completes (under `"check"` it would be 1723 and a rollback).
 - The DLL stays `+crt-static` with system imports only, so that the carry works without the VC++ runtime.

@@ -8546,7 +8546,7 @@ mod tests {
                 "RestartServiceOnRollback",
                 "StopServiceForUpgrade",
                 UPGRADE,
-                "restart-service",
+                "restart-service --timeout-secs 60",
                 "rollback",
             ),
         ] {
