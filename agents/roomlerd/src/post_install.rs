@@ -116,6 +116,11 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tunnel_core::localapi::{InstallDaemon, LastInstallStatus};
 
+/// #5098 — the per-Machine service an update left unregistered, registered
+/// again.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod missing_service;
+
 /// Wall-clock budget for waiting on the installer to finish.
 /// Conservative — the longest-observed install in the field is
 /// ~3 min on a Windows host with active EDR scanning the MSI.
@@ -155,6 +160,23 @@ pub struct InstallOutcome {
     /// began. Absent from a record of an older watcher, which still parses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watcher: Option<InstallWatcher>,
+    /// #5098 — the per-Machine service was missing after the install, and what
+    /// the watcher did about it. Absent when it was there, and from a record of
+    /// an older watcher, which still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_service: Option<MissingService>,
+}
+
+/// #5098 — a per-Machine install that left no `Roomler` service, as the watcher
+/// found it ([`missing_service`]). Names of `Environment` entries, never a value.
+#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq, Clone)]
+pub struct MissingService {
+    /// The service is registered again: by this watcher, or by somebody else
+    /// meanwhile, which `steps` says.
+    pub registered: bool,
+    /// What the watcher did, and each answer, in order; or why it left it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
 }
 
 /// #4302 — the watcher process behind a record. Written with the `InProgress`
@@ -442,6 +464,7 @@ pub fn watch(
         note: String::new(),
         daemon: None,
         watcher: None,
+        missing_service: None,
     };
     // #4302 — which process this is, and which files of the install folder it
     // holds: an update that replaces one of them may end the watcher before its
@@ -1088,11 +1111,21 @@ fn ensure_service_running(
     }
     let name = crate::win_service::NEW_SERVICE_NAME;
     let began = std::time::Instant::now();
-    let settle = settle_service(
+    // #5098 — and a service the install left unregistered is registered again,
+    // when the updater read it registered before the install.
+    let (settle, missing) = missing_service::settle_or_register(
         name,
-        &mut ScmService { name },
+        &mut missing_service::Registrar {
+            scm: ScmService { name },
+        },
+        missing_service::handed_over().as_ref(),
+        watcher_relaunch_wanted(std::env::var(WATCHER_RELAUNCH_ENV).ok().as_deref()),
         || began.elapsed(),
         std::thread::sleep,
+        |so_far| {
+            outcome.missing_service = Some(so_far.clone());
+            let _ = write_outcome(outcome);
+        },
     );
     tracing::info!(
         service = name,
@@ -1101,12 +1134,30 @@ fn ensure_service_running(
         seen = %settle.trail(),
         "post-install service check"
     );
-    if !outcome.note.is_empty() {
-        outcome.note.push_str("; ");
+    outcome.note = with_note(
+        &outcome.note,
+        &service_note(name, &settle, missing.as_ref()),
+    );
+    outcome.missing_service = missing;
+}
+
+/// What the record's note says of the service: how it ended, and (#5098) that the
+/// install had left none.
+#[cfg(any(target_os = "windows", test))]
+fn service_note(name: &str, settle: &ServiceSettle, missing: Option<&MissingService>) -> String {
+    let ended = format!("service {name}: {}", settle.describe());
+    match missing {
+        None => ended,
+        Some(missing) => format!(
+            "{ended}; it was missing after the install and {} ({})",
+            if missing.registered {
+                "is registered again"
+            } else {
+                "was not registered again"
+            },
+            missing.steps.join("; ")
+        ),
     }
-    outcome
-        .note
-        .push_str(&format!("service {name}: {}", settle.describe()));
 }
 
 /// #3292 — a per-user daemon has left for this installer, and only a successful
@@ -1167,6 +1218,7 @@ fn user_daemon_needs_a_start(status: &InstallStatus) -> bool {
 /// FR-150 P1b's kill switch: `ROOMLERD_WATCHER_RELAUNCH=0` in the daemon's
 /// environment, which the watcher inherits, keeps the per-user arm master's:
 /// a start only after a failure ([`start_user_daemon_after_a_failure`]).
+/// #5098: and the per-Machine arm registers no missing service.
 pub const WATCHER_RELAUNCH_ENV: &str = "ROOMLERD_WATCHER_RELAUNCH";
 
 /// Past the first one-shot, which fires 60 s after `RegisterAutostart`
@@ -1299,6 +1351,48 @@ fn relaunch_user_daemon(
     }
 }
 
+/// One verb of the installed binary, in a console of its own with no window,
+/// for at most `budget`: past it the child is ended. `Err` says why it did not
+/// start, how long it was given, or its exit code with the last line it wrote.
+#[cfg(target_os = "windows")]
+fn run_bounded(exe: &Path, args: &[&str], budget: Duration) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut child = std::process::Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run {}: {e}", exe.display()))?;
+    let began = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if began.elapsed() < budget => std::thread::sleep(Duration::from_millis(250)),
+            Ok(None) => {
+                let _ = child.kill();
+                return Err(format!("no answer in {} s", budget.as_secs()));
+            }
+            Err(e) => return Err(format!("waiting for it: {e}")),
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut said = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut err, &mut said);
+    }
+    let last = said
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("");
+    Err(format!("exit {}: {last}", status.code().unwrap_or(-1)))
+}
+
 /// The Windows host of the ladder: this person's daemon for the default
 /// config, and the binary the install laid down.
 #[cfg(target_os = "windows")]
@@ -1339,43 +1433,7 @@ impl UserDaemonHandle for UserDaemon {
     }
 
     fn register(&mut self) -> Result<(), String> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut child = std::process::Command::new(&self.exe)
-            .args(["service", "install"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("could not run {}: {e}", self.exe.display()))?;
-        let began = std::time::Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if began.elapsed() < USER_REGISTER_BUDGET => {
-                    std::thread::sleep(Duration::from_millis(250))
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    return Err(format!("no answer in {} s", USER_REGISTER_BUDGET.as_secs()));
-                }
-                Err(e) => return Err(format!("waiting for it: {e}")),
-            }
-        };
-        if status.success() {
-            return Ok(());
-        }
-        let mut said = String::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut err, &mut said);
-        }
-        let last = said
-            .lines()
-            .map(str::trim)
-            .rfind(|l| !l.is_empty())
-            .unwrap_or("");
-        Err(format!("exit {}: {last}", status.code().unwrap_or(-1)))
+        run_bounded(&self.exe, &["service", "install"], USER_REGISTER_BUDGET)
     }
 
     fn launch(&mut self) -> Result<(), String> {
@@ -1488,11 +1546,29 @@ enum ServiceLook {
     /// PAUSED, PAUSE_PENDING or CONTINUE_PENDING — the host accepts no
     /// pause, so somebody else's transition, waited out like the others.
     Paused,
-    /// No such service: a flavour that never registers one, or an
-    /// uninstall that removed it meanwhile.
+    /// No such service: an uninstall removed it, or (#5098) the install left
+    /// none.
     Missing,
+    /// Deleted, and still held by its host or by a handle somewhere (1072):
+    /// there to open, gone once that lets go. Nothing to settle or to start.
+    Marked,
     /// The SCM would not answer this token, or could not be reached.
     Unreadable,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ServiceLook {
+    /// A service by that name is registered, whatever it is doing.
+    fn registered(self) -> bool {
+        match self {
+            Self::Running
+            | Self::Stopped
+            | Self::StartPending
+            | Self::StopPending
+            | Self::Paused => true,
+            Self::Missing | Self::Marked | Self::Unreadable => false,
+        }
+    }
 }
 
 /// Why the watcher stopped watching.
@@ -1523,7 +1599,7 @@ impl ServiceVerdict {
             Self::RunningBriefly => "running, but not yet held for the stability window",
             Self::Stopped => "STOPPED — could not start it",
             Self::Unsettled => "still changing state when the watch ended",
-            Self::NotInstalled => "not installed (non-SCM flavour)",
+            Self::NotInstalled => "NOT REGISTERED",
             Self::Unreadable => "unreadable (the SCM would not answer this context)",
             Self::Disabled => "disabled — not starting",
             Self::Denied => "access denied (watcher context lacks SERVICE_START)",
@@ -1557,7 +1633,9 @@ fn next_service_step(
 ) -> ServiceStep {
     let spent = elapsed >= SERVICE_SETTLE_BUDGET;
     match look {
-        ServiceLook::Missing => ServiceStep::Done(ServiceVerdict::NotInstalled),
+        ServiceLook::Missing | ServiceLook::Marked => {
+            ServiceStep::Done(ServiceVerdict::NotInstalled)
+        }
         ServiceLook::Unreadable => ServiceStep::Done(ServiceVerdict::Unreadable),
         ServiceLook::Running if running_for >= SERVICE_STABLE_FOR => {
             ServiceStep::Done(ServiceVerdict::Running)
@@ -1733,12 +1811,24 @@ impl ServiceHandle for ScmService {
         };
         let service = match manager.open_service(self.name, ServiceAccess::QUERY_STATUS) {
             Ok(s) => s,
-            // ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE.
-            Err(e) if matches!(win32_code(&e), Some(1060 | 1072)) => return ServiceLook::Missing,
+            // ERROR_SERVICE_DOES_NOT_EXIST.
+            Err(e) if win32_code(&e) == Some(1060) => return ServiceLook::Missing,
+            // ERROR_SERVICE_MARKED_FOR_DELETE.
+            Err(e) if win32_code(&e) == Some(1072) => return ServiceLook::Marked,
             Err(_) => return ServiceLook::Unreadable,
         };
         match service.query_status() {
             Ok(status) => match status.current_state {
+                // #5098 — the SCM opens an entry an earlier delete marked, and
+                // reports the state its host is in (`lifecycle::Scm::open`). Asked
+                // only of one that is stopping or stopped: a delete that waited
+                // for the stop leaves no other, and a context that may not ask
+                // (it needs CHANGE_CONFIG) keeps the state it read.
+                ServiceState::Stopped | ServiceState::StopPending
+                    if crate::win_service::marked_for_delete(self.name) == Some(true) =>
+                {
+                    ServiceLook::Marked
+                }
                 ServiceState::Running => ServiceLook::Running,
                 ServiceState::Stopped => ServiceLook::Stopped,
                 ServiceState::StartPending => ServiceLook::StartPending,
@@ -2369,6 +2459,7 @@ mod tests {
             note: String::new(),
             daemon: None,
             watcher: None,
+            missing_service: None,
         }
     }
 
@@ -2753,6 +2844,7 @@ mod tests {
                 note: String::new(),
                 daemon: None,
                 watcher: None,
+                missing_service: None,
             })),
             Some(path),
         );
@@ -2785,6 +2877,7 @@ mod tests {
                 note: "new binary at /usr/bin/roomlerd reports roomlerd 0.4.172".into(),
                 daemon: None,
                 watcher: None,
+                missing_service: None,
             })),
             Some(path),
         );
@@ -2997,6 +3090,7 @@ mod tests {
             note: "ok".into(),
             daemon: None,
             watcher: None,
+            missing_service: None,
         };
         let json = serde_json::to_string(&outcome).unwrap();
         assert!(json.contains("\"installer_pid\":1234"));
@@ -3020,6 +3114,7 @@ mod tests {
             note: "".into(),
             daemon: None,
             watcher: None,
+            missing_service: None,
         };
         let json = serde_json::to_string(&outcome).unwrap();
         assert!(json.contains("\"finished_unix\":null"));
@@ -3321,6 +3416,8 @@ mod tests {
     fn missing_or_unreadable_ends_at_once() {
         for (look, verdict) in [
             (ServiceLook::Missing, ServiceVerdict::NotInstalled),
+            // #5098 — an entry marked for deletion is no service to wait for.
+            (ServiceLook::Marked, ServiceVerdict::NotInstalled),
             (ServiceLook::Unreadable, ServiceVerdict::Unreadable),
         ] {
             let clock = Rc::new(Cell::new(Duration::ZERO));
@@ -3677,6 +3774,32 @@ mod tests {
         assert_eq!(summary.daemon, None);
         let summary = summarize(Ok(Some(outcome)), Some(path.as_path()));
         assert_eq!(summary.daemon.map(|d| d.running), Some(false));
+    }
+
+    /// #5098 — the record's `missing_service` field round-trips through the file,
+    /// a record of an older watcher parses without it, and what a client gets of
+    /// the record is as it was: the words are in its note.
+    #[test]
+    fn the_records_missing_service_round_trips_and_an_old_record_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("last-install.json");
+        let mut outcome = unreported("agent-v0.4.253", 1000);
+        outcome.status = InstallStatus::InstallerFailed;
+        write_outcome_at(&path, &outcome).unwrap();
+        let without = std::fs::read_to_string(&path).unwrap();
+        assert!(!without.contains("missing_service"), "{without}");
+        assert_eq!(read_outcome_at(&path).unwrap().missing_service, None);
+
+        outcome.missing_service = Some(MissingService {
+            registered: true,
+            steps: vec!["service install --as-service: done".into()],
+        });
+        outcome.note = "installer exited with 1603; service Roomler: running".into();
+        write_outcome_at(&path, &outcome).unwrap();
+        assert_eq!(read_outcome_at(&path).unwrap(), outcome);
+        let summary = summarize(Ok(Some(outcome)), Some(path.as_path()));
+        assert_eq!(summary.status, LastInstallStatus::INSTALLER_FAILED);
+        assert!(summary.note.unwrap().ends_with("service Roomler: running"));
     }
 
     /// #4302 — the record's `watcher` field round-trips through the file, an empty
