@@ -1820,7 +1820,10 @@ product's first:
 | at `EnableSystemContext`, the one step that can fail the install | `RollbackSystemContext` turns the switch off and starts it, on the NEW `roomlerd.exe`: the new files are still there. Windows Installer then moves that running file aside (`TBD….tmp`, deleted at the next boot) and puts the old one back | `RestartServiceOnRollback` restarts it on the old file. SystemContext is off; after a self-update the watcher turns it on again ([update-outcome.md](update-outcome.md#on-a-per-machine-hop-a-service-the-install-left-unregistered-5098)) |
 
 Restart Manager starts what it shut down after a rollback too, but only where it
-is on, and it leaves a service that runs already on the file it runs.
+is on, and it leaves a service that runs already on the file it runs. A rollback
+does not undo `RegisterService`'s rewrite: a service a person had disabled is
+automatic after a failure at `EnableSystemContext`, and still disabled, so not
+started, after an earlier one.
 
 **Can anything start the service between the stop and the new files?** Not the
 SCM's recovery actions, which follow a failure and not a requested stop; Restart
