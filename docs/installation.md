@@ -1818,7 +1818,7 @@ product's first:
 |---|---|---|
 | before the old product's removal starts | not touched | runs on |
 | in the removal, or in the new product's steps up to `RegisterService` | stopped, its entry as it was | the old files are back, then `RestartServiceOnRollback` starts it |
-| at `EnableSystemContext`, the one step that can fail the install | `RollbackSystemContext` puts the switch back as it was before the install and starts it, on the NEW `roomlerd.exe`: the new files are still there. Windows Installer then moves that running file aside (`TBD….tmp`, deleted at the next boot) and puts the old one back | `RestartServiceOnRollback` restarts it on the old file, in the mode it had |
+| at `EnableSystemContext`, the one step that can fail the install | `RollbackSystemContext` puts the switch back as it was before the install and starts it, on the NEW `roomlerd.exe`: the new files are still there. Windows Installer then moves that running file aside (`TBD….tmp`, deleted at the next boot) and puts the old one back | an old product with #5110: `RestartServiceOnRollback` restarts it on the old file, in the mode it had. An older one has no such step, and the service runs on from the file moved aside ([below](#the-mode-a-rollback-puts-back-5113)) |
 
 Restart Manager starts what it shut down after a rollback too, but only where it
 is on, and it leaves a service that runs already on the file it runs. A rollback
@@ -1835,9 +1835,9 @@ none: Windows Installer moves a running file aside, and the SystemContext action
 restarts the service on the new one.
 
 installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1254`,
-`:2058`): an upgrade and a self-update while a
+`:2091`): an upgrade and a self-update while a
 process holds the service open, an upgrade with Restart Manager off by policy,
-two that fail with nobody watching, and the uninstall that still deletes the
+three that fail with nobody watching, and the uninstall that still deletes the
 service. The updater there is not a child of the service it stops, which only a
 real device's is.
 
@@ -1862,6 +1862,18 @@ Now the rollback puts back what was there:
 
 - **It counts from the first update INTO a release that has it.** Both actions
   are the new product's.
+- **Which file the service runs after a failed update goes by the OLD product.**
+  From a release with #5110 it is the old product's: `RestartServiceOnRollback`
+  restarts the service once the old files are back. From an older release,
+  0.4.253 among them, nothing does: the service keeps its mode, but runs the
+  FAILED release's `roomlerd.exe`, which Windows Installer moved aside, until its
+  next restart or the next boot, while the installed product is the old one.
+  installer-smoke measures both in an upgrade by hand (cells 1 and 4, the older
+  release a build of today's edited to the older removal). After a self-update from
+  0.4.253 the watcher does not end it either, since it finds the mode on (read from
+  the code, not run). So #5113 ships one release after #5110. ⚠️ What is left is a
+  device that goes from 0.4.253 or older straight to a release with #5113: where
+  its last update ended with 1603, restart the `Roomler` service there.
 - **It enables again, and does not just leave the switch alone.** The removal of
   a product from before #5110 took the switch with the service, and the service
   has to be started again in either mode.
@@ -1870,10 +1882,13 @@ Now the rollback puts back what was there:
   a line that starts `roomler_msi_ca: mode:`. After a self-update that ended with
   1603 the watcher still turns the mode on again
   ([update-outcome.md](update-outcome.md#on-a-per-machine-hop-a-service-the-install-left-unregistered-5098)).
-- **A later install reads the truth.** The watcher's retry, and the first update
-  check of a worker that comes up, read the live switch: it is off only when a
-  person turned it off. So the retry is not told what the mode was before the
-  first try, which would turn it on again over that person.
+- **A later install reads the live switch.** The watcher's retry, and the first
+  update check of a worker that comes up, go by it. The retry is not told what the
+  mode was before the first try: that would turn it on again over a person who had
+  turned it off. One case is lost by it (read from the code, not run). Where the
+  first try's DLL did not load, its rollback turned the mode off. If the watcher
+  then ended that try at 10 min, the retry reads off and passes nothing, ends with
+  0, and the device stays out of SystemContext with no word of it in the record.
 
 **Auto-updates and upgrades** (the open question in #3115). The updater does
 not stop the service before it runs msiexec. `spawn_installer_with_watch`
@@ -2111,10 +2126,19 @@ the service would cover only the running images, which need nothing.
 **A rollback needs no spare (#5113).** A run that fails never gets to the spare, but
 Windows Installer takes its own delete back: beside the `Info 1903` it writes a
 `FileUndoRebootReplace` for that path into the rollback script, and the rollback
-runs it once the old file is back. Measured in installer-smoke, where a process
-held `roomlerd.exe` through the old product's removal and the install then failed
-at `EnableSystemContext`: the delete was scheduled, and after the rollback only
-`TBD….tmp` files were pending.
+runs it once the old file is back. Measured on a hosted runner, where a process
+held `roomlerd.exe` in the old product's removal, which scheduled the delete, and
+the install then failed at `EnableSystemContext`:
+
+| The hold | The new `roomlerd.exe` | What is pending for `roomlerd.exe` after the rollback |
+|---|---|---|
+| ends once the delete is scheduled | of an equal version, so not copied (installer-smoke's cell 4, on every run) | nothing, only `TBD….tmp` files |
+| ends once the delete is scheduled | newer by its version in the MSI's table, so copied | nothing, only `TBD….tmp` files |
+| lasts until msiexec has ended | either | a delete, and right after it a rename of `TBM….tmp`, the old product's file, onto `roomlerd.exe`. With the newer one that pair twice, the old product's last |
+
+The last three runs were made once (run 51197453398) and are not in the smoke. A
+runner cannot boot again: that the file is there after the boot is read from the
+order of the entries.
 
 **What it takes out, and what it never touches:**
 
@@ -2144,7 +2168,10 @@ can fail an install: both are `Return="ignore"` and return success after a
 logged miss, like the carry, and a DLL that cannot load spares nothing, as before
 #4196. One limit, by design: a stale pending replacement onto the same path (a
 delete followed by a rename onto it) still runs at the next boot. It puts an
-older file there, never no file, and whoever scheduled it asked for it.
+older file there, never no file, and whoever scheduled it asked for it. A failed
+update under a hold that outlasts its rollback leaves one (the table above), so an
+update that succeeds before the next boot would get the older `roomlerd.exe` back
+at that boot (read from the entries, not run).
 
 For an EDR this is `msiexec.exe`'s own custom-action server running a DLL from
 the MSI's `Binary` table as LocalSystem, as the carry already does, and it only
@@ -2157,7 +2184,7 @@ The MSI log says what it did, by path, in lines that start
 **How it is tested.** installer-smoke upgrades pm-6 to pm-7 (one binary, one
 version apart) while a test process holds `roomlerd.exe` open the way the lab's
 did, and fails on any boot-time delete of a file in the install folder
-(`.github/workflows/installer-smoke.yml:1899`). A runner cannot boot again, so the
+(`.github/workflows/installer-smoke.yml:1928`). A runner cannot boot again, so the
 cell reads what the next boot would run. Its positive control is the log's own
 1903 line for the file: without it the hold did nothing, and the cell fails. The
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
@@ -2449,7 +2476,7 @@ What holds it:
 |---|---|
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8467` |
 | the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1038` |
-| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1783` |
+| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1812` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2278` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 

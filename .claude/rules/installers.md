@@ -141,7 +141,8 @@ paths:
 ⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113, `docs/installation.md`).
 - `RollbackSystemContext` runs the verb in the private property `RoomlerSystemContextUndo`. The table declares `disable-system-context`; `CaptureSystemContext` (`agents/roomler-msi-ca`, before `InstallInitialize`) writes `enable-system-context` when the live switch is on.
 - A rollback that always disabled left the switch and the record at off, and every later install goes by one of the two.
-- So the watcher's retry reads the live switch and is not told the mode before the first try: off by then is a person's doing.
+- The watcher's retry reads the live switch and is not told the mode before the first try: off by then can be a person's doing. It is the rollback's where the MSI's DLL did not load, and then the retry leaves the mode off.
+- The rollback starts the service on the FAILED release's file. Only an old product with #5110 (`RestartServiceOnRollback`) restarts it on its own; from an older one the service runs on from the file moved aside until its next start.
 
 ⚠️ **The per-Machine MSI carries the service's `Environment` across an upgrade, and that may never fail one** (#3375, `docs/installation.md`).
 - The removal of an old product from before #5110 deletes the service, so `CaptureServiceEnvironment` (`agents/roomler-msi-ca`) reads the block before `InstallInitialize`.
@@ -157,7 +158,7 @@ paths:
 ⚠️ **The per-Machine MSI takes the boot-time deletes of the files it leaves in place back out of `PendingFileRenameOperations` and `PendingFileRenameOperations2`** (#4196, `docs/installation.md`).
 - A handle that does not share delete on `roomlerd.exe` during the old product's removal makes Windows Installer schedule a delete of the install path, and the new product's copy does not cancel it: the next boot deleted the daemon (SCM 7000).
 - `ListInstalledFiles` (immediate, after `InstallValidate`) and `SpareInstalledFiles` (deferred, LocalSystem, after `InstallFiles`) stay `Return="ignore"` and never run on an uninstall.
-- A rollback needs no spare: Windows Installer undoes its own delete there (`FileUndoRebootReplace`, measured in #5113).
+- A rollback needs no spare: Windows Installer undoes its own delete there (`FileUndoRebootReplace`), and under a hold that outlasts the rollback the delete that stays is followed by a rename of the old file onto the path (both measured in #5113).
 - The spare takes out a DELETE only, and only of a listed path compared by EQUALITY (a prefix match would take `roomlerd.exe2`). It keeps a delete that a later rename onto the same path completes, never touches a rename, and writes every other operation back byte for byte.
 - Read the values raw: their empty strings are the deletes, which `split_multi_sz` drops.
 - The spare's name sorts after `RegisterService` on purpose (WiX numbers the actions after `InstallFiles` by name), and installer-smoke's held upgrade fails on any boot-time delete it leaves in the install folder.

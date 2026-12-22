@@ -260,7 +260,8 @@ time, up to 20 min.
 
 The retry itself reads the live switch again and passes `ENABLE_SYSTEM_CONTEXT=1` only when it is on.
 It is not told what the updater read before the first try: since #5113 a rollback leaves the switch on
-where it was on (unless it could not read it), so one that is off by then was turned off by a person.
+where it was on, so one that is off by then was turned off by a person, or by the rollback of an MSI
+that could not read it (its DLL did not load). The retry cannot tell the two apart, and leaves it off.
 
 **The worker that comes up does not install the same release again at once.** A worker checks for an
 update when it starts, and what follows a failed install starts one: the rollback, the settle, the

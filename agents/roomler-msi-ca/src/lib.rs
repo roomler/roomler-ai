@@ -93,8 +93,11 @@
 //! An uninstall keeps its deletes: they are what it wants. The spare needs no
 //! rollback partner: a rollback takes the delete back by itself, by the
 //! `FileUndoRebootReplace` Windows Installer writes into the rollback script
-//! beside it (measured in #5113). Both actions are `Return="ignore"` and return
-//! success after a logged miss, like the carry's.
+//! beside it. Measured in #5113 with a hold that ended before the rollback, and
+//! a new `roomlerd.exe` of an equal version and of a newer one. Under a hold that
+//! outlasted the rollback a delete stayed, as the first half of a replacement:
+//! the entry after it renames the old product's file onto the path. Both actions
+//! are `Return="ignore"` and return success after a logged miss, like the carry's.
 
 pub mod carry;
 

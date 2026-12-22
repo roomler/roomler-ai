@@ -988,9 +988,9 @@ fn recover_wedged_install(
     // (the 2026-05-15 wizard-class 1625 failure).
     //
     // #5113 — it reads the live SystemContext switch again, and is not told
-    // what it was before the first try. The removal keeps the switch (#5110)
-    // and a rollback puts it back, so one that is off by now was turned off by
-    // a person, and stays off.
+    // what it was before the first try: off by now can be a person's doing,
+    // and stays off. It can also be the first try's own rollback, where the
+    // MSI's DLL did not load; that mode is lost (docs/installation.md).
     let retry_pid =
         match crate::updater::spawn_installer_as_flavour(installer_path, install_flavour(origin)) {
             Ok(pid) => pid,
