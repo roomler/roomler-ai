@@ -381,7 +381,10 @@
           a failure here surfaces in EnableSystemContext ("check"),
           which names the missing service. The operator can also
           recover with `roomlerd service install as-service` from an
-          elevated shell (the flag takes two leading dashes).
+          elevated shell (the flag takes two leading dashes). After an
+          update the daemon's updater ran, the post-install watcher
+          registers a missing service again, after a success and after
+          a rollback (#5098, src/post_install/missing_service.rs).
 
           FR-169: this and every other EXE custom action here runs the
           launcher (FileKey roomlerdw_exe, the LauncherExe component),

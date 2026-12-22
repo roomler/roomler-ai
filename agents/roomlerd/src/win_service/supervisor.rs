@@ -1492,7 +1492,14 @@ impl NetdChild {
             return;
         }
         self.respawn_at = None;
-        match std::process::Command::new(exe).arg("netd").spawn() {
+        use std::os::windows::process::CommandExt;
+        // #5098 — a console of its own with no window, as the worker's: this host
+        // has none to share, and what netd starts shares netd's.
+        match std::process::Command::new(exe)
+            .arg("netd")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
             Ok(c) => {
                 tracing::info!(
                     pid = c.id(),

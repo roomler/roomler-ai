@@ -37,9 +37,9 @@
 //! symmetric NAT learns its peer as prflx too. So does one whose read of the
 //! held candidates did not finish (past its budget, or with no ICE agent):
 //! that read shows nothing. A read on a task of its own waits
-//! [`REMOTE_READ_BUDGET`] at most, and one on a pump's own path waits for
-//! nothing. The read decides from what the agent holds at the read, never
-//! from timing.
+//! [`REMOTE_READ_BUDGET`] at most, a pump's opening too; every other read on
+//! a pump's own path waits for nothing. The read decides from what the agent
+//! holds at the read, never from timing.
 //!
 //! The record decides nothing, but its rule is the pumps' too (#5099): the
 //! constrained flag asks [`PairView::on_a_far_relay`] of the pair it reads
@@ -131,12 +131,12 @@ pub const LOCALAPI_BUDGET: Duration = Duration::from_millis(400);
 pub const MOVE_TICK: Duration = Duration::from_secs(1);
 /// #3259: how long a read of the selected pair on a task of its own waits
 /// for the remote candidates the ICE agent holds: [`observe`]'s reads and
-/// [`follow`]'s under `route`. A read on a pump's own path waits for nothing
-/// ([`Duration::ZERO`]): the constrained flag's ([`view_on_a_pumps_path`],
-/// #5099) and the deadline lane's `Lane::read`, at the pump's start and at
-/// each transport re-check, and the path memory's `model_open`, at the pump's
-/// open. The path memory is a shadow, and a
-/// shadow's read never puts a wait on the live path. The read takes
+/// [`follow`]'s under `route`. The constrained flag's opening read waits as
+/// long, before any frame is due: an unfinished one opens a relayed session as
+/// a direct one (#5099). Any other read on a pump's own path waits for nothing
+/// ([`Duration::ZERO`]): that flag's re-checks, the deadline lane's
+/// `Lane::read` and the path memory's `model_open`. That memory is a shadow,
+/// and a shadow's read never puts a wait on the live path. The read takes
 /// microseconds, and neither lock it takes is held across I/O once the agent
 /// is made. A read that would wait past its budget reads
 /// [`RemoteRelay::Unknown`], and the pair's carrier stays `direct`.
@@ -315,7 +315,7 @@ impl PairView {
 /// |---|---|
 /// | a `relay` candidate | `signalled` |
 /// | a `prflx` candidate at the exact address, port and transport of a `relay` candidate the far end signalled | `signalled` |
-/// | a `prflx` candidate whose read of the held candidates did not finish: past its budget ([`REMOTE_READ_BUDGET`] on a task of its own, none on a pump's path), or with no ICE agent | `unknown` |
+/// | a `prflx` candidate whose read of the held candidates did not finish: past its budget ([`REMOTE_READ_BUDGET`] on a task of its own and at a pump's opening, none elsewhere on a pump's path), or with no ICE agent | `unknown` |
 /// | a type webrtc-rs could not name | `unknown` |
 /// | anything else: host, srflx, a prflx no signalled relay is at (a direct session behind a symmetric NAT learns its peer this way) | `none` |
 ///
@@ -868,9 +868,8 @@ async fn remote_relay_at(
 }
 
 /// #5099 — `pair` as the carrier's rule reads it, for a pump that holds the
-/// pair already: its opening's constrained flag and each re-check's. On the
-/// pump's own path the read of a prflx remote waits for nothing
-/// ([`REMOTE_READ_BUDGET`]).
+/// pair already. The read of a prflx remote waits `budget` at most: the
+/// opening's [`REMOTE_READ_BUDGET`], nothing at a re-check.
 #[cfg_attr(
     not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
     allow(dead_code)
@@ -878,6 +877,7 @@ async fn remote_relay_at(
 pub(crate) async fn view_on_a_pumps_path(
     ice: &RTCIceTransport,
     pair: &RTCIceCandidatePair,
+    budget: Duration,
 ) -> PairView {
     let (local, remote) = (pair.local(), pair.remote());
     PairView {
@@ -885,7 +885,7 @@ pub(crate) async fn view_on_a_pumps_path(
         remote_kind: remote.typ.into(),
         local_addr: local.address.clone(),
         remote_addr: remote.address.clone(),
-        remote_relay: remote_relay_at(ice, remote, Duration::ZERO).await,
+        remote_relay: remote_relay_at(ice, remote, budget).await,
     }
 }
 

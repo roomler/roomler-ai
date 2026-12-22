@@ -429,6 +429,49 @@ pub enum Registered {
     Reconfigured,
 }
 
+impl Registered {
+    /// How the answer of `service install --as-service` begins. The post-install
+    /// watcher reads these words ([`Self::created_in`]) from a child that can be
+    /// another release's, so they stay as they are.
+    const CREATED_SAYS: &str = "Service registered:";
+    const RECONFIGURED_SAYS: &str = "Service reconfigured in place:";
+
+    /// The answer of `service install --as-service`.
+    pub fn answer(self) -> String {
+        let (name, display) = (super::NEW_SERVICE_NAME, super::SERVICE_DISPLAY_NAME);
+        match self {
+            // #3115 — an existing service is reconfigured, never deleted: it
+            // keeps running on its old configuration until its next start.
+            Self::Reconfigured => format!(
+                "{} {name} ({display}). A running service keeps running; \
+                 the change applies from its next start.",
+                Self::RECONFIGURED_SAYS
+            ),
+            Self::Created | Self::CreatedAfterDelete => format!(
+                "{} {name} ({display}). Launching `sc start {name}` will run the service \
+                 under LocalSystem; AutoStart fires on next boot.",
+                Self::CREATED_SAYS
+            ),
+        }
+    }
+
+    /// #5098 — read back from what that verb wrote on stdout: whether it created
+    /// the service (`true`) or found one and rewrote it (`false`). `None` when it
+    /// said neither.
+    pub fn created_in(said: &str) -> Option<bool> {
+        said.lines().find_map(|line| {
+            let line = line.trim_start();
+            if line.starts_with(Self::CREATED_SAYS) {
+                Some(true)
+            } else if line.starts_with(Self::RECONFIGURED_SAYS) {
+                Some(false)
+            } else {
+                None
+            }
+        })
+    }
+}
+
 /// #3115 — make the service `info` describes registered, with that
 /// configuration, never by deleting it: an existing entry is reconfigured in
 /// place, a missing one created, and one an earlier delete marked (1072) is
@@ -1426,5 +1469,33 @@ mod tests {
         assert_eq!(ScmError::from_code(5), ScmError::Other(5));
         assert!(ScmError::MarkedForDelete.to_string().contains("1072"));
         assert!(ScmError::Other(5).to_string().contains("error 5"));
+    }
+
+    /// #5098 — the watcher of one release reads the answer of another's child, so
+    /// these words are what both sides have agreed on.
+    #[test]
+    fn the_verbs_answer_says_whether_it_created_the_service() {
+        for (registered, begins, created) in [
+            (Registered::Created, "Service registered: Roomler (", true),
+            (
+                Registered::CreatedAfterDelete,
+                "Service registered: Roomler (",
+                true,
+            ),
+            (
+                Registered::Reconfigured,
+                "Service reconfigured in place: Roomler (",
+                false,
+            ),
+        ] {
+            let said = registered.answer();
+            assert!(said.starts_with(begins), "{said}");
+            // Among the log lines of a process that has no log file.
+            let among = format!("2026-12-22T12:00:00Z  INFO service registered\r\n{said}\r\n");
+            assert_eq!(Registered::created_in(&among), Some(created));
+        }
+        for nothing in ["", "Error: registering Roomler with the SCM"] {
+            assert_eq!(Registered::created_in(nothing), None, "{nothing:?}");
+        }
     }
 }

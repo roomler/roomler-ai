@@ -5487,15 +5487,15 @@ and not from the peer's `get_stats`, which can wait for minutes on a network tha
 Only a `prflx` remote is read this way (`signalled_relays`, `agents/roomlerd/src/session_carrier.rs:899`);
 every other remote reads by its type alone. How long the read may wait depends on where it runs
 (`relays_within`, `session_carrier.rs:910`). A read on a task of its own waits 250 ms at most
-(`REMOTE_READ_BUDGET`, `session_carrier.rs:143`). A read on the pump's own path waits for nothing: it
-polls the ICE agent's list once, outside the task's coop budget, and reads `unknown` if it would wait
-on a lock. The path memory is a shadow on every device, and a shadow's read must never put a wait on
-the live path, the session's first frame included. Neither lock is held across I/O once the agent
-is made, so a zero-wait read answers in practice.
+(`REMOTE_READ_BUDGET`, `session_carrier.rs:143`), and so does the constrained flag's opening read, before
+any frame is due. Any other read on the pump's own path polls the ICE agent's list once, outside the task's
+coop budget, and reads `unknown` if it would wait on a lock: the path memory is a shadow on every device, and
+a shadow never puts a wait on the live path. Neither lock is held across I/O once the agent is made, so such a
+read nearly always answers. It can still meet the agent's own work, which once opened a relay as direct (#5099).
 
 | Where the pair is read | When | The read's wait |
 |---|---|---|
-| the pumps' constrained flag (`view_on_a_pumps_path`, `session_carrier.rs:878`; #5099, below) | on the pump's own path, at its opening and at each 5 s transport re-check, on every session of the two data-channel pumps | none: `unknown` if it would wait |
+| the pumps' constrained flag (`view_on_a_pumps_path`, `session_carrier.rs:877`; #5099, below) | on the pump's own path, at its opening and at each 5 s transport re-check, on every session of the two data-channel pumps | 250 ms at most at the opening; none at a re-check: `unknown` if it would wait |
 | the carrier record (`observe`): the first nomination (`session_carrier.rs:999`) and the settle read (`:1009`) | once a session, on a task of its own | 250 ms at most |
 | the moved line (`follow`, `session_carrier.rs:1091`) | every second, under `rc_carrier_rank = route` only, on a task of its own | 250 ms at most |
 | FR-148's deadline lane (`Lane::read`, `agents/roomlerd/src/media_deadline.rs:1214-1219`) | on the pump's own path, at its start and at each 5 s transport re-check, under the lane's `shadow` and `on` only; under `off`, the fleet's value, nothing is read | none: `unknown` if it would wait |
@@ -5541,7 +5541,7 @@ line's `relay` and `route`:
 | the same at a loopback or overlay address, the device's own fast TURN | off |
 | host, a `prflx` at a relay candidate the far end signalled | as that relay candidate |
 | host, a `prflx` that no signalled relay candidate is at | off |
-| host, a `prflx` whose read of the held candidates would have waited | off at the opening; at a re-check the last value stands |
+| host, a `prflx` whose read of the held candidates did not finish | off at the opening, after 250 ms; at a re-check, which waits for nothing, the last value stands |
 
 A pair on the mesh takes the overlay's tier, as before. The flag and the label come from one rule, so
 off the mesh a `turn` that the agent's own read gives is a session whose flag is on.
@@ -7164,7 +7164,7 @@ session not yet live, and an external one, end as before FR-138.
 | What ends it | What the device does | Proven by |
 |---|---|---|
 | a stop or a restart | the `Shutdown` arm closes every peer | `arm_shutdown_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2414`); `a_terminal_exit_closes_kept_sessions_too` (`:2989`) |
-| an update | once the installer is running, the updater sends `true` on the daemon's shutdown watch, which the `Shutdown` arm reads | `an_update_reaches_the_shutdown_that_closes_every_peer` (`agents/roomlerd/src/updater.rs:10822`) |
+| an update | once the installer is running, the updater sends `true` on the daemon's shutdown watch, which the `Shutdown` arm reads | `an_update_reaches_the_shutdown_that_closes_every_peer` (`agents/roomlerd/src/updater.rs:10837`) |
 | sleep, a resume from suspend | the `Sleep` and `ResumeFromSuspend` arms close every peer. A pause of at least 120 s, measured at the RX deadline, is read as a resume (M2) | `arm_sleep_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2415`); `arm_resume_from_suspend_closes_every_peer` (`:2416`); `the_rx_deadline_reads_a_long_pause_as_a_resume_from_suspend` (`:3236`) |
 | `rc:goodbye`, a key rotation | the `Goodbye` and `KeyRotated` arms close every peer | `arm_goodbye_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2429`); `arm_key_rotated_closes_every_peer` (`:2430`) |
 | a token refused at the next dial | every peer closes, kept ones included | `a_refused_token_closes_every_peer_kept_ones_included` (`agents/roomlerd/src/session_table.rs:2977`); `a_device_removed_during_the_gap_is_refused_at_its_redial_and_its_session_ends` (`crates/tests/src/rc_resume_claim_tests.rs:1180`) |
@@ -10979,7 +10979,7 @@ console with such a process is stand-in D. With the launcher's daemon
 (`roomlerdw.exe`) the record reached `SucceededVerified`, with no event 10002.
 Since #4302 a watcher the updater stages in its own staging folder is stand-in C:
 everything the copy loads sits beside it, and `CREATE_NO_WINDOW` alone gives it a
-console of its own (`watcher_creation_flags`, `agents/roomlerd/src/updater.rs:3109`).
+console of its own (`watcher_creation_flags`, `agents/roomlerd/src/updater.rs:3124`).
 Read on per-Machine hops ([the cells](https://github.com/gjovanov/roomler-ai/issues/4302#issuecomment-7099732479)):
 from the released 0.4.233 the installer's second Restart Manager session named the
 staged watcher (event 10002, application type console) and ended it before its verdict;
@@ -10994,9 +10994,9 @@ wedged.
 
 | Log | Written by | Lives |
 |---|---|---|
-| `<msi>.log` | the first attempt (`next_msi_log`, `agents/roomlerd/src/updater.rs:2106`) | next to the MSI, until the startup sweep removes the staging dir, 1 h or more later |
+| `<msi>.log` | the first attempt (`next_msi_log`, `agents/roomlerd/src/updater.rs:2115`) | next to the MSI, until the startup sweep removes the staging dir, 1 h or more later |
 | `<msi>.2.log`, `<msi>.3.log` | each later attempt on the same path | the same |
-| `<log_dir>/msi-wedged.log` | the watcher, copied before its retry (`keep_wedged_log`, `agents/roomlerd/src/post_install.rs:1011`) | until the next wedge moves it to `msi-wedged.prev.log` |
+| `<log_dir>/msi-wedged.log` | the watcher, copied before its retry (`keep_wedged_log`, `agents/roomlerd/src/post_install.rs:1034`) | until the next wedge moves it to `msi-wedged.prev.log` |
 
 The record's `note` in `last-install.json` names the kept copy.
 
@@ -11727,8 +11727,8 @@ sequenceDiagram
   wall clock. On the vmtest guest whose clock had been corrected backwards by
   nine hours, the 0.4.132 orphan read as nine hours *younger* than the host that
   replaced it, so an "older than this host" rule would have left it running.
-- **When it runs.** Once before the first spawn (`supervisor.rs:1626`). Again in
-  the `Stop` arm (`supervisor.rs:1782`) before it gives up: if that pass ended an
+- **When it runs.** Once before the first spawn (`supervisor.rs:1633`). Again in
+  the `Stop` arm (`supervisor.rs:1789`) before it gives up: if that pass ended an
   orphan, the supervisor respawns instead of stopping.
 - **How the orphan ends.** `TerminateProcess` through the handle it was read
   with, waited on for up to 5 s (`terminate_and_wait`, `orphan.rs:353`).

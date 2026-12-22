@@ -376,6 +376,28 @@ pub fn set_service_env_var(name: &str, value: &str) -> Result<()> {
     write_service_env(&updated)
 }
 
+/// #5098 — put the entries a removed service had back into the one registered in
+/// its place, each over an entry of the same name. The values stay in this
+/// process: never a command line, never a log.
+pub fn put_back(entries: &[(String, String)]) -> Result<()> {
+    write_service_env(&with_entries(read_service_env()?, entries))
+}
+
+/// [`put_back`]'s decision, pure. A fresh registration has no entry, and then
+/// the block comes back exactly as it was: Windows' own per-drive entries
+/// (`=C:=C:\`) all read as one empty name, which [`rmw_set`] would fold.
+fn with_entries(
+    current: Vec<(String, String)>,
+    entries: &[(String, String)],
+) -> Vec<(String, String)> {
+    if current.is_empty() {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .fold(current, |pairs, (name, value)| rmw_set(pairs, name, value))
+}
+
 /// Read-modify-write: remove `name` from the service's Environment.
 /// No-op when `name` is missing. Same restart caveat as
 /// [`set_service_env_var`].
@@ -494,6 +516,26 @@ fn wait_for_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5098 — a fresh registration gets the removed service's block back as it
+    /// was, per-drive entries included; over entries already there, each carried
+    /// one wins by name and the others stay.
+    #[test]
+    fn the_removed_services_entries_come_back_over_what_is_there() {
+        let p = |n: &str, v: &str| (n.to_string(), v.to_string());
+        let had = vec![
+            p("", "C:=C:\\"),
+            p("", "D:=D:\\x"),
+            p("A", "1"),
+            p("B", "2"),
+        ];
+        assert_eq!(with_entries(Vec::new(), &had), had);
+        assert_eq!(
+            with_entries(vec![p("a", "0"), p("KEEP", "me")], &had[2..]),
+            vec![p("a", "1"), p("KEEP", "me"), p("B", "2")]
+        );
+        assert_eq!(with_entries(Vec::new(), &[]), Vec::new());
+    }
 
     fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
         items

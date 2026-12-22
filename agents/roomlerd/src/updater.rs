@@ -2029,9 +2029,18 @@ pub fn spawn_installer_with_watch(
     // detects the same pending update, spawns another installer, and
     // we get an install-storm. Field repro: operator 2026-05-02.
     record_update_attempt();
+    // #5098 — before the installer: its removal of the old product deletes the
+    // per-Machine service, and its Environment with it.
+    #[cfg(target_os = "windows")]
+    let service_before = (expected_version.is_some()
+        && current_install_flavour() == WindowsInstallFlavour::PerMachine)
+        .then(crate::post_install::missing_service::read_before)
+        .and_then(|before| before.encode());
+    #[cfg(not(target_os = "windows"))]
+    let service_before: Option<String> = None;
     let spawned = spawn_installer_inner(installer_path)?;
     if let Some(tag) = expected_version
-        && let Err(e) = spawn_watcher(spawned, installer_path, tag)
+        && let Err(e) = spawn_watcher(spawned, installer_path, tag, service_before.as_deref())
     {
         // Don't fail the whole self-update flow on a watcher spawn
         // failure — the installer is already running and the agent
@@ -3005,6 +3014,7 @@ fn spawn_watcher(
     spawned: InstallerSpawn,
     installer_path: &std::path::Path,
     expected_version: &str,
+    service_before: Option<&str>,
 ) -> Result<()> {
     let installer_pid = spawned.pid;
     let exe = std::env::current_exe().context("locating own exe for watcher spawn")?;
@@ -3073,6 +3083,11 @@ fn spawn_watcher(
     // #2718 — the watcher outlives whoever ran this (by ~30 s). It logs to its
     // file; nothing reads its stdio.
     without_caller_stdio(&mut cmd);
+    // #5098 — what the service was before the installer started.
+    #[cfg(target_os = "windows")]
+    crate::post_install::missing_service::hand_over(&mut cmd, service_before);
+    #[cfg(not(target_os = "windows"))]
+    let _ = service_before;
     // ...and it keeps nothing else of ours either.
     #[cfg(unix)]
     tunnel_core::child::inherit_only_stdio(&mut cmd);
