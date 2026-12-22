@@ -49,6 +49,10 @@
 //! - **A 1072 is waited out** ([`MARKED_WAIT_BOUND`]): an earlier delete is
 //!   still completing — a major upgrade's removal of the old product, whose
 //!   binary still had the 5 s wait — and the service is created once it has.
+//! - **An upgrade keeps the entry** (#5110, [`stop_and_keep`]): from a release
+//!   that has it, the old product's removal stops the service and leaves it
+//!   registered, so a handle held elsewhere has no delete to hold up, and an
+//!   upgrade that fails leaves the old product its service.
 //!
 //! The waits run against [`Scm`], a seam over the SCM calls, so the tests
 //! below drive them with a scripted SCM on a virtual clock.
@@ -214,6 +218,8 @@ pub struct Status {
 pub enum Purpose {
     /// Query, stop and delete it.
     Retire,
+    /// Query and stop it, and nothing else ([`stop_and_keep`]).
+    Stop,
     /// Query it and rewrite its configuration. `START` too: the restart that a
     /// recovery action names may only be set through a handle that could start
     /// the service.
@@ -417,6 +423,37 @@ pub fn retire<S: Scm>(scm: &S, name: &str, bounds: Bounds) -> Result<Retired> {
     })
 }
 
+/// How [`stop_and_keep`] left a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// There is no entry to keep: not registered (1060), or deleted already and
+    /// still held somewhere (1072).
+    Absent,
+    /// Stopped, and still registered.
+    Stopped { stopping: Stopping },
+    /// It did not stop within the bound. Still registered, and still stopping:
+    /// whatever restarts it next waits that out
+    /// ([`super::environment::restart_service`]).
+    StillRunning { stopping: Stopping },
+}
+
+/// #5110 — stop `name`, wait for it and its host to be gone, and leave it
+/// registered: what an upgrade does to the service of the product it replaces.
+/// The next [`register`] rewrites the entry in place.
+pub fn stop_and_keep<S: Scm>(scm: &S, name: &str, bounds: Bounds) -> Result<Kept> {
+    let service = match scm.open(name, Purpose::Stop) {
+        Ok(s) => s,
+        Err(ScmError::Absent | ScmError::MarkedForDelete) => return Ok(Kept::Absent),
+        Err(e) => bail!("opening the {name} service to stop it: {e}"),
+    };
+    let stopping = stop_and_wait(scm, &service, bounds);
+    Ok(if stopping.stopped {
+        Kept::Stopped { stopping }
+    } else {
+        Kept::StillRunning { stopping }
+    })
+}
+
 /// How [`register`] left the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Registered {
@@ -566,6 +603,7 @@ impl Scm for LiveScm {
             Purpose::Retire => {
                 ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE
             }
+            Purpose::Stop => ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
             Purpose::Configure => {
                 ServiceAccess::QUERY_STATUS | ServiceAccess::CHANGE_CONFIG | ServiceAccess::START
             }
@@ -1415,6 +1453,90 @@ mod tests {
             "{:?}",
             scm.elapsed()
         );
+    }
+
+    /// #5110 — an upgrade over a service that a handle elsewhere holds for good
+    /// (an open Services window). Deleted by the old product's removal, the entry
+    /// is only marked: the new install fails at its bound, and the machine has no
+    /// service once the handle closes. Stopped and kept, it is rewritten in
+    /// place at once, and nothing ever deletes it.
+    #[test]
+    fn an_upgrade_over_a_held_service_loses_it_by_a_delete_and_keeps_it_by_a_stop() {
+        let held_for = secs(600.0);
+        let held = || {
+            let scm = FakeScm::running(StopModel {
+                takes: Some(FIELD_STOP),
+                lingers: Some(FIELD_LINGER),
+            });
+            scm.inner
+                .borrow_mut()
+                .entry
+                .as_mut()
+                .unwrap()
+                .held_elsewhere_until = Some(held_for);
+            scm
+        };
+
+        let deleted = held();
+        let retired = retire(&deleted, NAME, Bounds::PRODUCTION).expect("retire");
+        assert!(matches!(retired, Retired::Held { .. }), "{retired:?}");
+        register(&deleted, &info(), Bounds::PRODUCTION).expect_err("still marked");
+        deleted.sleep(held_for);
+        assert_eq!(deleted.registered_state(), None, "the machine has none");
+
+        let kept = held();
+        let stopped = stop_and_keep(&kept, NAME, Bounds::PRODUCTION).expect("stop");
+        let Kept::Stopped { stopping } = stopped else {
+            panic!("{stopped:?}");
+        };
+        // The files are replaced next: its host has left them.
+        assert!(stopping.stopped && stopping.exited, "{stopping:?}");
+        let before = kept.elapsed();
+        assert!(before >= FIELD_STOP + FIELD_LINGER, "{before:?}");
+        let registered = register(&kept, &info(), Bounds::PRODUCTION).expect("register");
+        assert_eq!(registered, Registered::Reconfigured);
+        assert_eq!(kept.elapsed(), before, "no wait for the handle");
+        assert!(deletes(&kept.events()).is_empty(), "{:?}", kept.events());
+        kept.sleep(held_for);
+        assert_eq!(kept.registered_state(), Some((State::Stopped, false)));
+    }
+
+    /// #5110 — the stop of an upgrade ends at its bound like a retire's, and
+    /// leaves a service that would not stop registered; one Restart Manager has
+    /// stopped already is left as it is, and with none there is nothing to do.
+    #[test]
+    fn the_stop_of_an_upgrade_is_bounded_and_never_deletes() {
+        let scm = FakeScm::running(StopModel {
+            takes: None,
+            lingers: None,
+        });
+        let kept = stop_and_keep(&scm, NAME, Bounds::PRODUCTION).expect("stop");
+        assert!(matches!(kept, Kept::StillRunning { .. }), "{kept:?}");
+        assert_eq!(scm.elapsed(), STOP_WAIT_BOUND);
+        assert!(deletes(&scm.events()).is_empty());
+        assert_eq!(scm.registered_state(), Some((State::StopPending, false)));
+
+        let scm = FakeScm::running(StopModel {
+            takes: Some(secs(1.0)),
+            lingers: Some(secs(0.1)),
+        });
+        {
+            let mut i = scm.inner.borrow_mut();
+            let e = i.entry.as_mut().unwrap();
+            (e.state, e.pid) = (State::Stopped, None);
+        }
+        let kept = stop_and_keep(&scm, NAME, Bounds::PRODUCTION).expect("stop");
+        assert!(matches!(kept, Kept::Stopped { .. }), "{kept:?}");
+        assert!(scm.events().is_empty(), "{:?}", scm.events());
+
+        for (scm, why) in [
+            (FakeScm::absent(), "1060"),
+            (FakeScm::marked_while_stopping(secs(2.8)), "1072"),
+        ] {
+            let kept = stop_and_keep(&scm, NAME, Bounds::PRODUCTION).expect(why);
+            assert_eq!(kept, Kept::Absent, "{why}");
+            assert_eq!(scm.elapsed(), Duration::ZERO, "{why}");
+        }
     }
 
     /// A service still starting refuses the stop (1061); it is asked again once

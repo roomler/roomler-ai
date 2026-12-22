@@ -1060,7 +1060,7 @@ jobs:
             }
           }
           $exe | ForEach-Object { Write-Host ("  {0,-24} Type {1,5}  {2}  {3}" -f $_.Action, $_.Type, $_.Source, $_.Target) }
-          if ($exe.Count -ne 7) { throw "want the seven EXE custom actions, found $($exe.Count)" }
+          if ($exe.Count -ne 9) { throw "want the nine EXE custom actions, found $($exe.Count)" }
           $other = @($exe | Where-Object { $_.Source -ne 'roomlerdw_exe' })
           if ($other) { throw "custom actions that run another file than the launcher: $(($other | ForEach-Object { "$($_.Action) ($($_.Source))" }) -join ', ')" }
           # msidbCustomActionTypeContinue (0x40) would let a failed step pass.
@@ -1072,7 +1072,7 @@ jobs:
           if ($null -eq $row -or (Get-Field $row 1 'StringData') -notmatch 'roomlerdw\.exe$') { throw 'the MSI ships no roomlerdw.exe under the roomlerdw_exe key' }
           $db = $null
           [GC]::Collect()
-          Write-Host 'OK: all seven EXE custom actions run roomlerdw.exe, and EnableSystemContext can still fail the install'
+          Write-Host 'OK: all nine EXE custom actions run roomlerdw.exe, and EnableSystemContext can still fail the install'
 
           # The launcher as built, beside the roomlerd.exe it starts. The wait is bounded, because
           # a dialog of Windows' holds the launcher until it is closed. Start-Process starts it in
@@ -1152,6 +1152,29 @@ jobs:
           if ($at.SpareInstalledFiles -le ($before | Measure-Object -Maximum).Maximum) {
             throw "SpareInstalledFiles ($($at.SpareInstalledFiles)) does not come after InstallFiles and every action scheduled after it"
           }
+          # #5110 — the old product's removal in an upgrade stops the service and
+          # keeps it; only an uninstall deletes it. The rollback action sits right
+          # before the stop, and both before RemoveFiles, so a rollback runs it
+          # once the old product's files are back. Rollback 0x100, deferred 0x400,
+          # as LocalSystem 0x800, and never able to fail the upgrade 0x40.
+          $upgrade = 'REMOVE="ALL" AND UPGRADINGPRODUCTCODE'
+          $removal = @(
+            @('RestartServiceOnRollback', $upgrade, 0xD40),
+            @('StopServiceForUpgrade', $upgrade, 0xC40),
+            @('UnregisterService', 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', 0xC40)
+          )
+          $last = Get-Seq 'InstallInitialize'
+          foreach ($r in $removal) {
+            $n = Get-Seq $r[0]
+            $condition = (Get-Field (Get-Row "SELECT Condition FROM InstallExecuteSequence WHERE Action='$($r[0])'") 'StringData').Trim()
+            $type = [int](Get-Field (Get-Row "SELECT Type FROM CustomAction WHERE Action='$($r[0])'") 'IntegerData')
+            Write-Host "$($r[0])=$n Type $type on $condition"
+            if ($n -le $last) { throw "$($r[0]) ($n) is out of order: it comes after $last" }
+            if ($condition -ne $r[1]) { throw "$($r[0]) runs on $condition, want $($r[1])" }
+            if (($type -band 0xFC0) -ne $r[2]) { throw "$($r[0]) has Type $type, want the option bits $($r[2])" }
+            $last = $n
+          }
+          if ($last -ge (Get-Seq 'RemoveFiles')) { throw "UnregisterService ($last) does not run before RemoveFiles" }
           # msidbCustomActionTypeContinue (0x40): none of them can fail an install.
           foreach ($a in 'CaptureServiceEnvironment', 'RestoreServiceEnvironment', 'ListInstalledFiles', 'SpareInstalledFiles') {
             $type = [int](Get-Field (Get-Row "SELECT Type FROM CustomAction WHERE Action='$a'") 'IntegerData')
@@ -1222,14 +1245,14 @@ jobs:
         # The per-Machine MSI's first INSTALL coverage. A person running
         # `msiexec /i` with no ENABLE_SYSTEM_CONTEXT used to switch
         # SystemContext OFF: the property defaulted to "0", and every install
-        # recreates the service, taking the ROOMLERD_ENABLE_SYSTEM_SWAP entry of
+        # recreated the service, taking the ROOMLERD_ENABLE_SYSTEM_SWAP entry of
         # its Environment with it. A SystemContext laptop went offline that way
         # (2026-09-26). The fix keeps the mode the machine was last switched to
         # (`roomlerd keep-system-context`, from the product's own record).
         #
         # Seven builds of the SAME binary at rising versions, so each install is
         # a real major upgrade (RemoveExistingProducts runs the old product's
-        # service uninstall), the shape a hand-run install of a newer release
+        # own removal), the shape a hand-run install of a newer release
         # has. Six are this step's; pm-7 is the held upgrade's (#4196), after
         # the repair. ⚠️ Windows Installer ignores a version's FOURTH field when
         # it decides an upgrade, so the versions differ in the third.
@@ -1252,14 +1275,23 @@ jobs:
         #
         # #3375 — and every other entry `roomlerd set-service-env-var` wrote:
         # the kill switch ROOMLERD_SFTP_AS_USER=0, and one whose value holds
-        # every character the carry escapes. Each upgrade's removal of the old
-        # product deletes the service, and the MSI's two custom actions carry
+        # every character the carry escapes. The removal of an old product from
+        # before #5110 deletes the service, and the MSI's two custom actions carry
         # the entries across it. Asserted after every step. Then each action
         # is made to fail on purpose (ROOMLER_TEST_CA_FAIL), and the upgrade
         # must still complete, with only the entries lost. The repair and the
-        # uninstall are the next two steps (#3754). No MSI log may hold a
+        # uninstall are steps of their own (#3754). No MSI log may hold a
         # carried value.
         # Negative control: on master the v2 cell fails (the entries are gone).
+        #
+        # #5110 — and an upgrade keeps the service itself. The removal runs from
+        # the OLD product's MSI, so what an upgrade does to the service depends on
+        # the release it comes from. pm-1, pm-3 and pm-4 get the removal of a
+        # release before #5110 (Set-OldStyle), which deletes the service: v2 is an
+        # update from such a release, and v4 and v5 are where the entries depend
+        # on the carry. pm-2 and pm-5 are as built: v3 upgrades while a process
+        # holds the service open, v6 with Restart Manager off by policy.
+        # Negative control: before #5110 v3 ends with no Roomler service.
         #
         # #3810 — a timeout of its own, well under the job's: it passes in 82 to
         # 152 s, and one installer run may still reach its 300 s deadline and
@@ -1417,7 +1449,7 @@ jobs:
           function Set-KeptMark { New-ItemProperty -Path $serviceKey -Name 'SmokeKept' -PropertyType DWord -Value 1 -Force | Out-Null }
           function Get-ServiceShape {
             $k = Get-ItemProperty $serviceKey
-            "Start=$($k.Start) DelayedAutostart=$($k.DelayedAutostart) ObjectName=$($k.ObjectName) ImagePath=$($k.ImagePath) FailureActions=$(($k.FailureActions | ForEach-Object { $_.ToString('x2') }) -join '') NonCrash=$($k.FailureActionsOnNonCrashFailures)"
+            "Start=$($k.Start) DelayedAutostart=$([int]$k.DelayedAutostart) ObjectName=$($k.ObjectName) ImagePath=$($k.ImagePath) FailureActions=$(($k.FailureActions | ForEach-Object { $_.ToString('x2') }) -join '') NonCrash=$($k.FailureActionsOnNonCrashFailures)"
           }
           function Assert-Kept([string]$label, [string]$was) {
             if (-not (Test-Path $serviceKey)) { throw "${label}: there is no Roomler service" }
@@ -1426,6 +1458,78 @@ jobs:
             Write-Host "${label}: the entry's own mark: $(if ($mark) { 'there' } else { 'gone' }); $is"
             if (-not $mark) { throw "${label}: the service was deleted and created again (#5110)" }
             if ($is -ne $was) { throw "${label}: the service's configuration changed: it was $was" }
+          }
+
+          # The steps' own log: what each one was called with, and what it says.
+          function Get-InstallerLog([datetime]$since, [string]$with) {
+            @(Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-installer.log*' -File |
+              Select-String -SimpleMatch $with |
+              Where-Object { $_.Line -match '^(\d{4}-\d\d-\d\dT[\d:.]+Z)\s' -and [datetime]::Parse($Matches[1]).ToUniversalTime() -ge $since } |
+              ForEach-Object { $_.Line.Trim() })
+          }
+          function Get-Steps([datetime]$since) { Get-InstallerLog $since 'installer step started:' }
+
+          # The built MSI's tables, changed in place: no hook in the product.
+          function Edit-Msi([string]$path, [string[]]$statements) {
+            $wi = New-Object -ComObject WindowsInstaller.Installer
+            $db = $wi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $wi, @([string]$path, 1))
+            foreach ($sql in $statements) {
+              $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @([string]$sql))
+              [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+              [void]$view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
+              [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+            }
+            [void]$db.GetType().InvokeMember('Commit', 'InvokeMethod', $null, $db, $null)
+            foreach ($o in $db, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+          }
+          # One step, and nothing else, fails: clap refuses the flag before the
+          # step does anything (exit 2).
+          function Set-RefusedStep([string]$path, [string]$action, [string]$verb) {
+            Edit-Msi $path @("UPDATE ``CustomAction`` SET ``Target``='$verb --refused-by-installer-smoke' WHERE ``Action``='$action'")
+          }
+          # #5110 — the removal of a release before it: an upgrade deletes the
+          # service, and nothing stops it first or restarts it in a rollback.
+          function Set-OldStyle([string]$path) {
+            Edit-Msi $path @(
+              "UPDATE ``InstallExecuteSequence`` SET ``Condition``='REMOVE=""ALL""' WHERE ``Action``='UnregisterService'",
+              "UPDATE ``InstallExecuteSequence`` SET ``Condition``='0' WHERE ``Action``='StopServiceForUpgrade'",
+              "UPDATE ``InstallExecuteSequence`` SET ``Condition``='0' WHERE ``Action``='RestartServiceOnRollback'"
+            )
+          }
+
+          # #5110 — Restart Manager stops the service in an upgrade before any step
+          # of ours does. A policy turns it off, and then nothing else does.
+          function Set-RestartManager([bool]$on) {
+            $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer'
+            if ($on) { Remove-ItemProperty -Path $policy -Name 'DisableAutomaticApplicationShutdown' -ErrorAction SilentlyContinue; return }
+            if (-not (Test-Path $policy)) { New-Item -Path $policy -Force | Out-Null }
+            New-ItemProperty -Path $policy -Name 'DisableAutomaticApplicationShutdown' -PropertyType DWord -Value 1 -Force | Out-Null
+          }
+          # The positive control of a cell that needs it off.
+          function Assert-NoRestartManager([string]$label, [string]$log) {
+            $off = @(Select-String -LiteralPath $log -SimpleMatch "Machine policy value 'DisableAutomaticApplicationShutdown' is 1")
+            $shut = @(Select-String -LiteralPath $log -SimpleMatch 'RESTART MANAGER: Successfully shut down')
+            if (-not $off -or $shut) { throw "${label}: Restart Manager was not off ($($off.Count) policy lines, $($shut.Count) shutdowns), so this cell proves nothing" }
+            Write-Host "${label}: Restart Manager is off by policy, and shut nothing down"
+          }
+
+          # The deletes the session manager will run at boot that name a file in
+          # the folder: an operation is a source and a destination, and an empty
+          # destination is a delete. `*1`, `!` and `\??\` are MoveFileEx's.
+          function Get-BootDeletes([string]$under) {
+            $prefix = $under.TrimEnd('\').ToLowerInvariant() + '\'
+            $sm = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+            foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+              $raw = $sm.GetValue($name)
+              if ($null -eq $raw) { continue }
+              $ops = [string[]]$raw
+              if ($ops.Count % 2) { throw "${name}: $($ops.Count) strings do not pair up: $($ops -join ' | ')" }
+              for ($i = 0; $i -lt $ops.Count; $i += 2) {
+                $path = ($ops[$i] -replace '^\*\d+', '' -replace '^!', '' -replace '^\\\?\?\\', '').ToLowerInvariant()
+                if ($ops[$i + 1] -eq '' -and $path.StartsWith($prefix)) { "${name}: delete $($ops[$i])" }
+              }
+            }
           }
           '@ | Set-Content -LiteralPath $pmCells -Encoding utf8
           . $pmCells
@@ -1541,6 +1645,7 @@ jobs:
           }
 
           try {
+            foreach ($n in 1, 3, 4) { Set-OldStyle (Join-Path $out "pm-$n.msi") }
             Invoke-Msi '/i' (Join-Path $out 'pm-1.msi') (Join-Path $logDir 'pm-1.log') 'ENABLE_SYSTEM_CONTEXT=1'
             Assert-Mode 'v1, installed with =1' $true '0.0.1.1'
             Assert-UpdateOptOut 'v1, the first start' $firstStart
@@ -1567,7 +1672,8 @@ jobs:
             Assert-Mode 'v1, reinstalled over a running service that took 7.8 s to stop' $true '0.0.1.1'
             Assert-Carried 'v1, reinstalled in place' $true
             # THE regression cell: a person upgrading by hand, no property. #3375:
-            # the old product's removal deletes the service; the entries come across.
+            # the old product's removal deletes the service, as every release before
+            # #5110 does; the entries come across.
             Invoke-Msi '/i' (Join-Path $out 'pm-2.msi') (Join-Path $logDir 'pm-2.log') ''
             Assert-Mode 'v2, hand-run upgrade with no property' $true '0.0.2.1'
             Assert-Carried 'v2, hand-run upgrade' $true
@@ -1578,24 +1684,26 @@ jobs:
             # window can. Windows only marks a held service for deletion, so where
             # the old product's removal deletes it, RegisterService waits 45 s,
             # fails, and is ignored: msiexec exits 0, and once the handle closes
-            # there is no service. A delayed start is a person's own choice.
+            # there is no service. A delayed start is a person's own choice, and
+            # stays theirs, as in a reinstall.
             & sc.exe config Roomler start= delayed-auto | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "sc config exited $LASTEXITCODE" }
             Set-KeptMark
             $was = Get-ServiceShape
+            $since = [DateTime]::UtcNow
             [HeldService]::Hold('Roomler')
             try {
               Invoke-Msi '/i' (Join-Path $out 'pm-3.msi') (Join-Path $logDir 'pm-3.log') 'ENABLE_SYSTEM_CONTEXT=0'
             } finally {
               if (-not [HeldService]::LetGo()) { throw 'the service was not held, so this cell proves nothing' }
-              Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-installer.log*' -File |
-                Select-String -Pattern 'installer step (ended|failed): roomlerd service ' | Select-Object -Last 2 | ForEach-Object { Write-Host "v3: $($_.Line.Trim())" }
+              Get-InstallerLog $since ': roomlerd service ' | ForEach-Object { Write-Host "v3: $_" }
             }
             Assert-Mode 'v3, upgrade with an explicit =0, the service held open' $false '0.0.3.1'
             Assert-Carried 'v3, the switch is the installer''s, the rest comes across' $true
             Assert-Kept 'v3, the service held open' $was
             # #3375 — a failing action never fails the upgrade: only the entries
-            # are lost. The restore first, then the capture.
+            # are lost, where the old product's removal deletes the service. The
+            # restore first, then the capture.
             Invoke-Msi '/i' (Join-Path $out 'pm-4.msi') (Join-Path $logDir 'pm-4.log') 'ROOMLER_TEST_CA_FAIL=restore'
             Assert-Mode 'v4, the restore failing on purpose' $false '0.0.4.1'
             Assert-Carried 'v4, the restore failing on purpose' $false
@@ -1606,9 +1714,30 @@ jobs:
             Assert-Carried 'v5, the capture failing on purpose' $false
             Assert-Logged 'pm-5.log' 'capture: failing on purpose'
             Set-Entries
-            Invoke-Msi '/i' (Join-Path $out 'pm-6.msi') (Join-Path $logDir 'pm-6.log') ''
-            Assert-Mode 'v6, hand-run upgrade with no property' $false '0.0.6.1'
+            # #5110 — Restart Manager off by policy: the running service is
+            # stopped by the old product's removal, before its files go, or they
+            # are deleted at the next boot. And a service a person disabled comes
+            # back as an automatic one, as an upgrade has always left it.
+            Set-KeptMark
+            $was = Get-ServiceShape
+            & sc.exe config Roomler start= disabled | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "sc config exited $LASTEXITCODE" }
+            $since = [DateTime]::UtcNow
+            Set-RestartManager $false
+            try {
+              Invoke-Msi '/i' (Join-Path $out 'pm-6.msi') (Join-Path $logDir 'pm-6.log') ''
+            } finally {
+              Set-RestartManager $true
+            }
+            Assert-NoRestartManager 'v6' (Join-Path $logDir 'pm-6.log')
+            $stops = @(Get-InstallerLog $since 'stopped for the upgrade service=')
+            $stops | ForEach-Object { Write-Host "v6: $_" }
+            if ($stops.Count -ne 1 -or $stops[0] -notmatch 'from: Some\(Running\), stopped: true, exited: true') { throw 'v6: the old product''s removal did not stop the running service and wait for its host' }
+            $pending = @(Get-BootDeletes "$env:ProgramFiles\Roomler")
+            if ($pending) { throw "v6: the upgrade leaves deletes for the next boot: $($pending -join '; ')" }
+            Assert-Mode 'v6, hand-run upgrade with no property, Restart Manager off' $false '0.0.6.1'
             Assert-Carried 'v6, after the two failures' $true
+            Assert-Kept 'v6, disabled before it' $was
             # FR-169 — every step these seven installer runs started went through
             # the launcher: its start line says its console has no window. Run as
             # roomlerd.exe by msiexec itself, a step's console has one
@@ -1619,12 +1748,15 @@ jobs:
             Write-Host "FR-169: $($starts.Count) installer steps started since the first per-Machine install:"
             $starts | ForEach-Object { Write-Host "  $($_.Line.Trim())" }
             # How often each verb starts is the sequence above: every one of the
-            # seven runs cleans up and registers; the five upgrades (v2 to v6)
-            # remove the old product first; v1 and its reinstall enable
+            # seven runs cleans up and registers; of the five upgrades (v2 to v6)
+            # the three from an old-style product (v2, v4, v5) delete the service
+            # and the two from one as built (v3, v6) stop it (#5110), and none
+            # rolls back, so none restarts it; v1 and its reinstall enable
             # SystemContext, v3 disables it, and v2, v4, v5 and v6 keep it. A
             # step that vanished, or one more, is a count that differs.
             $want = [ordered]@{
-              'service uninstall --as-service'                     = 5
+              'service uninstall --as-service'                     = 3
+              'service stop --as-service --for-upgrade'            = 2
               'cleanup-legacy-install --target-flavour perMachine' = 7
               'service install --as-service'                       = 7
               'enable-system-context'                              = 2
@@ -1733,23 +1865,6 @@ jobs:
           $target = Join-Path $folder 'roomlerd.exe'
           $log = Join-Path $logDir 'pm-7-held.log'
           $holdOut = Join-Path $logDir 'pm-7-held.hold.txt'
-          # The deletes the session manager will run at boot that name a file in
-          # the folder: an operation is a source and a destination, and an empty
-          # destination is a delete. `*1`, `!` and `\??\` are MoveFileEx's.
-          function Get-BootDeletes([string]$under) {
-            $prefix = $under.TrimEnd('\').ToLowerInvariant() + '\'
-            $sm = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
-            foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
-              $raw = $sm.GetValue($name)
-              if ($null -eq $raw) { continue }
-              $ops = [string[]]$raw
-              if ($ops.Count % 2) { throw "${name}: $($ops.Count) strings do not pair up: $($ops -join ' | ')" }
-              for ($i = 0; $i -lt $ops.Count; $i += 2) {
-                $path = ($ops[$i] -replace '^\*\d+', '' -replace '^!', '' -replace '^\\\?\?\\', '').ToLowerInvariant()
-                if ($ops[$i + 1] -eq '' -and $path.StartsWith($prefix)) { "${name}: delete $($ops[$i])" }
-              }
-            }
-          }
           $before = @(Get-BootDeletes $folder)
           if ($before.Count) { throw "before the cell a boot-time delete in the install folder is already pending, so the cell cannot tell its own apart: $($before -join '; ')" }
 
@@ -1866,23 +1981,32 @@ jobs:
           Assert-Mode 'v7, upgraded over a held roomlerd.exe' $false '0.0.7.1'
           Assert-Carried 'v7, upgraded over a held roomlerd.exe' $true
 
-      # #5098 — THE cell for "an update could not register the service". The real
-      # updater of the installed daemon (`self-update`, from a feed on this
-      # runner) installs an MSI whose RegisterService fails (1 and 2), or whose
-      # EnableSystemContext does (3), and the device has to end with its service,
-      # in the mode and with the entries it had:
+      # #5098 and #5110 — an update that fails, and one that a held service used
+      # to make fail, leave the device its service, in the mode and with the
+      # entries it had. The first is run by hand; the others are the real updater
+      # of the installed daemon (`self-update`, from a feed on this runner).
       #
-      #   1. SystemContext on: EnableSystemContext (Return='check') fails on the
-      #      missing service, so the install rolls back. The first installer run
-      #      here that a step started through the launcher fails: the cell reads
+      # From 0.0.7, whose removal keeps the service (#5110):
+      #   1. EnableSystemContext (Return='check') refused, in an upgrade by hand
+      #      with Restart Manager off, so nothing but the MSI itself can bring the
+      #      old product back: no watcher looks, and nothing else starts the
+      #      service. RollbackSystemContext restarts it on the FAILED product's
+      #      roomlerd.exe, and it has to end on the old one's.
+      #   2. The same refusal in a self-update with SystemContext on: the
+      #      rollback's own step turns the mode off, and the watcher on again.
+      #   3. A self-update that works, with SystemContext on and a handle on the
+      #      service held across it: the same service, nothing registered again.
+      #      Its MSI gets the removal of a release before #5110 for the next two.
+      #
+      # From 0.4.9001, whose removal deletes the service, to an MSI whose
+      # RegisterService is refused:
+      #   4. SystemContext on: EnableSystemContext fails on the
+      #      missing service, so the install rolls back. The cell reads
       #      the exit code the launcher handed on, and the rollback's own step.
       #      A handle on the service is held across it, as services.msc holds
       #      one, so the entry the removal deleted is only MARKED (1072) until
       #      the watcher has its verdict, and has to be waited out.
-      #   2. SystemContext off: the install goes on with no service.
-      #   3. SystemContext on, the service registered and EnableSystemContext
-      #      refused: the install rolls back, and the rollback's own step leaves
-      #      the service there with SystemContext off.
+      #   5. SystemContext off: the install goes on with no service.
       #
       # No hook in the product, and none in the shipped MSI: the built MSI is
       # edited here, in its CustomAction table, so that the one step asks for a
@@ -1892,11 +2016,12 @@ jobs:
       #
       # What it cannot prove: a watcher that runs as SYSTEM (this one has the
       # runner's administrator token, with the same right to create a service),
-      # and one that may not create a service (an attended worker's).
+      # one that may not create a service (an attended worker's), and an updater
+      # that is a child of the service being stopped, as the live one is.
       #
-      # Negative control: without #5098 the first two end with no Roomler
-      # service, and the third with SystemContext off.
-      - name: "A per-Machine update whose RegisterService or EnableSystemContext fails leaves the device its service, in the mode it had (#5098)"
+      # Negative control: without #5098 cells 4 and 5 end with no Roomler
+      # service, and 2 with SystemContext off.
+      - name: "A per-Machine update that fails, or that finds the service held open, leaves the device its service, in the mode it had (#5098, #5110)"
         timeout-minutes: 10
         shell: pwsh
         run: |
@@ -1904,41 +2029,29 @@ jobs:
           . $env:INSTALLER_RUN
           . $env:PM_CELLS
           $exe = "$env:ProgramFiles\Roomler\roomlerd.exe"
-          $version = '0.4.9001'
-          # A plain string: the COM call below refuses the wrapped one Join-Path
-          # returns (DISP_E_TYPEMISMATCH).
-          $msi = [string](Join-Path $out 'pm-8.msi')
-          $msiMode = [string](Join-Path $out 'pm-9.msi')
+          $msi = Join-Path $out 'pm-8.msi'       # 0.4.9001, whose removal is the old one
+          $msiMode = Join-Path $out 'pm-9.msi'   # 0.4.9001, its SystemContext switch refused
+          $msiBroken = Join-Path $out 'pm-10.msi' # 0.4.9002, its RegisterService refused
 
-          # The MSI, above both the installed product and this build's own version.
+          # Both above the installed product and this build's own version.
           Remove-Item target\wix\*.msi -Force -ErrorAction SilentlyContinue
           $wixDir = "agents\roomlerd\wix"
           Copy-Item "$wixDir\main.wxs" "$wixDir\main.wxs.bak" -Force
           Copy-Item "agents\roomlerd\wix-perMachine\main.wxs" "$wixDir\main.wxs" -Force
           try {
-            cargo wix -p roomlerd --nocapture --no-build --install-version $version
-            if ($LASTEXITCODE -ne 0) { throw 'cargo wix failed for v8' }
-            Move-Item (Get-ChildItem 'target/wix/*.msi' | Select-Object -First 1).FullName $msi -Force
+            foreach ($built in @('0.4.9001', $msi), @('0.4.9002', $msiBroken)) {
+              cargo wix -p roomlerd --nocapture --no-build --install-version $built[0]
+              if ($LASTEXITCODE -ne 0) { throw "cargo wix failed for $($built[0])" }
+              Move-Item (Get-ChildItem 'target/wix/*.msi' | Select-Object -First 1).FullName $built[1] -Force
+            }
           } finally {
             Move-Item "$wixDir\main.wxs.bak" "$wixDir\main.wxs" -Force
           }
 
-          # One step, and nothing else, fails: clap refuses the flag before the
-          # step does anything (exit 2).
-          function Set-RefusedStep([string]$path, [string]$action, [string]$verb) {
-            $wi = New-Object -ComObject WindowsInstaller.Installer
-            $db = $wi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $wi, @([string]$path, 1))
-            $sql = "UPDATE ``CustomAction`` SET ``Target``='$verb --refused-by-installer-smoke' WHERE ``Action``='$action'"
-            $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @([string]$sql))
-            [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
-            [void]$view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
-            [void]$db.GetType().InvokeMember('Commit', 'InvokeMethod', $null, $db, $null)
-            foreach ($o in $view, $db, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
-            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
-          }
           Copy-Item -LiteralPath $msi -Destination $msiMode -Force
-          Set-RefusedStep $msi 'RegisterService' 'service install --as-service'
           Set-RefusedStep $msiMode 'EnableSystemContext' 'enable-system-context'
+          Set-RefusedStep $msiBroken 'RegisterService' 'service install --as-service'
+          Set-OldStyle $msi
 
           $source = Get-Content 'agents/roomlerd/src/code_signature.rs' -Raw
           if ($source -notmatch 'pub const EXPECTED_PUBLISHER: &str = "([^"]+)"') { throw 'EXPECTED_PUBLISHER is not where this cell reads it' }
@@ -1948,12 +2061,6 @@ jobs:
 
           $record = "$env:LOCALAPPDATA\roomler\roomler\data\logs\last-install.json"
           function Read-Record { try { Get-Content -LiteralPath $record -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
-          function Get-Steps([datetime]$since) {
-            @(Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-installer.log*' -File |
-              Select-String -SimpleMatch 'installer step started:' |
-              Where-Object { $_.Line -match '^(\d{4}-\d\d-\d\dT[\d:.]+Z)\s' -and [datetime]::Parse($Matches[1]).ToUniversalTime() -ge $since } |
-              ForEach-Object { $_.Line.Trim() })
-          }
 
           # One self-update, to the end of its watcher. Returns the record.
           function Invoke-SelfUpdate([string]$label, [switch]$Held) {
@@ -2012,7 +2119,7 @@ jobs:
           }
 
           # A cell that failed leaves the device without its service: register it by
-          # hand, so that the second cell is a test of its own.
+          # hand, so that the next cell is a test of its own.
           function Restore-ByHand([bool]$systemContext) {
             if (-not (Get-Service Roomler -ErrorAction SilentlyContinue)) {
               Write-Host 'by hand: the service is missing; registering it'
@@ -2031,7 +2138,7 @@ jobs:
             foreach ($store in 'Root', 'TrustedPublisher') {
               $trusted += Import-Certificate -FilePath $public -CertStoreLocation "Cert:\LocalMachine\$store"
             }
-            foreach ($m in $msi, $msiMode) {
+            foreach ($m in $msi, $msiMode, $msiBroken) {
               $signed = Set-AuthenticodeSignature -FilePath $m -Certificate $cert -HashAlgorithm SHA256
               if ($signed.Status -ne 'Valid') { throw "signing ${m}: $($signed.Status) $($signed.StatusMessage)" }
             }
@@ -2039,10 +2146,10 @@ jobs:
             # The feed: GitHub's release list, with one release, and one MSI in it.
             $feedDir = Join-Path $env:RUNNER_TEMP 'smoke-5098-feed'
             New-Item -ItemType Directory -Path $feedDir -Force | Out-Null
-            $asset = "roomlerd-$version-perMachine-x86_64-pc-windows-msvc.msi"
             $port = 18098
             $feed = "http://127.0.0.1:$port"
-            function Publish-Update([string]$path) {
+            function Publish-Update([string]$path, [string]$version) {
+              $asset = "roomlerd-$version-perMachine-x86_64-pc-windows-msvc.msi"
               Copy-Item -LiteralPath $path -Destination (Join-Path $feedDir $asset) -Force
               ConvertTo-Json -Depth 5 -InputObject @(@{
                 tag_name = "agent-v$version"; draft = $false; prerelease = $false
@@ -2052,48 +2159,60 @@ jobs:
                 })
               }) | Set-Content -LiteralPath (Join-Path $feedDir 'releases') -Encoding utf8NoBOM
             }
-            Publish-Update $msi
+            Publish-Update $msiMode '0.4.9001'
             $server = Start-Process python -ArgumentList '-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', "`"$feedDir`"" -PassThru -WindowStyle Hidden
             foreach ($i in 1..40) {
               try { $null = Invoke-WebRequest "$feed/releases" -TimeoutSec 5; break } catch { if ($i -eq 40) { throw "the feed does not answer: $($_.Exception.Message)" }; Start-Sleep -Milliseconds 500 }
             }
 
-            # 1. SystemContext on, the entry held: a rollback.
+            # 1. By hand, Restart Manager off, and the switch refused: only the
+            # MSI's own rollback can bring the old product back.
             try {
-              Restore-ByHand $true
-              Assert-Mode 'v7, before the update' $true '0.0.7.1'
+              Set-KeptMark
+              $was = Get-ServiceShape
               $since = [DateTime]::UtcNow
-              $r = Invoke-SelfUpdate 'rollback' -Held
-              if ($r.installer_exit_code -ne 1603) { throw "rollback: the installer exited $($r.installer_exit_code), want 1603" }
-              # The rollback, read through the launcher: it handed the failed
-              # step's own exit code to Windows Installer, which then ran the
-              # rollback's step, in a console with no window.
-              $said = @(Select-String -LiteralPath (Join-Path $logDir 'update-rollback.log') -Pattern 'CustomAction EnableSystemContext returned actual error code (\d+)')
-              if (-not $said) { throw 'rollback: the MSI log does not say how EnableSystemContext ended' }
-              Write-Host "rollback: $($said[0].Line.Trim())"
-              if ($said[0].Matches[0].Groups[1].Value -ne '1') { throw 'rollback: want the exit code 1 of enable-system-context itself, not one of the launcher''s own' }
+              $log = Join-Path $logDir 'pm-9-by-hand.log'
+              $ended = 'exited 0'
+              Set-RestartManager $false
+              try {
+                Invoke-Installer -Label 'msiexec /i pm-9.msi by hand' -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 `
+                  -Arguments "/i `"$msiMode`" /qn /norestart /l*v `"$log`" ENABLE_SYSTEM_CONTEXT=1"
+              } catch {
+                if ($_.Exception.Message -notlike '*exited 1603*') { throw }
+                $ended = 'exited 1603'
+              } finally {
+                Set-RestartManager $true
+              }
+              if ($ended -ne 'exited 1603') { throw "by hand: the installer $ended, want 1603" }
+              Assert-NoRestartManager 'by hand' $log
               $steps = Get-Steps $since
               $steps | ForEach-Object { Write-Host "  $_" }
-              $undo = @($steps | Where-Object { $_ -like '*installer step started: roomlerd disable-system-context *' })
-              if ($undo.Count -ne 1 -or $undo[0] -notmatch '\bconsole_window=no\b') { throw "rollback: want one disable-system-context, RollbackSystemContext's, in a console with no window; found $($undo.Count)" }
-              Assert-ServiceBack 'rollback' $true '0.0.7.1' $r
-              # The mode is on in the product's own record too, which the rollback
-              # had set to off: a later hand-run MSI keeps it (#1727).
-              $last = Get-Content "$env:ProgramData\roomler\last-system-context-attempt.json" -Raw | ConvertFrom-Json
-              if ($last.command -ne 'enable-system-context' -or $last.stage -ne 'ok') { throw "rollback: the last recorded switch is $($last.command)/$($last.stage)" }
-              Write-Host 'OK: rolled back, and the service is back in the mode it had'
+              $undo = @($steps | Where-Object { $_ -match 'installer step started: roomlerd (disable-system-context|restart-service) ' })
+              if ($undo.Count -ne 2 -or $undo[0] -notlike '* disable-system-context *' -or $undo[1] -notlike '* restart-service *') { throw 'by hand: want the rollback to turn SystemContext off, and then to restart the service' }
+              Assert-Mode 'by hand, rolled back' $false '0.0.7.1'
+              Assert-Carried 'by hand, rolled back' $true
+              Assert-Kept 'by hand, rolled back' $was
+              # The service was restarted on the FAILED product's roomlerd.exe
+              # first, a file Windows Installer then moves away; the process that
+              # runs now has to be a later one, of the old product's file.
+              $hostPid = (Get-CimInstance Win32_Service -Filter "Name='Roomler'" -OperationTimeoutSec 30).ProcessId
+              $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$hostPid" -OperationTimeoutSec 30
+              $restarted = [datetime]::Parse(($undo[1] -split ' ')[0]).ToUniversalTime()
+              Write-Host "by hand: the service runs $($proc.ExecutablePath) since $($proc.CreationDate.ToUniversalTime().ToString('HH:mm:ss.fff')); the rollback's restart began at $($restarted.ToString('HH:mm:ss.fff'))"
+              if ($proc.ExecutablePath -ne $exe -or $proc.CreationDate.ToUniversalTime() -lt $restarted) { throw 'by hand: the service does not run the old product''s file' }
+              Write-Host 'OK: the upgrade failed, and the old product is back with its own service'
             } catch {
-              $failures += "rolled back: $($_.Exception.Message)"
-              Write-Host "::error title=#5098, the rolled-back update::$($_.Exception.Message)"
+              $failures += "by hand: $($_.Exception.Message)"
+              Write-Host "::error title=#5110, the upgrade that failed by hand::$($_.Exception.Message)"
             }
 
-            # 3, before 2 replaces the product: SystemContext on, and the switch
-            # refused. The service is registered, and the rollback turns the mode
-            # off.
+            # 2. SystemContext on, and the switch refused. The service is
+            # registered, and the rollback turns the mode off.
             try {
               Restore-ByHand $true
               Assert-Mode 'v7, before the refused switch' $true '0.0.7.1'
-              Publish-Update $msiMode
+              Set-KeptMark
+              $was = Get-ServiceShape
               $since = [DateTime]::UtcNow
               $r = Invoke-SelfUpdate 'mode-refused'
               if ($r.installer_exit_code -ne 1603) { throw "mode refused: the installer exited $($r.installer_exit_code), want 1603" }
@@ -2108,6 +2227,7 @@ jobs:
               if (-not ($steps | Where-Object { $_ -like '*installer step started: roomlerd disable-system-context *' })) { throw "mode refused: the rollback's disable-system-context did not run, so this cell proves nothing" }
               Assert-Carried 'mode refused' $true
               Assert-Mode 'mode refused' $true '0.0.7.1'
+              Assert-Kept 'mode refused' $was
               if ($r.missing_service) { throw 'mode refused: the record says that the service was missing' }
               if ($r.note -notlike '*enable-system-context: done*') { throw "mode refused: the record's note does not say it: $($r.note)" }
               $last = Get-Content "$env:ProgramData\roomler\last-system-context-attempt.json" -Raw | ConvertFrom-Json
@@ -2116,17 +2236,70 @@ jobs:
             } catch {
               $failures += "mode refused: $($_.Exception.Message)"
               Write-Host "::error title=#5098, the refused switch::$($_.Exception.Message)"
-            } finally {
-              Publish-Update $msi
             }
 
-            # 2. SystemContext off: the install goes on.
+            # 3. The same service across an update that works, held open.
+            try {
+              Restore-ByHand $true
+              Assert-Mode 'v7, before the update that works' $true '0.0.7.1'
+              Set-KeptMark
+              $was = Get-ServiceShape
+              Publish-Update $msi '0.4.9001'
+              $since = [DateTime]::UtcNow
+              $r = Invoke-SelfUpdate 'kept' -Held
+              if ($r.installer_exit_code -ne 0) { throw "kept: the installer exited $($r.installer_exit_code), want 0" }
+              $steps = Get-Steps $since
+              $steps | ForEach-Object { Write-Host "  $_" }
+              if (@($steps | Where-Object { $_ -like '*: roomlerd service stop --as-service --for-upgrade *' }).Count -ne 1) { throw 'kept: want one stop for the upgrade' }
+              if (@($steps | Where-Object { $_ -match ': roomlerd (service uninstall|restart-service) ' })) { throw 'kept: the update deleted the service, or a rollback ran' }
+              Assert-Mode 'kept' $true '0.4.9001'
+              Assert-Carried 'kept' $true
+              Assert-Kept 'kept' $was
+              if ($r.missing_service) { throw 'kept: the record says that the service was missing' }
+              Write-Host 'OK: updated, and the service is the same one'
+            } catch {
+              $failures += "kept: $($_.Exception.Message)"
+              Write-Host "::error title=#5110, the update over a held service::$($_.Exception.Message)"
+            }
+
+            # 4. SystemContext on, the entry held, and deleted: a rollback.
+            try {
+              Restore-ByHand $true
+              Assert-Mode '0.4.9001, before the update' $true '0.4.9001'
+              Publish-Update $msiBroken '0.4.9002'
+              $since = [DateTime]::UtcNow
+              $r = Invoke-SelfUpdate 'rollback' -Held
+              if ($r.installer_exit_code -ne 1603) { throw "rollback: the installer exited $($r.installer_exit_code), want 1603" }
+              # The rollback, read through the launcher: it handed the failed
+              # step's own exit code to Windows Installer, which then ran the
+              # rollback's step, in a console with no window.
+              $said = @(Select-String -LiteralPath (Join-Path $logDir 'update-rollback.log') -Pattern 'CustomAction EnableSystemContext returned actual error code (\d+)')
+              if (-not $said) { throw 'rollback: the MSI log does not say how EnableSystemContext ended' }
+              Write-Host "rollback: $($said[0].Line.Trim())"
+              if ($said[0].Matches[0].Groups[1].Value -ne '1') { throw 'rollback: want the exit code 1 of enable-system-context itself, not one of the launcher''s own' }
+              $steps = Get-Steps $since
+              $steps | ForEach-Object { Write-Host "  $_" }
+              $undo = @($steps | Where-Object { $_ -like '*installer step started: roomlerd disable-system-context *' })
+              if ($undo.Count -ne 1 -or $undo[0] -notmatch '\bconsole_window=no\b') { throw "rollback: want one disable-system-context, RollbackSystemContext's, in a console with no window; found $($undo.Count)" }
+              Assert-ServiceBack 'rollback' $true '0.4.9001' $r
+              # The mode is on in the product's own record too, which the rollback
+              # had set to off: a later hand-run MSI keeps it (#1727).
+              $last = Get-Content "$env:ProgramData\roomler\last-system-context-attempt.json" -Raw | ConvertFrom-Json
+              if ($last.command -ne 'enable-system-context' -or $last.stage -ne 'ok') { throw "rollback: the last recorded switch is $($last.command)/$($last.stage)" }
+              Write-Host 'OK: rolled back, and the service is back in the mode it had'
+            } catch {
+              $failures += "rolled back: $($_.Exception.Message)"
+              Write-Host "::error title=#5098, the rolled-back update::$($_.Exception.Message)"
+            }
+
+            # 5. SystemContext off: the install goes on.
             try {
               Restore-ByHand $false
-              Assert-Mode 'before the second update' $false '0.0.7.1'
+              Assert-Mode 'before the last update' $false '0.4.9001'
+              Publish-Update $msiBroken '0.4.9002'
               $r = Invoke-SelfUpdate 'went-on'
               if ($r.installer_exit_code -ne 0) { throw "went on: the installer exited $($r.installer_exit_code), want 0" }
-              Assert-ServiceBack 'went-on' $false "$version" $r
+              Assert-ServiceBack 'went-on' $false '0.4.9002' $r
               Write-Host 'OK: the install went on, and the service is back'
             } catch {
               $failures += "went on: $($_.Exception.Message)"
@@ -2140,7 +2313,7 @@ jobs:
             if ($server) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
             foreach ($c in @($trusted) + @($cert)) { if ($c) { Remove-Item -LiteralPath $c.PSPath -Force -ErrorAction SilentlyContinue } }
           }
-          if ($failures) { throw "#5098: $($failures -join ' | ')" }
+          if ($failures) { throw "#5098, #5110: $($failures -join ' | ')" }
 
       # #3810 — it passes in 1 to 2 s; 6 min leaves its one 300 s deadline room.
       - name: "The per-Machine uninstall removes the service and its Environment, and no MSI log holds a carried value (#3375)"
@@ -2157,8 +2330,9 @@ jobs:
           }
           Write-Host 'OK: no MSI log holds a carried value'
 
-          # pm-8: the last self-update's (#5098) is the installed product.
-          Invoke-Msi '/x' (Join-Path $out 'pm-8.msi') (Join-Path $logDir 'pm-uninstall.log') ''
+          # pm-10: the last self-update's (#5098) is the installed product, and its
+          # removal is as built: an uninstall deletes what an upgrade keeps (#5110).
+          Invoke-Msi '/x' (Join-Path $out 'pm-10.msi') (Join-Path $logDir 'pm-uninstall.log') ''
           if (Get-Service Roomler -ErrorAction SilentlyContinue) { throw 'the Roomler service survived the uninstall' }
           # #3375 — and every entry with it: an uninstall carries nothing.
           if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Roomler') { throw 'the service key, and its Environment, survived the uninstall' }
@@ -2394,8 +2568,9 @@ jobs:
       # exactly these. No step after the build moves or deletes them. Only on
       # a pull request from a `lab/` branch, the one that asks for them: at
       # about 20 MB a file, every other run would only fill the account's
-      # Actions storage. Not pm-8.msi and pm-9.msi: the #5098 cell broke a step
-      # of each on purpose and signed them with a throwaway certificate.
+      # Actions storage. pm-1, pm-3 and pm-4 have the removal of a release before
+      # #5110 (Set-OldStyle). Not pm-8.msi to pm-10.msi: the #5098 cells changed
+      # each on purpose and signed them with a throwaway certificate.
       - name: Upload the per-Machine MSIs for a lab replay (#3810)
         if: ${{ !cancelled() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'lab/') }}
         uses: actions/upload-artifact@v4
@@ -2405,6 +2580,7 @@ jobs:
             ${{ runner.temp }}/pm-msi/pm-*.msi
             !${{ runner.temp }}/pm-msi/pm-8.msi
             !${{ runner.temp }}/pm-msi/pm-9.msi
+            !${{ runner.temp }}/pm-msi/pm-10.msi
           if-no-files-found: warn
           retention-days: 3
 
