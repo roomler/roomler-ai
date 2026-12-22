@@ -1514,6 +1514,38 @@ jobs:
             Write-Host "${label}: Restart Manager is off by policy, and shut nothing down"
           }
 
+          # #4196, #5113 — starts the process that opens $target to read it, sharing
+          # read only, while the old product's removal runs: hold-4196.ps1, which
+          # the #4196 step writes. msiexec starts once it follows the log, or the
+          # open can come late. Its caller waits for it to end.
+          function Start-FileHold([string]$log, [string]$target, [string]$holdOut) {
+            $holder = Join-Path $env:RUNNER_TEMP 'hold-4196.ps1'
+            $hp = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -WindowStyle Hidden `
+              -ArgumentList "-NoProfile -File `"$holder`" -Log `"$log`" -Target `"$target`" -Out `"$holdOut`""
+            $null = $hp.Handle
+            $until = [DateTime]::UtcNow.AddSeconds(60)
+            while (-not ((Test-Path -LiteralPath $holdOut) -and (Select-String -LiteralPath $holdOut -SimpleMatch ' start pid=' -Quiet))) {
+              if ($hp.HasExited) { throw "the holder ended ($($hp.ExitCode)) before it started" }
+              if ([DateTime]::UtcNow -gt $until) { throw 'the holder did not start within 60 s' }
+              Start-Sleep -Milliseconds 50
+            }
+            $hp
+          }
+          function Wait-FileHold($hp, [string]$holdOut) {
+            if (-not $hp.WaitForExit(120000)) { Stop-Process -Id $hp.Id -Force -ErrorAction SilentlyContinue; Write-Host 'the holder was still running 120 s after msiexec' }
+            Get-Content -LiteralPath $holdOut -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+          }
+          # The positive control of a held upgrade: the hold made the old product's
+          # removal schedule the delete, or its cell proves nothing.
+          function Assert-DeleteScheduled([string]$log, [string]$target) {
+            $scheduled = @(Select-String -LiteralPath $log -SimpleMatch "Info 1903.Scheduling reboot operation: Deleting file $target.")
+            if (-not $scheduled) {
+              Get-RestartLines $log | ForEach-Object { Write-Host $_ }
+              throw "Windows Installer scheduled no boot-time delete of $target, so the hold did nothing and this cell proves nothing"
+            }
+            Write-Host "the old product's removal scheduled it, line $($scheduled[0].LineNumber): $($scheduled[0].Line.Trim())"
+          }
+
           # The deletes the session manager will run at boot that name a file in
           # the folder: an operation is a source and a destination, and an empty
           # destination is a delete. `*1`, `!` and `\??\` are MoveFileEx's.
@@ -1936,16 +1968,7 @@ jobs:
           Note "end state=$state"
           $fs.Dispose()
           '@ | Set-Content -LiteralPath $holder -Encoding utf8
-          $hp = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -WindowStyle Hidden `
-            -ArgumentList "-NoProfile -File `"$holder`" -Log `"$log`" -Target `"$target`" -Out `"$holdOut`""
-          $null = $hp.Handle
-          # msiexec starts once the holder follows the log, or the open can come late.
-          $until = [DateTime]::UtcNow.AddSeconds(60)
-          while (-not ((Test-Path -LiteralPath $holdOut) -and (Select-String -LiteralPath $holdOut -SimpleMatch ' start pid=' -Quiet))) {
-            if ($hp.HasExited) { throw "the holder ended ($($hp.ExitCode)) before it started" }
-            if ([DateTime]::UtcNow -gt $until) { throw 'the holder did not start within 60 s' }
-            Start-Sleep -Milliseconds 50
-          }
+          $hp = Start-FileHold $log $target $holdOut
           $exit = 0
           try {
             Invoke-Installer -Label 'msiexec /i pm-7.msi over a held roomlerd.exe' -FilePath 'msiexec.exe' `
@@ -1956,18 +1979,10 @@ jobs:
             if ($_.Exception.Message -notlike '*exited 3010*') { throw }
             $exit = 3010
           } finally {
-            if (-not $hp.WaitForExit(120000)) { Stop-Process -Id $hp.Id -Force -ErrorAction SilentlyContinue; Write-Host 'the holder was still running 120 s after msiexec' }
-            Get-Content -LiteralPath $holdOut -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+            Wait-FileHold $hp $holdOut
           }
           Write-Host "msiexec exit: $exit"
-          # The positive control: the hold made the old product's removal schedule
-          # the delete, or this cell proves nothing.
-          $scheduled = @(Select-String -LiteralPath $log -SimpleMatch "Info 1903.Scheduling reboot operation: Deleting file $target.")
-          if (-not $scheduled) {
-            Get-RestartLines $log | ForEach-Object { Write-Host $_ }
-            throw "Windows Installer scheduled no boot-time delete of $target, so the hold did nothing and this cell proves nothing"
-          }
-          Write-Host "the old product's removal scheduled it, line $($scheduled[0].LineNumber): $($scheduled[0].Line.Trim())"
+          Assert-DeleteScheduled $log $target
           Select-String -LiteralPath $log -SimpleMatch 'roomler_msi_ca: list:', 'roomler_msi_ca: spare:' | ForEach-Object { Write-Host "$($_.LineNumber): $($_.Line.Trim())" }
           # THE regression cell.
           $after = @(Get-BootDeletes $folder)
@@ -1998,15 +2013,20 @@ jobs:
       #      service held across it: the same service, nothing registered again.
       #      Its MSI gets the removal of a release before #5110 for the next two.
       #
-      # From 0.4.9001, whose removal deletes the service, to an MSI whose
-      # RegisterService is refused:
-      #   4. SystemContext on: EnableSystemContext fails on the
+      # From 0.4.9001, whose removal deletes the service:
+      #   4. An upgrade by hand with SystemContext on, the switch refused, and
+      #      roomlerd.exe held open while the old product's removal deletes it
+      #      (#5113). The removal takes the switch with the service and schedules
+      #      a delete of the file for the next boot, and nobody watches: the
+      #      rollback has to put the mode back, and to take the delete out.
+      # The same product, to an MSI whose RegisterService is refused:
+      #   5. SystemContext on: EnableSystemContext fails on the
       #      missing service, so the install rolls back. The cell reads
       #      the exit code the launcher handed on, and the rollback's own step.
       #      A handle on the service is held across it, as services.msc holds
       #      one, so the entry the removal deleted is only MARKED (1072) until
       #      the watcher has its verdict, and has to be waited out.
-      #   5. SystemContext off: the install goes on with no service.
+      #   6. SystemContext off: the install goes on with no service.
       #
       # No hook in the product, and none in the shipped MSI: the built MSI is
       # edited here, in its CustomAction table, so that the one step asks for a
@@ -2019,9 +2039,10 @@ jobs:
       # one that may not create a service (an attended worker's), and an updater
       # that is a child of the service being stopped, as the live one is.
       #
-      # Negative control: without #5098 cells 4 and 5 end with no Roomler
-      # service, and 2 with SystemContext off.
-      - name: "A per-Machine update that fails, or that finds the service held open, leaves the device its service, in the mode it had (#5098, #5110)"
+      # Negative control: without #5098 cells 5 and 6 end with no Roomler
+      # service, and 2 with SystemContext off. Without #5113 cell 4 ends with
+      # SystemContext off, and with the delete of roomlerd.exe pending.
+      - name: "A per-Machine update that fails, or that finds the service held open, leaves the device its service, in the mode it had (#5098, #5110, #5113)"
         timeout-minutes: 10
         shell: pwsh
         run: |
@@ -2032,6 +2053,7 @@ jobs:
           $msi = Join-Path $out 'pm-8.msi'       # 0.4.9001, whose removal is the old one
           $msiMode = Join-Path $out 'pm-9.msi'   # 0.4.9001, its SystemContext switch refused
           $msiBroken = Join-Path $out 'pm-10.msi' # 0.4.9002, its RegisterService refused
+          $msiUndone = Join-Path $out 'pm-11.msi' # 0.4.9002, its SystemContext switch refused
 
           # Both above the installed product and this build's own version.
           Remove-Item target\wix\*.msi -Force -ErrorAction SilentlyContinue
@@ -2050,6 +2072,8 @@ jobs:
 
           Copy-Item -LiteralPath $msi -Destination $msiMode -Force
           Set-RefusedStep $msiMode 'EnableSystemContext' 'enable-system-context'
+          Copy-Item -LiteralPath $msiBroken -Destination $msiUndone -Force
+          Set-RefusedStep $msiUndone 'EnableSystemContext' 'enable-system-context'
           Set-RefusedStep $msiBroken 'RegisterService' 'service install --as-service'
           Set-OldStyle $msi
 
@@ -2266,7 +2290,57 @@ jobs:
               Write-Host "::error title=#5110, the update over a held service::$($_.Exception.Message)"
             }
 
-            # 4. SystemContext on, the entry held, and deleted: a rollback.
+            # 4. By hand, SystemContext on, the switch refused, and the file held
+            # while the old product's removal deletes it (#5113).
+            try {
+              Restore-ByHand $true
+              Assert-Mode '0.4.9001, before the upgrade by hand' $true '0.4.9001'
+              $since = [DateTime]::UtcNow
+              $log = Join-Path $logDir 'pm-11-by-hand.log'
+              $holdOut = Join-Path $logDir 'pm-11-by-hand.hold.txt'
+              $ended = 'exited 0'
+              $hp = Start-FileHold $log $exe $holdOut
+              try {
+                Invoke-Installer -Label 'msiexec /i pm-11.msi by hand, over a held roomlerd.exe' -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 `
+                  -Arguments "/i `"$msiUndone`" /qn /norestart /l*v! `"$log`" ENABLE_SYSTEM_CONTEXT=1"
+              } catch {
+                if ($_.Exception.Message -notlike '*exited 1603*') { throw }
+                $ended = 'exited 1603'
+              } finally {
+                Wait-FileHold $hp $holdOut
+              }
+              if ($ended -ne 'exited 1603') { throw "undone: the installer $ended, want 1603" }
+              Assert-DeleteScheduled $log $exe
+              $said = @(Select-String -LiteralPath $log -Pattern 'CustomAction (EnableSystemContext|RegisterService) returned actual error code (\d+)')
+              $said | ForEach-Object { Write-Host "undone: $($_.Line.Trim())" }
+              if ($said.Count -ne 1 -or $said[0].Matches[0].Groups[1].Value -ne 'EnableSystemContext') { throw 'undone: want EnableSystemContext to fail and RegisterService not to, so this cell proves nothing' }
+              Select-String -LiteralPath $log -SimpleMatch 'roomler_msi_ca: ', 'Action=RollbackSystemContext', 'Action=SpareFilesOnRollback', 'RoomlerSystemContextUndo' |
+                ForEach-Object { Write-Host "$($_.LineNumber): $($_.Line.Trim())" }
+              $steps = Get-Steps $since
+              $steps | ForEach-Object { Write-Host "  $_" }
+              # Two answers, so that a failure of one does not hide the other.
+              $wrong = @()
+              try { Assert-Mode 'undone, by hand' $true '0.4.9001' } catch { $wrong += $_.Exception.Message }
+              # What a second install would go by: the record, beside the switch.
+              $last = Get-Content "$env:ProgramData\roomler\last-system-context-attempt.json" -Raw | ConvertFrom-Json
+              if ($last.command -ne 'enable-system-context' -or $last.stage -ne 'ok') { $wrong += "undone: the last recorded switch is $($last.command)/$($last.stage)" }
+              if (@($steps | Where-Object { $_ -like '*: roomlerd disable-system-context *' })) { $wrong += 'undone: the rollback turned SystemContext off, where it was on before' }
+              try { Assert-Carried 'undone, by hand' $true } catch { $wrong += $_.Exception.Message }
+              # A running image that Windows Installer moved aside waits for the
+              # boot under a name of its own (TBD….tmp): that delete is wanted.
+              $pending = @(Get-BootDeletes "$env:ProgramFiles\Roomler")
+              $pending | ForEach-Object { Write-Host "pending at the next boot: $_" }
+              $doomed = @($pending | Where-Object { $_ -notmatch '\\TBD[^\\]*\.tmp$' })
+              if ($doomed) { $wrong += "undone: the next boot deletes a file the rollback put back: $($doomed -join '; ')" }
+              if (-not (Test-Path -LiteralPath $exe)) { $wrong += "undone: $exe is gone" }
+              if ($wrong) { throw ($wrong -join ' | ') }
+              Write-Host 'OK: undone by hand, SystemContext is on as before, and the next boot deletes no file of the product'
+            } catch {
+              $failures += "undone by hand: $($_.Exception.Message)"
+              Write-Host "::error title=#5113, the upgrade undone by hand::$($_.Exception.Message)"
+            }
+
+            # 5. SystemContext on, the entry held, and deleted: a rollback.
             try {
               Restore-ByHand $true
               Assert-Mode '0.4.9001, before the update' $true '0.4.9001'
@@ -2296,7 +2370,7 @@ jobs:
               Write-Host "::error title=#5098, the rolled-back update::$($_.Exception.Message)"
             }
 
-            # 5. SystemContext off: the install goes on.
+            # 6. SystemContext off: the install goes on.
             try {
               Restore-ByHand $false
               Assert-Mode 'before the last update' $false '0.4.9001'
@@ -2317,7 +2391,7 @@ jobs:
             if ($server) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
             foreach ($c in @($trusted) + @($cert)) { if ($c) { Remove-Item -LiteralPath $c.PSPath -Force -ErrorAction SilentlyContinue } }
           }
-          if ($failures) { throw "#5098, #5110: $($failures -join ' | ')" }
+          if ($failures) { throw "#5098, #5110, #5113: $($failures -join ' | ')" }
 
       # #3810 — it passes in 1 to 2 s; 6 min leaves its one 300 s deadline room.
       - name: "The per-Machine uninstall removes the service and its Environment, and no MSI log holds a carried value (#3375)"
@@ -2573,8 +2647,8 @@ jobs:
       # a pull request from a `lab/` branch, the one that asks for them: at
       # about 20 MB a file, every other run would only fill the account's
       # Actions storage. pm-1, pm-3 and pm-4 have the removal of a release before
-      # #5110 (Set-OldStyle). Not pm-8.msi to pm-10.msi: the #5098 cells changed
-      # each on purpose and signed them with a throwaway certificate.
+      # #5110 (Set-OldStyle). Not pm-8.msi to pm-11.msi: the #5098 cells changed
+      # each on purpose and signed all but the last with a throwaway certificate.
       - name: Upload the per-Machine MSIs for a lab replay (#3810)
         if: ${{ !cancelled() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'lab/') }}
         uses: actions/upload-artifact@v4
@@ -2585,6 +2659,7 @@ jobs:
             !${{ runner.temp }}/pm-msi/pm-8.msi
             !${{ runner.temp }}/pm-msi/pm-9.msi
             !${{ runner.temp }}/pm-msi/pm-10.msi
+            !${{ runner.temp }}/pm-msi/pm-11.msi
           if-no-files-found: warn
           retention-days: 3
 
