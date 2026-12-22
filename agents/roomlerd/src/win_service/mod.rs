@@ -164,6 +164,20 @@ pub fn registration(name: &str) -> Registration {
     }
 }
 
+/// #5098 — whether the registered service `name` is marked for deletion: the SCM
+/// still opens such an entry, and only a change is refused
+/// ([`lifecycle::Scm::is_marked`]). `None` when this context may not ask, or
+/// there is no such service.
+pub fn marked_for_delete(name: &str) -> Option<bool> {
+    use lifecycle::Scm as _;
+    let scm = lifecycle::LiveScm::connect(ServiceManagerAccess::CONNECT).ok()?;
+    match scm.open(name, lifecycle::Purpose::Probe) {
+        Ok(service) => scm.is_marked(&service).ok(),
+        Err(lifecycle::ScmError::MarkedForDelete) => Some(true),
+        Err(_) => None,
+    }
+}
+
 /// Display name shown in services.msc, Get-Service output, and Server Manager.
 // Distinct from the legacy service's "Roomler AI Remote-Control Agent" display so
 // the two can never collide (ERROR_DUPLICATE_SERVICE_NAME) during the migration

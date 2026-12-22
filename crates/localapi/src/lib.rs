@@ -700,9 +700,9 @@ impl LastInstallStatus {
     pub const UNREADABLE: &'static str = "Unreadable";
 
     /// An `InProgress` record older than this never got its verdict. The
-    /// watcher's whole life is bounded: 10 min on the installer (twice on a
-    /// Windows wedge retry), 2 min settling the Windows service. Nothing is
-    /// still writing a record this old.
+    /// watcher has 10 min on the installer (twice on a Windows wedge retry)
+    /// and writes its verdict then, before it settles the Windows service. No
+    /// watcher still writes one for a record this old.
     pub const STALE_AFTER_SECS: u64 = 25 * 60;
 
     /// A record with no verdict yet — fresh or stale alike.
