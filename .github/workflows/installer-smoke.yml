@@ -94,6 +94,10 @@ on:
       # FR-169 — writes the installer step's start line, whose words and
       # `console_window` the per-Machine cells below read.
       - 'crates/agent-core/src/logging.rs'
+      # #5098 — the post-install watcher, which registers a per-Machine service
+      # that an update left unregistered.
+      - 'agents/roomlerd/src/post_install.rs'
+      - 'agents/roomlerd/src/post_install/**'
       - '.github/workflows/installer-smoke.yml'
       - 'scripts/macos-productbuild-gated.sh'
   workflow_dispatch: {}
@@ -1792,6 +1796,259 @@ jobs:
           Assert-Mode 'v7, upgraded over a held roomlerd.exe' $false '0.0.7.1'
           Assert-Carried 'v7, upgraded over a held roomlerd.exe' $true
 
+      # #5098 — THE cell for "an update could not register the service". The real
+      # updater of the installed daemon (`self-update`, from a feed on this
+      # runner) installs an MSI whose RegisterService fails, and the device has
+      # to end with its service, in the mode and with the entries it had:
+      #
+      #   1. SystemContext on: EnableSystemContext (Return='check') fails on the
+      #      missing service, so the install rolls back. The first installer run
+      #      here that a step started through the launcher fails: the cell reads
+      #      the exit code the launcher handed on, and the rollback's own step.
+      #      A handle on the service is held across it, as services.msc holds
+      #      one, so the entry the removal deleted is only MARKED (1072) until
+      #      the watcher has its verdict, and has to be waited out.
+      #   2. SystemContext off: the install goes on with no service.
+      #
+      # No hook in the product, and none in the shipped MSI: the built MSI is
+      # edited here, in its CustomAction table, so that RegisterService asks for
+      # a flag `service install` does not have. The updater installs only what
+      # its own publisher signed, so the edited MSI is signed with a throwaway
+      # certificate in that name, which only this runner trusts, and only here.
+      #
+      # What it cannot prove: a watcher that runs as SYSTEM (this one has the
+      # runner's administrator token, with the same right to create a service),
+      # and one that may not create a service (an attended worker's).
+      #
+      # Negative control: without #5098 both cells end with no Roomler service.
+      - name: "A per-Machine update whose RegisterService fails leaves the device its service, in the mode it had (#5098)"
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . $env:INSTALLER_RUN
+          . $env:PM_CELLS
+          $exe = "$env:ProgramFiles\Roomler\roomlerd.exe"
+          $version = '0.4.9001'
+          $msi = Join-Path $out 'pm-8.msi'
+
+          # The MSI, above both the installed product and this build's own version.
+          Remove-Item target\wix\*.msi -Force -ErrorAction SilentlyContinue
+          $wixDir = "agents\roomlerd\wix"
+          Copy-Item "$wixDir\main.wxs" "$wixDir\main.wxs.bak" -Force
+          Copy-Item "agents\roomlerd\wix-perMachine\main.wxs" "$wixDir\main.wxs" -Force
+          try {
+            cargo wix -p roomlerd --nocapture --no-build --install-version $version
+            if ($LASTEXITCODE -ne 0) { throw 'cargo wix failed for v8' }
+            Move-Item (Get-ChildItem 'target/wix/*.msi' | Select-Object -First 1).FullName $msi -Force
+          } finally {
+            Move-Item "$wixDir\main.wxs.bak" "$wixDir\main.wxs" -Force
+          }
+
+          # RegisterService, and nothing else, fails: clap refuses the flag before
+          # the step does anything (exit 2).
+          $refused = 'service install --as-service --refused-by-installer-smoke'
+          $wi = New-Object -ComObject WindowsInstaller.Installer
+          $db = $wi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $wi, @($msi, 1))
+          $sql = "UPDATE ``CustomAction`` SET ``Target``='$refused' WHERE ``Action``='RegisterService'"
+          $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($sql))
+          [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+          [void]$view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
+          [void]$db.GetType().InvokeMember('Commit', 'InvokeMethod', $null, $db, $null)
+          foreach ($o in $view, $db, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+          [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+
+          $source = Get-Content 'agents/roomlerd/src/code_signature.rs' -Raw
+          if ($source -notmatch 'pub const EXPECTED_PUBLISHER: &str = "([^"]+)"') { throw 'EXPECTED_PUBLISHER is not where this cell reads it' }
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$($Matches[1])" -CertStoreLocation Cert:\LocalMachine\My -NotAfter (Get-Date).AddHours(3)
+          $public = Join-Path $env:RUNNER_TEMP 'smoke-5098.cer'
+          Export-Certificate -Cert $cert -FilePath $public | Out-Null
+
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          // A handle that keeps a deleted service's entry: what services.msc or a
+          // monitoring tool holds.
+          public static class HeldService {
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenSCManagerW(string machine, string db, uint access);
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenServiceW(IntPtr scm, string name, uint access);
+            [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(IntPtr h);
+            static IntPtr held = IntPtr.Zero;
+            public static void Hold(string name) {
+              IntPtr scm = OpenSCManagerW(null, null, 0x0001);
+              if (scm == IntPtr.Zero) throw new InvalidOperationException("OpenSCManager: " + Marshal.GetLastWin32Error());
+              held = OpenServiceW(scm, name, 0x0004);
+              int err = Marshal.GetLastWin32Error();
+              CloseServiceHandle(scm);
+              if (held == IntPtr.Zero) throw new InvalidOperationException("OpenService: " + err);
+            }
+            public static bool LetGo() {
+              if (held == IntPtr.Zero) return false;
+              CloseServiceHandle(held);
+              held = IntPtr.Zero;
+              return true;
+            }
+          }
+          '@
+
+          $record = "$env:LOCALAPPDATA\roomler\roomler\data\logs\last-install.json"
+          function Read-Record { try { Get-Content -LiteralPath $record -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
+          function Get-Steps([datetime]$since) {
+            @(Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-installer.log*' -File |
+              Select-String -SimpleMatch 'installer step started:' |
+              Where-Object { $_.Line -match '^(\d{4}-\d\d-\d\dT[\d:.]+Z)\s' -and [datetime]::Parse($Matches[1]).ToUniversalTime() -ge $since } |
+              ForEach-Object { $_.Line.Trim() })
+          }
+
+          # One self-update, to the end of its watcher. Returns the record.
+          function Invoke-SelfUpdate([string]$label, [switch]$Held) {
+            Remove-Item -LiteralPath $record -Force -ErrorAction SilentlyContinue
+            if ($Held) { [HeldService]::Hold('Roomler') }
+            try {
+              $env:ROOMLERD_UPDATE_URL = "$feed/releases"
+              try { & $exe self-update | ForEach-Object { Write-Host "${label}: $_" } } finally { Remove-Item Env:ROOMLERD_UPDATE_URL }
+              if ($LASTEXITCODE -ne 0) { throw "${label}: self-update exited $LASTEXITCODE" }
+              $clock = [Diagnostics.Stopwatch]::StartNew()
+              $verdict = $null
+              while ($true) {
+                $r = Read-Record
+                if ($null -eq $verdict -and $r -and $r.status -ne 'InProgress') {
+                  $verdict = $clock.Elapsed
+                  Write-Host ("{0}: verdict {1}, exit {2}, after {3:n0} s" -f $label, $r.status, $r.installer_exit_code, $verdict.TotalSeconds)
+                }
+                # Ten seconds past the verdict the marked entry is let go.
+                if ($Held -and $null -ne $verdict -and ($clock.Elapsed - $verdict).TotalSeconds -ge 10 -and [HeldService]::LetGo()) {
+                  Write-Host "${label}: the held service handle is closed"
+                }
+                if ($null -ne $verdict -and -not (Get-Process -Name 'roomlerd-watch*' -ErrorAction SilentlyContinue)) { break }
+                if ($clock.Elapsed.TotalSeconds -gt 200) {
+                  Save-InstallerEvidence $label
+                  throw "${label}: the watcher had not ended 200 s after the self-update"
+                }
+                Start-Sleep -Milliseconds 500
+              }
+            } finally {
+              if ($Held) { [void][HeldService]::LetGo() }
+              $r = Read-Record
+              if ($r) {
+                Write-Host "${label}: the record:"; Get-Content -LiteralPath $record -Raw | Write-Host
+                Copy-Item -LiteralPath $record -Destination (Join-Path $logDir "last-install-$label.json") -Force
+                Copy-Item -LiteralPath "$($r.installer_path).log" -Destination (Join-Path $logDir "pm-8-$label.log") -Force -ErrorAction SilentlyContinue
+              }
+            }
+            $r
+          }
+
+          # The device has its service: Running, this mode, these entries, the
+          # installed binary, starting with Windows. And the record says why.
+          function Assert-ServiceBack([string]$label, [bool]$mode, [string]$product, $r) {
+            $log = Join-Path $logDir "pm-8-$label.log"
+            # The positive control: RegisterService did fail, or this proves nothing.
+            $failed = @(Select-String -LiteralPath $log -Pattern 'CustomAction RegisterService returned actual error code (\d+)')
+            if (-not $failed) { throw "${label}: RegisterService did not fail, so this cell proves nothing" }
+            Write-Host "${label}: $($failed[0].Line.Trim())"
+            Assert-Mode $label $mode $product
+            Assert-Carried $label $true
+            $svc = Get-CimInstance Win32_Service -Filter "Name='Roomler'" -OperationTimeoutSec 30
+            Write-Host "${label}: $($svc.StartMode) $($svc.StartName) $($svc.PathName)"
+            if ($svc.StartMode -ne 'Auto' -or $svc.PathName -notlike "*$exe*service-run*") { throw "${label}: the service is not the installed daemon's: $($svc.StartMode) $($svc.PathName)" }
+            if ($r.missing_service.registered -ne $true) { throw "${label}: the record does not say that the service was registered again" }
+            if ($r.note -notlike '*it was missing after the install and is registered again*') { throw "${label}: the record's note does not say it: $($r.note)" }
+          }
+
+          # A cell that failed leaves the device without its service: register it by
+          # hand, so that the second cell is a test of its own.
+          function Restore-ByHand([bool]$systemContext) {
+            if (-not (Get-Service Roomler -ErrorAction SilentlyContinue)) {
+              Write-Host 'by hand: the service is missing; registering it'
+              & $exe service install --as-service
+              if ($LASTEXITCODE -ne 0) { throw "service install by hand exited $LASTEXITCODE" }
+            }
+            Set-Entries
+            & $exe $(if ($systemContext) { 'enable-system-context' } else { 'disable-system-context' })
+            if ($LASTEXITCODE -ne 0) { throw "switching SystemContext by hand exited $LASTEXITCODE" }
+          }
+
+          $server = $null
+          $trusted = @()
+          $failures = @()
+          try {
+            foreach ($store in 'Root', 'TrustedPublisher') {
+              $trusted += Import-Certificate -FilePath $public -CertStoreLocation "Cert:\LocalMachine\$store"
+            }
+            $signed = Set-AuthenticodeSignature -FilePath $msi -Certificate $cert -HashAlgorithm SHA256
+            if ($signed.Status -ne 'Valid') { throw "signing pm-8.msi: $($signed.Status) $($signed.StatusMessage)" }
+
+            # The feed: GitHub's release list, with one release.
+            $feedDir = Join-Path $env:RUNNER_TEMP 'smoke-5098-feed'
+            New-Item -ItemType Directory -Path $feedDir -Force | Out-Null
+            $asset = "roomlerd-$version-perMachine-x86_64-pc-windows-msvc.msi"
+            Copy-Item -LiteralPath $msi -Destination (Join-Path $feedDir $asset) -Force
+            $port = 18098
+            $feed = "http://127.0.0.1:$port"
+            ConvertTo-Json -Depth 5 -InputObject @(@{
+              tag_name = "agent-v$version"; draft = $false; prerelease = $false
+              assets = @(@{
+                name = $asset; browser_download_url = "$feed/$asset"; size = (Get-Item -LiteralPath $msi).Length
+                digest = 'sha256:' + (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+              })
+            }) | Set-Content -LiteralPath (Join-Path $feedDir 'releases') -Encoding utf8NoBOM
+            $server = Start-Process python -ArgumentList '-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', "`"$feedDir`"" -PassThru -WindowStyle Hidden
+            foreach ($i in 1..40) {
+              try { $null = Invoke-WebRequest "$feed/releases" -TimeoutSec 5; break } catch { if ($i -eq 40) { throw "the feed does not answer: $($_.Exception.Message)" }; Start-Sleep -Milliseconds 500 }
+            }
+
+            # 1. SystemContext on, the entry held: a rollback.
+            try {
+              Restore-ByHand $true
+              Assert-Mode 'v7, before the update' $true '0.0.7.1'
+              $since = [DateTime]::UtcNow
+              $r = Invoke-SelfUpdate 'rollback' -Held
+              if ($r.installer_exit_code -ne 1603) { throw "rollback: the installer exited $($r.installer_exit_code), want 1603" }
+              # The rollback, read through the launcher: it handed the failed
+              # step's own exit code to Windows Installer, which then ran the
+              # rollback's step, in a console with no window.
+              $said = @(Select-String -LiteralPath (Join-Path $logDir 'pm-8-rollback.log') -Pattern 'CustomAction EnableSystemContext returned actual error code (\d+)')
+              if (-not $said) { throw 'rollback: the MSI log does not say how EnableSystemContext ended' }
+              Write-Host "rollback: $($said[0].Line.Trim())"
+              if ($said[0].Matches[0].Groups[1].Value -ne '1') { throw 'rollback: want the exit code 1 of enable-system-context itself, not one of the launcher''s own' }
+              $steps = Get-Steps $since
+              $steps | ForEach-Object { Write-Host "  $_" }
+              $undo = @($steps | Where-Object { $_ -like '*installer step started: roomlerd disable-system-context *' })
+              if ($undo.Count -ne 1 -or $undo[0] -notmatch '\bconsole_window=no\b') { throw "rollback: want one disable-system-context, RollbackSystemContext's, in a console with no window; found $($undo.Count)" }
+              Assert-ServiceBack 'rollback' $true '0.0.7.1' $r
+              # The mode is on in the product's own record too, which the rollback
+              # had set to off: a later hand-run MSI keeps it (#1727).
+              $last = Get-Content "$env:ProgramData\roomler\last-system-context-attempt.json" -Raw | ConvertFrom-Json
+              if ($last.command -ne 'enable-system-context' -or $last.stage -ne 'ok') { throw "rollback: the last recorded switch is $($last.command)/$($last.stage)" }
+              Write-Host 'OK: rolled back, and the service is back in the mode it had'
+            } catch {
+              $failures += "rolled back: $($_.Exception.Message)"
+              Write-Host "::error title=#5098, the rolled-back update::$($_.Exception.Message)"
+            }
+
+            # 2. SystemContext off: the install goes on.
+            try {
+              Restore-ByHand $false
+              Assert-Mode 'before the second update' $false '0.0.7.1'
+              $r = Invoke-SelfUpdate 'went-on'
+              if ($r.installer_exit_code -ne 0) { throw "went on: the installer exited $($r.installer_exit_code), want 0" }
+              Assert-ServiceBack 'went-on' $false "$version" $r
+              Write-Host 'OK: the install went on, and the service is back'
+            } catch {
+              $failures += "went on: $($_.Exception.Message)"
+              Write-Host "::error title=#5098, the update that went on::$($_.Exception.Message)"
+            }
+
+            # No value of an entry in the record, or in a log of the watcher's.
+            $leak = Select-String -Path "$env:LOCALAPPDATA\roomler\roomler\data\logs\*" -SimpleMatch $token -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($leak) { $failures += "$($leak.Filename):$($leak.LineNumber) holds an entry's value" }
+          } finally {
+            if ($server) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
+            foreach ($c in @($trusted) + @($cert)) { if ($c) { Remove-Item -LiteralPath $c.PSPath -Force -ErrorAction SilentlyContinue } }
+          }
+          if ($failures) { throw "#5098: $($failures -join ' | ')" }
+
       # #3810 — it passes in 1 to 2 s; 6 min leaves its one 300 s deadline room.
       - name: "The per-Machine uninstall removes the service and its Environment, and no MSI log holds a carried value (#3375)"
         timeout-minutes: 6
@@ -1807,8 +2064,8 @@ jobs:
           }
           Write-Host 'OK: no MSI log holds a carried value'
 
-          # pm-7: the held upgrade's (#4196) is the installed product.
-          Invoke-Msi '/x' (Join-Path $out 'pm-7.msi') (Join-Path $logDir 'pm-uninstall.log') ''
+          # pm-8: the last self-update's (#5098) is the installed product.
+          Invoke-Msi '/x' (Join-Path $out 'pm-8.msi') (Join-Path $logDir 'pm-uninstall.log') ''
           if (Get-Service Roomler -ErrorAction SilentlyContinue) { throw 'the Roomler service survived the uninstall' }
           # #3375 — and every entry with it: an uninstall carries nothing.
           if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Roomler') { throw 'the service key, and its Environment, survived the uninstall' }
