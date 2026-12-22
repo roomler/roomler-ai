@@ -6865,6 +6865,9 @@ async fn media_pump_ffmpeg_dc(
     // LAB ONLY, never merged — `lab_take_stamp`, which stands on `dc_sink`.
     let lab_take_stamp_on =
         dc_sink_on && media_paths.is_new(crate::media_paths::MediaPath::LabTakeStamp);
+    // LAB ONLY, never merged — `lab_send_wait`, which stands on `dc_sink` too.
+    let lab_send_wait_on =
+        dc_sink_on && media_paths.is_new(crate::media_paths::MediaPath::LabSendWait);
     let mut delivery = crate::media_delivery::DeliverySampler::from_env(); // FR-148 P0
     let pump_started = std::time::Instant::now();
     let mut first_frame_noted = false;
@@ -7990,6 +7993,16 @@ async fn media_pump_ffmpeg_dc(
             codec_label,
             "FR-167 LAB — lab_take_stamp: the sink stamps each frame's header again as it \
              takes it (a lab test of the rate law's input, never a product path)"
+        );
+    }
+    // LAB ONLY — as above: `send_wait` without the wait behind the send before.
+    if lab_send_wait_on && let Some(sink) = dc_sink.as_ref() {
+        sink.wait_from_free_wire();
+        info!(
+            %session_id,
+            codec_label,
+            "FR-167 LAB — lab_send_wait: send_wait starts no earlier than the wire was \
+             free (a lab test of the rate law's input, never a product path)"
         );
     }
     capturer = capture::stage::at_own_loop(capturer, "FFmpeg DC", session_id);
@@ -11110,6 +11123,18 @@ async fn media_pump_ffmpeg_dc(
                     avg_ms,
                     max_ms,
                     "FR-167 LAB — lab_take_stamp: how far the header stamps moved"
+                );
+            }
+            // LAB ONLY — the queue wait this window's `send_wait` does not hold.
+            if let Some((frames, avg_ms, max_ms)) =
+                dc_sink.as_ref().and_then(|s| s.facts().take_unwaited())
+            {
+                info!(
+                    %session_id,
+                    frames,
+                    avg_ms,
+                    max_ms,
+                    "FR-167 LAB — lab_send_wait: the queue wait send_wait leaves out"
                 );
             }
             let pending = keyframe_requested.load(std::sync::atomic::Ordering::Relaxed)
@@ -16606,31 +16631,49 @@ mod tests {
         );
     }
 
-    /// LAB ONLY — `lab_take_stamp`'s place in the FFmpeg pump, proved on its text
-    /// as `fresh_park`'s is above: its own word beside `dc_sink`, armed on this
-    /// loop only, after the encode stage's branch and before the first frame; and
-    /// the pump's own stamp still at encode end, one for both arms.
+    /// LAB ONLY — the two lab paths' places in the FFmpeg pump, proved on its text
+    /// as `fresh_park`'s is above: each its own word beside `dc_sink`, armed on this
+    /// loop only, after the encode stage's branch and before the first frame, and
+    /// neither under the other's; and the pump's own stamp still at encode end, one
+    /// for every arm.
     #[test]
-    fn the_lab_take_stamp_is_armed_by_its_own_word_before_the_loop() {
+    fn the_lab_paths_are_armed_each_by_its_own_word_before_the_loop() {
         let src = include_str!("peer.rs").replace("\r\n", "\n");
         let pump = ffmpeg_dc_pump(&src);
         let at = |needle: &str| {
             assert_eq!(pump.matches(needle).count(), 1, "one `{needle}`");
             pump.find(needle).unwrap()
         };
-        at(
-            "let lab_take_stamp_on =\n        dc_sink_on && media_paths.is_new(crate::media_paths::MediaPath::LabTakeStamp);",
-        );
         let stage = at("if media_paths.is_new(crate::media_paths::MediaPath::EncodeStage) {");
-        let guard = at("if lab_take_stamp_on && let Some(sink) = dc_sink.as_ref() {");
-        let armed = at("sink.stamp_at_take();");
         let own_loop =
             at("capturer = capture::stage::at_own_loop(capturer, \"FFmpeg DC\", session_id);");
-        assert!(stage < guard && guard < armed && armed < own_loop);
-        assert_eq!(
-            armed - guard,
-            "if lab_take_stamp_on && let Some(sink) = dc_sink.as_ref() {\n        ".len()
-        );
+        for (on, path, arm, read) in [
+            (
+                "lab_take_stamp_on",
+                "LabTakeStamp",
+                "sink.stamp_at_take();",
+                "take_stamp_moves()",
+            ),
+            (
+                "lab_send_wait_on",
+                "LabSendWait",
+                "sink.wait_from_free_wire();",
+                "take_unwaited()",
+            ),
+        ] {
+            at(&format!(
+                "let {on} =\n        dc_sink_on && media_paths.is_new(crate::media_paths::MediaPath::{path});"
+            ));
+            let head = format!("if {on} && let Some(sink) = dc_sink.as_ref() {{\n        ");
+            let (guard, armed) = (at(&head), at(arm));
+            assert!(stage < guard && armed < own_loop, "{on}");
+            assert_eq!(
+                armed - guard,
+                head.len(),
+                "{on}: its own word, nothing else"
+            );
+            assert!(at(read) > own_loop, "{on}: said beside the heartbeat");
+        }
         at("                agent_epoch_us(),\n            ));");
         let sink = include_str!("media_sink.rs").replace("\r\n", "\n");
         assert_eq!(

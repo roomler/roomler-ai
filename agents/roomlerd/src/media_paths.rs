@@ -26,7 +26,8 @@
 //! `rc:media-plan` names both, so a reader sees what the keys did.
 //!
 //! ⚠️ The vocabulary is the spec's, all seventeen names, and on this lab branch
-//! `lab_take_stamp`, which no spec has and no release gets, though only the paths
+//! `lab_take_stamp` and `lab_send_wait`, which no spec has and no release gets,
+//! though only the paths
 //! [`MediaPath::built`] says exist have new code to choose. A name stays on the
 //! list until its phase's delete gate retires the old code (§7.1), and is never
 //! reused.
@@ -100,6 +101,13 @@ pub enum MediaPath {
     /// rate law, never a product path: it undoes what R7 made visible. It stands
     /// on `dc_sink`. Old code: the stamp at encode end.
     LabTakeStamp,
+    /// LAB ONLY, on a branch that is never merged — R7's sink starts `send_wait`
+    /// no earlier than the wire was free
+    /// (`crate::media_sink::DcSink::wait_from_free_wire`), so FR-79's evidence gate
+    /// reads the old path's figure, without the queue wait. Never a product path,
+    /// and apart from `lab_take_stamp`: a read of both sets both. It stands on
+    /// `dc_sink`. Old code: the start at encode end.
+    LabSendWait,
 }
 
 use MediaPath::*;
@@ -108,7 +116,7 @@ impl MediaPath {
     /// Every path, in §7.1's order. A path comes after every path it stands
     /// on, which [`resolve`] relies on: it decides each one after its
     /// requirements.
-    pub const ALL: [MediaPath; 18] = [
+    pub const ALL: [MediaPath; 19] = [
         Stats,
         MediaPlan,
         CaptureWait,
@@ -127,6 +135,7 @@ impl MediaPath {
         DcPacket,
         FreshPark,
         LabTakeStamp,
+        LabSendWait,
     ];
 
     /// The entry the two keys take, and the name `rc:media-plan` reports.
@@ -150,6 +159,7 @@ impl MediaPath {
             DcPacket => "dc_packet",
             FreshPark => "fresh_park",
             LabTakeStamp => "lab_take_stamp",
+            LabSendWait => "lab_send_wait",
         }
     }
 
@@ -167,8 +177,15 @@ impl MediaPath {
             CaptureStage => &[EncodeStage, OneClock, HighRefresh],
             // FR-167 D37: `fresh_park` changes `dc_sink`'s park, so it stands
             // on `dc_sink`.
-            // LAB ONLY: `lab_take_stamp` is a stamp of `dc_sink`'s task.
-            DcSink => &[EncodeStage, HighRefresh, FreshPark, LabTakeStamp],
+            // LAB ONLY: `lab_take_stamp` is a stamp of `dc_sink`'s task, and
+            // `lab_send_wait` a measure of it.
+            DcSink => &[
+                EncodeStage,
+                HighRefresh,
+                FreshPark,
+                LabTakeStamp,
+                LabSendWait,
+            ],
             // FR-167 D34: `high_refresh` lifts the rate where one clock paces
             // the capture, so it stands on `one_clock`.
             OneClock => &[HighRefresh],
@@ -307,8 +324,9 @@ impl Rules {
     /// `dc_sink`, which is on, so its canary is `rc_media_canary=fresh_park`,
     /// and `rc_media_legacy=dc_sink` sends it back too. D38 keeps it off.
     ///
-    /// LAB ONLY — `lab_take_stamp` is built on this branch and off by default.
-    /// It stands on `dc_sink`, so `rc_media_legacy=dc_sink` sends it back too.
+    /// LAB ONLY — `lab_take_stamp` and `lab_send_wait` are built on this branch and
+    /// off by default. Each stands on `dc_sink` and on nothing else, so
+    /// `rc_media_legacy=dc_sink` sends both back too.
     pub const THIS_BUILD: Rules = Rules {
         built: Stats.bit()
             | MediaPlan.bit()
@@ -324,7 +342,8 @@ impl Rules {
             | CopyReadback.bit()
             | DcPacket.bit()
             | FreshPark.bit()
-            | LabTakeStamp.bit(),
+            | LabTakeStamp.bit()
+            | LabSendWait.bit(),
         new_by_default: Stats.bit() | MediaPlan.bit() | DcSink.bit() | DcPacket.bit(),
     };
 }
@@ -797,9 +816,9 @@ mod tests {
             .collect()
     }
 
-    /// The vocabulary is eighteen whole names (one of them the lab's), each one way round, and none is a
-    /// prefix of another: the match is equality, so a prefix would still not
-    /// match, but a reader of a list must not have to know that.
+    /// The vocabulary is nineteen whole names (two of them the lab's), each one way
+    /// round, and none is a prefix of another: the match is equality, so a prefix
+    /// would still not match, but a reader of a list must not have to know that.
     #[test]
     fn every_name_reads_back_as_its_path_and_none_prefixes_another() {
         for p in MediaPath::ALL {
@@ -984,7 +1003,8 @@ mod tests {
                 RtpSink,
                 HighRefresh,
                 FreshPark,
-                LabTakeStamp
+                LabTakeStamp,
+                LabSendWait
             ]
         );
     }
@@ -1018,6 +1038,7 @@ mod tests {
             "high_refresh",
             "fresh_park",
             "lab_take_stamp",
+            "lab_send_wait",
         ];
         let s = resolve(&entries(&[DcSink]), &Entries::default());
         assert!(!s.is_new(DcSink), "the kill switch, alone");
@@ -1152,37 +1173,59 @@ mod tests {
         assert!(s.implied.is_empty(), "nothing stands on fresh_park");
     }
 
-    /// LAB ONLY — `lab_take_stamp` is off until a canary names it, whole: no
-    /// session without that word runs it, `dc_sink`'s own canary included. The
-    /// two arms of its read are `dc_sink` and `dc_sink,lab_take_stamp`, one word
-    /// apart in everything they run. `rc_media_legacy=dc_sink` sends it back with
-    /// the sink, and naming it alone keeps the sink.
+    /// LAB ONLY — `lab_take_stamp` and `lab_send_wait` are off until a canary names
+    /// each, whole: no session without its word runs it, `dc_sink`'s own canary
+    /// included, and neither brings the other, so a later read can split them. The
+    /// two arms of the read are `dc_sink` and `dc_sink,lab_take_stamp,lab_send_wait`,
+    /// alike in everything else they run. `rc_media_legacy=dc_sink` sends both back
+    /// with the sink, and naming one of them there keeps the sink and the other.
     #[test]
-    fn lab_take_stamp_is_off_and_goes_back_with_dc_sink() {
-        assert!(LabTakeStamp.built() && !LabTakeStamp.new_by_default());
-        assert!(!MediaPaths::default().is_new(LabTakeStamp));
-        assert_eq!(LabTakeStamp.requires().collect::<Vec<_>>(), vec![DcSink]);
-        for not_it in ["lab", "take_stamp", "lab_take_stamp_v2", "dc_sink_stamp"] {
+    fn the_lab_paths_are_off_apart_and_go_back_with_dc_sink() {
+        const LAB: [MediaPath; 2] = [LabTakeStamp, LabSendWait];
+        for not_it in [
+            "lab",
+            "take_stamp",
+            "lab_take_stamp_v2",
+            "dc_sink_stamp",
+            "send_wait",
+            "lab_send_wait_v2",
+        ] {
             assert_eq!(MediaPath::from_wire(not_it), None, "{not_it}");
         }
-
         let none = Entries::default();
         let sink = resolve(&none, &parse(Some("dc_sink")));
-        let lab = resolve(&none, &parse(Some("dc_sink,lab_take_stamp")));
-        assert!(!sink.is_new(LabTakeStamp) && lab.is_new(LabTakeStamp));
-        assert!(sink.refused.is_empty() && lab.refused.is_empty());
-        for p in MediaPath::ALL.into_iter().filter(|p| *p != LabTakeStamp) {
-            assert_eq!(sink.is_new(p), lab.is_new(p), "{p}: one word apart");
+        for (lab, other) in [(LAB[0], LAB[1]), (LAB[1], LAB[0])] {
+            assert!(lab.built() && !lab.new_by_default(), "{lab}");
+            assert!(!MediaPaths::default().is_new(lab), "{lab}");
+            assert_eq!(lab.requires().collect::<Vec<_>>(), vec![DcSink], "{lab}");
+            assert!(!sink.is_new(lab), "{lab}: never dc_sink's own word");
+            let one = resolve(&none, &entries(&[DcSink, lab]));
+            assert!(one.is_new(lab) && !one.is_new(other), "{lab} alone");
+            assert!(one.refused.is_empty(), "{lab}");
+            let s = resolve(&entries(&[lab]), &entries(&[DcSink, lab, other]));
+            assert!(s.is_new(DcSink) && s.is_new(other) && !s.is_new(lab));
         }
 
-        let s = resolve(&entries(&[DcSink]), &entries(&[DcSink, LabTakeStamp]));
-        assert!(!s.is_new(DcSink) && !s.is_new(LabTakeStamp));
+        let both = resolve(&none, &parse(Some("dc_sink,lab_take_stamp,lab_send_wait")));
+        assert!(LAB.into_iter().all(|p| both.is_new(p)));
+        assert!(sink.refused.is_empty() && both.refused.is_empty());
+        for p in MediaPath::ALL.into_iter().filter(|p| !LAB.contains(p)) {
+            assert_eq!(sink.is_new(p), both.is_new(p), "{p}: alike in the rest");
+        }
+
+        let s = resolve(
+            &entries(&[DcSink]),
+            &entries(&[DcSink, LabTakeStamp, LabSendWait]),
+        );
+        assert!(!s.is_new(DcSink) && LAB.into_iter().all(|p| !s.is_new(p)));
         assert_eq!(
             s.refused_wire(),
-            vec!["dc_sink:legacy", "lab_take_stamp:legacy"]
+            vec![
+                "dc_sink:legacy",
+                "lab_take_stamp:legacy",
+                "lab_send_wait:legacy"
+            ]
         );
-        let s = resolve(&entries(&[LabTakeStamp]), &entries(&[LabTakeStamp]));
-        assert!(s.is_new(DcSink) && !s.is_new(LabTakeStamp));
     }
 
     /// FR-167 R5 PR 2 (#4987, the hub's condition 5) — `zero_copy_shared` is

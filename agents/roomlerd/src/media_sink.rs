@@ -38,8 +38,17 @@
 //! they do on the old path, whose stamp comes after the mutex. It tests one
 //! question: does the wait inside the timestamp explain the rate law's fewer link
 //! cuts on this path? It hides from the viewer the wait R7 made visible (D27's
-//! claim 2), which is why it must not ship. The item's `Instant`, and with it
-//! `send_wait` and the head's age, stays the encode end's.
+//! claim 2), which is why it must not ship. The item's `Instant` stays the encode
+//! end's.
+//!
+//! **LAB ONLY, never to ship: `lab_send_wait`**, beside `dc_sink` and apart from
+//! `lab_take_stamp` ([`DcSink::wait_from_free_wire`]). `send_wait` starts at the
+//! later of a frame's hand-over and the moment the frame before it left the wire
+//! ([`Shared::wait_from`]), which is when the old path's pump gets the mutex and
+//! hands over. So it holds what it holds there, the hand-off and the frame's own
+//! send, and FR-79's evidence gate reads the old path's figure
+//! (`encode::pipe_state`, a longest wait of 100 ms is Overproduced). The head's age
+//! and the lane's keep the stamp: no law reads either on a constrained path.
 //!
 //! ⚠️ **The park counts as pass work (FR-167 D26).** A send that blocks makes
 //! the encode stage wait once, at the mutex on the old path and at the park on
@@ -147,11 +156,39 @@ pub struct Shared {
     /// LAB ONLY (`lab_take_stamp`) — the task writes each frame's header
     /// timestamp again as it takes it. Set once, before the first frame.
     stamp_at_take: AtomicBool,
-    /// LAB ONLY — how far those stamps moved since the last read: frames, their
-    /// sum and the longest, µs. The queue wait the header no longer shows.
-    moved_frames: AtomicU64,
-    moved_us: AtomicU64,
-    moved_us_max: AtomicU64,
+    /// LAB ONLY — how far those stamps moved: the queue wait the header no longer
+    /// shows.
+    moved: LeftOut,
+    /// LAB ONLY (`lab_send_wait`) — `send_wait` starts no earlier than the wire
+    /// was free ([`Shared::wait_from`]). Set once, before the first frame.
+    wait_from_free_wire: AtomicBool,
+    /// LAB ONLY — the queue wait `send_wait` no longer holds.
+    unwaited: LeftOut,
+}
+
+/// LAB ONLY — a wait a lab path leaves out of a measure, since the last read:
+/// frames, their sum and the longest, µs.
+#[derive(Debug, Default)]
+struct LeftOut {
+    frames: AtomicU64,
+    us: AtomicU64,
+    us_max: AtomicU64,
+}
+
+impl LeftOut {
+    fn note(&self, us: u64) {
+        self.frames.fetch_add(1, Relaxed);
+        self.us.fetch_add(us, Relaxed);
+        self.us_max.fetch_max(us, Relaxed);
+    }
+
+    /// Frames, the mean and the longest, ms; the next read starts over.
+    fn take(&self) -> (u64, f64, f64) {
+        let n = self.frames.swap(0, Relaxed);
+        let us = self.us.swap(0, Relaxed);
+        let max = self.us_max.swap(0, Relaxed);
+        (n, us as f64 / 1000.0 / n.max(1) as f64, max as f64 / 1000.0)
+    }
 }
 
 impl Shared {
@@ -198,16 +235,28 @@ impl Shared {
         let wire = if self.stamp_at_take.load(Relaxed) {
             let now_us = now_us();
             let (wire, was_us) = restamped(wire, now_us);
-            let moved = now_us.saturating_sub(was_us);
-            self.moved_frames.fetch_add(1, Relaxed);
-            self.moved_us.fetch_add(moved, Relaxed);
-            self.moved_us_max.fetch_max(moved, Relaxed);
+            self.moved.note(now_us.saturating_sub(was_us));
             wire
         } else {
             wire
         };
         self.wake();
         (taken_at, wire)
+    }
+
+    /// Where `send_wait` starts for a frame handed over at `stamped_at`: there.
+    /// LAB ONLY, under `lab_send_wait`: at `wire_free_at`, the end of the send
+    /// before it, where that is later. On the old path the pump hands a frame over
+    /// only once it has had the mutex, which the send before holds to its end, so
+    /// this is that path's start; what is left out is counted.
+    fn wait_from(&self, stamped_at: Instant, wire_free_at: Option<Instant>) -> Instant {
+        if !self.wait_from_free_wire.load(Relaxed) {
+            return stamped_at;
+        }
+        let from = wire_free_at.map_or(stamped_at, |free| free.max(stamped_at));
+        self.unwaited
+            .note(from.saturating_duration_since(stamped_at).as_micros() as u64);
+        from
     }
 
     fn open(&self) -> bool {
@@ -325,16 +374,17 @@ impl SinkFacts {
     /// path is off. One reader: the pump, beside its heartbeat.
     pub fn take_stamp_moves(&self) -> Option<(u64, f64, f64)> {
         let s = &self.shared;
-        s.stamp_at_take.load(Relaxed).then(|| {
-            let n = s.moved_frames.swap(0, Relaxed);
-            let sum = s.moved_us.swap(0, Relaxed);
-            let max = s.moved_us_max.swap(0, Relaxed);
-            (
-                n,
-                sum as f64 / 1000.0 / n.max(1) as f64,
-                max as f64 / 1000.0,
-            )
-        })
+        s.stamp_at_take.load(Relaxed).then(|| s.moved.take())
+    }
+
+    /// LAB ONLY (`lab_send_wait`) — the queue wait `send_wait` left out since the
+    /// last call: frames, and the mean and the longest, ms. `None` where the path
+    /// is off. One reader: the pump, beside its heartbeat.
+    pub fn take_unwaited(&self) -> Option<(u64, f64, f64)> {
+        let s = &self.shared;
+        s.wait_from_free_wire
+            .load(Relaxed)
+            .then(|| s.unwaited.take())
     }
 
     /// #5004 — access units refused over the watermark, a total: the VP9
@@ -436,6 +486,13 @@ impl DcSink {
     /// before the pump hands over its first frame; no other session calls it.
     pub fn stamp_at_take(&self) {
         self.facts.shared.stamp_at_take.store(true, Relaxed);
+    }
+
+    /// LAB ONLY (`lab_send_wait`) — from here on `send_wait` leaves the queue wait
+    /// out ([`Shared::wait_from`]). Call it once, before the pump hands over its
+    /// first frame; no other session calls it.
+    pub fn wait_from_free_wire(&self) {
+        self.facts.shared.wait_from_free_wire.store(true, Relaxed);
     }
 
     /// FR-167 D37 — the fresh park: resolves once nothing handed to the sink
@@ -594,6 +651,8 @@ async fn note_buffered(shared: &Shared, stash: &Stash) {
 async fn run(mut p: Parts, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>) {
     let _wake = WakeOnExit(Arc::clone(&shared));
     let mut polled: Option<Instant> = None;
+    // LAB ONLY (`lab_send_wait`) — the end of the last send.
+    let mut wire_free_at: Option<Instant> = None;
     loop {
         if polled.is_none_or(|at| at.elapsed() >= POLL) {
             shared.publish(read_stash(&p.stash).await);
@@ -606,7 +665,9 @@ async fn run(mut p: Parts, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>) {
             Err(_) => continue,
         };
         let (taken_at, wire) = shared.take(wire, crate::peer::agent_epoch_us);
-        send_one(&mut p, epoch, stamped_at, taken_at, wire).await;
+        let wait_from = shared.wait_from(stamped_at, wire_free_at);
+        send_one(&mut p, epoch, stamped_at, taken_at, wait_from, wire).await;
+        wire_free_at = Some(Instant::now());
         // FR-167 D37 — after `send_one`'s ledger release, never before it.
         shared.send_ended();
         note_buffered(&shared, &p.stash).await;
@@ -633,7 +694,16 @@ fn restamped(wire: Bytes, now_us: u64) -> (Bytes, u64) {
 /// One frame, as the old send task writes it (`peer.rs`, the FFmpeg pump's
 /// send task): the epoch discard, the lane's road, the 16 KiB chunks and their
 /// FR-17 framing, the ledgers. Only the measures' starts differ ([`Measured`]).
-async fn send_one(p: &mut Parts, epoch: u64, stamped_at: Instant, taken_at: Instant, wire: Bytes) {
+/// `wait_from` is `send_wait`'s start: the stamp, but for the lab
+/// ([`Shared::wait_from`]).
+async fn send_one(
+    p: &mut Parts,
+    epoch: u64,
+    stamped_at: Instant,
+    taken_at: Instant,
+    wait_from: Instant,
+    wire: Bytes,
+) {
     let total = wire.len();
     let mut unsent = p.budget_bytes.unsent(total); // FR-148 D46
     // rc.445 — a frame from a previous encoder epoch is stale.
@@ -688,7 +758,7 @@ async fn send_one(p: &mut Parts, epoch: u64, stamped_at: Instant, taken_at: Inst
             );
             let done = Instant::now();
             let m = Measured::of(stamped_at, taken_at, done);
-            p.send_wait.sent(stamped_at, done);
+            p.send_wait.sent(wait_from, done);
             p.send_stall_us.fetch_max(m.own_us, Relaxed);
             // FR-35 P3 — the opening burst as a probe.
             if p.in_opener_grace.load(Relaxed) {
@@ -966,6 +1036,115 @@ mod tests {
                 .await
                 .expect("the take wakes the encode stage");
         }
+    }
+
+    /// One session's frames on the old path, or on the sink with `lab_send_wait`
+    /// on or off: each frame encodes for `ENCODE`, then goes out in the time given,
+    /// on a paused clock. The old path in `peer.rs`'s order: the pump waits at the
+    /// mutex, stamps and hands over; the task holds the mutex through the send. The
+    /// sink in [`run`]'s: the pump parks, encodes, stamps and hands over; the task
+    /// takes, reads [`Shared::wait_from`], sends and keeps the end. Returns the
+    /// heartbeat's window of `send_wait` and what the lab left out.
+    async fn send_waits(
+        lab: Option<bool>,
+        sends: &'static [u64],
+    ) -> (
+        crate::media_inflight::SendWaitWindow,
+        Option<(u64, f64, f64)>,
+    ) {
+        const ENCODE: Duration = Duration::from_millis(5);
+        let now = || tokio::time::Instant::now().into_std();
+        let wait = Arc::new(SendWait::default());
+        let (s, mut rx) = sink(4);
+        s.facts.shared.publish(Some((true, true)));
+        let mutex = Arc::new(Mutex::new(()));
+        if lab == Some(true) {
+            s.wait_from_free_wire();
+        }
+        let task = tokio::spawn({
+            let (shared, wait, mutex) = (Arc::clone(&s.facts.shared), wait.clone(), mutex.clone());
+            async move {
+                let mut wire_free_at = None;
+                for ms in sends {
+                    let (_, stamped_at, _) = rx.recv().await.unwrap();
+                    let held = match lab {
+                        None => Some(mutex.lock().await),
+                        Some(_) => {
+                            shared.wake();
+                            None
+                        }
+                    };
+                    let wait_from = shared.wait_from(stamped_at, wire_free_at);
+                    tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    wait.sent(wait_from, now());
+                    drop(held);
+                    wire_free_at = Some(now());
+                }
+            }
+        });
+        for _ in sends {
+            if lab.is_some() {
+                assert_eq!(s.ready().await, SinkState::Ready);
+            }
+            tokio::time::sleep(ENCODE).await;
+            if lab.is_none() {
+                drop(mutex.lock().await);
+            }
+            s.submit((0, now(), Bytes::from_static(b"au"))).unwrap();
+        }
+        task.await.unwrap();
+        (wait.take(), s.facts().take_unwaited())
+    }
+
+    /// LAB ONLY (`lab_send_wait`) — on the same frames `send_wait` reads what the
+    /// old path's does, frame count, sum and longest, where `dc_sink` alone holds
+    /// each frame's wait behind the send before it: 60 ms sends that never reach the
+    /// classifier's 100 ms on the old path do on the sink, and do not under the lab.
+    #[tokio::test(start_paused = true)]
+    async fn under_the_lab_path_send_wait_reads_what_the_old_path_s_does() {
+        use crate::encode::pipe_state::SENDER_WAIT_MS;
+        const SENDS: &[u64] = &[60, 60, 1, 70, 0, 60, 60, 60, 2, 2];
+        let (old, none) = send_waits(None, SENDS).await;
+        let (sink, off) = send_waits(Some(false), SENDS).await;
+        let (lab, left_out) = send_waits(Some(true), SENDS).await;
+        assert_eq!((none, off), (None, None), "off: nothing left out, no line");
+        assert_eq!(lab, old, "the lab reads the old path's window");
+        assert_eq!(old.sum_us, SENDS.iter().sum::<u64>() * 1000);
+        assert!(old.ms().1 < SENDER_WAIT_MS && sink.ms().1 >= SENDER_WAIT_MS);
+        // What the lab leaves out is the whole of the difference.
+        let (n, avg_ms, max_ms) = left_out.expect("the lab says what it left out");
+        assert_eq!(n, SENDS.len() as u64);
+        let left_us = (avg_ms * n as f64 * 1000.0).round() as u64;
+        assert_eq!(left_us, sink.sum_us - old.sum_us);
+        assert_eq!(max_ms, 65.0, "a 70 ms send, less the 5 ms encode beside it");
+    }
+
+    /// LAB ONLY (`lab_send_wait`) — a frame that finds the wire free, and a
+    /// session's first, start at their hand-over as on both paths; and the task
+    /// gives [`send_one`] that start, the wire's end read once the send is over.
+    #[test]
+    fn a_frame_on_a_free_wire_starts_at_its_hand_over_and_the_task_uses_the_start() {
+        let (s, _rx) = sink(4);
+        let (shared, t0) = (&s.facts.shared, Instant::now());
+        let t = |ms| t0 + Duration::from_millis(ms);
+        assert_eq!(shared.wait_from(t(1), Some(t(9))), t(1), "dc_sink alone");
+        s.wait_from_free_wire();
+        assert_eq!(shared.wait_from(t(1), None), t(1), "the first frame");
+        assert_eq!(shared.wait_from(t(9), Some(t(4))), t(9), "a free wire");
+        assert_eq!(shared.wait_from(t(1), Some(t(9))), t(9), "a busy one");
+        assert_eq!(s.facts().take_unwaited(), Some((3, 8.0 / 3.0, 8.0)));
+
+        let src = include_str!("media_sink.rs").replace("\r\n", "\n");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        for line in [
+            "        let wait_from = shared.wait_from(stamped_at, wire_free_at);\n        \
+             send_one(&mut p, epoch, stamped_at, taken_at, wait_from, wire).await;\n        \
+             wire_free_at = Some(Instant::now());\n",
+            "            p.send_wait.sent(wait_from, done);\n",
+        ] {
+            assert_eq!(code.matches(line).count(), 1, "{line}");
+        }
+        assert_eq!(code.matches("p.send_wait.sent(").count(), 1);
     }
 
     /// FR-167 D37 — the fresh park ends at the send's end, not at the dequeue
