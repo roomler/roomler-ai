@@ -23,9 +23,9 @@ watcher** beside the installer (`updater::spawn_installer_with_watch`,
 `agents/roomlerd/src/updater.rs:2009` → `spawn_watcher`, `:3001`), the watcher
 waits the installer out where there is anything to wait for, runs the new
 binary's `--version`, and writes a typed record to `<log_dir>/last-install.json`
-(`post_install::watch`, `agents/roomlerd/src/post_install.rs:451`).
+(`post_install::watch`, `agents/roomlerd/src/post_install.rs:456`).
 
-Then nothing read it. `post_install::read_outcome` (`post_install.rs:412`) had
+Then nothing read it. `post_install::read_outcome` (`post_install.rs:417`) had
 no caller on any platform; the module doc's "the new binary reads
 `last-install.json` at startup" described a wire that was never run. The only
 hosts anyone ever looked at were the ones somebody SSHed into — which is how a
@@ -37,33 +37,33 @@ reading was wrong about which mattered:
 
 | | What | Fixed |
 |---|---|---|
-| 1 | Both Linux install paths complete **inside the daemon** (the tarball path inline, the `.deb` path `wait()`ing on `apt-get`), so the pid handed to the watcher was the daemon's own or a corpse. Polling it made the watcher's only exit condition **its parent's death**, which is also what tears down the unit's cgroup (`KillMode=control-group`) and kills it | P1, #1400: `should_wait_for_installer` skips the wait for an install that already finished (`post_install.rs:442`); #1457 dropped the 2 s settle for the same case, the whole remaining window |
+| 1 | Both Linux install paths complete **inside the daemon** (the tarball path inline, the `.deb` path `wait()`ing on `apt-get`), so the pid handed to the watcher was the daemon's own or a corpse. Polling it made the watcher's only exit condition **its parent's death**, which is also what tears down the unit's cgroup (`KillMode=control-group`) and kills it | P1, #1400: `should_wait_for_installer` skips the wait for an install that already finished (`post_install.rs:447`); #1457 dropped the 2 s settle for the same case, the whole remaining window |
 | 2 | On the `.deb` path there was **no watcher to kill**: `apt` replaces `/usr/bin/roomlerd`, the running image is unlinked, `current_exe()` reads `/usr/bin/roomlerd (deleted)`, and `Command::spawn` on that path fails ENOENT. 21 `post-install watcher spawn failed` in seven days against zero `post-install watcher started` | P2, #1427: `strip_deleted_suffix` recovers the path and the spawn refuses a path that is not there (`updater.rs:2955`) |
 
 ## 2. The record
 
 `<log_dir>/last-install.json`, one file, rewritten at every attempt
-(`post_install::write_outcome`, `post_install.rs:239`; `InstallOutcome`,
-`:140`):
+(`post_install::write_outcome`, `post_install.rs:244`; `InstallOutcome`,
+`:145`):
 
 | Field | What |
 |---|---|
-| `status` | `InProgress` · `SucceededVerified` · `SucceededUnverified` · `InstallerFailed` · `Timeout` · `WatcherStopped` (`InstallStatus`, `post_install.rs:200`) |
+| `status` | `InProgress` · `SucceededVerified` · `SucceededUnverified` · `InstallerFailed` · `Timeout` · `WatcherStopped` (`InstallStatus`, `post_install.rs:205`) |
 | `expected_version` | the release tag the install was for, `agent-v0.4.172` |
 | `started_unix` / `finished_unix` | when the watcher started and when it wrote its verdict; `finished_unix` is null while `InProgress` |
 | `installer_pid`, `installer_path`, `installer_exit_code` | the installer as the watcher saw it. ⚠️ On Linux the pid is the daemon's own or already reaped — forensic, never waited on (§1) |
 | `new_binary_path`, `new_binary_version` | the binary the version probe ran, and what it printed |
 | `note` | the watcher's own sentence: the probe's answer, the exit code, on Windows the service settle's verdict (`service Roomler: running (0 starts; seen Running)`) |
-| `watcher` | Windows, since #4302: which process the watcher is (`pid`) and which files of the install folder it held when it began (`held`, left out when empty), written with the first `InProgress` (`InstallWatcher`, `post_install.rs:191`; filled in `watch`, `:474-494`). A record an older watcher wrote has no such field and still parses |
+| `watcher` | Windows, since #4302: which process the watcher is (`pid`) and which files of the install folder it held when it began (`held`, left out when empty), written with the first `InProgress` (`InstallWatcher`, `post_install.rs:196`; filled in `watch`, `:479-499`). A record an older watcher wrote has no such field and still parses |
 | `missing_service` | Windows per-Machine, since #5098, and only when the install left no `Roomler` service: `registered` (it is registered again) and `steps`, what the watcher did and each answer, in order, or why it left it (`MissingService`, `post_install.rs`; [§3](#on-a-per-machine-hop-a-service-the-install-left-unregistered-5098)). It names `Environment` entries, never a value. The `note` says the same in words, which is what `roomler status` and `--json` carry; the server gets neither, as before (§8). An older daemon ignores the field, and a record without it still parses |
 
 **The record is written whole** (#4302). Each write goes into a fresh file beside the record,
-named for the process and the write (`fresh_record_path`, `post_install.rs:344`), which is
+named for the process and the write (`fresh_record_path`, `post_install.rs:349`), which is
 then renamed over it, so a reader finds the last record or the new one and never part of one
-(`write_record_file`, `:299`). A refused rename is tried again after 10 and 40 ms, for a
-scanner holding a file it has just seen (`RECORD_RENAME_PAUSES`, `:288`). After the third
+(`write_record_file`, `:304`). A refused rename is tried again after 10 and 40 ms, for a
+scanner holding a file it has just seen (`RECORD_RENAME_PAUSES`, `:293`). After the third
 refusal the fresh file is removed and the record is written in place, as before. One lock
-covers every write in the process (`RECORD_LOCK`, `:252`), because the watcher's console
+covers every write in the process (`RECORD_LOCK`, `:257`), because the watcher's console
 control handler writes from a thread of its own (§3). A daemon's settle runs in another
 process and stays outside that lock, as before.
 
@@ -131,15 +131,15 @@ watcher's service check is the net for the hop where it does not.
 |---|---|---|
 | 1 | The staged copy has the runtime libraries the MSIs place beside `roomlerd.exe` beside it, so everything it loads sits beside it. They go only into the updater's own staging folder; anywhere else the copy is staged as before | `stage_watcher_exe`, `agents/roomlerd/src/updater.rs:3187`; the list, `WATCHER_RUNTIME_LIBS`, `:3133`, which a test ties to what both MSIs ship |
 | 2 | A console of its own, with no window: `CREATE_NO_WINDOW` alone. Before, the watcher shared the old worker's console, and a control event sent to a console reaches every process in it. Not `DETACHED_PROCESS`: a console tool the watcher runs (`taskkill` on a wedge) would open a window on the signed-in desktop. Not a new process group: that turns Ctrl+C off for the watcher | `watcher_creation_flags`, `updater.rs:3124`, at the spawn `:3098` |
-| 3 | The record names the watcher and any file of the install folder it holds when it begins (`watcher`, §2), and a console control event that stops it is noted in the record before the stop goes on | `watch`, `post_install.rs:474-502` |
+| 3 | The record names the watcher and any file of the install folder it holds when it begins (`watcher`, §2), and a console control event that stops it is noted in the record before the stop goes on | `watch`, `post_install.rs:479-507` |
 
-The console control handler (`on_console_event`, `post_install.rs:699`) never handles an
+The console control handler (`on_console_event`, `post_install.rs:700`) never handles an
 event. It answers FALSE, so Windows' own handler ends the watcher as it did before, and the
 installer can still stop it. For Ctrl+C, Ctrl+Break and a closed console it adds "the watcher
 was stopped by a console control event before its verdict" to the record's note, or "after its
 verdict" when the record already holds one, a stop during the service check. A log-off or a
-shut-down adds nothing (`console_event_answer`, `:640`). It waits at most 200 ms for the
-record's lock (`CONSOLE_NOTE_WAIT`, `:631`; `note_console_event_at`, `:656`) and then lets the
+shut-down adds nothing (`console_event_answer`, `:641`). It waits at most 200 ms for the
+record's lock (`CONSOLE_NOTE_WAIT`, `:632`; `note_console_event_at`, `:657`) and then lets the
 stop go on without its note.
 
 A note the watcher wrote stays first when the next daemon settles the record, the wedge's or
@@ -223,24 +223,55 @@ Running until it exits (`Retired::DeletedWhileRunning`), so the watcher takes it
 `EnableSystemContext` fail, when the service does not come up in time. The MSI then rolls back, its
 `disable-system-context` turns the switch off, and nothing removes the new registration: the device
 runs, but no longer in SystemContext, and every later update reads the live switch and keeps it off.
-After an install that failed (`InstallerFailed`), once the service is settled, the watcher runs the
-product's own `enable-system-context` again (`put_the_mode_back`,
-`agents/roomlerd/src/post_install/rolled_back_mode.rs`), and settles the service once more. Only when:
+After an install that ended with 1603, which is how `msiexec` ends when it has rolled back, and once
+the service is settled, the watcher runs the product's own `enable-system-context` again
+(`put_the_mode_back`, `agents/roomlerd/src/post_install/rolled_back_mode.rs`), and settles the service
+once more. Only when:
 
+- the install was a per-Machine one and its exit code is 1603 (`rolled_back_install`). An `msiexec`
+  that would not start (1618, another install runs; 1602, 1625) rolled nothing back, so a switch that
+  is off then is somebody else's doing. Where nobody read the exit, or the watcher gave up
+  (`Timeout`), nobody knows, and the mode is left alone;
 - the updater read SystemContext ON, on a registered service that was not disabled, and
   `ROOMLERD_WATCHER_RELAUNCH=0` is set in neither place. Read as off, or not read: nothing is done;
 - the switch is gone from the registered service now, and Windows Installer runs nothing (at most
   3 min; past that the mode is left, and the record says so);
 - the product's record of the last switch (`last-system-context-attempt.json`), read as soon as the
-  watcher knew that the install had failed, is a `disable-system-context` from after the watcher's
-  start, and is still the same one now. A person who turned it off since has written a newer one.
+  watcher knew that the install had failed, just before the verdict is written, is a
+  `disable-system-context` from after the watcher's start, and is still the same one now. A person who
+  turned it off since has written a newer one.
 
 The `note` says what was found and what the verb answered, or why the mode was left. ⚠️ A person who
-turned SystemContext off WHILE the installer ran cannot be told from the rollback: the record holds one
-entry, to the second. Nor can one who did it before the watcher knew, when the installer's exit could
-not be read. After a `Timeout` nobody knows how the install ended, and the mode is left alone.
+turned SystemContext off WHILE an install ran that then ended with 1603 cannot be told from the
+rollback: the record holds one entry, to the second, and 1603 is also the end of some installs that
+failed before they changed anything. After a wedge and its retry that stretch is the watcher's whole
+time, up to 20 min.
 
-`installer-smoke` runs all three on a real install: the installed daemon's own `self-update` installs
+**The worker that comes up does not install the same release again at once.** A worker checks for an
+update when it starts, and what follows a failed install starts one: the rollback, the settle, the
+verbs above. The `update-attempt` marker keeps a worker that starts within 5 min of it from trying
+again (`STARTUP_UPDATE_COOLDOWN`), but the marker is written before the installer starts, and a step
+that fails only after minutes, its rollback and the watcher's work take longer. So a worker on Windows
+leaves its first check to the 4 h timer also when the newest record says so (`first_check_held`,
+`agents/roomlerd/src/post_install/failed_lately.rs`):
+
+| The record | Holds the first check |
+|---|---|
+| `InstallerFailed` or `Timeout` | for 5 min after it was last WRITTEN. Not after `finished_unix`, the installer's end: the watcher can restart the service many minutes later. It writes the record right before each step that restarts it, and no step has 5 min |
+| `InProgress` | for 25 min after its start (`WATCHER_LIFETIME`): the rollback can start the service before there is a verdict |
+| any other, none, or one that does not read (a log line says so) | not at all |
+| from the future, because the clock was set back | only while it is ahead by less than 5 min |
+
+It is one check that is skipped, never the timer, and the log says `at-startup check suppressed by the
+last install, which failed moments ago or is still at work`. An operator's push and `self-update` do not
+ask the record and go as before. A device whose update fails every time therefore tries at each timer
+cycle and at a later start, not in a loop. The record is the one §5 describes, so a worker that comes
+up in the other mode, under another account, does not find it and checks as before; its update no
+longer passes `ENABLE_SYSTEM_CONTEXT`, so it does not run the step that failed. Linux and macOS have
+no such rule: a failed install on Linux is an error inside the daemon, which goes on running, and on a
+Mac the daemon installs nothing.
+
+`installer-smoke` runs all three ends on a real install: the installed daemon's own `self-update` installs
 an MSI with one step made to fail in its built table. `RegisterService`, once with SystemContext on and
 a handle held on the service, and once with it off; and `EnableSystemContext`, with the service registered.
 
@@ -289,7 +320,7 @@ that (`never_reported`, `:712`).
 
 The reader has to look where the watcher wrote. On every platform's plain
 daemon that is the reader's own `<log_dir>`. It reads two places
-(`post_install::last_install_status`, `post_install.rs:2385`, through
+(`post_install::last_install_status`, `post_install.rs:2386`, through
 `outcome_paths`, #3302): its own `<log_dir>` first, then its account's
 profile data dir. It reports the record written last, and `path` names that
 record's file. Two topologies split roles:
@@ -351,11 +382,11 @@ $ roomler status
   the field (`print_status`, `agents/roomler-cli/src/localclient.rs:2575`;
   the sentence per word, `last_install_line`, `:2987`).
 - **The startup log**: one line, always prefixed `last install:`, right after
-  `agent starting` (`post_install::log_at_startup`, `post_install.rs:2463`,
+  `agent starting` (`post_install::log_at_startup`, `post_install.rs:2464`,
   called from `run_cmd`, `agents/roomlerd/src/app.rs:4594`). `journalctl -u
   roomlerd -g "last install"`, `roomler logs --grep "last install"`, or the
   dashboard's log viewer, since WARN lines ride the centralized upload. The
-  level is `startup_level`'s (`post_install.rs:2447`): the two quiet states and a watcher
+  level is `startup_level`'s (`post_install.rs:2448`): the two quiet states and a watcher
   still at work are INFO; everything else is WARN.
 - **The watcher's own line — a surface that ends at 0.4.176.** Written as
   the verdict lands: `post-install verdict: SucceededVerified (new binary at

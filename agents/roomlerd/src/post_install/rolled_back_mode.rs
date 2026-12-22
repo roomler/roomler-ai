@@ -13,26 +13,33 @@
 //! ## Whose doing it was
 //!
 //! A person may turn SystemContext off at any time, with the same verb and the
-//! same record. So the watcher reads that record as soon as it knows that the
-//! install failed ([`FailedInstall`]). It puts the mode back only when a
-//! `disable-system-context` made since the watcher started is in there, and the
+//! same record. So the watcher looks at it only after an install that ended with
+//! 1603, which is how msiexec ends when it has rolled back, and reads the record
+//! as soon as it knows ([`rolled_back_install`]). It puts the mode back only when
+//! a `disable-system-context` made since the watcher started is in there, and the
 //! record is still that one when it acts ([`put_the_mode_back`]).
 //!
-//! What cannot be told: a person who turned it off while the installer still ran.
-//! The record has one entry, and theirs reads as the rollback's, or is written
-//! over by it. Nor one who did it in the same second as the rollback, or, when
-//! the installer's exit could not be read, before the watcher had asked the
-//! installed binary for its version.
+//! No other end is a rollback's: an install that went through, or an msiexec that
+//! would not start (1618, another install runs; 1602, 1625). A switch that is off
+//! then is somebody else's doing, and stays off. So does one after an install
+//! whose exit nobody read, or that the watcher gave up on (`Timeout`): nobody
+//! knows how, or when, it ended.
 //!
-//! Never after an install that went through, and not after one the watcher gave
-//! up on (`Timeout`): nobody then knows when, or how, it ended.
+//! What cannot be told: a person who turned it off while an install ran that then
+//! ended with 1603. The record has one entry, to the second, and theirs reads as
+//! the rollback's, or is written over by it.
 
-use super::ServiceSettle;
 use super::missing_service::{
     Before, INSTALLER_POLL, INSTALLER_QUIET_BUDGET, RegisterHandle, ServiceBefore, answered,
     watch_service,
 };
+use super::{InstallOutcome, InstallStatus, ServiceSettle};
 use std::time::Duration;
+
+/// How msiexec ends when the install failed and was rolled back
+/// (`ERROR_INSTALL_FAILURE`). Some installs that failed before they changed
+/// anything end with it too.
+const ROLLED_BACK: i32 = 1603;
 
 /// The product's record of the last SystemContext switch
 /// (`win_service::system_context_attempt`), one entry.
@@ -52,6 +59,26 @@ pub(super) struct FailedInstall {
     /// When the watcher started, moments after the installer.
     pub(super) started_unix: u64,
     pub(super) last_switch: Option<LastSwitch>,
+}
+
+/// The install `watch` has just written `outcome` for, when its rollback can have
+/// turned SystemContext off: a per-Machine one that failed with [`ROLLED_BACK`],
+/// with SystemContext on before it. The record of the last switch is read only
+/// then, and at once: it is the rollback's word now, and a person's a moment later.
+pub(super) fn rolled_back_install(
+    per_machine: bool,
+    outcome: &InstallOutcome,
+    before: Option<ServiceBefore>,
+    last_switch: impl FnOnce() -> Option<LastSwitch>,
+) -> Option<FailedInstall> {
+    let before = before.filter(|before| before.system_context == Some(true))?;
+    let rolled_back = outcome.status == InstallStatus::InstallerFailed
+        && outcome.installer_exit_code == Some(ROLLED_BACK);
+    (per_machine && rolled_back).then(|| FailedInstall {
+        before,
+        started_unix: outcome.started_unix,
+        last_switch: last_switch(),
+    })
 }
 
 /// What this asks of the host besides [`RegisterHandle`]: `Registrar` on Windows,
@@ -90,6 +117,16 @@ pub(super) fn put_the_mode_back(
         None
     };
 
+    // Somebody else's doing, whatever happens next.
+    let since = i64::try_from(failed.started_unix).unwrap_or(i64::MAX);
+    let by_the_rollback = failed
+        .last_switch
+        .as_ref()
+        .is_some_and(|last| last.turned_off && last.at_unix >= since);
+    if !by_the_rollback {
+        return leave("the last switch on record is not this install's rollback");
+    }
+
     // Another installer at work may be about to decide the mode itself.
     let from = elapsed();
     while host.installer_running() {
@@ -112,14 +149,6 @@ pub(super) fn put_the_mode_back(
         (Before::Registered | Before::Unreadable, _) => {
             return leave("the service could not be read");
         }
-    }
-    let since = i64::try_from(failed.started_unix).unwrap_or(i64::MAX);
-    let by_the_rollback = failed
-        .last_switch
-        .as_ref()
-        .is_some_and(|last| last.turned_off && last.at_unix >= since);
-    if !by_the_rollback {
-        return leave("it is off, and not by this install's rollback as far as its record says");
     }
     if host.last_switch() != failed.last_switch {
         return leave("it was switched again after the install");

@@ -4,9 +4,10 @@
 //! when it is somebody else's doing, on a scripted host with a virtual clock.
 
 use super::super::missing_service::Tried;
-use super::super::{ServiceHandle, ServiceLook, ServiceVerdict};
+use super::super::{ServiceHandle, ServiceLook, ServiceVerdict, failed_lately};
 use super::*;
-use std::cell::Cell;
+use crate::updater::STARTUP_UPDATE_COOLDOWN;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -34,6 +35,25 @@ fn off_at(at_unix: i64) -> Option<LastSwitch> {
     })
 }
 
+/// The record `watch` has written when it asks whether a rollback ran.
+fn verdict(status: InstallStatus, installer_exit_code: Option<i32>) -> InstallOutcome {
+    InstallOutcome {
+        installer_pid: 1,
+        installer_path: r"C:\staging\roomlerd.msi".to_string(),
+        expected_version: "agent-v0.4.300".to_string(),
+        started_unix: STARTED,
+        finished_unix: Some(STARTED + 92),
+        installer_exit_code,
+        new_binary_path: None,
+        new_binary_version: None,
+        status,
+        note: String::new(),
+        daemon: None,
+        watcher: None,
+        missing_service: None,
+    }
+}
+
 fn rolled_back() -> FailedInstall {
     FailedInstall {
         before: with(Before::Registered, true),
@@ -53,6 +73,8 @@ struct Host {
     later: Option<(Duration, ServiceBefore, Option<LastSwitch>)>,
     exe: bool,
     enable: Result<(), String>,
+    /// How long that takes, until the service runs again.
+    enable_takes: Duration,
     did: Vec<String>,
 }
 
@@ -66,6 +88,7 @@ impl Host {
             later: None,
             exe: true,
             enable: Ok(()),
+            enable_takes: Duration::ZERO,
             did: Vec::new(),
         }
     }
@@ -112,6 +135,7 @@ impl RegisterHandle for Host {
 
     fn enable_system_context(&mut self, exe: &Path) -> Result<(), String> {
         self.did.push(format!("enable {}", exe.display()));
+        self.clock.set(self.clock.get() + self.enable_takes);
         self.enable.clone()
     }
 }
@@ -176,6 +200,109 @@ fn a_mode_the_rollback_turned_off_is_turned_on_again() {
     );
 }
 
+/// `watch` asks for the mode only after a per-Machine install that failed with
+/// 1603 and had SystemContext on before it, and reads the record of the last
+/// switch only then. An msiexec that would not start, or whose exit nobody read,
+/// rolled nothing back, and what a `Timeout` did nobody knows.
+#[test]
+fn only_an_install_that_ended_with_1603_was_rolled_back() {
+    use InstallStatus::*;
+    let on = || Some(with(Before::Registered, true));
+    let found = rolled_back_install(true, &verdict(InstallerFailed, Some(1603)), on(), || {
+        off_at(ROLLED_BACK)
+    })
+    .unwrap();
+    assert_eq!(found.before, with(Before::Registered, true));
+    assert_eq!(found.started_unix, STARTED);
+    assert_eq!(found.last_switch, off_at(ROLLED_BACK));
+
+    for (per_machine, status, exit, before) in [
+        // Another install runs, the person said no, a policy forbids it.
+        (true, InstallerFailed, Some(1618), on()),
+        (true, InstallerFailed, Some(1602), on()),
+        (true, InstallerFailed, Some(1625), on()),
+        // Gone before its exit could be read.
+        (true, InstallerFailed, None, on()),
+        // Given up on. It has no exit code today, and would not count with one.
+        (true, Timeout, None, on()),
+        (true, Timeout, Some(1603), on()),
+        (true, SucceededVerified, Some(0), on()),
+        (true, SucceededUnverified, Some(3010), on()),
+        (false, InstallerFailed, Some(1603), on()),
+        (
+            true,
+            InstallerFailed,
+            Some(1603),
+            Some(with(Before::Registered, false)),
+        ),
+        (
+            true,
+            InstallerFailed,
+            Some(1603),
+            Some(ServiceBefore::new(Before::Registered, None)),
+        ),
+        (true, InstallerFailed, Some(1603), None),
+    ] {
+        let case = format!("{per_machine} {status:?} {exit:?} {before:?}");
+        let asked = Cell::new(false);
+        let found = rolled_back_install(per_machine, &verdict(status, exit), before, || {
+            asked.set(true);
+            off_at(ROLLED_BACK)
+        });
+        assert!(found.is_none(), "{case}");
+        assert!(!asked.get(), "{case}: the record was read");
+    }
+}
+
+/// The verb restarts the service, and the worker that comes up reads when the
+/// record was last written (`failed_lately`): it is written right before the
+/// verb. A step that failed only after 120 s, a rollback that took 240 s more, a
+/// settle and a wait for another installer at their longest, a restart of 240 s.
+/// By then the installer's end is further back than the cooldown, and so is the
+/// marker from before its start.
+#[test]
+fn the_worker_the_verb_starts_finds_the_record_just_written() {
+    let ended = STARTED + 120 + 240 + 2;
+    let mut host = Host::rolled_back();
+    host.clock.set(secs(120)); // the first settle
+    host.installer_until = secs(120 + 179);
+    host.enable_takes = secs(240);
+    let failed = FailedInstall {
+        last_switch: off_at(i64::try_from(STARTED).unwrap() + 130),
+        ..rolled_back()
+    };
+    host.last_switch = failed.last_switch.clone();
+
+    let written = RefCell::new(Vec::new());
+    let (clock, tick) = (host.clock.clone(), host.clock.clone());
+    let settle = put_the_mode_back(
+        "Roomler",
+        &mut host,
+        true,
+        &failed,
+        || clock.get(),
+        |d| tick.set(tick.get() + d),
+        |_| written.borrow_mut().push(ended + clock.get().as_secs()),
+    );
+    assert_eq!(settle.unwrap().verdict, ServiceVerdict::Running);
+
+    let written = written.into_inner();
+    let [before_the_verb, after_it] = written[..] else {
+        panic!("{written:?}");
+    };
+    let up = after_it;
+    assert_eq!(up - before_the_verb, 240);
+
+    let record = InstallOutcome {
+        finished_unix: Some(ended),
+        ..verdict(InstallStatus::InstallerFailed, Some(1603))
+    };
+    let cooldown = STARTUP_UPDATE_COOLDOWN;
+    assert!(up - STARTED >= cooldown.as_secs(), "the marker's age");
+    assert!(up - ended >= cooldown.as_secs(), "the installer's end");
+    assert!(failed_lately::holds(&record, before_the_verb, up, cooldown));
+}
+
 /// What was not on before the install, or was not read, is not turned on, and
 /// neither is anything with the off switch set. Nothing is said: there is
 /// nothing to say.
@@ -204,14 +331,33 @@ fn a_mode_that_was_not_known_to_be_on_is_left() {
     }
 }
 
-/// An install that failed before it touched the service left the mode on.
+/// An install that failed before it touched the service left the mode on. There
+/// is nothing to wait for then, whatever Windows Installer does.
 #[test]
 fn a_mode_that_is_still_on_is_not_touched() {
     let mut host = Host::rolled_back();
     host.now = with(Before::Registered, true);
+    host.installer_until = secs(100);
     let (settle, said) = run(&mut host);
     assert!(settle.is_none() && host.did.is_empty());
     assert_eq!(said, "");
+    assert_eq!(host.clock.get(), Duration::ZERO, "it waited");
+}
+
+/// The record is to the second. A `disable-system-context` in the second the
+/// watcher started came after the updater had read the mode, and counts.
+#[test]
+fn a_switch_in_the_second_the_watcher_started_counts() {
+    let at_the_start = off_at(i64::try_from(STARTED).unwrap());
+    let mut host = Host::rolled_back();
+    host.last_switch = at_the_start.clone();
+    let failed = FailedInstall {
+        last_switch: at_the_start,
+        ..rolled_back()
+    };
+    let (settle, _) = run_with(&mut host, true, &failed);
+    assert!(settle.is_some());
+    assert_eq!(host.did, [format!("enable {EXE}")]);
 }
 
 /// A person turned it off after the install had ended, while the watcher settled
@@ -226,7 +372,8 @@ fn a_mode_a_person_turned_off_after_the_install_is_left() {
 }
 
 /// Off, and no `disable-system-context` of this install's in the record: one
-/// from before it, an enable, or no record. Whoever did it, not the rollback.
+/// from before it, an enable, or no record. Whoever did it, not the rollback, and
+/// no wait for Windows Installer would change that.
 #[test]
 fn a_mode_no_rollback_turned_off_is_left() {
     let before_the_install = i64::try_from(STARTED).unwrap() - 1;
@@ -237,13 +384,15 @@ fn a_mode_no_rollback_turned_off_is_left() {
     for last_switch in [off_at(before_the_install), on, None] {
         let mut host = Host::rolled_back();
         host.last_switch = last_switch.clone();
+        host.installer_until = secs(100);
         let failed = FailedInstall {
             last_switch,
             ..rolled_back()
         };
         let (settle, said) = run_with(&mut host, true, &failed);
         assert!(settle.is_none() && host.did.is_empty());
-        assert!(said.contains("not by this install's rollback"), "{said}");
+        assert!(said.contains("not this install's rollback"), "{said}");
+        assert_eq!(host.clock.get(), Duration::ZERO, "it waited");
     }
 }
 

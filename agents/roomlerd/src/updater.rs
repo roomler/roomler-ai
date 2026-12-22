@@ -3664,11 +3664,16 @@ pub async fn run_periodic(
         // until the next periodic wake-up. Field repro on operator
         // 2026-05-02: cooldown was working (no storm) but verification
         // by grep failed because the line hadn't been written yet.
-        let skip_first_check = first && recent_update_attempt(STARTUP_UPDATE_COOLDOWN);
-        if skip_first_check {
+        // #5098 — and one started by what follows a failed install, minutes later.
+        let held = first
+            .then(|| recent_update_attempt(STARTUP_UPDATE_COOLDOWN))
+            .and_then(|recent| {
+                crate::post_install::first_check_held(recent, STARTUP_UPDATE_COOLDOWN)
+            });
+        if let Some(why) = held {
             tracing::info!(
                 cooldown_secs = STARTUP_UPDATE_COOLDOWN.as_secs(),
-                "auto-updater: at-startup check suppressed by recent-install cooldown"
+                "auto-updater: at-startup check suppressed by {why}"
             );
             // FR-117 P1 — a daemon that just updated itself moves the companion
             // NOW, not after the full interval this cooldown makes it sleep.
@@ -3686,7 +3691,7 @@ pub async fn run_periodic(
         let mut ask: Option<UpdateAsk> = None;
         // FR-156 P2b — the pending push's look woke it.
         let mut look = false;
-        if !first || skip_first_check {
+        if !first || held.is_some() {
             let look_at = pending.as_ref().map(|p| p.look_at);
             tokio::select! {
                 _ = tokio::time::sleep_until(due) => {},

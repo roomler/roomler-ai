@@ -477,6 +477,15 @@ mod on_windows {
     /// 120 s for the start (`DEFAULT_RESTART_TIMEOUT_SECS`, `app.rs`).
     const ENABLE_BUDGET: Duration = Duration::from_secs(270);
 
+    /// Either child can start the service, and the record is written right before
+    /// it. The worker that comes up reads that as moments ago
+    /// ([`super::super::failed_lately`]) only while no child has as long as the
+    /// updater's cooldown.
+    const _: () = {
+        let cooldown = crate::updater::STARTUP_UPDATE_COOLDOWN.as_secs();
+        assert!(REGISTER_BUDGET.as_secs() < cooldown && ENABLE_BUDGET.as_secs() < cooldown);
+    };
+
     /// The per-Machine service as it is now, for the watcher of the install that
     /// is about to start.
     pub(crate) fn read_before() -> ServiceBefore {

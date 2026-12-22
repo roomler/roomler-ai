@@ -329,7 +329,7 @@ and `ephemeral` (`updater::RunRow`, taken at
 `agents/roomlerd/src/app.rs:4945`). On an OS stop the gate
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:477-483`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
-own row (`updater::stop_removal`, `:6218-6247`, at
+own row (`updater::stop_removal`, `:6223-6252`, at
 `agents/roomlerd/src/app.rs:6323-6351`):
 
 | The file at the stop | The stop removes |

@@ -126,6 +126,11 @@ pub(crate) mod missing_service;
 #[cfg(any(target_os = "windows", test))]
 mod rolled_back_mode;
 
+/// #5098 — a worker that starts soon after a failed update leaves its first
+/// check to the timer.
+mod failed_lately;
+pub(crate) use failed_lately::first_check_held;
+
 /// Wall-clock budget for waiting on the installer to finish.
 /// Conservative — the longest-observed install in the field is
 /// ~3 min on a Windows host with active EDR scanning the MSI.
@@ -581,17 +586,13 @@ pub fn watch(
     {
         let flavour = install_flavour(origin_exe.as_deref());
         // #5098 — first of all: what the record of the last SystemContext switch
-        // says now is the rollback's word, and a person's a moment later. Asked
-        // only where a failed install can have turned it off.
-        let failed = missing_service::handed_over()
-            .filter(|before| before.system_context == Some(true))
-            .filter(|_| flavour == crate::updater::WindowsInstallFlavour::PerMachine)
-            .filter(|_| outcome.status == InstallStatus::InstallerFailed)
-            .map(|before| rolled_back_mode::FailedInstall {
-                before,
-                started_unix: outcome.started_unix,
-                last_switch: missing_service::last_switch(),
-            });
+        // says now is the rollback's word, and a person's a moment later.
+        let failed = rolled_back_mode::rolled_back_install(
+            flavour == crate::updater::WindowsInstallFlavour::PerMachine,
+            &outcome,
+            missing_service::handed_over(),
+            missing_service::last_switch,
+        );
         let _ = write_outcome(&outcome);
         ensure_service_running(
             &mut outcome,
