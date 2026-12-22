@@ -1199,8 +1199,12 @@ fn service_exists(name: &str) -> bool {
 
 #[cfg(target_os = "windows")]
 fn run_quiet(cmd: &str, args: &[&str]) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    // #5098 — as in `service_exists`: a console of its own with no window.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let status = std::process::Command::new(cmd)
         .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()?;
