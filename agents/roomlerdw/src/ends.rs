@@ -30,8 +30,8 @@ pub const NO_ENROLLMENT: i32 = 78;
 /// (`daemon_error::INSTALL_IN_FLIGHT_EXIT_CODE`): the new task's one-shots
 /// start the daemon after the install.
 pub const INSTALL_IN_FLIGHT: i32 = 75;
-/// The launcher could not start the daemon at all. 127 is the shell's
-/// command-not-found, as in `roomler-cli-shim`.
+/// The launcher started no daemon, and has no OS error to give (else
+/// [`no_daemon`]). 127 is the shell's command-not-found, as in `roomler-cli-shim`.
 pub const NO_DAEMON: i32 = 127;
 
 /// The backoff before a restart: the service supervisor's
@@ -110,8 +110,8 @@ pub fn supervise_wanted(value: Option<&OsStr>) -> bool {
 pub trait Seam {
     /// A started daemon.
     type Daemon;
-    /// Start the daemon; `None` when it could not be started.
-    fn spawn(&mut self) -> Option<Self::Daemon>;
+    /// Start the daemon, or the error of a start that failed.
+    fn spawn(&mut self) -> std::io::Result<Self::Daemon>;
     /// Wait for it to end, and its exit code.
     fn wait(&mut self, daemon: Self::Daemon) -> i32;
     /// `SM_SHUTTINGDOWN`: the session is ending.
@@ -138,8 +138,8 @@ pub fn launch<S: Seam, A: AsRef<OsStr>>(args: &[A], switch: Option<&OsStr>, seam
 /// before P2, and still every verb but the daemon's run.
 pub fn wait_once<S: Seam>(seam: &mut S) -> i32 {
     match seam.spawn() {
-        Some(daemon) => seam.wait(daemon),
-        None => NO_DAEMON,
+        Ok(daemon) => seam.wait(daemon),
+        Err(error) => no_daemon(&error),
     }
 }
 
@@ -149,18 +149,23 @@ pub fn wait_once<S: Seam>(seam: &mut S) -> i32 {
 pub fn supervise<S: Seam>(seam: &mut S) -> i32 {
     let mut failures: u32 = 0;
     // The code to leave with if the session ends while the launcher waits to
-    // start again: the last daemon's, or [`NO_DAEMON`] after a failed start.
+    // start again: the last daemon's, or the last failed start's [`no_daemon`].
+    // A session that ends before any start leaves with the plain [`NO_DAEMON`]:
+    // nothing was tried, so there is no error to give.
     let mut last = NO_DAEMON;
     loop {
         if seam.session_ending() {
             return last;
         }
         let started = seam.now();
-        let Some(daemon) = seam.spawn() else {
-            last = NO_DAEMON;
-            failures = failures.saturating_add(1);
-            seam.sleep(backoff(failures));
-            continue;
+        let daemon = match seam.spawn() {
+            Ok(daemon) => daemon,
+            Err(error) => {
+                last = no_daemon(&error);
+                failures = failures.saturating_add(1);
+                seam.sleep(backoff(failures));
+                continue;
+            }
         };
         let code = seam.wait(daemon);
         last = code;
@@ -176,5 +181,25 @@ pub fn supervise<S: Seam>(seam: &mut S) -> i32 {
                 seam.sleep(backoff(failures));
             }
         }
+    }
+}
+
+/// #5098 — the base of [`no_daemon`]'s codes: "127", then six digits.
+pub const NO_DAEMON_BASE: i32 = 127_000_000;
+
+/// #5098 — the code the launcher leaves with when it could not start the daemon:
+/// [`NO_DAEMON_BASE`] plus the OS error, so that the decimal msiexec's log and
+/// `LastTaskResult` keep reads "127, then the number": 127000002 is Windows
+/// error 2, file not found, and 127000005 is 5, access denied. The launcher
+/// writes nothing itself, so its exit code is the one place for the reason.
+///
+/// The plain [`NO_DAEMON`] when the error carries no number, or one the six
+/// digits cannot hold (Windows' system error codes are 16-bit). Never zero, so
+/// `Return='check'` still fails the install; and below 0x40000000, so never an
+/// exception code or an HRESULT.
+pub fn no_daemon(error: &std::io::Error) -> i32 {
+    match error.raw_os_error() {
+        Some(number @ 1..=999_999) => NO_DAEMON_BASE + number,
+        _ => NO_DAEMON,
     }
 }

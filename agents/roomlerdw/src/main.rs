@@ -57,6 +57,8 @@
 //!   carries too, and a task-supervised daemon points its own stderr at that log
 //!   (`logging::send_stderr_to_the_log`). The launcher writes nothing itself: it
 //!   must not touch the data tree, so the daemon's own log shows each start.
+//! * A start that failed has no daemon to log it, so its exit code carries
+//!   Windows' error number (#5098, [`ends::no_daemon`]): 127000005 is error 5.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -79,8 +81,10 @@ fn main() {
 
 #[cfg(windows)]
 fn run() -> i32 {
-    let Ok(me) = std::env::current_exe() else {
-        return ends::NO_DAEMON;
+    let me = match std::env::current_exe() {
+        Ok(me) => me,
+        // No path to the daemon either: the same end as a start that failed.
+        Err(error) => return ends::no_daemon(&error),
     };
     shut_down_after_the_daemon();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -112,7 +116,7 @@ struct Launcher {
 impl ends::Seam for Launcher {
     type Daemon = std::process::Child;
 
-    fn spawn(&mut self) -> Option<std::process::Child> {
+    fn spawn(&mut self) -> std::io::Result<std::process::Child> {
         use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
@@ -125,8 +129,7 @@ impl ends::Seam for Launcher {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+            .spawn()?;
         if let Some(job) = self.job {
             // A daemon that is already gone refuses this, and `wait` answers for it.
             // SAFETY: both handles are valid and owned here for the whole call.
@@ -137,7 +140,7 @@ impl ends::Seam for Launcher {
                 );
             }
         }
-        Some(daemon)
+        Ok(daemon)
     }
 
     fn wait(&mut self, mut daemon: std::process::Child) -> i32 {
@@ -217,16 +220,20 @@ mod tests {
 
     use super::ends::{self, End, Seam};
     use std::ffi::OsStr;
+    use std::io;
     use std::time::Duration;
 
     const SEC: Duration = Duration::from_secs(1);
 
-    /// A scripted host. Each start takes the next entry of `starts`: a daemon
-    /// that runs for the given time and ends with the given code, or `None`, a
-    /// start that fails. The session is ending once `ending_from` starts have
-    /// been tried, or once the launcher has slept `ending_after_sleeps` times.
+    /// One start: a daemon that runs for the given time and ends with the given
+    /// code, or a start that fails, with the OS error when there is one.
+    type Start = Result<(i32, Duration), Option<i32>>;
+
+    /// A scripted host. Each start takes the next entry of `starts`. The session
+    /// is ending once `ending_from` starts have been tried, or once the launcher
+    /// has slept `ending_after_sleeps` times.
     struct Script {
-        starts: Vec<Option<(i32, Duration)>>,
+        starts: Vec<Start>,
         tried: usize,
         ending_from: Option<usize>,
         ending_after_sleeps: Option<usize>,
@@ -235,7 +242,7 @@ mod tests {
     }
 
     impl Script {
-        fn new(starts: Vec<Option<(i32, Duration)>>) -> Self {
+        fn new(starts: Vec<Start>) -> Self {
             Self {
                 starts,
                 tried: 0,
@@ -265,13 +272,13 @@ mod tests {
     impl Seam for Script {
         type Daemon = (i32, Duration);
 
-        fn spawn(&mut self) -> Option<(i32, Duration)> {
+        fn spawn(&mut self) -> io::Result<(i32, Duration)> {
             let start = *self
                 .starts
                 .get(self.tried)
                 .unwrap_or_else(|| panic!("start {} was not in the script", self.tried + 1));
             self.tried += 1;
-            start
+            start.map_err(failed)
         }
 
         fn wait(&mut self, (code, ran): (i32, Duration)) -> i32 {
@@ -296,12 +303,20 @@ mod tests {
         }
     }
 
-    fn crash() -> Option<(i32, Duration)> {
-        Some((1, SEC))
+    /// The error of a start that failed, with the OS error `number` or without.
+    fn failed(number: Option<i32>) -> io::Error {
+        number.map_or_else(
+            || io::Error::other("no number"),
+            io::Error::from_raw_os_error,
+        )
     }
 
-    fn stop() -> Option<(i32, Duration)> {
-        Some((ends::CLEAN_EXIT, SEC))
+    fn crash() -> Start {
+        Ok((1, SEC))
+    }
+
+    fn stop() -> Start {
+        Ok((ends::CLEAN_EXIT, SEC))
     }
 
     #[test]
@@ -315,7 +330,7 @@ mod tests {
             (75, "install-in-flight"),
         ] {
             assert_eq!(ends::end_of(code, false), End::Leave(word));
-            let mut host = Script::new(vec![Some((code, SEC))]);
+            let mut host = Script::new(vec![Ok((code, SEC))]);
             assert_eq!(ends::supervise(&mut host), code);
             assert_eq!(host.ran(), 1, "{word}");
             assert!(host.slept.is_empty(), "{word}: {:?}", host.slept);
@@ -367,7 +382,7 @@ mod tests {
             crash(),
             crash(),
             crash(),
-            Some((1, ends::HEALTHY_RUN)),
+            Ok((1, ends::HEALTHY_RUN)),
             stop(),
         ]);
         assert_eq!(ends::supervise(&mut host), 0);
@@ -378,7 +393,7 @@ mod tests {
             crash(),
             crash(),
             crash(),
-            Some((1, ends::HEALTHY_RUN - SEC)),
+            Ok((1, ends::HEALTHY_RUN - SEC)),
             stop(),
         ]);
         assert_eq!(ends::supervise(&mut host), 0);
@@ -389,10 +404,44 @@ mod tests {
     fn a_start_that_fails_is_tried_again() {
         // The file held at sign-in (an EDR's scan): two failed starts, then the
         // daemon runs and is stopped.
-        let mut host = Script::new(vec![None, None, stop()]);
+        let mut host = Script::new(vec![Err(Some(32)), Err(None), stop()]);
         assert_eq!(ends::supervise(&mut host), 0);
         assert_eq!(host.ran(), 1);
         assert_eq!(host.slept, [2, 4].map(|s| s * SEC));
+    }
+
+    /// #5098 — "127, then the number", in the decimal that msiexec's log and
+    /// `LastTaskResult` show; the plain 127 without a number that fits. Written
+    /// out, because the docs and installer-smoke name the values.
+    #[test]
+    fn a_start_that_failed_leaves_with_the_os_error_after_127() {
+        for (number, code) in [
+            (Some(2), 127_000_002),
+            (Some(5), 127_000_005),
+            (Some(216), 127_000_216),
+            // A software restriction policy's refusal.
+            (Some(1260), 127_001_260),
+            (Some(65_535), 127_065_535),
+            (Some(999_999), 127_999_999),
+            (Some(1_000_000), 127),
+            // An HRESULT, 0x800704EC.
+            (Some(0x8007_04EC_u32 as i32), 127),
+            (Some(i32::MAX), 127),
+            (Some(0), 127),
+            (None, 127),
+        ] {
+            assert_eq!(ends::no_daemon(&failed(number)), code, "{number:?}");
+            // Under every exception code, and never a success.
+            assert!((1..0x4000_0000).contains(&code), "{code}");
+            // A verb is tried once, and leaves with it.
+            let mut host = Script::new(vec![Err(number)]);
+            assert_eq!(
+                ends::launch(&["enable-system-context"], None, &mut host),
+                code
+            );
+            assert_eq!(host.tried, 1);
+            assert!(host.slept.is_empty());
+        }
     }
 
     #[test]
@@ -408,17 +457,23 @@ mod tests {
 
         // A session that ends while the launcher waits to start again after a
         // stall: no start into it, and the last daemon's code.
-        let mut host = Script::new(vec![Some((2, SEC)), crash()]).ending_after_sleeps(1);
+        let mut host = Script::new(vec![Ok((2, SEC)), crash()]).ending_after_sleeps(1);
         assert_eq!(ends::supervise(&mut host), 2);
         assert_eq!(host.tried, 1);
         assert_eq!(host.slept, [2 * SEC]);
 
-        // The same after a failed start: the launcher's own code for it.
-        let mut host = Script::new(vec![crash(), None, crash()]).ending_after_sleeps(2);
-        assert_eq!(ends::supervise(&mut host), ends::NO_DAEMON);
+        // The same after a failed start: the launcher's own code for it, with
+        // the error of the last start that failed (#5098).
+        let mut host = Script::new(vec![crash(), Err(Some(5)), crash()]).ending_after_sleeps(2);
+        assert_eq!(ends::supervise(&mut host), 127_000_005);
         assert_eq!(host.tried, 2);
+        let mut host =
+            Script::new(vec![Err(Some(5)), Err(Some(2)), crash()]).ending_after_sleeps(2);
+        assert_eq!(ends::supervise(&mut host), 127_000_002);
+        let mut host = Script::new(vec![Err(Some(5)), Err(None), crash()]).ending_after_sleeps(2);
+        assert_eq!(ends::supervise(&mut host), ends::NO_DAEMON);
 
-        // Ending before the first start: nothing is started.
+        // Ending before the first start: nothing is started, so no error either.
         let mut host = Script::new(vec![]).ending_from(0);
         assert_eq!(ends::supervise(&mut host), ends::NO_DAEMON);
         assert_eq!(host.tried, 0);
@@ -457,7 +512,7 @@ mod tests {
         }
 
         // A verb whose start fails leaves at once with the launcher's code.
-        let mut host = Script::new(vec![None]);
+        let mut host = Script::new(vec![Err(None)]);
         assert_eq!(
             ends::launch(&["--version"], None, &mut host),
             ends::NO_DAEMON
