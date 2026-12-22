@@ -463,7 +463,7 @@ async fn model_open(
             .remote_addr
             .parse::<IpAddr>()
             .ok()
-            .map(|ip| (pair.remote_kind, ip)),
+            .map(|ip| (pair.far_end_kind(), ip)),
     });
     let mut guard = ModelGuard::new(session_id, key);
     guard.path = pm::default_path();

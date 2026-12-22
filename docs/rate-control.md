@@ -392,8 +392,10 @@ link loop gone quiet with this climbing is rule (b) (`peer.rs:5637`, `:10906`).
 
 ### The ceiling learner (FR-35 P1) — growth above the nominal
 
-On a constrained (relayed) session the AIMD runs under a ceiling, and that
-ceiling used to be a fleet constant: `relay_max_bps` = 3 Mbps (`mod.rs:940`,
+On a constrained (relayed) session the AIMD runs under a ceiling (which pairs
+count as relayed is the carrier rule's word, a relay learnt as peer-reflexive
+included since #5099: [remote-control.md §11.9](remote-control.md#119-the-carrier-a-session-rides-fr-102-p9c)),
+and that ceiling used to be a fleet constant: `relay_max_bps` = 3 Mbps (`mod.rs:940`,
 env `ROOMLERD_RELAY_MAX_KBPS`), the encoder opened at 85 % of it. One constant
 cannot be right for the fleet. The real `neo16 → CORPLAP-2` DERP path, measured
 2026-08-29, sustains ~6–9 Mbps and absorbs short bursts far above; other corp
@@ -1892,7 +1894,7 @@ barely longer while the queue stands still. On d the T3 abandons what is out
 P9c)`, [remote-control.md §11.9](remote-control.md#119-the-carrier-a-session-rides-fr-102-p9c))
 names, right after `carrier`, what carries the agent's own TURN allocation for the
 nominated pair: `relay_transport` (`relay_transport_of`,
-`agents/roomlerd/src/session_carrier.rs:690`; the line, `:928`). A relay candidate names
+`agents/roomlerd/src/session_carrier.rs:760`; the line, `:1030`). A relay candidate names
 its relayed address, which is UDP whatever carries the allocation to the TURN server, so
 the pair alone cannot tell TURN over UDP from TURN over TCP or TLS. The vendored
 webrtc-ice stamps each relay candidate it gathers with its TURN URL's transport and
@@ -6059,7 +6061,7 @@ flowchart TD
 | `v2` | | the key's version |
 | carrier | FR-102's word for the selected pair (`session_carrier::carrier_of`) | `direct`, `turn`, `turn_local`, `overlay_direct`, `overlay_turn`, `derp`, `org_relay`. An overlay relay adds its transport when the overlay names it (`derp/tcp`), as FR-79 V2's key did. An overlay carrier never shares a word with any other. `unknown` gives no key |
 | `u:<user>` | the controlling user's id, from the session's `rc:request` | 24 hex, lower case. No user gives no key: an anonymous key would merge every viewer |
-| viewer network | the viewer's candidates, as it trickled them, and the selected remote | the first that exists: (1) its server-reflexive addresses that are not overlay addresses, a public one before a private one, then the lowest IPv4, else the lowest IPv6, masked: `n:203.0.113.0/24`, `n:2001:db8:1::/48`; (2) the selected remote when it is the viewer's own address (not a relay candidate, not an overlay address), masked; (3) the selected remote when it is an overlay address, whole, `o:<address>`: it names a device, not a network; (4) `n:?` |
+| viewer network | the viewer's candidates, as it trickled them, and the selected remote | the first that exists: (1) its server-reflexive addresses that are not overlay addresses, a public one before a private one, then the lowest IPv4, else the lowest IPv6, masked: `n:203.0.113.0/24`, `n:2001:db8:1::/48`; (2) the selected remote when it is the viewer's own address (not a relay candidate, nor a relay learnt as peer-reflexive, #5099, not an overlay address), masked; (3) the selected remote when it is an overlay address, whole, `o:<address>`: it names a device, not a network; (4) `n:?` |
 
 The relay worker's address is never in the key, so two TURN workers serving one viewer
 are one entry (AC8). The key stays in the local file. A line carries `key_id` (the first
@@ -8859,7 +8861,7 @@ The order in the hand-off loop is the followers' fan-out first (`pipeline.fan_ou
 withheld packet goes no further (`:10565`); then the hand-off (`:10571`). The `Full` arm reports the shed to
 the gate and asks there (`:10603`). A cell pins that order on the pump's text, since the pump compiles only
 with `ffmpeg-encoder` (`the_ffmpeg_pump_asks_the_chain_rule_after_the_fan_out_and_reports_each_shed`,
-`:16398`).
+`:16402`).
 
 **What ends the withholding** is the packet's own key flag, bit 0 of its record, the bit the viewer's
 leading-delta gate reads. Every FFmpeg backend takes it from the packet's `AV_PKT_FLAG_KEY` in one place,
