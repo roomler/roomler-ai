@@ -134,7 +134,8 @@
                              service earlier in the sequence, so StartServices finds
                              it. Belt-and-suspenders next to the DisableSystemContext
                              restart. Wait='no' so a slow start never fails the
-                             install; stop/remove stay with the Unregister CA. -->
+                             install; the stop and the removal stay with
+                             StopServiceForUpgrade and UnregisterService. -->
                         <ServiceControl Id='StartRoomlerSvc' Name='Roomler'
                                         Start='install' Wait='no' />
                     </Component>
@@ -360,10 +361,11 @@
 
           #3115: it never deletes the service. An existing entry (a
           reinstall of the same version, a repair) is reconfigured in
-          place and keeps running; a missing one is created; one an
-          earlier delete still holds (1072: the old product's removal
-          in a major upgrade, whose binary waited 5 s for the stop) is
-          waited out first, within a bound derived from the host's own
+          place and keeps running, and so is the one an upgrade keeps
+          (StopServiceForUpgrade, #5110); a missing one is created; one
+          an earlier delete still holds (1072: the removal of an old
+          product from before #5110) is waited out first, within a
+          bound derived from the host's own
           shutdown (win_service/lifecycle.rs). Up to 0.4.189 it deleted
           and re-created the service after waiting at most 5 s for the
           stop, less than the worker's own 8 s graceful budget, and a
@@ -371,11 +373,12 @@
 
           Return="ignore", kept on purpose (reviewed in #3115). Under
           "check" a failure here rolls the whole transaction back, and
-          nothing in a rollback re-creates a service: neither this CA
-          nor UnregisterService has a rollback partner, and the service
+          nothing in a rollback re-creates a service: no CA has a
+          rollback partner that would, and the service
           is not in the ServiceInstall table. A major upgrade rolled
-          back after the old product's removal (which deletes the
-          service) restores the old files with NO service. With
+          back after the removal of an old product from before #5110
+          (which deletes the service) restores the old files with NO
+          service. With
           "ignore" the install goes on: the SystemContext action that
           follows restarts the service, StartRoomlerSvc starts it, and
           a failure here surfaces in EnableSystemContext ("check"),
@@ -406,10 +409,12 @@
         <!--
           Symmetric uninstall hook: tear down the SCM service before
           the EXE is removed from disk (the action shells out to the
-          EXE itself, so it must still be present). Only fires during
-          full uninstall (REMOVE="ALL"), which includes this product's
-          removal by a later version's major upgrade; maintenance /
-          repair leaves the service registration alone. #3115: it waits
+          EXE itself, so it must still be present). Only fires during a
+          full uninstall; maintenance / repair leaves the service
+          registration alone, and since #5110 so does this product's
+          removal by a later version's major upgrade, which has
+          REMOVE="ALL" too and which UPGRADINGPRODUCTCODE tells apart:
+          StopServiceForUpgrade, below. #3115: it waits
           for the stop, and for the host process to exit, within a
           bound derived from the host's own shutdown before it deletes.
         -->
@@ -418,6 +423,59 @@
             FileKey='roomlerdw_exe'
             ExeCommand='service uninstall --as-service'
             Execute='deferred'
+            Impersonate='no'
+            Return='ignore' />
+
+        <!--
+          #5110: this product's removal by a later version's major upgrade.
+          It stops the service, waits for its host process to exit within the
+          bound UnregisterService has, and leaves the service REGISTERED: the
+          new product's RegisterService rewrites the entry in place.
+
+          While the removal deleted the service, a program that held it open,
+          as an open Services window can, made Windows only mark it for
+          deletion. RegisterService then failed after 45 s, the install went
+          on without a service or rolled back without one, and once that
+          program let go the device had none and stayed offline. Now nothing
+          is deleted, so there is nothing to hold up, and an upgrade that fails
+          leaves the entry, its Environment and its start type where they were.
+
+          It is the OLD product's table that runs in an upgrade, so this counts
+          from the first update FROM a release that has it. RegisterService's
+          wait for a marked entry, the carry of the Environment below and the
+          watcher's registration stay for updates from older ones.
+
+          Restart Manager has stopped the service already where it is on (in
+          this removal's InstallValidate). Where it is off by policy this is
+          the stop, before RemoveFiles. A plain stop, as the delete's was:
+          FR-153 (P1b) gives it the mark that keeps an ephemeral device's row.
+        -->
+        <CustomAction
+            Id='StopServiceForUpgrade'
+            FileKey='roomlerdw_exe'
+            ExeCommand='service stop --as-service --for-upgrade'
+            Execute='deferred'
+            Impersonate='no'
+            Return='ignore' />
+
+        <!--
+          #5110: the upgrade that removed this product failed, and the service
+          has to run THIS product again. A rollback plays the script backwards,
+          and this sits right before StopServiceForUpgrade and so before
+          RemoveFiles: it runs once this product's files are back, the launcher
+          among them. The service is stopped by then, or runs the failed
+          product's roomlerd.exe under the name Windows Installer moved it to,
+          where RollbackSystemContext restarted it; so this is a restart, not a
+          start. Restart Manager starts what it stopped after a rollback too,
+          but only where it is on, and it leaves a running service alone.
+          The bound is a transition's: the steps before it may have used most of
+          the 10 min after which a self-update's watcher ends msiexec.
+        -->
+        <CustomAction
+            Id='RestartServiceOnRollback'
+            FileKey='roomlerdw_exe'
+            ExeCommand='restart-service --timeout-secs 60'
+            Execute='rollback'
             Impersonate='no'
             Return='ignore' />
 
@@ -542,9 +600,9 @@
           tell: the switch lives in the service's Environment, a
           REG_MULTI_SZ that AppSearch hands over with its NUL separators
           (a condition sees an empty string, measured), and by the time a
-          deferred action runs, a major upgrade's removal of the old
-          product has deleted the service with it (up to 0.4.189 every
-          RegisterService did too; since #3115 a reinstall keeps it). So
+          deferred action runs, a major upgrade's removal of an old
+          product from before #5110 has deleted the service with it (a
+          reinstall keeps it since #3115, an upgrade since #5110). So
           the freshly laid binary decides, from the product's own record
           of the last enable/disable in %PROGRAMDATA%\roomler, which no
           install touches. It then runs the matching enable or disable, so
@@ -561,7 +619,9 @@
             Return='ignore' />
 
         <!--
-          #3375: carry the service's Environment across a major upgrade.
+          #3375: carry the service's Environment across a major upgrade from
+          a release before #5110. (From one that has it the service is never
+          deleted: the restore then writes the same entries over themselves.)
           The old product's removal runs ITS UnregisterService, which deletes
           the service, and the Environment value goes with the key. The new
           RegisterService then creates an entry with none, and up to 0.4.199
@@ -683,7 +743,8 @@
             <!--
               #3375: before InstallInitialize, so before the old product's
               removal (MajorUpgrade is afterInstallInitialize), which deletes
-              the service and its Environment.
+              the service and its Environment when that product is from before
+              #5110.
             -->
             <Custom Action='CaptureServiceEnvironment' Before='InstallInitialize'>
                 WIX_UPGRADE_DETECTED AND NOT (REMOVE="ALL")
@@ -744,7 +805,17 @@
                 NOT ENABLE_SYSTEM_CONTEXT AND NOT (REMOVE="ALL")
             </Custom>
             <Custom Action='UnregisterService' Before='RemoveFiles'>
-                REMOVE="ALL"
+                REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE
+            </Custom>
+            <!--
+              #5110: an upgrade's removal of this product stops the service and
+              keeps it, and the rollback partner comes right before it.
+            -->
+            <Custom Action='StopServiceForUpgrade' Before='UnregisterService'>
+                REMOVE="ALL" AND UPGRADINGPRODUCTCODE
+            </Custom>
+            <Custom Action='RestartServiceOnRollback' Before='StopServiceForUpgrade'>
+                REMOVE="ALL" AND UPGRADINGPRODUCTCODE
             </Custom>
         </InstallExecuteSequence>
     </Product>

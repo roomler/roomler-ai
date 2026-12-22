@@ -7,8 +7,10 @@
 //!
 //! The MSI's `MajorUpgrade` is `afterInstallInitialize`
 //! (`agents/roomlerd/wix-perMachine/main.wxs`), so the old product is removed
-//! before the new files land, and the old product's `UnregisterService`
-//! deletes the service: its registry key goes, and `Environment` with it. The
+//! before the new files land. The `UnregisterService` of a product from before
+//! #5110 deletes the service there: its registry key goes, and `Environment`
+//! with it. (From one that has #5110 an upgrade keeps the service, and the carry
+//! writes the same entries over themselves.) The
 //! new `RegisterService` creates a fresh entry, and only the SystemContext
 //! switch came back, written by the action after it. Every other entry
 //! `roomlerd set-service-env-var` wrote lapsed at the next release, the

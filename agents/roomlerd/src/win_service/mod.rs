@@ -236,8 +236,8 @@ fn service_info(exe_path: &Path) -> ServiceInfo {
 ///   no window without a registered service, and its `Environment` (the
 ///   SystemContext switch) survives;
 /// - a missing one is created;
-/// - one an earlier delete still holds (1072: a major upgrade's removal of the
-///   old product, whose binary waited only 5 s for the stop) is waited out,
+/// - one an earlier delete still holds (1072: a major upgrade's removal of an
+///   old product from before #5110, which deletes the service) is waited out,
 ///   then created.
 ///
 /// A host that still has the pre-rename LEGACY `RoomlerAgentService` has it
@@ -331,8 +331,8 @@ fn apply_recovery_actions(service: &windows_service::service::Service) -> Result
 /// each is stopped, waited for — STOPPED and its host process gone, within a
 /// bound derived from the host's own shutdown — deleted, and waited for until
 /// the SCM no longer knows it. Used by `service uninstall --as-service` and the
-/// MSI's `UnregisterService` (a full uninstall, and the old product's removal
-/// during a major upgrade). Both tolerate "not installed", so a
+/// MSI's `UnregisterService` (a full uninstall; up to #5110 the old product's
+/// removal during a major upgrade too). Both tolerate "not installed", so a
 /// partially-migrated or partially-installed machine still uninstalls
 /// cleanly, and a failure on one does not skip the other.
 pub fn uninstall() -> Result<()> {
@@ -348,6 +348,35 @@ pub fn uninstall() -> Result<()> {
         }
     }
     first_err.map_or(Ok(()), Err)
+}
+
+/// #5110 — the per-Machine MSI's `StopServiceForUpgrade`: the old product's
+/// removal during a major upgrade stops the service and leaves it registered
+/// ([`lifecycle::stop_and_keep`]), and the new product's [`install`] rewrites
+/// the entry in place. Answers what it found; a service that did not stop in
+/// time is an error, which the MSI ignores and the installer log keeps.
+pub fn stop_for_upgrade() -> Result<String> {
+    use lifecycle::Kept;
+    let scm = lifecycle::LiveScm::connect(ServiceManagerAccess::CONNECT)?;
+    match lifecycle::stop_and_keep(&scm, NEW_SERVICE_NAME, lifecycle::Bounds::PRODUCTION)? {
+        Kept::Absent => Ok(format!(
+            "{NEW_SERVICE_NAME}: not registered, nothing to stop."
+        )),
+        Kept::Stopped { stopping } => {
+            tracing::info!(
+                service = NEW_SERVICE_NAME,
+                ?stopping,
+                "stopped for the upgrade"
+            );
+            Ok(format!(
+                "{NEW_SERVICE_NAME}: stopped for the upgrade, and still registered."
+            ))
+        }
+        Kept::StillRunning { stopping } => bail!(
+            "{NEW_SERVICE_NAME} did not stop within {} s ({stopping:?}); it stays registered",
+            lifecycle::STOP_WAIT_BOUND.as_secs()
+        ),
+    }
 }
 
 fn log_retired(name: &str, retired: &lifecycle::Retired) {

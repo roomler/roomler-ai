@@ -340,8 +340,8 @@ refusal, a refused connection and a name that does not resolve read as before.
 
 | Where | Ran out before the request was sent | Added once it was sent |
 |---|---|---|
-| `roomlerd enroll` (`agents/roomlerd/src/app.rs:3043`) | `Error: enrollment failed`, caused by "the server did not answer in time. Check this computer's network or proxy, then run `roomlerd enroll` again." | "The server may have used the enrollment token before its answer was lost: if `roomlerd enroll` then says the token was already used, get a new one (or pair again) and run it again." |
-| `roomlerd re-enroll` (`app.rs:3550`) | `Error: re-enrollment failed`, caused by the same words, ending "then run `roomlerd re-enroll` again." | "… if `roomlerd re-enroll` then says the token was already used, get a new one and run it again." |
+| `roomlerd enroll` (`agents/roomlerd/src/app.rs:3060`) | `Error: enrollment failed`, caused by "the server did not answer in time. Check this computer's network or proxy, then run `roomlerd enroll` again." | "The server may have used the enrollment token before its answer was lost: if `roomlerd enroll` then says the token was already used, get a new one (or pair again) and run it again." |
+| `roomlerd re-enroll` (`app.rs:3567`) | `Error: re-enrollment failed`, caused by the same words, ending "then run `roomlerd re-enroll` again." | "… if `roomlerd re-enroll` then says the token was already used, get a new one and run it again." |
 | a pushed join (`agents/roomlerd/src/org_join.rs:174`), in the device's log as `rc:agent.join_org failed` | "exchanging the pushed enrollment token: the server did not answer in time. Add the device to that organization again (Add to another organization)." | "The server may have used the pushed enrollment token before its answer was lost: if that organization then lists the device as already added, remove it on that organization's Devices page and add it again." |
 | the companion's Enroll (`agents/roomler-desktop/src/commands.rs:752`) | "Enrollment failed: the server did not answer in time. Check this computer's network or proxy, then try again." | "The server may have used the enrollment token before its answer was lost: if trying again says the token was already used, get a new one and enroll with it." |
 | the companion's Re-enroll (`commands.rs:825`) | "Re-enrollment failed: …", the same words | "… get a new one and re-enroll with it." |
@@ -445,7 +445,7 @@ new name. Two changes close it:
 
 | Where | What it does |
 |---|---|
-| the daemon's start (`agents/roomlerd/src/app.rs:4320`, `crates/agent-core/src/config.rs:4990`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
+| the daemon's start (`agents/roomlerd/src/app.rs:4337`, `crates/agent-core/src/config.rs:4990`) | The saves a daemon makes while it starts (a migration, a minted key, the crash bookkeeping) write the copy it loaded. Each one now checks first that the file is still the one it loaded or last wrote itself. A config another process wrote in the meantime is not written over; the daemon runs it from its next start. Every later writer already reloads under the daemon's write lock. On a one-row Mac, root's daemon takes the one-row lock for each of these saves (FR-155 P3b): a start that finds it held writes nothing, connects, and saves its changes once the lock is free. |
 | the wizard (`agents/roomler-setup/src/orchestrator_agent.rs:660`, `:1009`) | On a perMachine reinstall it reads the config to fold into only once the daemon the MSI restarted answers on its LocalAPI (up to 90 s), which a daemon serves only after its startup saves, so an older daemon's save cannot land after the wizard's write either. After the write it asks that daemon to restart through its own LocalAPI (`RestartDaemon`, the companion's Apply now), as `install.sh` restarts the Linux unit. That is the internal arm: the restart is not counted as a crash, and an ephemeral device does not take it for the OS stop that unenrolls it. When the daemon declines or does not answer, the Done page says why: the enrollment is written and takes effect at its next start. |
 
 **A reinstall of the pre-logon service needs Roomler Setup run as
@@ -743,9 +743,9 @@ file is a *normal* answer for that caller.
 A start restores a missing file too (#4157). An enrolled device's start whose `config.toml` is missing but whose `config.toml.prev`
 loads and holds an enrollment takes the single-instance lock, then `load` restores the copy with the *"config missing — RESTORED"*
 line and without its run marks, so the next start counts no crash (`agents/roomlerd/src/app/config_at_start.rs:52`,
-`agents/roomlerd/src/app.rs:4142-4147`). With no copy, or one that does not load or holds no enrollment, it stops with
+`agents/roomlerd/src/app.rs:4159-4164`). With no copy, or one that does not load or holds no enrollment, it stops with
 *"no config found"* before the lock, as before. An unenrolled one-row Mac's screen worker never restores at its start: it writes the
-person a new file with no enrollment (`agents/roomlerd/src/app.rs:4292-4304`). Nor does the macOS supervisor's enrolled worker
+person a new file with no enrollment (`agents/roomlerd/src/app.rs:4309-4321`). Nor does the macOS supervisor's enrolled worker
 (`run --supervised` without `--unenrolled`): it ends as before, with exit 78, because on a one-row Mac an earlier release converted, the person's `config.toml.prev` can still hold the enrollment that moved to root (#4184; a conversion now keeps its new file there).
 Since #4379 that worker restores no copy when its `config.toml` is there and does not load either: it ends with exit 78 and its own
 line, *"the config at … does not load (…), and this worker does not restore its last good copy"*, both files left as they are
@@ -975,8 +975,8 @@ Details worth knowing:
   **leaving it out keeps the mode the machine was last switched to** (#1727).
   The installer runs `roomlerd keep-system-context`, which follows the product's
   own record of the last `enable-system-context` / `disable-system-context`
-  (`%PROGRAMDATA%\roomler\last-system-context-attempt.json`). A major upgrade
-  re-creates the service, so the switch itself does not survive one; since
+  (`%PROGRAMDATA%\roomler\last-system-context-attempt.json`). An upgrade
+  from a release before #5110 re-creates the service, so the switch itself is lost; since
   #3115 a reinstall of the same version keeps the service, switch included
   ([below](#what-an-msi-run-does-to-the-roomler-service)). From 0.4.200 an
   upgrade carries every other entry of the service's `Environment` across
@@ -1443,7 +1443,7 @@ flowchart TD
 |---|---|---|
 | A hand upgrade while the daemon is still starting | The stop event does not exist yet, so nothing stops it: the daemon runs on renamed files, and the one-shots exit 8, until the next sign-in | The window is the seconds before `run_cmd`'s last `select!`. `installer-smoke` waits 45 s for it |
 | A disk that is full at the day's log roll | The file log stays silent until the next start | `tracing-appender` prints that failure on stderr, which is now a file on the same disk, and its thread dies of it |
-| WDAC, or an EDR that quarantines the launcher | Per-user: the AppLocker check answers nothing for them, so the launcher stays, and the row is offline. Per-Machine, since FR-169 (read from the code, not measured): every step of the new product runs the launcher, so none can start. An upgrade from a release before FR-169 has by then deleted the service, in the old product's removal, which runs `roomlerd.exe`. `RegisterService`'s failure is ignored (`Return='ignore'`, `agents/roomlerd/wix-perMachine/main.wxs:399`), so nothing creates the service again. With SystemContext on, `EnableSystemContext` (`Return='check'`, `:488`) then fails the install, which rolls back to the old files with no service. The row is offline until an elevated `roomlerd service install --as-service`. From a release with FR-169, the old product's removal cannot start its step either, so the service stays registered | The check reads AppLocker's rules; a second kind of probe is not worth its code before one is seen in the field. That the watcher leaves a missing service alone is #5098 |
+| WDAC, or an EDR that quarantines the launcher | Per-user: the AppLocker check answers nothing for them, so the launcher stays, and the row is offline. Per-Machine, since FR-169 (read from the code, not measured): every step of the new product runs the launcher, so none can start. An upgrade from a release before FR-169 has by then deleted the service, in the old product's removal, which runs `roomlerd.exe`. `RegisterService`'s failure is ignored (`Return='ignore'`, `agents/roomlerd/wix-perMachine/main.wxs:402`), so nothing creates the service again. With SystemContext on, `EnableSystemContext` (`Return='check'`, `:546`) then fails the install, which rolls back to the old files with no service. The row is offline until an elevated `roomlerd service install --as-service`. From a release with FR-169, the old product's removal cannot start its step either, so the service stays registered | The check reads AppLocker's rules; a second kind of probe is not worth its code before one is seen in the field. That the watcher leaves a missing service alone is #5098 |
 | The Start menu entry on a machine that refuses the launcher | "Blocked by group policy" | It names the launcher, and the MSI cannot tell at build time |
 
 **Unread: Windows 10.** Every read above is on Windows 11. An older `ucrtbase.dll` may buffer a
@@ -1678,7 +1678,7 @@ stops the daemon. `--dry-run` reads the list, ends and stops nothing, and adds
 
 Every perMachine MSI run that is not an uninstall runs **RegisterService**
 (`roomlerd service install --as-service`, deferred, as LocalSystem,
-`agents/roomlerd/wix-perMachine/main.wxs:399`). One of the SystemContext actions
+`agents/roomlerd/wix-perMachine/main.wxs:402`). One of the SystemContext actions
 follows it (Enable, Disable or Keep), which restarts the service, and then the
 MSI's own StartServices. On an upgrade the carried `Environment` is written back
 between RegisterService and that action
@@ -1687,19 +1687,20 @@ depends on the run (#3115):
 
 | The run | What stops the service first | What happens to the `Roomler` entry |
 |---|---|---|
-| A fresh install | nothing is running | created (`agents/roomlerd/src/win_service/lifecycle.rs:479`, `register`) |
+| A fresh install | nothing is running | created (`agents/roomlerd/src/win_service/lifecycle.rs:516`, `register`) |
 | A **reinstall** of the installed version: a maintenance run, such as the wizard over the same release or a hand-run `msiexec /i` of the same MSI | the SystemContext action's restart | **reconfigured in place**: `ChangeServiceConfigW`, the description and the recovery actions. It keeps running until that restart, and its `Environment` survives whole: the SystemContext switch and every entry `set-service-env-var` wrote |
-| A **major upgrade** to a newer release: the auto-updater, the wizard, a hand-run install | Windows Installer's Restart Manager, at InstallValidate: `roomlerd.exe` is in use and the run has no UI, so it shuts down what holds it. Where Restart Manager is off (the "Prohibit use of Restart Manager" policy), the OLD product's `UnregisterService` does, because `MajorUpgrade` is `afterInstallInitialize` (`main.wxs:90`) and the old product is removed before the new files land | retired by the old binary, then created by the new one. If the old binary deleted it while it was still stopping (1072), the new one waits for the entry to go first. From 0.4.200 its `Environment` comes back: the new package reads it before the removal and writes it into the new entry ([below](#what-the-services-environment-keeps-3375)) |
-| An uninstall | `UnregisterService` (`main.wxs:701`) | retired (`lifecycle.rs:384`, `retire`), its `Environment` with it |
+| A **major upgrade** FROM a release that has #5110: the auto-updater, the wizard, a hand-run install | Windows Installer's Restart Manager, at the InstallValidate of the old product's removal: `roomlerd.exe` is in use and the run has no UI, so it shuts down what holds it. Where Restart Manager is off (the "Prohibit use of Restart Manager" policy), the OLD product's `StopServiceForUpgrade` does (`main.wxs:454`), because `MajorUpgrade` is `afterInstallInitialize` (`main.wxs:90`) and the old product is removed before the new files land | **kept**: stopped, never deleted, then reconfigured in place as in a reinstall ([below](#an-upgrade-keeps-the-service-5110)) |
+| A **major upgrade** from an older release | Restart Manager too; where it is off, the OLD product's `UnregisterService` | retired by the old binary, then created by the new one. If the old binary deleted it while it was still stopping (1072), the new one waits for the entry to go first. Into 0.4.200 or later its `Environment` comes back: the new package reads it before the removal and writes it into the new entry ([below](#what-the-services-environment-keeps-3375)) |
+| An uninstall | `UnregisterService` (`main.wxs:807`) | retired (`lifecycle.rs:390`, `retire`), its `Environment` with it |
 
 **The waits are derived from the host's own shutdown**, so the two cannot drift
-apart (`lifecycle.rs:81`, pinned by the test
+apart (`lifecycle.rs:85`, pinned by the test
 `the_stop_wait_covers_the_hosts_whole_shutdown`):
 
 | Bound | Value | What it covers |
 |---|---|---|
 | `HOST_STOP_BOUND` | 17.5 s | the supervisor's whole shutdown (`agents/roomlerd/src/win_service/supervisor.rs:693`: a 0.5 s poll tick, the 3 s crash sweep a start waits for (#3799), the worker's 8 s graceful budget at `:681`, the terminate and netd's reap at 1.5 s each), then the 3 s the host process gives its runtime after it reports STOPPED (`agents/roomlerd/src/runtime_exit.rs:30`) |
-| `STOP_WAIT_BOUND` | 35 s | twice that, for a loaded box. A retire waits this long for STOPPED **and** for the host process to exit (`lifecycle.rs:275`), and only then deletes |
+| `STOP_WAIT_BOUND` | 35 s | twice that, for a loaded box. A retire waits this long for STOPPED **and** for the host process to exit (`lifecycle.rs:281`), and only then deletes |
 | `GONE_WAIT_BOUND` | 10 s | after the delete, for the SCM to answer 1060. A handle held elsewhere (services.msc on the service's properties) outlasts it, and the retire says so |
 | `MARKED_WAIT_BOUND` | 45 s | how long an install waits for an entry that an earlier delete marked (1072) before it creates the service |
 
@@ -1717,17 +1718,21 @@ Win11 laptop in the field, 3.4–6.2 s on a vmtest cell) went like this:
 
 An MSI rollback never re-creates the service. No action has a rollback partner
 that would, and the service is not in the MSI's `ServiceInstall` table. So
-`RegisterService` stays `Return="ignore"` on purpose (`main.wxs:399`): under
-`"check"`, a failure there would roll a major upgrade back to the old files
-with no service at all. After an update the daemon's own updater ran, the
+`RegisterService` stays `Return="ignore"` on purpose (`main.wxs:402`): under
+`"check"`, a failure there would roll a major upgrade from a release before
+#5110 back to the old files with no service at all. From a release that has it
+the service never went, so a rollback ends with it
+([below](#an-upgrade-keeps-the-service-5110)). After an update the daemon's own updater ran, the
 post-install watcher registers a service the MSI left unregistered, in the mode
 and with the entries it had (#5098,
 [update-outcome.md](update-outcome.md#on-a-per-machine-hop-a-service-the-install-left-unregistered-5098)).
 The rollback of an install whose `EnableSystemContext` failed (1603) keeps the
 service and turns SystemContext off; the watcher turns it on again, and the
 worker that then starts does not try the same release again at once (same section).
-After an MSI run by hand nobody watches: `roomlerd service install --as-service`
-from an elevated shell, then `roomlerd enable-system-context` where it was on.
+After an MSI run by hand nobody watches. If the service is missing,
+`roomlerd service install --as-service` from an elevated shell registers it; if a
+rollback left SystemContext off where it was on, `roomlerd enable-system-context`
+turns it on again.
 
 The env-block paths now name the service that is actually missing (`the Roomler
 service is not registered`, or `… is marked for deletion (1072)`). They used to
@@ -1746,14 +1751,94 @@ sequenceDiagram
     W->>M: msiexec /i new.msi /qn, the service still running
     Note over W: the worker exits 0, the host stays up and spawns a fresh worker
     M->>S: InstallValidate, Restart Manager stops it (roomlerd.exe is in use)
-    M->>Old: UnregisterService, the old product's removal
-    Old->>S: wait for STOPPED (5 s up to 0.4.189, 35 s now), delete
-    M->>New: RegisterService
-    New->>S: open answers 1072 while the old host still stops
-    New->>S: wait for 1060 (up to 45 s), then create
+    alt the old product keeps the service
+        M->>Old: StopServiceForUpgrade, the old product's removal
+        Old->>S: wait for STOPPED and the host's exit (up to 35 s), keep the entry
+        M->>New: RegisterService
+        New->>S: rewrite the entry in place
+    else an older one
+        M->>Old: UnregisterService, the old product's removal
+        Old->>S: wait for STOPPED (5 s up to 0.4.189, 35 s since), delete
+        M->>New: RegisterService
+        New->>S: open answers 1072 while the old host still stops
+        New->>S: wait for 1060 (up to 45 s), then create
+    end
     M->>New: EnableSystemContext writes the Environment and restarts it
     M->>S: StartServices
 ```
+
+### An upgrade keeps the service (#5110)
+
+Up to #5110 the old product's removal deleted the service in every major
+upgrade, and the new product had to create it again. A program that holds a
+handle on the service, as an open Services window can, turns that delete into a
+mark: Windows keeps the entry until the handle closes, and refuses every create
+until then (1072). `RegisterService` gave up after 45 s, the install went on
+with no service or rolled back with none, and once the program let go the device
+had no service and no daemon.
+
+Now an upgrade never deletes it. `UnregisterService` runs on a real uninstall
+alone, and the old product's removal has two actions of its own, both on
+`REMOVE="ALL" AND UPGRADINGPRODUCTCODE`:
+
+| Action | Runs | Does |
+|---|---|---|
+| `StopServiceForUpgrade` (`main.wxs:454`) | in the old product's removal, before `RemoveFiles` | `service stop --as-service --for-upgrade`: stops the service, waits up to 35 s for it and its host process to be gone, and leaves it registered (`lifecycle.rs:443`, `stop_and_keep`). Where Restart Manager is on it finds the service stopped |
+| `RestartServiceOnRollback` (`main.wxs:475`) | only in a rollback, once the old product's files are back | `restart-service --timeout-secs 60`: the service runs the old product's `roomlerd.exe` again. The bound is shorter than the verb's own 120 s, because the watcher of a self-update ends an installer that runs for 10 min |
+
+**It counts from the first update FROM a release that has it.** An upgrade runs
+the removal of the OLD product's MSI, cached when that was installed, so nothing
+in a new release changes the update into it:
+
+| The hop | What the removal does | What helps where the service is lost |
+|---|---|---|
+| an older release → one with #5110 | deletes the service | the carry of its `Environment`, the wait for a marked entry, and after a self-update the watcher (#5098) |
+| one with #5110 → any later one, an MSI without #5110 among them | stops it and keeps it | nothing is lost. `RegisterService` rewrites an entry in place since #3115 |
+| a downgrade | `MajorUpgrade` refuses one, so it is an uninstall and an install | the service is deleted, as in every uninstall |
+
+**What the rewrite in place leaves and what it sets** (`agents/roomlerd/src/win_service/mod.rs:207`,
+`service_info`), the same as in a reinstall:
+
+| Of the service | After an upgrade |
+|---|---|
+| `Environment` | kept; an entry with no `=` in it is dropped |
+| image path, display name, description, recovery actions | set again to the product's |
+| start type | automatic again, also where a person had set it to manual or disabled, as an upgrade always did. A delayed start is kept |
+| logon account, dependencies | kept. An upgrade used to reset a change a person made there |
+
+The companion's machine-wide login start goes with the service in an uninstall
+alone. An upgrade no longer removes it and writes it again, so a rollback leaves
+it too.
+
+**A rollback at each point.** The rollback plays the scripts backwards, the new
+product's first:
+
+| The upgrade fails | The service, while it is undone | At the end |
+|---|---|---|
+| before the old product's removal starts | not touched | runs on |
+| in the removal, or in the new product's steps up to `RegisterService` | stopped, its entry as it was | the old files are back, then `RestartServiceOnRollback` starts it |
+| at `EnableSystemContext`, the one step that can fail the install | `RollbackSystemContext` turns the switch off and starts it, on the NEW `roomlerd.exe`: the new files are still there. Windows Installer then moves that running file aside (`TBD….tmp`, deleted at the next boot) and puts the old one back | `RestartServiceOnRollback` restarts it on the old file. SystemContext is off; after a self-update the watcher turns it on again ([update-outcome.md](update-outcome.md#on-a-per-machine-hop-a-service-the-install-left-unregistered-5098)) |
+
+Restart Manager starts what it shut down after a rollback too, but only where it
+is on, and it leaves a service that runs already on the file it runs. A rollback
+does not undo `RegisterService`'s rewrite: a service a person had disabled is
+automatic after a failure at `EnableSystemContext`, and still disabled, so not
+started, after an earlier one.
+
+**Can anything start the service between the stop and the new files?** Not the
+SCM's recovery actions, which follow a failure and not a requested stop; Restart
+Manager starts services at the very end; the MSI's `ServiceControl` starts it
+after the new files; the watcher waits for `msiexec` to end. A person or a
+management tool can, now that the entry is there. It would run the old file or
+none: Windows Installer moves a running file aside, and the SystemContext action
+restarts the service on the new one.
+
+installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1244`,
+`:2024`): an upgrade and a self-update while a
+process holds the service open, an upgrade with Restart Manager off by policy,
+one that fails with nobody watching, and the uninstall that still deletes the
+service. The updater there is not a child of the service it stops, which only a
+real device's is.
 
 **Auto-updates and upgrades** (the open question in #3115). The updater does
 not stop the service before it runs msiexec. `spawn_installer_with_watch`
@@ -1771,10 +1856,10 @@ with each stop held to the field's 7.8 s:
 So an upgrade had a head start that a reinstall lacked: it survived stops of
 about 11 s (Restart Manager off) to 15 s (on), where a reinstall survived 5 s.
 Since #3115 no run deletes a service before it has stopped and its host has
-exited, and an install waits out an entry that an older binary deleted early.
+exited (and since #5110 an upgrade does not delete it at all), and an install waits out an entry that an older binary deleted early.
 ⚠️ `OpenService` can succeed on such a marked entry (the upgrade above opened
 one); only a change is refused with 1072. So the install asks with a change that
-changes nothing (`lifecycle.rs:242`, `is_marked`), never by the open alone.
+changes nothing (`lifecycle.rs:248`, `is_marked`), never by the open alone.
 
 ### What the service's `Environment` keeps (#3375)
 
@@ -1786,31 +1871,38 @@ whatever an operator set there, such as the SFTP kill switch
 `ROOMLERD_SFTP_AS_USER=0` ([roomler-ssh.md](roomler-ssh.md)).
 
 Up to 0.4.199 a major upgrade kept the switch alone. The old product's removal
-ran its `UnregisterService` (`main.wxs:701`), which deleted the service, its
+ran its `UnregisterService`, which deleted the service, its
 registry key and the `Environment` in it. The new `RegisterService` created an
 entry with none, and the SystemContext action after it wrote the switch back.
 Every other entry lapsed at the next release, and nothing said so.
 
 From 0.4.200 the per-Machine MSI carries the block across with three actions
-(`agents/roomlerd/wix-perMachine/main.wxs:608`), two of them in a custom-action
+(`agents/roomlerd/wix-perMachine/main.wxs:673`), two of them in a custom-action
 DLL, `agents/roomler-msi-ca`:
 
 | Action | Runs | Does |
 |---|---|---|
-| `CaptureServiceEnvironment` (`agents/roomler-msi-ca/src/msi.rs:359`) | immediate, before `InstallInitialize`, on an upgrade (`main.wxs:643`): before the old product's removal | reads the old service's `Environment` into the hidden private property `RoomlerServiceEnvironment` |
-| `SetRestoreServiceEnvironment` (`main.wxs:683`) | after `RegisterService` | hands that value to the restore as its `CustomActionData` |
-| `RestoreServiceEnvironment` (`msi.rs:369`) | deferred, as LocalSystem, before every SystemContext action (`main.wxs:686`) | puts the carried entries back into the new service's `Environment` and writes it once |
+| `CaptureServiceEnvironment` (`agents/roomler-msi-ca/src/msi.rs:359`) | immediate, before `InstallInitialize`, on an upgrade (`main.wxs:749`): before the old product's removal | reads the old service's `Environment` into the hidden private property `RoomlerServiceEnvironment` |
+| `SetRestoreServiceEnvironment` (`main.wxs:789`) | after `RegisterService` | hands that value to the restore as its `CustomActionData` |
+| `RestoreServiceEnvironment` (`msi.rs:369`) | deferred, as LocalSystem, before every SystemContext action (`main.wxs:792`) | puts the carried entries back into the new service's `Environment` and writes it once |
 
 Each SystemContext action restarts the service, so what was carried is in
 effect from its first start. The capture belongs to the NEW package, so the
 update into 0.4.200 itself keeps the block: nothing has to be set again.
+
+Since #5110 an upgrade FROM a release that has it keeps the service, and the
+block with it ([above](#an-upgrade-keeps-the-service-5110)). The carry stays for
+updates from an older release. On a kept service it finds every entry there and
+writes the same values over them, so a capture or a restore that fails loses
+nothing. A value somebody sets in the seconds between the two is written over by
+the older one, as it was lost with the service before.
 
 | The run | The service's `Environment` |
 |---|---|
 | A self-update, or the wizard or `msiexec /i` with a newer release (0.4.200 or later) | carried: every entry comes back as it was, except the SystemContext switch, which the SystemContext action decides |
 | A repair or a reinstall of the installed version (`msiexec /fa`, the wizard over the same release) | kept: the service is reconfigured in place (#3115), so there is nothing to carry |
 | An uninstall | removed with the service; a later install starts with none |
-| An upgrade whose capture or restore fails | the upgrade completes and nothing is carried, as up to 0.4.199; the MSI log says why |
+| An upgrade from a release before #5110 whose capture or restore fails | the upgrade completes and nothing is carried, as up to 0.4.199; the MSI log says why |
 
 The merge rule (`agents/roomler-msi-ca/src/carry.rs:190`, `merge`): a carried
 entry replaces an entry of the same name, compared without regard to case as
@@ -1824,7 +1916,7 @@ install's update, which has no service, logs nothing about the switch, #3889),
 and otherwise KeepSystemContext follows the record of the last
 `enable-system-context` or `disable-system-context`. A carried switch never
 overrides that decision, so `set-service-env-var` says to use those two verbs for
-it (`agents/roomlerd/src/app.rs:6766`). A block larger than 64 KiB is not carried
+it (`agents/roomlerd/src/app.rs:6793`). A block larger than 64 KiB is not carried
 (`carry.rs:47`). An entry with no `=` after its name is left out alone, because
 the restore refuses any block that holds one, and the log names it by the name
 characters it starts with, never what follows (`carry.rs:219`, `carriable`).
@@ -1833,7 +1925,7 @@ No value reaches a command line or the MSI's log:
 
 - the restore runs in the DLL and reads `CustomActionData`, so `roomlerd.exe`
   never gets the values as arguments;
-- both properties are in `MsiHiddenProperties` (`main.wxs:564`), the restore's
+- both properties are in `MsiHiddenProperties` (`main.wxs:669`), the restore's
   under the action's own name, which is the name Windows Installer logs
   `CustomActionData` under, and the restore is `HideTarget`;
 - the DLL's log lines name entries, never values:
@@ -1851,9 +1943,9 @@ CRT (`+crt-static`) and imports only what Windows ships, so it loads on a
 machine with no VC++ runtime. The release lane reads it out of the built MSI,
 checks its imports with a negative control, and checks that it carries the
 payload's signature (`.github/workflows/release-agent.yml:2203`). `ROOMLER_TEST_CA_FAIL=capture` or
-`=restore` (`main.wxs:566`) fails one of the two on purpose; installer-smoke uses
-it to show an upgrade completing through either failure
-(`.github/workflows/installer-smoke.yml:1221`). Its only effect is that nothing is
+`=restore` (`main.wxs:671`) fails one of the two on purpose; installer-smoke uses
+it to show an upgrade from an older release completing through either failure
+(`.github/workflows/installer-smoke.yml:1244`). Its only effect is that nothing is
 carried.
 
 ```mermaid
@@ -1866,9 +1958,14 @@ sequenceDiagram
     M->>D: CaptureServiceEnvironment, before InstallInitialize
     D->>R: read Environment
     D-->>M: RoomlerServiceEnvironment, hidden
-    M->>Old: RemoveExistingProducts runs its UnregisterService
-    Old->>R: delete the service, Environment with it
-    M->>New: RegisterService creates the entry
+    M->>Old: RemoveExistingProducts runs its own removal
+    alt an older product, which deletes the service
+        Old->>R: UnregisterService deletes the service, Environment with it
+        M->>New: RegisterService creates the entry
+    else one that keeps it
+        Old->>R: StopServiceForUpgrade leaves the entry
+        M->>New: RegisterService rewrites it in place
+    end
     M->>D: RestoreServiceEnvironment, deferred, as LocalSystem
     D->>R: merge the carried entries and write Environment once
     M->>New: the SystemContext action decides the switch and restarts the service
@@ -1884,21 +1981,22 @@ product's removal, and of those only a DLL can hand a value on:
 - a script action would put a script engine inside a SYSTEM `msiexec` on every
   corporate laptop's update.
 
-The other direction was to keep the registration through the upgrade. That needs
-a change to the product being removed, so it cannot help the update into the
-first release that has it, and it gives the rollback a second path. The carry
-leaves the rollback as it was (#3230): no action has a rollback partner, and the
-restore writes only the new entry's `Environment`.
+The other direction is to keep the registration through the upgrade. That needs
+a change to the product being removed, so it could not help the update into the
+first release that has it, and the carry came first. #5110 took that direction
+as well ([above](#an-upgrade-keeps-the-service-5110)), with a rollback action of
+its own. The carry has none: the restore writes only the service's
+`Environment`.
 
 **The one new way an upgrade can fail.** An entry the old release ran with but
 the new one cannot start with used to be dropped, and the upgrade succeeded. Now
 it is carried, and every SystemContext action restarts the service and waits up
-to 120 s for RUNNING (`agents/roomlerd/src/app.rs:6633`,
-`agents/roomlerd/src/win_service/environment.rs:431`):
+to 120 s for RUNNING (`agents/roomlerd/src/app.rs:6659`,
+`agents/roomlerd/src/win_service/environment.rs:437`):
 
 | The run | The action that runs | What that entry does to the upgrade |
 |---|---|---|
-| `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on | `EnableSystemContext`, `Return="check"` (`main.wxs:455`) | fails it, and the MSI rolls the upgrade back |
+| `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on | `EnableSystemContext`, `Return="check"` (`main.wxs:546`) | fails it, and the MSI rolls the upgrade back |
 | `ENABLE_SYSTEM_CONTEXT=0`, or no property (a hand-run upgrade, or the updater while SystemContext is off) | `DisableSystemContext` or `KeepSystemContext`, both `Return="ignore"` | the upgrade completes, and the service does not reach RUNNING |
 
 The cure in both cases is to remove the entry with
@@ -1936,8 +2034,8 @@ the file to read it, sharing read only, from the old product's
 
 **The spare.** The per-Machine MSI takes those deletes out again, with two more
 actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps-3375)
-(declared at `agents/roomlerd/wix-perMachine/main.wxs:669` and `:675`, sequenced at
-`:692` and `:695`):
+(declared at `agents/roomlerd/wix-perMachine/main.wxs:729` and `:735`, sequenced at
+`:753` and `:756`):
 
 | Action | Runs | Does |
 |---|---|---|
@@ -2016,7 +2114,7 @@ The MSI log says what it did, by path, in lines that start
 **How it is tested.** installer-smoke upgrades pm-6 to pm-7 (one binary, one
 version apart) while a test process holds `roomlerd.exe` open the way the lab's
 did, and fails on any boot-time delete of a file in the install folder
-(`.github/workflows/installer-smoke.yml:1661`). A runner cannot boot again, so the
+(`.github/workflows/installer-smoke.yml:1857`). A runner cannot boot again, so the
 cell reads what the next boot would run. Its positive control is the log's own
 1903 line for the file: without it the hold did nothing, and the cell fails. The
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
@@ -2101,12 +2199,13 @@ each of which runs the launcher (FileKey `roomlerdw_exe`) with its verb:
 
 | Custom action | The verb | When it runs |
 |---|---|---|
-| `CleanupLegacyPerUser` (`agents/roomlerd/wix-perMachine/main.wxs:442`, sequenced at `:714`) | `cleanup-legacy-install --target-flavour perMachine` | every install, repair and upgrade, first after `InstallFiles` |
-| `RegisterService` (`agents/roomlerd/wix-perMachine/main.wxs:399`, `:698`) | `service install --as-service` | every install, repair and upgrade, right after `CleanupLegacyPerUser` |
-| `EnableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:488`, `:737`), and its rollback partner `RollbackSystemContext` (`:513`) | `enable-system-context`; the rollback runs `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on |
-| `DisableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:532`, `:740`) | `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=0` |
-| `KeepSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:556`, `:743`) | `keep-system-context` | no `ENABLE_SYSTEM_CONTEXT`, as in a hand-run install or upgrade |
-| `UnregisterService` (`agents/roomlerd/wix-perMachine/main.wxs:417`, `:746`) | `service uninstall --as-service` | `REMOVE="ALL"`, before `RemoveFiles`: an uninstall, and in an upgrade the old product's removal, which runs the OLD product's binary, the way the OLD product's table says. Its lines are here only when the old build has #3230 too |
+| `CleanupLegacyPerUser` (`agents/roomlerd/wix-perMachine/main.wxs:500`, sequenced at `:775`) | `cleanup-legacy-install --target-flavour perMachine` | every install, repair and upgrade, first after `InstallFiles` |
+| `RegisterService` (`agents/roomlerd/wix-perMachine/main.wxs:402`, `:759`) | `service install --as-service` | every install, repair and upgrade, right after `CleanupLegacyPerUser` |
+| `EnableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:546`, `:798`), and its rollback partner `RollbackSystemContext` (`:571`) | `enable-system-context`; the rollback runs `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on |
+| `DisableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:590`, `:801`) | `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=0` |
+| `KeepSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:614`, `:804`) | `keep-system-context` | no `ENABLE_SYSTEM_CONTEXT`, as in a hand-run install or upgrade |
+| `UnregisterService` (`agents/roomlerd/wix-perMachine/main.wxs:422`, `:807`) | `service uninstall --as-service` | an uninstall, before `RemoveFiles`. In an upgrade from a release before #5110 too: the old product's removal runs the OLD product's binary, the way the OLD product's table says. Its lines are here only when the old build has #3230 too |
+| `StopServiceForUpgrade` (`agents/roomlerd/wix-perMachine/main.wxs:454`, `:814`), and its rollback partner `RestartServiceOnRollback` (`:475`) | `service stop --as-service --for-upgrade`; the rollback runs `restart-service --timeout-secs 60` | an upgrade from a release that has #5110: the old product's removal, before `RemoveFiles` |
 
 The order is the built MSI's `InstallExecuteSequence`, not the order of the file.
 `CleanupLegacyPerUser` and `RegisterService` are both `After='InstallFiles'`, and WiX v3 (which
@@ -2117,17 +2216,20 @@ order of their names: `InstallFiles` is 4000, `CleanupLegacyPerUser` 4001 and `R
 `EnableSystemContext` 4008 after its rollback partner. 0.4.208 and the two test builds of the
 fix carry these numbers. #4196's `SpareInstalledFiles` is `After='InstallFiles'` too, and its
 name sorts after `RegisterService`, so it takes 4009, after all of them (installer-smoke prints
-the numbers of the built MSI on every run). On a Windows 11 lab guest msiexec's log showed this order on every
+the numbers of the built MSI on every run). The three of the removal count down from
+`RemoveFiles` (3500): `UnregisterService` 3499, `StopServiceForUpgrade` 3498 and
+`RestartServiceOnRollback` 3497, each `Before` the one it follows here. On a Windows 11 lab guest msiexec's log showed this order on every
 install, repair and upgrade, and the installer log's timestamps agree
 ([#3640](https://github.com/gjovanov/roomler-ai/issues/3640#issuecomment-6775284876)). On an
 upgrade the old product goes first: `MajorUpgrade` removes it right after `InstallInitialize`
-(`agents/roomlerd/wix-perMachine/main.wxs:91`), so its `service uninstall --as-service` runs
+(`agents/roomlerd/wix-perMachine/main.wxs:91`), so its `service stop --as-service --for-upgrade`
+(`service uninstall --as-service` from a release before #5110) runs
 before the new product's cleanup, `service install --as-service` and SystemContext step.
 
 `resolve_config_path` repairs the machine tree for every SYSTEM command
-(`agents/roomlerd/src/app.rs:1199`), so the first `machine tree: repaired` line comes from the
+(`agents/roomlerd/src/app.rs:1206`), so the first `machine tree: repaired` line comes from the
 first of these steps to run: on an install or a repair the cleanup step, and on an upgrade the
-old product's `service uninstall --as-service`, then the new product's cleanup step. It is in
+old product's stop or removal of the service, then the new product's cleanup step. It is in
 this log once that step's build has #3230. Which step writes it is read from the source, not
 seen in the field: on a clean lab guest no step had anything to repair, so none wrote it.
 
@@ -2136,23 +2238,23 @@ What a step writes, in order. Its own lines have the target `roomler_node_core::
 
 | Line | Fields | Written by |
 |---|---|---|
-| `installer step started: roomlerd <verb and arguments>` | `version`, `pid`, `account` (the process's SID, `S-1-5-18` for LocalSystem), `console_window` (`yes` or `no`: [FR-169](#no-installer-step-opens-a-window-fr-169)) | `begin_step` (`crates/agent-core/src/logging.rs:687`), right after `logging::init` (`agents/roomlerd/src/app.rs:1699`) |
+| `installer step started: roomlerd <verb and arguments>` | `version`, `pid`, `account` (the process's SID, `S-1-5-18` for LocalSystem), `console_window` (`yes` or `no`: [FR-169](#no-installer-step-opens-a-window-fr-169)) | `begin_step` (`crates/agent-core/src/logging.rs:687`), right after `logging::init` (`agents/roomlerd/src/app.rs:1716`) |
 | everything the verb logs | as the verb logs it | the verb |
 | each answer: `Service registered…`, `Service reconfigured in place…`, `Service deregistered`, the cleanup's summary, the SystemContext verbs' answers | none | `answer` (`crates/agent-core/src/logging.rs:728`): on stdout as before, and inside a step in the log |
-| `installer step ended: roomlerd <verb and arguments>`, INFO | `exit_code`, `elapsed_ms`, `result` (the last answer) | `end_step` (`crates/agent-core/src/logging.rs:747`), from `main` (`agents/roomlerd/src/app.rs:1462`) |
+| `installer step ended: roomlerd <verb and arguments>`, INFO | `exit_code`, `elapsed_ms`, `result` (the last answer) | `end_step` (`crates/agent-core/src/logging.rs:747`), from `main` (`agents/roomlerd/src/app.rs:1469`) |
 | `installer step failed: roomlerd <verb and arguments>`, ERROR | `exit_code`, `elapsed_ms`, `error` (the whole cause chain) | the same |
 
 `end_step` ends with `logging::finish` (`crates/agent-core/src/logging.rs:779`). It drops the
 file writer's guard, which writes every queued line before the process exits. The guard lives
 in a static, and no exit drops a static: without the flush, one run in six of the test below
 lost the last 1,101 of its 20,000 lines, and the answer and the end line with them. A restart
-exit flushes the same way instead of sleeping 200 ms (`agents/roomlerd/src/app.rs:2397`).
+exit flushes the same way instead of sleeping 200 ms (`agents/roomlerd/src/app.rs:2414`).
 
 One function decides which commands take the installer role: `is_installer_step`
-(`agents/roomlerd/src/app.rs:1491`). It gives the role to `service install` and
+(`agents/roomlerd/src/app.rs:1498`). It gives the role to `service install` and
 `service uninstall` with `--as-service`, to `cleanup-legacy-install --target-flavour perMachine`,
 and to the three SystemContext verbs. `the_installer_role_is_what_each_msi_runs_as_local_system`
-(`agents/roomlerd/src/app.rs:8326`) reads every custom action with an `ExeCommand` in both WiX
+(`agents/roomlerd/src/app.rs:8354`) reads every custom action with an `ExeCommand` in both WiX
 files, parses the command with the CLI's own parser, and holds `Impersonate='no'` to the
 installer role and `Impersonate='yes'` to none, so a verb added to either MSI cannot miss it.
 
@@ -2168,7 +2270,7 @@ whole stack with no level, which tracing reads as TRACE in every daemon that kee
 and `init_keeps_the_level_of_the_default_filter` keeps one out. With no log folder it can
 write, the console keeps them too. One line moved:
 `service uninstall --as-service` logs `Companion login start removed.` rather than printing it
-(`agents/roomlerd/src/app.rs:6546`), and its answer stays `Service deregistered`.
+(`agents/roomlerd/src/app.rs:6572`), and its answer stays `Service deregistered`.
 
 Read the log with `roomler logs --source installer` on the device, or through `roomler exec`
 ([Fleet RPC](fleet-rpc.md)). One table names every service role's log, `ServiceLogRole::ALL`
@@ -2188,8 +2290,8 @@ step shows what it always showed (`crates/agent-core/src/logging.rs:2311`). A da
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
 INFO, not TRACE (`crates/agent-core/src/logging.rs:2354`). The Windows lane runs the module
 beside `stderr_capture` (`.github/workflows/ci.yml:2070`). In `roomlerd`,
-`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8487`) and
-`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8520`)
+`the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8587`) and
+`a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8623`)
 pin the role per command and the end line of a failure.
 
 ### No installer step opens a window (FR-169)
@@ -2218,7 +2320,7 @@ sequenceDiagram
 ```
 
 Since FR-169 the per-Machine MSI ships the launcher the per-user MSI has run since #3292
-(`LauncherExe`, `agents/roomlerd/wix-perMachine/main.wxs:202`, in the feature at `:344`), and
+(`LauncherExe`, `agents/roomlerd/wix-perMachine/main.wxs:203`, in the feature at `:345`), and
 all seven of its EXE custom actions run it. `roomlerdw.exe` is a windows-subsystem program, so it
 gets no console; it starts its sibling `roomlerd.exe` with `CREATE_NO_WINDOW` and `NUL` for stdio
 (`agents/roomlerdw/src/main.rs:121-147`), waits for it once, and leaves with its exit code
@@ -2287,6 +2389,8 @@ The rollback partner `RollbackSystemContext` runs the launcher as well, unlike t
 two rollback actions, which run `roomlerd.exe` because they run once the OLD product's files are
 back. `RollbackSystemContext` is scheduled after `InstallFiles`, and a rollback plays the script
 backwards, so it runs while this product's files, the launcher among them, are still in place.
+`RestartServiceOnRollback` (#5110) does run once the old files are back, and runs the launcher all
+the same: it is an action of the old product's own MSI, which has it.
 
 Starting msiexec outside the person's session would keep the steps off the screen too, and was
 weighed and not taken (FR-169 D1). It cannot remove the first hop's window either: the old
@@ -2300,9 +2404,9 @@ What holds it:
 
 | Check | Where |
 |---|---|
-| every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8425` |
-| the BUILT per-Machine MSI's `CustomAction` table: seven EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1038` |
-| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 5 `service uninstall`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1548` |
+| every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8453` |
+| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1038` |
+| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1741` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2278` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 
@@ -2319,10 +2423,10 @@ folder they name from the system, never from the environment they were started w
 
 | What | Where it comes from | Code |
 |---|---|---|
-| The folder variables of a process on the service account | Set first thing in `main`, before the process has a second thread: the machine's (`ProgramData`, `ProgramFiles` and the rest) from the kernel and the machine's registry, and `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` of the service account's own profile. A process on any other account keeps the environment the system gave it. | `crates/agent-core/src/appdirs.rs:537`, `agents/roomlerd/src/app.rs:1441` |
+| The folder variables of a process on the service account | Set first thing in `main`, before the process has a second thread: the machine's (`ProgramData`, `ProgramFiles` and the rest) from the kernel and the machine's registry, and `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` of the service account's own profile. A process on any other account keeps the environment the system gave it. | `crates/agent-core/src/appdirs.rs:537`, `agents/roomlerd/src/app.rs:1448` |
 | The machine's data and program folders | `machine_program_data`, `machine_program_files`: the machine's registry, on the kernel's system drive. The machine tree, the SystemContext attempt record, the per-Machine install folder, the peer-presence marker and the cleanup step's service-log sweep are rooted there. | `crates/agent-core/src/appdirs.rs:517`, `crates/agent-core/src/appdirs.rs:528` |
 | The service account's profile | `system_profile`: the machine's profile list entry for `S-1-5-18` (`profile_of_account`), else `config\systemprofile` in the system directory. | `crates/agent-core/src/appdirs.rs:579`, `crates/agent-core/src/appdirs.rs:538` |
-| The SystemContext ladder's second rung | The profile config, only when it lies in that profile; the service host asks the same question. | `agents/roomlerd/src/app.rs:1165`, `agents/roomlerd/src/win_service/supervisor.rs:977` |
+| The SystemContext ladder's second rung | The profile config, only when it lies in that profile; the service host asks the same question. | `agents/roomlerd/src/app.rs:1172`, `agents/roomlerd/src/win_service/supervisor.rs:977` |
 | The one-time folder move | Only for the account that owns the folders (`may_migrate`): never in an installer step, and only over folders in the profile the system names for the account the process runs as (its profile list entry, found by its SID; on Unix its home in the account database, `own_home`), by no link below it (`kept_in_place`). On Linux the move of root's config into `/etc/roomler` keeps the same rule. A folder left in place says why in the daemon's log, and the read-both resolution keeps working. The Windows machine folder is never moved (FR-145 P3b): a device installed before rc.194 may keep the older machine folder (its path is under **How the folder move runs** in [this section](#where-a-step-on-the-service-account-finds-its-folders-3702)), and the agent uses whichever one is present, the newer `%ProgramData%\roomler\roomler` when it is there (`resolve_machine_global`). | `crates/agent-core/src/appdirs.rs:1150`, `crates/agent-core/src/appdirs.rs:1159`, `crates/agent-core/src/appdirs.rs:1052`, `crates/agent-core/src/appdirs.rs:1345`, `crates/agent-core/src/appdirs.rs:963`, `crates/agent-core/src/appdirs.rs:833` |
 | The one-time sweep of the vacated install folder | Reached by handle from the folder it lives below (FR-145): the machine's `Program Files` for a per-Machine install; for a per-User one, the profile the system records for the step's own account, found by its SID, then `AppData\Local\Programs`. Each folder on the way is opened below the one above it, never through a link. The product files are deleted below the held folder, and the folder itself, when empty, through the held folder above it. A folder that is a link, or sits below one, is left as it is, with a line that names it. | `agents/roomlerd/src/install_cleanup.rs:308`, `agents/roomlerd/src/install_cleanup.rs:349` |
 | The service logs of the cleanup step (`cleanup-legacy-install --target-flavour perUser`, run by hand) | Both segments' `service-logs` (the `roomler` app segment's and the retired one's, below `ProgramData\roomler`), FR-145: `ProgramData` held by handle, `roomler\<segment>` walked below it, never through a link, and `service-logs` removed bottom-up by handle through that walk (`HeldPath::remove_tree`). A link on the way or in the tree is never followed and never deleted: that tree stays, with a line that names the link, and the other segment's is still handled. | `agents/roomlerd/src/install_cleanup.rs:1112`, `agents/roomlerd/src/install_cleanup.rs:1160` |
@@ -2347,7 +2451,7 @@ folder, so the two cannot disagree (`macos_config_dir_in_home`,
 if it exists, else the OLD one (`machine_global_dir`, `crates/agent-core/src/appdirs.rs:812`).
 <!-- RETIRED-NAME-ANCHOR(6): the machine folder an install before rc.194 made; the agent reads it for as long as it alone is there (FR-145 D7). Named so an operator knows which folder such a device uses. -->
 **How the folder move runs.** It runs when `roomlerd` starts, before logging starts and before
-anything asks for one of its folders (`agents/roomlerd/src/app.rs:1646`), and not while the
+anything asks for one of its folders (`agents/roomlerd/src/app.rs:1663`), and not while the
 desktop companion runs (`crates/agent-core/src/appdirs.rs:970`). The per-user pairs are the
 config folder, then the Roaming data, then the Local data (on Linux the config, then the data; on
 macOS one folder). The Windows machine folder is not moved (FR-145 P3b): the agent uses
@@ -2402,7 +2506,7 @@ lies outside its root (the profile) or is reached through a link below it (`kept
   daemon, which runs unelevated, merges at its next start, so the merge never runs above the
   integrity level of the folder owner's own processes. When the token cannot be read, the merge
   is left too (`DataMerge`, `crates/agent-core/src/appdirs.rs:1533`;
-  `agents/roomlerd/src/app.rs:8044`). A data folder whose NEW folder is not there still moves by
+  `agents/roomlerd/src/app.rs:8072`). A data folder whose NEW folder is not there still moves by
   one rename.
 - Every run writes a note that names what it moved, what it kept beside, and what it left for
   the next start (`crates/agent-core/src/appdirs.rs:1646`).
@@ -2924,11 +3028,11 @@ sequenceDiagram
     | a config that does not load, with no usable `.prev` | *"written fresh: the config here could not be read and had no usable last good copy (kept as …`.unreadable`)"* | `:58-65` |
     | a config that does not load, whose `.prev` loads and holds no enrollment | *"written into the config's last good copy, which held no enrollment (its settings kept); the config here could not be read (kept as …`.unreadable`)"* | `:66-73` |
     | Windows, the machine-global config, not private to its administrators (#3609) | *"written fresh: the config here was not private to this computer's administrators, so nothing of it was carried over"* | `:74-76` |
-    | an enrolled config | the words it always had: refreshed, replaced, refreshed org, appended | `agents/roomlerd/src/app.rs:3393-3400` |
+    | an enrolled config | the words it always had: refreshed, replaced, refreshed org, appended | `agents/roomlerd/src/app.rs:3410-3417` |
 
     The record is made where the read is matched
-    (`agents/roomlerd/src/app.rs:3312-3342`) and the words are chosen at
-    `:3392`. A copy that could not be kept says why instead of where, and the
+    (`agents/roomlerd/src/app.rs:3329-3359`) and the words are chosen at
+    `:3409`. A copy that could not be kept says why instead of where, and the
     WARNING above it is unchanged.
   - A system scope's machine id is **derived from the host name** (the person
     cannot read the one in root's config). On a renamed host, or a VM cloned
@@ -3751,11 +3855,11 @@ console user are skipped and every root row runs as on any install
   (`crates/agent-core/src/appdirs.rs:347`). The person's `live.roomler.roomler`
   is made by the person's own processes. On a Mac where an earlier root step made
   it, the screen worker's config write fails with an error that names the folder,
-  its owner and its mode (`agents/roomlerd/src/app.rs:4098`, `:4299`). The
+  its owner and its mode (`agents/roomlerd/src/app.rs:4115`, `:4316`). The
   macOS release build (`viewer-indicator-macos`,
   `.github/workflows/release-agent.yml:2916`) runs the AppKit `main`
-  (`agents/roomlerd/src/app.rs:1337`), which cannot return the error for std
-  to print: its daemon thread exits 1 itself (`:1369-1371`). That thread
+  (`agents/roomlerd/src/app.rs:1344`), which cannot return the error for std
+  to print: its daemon thread exits 1 itself (`:1376-1378`). That thread
   writes the error on stderr as std prints it for the other `main`, `Error:`
   and then every cause, before it logs it through tracing
   (`agents/roomlerd/src/daemon_error.rs:26`, `:34`). A failed write is
@@ -4106,7 +4210,7 @@ described above.
 ⚠️ **A stopped (`SIGSTOP`) worker cannot stand in for an old one.** When its
 daemon dies, the worker's process group becomes orphaned with a stopped member,
 so the kernel sends the whole group SIGHUP and then SIGCONT (POSIX). roomlerd
-handles SIGTERM and SIGINT, not SIGHUP (`agents/roomlerd/src/app.rs:3896`), so
+handles SIGTERM and SIGINT, not SIGHUP (`agents/roomlerd/src/app.rs:3913`), so
 the worker is gone before the next daemon's reap looks. That exit is abrupt, and
 the next worker counts it as a crash (`crash_count=1`). This is harmless while
 `last_known_good_version` is the running release: `should_rollback` never rolls
@@ -4939,7 +5043,7 @@ keeps the connection only when root serves it, sends nothing, and gives up after
 500 ms: the evidence of a root half that `roomler status` reads
 (`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:6045-6058`). The look is
 `root_half_seen` (`agents/roomlerd/src/helper_gate.rs:503-519`), the call is in
-`self_update_cmd` (`agents/roomlerd/src/app.rs:6904-6925`), and the lines are
+`self_update_cmd` (`agents/roomlerd/src/app.rs:6932-6953`), and the lines are
 `ask_recorded_says` and `NO_ASK_SAYS` (`helper_gate.rs:530-558`):
 
 | The ask | What the look finds | The line | Why it holds |
@@ -5315,7 +5419,7 @@ flowchart TD
 
 ⚠️ **Stop through the manager before any file goes.** The stop is a SIGTERM,
 the daemon's clean stop: it takes back the exit routes and the DNS steer it put
-in the host (FR-97 P0e's `purge_after_daemon`, `agents/roomlerd/src/app.rs:2359`),
+in the host (FR-97 P0e's `purge_after_daemon`, `agents/roomlerd/src/app.rs:2376`),
 and an ephemeral device unenrolls itself. Delete the files first and the host
 keeps pins and a steer that nothing installed will ever heal.
 
@@ -5389,8 +5493,8 @@ The rule has four homes, word for word, each with the same table test
 belongs in is shared by all of them: the relay's one Roomler dependency is the wire
 crate, and the CLI does not depend on `roomler-node-core`. Each home's doc comment names
 the others, so `git grep -n NO_COLOR -- '*.rs'` lists all four. `roomlerd cli`
-dispatches before the daemon's `logging::init` (`agents/roomlerd/src/app.rs:1565`, on a
-Mac `:1344`; `logging::init` is at `:1685`), so it logs, and colours, as the CLI does.
+dispatches before the daemon's `logging::init` (`agents/roomlerd/src/app.rs:1582`, on a
+Mac `:1351`; `logging::init` is at `:1702`), so it logs, and colours, as the CLI does.
 
 A new console cannot skip the rule unseen. The root `clippy.toml` lists every
 tracing-subscriber constructor that starts a fmt layer or subscriber under

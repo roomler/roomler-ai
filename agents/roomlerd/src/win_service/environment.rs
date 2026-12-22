@@ -410,7 +410,8 @@ pub fn unset_service_env_var(name: &str) -> Result<()> {
 // ─── service restart ──────────────────────────────────────────────────────────
 
 /// Stop the service (wait for `STOPPED`), then start (wait for `RUNNING`).
-/// `timeout` is per transition; worst-case wall time is ~2 × timeout.
+/// `timeout` is per transition; worst-case wall time is ~2 × timeout, and one
+/// more where a stop or a start was still under way ([`settled_state`]).
 ///
 /// Returns `Err` when either transition doesn't complete in time — the
 /// service is left in whatever state it ended up in; the operator can
@@ -419,10 +420,15 @@ pub fn restart_service(timeout: Duration) -> Result<()> {
     let service =
         open_resolved(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START)?;
 
-    let status = service.query_status().context("query_status before stop")?;
-    if status.current_state == ServiceState::Running
-        || status.current_state == ServiceState::StartPending
-    {
+    let state = settled_state(
+        || {
+            let status = service.query_status().context("query_status before stop")?;
+            Ok(status.current_state)
+        },
+        timeout,
+        std::thread::sleep,
+    )?;
+    if state != ServiceState::Stopped {
         let _ = service.stop().context("service.stop()")?;
         wait_for_state(&service, ServiceState::Stopped, timeout).context("waiting for STOPPED")?;
     }
@@ -491,6 +497,40 @@ fn open_resolved(access: ServiceAccess) -> Result<windows_service::service::Serv
     })
 }
 
+/// How often a wait here asks again.
+const STATE_POLL: Duration = Duration::from_millis(250);
+
+/// #5110 — the service's state once no stop and no start is under way. Until
+/// then it takes neither control: a stop answers 1061 and a start 1056. An
+/// upgrade keeps the service registered, so the MSI's restart can find it still
+/// stopping when its host is slower than the wait before it
+/// ([`super::lifecycle::STOP_WAIT_BOUND`]), and an error there rolls the upgrade
+/// back (`EnableSystemContext`).
+fn settled_state(
+    mut look: impl FnMut() -> Result<ServiceState>,
+    timeout: Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<ServiceState> {
+    let mut waited = Duration::ZERO;
+    loop {
+        let state = look()?;
+        if !matches!(
+            state,
+            ServiceState::StopPending | ServiceState::StartPending
+        ) {
+            return Ok(state);
+        }
+        if waited >= timeout {
+            anyhow::bail!(
+                "timeout: the service is still {state:?} after {} s",
+                timeout.as_secs()
+            );
+        }
+        pause(STATE_POLL);
+        waited += STATE_POLL;
+    }
+}
+
 fn wait_for_state(
     service: &windows_service::service::Service,
     target: ServiceState,
@@ -509,13 +549,49 @@ fn wait_for_state(
                 target
             );
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(STATE_POLL);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5110 — a restart that meets a stop or a start still under way waits it
+    /// out, and goes on from where the service ends up; one that never ends is an
+    /// error at the bound, naming the state.
+    #[test]
+    fn a_restart_waits_a_pending_transition_out() {
+        use ServiceState::{Running, StartPending, StopPending, Stopped};
+        let settle = |states: &[ServiceState], timeout: Duration| {
+            let (mut looks, mut waited) = (0, Duration::ZERO);
+            let answer = settled_state(
+                || {
+                    looks += 1;
+                    Ok(states[(looks - 1).min(states.len() - 1)])
+                },
+                timeout,
+                |d| waited += d,
+            );
+            (answer, waited)
+        };
+        let long = Duration::from_secs(120);
+        for (states, ends, pauses) in [
+            (&[Running][..], Running, 0),
+            (&[Stopped][..], Stopped, 0),
+            (&[StopPending, StopPending, Stopped][..], Stopped, 2),
+            (&[StartPending, Running][..], Running, 1),
+            (&[StartPending, Stopped][..], Stopped, 1),
+        ] {
+            let (answer, waited) = settle(states, long);
+            assert_eq!(answer.unwrap(), ends, "{states:?}");
+            assert_eq!(waited, STATE_POLL * pauses, "{states:?}");
+        }
+        let (answer, waited) = settle(&[StopPending], Duration::from_secs(2));
+        let said = answer.unwrap_err().to_string();
+        assert!(said.contains("StopPending after 2 s"), "{said}");
+        assert_eq!(waited, Duration::from_secs(2));
+    }
 
     /// #5098 — a fresh registration gets the removed service's block back as it
     /// was, per-drive entries included; over entries already there, each carried

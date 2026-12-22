@@ -165,8 +165,8 @@ read the watcher's verdict at its start and settled nothing at its clean-run mar
 
 ### On a per-Machine hop: a service the install left unregistered (#5098)
 
-A major upgrade removes the old product first, and that removal deletes the `Roomler` service.
-`RegisterService` creates it again, and it is `Return="ignore"`
+A major upgrade removes the old product first, and in an update FROM a release before #5110 that
+removal deletes the `Roomler` service. `RegisterService` creates it again, and it is `Return="ignore"`
 ([installation.md](installation.md#what-an-msi-run-does-to-the-roomler-service)). When it does not run or fails,
 the install ends with the new files and no service, or, with SystemContext on, rolls back to the old
 files and no service. Until #5098 the watcher then wrote "not installed" and left, and the
@@ -183,7 +183,7 @@ sequenceDiagram
     U->>S: the service: registered, disabled or absent, and its Environment
     U->>I: spawn
     U->>W: spawn, with what it read in the watcher's own environment
-    I->>S: the old product's removal deletes the service
+    I->>S: the old product's removal deletes the service (a release that does not keep it)
     I->>I: RegisterService fails, the install goes on or rolls back
     W->>I: wait for its end, then the verdict
     W->>S: look, no service
@@ -209,6 +209,11 @@ sequenceDiagram
 | How long can it take? | About 16 min at the very most. Each `service install` has 120 s, with the 45 s it waits for a 1072 inside, and there are 10 s between two; `enable-system-context` has 270 s, and the last settle 2 min. A child past its time is ended, and the record says so. The verdict itself is on disk before any of it |
 | Who can do it? | A watcher that may create a service. A SystemContext host's runs as LocalSystem. An attended worker's has that worker's rights: a signed-in administrator's may (the worker is elevated by default), a standard user's may not, and writes so, with the command to run |
 
+**From a release that has #5110 the service is never deleted** in an update
+([installation.md](installation.md#an-upgrade-keeps-the-service-5110)), so the watcher finds it, settles it
+as after every install and registers nothing, whatever `RegisterService` did. What is above stays for an
+update from an older release, and for a service that is gone some other way while the installer runs.
+
 ⚠️ The updater and the watcher are the OUTGOING release's, so the first update that is protected is
 the first one FROM a release with #5098. A person's own `service uninstall` in the seconds between the
 installer's end and the watcher's first look cannot be told from a registration that failed.
@@ -221,8 +226,10 @@ Running until it exits (`Retired::DeletedWhileRunning`), so the watcher takes it
 
 **A rollback that kept the service and lost its mode.** `RegisterService` can work and
 `EnableSystemContext` fail, when the service does not come up in time. The MSI then rolls back, its
-`disable-system-context` turns the switch off, and nothing removes the new registration: the device
+`disable-system-context` turns the switch off, and nothing removes the registration: the device
 runs, but no longer in SystemContext, and every later update reads the live switch and keeps it off.
+(From a release with #5110 the rollback then restarts the service once more, on the old file it has put
+back. That changes neither the switch nor the record.)
 After an install that ended with 1603, which is how `msiexec` ends when it has rolled back, and once
 the service is settled, the watcher runs the product's own `enable-system-context` again
 (`put_the_mode_back`, `agents/roomlerd/src/post_install/rolled_back_mode.rs`), and settles the service
@@ -273,7 +280,9 @@ Mac the daemon installs nothing.
 
 `installer-smoke` runs all three ends on a real install: the installed daemon's own `self-update` installs
 an MSI with one step made to fail in its built table. `RegisterService`, once with SystemContext on and
-a handle held on the service, and once with it off; and `EnableSystemContext`, with the service registered.
+a handle held on the service, and once with it off, both from a product with the removal of a release before
+#5110; and `EnableSystemContext`, with the service registered. One more `self-update`, with the same handle
+held and nothing made to fail, ends with the same service and nothing for the watcher to register (#5110).
 
 ## 4. The eight words
 
@@ -344,7 +353,7 @@ record's file. Two topologies split roles:
   would report as `NEVER REPORTED` had a SystemContext worker read it.
   ⚠️ **Under SystemContext the worker and its watcher log apart.** The
   worker takes the `service-logs` role (S1b,
-  `agents/roomlerd/src/app.rs:1680`). The watcher it spawns has none and
+  `agents/roomlerd/src/app.rs:1697`). The watcher it spawns has none and
   writes the record into SYSTEM's profile. Read on a per-machine guest, a
   real self-update from candidate 0.4.220 to 0.4.221 left the record
   `InProgress` in SYSTEM's profile past the clean-run threshold, with no
@@ -383,7 +392,7 @@ $ roomler status
   the sentence per word, `last_install_line`, `:2987`).
 - **The startup log**: one line, always prefixed `last install:`, right after
   `agent starting` (`post_install::log_at_startup`, `post_install.rs:2464`,
-  called from `run_cmd`, `agents/roomlerd/src/app.rs:4594`). `journalctl -u
+  called from `run_cmd`, `agents/roomlerd/src/app.rs:4611`). `journalctl -u
   roomlerd -g "last install"`, `roomler logs --grep "last install"`, or the
   dashboard's log viewer, since WARN lines ride the centralized upload. The
   level is `startup_level`'s (`post_install.rs:2448`): the two quiet states and a watcher
@@ -391,7 +400,7 @@ $ roomler status
 - **The watcher's own line — a surface that ends at 0.4.176.** Written as
   the verdict lands: `post-install verdict: SucceededVerified (new binary at
   /usr/bin/roomlerd reports roomlerd 0.4.172)` on the watcher's stdout
-  (`post_install_watch_cmd`, `app.rs:2678`), which journald captured on a
+  (`post_install_watch_cmd`, `app.rs:2695`), which journald captured on a
   systemd host, beside the watcher's `post-install watcher started` tracing
   line on its stderr. This is the line the P7 field log read on 2026-10-19
   and the rows of §7 read on 10-26; it was the only reader before P3.
@@ -516,7 +525,7 @@ can name a person.
 - ⚠️ **The signalling loop never reads a record** (#3439's rule). The
   refresher is a thread of its own (`health_words::start`,
   `health_words.rs:95`, started by `run_cmd` once enrolled,
-  `agents/roomlerd/src/app.rs:5555`), and the hello and the heartbeat read only
+  `agents/roomlerd/src/app.rs:5572`), and the hello and the heartbeat read only
   its cache (`Announcer::now`, `agents/roomlerd/src/signaling.rs:9330`).
   `start` waits up to 2 s for the first read (`FIRST_READ_WAIT`,
   `health_words.rs:43`), before the loop connects; a hello sent before it
@@ -530,7 +539,7 @@ can name a person.
   `Announced` whole (`if now == last.0`, `signaling.rs:9491`), so the
   `InProgress` of the first hello after an update is replaced on the first beat
   after the verdict lands: within the refresher's 30 s, or at once, since the
-  settle asks for a read (`refresh_soon`, `app.rs:6090`).
+  settle asks for a read (`refresh_soon`, `app.rs:6107`).
 - ⚠️ **`rolled_back` compares like for like.** `last_known_good_version` is
   written only by the clean-run promotion (`record_clean_run_at`,
   `crates/agent-core/src/config.rs:2760`), from the running daemon's own
@@ -540,7 +549,7 @@ can name a person.
   daemon still on the accused build holds it too
   (`rolled_back_needs_the_last_known_good_running_not_the_mark_alone`). Five
   minutes into a clean run the promotion resets the count and the mark, and
-  asks for a read (`app.rs:6079`), and the word goes back to `ok`.
+  asks for a read (`app.rs:6096`), and the word goes back to `ok`.
 - **Host-wide.** One daemon, one updater, one ladder: every org's connection
   of a multi-org device announces the same two words.
 - **The devices page** (`docs/ui.md`, the "needs a person" chips): the install

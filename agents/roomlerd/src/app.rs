@@ -903,7 +903,9 @@ enum Command {
     /// `set-service-env-var` (or the higher-level
     /// `enable-system-context` / `disable-system-context`) to apply
     /// the new env block. Windows-only; requires admin (SCM
-    /// Stop+Start). Worst-case wall-time is `2 × --timeout-secs`.
+    /// Stop+Start). Worst-case wall-time is `2 × --timeout-secs`, and one more
+    /// where a stop or a start was still under way. A failed per-Machine upgrade's
+    /// rollback runs it too (#5110), so it logs in the installer log.
     #[command(name = "restart-service")]
     RestartService {
         /// Per-transition timeout in seconds (Stop → Stopped, then
@@ -1135,6 +1137,11 @@ enum ServiceAction {
         /// attempt first, so an ephemeral device stays enrolled. The installer
         /// replacing the files is not the device leaving
         /// (`updater::should_self_unenroll`, #1683).
+        ///
+        /// With `--as-service`, the per-Machine MSI's (#5110, Windows): the old
+        /// product's removal waits for the service's host to be gone too, and
+        /// leaves the service registered. It records nothing yet: that mark is
+        /// FR-153's (P1b).
         #[arg(long, hide = true)]
         for_upgrade: bool,
     },
@@ -1494,12 +1501,22 @@ fn is_installer_step(command: &Command) -> bool {
         Command::Service {
             action: ServiceAction::Install { as_service } | ServiceAction::Uninstall { as_service },
         } => *as_service,
+        // #5110 — an upgrade's stop, not a person's plain `--as-service` one.
+        Command::Service {
+            action:
+                ServiceAction::Stop {
+                    as_service,
+                    for_upgrade,
+                },
+        } => *as_service && *for_upgrade,
         Command::CleanupLegacyInstall { target_flavour, .. } => {
             TargetFlavour::parse(target_flavour) == Some(TargetFlavour::PerMachine)
         }
+        // `restart-service`: what a failed upgrade's rollback runs (#5110).
         Command::EnableSystemContext { .. }
         | Command::DisableSystemContext { .. }
-        | Command::KeepSystemContext { .. } => true,
+        | Command::KeepSystemContext { .. }
+        | Command::RestartService { .. } => true,
         _ => false,
     }
 }
@@ -6452,6 +6469,15 @@ async fn service_cmd(action: ServiceAction, config_path: &PathBuf) -> Result<()>
             println!("{how}");
             Ok(())
         }
+        #[cfg(target_os = "windows")]
+        ServiceAction::Stop {
+            as_service: true,
+            for_upgrade: true,
+        } => {
+            // #3230 — the step's answer reaches the installer log too.
+            logging::answer(win_service::stop_for_upgrade().context("stopping for the upgrade")?);
+            Ok(())
+        }
         ServiceAction::Stop {
             as_service: true, ..
         } => service_stop_as_service(),
@@ -6708,9 +6734,9 @@ fn disable_system_context_cmd(_no_restart: bool) -> Result<()> {
 
 /// #1727 — the perMachine MSI's action when its command line does not
 /// name a mode. It cannot read the mode itself: the switch lives in the
-/// service's `Environment`, which a major upgrade's removal of the old
-/// product has already deleted by the time this runs (up to 0.4.189 every
-/// RegisterService did too; since #3115 a reinstall keeps the entry), and an
+/// service's `Environment`, which a major upgrade's removal of an old
+/// product from before #5110 has already deleted by the time this runs (a
+/// reinstall keeps the entry since #3115, and an upgrade since #5110), and an
 /// MSI condition cannot read a REG_MULTI_SZ at all. So it follows the
 /// product's own record of the last switch.
 ///
@@ -6756,8 +6782,9 @@ fn keep_system_context_cmd(_no_restart: bool) -> Result<()> {
 
 /// #3375 — how long an entry `set-service-env-var` wrote lasts, as the verb
 /// tells it. The per-Machine MSI carries the service's `Environment` across
-/// an update from 0.4.200 on, a repair reconfigures the service in place
-/// (#3115), and an uninstall deletes the service, the block with it. The
+/// an update from 0.4.200 on and keeps the service itself since #5110, a repair
+/// reconfigures it in place (#3115), and an uninstall deletes it, the block
+/// with it. The
 /// SystemContext switch, in either spelling the daemon reads, is not carried:
 /// an update decides it from the last enable or disable, which the installer
 /// records (`agents/roomler-msi-ca/src/carry.rs`, `INSTALLER_OWNED`). Off
@@ -6810,7 +6837,8 @@ fn restart_service_cmd(timeout_secs: u64) -> Result<()> {
     use std::time::Duration;
     environment::restart_service(Duration::from_secs(timeout_secs))
         .context("restarting Roomler")?;
-    println!("Roomler restarted.");
+    // #5110 — in the installer log too: a failed upgrade's rollback runs this.
+    logging::answer("Roomler restarted.");
     Ok(())
 }
 
@@ -8347,8 +8375,8 @@ mod tests {
         }
         let per_machine = exe_actions(include_str!("../wix-perMachine/main.wxs"));
         let per_user = exe_actions(include_str!("../wix/main.wxs"));
-        // The parse found them: seven each today.
-        assert!(per_machine.len() >= 7, "{per_machine:?}");
+        // The parse found them: nine and seven today.
+        assert!(per_machine.len() >= 9, "{per_machine:?}");
         assert!(per_user.len() >= 7, "{per_user:?}");
         assert!(per_machine.iter().all(|a| a.2 == "no"), "{per_machine:?}");
         assert!(per_user.iter().all(|a| a.2 == "yes"), "{per_user:?}");
@@ -8383,7 +8411,7 @@ mod tests {
         let per_user = exe_commands(include_str!("../wix/main.wxs"));
         let per_machine = exe_commands(include_str!("../wix-perMachine/main.wxs"));
         assert!(per_user.len() >= 7, "{per_user:?}");
-        assert!(per_machine.len() >= 7, "{per_machine:?}");
+        assert!(per_machine.len() >= 9, "{per_machine:?}");
         let parse = |exe: &str| {
             let argv = std::iter::once("roomlerd").chain(exe.split_whitespace());
             Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("`{exe}`: {e}"))
@@ -8450,7 +8478,7 @@ mod tests {
         let per_user_wxs = include_str!("../wix/main.wxs");
         let per_machine = file_actions(per_machine_wxs);
         let per_user = file_actions(per_user_wxs);
-        assert_eq!(per_machine.len(), 7, "{per_machine:?}");
+        assert_eq!(per_machine.len(), 9, "{per_machine:?}");
         assert!(per_user.len() >= 7, "{per_user:?}");
         let mut wrong: Vec<String> = per_machine
             .iter()
@@ -8482,6 +8510,78 @@ mod tests {
         }
     }
 
+    /// #5110 — an upgrade stops the per-Machine service and leaves it registered;
+    /// only a real uninstall deletes it. `REMOVE="ALL"` alone also holds for the
+    /// old product during a MajorUpgrade, which `UPGRADINGPRODUCTCODE` tells
+    /// apart. The rollback action comes right before the stop, so that a rollback,
+    /// which plays the script backwards, runs it once the old product's files are
+    /// back. installer-smoke reads the same from the built MSI.
+    #[test]
+    fn an_upgrade_keeps_the_per_machine_service_and_an_uninstall_removes_it() {
+        const UPGRADE: &str = r#"REMOVE="ALL" AND UPGRADINGPRODUCTCODE"#;
+        const UNINSTALL: &str = r#"REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE"#;
+        let wxs = include_str!("../wix-perMachine/main.wxs");
+        let element = |open: &str, close: &str| -> String {
+            assert_eq!(wxs.matches(open).count(), 1, "{open}");
+            let rest = &wxs[wxs.find(open).expect("counted")..];
+            let element = &rest[..rest.find(close).expect("closed")];
+            element.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        for (action, before, condition, command, execute) in [
+            (
+                "UnregisterService",
+                "RemoveFiles",
+                UNINSTALL,
+                "service uninstall --as-service",
+                "deferred",
+            ),
+            (
+                "StopServiceForUpgrade",
+                "UnregisterService",
+                UPGRADE,
+                "service stop --as-service --for-upgrade",
+                "deferred",
+            ),
+            (
+                "RestartServiceOnRollback",
+                "StopServiceForUpgrade",
+                UPGRADE,
+                "restart-service --timeout-secs 60",
+                "rollback",
+            ),
+        ] {
+            assert_eq!(
+                element(&format!("<Custom Action='{action}'"), "</Custom>"),
+                format!("<Custom Action='{action}' Before='{before}'> {condition}")
+            );
+            assert_eq!(
+                element(&format!("Id='{action}'"), "/>"),
+                format!(
+                    "Id='{action}' FileKey='roomlerdw_exe' ExeCommand='{command}' \
+                     Execute='{execute}' Impersonate='no' Return='ignore'"
+                )
+            );
+        }
+        // The stop is the one that keeps the entry, and a step of the installer's.
+        let cli = Cli::try_parse_from([
+            "roomlerd",
+            "service",
+            "stop",
+            "--as-service",
+            "--for-upgrade",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Service {
+                action: ServiceAction::Stop {
+                    as_service: true,
+                    for_upgrade: true,
+                },
+            })
+        ));
+    }
+
     /// #3230 — the log role of the commands around those the MSIs run: the same
     /// verbs without `--as-service`, for the other flavour, and the person's own
     /// service verbs keep the profile's log.
@@ -8500,6 +8600,9 @@ mod tests {
             ("enable-system-context", Some(Installer)),
             ("disable-system-context", Some(Installer)),
             ("keep-system-context", Some(Installer)),
+            ("service stop --as-service --for-upgrade", Some(Installer)),
+            ("restart-service", Some(Installer)),
+            ("service stop --for-upgrade", None),
             ("service install", None),
             ("service uninstall", None),
             ("service status --as-service", None),

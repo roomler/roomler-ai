@@ -57,9 +57,9 @@ pub const DISABLE_COMMAND: &str = "disable-system-context";
 /// `keep-system-context` (the perMachine MSI with no
 /// `ENABLE_SYSTEM_CONTEXT` on its command line) restores.
 ///
-/// The record is the evidence because nothing else survives an install:
-/// every install deletes and recreates the service (and a major upgrade
-/// runs the old product's `service uninstall` first), taking
+/// The record is the evidence because nothing else survives every install:
+/// an upgrade from a release before #5110 deletes the service (its removal
+/// runs that product's `service uninstall`) and creates it again, taking
 /// `ROOMLERD_ENABLE_SYSTEM_SWAP` with it, while this file is only ever
 /// written by an enable or a disable — every MSI since rc.44 runs one.
 ///

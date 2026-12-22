@@ -223,7 +223,8 @@ reads. #3292's `StopOldDaemon` does exactly that, from the new per-user product
   The twin is deferred and not impersonated, as `UnregisterService` is
   (`agents/roomlerd/wix-perMachine/main.wxs:378-384`), so it is an installer step and marks in `service-logs`
   (`agents/roomlerd/src/app.rs:1441-1455`, held by the test at `:7841`). It binds from the removal of the first
-  release that ships it.
+  release that ships it. Since #5110 the twin is there, without a mark: `StopServiceForUpgrade`, which runs
+  `service stop --as-service --for-upgrade` and leaves the service registered. P1b adds the mark to that verb.
 - **Write only into a folder that exists.** The stopped process already logs in its folder, so the folder exists
   whenever there is a process to keep. A writer outside the daemon creates no folder: a new folder can decide which
   tree a legacy host uses, the per-user tree by its local data folder when no config folder exists
@@ -272,7 +273,7 @@ first of P1c, P2a and P3b to ship, the first phase whose script reads them.
 |---|---|---|---|
 | P0 | This spec, and the operator's rulings on D1 to D8 | none | spec 2026-11-23, ruled 2026-11-23; D9 open |
 | P1a | Windows verbs: `restart_service`'s callers mark first (W1, W3) in `service-logs`, and a person worker also reads its marker there (D3). D9's bound is decided here | an environment variable the verbs read | not built |
-| P1b | Windows MSI: an immediate action of the new product marks the old product's removal before it runs (W2, D8), and `UnregisterService` gets its marking twin on `UPGRADINGPRODUCTCODE`. Both `Return='ignore'`, and both write `update-attempt`. The action is conditioned like `CaptureServiceEnvironment`, so that a fresh install or an uninstall marks nothing (D8). First measurement: the token a double-click's immediate action runs with | a public MSI property that skips both actions | not built |
+| P1b | Windows MSI: an immediate action of the new product marks the old product's removal before it runs (W2, D8), and the twin of `UnregisterService` on `UPGRADINGPRODUCTCODE` (`StopServiceForUpgrade`, there since #5110) marks too. Both `Return='ignore'`, and both write `update-attempt`. The action is conditioned like `CaptureServiceEnvironment`, so that a fresh install or an uninstall marks nothing (D8). First measurement: the token a double-click's immediate action runs with | a public MSI property that skips both actions | not built |
 | P1c | `install.ps1:370`: R, with D6's fallback; a re-run's enroll is P7's skip (D7) | a switch the script reads, or a promote of the previous image | not built |
 | P2a | `install.sh`'s Linux restarts (L1, L2), and a terminal `install.sh --system --token` re-run, whose `enable --now` leaves the running unit on the old config (D1): R, with D6's fallback; a re-run's enroll is P7's skip (D7) | P1c's | not built |
 | P2b | The advice after `enroll` and `re-enroll` on a Linux system install, and the self-update's, names `roomler restart` (L3). So does the advice the macOS postinstall prints after an enroll, in place of its `sudo launchctl kickstart -k system/com.roomler.daemon` (D1) | text only: a revert | not built |
@@ -366,7 +367,7 @@ no use of the key spent (AC8). The cells of AC1 to AC3 read both a re-run with n
 | Path | Recommended | Why |
 |---|---|---|
 | W1, W3 | M | R restarts only the worker and cannot apply a changed switch. The stopper (an MSI action as LocalSystem, or an administrator's verb) marks in one call, in the folder a SystemContext worker of every release since `service-logs` existed already reads. |
-| W2 | M: an immediate action of the new product before the removal, plus the old product's `UPGRADINGPRODUCTCODE` twin (D8) | The service is deleted, so there is nothing to restart through. |
+| W2 | M: an immediate action of the new product before the removal, plus the old product's `UPGRADINGPRODUCTCODE` twin (D8) | Up to #5110 the service was deleted, so there was nothing to restart through; since then it is kept, stopped. |
 | W4 | R, with D6's fallback | A worker restart loads the new config. The wizard already does this. |
 | W5 | none of its own | Covered by W1 and W2. |
 | L1, L2 | R, with D6's fallback | One account and a restart policy the daemon can read. |

@@ -3,8 +3,10 @@
 //! #5098 — a per-Machine device whose `Roomler` service an update left
 //! unregistered gets it back.
 //!
-//! A major upgrade removes the old product first, and that removal deletes the
-//! service. The new product's `RegisterService` creates it again, and it is
+//! A major upgrade removes the old product first, and up to #5110 that removal
+//! deletes the service: the removal is the old product's own, so an update FROM
+//! such a release still does. The new product's `RegisterService` creates it
+//! again, and it is
 //! `Return="ignore"`: when it does not run or fails, the install goes on with no
 //! service, or (SystemContext on) `EnableSystemContext` fails and the rollback
 //! puts back the old files and no service. Nothing starts at the next boot

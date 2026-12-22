@@ -2029,8 +2029,8 @@ pub fn spawn_installer_with_watch(
     // detects the same pending update, spawns another installer, and
     // we get an install-storm. Field repro: operator 2026-05-02.
     record_update_attempt();
-    // #5098 — before the installer: its removal of the old product deletes the
-    // per-Machine service, and its Environment with it.
+    // #5098 — before the installer: one that fails can leave the per-Machine
+    // service gone, its Environment with it, or in the other mode.
     #[cfg(target_os = "windows")]
     let service_before = (expected_version.is_some()
         && current_install_flavour() == WindowsInstallFlavour::PerMachine)

@@ -521,7 +521,7 @@ pushed `rc_media_legacy` or `rc_media_canary` reaches them. What that takes, fro
 |---|---|---|
 | `roomler config set remote_config_enabled true` at the device (`sudo` on a Linux root daemon, which writes `/etc/roomler/config.toml`) | **at once**: the key is live | `crates/agent-core/src/config_surface.rs:431`; the set re-seeds the live gate (`localapi_state.rs:1742`); each push reads it live (`signaling.rs:7024`) |
 | The desktop companion's toggle | at once | the same LocalAPI call |
-| A hand edit of `config.toml` | at the next daemon start only: the file is read at start (`app.rs:5133`) and not watched | — |
+| A hand edit of `config.toml` | at the next daemon start only: the file is read at start (`app.rs:5150`) and not watched | — |
 | `roomler config set remote_config_enabled false` | at once: the owner's revocation is never the slower path | as the first row |
 
 - **It is never pushable.** `remote_config_enabled` is outside `DesiredConfig`'s allowlist, and a test
