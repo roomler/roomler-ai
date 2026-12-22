@@ -1830,7 +1830,9 @@ jobs:
           . $env:PM_CELLS
           $exe = "$env:ProgramFiles\Roomler\roomlerd.exe"
           $version = '0.4.9001'
-          $msi = Join-Path $out 'pm-8.msi'
+          # A plain string: the COM call below refuses the wrapped one Join-Path
+          # returns (DISP_E_TYPEMISMATCH).
+          $msi = [string](Join-Path $out 'pm-8.msi')
 
           # The MSI, above both the installed product and this build's own version.
           Remove-Item target\wix\*.msi -Force -ErrorAction SilentlyContinue
@@ -1849,7 +1851,7 @@ jobs:
           # the step does anything (exit 2).
           $refused = 'service install --as-service --refused-by-installer-smoke'
           $wi = New-Object -ComObject WindowsInstaller.Installer
-          $db = $wi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $wi, @($msi, 1))
+          $db = $wi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $wi, @([string]$msi, 1))
           $sql = "UPDATE ``CustomAction`` SET ``Target``='$refused' WHERE ``Action``='RegisterService'"
           $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($sql))
           [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
