@@ -41,6 +41,11 @@
 //! nothing. The read decides from what the agent holds at the read, never
 //! from timing.
 //!
+//! The record decides nothing, but its rule is the pumps' too (#5099): the
+//! constrained flag asks [`PairView::on_a_far_relay`] of the pair it reads
+//! itself, at the opening and at each re-check, so the flag and the record
+//! cannot take one pair for two.
+//!
 //! ⚠️ Read **after a short settle**, not at the instant of `Connected`:
 //! Chrome nominates a relay pair first and renominates to the host pair a
 //! second or two later once the mDNS-resolved candidate succeeds, so the
@@ -104,6 +109,7 @@ use webrtc::ice::agent::agent_stats::CandidateStats;
 use webrtc::ice::url::{ProtoType, SchemeType};
 use webrtc::ice_transport::RTCIceTransport;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+use webrtc::ice_transport::ice_candidate_pair::RTCIceCandidatePair;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 
@@ -126,9 +132,10 @@ pub const MOVE_TICK: Duration = Duration::from_secs(1);
 /// #3259: how long a read of the selected pair on a task of its own waits
 /// for the remote candidates the ICE agent holds: [`observe`]'s reads and
 /// [`follow`]'s under `route`. A read on a pump's own path waits for nothing
-/// ([`Duration::ZERO`]): the deadline lane's `Lane::read`, at the pump's
-/// start and at each transport re-check, and the path memory's
-/// `model_open`, at the pump's open. The path memory is a shadow, and a
+/// ([`Duration::ZERO`]): the constrained flag's ([`view_on_a_pumps_path`],
+/// #5099) and the deadline lane's `Lane::read`, at the pump's start and at
+/// each transport re-check, and the path memory's `model_open`, at the pump's
+/// open. The path memory is a shadow, and a
 /// shadow's read never puts a wait on the live path. The read takes
 /// microseconds, and neither lock it takes is held across I/O once the agent
 /// is made. A read that would wait past its budget reads
@@ -222,6 +229,72 @@ pub struct PairView {
     /// #3259: whether the remote is the far end's relay, by a candidate the
     /// far end signalled ([`remote_relay_of`]).
     pub remote_relay: RemoteRelay,
+}
+
+impl PairView {
+    /// #3259 — whether the remote is the far end's relay: a `relay` candidate,
+    /// or a `prflx` one at a relay candidate the far end signalled. The one
+    /// place that decides it: the carrier's rule ([`carrier_on`]), the pumps'
+    /// constrained flag ([`Self::on_a_far_relay`]), the path line's route
+    /// ([`crate::carrier_rank::path_route`]) and the path memory's key
+    /// ([`Self::far_end_kind`]) all read it here.
+    fn remote_is_relay(&self) -> bool {
+        self.remote_kind == CandidateKind::Relay
+            || (self.remote_kind == CandidateKind::Prflx
+                && self.remote_relay == RemoteRelay::Signalled)
+    }
+
+    /// Whether either end is a relay, wherever that relay is.
+    pub fn has_a_relay(&self) -> bool {
+        self.local_kind == CandidateKind::Relay || self.remote_is_relay()
+    }
+
+    /// The remote's type as the far end signalled it: `relay` for a `prflx`
+    /// that is its relay, and otherwise as webrtc-rs names it. A reader that
+    /// takes a remote other than a relay as the far end's own address reads
+    /// this one.
+    pub fn far_end_kind(&self) -> CandidateKind {
+        if self.remote_is_relay() {
+            CandidateKind::Relay
+        } else {
+            self.remote_kind
+        }
+    }
+
+    /// #5099 — whether the pair runs through a far relay, which is what the
+    /// pumps' constrained flag asks of it (`detect_constrained_transport` at
+    /// the opening, `current_pair_is_relay` at each re-check): a relay at
+    /// either end that is not the device's own fast TURN
+    /// ([`crate::encode::relay_addr_is_fast_local`]). `None` when the read
+    /// could not say, of a `prflx` remote whose held candidates were not read
+    /// in time: the opening then takes the path as direct, and a re-check
+    /// keeps the value it has.
+    ///
+    /// | The pair | On a far relay |
+    /// |---|---|
+    /// | the agent's own relay, off the device | yes |
+    /// | a `relay` remote, or a `prflx` one at a relay the far end signalled, off the device | yes |
+    /// | a relay at a loopback or overlay address, either end: the device's own fast TURN | no |
+    /// | a `prflx` remote that no signalled relay is at, a `host` or `srflx` one | no |
+    /// | a `prflx` remote off the device whose read did not finish | the read could not say |
+    ///
+    /// So a direct peer is read as relayed only at the exact address, port and
+    /// transport of a relay candidate its own far end signalled. A viewer
+    /// behind a NAT whose public address is also a TURN server's has its own
+    /// port there, and stays direct.
+    pub fn on_a_far_relay(&self) -> Option<bool> {
+        let far = |addr: &str| !crate::encode::relay_addr_is_fast_local(addr);
+        if self.local_kind == CandidateKind::Relay && far(&self.local_addr) {
+            return Some(true);
+        }
+        if !far(&self.remote_addr) {
+            return Some(false);
+        }
+        if self.remote_kind == CandidateKind::Prflx && self.remote_relay == RemoteRelay::Unknown {
+            return None;
+        }
+        Some(self.remote_is_relay())
+    }
 }
 
 /// #3259 — whether the nominated pair's remote is the far end's relay, by a
@@ -412,15 +485,12 @@ pub fn carrier_on(
     }
     // #3259: a prflx remote shown to be the far end's relay takes a relay
     // remote's address rule.
-    let remote_is_relay = pair.remote_kind == CandidateKind::Relay
-        || (pair.remote_kind == CandidateKind::Prflx
-            && pair.remote_relay == RemoteRelay::Signalled);
     for (relay, addr) in [
         (
             pair.local_kind == CandidateKind::Relay,
             pair.local_addr.as_str(),
         ),
-        (remote_is_relay, pair.remote_addr.as_str()),
+        (pair.remote_is_relay(), pair.remote_addr.as_str()),
     ] {
         if relay {
             return if crate::encode::relay_addr_is_fast_local(addr) {
@@ -763,21 +833,7 @@ async fn selection(ice: &RTCIceTransport, budget: Duration) -> Option<Selection>
     let (local, remote) = (pair.local().clone(), pair.remote().clone());
     let relay = relay_transport_of(local.typ.into(), pair.local_relay_transport());
     let rides = ice.route_read(&pair).await.map(|read| read.rides_the_mesh);
-    // #3259: only a prflx remote reads the relays the far end signalled.
-    // Every other remote reads by its type alone, with no read at all.
-    let kind = CandidateKind::from(remote.typ);
-    let held = if kind == CandidateKind::Prflx {
-        signalled_relays(ice, budget).await
-    } else {
-        None
-    };
-    let remote_relay = remote_relay_of(
-        kind,
-        &remote.address,
-        remote.port,
-        CandidateTransport::of_protocol(remote.protocol),
-        held.as_deref(),
-    );
+    let remote_relay = remote_relay_at(ice, &remote, budget).await;
     Some(Selection {
         local,
         remote,
@@ -785,6 +841,52 @@ async fn selection(ice: &RTCIceTransport, budget: Duration) -> Option<Selection>
         rides,
         remote_relay,
     })
+}
+
+/// #3259 — whether `remote` is the far end's relay, by what the ICE agent
+/// holds ([`remote_relay_of`]). Only a prflx remote reads the relays the far
+/// end signalled, within `budget`. Every other remote reads by its type
+/// alone, with no read at all.
+async fn remote_relay_at(
+    ice: &RTCIceTransport,
+    remote: &RTCIceCandidate,
+    budget: Duration,
+) -> RemoteRelay {
+    let kind = CandidateKind::from(remote.typ);
+    let held = if kind == CandidateKind::Prflx {
+        signalled_relays(ice, budget).await
+    } else {
+        None
+    };
+    remote_relay_of(
+        kind,
+        &remote.address,
+        remote.port,
+        CandidateTransport::of_protocol(remote.protocol),
+        held.as_deref(),
+    )
+}
+
+/// #5099 — `pair` as the carrier's rule reads it, for a pump that holds the
+/// pair already: its opening's constrained flag and each re-check's. On the
+/// pump's own path the read of a prflx remote waits for nothing
+/// ([`REMOTE_READ_BUDGET`]).
+#[cfg_attr(
+    not(any(feature = "vp9-444", feature = "ffmpeg-encoder")),
+    allow(dead_code)
+)]
+pub(crate) async fn view_on_a_pumps_path(
+    ice: &RTCIceTransport,
+    pair: &RTCIceCandidatePair,
+) -> PairView {
+    let (local, remote) = (pair.local(), pair.remote());
+    PairView {
+        local_kind: local.typ.into(),
+        remote_kind: remote.typ.into(),
+        local_addr: local.address.clone(),
+        remote_addr: remote.address.clone(),
+        remote_relay: remote_relay_at(ice, remote, Duration::ZERO).await,
+    }
 }
 
 /// #3259 — the relay candidates the far end signalled that the ICE agent
@@ -1088,7 +1190,7 @@ where
         };
         let to = carrier_on(&next.view(), on_the_mesh, said.as_ref());
         let route =
-            crate::carrier_rank::path_route(on_the_mesh, &next.local, &next.remote, said.as_ref());
+            crate::carrier_rank::path_route(on_the_mesh, next.view().has_a_relay(), said.as_ref());
         emit_moved(session_id, from, to, route, &next, said.as_ref());
         moves += 1;
         (last, last_carrier) = (next, Some(to));
@@ -2849,6 +2951,73 @@ mod tests {
         assert_eq!((moves, reads, out.as_str()), (0, 1, ""));
     }
 
+    /// #5099 — [`PairView::on_a_far_relay`], what the pumps' constrained flag
+    /// asks of the pair, over both ends' kinds and addresses. The relay learnt
+    /// as `prflx` counts exactly where a signalled one does; the device's own
+    /// fast TURN never does, however its address is written; an address nothing
+    /// signalled never does; and a read that did not finish says so, except
+    /// where the answer needs no read.
+    #[test]
+    fn a_pair_is_on_a_far_relay_by_the_carriers_rule() {
+        use CandidateKind::{Host, Prflx, Relay, Srflx, Unspecified};
+        use RemoteRelay::{NotShown, Signalled, Unknown};
+        const LAN: &str = "192.168.1.10";
+        const FAR: &str = "203.0.113.7";
+        for ((local, local_addr), (remote, remote_addr, shown), want) in [
+            // The relay remote, as before, and the same relay learnt as prflx.
+            ((Host, LAN), (Relay, FAR, Signalled), Some(true)),
+            ((Host, LAN), (Prflx, FAR, Signalled), Some(true)),
+            ((Srflx, LAN), (Prflx, "2001:db8::7", Signalled), Some(true)),
+            // Learnt as prflx, and nothing signalled is there: a direct peer.
+            ((Host, LAN), (Prflx, FAR, NotShown), Some(false)),
+            ((Host, LAN), (Prflx, "192.168.1.20", NotShown), Some(false)),
+            // The read did not finish: the pair cannot be told yet.
+            ((Host, LAN), (Prflx, FAR, Unknown), None),
+            // The device's own fast TURN, at either end, by any road to it. Its
+            // address answers alone, so an unfinished read changes nothing.
+            ((Host, LAN), (Relay, "127.0.0.1", Signalled), Some(false)),
+            ((Host, LAN), (Prflx, "127.0.0.1", Signalled), Some(false)),
+            ((Host, LAN), (Prflx, "100.65.4.33", Signalled), Some(false)),
+            ((Host, LAN), (Prflx, "100.65.4.33", Unknown), Some(false)),
+            (
+                (Host, LAN),
+                (Prflx, "::ffff:127.0.0.1", Signalled),
+                Some(false),
+            ),
+            (
+                (Host, LAN),
+                (Prflx, "::ffff:100.65.4.33", Signalled),
+                Some(false),
+            ),
+            ((Relay, "127.0.0.1"), (Host, FAR, NotShown), Some(false)),
+            // The agent's own relay answers alone, whatever the far end is.
+            ((Relay, FAR), (Srflx, "198.51.100.4", NotShown), Some(true)),
+            ((Relay, FAR), (Prflx, "198.51.100.4", Unknown), Some(true)),
+            ((Relay, FAR), (Prflx, "127.0.0.1", Signalled), Some(true)),
+            // The agent's fast TURN to the far end's relay: that leg is far.
+            ((Relay, "127.0.0.1"), (Relay, FAR, Signalled), Some(true)),
+            ((Relay, "127.0.0.1"), (Prflx, FAR, Signalled), Some(true)),
+            // No relay anywhere, and a type webrtc-rs could not name.
+            ((Host, LAN), (Host, FAR, NotShown), Some(false)),
+            ((Host, LAN), (Srflx, FAR, NotShown), Some(false)),
+            ((Unspecified, LAN), (Unspecified, FAR, Unknown), Some(false)),
+        ] {
+            let view = pair_with(local, local_addr, remote, remote_addr, shown);
+            assert_eq!(view.on_a_far_relay(), want, "{view:?}");
+            // The flag and the record agree on a pair with one relay in it.
+            if want == Some(true) && (local, remote) != (Relay, Relay) && local_addr != "127.0.0.1"
+            {
+                assert_eq!(carrier_of(&view, None), SessionCarrier::Turn, "{view:?}");
+            }
+            // What the far end signalled, for a reader of the remote's type.
+            let named = match (remote, shown) {
+                (Prflx, Signalled) => Relay,
+                (kind, _) => kind,
+            };
+            assert_eq!(view.far_end_kind(), named, "{view:?}");
+        }
+    }
+
     /// The pumps' constrained flag per move class (phase B builds the line
     /// only). The flag is the pumps' own, unchanged: at the opening
     /// (`detect_constrained_transport`) and every 5 s after it (the
@@ -2860,12 +3029,18 @@ mod tests {
     #[test]
     fn the_constrained_flag_per_move_class() {
         let flag = |s: &Selection, overlay_direct: bool| {
-            let relay = |c: &RTCIceCandidate| {
-                c.typ == T::Relay && !crate::encode::relay_addr_is_fast_local(&c.address)
-            };
-            relay(&s.local)
-                || relay(&s.remote)
+            s.view().on_a_far_relay() == Some(true)
                 || (crate::peer::addr_is_overlay_range(&s.remote.address) && !overlay_direct)
+        };
+        // #5099: the viewer's far relay, learnt as prflx before its candidate.
+        let on_a_learnt_relay = || Selection {
+            remote_relay: RemoteRelay::Signalled,
+            ..selected(
+                (T::Host, "192.168.1.10", 5000),
+                (T::Prflx, "198.51.100.9", 7001),
+                RelayTransport::NoRelay,
+                Some(false),
+            )
         };
         let (relayed, direct) = (false, true);
         for (class, (before, before_direct), (after, after_direct), (was, now)) in [
@@ -2892,6 +3067,18 @@ mod tests {
                 (on_the_far_turn(), relayed),
                 (native(), relayed),
                 (true, false),
+            ),
+            (
+                "TURN learnt as prflx to native",
+                (on_a_learnt_relay(), relayed),
+                (native(), relayed),
+                (true, false),
+            ),
+            (
+                "native to TURN learnt as prflx",
+                (native(), relayed),
+                (on_a_learnt_relay(), relayed),
+                (false, true),
             ),
         ] {
             assert_eq!(
