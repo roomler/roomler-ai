@@ -1074,25 +1074,31 @@ jobs:
           [GC]::Collect()
           Write-Host 'OK: all seven EXE custom actions run roomlerdw.exe, and EnableSystemContext can still fail the install'
 
-          # The launcher as built, beside the roomlerd.exe it starts. A
-          # windows-subsystem program: Start-Process -Wait, or nothing waits.
-          function Invoke-Launcher([string]$path, [string[]]$argv) {
-            (Start-Process -FilePath $path -ArgumentList $argv -Wait -PassThru -WindowStyle Hidden).ExitCode
+          # The launcher as built, beside the roomlerd.exe it starts. The wait is bounded, because
+          # a dialog of Windows' holds the launcher until it is closed. Start-Process starts it in
+          # error mode 0, as Explorer does, whatever pwsh's own is; no .Handle, no ExitCode.
+          function Invoke-Launcher([string]$path, [string[]]$argv, [int]$seconds = 120) {
+            $p = Start-Process -FilePath $path -ArgumentList $argv -PassThru -WindowStyle Hidden; $null = $p.Handle
+            if (-not $p.WaitForExit($seconds * 1000)) { Stop-Process -Id $p.Id -Force; throw "$path $argv was still running after $seconds s: a dialog holds it, or its step hangs" }
+            $p.ExitCode
           }
           $launcher = (Resolve-Path 'target\release\roomlerdw.exe').Path
           $ok = Invoke-Launcher $launcher @('--version')
           # clap refuses a verb it does not know with 2: the step's own code.
           $refused = Invoke-Launcher $launcher @('no-such-verb-fr169')
-          # Alone, it leaves with 127, then Windows' error 2 (#5098, ends::no_daemon). Never
-          # a file that is no program here: Windows opens a dialog, and the launcher waits.
+          # Alone, it leaves with 127, then Windows' error 2 (#5098, ends::no_daemon).
           $alone = Join-Path $env:RUNNER_TEMP 'launcher-alone'
           New-Item -ItemType Directory -Path $alone -Force | Out-Null
           Copy-Item $launcher $alone -Force
           $none = Invoke-Launcher (Join-Path $alone 'roomlerdw.exe') @('--version')
-          Write-Host "launcher exit codes: --version $ok, an unknown verb $refused, with no roomlerd.exe beside it $none"
+          # A text file in its place: Windows opens "Unsupported 16-Bit Application", unless the start asks it not to.
+          Set-Content (Join-Path $alone 'roomlerd.exe') 'not a program'
+          $damaged = Invoke-Launcher (Join-Path $alone 'roomlerdw.exe') @('--version') 20
+          Write-Host "launcher exit codes: --version $ok, an unknown verb $refused, with no roomlerd.exe beside it $none, with a damaged one $damaged"
           if ($ok -ne 0) { throw "the launcher's --version exited $ok, want 0" }
           if ($refused -ne 2) { throw "an unknown verb through the launcher exited $refused, want the step's 2" }
           if ($none -ne 127000002) { throw "the launcher with no roomlerd.exe beside it exited $none, want 127000002" }
+          if ($damaged -ne 127000216) { throw "the launcher with a damaged roomlerd.exe beside it exited $damaged, want 127000216" }
 
       - name: "The per-Machine MSI carries the service's Environment: its tables and its DLL (#3375)"
         # Read from the BUILT MSI, not the wxs: the order the carry depends on,

@@ -59,6 +59,8 @@
 //!   must not touch the data tree, so the daemon's own log shows each start.
 //! * A start that failed has no daemon to log it, so its exit code carries
 //!   Windows' error number (#5098, [`ends::no_daemon`]): 127000005 is error 5.
+//! * A damaged `roomlerd.exe` fails the start at once, with no dialog, whoever
+//!   started the launcher ([`with_no_error_dialog`]).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -123,13 +125,14 @@ impl ends::Seam for Launcher {
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let daemon = Command::new(&self.daemon)
+        let mut command = Command::new(&self.daemon);
+        command
             .args(&self.args)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        let daemon = with_no_error_dialog(|| command.spawn())?;
         if let Some(job) = self.job {
             // A daemon that is already gone refuses this, and `wait` answers for it.
             // SAFETY: both handles are valid and owned here for the whole call.
@@ -163,6 +166,32 @@ impl ends::Seam for Launcher {
     fn now(&self) -> std::time::Duration {
         self.clock.elapsed()
     }
+}
+
+/// Run `start` with Windows' own error dialogs off on this thread, so a file that
+/// is no program fails the start at once. Otherwise Windows can answer it with
+/// "Unsupported 16-Bit Application", and the start waits until somebody closes
+/// that. msiexec and Task Scheduler start the launcher with the dialogs off for
+/// the whole process; Explorer (the Start menu entry) does not.
+///
+/// The thread's mode, because a child inherits the process's (measured): the
+/// daemon, and all it starts, keep the one they had. So a DLL the daemon cannot
+/// load is still reported in the daemon's own mode, after the start.
+#[cfg(windows)]
+fn with_no_error_dialog<T>(start: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        SEM_FAILCRITICALERRORS, SetThreadErrorMode,
+    };
+    let mut before = 0;
+    // SAFETY: a plain value, and a valid pointer for the call. A refusal leaves
+    // the mode as it was, and only the dialog can come back.
+    let set = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut before) } != 0;
+    let started = start();
+    if set {
+        // SAFETY: the mode this thread had; null asks for no old value.
+        unsafe { SetThreadErrorMode(before, std::ptr::null_mut()) };
+    }
+    started
 }
 
 /// A job that kills its member when the last handle to it closes, which is this
