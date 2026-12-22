@@ -1293,10 +1293,10 @@ daemon still holding its event, is stopped as before.
 
 **After every update the daemon runs, or the record says why not (FR-150 P1b).** The
 post-install watcher has always settled a per-Machine service after every verdict
-(`settle_service`, `agents/roomlerd/src/post_install.rs:1807`). Its per-user arm started the
+(`settle_service`, `agents/roomlerd/src/post_install.rs:1851`). Its per-user arm started the
 task only after a failed install, because an exit 0 means the new task's one-shots do it, and
 #3507 was an exit 0 that had registered nothing. So the per-user arm is now a ladder
-(`relaunch_user_daemon`, `post_install.rs:1304`, run by `settle_user_daemon`, `:1531`). "Up"
+(`relaunch_user_daemon`, `post_install.rs:1348`, run by `settle_user_daemon`, `:1575`). "Up"
 is the daemon's stop event held for this config (`user_stop_event_held`,
 `agents/roomlerd/src/win_service/stop_event.rs:514`), in the person's session, where the
 watcher runs too:
@@ -1332,18 +1332,18 @@ flowchart TD
   of the watcher's races Restart Manager's late stop (#2711). A failed install starts at the
   first rung, as #3292's start did.
 - **The rungs run the binary the install laid down** (`--origin-exe`; `UserDaemon::resolve`,
-  `post_install.rs:1482`), never the watcher's own image. That is a copy in the staging
+  `post_install.rs:1526`), never the watcher's own image. That is a copy in the staging
   folder, and a task registered from it would name a launcher in `%TEMP%`. The launcher is
-  spawned with no handle of the watcher's (`:1510`).
+  spawned with no handle of the watcher's (`:1554`).
 - **The record says it in three places.** The field sits in `last-install.json`, in
   `NodeStatus.last_install` (`InstallDaemon`, `crates/localapi/src/lib.rs:663`, additive both
   ways), and in the next daemon's `last install:` line, a WARN when the watcher left no daemon
-  running (`post_install.rs:2478`).
+  running (`post_install.rs:2522`).
 - **The first update onto P1b runs the old release's watcher**, so P1b protects the hops after
   it. P1a's `Roomler start-<SID>` protects that one.
 - `ROOMLERD_WATCHER_RELAUNCH=0` in the daemon's environment, which the watcher inherits, keeps
   the old arm: a start only after a failure (`start_user_daemon_after_a_failure`,
-  `post_install.rs:1174`; the switch, `:1225`).
+  `post_install.rs:1218`; the switch, `:1269`).
 
 **The first update onto the launcher looks a little different.** It runs the old
 product's table and the old daemon's own console: one terminal can flash when the old
@@ -1723,6 +1723,8 @@ with no service at all. After an update the daemon's own updater ran, the
 post-install watcher registers a service the MSI left unregistered, in the mode
 and with the entries it had (#5098,
 [update-outcome.md](update-outcome.md#on-a-per-machine-hop-a-service-the-install-left-unregistered-5098)).
+The rollback of an install whose `EnableSystemContext` failed keeps the service
+and turns SystemContext off; the watcher turns it on again (same section).
 After an MSI run by hand nobody watches: `roomlerd service install --as-service`
 from an elevated shell, then `roomlerd enable-system-context` where it was on.
 
@@ -2334,7 +2336,7 @@ lies outside its root (the profile) or is reached through a link below it (`kept
   wins because the tree a copy sits in does not say which one is live: a device whose config
   stayed in the OLD tree writes its state there (#3747). The update marker's age is what it says
   (`recent_update_attempt_at`, `agents/roomlerd/src/updater.rs:299`), the newest install record
-  is the one its reader takes (`newest_record_path`, `agents/roomlerd/src/post_install.rs:371`),
+  is the one its reader takes (`newest_record_path`, `agents/roomlerd/src/post_install.rs:376`),
   and the host-mute, privacy-curtain and keep-busy files hold the latest state. A move keeps a
   file's modification time. Of two fragments of one day's log both are kept: a kept-beside log
   ages out with the logs (`prune_old_logs_at`, `crates/agent-core/src/logging.rs:1231`), and the

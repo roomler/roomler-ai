@@ -75,6 +75,14 @@ pub fn last_switched_on(last: Option<&Attempt>) -> bool {
     )
 }
 
+/// #5098 — did `last` turn SystemContext OFF? A disable that got past removing
+/// the variable: `ok`, or a restart that failed after it. Not the opposite of
+/// [`last_switched_on`], which takes a switch that failed for OFF: this asks what
+/// that one run did.
+pub fn last_switched_off(last: &Attempt) -> bool {
+    last.command == DISABLE_COMMAND && matches!(last.stage, Stage::Ok | Stage::ServiceRestart)
+}
+
 /// Where the attempt was when it terminated. `Ok` only on full
 /// success; the other variants name which sub-step the composite
 /// subcommand was inside.
@@ -283,6 +291,29 @@ fn now_iso8601() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5098 — only a disable that removed the variable turned it off.
+    #[test]
+    fn only_a_disable_past_its_write_switched_it_off() {
+        let ended = |command, stage| Attempt {
+            stage,
+            ..Attempt::ok(command)
+        };
+        for (command, stage, off) in [
+            (DISABLE_COMMAND, Stage::Ok, true),
+            (DISABLE_COMMAND, Stage::ServiceRestart, true),
+            (DISABLE_COMMAND, Stage::EnvVarWrite, false),
+            (DISABLE_COMMAND, Stage::Unknown, false),
+            (ENABLE_COMMAND, Stage::Ok, false),
+            (ENABLE_COMMAND, Stage::EnvVarWrite, false),
+        ] {
+            assert_eq!(
+                last_switched_off(&ended(command, stage)),
+                off,
+                "{command} {stage:?}"
+            );
+        }
+    }
 
     #[test]
     fn ok_attempt_has_zero_exit_code_and_empty_stderr() {

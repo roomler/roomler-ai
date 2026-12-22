@@ -121,6 +121,11 @@ use tunnel_core::localapi::{InstallDaemon, LastInstallStatus};
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod missing_service;
 
+/// #5098 — the SystemContext mode a failed per-Machine update turned off, turned
+/// on again.
+#[cfg(any(target_os = "windows", test))]
+mod rolled_back_mode;
+
 /// Wall-clock budget for waiting on the installer to finish.
 /// Conservative — the longest-observed install in the field is
 /// ~3 min on a Windows host with active EDR scanning the MSI.
@@ -574,11 +579,25 @@ pub fn watch(
     // perUser (FR-150 P1b): the daemon runs, or the record says why not.
     #[cfg(target_os = "windows")]
     {
+        let flavour = install_flavour(origin_exe.as_deref());
+        // #5098 — first of all: what the record of the last SystemContext switch
+        // says now is the rollback's word, and a person's a moment later. Asked
+        // only where a failed install can have turned it off.
+        let failed = missing_service::handed_over()
+            .filter(|before| before.system_context == Some(true))
+            .filter(|_| flavour == crate::updater::WindowsInstallFlavour::PerMachine)
+            .filter(|_| outcome.status == InstallStatus::InstallerFailed)
+            .map(|before| rolled_back_mode::FailedInstall {
+                before,
+                started_unix: outcome.started_unix,
+                last_switch: missing_service::last_switch(),
+            });
         let _ = write_outcome(&outcome);
         ensure_service_running(
             &mut outcome,
-            install_flavour(origin_exe.as_deref()),
+            flavour,
             origin_exe.as_deref(),
+            failed.as_ref(),
         );
     }
     let _ = write_outcome(&outcome);
@@ -1100,6 +1119,7 @@ fn ensure_service_running(
     outcome: &mut InstallOutcome,
     flavour: crate::updater::WindowsInstallFlavour,
     origin: Option<&Path>,
+    failed: Option<&rolled_back_mode::FailedInstall>,
 ) {
     if flavour != crate::updater::WindowsInstallFlavour::PerMachine {
         if watcher_relaunch_wanted(std::env::var(WATCHER_RELAUNCH_ENV).ok().as_deref()) {
@@ -1113,13 +1133,16 @@ fn ensure_service_running(
     let began = std::time::Instant::now();
     // #5098 — and a service the install left unregistered is registered again,
     // when the updater read it registered before the install.
+    let mut host = missing_service::Registrar {
+        scm: ScmService { name },
+    };
+    let before = missing_service::handed_over();
+    let wanted = watcher_relaunch_wanted(std::env::var(WATCHER_RELAUNCH_ENV).ok().as_deref());
     let (settle, missing) = missing_service::settle_or_register(
         name,
-        &mut missing_service::Registrar {
-            scm: ScmService { name },
-        },
-        missing_service::handed_over().as_ref(),
-        watcher_relaunch_wanted(std::env::var(WATCHER_RELAUNCH_ENV).ok().as_deref()),
+        &mut host,
+        before.as_ref(),
+        wanted,
         || began.elapsed(),
         std::thread::sleep,
         |so_far| {
@@ -1139,6 +1162,27 @@ fn ensure_service_running(
         &service_note(name, &settle, missing.as_ref()),
     );
     outcome.missing_service = missing;
+
+    // #5098 — and a service that stayed registered through a rollback may have
+    // lost the mode it ran in.
+    if let Some(failed) = failed.filter(|_| outcome.missing_service.is_none()) {
+        let again = rolled_back_mode::put_the_mode_back(
+            name,
+            &mut host,
+            wanted,
+            failed,
+            || began.elapsed(),
+            std::thread::sleep,
+            |said| {
+                tracing::info!(service = name, said, "post-install SystemContext check");
+                outcome.note = with_note(&outcome.note, said);
+                let _ = write_outcome(outcome);
+            },
+        );
+        if let Some(settle) = again {
+            outcome.note = with_note(&outcome.note, &service_note(name, &settle, None));
+        }
+    }
 }
 
 /// What the record's note says of the service: how it ended, and (#5098) that the
