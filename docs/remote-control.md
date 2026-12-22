@@ -5486,15 +5486,15 @@ and not from the peer's `get_stats`, which can wait for minutes on a network tha
 Only a `prflx` remote is read this way (`signalled_relays`, `agents/roomlerd/src/session_carrier.rs:899`);
 every other remote reads by its type alone. How long the read may wait depends on where it runs
 (`relays_within`, `session_carrier.rs:910`). A read on a task of its own waits 250 ms at most
-(`REMOTE_READ_BUDGET`, `session_carrier.rs:143`). A read on the pump's own path waits for nothing: it
-polls the ICE agent's list once, outside the task's coop budget, and reads `unknown` if it would wait
-on a lock. The path memory is a shadow on every device, and a shadow's read must never put a wait on
-the live path, the session's first frame included. Neither lock is held across I/O once the agent
-is made, so a zero-wait read answers in practice.
+(`REMOTE_READ_BUDGET`, `session_carrier.rs:143`), and so does the constrained flag's opening read, before
+any frame is due. Any other read on the pump's own path polls the ICE agent's list once, outside the task's
+coop budget, and reads `unknown` if it would wait on a lock: the path memory is a shadow on every device, and
+a shadow never puts a wait on the live path. Neither lock is held across I/O once the agent is made, so such a
+read nearly always answers. It can still meet the agent's own work, which once opened a relay as direct (#5099).
 
 | Where the pair is read | When | The read's wait |
 |---|---|---|
-| the pumps' constrained flag (`view_on_a_pumps_path`, `session_carrier.rs:878`; #5099, below) | on the pump's own path, at its opening and at each 5 s transport re-check, on every session of the two data-channel pumps | none: `unknown` if it would wait |
+| the pumps' constrained flag (`view_on_a_pumps_path`, `session_carrier.rs:877`; #5099, below) | on the pump's own path, at its opening and at each 5 s transport re-check, on every session of the two data-channel pumps | 250 ms at most at the opening; none at a re-check: `unknown` if it would wait |
 | the carrier record (`observe`): the first nomination (`session_carrier.rs:999`) and the settle read (`:1009`) | once a session, on a task of its own | 250 ms at most |
 | the moved line (`follow`, `session_carrier.rs:1091`) | every second, under `rc_carrier_rank = route` only, on a task of its own | 250 ms at most |
 | FR-148's deadline lane (`Lane::read`, `agents/roomlerd/src/media_deadline.rs:1214-1219`) | on the pump's own path, at its start and at each 5 s transport re-check, under the lane's `shadow` and `on` only; under `off`, the fleet's value, nothing is read | none: `unknown` if it would wait |
@@ -5540,7 +5540,7 @@ line's `relay` and `route`:
 | the same at a loopback or overlay address, the device's own fast TURN | off |
 | host, a `prflx` at a relay candidate the far end signalled | as that relay candidate |
 | host, a `prflx` that no signalled relay candidate is at | off |
-| host, a `prflx` whose read of the held candidates would have waited | off at the opening; at a re-check the last value stands |
+| host, a `prflx` whose read of the held candidates did not finish | off at the opening, after 250 ms; at a re-check, which waits for nothing, the last value stands |
 
 A pair on the mesh takes the overlay's tier, as before. The flag and the label come from one rule, so
 off the mesh a `turn` that the agent's own read gives is a session whose flag is on.
