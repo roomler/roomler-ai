@@ -124,7 +124,7 @@ sequenceDiagram
 | A headless Chromium sends the headed user agent | `:328-334` | a headless UA says `HeadlessChrome/`, which `uaFamily` files as `webkit`: the record would name the wrong class |
 | The page's `fetch` is wrapped before the app runs | `:392` | WebDriver BiDi (the release Firefox) reports a request without its body, so a request listener sees no record there |
 | A consent panel or a locked device cancels the run within 20 s | `:499` | a device that asks its person is not one for an unattended read |
-| The page's own Disconnect ends the session | after the stream | a `<video>` session's `painted_by` rides the record that closes its attempt, and the device closes its peer |
+| The page's own Disconnect ends the session | after the stream; `clickThrough`: a real click for 10 s, then the click dispatched on the button itself, for Connect too | a `<video>` session's `painted_by` rides the record that closes its attempt, and the device closes its peer. A snackbar over the button held a plain click until the test's timeout: no Disconnect, no summary line (#5077) |
 | No input, no screenshot unless asked | `RC_CLASS_INPUT=1`, `RC_CLASS_SHOT=1` | the device's screen may be somebody's |
 | Analytics requests are aborted | the context's route | a test session is never counted (FR-102) |
 
