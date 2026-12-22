@@ -1853,7 +1853,7 @@ checks its imports with a negative control, and checks that it carries the
 payload's signature (`.github/workflows/release-agent.yml:2203`). `ROOMLER_TEST_CA_FAIL=capture` or
 `=restore` (`main.wxs:566`) fails one of the two on purpose; installer-smoke uses
 it to show an upgrade completing through either failure
-(`.github/workflows/installer-smoke.yml:1215`). Its only effect is that nothing is
+(`.github/workflows/installer-smoke.yml:1221`). Its only effect is that nothing is
 carried.
 
 ```mermaid
@@ -2016,12 +2016,12 @@ The MSI log says what it did, by path, in lines that start
 **How it is tested.** installer-smoke upgrades pm-6 to pm-7 (one binary, one
 version apart) while a test process holds `roomlerd.exe` open the way the lab's
 did, and fails on any boot-time delete of a file in the install folder
-(`.github/workflows/installer-smoke.yml:1655`). A runner cannot boot again, so the
+(`.github/workflows/installer-smoke.yml:1661`). A runner cannot boot again, so the
 cell reads what the next boot would run. Its positive control is the log's own
 1903 line for the file: without it the hold did nothing, and the cell fails. The
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
-(`installer-smoke.yml:1134`). The parsing and the plan are unit-tested on every
+(`installer-smoke.yml:1140`). The parsing and the plan are unit-tested on every
 platform (`pending_ops.rs:260`), on the value as Windows 11 writes it.
 
 ### What the SYSTEM worker's console carries (#3438)
@@ -2221,7 +2221,7 @@ Since FR-169 the per-Machine MSI ships the launcher the per-user MSI has run sin
 (`LauncherExe`, `agents/roomlerd/wix-perMachine/main.wxs:202`, in the feature at `:344`), and
 all seven of its EXE custom actions run it. `roomlerdw.exe` is a windows-subsystem program, so it
 gets no console; it starts its sibling `roomlerd.exe` with `CREATE_NO_WINDOW` and `NUL` for stdio
-(`agents/roomlerdw/src/main.rs:119-144`), waits for it once, and leaves with its exit code
+(`agents/roomlerdw/src/main.rs:121-147`), waits for it once, and leaves with its exit code
 (`wait_once`, `agents/roomlerdw/src/ends.rs:139-144`). The step is still `roomlerd.exe` with the
 same verb, so its role, its log, the service's image path (`current_exe`) and what it answers are
 as before. Each step's start line says whether its console has a window (`console_window`,
@@ -2240,7 +2240,7 @@ line in the installer log, never ran: the launcher could not start `roomlerd.exe
 | 127000002 | 2 | file not found | no `roomlerd.exe` beside the launcher |
 | 127000005 | 5 | access denied | something on the host refused the start, or the file's permissions do |
 | 127000032 | 32 | in use by another process | another program holds the file |
-| 127000193, 127000216 | 193, 216 | not a valid application, or not one for this Windows | the file is damaged. A text file under the name gave 216, and Windows can open a dialog first: the step then waits until it is closed |
+| 127000193, 127000216, 127001392 | 193, 216, 1392 | not a valid application, not one for this Windows, or corrupted | the file is damaged: a file cut short gave 193, a text file 216, one full of zeros 1392. No dialog ([which starts could show one](#damaged-daemon)) |
 | 127001260 | 1260 | blocked by group policy | a software restriction or AppLocker rule names it. Expect it from the per-user task: AppLocker does not check the installer's token |
 | 127 | none | | no number: a release before this (#5098), whatever the reason; or an error without one |
 
@@ -2256,6 +2256,25 @@ the daemon:
 - **A session that ends before the first start.** Nothing was tried, so it is the plain 127.
 - **The launcher cannot read its own path**, so it does not know which `roomlerd.exe` is its own:
   that error's number, in the same form.
+
+<a id="damaged-daemon"></a>
+**A damaged `roomlerd.exe` and Windows' own dialogs.** x64 Windows answers the start of a text
+file, or of a program whose header is damaged, with a dialog, "Unsupported 16-Bit Application",
+and the start waits until somebody closes it. A process can be started with those dialogs off
+(`SEM_FAILCRITICALERRORS`), and what it starts inherits that. Measured on Windows Server 2025,
+the launcher beside stand-in files, its installer steps in small MSIs of their own:
+
+| Who starts the launcher | `roomlerd.exe` is no program | `roomlerd.exe` misses a DLL, or one is damaged |
+|---|---|---|
+| msiexec, a deferred step of either MSI | no dialog, in any release: msiexec starts the step with them off | no dialog; the step ends with 0xC0000135 (-1073741515 in the log) |
+| Task Scheduler, the per-user task | no dialog, in any release, for the same reason | no dialog; 0xC0000135 for a missing DLL, 0xC000012F for a damaged one |
+| Explorer: the per-user Start menu entry (`service start`) | none since the launcher turns them off for the start itself (`with_no_error_dialog`, `agents/roomlerdw/src/main.rs:181`); before that a dialog, and the launcher waited for it | a dialog that names the DLL, and the launcher waits for it |
+
+The last column is Windows' loader, which reports to the daemon that has already started, in the
+daemon's own mode. The launcher turns the dialogs off for its own thread only, so it does not
+change that mode, for the daemon or for what the daemon starts. The DLLs it can be about are the
+three of the C++ runtime both MSIs install beside `roomlerd.exe` (`msvcp140.dll`,
+`vcruntime140.dll`, `vcruntime140_1.dll`).
 
 | Hop | Windows on the person's screen | Why |
 |---|---|---|
@@ -2282,8 +2301,8 @@ What holds it:
 | Check | Where |
 |---|---|
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8425` |
-| the BUILT per-Machine MSI's `CustomAction` table: seven EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it | installer-smoke, `.github/workflows/installer-smoke.yml:1038` |
-| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 5 `service uninstall`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1542` |
+| the BUILT per-Machine MSI's `CustomAction` table: seven EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1038` |
+| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 5 `service uninstall`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1548` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2278` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 
