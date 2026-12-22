@@ -2235,21 +2235,21 @@ line in the installer log, never ran: the launcher could not start `roomlerd.exe
 "127", then Windows' error number in six digits (#5098; `no_daemon`,
 `agents/roomlerdw/src/ends.rs:200-205`). Take the 127000000 off and ask Windows what is left:
 
-| Exit code | Error | `net helpmsg <error>`, in short | What it says here |
+| Exit code | Error | Windows' text for it, in short | What it says here |
 |---|---|---|---|
 | 127000002 | 2 | file not found | no `roomlerd.exe` beside the launcher |
 | 127000005 | 5 | access denied | something on the host refused the start, or the file's permissions do |
 | 127000032 | 32 | in use by another process | another program holds the file |
-| 127000193, 127000216 | 193, 216 | not a valid application, or not one for this Windows | the file is damaged. A text file under the name gave 216 |
-| 127001260 | 1260 | blocked by group policy | a software restriction or AppLocker rule names it |
+| 127000193, 127000216 | 193, 216 | not a valid application, or not one for this Windows | the file is damaged. A text file under the name gave 216, and Windows can open a dialog first: the step then waits until it is closed |
+| 127001260 | 1260 | blocked by group policy | a software restriction or AppLocker rule names it. Expect it from the per-user task: AppLocker does not check the installer's token |
 | 127 | none | | no number: a release before this (#5098), whatever the reason; or an error without one |
 
-`net helpmsg 5` works in any terminal, and prints the text in the language of Windows. The
-launcher writes nothing itself (it must not create a folder in the data tree), so its exit code is
+PowerShell's `[ComponentModel.Win32Exception]5` prints the text, in the language of Windows
+(`net helpmsg` has none for 193 and 216). The launcher writes nothing itself (it must not create a folder in the data tree), so its exit code is
 the only place that keeps the number. The same code stands wherever the launcher could not start
 the daemon:
 
-- **The per-user task's daemon.** The launcher tries again instead of leaving, so
+- **The per-user task's daemon.** Unless `ROOMLERDW_SUPERVISE=0` is set, the launcher tries again, so
   `LastTaskResult` shows the code only after a session that ended while it waited. Task
   Scheduler's window shows it in hexadecimal, 0x791DDC5 for 127000005; PowerShell's
   `(Get-ScheduledTaskInfo -TaskName 'Roomler-<SID>').LastTaskResult` shows the decimal.

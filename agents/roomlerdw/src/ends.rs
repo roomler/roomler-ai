@@ -196,7 +196,7 @@ pub const NO_DAEMON_BASE: i32 = 127_000_000;
 /// The plain [`NO_DAEMON`] when the error carries no number, or one the six
 /// digits cannot hold (Windows' system error codes are 16-bit). Never zero, so
 /// `Return='check'` still fails the install; and below 0x40000000, so never an
-/// exception code or an HRESULT.
+/// exception code or a failed HRESULT.
 pub fn no_daemon(error: &std::io::Error) -> i32 {
     match error.raw_os_error() {
         Some(number @ 1..=999_999) => NO_DAEMON_BASE + number,
