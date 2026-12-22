@@ -1381,6 +1381,52 @@ jobs:
           function Assert-Logged([string]$log, [string]$line) {
             if (-not (Select-String -Path (Join-Path $logDir $log) -SimpleMatch "roomler_msi_ca: $line")) { throw "${log}: no '$line' from the custom actions" }
           }
+
+          # #5110 — a handle on the service, held by this process: what
+          # services.msc or a monitoring tool holds. It keeps the entry of a
+          # deleted service, marked for deletion (1072), until it closes.
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class HeldService {
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenSCManagerW(string machine, string db, uint access);
+            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenServiceW(IntPtr scm, string name, uint access);
+            [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(IntPtr h);
+            static IntPtr held = IntPtr.Zero;
+            public static void Hold(string name) {
+              IntPtr scm = OpenSCManagerW(null, null, 0x0001);
+              if (scm == IntPtr.Zero) throw new InvalidOperationException("OpenSCManager: " + Marshal.GetLastWin32Error());
+              held = OpenServiceW(scm, name, 0x0004);
+              int err = Marshal.GetLastWin32Error();
+              CloseServiceHandle(scm);
+              if (held == IntPtr.Zero) throw new InvalidOperationException("OpenService: " + err);
+            }
+            public static bool LetGo() {
+              if (held == IntPtr.Zero) return false;
+              CloseServiceHandle(held);
+              held = IntPtr.Zero;
+              return true;
+            }
+          }
+          "@
+
+          # #5110 — the service's entry as an upgrade has to leave it. Deleting a
+          # service takes its registry key with every value in it, so a value of
+          # the test's own says whether the entry is still the same one.
+          $serviceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\Roomler'
+          function Set-KeptMark { New-ItemProperty -Path $serviceKey -Name 'SmokeKept' -PropertyType DWord -Value 1 -Force | Out-Null }
+          function Get-ServiceShape {
+            $k = Get-ItemProperty $serviceKey
+            "Start=$($k.Start) DelayedAutostart=$($k.DelayedAutostart) ObjectName=$($k.ObjectName) ImagePath=$($k.ImagePath) FailureActions=$(($k.FailureActions | ForEach-Object { $_.ToString('x2') }) -join '') NonCrash=$($k.FailureActionsOnNonCrashFailures)"
+          }
+          function Assert-Kept([string]$label, [string]$was) {
+            if (-not (Test-Path $serviceKey)) { throw "${label}: there is no Roomler service" }
+            $mark = (Get-ItemProperty $serviceKey -Name 'SmokeKept' -ErrorAction SilentlyContinue).SmokeKept
+            $is = Get-ServiceShape
+            Write-Host "${label}: the entry's own mark: $(if ($mark) { 'there' } else { 'gone' }); $is"
+            if (-not $mark) { throw "${label}: the service was deleted and created again (#5110)" }
+            if ($is -ne $was) { throw "${label}: the service's configuration changed: it was $was" }
+          }
           '@ | Set-Content -LiteralPath $pmCells -Encoding utf8
           . $pmCells
 
@@ -1527,9 +1573,27 @@ jobs:
             Assert-Carried 'v2, hand-run upgrade' $true
             Assert-Logged 'pm-2.log' 'capture: carrying 3 entries'
             Assert-Logged 'pm-2.log' 'restore: put back 2 entries'
-            Invoke-Msi '/i' (Join-Path $out 'pm-3.msi') (Join-Path $logDir 'pm-3.log') 'ENABLE_SYSTEM_CONTEXT=0'
-            Assert-Mode 'v3, upgrade with an explicit =0' $false '0.0.3.1'
+            # #5110 — THE cell for "an upgrade keeps the service": a process holds a
+            # handle on it from before the upgrade to after it, as an open Services
+            # window can. Windows only marks a held service for deletion, so where
+            # the old product's removal deletes it, RegisterService waits 45 s,
+            # fails, and is ignored: msiexec exits 0, and once the handle closes
+            # there is no service. A delayed start is a person's own choice.
+            & sc.exe config Roomler start= delayed-auto | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "sc config exited $LASTEXITCODE" }
+            Set-KeptMark
+            $was = Get-ServiceShape
+            [HeldService]::Hold('Roomler')
+            try {
+              Invoke-Msi '/i' (Join-Path $out 'pm-3.msi') (Join-Path $logDir 'pm-3.log') 'ENABLE_SYSTEM_CONTEXT=0'
+            } finally {
+              if (-not [HeldService]::LetGo()) { throw 'the service was not held, so this cell proves nothing' }
+              Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-installer.log*' -File |
+                Select-String -Pattern 'installer step (ended|failed): roomlerd service ' | Select-Object -Last 2 | ForEach-Object { Write-Host "v3: $($_.Line.Trim())" }
+            }
+            Assert-Mode 'v3, upgrade with an explicit =0, the service held open' $false '0.0.3.1'
             Assert-Carried 'v3, the switch is the installer''s, the rest comes across' $true
+            Assert-Kept 'v3, the service held open' $was
             # #3375 — a failing action never fails the upgrade: only the entries
             # are lost. The restore first, then the capture.
             Invoke-Msi '/i' (Join-Path $out 'pm-4.msi') (Join-Path $logDir 'pm-4.log') 'ROOMLER_TEST_CA_FAIL=restore'
@@ -1881,33 +1945,6 @@ jobs:
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$($Matches[1])" -CertStoreLocation Cert:\LocalMachine\My -NotAfter (Get-Date).AddHours(3)
           $public = Join-Path $env:RUNNER_TEMP 'smoke-5098.cer'
           Export-Certificate -Cert $cert -FilePath $public | Out-Null
-
-          Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-          // A handle that keeps a deleted service's entry: what services.msc or a
-          // monitoring tool holds.
-          public static class HeldService {
-            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenSCManagerW(string machine, string db, uint access);
-            [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr OpenServiceW(IntPtr scm, string name, uint access);
-            [DllImport("advapi32.dll")] static extern bool CloseServiceHandle(IntPtr h);
-            static IntPtr held = IntPtr.Zero;
-            public static void Hold(string name) {
-              IntPtr scm = OpenSCManagerW(null, null, 0x0001);
-              if (scm == IntPtr.Zero) throw new InvalidOperationException("OpenSCManager: " + Marshal.GetLastWin32Error());
-              held = OpenServiceW(scm, name, 0x0004);
-              int err = Marshal.GetLastWin32Error();
-              CloseServiceHandle(scm);
-              if (held == IntPtr.Zero) throw new InvalidOperationException("OpenService: " + err);
-            }
-            public static bool LetGo() {
-              if (held == IntPtr.Zero) return false;
-              CloseServiceHandle(held);
-              held = IntPtr.Zero;
-              return true;
-            }
-          }
-          '@
 
           $record = "$env:LOCALAPPDATA\roomler\roomler\data\logs\last-install.json"
           function Read-Record { try { Get-Content -LiteralPath $record -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
