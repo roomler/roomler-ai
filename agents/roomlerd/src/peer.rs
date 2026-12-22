@@ -16326,6 +16326,10 @@ mod encode_stage_ffmpeg;
 // FR-167 D33 row 4 (R10b) — the DataChannel dispatcher with `cell_table` on,
 // at the pump's spawn: the binding's pump, its pre-open, the binding held.
 mod dc_on;
+// #5099 — the pumps' two reads of the constrained flag, on a relay learnt as
+// peer-reflexive, through real peers.
+#[cfg(all(test, any(feature = "vp9-444", feature = "ffmpeg-encoder")))]
+mod prflx_relay_tests;
 
 #[cfg(test)]
 mod tests {
