@@ -1470,6 +1470,35 @@ jobs:
             if ($is -ne $was) { throw "${label}: the service's configuration changed: it was $was" }
           }
 
+          # #5113 — the file the service's process runs, by the name it has NOW.
+          # Windows Installer moves a file that runs aside (TBD….tmp) and puts
+          # another at its path; the process's own path goes on saying
+          # roomlerd.exe. The service is SYSTEM's, so the read takes SeDebug.
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Diagnostics;
+          using System.Runtime.InteropServices;
+          using System.Text;
+          public static class RunningFile {
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern uint K32GetMappedFileNameW(IntPtr process, IntPtr address, StringBuilder name, uint size);
+            public static string Of(int pid) {
+              Process.EnterDebugMode();
+              using (var p = Process.GetProcessById(pid)) {
+                var name = new StringBuilder(1024);
+                if (K32GetMappedFileNameW(p.Handle, p.MainModule.BaseAddress, name, 1024) == 0) throw new InvalidOperationException("GetMappedFileName: " + Marshal.GetLastWin32Error());
+                return name.ToString();
+              }
+            }
+          }
+          "@
+          function Get-ServiceFile([string]$label) {
+            $hostPid = (Get-CimInstance Win32_Service -Filter "Name='Roomler'" -OperationTimeoutSec 30).ProcessId
+            if (-not $hostPid) { throw "${label}: the Roomler service has no process" }
+            $file = Split-Path -Leaf ([RunningFile]::Of([int]$hostPid))
+            Write-Host "${label}: the service's process $hostPid runs $file"
+            $file
+          }
+
           # The steps' own log: what each one was called with, and what it says.
           function Get-InstallerLog([datetime]$since, [string]$with) {
             @(Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-installer.log*' -File |
@@ -1528,10 +1557,10 @@ jobs:
           # read only, while the old product's removal runs: hold-4196.ps1, which
           # the #4196 step writes. msiexec starts once it follows the log, or the
           # open can come late. Its caller waits for it to end.
-          function Start-FileHold([string]$log, [string]$target, [string]$holdOut) {
+          function Start-FileHold([string]$log, [string]$target, [string]$holdOut, [string]$more = '') {
             $holder = Join-Path $env:RUNNER_TEMP 'hold-4196.ps1'
             $hp = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -WindowStyle Hidden `
-              -ArgumentList "-NoProfile -File `"$holder`" -Log `"$log`" -Target `"$target`" -Out `"$holdOut`""
+              -ArgumentList "-NoProfile -File `"$holder`" -Log `"$log`" -Target `"$target`" -Out `"$holdOut`" $more"
             $null = $hp.Handle
             $until = [DateTime]::UtcNow.AddSeconds(60)
             while (-not ((Test-Path -LiteralPath $holdOut) -and (Select-String -LiteralPath $holdOut -SimpleMatch ' start pid=' -Quiet))) {
@@ -1912,7 +1941,7 @@ jobs:
 
           $holder = Join-Path $env:RUNNER_TEMP 'hold-4196.ps1'
           @'
-          param([string]$Log, [string]$Target, [string]$Out, [int]$TimeoutSec = 360)
+          param([string]$Log, [string]$Target, [string]$Out, [int]$TimeoutSec = 360, [switch]$ToEnd)
           # Opens $Target to read it, sharing read only, on the old product's
           # InstallInitialize (the log's second), and lets go once Windows
           # Installer has scheduled its boot-time delete. Nothing else.
@@ -1964,7 +1993,7 @@ jobs:
                 }
               } elseif ($state -eq 'holding') {
                 if ($line -match 'roomlerd\.exe|Note: 1: 2329|Info 1903') { Note "SEEN $line" }
-                if ($line -match 'Info 1903\..*roomlerd\.exe' -or $line -match 'Action ended [0-9:]+: INSTALL\.') {
+                if (-not $ToEnd -and ($line -match 'Info 1903\..*roomlerd\.exe' -or $line -match 'Action ended [0-9:]+: INSTALL\.')) {
                   $h.Dispose(); $h = $null; $state = 'released'; Note "RELEASE on: $line"
                 }
               } else {
@@ -2008,7 +2037,7 @@ jobs:
 
       # #5098 and #5110 — an update that fails, and one that a held service used
       # to make fail, leave the device its service, in the mode and with the
-      # entries it had. The first is run by hand; the others are the real updater
+      # entries it had. 1 and 4 are run by hand; the others are the real updater
       # of the installed daemon (`self-update`, from a feed on this runner).
       #
       # From 0.0.7, whose removal keeps the service (#5110):
@@ -2016,14 +2045,16 @@ jobs:
       #      with Restart Manager off, so nothing but the MSI itself can bring the
       #      old product back: no watcher looks, and nothing else starts the
       #      service. RollbackSystemContext restarts it on the FAILED product's
-      #      roomlerd.exe, and it has to end on the old one's.
+      #      roomlerd.exe, and it has to end on the old one's. Twice: with
+      #      SystemContext off before it, and on (#5113), each to end as it was.
+      #      This is what a failed update meets from every release with #5110.
       #   2. The same refusal in a self-update with SystemContext on, from an
       #      MSI that does not read the mode before it starts (#5113), as where
       #      its DLL cannot load: the rollback's own step turns the mode off,
       #      and the watcher on again.
       #   3. A self-update that works, with SystemContext on and a handle on the
       #      service held across it: the same service, nothing registered again.
-      #      Its MSI gets the removal of a release before #5110 for the next two.
+      #      Its MSI gets the removal of a release before #5110 for the next three.
       #
       # From 0.4.9001, whose removal deletes the service:
       #   4. An upgrade by hand with SystemContext on, the switch refused, and
@@ -2031,7 +2062,9 @@ jobs:
       #      (#5113). The removal takes the switch with the service and schedules
       #      a delete of the file for the next boot, and nobody watches: the
       #      rollback has to put the mode back. The delete Windows Installer
-      #      takes back itself, and the cell holds it to that.
+      #      takes back itself, and the cell holds it to that. Such an old
+      #      product has no RestartServiceOnRollback, so the service ends on the
+      #      failed product's file, moved aside, until its next start.
       # The same product, to an MSI whose RegisterService is refused:
       #   5. SystemContext on: EnableSystemContext fails on the
       #      missing service, so the install rolls back. The cell reads
@@ -2053,8 +2086,8 @@ jobs:
       # that is a child of the service being stopped, as the live one is.
       #
       # Negative control: without #5098 cells 5 and 6 end with no Roomler
-      # service, and 2 with SystemContext off. Without #5113 cell 4 ends with
-      # SystemContext off.
+      # service, and 2 with SystemContext off. Without #5113 cell 4 and the
+      # second run of cell 1 end with SystemContext off.
       - name: "A per-Machine update that fails, or that finds the service held open, leaves the device its service, in the mode it had (#5098, #5110, #5113)"
         timeout-minutes: 10
         shell: pwsh
@@ -2206,48 +2239,56 @@ jobs:
             }
 
             # 1. By hand, Restart Manager off, and the switch refused: only the
-            # MSI's own rollback can bring the old product back.
-            try {
+            # MSI's own rollback can bring the old product back, in the mode from
+            # before the install (#5113).
+            function Test-RefusedByHand([bool]$on, [string]$path) {
+              $mode = if ($on) { 'on' } else { 'off' }
+              $verb = if ($on) { 'enable-system-context' } else { 'disable-system-context' }
+              $label = "by hand, SystemContext $mode"
+              if ($on) { Restore-ByHand $true }
+              Assert-Mode "$label, before it" $on '0.0.7.1'
               Set-KeptMark
               $was = Get-ServiceShape
               $since = [DateTime]::UtcNow
-              $log = Join-Path $logDir 'pm-9-by-hand.log'
+              $log = Join-Path $logDir "pm-9-by-hand-$mode.log"
               $ended = 'exited 0'
               Set-RestartManager $false
               try {
-                Invoke-Installer -Label 'msiexec /i pm-9.msi by hand' -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 `
-                  -Arguments "/i `"$msiMode`" /qn /norestart /l*v `"$log`" ENABLE_SYSTEM_CONTEXT=1"
+                Invoke-Installer -Label "msiexec /i pm-9.msi by hand, SystemContext $mode" -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 `
+                  -Arguments "/i `"$path`" /qn /norestart /l*v `"$log`" ENABLE_SYSTEM_CONTEXT=1"
               } catch {
                 if ($_.Exception.Message -notlike '*exited 1603*') { throw }
                 $ended = 'exited 1603'
               } finally {
                 Set-RestartManager $true
               }
-              if ($ended -ne 'exited 1603') { throw "by hand: the installer $ended, want 1603" }
-              Assert-NoRestartManager 'by hand' $log
+              if ($ended -ne 'exited 1603') { throw "the installer $ended, want 1603" }
+              Assert-NoRestartManager $label $log
+              Select-String -LiteralPath $log -SimpleMatch 'roomler_msi_ca: mode:' | ForEach-Object { Write-Host "${label}: $($_.Line.Trim())" }
               $steps = Get-Steps $since
               $steps | ForEach-Object { Write-Host "  $_" }
-              $undo = @($steps | Where-Object { $_ -match 'installer step started: roomlerd (disable-system-context|restart-service) ' })
-              if ($undo.Count -ne 2 -or $undo[0] -notlike '* disable-system-context *' -or $undo[1] -notlike '* restart-service *') { throw 'by hand: want the rollback to turn SystemContext off, and then to restart the service' }
-              Assert-Mode 'by hand, rolled back' $false '0.0.7.1'
-              Assert-Carried 'by hand, rolled back' $true
-              Assert-Kept 'by hand, rolled back' $was
+              # EnableSystemContext, refused, left no line.
+              $undo = @($steps | Where-Object { $_ -match 'installer step started: roomlerd ((en|dis)able-system-context|restart-service) ' })
+              if ($undo.Count -ne 2 -or $undo[0] -notlike "* $verb *" -or $undo[1] -notlike '* restart-service *') { throw "want the rollback to run $verb, and then to restart the service; found $($undo.Count): $($undo -join ' | ')" }
+              Assert-Mode "$label, rolled back" $on '0.0.7.1'
+              $last = Get-Content "$env:ProgramData\roomler\last-system-context-attempt.json" -Raw | ConvertFrom-Json
+              if ($last.command -ne $verb -or $last.stage -ne 'ok') { throw "the last recorded switch is $($last.command)/$($last.stage), want $verb/ok" }
+              Assert-Carried "$label, rolled back" $true
+              Assert-Kept "$label, rolled back" $was
               # The service was restarted on the FAILED product's roomlerd.exe
-              # first, a file Windows Installer then moves away; the process that
-              # runs now has to be a later one, of the old product's file. Its
-              # path says roomlerd.exe either way, so the file is asked: Windows
-              # opens one that runs for no writer. Negative control: without
-              # RestartServiceOnRollback nothing runs the installed file.
-              $hostPid = (Get-CimInstance Win32_Service -Filter "Name='Roomler'" -OperationTimeoutSec 30).ProcessId
-              $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$hostPid" -OperationTimeoutSec 30
-              $restarted = [datetime]::Parse(($undo[1] -split ' ')[0]).ToUniversalTime()
-              $free = try { [IO.File]::Open($exe, 'Open', 'Write', 'ReadWrite, Delete').Dispose(); $true } catch { Write-Host "by hand: $($_.Exception.Message)"; $false }
-              Write-Host "by hand: the service's process is from $($proc.CreationDate.ToUniversalTime().ToString('HH:mm:ss.fff')), the rollback's restart began at $($restarted.ToString('HH:mm:ss.fff')); the installed roomlerd.exe runs: $(-not $free)"
-              if ($free -or $proc.CreationDate.ToUniversalTime() -lt $restarted) { throw 'by hand: the service does not run the old product''s file' }
-              Write-Host 'OK: the upgrade failed, and the old product is back with its own service'
-            } catch {
-              $failures += "by hand: $($_.Exception.Message)"
-              Write-Host "::error title=#5110, the upgrade that failed by hand::$($_.Exception.Message)"
+              # first, a file Windows Installer then moves away. Negative
+              # control: cell 4, whose old product has no RestartServiceOnRollback.
+              $runs = Get-ServiceFile "$label, rolled back"
+              if ($runs -ne 'roomlerd.exe') { throw "the service runs $runs, want the old product's roomlerd.exe" }
+              Write-Host "OK: the upgrade failed, and the old product is back with its own service, SystemContext $mode as before"
+            }
+            foreach ($on in $false, $true) {
+              try {
+                Test-RefusedByHand $on $(if ($on) { $msiUnread } else { $msiMode }) # MEASUREMENT: red on purpose
+              } catch {
+                $failures += "by hand, SystemContext $(if ($on) { 'on' } else { 'off' }): $($_.Exception.Message)"
+                Write-Host "::error title=#5110, #5113, the upgrade that failed by hand::$($_.Exception.Message)"
+              }
             }
 
             # 2. SystemContext on, the switch refused, and the mode not read
@@ -2352,11 +2393,49 @@ jobs:
               $doomed = @($pending | Where-Object { $_ -notmatch '\\TBD[^\\]*\.tmp$' })
               if ($doomed) { $wrong += "undone: the next boot deletes a file the rollback put back: $($doomed -join '; ')" }
               if (-not (Test-Path -LiteralPath $exe)) { $wrong += "undone: $exe is gone" }
+              # Nothing of an old product from before #5110 restarts the service
+              # once its files are back. Cell 1 is the old product that does.
+              $runs = Get-ServiceFile 'undone, by hand'
+              if ($runs -ne 'roomlerd.exe') { $wrong += "undone: the service runs $runs, want the failed product's file, moved aside (TBD….tmp)" }
               if ($wrong) { throw ($wrong -join ' | ') }
-              Write-Host 'OK: undone by hand, SystemContext is on as before, and the next boot deletes no file of the product'
+              Write-Host 'OK: undone by hand, SystemContext is on as before, on the failed product''s file until the next start, and the next boot deletes no file of the product'
             } catch {
               $failures += "undone by hand: $($_.Exception.Message)"
               Write-Host "::error title=#5113, the upgrade undone by hand::$($_.Exception.Message)"
+            }
+
+            # MEASUREMENT: what stays pending where the hold outlasts the
+            # rollback, and where the new product's roomlerd.exe is newer.
+            $sm = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+            function Get-Pending { foreach ($n in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') { $v = (Get-Item $sm).GetValue($n); if ($null -ne $v) { for ($i = 0; $i -lt $v.Count; $i += 2) { "${n}: [$($v[$i])] -> [$($v[$i + 1])]" } } } }
+            $msiNewer = Join-Path $out 'pm-11-newer.msi'
+            Copy-Item -LiteralPath $msiUndone -Destination $msiNewer -Force
+            Edit-Msi $msiNewer @("UPDATE ``File`` SET ``Version``='0.4.9002.0' WHERE ``File``='roomler_agent_exe'")
+            $spareExe = Join-Path $env:RUNNER_TEMP 'spare-roomlerd.exe'
+            Copy-Item -LiteralPath $exe -Destination $spareExe -Force
+            foreach ($m in @('released-newer', $msiNewer, ''), @('to-end-equal', $msiUndone, '-ToEnd'), @('to-end-newer', $msiNewer, '-ToEnd')) {
+              try {
+                $name = "MEASURE $($m[0])"
+                Restore-ByHand $true
+                $was1 = (Get-Item $sm).GetValue('PendingFileRenameOperations')
+                $before = @(Get-Pending)
+                $log = Join-Path $logDir "measure-$($m[0]).log"
+                $holdOut = Join-Path $logDir "measure-$($m[0]).hold.txt"
+                $hp = Start-FileHold $log $exe $holdOut $m[2]
+                try {
+                  Invoke-Installer -Label $name -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 -Arguments "/i `"$($m[1])`" /qn /norestart /l*v! `"$log`" ENABLE_SYSTEM_CONTEXT=1"
+                  Write-Host "${name}: exited 0"
+                } catch { Write-Host "${name}: $($_.Exception.Message)" } finally { Wait-FileHold $hp $holdOut }
+                Select-String -LiteralPath $log -Pattern 'Info 19\d\d', 'FileUndoRebootReplace', 'Op.*FileCopy.*roomlerd\.exe', 'File: .*roomlerd\.exe;', 'Note: 1: (2329|1321)', 'RollbackSystemContext', 'ReplacedInUseFiles', 'roomler_msi_ca: (spare|mode)' | ForEach-Object { Write-Host "${name}: $($_.LineNumber): $($_.Line.Trim())" }
+                $after = @(Get-Pending)
+                Write-Host "${name}: pending before $($before.Count), after $($after.Count); the new ones:"
+                $after | Select-Object -Skip $before.Count | ForEach-Object { Write-Host "${name}:   $_" }
+                Write-Host "${name}: in the folder: $((Get-ChildItem "$env:ProgramFiles\Roomler" -Force | ForEach-Object { "$($_.Name) ($($_.Length))" }) -join ', ')"
+                Write-Host "${name}: C:\Config.Msi: $((Get-ChildItem 'C:\Config.Msi' -Force -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) ($($_.Length))" }) -join ', ')"
+                if (Test-Path -LiteralPath $exe) { Write-Host "${name}: roomlerd.exe same bytes: $((Get-FileHash $exe).Hash -eq (Get-FileHash $spareExe).Hash)" } else { Write-Host "${name}: roomlerd.exe is GONE; put back"; Copy-Item $spareExe $exe }
+                try { Assert-Mode $name $true '0.4.9001'; $null = Get-ServiceFile $name } catch { Write-Host "${name}: $($_.Exception.Message)" }
+                Set-ItemProperty $sm -Name PendingFileRenameOperations -Value ([string[]]$was1) -Type MultiString
+              } catch { Write-Host "${name}: BROKE: $($_.Exception.Message)" }
             }
 
             # 5. SystemContext on, the entry held, and deleted: a rollback.
