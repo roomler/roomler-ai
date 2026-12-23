@@ -89,6 +89,14 @@ Rehearsals and reseeds share the concurrency group `agent-seed-rehearsal`, with
 `cancel-in-progress`: a newer one cancels an older one. A tag run gets a group of its own
 and is never cancelled (`.github/workflows/release-agent.yml:88-96`).
 
+The wizard's own reseed (`release-setup.yml`'s `reseed` job) dispatches only when it has
+something to add. When a green rehearsal exists at the tag's commit and all of the
+`seed-setup-*` targets on the `seed-cache` release are newer than it, the job ends with the
+notice "No reseed needed" (wave 40). A wizard goes out before the agent's bump merges, so a
+master rehearsal at that point rebuilt the previous version for 17–33 min, overwrote the
+seeds the release had just made, and held the cutter's agent tag until it ended. A missing
+rehearsal, an older seed or a failed call dispatches as before.
+
 > ⚠️ **An open bump PR freezes every merge, docs included.** A merge between the rehearsal
 > and the bump's squash gives the tag a different tree from the one the rehearsal stamped,
 > so nothing reuses and the tag run compiles everything. Agent code also waits for the
