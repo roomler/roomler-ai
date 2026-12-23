@@ -21,6 +21,7 @@
  * Mirrors `UpdateWaitWord` (crates/remote_control). A state this page does
  * not know is shown as the device's own word, never as an error.
  */
+import { waitingChip, type HeldFile } from '@/utils/heldFile'
 import { heldChip, heldSentence, type HeldRelease } from '@/utils/heldRelease'
 import { refusalShort } from '@/utils/updateRefusal'
 
@@ -29,7 +30,7 @@ export interface UpdateWaitWord {
   /** The push it answers: the `push_id` its frame carried. */
   push_id?: string
   /** `waiting` · `installing` · `up_to_date` · `done` · `dropped` ·
-   *  `held_back`, and only ever added to. */
+   *  `held_back` · `waits_for_restart`, and only ever added to. */
   state?: string
   /** While waiting: what for, in the device's own words. */
   waits_for?: string[]
@@ -87,7 +88,7 @@ export const AT_ONCE_SHOWN_MS = 10 * 60_000
 export const FOLLOW_PAST_DEADLINE_MS = 15 * 60_000
 
 /** The states after which a push asks nothing more of the page. */
-const ENDED = ['up_to_date', 'done', 'dropped', 'held_back']
+const ENDED = ['up_to_date', 'done', 'dropped', 'held_back', 'waits_for_restart']
 
 /** What the dialogs offer: at once, then 15 min (the default) up to 7 h. */
 const CHOICES = [0, 15 * 60, 30 * 60, 3600, 2 * 3600, 4 * 3600, MAX_DEADLINE_SECS]
@@ -182,12 +183,13 @@ function clock(unix: number): string {
  *    only for the push this dashboard sent: past that, the version says it.
  *
  *  `held` is the release the device leaves alone (#5125). With one, no line here
- *  says to push again. */
+ *  says to push again. `waiting` is the installed one whose file waits (#5132). */
 export function pushChip(
   word: UpdateWaitWord | null | undefined,
   sent: SentPush | null | undefined,
   nowMs: number,
   held?: HeldRelease | null,
+  waiting?: HeldFile | null,
 ): PushChip | null {
   const answers = !!sent && !!word?.push_id && word.push_id === sent.push_id
   if (sent && !answers) {
@@ -254,6 +256,11 @@ export function pushChip(
           ? heldSentence(held)
           : `The device leaves ${known.version} alone. The next release installs by itself.`,
       }
+    }
+    case 'waits_for_restart': {
+      // The caps say what the file does now; without them the push's answer stands.
+      const known = waiting?.version ? waiting : { version: version || 'the update' }
+      return { ...waitingChip(known)!, color: 'warning' }
     }
     case 'up_to_date':
       return answers

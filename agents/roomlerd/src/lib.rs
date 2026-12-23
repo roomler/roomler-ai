@@ -351,6 +351,9 @@ pub mod thread_dump;
 /// FR-103 — renewing each enrollment's agent token before it expires.
 pub mod token_renewal;
 pub mod tunnel;
+/// #5132 — why this device does not install a release now, told to a person's process
+/// that cannot find out by itself.
+pub mod update_holds;
 pub mod updater;
 pub mod version_sweep;
 pub mod virtual_desktop;

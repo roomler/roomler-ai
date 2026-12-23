@@ -1961,6 +1961,83 @@ pub enum Request {
     /// root daemon's record is only ever an operator's push. Returns
     /// [`Response::UpdateAskRecorded`]. Never on the person socket.
     AskForUpdate,
+    /// #5132 — the releases this daemon does not install now, and why: one that is
+    /// installed while its `roomlerd.exe` waits, and one that is held back because it
+    /// failed here (#5125). A person's process on a per-Machine Windows install can
+    /// find out neither by itself: it may not ask for the file, and not read the
+    /// service's record. The desktop app and `roomlerd self-update` ask before they
+    /// offer or start an install. READ-ONLY, sync and cheap: the record, a few registry
+    /// reads, and one look at the file where a release waits. Returns
+    /// [`Response::UpdateHolds`]. A daemon older than the verb answers an unknown verb
+    /// ([`is_unknown_verb`]), and the asker goes on as before it. Not on the person
+    /// socket ([`person_may`]).
+    UpdateHolds,
+}
+
+/// #5132 — [`Request::UpdateHolds`]'s answer. Every field defaults, so an answer that
+/// says nothing holds nothing.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateHoldsInfo {
+    /// The version this daemon runs.
+    #[serde(default)]
+    pub running: String,
+    /// One entry a release. Empty: it installs whatever is newer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<UpdateHold>,
+}
+
+/// One release a daemon does not install now ([`UpdateHoldsInfo`]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateHold {
+    /// The release, as a plain version (`0.4.256`).
+    #[serde(default)]
+    pub version: String,
+    /// [`Self::WAITS_FOR_RESTART`] or [`Self::HELD_BACK`], in the words that answer an
+    /// update push. A state its reader does not know still means: not now.
+    #[serde(default)]
+    pub state: String,
+    /// For [`Self::WAITS_FOR_RESTART`]: whether another program has the old file open,
+    /// [`Self::HELD`], [`Self::FREE`] or [`Self::UNKNOWN`]. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    /// What to tell a person: why, and what comes next. A sentence without its full
+    /// stop.
+    #[serde(default)]
+    pub why: String,
+}
+
+impl UpdateHold {
+    /// It is installed, and its `roomlerd.exe` waits for a restart of Windows.
+    pub const WAITS_FOR_RESTART: &'static str = "waits_for_restart";
+    /// It failed on this device, which leaves it alone.
+    pub const HELD_BACK: &'static str = "held_back";
+    /// Another program has the old file open.
+    pub const HELD: &'static str = "held";
+    /// Nobody has: an install of this release puts the new one in.
+    pub const FREE: &'static str = "free";
+    /// The daemon has no right to ask either.
+    pub const UNKNOWN: &'static str = "unknown";
+
+    /// Whether an install would put nothing in: the file is held, or may be. A word
+    /// this build does not know is no word that it is free.
+    pub fn waits_for_restart(&self) -> bool {
+        self.state == Self::WAITS_FOR_RESTART && self.file != Self::FREE
+    }
+}
+
+impl UpdateHoldsInfo {
+    /// What this daemon says of `version` where it does not install it now.
+    pub fn of(&self, version: &str) -> Option<&UpdateHold> {
+        self.holds.iter().find(|hold| {
+            let finishes = hold.state == UpdateHold::WAITS_FOR_RESTART && !hold.waits_for_restart();
+            hold.version == version && !finishes
+        })
+    }
+
+    /// The installed release that waits for a restart of Windows.
+    pub fn waiting(&self) -> Option<&UpdateHold> {
+        self.holds.iter().find(|hold| hold.waits_for_restart())
+    }
 }
 
 /// FR-151 — [`Request::LiveWork`]'s answer: what an install that restarts
@@ -2279,6 +2356,8 @@ pub enum Response {
     LiveWork(LiveWorkInfo),
     /// FR-151 — answer to [`Request::AskForUpdate`]: the ask is recorded.
     UpdateAskRecorded,
+    /// #5132 — answer to [`Request::UpdateHolds`].
+    UpdateHolds(UpdateHoldsInfo),
     /// FR-85 — the recorder's state, answering [`Request::RecordStart`],
     /// [`Request::RecordStop`] and [`Request::RecordStatus`].
     Recording(RecordingState),
@@ -3595,6 +3674,11 @@ pub trait LocalApiState: Send + Sync {
     fn live_work(&self) -> Option<LiveWorkInfo> {
         None
     }
+    /// #5132 — the releases this daemon does not install now ([`Request::UpdateHolds`]).
+    /// `None` = not reported here (mocks, non-daemon impls), answered as an `Error`.
+    fn update_holds(&self) -> Option<UpdateHoldsInfo> {
+        None
+    }
     /// FR-151 — record the person's own ask for an update
     /// ([`Request::AskForUpdate`]). `Err` carries the refusal. Default: not
     /// served here.
@@ -4056,6 +4140,9 @@ pub fn person_may(req: &Request) -> bool {
         // helper asks the system socket, and a person asks their own daemon.
         | Request::LiveWork
         | Request::AskForUpdate
+        // #5132 — asked on Windows, which has no person socket: its pipe serves the
+        // signed-in person. On Linux and a Mac a person reads root's record itself.
+        | Request::UpdateHolds
         | Request::RestartDaemon { .. } => false,
     }
 }
@@ -4264,6 +4351,13 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
             Some(info) => Response::LiveWork(info),
             None => Response::Error {
                 message: "live work is not reported on this node".into(),
+            },
+        },
+        // #5132 — sync by contract: a record, a few registry reads, a look at a file.
+        Request::UpdateHolds => match state.update_holds() {
+            Some(info) => Response::UpdateHolds(info),
+            None => Response::Error {
+                message: "what holds an update is not reported on this node".into(),
             },
         },
         Request::AskForUpdate => match state.ask_for_update() {
@@ -6916,6 +7010,15 @@ impl Client {
     pub async fn live_work(&mut self) -> std::io::Result<LiveWorkInfo> {
         match self.request(&Request::LiveWork).await? {
             Response::LiveWork(info) => Ok(info),
+            other => Err(unexpected_response(other)),
+        }
+    }
+
+    /// #5132 — the releases the daemon does not install now. An older daemon is `Err`,
+    /// with the message [`is_unknown_verb`] recognises.
+    pub async fn update_holds(&mut self) -> std::io::Result<UpdateHoldsInfo> {
+        match self.request(&Request::UpdateHolds).await? {
+            Response::UpdateHolds(info) => Ok(info),
             other => Err(unexpected_response(other)),
         }
     }
@@ -10721,6 +10824,7 @@ mod tests {
             // which must never reach a root daemon from a person.
             Request::LiveWork,
             Request::AskForUpdate,
+            Request::UpdateHolds,
             // FR-168 — an update push acts with the device owner's right.
             Request::UpdatePush {
                 targets: vec!["winhost-a".into()],
@@ -10781,6 +10885,80 @@ mod tests {
         }
         match ask_scoped(Scope::Full, r#"{"t":"ask_for_update"}"#).await {
             Response::Error { message } => assert!(message.contains("not served"), "{message}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    /// #5132 — `update_holds` on the wire, and what each entry means to an asker: a
+    /// release that waits for its file, and one that is held back (#5125).
+    #[tokio::test]
+    async fn update_holds_round_trips() {
+        assert_eq!(
+            serde_json::to_string(&Request::UpdateHolds).unwrap(),
+            r#"{"t":"update_holds"}"#
+        );
+        let waits = |file: &str| UpdateHold {
+            version: "0.4.255".into(),
+            state: UpdateHold::WAITS_FOR_RESTART.into(),
+            file: file.into(),
+            why: "another program has the file open".into(),
+        };
+        let back = UpdateHold {
+            version: "0.4.256".into(),
+            state: UpdateHold::HELD_BACK.into(),
+            why: "0.4.256 is held back".into(),
+            ..Default::default()
+        };
+        let with = |file: &str| UpdateHoldsInfo {
+            running: "0.4.254".into(),
+            holds: vec![waits(file), back.clone()],
+        };
+        let j = serde_json::to_string(&Response::UpdateHolds(with("held"))).unwrap();
+        assert_eq!(
+            j,
+            r#"{"t":"update_holds","d":{"running":"0.4.254","holds":[{"version":"0.4.255","state":"waits_for_restart","file":"held","why":"another program has the file open"},{"version":"0.4.256","state":"held_back","why":"0.4.256 is held back"}]}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Response>(&j).unwrap(),
+            Response::UpdateHolds(with("held"))
+        );
+        for file in [UpdateHold::HELD, UpdateHold::UNKNOWN, "a later word"] {
+            let info = with(file);
+            assert_eq!(info.waiting(), Some(&waits(file)), "{file}");
+            assert_eq!(info.of("0.4.255"), Some(&waits(file)), "{file}");
+        }
+        // Let go: an install of it puts the file in, so nothing keeps it.
+        let free = with(UpdateHold::FREE);
+        assert_eq!((free.waiting(), free.of("0.4.255")), (None, None));
+        // The held-back one is no release that waits, and says nothing of another.
+        assert_eq!(free.of("0.4.256"), Some(&back));
+        assert_eq!(free.of("0.4.257"), None);
+        // A state this build does not know: the daemon does not install it either.
+        let later: UpdateHoldsInfo =
+            serde_json::from_str(r#"{"holds":[{"version":"0.4.256","state":"x","by":1}]}"#)
+                .unwrap();
+        assert!(later.of("0.4.256").is_some() && later.waiting().is_none());
+        // Nothing held: said short, and an empty answer reads as that.
+        assert_eq!(
+            serde_json::to_string(&Response::UpdateHolds(UpdateHoldsInfo {
+                running: "0.4.255".into(),
+                ..Default::default()
+            }))
+            .unwrap(),
+            r#"{"t":"update_holds","d":{"running":"0.4.255"}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Response>(r#"{"t":"update_holds","d":{}}"#).unwrap(),
+            Response::UpdateHolds(UpdateHoldsInfo::default())
+        );
+        // A daemon that does not know the verb, in serde's own words.
+        let old = serde_json::from_str::<Request>(r#"{"t":"update_holds_x"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(is_unknown_verb(&old), "{old}");
+        // The trait's default: not reported.
+        match ask_scoped(Scope::Full, r#"{"t":"update_holds"}"#).await {
+            Response::Error { message } => assert!(message.contains("not reported"), "{message}"),
             other => panic!("expected an error, got {other:?}"),
         }
     }

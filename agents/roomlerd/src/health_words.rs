@@ -2,14 +2,18 @@
 // Copyright (C) 2026 G ROX EOOD
 //! FR-67 P5 / #3332 — the host-health words the caps carry: the last
 //! install's verdict (`last_install`), the crash ladder's state
-//! (`crash_health`), and the release this device leaves alone (`held_release`,
-//! #5125).
+//! (`crash_health`), the release this device leaves alone (`held_release`,
+//! #5125), and the one that is installed while its `roomlerd.exe` waits
+//! (`held_file`, #5132).
 //!
 //! They come from records on disk: the post-install watcher's
 //! `last-install.json` (`post_install::last_install_status`), the daemon's
 //! config (the crash ladder, `config::read_crash_ladder`), its attention
 //! sentinels (`notify::read_all_attention`) and the held release's own record
-//! ([`crate::held_release`]). None of them is read on the
+//! ([`crate::held_release`]). The held file is no record: it is what Windows
+//! Installer has registered against the version that runs, and one look at the
+//! file where the two differ ([`crate::held_files::waiting_here`]). None of them
+//! is read on the
 //! signalling loop (#3439's rule): a thread of its own reads them every
 //! [`REFRESH`], and at once on [`refresh_soon`], into a cache, and the hello
 //! and the heartbeat only ever read the cache ([`current`]). The heartbeat
@@ -28,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use roomler_ai_remote_control::models::{CrashHealth, HeldRelease, LastInstallWord};
+use roomler_ai_remote_control::models::{CrashHealth, HeldFile, HeldRelease, LastInstallWord};
 use tunnel_core::localapi::LastInstallStatus;
 
 use crate::config::{self, CrashLadder};
@@ -53,6 +57,8 @@ pub struct Words {
     pub crash_health: Option<CrashHealth>,
     /// #5125 — `None` too where nothing is held back.
     pub held_release: Option<HeldRelease>,
+    /// #5132 — `None` too where nothing waits.
+    pub held_file: Option<HeldFile>,
 }
 
 struct Cache {
@@ -66,6 +72,7 @@ static LATEST: Mutex<Cache> = Mutex::new(Cache {
         last_install: None,
         crash_health: None,
         held_release: None,
+        held_file: None,
     },
     landed: false,
 });
@@ -120,7 +127,7 @@ pub fn start(config_path: PathBuf) {
     });
 }
 
-/// One read of the four records. A ladder that does not read keeps the last
+/// One read of the records. A ladder that does not read keeps the last
 /// one: a save renames a new file into place, and a read that meets it can
 /// fail once. Before any ladder was read the crash word is `None`, a device
 /// that cannot say.
@@ -144,6 +151,9 @@ fn read_now(config_path: &Path, ladder: &mut Option<CrashLadder>) -> Words {
             .as_ref()
             .map(|ladder| crash_health_from(ladder, &held, running, now)),
         held_release: held_release_word(&crate::held_release::Store::here().records(), running),
+        held_file: crate::held_files::waiting_here()
+            .map(|waiting| waiting.word())
+            .filter(|word| version_word(&word.version).is_some()),
     }
 }
 
@@ -185,6 +195,7 @@ fn store(words: Words) {
                 .held_release
                 .as_ref()
                 .map_or("-", |w| w.version.as_str()),
+            held_file = words.held_file.as_ref().map_or("-", |w| w.version.as_str()),
             "health words (FR-67 P5 / #3332)"
         );
     }

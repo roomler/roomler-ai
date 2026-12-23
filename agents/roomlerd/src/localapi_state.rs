@@ -1208,6 +1208,10 @@ impl LocalApiState for DaemonState {
         Some(crate::encode::caps::summarize_cached())
     }
 
+    fn update_holds(&self) -> Option<tunnel_core::localapi::UpdateHoldsInfo> {
+        Some(crate::update_holds::here())
+    }
+
     fn live_work(&self) -> Option<tunnel_core::localapi::LiveWorkInfo> {
         // FR-151 — what an install that restarts this daemon would cut, as
         // its own update gate reads it (`busy::now`), and the newest ask it

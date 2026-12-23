@@ -68,6 +68,18 @@ describe('AgentsSection — an update push\'s deadline (FR-156 P2a, W14)', () =>
     expect(source).toMatch(/function cardHasChips[\s\S]*?pushChipFor\(a\)/)
   })
 
+  it('shows the installed release that waits for a restart, and only once a row (#5132)', () => {
+    const chips = byTestId('agent-waiting-chip')
+    expect(chips).toHaveLength(2)
+    for (const chip of chips) {
+      expect(attr(chip, 'v-if')).toContain('waitingChip(agentFor(item)!.capabilities?.held_file)')
+    }
+    expect(byTestId('agent-waiting-sentence')).toHaveLength(1)
+    expect(byTestId('update-all-waiting')).toHaveLength(1)
+    expect(source).toMatch(/function cardHasChips[\s\S]*?waitingChip\(a\.capabilities\?\.held_file\)/)
+    expect(source).toMatch(/caps\?\.held_file && state === 'waits_for_restart'/)
+  })
+
   it('opens a dialog for one device\'s push, rather than pushing on the click', () => {
     expect(source).toMatch(/case 'update': return openUpdate\(a\)/)
   })

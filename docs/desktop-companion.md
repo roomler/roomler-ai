@@ -3935,7 +3935,8 @@ sequenceDiagram
     P->>P: switch to Overview, scroll the card into view (instant), ring it once
     P->>C: invoke (off the main thread)
     Note over P: the page becomes visible: scroll again
-    C-->>P: what roomlerd self-update --check-only said
+    C->>C: on Windows, ask the service update_holds as well
+    C-->>P: what roomlerd self-update --check-only said, and which button
     P->>P: after at least 0.7 s, the answer and "Checked at 21:45:25."
     P->>P: "Install update" when one is available, scroll again
 ```
@@ -3949,6 +3950,20 @@ sequenceDiagram
 | into view | `scrollToUpdates`, `src/front/overview.js:229`; `revealUpdates`, `:249` | the Updates card is the last one on Overview, and `#content` is what scrolls. The scroll is INSTANT and repeated: once the page is visible, and when the answer lands. On 0.4.177 a smooth scroll never happened on a Mac: it is driven by animation frames, and the tray runs it while the window is still coming up |
 | the ring | `flashUpdates`, `src/front/overview.js:235`; `.card.flash` in `styles.css` | draws the eye to the card. A static outline instead when the OS asks for reduced motion |
 | off the main thread | `cmd_check_update`, `agents/roomler-desktop/src/commands.rs:2513` | a synchronous Tauri command runs on the app's main thread, and this one waits for a spawned `roomlerd` and a network round-trip |
+
+**A release the service does not install now (#5132).** There are two, and the app has no right to
+find out about either by itself: it runs as the signed-in person. So on Windows the check and the
+click each ask the service (`update_holds()` in `commands.rs`), and the card says what it answers:
+
+| The service says | The card | Its button |
+|---|---|---|
+| the release is installed and its `roomlerd.exe` waits, held by another program or perhaps held ([update-outcome.md §11](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)) | why, and that a restart of Windows finishes it | **Restart Windows to finish**, disabled |
+| the release is held back, because it failed on this device ([update-outcome.md §10](update-outcome.md#10-the-release-a-device-leaves-alone-5125-3346)) | why, and the command that installs it all the same, `roomlerd self-update --retry-held` | none |
+| neither, or a release after those is out | what the check printed | **Install update** |
+| nothing: a service from before the question, or a stopped one | what the check printed, as before | as before |
+
+A click that was still on "Install update" while one of the first two became true starts nothing and
+draws that row instead.
 
 ⚠️ **Installing stays a separate click.** The menu item says "Check for Updates", and on macOS
 **Install update** queues the root update helper (FR-27). Since FR-151 that click is also the

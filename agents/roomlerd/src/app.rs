@@ -4766,6 +4766,7 @@ async fn run_cmd(
                 }
                 updater::CheckOutcome::Skipped(reason)
                 | updater::CheckOutcome::HeldBack { why: reason, .. }
+                | updater::CheckOutcome::WaitsForRestart { why: reason, .. }
                 | updater::CheckOutcome::Unreachable(reason) => {
                     tracing::error!(%reason, "rollback fetch skipped — operator action required");
                     let _ = notify::raise_rollback_attention(
@@ -7038,7 +7039,12 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
     } else {
         updater::HeldRule::LeaveAlone
     };
-    let outcome = updater::check_once_with(rule).await;
+    // #5132 — a person's process can tell neither that an installed release's file is
+    // still held nor that the service holds a release back, and the service can.
+    let asker = roomlerd::held_files::Asker::Person {
+        told: roomlerd::update_holds::ask_the_service().await,
+    };
+    let outcome = updater::check_once_with(rule, &asker).await;
     match outcome {
         updater::CheckOutcome::UpToDate { current, latest } => {
             println!("Up to date (current: {current}, latest: {latest})");
@@ -7047,6 +7053,10 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
         updater::CheckOutcome::HeldBack { current, why, .. } => {
             println!("Staying on {current}: {why}.");
             println!("To install it all the same: roomlerd self-update --retry-held");
+            Ok(())
+        }
+        updater::CheckOutcome::WaitsForRestart { current, why, .. } => {
+            println!("Staying on {current}: {why}.");
             Ok(())
         }
         updater::CheckOutcome::UpdateReady {

@@ -1985,7 +1985,7 @@ flowchart TD
     I -->|an older one, or none| U["download and install it, as ever"]
     I -->|a newer one| L
     I -->|that release| H{"is our roomlerd.exe held?"}
-    H -->|yes| L["leave it, and say so in last-install.json"]
+    H -->|yes| L["leave it, and say why"]
     H -->|no| T{"a finish of it tried within 24 h?"}
     T -->|yes| L
     T -->|no| F["the same MSI with REINSTALL=ALL"]
@@ -2000,6 +2000,7 @@ A held device, hour by hour:
 | the first check after the program let go | one more short outage, and the device runs the new version |
 | a restart of Windows at any time | the boot puts the new file in, and the next check is up to date. Restart, not Shut down: with Fast Startup, the default on a client Windows, a shutdown and a start is no boot, and the new file goes on waiting |
 | a newer release while it waits | installed as any update; it takes out what the held one left for the boot (#5113) |
+| a push or a click in the desktop app while the file is held | nothing is installed and the device stays online. The answer says that the release waits for a restart of Windows, on the devices page and in the app (#5132, [update-outcome.md §11](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)) |
 
 An update that FAILED (1603, say) is another matter: the installed product is then still the old one.
 The next check tries the release once more, and after two such failures leaves it alone until a newer
@@ -2022,8 +2023,8 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
 - The updater finishes only for the `roomlerd.exe` it runs from. A `roomler.exe`, `roomlerdw.exe` or
   DLL that alone was held waits for the restart or for the next release.
 - Whether the file is held can only be told with the right to delete it. SYSTEM and an administrator have
-  it. An updater that runs in the session of a person without it takes a held file for a free one, so it
-  tries to finish once a day (read, not measured).
+  it. An updater that runs in the session of a person without it cannot tell, so its timer tries to finish
+  once a day (read, not measured). What a person asks for there starts nothing (#5132).
 - The wait in the installer is the OLD product's step, so it counts from the first update FROM the
   release that has it. The updater's half counts as soon as the device runs that release.
 - A `roomlerd run` that somebody started by hand in a terminal used to be ended by Restart Manager. It
@@ -5232,6 +5233,8 @@ The device's word for the push (`UpdateWaitWord`,
 | `up_to_date` | the device already runs the release | `up to date (0.4.243)`, for a push this page sent |
 | `done` | the device installed it | `updated to 0.4.243`, for a push this page sent |
 | `dropped` | the device will not act on it: auto-update is off on it, or the check, download or install start it asked for failed | `update dropped` |
+| `held_back` | the device leaves that release alone, because it failed there ([update-outcome.md §10](update-outcome.md#10-the-release-a-device-leaves-alone-5125-3346)) | `0.4.243 held back` |
+| `waits_for_restart` | the release is installed, and its file waits for a restart of Windows or for the program that holds the old one ([update-outcome.md §11](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)) | `0.4.243 waits for a restart` |
 | any other | a newer daemon's state, such as P3's | `update: <state>`, for a push this page sent |
 
 | What | Where |
@@ -5384,6 +5387,8 @@ what `Busy` reads at that look:
   the feed: a device already up to date answers `up_to_date`, and a check that
   fails answers `dropped`. Either ends the push. A check that failed on the
   network brings the timer's next check forward, as after any check (#1755).
+  At every look a release that is installed and whose file waits, pinned or not,
+  ends it with `waits_for_restart` (#5132).
 - **The looks.** Every 60 s (`PUSH_LOOK`, `:4468`), beside the timer's own
   cycle. A push's looks leave the timer's next check and its defer count as
   they were, so neither budget spends the other's (W6). An install by either
@@ -5413,7 +5418,8 @@ what `Busy` reads at that look:
 - **`done`.** Before the installer starts, the daemon writes `update-push`
   beside the `update-attempt` marker: the push's id and the version it
   installs. The next start says `done` for that push when it runs that version
-  and the record is less than an hour old.
+  and the record is less than an hour old, or `waits_for_restart` when that
+  version is installed and its file is not in place yet (#5132).
 - **`dropped` at once** (W19). On the primary enrollment, a push the updater
   does not take, with auto-update off or its queue of four full, is answered
   `dropped`. A secondary enrollment drops a push with a log line and says

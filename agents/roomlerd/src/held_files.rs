@@ -40,15 +40,24 @@
 //!
 //! An update that FAILED is something else (#5125): there the installed product
 //! is still the old one, so [`next`] says [`Next::Go`].
+//!
+//! **Who asks counts** (#5132). A check that a person asked for, a push or
+//! `self-update`, starts nothing over a file that is held, says why, and says what
+//! finishes it ([`waiting_here`], `UpdateWaitWord::WAITS_FOR_RESTART`). A process
+//! without administrator rights cannot tell a held file from a free one
+//! ([`Hold::Unknown`]): there a person's ask starts nothing either, and
+//! `self-update` first asks the service, which can tell ([`crate::update_holds`]).
 
 #[cfg(any(target_os = "windows", test))]
 use crate::install_detect::{Flavour, InstalledProduct};
 #[cfg(any(target_os = "windows", test))]
 use chrono::{DateTime, Utc};
+use roomler_ai_remote_control::models::HeldFile;
 #[cfg(any(target_os = "windows", test))]
 use std::cmp::Ordering;
 use std::path::Path;
 use std::time::Duration;
+use tunnel_core::localapi::{UpdateHold, UpdateHoldsInfo};
 
 /// The programs and libraries the per-Machine MSI puts in the install folder.
 /// Not its text files: one of those held for the boot keeps nothing back.
@@ -74,32 +83,79 @@ const LET_GO_POLL: Duration = Duration::from_millis(200);
 /// How long after one try to finish a held update the updater leaves the next.
 pub const FINISH_AGAIN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Whether another program keeps Windows from moving or deleting `path`: opening
-/// it for deletion, sharing everything ourselves, is refused with a sharing
-/// violation. A program that RUNS from the file does not refuse it, ours
-/// included: Windows Installer moves a running image aside. Any other answer (no
-/// such file, no right to delete it) is no hold that a wait could outlast.
-///
-/// The installer's step runs as LocalSystem and has that right. An updater in the
-/// session of a person without administrator rights does not: it reads a held file
-/// as free, and [`FINISH_AGAIN_AFTER`] alone keeps its tries a day apart.
+/// Whether another program keeps Windows from moving or deleting a file, as far as
+/// this process can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    Held,
+    Free,
+    /// This process has no right to ask: a person's, without administrator rights.
+    /// The installer's steps and a SystemContext worker run as LocalSystem and can
+    /// tell; the worker of an attended install is the signed-in person's and cannot.
+    Unknown,
+}
+
+impl Hold {
+    /// The word on the wire (`HeldFile::file`, `UpdateHold::file`).
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Held => HeldFile::HELD,
+            Self::Free => HeldFile::FREE,
+            Self::Unknown => HeldFile::UNKNOWN,
+        }
+    }
+
+    /// The word another process of ours said. One this build does not know says
+    /// nothing about the file.
+    pub fn from_code(word: &str) -> Self {
+        [Self::Held, Self::Free]
+            .into_iter()
+            .find(|hold| hold.code() == word)
+            .unwrap_or(Self::Unknown)
+    }
+}
+
+/// What opening a file for deletion answered. No such file, and every other error,
+/// is no hold that a wait could outlast.
+#[cfg(any(target_os = "windows", test))]
+fn hold_from(opened: Result<(), Option<i32>>) -> Hold {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match opened {
+        Err(Some(ERROR_SHARING_VIOLATION)) => Hold::Held,
+        Err(Some(ERROR_ACCESS_DENIED)) => Hold::Unknown,
+        _ => Hold::Free,
+    }
+}
+
+/// [`Hold`] of `path`: opening it for deletion, sharing everything ourselves, is
+/// refused with a sharing violation where it is held. A program that RUNS from the
+/// file does not refuse it, ours included: Windows Installer moves a running image
+/// aside.
 #[cfg(target_os = "windows")]
-pub fn is_held(path: &Path) -> bool {
+pub fn hold(path: &Path) -> Hold {
     use std::os::windows::fs::OpenOptionsExt;
     const DELETE: u32 = 0x0001_0000;
     const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    std::fs::OpenOptions::new()
-        .access_mode(DELETE)
-        .share_mode(FILE_SHARE_ALL)
-        .open(path)
-        .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+    hold_from(
+        std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_ALL)
+            .open(path)
+            .map(drop)
+            .map_err(|e| e.raw_os_error()),
+    )
 }
 
 /// Unix package managers replace a file whoever reads it.
 #[cfg(not(target_os = "windows"))]
-pub fn is_held(_path: &Path) -> bool {
-    false
+pub fn hold(_path: &Path) -> Hold {
+    Hold::Free
+}
+
+/// Whether `path` is known to be held.
+pub fn is_held(path: &Path) -> bool {
+    hold(path) == Hold::Held
 }
 
 /// What a wait for our files came to.
@@ -177,6 +233,54 @@ pub fn wait_for_ours(dir: &Path) -> Waited {
     waited
 }
 
+/// Who an update check is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asker {
+    /// Nobody: the timer, and the recheck after an outage. Where this process cannot
+    /// tell whether the file is held, it tries, and [`FINISH_AGAIN_AFTER`] alone
+    /// keeps its tries apart.
+    Timer,
+    /// A person who named no release: a push, `self-update`. `told` is what the service
+    /// said it leaves alone, where this process cannot tell itself
+    /// ([`crate::update_holds::ask_the_service`]).
+    Person { told: Option<UpdateHoldsInfo> },
+    /// A push that names this very release. It does not mind the time between two
+    /// tries, which is for the checks nobody named a release for.
+    ByName,
+}
+
+impl Asker {
+    /// A push that names no release, in the process that would install it.
+    pub const PUSH: Self = Self::Person { told: None };
+
+    fn told(&self) -> &[UpdateHold] {
+        match self {
+            Self::Person { told: Some(told) } => &told.holds,
+            _ => &[],
+        }
+    }
+
+    /// What `own`, this process's look at the file, comes to for this asker.
+    #[cfg(any(target_os = "windows", test))]
+    fn sees(&self, own: Hold) -> Hold {
+        let waits = |hold: &&UpdateHold| hold.state == UpdateHold::WAITS_FOR_RESTART;
+        match self.told().iter().find(waits) {
+            Some(hold) if own == Hold::Unknown => Hold::from_code(&hold.file),
+            _ => own,
+        }
+    }
+
+    /// Why the service leaves `release` alone, where it said that it holds it back
+    /// (#5125): its record is not this process's to read.
+    pub fn held_back(&self, release: &str) -> Option<&str> {
+        let release = crate::updater::bare_version(release);
+        self.told()
+            .iter()
+            .find(|hold| hold.state == UpdateHold::HELD_BACK && hold.version == release)
+            .map(|hold| hold.why.as_str())
+    }
+}
+
 /// What an update check does about the newer release it found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Next {
@@ -212,7 +316,8 @@ fn next(
     latest: &str,
     current: &str,
     products: &[InstalledProduct],
-    held: impl FnOnce() -> bool,
+    asker: &Asker,
+    hold: impl FnOnce() -> Hold,
     tried_lately: impl FnOnce() -> bool,
 ) -> Next {
     let latest = crate::updater::bare_version(latest);
@@ -222,31 +327,116 @@ fn next(
             return Next::Leave {
                 about: newer.to_string(),
                 why: format!(
-                    "{newer} is installed, but roomlerd.exe is still {current}, and the update \
-                     feed names {latest}, which cannot go in over a newer one. The new file goes \
-                     in at the next restart of Windows (Restart, not Shut down), or with a \
-                     release after {newer}"
+                    "{newer} is installed, but roomlerd.exe is still {current}, and {latest}, the \
+                     release to install, cannot go in over a newer one. The new file goes in at \
+                     the next restart of Windows (Restart, not Shut down), or with a release \
+                     after {newer}"
                 ),
             };
         }
         _ => return Next::Go,
     }
-    let why = if held() {
-        format!(
-            "{latest} is installed, but roomlerd.exe is still {current}: another program has the \
-             file open. The new one goes in at the first check after that program lets go, or at \
-             the next restart of Windows (Restart, not Shut down)"
-        )
-    } else if tried_lately() {
-        format!(
+    let why = match asker.sees(hold()) {
+        Hold::Held => still(&latest, current, Hold::Held),
+        Hold::Unknown if *asker != Asker::Timer => still(&latest, current, Hold::Unknown),
+        _ if *asker != Asker::ByName && tried_lately() => format!(
             "{latest} is installed, but roomlerd.exe is still {current}, also after a try within \
              the last day to put the new one in. The next try comes a day after that one; a \
              restart of Windows may finish it before"
-        )
-    } else {
-        return Next::Finish;
+        ),
+        _ => return Next::Finish,
     };
     Next::Leave { about: latest, why }
+}
+
+/// The sentence for a device whose installed product is `installed` while its
+/// `roomlerd.exe` is still `running`: why, and what puts the new one in.
+fn still(installed: &str, running: &str, hold: Hold) -> String {
+    let (why, when) = match hold {
+        Hold::Held => (
+            "another program has the file open",
+            "at the first check after that program lets go, or at the next restart of Windows",
+        ),
+        Hold::Free => (
+            "another program had the file open when the update ran",
+            "at the device's next check, or at the next restart of Windows",
+        ),
+        Hold::Unknown => (
+            "the file was in use when the update ran",
+            "at the next restart of Windows",
+        ),
+    };
+    format!(
+        "{installed} is installed, but roomlerd.exe is still {running}: {why}. The new one goes \
+         in {when} (Restart, not Shut down)"
+    )
+}
+
+/// #5132 — a release that is installed here while the `roomlerd.exe` that runs is
+/// still an older one, whoever installed it and whether or not anybody asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    /// The installed release, as a plain version.
+    pub installed: String,
+    pub hold: Hold,
+}
+
+impl Waiting {
+    /// The sentence for a person at this device.
+    pub fn sentence(&self, running: &str) -> String {
+        still(&self.installed, running, self.hold)
+    }
+
+    /// The word the caps carry: versions and words only.
+    pub fn word(&self) -> HeldFile {
+        HeldFile {
+            version: self.installed.clone(),
+            file: self.hold.code().into(),
+        }
+    }
+}
+
+/// [`Waiting`] among `products` for a device that runs `current`.
+#[cfg(any(target_os = "windows", test))]
+fn waiting(
+    current: &str,
+    products: &[InstalledProduct],
+    hold: impl FnOnce() -> Hold,
+) -> Option<Waiting> {
+    let (Ordering::Greater, newer) = installed(current, products)? else {
+        return None;
+    };
+    Some(Waiting {
+        installed: newer.to_string(),
+        hold: hold(),
+    })
+}
+
+/// [`Waiting`] on this device. Cheap where nothing waits: a few registry reads. The
+/// file is asked about only where one does.
+#[cfg(target_os = "windows")]
+pub fn waiting_here() -> Option<Waiting> {
+    use crate::updater::WindowsInstallFlavour;
+    if crate::updater::current_install_flavour() != WindowsInstallFlavour::PerMachine {
+        return None;
+    }
+    waiting(
+        env!("CARGO_PKG_VERSION"),
+        &crate::install_detect::enumerate_installed_products(),
+        own_hold,
+    )
+}
+
+/// Off Windows no installer leaves a file for the boot.
+#[cfg(not(target_os = "windows"))]
+pub fn waiting_here() -> Option<Waiting> {
+    None
+}
+
+/// The hold on the `roomlerd.exe` this process runs from.
+#[cfg(target_os = "windows")]
+fn own_hold() -> Hold {
+    std::env::current_exe().map_or(Hold::Free, |exe| hold(&exe))
 }
 
 /// The marker of the last try to finish a held update, beside `update-attempt`.
@@ -320,8 +510,12 @@ pub(crate) fn is_installed(running: &str, per_machine: bool) -> bool {
 /// [`next`] on this device, for the updater's check. A per-user install is left to
 /// what it did before: its MSI is another (docs/installation.md).
 #[cfg(target_os = "windows")]
-pub(crate) fn next_here(latest: &str) -> Next {
+pub(crate) fn next_here(latest: &str, asker: &Asker) -> Next {
     use crate::updater::WindowsInstallFlavour;
+    #[cfg(test)]
+    if let Some(next) = next_for_test(latest, asker) {
+        return next;
+    }
     if crate::updater::current_install_flavour() != WindowsInstallFlavour::PerMachine {
         return Next::Go;
     }
@@ -329,15 +523,53 @@ pub(crate) fn next_here(latest: &str) -> Next {
         latest,
         env!("CARGO_PKG_VERSION"),
         &crate::install_detect::enumerate_installed_products(),
-        || std::env::current_exe().is_ok_and(|exe| is_held(&exe)),
+        asker,
+        own_hold,
         || finish_marker().is_some_and(|m| tried_lately(&m, latest, Utc::now())),
     )
 }
 
 /// Off Windows no installer leaves a file for the boot.
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn next_here(_latest: &str) -> Next {
+pub(crate) fn next_here(_latest: &str, _asker: &Asker) -> Next {
+    #[cfg(test)]
+    if let Some(next) = next_for_test(_latest, _asker) {
+        return next;
+    }
     Next::Go
+}
+
+/// A device for the updater's tests: its installed product and the hold on its file.
+/// It runs this build.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct DeviceForTest {
+    pub installed: String,
+    pub hold: Hold,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DEVICE_HERE: std::cell::RefCell<Option<DeviceForTest>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn next_for_test(latest: &str, asker: &Asker) -> Option<Next> {
+    let device = DEVICE_HERE.with(|d| d.borrow().clone())?;
+    let products = [InstalledProduct {
+        flavour: Flavour::PerMachine,
+        product_code: String::new(),
+        version: Some(device.installed),
+    }];
+    Some(next(
+        latest,
+        env!("CARGO_PKG_VERSION"),
+        &products,
+        asker,
+        || device.hold,
+        || false,
+    ))
 }
 
 /// The property that makes `msiexec /i` of an installed product put its older
@@ -383,7 +615,18 @@ mod tests {
     }
 
     fn asked(latest: &str, products: &[InstalledProduct], held: bool, lately: bool) -> Next {
-        next(latest, "0.4.254", products, || held, || lately)
+        let hold = if held { Hold::Held } else { Hold::Free };
+        asks(latest, products, &Asker::Timer, hold, lately)
+    }
+
+    fn asks(
+        latest: &str,
+        products: &[InstalledProduct],
+        asker: &Asker,
+        hold: Hold,
+        lately: bool,
+    ) -> Next {
+        next(latest, "0.4.254", products, asker, || hold, || lately)
     }
 
     /// The update that ended 3010: the product is the release the feed names, and
@@ -413,16 +656,19 @@ mod tests {
             product(Flavour::PerMachine, "0.4.256"),
             product(Flavour::PerMachine, "0.4.255"),
         ];
-        let never = || panic!("not asked: no try could go in");
         for products in [&there[..1], &there[..]] {
-            let next = next("agent-v0.4.255", "0.4.254", products, never, never);
-            let Next::Leave { about, why } = next else {
-                panic!("an install that the newer product refuses: {next:?}");
-            };
-            assert_eq!(about, "0.4.256");
-            assert!(why.contains("0.4.256 is installed"), "{why}");
-            assert!(why.contains("still 0.4.254"), "{why}");
-            assert!(why.contains("0.4.255"), "{why}");
+            for asker in &[Asker::Timer, Asker::PUSH, Asker::ByName] {
+                let hold = || panic!("not asked: no try could go in");
+                let lately = || panic!("not asked: no try could go in");
+                let next = next("agent-v0.4.255", "0.4.254", products, asker, hold, lately);
+                let Next::Leave { about, why } = next else {
+                    panic!("an install that the newer product refuses: {next:?}");
+                };
+                assert_eq!(about, "0.4.256");
+                assert!(why.contains("0.4.256 is installed"), "{why}");
+                assert!(why.contains("still 0.4.254"), "{why}");
+                assert!(why.contains("0.4.255"), "{why}");
+            }
         }
         // The next release goes in over it.
         assert_eq!(asked("agent-v0.4.257", &there, true, true), Next::Go);
@@ -437,6 +683,141 @@ mod tests {
         };
         assert!(why.contains("within the last day"), "{why}");
         assert!(FINISH_AGAIN_AFTER >= Duration::from_secs(24 * 3600));
+    }
+
+    /// #5132 — who asks counts. Nobody's install runs over a file that is held; a
+    /// person's ask starts none either where this process cannot tell; and a push that
+    /// names the release does not wait for the day after a try.
+    #[test]
+    fn a_persons_ask_starts_nothing_over_a_file_that_may_be_held() {
+        let there = [product(Flavour::PerMachine, "0.4.255")];
+        let told = |file: Hold| Asker::Person {
+            told: Some(UpdateHoldsInfo {
+                running: "0.4.254".into(),
+                holds: vec![UpdateHold {
+                    version: "0.4.255".into(),
+                    state: UpdateHold::WAITS_FOR_RESTART.into(),
+                    file: file.code().into(),
+                    ..Default::default()
+                }],
+            }),
+        };
+        let leaves =
+            |asker: &Asker, hold, lately| match asks("agent-v0.4.255", &there, asker, hold, lately)
+            {
+                Next::Leave { about, why } => {
+                    assert_eq!(about, "0.4.255");
+                    assert!(why.contains("0.4.255 is installed"), "{why}");
+                    assert!(why.contains("restart of Windows"), "{why}");
+                    Some(why)
+                }
+                Next::Finish => None,
+                Next::Go => panic!("it is installed"),
+            };
+        use Hold::{Free, Held, Unknown};
+        for (asker, hold, lately, says) in [
+            (Asker::Timer, Held, false, Some("another program has")),
+            (Asker::PUSH, Held, false, Some("another program has")),
+            (Asker::ByName, Held, true, Some("another program has")),
+            (Asker::Timer, Free, false, None),
+            (Asker::PUSH, Free, false, None),
+            (Asker::ByName, Free, false, None),
+            (Asker::Timer, Free, true, Some("within the last day")),
+            (Asker::PUSH, Free, true, Some("within the last day")),
+            (Asker::ByName, Free, true, None),
+            // The worker of an attended install: the timer tries once a day.
+            (Asker::Timer, Unknown, false, None),
+            (Asker::Timer, Unknown, true, Some("within the last day")),
+            (Asker::PUSH, Unknown, false, Some("was in use")),
+            (Asker::ByName, Unknown, false, Some("was in use")),
+            // `self-update` of a person, with what the service said.
+            (told(Held), Unknown, false, Some("another program has")),
+            (told(Free), Unknown, false, None),
+            (told(Free), Unknown, true, Some("within the last day")),
+            // Its own look counts where it can tell.
+            (told(Free), Held, false, Some("another program has")),
+            (told(Held), Free, false, None),
+        ] {
+            let why = leaves(&asker, hold, lately);
+            assert!(
+                match (&why, says) {
+                    (Some(why), Some(says)) => why.contains(says),
+                    (None, None) => true,
+                    _ => false,
+                },
+                "{asker:?}, {hold:?}, tried lately {lately}: {why:?}"
+            );
+        }
+        // A service that holds a release back says nothing about the file.
+        let back = Asker::Person {
+            told: Some(UpdateHoldsInfo {
+                running: "0.4.254".into(),
+                holds: vec![UpdateHold {
+                    version: "0.4.256".into(),
+                    state: UpdateHold::HELD_BACK.into(),
+                    why: "0.4.256 is held back".into(),
+                    ..Default::default()
+                }],
+            }),
+        };
+        assert!(leaves(&back, Unknown, false).is_some());
+        assert_eq!(
+            back.held_back("agent-v0.4.256"),
+            Some("0.4.256 is held back")
+        );
+        assert_eq!(back.held_back("0.4.255"), None);
+    }
+
+    /// #5132 — the state the devices page and the desktop app show: a newer product is
+    /// installed than the file that runs, whoever put it there.
+    #[test]
+    fn a_device_that_runs_an_older_file_than_is_installed_waits() {
+        let there = [
+            product(Flavour::PerMachine, "0.4.255"),
+            product(Flavour::PerUser, "0.4.299"),
+        ];
+        let found = waiting("0.4.254", &there, || Hold::Held).expect("it waits");
+        assert_eq!(
+            serde_json::to_value(found.word()).unwrap(),
+            serde_json::json!({ "version": "0.4.255", "file": "held" })
+        );
+        for (hold, says) in [
+            (Hold::Held, "another program has the file open"),
+            (Hold::Free, "next check"),
+            (Hold::Unknown, "in use when the update ran"),
+        ] {
+            let said = Waiting {
+                hold,
+                ..found.clone()
+            }
+            .sentence("0.4.254");
+            assert!(said.starts_with("0.4.255 is installed, but"), "{said}");
+            assert!(
+                said.contains("still 0.4.254") && said.contains(says),
+                "{said}"
+            );
+            assert!(said.ends_with("(Restart, not Shut down)"), "{said}");
+            assert_eq!(Hold::from_code(hold.code()), hold);
+        }
+        assert_eq!(Hold::from_code("a later word"), Hold::Unknown);
+        // The common device is asked nothing about its file.
+        let never = || panic!("nothing waits");
+        assert_eq!(waiting("0.4.255", &there, never), None);
+        assert_eq!(waiting("0.4.256", &there, never), None);
+        assert_eq!(waiting("0.4.254", &there[1..], never), None);
+        assert_eq!(waiting("0.4.254", &[], never), None);
+    }
+
+    /// No right to ask is not "free" (#5132): a person's process gets that answer for
+    /// every file of a per-Machine install.
+    #[test]
+    fn a_refused_look_is_not_a_free_file() {
+        assert_eq!(hold_from(Ok(())), Hold::Free);
+        assert_eq!(hold_from(Err(Some(32))), Hold::Held);
+        assert_eq!(hold_from(Err(Some(5))), Hold::Unknown);
+        // No such file, and an error with no code.
+        assert_eq!(hold_from(Err(Some(2))), Hold::Free);
+        assert_eq!(hold_from(Err(None)), Hold::Free);
     }
 
     /// The day counts for one release, by a clock that was right, and only where
@@ -486,11 +867,15 @@ mod tests {
                 ..product(Flavour::PerMachine, "")
             }],
         ] {
-            let never = || panic!("not asked: nothing is installed at that release");
-            assert_eq!(
-                next("agent-v0.4.255", "0.4.254", &products, never, never),
-                Next::Go
-            );
+            // A push that names it too: a release held BACK (#5125) is not installed.
+            for asker in &[Asker::Timer, Asker::PUSH, Asker::ByName] {
+                let hold = || panic!("not asked: nothing is installed at that release");
+                let lately = || panic!("not asked: nothing is installed at that release");
+                assert_eq!(
+                    next("agent-v0.4.255", "0.4.254", &products, asker, hold, lately),
+                    Next::Go
+                );
+            }
         }
         // Held at 0.4.255 while 0.4.256 is out.
         let there = [product(Flavour::PerMachine, "0.4.255")];

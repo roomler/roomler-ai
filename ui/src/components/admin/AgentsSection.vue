@@ -339,6 +339,19 @@
             >
               {{ heldChip(agentFor(item)!.capabilities?.held_release)!.text }}
             </FactChip>
+            <!-- #5132 — the release that is installed and waits for its file. -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && waitingChip(agentFor(item)!.capabilities?.held_file)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-restart"
+              :color="waitingChip(agentFor(item)!.capabilities?.held_file)!.color"
+              :explain="waitingChip(agentFor(item)!.capabilities?.held_file)!.tooltip"
+              data-testid="agent-waiting-chip"
+            >
+              {{ waitingChip(agentFor(item)!.capabilities?.held_file)!.text }}
+            </FactChip>
             <!-- FR-156 P2a — an update push: sent and not answered yet, or
                  the device's own word for it (waits, installing, dropped). -->
             <FactChip
@@ -787,6 +800,18 @@
                   >
                     {{ heldChip(agentFor(item)!.capabilities?.held_release)!.text }}
                   </FactChip>
+                  <!-- #5132 — the release that is installed and waits for its file. -->
+                  <FactChip
+                    v-if="waitingChip(agentFor(item)!.capabilities?.held_file)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-restart"
+                    :color="waitingChip(agentFor(item)!.capabilities?.held_file)!.color"
+                    :explain="waitingChip(agentFor(item)!.capabilities?.held_file)!.tooltip"
+                    data-testid="agent-waiting-chip"
+                  >
+                    {{ waitingChip(agentFor(item)!.capabilities?.held_file)!.text }}
+                  </FactChip>
                   <!-- FR-156 P2a — the same push marker as the table view's. -->
                   <FactChip
                     v-if="pushChipFor(agentFor(item)!)"
@@ -1002,6 +1027,12 @@
                         <dt>Held back</dt>
                         <dd data-testid="agent-held-sentence">
                           {{ heldSentence(agentFor(item)?.capabilities?.held_release) }}
+                        </dd>
+                      </template>
+                      <template v-if="waitingSentence(agentFor(item)?.capabilities?.held_file)">
+                        <dt>Waits for a restart</dt>
+                        <dd data-testid="agent-waiting-sentence">
+                          {{ waitingSentence(agentFor(item)?.capabilities?.held_file) }}
                         </dd>
                       </template>
                       <template v-if="agentFor(item) && codecChips(agentFor(item)!).length > 0">
@@ -1352,6 +1383,15 @@
             </li>
           </ul>
         </div>
+        <!-- #5132 — and so do these: the release they have waits for its file. -->
+        <div v-if="waitingForRestart.length > 0" class="mt-3" data-testid="update-all-waiting">
+          {{ waitingForRestart.length }} have a release installed that waits for a restart of Windows:
+          <ul class="ml-4">
+            <li v-for="x in waitingForRestart" :key="x.a.id">
+              <strong>{{ deviceLabel(x.a) }}</strong> — {{ x.version }}
+            </li>
+          </ul>
+        </div>
       </v-card-text>
       <v-card-actions>
         <v-spacer />
@@ -1684,6 +1724,7 @@ import { keepBusyBriefTitle } from '@/composables/keepBusy'
 import { credentialChip } from '@/utils/credentialExpiry'
 import { updateStallChip } from '@/utils/updateStall'
 import { crashChip, crashSentence, installChip, installSentence } from '@/utils/deviceHealth'
+import { waitingChip, waitingSentence } from '@/utils/heldFile'
 import { heldChip, heldSentence, heldShort } from '@/utils/heldRelease'
 import { reportedVersion, versionLabel } from '@/utils/deviceVersion'
 import { refusalShort, updateRefusal } from '@/utils/updateRefusal'
@@ -1884,15 +1925,16 @@ function agentFor(row: DeviceRow): Agent | undefined {
  *  reachability truth the presence column renders (`is_online`, patched live
  *  by `applyPresence`). */
 function stallChip(a: Agent) {
-  const held = a.capabilities?.held_release
-  return updateStallChip(a.agent_version, a.is_online, a.os, agentStore.releases, Date.now(), held)
+  const { held_release: held, held_file: waiting } = a.capabilities ?? {}
+  return updateStallChip(a.agent_version, a.is_online, a.os, agentStore.releases, Date.now(), held, waiting)
 }
 
 /** FR-67 P5 — the last install's marker for a device, or `null`: the device's
  *  own word (`capabilities.last_install`), shown beside presence and never
  *  instead of it. */
 function installChipFor(a: Agent) {
-  return installChip(a.capabilities?.last_install, Date.now(), a.capabilities?.held_release)
+  const caps = a.capabilities
+  return installChip(caps?.last_install, Date.now(), caps?.held_release, caps?.held_file)
 }
 
 /** #3332 — the crash marker for a device, or `null`: the host's crash ladder
@@ -1907,9 +1949,19 @@ function crashChipFor(a: Agent) {
  *  it. "Sent, no answer yet" until a word names the push. */
 function pushChipFor(a: Agent) {
   const caps = a.capabilities
-  const chip = pushChip(caps?.update_wait, agentStore.sentPushes[a.id], Date.now(), caps?.held_release)
-  // #5125 — the held release's own marker says that already.
-  return caps?.held_release && caps.update_wait?.state === 'held_back' ? null : chip
+  const chip = pushChip(
+    caps?.update_wait,
+    agentStore.sentPushes[a.id],
+    Date.now(),
+    caps?.held_release,
+    caps?.held_file,
+  )
+  // #5125, #5132 — each has a marker of its own, which says that already.
+  const state = caps?.update_wait?.state
+  const told =
+    (caps?.held_release && state === 'held_back') ||
+    (caps?.held_file && state === 'waits_for_restart')
+  return told ? null : chip
 }
 
 /** FR-27 — the companion version to display, or `''` when there is nothing
@@ -1998,6 +2050,7 @@ function cardHasChips(row: DeviceRow): boolean {
     stallChip(a) ||
     installChipFor(a) ||
     heldChip(a.capabilities?.held_release) ||
+    waitingChip(a.capabilities?.held_file) ||
     pushChipFor(a) ||
     crashChipFor(a) ||
     remoteConfigChip(a) ||
@@ -2556,6 +2609,15 @@ const holdingBack = computed(() =>
   agentStore.agents.flatMap((a) => {
     const held = a.capabilities?.held_release
     return held?.version && updateRefusal(a.capabilities) === null ? [{ a, held }] : []
+  }),
+)
+
+// #5132 — devices whose installed release waits for its file: named before the click,
+// and not greyed out either.
+const waitingForRestart = computed(() =>
+  agentStore.agents.flatMap((a) => {
+    const version = a.capabilities?.held_file?.version
+    return version && updateRefusal(a.capabilities) === null ? [{ a, version }] : []
   }),
 )
 
