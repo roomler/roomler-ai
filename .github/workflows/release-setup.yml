@@ -101,6 +101,13 @@ concurrency:
   group: release-setup-${{ github.ref_type == 'tag' && github.run_id || github.ref }}
   cancel-in-progress: false
 
+# FR-6 wave 39: a tag run reuses its rehearsal's compile when both built the
+# same tree, as release-agent.yml does since wave 29. Each build job ends its
+# cargo step with seed-tree-stamp; seed-cache-restore does the reuse. Kill
+# switch: the repository variable SEED_REUSE_SAME_TREE=off (both lanes).
+env:
+  SEED_REUSE_SAME_TREE: ${{ vars.SEED_REUSE_SAME_TREE || 'on' }}
+
 jobs:
   # ---------------------------------------------------------------------------
   # 0. Validate version matches Cargo.toml
@@ -243,6 +250,11 @@ jobs:
           packages: libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev patchelf
       - name: Build wizard (release)
         run: cargo build -p roomler-setup --release
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          embeds: target/release/roomler-setup
+          expect-version: ${{ needs.validate-version.outputs.version }}
       - name: Strip binary
         run: strip target/release/roomler-setup
       - name: Pack tarball
@@ -326,6 +338,11 @@ jobs:
           packages: libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev patchelf
       - name: Build wizard (release)
         run: cargo build -p roomler-setup --release
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          embeds: target/release/roomler-setup
+          expect-version: ${{ needs.validate-version.outputs.version }}
       - name: Strip binary
         run: strip target/release/roomler-setup
       - name: Smoke — the binary is aarch64 and links against this base
@@ -412,6 +429,13 @@ jobs:
         run: >-
           cargo build -p roomler-setup --release
           --target x86_64-apple-darwin --target aarch64-apple-darwin
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          embeds: |
+            target/x86_64-apple-darwin/release/roomler-setup
+            target/aarch64-apple-darwin/release/roomler-setup
+          expect-version: ${{ needs.validate-version.outputs.version }}
       - name: Lipo into universal
         run: |
           mkdir -p target/release-universal
@@ -572,6 +596,11 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build -p roomler-setup --release
+      - name: Stamp the seed with the tree this build compiled
+        uses: ./.github/actions/seed-tree-stamp
+        with:
+          embeds: target/release/roomler-setup.exe
+          expect-version: ${{ needs.validate-version.outputs.version }}
       # Sign BEFORE zipping and staging, so both the EXE the operator
       # downloads and the one they extract are the signed one. This is the
       # artifact rc.28 BLOCKER-10 was about: a downloader that fetches MSIs and

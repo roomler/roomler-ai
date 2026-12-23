@@ -111,11 +111,13 @@ rehearsal, an older seed or a failed call dispatches as before.
 
 Cargo judges a path crate stale when any of its files is newer than its last build, and a
 fresh checkout makes every file new. So before wave 29, every tag run recompiled all of our
-crates, even though its rehearsal had built that exact tree minutes earlier.
+crates, even though its rehearsal had built that exact tree minutes earlier. The daemon lane
+reuses since wave 29 and the wizard lane (`release-setup.yml`, four build jobs) since wave 39;
+until then every wizard tag run compiled its rehearsal's tree a second time.
 
 1. **Stamp.** After a job's last cargo build, `seed-tree-stamp` writes
    `tree=<HEAD^{tree}> job=<workflow>/<job>` into `target/.seed-source-tree`
-   (`.github/actions/seed-tree-stamp/action.yml:84`). A failed or skipped build never stamps.
+   (`.github/actions/seed-tree-stamp/action.yml:104`). A failed or skipped build never stamps.
 2. **Reuse.** After restoring the seed, `seed-tree-reuse` reads the stamp and deletes it
    (`.github/actions/seed-tree-reuse/action.yml:34`). If the stamp names this tree and this
    job, and no tracked file is modified, it does three things:
@@ -127,7 +129,9 @@ crates, even though its rehearsal had built that exact tree minutes earlier.
 3. **Check.** On a reused build, `seed-tree-stamp` requires the daemon to print the release
    version, `reused build reports 'roomlerd X' (want X): OK`. Where the binary cannot run
    before packaging, it requires the version string inside the binary instead. The macOS
-   daemon links an `@rpath` FFmpeg that only the `.app` resolves.
+   daemon links an `@rpath` FFmpeg that only the `.app` resolves. The wizard opens a window
+   and waits, so CI never starts it: the step's `embeds` input names its binaries (both
+   triples on macOS), and each must contain the version (`seed-tree-stamp/action.yml:79`).
 
 Kill switch: the repository variable `SEED_REUSE_SAME_TREE=off` (`seed-tree-reuse/action.yml:41`).
 
@@ -165,7 +169,7 @@ days. So before every non-tag build, `seed-cache-restore` runs a GC step
 | Default (companions, everything else) | 3,000 MB | `seed-cache-restore/action.yml:85` |
 | The wizard's Windows job and both its Linux jobs (wave 41) | 4,500 MB | `release-setup.yml`, the three jobs' `seed-cache-restore` steps |
 | The four daemon jobs (`.deb` ×2, MSI, `.pkg`) | 4,500 MB | `release-agent.yml:393`, `:1134`, `:1654`, `:2745` |
-| The wizard's macOS universal job (two triples) | 5,000 MB | `release-setup.yml:404` |
+| The wizard's macOS universal job (two triples) | 5,000 MB | `release-setup.yml:421` |
 | CI caches in the release-asset store (`ci-seed-restore`), default | 4,000 MB | `ci-seed-restore/action.yml:43` |
 | The integration shards and `ci.yml`'s macOS overlay check, each of its three parts (FR-166) | 6,000 MB | `integration-tests.yml:198`, `ci.yml:1584` |
 | `ci.yml`'s Windows clippy lane (#3940), each of its three parts (FR-166) | 11,000 MB | `ci.yml:2033` |
