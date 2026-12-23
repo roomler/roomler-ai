@@ -526,7 +526,67 @@ fn list(install: MSIHANDLE) -> u32 {
         install,
         &format!("list: {} files stay installed", files.len()),
     );
+    list_older(install, &files);
     ERROR_SUCCESS
+}
+
+/// #5113 — the replacements of `files` that are pending already, so that an
+/// EARLIER install left: handed to [`DropOlderReplacements`] and, as the files
+/// they are of, to [`SpareInstalledFilesOnRollback`]. Where there
+/// is none, neither property is set, and the MSI schedules neither action.
+fn list_older(install: MSIHANDLE, files: &[String]) {
+    let key = match session_manager(KEY_QUERY_VALUE) {
+        Ok(key) => key,
+        Err(rc) => {
+            log(
+                install,
+                &format!(
+                    "list: opening the Session Manager key failed (error {rc}); a replacement an earlier install left stays"
+                ),
+            );
+            return;
+        }
+    };
+    let mut older = Vec::new();
+    for value in pending_ops::VALUES {
+        match read_stored(&key, &wide(value)) {
+            Ok(Stored::Units(units)) => older.extend(pending_ops::replacements_of(&units, files)),
+            Ok(Stored::Absent | Stored::Foreign(_)) => {}
+            Err(rc) => log(
+                install,
+                &format!(
+                    "list: reading {value} failed (error {rc}); a replacement an earlier install left there stays"
+                ),
+            ),
+        }
+    }
+    if older.is_empty() {
+        return;
+    }
+    for (src, dst) in &older {
+        log(
+            install,
+            &format!("list: pending from before this install: {src} onto {dst}"),
+        );
+    }
+    for (action, value) in [
+        (
+            pending_ops::OLDER_ACTION,
+            pending_ops::join_replacements(&older),
+        ),
+        (
+            pending_ops::SPARE_ROLLBACK_ACTION,
+            pending_ops::join_list(&pending_ops::replaced_files(&older)),
+        ),
+    ] {
+        let rc = set_property(install, action, &value);
+        if rc != ERROR_SUCCESS {
+            log(
+                install,
+                &format!("list: handing them to {action} failed (error {rc}); it will not run"),
+            );
+        }
+    }
 }
 
 /// The Session Manager key, open to read and write its values.
@@ -536,6 +596,17 @@ impl Drop for Key {
     fn drop(&mut self) {
         // SAFETY: a key this module opened and nobody else closes.
         unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// The Session Manager key, open for `access`, or the Win32 code.
+fn session_manager(access: u32) -> Result<Key, u32> {
+    let path = wide(pending_ops::SESSION_MANAGER);
+    let mut open: HKEY = ptr::null_mut();
+    // SAFETY: an open of an existing key, closed by its guard.
+    match unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, access, &mut open) } {
+        ERROR_SUCCESS => Ok(Key(open)),
+        rc => Err(rc),
     }
 }
 
@@ -623,8 +694,24 @@ fn write_stored(key: &Key, name: &[u16], units: &[u16]) -> u32 {
     }
 }
 
-/// Take this install's files out of one value's pending deletes, and say so.
-fn spare_in(install: MSIHANDLE, key: &Key, value: &str, listed: &[String], elsewhere: &[String]) {
+/// What an action does to one value: the lines that say it, and the value to
+/// write over it, as [`pending_ops::Plan::rewritten`].
+struct Change {
+    said: Vec<String>,
+    left: usize,
+    rewritten: Option<Vec<u16>>,
+}
+
+/// Plan one value and write it back, and say so in lines that start with
+/// `action`. `nothing` is the line for a value that stays as it is.
+fn rewrite_in(
+    install: MSIHANDLE,
+    key: &Key,
+    value: &str,
+    action: &str,
+    nothing: &str,
+    plan: impl Fn(&[u16]) -> Result<Change, pending_ops::Malformed>,
+) {
     let name = wide(value);
     // Another program may add an operation at any time: the value is written
     // only over what was read, and otherwise read and planned again.
@@ -632,43 +719,41 @@ fn spare_in(install: MSIHANDLE, key: &Key, value: &str, listed: &[String], elsew
         let stored = match read_stored(key, &name) {
             Ok(Stored::Units(units)) => units,
             Ok(Stored::Absent) => {
-                log(install, &format!("spare: {value} is not set"));
+                log(install, &format!("{action}: {value} is not set"));
                 return;
             }
             Ok(Stored::Foreign(why)) => {
-                log(install, &format!("spare: {value} is left as it is: {why}"));
+                log(
+                    install,
+                    &format!("{action}: {value} is left as it is: {why}"),
+                );
                 return;
             }
             Err(rc) => {
                 log(
                     install,
-                    &format!("spare: reading {value} failed (error {rc}); it is left as it is"),
+                    &format!("{action}: reading {value} failed (error {rc}); it is left as it is"),
                 );
                 return;
             }
         };
-        let plan = match pending_ops::plan(&stored, listed, elsewhere) {
-            Ok(plan) => plan,
+        let change = match plan(&stored) {
+            Ok(change) => change,
             Err(why) => {
-                log(install, &format!("spare: {value} is left as it is: {why}"));
-                return;
-            }
-        };
-        let Some(rewritten) = plan.rewritten else {
-            for kept in &plan.replaced {
                 log(
                     install,
-                    &format!(
-                        "spare: kept the delete of {kept} in {value}: a later operation puts a file there"
-                    ),
+                    &format!("{action}: {value} is left as it is: {why}"),
                 );
+                return;
+            }
+        };
+        let Some(rewritten) = change.rewritten else {
+            for line in &change.said {
+                log(install, &format!("{action}: {line}"));
             }
             log(
                 install,
-                &format!(
-                    "spare: {value} holds no delete of a file that stays ({} operations)",
-                    plan.left
-                ),
+                &format!("{action}: {value} {nothing} ({} operations)", change.left),
             );
             return;
         };
@@ -680,35 +765,24 @@ fn spare_in(install: MSIHANDLE, key: &Key, value: &str, listed: &[String], elsew
         if rc != ERROR_SUCCESS {
             log(
                 install,
-                &format!("spare: writing {value} failed (error {rc}); its deletes stay"),
+                &format!("{action}: writing {value} failed (error {rc}); it stays as it was"),
             );
             return;
         }
-        for kept in &plan.replaced {
-            log(
-                install,
-                &format!(
-                    "spare: kept the delete of {kept} in {value}: a later operation puts a file there"
-                ),
-            );
-        }
-        for dropped in &plan.dropped {
-            log(
-                install,
-                &format!("spare: dropped the delete of {dropped} from {value}"),
-            );
+        for line in &change.said {
+            log(install, &format!("{action}: {line}"));
         }
         if rewritten.is_empty() {
             log(
                 install,
-                &format!("spare: {value} deleted: no operation was left"),
+                &format!("{action}: {value} deleted: no operation was left"),
             );
         } else {
             log(
                 install,
                 &format!(
-                    "spare: {value} keeps its other {} operations as they were",
-                    plan.left
+                    "{action}: {value} keeps its other {} operations as they were",
+                    change.left
                 ),
             );
         }
@@ -716,36 +790,49 @@ fn spare_in(install: MSIHANDLE, key: &Key, value: &str, listed: &[String], elsew
     }
     log(
         install,
-        &format!("spare: {value} changed while it was read, three times; its deletes stay"),
+        &format!("{action}: {value} changed while it was read, three times; it stays as it is"),
     );
 }
 
-fn spare(install: MSIHANDLE) -> u32 {
+/// What [`pending_ops::plan`] or [`pending_ops::plan_rollback`] did with the
+/// deletes, a line each.
+fn deletes_said(plan: &pending_ops::Plan, value: &str) -> Vec<String> {
+    let kept = plan.replaced.iter().map(|kept| {
+        format!("kept the delete of {kept} in {value}: a later operation puts a file there")
+    });
+    let dropped = plan
+        .dropped
+        .iter()
+        .map(|dropped| format!("dropped the delete of {dropped} from {value}"));
+    let moved = plan.moved.iter().map(|moved| {
+        format!("put the delete of {moved} in {value} in front of the older replacement")
+    });
+    kept.chain(dropped).chain(moved).collect()
+}
+
+/// How a value's deletes are sorted out: [`pending_ops::plan`], or in a
+/// rollback [`pending_ops::plan_rollback`].
+type SortOut =
+    fn(&[u16], &[String], &[String]) -> Result<pending_ops::Plan, pending_ops::Malformed>;
+
+fn spare(install: MSIHANDLE, sort_out: SortOut) -> u32 {
     let listed = pending_ops::split_list(&property(install, "CustomActionData"));
     if listed.is_empty() {
         log(install, "spare: no file was listed; nothing to check");
         return ERROR_SUCCESS;
     }
-    let path = wide(pending_ops::SESSION_MANAGER);
-    let mut open: HKEY = ptr::null_mut();
-    // SAFETY: an open of an existing key, closed by its guard.
-    let rc = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            path.as_ptr(),
-            0,
-            KEY_QUERY_VALUE | KEY_SET_VALUE,
-            &mut open,
-        )
+    let key = match session_manager(KEY_QUERY_VALUE | KEY_SET_VALUE) {
+        Ok(key) => key,
+        Err(rc) => {
+            log(
+                install,
+                &format!(
+                    "spare: opening the Session Manager key failed (error {rc}); nothing spared"
+                ),
+            );
+            return ERROR_SUCCESS;
+        }
     };
-    if rc != ERROR_SUCCESS {
-        log(
-            install,
-            &format!("spare: opening the Session Manager key failed (error {rc}); nothing spared"),
-        );
-        return ERROR_SUCCESS;
-    }
-    let key = Key(open);
     log(
         install,
         &format!(
@@ -760,7 +847,78 @@ fn spare(install: MSIHANDLE) -> u32 {
         _ => Vec::new(),
     });
     for (at, value) in pending_ops::VALUES.iter().enumerate() {
-        spare_in(install, &key, value, &listed, &renamed[1 - at]);
+        rewrite_in(
+            install,
+            &key,
+            value,
+            "spare",
+            "holds no delete of a file that stays",
+            |stored| {
+                let plan = sort_out(stored, &listed, &renamed[1 - at])?;
+                Ok(Change {
+                    said: deletes_said(&plan, value),
+                    left: plan.left,
+                    rewritten: plan.rewritten,
+                })
+            },
+        );
+    }
+    ERROR_SUCCESS
+}
+
+/// #5113 — the replacements an earlier install left, out of both values.
+fn drop_older(install: MSIHANDLE) -> u32 {
+    let older = pending_ops::split_replacements(&property(install, "CustomActionData"));
+    if older.is_empty() {
+        log(install, "older: no replacement was listed; nothing to do");
+        return ERROR_SUCCESS;
+    }
+    let key = match session_manager(KEY_QUERY_VALUE | KEY_SET_VALUE) {
+        Ok(key) => key,
+        Err(rc) => {
+            log(
+                install,
+                &format!(
+                    "older: opening the Session Manager key failed (error {rc}); the older replacements stay"
+                ),
+            );
+            return ERROR_SUCCESS;
+        }
+    };
+    for (at, value) in pending_ops::VALUES.iter().enumerate() {
+        // Read here and not before the loop: the first round has changed it.
+        let other = match read_stored(&key, &wide(pending_ops::VALUES[1 - at])) {
+            Ok(Stored::Units(units)) => units,
+            _ => Vec::new(),
+        };
+        rewrite_in(
+            install,
+            &key,
+            value,
+            "older",
+            "holds nothing an earlier install left for these files",
+            |stored| {
+                let found = pending_ops::drop_older(stored, &other, &older)?;
+                let mut said: Vec<String> = found
+                    .renames
+                    .iter()
+                    .map(|((src, dst), discard)| {
+                        let copy = if *discard {
+                            "the next boot deletes that copy"
+                        } else {
+                            "the file it names stays where it is"
+                        };
+                        format!("dropped the rename of {src} onto {dst} from {value}; {copy}")
+                    })
+                    .collect();
+                said.extend(deletes_said(&found.plan, value));
+                Ok(Change {
+                    said,
+                    left: found.plan.left,
+                    rewritten: found.plan.rewritten,
+                })
+            },
+        );
     }
     ERROR_SUCCESS
 }
@@ -781,5 +939,31 @@ pub extern "system" fn ListInstalledFiles(install: MSIHANDLE) -> u32 {
 /// install session's handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn SpareInstalledFiles(install: MSIHANDLE) -> u32 {
-    guarded(install, "spare", "nothing spared", || spare(install))
+    guarded(install, "spare", "nothing spared", || {
+        spare(install, pending_ops::plan)
+    })
+}
+
+/// #5113 — rollback, as LocalSystem, right before Windows Installer undoes the
+/// old product's removal, and only where an older replacement is pending: puts
+/// this install's own deletes in front of it ([`pending_ops::plan_rollback`]).
+/// That undo takes the first delete of the path back, which would be the older
+/// replacement's. msiexec calls it with the install session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn SpareInstalledFilesOnRollback(install: MSIHANDLE) -> u32 {
+    guarded(install, "spare", "nothing spared", || {
+        spare(install, pending_ops::plan_rollback)
+    })
+}
+
+/// #5113 — commit, as LocalSystem, so only once the install has succeeded, on
+/// a first install or an upgrade: takes out the replacements that were pending
+/// for its files before it started ([`pending_ops::drop_older`]). Each would put
+/// an older file over a new one at the next boot. msiexec calls it with the
+/// install session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn DropOlderReplacements(install: MSIHANDLE) -> u32 {
+    guarded(install, "older", "the older replacements stay", || {
+        drop_older(install)
+    })
 }
