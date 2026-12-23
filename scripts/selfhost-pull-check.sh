@@ -41,6 +41,11 @@ for f in docker-compose.selfhost.yml docker-compose.yml; do
 done
 [ "$FAIL" = 0 ] && say "every image in both compose files is pinned"
 
+# The volumes that were here before this run: what `down -v` leaves beyond them
+# is the stack's (#3405).
+VOLS_BEFORE="$(mktemp)"
+docker volume ls -q | sort > "$VOLS_BEFORE"
+
 # ── a stranger's machine: no login, nothing cached ───────────────────────────
 DOCKER_CONFIG="$(mktemp -d)"
 export DOCKER_CONFIG
@@ -97,6 +102,14 @@ for svc in $("${DC[@]}" config --services); do
   restarts="$(docker inspect "$cid" --format '{{.RestartCount}}')"
   [ "$state" = running ] || bad "$svc is '$state' (restarts: $restarts): $(docker logs --tail 3 "$cid" 2>&1 | tr '\n' ' ')"
   [ "$restarts" = 0 ] || bad "$svc has restarted $restarts times: $(docker logs --tail 3 "$cid" 2>&1 | tr '\n' ' ')"
+  # A path the image declares a VOLUME and the file does not name gets an anonymous
+  # volume, and a later recreation can strand it where `down -v` never looks (#3405).
+  ANON="$(docker volume ls -q --filter label=com.docker.volume.anonymous)"
+  while read -r name path; do
+    [ -n "$name" ] || continue
+    grep -qx "$name" <<< "$ANON" || continue
+    bad "$svc keeps $path on an anonymous volume: name one for it in $FILE"
+  done < <(docker inspect "$cid" --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{.Destination}}{{"\n"}}{{end}}{{end}}')
 done
 init="$("${DC[@]}" ps -a -q minio-init)"
 [ "$(docker inspect "$init" --format '{{.State.ExitCode}}')" = 0 ] || bad "minio-init failed, so uploads have no bucket"
@@ -166,6 +179,10 @@ if [ "$FAIL" != 0 ] && [ -d "$PW_DIR/test-results" ]; then
 fi
 
 "${DC[@]}" -f "$OVR" down -v >/dev/null 2>&1
+# The server and coturn were recreated twice above, as every release does.
+for v in $(docker volume ls -q | sort | comm -13 "$VOLS_BEFORE" -); do
+  bad "down -v left a volume this run created: $v $(docker volume inspect "$v" --format '{{json .Labels}} {{.CreatedAt}}')"
+done
 rm -f "$ENVF" "$OVR"
 [ "$FAIL" = 0 ] && say "the documented path works on $(uname -m)"
 exit "$FAIL"

@@ -81,6 +81,7 @@ import { computed, ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useConferenceStore } from '@/stores/conference'
 import { useRoomStore } from '@/stores/rooms'
 import { useCallControls } from '@/composables/useCallControls'
+import { shortId } from '@/utils/shortId'
 
 const conferenceStore = useConferenceStore()
 const roomStore = useRoomStore()
@@ -118,7 +119,7 @@ const { returnToCall, hangUp: handleHangup } = useCallControls()
  *  `getDisplayName`) — the tile used to show a 6-character user-id prefix. */
 function participantName(userId: string): string {
   const p = roomStore.participants.find((x) => x.user_id === userId)
-  return p?.display_name || userId.slice(0, 8)
+  return p?.display_name || shortId(userId)
 }
 
 // Attach local stream to video element

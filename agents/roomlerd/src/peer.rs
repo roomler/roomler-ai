@@ -14264,9 +14264,9 @@ async fn handle_files_control(
             // cancel_incoming clears upload state + removes the
             // .roomler-partial/<id>/ staging dir + registry entry so
             // the partial doesn't sit until the 24h orphan sweep.
-            // The viewer sends files:cancel to stop a download; for an
-            // upload only when its resume loop gives up, which since
-            // rc.23's endless retry it never does.
+            // The viewer sends files:cancel for the person's Cancel on a
+            // download, and since #3738 on an upload whose files:begin
+            // went out.
             let out_cancelled = handler.cancel_outgoing(&id).await;
             // #4082 (D1-A) — an upload whose end is placing it is left to
             // that end: it is not stopped, and its staging is not removed

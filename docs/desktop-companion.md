@@ -1164,13 +1164,13 @@ sequenceDiagram
 - **A cancel of the upload being placed does nothing to it** (`cancel_incoming`,
   `agents/roomlerd/src/files.rs:3276`): the copy is one step that cannot stop, and its staging is
   what it reads, so the cancel neither stops it nor removes the staging; the end answers once. The
-  channel logs `files: cancel requested` with `ending=true`. Today's viewer sends no cancel for an
-  upload (`cancelUpload`, `ui/src/composables/useRemoteControl.ts:14771`, settles the row locally),
-  so a row cancelled at 100% still lands its file. A download's cancel acts at once.
+  channel logs `files: cancel requested` with `ending=true`. The viewer sends one for an upload that has
+  begun and settles the row (`cancelUpload`, `ui/src/composables/useRemoteControl.ts:14772`), so a
+  row cancelled at 100% reads Cancelled and still lands its file. A download's cancel acts at once.
 - **A begin during a placement is taken at once.** Its chunks are written as they come, and its own
   end waits in the lane for the earlier placement. The viewer sends its next begin as soon as a row
   settles, which a local cancel of a row at 100% does at once (`cancelUpload`,
-  `ui/src/composables/useRemoteControl.ts:14771`; the queue's next turn, `:14454`), so the viewer
+  `ui/src/composables/useRemoteControl.ts:14772`; the queue's next turn, `:14454`), so the viewer
   reaches this case. A begin into the same folder makes its `<id>` there twice at most: a placement
   beside it removes the empty `.roomler-partial` folder, and can do so between the begin's make of
   that folder and its make of the `<id>`. `staging::stage` already did so on Linux, and the other
