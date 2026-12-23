@@ -218,6 +218,60 @@ The daemon's shared building blocks — config, enrollment, machine-id, logging 
 **`roomler-node-core`** (`crates/agent-core`, MPL-2.0), which held the name `roomler-core` from
 FR-21 until FR-69. Its pre-FR-21 name is retired (FR-21); do not bring it back.
 
+## The daemon's crate layout (FR-123)
+
+`roomlerd` is the largest crate of the workspace, and a release compiles it on one core for most of its
+time: rustc parallelizes across crates, and codegen of one crate only in part. FR-123 asked how to cut
+that. What shipped is one change: **the daemon is one compile unit**, a library that holds everything and
+a binary that calls it.
+
+```mermaid
+flowchart TB
+    subgraph pkg["package roomlerd (agents/roomlerd)"]
+        bin["bin: src/bin/roomlerd.rs<br/>two plain calls"]
+        app["lib module app: src/app.rs<br/>main(), the runtime, daemon_main"]
+        hub["the lib's other modules: src/lib.rs<br/>capture, encode, peer, signaling, overlay, updater, ..."]
+        bin -->|"roomlerd::app::main()"| app
+        app --> hub
+    end
+    hub --> core["roomler-node-core (crates/agent-core)<br/>config, enrollment, logging: re-exported by the lib"]
+    hub --> tc["roomler-ai-tunnel-core<br/>overlay, tunnels, DERP"]
+    app --> cli["roomler-cli's lib<br/>the CLI's command surface"]
+```
+
+| Unit | What it holds | What to know |
+|---|---|---|
+| `src/bin/roomlerd.rs` | `one_row_home::answer_if_asked()`, then `roomlerd::app::main()` | It must never poll a library future. The code of an async tree is emitted where it is polled, so a runtime here would compile the whole daemon a second time |
+| `src/app.rs` | the CLI's parse, `main` for each system (`app.rs:1345`, `:1436`), the runtime and `daemon_main` (`:1575`) | It was `src/main.rs`. `extern crate self as roomlerd;` (`lib.rs:16`) keeps its `roomlerd::` paths valid. Its tests run under `cargo test --lib`; as a binary's they ran in no lane |
+| `src/lib.rs` and its modules | everything else | It re-exports `roomler-node-core` under the old `crate::` paths (`lib.rs:28`) |
+| `roomler-node-core` | the parts the companion needs too | A new part that both need goes here, never into a second copy |
+
+**What it bought**, on one runner per system, before and after: the daemon's compile took 14 % less on
+Windows and 30 % less on macOS, and every artifact came out 3 to 8 % smaller, because the generics that
+the library and the binary each used to instantiate are there once.
+
+**Why it is not split further.** A pilot sibling (the tunnel plane, #2944, never merged) saved about 1 % of
+the time and cost 4 % of size. Since FR-6 a release also reuses its rehearsal's build, so the compile is no
+longer what a release waits for. The split was dropped on 2026-12-23. A release compile back on the
+critical path would reopen it.
+
+**If you take a sibling crate out of the daemon after all**, these held in the design and the pilot
+([FR-123](fr/FR-123-roomlerd-crate-split.md) §3.2):
+
+1. **One PR a crate, and nothing changes at runtime.** Its revert is its kill switch.
+2. **A moved file keeps its body.** Only its `use` header changes, so git pairs the rename and the docs' line
+   anchors shift by one constant a file.
+3. **Features mirror.** The sibling declares the features its code gates on, and `roomlerd`'s feature of the
+   same name turns them on.
+4. **The sibling never depends on the daemon.** What it needs from there is handed down as a value or a
+   registry.
+5. **`#[inline]` on a hot call that crosses the new boundary**: without LTO nothing else inlines it.
+6. **It joins every table with its first commit:** `CLIENT_PATHS` and `CLIENT_CRATES`
+   (`scripts/licence-classes.sh:48`, `:106`), the MPL-2.0 header, and a CI step that names its tests.
+7. **Its name decides whether it logs.** The default filter is `roomler_agent=info,roomlerd=info,tunnel_core=info,warn`
+   (`crates/agent-core/src/logging.rs:496`), and a target matches by prefix. A crate whose name does not
+   start with one of those loses its INFO lines on every device, without an error.
+
 ## The native stack on an enrolled machine
 
 | Binary | Role |

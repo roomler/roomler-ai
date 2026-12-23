@@ -1,6 +1,13 @@
 # FR-98: Input-to-photon budget — make "under 50 ms" true on a direct path, and prove it
 
-**Issue:** [#2090](https://github.com/gjovanov/roomler-ai/issues/2090) · **Status:** proposed 2026-10-13 — spec
+**CLOSED 2026-12-23** (#2090). The goal is declared met by the operator's ruling of 2026-12-23: on a direct pair the
+median input to photon is 40 ms, under the 50 it asked for. C6 shipped. C2 to C5 are dropped without their A/B, and C7
+is in FR-167. The 95th percentile and the camera check are not met.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit, except the evidence of §2 and §3, which reads at master `c689d26a0`.
+
+**Issue:** [#2090](https://github.com/gjovanov/roomler-ai/issues/2090) · **Status before the close:** proposed 2026-10-13 — spec
 and claim; P1 (C1, the slot-first gate) built behind its switch, field A/B owed; P5 (C6) field-measured
 2026-10-16 and on by default after it (§9); P0's baseline measured on cells 3 and 4 on 0.4.187 (2026-10-30),
 cells 1 and 2 owed (§9, §4.3) · **Owner:** the agent's capture and encode path, the viewer's input and paint path · **Anchors:**
@@ -149,17 +156,20 @@ above 60 fps; `1` pins every session, and `0` never pins (`gpu_clock.rs` L25–2
 
 ## 6. Acceptance criteria
 
-- [~] **AC1:** the P0 baseline exists: L4 p50/p95/p99 on every cell of §9, on the deployed build, before any
+- *(waived by the operator on 2026-12-23, not met)* **AC1:** the P0 baseline exists: L4 p50/p95/p99 on every cell of §9, on the deployed build, before any
   cut ships. This is the red record every later AC is read against. **Half met, on 0.4.187 (§9, 2026-10-30):**
   cell 3 (direct, QSV) reads p50/p95/p99 40.0/90.1/149.9 ms over 1558 probes, and cell 4 (relay) reads
   131.3/206.0/304.5 ms over 1901. C6 had already shipped, but it changes only the RTP fallback track, and
   neither cell took that track. **Missing:** cell 1 (NVENC, viewed from the MacBook) needs a viewer on the
   MacBook that a bench can drive. Cell 2 (a VideoToolbox host) has no instrument on a release build, because
   `probe-target` is Windows-only (`probe_target.rs` L127–132).
-- [ ] **AC2:** each cut C1–C6 has an L4 A/B on the same cells, one switch flipped. A cut that does not move
+  **Waived 2026-12-23.** Cells 3 and 4 are the record. Cells 1 (NVENC) and 2 (VideoToolbox) were not measured.
+- *(dropped by the operator on 2026-12-23, not met)* **AC2:** each cut C1–C6 has an L4 A/B on the same cells, one switch flipped. A cut that does not move
   p50 or p95 beyond the cell's run-to-run spread is reverted, and the revert is recorded. *(2026-10-30: L4's
   target mode cannot read C3 or C4 as built, so their A/B waits on the instrument, §4.3.)*
-- [~] **AC3:** C1 moves L0's capture→decode p50 by at least **a quarter** of a frame period in CI (gate on
+  **Dropped 2026-12-23.** C6 had its A/B. C2 to C5 did not, and their defaults stay as they are. C1 stays behind its
+  switch.
+- *(waived by the operator on 2026-12-23, not met)* **AC3:** C1 moves L0's capture→decode p50 by at least **a quarter** of a frame period in CI (gate on
   vs off). It also moves L4 on a direct field pair. *(Amended 2026-10-13, before any measurement: the spec
   first said half a period. A real sleep overshoots, so the legacy wait saws through the period instead of
   locking, and half a period is the expected difference itself, not a bound with room. §4.1 has the
@@ -169,22 +179,27 @@ above 60 fps; `1` pins every session, and `0` never pins (`gpu_clock.rs` L25–2
   fell 19.9 ms on the CI runner and 22.1 ms on the dev box, against a 10 ms bound). **Missing:** the L4 move
   on a direct field pair. Neither corporate cell can show it: both capture through the system-context DXGI
   arm, where the switch is never read. The pair for it is a WGC host at 60 fps, neo16 in cell 1 (§4.3).
-- [ ] **AC4:** a direct LAN pair at 60 fps meets the target fixed at P0 (expected: p50 ≤ 50 ms, p95 ≤ 80 ms).
+  **Waived 2026-12-23.** The CI half is met. Not proven: that C1 moves anything on a field pair.
+- *(accepted by the operator on 2026-12-23, not met as written)* **AC4:** a direct LAN pair at 60 fps meets the target fixed at P0 (expected: p50 ≤ 50 ms, p95 ≤ 80 ms).
   It is measured by L4, and cross-checked once against a 240 fps camera.
-- [ ] **AC5:** no relay pair regresses: CORPLAP-1 → neo16 L4 p95 and freeze count stay within the baseline's
+  **Accepted 2026-12-23.** Cell 3 reads p50 40.0 ms against 50, direct, at 60 fps. Its p95 reads 90.1 ms against 80,
+  and 49.1 only outside the bursts of the viewer's own Wi-Fi (§9). The 240 fps camera check was not run.
+- *(waived by the operator on 2026-12-23, not met)* **AC5:** no relay pair regresses: CORPLAP-1 → neo16 L4 p95 and freeze count stay within the baseline's
   spread, with every cut on. *(The baseline is recorded, §9, 2026-10-30: p95 182.9 and 224.3 ms on two runs,
   and 2 and 8 arrival gaps over 200 ms. The run with every cut on is owed.)*
+  **Waived 2026-12-23.** No cut beyond C6 is on, so there is no run with every cut to compare. The relay baseline
+  stays recorded in §9.
 - [x] **AC6:** C6 either closes the "Chrome ~80 ms jitter-buffer floor" Known Issue with an L4 number on
   the `<video>` path, or rewrites it with the measured floor. **Closed, field-checked on agent 0.4.139**
   (§9). On the `<video>` path with no switch set, C6 is negotiated by default. Chrome's buffer reads 0.1 ms,
   and L4 batch p50s read 34–44 ms (median 37), p95 46–61 ms, with 0 of 480 probes lost. On 0.4.138 the same
   path read p50 78–362 ms with C6 off. Without the extension, #2284's fix keeps Chrome's buffer at 7.6 ms
   on average, where it was 193 ms. The Known Issue is gone from `CLAUDE.md`.
-- [~] **AC7:** **Docs:** `docs/remote-control.md` §12 replaces its target table with the measured budget (a
-  mermaid diagram of the stages and their L4 shares) and each cut's switch. Linked from `docs/README.md`.
-  **Half met (2026-10-30):** §12.0 carries the measured budget of cells 3 and 4, with a mermaid diagram of the
-  stages and their shares, and every cut's switch; `docs/README.md` links it. **Missing:** cells 1 and 2, and
-  each cut's measured effect. The design-target table stays until the NVENC cell replaces its LAN column.
+- [x] **AC7:** **Docs**, for what was measured and shipped: `docs/remote-control.md` §12.0 has the measured budget of
+  cells 3 and 4 with a mermaid diagram of the stages and their shares, every cut's switch, and what was dropped at the
+  close; `docs/README.md` links it.
+  *As first written, met in part:* the measured budget replaces the target table, on every cell, with each cut's
+  measured effect. The design targets stay as targets, since cells 1 and 2 were not measured.
 
 ## 7. Open decisions
 

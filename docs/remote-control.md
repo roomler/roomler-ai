@@ -8418,8 +8418,10 @@ How to read it:
   pattern a Wi-Fi adapter's background scans produce. Outside them, cell 3's p95 is 49 ms.
 - **On the relay, the network is most of it.** The input leg rides the same relay as the video, so its
   ~40 ms half of the 80 ms RTT sits inside the residual.
-- Cell 1 (NVENC, the headline cell) and cell 2 (a VideoToolbox host) are not measured yet. Until they are,
-  the design targets below stay as the table to beat.
+- Cell 1 (NVENC) and cell 2 (a VideoToolbox host) were never measured: FR-98 closed on 2026-12-23 on cell 3's
+  median. The design targets below stay targets, and nobody measured those two hosts against them.
+- The A/B runs that the next table calls owed were dropped at that close, so each default there stands
+  without a measured effect, C6's apart.
 
 Each cut is its own switch, A/B'd on these cells and reverted if it moves nothing
 ([FR-98 §4](fr/FR-98-input-to-photon-budget.md#4-design-cuts-each-one-attributed-by-l4)):

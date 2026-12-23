@@ -324,6 +324,9 @@ on the Devices page.
 
 ## Open decisions
 
+**Ruled by the operator on 2026-12-23: P2's field read is one named hour with the switch on,** in FR-43's Mac sitting.
+P1 and P4 are dropped.
+
 The operator decided D1 to D3 on 2026-11-11, each as recommended. One is open since 2026-11-20: how P2's field read
 runs (the last item).
 

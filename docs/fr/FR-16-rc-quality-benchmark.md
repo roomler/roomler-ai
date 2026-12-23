@@ -1,6 +1,12 @@
 # FR-16: Systematic remote-desktop quality benchmark
 
-Status: **proposed** (2026-08-27); **amended 2026-10-13**, so that L0 (an in-process
+**CLOSED 2026-12-23** (#798). The scope is cut to L0, L1 and L4 as shipped, by the operator's ruling of 2026-12-23.
+L2, L3, the repeatability bar, the camera check and the StarDesk cell are dropped, and none of them ran.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit.
+
+Status before the close: **proposed** (2026-08-27); **amended 2026-10-13**, so that L0 (an in-process
 harness) and L4 (input-to-photon) come first ([§ Amendment](#amendment-2026-10-13--l0-and-l4-come-first)).
 L0 merged; L4's agent and viewer halves built and run end to end on a release build. **L1
 built 2026-10-30**: `roomlerd encoder-smoke --bench` prints a per-host encoder cost table
@@ -219,7 +225,7 @@ competitors". Engineering may use the numbers; the public pages never print them
 
 ## Acceptance criteria
 
-- [~] L1 runs on every fleet host through `roomler exec` and produces a per-host
+- *(cut by the operator on 2026-12-23, not met)* L1 runs on every fleet host through `roomler exec` and produces a per-host
       encoder cost table, including a host where an advertised HW encoder actually
       falls back (proving the check can fail).
       **The code half is done** (#3155): `roomlerd encoder-smoke --bench`
@@ -241,12 +247,17 @@ competitors". Engineering may use the numbers; the public pages never print them
       console rows of CORPLAP-1, CORPLAP-2, CORPLAP-3, NEO16 and NEO16-WSL, which
       `roomler exec` does not target, so the operator runs those at each console (the
       2026-11-02 decision on #798).
-- [ ] L2 produces an N×N pair matrix with carrier + RTT + goodput.
-- [ ] L3 reproduces a known-bad cell (MacBook → CORPLAP-1 H.265) and a known-good cell
+      **Cut 2026-12-23.** L1 stays as shipped: it ran on seven hosts and its `fallback` verdict was seen on real
+      hosts. Not read: zeus and the five console rows named above.
+- *(cut by the operator on 2026-12-23, not met)* L2 produces an N×N pair matrix with carrier + RTT + goodput.
+  **Cut 2026-12-23.** Never started.
+- *(cut by the operator on 2026-12-23, not met)* L3 reproduces a known-bad cell (MacBook → CORPLAP-1 H.265) and a known-good cell
       (a direct pair) with scores on opposite ends of the ladder — the harness must
       first REPRODUCE the field results, or it is measuring something else.
-- [ ] Two consecutive runs of the same cell agree within a stated tolerance
+      **Cut 2026-12-23.** Never started. So no scored harness reproduces the field's good and bad cells.
+- *(cut by the operator on 2026-12-23, not met)* Two consecutive runs of the same cell agree within a stated tolerance
       (repeatability, without which nothing can be A/B'd).
+      **Cut 2026-12-23.** No tolerance was measured or stated.
 - Moved on 2026-11-28: "The FR-17 before/after is reported as a distribution from this
       harness." FR-17 closed into FR-148 (#3953) on 2026-11-16, and its relay-pair criterion is
       FR-148's AC23, read under this FR's fast-motion profile (FR-148 §12).
@@ -255,12 +266,15 @@ competitors". Engineering may use the numbers; the public pages never print them
       Evidence: CI's recorder job names `--test l4_latency` since #2097 (`67d3ca9e8`); green
       on the runner (field log); red with the gate zeroed (field log, `gate50: p50 rose by
       0.4 ms, want ≥ 20`).
-- [ ] **L4** puts a known-bad relay pair (CORPLAP-1 → neo16) and a known-good direct pair
+- *(cut by the operator on 2026-12-23, not met)* **L4** puts a known-bad relay pair (CORPLAP-1 → neo16) and a known-good direct pair
       (neo16 → MacBook) at opposite ends of the ladder. Two runs of one cell agree within
       ±10 % at p50. On one cell, L4 agrees with a 240 fps camera within the viewer's
       display latency.
-- [ ] The StarDesk comparison cell is recorded in the private docs repo, with method and
+      **Cut 2026-12-23.** L4 runs end to end on a release build and FR-98 and FR-167 read with it. Not proven: the ±10
+      % agreement of two runs, and the agreement with a 240 fps camera.
+- *(cut by the operator on 2026-12-23, not met)* The StarDesk comparison cell is recorded in the private docs repo, with method and
       date, and never published (compare rule 3).
+      **Cut 2026-12-23.** Not run.
 - [x] **Docs:** `docs/testing.md` gains the L0 harness and the L4 bench (a mermaid diagram
       of the probe → marker → sample loop, how to run each, how to read `rc.l4` in
       `agent_logs`), linked from `docs/README.md`.

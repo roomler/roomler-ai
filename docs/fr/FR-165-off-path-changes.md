@@ -293,6 +293,9 @@ Each switch is also shown to restore master's lines.
 
 ## Open decisions
 
+**Ruled by the operator on 2026-12-23: the cut to P1.** P2 to P5 are dropped, and with them D1 to D4. Left before the
+close: one read of `real_move` in the fleet's logs (AC2) and P1's docs.
+
 - **D1 ([#4776](https://github.com/gjovanov/roomler-ai/issues/4776)).** Should a move of the route to the server
   alone probe the control socket? If so, is it damped by the real-move window, or by the race's own 60 s gap? A yes
   adds a phase after P3.

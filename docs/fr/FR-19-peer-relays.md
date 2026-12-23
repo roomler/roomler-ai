@@ -1,6 +1,12 @@
 # FR-19: Peer relays — tenant-owned UDP relay nodes between direct and DERP
 
-Status: **P0–P4c field-verified** — shipped through **0.4.20** (`agent-v0.4.20`); the whole path is proven on the primary tenant: **CORPLAP-3↔a fleet server carried real traffic on `relay:org/udp` (~84 ms) via the org relay host** (`forwarded=128`), then torn down on revoke back to the DERP floor. Capability + gates + mint + forward + revoke all field-verified 2026-08-29; live behind `overlay_org_relay` + `peer_relay_mode`, default off. **27 of 29 criteria as of 2026-09-24**: the relay socket census ticked once FR-48 fixed the TURN client's leak, and the docs criterion was added retroactively and met by [`docs/peer-relays.md`](../peer-relays.md). The two still open are **decisions for the operator, not measurements**: the pre-FR-19 forward-compatibility box (#811's `unknown_relay_strategy_tag_keeps_the_whole_netmap_parseable` already asserts the parser tolerance its note calls unasserted) and the `peer_relay_mode=off` before/after diff (no pre-FR-19 build is left in the fleet to diff against). Proposed 2026-08-28. Tracking issue: [`FR-19` (#805)](https://github.com/gjovanov/roomler-ai/issues/805).
+**CLOSED 2026-12-23** (#805). 27 of 29 criteria are met. The two that cannot be tested any more are struck by the
+operator's ruling of 2026-12-23.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit.
+
+Status before the close: **P0–P4c field-verified** — shipped through **0.4.20** (`agent-v0.4.20`); the whole path is proven on the primary tenant: **CORPLAP-3↔a fleet server carried real traffic on `relay:org/udp` (~84 ms) via the org relay host** (`forwarded=128`), then torn down on revoke back to the DERP floor. Capability + gates + mint + forward + revoke all field-verified 2026-08-29; live behind `overlay_org_relay` + `peer_relay_mode`, default off. **27 of 29 criteria as of 2026-09-24**: the relay socket census ticked once FR-48 fixed the TURN client's leak, and the docs criterion was added retroactively and met by [`docs/peer-relays.md`](../peer-relays.md). The two still open are **decisions for the operator, not measurements**: the pre-FR-19 forward-compatibility box (#811's `unknown_relay_strategy_tag_keeps_the_whole_netmap_parseable` already asserts the parser tolerance its note calls unasserted) and the `peer_relay_mode=off` before/after diff (no pre-FR-19 build is left in the fleet to diff against). Proposed 2026-08-28. Tracking issue: [`FR-19` (#805)](https://github.com/gjovanov/roomler-ai/issues/805).
 Reference design: [Tailscale peer relays](https://tailscale.com/docs/features/peer-relay).
 Sibling of FR-18 (#801) and FR-17 (#799) — both are about the *cost* of the relay path;
 this FR is about **replacing that path with a better one** rather than tuning it.
@@ -821,9 +827,11 @@ kill switch. That is what makes E2E-3 executable before P2.
 
 **P0 — wire compatibility (gates everything else)**
 
-- [ ] A **pre-FR-19** agent receiving a netmap containing an unknown `relay_strategy` tag
+- *(struck by the operator on 2026-12-23, not proven)* A **pre-FR-19** agent receiving a netmap containing an unknown `relay_strategy` tag
       parses the frame and installs its peers. Asserted against the **old** `NetmapPeer`
       shape. *(Exposure closed at the source: the field-verified box “server never emits the new tag … lacks `supports_org_relay`” means a pre-FR-19 agent never receives it; the byte-level parser tolerance itself is unasserted — `RelayStrategyWire` has no `#[serde(other)]` — so this belt-and-suspenders box stays open, the exposure does not.)*
+      **Struck 2026-12-23.** No such agent is left to read. What stands in its place is the next criterion: the server
+      never sends the tag to one. The old parser's own tolerance is not proven.
 - [x] The server never emits the new tag to an agent whose hello lacks `supports_org_relay`. *(field 0.4.20: non-opted peers got `requester_unsupported`/`peer_unsupported`.)*
 
 **Security (§4 — the half the first draft got wrong)**
@@ -871,7 +879,7 @@ kill switch. That is what makes E2E-3 executable before P2.
 
 **Correctness**
 
-- [ ] With `peer_relay_mode=off` (the default): no `peer_relay_audit` rows, and on a fixed
+- *(struck by the operator on 2026-12-23, not proven)* With `peer_relay_mode=off` (the default): no `peer_relay_audit` rows, and on a fixed
       peer set the **selected carrier and every `TierWhy` row are unchanged** — diffed from
       `roomler why --json` before and after. *(Now genuinely checkable because §6 adds no
       tier; the first draft asserted "byte-identical" while widening `[TierState; 3]`, so it
@@ -880,6 +888,8 @@ kill switch. That is what makes E2E-3 executable before P2.
       returns before any read past the cached mode; under `warn` it audits the would-be
       mint with `warn_only: true` and pushes nothing. The `roomler why --json` diff is the
       P4 field check.)*
+      **Struck 2026-12-23.** The zero-rows half is proven by its test. The before-and-after diff of `roomler why
+      --json` needs a build from before the feature on the same peers, and there is none.
 - [x] A relay forwards only between the two bound `addr:port`s for a VNI; a packet from an
       unbound source is dropped and counted by `ORG_RELAY_FORWARD_UNBOUND_SRC`. *(The code's
       counter is `drop_unbound_source`, `crates/tunnel-core/src/overlay/orgrelay/server.rs:60`;

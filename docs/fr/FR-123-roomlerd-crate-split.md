@@ -1,6 +1,13 @@
 # FR-123: The daemon compiles in parallel — `roomlerd` split into sibling crates
 
-**Issue:** [#2941](https://github.com/gjovanov/roomler-ai/issues/2941) · **Status:** **parked 2026-10-30 after P2**
+**CLOSED 2026-12-23** (#2941). The scope is cut to P2 as shipped, by the operator's ruling of 2026-12-23: the daemon
+compiles as one unit, 14 % shorter on Windows and 30 % on macOS, and every artifact is smaller. P1 (#2944), P3 and P4
+are dropped; P5 was moot. What would reopen it is in decision 9.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit, except where a row names another commit.
+
+**Issue:** [#2941](https://github.com/gjovanov/roomler-ai/issues/2941) · **Status before the close:** **parked 2026-10-30 after P2**
 (the operator, decision 9: the compile left the release's critical path; P3 and P4 not started). P2 merged 2026-10-27
 (#2999, master `de813b504`), released in 0.4.180: the daemon compiles as one unit. Probe v3 measured −14.3 % /
 −30.5 % of its compile; 0.4.180's rehearsal reads −19 % / −12 % on the two Linux lanes, the only ones steady
@@ -595,7 +602,7 @@ and its base tree on the **same runner, back to back**, with the lane's seeds re
 
 ## 5. Acceptance criteria
 
-- [ ] **AC1 — the release compiles shorter.** The daemon's compile (lib + bin) is ≥ 30 % shorter on
+- *(cut by the operator on 2026-12-23, not met on Windows)* **AC1 — the release compiles shorter.** The daemon's compile (lib + bin) is ≥ 30 % shorter on
   Windows and on macOS, judged phase by phase on a same-runner A/B (§4: each phase's tree and its base
   built back to back on one runner per OS), the phases' shares compounding. The release reading is
   the sanity check: the rehearsal's MSI and `.pkg` build steps, read as codegen + bin per second of
@@ -623,7 +630,8 @@ and its base tree on the **same runner, back to back**, with the lane's seeds re
   x86_64 548 → 484 s (−12 %). The MSI (831 → 814 s) and the `.pkg` (879 → 884 s) sit at their
   old medians. There, runner noise and a tree that grows every release hide P2's share, which is
   decision 8's case for same-runner A/B.*
-- [ ] **AC2 — the binary is no larger.** `roomlerd.exe`, the macOS `roomlerd`, the `.deb`'s
+  **Cut 2026-12-23.** P2 alone gives −14.3 % on Windows and −30.5 % on macOS against the 30 % asked for on both.
+- [x] **AC2 — the binary is no larger.** `roomlerd.exe`, the macOS `roomlerd`, the `.deb`'s
   `roomlerd` and both MSIs are within +1 % of the release before each phase, and smaller is fine (the
   MSI size step's `::notice::` lines; the `.deb`/`.pkg` asset sizes on the release). *Reworded
   2026-10-27 from "within ±1 %": P2 made the binary smaller — −5.6 % on Windows, −11.6 % on macOS
@@ -632,7 +640,8 @@ and its base tree on the **same runner, back to back**, with the lane's seeds re
   (−5.1 %), `.pkg` 30,459,366 → 28,079,008 (−7.8 %), `.deb` x86_64 20,029,940 → 19,164,768 (−4.3 %),
   aarch64 17,987,180 → 17,420,208 (−3.2 %). The companions, which do not link the daemon, are
   unchanged. P2's half holds; the box waits for the phases after it.*
-- [ ] **AC3 — no behaviour change.** Every CI lane green on every PR, including the `--features full`
+  **Met for P2, the scope since 2026-12-23:** every artifact of 0.4.180 is 3.2 to 7.8 % smaller than 0.4.179's.
+- [x] **AC3 — no behaviour change.** Every CI lane green on every PR, including the `--features full`
   clippy step, the Windows and macOS lanes and the integration lane dispatched on the branch; then one
   real release carrying each phase installs on the fleet through the normal update, and the post-roll
   check passes: version on the online agents, a remote-desktop session, an overlay pair, a tunnel
@@ -647,19 +656,26 @@ and its base tree on the **same runner, back to back**, with the lane's seeds re
   direct, at 15 fps and ~17 ms. An overlay pair answered 3 of 3 pings at 31 ms, and two SOCKS5
   tunnel listeners each returned 200 from the API's health endpoint in 0.31–0.33 s. P2's half holds;
   the box waits for the phases after it.*
-- [ ] **AC4 — the anchors hold.** For every PR: `anchor-xcheck.pl` reports no MISMATCH over all of
+  **Met for P2, the scope since 2026-12-23:** #2999's lanes and the post-roll check of 0.4.180, above.
+- *(cut by the operator on 2026-12-23, not met)* **AC4 — the anchors hold.** For every PR: `anchor-xcheck.pl` reports no MISMATCH over all of
   `docs/` and `ui/docs/`, `scripts/anchor-range-audit.sh` reports no fault, dated field-log rows keep
   their anchors, and moved files' bodies are byte-identical to their base (rule 2).
-- [ ] **AC5 — a new crate is a full citizen.** MPL-2.0 header on every file; `CLIENT_PATHS` and
+  **Cut 2026-12-23.** It was written for every extraction PR. P2 moved one file at the same line numbers; no reading
+  of the anchor check for it is recorded here.
+- *(cut by the operator on 2026-12-23, not met)* **AC5 — a new crate is a full citizen.** MPL-2.0 header on every file; `CLIENT_PATHS` and
   `CLIENT_CRATES`; `licensing.yml` green; a CI step names its unit tests and runs them (the step's log
   shows the binary ran); `cargo clippy --workspace -- -D warnings` and the feature-gated clippy lines
   green on Linux, Windows and macOS.
-- [ ] **AC6 — the shape is parallel.** On the release runner, `cargo build --timings` of the daemon
+  **Cut 2026-12-23.** P2 made no new crate.
+- *(cut by the operator on 2026-12-23, not met)* **AC6 — the shape is parallel.** On the release runner, `cargo build --timings` of the daemon
   shows at least two of our crates compiling concurrently during the daemon's own compile, and the
   hub's unit starting before the slowest sibling's unit ends.
-- [ ] **AC7 — docs.** `docs/architecture.md` (the workspace map with the siblings; a daemon
-  crate-layout section with the rules of §3.2), `CLAUDE.md`'s Architecture tree, and a row for the
-  layout doc in `docs/README.md`'s index, before the close.
+  **Cut 2026-12-23.** With no sibling there is nothing to run beside the daemon's own compile.
+- [x] **AC7 — docs.** `docs/architecture.md`, "The daemon's crate layout (FR-123)": the units, a diagram, why the
+  daemon stays one unit, and the rules of §3.2 for whoever takes up a sibling. Linked from its row in `docs/README.md`,
+  written at the close.
+  *As first written it also asked for `CLAUDE.md`'s Architecture tree, which moved to `docs/development.md` and has no
+  new crate to show.*
 
 ## 6. Open decisions
 

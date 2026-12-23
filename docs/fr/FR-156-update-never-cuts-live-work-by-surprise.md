@@ -905,6 +905,9 @@ the third is in the kill switches, the phases and F5b's row, and the fourth is #
 
 ## Open decisions
 
+**Ruled by the operator on 2026-12-23: the cut to the Mac's push (P2c).** P3, the notice, and P4, the rejoin, go to a
+parked FR with D3 and D8 to D10; P2b2 is dropped.
+
 Ruled, and moved to Decisions: D1 (Decision 9), D2 (Decision 12), D4 (Decision 11), D5 (Decision 10), D6 (Decision 13)
 and D7 (Decision 14).
 

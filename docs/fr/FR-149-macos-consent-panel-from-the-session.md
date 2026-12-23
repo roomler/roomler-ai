@@ -578,6 +578,9 @@ The docs:
 
 ## Decisions
 
+**Ruled by the operator on 2026-12-23: one-row Macs only.** P2 and P3, the two-row shapes, are dropped. Left before
+the close: the read of C6, the fast user switch.
+
 The operator decided D1–D4 on 2026-11-20, each as recommended
 ([#4054, the operator's comment](https://github.com/gjovanov/roomler-ai/issues/4054#issuecomment-7045443260)). The
 macOS lab's review of this spec had agreed with D1, D2 and D3, and with D4's first case. Each recommendation's text is

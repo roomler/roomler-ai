@@ -782,6 +782,9 @@ The docs:
 
 ## Open decisions
 
+**Ruled by the operator on 2026-12-23: D8 is no automatic reclaim.** #3846's printed administrator command stays, AC6
+is dropped, and P3 becomes a refusal of those commands under `sudo`.
+
 **Ruled on 2026-11-19** ([#3834](https://github.com/gjovanov/roomler-ai/issues/3834)): D1 to D7 exactly as each
 recommends below; D8 stays open, with no recommendation. P1's root side (#4050) builds on D1 to D7.
 
