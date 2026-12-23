@@ -83,11 +83,11 @@ on:
       - 'agents/roomlerd/src/win_service/system_context_attempt.rs'
       # #3115 — what RegisterService / UnregisterService do to the service (its
       # waits, the in-place reconfigure) and the SystemContext actions' env
-      # writes and restart. `win_service/mod.rs` is left out on purpose: its
-      # install()/uninstall() are thin wrappers over lifecycle.rs, and the host
-      # code that shares the file changes far more often than the installer.
+      # writes and restart. #5122 — `mod.rs` has the stop of an upgrade and of a
+      # repair, with its wait for a held file.
       - 'agents/roomlerd/src/win_service/lifecycle.rs'
       - 'agents/roomlerd/src/win_service/environment.rs'
+      - 'agents/roomlerd/src/win_service/mod.rs'
       # #3375 — the custom-action DLL the per-Machine MSI loads on every
       # upgrade: a change to it changes what an update keeps.
       - 'agents/roomler-msi-ca/**'
@@ -98,6 +98,14 @@ on:
       # that an update left unregistered.
       - 'agents/roomlerd/src/post_install.rs'
       - 'agents/roomlerd/src/post_install/**'
+      # #5122 — the update over a held file: the choice, the updater that asks for
+      # it, and how it reads the installed products.
+      - 'agents/roomlerd/src/held_files.rs'
+      - 'agents/roomlerd/src/updater.rs'
+      - 'agents/roomlerd/src/install_detect/**'
+      - 'agents/roomlerd/src/version_sweep.rs'
+      - 'scripts/install.ps1'
+      - 'scripts/installer-smoke/**'
       - '.github/workflows/installer-smoke.yml'
       - 'scripts/macos-productbuild-gated.sh'
   workflow_dispatch: {}
@@ -1179,12 +1187,28 @@ jobs:
           Write-Host "RollbackSystemContext runs $undo, declared as $undoVerb; CaptureSystemContext=$(Get-Seq 'CaptureSystemContext') on $undoOn"
           if ($undo -ne '[RoomlerSystemContextUndo]' -or $undoVerb -ne 'disable-system-context') { throw "RollbackSystemContext runs $undo, declared as '$undoVerb'" }
           if ($undoOn -ne 'ENABLE_SYSTEM_CONTEXT="1" AND NOT (REMOVE="ALL")') { throw "CaptureSystemContext runs on $undoOn" }
+          # #5122 — Restart Manager is off for the package, so no run of it ends a
+          # program that is not ours, and a run that would ask nobody (`/qn`, and
+          # `/passive` with its REBOOTPROMPT=S) and names no REBOOT never restarts
+          # Windows over a file such a program holds. Secure, or the server's half of
+          # a run that no administrator started does not get the property. A repair
+          # does not get it at all, so there a basic UI counts.
+          $rm = Get-Field (Get-Row "SELECT Value FROM Property WHERE Property='MSIRESTARTMANAGERCONTROL'") 'StringData'
+          $quiet = Get-Field (Get-Row "SELECT Target FROM CustomAction WHERE Action='SilentRunNeverRestarts' AND Source='REBOOT'") 'StringData'
+          $quietOn = (Get-Field (Get-Row "SELECT Condition FROM InstallExecuteSequence WHERE Action='SilentRunNeverRestarts'") 'StringData').Trim()
+          Write-Host "MSIRESTARTMANAGERCONTROL=$rm; SilentRunNeverRestarts=$(Get-Seq 'SilentRunNeverRestarts') sets REBOOT=$quiet on $quietOn"
+          if ($rm -ne 'Disable') { throw "MSIRESTARTMANAGERCONTROL is '$rm', want Disable" }
+          if ($quiet -ne 'ReallySuppress' -or $quietOn -ne '(UILevel=2 OR REBOOTPROMPT OR (UILevel=3 AND REINSTALL)) AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE') { throw "SilentRunNeverRestarts sets REBOOT=$quiet on $quietOn" }
+          $secure = (Get-Field (Get-Row "SELECT Value FROM Property WHERE Property='SecureCustomProperties'") 'StringData') -split ';'
+          if ($secure -cnotcontains 'REBOOTPROMPT') { throw "REBOOTPROMPT is not among the secure properties: $($secure -join ';')" }
+          if ((Get-Seq 'SilentRunNeverRestarts') -ge (Get-Seq 'InstallValidate')) { throw 'SilentRunNeverRestarts does not run before InstallValidate' }
           # #5110 — the old product's removal in an upgrade stops the service and
           # keeps it; only an uninstall deletes it. The rollback action sits right
           # before the stop, and both before RemoveFiles, so a rollback runs it
           # once the old product's files are back. Rollback 0x100, deferred 0x400,
           # as LocalSystem 0x800, and never able to fail the upgrade 0x40.
-          $upgrade = 'REMOVE="ALL" AND UPGRADINGPRODUCTCODE'
+          # #5122 — and a repair or a reinstall stops it the same way.
+          $upgrade = '(REMOVE="ALL" AND UPGRADINGPRODUCTCODE) OR (Installed AND NOT (REMOVE="ALL"))'
           $removal = @(
             @('RestartServiceOnRollback', $upgrade, 0xD40),
             @('StopServiceForUpgrade', $upgrade, 0xC40),
@@ -1539,23 +1563,68 @@ jobs:
             foreach ($o in $db, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
             [GC]::Collect(); [GC]::WaitForPendingFinalizers()
           }
+          # The first column of the first row, as text, or '' for no row.
+          function Get-MsiValue([string]$path, [string]$sql) {
+            $wi = New-Object -ComObject WindowsInstaller.Installer
+            $db = $wi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $wi, @([string]$path, 0))
+            $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @([string]$sql))
+            [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+            $row = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+            $value = if ($null -eq $row) { '' } else { [string]$row.GetType().InvokeMember('StringData', 'GetProperty', $null, $row, ([object[]]@([int32]1))) }
+            foreach ($o in $row, $view, $db, $wi) { if ($null -ne $o) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) } }
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+            $value
+          }
           # One step, and nothing else, fails: clap refuses the flag before the
           # step does anything (exit 2).
           function Set-RefusedStep([string]$path, [string]$action, [string]$verb) {
             Edit-Msi $path @("UPDATE ``CustomAction`` SET ``Target``='$verb --refused-by-installer-smoke' WHERE ``Action``='$action'")
           }
           # #5110 — the removal of a release before it: an upgrade deletes the
-          # service, and nothing stops it first or restarts it in a rollback.
+          # service, and nothing stops it first or restarts it in a rollback. It is
+          # from before #5122 as well: Restart Manager is on for it.
           function Set-OldStyle([string]$path) {
             Edit-Msi $path @(
+              "DELETE FROM ``Property`` WHERE ``Property``='MSIRESTARTMANAGERCONTROL'",
               "UPDATE ``InstallExecuteSequence`` SET ``Condition``='REMOVE=""ALL""' WHERE ``Action``='UnregisterService'",
               "UPDATE ``InstallExecuteSequence`` SET ``Condition``='0' WHERE ``Action``='StopServiceForUpgrade'",
               "UPDATE ``InstallExecuteSequence`` SET ``Condition``='0' WHERE ``Action``='RestartServiceOnRollback'"
             )
           }
 
-          # #5110 — Restart Manager stops the service in an upgrade before any step
-          # of ours does. A policy turns it off, and then nothing else does.
+          # pm-7 as another release: its own product and package codes, and a
+          # newer roomlerd.exe. The Upgrade table's versions are key columns,
+          # which an UPDATE cannot change.
+          function New-Release([string]$version, [string]$name) {
+            $path = Join-Path $out $name
+            Copy-Item -LiteralPath (Join-Path $out 'pm-7.msi') -Destination $path -Force
+            $code = '2A8E9C2D-3F1A-5E3F-C2B4-7C2F3D8F5E02'
+            Edit-Msi $path @(
+              "UPDATE ``Property`` SET ``Value``='$version' WHERE ``Property``='ProductVersion'",
+              "UPDATE ``Property`` SET ``Value``='{$([guid]::NewGuid().ToString().ToUpperInvariant())}' WHERE ``Property``='ProductCode'",
+              "UPDATE ``File`` SET ``Version``='$version.0' WHERE ``FileName``='roomlerd.exe'",
+              "DELETE FROM ``Upgrade``",
+              "INSERT INTO ``Upgrade`` (``UpgradeCode``, ``VersionMax``, ``Attributes``, ``ActionProperty``) VALUES ('{$code}', '$version', 1, 'WIX_UPGRADE_DETECTED')",
+              "INSERT INTO ``Upgrade`` (``UpgradeCode``, ``VersionMin``, ``Attributes``, ``ActionProperty``) VALUES ('{$code}', '$version', 2, 'WIX_DOWNGRADE_DETECTED')"
+            )
+            $wi = New-Object -ComObject WindowsInstaller.Installer
+            $info = $wi.GetType().InvokeMember('SummaryInformation', 'GetProperty', $null, $wi, @([string]$path, 1))
+            [void]$info.GetType().InvokeMember('Property', 'SetProperty', $null, $info, @(9, "{$([guid]::NewGuid().ToString().ToUpperInvariant())}"))
+            [void]$info.GetType().InvokeMember('Persist', 'InvokeMethod', $null, $info, $null)
+            foreach ($o in $info, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+            $path
+          }
+
+          # #5110 — in an upgrade from a release before #5122 Restart Manager stops the
+          # service before any step of ours does. A policy turns it off for every
+          # package, and then the old product's own step does.
+          #
+          # #5122 — off for every per-Machine step of this job but one, from the first
+          # install on. Restart Manager shuts down whoever has a file of ours open, and
+          # that was the runner's own daemon: jobs were lost to it (#3810). A build of
+          # this branch turns it off for itself; the old-style products and the released
+          # MSIs do not. The step that tests Restart Manager turns it on, and off again.
           function Set-RestartManager([bool]$on) {
             $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer'
             if ($on) { Remove-ItemProperty -Path $policy -Name 'DisableAutomaticApplicationShutdown' -ErrorAction SilentlyContinue; return }
@@ -1733,6 +1802,7 @@ jobs:
             }
           }
 
+          Set-RestartManager $false
           try {
             foreach ($n in 1, 3, 4) { Set-OldStyle (Join-Path $out "pm-$n.msi") }
             Invoke-Msi '/i' (Join-Path $out 'pm-1.msi') (Join-Path $logDir 'pm-1.log') 'ENABLE_SYSTEM_CONTEXT=1'
@@ -1812,12 +1882,7 @@ jobs:
             & sc.exe config Roomler start= disabled | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "sc config exited $LASTEXITCODE" }
             $since = [DateTime]::UtcNow
-            Set-RestartManager $false
-            try {
-              Invoke-Msi '/i' (Join-Path $out 'pm-6.msi') (Join-Path $logDir 'pm-6.log') ''
-            } finally {
-              Set-RestartManager $true
-            }
+            Invoke-Msi '/i' (Join-Path $out 'pm-6.msi') (Join-Path $logDir 'pm-6.log') ''
             Assert-NoRestartManager 'v6' (Join-Path $logDir 'pm-6.log')
             $stops = @(Get-InstallerLog $since 'stopped for the upgrade service=')
             $stops | ForEach-Object { Write-Host "v6: $_" }
@@ -1888,7 +1953,10 @@ jobs:
       # (#3455 measured the same on a lab machine). As `/i REINSTALL=ALL
       # REINSTALLMODE=a` it takes REBOOT=ReallySuppress, and the server's own
       # Command Line in the log has to show it. A repair that still needs a
-      # restart then ends 3010 with its log: that is #3455, the product's half.
+      # restart then ends 3010 with its log: that was #3455, the product's half.
+      # Since #5122 the package stops its service before it replaces the files, and
+      # with Restart Manager off here nothing else could have.
+      # Negative control: with it off and no stop of our own a repair ends 3010.
       # #3810 — it passes in 3 to 4 s; 6 min leaves its one 300 s deadline room.
       - name: "A repair over the running per-Machine service never restarts Windows, and keeps the mode and the entries (#3754, #3455)"
         timeout-minutes: 6
@@ -1898,7 +1966,7 @@ jobs:
           . $env:PM_CELLS
           $msi = Join-Path $out 'pm-6.msi'
           $log = Join-Path $logDir 'pm-6-repair.log'
-          $is3455 = '#3455: the package does not free its own files before InstallFiles on a repair over the running service, so Windows Installer can only replace them at a restart. It is the product''s open bug, not this workflow''s'
+          $is3455 = '#3455, #5122: the package has to stop its own service before InstallFiles on a repair, or Windows Installer can only replace its files at a restart (StopServiceForUpgrade, main.wxs)'
           $cmd = @()
           try {
             # A repair reconfigures the entry in place (#3115): nothing to carry.
@@ -2271,15 +2339,12 @@ jobs:
               $since = [DateTime]::UtcNow
               $log = Join-Path $logDir "pm-9-by-hand-$mode.log"
               $ended = 'exited 0'
-              Set-RestartManager $false
               try {
                 Invoke-Installer -Label "msiexec /i pm-9.msi by hand, SystemContext $mode" -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 `
                   -Arguments "/i `"$path`" /qn /norestart /l*v `"$log`" ENABLE_SYSTEM_CONTEXT=1"
               } catch {
                 if ($_.Exception.Message -notlike '*exited 1603*') { throw }
                 $ended = 'exited 1603'
-              } finally {
-                Set-RestartManager $true
               }
               if ($ended -ne 'exited 1603') { throw "the installer $ended, want 1603" }
               Assert-NoRestartManager $label $log
@@ -2522,30 +2587,6 @@ jobs:
           $folder = "$env:ProgramFiles\Roomler"
           $exe = Join-Path $folder 'roomlerd.exe'
 
-          # pm-7 as another release: its own product and package codes, and a
-          # newer roomlerd.exe. The Upgrade table's versions are key columns,
-          # which an UPDATE cannot change.
-          function New-Release([string]$version, [string]$name) {
-            $path = Join-Path $out $name
-            Copy-Item -LiteralPath (Join-Path $out 'pm-7.msi') -Destination $path -Force
-            $code = '2A8E9C2D-3F1A-5E3F-C2B4-7C2F3D8F5E02'
-            Edit-Msi $path @(
-              "UPDATE ``Property`` SET ``Value``='$version' WHERE ``Property``='ProductVersion'",
-              "UPDATE ``Property`` SET ``Value``='{$([guid]::NewGuid().ToString().ToUpperInvariant())}' WHERE ``Property``='ProductCode'",
-              "UPDATE ``File`` SET ``Version``='$version.0' WHERE ``FileName``='roomlerd.exe'",
-              "DELETE FROM ``Upgrade``",
-              "INSERT INTO ``Upgrade`` (``UpgradeCode``, ``VersionMax``, ``Attributes``, ``ActionProperty``) VALUES ('{$code}', '$version', 1, 'WIX_UPGRADE_DETECTED')",
-              "INSERT INTO ``Upgrade`` (``UpgradeCode``, ``VersionMin``, ``Attributes``, ``ActionProperty``) VALUES ('{$code}', '$version', 2, 'WIX_DOWNGRADE_DETECTED')"
-            )
-            $wi = New-Object -ComObject WindowsInstaller.Installer
-            $info = $wi.GetType().InvokeMember('SummaryInformation', 'GetProperty', $null, $wi, @([string]$path, 1))
-            [void]$info.GetType().InvokeMember('Property', 'SetProperty', $null, $info, @(9, "{$([guid]::NewGuid().ToString().ToUpperInvariant())}"))
-            [void]$info.GetType().InvokeMember('Persist', 'InvokeMethod', $null, $info, $null)
-            foreach ($o in $info, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
-            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
-            $path
-          }
-
           # The pending operations that name a file in the install folder, in order.
           function Get-FolderOps {
             $sm = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
@@ -2657,6 +2698,132 @@ jobs:
           if ($wrong) { throw "#5113: $($wrong -join ' | ')" }
           Write-Host 'OK: an older replacement never survives an install that succeeds, and an install''s own does'
 
+      # #5122 — a program of somebody else's that has one of our files open is not
+      # ours to end. Windows Installer's Restart Manager, in a silent run, shuts down
+      # whoever has one: on this runner once the runner's own daemon, and the job was
+      # lost (#3810). The stranger is a program of this cell's own that reads one byte
+      # of roomlerd.exe, sharing reading, writing and deleting, and waits. A new one
+      # for each run, from before msiexec to after it:
+      #   1. an upgrade, 2. the same MSI again, 3. a repair (`/fa`, which takes no
+      #      property, so it also proves that the package itself never restarts
+      #      Windows: #3455), 4. the uninstall. It lives through all four, Restart
+      #      Manager shuts nobody down, and the service was stopped by our own step.
+      #   5. The control: an upgrade from a release before #5122, whose own package
+      #      decides (measured, docs/installation.md). There Restart Manager still ends
+      #      the stranger, so the cell can tell, and the update works as it always did.
+      #
+      # Restart Manager is on here, whatever the policy of the steps before: this is
+      # the step that tests it.
+      #
+      # Negative control: before #5122 the stranger is ended in 1, 3 and 4.
+      - name: "A program of somebody else's that has roomlerd.exe open lives through an upgrade, a reinstall, a repair and the uninstall (#5122)"
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          . $env:INSTALLER_RUN
+          . $env:PM_CELLS
+          $ErrorActionPreference = 'Stop'
+          $exe = "$env:ProgramFiles\Roomler\roomlerd.exe"
+          $strangerExe = Join-Path $env:RUNNER_TEMP 'smoke-stranger.exe'
+          @'
+          [assembly: System.Reflection.AssemblyTitle("smoke-stranger")]
+          static class P {
+            static int Main(string[] a) {
+              using (var f = new System.IO.FileStream(a[0], System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete)) {
+                f.ReadByte();
+                System.IO.File.WriteAllText(a[1], "open");
+                while (!System.IO.File.Exists(a[1] + ".stop")) System.Threading.Thread.Sleep(50);
+              }
+              return 0;
+            }
+          }
+          '@ | Set-Content -LiteralPath "$strangerExe.cs" -Encoding ascii
+          & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo "/out:$strangerExe" "$strangerExe.cs" | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "csc exited $LASTEXITCODE" }
+
+          $wrong = @()
+          function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error title=#5122, a program of somebody else's::$what" }
+          # One installer run with a stranger. Returns how the stranger ended ('' for
+          # alive), whom Restart Manager shut down, and what msiexec answered.
+          function Invoke-WithStranger([string]$label, [string]$arguments, [int[]]$want) {
+            $flag = Join-Path $env:RUNNER_TEMP "$label.stranger"
+            $p = Start-Process -FilePath $strangerExe -ArgumentList "`"$exe`" `"$flag`"" -PassThru -WindowStyle Hidden
+            $null = $p.Handle
+            foreach ($i in 1..200) { if ((Test-Path -LiteralPath $flag) -or $p.HasExited) { break }; Start-Sleep -Milliseconds 50 }
+            if ($p.HasExited -or -not (Test-Path -LiteralPath $flag)) { throw "${label}: the stranger did not open $exe, so this cell proves nothing" }
+            $since = Get-Date
+            $log = Join-Path $logDir "$label.log"
+            $exit = 0
+            try {
+              Invoke-Installer -Label "msiexec, $label" -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 -Arguments "$arguments /qn /l*v `"$log`""
+            } catch {
+              if ($_.Exception.Message -notmatch ' exited (\d+)\b') { throw }
+              $exit = [int]$Matches[1]
+            }
+            $ended = if ($p.HasExited) { '0x{0:x}' -f $p.ExitCode } else { '' }
+            Set-Content -LiteralPath "$flag.stop" -Value 'stop'
+            $null = $p.WaitForExit(10000)
+            Start-Sleep -Milliseconds 1500   # the event log's own delay
+            $shut = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Microsoft-Windows-RestartManager'; Id = 10002; StartTime = $since } -ErrorAction SilentlyContinue | ForEach-Object { $_.Message -replace '\s+', ' ' })
+            $stops = @(Get-InstallerLog $since.ToUniversalTime() 'stopped for the upgrade service=')
+            Write-Host "${label}: msiexec exit $exit; the stranger $(if ($ended) { "was ended ($ended)" } else { 'lives' }); Restart Manager: $(if ($shut) { $shut -join '; ' } else { 'shut nobody down' }); our own stop: $($stops.Count)"
+            if ($exit -notin $want) { Add-Wrong "${label}: msiexec exited $exit, want $($want -join ' or ')" }
+            [pscustomobject]@{ Ended = $ended; Shut = $shut; Stops = $stops; Log = $log }
+          }
+          function Test-Lives([string]$label, $r, [int]$stops) {
+            if ($r.Ended) { Add-Wrong "${label}: the stranger was ended ($($r.Ended))" }
+            if ($r.Shut) { Add-Wrong "${label}: Restart Manager shut down: $($r.Shut -join '; ')" }
+            if ($r.Stops.Count -ne $stops) { Add-Wrong "${label}: the service was stopped by our own step $($r.Stops.Count) times, want $stops" }
+          }
+          # The service runs the file that is at the path now, and the boot keeps it.
+          function Test-Runs([string]$label, [string]$product) {
+            Assert-Mode $label $false $product
+            $file = Get-ServiceFile $label
+            if ((Split-Path -Leaf $file) -ne 'roomlerd.exe') { Add-Wrong "${label}: the service runs $file" }
+            $pending = @(Get-BootDeletes "$env:ProgramFiles\Roomler" | Where-Object { $_ -match 'roomler(d|dw)?\.exe' })
+            if ($pending) { Add-Wrong "${label}: pending for the boot: $($pending -join '; ')" }
+          }
+
+          Set-RestartManager $true
+          try {
+            $r16 = New-Release '0.4.9006' 'pm-16.msi'
+            $r17 = New-Release '0.4.9007' 'pm-17.msi'
+            $r18 = New-Release '0.4.9008' 'pm-18.msi'
+            Set-OldStyle $r17
+
+            $r = Invoke-WithStranger 'stranger-1-upgrade' "/i `"$r16`" /norestart" @(0)
+            Test-Lives 'stranger-1-upgrade' $r 1
+            Test-Runs 'stranger-1-upgrade' '0.4.9006'
+
+            $r = Invoke-WithStranger 'stranger-2-reinstall' "/i `"$r16`" /norestart" @(0)
+            Test-Lives 'stranger-2-reinstall' $r 1
+            Test-Runs 'stranger-2-reinstall' '0.4.9006'
+
+            # A `/fa` of a package that does not hold the restart back restarts this
+            # runner, so the built table is read first. 3010, not 0: the stranger still
+            # has the file the repair moved aside.
+            $held = Get-MsiValue $r16 "SELECT Target FROM CustomAction WHERE Action='SilentRunNeverRestarts'"
+            if ($held -ne 'ReallySuppress') { Add-Wrong 'stranger-3-repair: the package would restart Windows by itself in a silent repair' }
+            $r = Invoke-WithStranger 'stranger-3-repair' $(if ($held) { "/fa `"$r16`"" } else { "/i `"$r16`" REINSTALL=ALL REINSTALLMODE=a REBOOT=ReallySuppress" }) @(0, 3010)
+            Test-Lives 'stranger-3-repair' $r 1
+            Test-Runs 'stranger-3-repair' '0.4.9006'
+
+            $r = Invoke-WithStranger 'stranger-4-uninstall' "/x `"$r16`" /norestart" @(0)
+            Test-Lives 'stranger-4-uninstall' $r 0
+            if (Get-Service Roomler -ErrorAction SilentlyContinue) { Add-Wrong 'stranger-4-uninstall: the service is still registered' }
+            if (Test-Path -LiteralPath $exe) { Add-Wrong 'stranger-4-uninstall: roomlerd.exe is still there' }
+
+            # The control, and an update from a release before #5122.
+            Invoke-Msi '/i' $r17 (Join-Path $logDir 'stranger-5-older.log') ''
+            $r = Invoke-WithStranger 'stranger-5-from-older' "/i `"$r18`" /norestart" @(0)
+            if (-not $r.Ended -or -not @($r.Shut | Where-Object { $_ -match 'smoke-stranger' })) { throw 'stranger-5: Restart Manager did not end the stranger in an upgrade from an older release, so this cell cannot tell' }
+            Test-Runs 'stranger-5-from-older' '0.4.9008'
+          } finally {
+            Set-RestartManager $false
+          }
+          if ($wrong) { throw "#5122: $($wrong -join ' | ')" }
+          Write-Host 'OK: only our own service was stopped, and by our own step'
+
       # #3810 — it passes in 1 to 2 s; 6 min leaves its one 300 s deadline room.
       - name: "The per-Machine uninstall removes the service and its Environment, and no MSI log holds a carried value (#3375)"
         timeout-minutes: 6
@@ -2672,9 +2839,9 @@ jobs:
           }
           Write-Host 'OK: no MSI log holds a carried value'
 
-          # pm-15: the last hop's (#5113) is the installed product, and its removal
+          # pm-18: the last hop's (#5122) is the installed product, and its removal
           # is as built: an uninstall deletes what an upgrade keeps (#5110).
-          Invoke-Msi '/x' (Join-Path $out 'pm-15.msi') (Join-Path $logDir 'pm-uninstall.log') ''
+          Invoke-Msi '/x' (Join-Path $out 'pm-18.msi') (Join-Path $logDir 'pm-uninstall.log') ''
           if (Get-Service Roomler -ErrorAction SilentlyContinue) { throw 'the Roomler service survived the uninstall' }
           # #3375 — and every entry with it: an uninstall carries nothing.
           if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Roomler') { throw 'the service key, and its Environment, survived the uninstall' }
@@ -2911,7 +3078,7 @@ jobs:
       # a pull request from a `lab/` branch, the one that asks for them: at
       # about 20 MB a file, every other run would only fill the account's
       # Actions storage. pm-1, pm-3 and pm-4 have the removal of a release before
-      # #5110 (Set-OldStyle). Not pm-8.msi to pm-15.msi: the #5098 and #5113
+      # #5110 (Set-OldStyle). Not pm-8.msi to pm-18.msi: the #5098, #5113 and #5122
       # cells changed each on purpose, and signed the ones the updater installs
       # with a throwaway certificate.
       - name: Upload the per-Machine MSIs for a lab replay (#3810)
@@ -2929,7 +3096,24 @@ jobs:
             !${{ runner.temp }}/pm-msi/pm-13.msi
             !${{ runner.temp }}/pm-msi/pm-14.msi
             !${{ runner.temp }}/pm-msi/pm-15.msi
+            !${{ runner.temp }}/pm-msi/pm-16.msi
+            !${{ runner.temp }}/pm-msi/pm-17.msi
+            !${{ runner.temp }}/pm-msi/pm-18.msi
           if-no-files-found: warn
+          retention-days: 3
+
+      # #5122 — what the job "windows-held-files" below runs on: pm-7.msi as built,
+      # which its cells make every release of theirs from, and the two helper files
+      # of this job. A CI build, unsigned: never ship it.
+      - name: Hand the per-Machine MSI to the held-file job (#5122)
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-smoke-held-files${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: |
+            ${{ runner.temp }}/pm-msi/pm-7.msi
+            ${{ runner.temp }}/pm-cells.ps1
+            ${{ runner.temp }}/installer-run.ps1
+          if-no-files-found: error
           retention-days: 3
 
       # #3754 — what a failure leaves for its reader, taken before the runner
@@ -2984,6 +3168,59 @@ jobs:
           family: installer-smoke-windows
           key: ${{ steps.seed.outputs.key }}
           exact: ${{ steps.seed.outputs.exact }}
+
+  # #5122 — a program of somebody else's that has roomlerd.exe open without sharing
+  # deletes, through updates by the daemon's own updater, a `/passive` run and
+  # scripts/install.ps1. Then the update the fleet makes next: the newest published
+  # release to this build, by that release's own updater, with Restart Manager as
+  # Windows has it and SystemContext on.
+  #
+  # A job of its own for that last step. Restart Manager shuts down whoever has a
+  # file of ours open, and on a hosted runner that has been the runner's own daemon
+  # (#3810), so the step can lose its machine. Here it takes nothing with it but
+  # itself: re-run this job alone. The cells are in scripts/installer-smoke/.
+  windows-held-files:
+    name: A held file, and the update the fleet makes next (windows-latest)
+    needs: windows-msi-install-uninstall
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-smoke-held-files*
+          merge-multiple: true
+          path: ${{ runner.temp }}/held
+      - name: Put the main job's helpers in place, and opt out of the live update channel
+        shell: pwsh
+        run: |
+          $from = Join-Path $env:RUNNER_TEMP 'held'
+          New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'pm-msi'), (Join-Path $env:RUNNER_TEMP 'msi-logs') -Force | Out-Null
+          Move-Item -LiteralPath (Join-Path $from 'pm-msi\pm-7.msi') -Destination (Join-Path $env:RUNNER_TEMP 'pm-msi\pm-7.msi')
+          foreach ($file in 'pm-cells.ps1', 'installer-run.ps1') { Move-Item -LiteralPath (Join-Path $from $file) -Destination (Join-Path $env:RUNNER_TEMP $file) }
+          'PM_CELLS=' + (Join-Path $env:RUNNER_TEMP 'pm-cells.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          'INSTALLER_RUN=' + (Join-Path $env:RUNNER_TEMP 'installer-run.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          # As in the main job (#3810): in place before the service first starts.
+          [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
+      - name: "A held roomlerd.exe: one update, then the updater waits, and finishes by itself (#5122)"
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./scripts/installer-smoke/held-file.ps1
+      - name: "The newest release updates itself to this build, and this build to the next (#5122)"
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/installer-smoke/next-update.ps1
+      - name: Upload the held-file logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: held-file-logs${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/msi-logs/
+          retention-days: 7
 
   # macOS had NO installer coverage at all until rc.454, and the platform
   # shipped for months with an install that could not work: the pkg payload was

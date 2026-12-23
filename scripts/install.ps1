@@ -97,6 +97,16 @@ $ErrorActionPreference = 'Stop'
 function Say([string]$msg)  { Write-Host "==> $msg" }
 function Warn([string]$msg) { Write-Host "WARNING: $msg" -ForegroundColor Yellow }
 
+# #5122 -- msiexec's 3010 is a success that needs a restart: another program had
+# one of our files open, so Windows puts the new one in when it next starts.
+# Nothing here restarts Windows (/norestart). The rest of the script goes on, and
+# its last lines say it, where a person reads them.
+$script:RestartFor = ''
+function Test-MsiWorked([int]$code, [string]$what) {
+    if ($code -eq 3010) { $script:RestartFor = $what }
+    ($code -eq 0) -or ($code -eq 3010)
+}
+
 # FR-133 P1 -- the name Apps & Features lists each MSI under (its ARP
 # DisplayName). Both lookups below match these EXACT names: a 'Roomler*'
 # wildcard would also catch another product. An upgrade replaces the entry --
@@ -275,8 +285,17 @@ function Install-Daemon {
 
     Say "installing the MSI (quiet)"
     $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru
-    if ($proc.ExitCode -ne 0) { throw "msiexec exited $($proc.ExitCode)" }
+    if (-not (Test-MsiWorked $proc.ExitCode 'finish the install')) { throw "msiexec exited $($proc.ExitCode)" }
     if (-not (Test-Path $daemon)) { throw "install finished but $daemon is missing" }
+    # #5122 -- msiexec replaces nothing where this release is installed already, and
+    # ends 0. A roomlerd.exe that another program held through that install is
+    # still the old one then, and its replacement waits for the restart.
+    $inPlace = ''
+    try { $inPlace = "$(& $daemon --version)" -replace '^.*\s', '' } catch { }
+    if (-not $script:RestartFor -and $inPlace -match '^\d' -and $health.filename -notlike "*-$inPlace-*") {
+        Warn "this release was installed already, so this run replaced nothing: roomlerd.exe is still ${inPlace}."
+        $script:RestartFor = 'finish the install'
+    }
     Say "installed: $installDir (roomlerd.exe + roomler.exe on PATH for new shells)"
 
     # Surface WHERE this install registered + the uninstall escape hatch. A
@@ -530,7 +549,7 @@ function Uninstall-Roomler {
         else { try { Stop-Service -Name Roomler -Force -ErrorAction SilentlyContinue } catch {} }
         Say ("uninstalling '" + $p.Name + "' " + $p.Version + " (" + $p.Code + ", " + $p.Hive + ")")
         $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList ("/x " + $p.Code + " /qn /norestart") -Wait -PassThru
-        if ($proc.ExitCode -ne 0) { Warn ("msiexec /x exited " + $proc.ExitCode) } else { Say "uninstalled." }
+        if (Test-MsiWorked $proc.ExitCode 'finish the uninstall') { Say "uninstalled." } else { Warn ("msiexec /x exited " + $proc.ExitCode) }
     }
 
     # 1b) FR-84 D6: the companion's login start. The MSI's uninstall custom
@@ -613,6 +632,10 @@ try {
     else { Install-Daemon }
     Say "done."
 } finally {
+    # Here, so that a failed enrollment does not hide it.
+    if ($script:RestartFor) {
+        Warn "restart Windows to $($script:RestartFor): another program had a Roomler file open, so Windows replaces or removes that file when it next starts. Choose Restart, not Shut down: with Fast Startup, Windows does not do it after a shutdown."
+    }
     Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 }
 # RETIRED-NAME-ANCHOR-END

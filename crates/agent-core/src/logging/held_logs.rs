@@ -17,7 +17,7 @@
 //! | the prune (`prune_old_logs`) | `entries()`, the same name and age rule, `remove_file` |
 //! | the panic file | `write_file("panic-<pid>-<ts>.log")` |
 //! | stderr's file (#3292, #3438) | `append_file` of the day's log, twice; its length from the file itself |
-//! | the daemon's encoder caps cache (and `gpu-cross.json` beside it), install record, push record, wedged MSI log and update-attempt marker | `write_file`, `read_file` and `rename_file`, through [`held_file`] |
+//! | the daemon's encoder caps cache (and `gpu-cross.json` beside it), install record, push record, wedged MSI log and the markers `update-attempt` and `finish-attempt` | `write_file`, `read_file` and `rename_file`, through [`held_file`] |
 //! | the GPU clock pin's marker, and the rate-class cache through the caps cache's write (FR-145 P3b-2) | `write_file` and `remove_file`, through [`held_file`] |
 //!
 //! Every handle a writer keeps open appends and reads attributes, nothing
@@ -60,14 +60,14 @@ static HELD: OnceLock<HeldLogDir> = OnceLock::new();
 /// alias): its WARN names it ([`switch_note`]).
 static SWITCHED_OFF: OnceLock<String> = OnceLock::new();
 
-/// The names the writers of `service-logs` use besides the logs and the
-/// panic files ([`super::is_pruned`]): the daemon's, and the crash
-/// recorder's ledger. After a seal in place, each one is sealed when it is a
-/// plain file of SYSTEM's or Administrators', and goes when it is not.
-const OTHER_NAMES: [&str; 6] = [
+/// The names the writers of `service-logs` use besides the logs and the panic
+/// files ([`super::is_pruned`]). After a seal in place, each one is sealed when
+/// it is a plain file of SYSTEM's or Administrators', and goes when it is not.
+const OTHER_NAMES: [&str; 7] = [
     "caps-cache.json",
     "last-install.json",
     "update-attempt",
+    "finish-attempt",
     "msi-wedged.log",
     "msi-wedged.prev.log",
     crate::crash_recorder::VERDICTS_FILE,

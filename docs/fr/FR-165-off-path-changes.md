@@ -104,7 +104,7 @@ Master asserts this demotion today: the test
 | 8 | Tunnel flow backoff (`client_mgr.rs:2150-2166`, `netwatch.rs:69-79`) | retries now | a control-path move during this wait |
 | 9 | Tunnel re-upgrade schedule (`client_mgr.rs:2414-2421`) | resets the probe timer | a control-path move |
 | 10 | Route reconciler (`route_reconciler.rs:318-335`) | clears every pending route's backoff | a control-path move |
-| 11 | Update gate (`updater.rs:6266-6290`) | reads the control-path stamp | unchanged |
+| 11 | Update gate (`updater.rs:6317-6333`) | reads the control-path stamp | unchanged |
 
 Three comments rest on "at most one Major per 120 s" and move with the phase that changes their lane:
 `netwatch.rs:13-16`, `lifecycle.rs:270-272` and `handover.rs:134-136`.

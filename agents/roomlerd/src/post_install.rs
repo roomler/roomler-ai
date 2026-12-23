@@ -30,6 +30,11 @@
 //!
 //! ## Why the watcher runs from a staged COPY on Windows
 //!
+//! (#5122: an update FROM a release that has it uses no Restart Manager
+//! and ends nobody but the service. What follows is about the updates
+//! from older ones, whose own package decides, and the copy also keeps
+//! the watcher from holding a file the installer replaces.)
+//!
 //! Mapped pages survive the overwrite, but Windows Installer's
 //! RestartManager doesn't care about pages — it enumerates the
 //! *processes holding the files being replaced* and shuts down the
@@ -535,6 +540,10 @@ pub fn watch(
                 outcome.status = InstallStatus::InstallerFailed;
                 outcome.note = format!("installer exited with {code}");
                 tracing::error!(exit = code, "installer failed");
+                #[cfg(target_os = "windows")]
+                if code == crate::held_files::ANOTHER_INSTALL_RUNS {
+                    crate::held_files::never_began();
+                }
             }
         }
         WaitOutcome::AlreadyGone => {
@@ -603,6 +612,37 @@ pub fn watch(
     }
     let _ = write_outcome(&outcome);
     Ok(outcome)
+}
+
+/// #5122 — what the updater found at a later check, added to the last install's
+/// record where that is about `release`: a `roomlerd.exe` still held, say. Once for
+/// the same words, and never while a watcher can be at work on the record. The
+/// status stays the watcher's, so the devices page says what it said.
+pub(crate) fn note_on_last_install(release: &str, words: &str) {
+    note_on_last_install_in(&outcome_paths(), release, words);
+}
+
+/// [`note_on_last_install`] over given record files. Whether it was written.
+fn note_on_last_install_in(paths: &[PathBuf], release: &str, words: &str) -> bool {
+    let Ok(Some((path, mut outcome))) = read_newest_outcome(paths) else {
+        return false;
+    };
+    let about = crate::updater::parse_version(&outcome.expected_version);
+    if about.is_none()
+        || about != crate::updater::parse_version(release)
+        || outcome.status == InstallStatus::InProgress
+        || outcome.note.contains(words)
+    {
+        return false;
+    }
+    outcome.note = with_note(&outcome.note, words);
+    match write_outcome_at(&path, &outcome) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "could not add to the last install's record");
+            false
+        }
+    }
 }
 
 /// #4302 — the console control events Windows hands a handler (`wincon.h`).
@@ -927,6 +967,23 @@ fn verify_new_binary(
     }
 }
 
+/// The one retry of an installer this watcher has just killed, through `spawn`.
+///
+/// #5122 — it names no release, so the run never gets `REINSTALL=ALL`. A kill
+/// between the product's registration and the commit leaves the product in the
+/// registry, but Windows Installer undoes that install first, and Microsoft says of
+/// `REINSTALL` for a product that is not installed that nothing is installed then.
+/// The removal of the old product would still run. Where the kill came after the
+/// commit, this run replaces nothing, and the next check finishes it.
+#[cfg(target_os = "windows")]
+fn retry_killed_installer(
+    installer_path: &Path,
+    origin: Option<&Path>,
+    spawn: impl FnOnce(&Path, crate::updater::WindowsInstallFlavour, Option<&str>) -> Result<u32>,
+) -> Result<u32> {
+    spawn(installer_path, install_flavour(origin), None)
+}
+
 /// Windows wedge recovery: the initial msiexec sat past
 /// [`INSTALLER_BUDGET`] without exiting. Field pattern (3/3 on the
 /// dev host, rc.226→rc.232): the client msiexec is alive but inert,
@@ -991,16 +1048,19 @@ fn recover_wedged_install(
     // what it was before the first try: off by now can be a person's doing,
     // and stays off. It can also be the first try's own rollback, where the
     // MSI's DLL did not load; that mode is lost (docs/installation.md).
-    let retry_pid =
-        match crate::updater::spawn_installer_as_flavour(installer_path, install_flavour(origin)) {
-            Ok(pid) => pid,
-            Err(e) => {
-                outcome.status = InstallStatus::Timeout;
-                outcome.note = format!("installer wedged; retry spawn failed: {e:#}{kept_note}");
-                tracing::error!(error = %e, "retry spawn after wedge failed");
-                return;
-            }
-        };
+    let retry_pid = match retry_killed_installer(
+        installer_path,
+        origin,
+        crate::updater::spawn_installer_as_flavour,
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            outcome.status = InstallStatus::Timeout;
+            outcome.note = format!("installer wedged; retry spawn failed: {e:#}{kept_note}");
+            tracing::error!(error = %e, "retry spawn after wedge failed");
+            return;
+        }
+    };
     outcome.installer_pid = retry_pid;
     let _ = write_outcome(outcome);
     match wait_for_pid(retry_pid, INSTALLER_BUDGET) {
@@ -2803,6 +2863,32 @@ mod tests {
         );
     }
 
+    /// #5122 — a later check that leaves a held file alone says so in the record
+    /// of the update that found it held, once, and in no other record.
+    #[test]
+    fn what_a_later_check_waits_for_goes_into_the_record_of_that_release() {
+        let a = tempfile::tempdir().unwrap();
+        let paths = record_paths_in(Some(a.path().to_path_buf()), None);
+        assert!(!note_on_last_install_in(&paths, "agent-v0.4.255", "held"));
+        let mut o = unreported("agent-v0.4.255", 1000);
+        write_outcome_at(&paths[0], &o).unwrap();
+        assert!(
+            !note_on_last_install_in(&paths, "agent-v0.4.255", "held"),
+            "a watcher can still be at work on it"
+        );
+        o.status = InstallStatus::SucceededUnverified;
+        o.installer_exit_code = Some(3010);
+        o.note = "reports 0.4.254".into();
+        write_outcome_at(&paths[0], &o).unwrap();
+        assert!(!note_on_last_install_in(&paths, "agent-v0.4.256", "held"));
+        assert!(note_on_last_install_in(&paths, "agent-v0.4.255", "held"));
+        assert!(!note_on_last_install_in(&paths, "agent-v0.4.255", "held"));
+        let (_, after) = read_newest_outcome(&paths).unwrap().unwrap();
+        assert_eq!(after.note, "reports 0.4.254; held");
+        o.note = after.note.clone();
+        assert_eq!(after, o, "nothing but the note");
+    }
+
     #[test]
     fn no_record_anywhere_is_nothing_to_settle() {
         let a = tempfile::tempdir().unwrap();
@@ -2874,6 +2960,27 @@ mod tests {
             WindowsInstallFlavour::PerUser
         );
         assert_eq!(install_flavour(None), WindowsInstallFlavour::PerUser);
+    }
+
+    /// #5122 — the retry after a kill installs the MSI whatever the registry says
+    /// now: named a release, it could go out with `REINSTALL=ALL` for a product whose
+    /// suspended install Windows Installer undoes first, and install nothing.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_retry_of_a_killed_installer_names_no_release() {
+        use crate::updater::WindowsInstallFlavour;
+        let msi = Path::new(r"C:\staged\r.msi");
+        let pid = retry_killed_installer(
+            msi,
+            Some(Path::new(r"C:\Program Files\Roomler\roomlerd.exe")),
+            |path, flavour, release| {
+                assert_eq!(path, msi);
+                assert_eq!(flavour, WindowsInstallFlavour::PerMachine);
+                assert_eq!(release, None, "it could ask for REINSTALL=ALL");
+                Ok(7)
+            },
+        );
+        assert_eq!(pid.expect("spawned"), 7);
     }
 
     /// FR-67 P1 — the watcher must not wait for an install that already

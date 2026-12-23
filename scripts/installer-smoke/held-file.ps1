@@ -1,0 +1,165 @@
+# #5122 - somebody else's program has roomlerd.exe open, sharing read only, while
+# the per-Machine product is updated, repaired or removed. Restart Manager no longer
+# ends it, so the update has to live with it: wait for a short hold, take one that
+# lasts as a 3010, not repeat it at every check, and finish by itself afterwards.
+# Runs on a throwaway Windows runner, as an administrator.
+. "$PSScriptRoot\held-common.ps1"
+# The line of an MSI log that says that the package holds a restart back.
+function Get-HeldBack([string]$label) { @(Select-String -LiteralPath (Join-Path $logDir "$label.log") -Pattern "Adding REBOOT property\. Its value is 'ReallySuppress'" | ForEach-Object { $_.Line.Trim() })[0] }
+$u1 = New-Release '0.4.9101' 'u1.msi'
+$u2 = New-Release '0.4.9102' 'u2.msi'
+$u3 = New-Release '0.4.9103' 'u3.msi'
+$u4 = New-Release '0.4.9104' 'u4.msi'
+$u5 = New-Release '0.4.9105' 'u5.msi'
+$u6 = New-Release '0.4.9106' 'u6-own.msi'
+Invoke-Msi '/i' $u1 (Join-Path $logDir 'held-0-first.log') ''
+Assert-Mode 'held-0-first' $false '0.4.9101'
+'OUR_EXE_HASH=' + (Get-FileHash -LiteralPath $exe).Hash | Out-File -FilePath $env:GITHUB_ENV -Append
+Publish-Release $u3 '0.4.9103'
+$server = Start-Process python -ArgumentList "`"$(Join-Path $env:RUNNER_TEMP 'smoke-feed.py')`"", "$port", "`"$feedDir`"" -PassThru -WindowStyle Hidden
+try {
+  foreach ($i in 1..40) {
+    try { $null = Invoke-WebRequest "$feed/releases" -TimeoutSec 5; break } catch { if ($i -eq 40) { throw "the feed does not answer: $($_.Exception.Message)" }; Start-Sleep -Milliseconds 500 }
+  }
+
+  # 1. A program that lets go soon after the service has stopped, as a scan does.
+  $was = Get-FileId
+  $since = [DateTime]::UtcNow
+  $h = Start-Holder 'held-1' 4
+  $exit = Invoke-Run 'held-1-short' "/i `"$u2`" /qn /norestart"
+  Stop-Holder $h
+  Assert-Mode 'held-1-short' $false '0.4.9102'
+  $onto = @(Get-Onto)
+  $answer = @(Get-InstallerLog $since 'stopped for the upgrade')
+  $answer | ForEach-Object { Write-Host "held-1-short: $_" }
+  Write-Host "held-1-short: msiexec exit $exit; roomlerd.exe $(if ((Get-FileId) -ne $was) { 'replaced' } else { 'as it was' }); pending onto it: $($onto.Count)"
+  if ($exit -ne 0) { Add-Wrong "held-1-short: a hold of 4 s ended the upgrade $exit, want 0" }
+  if ((Get-FileId) -eq $was) { Add-Wrong 'held-1-short: the old roomlerd.exe is still at the path' }
+  if ($onto) { Add-Wrong "held-1-short: pending for the boot: $($onto -join '; ')" }
+
+  # What the wait costs where nothing is held: the time of the step, twice.
+  # The second as `/passive`, which needs no restart here and must hold one back.
+  $free = 0
+  foreach ($n in 1, 2) {
+    $since = [DateTime]::UtcNow
+    if ((Invoke-Run "held-cost-$n" "/i `"$u2`" $(if ($n -eq 1) { '/qn /norestart' } else { '/passive' })") -ne 0) { Add-Wrong "held-cost-${n}: a reinstall with nothing held did not end 0" }
+    if ($n -eq 2 -and -not (Get-HeldBack 'held-cost-2')) { Add-Wrong 'held-cost-2: a /passive run that names no REBOOT would restart Windows by itself' }
+    foreach ($look in Get-InstallerLog $since 'the wait is over') {
+      Write-Host "held-cost-${n}: $look"
+      if ($look -notmatch 'held=\[\].* took_ms=(\d+)') { continue }
+      $free++
+      if ([int]$Matches[1] -gt 1000) { Add-Wrong "held-cost-${n}: nothing was held, and the look took $($Matches[1]) ms" }
+    }
+  }
+  # Once can be a scan of the runner's own; both times is a wait in every update.
+  if (-not $free) { Add-Wrong 'held-cost: neither run says that nothing was held' }
+
+  # 2. The updater, and a program that holds the file through the whole update.
+  #    This build is older than every release here, so its updater sees one at
+  #    each check, as a device does whose roomlerd.exe was not replaced.
+  $h = Start-Holder 'held-2'
+  $r = Invoke-Update 'held-2-update'
+  if (-not $r.Started -or $r.Record.installer_exit_code -ne 3010 -or $r.NewFile -or -not @(Get-Onto)) { throw 'held-2-update: want an install that ends 3010 with the old file in place and a replacement pending, or the next cells prove nothing' }
+  Assert-Mode 'held-2-update' $false '0.4.9103'
+  # Written by the install of 0.4.9103, so it is that product's own roomlerd.exe.
+  $own = @(Get-Onto | ForEach-Object { Split-Path -Leaf (($_ -split ' -> ')[0]) })
+  $boot = Get-AfterBoot
+  Write-Host "held-2-update: the boot would leave $boot; the installed product's own copy: $($own -join ', ')"
+  if ($own.Count -ne 1 -or $boot -ne $own[0]) { Add-Wrong "held-2-update: the boot would leave $boot, want the installed product's own copy" }
+
+  # 3. The next check, 4 h later on a device, and the program is still there.
+  $r = Invoke-Update 'held-3-next-check'
+  if ($r.Started) { Add-Wrong 'held-3-next-check: the update was repeated over the held file' }
+  if ($r.Stops -or $r.NewProcess) { Add-Wrong 'held-3-next-check: the service was stopped' }
+  if ($r.Record.note -notmatch 'another program') { Add-Wrong "held-3-next-check: the record does not say what it waits for: $($r.Record.note)" }
+
+  # 4. The program is gone: the same release goes in to the end, without a restart.
+  Stop-Holder $h
+  $r = Invoke-Update 'held-4-let-go'
+  if (-not $r.Started) { Add-Wrong 'held-4-let-go: the update was not finished' }
+  if (-not $r.NewFile) { Add-Wrong 'held-4-let-go: the old roomlerd.exe is still at the path' }
+  if (-not $r.NewProcess -or (Get-ServiceFile 'held-4-let-go') -ne 'roomlerd.exe') { Add-Wrong 'held-4-let-go: the service does not run the file at the path' }
+  if ($r.Started -and $r.Record.installer_exit_code -ne 0) { Add-Wrong "held-4-let-go: msiexec exited $($r.Record.installer_exit_code), want 0" }
+  Assert-Mode 'held-4-let-go' $false '0.4.9103'
+  # The finishing run is a maintenance run, in which nothing takes older renames out
+  # (#5113 does that in an upgrade). None is there: what waits is the same product's
+  # own copy, so the boot puts the same release at the path, or leaves this one.
+  $boot = Get-AfterBoot
+  Write-Host "held-4-let-go: the boot would leave $boot"
+  if ($boot -notin @('the file at the path') + $own) { Add-Wrong "held-4-let-go: the boot would leave $boot at the path, want this product's own" }
+
+  # 5. And if that had not helped: not again within a day. The version this binary
+  #    reports never becomes the release's, so here it always "had not helped".
+  $r = Invoke-Update 'held-5-at-once-again'
+  if ($r.Started -or $r.Stops -or $r.NewProcess) { Add-Wrong 'held-5-at-once-again: the update was tried again within the day' }
+
+  # 6. The replacement of cell 2 still waits for the boot. An upgrade before that
+  #    boot takes it out (#5113).
+  Write-Host "held-6-next-release: pending onto roomlerd.exe before it: $(@(Get-Onto) -join '; ')"
+  $exit = Invoke-Run 'held-6-next-release' "/i `"$u4`" /qn /norestart"
+  Assert-Mode 'held-6-next-release' $false '0.4.9104'
+  if ($exit -ne 0 -or @(Get-Onto)) { Add-Wrong "held-6-next-release: exit $exit, pending onto roomlerd.exe: $(@(Get-Onto) -join '; ')" }
+
+  # 7. `/passive` restarts Windows without a word where it needs to, like `/qn`
+  #    (Microsoft: `/qb!-` with REBOOTPROMPT=S), and a repair does not even hand the
+  #    package that REBOOTPROMPT. First with nothing held, which can need no restart;
+  #    under a hold only once the log shows that it is held back.
+  $exit = Invoke-Run 'held-7-passive' "/fa `"$u4`" /passive"
+  $held = Get-HeldBack 'held-7-passive'
+  Write-Host "held-7-passive: exit $exit; REBOOT: $(if ($held) { $held } else { 'not set by the package' })"
+  if (-not $held) { Add-Wrong 'held-7-passive: a /passive run that names no REBOOT would restart Windows by itself' }
+  else {
+    $h = Start-Holder 'held-7'
+    $exit = Invoke-Run 'held-7-passive-held' "/fa `"$u4`" /passive"
+    Stop-Holder $h
+    Write-Host "held-7-passive-held: exit $exit, and Windows is still up"
+    if ($exit -ne 3010) { Add-Wrong "held-7-passive-held: exit $exit, want 3010" }
+  }
+  Assert-Mode 'held-7-passive' $false '0.4.9104'
+
+  # 8. The served script, in the shell the field runs it in, over a held file.
+  function Invoke-Script([string]$label, [string]$arguments) {
+    $base = Join-Path $logDir $label
+    $ended = ''
+    try { Invoke-Installer -Label "${label}: install.ps1 $arguments" -FilePath 'powershell.exe' -NoAnnotation -Tail 0 -Output $base -Arguments "-NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 $arguments" }
+    catch { $ended = $_.Exception.Message }
+    $text = @("$base.out.log", "$base.err.log" | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { Get-Content -LiteralPath $_ })
+    $text | ForEach-Object { Write-Host "  install.ps1 | $_" }
+    [pscustomobject]@{ Ended = $ended; Text = $text -join "`n" }
+  }
+  Publish-Release $u5 '0.4.9105'
+  $h = Start-Holder 'held-8'
+  $r = Invoke-Script 'held-8-script' "-Role daemon-machine -Server $feed -SkipDesktop -NoEnroll"
+  Stop-Holder $h
+  Assert-Mode 'held-8-script' $false '0.4.9105'
+  if ($r.Ended) { Add-Wrong "held-8-script: the script stopped at an install that went in: $($r.Ended)" }
+  if ($r.Text -notmatch '(?i)restart Windows') { Add-Wrong 'held-8-script: the script does not say that Windows needs a restart' }
+  # The same again, which is what a person tries first. Nothing holds the file now,
+  # and msiexec replaces nothing and ends 0: the script says so, and that Windows
+  # needs a restart, also where the enrollment after it fails.
+  $was = Get-FileId
+  $r = Invoke-Script 'held-8-again' "-Role daemon-machine -Server $feed -SkipDesktop -Token not-a-token"
+  if ((Get-FileId) -ne $was) { Add-Wrong 'held-8-again: the file was replaced, so this cell proves nothing' }
+  if (-not $r.Ended -or $r.Text -notmatch 'enrollment failed') { Add-Wrong 'held-8-again: the enrollment did not fail, so this cell proves nothing' }
+  if ($r.Text -notmatch 'replaced nothing') { Add-Wrong 'held-8-again: the script does not say that it replaced nothing' }
+  if ($r.Text -notmatch '(?i)restart Windows') { Add-Wrong 'held-8-again: the script does not say that Windows needs a restart' }
+  # And where roomlerd.exe is the release's own, it has nothing to say: not after an
+  # install that put it there, and not after the same again. The name says the version
+  # that roomlerd.exe prints, as a release's does. Another package than $u5, because
+  # Windows Installer refuses an installed one that comes under another file name.
+  Publish-Release $u6 (("$(& $exe --version)") -replace '^.*\s', '')
+  foreach ($label in 'held-8-own', 'held-8-own-again') {
+    $r = Invoke-Script $label "-Role daemon-machine -Server $feed -SkipDesktop -NoEnroll"
+    if ($r.Ended -or $r.Text -match '(?i)replaced nothing|restart Windows') { Add-Wrong "${label}: a complete install is said to need something: $($r.Ended)" }
+  }
+  Assert-Mode 'held-8-own' $false '0.4.9106'
+  $h = Start-Holder 'held-9'
+  $r = Invoke-Script 'held-9-script-uninstall' '-Uninstall'
+  Stop-Holder $h
+  if (Get-Service Roomler -ErrorAction SilentlyContinue) { throw 'held-9-script-uninstall: the service is still there' }
+  if ($r.Ended -or $r.Text -match 'msiexec /x exited' -or $r.Text -notmatch '(?i)restart Windows') { Add-Wrong 'held-9-script-uninstall: an uninstall that worked and needs a restart is not said as that' }
+} finally {
+  Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+}
+if ($wrong) { throw "#5122: $($wrong -join ' | ')" }
+Write-Host 'OK: a held file costs one restart of the service, and the update finishes once it is let go'
