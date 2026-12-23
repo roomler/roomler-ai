@@ -273,6 +273,52 @@ describe('FR-138 P1c — hold', () => {
   })
 })
 
+describe('#5012 — a candidate never overtakes the offer', () => {
+  const candidate = (n: number) => ({ candidate: { toJSON: () => ({ candidate: `candidate:${n}` }) } })
+  const order = (r: Rig) =>
+    r.sent.filter((m) => m.t === 'rc:sdp.offer' || m.t === 'rc:ice').map((m) => (m.t === 'rc:ice' ? m.candidate.candidate : 'offer'))
+
+  /** A peer whose `setLocalDescription` gathers two candidates before it
+   *  resolves, as a browser's may. */
+  function gathersEarly() {
+    vi.spyOn(FakePc.prototype, 'setLocalDescription').mockImplementation(async function (this: FakePc) {
+      this.onicecandidate?.(candidate(1))
+      this.onicecandidate?.(candidate(2))
+    })
+  }
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('what is gathered while the offer is being made goes out behind it, in order; the rest at once', async () => {
+    gathersEarly()
+    const r = makeRig()
+    await live(r)
+    expect(order(r)).toEqual(['offer', 'candidate:1', 'candidate:2'])
+    r.pc().onicecandidate?.(candidate(3))
+    expect(order(r)).toEqual(['offer', 'candidate:1', 'candidate:2', 'candidate:3'])
+  })
+
+  it('an attempt whose offer never went sends none of them, and the next attempt only its own', async () => {
+    const r = makeRig()
+    let old: FakePc | null = null
+    vi.spyOn(FakePc.prototype, 'setLocalDescription').mockImplementationOnce(async function (this: FakePc) {
+      old = this
+      this.onicecandidate?.(candidate(1))
+      throw new Error('no local description')
+    })
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    r.deliver({ t: 'rc:session.created', session_id: S1, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: S1 })
+    await flush()
+    expect(order(r)).toEqual([])
+    await live(r, {}, S2)
+    old!.onicecandidate?.(candidate(9))
+    r.pc().onicecandidate?.(candidate(2))
+    expect(order(r)).toEqual(['offer', 'candidate:2'])
+  })
+})
+
 describe('FR-138 P1c — rejoin', () => {
   it('rejoins the moment its socket is back; rc:session.resumed clears the chip, and no new attempt starts', async () => {
     const r = makeRig()
