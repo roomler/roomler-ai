@@ -138,6 +138,12 @@ paths:
 - `RestartServiceOnRollback` stays right before it in the sequence, so that a rollback runs it once the old files are back. Until then the service can run the failed product's file, where `RollbackSystemContext` started it.
 - The removal runs from the OLD product's MSI, so a change to it counts from the first update FROM the release that has it. Keep what serves an update from an older one: the carry, the 1072 wait, the watcher's registration.
 
+⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113, `docs/installation.md`).
+- `RollbackSystemContext` runs the verb in the private property `RoomlerSystemContextUndo`. The table declares `disable-system-context`; `CaptureSystemContext` (`agents/roomler-msi-ca`, before `InstallInitialize`) writes `enable-system-context` when the live switch is on.
+- A rollback that always disabled left the switch and the record at off, and every later install goes by one of the two.
+- The watcher's retry reads the live switch and is not told the mode before the first try: off by then can be a person's doing. It is the rollback's where the MSI's DLL did not load, and then the retry leaves the mode off.
+- The rollback starts the service on the FAILED release's file. Only an old product with #5110 (`RestartServiceOnRollback`) restarts it on its own; from an older one the service runs on from the file moved aside until its next start.
+
 ⚠️ **The per-Machine MSI carries the service's `Environment` across an upgrade, and that may never fail one** (#3375, `docs/installation.md`).
 - The removal of an old product from before #5110 deletes the service, so `CaptureServiceEnvironment` (`agents/roomler-msi-ca`) reads the block before `InstallInitialize`.
 - `RestoreServiceEnvironment` writes it back after `RegisterService` and before every SystemContext action: those restart the service and decide the switch, which is never carried.
@@ -152,6 +158,7 @@ paths:
 ⚠️ **The per-Machine MSI takes the boot-time deletes of the files it leaves in place back out of `PendingFileRenameOperations` and `PendingFileRenameOperations2`** (#4196, `docs/installation.md`).
 - A handle that does not share delete on `roomlerd.exe` during the old product's removal makes Windows Installer schedule a delete of the install path, and the new product's copy does not cancel it: the next boot deleted the daemon (SCM 7000).
 - `ListInstalledFiles` (immediate, after `InstallValidate`) and `SpareInstalledFiles` (deferred, LocalSystem, after `InstallFiles`) stay `Return="ignore"` and never run on an uninstall.
+- A rollback needs no spare: Windows Installer undoes its own delete there (`FileUndoRebootReplace`), and under a hold that outlasts the rollback the delete that stays is followed by a rename of the old file onto the path (both measured in #5113).
 - The spare takes out a DELETE only, and only of a listed path compared by EQUALITY (a prefix match would take `roomlerd.exe2`). It keeps a delete that a later rename onto the same path completes, never touches a rename, and writes every other operation back byte for byte.
 - Read the values raw: their empty strings are the deletes, which `split_multi_sz` drops.
 - The spare's name sorts after `RegisterService` on purpose (WiX numbers the actions after `InstallFiles` by name), and installer-smoke's held upgrade fails on any boot-time delete it leaves in the install folder.
@@ -191,11 +198,11 @@ paths:
 - Its handler only notes the stop in `last-install.json`, waiting at most 200 ms for the record (`console_event_answer`, `agents/roomlerd/src/post_install.rs`). `docs/update-outcome.md` §3.
 
 ⚠️ **The watcher registers a per-Machine service an update left unregistered, and never undoes a person** (#5098, `agents/roomlerd/src/post_install/missing_service.rs`, `docs/update-outcome.md` §3).
-- What the service was is read by the UPDATER, before the installer starts, and handed on in the watcher's own environment. Read later it is gone, and the record of the last switch says OFF after a rollback.
+- What the service was is read by the UPDATER, before the installer starts, and handed on in the watcher's own environment. Read later it is gone, and after a rollback the record of the last switch can say OFF.
 - Only a service that was registered and not disabled comes back, and not one the watcher saw removed after the install. A new reason to register needs its own proof that the service was there.
 - `ROOMLERD_WATCHER_RELAUNCH=0` counts in the service's own `Environment` too, read from what the updater handed on: an attended worker does not inherit that block, so a switch read from the watcher's environment alone is dead there.
 - Its `Environment` and its mode go back only into a service one of the watcher's own tries created. The answer of `service install` is the evidence (`Registered::answer` and `created_in`, `win_service/lifecycle.rs`), and the child can be another release's: those words are a contract.
-- A rollback that kept the service and turned SystemContext off gets the mode back too, after an install that ended with 1603 alone: no other end of `msiexec` is a rollback's (`rolled_back_mode.rs`). The proof that the rollback did it, and no person, is the product's record of the last switch: read the moment the failure is known, and unchanged when the watcher acts.
+- A rollback that kept the service and turned SystemContext off (since #5113 only one that could not read the mode before the install) gets the mode back too, after an install that ended with 1603 alone: no other end of `msiexec` is a rollback's (`rolled_back_mode.rs`). The proof that the rollback did it, and no person, is the product's record of the last switch: read the moment the failure is known, and unchanged when the watcher acts.
 - What restarts the service after a failed install writes `last-install.json` right before it: the worker that comes up leaves its first update check to the timer by when that record was last written (`failed_lately.rs`), and without it installs the same release again, in a loop. A new step keeps both, the write and a budget under `STARTUP_UPDATE_COOLDOWN`.
 - Only `Program Files\Roomler\roomlerd.exe`, as Windows names the folder, registers it: the watcher runs as LocalSystem on a SystemContext host, so never the `--origin-exe` path, the staged copy or a bare name.
 - Names of `Environment` entries go into the record and the log, never a value.

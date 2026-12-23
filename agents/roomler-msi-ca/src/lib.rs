@@ -28,7 +28,7 @@
 //! - a script action would put a script engine inside a SYSTEM msiexec on
 //!   every corporate laptop's update.
 //!
-//! So a DLL, with two entry points:
+//! So a DLL, with two entry points for the carry:
 //!
 //! - [`msi::CaptureServiceEnvironment`]: immediate, before `InstallInitialize`
 //!   on an upgrade. It reads the old service's `Environment` into the private
@@ -44,6 +44,18 @@
 //! `Return="ignore"`: an action that failed here would stop this device's
 //! updates, and a systematic failure every device's. The values never reach a
 //! command line, and the MSI hides both properties from its log.
+//!
+//! ## #5113 — a rollback puts SystemContext back as it was
+//!
+//! The rollback of `EnableSystemContext` always ran `disable-system-context`,
+//! so an upgrade that failed took a SystemContext device out of the mode it ran
+//! in. [`msi::CaptureSystemContext`]: immediate, before `InstallInitialize`,
+//! wherever that rollback is scheduled. It reads the switch in the live
+//! service's `Environment` as the service host does
+//! ([`carry::system_context_on`]), and when it is on writes
+//! `enable-system-context` into the property the rollback action takes its verb
+//! from ([`carry::UNDO_PROPERTY`]). It fails nothing either: with no answer the
+//! rollback disables, as before.
 //!
 //! ## #4196 — the files an install puts in place are there after the boot
 //!
@@ -79,11 +91,13 @@
 //!   replacement. Every other operation stays, byte for byte.
 //!
 //! An uninstall keeps its deletes: they are what it wants. The spare needs no
-//! rollback partner: whether the run completes or rolls back, the file at a
-//! listed path is one that must stay (the new product's, or the old product's
-//! that a rollback puts back), so a delete of it is wrong either way. Both
-//! actions are `Return="ignore"` and return success after a logged miss, like
-//! the carry's.
+//! rollback partner: a rollback takes the delete back by itself, by the
+//! `FileUndoRebootReplace` Windows Installer writes into the rollback script
+//! beside it. Measured in #5113 with a hold that ended before the rollback, and
+//! a new `roomlerd.exe` of an equal version and of a newer one. Under a hold that
+//! outlasted the rollback a delete stayed, as the first half of a replacement:
+//! the entry after it renames the old product's file onto the path. Both actions
+//! are `Return="ignore"` and return success after a logged miss, like the carry's.
 
 pub mod carry;
 

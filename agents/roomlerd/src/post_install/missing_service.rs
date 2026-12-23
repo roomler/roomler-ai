@@ -17,7 +17,7 @@
 //! Once the service is gone, nothing on the machine says that it was there, and
 //! its `Environment` (the SystemContext switch, an operator's kill switches)
 //! went with it. The record of the last switch does not say it either: a
-//! rollback runs `disable-system-context`, which writes OFF over it. So the
+//! rollback runs a switch of its own, which finds no service. So the
 //! updater reads the service BEFORE it starts the installer ([`ServiceBefore`])
 //! and hands what it read to the watcher in one variable of the watcher's own
 //! environment ([`BEFORE_ENV`]): no file, so no other account can write it, and
