@@ -2484,11 +2484,10 @@ jobs:
       # #5113 — a replacement of roomlerd.exe that an EARLIER install left for the
       # next boot. Where the file is still held when Windows Installer has to put
       # one in place, it schedules a pair: a delete of the path, then a rename of
-      # its own copy (TBM….tmp, in the install folder) onto it. Until the boot
-      # nothing takes that pair back, so an upgrade that succeeds in between
-      # would have the older roomlerd.exe put over its own at that boot: the
-      # product of N+1 with the file of N. Five hops, each a real upgrade, from
-      # what the step above left (0.4.9002):
+      # its own copy (TBM….tmp, in the install folder) onto it. An upgrade that
+      # succeeds before that boot would have the older roomlerd.exe put over its
+      # own then: the product of N+1 with the file of N. Six hops, each a real
+      # upgrade, from what the step above left (0.4.9002):
       #   1. A rollback with the file held to the end leaves the pair, with the
       #      old product's file. The positive control of 2.
       #   2. The next upgrade succeeds: nothing may be pending for the path.
@@ -2497,7 +2496,9 @@ jobs:
       #   4. An upgrade that fails after that, held until its own delete is
       #      scheduled. In the rollback Windows Installer takes the FIRST delete
       #      of the path back, not its own, which is the last: the next boot
-      #      would find no file to put there and still delete the one there is.
+      #      would delete the file and have none to put there. 4b is the same
+      #      again, as the updater's retry: an undo that takes one of 3's deletes
+      #      each time leaves 3's rename alone, and alone it does nothing.
       #   5. The next upgrade succeeds: 3's pair is the older one now.
       #
       # A runner cannot boot again, so Get-AfterBoot replays the entries as
@@ -2506,12 +2507,11 @@ jobs:
       # the `!` of MOVEFILE_REPLACE_EXISTING. Every build here has the same
       # bytes, so the file is told by its name.
       #
-      # The MSIs are pm-7 at another version, edited in place: a build of one
-      # takes 11 s. Each has a newer roomlerd.exe by its File table, as every
-      # release has, so Windows Installer copies it.
+      # The MSIs are pm-7 at another version, edited in place: a build takes
+      # 11 s. Each has a newer roomlerd.exe by its File table, as releases have.
       #
       # Negative control: without #5113's second fix 2 and 5 end with the older
-      # file, and 4 with none.
+      # file and 4 with none; 4b with the older one if 4's delete is only dropped.
       - name: "A replacement of roomlerd.exe that an earlier install left for the boot never goes over a newer one, and this install's own stays (#5113)"
         timeout-minutes: 8
         shell: pwsh
@@ -2580,8 +2580,7 @@ jobs:
             $exit = 0
             $hp = if ($hold) { Start-FileHold $log $exe $holdOut -ToEnd:($hold -eq 'to-end') }
             try {
-              # EnableSystemContext is refused in every one of them, and runs
-              # only where the command line asks for the mode.
+              # EnableSystemContext is refused, and runs only where asked for.
               Invoke-Installer -Label "msiexec /i $(Split-Path -Leaf $msi), $label" -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 `
                 -Arguments "/i `"$msi`" /qn /norestart /l*v! `"$log`"$(if ($want -eq 1603) { ' ENABLE_SYSTEM_CONTEXT=1' })"
             } catch {
@@ -2644,16 +2643,17 @@ jobs:
           if ($own.Count -ne 1 -or $boot -ne (Split-Path -Leaf $own[0].Src)) { throw "older-3: want this install's own file at roomlerd.exe after the boot, found $($own.Count) of its renames, and the boot leaves '$boot'" }
           Write-Host "older-3: the boot puts this install's own file in place, $boot"
 
-          # 4. A failed upgrade after it: some file is there after the boot.
-          $ops = Invoke-Hop 'older-4-rolled-back' $r3 1603 'early' '0.4.9004'
-          $boot = Get-AfterBoot $ops
-          Write-Host "older-4: the next boot leaves roomlerd.exe = $(if ($boot) { $boot } else { 'no file' })"
-          if ($boot -ne (Split-Path -Leaf $own[0].Src)) { Add-Wrong "older-4-rolled-back: the next boot leaves $(if ($boot) { $boot } else { 'NO FILE' }) at roomlerd.exe, want the installed product's own, $(Split-Path -Leaf $own[0].Src)" }
+          # 4 and 4b. A failed upgrade, and its retry: 3's file still comes.
+          foreach ($label in 'older-4-rolled-back', 'older-4b-rolled-back-again') {
+            $boot = Get-AfterBoot @(Invoke-Hop $label $r3 1603 'early' '0.4.9004')
+            Write-Host "${label}: the next boot leaves roomlerd.exe = $(if ($boot) { $boot } else { 'no file' })"
+            if ($boot -ne (Split-Path -Leaf $own[0].Src)) { Add-Wrong "${label}: the next boot leaves $(if ($boot) { $boot } else { 'NO FILE' }) at roomlerd.exe, want the installed product's own, $(Split-Path -Leaf $own[0].Src)" }
+          }
 
           # 5. And 3's replacement is an older one for the next upgrade.
           $ops = Invoke-Hop 'older-5-upgraded' $r3 0 '' '0.4.9005'
           Test-Cleared 'older-5-upgraded' $ops $own[0].Src
-          Write-Host ("the five hops: {0:n0} s" -f $clock.Elapsed.TotalSeconds)
+          Write-Host ("the six hops: {0:n0} s" -f $clock.Elapsed.TotalSeconds)
           if ($wrong) { throw "#5113: $($wrong -join ' | ')" }
           Write-Host 'OK: an older replacement never survives an install that succeeds, and an install''s own does'
 
