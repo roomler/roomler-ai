@@ -600,18 +600,18 @@ Three things cost real debugging time and are commented where they live:
   `echo a & echo b > CON` — if only the `CON` half comes back, it is this.
 - ⚠️ **The shell inherits no handle** (#4146). `bInheritHandles` is off for both
   spawns: the std handles are three NULLs and the console is an attribute's. On
-  alone, it hands the child *every* inheritable handle in the process: in a
-  daemon, other sessions' pipes, and whoever inherits a write end keeps its
-  owner's reader from ever seeing EOF. Bounded by a handle list, as it was, it
-  still handed the shell the console's two ends, and the shell passed them on. A
-  program of the windows subsystem hears nothing of the console's close, so one
-  the shell left running held the output pipe: the channel ended 45 s after
-  `exit`, when that program did, against 0.2 s without it. Locked by
-  `a_shells_exit_ends_its_channel_with_a_program_left_running`.
-- **No end of the two pipes is ever inheritable**, the daemon's or the console's,
-  so none reaches a child of any spawn. `CreatePseudoConsole` needs none: it
-  duplicates the two it is given, and the daemon closes its copies of them once
-  the shell is created.
+  alone, it hands the child *every* inheritable handle in the process, other
+  sessions' pipes among them, and whoever holds a write end keeps its owner's
+  reader from ever seeing EOF. Bounded by a handle list, as it was, the shell got
+  the console's two ends and passed them on, so a program of the windows subsystem
+  it left running held the output pipe: the channel ended 45 s after `exit`, with
+  that program, against 0.2 s without it (`a_shells_exit_ends_its_channel_with_a_program_left_running`).
+- **The daemon makes no end of the two pipes inheritable**, and it closes its
+  copies of the console's two once the shell is created. ⚠️ One window is left, the
+  system's: `CreatePseudoConsole` holds an inheritable copy of those two while it
+  runs (20 to 30 ms, in every call of a probe), for the console host it starts. A
+  process that another thread starts with unbounded inheritance in that time gets
+  the copies, and the session's output then ends no sooner than that process does.
 - ⚠️ **The HPCON is passed BY VALUE**, not as a pointer. Get it wrong and
   `CreateProcess` *succeeds*, then the child dies instantly with `0xC0000142`
   (`STATUS_DLL_INIT_FAILED`) because its console never initialised — visible
@@ -722,13 +722,13 @@ because it may stop this daemon and has to outlive it
 - `sftp-server` has no job and needs none: it starts nothing and ends on its
   stdin's EOF, which a daemon leaving gives it.
 
-**Upgrading from inside a session.** An upgrade started in a session finishes, and
-the device comes back on the new version with nobody signing in, on both daemon
-shapes. The session does not survive it: the stop ends the shell and the script
-with the daemon. The install survives because `msiexec` in the session is only a
-client. The Windows Installer service does the work, outside every session's job,
-and finishes it with the client gone. Read on a Win11 guest from one candidate
-build of the change to the next, both with the job:
+**Upgrading from inside a session.** ⚠️ Wait for an installer you typed at the prompt
+before you `exit` (`Start-Process -Wait`), or use the one-shot form: the shell waits
+for no program with a window of its own, and `exit` ends every one it started (#4146).
+An upgrade started in a session finishes, and the device comes back on the new version
+with nobody signing in, on both daemon shapes. The stop ends the session, but `msiexec`
+there is only a client: the Windows Installer service does the work, outside every job.
+Read on a Win11 guest from one candidate build of the change to the next, both with the job:
 
 | From inside the session | Per-user daemon | SYSTEM service, SystemContext |
 |---|---|---|

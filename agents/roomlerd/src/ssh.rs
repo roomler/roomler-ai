@@ -6575,17 +6575,29 @@ mod tests {
     /// running. A program with no console of its own is told nothing as the
     /// console closes, and it held the console's output pipe, which the shell
     /// had been handed and passed on: the channel ended when the program did.
+    /// The program ends with its session.
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_shells_exit_ends_its_channel_with_a_program_left_running() {
         use std::time::Duration;
 
+        /// Whether no process has `file` open.
+        fn let_go(file: &std::path::Path) -> bool {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(file)
+                .is_ok()
+        }
+
         let dir = tempfile::tempdir().expect("a temp dir");
         let (script, up) = (dir.path().join("stay.vbs"), dir.path().join("up"));
+        // It has `up` open for as long as it runs.
         std::fs::write(
             &script,
             format!(
-                "CreateObject(\"Scripting.FileSystemObject\").CreateTextFile(\"{}\").Close\r\n\
+                "Set held = CreateObject(\"Scripting.FileSystemObject\").CreateTextFile(\"{}\")\r\n\
                  WScript.Sleep 90000\r\n",
                 up.display()
             ),
@@ -6610,6 +6622,7 @@ mod tests {
             }
         });
         started.await.expect("the program the shell leaves started");
+        assert!(!let_go(&up), "the program has its file open while it runs");
 
         shell.data(&b"exit\r\n"[..]).await.unwrap();
         let (_, err, exit) =
@@ -6617,6 +6630,13 @@ mod tests {
                 .await
                 .expect("the channel waits for a program its shell left running");
         assert_eq!(exit, Some(0), "stderr {err:?}");
+        let gone = tokio::time::timeout(Duration::from_secs(10), async {
+            while !let_go(&up) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        gone.await
+            .expect("the program its shell left running outlived the session");
     }
 
     /// A shell without a terminal is refused with a reason rather than handed

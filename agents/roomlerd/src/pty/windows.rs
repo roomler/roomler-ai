@@ -509,12 +509,19 @@ impl PtyHandle {
 
 /// An anonymous pipe, `(read, write)`, neither end inheritable.
 ///
-/// Both stay that way, so no child gets one, whatever inheritance that child
+/// Both stay that way, so no child gets one of these, whatever inheritance it
 /// was started with. The shell gets none either: it reaches the console by its
 /// attribute ([`AttachedStartupInfo::new`]). It used to be handed the
 /// console's two ends, and passed them on to what it started: a program it
 /// left running held the output pipe, and the session ended only when that
 /// program did (#4146).
+///
+/// ⚠️ One window is left, and it is the system's: `CreatePseudoConsole` makes
+/// an inheritable copy of each of the two ends it is given, for the console
+/// host it starts, and closes them before it returns (20 to 30 ms). A process
+/// another thread starts with unbounded inheritance in that time gets those
+/// copies, never the ends the daemon keeps, and the session's output then ends
+/// no sooner than that process does.
 fn pipe() -> Result<(Owned, Owned), String> {
     let mut r: HANDLE = std::ptr::null_mut();
     let mut w: HANDLE = std::ptr::null_mut();
