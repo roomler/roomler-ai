@@ -38,12 +38,20 @@ try {
 
   # What the wait costs where nothing is held: the time of the step, twice.
   # The second as `/passive`, which needs no restart here and must hold one back.
+  $free = 0
   foreach ($n in 1, 2) {
     $since = [DateTime]::UtcNow
     if ((Invoke-Run "held-cost-$n" "/i `"$u2`" $(if ($n -eq 1) { '/qn /norestart' } else { '/passive' })") -ne 0) { Add-Wrong "held-cost-${n}: a reinstall with nothing held did not end 0" }
     if ($n -eq 2 -and -not (Get-HeldBack 'held-cost-2')) { Add-Wrong 'held-cost-2: a /passive run that names no REBOOT would restart Windows by itself' }
-    Get-InstallerLog $since 'let go' | ForEach-Object { Write-Host "held-cost-${n}: $_" }
+    foreach ($look in Get-InstallerLog $since 'the wait is over') {
+      Write-Host "held-cost-${n}: $look"
+      if ($look -notmatch 'held=\[\].* took_ms=(\d+)') { continue }
+      $free++
+      if ([int]$Matches[1] -gt 1000) { Add-Wrong "held-cost-${n}: nothing was held, and the look took $($Matches[1]) ms" }
+    }
   }
+  # Once can be a scan of the runner's own; both times is a wait in every update.
+  if (-not $free) { Add-Wrong 'held-cost: neither run says that nothing was held' }
 
   # 2. The updater, and a program that holds the file through the whole update.
   #    This build is older than every release here, so its updater sees one at
@@ -125,6 +133,19 @@ try {
   Assert-Mode 'held-8-script' $false '0.4.9105'
   if ($r.Ended) { Add-Wrong "held-8-script: the script stopped at an install that went in: $($r.Ended)" }
   if ($r.Text -notmatch '(?i)restart Windows') { Add-Wrong 'held-8-script: the script does not say that Windows needs a restart' }
+  # The same again, which is what a person tries first. Nothing holds the file now,
+  # and msiexec replaces nothing and ends 0: the script says so, and that Windows
+  # needs a restart, also where the enrollment after it fails.
+  $was = Get-FileId
+  $r = Invoke-Script 'held-8-again' "-Role daemon-machine -Server $feed -SkipDesktop -Token not-a-token"
+  if ((Get-FileId) -ne $was) { Add-Wrong 'held-8-again: the file was replaced, so this cell proves nothing' }
+  if (-not $r.Ended -or $r.Text -notmatch 'enrollment failed') { Add-Wrong 'held-8-again: the enrollment did not fail, so this cell proves nothing' }
+  if ($r.Text -notmatch 'replaced nothing') { Add-Wrong 'held-8-again: the script does not say that it replaced nothing' }
+  if ($r.Text -notmatch '(?i)restart Windows') { Add-Wrong 'held-8-again: the script does not say that Windows needs a restart' }
+  # And where roomlerd.exe is the release's own, it has nothing to say.
+  Publish-Release $u5 (("$(& $exe --version)") -replace '^.*\s', '')
+  $r = Invoke-Script 'held-8-in-place' "-Role daemon-machine -Server $feed -SkipDesktop -NoEnroll"
+  if ($r.Ended -or $r.Text -match '(?i)replaced nothing|restart Windows') { Add-Wrong "held-8-in-place: a complete install is said to need something: $($r.Ended)" }
   $h = Start-Holder 'held-9'
   $r = Invoke-Script 'held-9-script-uninstall' '-Uninstall'
   Stop-Holder $h

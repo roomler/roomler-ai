@@ -83,11 +83,11 @@ on:
       - 'agents/roomlerd/src/win_service/system_context_attempt.rs'
       # #3115 — what RegisterService / UnregisterService do to the service (its
       # waits, the in-place reconfigure) and the SystemContext actions' env
-      # writes and restart. `win_service/mod.rs` is left out on purpose: its
-      # install()/uninstall() are thin wrappers over lifecycle.rs, and the host
-      # code that shares the file changes far more often than the installer.
+      # writes and restart. #5122 — `mod.rs` has the stop of an upgrade and of a
+      # repair, with its wait for a held file.
       - 'agents/roomlerd/src/win_service/lifecycle.rs'
       - 'agents/roomlerd/src/win_service/environment.rs'
+      - 'agents/roomlerd/src/win_service/mod.rs'
       # #3375 — the custom-action DLL the per-Machine MSI loads on every
       # upgrade: a change to it changes what an update keeps.
       - 'agents/roomler-msi-ca/**'
@@ -98,7 +98,12 @@ on:
       # that an update left unregistered.
       - 'agents/roomlerd/src/post_install.rs'
       - 'agents/roomlerd/src/post_install/**'
+      # #5122 — the update over a held file: the choice, the updater that asks for
+      # it, and how it reads the installed products.
       - 'agents/roomlerd/src/held_files.rs'
+      - 'agents/roomlerd/src/updater.rs'
+      - 'agents/roomlerd/src/install_detect/**'
+      - 'agents/roomlerd/src/version_sweep.rs'
       - 'scripts/install.ps1'
       - 'scripts/installer-smoke/**'
       - '.github/workflows/installer-smoke.yml'

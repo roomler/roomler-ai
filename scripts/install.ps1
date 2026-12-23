@@ -287,6 +287,15 @@ function Install-Daemon {
     $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru
     if (-not (Test-MsiWorked $proc.ExitCode 'finish the install')) { throw "msiexec exited $($proc.ExitCode)" }
     if (-not (Test-Path $daemon)) { throw "install finished but $daemon is missing" }
+    # #5122 -- msiexec replaces nothing where this release is installed already, and
+    # ends 0. A roomlerd.exe that another program held through that install is
+    # still the old one then, and its replacement waits for the restart.
+    $inPlace = ''
+    try { $inPlace = "$(& $daemon --version)" -replace '^.*\s', '' } catch { }
+    if (-not $script:RestartFor -and $inPlace -match '^\d' -and $health.filename -notlike "*-$inPlace-*") {
+        Warn "this release was installed already, so this run replaced nothing: roomlerd.exe is still ${inPlace}."
+        $script:RestartFor = 'finish the install'
+    }
     Say "installed: $installDir (roomlerd.exe + roomler.exe on PATH for new shells)"
 
     # Surface WHERE this install registered + the uninstall escape hatch. A
@@ -622,10 +631,11 @@ try {
     elseif ($Role -eq 'tunnel-client') { Install-TunnelClient }
     else { Install-Daemon }
     Say "done."
-    if ($script:RestartFor) {
-        Warn "restart Windows to $($script:RestartFor): another program had a Roomler file open, so Windows replaces or removes that file when it next starts."
-    }
 } finally {
+    # Here, so that a failed enrollment does not hide it.
+    if ($script:RestartFor) {
+        Warn "restart Windows to $($script:RestartFor): another program had a Roomler file open, so Windows replaces or removes that file when it next starts. Choose Restart, not Shut down: with Fast Startup, Windows does not do it after a shutdown."
+    }
     Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 }
 # RETIRED-NAME-ANCHOR-END
