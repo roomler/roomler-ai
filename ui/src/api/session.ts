@@ -43,7 +43,35 @@ export function clearSignedIn(): void {
   } catch {
     /* see markSignedIn */
   }
+  sessionEnded(false)
 }
+
+type SessionEndedListener = (inAnotherTab: boolean) => void
+const listeners = new Set<SessionEndedListener>()
+
+/**
+ * #5070 — hear this browser's session end, by whatever path: a sign-out here,
+ * a session the server refused (both come through {@link clearSignedIn}), or a
+ * sign-out in another tab, which this one learns from its `storage` event.
+ * Returns the unsubscribe.
+ */
+export function onSessionEnded(listener: SessionEndedListener): () => void {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+function sessionEnded(inAnotherTab: boolean): void {
+  for (const listener of [...listeners]) listener(inAnotherTab)
+}
+
+// The browser fires `storage` in every tab but the one that wrote; a `null` key
+// is a `clear()`. A hint that is back by now is another sign-in's.
+globalThis.addEventListener?.('storage', (e) => {
+  const { key } = e as StorageEvent
+  if ((key === SIGNED_IN || key === null) && !looksSignedIn()) sessionEnded(true)
+})
 
 export function looksSignedIn(): boolean {
   try {

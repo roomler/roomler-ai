@@ -147,6 +147,18 @@ vi.mock('mediasoup-client', () => {
   }
 })
 
+// The Logout button's path (#5070) goes through the real auth store.
+vi.mock('@/api/client', () => ({ api: { get: vi.fn(), post: vi.fn(async () => ({})), put: vi.fn(), delete: vi.fn() } }))
+vi.mock('@/plugins/router', () => ({
+  default: { push: vi.fn(), currentRoute: { value: { meta: { auth: true } } } },
+}))
+vi.mock('@/composables/usePush', () => ({
+  subscribePush: vi.fn(async () => {}),
+  unsubscribePush: vi.fn(async () => {}),
+}))
+
+import { clearSignedIn, markSignedIn } from '@/api/session'
+import { useAuthStore } from '@/stores/auth'
 import { useConferenceStore } from '@/stores/conference'
 
 const REJOIN_KEY = 'roomler-call-rejoin'
@@ -565,5 +577,106 @@ describe('#5041: the connection a rejoin replaces, the folded room, the cap', ()
       'media:join on c2',
     ])
     expect(store.isInCall).toBe(true)
+  })
+})
+
+// The call belongs to the session that joined it. The page and its store live
+// on past a sign-out; the call, its camera and its microphone do not.
+describe('#5070: a session that ends takes its call with it', () => {
+  /** Another tab signs out: the hint goes there, and this tab hears of it. */
+  function signedOutInAnotherTab() {
+    localStorage.removeItem('roomler-signed-in')
+    window.dispatchEvent(new StorageEvent('storage', { key: 'roomler-signed-in', oldValue: '1', newValue: null }))
+  }
+  /** The next sign-in in this tab: its socket connects. */
+  async function signInAgain() {
+    markSignedIn()
+    socketBack('c2')
+    await new Promise((r) => setTimeout(r, 20))
+  }
+  /** A camera prompt, or a screen picker, that stays open until `answer`. */
+  function heldPrompt(name: 'getUserMedia' | 'getDisplayMedia') {
+    let answer!: () => void
+    const held = new Promise<void>((r) => (answer = r))
+    const asked = vi.fn()
+    Object.assign(navigator.mediaDevices, {
+      [name]: async () => {
+        asked()
+        await held
+        const s = new FakeMediaStream([fakeTrack('video')])
+        streams.push(s)
+        return s
+      },
+    })
+    return { answer, asked }
+  }
+
+  beforeEach(() => markSignedIn())
+  afterEach(() => localStorage.removeItem('roomler-signed-in'))
+
+  for (const [what, end] of [
+    ['the Logout button', () => useAuthStore().logout()],
+    ['a sign-out in another tab', async () => signedOutInAnotherTab()],
+    ['a session the server refused', async () => clearSignedIn()],
+  ] as const) {
+    it(`${what}: the call is left, its camera and microphone stop, and the next sign-in joins nothing`, async () => {
+      const store = await inCall()
+      await end()
+      expect(store.isInCall).toBe(false)
+      expect(store.roomId).toBeNull()
+      expect(streams[0].tracks.every((t) => t.stopped)).toBe(true)
+      expect(media.transports.every((t) => t.closed)).toBe(true)
+
+      wire.sent.length = 0
+      await signInAgain()
+      expect(rest.calls).toEqual([])
+      expect(sentTypes()).toEqual([])
+      expect(streams).toHaveLength(1)
+    })
+  }
+
+  it('during a join: it stops there, and the next sign-in joins nothing', async () => {
+    let answer!: (frame: Record<string, unknown>) => void
+    wire.answers.set('media:transport_created', new Promise((r) => (answer = r)) as never)
+    const store = useConferenceStore()
+    const joining = store.joinRoom('t1', 'r1', 'Room').then(
+      () => 'joined',
+      () => 'stopped',
+    )
+    signedOutInAnotherTab()
+    answer(transportCreated())
+    expect(await joining).toBe('stopped')
+    expect(store.isInCall).toBe(false)
+    expect(media.transports).toHaveLength(0)
+
+    wire.sent.length = 0
+    await signInAgain()
+    expect(sentTypes()).toEqual([])
+  })
+
+  it('while the camera prompt is open: what it hands over is stopped', async () => {
+    const store = useConferenceStore()
+    await store.joinRoom('t1', 'r1', 'Room')
+    const prompt = heldPrompt('getUserMedia')
+    const producing = store.produceLocalMedia().catch(() => {})
+    expect(prompt.asked).toHaveBeenCalled()
+    signedOutInAnotherTab()
+    prompt.answer()
+    await producing
+    expect(streams[0].tracks.every((t) => t.stopped)).toBe(true)
+    expect(store.localStream).toBeNull()
+    expect(media.produced).toHaveLength(0)
+  })
+
+  it('while the screen picker is open: what it hands over is stopped', async () => {
+    const store = await inCall()
+    const picker = heldPrompt('getDisplayMedia')
+    const sharing = store.startScreenShare().catch(() => {})
+    expect(picker.asked).toHaveBeenCalled()
+    signedOutInAnotherTab()
+    picker.answer()
+    await sharing
+    expect(streams[1].tracks.every((t) => t.stopped)).toBe(true)
+    expect(store.isScreenSharing).toBe(false)
   })
 })
