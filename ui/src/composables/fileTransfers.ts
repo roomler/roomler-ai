@@ -21,18 +21,23 @@ export function canPickFolder(): boolean {
  * #3740 — the files of a folder chosen with `<input webkitdirectory>`, as a
  * drop of the same folder gives them (`walkFolderEntry`): each one's path
  * starts with the folder's own name, hidden files and folders stay out, and the
- * same limits hold.
+ * same limits hold. `note` is what the person must be told of it, or null: that
+ * there is nothing to send, or that some files stay behind.
  */
-export function pickedFolderEntries(files: Iterable<File>): FolderEntry[] {
-  const out: FolderEntry[] = []
+export function pickedFolderEntries(files: Iterable<File>): { entries: FolderEntry[]; note: string | null } {
+  const entries: FolderEntry[] = []
+  let over = 0
   for (const file of files) {
     const relPath = file.webkitRelativePath || file.name
     const parts = relPath.split('/')
     if (parts.length - 1 > FOLDER_MAX_DEPTH || parts.some((p) => p.startsWith('.'))) continue
-    out.push({ file, relPath })
-    if (out.length >= FOLDER_MAX_FILES) break
+    if (entries.length < FOLDER_MAX_FILES) entries.push({ file, relPath })
+    else over++
   }
-  return out
+  let note: string | null = null
+  if (entries.length === 0) note = 'That folder has no files to send. Hidden files are left out.'
+  else if (over > 0) note = `A folder upload takes ${FOLDER_MAX_FILES} files: the other ${over} are not sent.`
+  return { entries, note }
 }
 
 /**

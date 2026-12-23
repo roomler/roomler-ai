@@ -41,7 +41,7 @@ from the session toolbar to pull one back.
 A folder arrives as itself, dropped or picked. Send `Reports`, which holds `q3.pdf` and a subfolder
 `old` with `q2.pdf`, and the remote machine gets `Reports/q3.pdf` and
 `Reports/old/q2.pdf`. An empty subfolder is not created there, and hidden files
-(names that start with a dot) stay behind.
+(names that start with a dot) stay behind. One folder upload takes 5000 files.
 
 Each transfer has a row in the session toolbar's transfers list, and a transfer
 continues while you keep working in the session. A row's percentage counts what
@@ -51,7 +51,9 @@ row shows that point. **Cancel** on a row stops that transfer, in either
 direction, and the row reads **Cancelled**. On a file of a folder you are sending,
 it stops the rest of that folder too; files that already arrived stay. A file you
 stop sending never shows up half-written in the folder: the remote machine
-removes what had arrived of it.
+removes what had arrived of it. At 100 % the whole file has arrived and is being
+put in its place, so a **Cancel** then comes too late: the row reads **Cancelled**
+and the file is there.
 
 A file you pull back is reported as downloaded only once every byte of it has
 arrived. If some are missing, the row says how many came, and nothing is saved.

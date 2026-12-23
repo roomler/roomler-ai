@@ -17,7 +17,8 @@ function picked(path: string): File {
   Object.defineProperty(f, 'webkitRelativePath', { value: path })
   return f
 }
-const paths = (list: string[]) => pickedFolderEntries(list.map(picked)).map((e) => e.relPath)
+const pick = (list: string[]) => pickedFolderEntries(list.map(picked))
+const paths = (list: string[]) => pick(list).entries.map((e) => e.relPath)
 
 describe('#3740 — the files of a picked folder', () => {
   it('keep the folder’s name once, and their place in it', () => {
@@ -34,6 +35,14 @@ describe('#3740 — the files of a picked folder', () => {
     const deep = (n: number) => `f/${'d/'.repeat(n - 1)}x`
     expect(paths([deep(FOLDER_MAX_DEPTH), deep(FOLDER_MAX_DEPTH + 1)])).toEqual([deep(FOLDER_MAX_DEPTH)])
     expect(paths(Array.from({ length: FOLDER_MAX_FILES + 1 }, (_, i) => `f/${i}`))).toHaveLength(FOLDER_MAX_FILES)
+  })
+  it('say what does not go: nothing to send, or more files than an upload takes', () => {
+    expect(pick([]).note).toMatch(/no files to send/)
+    expect(pick(['f/.env', 'f/.git/config']).note).toMatch(/no files to send/)
+    const many = (n: number) => ['f/.env', ...Array.from({ length: n }, (_, i) => `f/${i}`)]
+    expect(pick(many(FOLDER_MAX_FILES + 3)).note).toMatch(/takes 5000 files.*other 3/)
+    expect(pick(many(FOLDER_MAX_FILES)).note).toBeNull()
+    expect(pick(['f/a.txt', 'f/.env']).note).toBeNull()
   })
 })
 

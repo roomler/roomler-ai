@@ -3252,9 +3252,8 @@ async function onFilePicked(ev: Event) {
 }
 
 // #3740 — a folder picked instead of dropped: a phone, a tablet and the
-// keyboard have nothing to drag. It goes through the same queue under the same
-// names as a drop (`pickedFolderEntries`), into Downloads or, from the files
-// drawer, into the folder on screen when its button was pressed.
+// keyboard have nothing to drag. It takes a drop's queue and names
+// (`pickedFolderEntries`), into Downloads or the drawer's folder on screen.
 const folderInput = ref<HTMLInputElement | null>(null)
 const folderPickable = canPickFolder()
 let folderPickDest: string | undefined
@@ -3264,10 +3263,11 @@ function pickFolder(destPath?: string) {
 }
 async function onFolderPicked(ev: Event) {
   const input = ev.target as HTMLInputElement | null
-  const entries = pickedFolderEntries(input?.files ?? [])
+  const { entries, note } = pickedFolderEntries(input?.files ?? [])
   if (input) input.value = '' // allow re-picking the same folder
-  if (filesRefusal.value) showError(filesRefusal.value)
-  else await uploadMany(entries, folderPickDest)
+  if (filesRefusal.value) return showError(filesRefusal.value)
+  if (note) showSnackbar(note, 'warning', 10000)
+  await uploadMany(entries, folderPickDest)
 }
 
 // --- staging quick-access ---

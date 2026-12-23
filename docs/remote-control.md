@@ -9943,8 +9943,8 @@ to-activate, so the browser never sees a bait-and-switch.
   skipped. A folder can be picked too (#3740): Settings' "Upload folder →
   remote", and on a touch screen the files drawer's "Upload a folder here",
   open an `<input webkitdirectory>` whose files get the same paths, under the
-  same limits (`pickedFolderEntries`, `ui/src/composables/fileTransfers.ts:26`).
-  A paste carries flat files.
+  same limits (`pickedFolderEntries`, `ui/src/composables/fileTransfers.ts:27`).
+  A folder with nothing to send, or over the file limit, says so. A paste carries flat files.
   **A Transfers row moves in one place** (#3726). Every change to a row is a
   move that `moveTransfer` (`useRemoteControl.ts:16446`) applies, through
   `patchTransfer` (`useRemoteControl.ts:7583`):
@@ -9992,7 +9992,7 @@ to-activate, so the browser never sees a bait-and-switch.
   a later turn, `files:eof` finished the download first, and a whole file was
   saved short and read complete. At `files:eof` the viewer compares what arrived
   with what the device says it sent and with the size it offered
-  (`missingBytes`, `ui/src/composables/fileTransfers.ts:45`). A short download is
+  (`missingBytes`, `ui/src/composables/fileTransfers.ts:50`). A short download is
   an error that names both numbers, and nothing is saved; a file that grew while
   the device read it is whole. A save dialog the person closed reads as a
   cancel. Tests: `useRemoteControl.transfers.spec.ts` drives the
