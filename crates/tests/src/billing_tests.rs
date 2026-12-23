@@ -1130,19 +1130,65 @@ mod fr115 {
         /// FR-115 — the currencies every Price is sold in; `None` = USD and
         /// EUR, the shape the live Prices take once their EUR option exists.
         currencies: Arc<Mutex<Option<Vec<String>>>>,
-        /// #4462 — the customer's checkout sessions: (id, status).
-        sessions: Arc<Mutex<Vec<(String, String)>>>,
+        /// #4462 — the checkout sessions: (id, status, whose). `None` is
+        /// whichever customer is asked for.
+        sessions: Arc<Mutex<Vec<(String, String, Option<String>)>>>,
         /// #4462 — the customer's subscriptions: (id, status).
         subscriptions: Arc<Mutex<Vec<(String, String)>>>,
         /// #4462 — the path this Stripe answers with an error.
         refuses: Arc<Mutex<Option<String>>>,
+        /// #4462 — the POST at which two checkouts meet: neither is answered
+        /// before both have asked.
+        meets: Arc<Mutex<Option<(String, Arc<tokio::sync::Barrier>)>>>,
     }
 
     impl Fake {
         /// #4462 — a session left open at 3-D Secure.
         pub(super) fn leave_open(&self, session: &str) {
-            let row = (session.to_string(), "open".to_string());
+            let row = (session.to_string(), "open".to_string(), None);
             self.sessions.lock().unwrap().push(row);
+        }
+        /// #4462 — the same, for one customer.
+        pub(super) fn leave_open_of(&self, session: &str, customer: &str) {
+            let row = (session.into(), "open".into(), Some(customer.into()));
+            self.sessions.lock().unwrap().push(row);
+        }
+        /// The sessions that can still be paid.
+        pub(super) fn open_sessions(&self) -> Vec<String> {
+            let rows = self.sessions.lock().unwrap();
+            let open = rows.iter().filter(|(_, status, _)| status == "open");
+            open.map(|(id, _, _)| id.clone()).collect()
+        }
+        /// The next two POSTs of `path` are answered together.
+        pub(super) fn meet_at(&self, path: &str) {
+            let both = Arc::new(tokio::sync::Barrier::new(2));
+            *self.meets.lock().unwrap() = Some((path.to_string(), both));
+        }
+        async fn met(&self, path: &str) {
+            let meets = self.meets.lock().unwrap().clone();
+            let Some((_, both)) = meets.filter(|(at, _)| at == path) else {
+                return;
+            };
+            let met = tokio::time::timeout(std::time::Duration::from_secs(10), both.wait());
+            met.await.expect("only one checkout came");
+            *self.meets.lock().unwrap() = None;
+        }
+        /// Records a POST and gives it an id of its own: `name`, `name2`, ...
+        fn create(&self, name: &str, path: &str, form: Vec<(String, String)>) -> String {
+            let mut calls = self.calls.lock().unwrap();
+            let before = calls
+                .iter()
+                .filter(|c| c.method == "POST" && c.path == path);
+            let id = match before.count() {
+                0 => name.to_string(),
+                n => format!("{name}{}", n + 1),
+            };
+            calls.push(Call {
+                method: "POST",
+                path: path.to_string(),
+                form,
+            });
+            id
         }
         pub(super) fn holds_subscription(&self, sub: &str, status: &str) {
             let row = (sub.to_string(), status.to_string());
@@ -1164,6 +1210,19 @@ mod fr115 {
                 return (axum::http::StatusCode::BAD_REQUEST, axum::Json(error)).into_response();
             }
             axum::Json(body).into_response()
+        }
+        /// Whose lists were read: the customer each GET named, "" for none.
+        pub(super) fn customers_asked_for(&self) -> Vec<String> {
+            let lists = self.calls().into_iter().filter(|c| {
+                c.method == "GET"
+                    && matches!(
+                        c.path.as_str(),
+                        "/v1/checkout/sessions" | "/v1/subscriptions"
+                    )
+            });
+            lists
+                .map(|c| c.field("customer").unwrap_or_default().to_string())
+                .collect()
         }
         fn calls(&self) -> Vec<Call> {
             self.calls.lock().unwrap().clone()
@@ -1212,23 +1271,28 @@ mod fr115 {
             .route(
                 "/v1/customers",
                 post(|State(f): State<Fake>, Form(form): Form<Vec<(String, String)>>| async move {
-                    f.record("POST", "/v1/customers".into(), form);
-                    axum::Json(serde_json::json!({ "id": "cus_fake" }))
+                    let id = f.create("cus_fake", "/v1/customers", form);
+                    f.met("/v1/customers").await;
+                    axum::Json(serde_json::json!({ "id": id }))
                 }),
             )
             .route(
                 "/v1/checkout/sessions",
                 post(|State(f): State<Fake>, Form(form): Form<Vec<(String, String)>>| async move {
-                    f.record("POST", "/v1/checkout/sessions".into(), form);
-                    axum::Json(serde_json::json!({ "id": "cs_fake", "url": "https://checkout.example/cs_fake" }))
+                    let customer = form.iter().find(|(k, _)| k == "customer").map(|(_, v)| v.clone());
+                    let id = f.create("cs_fake", "/v1/checkout/sessions", form);
+                    f.sessions.lock().unwrap().push((id.clone(), "open".into(), customer));
+                    f.met("/v1/checkout/sessions").await;
+                    axum::Json(serde_json::json!({ "id": id, "url": format!("https://checkout.example/{id}") }))
                 })
                 .get(|State(f): State<Fake>, Query(q): Query<Vec<(String, String)>>| async move {
                     let want = q.iter().find(|(k, _)| k == "status").map(|(_, v)| v.clone());
                     let customer = q.iter().find(|(k, _)| k == "customer").map(|(_, v)| v.clone());
                     f.record("GET", "/v1/checkout/sessions".into(), q);
                     let rows: Vec<_> = f.sessions.lock().unwrap().iter()
-                        .filter(|(_, s)| want.as_ref().is_none_or(|w| w == s))
-                        .map(|(id, s)| serde_json::json!({ "id": id, "status": s, "mode": "subscription", "customer": customer }))
+                        .filter(|(_, s, _)| want.as_ref().is_none_or(|w| w == s))
+                        .filter(|(_, _, whose)| whose.is_none() || *whose == customer)
+                        .map(|(id, s, _)| serde_json::json!({ "id": id, "status": s, "mode": "subscription", "customer": customer }))
                         .collect();
                     let list = serde_json::json!({ "object": "list", "data": rows, "has_more": false });
                     f.answer("/v1/checkout/sessions", list)
@@ -1241,7 +1305,7 @@ mod fr115 {
                     f.record("POST", path.clone(), vec![]);
                     let answer = f.answer(&path, serde_json::json!({ "id": id, "status": "expired" }));
                     if answer.status().is_success() {
-                        f.sessions.lock().unwrap().retain(|(s, _)| *s != id);
+                        f.sessions.lock().unwrap().retain(|(s, _, _)| *s != id);
                     }
                     answer
                 }),
@@ -3233,6 +3297,75 @@ mod abandoned {
         );
     }
 
+    /// Two people of an org that never checked out start a checkout in the same
+    /// moment. The org gets one customer, so the next checkout finds what they
+    /// left open: until then the first one's session, sold to a customer no
+    /// row named, could be paid for a day beside any other.
+    #[tokio::test]
+    async fn two_first_checkouts_at_once_leave_no_customer_behind() {
+        let fake = Fake::default();
+        let (app, _) = spawn_on(fake.clone()).await;
+        let t = app.seed_tenant("abandoned-two-first").await;
+        fake.meet_at("/v1/customers");
+        let (a, b) = tokio::join!(
+            checkout(&app, &t, json!({ "plan": "pro" })),
+            checkout(&app, &t, json!({ "plan": "pro" })),
+        );
+        let answers = [a.status().as_u16(), b.status().as_u16()];
+        assert!(answers.contains(&200), "nobody can pay: {answers:?}");
+
+        let next = checkout(&app, &t, json!({ "plan": "pro" })).await;
+        assert_eq!(next.status().as_u16(), 200);
+        let next: serde_json::Value = next.json().await.unwrap();
+        let open = fake.open_sessions();
+        assert_eq!(open.len(), 1, "more than one can be paid: {open:?}");
+        assert_eq!(
+            next["url"],
+            format!("https://checkout.example/{}", open[0]),
+            "the open one is not the one just given out"
+        );
+    }
+
+    /// Two checkouts of an org make their sessions in the same moment, each
+    /// too early to see the other's before. One is given out and stays; the
+    /// other is refused, and is ended.
+    #[tokio::test]
+    async fn two_checkouts_at_once_give_out_one_that_can_be_paid() {
+        let fake = Fake::default();
+        let (app, _) = spawn_on(fake.clone()).await;
+        let t = app.seed_tenant("abandoned-two-retries").await;
+        let stripe = Stripe {
+            app: &app,
+            tenant: &t.tenant_id,
+            at: now(),
+        };
+        stripe.abandon("sub_a", "in_a").await;
+        fake.meet_at("/v1/checkout/sessions");
+
+        let (a, b) = tokio::join!(
+            checkout(&app, &t, json!({ "plan": "pro" })),
+            checkout(&app, &t, json!({ "plan": "business" })),
+        );
+        let mut given = Vec::new();
+        let mut answers = Vec::new();
+        for resp in [a, b] {
+            let status = resp.status().as_u16();
+            let body: serde_json::Value = resp.json().await.unwrap();
+            answers.push(status);
+            if status == 200 {
+                given.push(body["url"].as_str().unwrap().to_string());
+            }
+        }
+        answers.sort_unstable();
+        assert_eq!(answers, [200, 409], "given out: {given:?}");
+        let open = fake.open_sessions();
+        let open: Vec<_> = open
+            .iter()
+            .map(|id| format!("https://checkout.example/{id}"))
+            .collect();
+        assert_eq!(open, given, "what can be paid is what was given out");
+    }
+
     /// An org whose stored customer id is empty gets a customer of its own: a
     /// list asked for no customer would be everyone's.
     #[tokio::test]
@@ -3250,17 +3383,15 @@ mod abandoned {
             )
             .await
             .unwrap();
-        fake.leave_open("cs_other");
+        fake.leave_open_of("cs_other", "cus_other");
 
         let resp = checkout(&app, &t, json!({ "plan": "pro" })).await;
         assert_eq!(resp.status().as_u16(), 200);
-        let paths = fake.paths();
         assert!(
-            !paths
-                .iter()
-                .any(|p| p == "GET /v1/checkout/sessions" || p.ends_with("/expire")),
-            "{paths:?}"
+            !fake.customers_asked_for().contains(&String::new()),
+            "a list was asked for no customer"
         );
+        assert_eq!(fake.open_sessions(), ["cs_other", "cs_fake"]);
         let row = billing_of(&app, &t.tenant_id).await;
         let customer = row.get_document("billing").unwrap().get_str("customer_id");
         assert_eq!(customer.unwrap(), "cus_fake");
