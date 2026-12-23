@@ -265,10 +265,14 @@ async fn a_heartbeat_brings_a_dropped_member_back() {
 }
 
 /// Row 13 — a pod that boots while Redis refuses, or says nothing, is up at
-/// once and not ready, and is ready soon after Redis answers. No restart.
+/// once and not ready, and is ready soon after Redis answers. No restart. Its
+/// database knows of a Redis: a pod before it had an answer.
 #[tokio::test]
 async fn a_pod_that_boots_without_redis_has_it_once_it_answers() {
+    let before = TestApp::spawn().await;
+    assert!(before.state.redis_pubsub.is_some(), "this cell needs Redis");
     for refuses in [true, false] {
+        let database = before.db.name().to_string();
         let fwd = RedisBlackout::start(&test_redis_url()).await;
         let via = fwd.url_for(&test_redis_url());
         if refuses {
@@ -276,7 +280,10 @@ async fn a_pod_that_boots_without_redis_has_it_once_it_answers() {
         } else {
             fwd.swallow();
         }
-        let boot = TestApp::spawn_with_settings(move |s| s.redis.url = via);
+        let boot = TestApp::spawn_with_settings(move |s| {
+            s.redis.url = via;
+            s.database.name = database;
+        });
         let Ok(app) = tokio::time::timeout(Duration::from_secs(30), boot).await else {
             panic!("refuses: {refuses}: the pod is still not up after 30 s");
         };
@@ -312,4 +319,123 @@ async fn a_pod_that_boots_without_redis_has_it_once_it_answers() {
         redis.kv_set_ex(&key, "v", 30).await.unwrap();
         assert_eq!(redis.kv_get(&key).await.unwrap().as_deref(), Some("v"));
     }
+}
+
+/// A server that has no Redis (one pod, the default URL, nothing behind it)
+/// runs the jobs that pods share by itself, and serves what a server without
+/// one serves. No Redis ever answered a server on its database, so there is no
+/// outage to wait out, and no other pod that could run them.
+#[tokio::test]
+async fn a_server_whose_redis_never_answered_runs_the_shared_jobs_itself() {
+    let nobody = RedisBlackout::start(&test_redis_url()).await;
+    let url = nobody.url_for(&test_redis_url());
+    nobody.refuse().await;
+    let app = TestApp::spawn_with_settings(move |s| {
+        s.redis.url = url;
+        s.redis.connection_timeout_ms = 1000;
+    })
+    .await;
+    let ran = roomler_ai_mod_network::relay_allowance::run_job_once(
+        app.state.network(),
+        bson::DateTime::now(),
+    )
+    .await;
+    assert!(ran.is_some(), "a job the pods share did not run");
+    assert!(
+        app.state.redis_pubsub.is_none() && app.state.cluster_directory.is_none(),
+        "a Redis nobody ever saw is taken for one that is away"
+    );
+}
+
+/// Row 2 — the queue of events published behind a read loop is bounded, and an
+/// event that waited longer than it is news is not sent when Redis answers
+/// again: the room would see people type who stopped long ago.
+#[tokio::test]
+async fn what_an_outage_held_too_long_is_not_published() {
+    use roomler_core::ws::{redis_pubsub::RedisPubSub, sub_probe::ProbeSettings};
+    let origin = || format!("queue-test/{}", uuid::Uuid::new_v4().simple());
+    let fwd = RedisBlackout::start(&test_redis_url()).await;
+    let ps = RedisPubSub::new(&fwd.url_for(&test_redis_url()), origin())
+        .await
+        .expect("this cell needs Redis");
+    let direct = RedisPubSub::new(&test_redis_url(), origin()).await.unwrap();
+    let (tx, mut rx) = tokio::sync::broadcast::channel::<String>(4096);
+    let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    RedisPubSub::subscribe_with_reconnect(
+        test_redis_url(),
+        tx,
+        alive.clone(),
+        direct.connection(),
+        ProbeSettings::OFF,
+    );
+    while !alive.load(std::sync::atomic::Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let run = uuid::Uuid::new_v4().to_string();
+    let event = |n: u32| json!({ "queue_test": run, "n": n }).to_string();
+
+    fwd.swallow();
+    let taken = (0..300).filter(|n| ps.publish_behind(event(*n))).count();
+    assert!((256..300).contains(&taken), "the queue took {taken}");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    fwd.pass();
+    let back = Instant::now();
+    while ps.ping().await.is_err() || !ps.publish_behind(event(1000)) {
+        assert!(
+            back.elapsed() < Duration::from_secs(30),
+            "Redis is not back"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let mut heard = Vec::new();
+    while heard.last() != Some(&1000) {
+        let next = tokio::time::timeout(Duration::from_secs(15), rx.recv()).await;
+        let frame = next.unwrap_or_else(|_| panic!("the new event never came: {heard:?}"));
+        let frame: serde_json::Value = serde_json::from_str(&frame.unwrap()).unwrap_or_default();
+        if frame["queue_test"] == run.as_str() {
+            heard.push(frame["n"].as_u64().unwrap());
+        }
+    }
+    assert_eq!(heard, [1000], "events of the outage were sent after it");
+}
+
+/// Row 2 — a device that goes while Redis is silent is gone at once: its last
+/// heartbeat's refresh is ended with the connection, and does not hold its
+/// teardown for the 3 s the write may take.
+#[tokio::test]
+async fn a_refresh_under_way_does_not_hold_the_devices_teardown() {
+    let (app, fwd) = behind_a_forwarder().await;
+    let t = app.seed_tenant("redis-teardown").await;
+    let (agent, token) = crate::agent_presence_tests::enroll(&app, &t, "mach-redis-td").await;
+    let mut ws = crate::agent_presence_tests::connect_agent(&app, &token).await;
+    let id = ObjectId::parse_str(&agent).unwrap();
+    let hub = &app.state.fleet().rc_hub;
+    let redis = app.state.redis_pubsub.clone().unwrap().connection();
+    while !hub.is_agent_online(id) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    fwd.swallow();
+    let beat = json!({ "t": "rc:agent.heartbeat", "rss_mb": 1, "cpu_pct": 0.0,
+        "active_sessions": 0, "companion_version": "0.0.9" });
+    ws.send(Message::Text(beat.to_string().into()))
+        .await
+        .unwrap();
+    let agents = app.db.collection::<bson::Document>("agents");
+    let beaten = doc! { "_id": id, "companion_version": "0.0.9" };
+    while agents.find_one(beaten.clone()).await.unwrap().is_none() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The refresh is the handler's last step.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(redis.timeouts(), 0, "too slow a machine for this cell");
+
+    let closed = Instant::now();
+    ws.close(None).await.unwrap();
+    while hub.is_agent_online(id) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let took = closed.elapsed();
+    assert!(took < SOON, "its teardown waited {took:?} for the refresh");
 }
