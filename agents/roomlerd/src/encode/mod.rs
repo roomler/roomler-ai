@@ -809,15 +809,30 @@ pub const MAX_BITRATE_BPS: u32 = 40_000_000;
 /// open clears most driver states and its first frame is an IDR), and at
 /// 9 exits the pump CLEANLY — dropping the shared pipeline so followers
 /// detach and the viewer renegotiates, possibly onto a different codec.
-/// Any successful encode resets the ladder. Only the ffmpeg-encoder pump
+/// Any successful encode resets the ladder. #5115 — an [`EncoderSpent`] error
+/// goes straight to the next rebuild. Only the ffmpeg-encoder pump
 /// consumes it, hence the feature-scoped dead_code allow (the `mod tests`
 /// use does not count for a non-test build — the aimd/viewer_rate
 /// pattern).
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct EncodeErrorLadder {
+    /// Errors in a row, for the logs.
     consecutive: u32,
+    /// Where the ladder stands: the same count, but an [`EncoderSpent`] error
+    /// moves it to the next rebuild (#5115).
+    rung: u32,
 }
+
+/// #5115 — an encode error whose encoder must be handed nothing more, not
+/// even the flush at its end: the next call into it may never return. Two
+/// things make one: a QSV frame that came back with no type
+/// (`encode::ffmpeg`), and an encoder thread that did not answer within its
+/// bound ([`thread::ANSWER_WITHIN`]). [`EncodeErrorLadder`] answers it with a
+/// fresh encoder at once.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct EncoderSpent(pub(crate) String);
 
 #[cfg_attr(not(feature = "ffmpeg-encoder"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -835,11 +850,16 @@ impl EncodeErrorLadder {
     const REBUILD_EVERY: u32 = 3;
     const EXIT_AT: u32 = 9;
 
-    pub fn on_error(&mut self) -> EncodeErrorAction {
+    pub fn on_error(&mut self, e: &anyhow::Error) -> EncodeErrorAction {
         self.consecutive += 1;
-        if self.consecutive >= Self::EXIT_AT {
+        self.rung = if e.is::<EncoderSpent>() {
+            (self.rung / Self::REBUILD_EVERY + 1) * Self::REBUILD_EVERY
+        } else {
+            self.rung + 1
+        };
+        if self.rung >= Self::EXIT_AT {
             EncodeErrorAction::ExitPump
-        } else if self.consecutive.is_multiple_of(Self::REBUILD_EVERY) {
+        } else if self.rung.is_multiple_of(Self::REBUILD_EVERY) {
             EncodeErrorAction::Rebuild
         } else {
             EncodeErrorAction::Retry
@@ -847,7 +867,7 @@ impl EncodeErrorLadder {
     }
 
     pub fn on_success(&mut self) {
-        self.consecutive = 0;
+        *self = Self::default();
     }
 
     pub fn consecutive(&self) -> u32 {
@@ -2194,7 +2214,8 @@ mod tests {
     fn encode_error_ladder_escalates_retry_rebuild_exit() {
         use EncodeErrorAction::*;
         let mut l = EncodeErrorLadder::default();
-        let seq: Vec<_> = (0..9).map(|_| l.on_error()).collect();
+        let e = anyhow::anyhow!("hw says no");
+        let seq: Vec<_> = (0..9).map(|_| l.on_error(&e)).collect();
         assert_eq!(
             seq,
             [
@@ -2204,7 +2225,42 @@ mod tests {
         // A success anywhere resets the ladder to the beginning.
         l.on_success();
         assert_eq!(l.consecutive(), 0);
-        assert_eq!(l.on_error(), Retry);
+        assert_eq!(l.on_error(&e), Retry);
+    }
+
+    /// #5115 — an encoder that must take nothing more is replaced at its first
+    /// error, wherever the ladder stands, and still by two fresh encoders at
+    /// most: the third such error in a row ends the pump, as the ninth error
+    /// of any other kind does. That kind keeps its own steps around it.
+    #[test]
+    fn a_spent_encoder_is_rebuilt_at_once_and_other_errors_keep_the_ladder() {
+        use EncodeErrorAction::*;
+        let spent = || anyhow::Error::from(EncoderSpent("no frame type".into()));
+        let other = || anyhow::anyhow!("no frame type");
+        let run = |errors: &[anyhow::Error]| {
+            let mut l = EncodeErrorLadder::default();
+            let seq: Vec<_> = errors.iter().map(|e| l.on_error(e)).collect();
+            assert_eq!(l.consecutive() as usize, errors.len(), "it counts errors");
+            seq
+        };
+        assert_eq!(
+            run(&[spent(), spent(), spent()]),
+            [Rebuild, Rebuild, ExitPump]
+        );
+        assert_eq!(
+            run(&[other(), spent(), other(), other(), other()]),
+            [Retry, Rebuild, Retry, Retry, Rebuild],
+            "after its rebuild the other kind starts the next rung"
+        );
+        // The type is what counts: the same words from any other error retry,
+        // and a context put on it changes nothing.
+        assert_eq!(run(&[other()]), [Retry]);
+        assert_eq!(run(&[spent().context("on the pump")]), [Rebuild]);
+        let mut l = EncodeErrorLadder::default();
+        for _ in 0..12 {
+            assert_eq!(l.on_error(&spent()), Rebuild);
+            l.on_success();
+        }
     }
 
     // P8 Phase 5 — the quality-stats → QP recovery. NVENC/QSV pass
