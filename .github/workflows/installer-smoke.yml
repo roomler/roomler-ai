@@ -1556,11 +1556,12 @@ jobs:
           # #4196, #5113 — starts the process that opens $target to read it, sharing
           # read only, while the old product's removal runs: hold-4196.ps1, which
           # the #4196 step writes. msiexec starts once it follows the log, or the
-          # open can come late. Its caller waits for it to end.
-          function Start-FileHold([string]$log, [string]$target, [string]$holdOut) {
+          # open can come late. Its caller waits for it to end. With -ToEnd the hold
+          # outlasts msiexec, and a rollback with it.
+          function Start-FileHold([string]$log, [string]$target, [string]$holdOut, [switch]$ToEnd) {
             $holder = Join-Path $env:RUNNER_TEMP 'hold-4196.ps1'
             $hp = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -WindowStyle Hidden `
-              -ArgumentList "-NoProfile -File `"$holder`" -Log `"$log`" -Target `"$target`" -Out `"$holdOut`""
+              -ArgumentList "-NoProfile -File `"$holder`" -Log `"$log`" -Target `"$target`" -Out `"$holdOut`"$(if ($ToEnd) { ' -ToEnd' })"
             $null = $hp.Handle
             $until = [DateTime]::UtcNow.AddSeconds(60)
             while (-not ((Test-Path -LiteralPath $holdOut) -and (Select-String -LiteralPath $holdOut -SimpleMatch ' start pid=' -Quiet))) {
@@ -1941,10 +1942,11 @@ jobs:
 
           $holder = Join-Path $env:RUNNER_TEMP 'hold-4196.ps1'
           @'
-          param([string]$Log, [string]$Target, [string]$Out, [int]$TimeoutSec = 360)
+          param([string]$Log, [string]$Target, [string]$Out, [int]$TimeoutSec = 360, [switch]$ToEnd)
           # Opens $Target to read it, sharing read only, on the old product's
           # InstallInitialize (the log's second), and lets go once Windows
-          # Installer has scheduled its boot-time delete. Nothing else.
+          # Installer has scheduled its boot-time delete, or with -ToEnd once
+          # msiexec has ended (#5113). Nothing else.
           $ErrorActionPreference = 'Stop'
           $clock = [Diagnostics.Stopwatch]::StartNew()
           function Note([string]$s) { [IO.File]::AppendAllText($Out, "HOLD $([DateTime]::UtcNow.ToString('HH:mm:ss.fff')) +$($clock.ElapsedMilliseconds)ms $s`r`n") }
@@ -1993,7 +1995,7 @@ jobs:
                 }
               } elseif ($state -eq 'holding') {
                 if ($line -match 'roomlerd\.exe|Note: 1: 2329|Info 1903') { Note "SEEN $line" }
-                if ($line -match 'Info 1903\..*roomlerd\.exe' -or $line -match 'Action ended [0-9:]+: INSTALL\.') {
+                if (-not $ToEnd -and ($line -match 'Info 1903\..*roomlerd\.exe' -or $line -match 'Action ended [0-9:]+: INSTALL\.')) {
                   $h.Dispose(); $h = $null; $state = 'released'; Note "RELEASE on: $line"
                 }
               } else {
@@ -2462,6 +2464,182 @@ jobs:
           }
           if ($failures) { throw "#5098, #5110, #5113: $($failures -join ' | ')" }
 
+      # #5113 — a replacement of roomlerd.exe that an EARLIER install left for the
+      # next boot. Where the file is still held when Windows Installer has to put
+      # one in place, it schedules a pair: a delete of the path, then a rename of
+      # its own copy (TBM….tmp, in the install folder) onto it. Until the boot
+      # nothing takes that pair back, so an upgrade that succeeds in between
+      # would have the older roomlerd.exe put over its own at that boot: the
+      # product of N+1 with the file of N. Five hops, each a real upgrade, from
+      # what the step above left (0.4.9002):
+      #   1. A rollback with the file held to the end leaves the pair, with the
+      #      old product's file. The positive control of 2.
+      #   2. The next upgrade succeeds: nothing may be pending for the path.
+      #   3. An upgrade that succeeds with the file held to the end needs its OWN
+      #      pair (exit 3010): it stays. The control of the fix.
+      #   4. An upgrade that fails after that, held until its own delete is
+      #      scheduled. In the rollback Windows Installer takes the FIRST delete
+      #      of the path back, not its own, which is the last: the next boot
+      #      would find no file to put there and still delete the one there is.
+      #   5. The next upgrade succeeds: 3's pair is the older one now.
+      #
+      # A runner cannot boot again, so Get-AfterBoot replays the entries as
+      # MoveFileEx documents them: in the order they were issued, an empty
+      # destination a delete, and a rename onto a file that is there only with
+      # the `!` of MOVEFILE_REPLACE_EXISTING. Every build here has the same
+      # bytes, so the file is told by its name.
+      #
+      # The MSIs are pm-7 at another version, edited in place: a build of one
+      # takes 11 s. Each has a newer roomlerd.exe by its File table, as every
+      # release has, so Windows Installer copies it.
+      #
+      # Negative control: without #5113's second fix 2 and 5 end with the older
+      # file, and 4 with none.
+      - name: "A replacement of roomlerd.exe that an earlier install left for the boot never goes over a newer one, and this install's own stays (#5113)"
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          . $env:INSTALLER_RUN
+          . $env:PM_CELLS
+          $ErrorActionPreference = 'Stop'
+          $folder = "$env:ProgramFiles\Roomler"
+          $exe = Join-Path $folder 'roomlerd.exe'
+
+          # pm-7 as another release: its own product and package codes, and a
+          # newer roomlerd.exe. The Upgrade table's versions are key columns,
+          # which an UPDATE cannot change.
+          function New-Release([string]$version, [string]$name) {
+            $path = Join-Path $out $name
+            Copy-Item -LiteralPath (Join-Path $out 'pm-7.msi') -Destination $path -Force
+            $code = '2A8E9C2D-3F1A-5E3F-C2B4-7C2F3D8F5E02'
+            Edit-Msi $path @(
+              "UPDATE ``Property`` SET ``Value``='$version' WHERE ``Property``='ProductVersion'",
+              "UPDATE ``Property`` SET ``Value``='{$([guid]::NewGuid().ToString().ToUpperInvariant())}' WHERE ``Property``='ProductCode'",
+              "UPDATE ``File`` SET ``Version``='$version.0' WHERE ``File``='roomler_agent_exe'",
+              "DELETE FROM ``Upgrade``",
+              "INSERT INTO ``Upgrade`` (``UpgradeCode``, ``VersionMax``, ``Attributes``, ``ActionProperty``) VALUES ('{$code}', '$version', 1, 'WIX_UPGRADE_DETECTED')",
+              "INSERT INTO ``Upgrade`` (``UpgradeCode``, ``VersionMin``, ``Attributes``, ``ActionProperty``) VALUES ('{$code}', '$version', 2, 'WIX_DOWNGRADE_DETECTED')"
+            )
+            $wi = New-Object -ComObject WindowsInstaller.Installer
+            $info = $wi.GetType().InvokeMember('SummaryInformation', 'GetProperty', $null, $wi, @([string]$path, 1))
+            [void]$info.GetType().InvokeMember('Property', 'SetProperty', $null, $info, @(9, "{$([guid]::NewGuid().ToString().ToUpperInvariant())}"))
+            [void]$info.GetType().InvokeMember('Persist', 'InvokeMethod', $null, $info, $null)
+            foreach ($o in $info, $wi) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+            $path
+          }
+
+          # The pending operations that name a file in the install folder, in order.
+          function Get-FolderOps {
+            $sm = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+            foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+              $ops = [string[]]@($sm.GetValue($name) | Where-Object { $null -ne $_ })
+              if ($ops.Count % 2) { throw "${name}: $($ops.Count) strings do not pair up: $($ops -join ' | ')" }
+              for ($i = 0; $i -lt $ops.Count; $i += 2) {
+                $src, $dst = $ops[$i, ($i + 1)] | ForEach-Object { $_ -replace '^\*\d+', '' -replace '^!', '' -replace '^\\\?\?\\', '' }
+                if (-not "$src|$dst".ToLowerInvariant().Contains($folder.ToLowerInvariant() + '\')) { continue }
+                [pscustomobject]@{ Src = $src; Dst = $dst; Replace = $ops[$i + 1] -match '^(\*\d+)?!'; Text = "$($ops[$i]) -> $(if ($dst) { $ops[$i + 1] } else { '(delete)' })" }
+              }
+            }
+          }
+          # What is at $exe after the boot: '' for no file, or the name the file
+          # there has now. PowerShell's hashtables ignore case, as Windows does.
+          function Get-AfterBoot($ops) {
+            $at = @{}
+            $is = { param($p) if ($at.ContainsKey($p)) { $at[$p] } elseif (Test-Path -LiteralPath $p) { Split-Path -Leaf $p } else { '' } }
+            foreach ($op in $ops) {
+              $moved = & $is $op.Src
+              if (-not $op.Dst) { $at[$op.Src] = '' }
+              elseif ($moved -and ($op.Replace -or -not (& $is $op.Dst))) { $at[$op.Dst] = $moved; $at[$op.Src] = '' }
+            }
+            & $is $exe
+          }
+
+          # One upgrade, to the exit code it has to end with. $hold: '', 'early'
+          # (until the delete is scheduled) or 'to-end'. Returns what is pending.
+          function Invoke-Hop([string]$label, [string]$msi, [int]$want, [string]$hold, [string]$product) {
+            $log = Join-Path $logDir "$label.log"
+            $holdOut = Join-Path $logDir "$label.hold.txt"
+            $exit = 0
+            $hp = if ($hold) { Start-FileHold $log $exe $holdOut -ToEnd:($hold -eq 'to-end') }
+            try {
+              # EnableSystemContext is refused in every one of them, and runs
+              # only where the command line asks for the mode.
+              Invoke-Installer -Label "msiexec /i $(Split-Path -Leaf $msi), $label" -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 `
+                -Arguments "/i `"$msi`" /qn /norestart /l*v! `"$log`"$(if ($want -eq 1603) { ' ENABLE_SYSTEM_CONTEXT=1' })"
+            } catch {
+              if ($_.Exception.Message -notmatch ' exited (3010|1603)\b') { throw }
+              $exit = [int]$Matches[1]
+            } finally {
+              if ($hp) { Wait-FileHold $hp $holdOut | Out-Null }
+            }
+            Write-Host "${label}: msiexec exit $exit"
+            Select-String -LiteralPath $log -Pattern 'roomler_msi_ca: (list|spare|older):', 'Info 190[234]\..*roomlerd\.exe', 'Executing op: FileUndoRebootReplace\(.*roomlerd\.exe', 'CustomAction \w+ returned actual error' |
+              ForEach-Object { Write-Host "$($_.LineNumber): $($_.Line.Trim())" }
+            $ops = @(Get-FolderOps)
+            $ops | ForEach-Object { Write-Host "${label}: pending: $($_.Text)" }
+            if ($exit -ne $want) { throw "${label}: msiexec exited $exit, want $want" }
+            if ($hold) { Assert-DeleteScheduled $log $exe }
+            Assert-Mode $label $false $product
+            if (-not (Test-Path -LiteralPath $exe)) { throw "${label}: $exe is gone" }
+            $ops
+          }
+          function Get-Onto($ops) { @($ops | Where-Object { $_.Dst -ieq $exe }) }
+
+          $wrong = @()
+          function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error title=#5113, a replacement left for the boot::$what" }
+          # Nothing pending for the path, and the older copies' own deletes.
+          function Test-Cleared([string]$label, $ops, [string[]]$older) {
+            $boot = Get-AfterBoot $ops
+            Write-Host "${label}: the next boot leaves roomlerd.exe = $(if ($boot) { $boot } else { 'no file' })"
+            if ($boot -ne 'roomlerd.exe') { Add-Wrong "${label}: the next boot puts $(if ($boot) { "$boot, the older file, over the new" } else { 'no file at' }) roomlerd.exe" }
+            $named = @($ops | Where-Object { $_.Src -ieq $exe -or $_.Dst -ieq $exe })
+            if ($named) { Add-Wrong "${label}: still pending for roomlerd.exe: $(($named | ForEach-Object Text) -join '; ')" }
+            foreach ($copy in $older) {
+              if (-not @($ops | Where-Object { $_.Src -ieq $copy -and -not $_.Dst })) { Add-Wrong "${label}: the older copy $copy is not deleted at the boot" }
+            }
+          }
+
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $r1 = New-Release '0.4.9003' 'pm-13.msi'
+          $r2 = New-Release '0.4.9004' 'pm-14.msi'
+          $r3 = New-Release '0.4.9005' 'pm-15.msi'
+          foreach ($m in $r1, $r2, $r3) { Set-RefusedStep $m 'EnableSystemContext' 'enable-system-context' }
+          Write-Host ("three releases edited in {0:n1} s" -f $clock.Elapsed.TotalSeconds)
+          if (@(Get-FolderOps | Where-Object { $_.Src -ieq $exe -or $_.Dst -ieq $exe })) { throw 'before the cell something is already pending for roomlerd.exe, so it cannot tell its own apart' }
+
+          # 1. The rollback under a hold that outlasts it.
+          $ops = Invoke-Hop 'older-1-rolled-back-held' $r1 1603 'to-end' '0.4.9002'
+          $onto = Get-Onto $ops
+          $boot = Get-AfterBoot $ops
+          if (-not $onto -or $boot -notlike 'TBM*.tmp') { throw "older-1: want a rename of the old product's file pending onto roomlerd.exe, found $($onto.Count), and the boot leaves '$boot': the cell proves nothing" }
+          $old1 = @($onto | ForEach-Object Src)
+
+          # 2. THE regression cell.
+          $ops = Invoke-Hop 'older-2-upgraded' $r1 0 '' '0.4.9003'
+          Test-Cleared 'older-2-upgraded' $ops $old1
+
+          # 3. This install's own replacement stays.
+          $before = @(Get-Onto $ops | ForEach-Object Src)
+          $ops = Invoke-Hop 'older-3-upgraded-held' $r2 3010 'to-end' '0.4.9004'
+          $own = @(Get-Onto $ops | Where-Object { $_.Src -notin $before })
+          $boot = Get-AfterBoot $ops
+          if ($own.Count -ne 1 -or $boot -ne (Split-Path -Leaf $own[0].Src)) { throw "older-3: want this install's own file at roomlerd.exe after the boot, found $($own.Count) of its renames, and the boot leaves '$boot'" }
+          Write-Host "older-3: the boot puts this install's own file in place, $boot"
+
+          # 4. A failed upgrade after it: some file is there after the boot.
+          $ops = Invoke-Hop 'older-4-rolled-back' $r3 1603 'early' '0.4.9004'
+          $boot = Get-AfterBoot $ops
+          Write-Host "older-4: the next boot leaves roomlerd.exe = $(if ($boot) { $boot } else { 'no file' })"
+          if ($boot -ne (Split-Path -Leaf $own[0].Src)) { Add-Wrong "older-4-rolled-back: the next boot leaves $(if ($boot) { $boot } else { 'NO FILE' }) at roomlerd.exe, want the installed product's own, $(Split-Path -Leaf $own[0].Src)" }
+
+          # 5. And 3's replacement is an older one for the next upgrade.
+          $ops = Invoke-Hop 'older-5-upgraded' $r3 0 '' '0.4.9005'
+          Test-Cleared 'older-5-upgraded' $ops $own[0].Src
+          Write-Host ("the five hops: {0:n0} s" -f $clock.Elapsed.TotalSeconds)
+          if ($wrong) { throw "#5113: $($wrong -join ' | ')" }
+          Write-Host 'OK: an older replacement never survives an install that succeeds, and an install''s own does'
+
       # #3810 — it passes in 1 to 2 s; 6 min leaves its one 300 s deadline room.
       - name: "The per-Machine uninstall removes the service and its Environment, and no MSI log holds a carried value (#3375)"
         timeout-minutes: 6
@@ -2477,9 +2655,9 @@ jobs:
           }
           Write-Host 'OK: no MSI log holds a carried value'
 
-          # pm-10: the last self-update's (#5098) is the installed product, and its
-          # removal is as built: an uninstall deletes what an upgrade keeps (#5110).
-          Invoke-Msi '/x' (Join-Path $out 'pm-10.msi') (Join-Path $logDir 'pm-uninstall.log') ''
+          # pm-15: the last hop's (#5113) is the installed product, and its removal
+          # is as built: an uninstall deletes what an upgrade keeps (#5110).
+          Invoke-Msi '/x' (Join-Path $out 'pm-15.msi') (Join-Path $logDir 'pm-uninstall.log') ''
           if (Get-Service Roomler -ErrorAction SilentlyContinue) { throw 'the Roomler service survived the uninstall' }
           # #3375 — and every entry with it: an uninstall carries nothing.
           if (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Roomler') { throw 'the service key, and its Environment, survived the uninstall' }
@@ -2716,9 +2894,9 @@ jobs:
       # a pull request from a `lab/` branch, the one that asks for them: at
       # about 20 MB a file, every other run would only fill the account's
       # Actions storage. pm-1, pm-3 and pm-4 have the removal of a release before
-      # #5110 (Set-OldStyle). Not pm-8.msi to pm-12.msi: the #5098 cells changed
-      # each on purpose, and signed the ones the updater installs with a
-      # throwaway certificate.
+      # #5110 (Set-OldStyle). Not pm-8.msi to pm-15.msi: the #5098 and #5113
+      # cells changed each on purpose, and signed the ones the updater installs
+      # with a throwaway certificate.
       - name: Upload the per-Machine MSIs for a lab replay (#3810)
         if: ${{ !cancelled() && github.event_name == 'pull_request' && startsWith(github.head_ref, 'lab/') }}
         uses: actions/upload-artifact@v4
@@ -2731,6 +2909,9 @@ jobs:
             !${{ runner.temp }}/pm-msi/pm-10.msi
             !${{ runner.temp }}/pm-msi/pm-11.msi
             !${{ runner.temp }}/pm-msi/pm-12.msi
+            !${{ runner.temp }}/pm-msi/pm-13.msi
+            !${{ runner.temp }}/pm-msi/pm-14.msi
+            !${{ runner.temp }}/pm-msi/pm-15.msi
           if-no-files-found: warn
           retention-days: 3
 
