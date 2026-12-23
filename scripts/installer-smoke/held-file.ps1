@@ -4,6 +4,8 @@
 # lasts as a 3010, not repeat it at every check, and finish by itself afterwards.
 # Runs on a throwaway Windows runner, as an administrator.
 . "$PSScriptRoot\held-common.ps1"
+# The line of an MSI log that says that the package holds a restart back.
+function Get-HeldBack([string]$label) { @(Select-String -LiteralPath (Join-Path $logDir "$label.log") -Pattern "Adding REBOOT property\. Its value is 'ReallySuppress'" | ForEach-Object { $_.Line.Trim() })[0] }
 $u1 = New-Release '0.4.9101' 'u1.msi'
 $u2 = New-Release '0.4.9102' 'u2.msi'
 $u3 = New-Release '0.4.9103' 'u3.msi'
@@ -35,9 +37,11 @@ try {
   if ($onto) { Add-Wrong "held-1-short: pending for the boot: $($onto -join '; ')" }
 
   # What the wait costs where nothing is held: the time of the step, twice.
+  # The second as `/passive`, which needs no restart here and must hold one back.
   foreach ($n in 1, 2) {
     $since = [DateTime]::UtcNow
-    if ((Invoke-Run "held-cost-$n" "/i `"$u2`" /qn /norestart") -ne 0) { Add-Wrong "held-cost-${n}: a reinstall with nothing held did not end 0" }
+    if ((Invoke-Run "held-cost-$n" "/i `"$u2`" $(if ($n -eq 1) { '/qn /norestart' } else { '/passive' })") -ne 0) { Add-Wrong "held-cost-${n}: a reinstall with nothing held did not end 0" }
+    if ($n -eq 2 -and -not (Get-HeldBack 'held-cost-2')) { Add-Wrong 'held-cost-2: a /passive run that names no REBOOT would restart Windows by itself' }
     Get-InstallerLog $since 'let go' | ForEach-Object { Write-Host "held-cost-${n}: $_" }
   }
 
@@ -77,11 +81,12 @@ try {
   if ($exit -ne 0 -or @(Get-Onto)) { Add-Wrong "held-6-next-release: exit $exit, pending onto roomlerd.exe: $(@(Get-Onto) -join '; ')" }
 
   # 7. `/passive` restarts Windows without a word where it needs to, like `/qn`
-  #    (Microsoft: `/qb!-` with REBOOTPROMPT=S). First with nothing held, which can
-  #    need no restart; under a hold only once the log shows that it is held back.
+  #    (Microsoft: `/qb!-` with REBOOTPROMPT=S), and a repair does not even hand the
+  #    package that REBOOTPROMPT. First with nothing held, which can need no restart;
+  #    under a hold only once the log shows that it is held back.
   $exit = Invoke-Run 'held-7-passive' "/fa `"$u4`" /passive"
-  $held = @(Select-String -LiteralPath (Join-Path $logDir 'held-7-passive.log') -Pattern "Adding REBOOT property\. Its value is 'ReallySuppress'")
-  Write-Host "held-7-passive: exit $exit; REBOOT: $(if ($held) { $held[0].Line.Trim() } else { 'not set by the package' })"
+  $held = Get-HeldBack 'held-7-passive'
+  Write-Host "held-7-passive: exit $exit; REBOOT: $(if ($held) { $held } else { 'not set by the package' })"
   if (-not $held) { Add-Wrong 'held-7-passive: a /passive run that names no REBOOT would restart Windows by itself' }
   else {
     $h = Start-Holder 'held-7'

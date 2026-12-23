@@ -8631,9 +8631,10 @@ mod tests {
             "<Property Id='MSIRESTARTMANAGERCONTROL' Value='Disable' />",
             "<CustomAction Id='SilentRunNeverRestarts' Property='REBOOT' Value='ReallySuppress' />",
             "<Custom Action='SilentRunNeverRestarts' Before='FindRelatedProducts'> \
-             (UILevel=2 OR REBOOTPROMPT) AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE </Custom>",
+             (UILevel=2 OR REBOOTPROMPT OR (UILevel=3 AND REINSTALL)) AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE </Custom>",
             // `/passive` is `/qb!-` with REBOOTPROMPT=S. Secure, so that it also gets
-            // to the server's half of a run that no administrator started.
+            // to the server's half of a run that no administrator started. `/f` does
+            // not hand it on, so a repair goes by its UI level.
             "<Property Id='REBOOTPROMPT' Secure='yes' />",
         ] {
             assert_eq!(words.matches(want).count(), 1, "{want}");

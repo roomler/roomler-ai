@@ -386,9 +386,11 @@
           property (#3455). `/passive` is no better: it is `/qb!-` with
           REBOOTPROMPT=S, which means restart and do not ask. So a run that
           would ask nobody (UILevel 2, or any REBOOTPROMPT) and names no REBOOT
-          ends 3010 instead. Any other run with a UI still asks the person, and
-          a REBOOT on the command line stands. An old product's removal inside
-          an upgrade leaves this to the run it is part of.
+          ends 3010 instead. In a repair the REBOOTPROMPT does not arrive either,
+          and `/fa /passive` looks like `/fa /qb` here (UILevel 3), so both end
+          3010 and neither asks. Any other run with a UI still asks the person,
+          and a REBOOT on the command line stands. An old product's removal
+          inside an upgrade leaves this to the run it is part of.
         -->
         <Property Id='REBOOTPROMPT' Secure='yes' />
         <CustomAction Id='SilentRunNeverRestarts' Property='REBOOT' Value='ReallySuppress' />
@@ -857,7 +859,7 @@
         <InstallExecuteSequence>
             <!-- #5122: before anything can decide that a restart is needed. -->
             <Custom Action='SilentRunNeverRestarts' Before='FindRelatedProducts'>
-                (UILevel=2 OR REBOOTPROMPT) AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE
+                (UILevel=2 OR REBOOTPROMPT OR (UILevel=3 AND REINSTALL)) AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE
             </Custom>
             <!--
               #3375: before InstallInitialize, so before the old product's
