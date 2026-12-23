@@ -139,6 +139,10 @@ Also a config key (`encoder_cells_deny`, validated `name:chroma` or `none`), pus
 
 ⚠️ **Never flush an FFmpeg encoder that never took a frame.** `FfmpegEncoder::drop` used to `send_eof` unconditionally, and a `hevc_vaapi` that had no picture issued SEGVs inside `avcodec_send_frame(NULL)` on radeonsi: the probe child died on every start and the host advertised no hardware, while `encoder-smoke` (ten frames, then drop) passed. The flush runs only when `frame_count > 0`, reset per rebuild.
 
+⚠️ **A QSV encoder that answered `Invalid data` gets nothing more, not even the flush** (#5115, `docs/encoders.md`). FFmpeg's wrapper returns it for a frame with no type, and its next submit can spin for good. `FfmpegEncoder::spent` refuses the frame and the flush, and the ladder opens a new encoder at once. A new call into an open FFmpeg encoder reads its error through `refused`.
+
+⚠️ **A hardware encoder's thread is waited for 5 s, never without end** (`encode::thread::ANSWER_WITHIN`), its join at the drop included: a stuck call once held the session's capture until the daemon restarted.
+
 | Backend | Trap |
 |---|---|
 | **NVENC** | 4:4:4 is planar `yuv444p`. `h264_nvenc` 4:4:4 needs `profile=high444p` — `rext` is HEVC-only and reads as "cannot". ⚠️ **The `nv-codec-headers` pin IS the driver floor**: FFmpeg refuses NVENC on a driver older than the SDK it was built against, and the host then advertises no NVENC cell. Linux pins 12.1 (530.41), Windows' vcpkg `ffnvcodec` 13.0 (570), and each Linux vendor job asserts the floor in the binary, so a pin bump moves that assert too. A pin at 13.1 cost every Linux host below driver 610 its NVENC (FR-122 P0c), and the dev box's newer driver could not show it. ⚠️ In a container, a working `nvidia-smi` proves nothing about NVENC: the NVIDIA runtime mounts `libnvidia-encode.so.1` and `libnvcuvid.so.1` only for the `video` driver capability (`docs/encoders.md`) |

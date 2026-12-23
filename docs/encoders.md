@@ -1777,6 +1777,53 @@ own, and only a restart freed them.
   the old code did, which is its positive control.
 - About 3 handles per open remain, unattributed, and they had not levelled off after 40 opens.
 
+### A hardware encoder whose call does not come back (#5115)
+
+On 2026-12-22 a remote desktop froze for good on `hevc_qsv` at the 200 kbit/s floor. FFmpeg logged
+`Invalid FrameType:0.` and the pump `send_frame failed: Invalid data found when processing input`.
+The next encode call never returned: the encoder's thread took a whole core until the daemon
+restarted, and the pump, which waited for it, kept the screen's fast capture from every later
+session (`SeatBusy`).
+
+**Where it spins**, read in FFmpeg n9.0.1 (`libavcodec/qsvenc.c`) and in Intel's open runtime
+([`intel/vpl-gpu-rt`](https://github.com/intel/vpl-gpu-rt) at `539c5e78`). The Windows runtime is
+closed, so its half is what fits the log, not a proof.
+
+```mermaid
+flowchart LR
+  F["an encode fails in the runtime"] --> S["SyncOperation returns the error<br/>FFmpeg does not read it (:2664-2666)"]
+  S --> T["the packet's type is still 0<br/>Invalid data (:2686-2688)"]
+  F --> K["the failed frame's task is never freed<br/>at async_depth=1 it is the only one"]
+  K --> B["the next frame reads<br/>MFX_WRN_DEVICE_BUSY for good"]
+  B --> L["FFmpeg asks again with no bound (:2541-2545)<br/>its 500 us sleep is Sleep(0) in an MSVC build"]
+```
+
+A frame that the rate control dropped would carry its type, so type 0 is a failed encode. One
+failure fits both this and rc.443's `av1_qsv`: a frame larger than the packet FFmpeg gives the
+runtime, which is the rate buffer's size (50 KB at the 200 kbit/s floor). That is not proven.
+
+**What the agent does.**
+
+| Step | Where | What |
+|---|---|---|
+| The error is known by its type | `spends_the_encoder`, `encode/ffmpeg/encoder.rs` | `Invalid data` from any `*_qsv` encoder is an `EncoderSpent` error |
+| The encoder gets nothing more | `FfmpegEncoder::spent` | no frame, and no flush at its drop: the flush takes the same loop |
+| A new encoder at once | `EncodeErrorLadder::on_error`, `encode/mod.rs` | straight to the ladder's next rebuild, whose first frame is a key frame; the third such error in a row ends the pump. Every other error keeps rc.443's ladder |
+| A wait with an end | `ANSWER_WITHIN`, `encode/thread.rs` | a hardware encoder's thread has 5 s to answer a command, and as long to end. Past it the thread is left behind, which is an `EncoderSpent` error too |
+
+- ⚠️ **5 s stands between two numbers.** The longest healthy command holds an open, 2.9 s at the most
+  measured. A pipeline silent for 10 s is evicted as a corpse, and the wait and the next open must
+  both fit before that (a cell in `media_share.rs`).
+- ⚠️ **Never join an encoder's thread with no bound.** The pump declares its capture before its
+  encoder, so the encoder's drop runs first, and a join there held the capture for good.
+- ⚠️ **A thread left behind keeps its encoder, its frame and, while the call spins, a core**, until the
+  call returns or the daemon restarts. Ending a thread from outside would leave the runtime's locks
+  taken. The log line is `#5115: the encoder did not answer in time`.
+- A software encoder has no bound: a slow frame of libvpx is a slow frame.
+- Not covered, because the encoder runs on the caller's own thread there: the RTP track's pump,
+  `media_thread = false`, and the encode stage (`encode_stage`, off by default). The spent rule holds
+  in all three.
+
 ### Reading RTP's reach (#3272)
 
 `rc:session.stats` carries neither the transport nor the encoder, so how far the RTP path reaches,
