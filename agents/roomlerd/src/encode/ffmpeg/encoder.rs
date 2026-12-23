@@ -32,7 +32,7 @@ use ffmpeg_next::{codec, format, frame, util};
 use super::hwframes;
 
 use crate::capture::{DirtyRect, Frame, PixelFormat};
-use crate::encode::{EncodedPacket, VideoEncoder};
+use crate::encode::{EncodedPacket, EncoderSpent, VideoEncoder};
 use tunnel_core::env::node_env;
 
 /// rc.234 — natural-GOP interval for encoders that HONOUR runtime keyframe
@@ -687,6 +687,10 @@ pub struct FfmpegEncoder {
 
     /// Frame counter for pts + GOP timing.
     frame_count: u64,
+    /// #5115 — this inner encoder gave an [`EncoderSpent`] error: it is handed
+    /// nothing more, the drop's flush included. Cleared when another encoder
+    /// takes its place.
+    spent: bool,
 
     /// Set by `request_keyframe` to force the next frame to be IDR. The
     /// FFmpeg `Video::send_frame` path needs `frame.set_key_frame(true)`
@@ -1520,6 +1524,7 @@ impl FfmpegEncoder {
             height,
             encoder: opened.encoder,
             frame_count: 0,
+            spent: false,
             force_keyframe: false,
             plane_y: Vec::new(),
             plane_u: Vec::new(),
@@ -1796,6 +1801,7 @@ impl FfmpegEncoder {
                         height,
                         encoder: opened.encoder,
                         frame_count: 0,
+                        spent: false,
                         force_keyframe: false,
                         plane_y: Vec::new(),
                         plane_u: Vec::new(),
@@ -2511,10 +2517,21 @@ impl FfmpegEncoder {
                     break;
                 }
                 Err(ffmpeg_next::Error::Eof) => break,
-                Err(e) => return Err(anyhow!("ffmpeg receive_packet failed: {}", e)),
+                Err(e) => return Err(self.refused("receive_packet", e)),
             }
         }
         Ok(out)
+    }
+
+    /// The error of an FFmpeg call this encoder refused, and #5115's mark when
+    /// it was the last one it may be given ([`spends_the_encoder`]).
+    fn refused(&mut self, call: &str, e: ffmpeg_next::Error) -> anyhow::Error {
+        let said = format!("ffmpeg {call} failed: {e}");
+        if spends_the_encoder(self.encoder_name, &e) {
+            self.spent = true;
+            return EncoderSpent(said).into();
+        }
+        anyhow!(said)
     }
 }
 
@@ -2794,6 +2811,7 @@ impl FfmpegEncoder {
         }
         self.adopt_input(opened.input);
         self.frame_count = 0;
+        self.spent = false;
         self.force_keyframe = true;
     }
 
@@ -2867,6 +2885,7 @@ impl FfmpegEncoder {
         self.fps = spec.fps;
         self.maxrate_bps = spec.maxrate_bps;
         self.frame_count = 0;
+        self.spent = false;
         self.force_keyframe = true;
         // FR-65 — count it. This is a real rate move, and before this line the
         // heartbeat reported none: `rate_moves` counts only the in-place write
@@ -2881,6 +2900,14 @@ impl FfmpegEncoder {
     /// awaits); extracted so the startup vp9_qsv IDR probe can drive the
     /// encoder without an executor.
     pub(crate) fn encode_sync(&mut self, frame: &Frame) -> Result<Vec<EncodedPacket>> {
+        // #5115 — first, before anything reaches FFmpeg.
+        if self.spent {
+            return Err(EncoderSpent(format!(
+                "{} takes no more frames: its last one came back with no type",
+                self.encoder_name
+            ))
+            .into());
+        }
         if frame.width != self.width || frame.height != self.height {
             return Err(anyhow!(
                 "frame size {}x{} doesn't match encoder size {}x{} — re-create the encoder on resolution change",
@@ -2938,7 +2965,7 @@ impl FfmpegEncoder {
         let t2 = std::time::Instant::now();
         let sent = self.encoder.send_frame(hw_frame.as_ref().unwrap_or(&av));
         self.give_back(av);
-        sent.map_err(|e| anyhow!("ffmpeg send_frame failed: {}", e))?;
+        sent.map_err(|e| self.refused("send_frame", e))?;
         let t3 = std::time::Instant::now();
 
         self.force_keyframe = false;
@@ -3060,7 +3087,7 @@ impl FfmpegEncoder {
         let t2 = std::time::Instant::now();
         self.encoder
             .send_frame(&qsv)
-            .map_err(|e| anyhow!("ffmpeg send_frame failed: {}", e))?;
+            .map_err(|e| self.refused("send_frame", e))?;
         let t3 = std::time::Instant::now();
 
         self.force_keyframe = false;
@@ -3298,12 +3325,38 @@ impl Drop for FfmpegEncoder {
         // advertised no hardware at all. In a session the same drop runs in
         // the daemon: a rebuild torn down before its first frame would take
         // the whole agent with it.
-        if self.frame_count == 0 {
+        //
+        // #5115 — nor for a spent one: the flush takes the same submit loop as
+        // a frame, and this runs wherever the encoder is dropped.
+        if !owes_a_flush(self.frame_count, self.spent) {
             return;
         }
         let _ = self.encoder.send_eof();
         let _ = self.drain_packets();
     }
+}
+
+/// The drop flushes an encoder that took a frame and may still be called.
+fn owes_a_flush(frame_count: u64, spent: bool) -> bool {
+    frame_count > 0 && !spent
+}
+
+/// #5115 — is this the error after which `name` may never return from another
+/// call? Once open, FFmpeg's QSV wrapper gives `Invalid data` for one thing: a
+/// finished frame whose type reads 0 (`Invalid FrameType:0`,
+/// `libavcodec/qsvenc.c:2686-2688` of n9.0.1, one wrapper for all four
+/// codecs). Intel's open runtime writes the type as the last step of a good
+/// encode, so 0 is a failed one, whose status the wrapper does not read
+/// (`:2664-2666`).
+///
+/// ⚠️ The failed frame's task never becomes free again in that runtime, and at
+/// `async_depth=1` it is the only one. So the next frame is answered
+/// `MFX_WRN_DEVICE_BUSY` for good, and the wrapper asks again with no bound
+/// (`:2541-2545`), 500 µs apart, which an MSVC build rounds to `Sleep(0)`
+/// (`libavutil/time.c`): a core, for good. Windows' runtime is closed: the field
+/// saw this error and then a busy core, and nobody took that thread's stack.
+fn spends_the_encoder(name: &str, e: &ffmpeg_next::Error) -> bool {
+    name.ends_with("_qsv") && matches!(e, ffmpeg_next::Error::InvalidData)
 }
 
 /// FR-130 P1 — backends whose runtime, closed code, receives the colour
@@ -4098,6 +4151,66 @@ mod tests {
             "the type is read from the header bits, not a byte compare"
         );
         assert!(with_av1_temporal_delimiter(Vec::new()).is_empty());
+    }
+
+    /// #5115 — a QSV frame with no type spends its encoder, in every codec the
+    /// one wrapper serves; any other error, and the same error from any other
+    /// backend, keeps rc.443's ladder.
+    #[test]
+    fn only_a_qsv_frame_with_no_type_spends_its_encoder() {
+        use ffmpeg_next::Error;
+        for name in ["h264_qsv", "hevc_qsv", "av1_qsv", "vp9_qsv"] {
+            assert!(spends_the_encoder(name, &Error::InvalidData), "{name}");
+            for other in [
+                Error::Unknown,
+                Error::External,
+                Error::Eof,
+                Error::Other {
+                    errno: ffmpeg_next::error::EIO,
+                },
+            ] {
+                assert!(!spends_the_encoder(name, &other), "{name}: {other}");
+            }
+        }
+        for name in HEVC_ENCODER_NAMES.iter().filter(|n| **n != "hevc_qsv") {
+            assert!(!spends_the_encoder(name, &Error::InvalidData), "{name}");
+        }
+        assert!(owes_a_flush(1, false));
+        assert!(!owes_a_flush(1, true), "a spent encoder is not flushed");
+        assert!(!owes_a_flush(0, false), "FR-77 P4");
+    }
+
+    /// #5115 — where the mark is set, read and cleared. From the source,
+    /// because no encoder here opens without its hardware.
+    #[test]
+    fn a_spent_encoder_is_handed_nothing_more() {
+        let src = include_str!("encoder.rs").replace('\r', "");
+        let code = &src[..src.find("\nmod tests {").expect("the tests")];
+        let body = |head: &str| {
+            let from = code.find(head).unwrap_or_else(|| panic!("no `{head}`"));
+            let end = code[from..].find("\n    }\n").expect("its end");
+            &code[from..from + end]
+        };
+        let encode = body("pub(crate) fn encode_sync(");
+        let gate = encode.find("if self.spent {").expect("the gate");
+        assert!(gate < encode.find("follow_capture_device").unwrap());
+        assert!(gate < encode.find("take_frame").unwrap());
+        assert!(body("fn drop(&mut self)").contains("if !owes_a_flush("));
+        for swap in ["fn adopt_opened(", "fn adopt_rebuilt("] {
+            assert!(body(swap).contains("self.spent = false;"), "{swap}");
+        }
+        // Each call a QSV encoder's frame takes reads its error through
+        // `refused`; the one left is VideoToolbox's own path.
+        assert_eq!(code.matches("self.refused(\"send_frame\", e)").count(), 2);
+        assert_eq!(
+            code.matches("self.refused(\"receive_packet\", e)").count(),
+            1
+        );
+        assert_eq!(
+            code.matches("anyhow!(\"ffmpeg send_frame failed").count(),
+            1
+        );
+        assert!(body("fn encode_through_vt(").contains("anyhow!(\"ffmpeg send_frame failed"));
     }
 
     /// FR-78 P3 — no session constructor may hand a raw cascade table to the

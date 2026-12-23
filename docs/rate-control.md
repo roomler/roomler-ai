@@ -395,7 +395,7 @@ link loop gone quiet with this climbing is rule (b) (`peer.rs:5637`, `:10906`).
 On a constrained (relayed) session the AIMD runs under a ceiling (which pairs
 count as relayed is the carrier rule's word, a relay learnt as peer-reflexive
 included since #5099: [remote-control.md §11.9](remote-control.md#119-the-carrier-a-session-rides-fr-102-p9c)),
-and that ceiling used to be a fleet constant: `relay_max_bps` = 3 Mbps (`mod.rs:940`,
+and that ceiling used to be a fleet constant: `relay_max_bps` = 3 Mbps (`mod.rs:960`,
 env `ROOMLERD_RELAY_MAX_KBPS`), the encoder opened at 85 % of it. One constant
 cannot be right for the fleet. The real `neo16 → CORPLAP-2` DERP path, measured
 2026-08-29, sustains ~6–9 Mbps and absorbs short bursts far above; other corp
@@ -410,7 +410,7 @@ the picture (FR-31) — within a session it may only ever **climb**.
 plan's nominal ceiling and the AIMD. `RateGovernor::effective_ceiling`
 (`governor.rs:816`) returns `plan.max(learned.min(hi))` on a constrained
 session, so the learned ceiling only ever RAISES the plan's, never past `hi`
-(`relay_max_hi_bps` = 8 Mbps, `mod.rs:998`). Once per viewer window the governor
+(`relay_max_hi_bps` = 8 Mbps, `mod.rs:1018`). Once per viewer window the governor
 hands the learner that window's evidence (`governor.rs:2037` → `on_window`,
 `ceiling_learn.rs:220`), and it steps the ceiling up only when **all five** gates
 pass:
@@ -473,7 +473,7 @@ that seed — see the write-back rows below for what that did to the memory. Sin
 V5b's q3 a hold counts only if a valid window carried at least 70 % of it.
 Kill switches: `relay_ceiling_learn` (tribool, default on; off ⇒ `hi` = 0 ⇒ the
 plan ceiling verbatim and no memory) and `relay_max_hi_kbps`
-(`crates/agent-core/src/config_surface.rs:1178`, `:1290`; `mod.rs:998`). Direct
+(`crates/agent-core/src/config_surface.rs:1178`, `:1290`; `mod.rs:1018`). Direct
 sessions never touch the learner (`governor.rs:816` gates on `constrained`).
 
 ⚠️ **Only the FFmpeg DC pump runs the learner.** `relay_max_hi_bps()` has one
@@ -939,7 +939,7 @@ What it changes here:
 | Lever | Before FR-112 | Now |
 |---|---|---|
 | frame rate | a constant 30 | 60, paced by `SoftwarePace` (`encode/encode_pressure.rs:242`) in 5-fps steps, never below 30: down at once, up only with 2.5 fps of headroom (P2d) |
-| bitrate base | `w·h·fps·0.20` at the target | `bitrate_base_for_fps` (`encode/mod.rs:871`): the old figure at 30, ×√(fps/30) at the rate the pump runs at |
+| bitrate base | `w·h·fps·0.20` at the target | `bitrate_base_for_fps` (`encode/mod.rs:891`): the old figure at 30, ×√(fps/30) at the rate the pump runs at |
 | OpenH264's per-frame budget | configured for 30 whatever the rate | `set_frame_rate`: the rate the pump runs at, the keyframe period kept at 2 s |
 | the auto-fps-cap (a software encoder dropped to 30) | always | only where the tier is off: Windows and macOS by default |
 
@@ -1315,7 +1315,7 @@ flowchart LR
 
 | reading | what it proves | what it does not |
 |---|---|---|
-| `spent > shadow`, clean window | the shadow would have capped spending the path was carrying | that the picture needed those bits. Every FFmpeg backend but NVENC anchors `bit_rate = maxrate` (`ffmpeg/encoder.rs:1979-1988`), so a high target can also draw spend, which is why the report splits by encoder. A small excess can be overshoot, hence the "by > 25 %" column |
+| `spent > shadow`, clean window | the shadow would have capped spending the path was carrying | that the picture needed those bits. Every FFmpeg backend but NVENC anchors `bit_rate = maxrate` (`ffmpeg/encoder.rs:1985-1994`), so a high target can also draw spend, which is why the report splits by encoder. A small excess can be overshoot, hence the "by > 25 %" column |
 | `spent ≤ shadow` | the window's average fit | that no burst inside the window was capped |
 | the encoder's demand | `spent` bounds it from below | nothing bounds it from above: the heartbeat has no maxrate field (`peer.rs:10711-10726`), and a new field cannot help a read of logs already written |
 
@@ -8303,8 +8303,8 @@ rate does. With no change of either, `own` is `rate_measured` and nothing else m
 
 **The FFmpeg pump is left as it is.** Its encoders are hardware only
 (`agents/roomlerd/src/encode/ffmpeg/encoder.rs:115-123` HEVC, `:135` VP9, `:161-169` AV1,
-`:184-192` H.264). Each is opened with the session's frame rate (`:1992`) and a µs time
-base (`:1991`), and the pts is the capture's time (`:97`, `:2451-2454`). QSV's rate
+`:184-192` H.264). Each is opened with the session's frame rate (`:1998`) and a µs time
+base (`:1997`), and the pts is the capture's time (`:97`, `:2457-2460`). QSV's rate
 control is measured: its CBR frames were each exactly target ÷ fps ÷ 8 bytes
 (`docs/plans/rate-control-architecture.md:36-37`), so it budgets by the configured rate,
 never by the pts gap, and a hold there is not granted. NVENC and AMF are measured too
@@ -8563,7 +8563,7 @@ encoder is never handed.
 | the harness's D50 | `agents/roomlerd/src/media_delivery.rs:8217` (`Rules::D50`, the product's fold), `:8243` (`Rules::clocked`), `:8357` (the law before D50 for the other folds: `Pipe::set_unclocked`, `agents/roomlerd/src/encode/pipe.rs:683`), `agents/roomlerd/src/media_delivery.rs:8397` and `:8501` (a fall marked at a sample's hand-off and at a window's push-back), `:8098` (`ModelFold::falls`), `:8939` (`print_drop`: the `D50 falls` and `D50 fall` lines) |
 | B4's owners (D51) | `agents/roomlerd/src/media_inflight.rs:1683` (`Pass::decreases`), `:1695` (`Pass::hears_hold`), `:861` (`Budget::held_lately`); `agents/roomlerd/src/media_delivery.rs:1734` (`on_skip`), `:1562` (`note_path_rate`), `:427` (`envelope_ms`), `:440` (`Largest`); `agents/roomlerd/src/encode/governor.rs:69` (`GateSkip`), `:1103` (`on_budget_hold`), `:1238` (the budget's ceiling), `:2549` (`sent_bps`), `:1807` (the envelope); `agents/roomlerd/src/encode/viewer_rate.rs:779` (`observe_within`); `agents/roomlerd/src/encode/aimd.rs:152` (`CeilingSource::Budget`) |
 | the harness's B4c | `agents/roomlerd/src/media_delivery.rs:11111` (`closed_loop`), `:11959` (`run_loop`), `:12070` (`read`), `:12375` (`gate`), `:12634` (`print_gate`), `:12700` (the cell) |
-| B4f's and B4g's charge (D51) | `agents/roomlerd/src/encode/charge.rs:30` (`Stamp`), `:52` (`refed_pts`, #3472's rule, moved from `encode::libvpx`), `:68` (`Gate`), `:82` (`charge`), `:115` (`GateClock`), `:125` (`skipped`), `:130` (`passed`), `:141` (`paused`, FR-148), `:149` (`take`); `agents/roomlerd/src/encode/governor.rs:2534` (`charge_interval`); `agents/roomlerd/src/encode/thread.rs:81` (`EncoderOps::encode_charged`), `:132` (`Cmd::Encode`, which carries the gate), `:267` (`EncoderThread::encode_charged`), `:345` (the encode arm of the thread's `serve`), `:467` (`EncoderHandle::encode_charged`); `agents/roomlerd/src/encode/libvpx.rs:168` (`last_pts`), `:737` (`encode_at`), `:815` (the charge in `encode_at`), `:862` (the stamp kept after an encode), `:974` (`encode_charged`); `agents/roomlerd/src/peer.rs:4213` (`gate_clock`), `:4744` (a pass the gate skipped), `:4763` (the pass it let through), `:5211` (a drain pause, FR-148), `:5291` (the hand-off before the encode), `:5296` (`encode_charged`), `:5497` (the wire's stamp, untouched) |
+| B4f's and B4g's charge (D51) | `agents/roomlerd/src/encode/charge.rs:30` (`Stamp`), `:52` (`refed_pts`, #3472's rule, moved from `encode::libvpx`), `:68` (`Gate`), `:82` (`charge`), `:115` (`GateClock`), `:125` (`skipped`), `:130` (`passed`), `:141` (`paused`, FR-148), `:149` (`take`); `agents/roomlerd/src/encode/governor.rs:2534` (`charge_interval`); `agents/roomlerd/src/encode/thread.rs:112` (`EncoderOps::encode_charged`), `:163` (`Cmd::Encode`, which carries the gate), `:339` (`EncoderThread::encode_charged`), `:428` (the encode arm of the thread's `serve`), `:550` (`EncoderHandle::encode_charged`); `agents/roomlerd/src/encode/libvpx.rs:168` (`last_pts`), `:737` (`encode_at`), `:815` (the charge in `encode_at`), `:862` (the stamp kept after an encode), `:974` (`encode_charged`); `agents/roomlerd/src/peer.rs:4213` (`gate_clock`), `:4744` (a pass the gate skipped), `:4763` (the pass it let through), `:5211` (a drain pause, FR-148), `:5291` (the hand-off before the encode), `:5296` (`encode_charged`), `:5497` (the wire's stamp, untouched) |
 | B4g's source of the measured reading | `agents/roomlerd/src/encode/pipe.rs:1158` (`MeasuredBy`), `:1179` (`word_of`), `:1572` (`PathView::measured_by`); `agents/roomlerd/src/encode/governor.rs:2579` (`measured_tagged`), `:2385` (in `path_view`); `agents/roomlerd/src/media_delivery.rs:2079` (the line's field) |
 | C11's reading | `agents/roomlerd/src/media_inflight.rs:861` (`Budget::held_lately`), `:637` (`own`), `:1110` (`forget_reading`), `:1077` (`reset_least`), `:1086` (`on_new_association`), `:1300` (`own` in `rate_at`), `:385` (`Figure::from`) |
 | the harness's B4f and B4g | `agents/roomlerd/src/media_delivery.rs:11754` (the encoder model's charge), `:11583` (its gate clock), `:11600` and `:11625` (a pass skipped, a pass let through), `:11723` (a drain pause, FR-148), `:11750` (the take), `:11183` (`SLOW_CAPTURE`), `:12736` (C6s), `:11431` (the bar's marks in `Pumped`), `:11438` (each encode's gated and charged time), `:12520` (`Bar`), `:12541` (`settled_from`), `:12545` (`bar`), `:12594` (`bar_words`), `:12634` (`print_gate`, which carries the bar), `:12700` (the cell) |
@@ -8866,7 +8866,7 @@ with `ffmpeg-encoder` (`the_ffmpeg_pump_asks_the_chain_rule_after_the_fan_out_an
 **What ends the withholding** is the packet's own key flag, bit 0 of its record, the bit the viewer's
 leading-delta gate reads. Every FFmpeg backend takes it from the packet's `AV_PKT_FLAG_KEY` in one place,
 for H.264, HEVC, AV1 and VP9 alike (`FfmpegEncoder::drain_packets`,
-`agents/roomlerd/src/encode/ffmpeg/encoder.rs:2488`), so no codec releases the chain its own way. An intra
+`agents/roomlerd/src/encode/ffmpeg/encoder.rs:2494`), so no codec releases the chain its own way. An intra
 frame its backend does not flag (an I slice outside an IDR, an unflagged HEVC CRA, an AV1 or VP9 intra-only
 frame) stays withheld. An encoder that honours the force answers once it has drained the deltas its
 pipeline still held. One that ignores it, as `vp9_qsv` does, is answered through the clock the ask armed:
@@ -9366,7 +9366,7 @@ still waiting for its evidence.
 | `RATECTL` (env only) | `:613` | FR-63 B1 | shadow | whether the shadow controller runs beside the governor | B2 turns it into the `ratectl` tribool (`shadow`, `live`, `off`) | FR-63 B2 | — |
 | `SHARED_RATE_SPLIT` (env only) | `:926` | shared pipeline | on | a constrained shared encoder divides its ceiling by the live viewer count | ⚠️ an open row: the plan's B3 list does not name it | — | — |
 | `PATH_MODEL` | `agents/roomlerd/src/media_delivery.rs:163`, not `encode/mod.rs` | FR-148 P0 | shadow | the delivery samples and their line ([§ Delivery samples](#delivery-samples-fr-148-p0--what-the-path-carried-and-whether-the-sender-was-waiting)), the path numbers' tags and their line ([§ Path numbers](#path-numbers-and-their-provenance-fr-148-p0--how-each-was-obtained-and-how-old-it-is)), since P1 the path memory and its two lines ([§ The path memory](#the-path-memory-fr-148-p1--the-models-floor-under-a-key-that-names-the-path)), and since P3-1 the shadow model's bracket, the train's reading folded into it and the read of the selected pair that resets it ([§ The bracket](#the-bracket-fr-148-p3-1--the-most-the-path-carried-clean-and-the-least-that-pushed-back)). Three values since P1 (D28): `off`, `shadow` (the default) and `on`, under which the path memory opens a constrained session of the FFmpeg data-channel pump ([§ Which rule opens the session](#which-rule-opens-the-session-step-3)); ⚠️ `on` is set on no device until FR-148's O7 is ruled | P5 deletes it with the composition it measures | FR-148 P5 | — |
-| `QSV_RATE_MODE` | `agents/roomlerd/src/encode/ffmpeg/encoder.rs:3589`, not `encode/mod.rs` | FR-148 P2 (FR-62 A5) | `cbr` | constant bitrate on QSV: `qvbr` opens HEVC and H.264 QSV at QVBR, the target at 0.9 × the cap, and falls back to `cbr` on a refusal (`QsvRateOpen`, [`encoders.md`](encoders.md#qsv-off-constant-bitrate-fr-148-p2)) | FR-148 AC13 read with it on: a QSV keepalive no longer `maxrate ÷ fps ÷ 8` bytes, a still screen under 0.3 Mbit/s. FR-148 P5 then deletes the constant-bitrate path, and the switch with it | FR-148 P5 | — |
+| `QSV_RATE_MODE` | `agents/roomlerd/src/encode/ffmpeg/encoder.rs:3642`, not `encode/mod.rs` | FR-148 P2 (FR-62 A5) | `cbr` | constant bitrate on QSV: `qvbr` opens HEVC and H.264 QSV at QVBR, the target at 0.9 × the cap, and falls back to `cbr` on a refusal (`QsvRateOpen`, [`encoders.md`](encoders.md#qsv-off-constant-bitrate-fr-148-p2)) | FR-148 AC13 read with it on: a QSV keepalive no longer `maxrate ÷ fps ÷ 8` bytes, a still screen under 0.3 Mbit/s. FR-148 P5 then deletes the constant-bitrate path, and the switch with it | FR-148 P5 | — |
 | `INFLIGHT_BUDGET` | `agents/roomlerd/src/media_inflight.rs:160`, not `encode/mod.rs` | FR-148 D46 B1 | off | the in-flight budget, computed in shadow on both data-channel pumps, and its fields at the end of the `path delivery` line ([§ The in-flight budget](#the-in-flight-budget-fr-148-d46--what-may-be-out-in-time)). Since D46's step B3 `on` acts on relay sessions, in place of the relay byte gate and the VP9-444 watermark arm ([§ The budget acts under `on`](#the-budget-acts-under-on-d46-b3)). Since D48 the same computing reads a path that drops for the shadow model and the pair memory ([§ A path that drops](#a-path-that-drops-who-bound-the-sample-d48)) | B3's gates: D46's fresh-delivery bar on the stall shapes, O11's field read of the sessions that ride a TCP leg, and AC32 in the lab; B3 then holds on it on relay sessions. FR-148 P5 deletes the switch, kept or not | FR-148 P5 | — |
 | `VIDEO_DEADLINE` | `agents/roomlerd/src/media_deadline.rs:102`, not `encode/mod.rs` | FR-148 P4b-3 (D55) | off | since P4b-6 (D76), the lane rule on both data-channel send tasks: a discardable frame on `video-deadline` for a viewer that declared two lanes, every other frame on `video-bytes`, the stream's mark and the deadline D on discardable frames ([§ The deadline channel](#the-deadline-channel-fr-148-p4b-3--a-frame-that-cannot-arrive-in-time-is-not-sent)). Until P4b-6, the video channel's pick per carrier class and the viewer's relay report, and the switch at a key frame with its drain | FR-148 P5: one controller picks the channel and owns D, or the field read rejects the deadline channel. P5 deletes the switch either way | FR-148 P5 | — |
 | `PATH_PROBE` | `agents/roomlerd/src/media_probe.rs:2471`, not `encode/mod.rs` | FR-148 P0 step 4b (D37) | off | the open-time train beside a session's open: since 4b-7, under `open`, the skip lines of the sessions that run no train; since 4b-8 the train itself, in the leader pump of an FFmpeg pipeline ([§ In the leader pump](#in-the-leader-pump), [§ The switch and its entry points](#the-switch-and-its-entry-points)). `PATH_MODEL=off` keeps the train from running | FR-148 P5: the probe ladder's switch is deleted with P3's probes, or the lab's reads reject the train | FR-148 P5 | — |
@@ -9378,7 +9378,7 @@ Each one retires through this table too, and its deletion PR cites the precondit
 |---|---|---|---|---|
 | Motion-defer: `deferred_bps`, `DEFER_QUIET`, `relay_deferred_apply_allowed`, `rebuild_apply_allowed` | `peer.rs:7613`, `:7620`; `encode/mod.rs:740`, `:782` | A4 row 1 | A0 passes on QSV, and the switch is ON for one release | ❌ QSV's A0 failed (2026-09-02); both recorded causes are refuted (2026-09-04). NVENC already skips the `held_increase` arm (`peer.rs:10138-10143`), because `NVENC_RECONFIG_FORCES_IDR` is `false` (`encode/ffmpeg/encoder.rs:928`, #1252) |
 | The coarsen ladder: `BITRATE_LADDER_BPS`, `coarsen_bitrate` | `encode/aimd.rs:503`, `:523` | A4 row 2 | VideoToolbox is measured, or kept on the settle rule | VideoToolbox is measured (2026-11-05): an 8–12 ms rebuild with an IDR on every move, so the ladder stays for it too. It is load-bearing for QSV, which has no cheap apply. It keeps AMF, D3D12 and Vulkan's rate IDRs rare. It is dead weight on NVENC, and it caps NVENC at the 25 Mbps rung |
-| The background swap: `rebuild_spec`, `open_rebuilt`, `adopt_rebuilt` | `encode/ffmpeg/encoder.rs:2663`, `:2714`, `:2838` | A4 row 2 | as above, plus a cheap QSV apply | load-bearing while QSV rebuilds |
+| The background swap: `rebuild_spec`, `open_rebuilt`, `adopt_rebuilt` | `encode/ffmpeg/encoder.rs:2680`, `:2731`, `:2856` | A4 row 2 | as above, plus a cheap QSV apply | load-bearing while QSV rebuilds |
 | VP9's rebuild divergence: `on_encoder_rebuilt_mirror_only` | gone; the one hook left is `on_encoder_rebuilt` (`encode/governor.rs:1386`), called at `peer.rs:4826` | A4 row 3 | none in the plan, but the code called unifying it "a behavioral decision for the post-soak pass" | ✅ Retired by #4061 (2026-11-19), ahead of B2's soak, because #3472 measured it as a defect: a fresh libvpx encoder starts at its 8 Mbps boot target and nothing re-applied the session's, so a relay session that display match rebuilt 0.1 s in ran 6 min 18 s at 8.8 Mbps against its 3 Mbps ceiling, `target_bps=0` in every heartbeat (2026-11-04). The VP9-444 pump now calls `on_encoder_rebuilt`, as the FFmpeg pump does: the next tick hands the fresh encoder the session's target, and the heartbeat keeps the last target applied. Every rebuild reaches the call: new dims, a capture reopen (#3376) and the keyframe fallback. Pinned by `a_vp9_rebuild_hands_the_fresh_encoder_its_target` |
 
 ⚠️ **B3b deletes `aimd.rs` whole, and the ladder goes with it.** The plan was written

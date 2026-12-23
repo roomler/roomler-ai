@@ -1423,7 +1423,7 @@ where
             }
             Err(e) => {
                 // rc.443's ladder; the controller writes its line.
-                let action = self.err_ladder.on_error();
+                let action = self.err_ladder.on_error(&e);
                 return match action {
                     EncodeErrorAction::ExitPump => Pass::Exit(ExitWhy::EncoderFault(e.to_string())),
                     EncodeErrorAction::Rebuild | EncodeErrorAction::Retry => {

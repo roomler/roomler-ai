@@ -10344,7 +10344,7 @@ async fn media_pump_ffmpeg_dc(
                 // rejecting a forced IDR). `encoder` can't be dropped here
                 // (`enc` borrow is live past this match) — defer to the
                 // loop top.
-                match err_ladder.on_error() {
+                match err_ladder.on_error(&e) {
                     crate::encode::EncodeErrorAction::Retry => {
                         tracing::warn!(%session_id, codec_label, %e, "FFmpeg DC pump: encode error");
                     }
@@ -16734,7 +16734,7 @@ mod tests {
                 "unencoded(&mut media_window, Unencoded::NoEncoder, 1);",
             ),
             (
-                "match err_ladder.on_error() {",
+                "match err_ladder.on_error(&e) {",
                 "unencoded(&mut media_window, Unencoded::EncodeError, 1);",
             ),
         ];

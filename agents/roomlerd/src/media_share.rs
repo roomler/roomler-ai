@@ -2220,6 +2220,16 @@ mod tests {
         assert_eq!(owner.follower_sessions(), vec![b]);
     }
 
+    /// #5115 — an owner whose encoder stopped answering is back before a joiner
+    /// may take it for a corpse: the wait for its encoder thread and the open
+    /// of the next encoder (2.9 s at the most measured) both fit the horizon.
+    #[test]
+    fn an_owner_leaves_a_stuck_encoder_before_it_reads_as_a_corpse() {
+        let longest_open = Duration::from_millis(2_900);
+        assert!(crate::encode::thread::ANSWER_WITHIN > longest_open);
+        assert!(crate::encode::thread::ANSWER_WITHIN + longest_open < PIPELINE_STALE);
+    }
+
     /// rc.443 — a joiner finding the owner's beat stale evicts the corpse
     /// and the key becomes ownable again (field: a driver-hung owner pump
     /// can never drop its `Pipeline`, so every viewer joined a dead

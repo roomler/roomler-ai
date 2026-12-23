@@ -962,7 +962,7 @@ server is decided in one place with no wildcard
 (`CaptureArm::reads_an_x_server`, `agents/roomlerd/src/capture/mod.rs:875`), and
 the test `media_share::tests::every_capture_arm_is_decided_on_or_off_x_and_what_is_unknown_fails_closed`
 walks every arm: a new `CaptureArm` does not compile until it is decided
-there and beside the tests' list (`media_share.rs:3994-4003`). A refused
+there and beside the tests' list (`media_share.rs:4004-4013`). A refused
 viewer runs a capture and an encoder of its own: one more of each, and on a
 portal host without a restore token one more consent dialog. While the
 owner's portal request is still pending, that viewer's open takes the request
@@ -2824,7 +2824,7 @@ reads that count before each frame, and reads the verdict again only when the co
 ([`cross_adapter.rs:193-283`](../agents/roomlerd/src/system_context/cross_adapter.rs#L193-L283)),
 as the readback's gate does. The first landed frame reaches the encoder on the NVIDIA device,
 and the encoder reopens there once, as FR-118's late reopen does for any GPU frame after CPU
-ones ([`encoder.rs:2958-2978`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2958-L2978)):
+ones ([`encoder.rs:2985-3005`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2985-L3005)):
 one reopen, one key frame. The landing device carries the key's digest
 ([`gpu_frame.rs:216-249`](../agents/roomlerd/src/capture/gpu_frame.rs#L216-L249)). An
 encoder that opens its GPU input on a marked device needs its own cell's `cross_adapter`
@@ -3108,8 +3108,8 @@ flowchart LR
 
 | Reader | Where it snaps |
 |---|---|
-| The encoder's own move, in place or by a rebuild | `set_bitrate` ([`encoder.rs:3134`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L3134)), on `FfmpegEncoder::ladder` ([`encoder.rs:2656`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2656)) |
-| A background replacement, at a new rate or new dims | `rebuild_spec` and `rebuild_spec_at` ([`encoder.rs:2663`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2663), [`:2687`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2687)); `RebuildSpec` carries the switch ([`:2569`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2569)), so the replacement opens as the live encoder did |
+| The encoder's own move, in place or by a rebuild | `set_bitrate` ([`encoder.rs:3161`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L3161)), on `FfmpegEncoder::ladder` ([`encoder.rs:2673`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2673)) |
+| A background replacement, at a new rate or new dims | `rebuild_spec` and `rebuild_spec_at` ([`encoder.rs:2680`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2680), [`:2704`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2704)); `RebuildSpec` carries the switch ([`:2586`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L2586)), so the replacement opens as the live encoder did |
 | FR-70's plan, and its shadow's every judgement | `PlanKnobs::high_refresh` and `ladder` ([`plan.rs:379`](../agents/roomlerd/src/encode/plan.rs#L379), [`:408`](../agents/roomlerd/src/encode/plan.rs#L408)); `rung` ([`plan.rs:757`](../agents/roomlerd/src/encode/plan.rs#L757)) |
 
 ⚠️ **The switch reaches the encoder through a scope**, a thread-local around the open
@@ -3117,7 +3117,7 @@ flowchart LR
 `gpu_hint`'s capture device does. The pump opens under both in one call, inside its
 `spawn_blocking` closure ([`opening`, `ffmpeg/mod.rs:73`](../agents/roomlerd/src/encode/ffmpeg/mod.rs#L73);
 [`peer.rs:9667`](../agents/roomlerd/src/peer.rs#L9667)), and the one constructor a session's
-cascade opens through reads it ([`encoder.rs:1759`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L1759)).
+cascade opens through reads it ([`encoder.rs:1764`](../agents/roomlerd/src/encode/ffmpeg/encoder.rs#L1764)).
 A probe, a recording and the `gpu-cross` child never set it, so they open on today's options.
 The pump's own length does not change: FR-135's ratchet holds `pump_lines_ffmpeg_dc` at its
 baseline.
@@ -9179,7 +9179,7 @@ system guest, idle 60 s after each of three 2-minute DRM sessions, with gdb's
 So `AgentPeer`'s drop (`agents/roomlerd/src/peer.rs:2126`) asks for a trim, and
 `agents/roomlerd/src/mem_trim.rs:33` runs `malloc_trim(0)` once, on a short-lived
 `mem-trim` thread, **5 s after the last session ended**. The delay lets the
-encoder thread finish freeing (`encode/thread.rs:337` joins it), and sessions
+encoder thread finish freeing (`encode/thread.rs:421` joins it), and sessions
 ending together cost one trim. A trim takes each arena's lock in turn and nobody
 waits for it. "glibc holds" does not fall after a trim, because the pages are
 released with `MADV_DONTNEED` while the arena keeps the address space. RSS is the
