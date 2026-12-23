@@ -149,6 +149,7 @@ import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useOpenRows } from '@/composables/useOpenRows'
 import { usePhoneSlice } from '@/composables/usePhoneSlice'
 import { sshAsChip, type SshAsChip } from '@/utils/sshIdentity'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{
   tenantId: string
@@ -201,7 +202,7 @@ const userNames = computed(() => {
 })
 
 function deviceName(id: string): string {
-  return deviceNames.value[id] ?? id.slice(0, 8)
+  return deviceNames.value[id] ?? shortId(id)
 }
 
 /** FR-105 — a device's SYSTEM service claiming a grant that is not pending
@@ -211,7 +212,7 @@ const NO_USER = '000000000000000000000000'
 
 function userName(id: string): string {
   if (id === NO_USER) return "device's service"
-  return userNames.value[id] ?? id.slice(0, 8)
+  return userNames.value[id] ?? shortId(id)
 }
 
 function denyLabel(e: SshAuditEntry): string {

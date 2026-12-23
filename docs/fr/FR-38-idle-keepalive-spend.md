@@ -1,6 +1,13 @@
 # FR-38: A static screen costs 0.3–0.9 Mbps on a relay — the idle keepalive re-encodes an identical frame for 3–6.5 KB
 
-Status: **P0 open — measured in August (2026-08-29), not yet bisected on the local rig; read across the fleet on 2026-11-22** ([#949 comment](https://github.com/gjovanov/roomler-ai/issues/949#issuecomment-7078976426)). On QSV the spend is the default open's constant-bitrate filler (`bit_rate` = `maxrate` = the cap), with no version boundary across 0.4.223 to 0.4.231. NVENC is at or near the goal. No box ticked by that read. Tracking issue: `FR-38` (#949).
+**CLOSED 2026-12-23** (#949). Its criteria move to FR-148 (#3953) as its AC35, by the operator's ruling of 2026-12-23.
+None was met here. The spend's cause on QSV is found (constant-bitrate filler). FR-148's `qsv_rate_mode=qvbr` is the
+fix for HEVC and H.264, off by default; `av1_qsv` stays at constant bitrate and has no fix yet.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit.
+
+Status before the close: **P0 open — measured in August (2026-08-29), not yet bisected on the local rig; read across the fleet on 2026-11-22** ([#949 comment](https://github.com/gjovanov/roomler-ai/issues/949#issuecomment-7078976426)). On QSV the spend is the default open's constant-bitrate filler (`bit_rate` = `maxrate` = the cap), with no version boundary across 0.4.223 to 0.4.231. NVENC is at or near the goal. No box ticked by that read. Tracking issue: `FR-38` (#949).
 Found during the FR-35 field run (#922) while explaining a "relay degraded" report on CORPLAP-3;
 the report itself turned out to be a transient path condition, this did not.
 
@@ -61,13 +68,19 @@ on top of it. It also inflates the baseline FR-35's "carried" gate measures agai
 
 ## Acceptance criteria
 
-- [ ] idle keepalive ≤ 1.5 KB/frame on `av1_nvenc` and `av1_qsv` at 1920×1200, static screen,
+- *(moved to FR-148 (#3953) AC35 on 2026-12-23, not met)* idle keepalive ≤ 1.5 KB/frame on `av1_nvenc` and `av1_qsv` at 1920×1200, static screen,
       measured on CORPLAP-2 and CORPLAP-3 with the same harness as the table above
-- [ ] idle spend ≤ 0.2 Mbps on both
-- [ ] time-to-crisp after motion not worse than the FR-31 baseline (the refinement job still gets done)
-- [~] `avg_qp` populated for HW encoders in the heartbeat. **Partial (2026-11-02):** set on
+      Read so far: 479 bytes a keepalive frame on `hevc_qsv` with the switch on (FR-148 AC13), and NVENC at or near
+      the goal.
+- *(moved to FR-148 (#3953) AC35 on 2026-12-23, not met)* idle spend ≤ 0.2 Mbps on both
+  Read so far: 0.07 to 0.19 Mbit/s on one QSV laptop with the switch on (FR-148 AC13).
+- *(moved to FR-148 (#3953) AC35 on 2026-12-23, not met)* time-to-crisp after motion not worse than the FR-31 baseline (the refinement job still gets done)
+  Not read.
+- *(moved to FR-148 (#3953) AC35 on 2026-12-23, met in part)* `avg_qp` populated for HW encoders in the heartbeat. **Partial (2026-11-02):** set on
       every NVENC cell and on `h264_qsv`, on no window of `hevc_qsv`, `av1_qsv`, VideoToolbox
       or VAAPI (field log)
+- [x] **Docs** (added at the close; the FR is older than the rule): [`docs/encoders.md`](../encoders.md) says what a QSV
+      keepalive costs at constant bitrate and what `qsv_rate_mode` changes, linked from `docs/README.md`.
 
 ## Open decisions
 

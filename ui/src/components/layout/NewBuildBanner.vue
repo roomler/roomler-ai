@@ -8,11 +8,15 @@
     moment (utils/staleBuildWatch.ts). This offers it now, and says what Reload
     does to what is live. Rendered by App.vue inside a fullscreen viewer too,
     like the app's snackbar.
+    #5078 — it has no timeout, so where the page's own controls are along its
+    top (the remote viewer) it sits at the bottom, and below every other
+    notice there: one with a timeout shows over it and goes.
   -->
   <v-snackbar
     :model-value="banner.visible"
     :attach="attach"
-    location="top"
+    :location="route.meta.noticesAtBottom ? 'bottom' : 'top'"
+    :z-index="1999"
     :timeout="-1"
     data-testid="new-build-banner"
   >
@@ -38,6 +42,7 @@
 
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import { dismissNewBuildBanner, newBuildBanner as banner, reloadForNewBuild } from '@/utils/staleBuildWatch'
 
 defineProps<{
@@ -46,4 +51,5 @@ defineProps<{
 }>()
 
 const { t } = useI18n()
+const route = useRoute()
 </script>

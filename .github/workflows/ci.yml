@@ -1460,9 +1460,9 @@ jobs:
 
   rust:
     # The name the five lanes above shared when they were one job, and since
-    # FR-166 also rust-agent-overlay's, at the end of this file. It builds
-    # nothing: it fails unless every lane succeeded, so this one check still
-    # answers "is Rust green?" for people, `gh pr checks`, and the autopilot
+    # FR-166 also rust-agent-overlay's, and since #4535 the vendored forks',
+    # both at the end of this file. It fails unless every lane succeeded, so it
+    # still answers "is Rust green?" for people, `gh pr checks` and the autopilot
     # board. `!cancelled()` rather than `always()`: a superseded PR run that
     # the concurrency group cancels should not start a runner just to fail.
     # FR-6 wave 35: a docs-only PR skips every lane, and that passes. On a PR
@@ -1470,7 +1470,7 @@ jobs:
     # the lanes' skips green.
     name: Rust checks
     if: ${{ !cancelled() }}
-    needs: [changes, rust-lint, rust-unit, rust-agent, rust-agent-overlay, rust-recorder, rust-recorder-audio]
+    needs: [changes, rust-lint, rust-unit, rust-agent, rust-agent-overlay, rust-recorder, rust-recorder-audio, vendored-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -3385,9 +3385,9 @@ jobs:
     #
     # The webrtc-sctp and webrtc-ice entries were the jobs vendored-sctp
     # (#3755) and vendored-ice (FR-148 P4), and their checks keep their names.
-    # Not in the `rust` aggregator's needs: four entries have never run in CI,
-    # so each earns a record of its own before it can turn "Rust checks" red.
-    # A red entry is still a red check.
+    # In the `rust` aggregator's needs since #4535, once every entry had a green
+    # record of its own on master: a red entry turns "Rust checks" red. A new
+    # fork's entry joins with the matrix, so prove it on its own PR first.
     #
     # Appended after the last job. The two jobs it replaced were taken out,
     # and the one doc anchor on them (docs/tunnels.md) now points here.

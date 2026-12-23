@@ -112,6 +112,18 @@
 #      download phase left, install against the image's index without the
 #      network, verified as always. Otherwise it fails at once with one
 #      ::error, instead of waiting ~20 s per package for the job's timeout.
+#   6. ONE RETRY FROM THE PRIMARY ARCHIVE when the download bound ends an install
+#      (#4126). The Azure mirror sometimes answers at a trickle: 50 MB did not
+#      arrive in 300 s, and apt's own Timeout never fires because bytes keep
+#      coming, so apt never moves on to the next mirror of its list. The regional
+#      mirror (*.archive.ubuntu.com) then leaves the mirror list for the rest of
+#      the job, and the download runs once more under the same bound; packages
+#      that did arrive are kept. The index stays valid, because apt files it
+#      under the list's name and not under a mirror's; one whose refresh did not
+#      complete is refreshed first, or the retry would ask for versions the
+#      archive has dropped. Where the sources name one archive only (arm64's
+#      ports.ubuntu.com) there is no retry. The stand-in takes the mirror out of
+#      the list too and leaves the second download to the verify step after it.
 #
 # No test knob lives here on purpose: the failure paths are exercised by making
 # the resolvers really fail on a throwaway runner (iptables, ci-apt-fault.sh in
@@ -134,6 +146,9 @@ CONTAINER_HOSTS_AMD64="archive.ubuntu.com security.ubuntu.com deb.debian.org"
 CONTAINER_HOSTS_PORTS="ports.ubuntu.com deb.debian.org"
 # A required name is an Ubuntu archive host.
 ARCHIVE_HOST_RE='(^|\.)(archive|ports|security)\.ubuntu\.com$'
+# A mirror-list line of a regional mirror, and of the primary archive.
+REGIONAL_LINE_RE='^[[:space:]]*https?://[^/[:space:]]+\.archive\.ubuntu\.com[:/]'
+PRIMARY_LINE_RE='^[[:space:]]*https?://archive\.ubuntu\.com[:/]'
 # Tried in this order; every one that answers all the names is configured.
 PUBLIC_RESOLVERS="1.1.1.1 8.8.8.8"
 # Seconds. `getent` fails by itself after ~10 s on a dead resolver; this caps a
@@ -414,8 +429,11 @@ resolvers_in_use() {
 
 # apt-get update exits 0 when index files failed to download, so its status
 # cannot be trusted; the output is what says whether the index is fresh.
+# INDEX_STALE is non-empty when this process's last refresh did not complete.
+INDEX_STALE=""
 refresh_index() {
   local out rc t0
+  INDEX_STALE=""
   out=$(mktemp)
   t0=$(date +%s)
   "${SUDO[@]}" timeout --kill-after=10 "$REFRESH_BOUND" apt-get "${APT_NET_OPTS[@]}" update -qq >"$out" 2>&1
@@ -423,9 +441,41 @@ refresh_index() {
   cat "$out"
   log "apt-get update: rc=$rc in $(($(date +%s) - t0)) s (124 = bound of ${REFRESH_BOUND} s hit)"
   if [ "$rc" -ne 0 ] || grep -qE '^(W|E): (Failed to fetch|Some index files failed)' "$out"; then
+    INDEX_STALE=1
     warn "apt index" "the index refresh did not complete (rc=$rc), so the image's older index stays in use: an install can ask for versions the mirror has dropped, and cache-apt-pkgs-action, which keys on the versions the index names, can MISS the entry master saved (#3698)"
   fi
   rm -f "$out"
+}
+
+# Takes the regional mirrors out of every mirror list apt's sources name that
+# also names the primary archive. 0 when a list changed, so a retry asks another
+# server than the first attempt did.
+leave_regional_mirror() {
+  local uri f kept rc=1
+  while read -r uri; do
+    f=${uri#mirror+file:}
+    case "$f" in /etc/apt/*) f="$ETC_APT${f#/etc/apt}" ;; esac
+    [ -r "$f" ] && grep -qE "$REGIONAL_LINE_RE" "$f" && grep -qE "$PRIMARY_LINE_RE" "$f" || continue
+    kept=$(grep -vE "$REGIONAL_LINE_RE" "$f")
+    printf '%s\n' "$kept" | "${SUDO[@]}" tee "$f" >/dev/null && rc=0
+  done < <(source_uris | grep '^mirror+file:' | sort -u)
+  return "$rc"
+}
+
+# The download-only phase, once. download_phase OPTION... -- PACKAGE...
+download_phase() {
+  local opts=() rc t0
+  while [ "$1" != -- ]; do
+    opts+=("$1")
+    shift
+  done
+  shift
+  t0=$(date +%s)
+  "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive timeout --kill-after="$KILL_AFTER" "$DOWNLOAD_BOUND" \
+    apt-get "${APT_NET_OPTS[@]}" "${opts[@]}" --yes --download-only install "$@"
+  rc=$?
+  log "download phase: rc=$rc in $(($(date +%s) - t0)) s ($# package specs; 124 = bound of ${DOWNLOAD_BOUND} s hit)"
+  return "$rc"
 }
 
 # Two bounded phases, under DEBIAN_FRONTEND=noninteractive:
@@ -441,11 +491,21 @@ apt_install_bounded() {
   done
   [ "${1:-}" = -- ] && shift
   pkgs=("$@")
-  t0=$(date +%s)
-  "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive timeout --kill-after="$KILL_AFTER" "$DOWNLOAD_BOUND" \
-    apt-get "${APT_NET_OPTS[@]}" "${opts[@]}" --yes --download-only install "${pkgs[@]}"
+  download_phase "${opts[@]}" -- "${pkgs[@]}"
   rc=$?
-  log "download phase: rc=$rc in $(($(date +%s) - t0)) s (${#pkgs[@]} package specs; 124 = bound of ${DOWNLOAD_BOUND} s hit)"
+  if [ "$rc" -eq 124 ] && leave_regional_mirror; then
+    # The stand-in downloads no second time: the release lanes' cached step has 8
+    # minutes for all of it, and that could push the end of the step into dpkg.
+    # With the mirror out of the list, the verify step's first attempt is the retry.
+    if [ "$MODE" = standin ]; then
+      warn "apt mirror slow" "the packages did not arrive from this runner's regional Ubuntu mirror within ${DOWNLOAD_BOUND} s, so that mirror is out of apt's mirror list for the rest of this job, and the verify step that follows downloads from the primary archive (#4126). apt verifies every package as before."
+      return "$rc"
+    fi
+    warn "apt mirror slow" "the packages did not arrive from this runner's regional Ubuntu mirror within ${DOWNLOAD_BOUND} s, so that mirror is out of apt's mirror list for the rest of this job and the download runs once more from the primary archive (#4126). apt verifies every package as before."
+    [ -z "$INDEX_STALE" ] || refresh_index
+    download_phase "${opts[@]}" -- "${pkgs[@]}"
+    rc=$?
+  fi
   [ "$rc" -eq 0 ] || return "$rc"
   t0=$(date +%s)
   "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive timeout --kill-after="$KILL_AFTER" "$INSTALL_BOUND" \

@@ -131,6 +131,7 @@ import { useDisplay } from 'vuetify'
 import { useAgentStore, type SshActivityEntry, type SshActivityKind } from '@/stores/agents'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { usePhoneSlice } from '@/composables/usePhoneSlice'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{
   tenantId: string
@@ -190,7 +191,7 @@ const deviceNames = computed(() => {
 })
 
 function deviceName(id: string): string {
-  return deviceNames.value[id] ?? id.slice(0, 8)
+  return deviceNames.value[id] ?? shortId(id)
 }
 
 /** The device sends `ssh:<name>@<overlay addr>:<port>`. The address is noise in

@@ -30,6 +30,11 @@ declare module 'vue-router' {
      *  (the bell's) opens in a new tab here, never navigating this one
      *  away (`utils/inAppLink.ts`). */
     liveSession?: boolean
+    /** #5078 — the page's own controls are along its top (the remote viewer's
+     *  toolbar, with Disconnect at its right end), so the app's notices show at
+     *  the bottom of it: a call that started (`AppLayout.vue`), a new build
+     *  (`NewBuildBanner.vue`, which stays up as long as the session does). */
+    noticesAtBottom?: boolean
   }
 }
 
@@ -213,7 +218,7 @@ const routes: RouteRecordRaw[] = [
         path: 'connect/session',
         name: 'connect-session',
         component: () => import('@/views/remote/RemoteControl.vue'),
-        meta: { module: 'remote', liveSession: true },
+        meta: { module: 'remote', liveSession: true, noticesAtBottom: true },
       },
       {
         path: 'tenant/:tenantId',
@@ -371,7 +376,7 @@ const routes: RouteRecordRaw[] = [
             // view down and mount a fresh one for the new agentId, never
             // re-point the mounted one (its Connect kept dialling the old
             // device). Locked by KeyedRouterView.spec.ts on this record.
-            meta: { module: 'remote', remountOn: 'agentId', liveSession: true },
+            meta: { module: 'remote', remountOn: 'agentId', liveSession: true, noticesAtBottom: true },
           },
         ],
       },

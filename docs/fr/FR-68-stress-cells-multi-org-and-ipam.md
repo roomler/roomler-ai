@@ -1,6 +1,13 @@
 # FR-68: Stress cells for multi-org guard contention and IPAM growth
 
-**Status**: **every AC met except AC2**, which is deliberately deferred and is
+**CLOSED 2026-12-23** (#1272). Twelve criteria are met. AC2, AC13 and AC14 are dropped by the operator's ruling of
+2026-12-23. The flag `overlay.multi_block_enabled` stays off.
+The three criteria not met stay open boxes below, pinned in `scripts/fr-ac-debt-baseline.txt`.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit.
+
+**Status before the close**: **every AC met except AC2**, which is deliberately deferred and is
 the operator's call to build or drop (see "Is AC2 worth its cost?"). The P1 tail
 (AC3, AC4, AC9's emitted WARN) merged on 2026-10-29 as
 [#3097](https://github.com/gjovanov/roomler-ai/pull/3097), each test shown RED on
@@ -78,8 +85,9 @@ to **approved subnet routes**.
   took the slot* — yet the arm returns the network's existing block, the grow is a silent
   no-op, and the joiner is refused `AddressSpaceExhausted`.
 - **Renumber-after-grow `seq` collision.** The renumber route
-  (`crates/api/src/routes/overlay_block.rs:538-552`) uses the **singular**
-  `find_assigned_for_network` and stamps `seq: 0`; `crates/db/src/indexes.rs:417` is a
+  (`crates/api/src/routes/overlay_block.rs:538-552` when this was written, and
+  `crates/modules/network/src/routes/overlay_block.rs:424` since FR-69, where it now refuses a
+  grown network, `:461-481`) used the **singular** `find_assigned_for_network` and stamped `seq: 0`; `crates/db/src/indexes.rs:417` is a
   plain, non-unique `{network_id, seq}`. A tie on the sort key silently re-points every
   ordinal above it — the exact failure `seq` exists to prevent.
 - **The one-way door.** `ensure_indexes(db, false)` after a network holds two assigned
@@ -181,10 +189,12 @@ the next reader does not assume back-off exists.
       (`a_grown_org_netmap_decodes_on_a_pinned_pre_p5d_agent`, unit, RED-first `a35720b6`;
       `overlay_growth_tests` against a server-produced netmap, `182a4121`; both re-run
       2026-10-29 — field log below.)
-- [ ] **AC2** A real `agent-v0.4.42` daemon meshes in a grown org, and its **subnet-router**
+- [ ] *(dropped by the operator on 2026-12-23, not met)* **AC2** A real `agent-v0.4.42` daemon meshes in a grown org, and its **subnet-router**
       limitation is demonstrated rather than assumed (block-1 → block-0-router LAN).
       (**Deferred — the operator's call**: the population it protects is zero while
       `multi_block_enabled` is off everywhere; see "Is AC2 worth its cost?".)
+      **Dropped 2026-12-23.** No organization can grow a second block while the flag is off. Not proven: what a real
+      pre-P5d router does in a grown organization. Read it before the flag is turned on.
 - [x] **AC3** A cross-tenant carve racing a grow does not silently refuse the joiner.
       (`a_cross_tenant_carve_racing_a_grow_is_retried_above_the_winner`, RED on the
       shipped discriminator, GREEN on the `seq`-scoped one — field log 2026-10-29.)
@@ -222,20 +232,31 @@ the next reader does not assume back-off exists.
       (flowchart, the counters table, the three cells, the overlap WARN); the
       `overlay_blocks` and unique-identity rows in `docs/data-model.md`; the
       `multi-org.md` row in `docs/README.md`'s index — all in the P1-tail PR.
-- [ ] **AC12** (C3) The route guard restores a missing approved subnet route within one
+- [x] **AC12** (C3) The route guard restores a missing approved subnet route within one
       wave and never displaces a route that holds the prefix. Unit cells on Windows, Linux
       and macOS; lab cells on a Windows and a Linux client (#4279).
-- [ ] **AC13** (C3) A host whose two orgs route overlapping subnet CIDRs emits the overlap
+      **Met 2026-11-24** by #4366: unit cells on the three systems, and the lab read of #4279. On the published
+      0.4.235 a hand-deleted subnet route was still missing after 90 s on Linux and on Windows; on a candidate of the
+      merged code it was back after 1.0 s and 1.1 s, and the held-prefix cell passed on Linux ([the
+      read](https://github.com/roomler/roomler-ai/issues/4279#issuecomment-7126549154)). macOS is unit cells only, as
+      the criterion asks.
+- [ ] *(dropped by the operator on 2026-12-23, not met)* **AC13** (C3) A host whose two orgs route overlapping subnet CIDRs emits the overlap
       WARN naming the CIDR and both orgs, and disjoint subnets emit none.
-- [ ] **AC14** (C3) A two-org Linux guest with the same CIDR approved in both orgs shows
+      **Dropped 2026-12-23.** Not built. A host whose two organizations route overlapping subnets gets no warning.
+- [ ] *(dropped by the operator on 2026-12-23, not met)* **AC14** (C3) A two-org Linux guest with the same CIDR approved in both orgs shows
       zero subnet route flips over 10 minutes: the wave counters stay at cadence. The
       negative control (the guard writing with `replace`) reproduces the flip.
-- [ ] **AC15** (C3) Docs: this spec, and `docs/overlay-communication.md`'s route-guard
+      **Dropped 2026-12-23.** The cell is not built, so that the two guards do not fight over one subnet is held by
+      the unit cells of AC12 alone. Nobody has met it.
+- [x] **AC15** (C3) Docs: this spec, and `docs/overlay-communication.md`'s route-guard
       section, cover subnets.
+      **Met by #4366:** the route-guard section of [`overlay-communication.md`](../overlay-communication.md) says what
+      a wave does with a subnet route, per system, with its kill switch.
 
 ## Open decisions
 
-- Whether `multi_block_enabled` flips on after P5, or waits for a real org to approach its
+- **Ruled 2026-12-23: it stays off**, and AC2, AC13 and AC14 are dropped; the last item below stays as it is today.
+  As asked: whether `multi_block_enabled` flips on after P5, or waits for a real org to approach its
   ceiling. Largest org today is 17 devices against 1 022.
 - Whether the mixed-prefix (`/16` + `/22`) shape should be **refused at grow time** rather
   than merely tested — it is the only shape where a server rollback is catastrophic.
