@@ -324,6 +324,9 @@ on the Devices page.
 
 ## Open decisions
 
+**Ruled by the operator on 2026-12-23: P2's field read is one named hour with the switch on.** That is the last item
+below. The ruling names no phase, so P1 and P4 stay as planned.
+
 The operator decided D1 to D3 on 2026-11-11, each as recommended. One is open since 2026-11-20: how P2's field read
 runs (the last item).
 

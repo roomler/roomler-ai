@@ -140,6 +140,15 @@ describe('crashChip (#3332)', () => {
     )
   })
 
+  // #4766 — the accused build ran on, and its clean run made it the last known
+  // good: a build that ran clean once, never the one to go back to.
+  it('never names the build it accuses as the good release to install', () => {
+    const failed = (good: string) =>
+      crashSentence(crash('rollback_failed', { accused_version: 'agent-v0.4.241', last_known_good: good }), NOW)
+    expect(failed('0.4.241')).toMatch(/0\.4\.241 crash-looped .* Install a good release on it by hand\.$/)
+    expect(failed('0.4.240')).toMatch(/by hand \(its last good one was 0\.4\.240\)\.$/)
+  })
+
   it('leaves presence as it is in all three states: absent, nothing and something', () => {
     type Row = PresenceRow & { capabilities?: { crash_health?: CrashHealth } }
     const base: Row = { kind: 'agent', presence: 'online', is_online: true, os: 'windows' }

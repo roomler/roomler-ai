@@ -11,13 +11,13 @@
            click (or a mouse pointing, or the arrow keys) in the line below. -->
       <div v-for="row in rows" :key="row.agent_id" class="uptime-row">
         <div class="uptime-label text-body-2" :title="row.name || row.agent_id">
-          {{ row.name || row.agent_id.slice(-6) }}
+          {{ row.name || shortId(row.agent_id) }}
         </div>
         <div
           class="uptime-bar"
           role="button"
           tabindex="0"
-          :aria-label="`${row.name || row.agent_id.slice(-6)}: presence over time. Tap, or use the arrow keys, to read a period`"
+          :aria-label="`${row.name || shortId(row.agent_id)}: presence over time. Tap, or use the arrow keys, to read a period`"
           :data-testid="`uptime-bar-${row.agent_id}`"
           @click="pick(row, $event)"
           @pointermove="point(row, $event)"
@@ -60,6 +60,7 @@
 import { computed, ref } from 'vue'
 import { timeFormat } from 'd3-time-format'
 import { useTheme } from 'vuetify'
+import { shortId } from '@/utils/shortId'
 
 export interface UptimeInterval {
   from: number
@@ -221,7 +222,7 @@ const detail = computed(() => {
   const s = shown.value
   const row = s ? rows.value.find((r) => r.agent_id === s.agent) : undefined
   const seg = row && s ? row.segments[s.seg] : undefined
-  return row && seg ? `${row.name || row.agent_id.slice(-6)} · ${seg.title}` : ''
+  return row && seg ? `${row.name || shortId(row.agent_id)} · ${seg.title}` : ''
 })
 </script>
 

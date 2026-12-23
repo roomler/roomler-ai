@@ -922,7 +922,7 @@ nobody is told. **The viewer keeps that notice until the person connects
 again, even if frames reach the session later** (a follower promoted, a
 transport flip that reopens its capture): `mediaUnavailable` is cleared only
 by a new connect (`ui/src/composables/useRemoteControl.ts:10681`), never by a
-frame, so the overlay (`ui/src/views/remote/RemoteControl.vue:1394`) stays.
+frame, so the overlay (`ui/src/views/remote/RemoteControl.vue:1403`) stays.
 That is the point: such a session has no input of the new desktop until it
 reconnects (§6.1c).
 
@@ -1408,7 +1408,7 @@ and a capture or encode that stops mid-session. The payload is built by
 [`peer.rs:6035`](../agents/roomlerd/src/peer.rs#L6035); the viewer parses it
 at [`useRemoteControl.ts:1831`](../ui/src/composables/useRemoteControl.ts#L1831)
 and puts it on the toggle's title
-([`RemoteControl.vue:3774`](../ui/src/views/remote/RemoteControl.vue#L3774)).
+([`RemoteControl.vue:3824`](../ui/src/views/remote/RemoteControl.vue#L3824)).
 
 | `code` | Means |
 |---|---|
@@ -3821,7 +3821,7 @@ composition.
 
 ⚠️ **A paste has one owner too** (#2910). Two `paste` listeners sit on
 `window`: the files drawer's `onWindowPasteForDrawer`
-(`RemoteControl.vue:3490`), registered at mount (`:5702`), and the deferred
+(`RemoteControl.vue:3552`), registered at mount (`:5752`), and the deferred
 Ctrl+V's `onPaste` (`useRemoteControl.ts:13531`), registered later by
 `attachInput` (`:13766`). Same node, same phase, so the drawer's runs
 **first** — and `preventDefault` stops no other listener on the same node.
@@ -3835,7 +3835,7 @@ upload (`:13543`). Whichever listener runs first owns the paste, so a future
 change to the registration order cannot bring the double back. With the
 drawer open, a files paste that does reach `onPaste` — one aimed at the soft
 keyboard's textarea, which the drawer leaves to it as a form field — uploads
-into the drawer's directory as well (`RemoteControl.vue:5638`).
+into the drawer's directory as well (`RemoteControl.vue:5688`).
 
 ```mermaid
 flowchart TD
@@ -6111,7 +6111,7 @@ flowchart LR
 | the name | `vp9-444` on VP9, AV1 and H.264 sessions, `hevc` on HEVC ones. It is the `path` of `rc:decode-error` and of the bench record, which the agent and the L4 reads keep, so it stays as it was. Only `msg.codec` says which codec ran | `DcPathLabel`, `useRemoteControl.ts:5211` |
 | the ban | a decoder that fails before its first frame bans its cell for this page and remembers it for the device, and the legacy rank the transport the path was started for, as both workers did. A failure covers its own cell only (#5043, §11.23). So does the restart ladder's codec verdict (§11.20.2), through the same function | `onDcWorkerMessage`, `useRemoteControl.ts:9333`, `:9459`; `banDcTransport`, `:9578` |
 | a stale message | a message from a worker that is no longer the page's belongs to a stopped path and is dropped, so a stopped path cannot stop a newer one, now that one handle serves every codec | `useRemoteControl.ts:9334` |
-| the view | one `<canvas class="remote-video dc-canvas">`, mounted while `dcActive` | `ui/src/views/remote/RemoteControl.vue:1379` |
+| the view | one `<canvas class="remote-video dc-canvas">`, mounted while `dcActive` | `ui/src/views/remote/RemoteControl.vue:1388` |
 | the watchdog | one counter, `dcFrames`, where VP9 and HEVC each had one | `mediaAdvanced`, `useRemoteControl.ts:761` |
 
 **What a session sees change.** Nothing on the wire. `rc:decodestat`, `rc:decode-error`, `rc:keyframe` and
@@ -6381,7 +6381,7 @@ sequenceDiagram
 | The redial is stopped, not failed: no request leaves a page that is unloading. If the page is still there 20 s later, `releaseRedial` re-arms the ladder with its backoff, and the recorded resume is deleted, or an F5 inside the minute would open a second session beside the redial and, on a device that asks, a second prompt | `reloadSurface`, `useRemoteControl.ts:10502`; `startReload`, `ui/src/utils/staleBuildWatch.ts:284` |
 | An external session (FR-52) is never taken over: its login opened one session, and another costs the device's password | `rcReloadState`; the banner says Reload ends it |
 | Work only this page holds keeps the redial: a transfer the redial would resume (rc.19), a recording's download | `reloadSurface.state`, `useRemoteControl.ts:10502` |
-| The next load resumes once, for the same signed-in person, through the redial's own ladder: the connect args set, the attempt count at least 1, the phase `reconnecting`, then the attempt. A first connect would start the ladder at 0, where `rc:error` gives up on `agent_offline`: a tab reloaded while its device restarted for an update would stop there. Its record is `after_drop`. A load with no resume recorded never connects by itself | `resumeAfterNewBuild`, `ui/src/views/remote/RemoteControl.vue:5465`; `resumeAfterReload`, `useRemoteControl.ts:10545`; `resumeArgsFor`, `ui/src/utils/staleBuildPolicy.ts:318` |
+| The next load resumes once, for the same signed-in person, through the redial's own ladder: the connect args set, the attempt count at least 1, the phase `reconnecting`, then the attempt. A first connect would start the ladder at 0, where `rc:error` gives up on `agent_offline`: a tab reloaded while its device restarted for an update would stop there. Its record is `after_drop`. A load with no resume recorded never connects by itself | `resumeAfterNewBuild`, `ui/src/views/remote/RemoteControl.vue:5515`; `resumeAfterReload`, `useRemoteControl.ts:10545`; `resumeArgsFor`, `ui/src/utils/staleBuildPolicy.ts:318` |
 | A session that ended within 5 minutes, or whose rating prompt is up, holds the page: its notice and its error are what the person is reading | `RC_ENDED_HOLD_MS`, `useRemoteControl.ts:506` |
 
 The device decides consent for the resumed session the way it would have for the redial, per device and user,
@@ -6680,7 +6680,7 @@ It is AC2's instrument.
 data-channel worker (`ui/src/workers/rc-dc-worker.ts:649`) or the RTP-transform worker
 (`ui/src/workers/rc-webcodecs-worker.ts:158`), which answers at once how long ago it painted and, at its next
 painted frame, the gap (`createPaintGapMark`, `ui/src/workers/rc-paint-gap.ts:48`). On the `<video>` path the view's
-frame callback reports each frame (`ui/src/views/remote/RemoteControl.vue:5553`). A worker says nothing unless the
+frame callback reports each frame (`ui/src/views/remote/RemoteControl.vue:5603`). A worker says nothing unless the
 page marks a cut. ⚠️ On a still screen the RTP track carries no frames, so `gap_ms` reads the stillness there
 (`gap_open`). The data-channel pumps re-send the last frame every 60 ms, so a session on the data channel always
 paints. FR-138's §6 read runs a moving picture.
@@ -8121,13 +8121,13 @@ the pill's HW decode reads its grade (`viewerDecodeHw`). The wire's shapes do no
 change, so an older agent sees nothing new.
 
 **The picker** binds `rc.cellVerdicts` (`useRemoteControl.ts:6784`;
-`ui/src/views/remote/RemoteControl.vue:4161`), `availabilityFromRows` of the same rows
+`ui/src/views/remote/RemoteControl.vue:4211`), `availabilityFromRows` of the same rows
 (`videoCells.ts:921`). A cell's verdict is its row's, and H.264 4:2:0 runs if either its
 data-channel row or the RTP track does. Under codec Auto the chroma dial greys an entry
 no codec runs, and before the device record its reason is `deviceUnknown`, not "No 4:4:4
 cell exists for this device and browser" (`chromaSelectable`, `videoCells.ts:359`). When
 the last connect runs another row than the pick, a caption under the picker says which
-and why (`rc-rank-note`, `RemoteControl.vue:1729`; `remote.codec.rankNote`): *"This
+and why (`rc-rank-note`, `RemoteControl.vue:1738`; `remote.codec.rankNote`): *"This
 session runs AV1 · Standard (4:2:0): This browser decodes HEVC, but not smoothly in
 hardware"*. Before R13 that was a console line. The caption describes that connect
 only: a hang-up clears it (`disconnect`, `useRemoteControl.ts:12673`), and so does a
@@ -8155,7 +8155,7 @@ new codec, chroma or dial (`useRemoteControl.ts:8754`), which the next connect r
 | An explicit codec none of whose rows runs | a fallback per codec: explicit HEVC where the browser decodes no HEVC ran VP9 4:2:0 | the Auto order, and the caption says why |
 | A remembered VP9 4:4:4 failure, on Sharper | the rank reset the chroma to Auto, and on Sharper the libvpx rung asked for 4:4:4 again | VP9 4:2:0 |
 | Before the device record (an external page never gets one) | 4:4:4 offered; an explicit VP9 4:4:4, or VP9 on Sharper, ran 4:4:4 | 4:4:4 greyed `deviceUnknown`, and VP9 runs 4:2:0 (an explicit 4:4:4 with the caption). An explicit H.264 runs the RTP track, as before |
-| The pill's HW/SW on the RTP track | a test on encoder names, which read every FFmpeg hardware encoder as software | the cells that serve the track (`rtpTrackEncodeHw`, `ui/src/composables/videoCells.ts:145`, read at `RemoteControl.vue:4845`). The track's H.264 is Media Foundation, then OpenH264, and the FFmpeg H.264 cells serve the data channel and the recorder, so H.264 reads HW on a hardware Media Foundation cell only. HEVC and AV1 read the device's cells |
+| The pill's HW/SW on the RTP track | a test on encoder names, which read every FFmpeg hardware encoder as software | the cells that serve the track (`rtpTrackEncodeHw`, `ui/src/composables/videoCells.ts:145`, read at `RemoteControl.vue:4895`). The track's H.264 is Media Foundation, then OpenH264, and the FFmpeg H.264 cells serve the data channel and the recorder, so H.264 reads HW on a hardware Media Foundation cell only. HEVC and AV1 read the device's cells |
 | The admin page's codec chips | a codec substring of the encoder names | the device's cells (`codecChips`, `ui/src/components/admin/agentCodecChips.ts:27`) |
 
 **Unchanged:** Firefox with H.264 stays on the RTP track (row 9's gate), until its field
@@ -9547,7 +9547,7 @@ to-activate, so the browser never sees a bait-and-switch.
   `cursor:pos` places it. The view places a drawn pointer from its own
   reactive sizes, the stage's box as its ResizeObserver measures it and
   the decoded picture's size (`cursorMapping()`,
-  `ui/src/views/remote/RemoteControl.vue:5004`, through
+  `ui/src/views/remote/RemoteControl.vue:5054`, through
   `remoteCursorMapping`, `ui/src/composables/useRemoteControl.ts:15762`),
   so a window resize, a fullscreen toggle, a zoom or a rotation moves the
   pointer with no message; before, it read the page's sizes, which only a
@@ -9884,7 +9884,7 @@ to-activate, so the browser never sees a bait-and-switch.
   and says so, `capped` on its last page or its one frame, and the drawer
   shows a line under the list. The drawer applies only its latest
   navigation's answer (`createLatest`, `remoteDirListing.ts:250`, from `navigateTo` in
-  [`RemoteControl.vue:3351`](../ui/src/views/remote/RemoteControl.vue#L3351)):
+  [`RemoteControl.vue:3407`](../ui/src/views/remote/RemoteControl.vue#L3407)):
   pages widen the window in which an earlier folder's answer lands after a
   later one's.
   **One upload on the wire at a time** (#2929). The agent keeps ONE active
@@ -9950,14 +9950,17 @@ to-activate, so the browser never sees a bait-and-switch.
   than one folder say "to 2 folders (first: …)".
   **A dropped folder names itself once** (#3725). A drop on the stage and a
   drop on the files drawer both walk the folder with `walkFolderEntry`
-  (`useRemoteControl.ts:14862`), and each entry carries its own path: the
+  (`useRemoteControl.ts:14864`), and each entry carries its own path: the
   folder's name once, then the path below it, so `l2fold/l2-one.bin` and
   `l2fold/sub/l2-two.bin`. Until #3725 the walk added the folder's name a
   second time and every file landed in `<folder>/<folder>/…`, because the
   agent places exactly the `rel_path` it is given. An empty subfolder sends
   nothing (no message makes a folder), and dotfiles and dot-folders are
-  skipped. A folder reaches the device only by a drop: the viewer has no
-  folder picker, and a paste carries flat files.
+  skipped. A folder can be picked too (#3740): Settings' "Upload folder →
+  remote", and on a touch screen the files drawer's "Upload a folder here",
+  open an `<input webkitdirectory>` whose files get the same paths, under the
+  same limits (`pickedFolderEntries`, `ui/src/composables/fileTransfers.ts:27`).
+  A folder with nothing to send, or over the file limit, says so. A paste carries flat files.
   **A Transfers row moves in one place** (#3726). Every change to a row is a
   move that `moveTransfer` (`useRemoteControl.ts:16446`) applies, through
   `patchTransfer` (`useRemoteControl.ts:7583`):
@@ -9989,14 +9992,26 @@ to-activate, so the browser never sees a bait-and-switch.
   snackbar "Upload cancelled: big.bin" or "Download cancelled: …"
   (`isTransferCancelled`, `useRemoteControl.ts:16488`), never "Upload
   failed: cancelled by operator"; a failure keeps its wording. A download's
-  Cancel (`useRemoteControl.ts:14741`) settles its row in the viewer: the
+  Cancel (`useRemoteControl.ts:14740`) settles its row in the viewer: the
   device stops its pump on `files:cancel` and, since #1730, answers nothing,
   so the row used to stay running with its save target open. The viewer now
   aborts the save target and drops the chunks that arrive late. An upload's
-  Cancel (`useRemoteControl.ts:14771`) does not tell the device: the pump
-  stops, and the partial stays in the device's `.roomler-partial` staging
-  folder until a start of the agent sweeps partials older than 24 h
-  (`sweep_orphans`). Tests: `useRemoteControl.transfers.spec.ts` drives the
+  Cancel (`useRemoteControl.ts:14772`) stops the pump and sends `files:cancel`
+  when its `files:begin` went out (#3738), so the device removes the partial
+  from its `.roomler-partial` staging folder at once. The message goes behind
+  the chunks already queued, or once the channel is back where it is down; if
+  the session ends first, the agent's 24 h sweep takes the partial
+  (`sweep_orphans`). On a file of a folder it stops the folder: the later files
+  are not started and count as cancelled (`uploadFiles`).
+  **A download is done only with every byte** (#3739). The `files` channel asks
+  for ArrayBuffers: where the browser's default is Blobs, each chunk was read in
+  a later turn, `files:eof` finished the download first, and a whole file was
+  saved short and read complete. At `files:eof` the viewer compares what arrived
+  with what the device says it sent and with the size it offered
+  (`missingBytes`, `ui/src/composables/fileTransfers.ts:50`). A short download is
+  an error that names both numbers, and nothing is saved; a file that grew while
+  the device read it is whole. A save dialog the person closed reads as a
+  cancel. Tests: `useRemoteControl.transfers.spec.ts` drives the
   real composable over a fake peer whose `files` channel buffers as a
   browser's does (before #3726 it read the field's 13 → 1 → 22 → 4 → 25 %),
   and `uploadOutcome.spec.ts` holds the wording.

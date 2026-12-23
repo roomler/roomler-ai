@@ -30,7 +30,8 @@ Two properties, stated as the acceptance bar rather than as slogans:
 
 There is no `ROOMLER__OVERLAY__*` key in the prod configmap
 (`k8s/base/configmap-roomler2-config.yaml` in the deploy repo), so the shipped default
-`blocks_enabled: false` applies (`crates/config/src/settings.rs:162`, `:625`). Every
+`blocks_enabled: false` applies (`crates/config/src/settings.rs:162`, `:625` when this was
+written; P1 made it `true`, `crates/config/src/settings.rs:556`). Every
 organization created today lands on the shared `100.64.0.0/10` with its cursor seeded at 1.
 
 The two legacy rows above are therefore **not merely un-migrated — they overlap right now**.
@@ -100,16 +101,16 @@ verified behaviour.
 
 ## 2. What already exists — the parts this FR must not rebuild
 
-Anchors verified against master at `201e3f5a`:
+Anchors verified against master at `201e3f5a`, the reclaim's and the renumber's at `99b06ced17`:
 
 | Mechanism | Where |
 |---|---|
 | Lock-free global slot registry — monotonic, buddy-aligned, unique `slot`, `DuplicateKey` retry | `crates/services/src/dao/overlay_block.rs:212-379` (`allocate`, and since FR-68 its two halves `next_free_slot` / `claim_slot`) |
 | Variable width `/16` to `/22`; 4 032 slots above the legacy `/16` reserve | `crates/remote_control/src/models.rs` (`block_slots_for_prefix`, `OVERLAY_BLOCK_FIRST_SLOT`) |
 | `Quarantined` to `Reclaimed`; `take_reclaimed` as the **exhaustion fallback only** | `dao/overlay_block.rs:232-250` (the `Exhausted` arm), `:407` (`take_reclaimed`) |
-| `POST /api/admin/overlay-block/reclaim` — dry-run, age gate, live-occupancy gate | `crates/api/src/routes/overlay_block.rs:866+` |
+| `POST /api/admin/overlay-block/reclaim` — dry-run, age gate, live-occupancy gate | `crates/modules/network/src/routes/overlay_block.rs:968-1055` (`reclaim`) |
 | `headroom { total, used, burned, reclaimed }`, with two readers | `dao/overlay_block.rs:525` |
-| Renumber planner — ordinal preservation, capacity refusal, version floor, WS cycle | `routes/overlay_block.rs:183-255`, `:374+` |
+| Renumber planner — ordinal preservation, capacity refusal, version floor, WS cycle | `crates/modules/network/src/routes/overlay_block.rs:183-254` (`plan_renumber`), `:424` (`renumber`) |
 | Per-address v6 derivation, so blocks follow for free | `overlay::router::derive_overlay_v6(Ipv4Addr)` |
 
 ## 3. Key design

@@ -1,6 +1,13 @@
 # FR-67 — An update's outcome is written, and nothing ever reads it
 
-**Issue:** [#1267](https://github.com/gjovanov/roomler-ai/issues/1267) · **Status:** in progress (P1, P2, P7 shipped; P1+P2 field-verified on 0.4.172 and re-read on 0.4.174 and 0.4.177, 2026-10-26; P3 built — its field read is owed on the release that carries it; P7 field-verified on 0.4.146; P5 built (#4534) — its field read is owed too) · **Found:** field-testing `agent-v0.4.48`, 2026-09-02 · **Doc:** [`docs/update-outcome.md`](../update-outcome.md)
+**CLOSED 2026-12-23** (#1267). Every criterion is met and field-read, the last ones on 0.4.200 and 0.4.241. P4, the
+macOS half of the watcher's survival, was never a criterion. What is left of it goes on in #3808. P6 stays deferred: no
+race was measured.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit.
+
+**Issue:** [#1267](https://github.com/gjovanov/roomler-ai/issues/1267) · **Status before the close:** in progress (P1, P2, P7 shipped; P1+P2 field-verified on 0.4.172 and re-read on 0.4.174 and 0.4.177, 2026-10-26; P3 built — its field read is owed on the release that carries it; P7 field-verified on 0.4.146; P5 built (#4534) — its field read is owed too) · **Found:** field-testing `agent-v0.4.48`, 2026-09-02 · **Doc:** [`docs/update-outcome.md`](../update-outcome.md)
 
 ## Goal
 
@@ -57,7 +64,7 @@ wait that should not exist.
 **3. Nothing reads the verdict, on any platform.** `post_install::read_outcome()`
 (`post_install.rs:422`) has **zero callers**. The module doc's claim that "the new
 binary reads `last-install.json` at startup to surface the outcome"
-(`post_install.rs:102-103`, echoed at `:10`, `:156`, `docs/remote-control.md:10844`)
+(`post_install.rs:102-103`, echoed at `:10`, `:156`, `docs/remote-control.md:10859`)
 was never wired. So even on Windows — where the staged watcher does produce a
 verdict — nothing surfaces it. **P3 wires it** (2026-10-26): the daemon reads
 the record at startup and on every `roomler status`, see the P3 section below.
@@ -251,9 +258,9 @@ flowchart LR
 |---|-------|-------------|--------|
 | P1 | Stop waiting on a synchronously-completed install (Linux) | revert = today's unconditional wait | **shipped (#1400)** — field verification pending a release |
 | P2 | Recover a `(deleted)` exe path + refuse a non-existent watcher binary + log the anyhow chain | revert = today's ENOENT | **shipped (#1427)** — ⚠️ NOT the guard it was scoped as: this is the whole reason the `.deb` path had no watcher |
-| P3 | Read the verdict: startup log + `NodeStatus` + `roomler status` | pure addition; revert = today's silence | **built** (#2924, 2026-10-26) — field read owed on the release that carries it |
-| P4 | macOS `AbandonProcessGroup` — **`com.roomler.update.plist`** is the job that matters (`update-helper` is that LaunchDaemon's body and is where `installer -pkg` is spawned) | packaging-only revert | proposed — see the note below |
-| P5 | Fleet answer: the last install's verdict and (#3332) the crash ladder's state stamped into the caps at every announcement, stored with them, and a marker on the device's row beside presence | render-only: an agent without the words leaves today's row, and the page shows nothing for a word it does not know | **built** (#4534, 2026-11-27) — field read owed on the release that carries it |
+| P3 | Read the verdict: startup log + `NodeStatus` + `roomler status` | pure addition; revert = today's silence | **built** (#2924, 2026-10-26), field-read on 0.4.200 (2026-11-05) |
+| P4 | macOS `AbandonProcessGroup` — **`com.roomler.update.plist`** is the job that matters (`update-helper` is that LaunchDaemon's body and is where `installer -pkg` is spawned) | packaging-only revert | what is left of it is in #3808 — see the note below |
+| P5 | Fleet answer: the last install's verdict and (#3332) the crash ladder's state stamped into the caps at every announcement, stored with them, and a marker on the device's row beside presence | render-only: an agent without the words leaves today's row, and the page shows nothing for a word it does not know | **built** (#4534), field-read on 0.4.240 (2026-11-29) |
 | P6 | Transient systemd unit — **only if P1 leaves a measurable race** | `update_watcher_escape_cgroup`, default OFF | deferred, evidence-gated |
 | P7 | The dashboard is told which devices will not act on an update ordered from it, and why: `update_mode` in the caps, refused up front with a `refused_code`, marked before the click | revert = today's blind push; an agent without the word is pushed as before | **shipped (#2545)** · field-verified on 0.4.146 + `hosted-20261019-e46da07` |
 
@@ -279,13 +286,16 @@ flowchart LR
       command (field log, 2026-10-26). The 0.4.173 update that followed had
       **no push at all** — the daemon's own poll — and reached the same
       verdict on all three hosts
-- [ ] A non-`SucceededVerified` outcome is visible without SSH: in the daemon's
+- [x] A non-`SucceededVerified` outcome is visible without SSH: in the daemon's
       startup log and in `roomler status` — **built** (P3): the startup
       `last install:` line is WARN for every such outcome and `roomler status`
       leads with the verdict in capitals; the field read is owed on the release
       that carries it (a synthetic stale `InProgress` on one host, then
       `roomler exec <host> -- roomler status` and `journalctl -g "last install"`)
-- [ ] **absent** (no install yet) and **`InProgress`** (an install that never
+      **Field-read on 0.4.200**, 2026-11-05: a planted `InProgress` record read `NEVER REPORTED` in `roomler status`,
+      and its WARN reached the server's device log 5 s after it was written ([the
+      read](https://github.com/roomler/roomler-ai/issues/1267#issuecomment-6657838052)).
+- [x] **absent** (no install yet) and **`InProgress`** (an install that never
       reported) stay distinguishable — collapsing them recreates this bug one
       layer up — **built** (P3): two wire words (`Absent`, `InProgress`) and two
       sentences (`none recorded`, `NEVER REPORTED`), pinned by
@@ -293,14 +303,20 @@ flowchart LR
       `absent_never_reported_and_in_progress_are_three_sentences`; the field
       read (a deleted record beside a stale one, on one host) is owed with the
       criterion above
+      **Field-read on 0.4.200**, in the same cell: no record read `none recorded` with an INFO line, before and after
+      the planted record ([the read](https://github.com/roomler/roomler-ai/issues/1267#issuecomment-6657838052)).
 - [x] The `.deb` path is confirmed to spawn a watcher at all — **it did not,
       and the hypothesis was right.** 21 `post-install watcher spawn failed` in
       seven days against **zero** `post-install watcher started` (P2, #1427)
-- [ ] A fleet query answers "did this update succeed on each host" without SSH
+- [x] A fleet query answers "did this update succeed on each host" without SSH
       — **built** (P5, #4534): every row of the org's device list carries
       `capabilities.last_install`, and the devices page marks each install
       short of verified (`docs/update-outcome.md` §8); the field read is owed
       on the release that carries it (§7 there lists the cells)
+      **Field-read on 2026-11-29**, after the server roll that carries #4534: one bounded read of the live rows saw 28
+      devices on 0.4.240 since the roll, and 24 of them carried the field, 22 `SucceededVerified` and 2 `Absent`
+      ([the read](https://github.com/roomler/roomler-ai/issues/1267#issuecomment-7256160955)). Why the other four
+      carried none was not read.
 - [x] Windows behaviour is byte-for-byte unchanged — the install path, which
       is what this criterion guards: P1 kept the wait (`should_wait_for_installer`
       stays true for a live pid, and Windows passes `already_exited: false`), P3
@@ -405,6 +421,14 @@ exits immediately after spawning `installer(8)` — if so the key is exactly rig
 if it waits, the reap window may not exist and the key would be loosening
 shutdown for nothing. That wants checking on a real Mac (there is one on the
 mesh) before a packaging change lands.
+
+## Field-verification log — 0.4.200 to 0.4.241
+
+| Date | Read | Result |
+|---|---|---|
+| 2026-11-05 | P3 on 0.4.200, a throwaway Windows 11 guest: no record, a planted stale `InProgress`, the settle, no record again | absent and `InProgress` stay apart at the device and in the server's log ([the read](https://github.com/roomler/roomler-ai/issues/1267#issuecomment-6657838052)) |
+| 2026-11-29 | P5's fleet answer on 0.4.240, then on 0.4.241 | 24 of the 28 devices seen since the roll carry `last_install`; five rows that updated themselves to 0.4.241 read verified ([12:54Z](https://github.com/roomler/roomler-ai/issues/1267#issuecomment-7256160955), [19:46Z](https://github.com/roomler/roomler-ai/issues/1267#issuecomment-7261570787)) |
+| 2026-12-01 | Two real auto-updates from 0.4.240 to 0.4.241, no push and no foreground command, on a Windows 11 and an Ubuntu guest | Windows: the row read `InProgress`, then `SucceededVerified` 29 s later. Ubuntu, the `.deb` path: the journal has the watcher's spawn, and the record has its verdict ([the read](https://github.com/roomler/roomler-ai/issues/1267#issuecomment-7325125211)) |
 
 ## Field-verification log — P1
 

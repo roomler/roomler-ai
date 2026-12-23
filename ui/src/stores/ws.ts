@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { defineStore } from 'pinia'
-import { ref, watch } from 'vue'
+import { onScopeDispose, ref, watch } from 'vue'
 import { useAuthStore } from './auth'
 import { useRoomStore } from './rooms'
 import { useMessageStore } from './messages'
@@ -14,6 +14,7 @@ import { useAgentStore } from './agents'
 import { useDeviceStore } from './devices'
 import type { SleepView } from '@/utils/devicePresence'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { onSessionEnded } from '@/api/session'
 import { callEndedByPlanMessage, callEndingSoonMessage } from '@/utils/meetingCap'
 
 type WsStatus = 'disconnected' | 'connecting' | 'connected'
@@ -29,9 +30,8 @@ const SEAT_ENDED_CLOSE = 4030
 /**
  * FR-162 P2 — this page's name, sent as `page=` on every dial, so the pod
  * gives each page one seat and a page's newest socket takes the seat its older
- * ones held. Made once per page load and kept in memory only: a duplicated tab
- * copies the page's session storage, and two pages must never share an id.
- * 16 random bytes, base64url with no padding: 22 characters.
+ * ones held. Made once per page load, in memory only: a duplicated tab copies
+ * session storage, and no two pages may share an id. 22 characters of base64url.
  */
 const PAGE_ID = newPageId()
 
@@ -139,15 +139,15 @@ export const WS_CONNECTED_DEADLINE_MAX_MS = 4 * WS_CONNECTED_DEADLINE_MS
  *
  * #5052 — and how long a dial waits for its open, by the same count: a dial
  * the page ended unopened is a socket that brought no `connected` frame too.
- * Before the upgrade's answer the server waits only on the tenant read: with no
- * primary, 30 s of server selection, then a refusal (403), not an open. A read
- * the database takes and never answers, or one queued for a pool that a stall
- * of writes holds (#5065), has no bound at all: that dial is the one this ends.
+ * Before the upgrade's answer the server waits only on the tenant read, and
+ * gives it up at 20 s with a 503 (`TENANT_READ_WITHIN`, #5071), inside the first
+ * wait. What this ends is a dial that no server answers: a pod that is stuck, or
+ * a box on the way that takes the request and forwards nothing back.
  * TCP and TLS take a healthy link seconds. Chromium fails a handshake only
  * after 240 s, Firefox after 20 s (its close then redials in 3 s, uncounted),
  * and the pod's nginx waits a day (`files/nginx-pod.conf`, `location /ws`).
- * The same steps as the frame's, for the same reasons: a read held a little
- * past one wait opens on the second dial, and the pages of a pod that answers
+ * The same steps as the frame's, for the same reasons: an answer that comes
+ * a little past one wait opens the second dial, and the pages of a pod that answers
  * no dial dial less often for every one they miss.
  */
 export function connectedDeadlineMs(misses: number): number {
@@ -428,20 +428,20 @@ export const useWsStore = defineStore('ws', () => {
     }
 
     socket.onclose = (ev?: CloseEvent) => {
+      // #5070 — the late close of a socket the store has let go of says nothing.
+      if (socket !== dialed) return
       cleanup()
       status.value = 'disconnected'
       connectionId.value = null
-      // FR-162 P2 — the close code parks the page as the line does, with the
-      // line ahead of it or none. Only for the socket the store holds: one a
-      // sign-out closed speaks for no seat of this page.
-      if (ev?.code === SEAT_ENDED_CLOSE && socket === dialed) park()
+      // FR-162 P2 — the close code parks the page as the line does.
+      if (ev?.code === SEAT_ENDED_CLOSE) park()
       // A parked page arms no redial.
       if (parked.value) return
       reconnectTimeout = setTimeout(() => connect(), 3000)
     }
 
     socket.onerror = () => {
-      socket?.close()
+      if (socket === dialed) dialed.close()
     }
   }
 
@@ -595,8 +595,8 @@ export const useWsStore = defineStore('ws', () => {
 
   /**
    * #5052 — `sock` did not open within its wait, `waitMs`: the upgrade went out
-   * and no answer came (a pod whose tenant read before the upgrade holds, a
-   * proxy that takes the request and forwards nothing back). The page is not
+   * and no answer came (a pod that is stuck, whose own 20 s bound never ran, or
+   * a proxy that takes the request and forwards nothing back). The page is not
    * connected on it, so nothing on the page waits on it but the page's own
    * connection. End it with its handlers off and dial again, as
    * {@link connectedLate} does an open socket that brought no frame: after the
@@ -1085,6 +1085,11 @@ export const useWsStore = defineStore('ws', () => {
     mediaHandlers.clear()
     rcHandlers.clear()
   }
+
+  // #5070 — every end of the session lets go of the socket, not the Logout
+  // button's alone: one the server refused and a sign-out in another tab left
+  // it open, and once it dropped, the login page dialed every 3 s.
+  onScopeDispose(onSessionEnded(() => disconnect()))
 
   return {
     status,

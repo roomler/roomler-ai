@@ -88,6 +88,7 @@ import { scaleTime } from 'd3-scale'
 import { timeFormat } from 'd3-time-format'
 import { useDisplay, useTheme } from 'vuetify'
 import { formatDuration, formatBytes } from '@/utils/format'
+import { shortId } from '@/utils/shortId'
 
 export interface ViewingWindow {
   session_id: string
@@ -209,7 +210,7 @@ const lanes = computed<Lane[]>(() => {
     if (!bars.length) continue
     out.push({
       key: agentId,
-      label: device || agentId.slice(-6),
+      label: device || shortId(agentId),
       sub: props.showOrg ? first.tenant_name : undefined,
       title: `${device || agentId}${first.tenant_name ? ` · ${first.tenant_name}` : ''}`,
       bars,
