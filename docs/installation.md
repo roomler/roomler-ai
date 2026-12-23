@@ -2284,7 +2284,7 @@ actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps
 | Action | Runs | Does |
 |---|---|---|
 | `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:820`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:59`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
-| `SpareInstalledFiles` (`msi.rs:830`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:1781`, `plan`) and writes each value back with every other operation byte for byte as it was |
+| `SpareInstalledFiles` (`msi.rs:830`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:220`, `plan`) and writes each value back with every other operation byte for byte as it was |
 
 ```mermaid
 sequenceDiagram
@@ -2388,7 +2388,7 @@ cell reads what the next boot would run. Its positive control is the log's own
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
 (`installer-smoke.yml:1152`). The parsing and the plan are unit-tested on every
-platform (`pending_ops.rs:2036`), on the value as Windows 11 writes it.
+platform (`pending_ops.rs:622`), on the value as Windows 11 writes it.
 
 ### An older replacement never goes over a newer file (#5113)
 
@@ -2416,7 +2416,7 @@ device, the first is not even scheduled:
 
 | Action | Runs | Does |
 |---|---|---|
-| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:858`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:1976`, `drop_older`), and has the boot delete the older copies |
+| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:858`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:562`, `drop_older`), and has the boot delete the older copies |
 | `SpareInstalledFilesOnRollback` (`msi.rs:846`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:248`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
 
 ```mermaid
@@ -2538,7 +2538,7 @@ replaces nothing, and after a finishing run over a file held still, the file is 
 pair stays. A repair's own pair was not there when the repair started, so it stays too.
 
 **While something waits (#5133).** The MSI is over by then, so the service host does it
-(`agents/roomlerd/src/win_service/boot_ops.rs:68`): when it starts, once an hour, and when it stops,
+(`agents/roomlerd/src/win_service/boot_ops.rs:78`): when it starts, once an hour, and when it stops,
 which is also right before a restart. It takes out a delete, and nothing else, where all of this holds:
 
 - it is of one of the package's seven programs and libraries, in the machine's own
@@ -2547,8 +2547,8 @@ which is also right before a restart. It takes out a delete, and nothing else, w
   no other rename does, and the copy is gone. "Not found" is the only answer that counts;
 - a per-Machine product is installed, and Windows Installer is not running (its mutex
   `Global\_MSIExecute`, which a runner had free as soon as `msiexec` had ended). It writes the two
-  operations one after the other, and an uninstall needs its deletes. While it runs, the host looks
-  again after a minute.
+  operations one after the other, and an uninstall needs its deletes. Only "no such mutex" counts as
+  not running: after any other answer the host looks again in a minute.
 
 It writes a value only over what it has just read, like the actions of the MSI, and says each delete it
 took out in the service's log: `pending for the boot: took the delete of … out of
@@ -2563,6 +2563,12 @@ service host and no such entries.
   until the next install or repair that works.
 - The rollback action and the commit action do not run where rollback is off by policy, or where the
   DLL cannot load, as for [#5113](#an-older-replacement-never-goes-over-a-newer-file-5113).
+- The host's rename of a lost copy stays, since it does nothing at the boot. In an upgrade that fails
+  after that, `SpareInstalledFilesOnRollback` takes it for an older pair and puts a delete of the new
+  file in front of it, where it would have taken it out. That is a delete whose copy is gone, so the
+  host takes it out at its next look, about a minute after the install (`pending_ops.rs:1481`).
+- The host looks at `Program Files\Roomler` only. In an install folder that somebody chose in the
+  MSI's own dialog it takes nothing out.
 - A path that an entry spells with a short name (`PROGRA~1`) is not recognised. Windows Installer
   writes the long one.
 - A copy removed after the host's last look and before a power loss still costs the file. With an
@@ -2572,11 +2578,14 @@ service host and no such entries.
 
 **How it is tested.** installer-smoke's job `windows-held-files` has all three
 (`scripts/installer-smoke/held-file.ps1`, `held-undo.ps1`): a finished update with its copy removed
-before the boot is replayed, a repair over a held file whose pair stays until its copy is removed,
-and an upgrade and a reinstall that fail while a program opens the new file and lets go the moment
-its delete is pending. Before the change three of them ended with no file
-([run 51336467655](https://github.com/roomler/roomler-ai/actions/runs/51336467655)). A runner cannot
-boot again, so what the boot leaves is read from the entries in the order measured above.
+before the boot is replayed; a repair over a held file, whose pair stays until its copy is removed,
+once while the service is stopped, for the look at the start, and once while it runs, for the look at
+the stop; and an upgrade that fails while a program opens the new file and lets go the moment its
+delete is pending. Before the change three of them ended with no file
+([run 51336467655](https://github.com/roomler/roomler-ai/actions/runs/51336467655)). Two more hold
+with and without it: a reinstall that fails in the same way, and a delete from before the run. The
+hourly look is unit-tested with a clock of the test's own. A runner cannot boot again, so what the
+boot leaves is read from the entries in the order measured above.
 
 ### What the SYSTEM worker's console carries (#3438)
 
