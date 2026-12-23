@@ -386,6 +386,9 @@ struct Installed {
     /// Window anchor for [`Self::reinit_recent`]; reset every
     /// `REINIT_WINDOW`.
     reinit_window_from: Instant,
+    /// FR-139 — when a follow last read `stay` on THIS carrier
+    /// (`follow::FOLLOW_STAY_MEMORY`).
+    follow_stayed: Option<Instant>,
     /// The `Rpf(NoRoute)` subset of [`Self::rx_denied`] — sources NO installed
     /// peer owns, whose replies this node cannot route back (the multi-org
     /// wrong-source signature). Snapshotted beside it.
@@ -490,6 +493,7 @@ impl Installed {
             rx_denied_noroute: 0,
             reinit_recent: 0,
             reinit_window_from: now,
+            follow_stayed: None,
             tier,
         }
     }

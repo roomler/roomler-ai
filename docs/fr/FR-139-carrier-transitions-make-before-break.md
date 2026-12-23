@@ -491,7 +491,7 @@ shows that per-carrier make-before-break is not enough (D2 = C records that foll
 
 The verify is `crates/tunnel-core/src/overlay/runtime/follow.rs`: `follow_tick` is §3.3's table as a pure
 function, `begin_follow` asks, and `drive_follows` acts on the verdict, every 100 ms while a follow is in
-flight and at a probe's latch. Four points differ from §3.3 and §3.4, or are settled there only here:
+flight and at a probe's latch. Five points differ from §3.3 and §3.4, or are settled only here:
 
 - **The `/derp` probe is built late, not only quiet.** §3.3 builds it at once and holds its first
   initiation for 500 ms. A registered probe session also *answers*, so it would have replied over `/derp` to
@@ -503,6 +503,14 @@ flight and at a probe's latch. Four points differ from §3.3 and §3.4, or are s
 - **A follow is bound to one carrier**, by its `Installed::since`. When another one replaced it, the follow
   ends without a verdict. When the carrier died and nothing replaced it, the latch alone moves the pair, and
   no strike is booked.
+- **A `stay` is believed once in 60 s** (`FOLLOW_STAY_MEMORY`), which §3.3 does not have. A path can pass
+  handshakes and drop data. A peer that left it for `/derp` still answers the question there, on a shadow
+  probe, because an initiation is always answered from a relay (#33). The answer takes that peer back onto
+  the dead path, until its own health check gives it up again. With §3.3 alone every new frame would repeat
+  that, where today's follow books the holdoff. So a second follow of the same carrier within 60 s does not
+  ask. It builds the `/derp` probe at once and moves on the peer's packets there, never on a latch: two ends
+  that both stayed would otherwise follow each other. The cost is one dark cycle before the pair settles on
+  the relay. A second restart inside the 60 s has nothing to fear: the peer sends no packets over `/derp`.
 - **Today's follow stays** where there is nothing to protect: no carrier for that peer, or one whose
   handshake never completed. It also stays for a relay incumbent beside a direct probe in flight, because
   the follow would need that probe's slot. A direct incumbent with a direct probe in flight is left alone.

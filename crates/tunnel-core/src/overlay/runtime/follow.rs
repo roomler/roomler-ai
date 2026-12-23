@@ -40,6 +40,17 @@ pub(super) const FOLLOW_LOOK_EVERY: Duration = Duration::from_millis(100);
 /// before this end sends anything over `/derp`.
 const FOLLOW_PROBE_AFTER: Duration = STAMP_PROBE_INITIATE_AFTER;
 
+/// A peer that relays to us again this soon after a `stay` on the same carrier
+/// is not asked a second time: the answer proved nothing.
+///
+/// A path can pass handshakes and drop data. A peer that left such a path for
+/// `/derp` still answers the question there, on a shadow probe, and the answer
+/// takes it BACK (#33: an init is always answered from a relay). Its data dies
+/// again, its health check needs 10 to 45 s to give the path up again, and
+/// every new frame would ask and read `stay` once more. Before FR-139 the first
+/// follow ended that. So the second one goes by the peer's own packets.
+const FOLLOW_STAY_MEMORY: Duration = Duration::from_secs(60);
+
 /// A follow in flight: what [`UpgradeProbe`] needs beyond a probe's own fields.
 /// The entry's `since` is when the question was asked.
 #[derive(Clone)]
@@ -50,6 +61,9 @@ pub(super) struct Follow {
     was: DirectTier,
     /// What the `/derp` probe is built from.
     cfg: PeerConfig,
+    /// The carrier got the question. Not a relay one, and not a direct one that
+    /// answered it within [`FOLLOW_STAY_MEMORY`].
+    asked: bool,
     /// The `/derp` probe exists.
     built: bool,
 }
@@ -58,10 +72,12 @@ pub(super) struct Follow {
 struct FollowLook {
     /// Since the question was asked.
     since: Duration,
-    /// The carrier asked is direct. A relay carrier is not asked anything: a
+    /// The carrier is direct. A relay carrier is not asked anything: a
     /// relay-to-relay move splits no pair and books no strike, so a latch is
     /// proof enough.
     direct: bool,
+    /// The carrier was asked ([`Follow::asked`]).
+    asked: bool,
     /// The carrier answered the forced rekey.
     answered: bool,
     built: bool,
@@ -79,7 +95,7 @@ enum FollowVerdict {
     Stay,
     /// The peer left it: promote the probe, and book the strike on a direct tier.
     Moved,
-    /// Neither path answered: drop the probe, book nothing. The carrier's own
+    /// Nothing proved a move: drop the probe, book nothing. The carrier's own
     /// death path decides.
     Gone,
     /// Build the `/derp` probe now.
@@ -89,13 +105,16 @@ enum FollowVerdict {
 
 /// The verdict, first match wins. Pure.
 fn follow_tick(l: &FollowLook) -> FollowVerdict {
-    if l.direct && l.answered {
+    // A direct carrier that was not asked again is left for the peer's packets
+    // alone. Two ends that never moved can latch each other's probes.
+    let latch_is_proof = !l.direct || (l.asked && l.since > MAJOR_POKE_DEADLINE);
+    if l.asked && l.answered {
         FollowVerdict::Stay
-    } else if l.payload || (l.latched && (!l.direct || l.since > MAJOR_POKE_DEADLINE)) {
+    } else if l.payload || (l.latched && latch_is_proof) {
         FollowVerdict::Moved
     } else if l.since >= STAMP_PROBE_DEADLINE {
         FollowVerdict::Gone
-    } else if !l.built && (!l.direct || l.since >= FOLLOW_PROBE_AFTER) {
+    } else if !l.built && (!l.asked || l.since >= FOLLOW_PROBE_AFTER) {
         FollowVerdict::Build
     } else {
         FollowVerdict::Wait
@@ -121,8 +140,11 @@ impl OverlayRuntime {
         let Some(e) = by_node.get(&nid) else {
             return;
         };
+        let asked = e.is_direct
+            && e.follow_stayed
+                .is_none_or(|t| t.elapsed() >= FOLLOW_STAY_MEMORY);
         debug!(
-            peer = %nid, was = ?e.tier,
+            peer = %nid, was = ?e.tier, asked,
             "overlay relay: a /derp frame from a peer held on another carrier — asking before following (FR-139)"
         );
         upgrade_probes.insert(
@@ -139,11 +161,12 @@ impl OverlayRuntime {
                     incumbent: e.since,
                     was: e.tier,
                     cfg,
+                    asked,
                     built: false,
                 }),
             },
         );
-        if e.is_direct {
+        if asked {
             wg.poke_handshake(&e.pubkey);
         } else {
             self.drive_follows(wg, by_node, relay, tun, upgrade_probes, relay_bq)
@@ -197,6 +220,7 @@ impl OverlayRuntime {
             let look = FollowLook {
                 since: now.saturating_duration_since(p.since),
                 direct,
+                asked: direct && f.asked,
                 answered: direct && wg.peer_initiator_hs_answered(&pk, p.since),
                 built: f.built,
                 latched: f.built && wg.probe_handshake_done(&pk) == Some(true),
@@ -236,6 +260,9 @@ impl OverlayRuntime {
                     if f.built {
                         wg.drop_direct_probe(&pk).await;
                     }
+                    if let Some(e) = by_node.get_mut(&nid) {
+                        e.follow_stayed = Some(now);
+                    }
                     crate::evidence::FOLLOW_STAY.fetch_add(1, Ordering::Relaxed);
                     info!(
                         peer = %nid, ?was, verdict = "stay", poke_ms, probe_ms,
@@ -247,7 +274,7 @@ impl OverlayRuntime {
                     crate::evidence::FOLLOW_GONE.fetch_add(1, Ordering::Relaxed);
                     info!(
                         peer = %nid, ?was, verdict = "gone", poke_ms, probe_ms,
-                        "overlay relay: follow verdict — the peer answered on neither path; the carrier's own checks decide"
+                        "overlay relay: follow verdict — nothing proved that the peer moved; the carrier's own checks decide"
                     );
                 }
                 FollowVerdict::Moved => {
@@ -633,6 +660,30 @@ mod tests {
         assert_eq!(p.lan(), (0, true));
     }
 
+    /// A LAN that passes handshakes and drops data. The peer left it and answers
+    /// the question there all the same, on a shadow probe. That buys one `stay`,
+    /// not one a frame: the next follow goes by the peer's packets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_relays_again_after_a_stay_is_followed() {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_lan(true).await;
+        p.a_is_on_derp();
+        let back = p.sock_b.local_addr().unwrap();
+        p.a.start_direct_probe(p.sock_a.clone(), p.pk_b, IP_B, back, false)
+            .await;
+        assert!(!p.stray_frame().await);
+        let (_, moved) = p.settle(true).await;
+        assert!(!moved && p.by_node[&p.nid].is_direct, "it answered: stay");
+
+        p.cooldown.clear();
+        assert!(!p.stray_frame().await);
+        let (took, moved) = p.settle(true).await;
+        assert!(moved, "it kept relaying: the answer proved nothing");
+        assert!(took < MAJOR_POKE_DEADLINE, "took {took:?}");
+        assert_eq!(p.kind(), Some(RelayKind::Derp));
+        assert_eq!(p.lan(), (1, false), "a strike and the holdoff");
+    }
+
     /// A follow is about ONE carrier: replaced, it ends without a verdict.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_replaced_carrier_ends_its_follow() {
@@ -685,6 +736,7 @@ mod tests {
         FollowLook {
             since: Duration::from_millis(since_ms),
             direct: true,
+            asked: true,
             answered: false,
             built: since_ms >= 500,
             latched: false,
@@ -738,6 +790,27 @@ mod tests {
         assert_eq!(follow_tick(&unbuilt(15_000)), Gone);
     }
 
+    /// Not asked again: the probe goes out at once, and only the peer's packets
+    /// move the pair. A latch alone never does, or two ends that both stayed
+    /// would follow each other.
+    #[test]
+    fn a_carrier_that_just_answered_is_left_for_packets_only() {
+        use FollowVerdict::*;
+        let again = |ms, built, latched, payload| FollowLook {
+            asked: false,
+            answered: true,
+            built,
+            latched,
+            payload,
+            ..look(ms)
+        };
+        assert_eq!(follow_tick(&again(0, false, false, false)), Build);
+        assert_eq!(follow_tick(&again(40, true, true, false)), Wait);
+        assert_eq!(follow_tick(&again(14_999, true, true, false)), Wait);
+        assert_eq!(follow_tick(&again(40, true, true, true)), Moved);
+        assert_eq!(follow_tick(&again(15_000, true, true, false)), Gone);
+    }
+
     /// §3.4: a relay carrier is not asked; the probe goes out at once and its
     /// latch is the proof.
     #[test]
@@ -745,6 +818,7 @@ mod tests {
         use FollowVerdict::*;
         let relay = |ms, built, latched| FollowLook {
             direct: false,
+            asked: false,
             built,
             latched,
             ..look(ms)
