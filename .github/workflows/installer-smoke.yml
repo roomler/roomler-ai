@@ -103,6 +103,8 @@ on:
       # #5122 — the update over a held file: the choice, the updater that asks for
       # it, and how it reads the installed products.
       - 'agents/roomlerd/src/held_files.rs'
+      # #5125 — the release an update leaves alone after it failed there twice.
+      - 'agents/roomlerd/src/held_release.rs'
       - 'agents/roomlerd/src/updater.rs'
       - 'agents/roomlerd/src/install_detect/**'
       # #5133 — the service host's look at what waits for the boot.
@@ -3218,6 +3220,10 @@ jobs:
         timeout-minutes: 8
         shell: pwsh
         run: ./scripts/installer-smoke/held-undo.ps1
+      - name: "A release that fails to install is tried twice, then left alone, and the next one installs (#5125)"
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./scripts/installer-smoke/failed-release.ps1
       - name: "The newest release updates itself to this build, and this build to the next (#5122)"
         timeout-minutes: 10
         shell: pwsh
