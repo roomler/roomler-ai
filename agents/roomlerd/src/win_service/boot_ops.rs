@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, KEY_SET_VALUE};
 
-use roomler_boot_ops::boot_values::{self, Change, Stored};
+use roomler_boot_ops::boot_values::{self, Change, Line, Stored};
 use roomler_boot_ops::pending_ops;
 
 /// How often the host looks while it runs. A look with nothing pending for our
@@ -162,7 +162,10 @@ fn take_out(machine: &Here, files: &[String]) {
     };
     let [first, second] = pending_ops::VALUES;
     for (value, beside) in [(first, second), (second, first)] {
-        let say = &mut |line: String| tracing::warn!("pending for the boot: {line}");
+        let say = &mut |about, line: String| match about {
+            Line::Event => tracing::warn!("pending for the boot: {line}"),
+            Line::State => tracing::info!("pending for the boot: {line}"),
+        };
         boot_values::rewrite(&key, value, "holds nothing to take out", say, |stored| {
             let other = match boot_values::read(&key, beside) {
                 Ok(Stored::Units(units)) => units,

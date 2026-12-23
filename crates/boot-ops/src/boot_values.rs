@@ -135,13 +135,22 @@ pub struct Change {
     pub rewritten: Option<Vec<u16>>,
 }
 
+/// What a line that [`rewrite`] says is about, for a log that has levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Line {
+    /// What was done to an operation, or that a value could not be read or written.
+    Event,
+    /// How a value stands, where nothing is amiss.
+    State,
+}
+
 /// Plan one value and write it back, and `say` so. `nothing` is what is said of
 /// a value that stays as it is.
 pub fn rewrite(
     key: &Key,
     value: &str,
     nothing: &str,
-    say: &mut dyn FnMut(String),
+    say: &mut dyn FnMut(Line, String),
     plan: impl Fn(&[u16]) -> Result<Change, pending_ops::Malformed>,
 ) {
     // Another program may add an operation at any time: the value is written
@@ -149,21 +158,27 @@ pub fn rewrite(
     for _ in 0..3 {
         let stored = match read(key, value) {
             Ok(Stored::Units(units)) => units,
-            Ok(Stored::Absent) => return say(format!("{value} is not set")),
-            Ok(Stored::Foreign(why)) => return say(format!("{value} is left as it is: {why}")),
+            Ok(Stored::Absent) => return say(Line::State, format!("{value} is not set")),
+            Ok(Stored::Foreign(why)) => {
+                return say(Line::Event, format!("{value} is left as it is: {why}"));
+            }
             Err(rc) => {
-                return say(format!(
-                    "reading {value} failed (error {rc}); it is left as it is"
-                ));
+                return say(
+                    Line::Event,
+                    format!("reading {value} failed (error {rc}); it is left as it is"),
+                );
             }
         };
         let change = match plan(&stored) {
             Ok(change) => change,
-            Err(why) => return say(format!("{value} is left as it is: {why}")),
+            Err(why) => return say(Line::Event, format!("{value} is left as it is: {why}")),
         };
         let Some(rewritten) = change.rewritten else {
-            change.said.into_iter().for_each(&mut *say);
-            return say(format!("{value} {nothing} ({} operations)", change.left));
+            change.said.into_iter().for_each(|s| say(Line::Event, s));
+            return say(
+                Line::State,
+                format!("{value} {nothing} ({} operations)", change.left),
+            );
         };
         match read(key, value) {
             Ok(Stored::Units(now)) if now == stored => {}
@@ -171,23 +186,26 @@ pub fn rewrite(
         }
         let rc = write(key, value, &rewritten);
         if rc != ERROR_SUCCESS {
-            return say(format!(
-                "writing {value} failed (error {rc}); it stays as it was"
-            ));
+            return say(
+                Line::Event,
+                format!("writing {value} failed (error {rc}); it stays as it was"),
+            );
         }
-        change.said.into_iter().for_each(&mut *say);
-        return say(if rewritten.is_empty() {
+        change.said.into_iter().for_each(|s| say(Line::Event, s));
+        let left = if rewritten.is_empty() {
             format!("{value} deleted: no operation was left")
         } else {
             format!(
                 "{value} keeps its other {} operations as they were",
                 change.left
             )
-        });
+        };
+        return say(Line::State, left);
     }
-    say(format!(
-        "{value} changed while it was read, three times; it stays as it is"
-    ));
+    say(
+        Line::Event,
+        format!("{value} changed while it was read, three times; it stays as it is"),
+    );
 }
 
 #[cfg(test)]
@@ -243,17 +261,54 @@ mod tests {
         assert_eq!(read(&key.1, VALUE), Ok(Stored::Units(before.clone())));
         let mut said = Vec::new();
         let after = units(r"\??\C:\b|\??\C:\c||");
-        rewrite(&key.1, VALUE, "", &mut |s| said.push(s), |stored| {
+        rewrite(&key.1, VALUE, "", &mut |l, s| said.push((l, s)), |stored| {
             assert_eq!(stored, before);
             to(Some(after.clone()))
         });
         assert_eq!(read(&key.1, VALUE), Ok(Stored::Units(after)));
-        assert_eq!(said[0], "planned");
-        rewrite(&key.1, VALUE, "", &mut |s| said.push(s), |_| {
+        assert_eq!(said[0], (Line::Event, "planned".to_string()));
+        rewrite(&key.1, VALUE, "", &mut |l, s| said.push((l, s)), |_| {
             to(Some(Vec::new()))
         });
         assert_eq!(read(&key.1, VALUE), Ok(Stored::Absent));
-        assert!(said[3].contains("deleted"), "{said:?}");
+        assert!(said[3].1.contains("deleted"), "{said:?}");
+        // A value that is not there, and one with nothing to do: said, and nothing
+        // is amiss. So is what a write leaves; what it took out is not (above).
+        rewrite(&key.1, VALUE, "", &mut |l, s| said.push((l, s)), |_| {
+            panic!("there is nothing to plan")
+        });
+        write(&key.1, VALUE, &before);
+        rewrite(
+            &key.1,
+            VALUE,
+            "holds none",
+            &mut |l, s| said.push((l, s)),
+            |_| {
+                Ok(Change {
+                    said: Vec::new(),
+                    left: 2,
+                    rewritten: None,
+                })
+            },
+        );
+        for (at, what) in [
+            (1, "keeps its other 1"),
+            (3, "deleted"),
+            (4, "is not set"),
+            (5, "holds none (2 operations)"),
+        ] {
+            assert_eq!(said[at].0, Line::State, "{said:?}");
+            assert!(said[at].1.contains(what), "{said:?}");
+        }
+        assert_eq!(said.len(), 6);
+        // One that is not to be read is.
+        let mut said = Vec::new();
+        write(&key.1, VALUE, &units("odd|"));
+        rewrite(&key.1, VALUE, "", &mut |l, s| said.push((l, s)), |stored| {
+            pending_ops::operations(stored).map(|_| panic!("it is malformed"))
+        });
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, Line::Event, "{said:?}");
     }
 
     /// Another program adds an operation between the read and the write: the plan
@@ -264,7 +319,7 @@ mod tests {
         write(&key.1, VALUE, &units(r"\??\C:\a|||"));
         let theirs = units(r"\??\C:\a||\??\C:\theirs|||");
         let rounds = RefCell::new(0);
-        rewrite(&key.1, VALUE, "", &mut |_| {}, |stored| {
+        rewrite(&key.1, VALUE, "", &mut |_, _| {}, |stored| {
             *rounds.borrow_mut() += 1;
             if *rounds.borrow() == 1 {
                 write(&key.1, VALUE, &theirs);
@@ -280,12 +335,13 @@ mod tests {
         );
 
         let mut said = Vec::new();
-        rewrite(&key.1, VALUE, "", &mut |s| said.push(s), |stored| {
+        rewrite(&key.1, VALUE, "", &mut |l, s| said.push((l, s)), |stored| {
             let more = [&stored[..stored.len() - 1], &units(r"\??\C:\more|||")[..]].concat();
             write(&key.1, VALUE, &more);
             to(Some(Vec::new()))
         });
-        assert!(said[0].contains("three times"), "{said:?}");
+        assert_eq!(said[0].0, Line::Event);
+        assert!(said[0].1.contains("three times"), "{said:?}");
         let Ok(Stored::Units(left)) = read(&key.1, VALUE) else {
             panic!("the value is gone");
         };
