@@ -1693,6 +1693,7 @@ import DeviceActionsMenu, { type DeviceAction } from './DeviceActionsMenu.vue'
 import DeviceAccessPolicyFields from './DeviceAccessPolicyFields.vue'
 import { policySummary, rcOverlayFields, rcOverlayMode } from './devicePolicy'
 import FactChip from '@/components/common/FactChip.vue'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{ tenantId: string }>()
 
@@ -2787,19 +2788,6 @@ async function copyAgentId(id: string) {
   } catch (err) {
     console.warn('copyAgentId: clipboard write failed', err)
   }
-}
-
-/**
- * Truncate a hex id to a 6-char prefix + ellipsis for inline display.
- * The full id is always available via the cell's `title` attribute
- * (long-press / hover tooltip) and the Copy button puts the full
- * value on the clipboard. Inline truncation keeps the Agents table
- * from blowing past the Actions column on mid-width viewports.
- */
-function shortId(id: string): string {
-  if (!id) return '—'
-  if (id.length <= 8) return id
-  return `${id.slice(0, 6)}…`
 }
 
 function confirmDelete(a: Agent) {

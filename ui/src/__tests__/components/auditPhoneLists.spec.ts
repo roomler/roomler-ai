@@ -349,9 +349,9 @@ describe('the external access audit (FR-52 P5)', () => {
     readAs(MANAGE_AGENTS)
     const w = externalAt(1300)
     await flushPromises()
-    expect(w.text()).toContain('about · 000002')
-    expect(w.text()).toContain('outside · 000001')
-    expect(w.text()).toContain('outside · 000003')
+    expect(w.text()).toContain('about · …000002')
+    expect(w.text()).toContain('outside · …000001')
+    expect(w.text()).toContain('outside · …000003')
   })
 
   it('Bar asks the server, and the log reads again after', async () => {

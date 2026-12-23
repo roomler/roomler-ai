@@ -407,7 +407,7 @@ Both tabs follow their org (#4248). The route reuses the two sections when only
 the org id in the URL changes, so each watches its `tenantId` prop, from the start
 and on every change, instead of loading once on mount. A change closes an editor
 or a delete prompt left open on the previous org's row, whose save would go to the
-new org (`components/admin/TunnelPoliciesSection.vue:832`,
+new org (`components/admin/TunnelPoliciesSection.vue:836`,
 `components/admin/OverlayAclSection.vue:686`). The stores the tabs read (devices,
 tunnel clients, overlay nodes, roles, members and the two policy lists) hold one
 org's rows at a time and record which. A fetch for another org drops the rows at
@@ -678,7 +678,7 @@ devices when the fleet nav shows (`:1072-1083`). Nothing else: tunnel clients, r
 settings and each section's own rows are the page's to load. The shell's watches run before a
 page's, so a page that asks for the rooms or the devices with an ensure on a change finds the
 shell's fetch in flight and sends no second GET. Its first run still fetches, as the mount
-did (`views/dashboard/TenantDashboard.vue:355-377`). The org switcher (`selectTenant`,
+did (`views/dashboard/TenantDashboard.vue:356-378`). The org switcher (`selectTenant`,
 `components/layout/AppLayout.vue:1158-1166`) sets the tenant store, then pushes
 `/tenant/<id>`. From the org dashboard it reuses the dashboard. From any other page it mounts
 the dashboard fresh, on stores that may still hold the previous org's rows: the reason a page
@@ -728,6 +728,13 @@ goes through it. It is the in-app half of #2827's rule for a push card's click. 
 2026-10-24: a consent request clicked in the bell moved a live viewer to the consent page,
 and the device hung that session up 3 s later. ⚠️ A new view that owns a live session needs
 the flag, or the bell will navigate it away. `inAppLink.spec.ts` locks the three records.
+
+**An id with no name to show reads as its last 6 characters**, `…a1b2c3`, through one
+helper (`utils/shortId.ts`, #4214), with its kind before it where the kind is not clear:
+`Node …a1b2c3`. An ObjectId starts with its creation time, so the first characters of two
+devices enrolled together are the same. `shortId.spec.ts` fails on a component that cuts
+an id by itself. The policy tabs' chips (`IdChip.vue`) hold the whole id in their title and
+copy it on a click, a tap, Enter or Space.
 
 **Stores** use the Pinia setup pattern: `defineStore('name', () => { … })`.
 
