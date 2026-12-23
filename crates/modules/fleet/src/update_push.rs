@@ -74,7 +74,7 @@ use axum::{
 use bson::oid::ObjectId;
 use roomler_ai_db::models::{UpdateAuditEvent, role::permissions};
 use roomler_ai_remote_control::{
-    models::{Agent, AgentCaps, CliOrigin, RpcCap, UpdatePushResult},
+    models::{Agent, AgentCaps, CliOrigin, HeldRelease, RpcCap, UpdatePushResult},
     signaling::ServerMsg,
 };
 use roomler_ai_services::dao::{
@@ -391,8 +391,28 @@ pub(crate) fn target_refusal(
     {
         return Some(r);
     }
-    if let Some(r) = device_refusal(&agent.capabilities, pin, newest) {
-        return Some(r);
+    if let Some((refused, reason)) = device_refusal(&agent.capabilities, pin, newest) {
+        // #5125 — the pin is the way past a held release from here, and only where this
+        // very request, with it, would be sent: a Mac, or a Linux device whose root helper
+        // installs, takes no push from the CLI at all.
+        let by_pin = agent
+            .capabilities
+            .held_release
+            .as_ref()
+            .filter(|_| refused == HeldRelease::CODE)
+            .and_then(|held| cli_release_tag(&held.version).ok())
+            .filter(|tag| {
+                let named = Some(tag.as_str());
+                target_refusal(origin, distinct_named, agent, named, newest, update_wait).is_none()
+            });
+        let reason = match by_pin {
+            Some(tag) => format!(
+                "{reason}, or name it from here: `roomler update push <device> --pin {}`",
+                tag.trim_start_matches("agent-v")
+            ),
+            None => reason,
+        };
+        return Some((refused, reason));
     }
     live_work_refusal(update_wait, &agent.capabilities)
 }
@@ -1611,6 +1631,37 @@ mod tests {
         assert_eq!(r(None, None), None, "not known here: the device answers");
         assert_eq!(r(Some("agent-v0.4.256"), Some("agent-v0.4.256")), None);
         assert_eq!(r(Some("agent-v0.4.257"), None), None);
+    }
+
+    /// #5125 — the refusal's way out works on that device. At the device always; by a pin
+    /// from the CLI only where this server would send one: not to a device whose root
+    /// helper installs (a Mac, a per-user Linux install), which advertises no
+    /// `update-wait`, nor anywhere while the server's update wait is off.
+    #[test]
+    fn a_held_release_names_the_pin_only_where_it_would_be_sent() {
+        let (origin, newest) = (ObjectId::new(), Some("agent-v0.4.256"));
+        let holding = |rpc: &[&str]| {
+            let mut a = agent(ObjectId::new(), Some("0.4.255"), rpc);
+            a.capabilities.held_release = serde_json::from_value(serde_json::json!({
+                "version": "0.4.256", "cause": "rolled_back",
+            }))
+            .ok();
+            a
+        };
+        for (rpc, update_wait, by_pin) in [
+            (&["exec", "update-wait"][..], true, true),
+            (&["exec", "update-wait"][..], false, false),
+            (&["exec"][..], true, false),
+        ] {
+            let a = holding(rpc);
+            let r = |pin| target_refusal(origin, 1, &a, pin, newest, update_wait);
+            let (code, said) = r(None).expect("refused");
+            assert_eq!(code, "held_back");
+            assert!(said.contains("roomlerd self-update --retry-held"), "{said}");
+            let named = said.contains("roomler update push <device> --pin 0.4.256");
+            assert_eq!(named, by_pin, "{rpc:?} {update_wait}: {said}");
+            assert_eq!(r(newest).is_none(), by_pin, "what it says is what is done");
+        }
     }
 
     /// An `-rc.N` pin equals only the same rc: the same rc is `up_to_date`,

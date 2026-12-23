@@ -1,24 +1,28 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (C) 2026 G ROX EOOD
-//! #5125, #3346 — the one release this device leaves alone.
+//! #5125, #3346 — the releases this device leaves alone.
 //!
 //! A release whose install fails here, or that this device rolled back from in a
 //! crash loop, used to be taken again at every check: an outage each time, for as
-//! long as it was the newest. Now the device keeps ONE small record of it
-//! ([`Record`]), and everything that installs the newest release asks it first
+//! long as it was the newest. Now the device keeps a short list of such releases, one
+//! [`Record`] each, and everything that installs the newest release asks it first
 //! ([`held`]): the timer, a push that names no version, `roomlerd self-update` and
 //! the root update helper.
 //!
 //! - An install that failed is a **count**: the release is held back from the
 //!   second counted try on ([`TRIES`]). A rollback holds it at once.
+//! - What happens with one release never touches the record of another. A release that
+//!   is pulled makes an older one the newest again, and what this device knew of that
+//!   one has to be there still.
 //! - What counts is an installer that ran and failed ([`msi_try_counts`],
 //!   [`PackageRefused`]). Another installer at work, a download, a signature, a
 //!   prompt nobody answered or an end nobody saw is no verdict on the release.
-//! - Only the newest release is ever offered, and the record matches ONE version by
-//!   equality. So a newer release always installs, and a record that is missing,
+//! - Only the newest release is ever offered, and a record matches ONE version by
+//!   equality. So a newer release always installs, and a file that is missing,
 //!   torn or unreadable holds nothing: no content of it can stop updates for good.
 //! - A push that names exactly the held version does not ask. When its install goes
-//!   through, or the held version is found running, the record goes.
+//!   through, or the held version is found running, its record goes, and those of
+//!   older releases with it.
 //!
 //! It is not [`crate::held_files`] (#5122): there the release IS installed and one
 //! file waits, which is no failure and counts nothing.
@@ -41,11 +45,17 @@ use crate::updater::parse_version;
 /// How many counted failures hold a release back.
 pub const TRIES: u32 = 2;
 
-/// The record's file, in the folder of whoever keeps it.
+/// How many releases the file remembers. Each entry past the first matters only once
+/// every release above it was pulled, so eight is far more than one device should ever
+/// meet, and still a file a person reads at a glance.
+pub const KEPT: usize = 8;
+
+/// The file, in the folder of whoever keeps it.
 pub const FILE: &str = "held-release.json";
 
-/// A record is a few short fields; anything longer is not one.
-const MAX_BYTES: u64 = 4096;
+/// Room for [`KEPT`] records with the longest reasons, whatever they are written with;
+/// anything longer is not ours.
+const MAX_BYTES: u64 = 32 * 1024;
 
 /// Why a release is left alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +65,9 @@ pub enum Cause {
     InstallFailed,
     /// It ran here, crash-looped, and the device went back to an older one.
     RolledBack,
+    /// The root update helper had installed it, and found an older one in its place:
+    /// a person's daemon went back, or a person did. Root cannot tell which.
+    PutBack,
 }
 
 impl Cause {
@@ -63,6 +76,7 @@ impl Cause {
         match self {
             Self::InstallFailed => "install_failed",
             Self::RolledBack => "rolled_back",
+            Self::PutBack => "put_back",
         }
     }
 }
@@ -76,7 +90,7 @@ pub struct Record {
     /// Its failed installs that counted.
     #[serde(default)]
     pub tries: u32,
-    /// When the first of them, or the rollback, was.
+    /// When the first of them was, or when the release was left.
     #[serde(default)]
     pub since_unix: u64,
     /// The last counted try, by its start: the same one is not counted again.
@@ -87,24 +101,70 @@ pub struct Record {
     pub why: String,
 }
 
-impl Record {
-    /// The record in `bytes`, or `None` for anything that is not a whole one of a
-    /// version. A newer daemon's extra field is ignored; its new `cause` is not read.
-    pub fn parse(bytes: &[u8]) -> Option<Self> {
-        let record: Self = serde_json::from_slice(bytes).ok()?;
-        parse_version(&record.version)?;
-        Some(record)
-    }
+/// The file: the releases it is about, newest first.
+#[derive(Serialize)]
+struct Written<'a> {
+    releases: &'a [Record],
+}
 
+/// The records in `bytes`, or `None` for anything that is not a whole file of them. An
+/// entry that is not a record of a version holds nothing, and costs the others nothing.
+/// A newer daemon's extra field is ignored; an entry with a new `cause` of its is not read.
+pub fn parse(bytes: &[u8]) -> Option<Vec<Record>> {
+    #[derive(Deserialize)]
+    struct File {
+        releases: Vec<serde_json::Value>,
+    }
+    let file: File = serde_json::from_slice(bytes).ok()?;
+    let entries = file.releases.len();
+    let mut records: Vec<Record> = file
+        .releases
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .filter(|record: &Record| parse_version(&record.version).is_some())
+        .collect();
+    if records.len() < entries {
+        say_once(&format!(
+            "held release: {} of the record's {entries} entries say nothing and hold nothing back",
+            entries - records.len()
+        ));
+    }
+    records.truncate(KEPT);
+    Some(records)
+}
+
+/// `records` with `record` in the place of what they had of its release, newest first.
+/// Where that is more than [`KEPT`], the oldest of the others goes: never the one that
+/// was just written, or a release that is offered again would not be counted.
+fn with(mut records: Vec<Record>, record: Record) -> Vec<Record> {
+    let release = |r: &Record| parse_version(&r.version);
+    records.retain(|r| release(r) != release(&record));
+    records.sort_by_key(|r| std::cmp::Reverse(release(r)));
+    records.truncate(KEPT - 1);
+    let at = records.partition_point(|r| release(r) > release(&record));
+    records.insert(at, record);
+    records
+}
+
+/// The record of `version` among `records`.
+fn of<'a>(records: &'a [Record], version: &str) -> Option<&'a Record> {
+    let version = parse_version(version)?;
+    records
+        .iter()
+        .find(|r| parse_version(&r.version) == Some(version))
+}
+
+impl Record {
     /// Whether it holds the release back, or only counts so far.
     pub fn holds(&self) -> bool {
         match self.cause {
-            Cause::RolledBack => true,
+            Cause::RolledBack | Cause::PutBack => true,
             Cause::InstallFailed => self.tries >= TRIES,
         }
     }
 
-    /// What a log line, the last install's record and `self-update` say.
+    /// What a log line, the last install's record and `self-update` say, the way out on
+    /// this device included.
     pub fn sentence(&self) -> String {
         let what = match self.cause {
             Cause::RolledBack => {
@@ -113,13 +173,19 @@ impl Record {
             Cause::InstallFailed => {
                 format!("its install failed {} times on this device", self.tries)
             }
+            Cause::PutBack => "an older release was put back on this device after it".to_string(),
         };
         format!(
-            "{} is held back: {what}. A newer release installs by itself",
+            "{} is held back: {what}. A newer release installs by itself; to try this one all \
+             the same, run `{RETRY}` on this device",
             self.version
         )
     }
 }
+
+/// What a person at the device runs to have a held release tried again. It works
+/// whoever installs there: a root helper is asked, another updater installs itself.
+pub const RETRY: &str = "roomlerd self-update --retry-held";
 
 /// `tag` as a plain version (`agent-v0.4.256` is `0.4.256`).
 fn plain(tag: &str) -> &str {
@@ -140,12 +206,15 @@ pub fn held<'a>(records: &'a [Record], newest: &str, running: &str) -> Option<&'
         .find(|r| r.holds() && parse_version(&r.version) == Some(newest))
 }
 
-/// The record a device that runs `running` tells the server about: one that holds a
-/// release it could still be offered.
+/// The record a device that runs `running` tells the server about: the newest release
+/// it holds back and could still be offered. Of two about the same release the first:
+/// an account's own says more than the machine's beside it.
 pub fn to_tell<'a>(records: &'a [Record], running: &str) -> Option<&'a Record> {
     records
         .iter()
-        .find(|r| held(std::slice::from_ref(r), &r.version, running).is_some())
+        .rev()
+        .filter(|r| held(std::slice::from_ref(r), &r.version, running).is_some())
+        .max_by_key(|r| parse_version(&r.version))
 }
 
 /// One failed install that counts.
@@ -159,48 +228,52 @@ pub struct Failure<'a> {
     pub why: &'a str,
 }
 
-/// The record after `failure`, or `None` where it changes nothing: a release that is
+/// The records after `failure`, or `None` where it changes nothing: a release that is
 /// not newer than the running one (a rollback's own installer), or a try that is
 /// counted already.
-///
-/// The record is about the last release that failed, older or newer than the one
-/// before: only the feed's newest is ever offered, and when a release is pulled that
-/// can be an older one. Keeping the newer record would let the older one fail for ever.
-pub fn after_failure(before: Option<&Record>, failure: &Failure<'_>) -> Option<Record> {
-    let failed = parse_version(failure.version)?;
-    if failed <= parse_version(failure.running)? {
+pub fn after_failure(before: &[Record], failure: &Failure<'_>) -> Option<Vec<Record>> {
+    if parse_version(failure.version)? <= parse_version(failure.running)? {
         return None;
     }
-    let same = before.filter(|b| parse_version(&b.version) == Some(failed));
+    let same = of(before, failure.version);
     if same.is_some_and(|b| b.tries > 0 && b.last_try_unix == failure.started_unix) {
         return None;
     }
-    Some(Record {
+    let record = Record {
         version: plain(failure.version).to_string(),
         cause: same.map_or(Cause::InstallFailed, |b| b.cause),
         tries: same.map_or(0, |b| b.tries).saturating_add(1),
         since_unix: same.map_or(failure.started_unix, |b| b.since_unix),
         last_try_unix: failure.started_unix,
         why: short(failure.why),
-    })
+    };
+    Some(with(before.to_vec(), record))
 }
 
-/// The record of a rollback away from `left`. It holds at once.
-pub fn after_rollback(before: Option<&Record>, left: &str, why: &str, now: u64) -> Option<Record> {
-    let version = parse_version(left)?;
-    let same = before.filter(|b| parse_version(&b.version) == Some(version));
-    Some(Record {
+/// The records once this device left `left` for an older release, which `cause` says how
+/// it came to. It holds at once.
+pub fn after_leaving(
+    before: &[Record],
+    left: &str,
+    cause: Cause,
+    why: &str,
+    now: u64,
+) -> Option<Vec<Record>> {
+    parse_version(left)?;
+    let same = of(before, left);
+    let record = Record {
         version: plain(left).to_string(),
-        cause: Cause::RolledBack,
+        cause,
         tries: same.map_or(0, |b| b.tries),
         since_unix: now,
         last_try_unix: same.map_or(0, |b| b.last_try_unix),
         why: short(why),
-    })
+    };
+    Some(with(before.to_vec(), record))
 }
 
-/// Whether the record goes: `version` was installed or is running, and it is the
-/// release of the record or a newer one.
+/// Whether `record` is over once `version` is installed or runs: it is about that
+/// release or an older one.
 pub fn over(record: &Record, version: &str) -> bool {
     match (parse_version(&record.version), parse_version(version)) {
         (Some(of), Some(version)) => version >= of,
@@ -298,7 +371,25 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Where one record is kept.
+/// Do `act`, and again after the pauses of the record beside this one
+/// (`last-install.json`, #4302): a scanner that has a file open for a moment refuses its
+/// rename, and a file that is just being replaced refuses a reader. Once without them, a
+/// failed install would go uncounted, and a held release would be taken as not held.
+fn with_pauses<T, E>(mut act: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let [first, rest @ ..] = crate::post_install::RECORD_RENAME_PAUSES;
+    std::thread::sleep(first);
+    let mut done = act();
+    for pause in rest {
+        if done.is_ok() {
+            break;
+        }
+        std::thread::sleep(pause);
+        done = act();
+    }
+    done
+}
+
+/// Where one file of records is kept.
 #[derive(Debug, Clone)]
 enum Place {
     /// The data folder of the account this process runs as.
@@ -315,24 +406,42 @@ enum Place {
 }
 
 impl Place {
-    /// The record here, or `None`: none, or not one this process may believe.
-    fn read(&self) -> Option<Record> {
-        let bytes = self.read_file(FILE)?;
-        let record = Record::parse(&bytes);
-        if record.is_none() {
+    /// The records here. `Err`: whether there are any cannot be said, because the file is
+    /// not for this process to read, or not one it may believe.
+    fn read(&self) -> Result<Vec<Record>, String> {
+        let Some(bytes) = with_pauses(|| self.read_file(FILE))? else {
+            return Ok(Vec::new());
+        };
+        Ok(parse(&bytes).unwrap_or_else(|| {
             say_once(&format!(
                 "held release: the record in {self:?} is not a whole one; nothing is held back"
             ));
-        }
-        record
+            Vec::new()
+        }))
     }
 
-    fn write(&self, record: &Record) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
+    /// The records here, or none.
+    fn records(&self) -> Vec<Record> {
+        self.read().unwrap_or_else(|why| {
+            say_once(&format!(
+                "held release: a record is not read, so it holds nothing back: {why}"
+            ));
+            Vec::new()
+        })
+    }
+
+    /// Keep `records`, or no file where there are none.
+    fn write(&self, records: &[Record]) -> std::io::Result<()> {
+        if records.is_empty() {
+            return self.remove(FILE).map(drop);
+        }
+        let written = Written { releases: records };
+        let bytes = serde_json::to_vec_pretty(&written).map_err(std::io::Error::other)?;
         self.write_file(FILE, &bytes)
     }
 
-    fn read_file(&self, name: &str) -> Option<Vec<u8>> {
+    /// The whole of the file `name`; `Ok(None)` where it is not there.
+    fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
         match self {
             Self::Own(folder) => read_plain(&folder.join(name)),
             #[cfg(windows)]
@@ -358,7 +467,7 @@ impl Place {
             } => {
                 use roomler_node_core::machine_tree::{HeldPath, Seal};
                 HeldPath::machine_owned(program_data, folder, Seal::Readable)
-                    .and_then(|held| held.write_file(name, bytes, Seal::Readable))
+                    .and_then(|held| with_pauses(|| held.write_file(name, bytes, Seal::Readable)))
                     .map_err(|e| std::io::Error::other(e.to_string()))
             }
             #[cfg(unix)]
@@ -375,10 +484,12 @@ impl Place {
 
     /// Take the file away. `Ok(false)`: there was none.
     fn remove(&self, name: &str) -> std::io::Result<bool> {
-        let by_path = |path: PathBuf| match std::fs::remove_file(path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
+        let by_path = |path: PathBuf| {
+            with_pauses(|| match std::fs::remove_file(&path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            })
         };
         match self {
             Self::Own(folder) => by_path(folder.join(name)),
@@ -389,7 +500,9 @@ impl Place {
             } => {
                 use roomler_node_core::machine_tree::HeldPath;
                 HeldPath::machine_owned_if_there(program_data, folder)
-                    .and_then(|held| held.map_or(Ok(false), |held| held.remove_file(name)))
+                    .and_then(|held| {
+                        held.map_or(Ok(false), |held| with_pauses(|| held.remove_file(name)))
+                    })
                     .map_err(|e| std::io::Error::other(e.to_string()))
             }
             #[cfg(unix)]
@@ -401,24 +514,31 @@ impl Place {
 /// Say `what` in the log, once in this process: the records are read every half
 /// minute (`health_words`).
 fn say_once(what: &str) {
-    static SAID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if said.as_deref() != Some(what) {
+    if said.insert(what.to_string()) {
         tracing::warn!("{what}");
-        *said = Some(what.to_string());
     }
 }
 
-/// The whole of a plain file, where it is short enough to be a record.
-fn read_plain(path: &Path) -> Option<Vec<u8>> {
+/// The whole of a plain file, where it is short enough to be ours.
+fn read_plain(path: &Path) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read as _;
+    let refused = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(refused(e)),
+    };
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_BYTES + 1)
+    file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
+        .map_err(refused)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("{} is too long to be a record", path.display()));
+    }
+    Ok(Some(bytes))
 }
 
 /// A fresh file in `folder`, renamed over `name`: a reader sees the old one or the new
@@ -448,52 +568,49 @@ fn replace_plain(
             file.write_all(bytes)?;
             file.sync_all()
         })
-        .and_then(|()| std::fs::rename(&fresh, folder.join(name)));
+        .and_then(|()| with_pauses(|| std::fs::rename(&fresh, folder.join(name))));
     if written.is_err() {
         let _ = std::fs::remove_file(&fresh);
     }
     written
 }
 
-/// The machine's record: below a folder, and in a file, that only SYSTEM or an
+/// The machine's file: below a folder, and in a file, that only SYSTEM or an
 /// administrator can write.
 #[cfg(windows)]
-fn read_machines(program_data: &Path, folder: &Path, name: &str) -> Option<Vec<u8>> {
+fn read_machines(
+    program_data: &Path,
+    folder: &Path,
+    name: &str,
+) -> Result<Option<Vec<u8>>, String> {
     use roomler_node_core::machine_tree::PrivateFolder;
-    let read = PrivateFolder::open_under(program_data, folder).and_then(|there| {
-        there.map_or(Ok(None), |there| {
-            there.read(name, "the held release's record", MAX_BYTES)
-        })
-    });
-    match read {
-        Ok(file) => file.map(|f| f.text.into_bytes()),
-        Err(why) => {
-            say_once(&format!(
-                "held release: the machine's record is not read, so it holds nothing back: {why}"
-            ));
-            None
-        }
-    }
+    let Some(there) = PrivateFolder::open_under(program_data, folder)? else {
+        return Ok(None);
+    };
+    let file = there.read(name, "the held release's record", MAX_BYTES)?;
+    Ok(file.map(|f| f.text.into_bytes()))
 }
 
-/// Root's record: a plain file of root's that nobody else can change, in a folder of
+/// Root's file: a plain file of root's that nobody else can change, in a folder of
 /// the same kind. Only root can swap a name in there, so a look by name holds for the
 /// read that follows.
 #[cfg(unix)]
-fn read_roots(folder: &Path, name: &str, uid: u32) -> Option<Vec<u8>> {
+fn read_roots(folder: &Path, name: &str, uid: u32) -> Result<Option<Vec<u8>>, String> {
     use std::os::unix::fs::MetadataExt;
     let its = |m: &std::fs::Metadata| m.uid() == uid && m.mode() & 0o022 == 0;
-    let there = std::fs::symlink_metadata(folder).ok()?;
+    let look = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(there) => Ok(Some(there)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    };
     let path = folder.join(name);
-    let file = std::fs::symlink_metadata(&path).ok()?;
+    let (Some(there), Some(file)) = (look(folder)?, look(&path)?) else {
+        return Ok(None);
+    };
     if there.is_dir() && its(&there) && file.is_file() && its(&file) {
         read_plain(&path)
     } else {
-        say_once(&format!(
-            "held release: {} is not root's alone to change, so it holds nothing back",
-            path.display()
-        ));
-        None
+        Err(format!("{} is not root's alone to change", path.display()))
     }
 }
 
@@ -590,20 +707,33 @@ impl Store {
         [&self.keeps, &self.also]
             .into_iter()
             .flatten()
-            .filter_map(Place::read)
+            .flat_map(Place::records)
             .collect()
     }
 
-    fn kept(&self) -> Option<Record> {
-        self.keeps.as_ref().and_then(Place::read)
+    /// Whether the machine keeps records beside this account's that this account cannot
+    /// read: what they hold back is then not known here. On Windows Setup seals the
+    /// folders above them for SYSTEM and administrators, so a signed-in person cannot.
+    pub fn machines_is_closed(&self) -> bool {
+        self.also
+            .as_ref()
+            .is_some_and(|place| place.read().is_err())
     }
 
-    fn keep(&self, record: &Record) {
+    fn kept(&self) -> Vec<Record> {
+        self.keeps.as_ref().map(Place::records).unwrap_or_default()
+    }
+
+    /// Write `records`, and say what became of the one of `version`.
+    fn keep(&self, records: &[Record], version: &str) {
+        let Some(record) = of(records, version) else {
+            return;
+        };
         let Some(place) = &self.keeps else {
             tracing::warn!(version = %record.version, "held release: no folder to keep its record in");
             return;
         };
-        match place.write(record) {
+        match place.write(records) {
             Ok(()) if record.holds() => {
                 tracing::warn!(version = %record.version, cause = record.cause.code(), tries = record.tries, why = %record.why, "{}", record.sentence());
             }
@@ -618,16 +748,29 @@ impl Store {
 
     /// Count one failed install.
     pub fn failed(&self, failure: &Failure<'_>) {
-        if let Some(record) = after_failure(self.kept().as_ref(), failure) {
-            self.keep(&record);
+        if let Some(records) = after_failure(&self.kept(), failure) {
+            self.keep(&records, failure.version);
         }
     }
 
-    /// This device is about to leave `left` for an older release.
+    /// This device is about to leave `left` for an older release: a crash loop.
     pub fn rolled_back(&self, left: &str, why: &str) {
-        if let Some(record) = after_rollback(self.kept().as_ref(), left, why, now_unix()) {
-            self.keep(&record);
+        self.leaves(left, Cause::RolledBack, why);
+    }
+
+    fn leaves(&self, left: &str, cause: Cause, why: &str) {
+        if let Some(records) = after_leaving(&self.kept(), left, cause, why, now_unix()) {
+            self.keep(&records, left);
         }
+    }
+
+    /// The rollback from `left` did not start, so this device never left it. Its own
+    /// record goes and no other: nothing was installed that would end those.
+    pub fn did_not_leave(&self, left: &str) {
+        self.clear(
+            |record| parse_version(&record.version) == parse_version(left),
+            "its rollback did not start",
+        );
     }
 
     /// This device runs `version`: a record of it, or of an older release, is over.
@@ -636,7 +779,12 @@ impl Store {
     /// far at every try. What an installer at work leaves is looked at again after a
     /// clean run.
     pub fn found_running(&self, version: &str) {
-        if self.kept().is_some_and(|record| over(&record, version)) && settled(version) {
+        self.found_running_when(version, || settled(version));
+    }
+
+    /// [`Self::found_running`], with the look at what is installed handed in.
+    fn found_running_when(&self, version: &str, settled: impl FnOnce() -> bool) {
+        if self.kept().iter().any(|record| over(record, version)) && settled() {
             self.done_with(version, "running");
         }
     }
@@ -662,29 +810,40 @@ impl Store {
         self.done_with(installed, "installed");
         let noted = place
             .read_file(HELPER_FILE)
+            .ok()
+            .flatten()
             .and_then(|bytes| String::from_utf8(bytes).ok());
         let Some(noted) = noted else { return };
         if crate::updater::is_newer(&noted, installed) {
-            self.rolled_back(&noted, &format!("{installed} was put back after it"));
+            self.leaves(
+                &noted,
+                Cause::PutBack,
+                &format!("{installed} was put back after it"),
+            );
             let _ = place.remove(HELPER_FILE);
         }
     }
 
-    /// `version` was installed, or is running, or its rollback did not begin: a record
-    /// of it, or of an older release, is over.
+    /// `version` was installed, or is running: a record of it, or of an older release, is
+    /// over. One of a newer release stays.
     pub fn done_with(&self, version: &str, how: &str) {
-        let (Some(place), Some(record)) = (&self.keeps, self.kept()) else {
-            return;
-        };
-        if !over(&record, version) {
+        self.clear(|record| over(record, version), how);
+    }
+
+    fn clear(&self, gone: impl Fn(&Record) -> bool, how: &str) {
+        let Some(place) = &self.keeps else { return };
+        let (gone, stay): (Vec<_>, Vec<_>) = self.kept().into_iter().partition(gone);
+        if gone.is_empty() {
             return;
         }
-        match place.remove(FILE) {
-            Ok(_) => {
-                tracing::info!(version = %record.version, how, "held release: its record is cleared");
+        let versions: Vec<&str> = gone.iter().map(|r| r.version.as_str()).collect();
+        let version = versions.join(", ");
+        match place.write(&stay) {
+            Ok(()) => {
+                tracing::info!(%version, how, "held release: its record is cleared");
             }
             Err(e) => {
-                tracing::warn!(error = %e, version = %record.version, "held release: its record could not be removed");
+                tracing::warn!(error = %e, %version, "held release: its record could not be removed");
             }
         }
     }
@@ -701,15 +860,28 @@ fn settled(running: &str) -> bool {
     {
         use crate::updater::WindowsInstallFlavour as Runs;
         let per_machine = crate::updater::current_install_flavour() == Runs::PerMachine;
-        !crate::daemon_error::windows_installer_running()
-            && crate::held_files::is_installed(running, per_machine)
+        product_settled(crate::daemon_error::windows_installer_running(), || {
+            crate::held_files::is_installed(running, per_machine)
+        })
     }
     #[cfg(not(windows))]
     {
         let _ = running;
-        let last = crate::post_install::last_install_status();
-        !last.in_progress() || last.never_reported(now_unix())
+        watcher_settled(&crate::post_install::last_install_status(), now_unix())
     }
+}
+
+/// [`settled`] on Windows: no Windows Installer at work, and the installed product is the
+/// release that runs. The program can be a new one whose install is being taken back.
+#[cfg(any(windows, test))]
+fn product_settled(installer_at_work: bool, runs_the_product: impl FnOnce() -> bool) -> bool {
+    !installer_at_work && runs_the_product()
+}
+
+/// [`settled`] elsewhere: no install whose watcher can still say how it ended.
+#[cfg(any(not(windows), test))]
+fn watcher_settled(last: &tunnel_core::localapi::LastInstallStatus, now_unix: u64) -> bool {
+    !last.in_progress() || last.never_reported(now_unix)
 }
 
 #[cfg(test)]

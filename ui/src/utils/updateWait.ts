@@ -21,7 +21,7 @@
  * Mirrors `UpdateWaitWord` (crates/remote_control). A state this page does
  * not know is shown as the device's own word, never as an error.
  */
-import { heldChip, heldSentence, type HeldRelease } from '@/utils/heldRelease'
+import { heldSentence, type HeldRelease } from '@/utils/heldRelease'
 import { refusalShort } from '@/utils/updateRefusal'
 
 /** `AgentCaps.update_wait` (crates/remote_control/src/models.rs). */
@@ -182,7 +182,8 @@ function clock(unix: number): string {
  *    only for the push this dashboard sent: past that, the version says it.
  *
  *  `held` is the release the device leaves alone (#5125). With one, no line here
- *  says to push again. */
+ *  says to push again; and a push it declined for that release shows nothing here,
+ *  because the release's own marker says it (`heldChip`). */
 export function pushChip(
   word: UpdateWaitWord | null | undefined,
   sent: SentPush | null | undefined,
@@ -245,14 +246,12 @@ export function pushChip(
             : 'Push again when the device can reach the update feed.'),
       }
     case 'held_back': {
-      // The caps' own word says why; this one names the release alone.
-      const known = held?.version ? held : { version: version || 'the newest release' }
+      if (held?.version && (!version || version === held.version)) return null
+      const known = version || 'the newest release'
       return {
-        text: heldChip(known)!.text,
+        text: `${known} held back`,
         color: 'warning',
-        tooltip: held?.version
-          ? heldSentence(held)
-          : `The device leaves ${known.version} alone. The next release installs by itself.`,
+        tooltip: `The device leaves ${known} alone. The next release installs by itself.`,
       }
     }
     case 'up_to_date':

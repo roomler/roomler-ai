@@ -17,13 +17,24 @@ fn failure(version: &'static str, started_unix: u64) -> Failure<'static> {
     }
 }
 
-/// `n` counted failures of N+1, each a try of its own.
-fn failed_times(n: u64) -> Record {
-    (1..=n)
-        .fold(None, |before: Option<Record>, i| {
-            after_failure(before.as_ref(), &failure(N1, i * 100))
-        })
-        .expect("at least one")
+/// The records after `n` counted failures of N+1, each a try of its own.
+fn failed_times(n: u64) -> Vec<Record> {
+    (1..=n).fold(Vec::new(), |before, i| {
+        after_failure(&before, &failure(N1, i * 100)).expect("counted")
+    })
+}
+
+/// The records after this device left `version` in a crash loop at `now`.
+fn left(before: &[Record], version: &str, now: u64) -> Vec<Record> {
+    after_leaving(before, version, Cause::RolledBack, "3 crashes", now).expect("a version")
+}
+
+/// What `records` say of each release: its version and its counted tries.
+fn known(records: &[Record]) -> Vec<(&str, u32)> {
+    records
+        .iter()
+        .map(|r| (r.version.as_str(), r.tries))
+        .collect()
 }
 
 /// The device's own story: N+1 fails twice, is left alone, and N+2 installs.
@@ -31,20 +42,22 @@ fn failed_times(n: u64) -> Record {
 fn a_release_that_failed_twice_is_held_and_the_next_one_is_not() {
     let once = failed_times(1);
     assert!(
-        held(&[once], N1, N).is_none(),
+        held(&once, N1, N).is_none(),
         "one failure is a count, not a hold"
     );
 
-    let twice = failed_times(2);
-    assert_eq!(twice.tries, 2);
-    assert_eq!(twice.since_unix, 100);
-    let records = [twice];
+    let records = failed_times(2);
     let record = held(&records, N1, N).expect("two failures hold it");
-    assert_eq!(record.version, "0.4.256");
+    assert_eq!((record.version.as_str(), record.tries), ("0.4.256", 2));
+    assert_eq!((record.since_unix, record.last_try_unix), (100, 200));
     let said = record.sentence();
     assert!(
         said.contains("0.4.256 is held back") && said.contains("failed 2 times"),
         "{said}"
+    );
+    assert!(
+        said.contains("run `roomlerd self-update --retry-held` on this device"),
+        "the way out that works here: {said}"
     );
     assert!(held(&records, N2, N).is_none(), "a newer release installs");
     // Its install went through: the record goes. So does it for the held one itself,
@@ -58,11 +71,9 @@ fn a_release_that_failed_twice_is_held_and_the_next_one_is_not() {
 #[test]
 fn one_try_counts_once() {
     let once = failed_times(1);
-    assert_eq!(after_failure(Some(&once), &failure(N1, 100)), None);
-    assert_eq!(
-        after_failure(Some(&once), &failure(N1, 101)).map(|r| r.tries),
-        Some(2)
-    );
+    assert_eq!(after_failure(&once, &failure(N1, 100)), None);
+    let twice = after_failure(&once, &failure(N1, 101)).expect("another try");
+    assert_eq!(known(&twice), [("0.4.256", 2)]);
 }
 
 /// A rollback's or a downgrade's own installer that fails is no word on the release
@@ -70,64 +81,175 @@ fn one_try_counts_once() {
 #[test]
 fn only_a_release_newer_than_the_running_one_counts() {
     for version in ["agent-v0.4.255", "agent-v0.4.254", "not-a-version"] {
-        assert_eq!(after_failure(None, &failure(version, 100)), None);
+        assert_eq!(after_failure(&[], &failure(version, 100)), None);
     }
     let held_one = failed_times(2);
     assert_eq!(
-        after_failure(Some(&held_one), &failure("agent-v0.4.254", 900)),
+        after_failure(&held_one, &failure("agent-v0.4.254", 900)),
         None
     );
 }
 
-/// The record is about the last release that failed. With the newer one kept, a
-/// release that is the newest again because that one was pulled would fail for ever.
+/// N+2 is held back, by two failures or by a rollback. An admin names N+1 as a way out
+/// and it fails too: that is a count of N+1's own, and N+2 is not tried again.
 #[test]
-fn a_failure_of_another_release_replaces_the_record() {
-    let held_n1 = failed_times(2);
-    let n2 = after_failure(Some(&held_n1), &failure(N2, 900)).expect("counted");
-    assert_eq!((n2.version.as_str(), n2.tries), ("0.4.257", 1));
-    let back = after_failure(Some(&n2), &failure(N1, 1000)).expect("counted");
-    assert_eq!((back.version.as_str(), back.tries), ("0.4.256", 1));
+fn a_failure_of_another_release_leaves_the_hold() {
+    let twice = [100, 200].iter().fold(Vec::new(), |before, at| {
+        after_failure(&before, &failure(N2, *at)).expect("counted")
+    });
+    for held_n2 in [twice, left(&[], N2, 200)] {
+        let after = after_failure(&held_n2, &failure(N1, 300)).expect("counted");
+        assert_eq!(held(&after, N2, N), Some(&held_n2[0]), "as it was");
+        assert!(held(&after, N1, N).is_none(), "one failure is a count");
+        assert_eq!(known(&after)[1], ("0.4.256", 1), "newest first");
+        let after = after_failure(&after, &failure(N1, 400)).expect("counted");
+        assert!(held(&after, N1, N).is_some() && held(&after, N2, N).is_some());
+    }
+}
+
+/// N+1 is held back. N+2 comes out, fails here once and is pulled again, so N+1 is the
+/// newest once more: it is held still, with none of its tries back.
+#[test]
+fn a_newer_release_that_failed_once_and_was_pulled_gives_no_try_back() {
+    let after = after_failure(&failed_times(2), &failure(N2, 300)).expect("counted");
+    assert!(held(&after, N2, N).is_none(), "N+2 has a try left");
+    assert!(held(&after, N1, N).is_some(), "N+1 has none");
+}
+
+/// A device on N+1 that holds N+2 back crash-loops in its turn. Both are held then, and
+/// a rollback whose installer does not start takes back its own entry alone.
+#[test]
+fn a_rollback_from_another_release_leaves_the_hold() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = own(dir.path());
+    store.rolled_back(N2, "3 crashes");
+    store.rolled_back("0.4.256", "3 crashes");
+    assert!(held(&store.records(), N2, N).is_some());
+    assert!(held(&store.records(), N1, N).is_some());
+
+    store.did_not_leave("0.4.256");
+    assert_eq!(known(&store.records()), [("0.4.257", 0)]);
+    assert!(held(&store.records(), N2, "0.4.256").is_some());
+    store.did_not_leave(N2);
+    assert!(store.records().is_empty() && !dir.path().join(FILE).exists());
+}
+
+/// What is installed or runs ends the records at or below it, and none above it: a pin
+/// that puts N+1 in says nothing about N+2.
+#[test]
+fn an_install_ends_the_records_up_to_its_release() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = own(dir.path());
+    let fill = || {
+        for version in ["agent-v0.4.258", N1, N2] {
+            store.rolled_back(version, "3 crashes");
+        }
+        assert_eq!(
+            known(&store.records()),
+            [("0.4.258", 0), ("0.4.257", 0), ("0.4.256", 0)]
+        );
+    };
+    fill();
+    store.done_with(N2, "installed");
+    assert_eq!(known(&store.records()), [("0.4.258", 0)]);
+    fill();
+    store.done_with("agent-v0.4.259", "installed");
+    assert!(store.records().is_empty());
+}
+
+/// The file remembers the newest releases, and always the one that just failed: with
+/// every newer one pulled, it is offered again at the next check. Nothing it can hold
+/// makes it too long to be read back.
+#[test]
+fn the_file_keeps_the_newest_few() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = own(dir.path());
+    let most: u64 = KEPT as u64;
+    let long = "\u{1}".repeat(5000);
+    let fails = |release: u64, at: u64| {
+        store.failed(&Failure {
+            version: &format!("agent-v0.4.{release}"),
+            running: N,
+            started_unix: at,
+            why: &long,
+        });
+    };
+    for release in 1000..1000 + most + 1 {
+        fails(release, release);
+        fails(release, release + 1);
+    }
+    let kept =
+        |records: &[Record]| -> Vec<String> { records.iter().map(|r| r.version.clone()).collect() };
+    let newest: Vec<String> = (1001..1001 + most)
+        .rev()
+        .map(|r| format!("0.4.{r}"))
+        .collect();
+    assert_eq!(kept(&store.records()), newest, "the oldest gave way");
+    assert!(store.records().iter().all(Record::holds));
+
+    fails(300, 5000);
+    fails(300, 5001);
+    let records = store.records();
+    assert_eq!(records.len(), KEPT);
+    assert!(
+        held(&records, "agent-v0.4.300", N).is_some(),
+        "just written"
+    );
+    assert!(held(&records, "agent-v0.4.1001", N).is_none());
+    assert!(held(&records, "agent-v0.4.1002", N).is_some());
 }
 
 /// #3346 — a rollback from N+1 holds it at once, and a failed pin on it changes
 /// neither that nor what it says.
 #[test]
 fn a_rollback_holds_at_once() {
-    let record = after_rollback(None, "0.4.256", "3 crashes", 500).expect("recorded");
-    assert_eq!((record.cause, record.tries), (Cause::RolledBack, 0));
-    let records = [record];
+    let records = left(&[], "0.4.256", 500);
     let record = held(&records, N1, N).expect("held at once");
+    assert_eq!((record.cause, record.tries), (Cause::RolledBack, 0));
+    assert_eq!(record.since_unix, 500);
     assert!(
         record.sentence().contains("crash-looped here"),
         "{}",
         record.sentence()
     );
-    let pinned = after_failure(Some(&records[0]), &failure(N1, 900)).expect("counted");
-    assert_eq!((pinned.cause, pinned.tries), (Cause::RolledBack, 1));
-    assert!(pinned.holds());
-    // The failure before it, of another release or of this one, is no obstacle.
-    let was_counted = after_rollback(Some(&failed_times(1)), "0.4.256", "x", 500);
+    let pinned = after_failure(&records, &failure(N1, 900)).expect("counted");
+    assert_eq!((pinned[0].cause, pinned[0].tries), (Cause::RolledBack, 1));
+    assert!(held(&pinned, N1, N).is_some());
+    // The failure before it is no obstacle.
+    let was_counted = left(&failed_times(1), "0.4.256", 500);
     assert_eq!(
-        was_counted.map(|r| (r.cause, r.tries)),
-        Some((Cause::RolledBack, 1))
+        (was_counted[0].cause, was_counted[0].tries),
+        (Cause::RolledBack, 1)
     );
+    assert_eq!(after_leaving(&[], "none", Cause::RolledBack, "x", 1), None);
 }
 
 /// A device that runs the held release, or a newer one, holds nothing back and tells
 /// the server nothing.
 #[test]
 fn a_record_at_or_below_the_running_release_holds_nothing() {
-    let records = [failed_times(2)];
+    let records = failed_times(2);
     assert!(held(&records, N1, "0.4.256").is_none());
     assert!(held(&records, N2, "0.4.256").is_none());
     assert!(to_tell(&records, "0.4.256").is_none());
     assert!(to_tell(&records, "0.4.257").is_none());
     assert_eq!(to_tell(&records, N), Some(&records[0]));
-    assert!(
-        to_tell(&[failed_times(1)], N).is_none(),
-        "a count is no hold"
+    assert!(to_tell(&failed_times(1), N).is_none(), "a count is no hold");
+}
+
+/// Of several, the server hears of the newest that is held: a push that names no release
+/// would bring that one. Of two records of it, this account's own, which comes first.
+#[test]
+fn the_server_hears_of_the_newest_that_is_held() {
+    let own = left(&left(&[], N1, 500), N2, 600);
+    let own = after_failure(&own, &failure("agent-v0.4.258", 700)).expect("counted");
+    assert_eq!(
+        to_tell(&own, N).map(|r| r.version.as_str()),
+        Some("0.4.257")
     );
+    let machines = after_leaving(&[], N2, Cause::PutBack, "", 650).expect("a version");
+    let both = [own, machines].concat();
+    assert_eq!(to_tell(&both, N).map(|r| r.cause), Some(Cause::RolledBack));
 }
 
 /// Which ends of an MSI run count. Everything but a rollback of its own, or two runs
@@ -171,33 +293,68 @@ fn which_ends_of_a_package_install_count() {
     assert!(err.context("installing").is::<PackageRefused>());
 }
 
-/// A record that is not a whole one holds nothing.
+/// A file that is not a whole one holds nothing.
 #[test]
-fn a_broken_record_holds_nothing() {
-    let whole = serde_json::to_vec(&failed_times(2)).expect("json");
-    assert!(Record::parse(&whole).is_some());
+fn a_broken_file_holds_nothing() {
+    let written =
+        |records: &[Record]| serde_json::to_vec(&Written { releases: records }).expect("json");
+    let whole = written(&failed_times(2));
+    assert_eq!(parse(&whole), Some(failed_times(2)));
     let torn = &whole[..whole.len() / 2];
     for bytes in [
         torn,
         b"",
         b"{}",
         b"null",
+        b"[]",
         b"\0\0\0\0",
-        br#"{"version":"","cause":"rolled_back"}"#,
-        br#"{"version":"*","cause":"rolled_back"}"#,
-        br#"{"version":"0.4.256","cause":"because"}"#,
-        br#"{"version":"0.4.256"}"#,
+        br#"{"releases":null}"#,
+        br#"{"releases":{"version":"0.4.256","cause":"rolled_back"}}"#,
+        // One record with no list around it.
+        br#"{"version":"0.4.256","cause":"rolled_back"}"#,
     ] {
-        assert_eq!(
-            Record::parse(bytes),
-            None,
-            "{:?}",
-            String::from_utf8_lossy(bytes)
-        );
+        assert_eq!(parse(bytes), None, "{:?}", String::from_utf8_lossy(bytes));
     }
-    // A later daemon may add a field.
-    let more = br#"{"version":"0.4.256","cause":"rolled_back","tries":0,"new":1}"#;
-    assert!(Record::parse(more).is_some_and(|r| r.holds()));
+    // More than are ever kept: the first, which are the newest where we wrote them.
+    let many: Vec<Record> = (0..40)
+        .map(|n| Record {
+            version: format!("0.5.{}", 40 - n),
+            ..failed_times(2).remove(0)
+        })
+        .collect();
+    assert_eq!(parse(&written(&many)), Some(many[..KEPT].to_vec()));
+}
+
+/// One entry that says nothing holds nothing, and takes no other along. Counting a
+/// failure then leaves it out.
+#[test]
+fn a_broken_entry_costs_the_others_nothing() {
+    for bad in [
+        "{}",
+        "null",
+        "[]",
+        "7",
+        r#""0.4.257""#,
+        r#"{"version":"","cause":"rolled_back"}"#,
+        r#"{"version":"*","cause":"rolled_back"}"#,
+        r#"{"version":"0.4.257","cause":"because"}"#,
+        r#"{"version":"0.4.257"}"#,
+        r#"{"version":"0.4.257","cause":"rolled_back","tries":-1}"#,
+    ] {
+        let good = r#"{"version":"0.4.256","cause":"install_failed","tries":2,"later":1}"#;
+        for entries in [format!("{bad},{good}"), format!("{good},{bad}")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = own(dir.path());
+            // A later daemon may add a field, here and in an entry.
+            let file = format!(r#"{{"releases":[{entries}],"later":1}}"#);
+            std::fs::write(dir.path().join(FILE), file).expect("write");
+            assert_eq!(known(&store.records()), [("0.4.256", 2)], "{bad}");
+            assert!(held(&store.records(), N1, N).is_some(), "{bad}");
+            assert!(held(&store.records(), N2, N).is_none(), "{bad}");
+            store.failed(&failure(N2, 900));
+            assert_eq!(known(&store.records()), [("0.4.257", 1), ("0.4.256", 2)]);
+        }
+    }
 }
 
 /// A store over one folder of a test, as an account's own.
@@ -230,7 +387,8 @@ fn a_package_install_counts_its_refusals_alone() {
 
 /// #3346 — on a Linux per-user install the person's daemon rolls back, and root's
 /// helper installs: what root knows is that an older release is installed than it put
-/// in. It holds that one, once; a release it put in that is still there is over.
+/// in. It holds that one, once, and claims no crash loop: a person can have put the older
+/// one back. A release it put in that is still there is over.
 #[test]
 fn the_helper_holds_a_release_that_was_taken_back() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -242,10 +400,14 @@ fn the_helper_holds_a_release_that_was_taken_back() {
     assert!(store.records().is_empty(), "it runs");
     store.helper_starts(N);
     let records = store.records();
-    assert_eq!(
-        held(&records, N1, N).map(|r| r.cause),
-        Some(Cause::RolledBack)
+    let record = held(&records, N1, N).expect("held");
+    assert_eq!(record.cause, Cause::PutBack);
+    let said = record.sentence();
+    assert!(
+        said.contains("an older release was put back on this device") && !said.contains("crash"),
+        "{said}"
     );
+    assert!(record.since_unix > 0, "an ask from before this is no ask");
     // Asked for again and installed: over, and noted anew.
     store.done_with(N1, "installed");
     store.helper_installed(N1);
@@ -282,6 +444,58 @@ fn the_record_is_kept_and_cleared() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// #5125 — the release that runs ends its record, and not while an installer is at work:
+/// a failing upgrade starts the new service for a moment before its rollback, and that
+/// would give the release its tries back every time. The look at the installed product is
+/// only taken where there is a record it could end.
+#[test]
+fn a_running_release_ends_its_record_once_no_installer_is_at_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = own(dir.path());
+    store.found_running_when("0.4.256", || panic!("no record, no look"));
+    store.failed(&failure(N1, 100));
+    store.rolled_back(N2, "3 crashes");
+    store.found_running_when(N, || panic!("neither is over while N runs"));
+    store.found_running_when("0.4.256", || false);
+    assert_eq!(known(&store.records()), [("0.4.257", 0), ("0.4.256", 1)]);
+    store.found_running_when("0.4.256", || true);
+    assert_eq!(known(&store.records()), [("0.4.257", 0)], "N+2 stays held");
+}
+
+/// What is a settled install: on Windows no Windows Installer at work and the installed
+/// product the one that runs; elsewhere no watcher that can still say how one ended.
+#[test]
+fn an_install_under_way_is_not_settled() {
+    assert!(product_settled(false, || true));
+    assert!(!product_settled(false, || false), "another product is in");
+    assert!(!product_settled(true, || panic!(
+        "not asked while one runs"
+    )));
+
+    use tunnel_core::localapi::LastInstallStatus as Last;
+    let now = 1_795_000_000;
+    let last = |status: &str, started: Option<u64>| Last {
+        status: status.into(),
+        expected_version: None,
+        new_binary_version: None,
+        started_unix: started,
+        finished_unix: None,
+        installer_exit_code: None,
+        note: None,
+        path: None,
+        daemon: None,
+    };
+    let settled = |status, started| watcher_settled(&last(status, started), now);
+    assert!(!settled(Last::IN_PROGRESS, Some(now - 60)));
+    // Its watcher is gone: nobody will say more.
+    assert!(settled(
+        Last::IN_PROGRESS,
+        Some(now - Last::STALE_AFTER_SECS)
+    ));
+    assert!(settled(Last::ABSENT, None));
+    assert!(settled(Last::SUCCEEDED_VERIFIED, Some(now - 60)));
+}
+
 /// #3346 — the clean-run promotion resets what the config knows of the crash loop.
 /// The held release is not in the config, so it stays.
 #[test]
@@ -310,8 +524,8 @@ fn an_unreadable_record_holds_nothing_and_is_replaced() {
     let store = own(dir.path());
     let path = dir.path().join(FILE);
     for bytes in [
-        b"{\"version\":\"0.4.2".to_vec(),
-        vec![b' '; 5000],
+        b"{\"releases\":[{\"version\":\"0.4.2".to_vec(),
+        vec![b' '; 40_000],
         vec![0; 64],
     ] {
         std::fs::write(&path, &bytes).expect("write");
@@ -326,6 +540,71 @@ fn an_unreadable_record_holds_nothing_and_is_replaced() {
     assert!(store.records().is_empty());
 }
 
+/// A scanner that has the file open for a moment refuses its rename or its removal, and a
+/// file that is just being replaced refuses a reader: each is tried again after the
+/// pauses of `last-install.json`, and no longer.
+#[test]
+fn a_refused_file_is_tried_again() {
+    let tries = crate::post_install::RECORD_RENAME_PAUSES.len();
+    for refused in 0..=tries {
+        let mut calls = 0;
+        let done = with_pauses(|| {
+            calls += 1;
+            if calls > refused {
+                Ok(calls)
+            } else {
+                Err("held")
+            }
+        });
+        if refused < tries {
+            assert_eq!(done, Ok(refused + 1));
+        } else {
+            assert_eq!((done, calls), (Err("held"), tries));
+        }
+    }
+}
+
+/// The same on a disk: another program has the record open and does not share its
+/// removal. The failure in that moment is counted. Held for longer, the file is as it
+/// was, whole, and nothing is left beside it.
+#[cfg(windows)]
+#[test]
+fn a_failure_is_counted_although_a_scanner_has_the_record_open() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = own(dir.path());
+    store.failed(&failure(N1, 100));
+    let scans = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.path().join(FILE))
+            .expect("open")
+    };
+    let mut scanner = Some(scans());
+    let mut seen = 0;
+    let written = with_pauses(|| {
+        seen += 1;
+        if seen == 3 {
+            drop(scanner.take());
+        }
+        std::fs::rename(dir.path().join(FILE), dir.path().join("moved"))
+    });
+    assert!(written.is_ok() && seen == 3, "{written:?} after {seen}");
+    std::fs::rename(dir.path().join("moved"), dir.path().join(FILE)).expect("back");
+
+    let scanner = scans();
+    store.failed(&failure(N1, 200));
+    drop(scanner);
+    assert_eq!(known(&store.records()), [("0.4.256", 1)]);
+    assert_eq!(
+        std::fs::read_dir(dir.path()).expect("the folder").count(),
+        1
+    );
+    store.failed(&failure(N1, 200));
+    assert_eq!(known(&store.records()), [("0.4.256", 2)]);
+}
+
 /// A person's updater goes by its own record and the machine's; it changes its own.
 #[test]
 fn a_persons_updater_also_reads_the_machines_record() {
@@ -337,12 +616,58 @@ fn a_persons_updater_also_reads_the_machines_record() {
         also: Some(Place::Own(machine.clone())),
     };
     assert!(held(&store.records(), N1, N).is_some());
+    assert!(!store.machines_is_closed());
     store.done_with(N2, "installed");
     assert_eq!(
         own(&machine).records().len(),
         1,
         "the machine's is not theirs"
     );
+}
+
+/// A per-Machine Windows host that Setup enrolled: BOTH folders above the machine's
+/// record are closed to the person. The walk gets through one closed folder, not two. So
+/// what the service holds back cannot be read, and the store says that it cannot, where
+/// "nothing is held" would be a guess.
+#[cfg(windows)]
+#[test]
+fn a_person_knows_that_the_machines_record_is_closed_to_them() {
+    use roomler_node_core::machine_tree::test_support as acl;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program_data = dir.path().join("ProgramData");
+    let outer = program_data.join("roomler");
+    let inner = outer.join("roomler");
+    let folder = inner.join("updates");
+    std::fs::create_dir_all(&folder).expect("folders");
+    std::fs::write(folder.join(FILE), "{}").expect("a record");
+    let store = Store {
+        keeps: Some(Place::Own(dir.path().join("own"))),
+        also: Some(Place::Machine {
+            program_data,
+            folder: folder.clone(),
+        }),
+    };
+    // SYSTEM's alone: closed to a person, and to the administrator CI runs this as.
+    let close = |folder: &Path| {
+        let only = ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F"];
+        assert!(acl::icacls(folder, &only), "{}", folder.display());
+    };
+    let open = |folder: &Path| assert!(acl::icacls(folder, &["/reset"]), "{}", folder.display());
+    close(&inner);
+    close(&outer);
+    let closed = store.machines_is_closed();
+    let records = store.records();
+    open(&outer);
+    open(&inner);
+    assert!(closed, "two closed folders");
+    assert!(records.is_empty());
+
+    // With the record gone and one folder closed, "nothing there" is a sure answer.
+    std::fs::remove_dir_all(&inner).expect("remove");
+    close(&outer);
+    let closed = store.machines_is_closed();
+    open(&outer);
+    assert!(!closed, "one closed folder, and nothing below it");
 }
 
 /// Who may change the whole machine reads the machine's record alone: a person's file
@@ -386,6 +711,7 @@ fn a_root_record_others_can_change_holds_nothing() {
     };
     set(&path, 0o666);
     assert!(store.records().is_empty(), "a file others can write");
+    assert!(store.keeps.as_ref().is_some_and(|p| p.read().is_err()));
     set(&path, 0o644);
     set(&folder, 0o777);
     assert!(store.records().is_empty(), "a folder others can write");

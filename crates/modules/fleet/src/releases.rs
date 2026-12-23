@@ -238,7 +238,8 @@ pub async fn cached(state: &FleetState) -> Result<Vec<AgentRelease>, ApiError> {
 }
 
 /// #5125 — the newest daemon release this server knows, for a push that names none,
-/// or `None` when it does not know in time: a push never waits on GitHub.
+/// or `None` when it does not know in time. With nothing cached a push waits for
+/// GitHub, 3 s at most.
 pub async fn newest_daemon(state: &FleetState) -> Option<String> {
     const WITHIN: Duration = Duration::from_secs(3);
     let releases = tokio::time::timeout(WITHIN, cached(state))

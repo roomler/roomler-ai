@@ -123,10 +123,12 @@ async fn a_held_release_refuses_an_unpinned_push_until_a_newer_one_is_out() {
     newest("agent-v0.4.256").await;
     let (status, answer) = push(&app, &t, &one, json!({})).await;
     assert_eq!(status, 409, "{answer}");
-    assert!(
-        answer.to_string().contains("holds 0.4.256 back"),
-        "{answer}"
-    );
+    let said = answer.to_string();
+    assert!(said.contains("holds 0.4.256 back"), "{said}");
+    // The way out is at the device: no push from the page or this route names a version for
+    // the admin, and the CLI may be off here.
+    assert!(said.contains("roomlerd self-update --retry-held"), "{said}");
+    assert!(!said.contains("--pin"), "{said}");
     let (status, answer) = push(&app, &t, all, json!({})).await;
     assert_eq!(status, 200, "{answer}");
     let refused = (json!(false), json!("held_back"));
