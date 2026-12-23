@@ -23,7 +23,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 
 vi.mock('@/plugins/router', () => ({
-  default: { push: vi.fn() },
+  default: { push: vi.fn(), currentRoute: { value: { meta: { auth: true } } } },
 }))
 
 vi.mock('@/composables/usePush', () => ({
@@ -109,6 +109,18 @@ class BrowserSocket {
     }, CLOSE_TAKES_MS)
   }
 
+  /** The server, or the network, ends an open socket: the close event comes
+   *  now, or later while the socket is already closing. */
+  drops(closingForMs = 0) {
+    this.readyState = BrowserSocket.CLOSING
+    const closed = () => {
+      this.readyState = BrowserSocket.CLOSED
+      this.onclose?.({ code: 1006, reason: '', wasClean: false })
+    }
+    if (closingForMs > 0) setTimeout(closed, closingForMs)
+    else closed()
+  }
+
   /** The dial fails: an error, then a close with 1006. */
   fails() {
     if (this.readyState === BrowserSocket.CLOSED) return
@@ -132,6 +144,9 @@ vi.stubGlobal('WebSocket', BrowserSocket)
 
 import { useWsStore } from '@/stores/ws'
 import { useAuth } from '@/composables/useAuth'
+import { useAuthStore } from '@/stores/auth'
+import { clearSignedIn, markSignedIn } from '@/api/session'
+import router from '@/plugins/router'
 
 function memoryStorage() {
   const items = new Map<string, string>()
@@ -270,5 +285,86 @@ describe('#5061: a sign-out lets go of the socket, and the signed-out page dials
     vi.advanceTimersByTime(1)
     expect(next.closedByPage).toBe(true)
     expect(next.handlersAtClose).toBe(0)
+  })
+})
+
+/** What this tab hears when another one signs out: the hint, removed there. */
+function signedOutInAnotherTab() {
+  localStorage.removeItem('roomler-signed-in')
+  window.dispatchEvent(new StorageEvent('storage', { key: 'roomler-signed-in', oldValue: '1', newValue: null }))
+}
+
+describe('#5070: every end of the session lets go of the socket, not the Logout button’s alone', () => {
+  for (const [what, end] of [
+    // What `endSessionLocally` (api/client.ts) does with a refused session.
+    ['a session the server refused', () => clearSignedIn()],
+    ['a sign-out in another tab', signedOutInAnotherTab],
+  ] as const) {
+    it(`${what}: its handlers come off, and once the socket has dropped no dial follows`, () => {
+      markSignedIn()
+      const { ws, s } = connectedStore()
+      end()
+      refuseDials = true
+      s.drops()
+      vi.advanceTimersByTime(60_000)
+      expect(dials).toHaveLength(1)
+      expect(ws.status).toBe('disconnected')
+      expect(s.handlersAtClose).toBe(0)
+    })
+
+    it(`${what}: a sign-in right after dials once`, () => {
+      markSignedIn()
+      const { ws } = connectedStore()
+      end()
+      vi.advanceTimersByTime(1_000)
+      markSignedIn()
+      ws.connect()
+      last().opens()
+      last().says(connectedFrame('c-2'))
+      vi.advanceTimersByTime(20_000)
+      expect(dials).toHaveLength(2)
+      expect(ws.connectionId).toBe('c-2')
+    })
+  }
+
+  it('a sign-out in another tab signs this one out too, and it goes to the login page', () => {
+    markSignedIn()
+    const auth = useAuthStore()
+    expect(auth.isAuthenticated).toBe(true)
+    vi.mocked(router.push).mockClear()
+    signedOutInAnotherTab()
+    expect(auth.isAuthenticated).toBe(false)
+    expect(router.push).toHaveBeenCalledWith({ name: 'login' })
+  })
+
+  it('another key another tab wrote, or a hint that is back by now, ends nothing (control)', () => {
+    markSignedIn()
+    const { ws, s } = connectedStore()
+    window.dispatchEvent(new StorageEvent('storage', { key: 'roomler-theme', newValue: 'dark' }))
+    window.dispatchEvent(new StorageEvent('storage', { key: 'roomler-signed-in', newValue: null }))
+    expect(ws.status).toBe('connected')
+    expect(s.closedByPage).toBe(false)
+  })
+
+  it('a drop of a signed-in page’s socket still dials again after 3 s (control)', () => {
+    markSignedIn()
+    const { s } = connectedStore()
+    s.drops()
+    vi.advanceTimersByTime(3_000)
+    expect(dials).toHaveLength(2)
+  })
+
+  it('the late close of a socket another dial has replaced schedules nothing and touches nothing', () => {
+    const { ws, s } = connectedStore()
+    s.drops(500) // the server closes it: closing, its close event still to come
+    ws.connect()
+    expect(dials).toHaveLength(2)
+    last().opens()
+    last().says(connectedFrame('c-2'))
+    vi.advanceTimersByTime(20_000)
+    expect(s.readyState).toBe(BrowserSocket.CLOSED)
+    expect(ws.status).toBe('connected')
+    expect(ws.connectionId).toBe('c-2')
+    expect(dials).toHaveLength(2)
   })
 })

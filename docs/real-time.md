@@ -1567,9 +1567,10 @@ sequenceDiagram
 | The gap | `disconnect()` (`ui/src/stores/ws.ts:1056`) closed the socket with its handlers on. The close event reached the store's own `onclose` (`:430`), which dials again 3 s later after any close (`:440`). The session cookie was gone, so the server refused that dial (401, `crates/api/src/ws/handler.rs:61-62`), the refusal's close armed the next one, and a signed-out page dialed every ~3 s until a sign-in or a reload: 20 dials in a minute. Nothing else ended it: the Logout button calls `disconnect()` once (`ui/src/composables/useAuth.ts:20-22`), and the login page is a route of the same page, so the store lives on. |
 | A sign-in right after it | The old socket's late events reached the sign-in's socket. A dial's error closes the store's socket (`onerror`, `ws.ts:443`), which was by then the sign-in's dial, and a close's `cleanup` (`:1040`) cleared the sign-in dial's wait for its open (#5052). |
 | The rule | `disconnect()` takes all four handlers off (`onopen`, `onmessage`, `onclose`, `onerror`) and then closes the socket, in a `try` (`:1069-1081`), as the page's other closes do: a forced redial (`forceRedial`, `:345`, which takes the open's handler off too since #5061), a dead downward leg, a missed frame or a missed open (`redialDead`, `:534`), and an ended seat (`seatEnded`, `:726`, which leaves only the open's, on a socket already open). Nothing the closed socket does after reaches the page. |
-| What still dials | A close of the store's socket that the page did not make: the server's, the network's, the browser's own handshake timeout. Each takes the close's 3 s redial, as before. Two ends of a session do not come through `disconnect()` yet, and still leave the login page dialing every 3 s once its socket drops: a session the server refused (`endSessionLocally`, `ui/src/api/client.ts:41-44`) and a sign-out in another tab. Both are #5070. |
+| What still dials | A close of the store's socket that the page did not make: the server's, the network's, the browser's own handshake timeout. Each takes the close's 3 s redial, as before, if it is the socket the store still holds (`ui/src/stores/ws.ts:432`): the late close of one that another dial has replaced schedules nothing (#5070). |
+| The other ends of a session (#5070) | A session the server refused (`endSessionLocally`, `ui/src/api/client.ts:41-44`) and a sign-out in another tab left the socket open, and once it dropped, the login page dialed every 3 s. Every end now comes to one place (`onSessionEnded`, `ui/src/api/session.ts:58`): `clearSignedIn` here, and in the other tabs the browser's `storage` event for the signed-in hint (`:71`). The store answers it with `disconnect()` (`ui/src/stores/ws.ts:1092`). A tab that was signed out from another one goes to the login page, if its page needs a session (`ui/src/stores/auth.ts:216`). A hint that is back when the event arrives is another sign-in's, and ends nothing. |
 
-The cells are `ui/src/__tests__/stores/wsSignOut.spec.ts` (`#5061:`), the Logout
+The cells are `ui/src/__tests__/stores/wsSignOut.spec.ts` (`#5061:`, `#5070:`), the Logout
 button's path among them, and the sign-out cells of `wsDownwardLiveness.spec.ts`. Both
 fakes fire the close event the way a browser does, 50 ms after `close()`. Before #5061
 every fake fired nothing on `close()`, so no cell saw the store's own handlers hear a
@@ -2548,7 +2549,7 @@ wait at once, and a dropped socket is written nothing. The seat's end is heard a
 the ceiling and as dropped for a replaced socket past its time, and it is never heard
 where seats are only counted, or by a socket with no permit. A replaced socket with a call
 on it stays past its time, and is dropped once the call goes. A tenth test reads the page's
-store (`ui/src/stores/ws.ts:26`, `:27`) and holds its line and its close code to the
+store (`ui/src/stores/ws.ts:27`, `:28`) and holds its line and its close code to the
 constants this server writes.
 
 The owners of the marks hold them in unit tests. The hub's six
