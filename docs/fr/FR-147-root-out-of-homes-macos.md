@@ -782,6 +782,11 @@ The docs:
 
 ## Open decisions
 
+**Ruled by the operator on 2026-12-23: D8 is no automatic reclaim, and a refusal under `sudo`.** What follows from the
+first half: P2 is the automatic reclaim, so it is not built, and AC6 falls with it, since it asks that such a Mac gets its
+screen back with no pasted command. #3846's printed administrator's command stays as it is today. The refusal is P3's:
+which commands of its table refuse, and what AC7 then reads, is settled in P3's own issues.
+
 **Ruled on 2026-11-19** ([#3834](https://github.com/gjovanov/roomler-ai/issues/3834)): D1 to D7 exactly as each
 recommends below; D8 stays open, with no recommendation. P1's root side (#4050) builds on D1 to D7.
 
