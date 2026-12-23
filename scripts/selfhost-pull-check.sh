@@ -178,7 +178,6 @@ if [ "$FAIL" != 0 ] && [ -d "$PW_DIR/test-results" ]; then
   mkdir -p selfhost-artifacts && cp -r "$PW_DIR/test-results" selfhost-artifacts/ 2>/dev/null
 fi
 
-docker volume create planted-leftover >/dev/null # TEMP, falsification: gone in the next commit
 "${DC[@]}" -f "$OVR" down -v >/dev/null 2>&1
 # The server and coturn were recreated twice above, as every release does.
 for v in $(docker volume ls -q | sort | comm -13 "$VOLS_BEFORE" -); do

@@ -714,6 +714,30 @@ large jump.
 Run `up -d` for the whole file, never for `roomler` alone: that
 [leaves the relay dark](#if-the-server-is-replaced).
 
+### Volumes an older install left behind
+
+Before #3405 the file named no volume for two paths its images declare: coturn's
+`/var/lib/coturn` and mongo's `/data/configdb`. Docker kept each on an anonymous volume, and
+an upgrade could leave one behind that not even `down -v` removes (#3405). The file names both
+now. The first `up -d` on the new file leaves the old ones without a container, once, and no
+later upgrade adds to them. They hold nothing you need: coturn's has only the `turndb` its
+image ships, and mongo's is empty.
+
+They are small, so leaving them there does no harm. To remove them, list what each unused
+anonymous volume on the host holds:
+
+```bash
+for v in $(docker volume ls -q --filter dangling=true --filter label=com.docker.volume.anonymous); do
+  echo "$v: $(docker run --rm -v "$v:/v:ro" busybox ls -A /v | head -5 | tr '\n' ' ')"
+done
+```
+
+Then `docker volume rm <name>` for each that shows only `turndb`, or nothing at all.
+⚠️ Leave every other one, and do not run `docker volume prune` instead: it removes the
+unused anonymous volumes of every stack on the host, and another project's may hold its data.
+
+### Agent updates
+
 ⚠️ **Agent updates are a separate track from your server.** Enrolled agents ask
 *your* server for the current release, but that endpoint proxies the upstream
 [GitHub releases](https://github.com/gjovanov/roomler-ai/releases) — it does not
@@ -767,7 +791,7 @@ A local edit to that line will conflict on your next `git pull` if we moved it t
 ## Backups
 
 The state that matters lives in two volumes: `mongo_data` (everything except
-files) and `minio_data` (uploaded files).
+files) and `minio_data` (uploaded files). The other three can be made again.
 
 ```bash
 docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost \
