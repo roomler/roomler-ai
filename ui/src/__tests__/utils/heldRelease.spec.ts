@@ -22,7 +22,8 @@ describe('#5125 — a release the device holds back', () => {
   it('says which release, why, and what happens next', () => {
     expect(heldChip(failed)?.text).toBe('0.4.256 held back')
     expect(heldSentence(failed)).toContain('its install failed there 2 times')
-    expect(heldSentence(rolledBack)).toContain('rolled back from it')
+    // The crash word's own terms (`crashSentence`), so the two markers agree.
+    expect(heldSentence(rolledBack)).toContain('0.4.256 alone: it crash-looped there and the device rolled itself back')
     expect(heldSentence({ version: '0.4.256', cause: 'a-newer-word' })).toContain('0.4.256')
     for (const held of [failed, rolledBack]) {
       expect(heldSentence(held)).toContain('next release installs by itself')

@@ -2551,7 +2551,9 @@ impl HeldRelease {
     fn reason(&self) -> String {
         let version = &self.version;
         let what = match self.cause.as_str() {
-            Self::ROLLED_BACK => "it rolled back from it after a crash loop".to_string(),
+            Self::ROLLED_BACK => {
+                "it crash-looped there and the device rolled itself back".to_string()
+            }
             Self::INSTALL_FAILED => format!("its install failed there {} times", self.tries),
             _ => "it had trouble with it".to_string(),
         };
@@ -9588,6 +9590,60 @@ mod tests {
         );
     }
 
+    /// #5125 — the server rolls apart from the devices. One from before the held
+    /// release reads the hello and the beat that carry it as it reads a word this
+    /// build has never heard of: no frame is lost, and every word it knew before is
+    /// what it would be without the new one, the push's answer among them.
+    #[test]
+    fn a_word_an_older_server_does_not_know_costs_the_report_nothing() {
+        use crate::signaling::ClientMsg;
+        let known = caps_json_with(serde_json::json!({
+            "update_mode": "self",
+            "rpc": ["exec", "update-wait"],
+            "last_install": {
+                "status": "InstallerFailed", "expected_version": "agent-v0.4.256",
+                "started_unix": 1_796_000_000u64, "finished_unix": 1_796_000_060u64,
+            },
+            "crash_health": { "state": "ok", "crashes": 0, "window_secs": 600 },
+            "update_wait": { "push_id": "p1", "state": "held_back", "version": "0.4.256" },
+        }));
+        let hello = |caps: serde_json::Value| {
+            serde_json::json!({
+                "t": "rc:agent.hello", "machine_name": "box", "os": "windows",
+                "agent_version": "0.4.255", "displays": [], "caps": caps,
+            })
+        };
+        let beat = |caps: serde_json::Value| {
+            serde_json::json!({
+                "t": "rc:agent.heartbeat", "rss_mb": 0, "cpu_pct": 0.0,
+                "active_sessions": 0, "caps": caps,
+            })
+        };
+        let read = |frame: serde_json::Value| {
+            let msg: ClientMsg = serde_json::from_value(frame).expect("the frame is read");
+            serde_json::to_value(msg).unwrap()
+        };
+        let mut newer = known.clone();
+        newer["a_later_word"] = serde_json::json!({
+            "version": "0.4.256", "cause": "install_failed", "tries": 2,
+        });
+        for (with, without) in [
+            (read(hello(newer.clone())), read(hello(known.clone()))),
+            (read(beat(newer.clone())), read(beat(known.clone()))),
+        ] {
+            assert_eq!(with, without);
+            for word in [
+                "update_mode",
+                "rpc",
+                "last_install",
+                "crash_health",
+                "update_wait",
+            ] {
+                assert_eq!(with["caps"][word], known[word], "{word}");
+            }
+        }
+    }
+
     /// #5125 — the held release on every road the caps take: the hello's JSON, the
     /// server's BSON, the page's JSON. Absent where nothing is held, so an older
     /// server and page read the caps they know; an older agent's caps, and a shape
@@ -9663,7 +9719,7 @@ mod tests {
         // What an admin reads: why, and the two ways on. Never "push again".
         for (cause, why) in [
             (HeldRelease::INSTALL_FAILED, "failed there 2 times"),
-            (HeldRelease::ROLLED_BACK, "rolled back from it"),
+            (HeldRelease::ROLLED_BACK, "rolled itself back"),
         ] {
             let said = caps("self", cause).update_refusal().unwrap().reason();
             assert!(said.contains(why), "{said}");

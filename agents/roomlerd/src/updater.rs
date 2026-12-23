@@ -8354,7 +8354,7 @@ mod tests {
         assert_eq!(check(n1, a_record(Cause::InstallFailed, 1), alone), Ok(()));
         for (record, says) in [
             (a_record(Cause::InstallFailed, 2), "failed 2 times"),
-            (a_record(Cause::RolledBack, 0), "rolled back"),
+            (a_record(Cause::RolledBack, 0), "rolled itself back"),
         ] {
             let Err(CheckOutcome::HeldBack {
                 current,

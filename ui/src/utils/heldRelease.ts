@@ -28,7 +28,7 @@ export interface HeldRelease {
 function why(held: HeldRelease): string {
   switch (held.cause) {
     case 'rolled_back':
-      return 'it rolled back from it after a crash loop'
+      return 'it crash-looped there and the device rolled itself back'
     case 'install_failed':
       return held.tries ? `its install failed there ${held.tries} times` : 'its install failed there'
     default:

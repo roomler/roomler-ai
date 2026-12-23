@@ -99,7 +99,7 @@ fn a_rollback_holds_at_once() {
     let records = [record];
     let record = held(&records, N1, N).expect("held at once");
     assert!(
-        record.sentence().contains("rolled back"),
+        record.sentence().contains("crash-looped here"),
         "{}",
         record.sentence()
     );

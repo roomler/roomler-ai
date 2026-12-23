@@ -107,7 +107,9 @@ impl Record {
     /// What a log line, the last install's record and `self-update` say.
     pub fn sentence(&self) -> String {
         let what = match self.cause {
-            Cause::RolledBack => "this device rolled back from it after a crash loop".to_string(),
+            Cause::RolledBack => {
+                "it crash-looped here and this device rolled itself back".to_string()
+            }
             Cause::InstallFailed => {
                 format!("its install failed {} times on this device", self.tries)
             }
