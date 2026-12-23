@@ -255,6 +255,7 @@ import { useMessageStore } from '@/stores/messages'
 import { useWsStore } from '@/stores/ws'
 import { useConferenceStore, type RoomClosed } from '@/stores/conference'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { onSessionEnded } from '@/api/session'
 import { useAudioPlayback } from '@/composables/useAudioPlayback'
 import { useConferenceLayout } from '@/composables/useConferenceLayout'
 import { usePictureInPicture } from '@/composables/usePictureInPicture'
@@ -263,8 +264,7 @@ import type { TileVisibility } from '@/utils/viewReport'
 import LayoutSwitcher from '@/components/conference/LayoutSwitcher.vue'
 import ConferenceFilesPanel from '@/components/conference/ConferenceFilesPanel.vue'
 import MessageBubble from '@/components/chat/MessageBubble.vue'
-import MessageEditor from '@/components/chat/MessageEditor.vue'
-import type { MentionData } from '@/components/chat/MessageEditor.vue'
+import MessageEditor, { type MentionData } from '@/components/chat/MessageEditor.vue'
 import type { MentionItem } from '@/components/chat/MentionList.vue'
 import TiledLayout from '@/components/conference/layouts/TiledLayout.vue'
 import SpotlightLayout from '@/components/conference/layouts/SpotlightLayout.vue'
@@ -612,21 +612,43 @@ async function handleMediaRoomClosed(data: RoomClosed) {
   }
 }
 
+// #5070 — heard from the page's start: its load, and the leave a switch makes,
+// wait too, and a session that ends meanwhile takes the join after them along.
+let pageSessionEnded = false
+onUnmounted(
+  onSessionEnded(() => {
+    pageSessionEnded = true
+  }),
+)
+
 async function doJoin() {
+  if (pageSessionEnded) return
   joining.value = true
+  // #5070 — the join belongs to the session that began it. Each step waits, the
+  // first on the page's socket, and one that ends in another session's time
+  // must not be followed by the next.
+  let sessionEnded = false
+  const stopListening = onSessionEnded(() => {
+    sessionEnded = true
+  })
+  const step = async <T,>(work: Promise<T>): Promise<T> => {
+    const done = await work
+    if (sessionEnded) throw new Error('signed out')
+    return done
+  }
   try {
     // #3416 — the join waits for the page's socket to have its id, and is
     // refused without one. Waiting before the start too means a refused join
     // leaves no call started with nobody in it.
-    await roomStore.callConnectionId()
-    await roomStore.startCall(tenantId.value, roomId.value)
-    await roomStore.joinCall(tenantId.value, roomId.value)
-    await roomStore.fetchRoom(tenantId.value, roomId.value)
+    await step(roomStore.callConnectionId())
+    await step(roomStore.startCall(tenantId.value, roomId.value))
+    await step(roomStore.joinCall(tenantId.value, roomId.value))
+    await step(roomStore.fetchRoom(tenantId.value, roomId.value))
 
     // Use conference store instead of composable
     const rName = roomStore.current?.name || 'Call'
-    await conferenceStore.joinRoom(tenantId.value, roomId.value, rName)
-    await conferenceStore.produceLocalMedia()
+    await step(conferenceStore.joinRoom(tenantId.value, roomId.value, rName))
+    await step(conferenceStore.produceLocalMedia())
     await roomStore.fetchParticipants(tenantId.value, roomId.value)
     fetchRoomMembers()
     await messageStore.fetchMessages(tenantId.value, roomId.value).catch(() => {})
@@ -643,6 +665,8 @@ async function doJoin() {
     wsStore.onMediaMessage('media:audio_playback', audioPlayback.handlePlaybackMessage)
     conferenceStore.setRehomedWhenOff(handleMediaRoomClosed)
   } catch (err: unknown) {
+    // The login page needs no word about a call nobody there was joining.
+    if (sessionEnded) return
     const error = err as Error
     if (error.name === 'NotAllowedError') {
       snackbar.showError('Camera/microphone access denied. Please allow permissions in your browser settings.')
@@ -652,6 +676,7 @@ async function doJoin() {
       snackbar.showError('Failed to join call: ' + error.message)
     }
   } finally {
+    stopListening()
     joining.value = false
   }
 }

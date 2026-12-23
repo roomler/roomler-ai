@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 import { defineStore } from 'pinia'
-import { shallowRef, ref, reactive } from 'vue'
+import { onScopeDispose, shallowRef, ref, reactive } from 'vue'
 import { Device, type types as msTypes } from 'mediasoup-client'
 import { useWsStore } from './ws'
 import { buildViewReport, type TileVisibility } from '@/utils/viewReport'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { onSessionEnded } from '@/api/session'
 
 /**
  * #5041 — the kill switch for a call that follows its page's socket. `'0'` is
@@ -138,6 +139,14 @@ export const useConferenceStore = defineStore('conference', () => {
   // Bumped by every leave. A rejoin in flight that sees it move stops, and
   // undoes what it did: the person's leave, or the server's end, wins.
   let callEpoch = 0
+  /** #5070 — a check for a join to make after each wait: it throws once the
+   *  call was left, so the join stops where it is and enters nothing. */
+  function leftGuard(): () => void {
+    const epoch = callEpoch
+    return () => {
+      if (epoch !== callEpoch) throw new Error('The call was left.')
+    }
+  }
   let rejoining: Promise<void> | null = null
   let rejoinAgain: RejoinReason | null = null
   // The store holds the call in the call page and in the mini view alike, so
@@ -185,6 +194,7 @@ export const useConferenceStore = defineStore('conference', () => {
    */
   async function joinRoom(tid: string, rid: string, rName: string, replaces: string | null = null) {
     const ws = useWsStore()
+    const stopIfLeft = leftGuard()
 
     tenantId.value = tid
     roomId.value = rid
@@ -248,6 +258,7 @@ export const useConferenceStore = defineStore('conference', () => {
       while (ws.status !== 'connected' && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 250))
       }
+      stopIfLeft()
       if (ws.status !== 'connected') throw e
       const { useRoomStore } = await import('./rooms')
       // #5041 — the session is re-scoped to this connection now.
@@ -262,12 +273,14 @@ export const useConferenceStore = defineStore('conference', () => {
       transportMsg = await transportPromise
       console.warn('[conference] join retry succeeded on the reconnected socket')
     }
+    stopIfLeft()
     // #5041 — the media's connection: the one the join was answered on.
     mediaOn = ws.connectionId ?? null
     if (mediaOn) heldConnections.add(mediaOn)
 
     const dev = new Device()
     await dev.load({ routerRtpCapabilities: capsMsg.rtp_capabilities })
+    stopIfLeft()
     device.value = dev
 
     const forceRelay = !!transportMsg.force_relay
@@ -426,10 +439,18 @@ export const useConferenceStore = defineStore('conference', () => {
   }
 
   async function produceLocalMedia() {
+    const stopIfLeft = leftGuard()
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: selectedAudioDeviceId.value ? { deviceId: { exact: selectedAudioDeviceId.value } } : true,
       video: selectedVideoDeviceId.value ? { deviceId: { exact: selectedVideoDeviceId.value } } : true,
     })
+    try {
+      stopIfLeft()
+    } catch (e) {
+      // The camera prompt was answered after the call was left.
+      stream.getTracks().forEach((t) => t.stop())
+      throw e
+    }
     localStream.value = stream
 
     if (!sendTransport.value) return
@@ -656,6 +677,11 @@ export const useConferenceStore = defineStore('conference', () => {
     const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true })
     const screenTrack = screenStream.getVideoTracks()[0]
     if (!screenTrack) return
+    if (!sendTransport.value) {
+      // The picker was answered after the call was left.
+      screenTrack.stop()
+      return
+    }
 
     const screenProducer = await sendTransport.value.produce({
       track: screenTrack,
@@ -688,7 +714,7 @@ export const useConferenceStore = defineStore('conference', () => {
     isScreenSharing.value = false
   }
 
-  /** Leave the call — only called on explicit hangup, NOT on unmount */
+  /** Leave the call — on an explicit hangup or the session's end, NOT on unmount */
   function leaveRoom() {
     // #5041 — a rejoin in flight sees this and stops.
     callEpoch += 1
@@ -711,6 +737,12 @@ export const useConferenceStore = defineStore('conference', () => {
     roomId.value = null
     roomName.value = null
   }
+
+  // #5070 — the call goes with the session that joined it, whichever way that
+  // ends (the Logout button, another tab, the server): the camera and the
+  // microphone stop, and the next sign-in starts with no call. A join still in
+  // flight stops at its next `leftGuard`.
+  onScopeDispose(onSessionEnded(() => leaveRoom()))
 
   /**
    * The call's media on this page, closed: everything a leave closes, without
