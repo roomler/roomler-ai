@@ -317,6 +317,15 @@ needed again, and for a call that reloading leaves it (`bannerHint`,
 `staleBuildPolicy.ts:185`; `components/layout/NewBuildBanner.vue`, rendered by `App.vue:19`
 inside a fullscreen viewer too).
 
+The banner has no timeout, so where it sits matters: at the top of a page, except on the
+remote viewer, whose own toolbar is there. Its two routes carry `meta.noticesAtBottom`
+(`plugins/router.ts:37`), and on them this banner and the "Call started in …" snackbar
+(`AppLayout.vue:710`) show at the bottom, the snackbar over the banner until its 8 seconds
+pass (#5078). The viewer's virtual keys and right stick are along that bottom, so there the
+snackbar only tells, with no Join: the app bar's Active Calls menu joins.
+`ui/e2e-phone/viewer-notices.spec.ts` checks in a real browser that neither covers a toolbar
+button.
+
 **The guards**, each one a way the page could be left worse than before:
 
 | Guard | Why | Where |
@@ -613,7 +622,7 @@ that one param. Every other route stays unkeyed on purpose — several views rew
 
 **A page that shows one org's data follows the org in place (#4257).** The org is the
 exception to the rule above. No route is keyed by it (`remountOn` names only `userId`,
-`roomId` and `agentId`: `plugins/router.ts:197`, `:242`, `:374`), so a link, back or forward
+`roomId` and `agentId`: `plugins/router.ts:202`, `:247`, `:379`), so a link, back or forward
 to another org's page, and the app bar's org switcher, reuse the mounted page, and a routed
 section (`props: true`) gets only a new `tenantId` prop. A key would not be enough: a
 remounted page's old instance still finishes its load when its fetch answers and, since its
@@ -685,7 +694,7 @@ A's switch), and each store's spec.
 **The call page remounts by room, and asks before it leaves a call (#1637).** The app
 bar's Active Calls menu and the "Call started in …" snackbar push another room's call
 onto the call page in place. Until `room-call` carried `remountOn: 'roomId'`
-(`plugins/router.ts:242`), the page in room A's call kept A's call, chat and name under
+(`plugins/router.ts:247`), the page in room A's call kept A's call, chat and name under
 room B's URL: a message typed there went to B, and Leave left B, a call it was never in,
 while the server still listed the person in A. A remount alone would leave A's call
 running with nothing on the page to say so, because the mini-call widget hides on every
