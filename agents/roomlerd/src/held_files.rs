@@ -35,6 +35,7 @@
 //! An update that FAILED is something else (#5125): there the installed product
 //! is still the old one, so [`next`] says [`Next::Go`].
 
+#[cfg(any(target_os = "windows", test))]
 use crate::install_detect::{Flavour, InstalledProduct};
 use std::path::Path;
 use std::time::Duration;
@@ -68,6 +69,10 @@ pub const FINISH_AGAIN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// violation. A program that RUNS from the file does not refuse it, ours
 /// included: Windows Installer moves a running image aside. Any other answer (no
 /// such file, no right to delete it) is no hold that a wait could outlast.
+///
+/// The installer's step runs as LocalSystem and has that right. An updater in the
+/// session of a person without administrator rights does not: it reads a held file
+/// as free, and [`FINISH_AGAIN_AFTER`] alone keeps its tries a day apart.
 #[cfg(target_os = "windows")]
 pub fn is_held(path: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
@@ -175,6 +180,7 @@ pub enum Next {
 }
 
 /// Whether a per-Machine product of release `latest` is installed.
+#[cfg(any(target_os = "windows", test))]
 fn installed(latest: &str, products: &[InstalledProduct]) -> bool {
     let wanted = crate::version_sweep::own_msi_version(&crate::updater::bare_version(latest));
     products.iter().any(|product| {
@@ -187,6 +193,7 @@ fn installed(latest: &str, products: &[InstalledProduct]) -> bool {
 }
 
 /// [`Next`] for the release `latest`, newer than the `current` this process is.
+#[cfg(any(target_os = "windows", test))]
 fn next(
     latest: &str,
     current: &str,
