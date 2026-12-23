@@ -130,13 +130,41 @@ try {
     Restart-Host 'held-7-passive-held'
     if ((@(Get-Pending) -join '|') -ne ($was -join '|')) { Add-Wrong "held-7-passive-held: the service changed what waits for the boot from $($was -join '; ') to $(@(Get-Pending) -join '; ')" }
     # And the copy removed while it waits: its delete goes, or the boot leaves nothing.
+    # The host looks as it STARTS: here the copy goes while no host is there to see it.
+    Wait-NoInstall 'held-7-copy-removed-start'
+    Stop-Service -Name Roomler -Force
     foreach ($name in $copy) { Remove-Item -LiteralPath (Join-Path $folder $name) -Force }
-    Write-Host "held-7-copy-removed: the boot would leave $(Get-AfterBoot)"
-    Restart-Host 'held-7-copy-removed' { -not (Get-Deletes) } 90
+    $boot = Get-AfterBoot
+    Write-Host "held-7-copy-removed-start: with the service stopped the boot would leave $boot"
+    if ($boot -ne 'no file' -or @(Get-Deletes).Count -eq 0) { Add-Wrong "held-7-copy-removed-start: the boot would leave $boot before the service starts, so this cell proves nothing" }
+    Start-Service -Name Roomler
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt 90 -and (Get-Deletes)) { Start-Sleep -Milliseconds 250 }
+    $boot = Get-AfterBoot
+    Get-Pending | ForEach-Object { Write-Host "held-7-copy-removed-start: pending: $_" }
+    Write-Host ("held-7-copy-removed-start: {0:n1} s after the start of the service the boot would leave {1}" -f $clock.Elapsed.TotalSeconds, $boot)
+    if ($boot -ne 'the file at the path') { Add-Wrong "held-7-copy-removed-start: the copy is gone, and the boot would leave $boot" }
+    # And as it STOPS, which is its last look before a restart of Windows: another
+    # repair's pair, whose copy goes while the host runs, read with the service stopped.
+    # That repair takes out the rename the first one left, whose copy is gone.
+    $h = Start-Holder 'held-7-again'
+    $exit = Invoke-Run 'held-7-passive-again' "/fa `"$u4`" /passive"
+    Stop-Holder $h
+    $copy = @(Get-Onto | ForEach-Object { Split-Path -Leaf (($_ -split ' -> ')[0]) })
+    $boot = Get-AfterBoot
+    Write-Host "held-7-passive-again: exit $exit; the boot would leave $boot; onto roomlerd.exe: $($copy -join ', ')"
+    if ($exit -ne 3010 -or $copy.Count -ne 1 -or $boot -ne $copy[0]) { Add-Wrong "held-7-passive-again: exit $exit, and the boot would leave $boot out of $($copy -join ', '), want 3010 and this repair's own copy alone" }
+    Wait-NoInstall 'held-7-copy-removed'
+    foreach ($name in $copy) { Remove-Item -LiteralPath (Join-Path $folder $name) -Force -ErrorAction SilentlyContinue }
+    $boot = Get-AfterBoot
+    Write-Host "held-7-copy-removed: with the service running the boot would leave $boot"
+    if ($boot -ne 'no file') { Add-Wrong "held-7-copy-removed: the boot would leave $boot before the service stops, so this cell proves nothing" }
+    Stop-Service -Name Roomler -Force
     $boot = Get-AfterBoot
     Get-Pending | ForEach-Object { Write-Host "held-7-copy-removed: pending: $_" }
-    Write-Host "held-7-copy-removed: after the service's look the boot would leave $boot"
+    Write-Host "held-7-copy-removed: with the service stopped again the boot would leave $boot"
     if ($boot -ne 'the file at the path') { Add-Wrong "held-7-copy-removed: the copy is gone, and the boot would leave $boot" }
+    Start-Service -Name Roomler
   }
   Assert-Mode 'held-7-passive' $false '0.4.9104'
 

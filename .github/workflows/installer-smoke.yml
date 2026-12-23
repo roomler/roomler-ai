@@ -1059,9 +1059,9 @@ jobs:
           }
           $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @('SELECT Action, Type, Source, Target FROM CustomAction'))
           [void]$view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
-          $exe = @()
+          $exe = @(); $all = @()
           while ($null -ne ($row = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null))) {
-            $type = [int](Get-Field $row 2 'IntegerData')
+            $type = [int](Get-Field $row 2 'IntegerData'); $all += Get-Field $row 1 'StringData'
             # msidbCustomActionTypeExe (2) with msidbCustomActionTypeSourceFile (0x10):
             # an EXE this install placed, named by its File key.
             if (($type -band 0x3F) -eq 0x12) {
@@ -1072,7 +1072,7 @@ jobs:
             }
           }
           $exe | ForEach-Object { Write-Host ("  {0,-24} Type {1,5}  {2}  {3}" -f $_.Action, $_.Type, $_.Source, $_.Target) }
-          if ($exe.Count -ne 9) { throw "want the nine EXE custom actions, found $($exe.Count)" }
+          Write-Host "the CustomAction table: $($all.Count) actions: $($all -join ', ')"; if ($exe.Count -ne 9) { throw "want the nine EXE custom actions, found $($exe.Count)" }
           $other = @($exe | Where-Object { $_.Source -ne 'roomlerdw_exe' })
           if ($other) { throw "custom actions that run another file than the launcher: $(($other | ForEach-Object { "$($_.Action) ($($_.Source))" }) -join ', ')" }
           # msidbCustomActionTypeContinue (0x40) would let a failed step pass.

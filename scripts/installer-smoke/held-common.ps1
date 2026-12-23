@@ -74,9 +74,9 @@ function Get-AfterBootWithout([string[]]$copies) {
   $there | ForEach-Object { Move-Item -LiteralPath $_ -Destination "$_.away" }
   try { Get-AfterBoot } finally { $there | ForEach-Object { Move-Item -LiteralPath "$_.away" -Destination $_ } }
 }
-# The service, stopped and started again: its host looks at what is pending as it
-# starts, unless an install still runs, and then a minute later. $Until ends the wait.
-function Restart-Host([string]$label, [scriptblock]$Until = { $false }, [int]$seconds = 20) {
+# Where an install still runs, the service's host looks at what is pending a minute
+# later, so a cell that waits for its look starts with none.
+function Wait-NoInstall([string]$label) {
   $free = [Diagnostics.Stopwatch]::StartNew()
   while ($free.Elapsed.TotalSeconds -lt 120) {
     $m = $null
@@ -84,10 +84,13 @@ function Restart-Host([string]$label, [scriptblock]$Until = { $false }, [int]$se
     $m.Dispose(); Start-Sleep -Milliseconds 250
   }
   Write-Host ("{0}: Windows Installer's mutex was gone after {1:n1} s" -f $label, $free.Elapsed.TotalSeconds)
+}
+# The service, stopped and started again: its host looks at both ends.
+function Restart-Host([string]$label) {
+  Wait-NoInstall $label
   Restart-Service -Name Roomler -Force
-  $clock = [Diagnostics.Stopwatch]::StartNew()
-  while ($clock.Elapsed.TotalSeconds -lt $seconds -and -not (& $Until)) { Start-Sleep -Milliseconds 250 }
-  Write-Host ("{0}: looked for {1:n1} s after the restart of the service" -f $label, $clock.Elapsed.TotalSeconds)
+  Start-Sleep -Seconds 20
+  Write-Host "${label}: 20 s after the restart of the service"
 }
 
 # What the boot leaves at roomlerd.exe's path, by the pending operations in their
