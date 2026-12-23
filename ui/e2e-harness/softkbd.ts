@@ -152,6 +152,8 @@ function onKey(ev: KeyboardEvent, down: boolean) {
         keyboardLocked: state.keyboardLocked,
         keyboardPaused: state.keyboardPaused,
         surface: stageEl,
+        hostHolds: (code) => heldInputs.hasKey(code),
+        cmdHidesKeyUp: false,
       },
       (k) => ev.getModifierState(k),
     ),
