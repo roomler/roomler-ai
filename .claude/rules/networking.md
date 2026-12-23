@@ -87,6 +87,8 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - Not an elegance choice: binding `overlay:22` fails EADDRINUSE wherever sshd covers `0.0.0.0:22`, and a corp-managed laptop cannot have sshd at all. Interception also leaves nothing for an EDR agent to terminate.
 - **Four default-deny gates; `ssh_enabled` alone grants nothing.** A session needs a server grant (`roomler ssh`) or a key in `ssh_authorized_keys`, the break-glass route, empty by default (#4325).
 - ⚠️ **`-R` is deliberately not implemented**: it would make the device bind a listening socket, the one thing this design exists to avoid.
+- ⚠️ **russh awaits a server handler inside the connection's read loop, so nothing slow may be awaited in one** (a person's answer #4620, a forward's dial #4641): it holds every channel of the connection, a shell included.
+  - The handler decides (policy, allowlist, ceiling); a task waits, and it ends with its channel (the abort) or its connection (`Handler::ended`).
 - ⚠️ **`direct-tcpip` reads `forward_acl` default-DENY, the opposite sense to the tunnel path that shares the struct.** A tunnel flow was already authorized by the server, but an SSH channel has no server in the path at all, so empty must mean nowhere or every session is a silent open pivot.
 - ⚠️ **A key-list session with an unset `ssh_account_mode` authenticates and then runs nothing**, rather than quietly taking SYSTEM/root. An unparseable mode is a refusal, never a fallback.
 - ⚠️ **On Windows a session's command runs in a kill-on-close job, and a Fleet RPC command never does** (`ExecRequest::session_owned`, #3303).

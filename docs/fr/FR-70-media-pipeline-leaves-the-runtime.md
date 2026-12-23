@@ -1,7 +1,7 @@
 # FR-70 — The media pipeline leaves the runtime
 
 **Issue:** [#1330](https://github.com/gjovanov/roomler-ai/issues/1330) · **Status:** proposed 2026-09-04 ·
-**Plan:** [`media-pipeline-architecture`](../plans/media-pipeline-architecture.md)
+**Plan:** [`media-pipeline-architecture`](../plans/media-pipeline-architecture.md) · **M3b:** built inside R8, which is [FR-170](FR-170-rc-media-pipeline-one-loop.md)'s ([#5157](https://github.com/roomler/roomler-ai/issues/5157)) since 2026-12-23. Where this spec says "FR-167's R8", read FR-170's; the decision, D25, stays in FR-167
 
 ## Goal
 
@@ -72,7 +72,7 @@ overridden.
 
 ## Phases
 
-`M0` measurement → `M1` media thread → `M2` make-before-break → `M3` plan handoff (**designed 2026-09-08**, §"M3 — the plan handoff, as designed"; **M3a — the plan in SHADOW — built 2026-10-18**, §"M3a — as built"; **M3a.1 — stale replacements counted apart, and the shadow's first genuine finding (a dims replacement opened at the old frame's rate), 2026-10-21**, §"M3a.1"; **M3a.2 — that replacement opens at the ceiling of its own dims, 2026-10-21**, §"M3a.2"; **M3a.3 — the week's documented lags and first-tick re-rates counted apart, and two more genuine findings fixed (the flip's open at the old profile's rate, a superseded held target flushed after the controller moved on), 2026-10-28**, §"M3a.3"; **M3a.4: a full rebuild opens at the plan's current size and rate, also while an M2 dims swap is in flight (the 2026-11-18 week's two shapes), 2026-11-19**, §"M3a.4"; **M3a.5: the shadow judges each build once, against the plan of its own moment, so a build carried past a dropped pass or a stale adoption is no longer judged against a later pass's plan (the 2026-11-27 week's two shapes), 2026-11-27**, §"M3a.5"; M3b not built on the pump: [FR-167](FR-167-rc-media-pipeline-finished.md)'s D25 builds it inside FR-167's R8, and the driven reads AC10 still owes gate R8's first canary)
+`M0` measurement → `M1` media thread → `M2` make-before-break → `M3` plan handoff (**designed 2026-09-08**, §"M3 — the plan handoff, as designed"; **M3a — the plan in SHADOW — built 2026-10-18**, §"M3a — as built"; **M3a.1 — stale replacements counted apart, and the shadow's first genuine finding (a dims replacement opened at the old frame's rate), 2026-10-21**, §"M3a.1"; **M3a.2 — that replacement opens at the ceiling of its own dims, 2026-10-21**, §"M3a.2"; **M3a.3 — the week's documented lags and first-tick re-rates counted apart, and two more genuine findings fixed (the flip's open at the old profile's rate, a superseded held target flushed after the controller moved on), 2026-10-28**, §"M3a.3"; **M3a.4: a full rebuild opens at the plan's current size and rate, also while an M2 dims swap is in flight (the 2026-11-18 week's two shapes), 2026-11-19**, §"M3a.4"; **M3a.5: the shadow judges each build once, against the plan of its own moment, so a build carried past a dropped pass or a stale adoption is no longer judged against a later pass's plan (the 2026-11-27 week's two shapes), 2026-11-27**, §"M3a.5"; M3b not built on the pump: [FR-167](FR-167-rc-media-pipeline-finished.md)'s D25 builds it inside R8, FR-170's since 2026-12-23, and the driven reads AC10 still owes gate R8's first canary)
 → `M4` one controller (FR-63 B1/B2) → `M5` the deletions (FR-62 A4 + FR-63 B3) ·
 ~~`T1` transport classification~~ (→ **FR-71 #1362**, 2026-09-05) · `P1` priors decay + visible overrides.
 
