@@ -8418,19 +8418,21 @@ How to read it:
   pattern a Wi-Fi adapter's background scans produce. Outside them, cell 3's p95 is 49 ms.
 - **On the relay, the network is most of it.** The input leg rides the same relay as the video, so its
   ~40 ms half of the 80 ms RTT sits inside the residual.
-- Cell 1 (NVENC, the headline cell) and cell 2 (a VideoToolbox host) are not measured yet. Until they are,
-  the design targets below stay as the table to beat.
+- Cell 1 (NVENC) and cell 2 (a VideoToolbox host) were never measured: FR-98 closed on 2026-12-23 on cell 3's
+  median. The design targets below stay targets, and nobody measured those two hosts against them.
+- The A/B runs of C2 to C5 in the next table were dropped at that close, and C1's was not run on a field
+  pair, so each default there stands without a measured effect, C6's apart.
 
 Each cut is its own switch, A/B'd on these cells and reverted if it moves nothing
 ([FR-98 §4](fr/FR-98-input-to-photon-budget.md#4-design-cuts-each-one-attributed-by-l4)):
 
 | Cut | Switch | Default | State |
 |---|---|---|---|
-| C1 slot-first capture gate | `ROOMLERD_CAPTURE_GATE=slot_first`, environment only, read by the WGC backend | `legacy` at 60 fps and below; above 60, slot-first whatever the switch says (FR-119 P2b) | built; L0 moves 19.9 ms in CI. The L4 field A/B is owed on a WGC host at 60 fps; the system-context DXGI arm never reads the switch |
-| C2 GPU clock pin, NVENC | `ROOMLERD_GPU_CLOCK_PIN`: `1` pins every session, `0` never | unset pins only above 60 fps (FR-119 P2b-16) | the 60 fps A/B is owed |
+| C1 slot-first capture gate | `ROOMLERD_CAPTURE_GATE=slot_first`, environment only, read by the WGC backend | `legacy` at 60 fps and below; above 60, slot-first whatever the switch says (FR-119 P2b) | built; L0 moves 19.9 ms in CI. The L4 field A/B, on a WGC host at 60 fps, was not run, and FR-98 closed without it; the system-context DXGI arm never reads the switch |
+| C2 GPU clock pin, NVENC | `ROOMLERD_GPU_CLOCK_PIN`: `1` pins every session, `0` never | unset pins only above 60 fps (FR-119 P2b-16) | the 60 fps A/B was not run and is dropped |
 | C3 pointer-move coalescing gap | `localStorage['roomler-rc-input-gap']`, 0–16 ms | 8 ms | knob built; L4's target mode cannot read it |
 | C4 cursor poller period | `ROOMLERD_CURSOR_POLL_MS`, 2–50 ms | 8 ms | knob built; L4's target mode cannot read it |
-| C5 NVENC preset and tune | `ROOMLERD_FFMPEG_PRESET`, `ROOMLERD_FFMPEG_TUNE` | `p4`, `ll` | the A/B is owed |
+| C5 NVENC preset and tune | `ROOMLERD_FFMPEG_PRESET`, `ROOMLERD_FFMPEG_TUNE` | `p4`, `ll` | the A/B was not run and is dropped |
 | C6 `playout-delay` 0/0 on the RTP track | `ROOMLERD_RTP_PLAYOUT_DELAY_ZERO=0` turns it off | on since 0.4.139 | done: Chrome's jitter buffer 193 → 0.1 ms |
 
 **The design targets**, written before anything measured them. The measured cells above replace them
