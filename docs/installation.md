@@ -1080,7 +1080,7 @@ Details worth knowing:
   `.prev`, the attempt record, the machine attention file and the companion's
   launch marker below the folder that holds each, held by handle at the end of
   a walk from `%PROGRAMDATA%` that never passes through a link
-  (`crates/agent-core/src/machine_tree/held.rs:477`). When
+  (`crates/agent-core/src/machine_tree/held.rs:485`). When
   `%PROGRAMDATA%\roomler` or the machine folder is owned by an account that is
   not an administrator of this computer, each stops before it changes
   anything; a save fails with `…\config.toml is not written, and nothing on
@@ -2388,7 +2388,7 @@ cell reads what the next boot would run. Its positive control is the log's own
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
 (`installer-smoke.yml:1152`). The parsing and the plan are unit-tested on every
-platform (`pending_ops.rs:622`), on the value as Windows 11 writes it.
+platform (`pending_ops.rs:654`), on the value as Windows 11 writes it.
 
 ### An older replacement never goes over a newer file (#5113)
 
@@ -2538,7 +2538,7 @@ replaces nothing, and after a finishing run over a file held still, the file is 
 pair stays. A repair's own pair was not there when the repair started, so it stays too.
 
 **While something waits (#5133).** The MSI is over by then, so the service host does it
-(`agents/roomlerd/src/win_service/boot_ops.rs:78`): when it starts, once an hour, and when it stops,
+(`agents/roomlerd/src/win_service/boot_ops.rs:87`): when it starts, once an hour, and when it stops,
 which is also right before a restart. It takes out a delete, and nothing else, where all of this holds:
 
 - it is of one of the package's seven programs and libraries, in the machine's own
@@ -2566,13 +2566,15 @@ service host and no such entries.
 - The host's rename of a lost copy stays, since it does nothing at the boot. In an upgrade that fails
   after that, `SpareInstalledFilesOnRollback` takes it for an older pair and puts a delete of the new
   file in front of it, where it would have taken it out. That is a delete whose copy is gone, so the
-  host takes it out at its next look, about a minute after the install (`pending_ops.rs:1481`).
+  host takes it out at its next look, about a minute after the install (`pending_ops.rs:1573`).
 - The host looks at `Program Files\Roomler` only. In an install folder that somebody chose in the
   MSI's own dialog it takes nothing out.
 - A path that an entry spells with a short name (`PROGRA~1`) is not recognised. Windows Installer
   writes the long one.
 - A copy removed after the host's last look and before a power loss still costs the file. With an
-  orderly restart the last look is the host's stop (read, not yet seen on a real restart).
+  orderly restart the last look is the host's stop (seen on a real restart, below).
+- If any Windows Installer run is active when the service stops, that look does nothing, and nobody
+  looks again before the boot. The file is lost only if the copy also vanished since the look before.
 - It counts from the first update INTO the release that has it for the two actions, and from the
   moment that release runs for the host.
 
@@ -2586,6 +2588,98 @@ delete is pending. Before the change three of them ended with no file
 with and without it: a reinstall that fails in the same way, and a delete from before the run. The
 hourly look is unit-tested with a clock of the test's own. A runner cannot boot again, so what the
 boot leaves is read from the entries in the order measured above.
+
+**On real restarts.** On 2026-12-23, on a Windows 11 guest (enrolled, SystemContext on) with the 0.4.256
+release candidate, and in the last case with the published 0.4.256
+([#5133](https://github.com/roomler/roomler-ai/issues/5133#issuecomment-8003128894)). The files were told
+apart by their NTFS file ids, and in each case the service was Running on the file named here:
+
+| Case | Before the restart | After it |
+|---|---|---|
+| an update with `roomlerd.exe` held to the end, not finished; the service restarted once | 3010, the pair as the install left it | the new release's own file |
+| the same, then finished with `REINSTALL=ALL` | 0; nothing pending deletes `roomlerd.exe` | the file the finishing run put there, and the copy gone |
+| an update that fails while the new file is held | 1603; the rollback took its lone delete out | the file from before the update |
+| a held update whose copy is removed with the service running, and Windows restarted at once | two deletes and no copy, so the boot would leave no `roomlerd.exe` | the file from before the update: the service took both deletes out while Windows shut down, about 4 s after the restart was asked for |
+
+### A copy of roomlerd.exe that nothing waits for is removed (#5131)
+
+An upgrade over a held `roomlerd.exe` puts the new release's file beside it, as `TBM….tmp`, and schedules
+its rename for the boot. Where that upgrade then fails, the rollback takes the rename back
+(`FileUndoRebootReplace`) and leaves the file: 60 MB that nothing pending names, so no boot, no later
+update and no uninstall removed it. A device whose updates keep failing like that got one more with each
+try. After such a failure the folder has:
+
+| The file | What names it | What removes it |
+|---|---|---|
+| `TBM….tmp`, the new release's `roomlerd.exe` | nothing | the service host, since #5131 |
+| `TBM….tmp`, the file from before the upgrade, twice; only where the hold outlasts the rollback | the renames that put it back at the boot | the boot. An upgrade that works first turns the renames into deletes ([#5113](#an-older-replacement-never-goes-over-a-newer-file-5113)) |
+| `TBD….tmp`, what the rollback could not delete, such as a `vcruntime140.dll` that a program has loaded, at times also a `roomlerd.exe` | a delete | the boot |
+
+(Read from the log of the upgrade and the entries, in
+[run 51291064433](https://github.com/roomler/roomler-ai/actions/runs/51291064433) and
+[run 51403044438](https://github.com/roomler/roomler-ai/actions/runs/51403044438).)
+
+The service host does it (`agents/roomlerd/src/win_service/boot_ops/left_copies.rs`), and not the MSI: it
+needs no later install that works, which is just what such a device does not have. It also removes what the
+releases before it have left. A copy goes where all of this holds:
+
+```mermaid
+flowchart TD
+    F["a plain file named TBM + up to four hex digits + .tmp,<br/>right in the machine's Program Files\Roomler"] --> P{"can both values be read to their end,<br/>and is its name in neither?"}
+    P -->|"no"| K["it stays"]
+    P -->|"yes"| I{"is an install running, or left cut off?"}
+    I -->|"yes, or no clear answer"| K
+    I -->|"no"| M{"is a per-Machine product installed?"}
+    M -->|"no"| K
+    M -->|"yes"| S{"was the same file, by its file id,<br/>like this at the look before,<br/>a minute ago or longer?"}
+    S -->|"no"| A["look again in a minute"]
+    S -->|"yes"| O["open it, ask all of this once more, delete it"]
+```
+
+- **What names it** is read as in the section above, but by the file's name alone, as a source or as a
+  destination. The folder in front of it can be spelled in more than one way (`PROGRA~1`, a volume's own
+  path). The name cannot: `TBM`, up to four digits and `.tmp` is a short (8.3) name already, so the file has no
+  second one.
+- **An install that was cut off**, because msiexec was ended in the middle, leaves its record,
+  `%SystemRoot%\Installer\inprogressinstallinfo.ipi`, while the mutex is gone at once. The next run
+  deals with it first, and until then nothing is removed. An install that ends by itself, failed or not,
+  leaves none. (Measured on hosted runners, in the run above and in
+  [run 51414198112](https://github.com/roomler/roomler-ai/actions/runs/51414198112).)
+- **Two looks**, because the file's own times say nothing: Windows Installer gives a copy the times from
+  the package, so one that an install has just written looks as old as the release.
+- The folder is opened by handle and never through a link, and what is deleted is the file that was opened
+  (`HeldPath::remove_file_if`, `crates/agent-core/src/machine_tree/held.rs`).
+
+The copy can be deleted from the moment the rollback is over. The host looks when it starts. A failed upgrade
+starts it twice, the second time just as msiexec ends: where that look finds no install running it is the
+first of the two, and the copy goes a minute later. Where it finds one, the next two count, and it takes two
+minutes ([run 51423645807](https://github.com/roomler/roomler-ai/actions/runs/51423645807) had both).
+Otherwise the host looks once an hour. With no such file the look is the listing of one folder.
+The look as the host stops has no part in this and takes no longer than before. The service's log says
+`removed a copy of a file of ours that an install which failed left in the install folder`, with the name
+and the size. A delete that is refused, because a program has the copy open, is said once and tried again at
+every later look.
+
+⚠️ **Limits.**
+
+- An uninstall within those minutes takes the service away, and the copy stays, with the folder.
+- What still waits for the boot stays, also where updates fail again and again before the next one: each
+  failure under a hold that outlasts the rollback adds two copies until then.
+- The host looks at `Program Files\Roomler` only, and not where that folder, or `Program Files` itself, is a
+  link.
+- A per-user install has no service host, so nothing looks there. Its installer ends a program that holds
+  `roomlerd.exe`, and on a hosted runner a failed update over a held file left no copy
+  ([run 51414198112](https://github.com/roomler/roomler-ai/actions/runs/51414198112)). What is left where it
+  cannot end that program is not measured.
+
+**How it is tested.** installer-smoke's job `windows-held-files` runs
+`scripts/installer-smoke/held-copies.ps1`: an upgrade that fails and whose hold ends before the rollback;
+one held to its end, whose two waiting copies stay, also over a restart of the service; and one that fails
+with one that works right after it. After each it waits for the host's two looks, and by the host's own log
+no copy may go before the second. Without the change every one of them ended with a copy that nothing names
+([run 51403044438](https://github.com/roomler/roomler-ai/actions/runs/51403044438)). A last one ends msiexec
+in the middle: while that run is on record the host removes nothing, and after the next run it does. Each
+condition has a unit test, at the first look, at the second, and right before the delete.
 
 ### What the SYSTEM worker's console carries (#3438)
 
