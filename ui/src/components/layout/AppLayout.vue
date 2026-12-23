@@ -706,11 +706,11 @@
       </v-card>
     </v-dialog>
 
-    <!-- Call started notification: its Join never sits on the remote viewer's Disconnect (#5078) -->
+    <!-- Call started notification. Over the remote viewer it has no Join: a tap meant for the viewer must not leave the session, and the app bar's Active Calls menu joins (#5078) -->
     <v-snackbar v-model="callSnackbar" :timeout="8000" color="success" :location="route.meta.noticesAtBottom ? 'bottom left' : 'top right'">
       {{ callSnackbarText }}
       <template #actions>
-        <v-btn variant="text" @click="joinCallFromSnackbar">Join</v-btn>
+        <v-btn v-if="!route.meta.noticesAtBottom" variant="text" @click="joinCallFromSnackbar">Join</v-btn>
         <v-btn variant="text" icon="mdi-close" @click="callSnackbar = false" />
       </template>
     </v-snackbar>

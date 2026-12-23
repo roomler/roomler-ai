@@ -5,7 +5,9 @@
 // roll that changes the UI, the new-build banner stays up for the rest of a
 // remote session (it has no timeout), and "Call started in …" carries a Join
 // button: at the top of the page the first covered Disconnect and the second
-// put Join where Disconnect was.
+// put Join where Disconnect was. At the bottom are the viewer's virtual keys and
+// its right stick, so there "Call started" has no Join: the app bar's Active
+// Calls menu joins, and a tap meant for a key leaves no session.
 //
 // Real layout, so a real browser: the built SPA, at the two phone widths of
 // playwright.phone.config.ts, at a phone held sideways and at a desktop's. The
@@ -63,6 +65,8 @@ async function callStarts(page: Page) {
   await page.clock.runFor(400) // its transition
 }
 
+const joinButton = (page: Page) => page.locator(CALL).getByRole('button', { name: 'Join' })
+
 /** Every toolbar button whose middle a click would not reach, and what would take it. */
 async function coveredControls(page: Page): Promise<string[]> {
   return page.evaluate(() => {
@@ -113,6 +117,7 @@ for (const size of SIZES) {
     await callStarts(page)
     expect.soft(await coveredControls(page), '"Call started" over the toolbar').toEqual([])
     await wholeOnScreen(page, CALL)
+    await expect.soft(joinButton(page), 'a Join over the viewer').toHaveCount(0)
 
     // Its 8 s pass, then the new build is read.
     await newBuildShows(page)
@@ -121,10 +126,10 @@ for (const size of SIZES) {
     await wholeOnScreen(page, BANNER)
 
     // Neither hides the other: a call that starts while the banner is up can be
-    // joined, and the banner is still there after it.
+    // closed, and the banner is still there after it.
     await callStarts(page)
     expect.soft(await coveredControls(page), 'both over the toolbar').toEqual([])
-    await page.locator(CALL).getByRole('button', { name: 'Join' }).click({ trial: true, timeout: 5_000 })
+    await page.locator(CALL).locator('.v-btn').last().click({ trial: true, timeout: 5_000 })
     await page.mouse.move(0, 0)
     await page.clock.fastForward(9_000)
     await expect(page.locator(CALL)).toBeHidden()
@@ -132,3 +137,13 @@ for (const size of SIZES) {
     await expect(page.locator(BANNER)).toBeHidden()
   })
 }
+
+test('on any other page "Call started" offers Join', async ({ page, context }) => {
+  await installMocks(context, new Set())
+  await serveSocket(context)
+  await page.clock.install()
+  await page.goto(`/tenant/${TID}`)
+  await expect(page.getByRole('button', { name: 'Menu' })).toBeVisible({ timeout: 20_000 })
+  await callStarts(page)
+  await joinButton(page).click({ trial: true, timeout: 5_000 })
+})

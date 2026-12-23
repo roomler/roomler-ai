@@ -321,8 +321,10 @@ The banner has no timeout, so where it sits matters: at the top of a page, excep
 remote viewer, whose own toolbar is there. Its two routes carry `meta.noticesAtBottom`
 (`plugins/router.ts:37`), and on them this banner and the "Call started in …" snackbar
 (`AppLayout.vue:710`) show at the bottom, the snackbar over the banner until its 8 seconds
-pass (#5078). `ui/e2e-phone/viewer-notices.spec.ts` checks in a real browser that neither
-covers a toolbar button.
+pass (#5078). The viewer's virtual keys and right stick are along that bottom, so there the
+snackbar only tells, with no Join: the app bar's Active Calls menu joins.
+`ui/e2e-phone/viewer-notices.spec.ts` checks in a real browser that neither covers a toolbar
+button.
 
 **The guards**, each one a way the page could be left worse than before:
 
