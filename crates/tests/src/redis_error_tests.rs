@@ -252,7 +252,8 @@ async fn a_heartbeat_brings_a_dropped_member_back() {
         .await
         .unwrap();
     assert_eq!(dir.get(&key).await.unwrap(), Some(mine.clone()));
-    assert_eq!(dir.set_members(&index).await.unwrap(), [member.clone()]);
+    let members = dir.set_members(&index).await.unwrap();
+    assert_eq!(members, std::slice::from_ref(&member));
 
     dir.set_remove(&index, &member).await.unwrap();
     dir.claim_lww(&key, "other-pod/0/later/1").await.unwrap();
