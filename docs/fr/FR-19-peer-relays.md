@@ -370,7 +370,7 @@ re-clamps the grant against its OWN clock"*), and it matters more here: the spec
 tooling records CORPLAP-1 running **21.4 s** behind the dev box, against a 30 s bind deadline
 compared across three hosts.
 P5 is `CLAUDE.md` as it was then. Today the device holds an SSH grant for its TTL from
-arrival, on its own clock (`docs/roomler-ssh.md:1438-1442`).
+arrival, on its own clock (`docs/roomler-ssh.md:1442-1446`).
 
 ---
 

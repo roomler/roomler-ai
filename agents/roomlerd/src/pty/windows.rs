@@ -204,7 +204,7 @@ impl PtyProcess {
                      account on Windows requires that user's credentials, which this daemon \
                      does not have. Use account_mode `console_user` for the signed-in user, \
                      or `daemon` to accept running as SYSTEM.",
-                    other.label()
+                    other.in_words()
                 ));
             }
         };
@@ -825,14 +825,28 @@ mod tests {
     /// that user's credentials. The refusal must SAY that — and must never be
     /// a quiet downgrade to the daemon's own (SYSTEM) identity, which is the
     /// exact failure P5c and P5d exist to prevent.
+    ///
+    /// #3929 — the person at the client reads it, so it names the account in
+    /// words, never by the logs' label, and escaped.
     #[test]
     fn a_named_account_is_refused_rather_than_silently_downgraded() {
-        let who = crate::exec::RunAs::Named("someone".into());
+        let who = crate::exec::RunAs::Named("some\u{1b}[2Jone".into());
         let err = PtyProcess::spawn(None, "xterm", WinSize { cols: 80, rows: 24 }, &who)
             .expect_err("a named local account cannot be assumed on Windows");
         assert!(
             err.contains("credentials"),
             "the refusal must be explicit about WHY, got {err:?}"
+        );
+        assert!(
+            err.starts_with(
+                r#"cannot open an interactive session as the local account "some\u{1b}[2Jone": "#
+            ),
+            "{err:?}"
+        );
+        assert!(!err.contains("named:"), "{err:?}");
+        assert!(
+            !err.contains(char::is_control),
+            "a control character as it came: {err:?}"
         );
     }
 
