@@ -62,7 +62,9 @@ $n2 = New-Release '0.4.9302' 'c2.msi'
 foreach ($m in $n1, $n2) { Set-RefusedStep $m 'EnableSystemContext' 'enable-system-context' }
 Invoke-Msi '/i' $n1 (Join-Path $logDir 'copies-0-first.log') ''
 Assert-Mode 'copies-0-first' $false '0.4.9301'
-if (Get-Copies) { Write-Copies 'copies-0-first'; throw 'copies-0-first: a copy is in the folder already, so these cells cannot tell their own apart' }
+# The steps before this one may have left copies that wait for the boot. Each cell tells
+# its own from them by the file id.
+Wait-Host 'copies-0-first'
 
 # 1. The program lets go before the rollback, so no copy waits for the boot: the new
 #    release's is the only one. What the uninstall then leaves is not ours to assert:
@@ -74,16 +76,17 @@ Wait-Host 'copies-1-let-go'
 if ((Invoke-Run 'copies-1-uninstall' "/x `"$n1`" /qn") -notin 0, 3010) { throw 'copies-1-uninstall failed' }
 $stays = @(Get-ChildItem -LiteralPath $folder -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
 Write-Host "copies-1-uninstall: the folder is $(if (Test-Path -LiteralPath $folder) { "there, with: $($stays -join ', ')" } else { 'gone' })"
-if ($stays -like 'TBM*.tmp') { Add-Wrong "copies-1-uninstall: a copy stays after the uninstall, for good: $($stays -like 'TBM*.tmp' -join ', ')" }
+if (Get-Left) { Add-Wrong "copies-1-uninstall: a copy stays after the uninstall, for good: $(@(Get-Left | ForEach-Object Is) -join ', ')" }
 
 # 2. The program holds the file to the end. The rollback then leaves the old release's
 #    file for the boot, as copies that a pending rename names. Those stay.
 Invoke-Msi '/i' $n1 (Join-Path $logDir 'copies-2-first.log') ''
+$earlier = @(Get-Waiting | ForEach-Object Is)
 Invoke-FailedUpgrade 'copies-2-held' $n2 0
 Assert-Mode 'copies-2-held' $false '0.4.9301'
 $waiting = @(Get-Waiting | ForEach-Object Is)
 $pending = @(Get-Pending)
-if (-not $waiting) { throw 'copies-2-held: no copy waits for the boot, so this cell cannot show that one stays' }
+if (-not @($waiting | Where-Object { $_ -notin $earlier })) { throw 'copies-2-held: no copy of this run waits for the boot, so this cell cannot show that one stays' }
 function Assert-Waiting([string]$label) {
   if ((@(Get-Waiting | ForEach-Object Is) -join '|') -ne ($waiting -join '|')) { Add-Wrong "${label}: of the copies that wait for the boot, $($waiting -join ', '), there are left: $(@(Get-Waiting | ForEach-Object Is) -join ', ')" }
   if ((@(Get-Pending) -join '|') -ne ($pending -join '|')) { Add-Wrong "${label}: what waits for the boot changed from $($pending -join '; ') to $(@(Get-Pending) -join '; ')" }
