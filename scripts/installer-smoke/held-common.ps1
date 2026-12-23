@@ -1,0 +1,132 @@
+# #5122 - what the cells of installer-smoke's job "windows-held-files" share: a
+# program that holds roomlerd.exe, one check by the installed daemon's own
+# updater, and the feed it reads. Dot-source it. Its own helpers come from the
+# main Windows job, by artifact (INSTALLER_RUN, PM_CELLS).
+. $env:INSTALLER_RUN
+. $env:PM_CELLS
+$ErrorActionPreference = 'Stop'
+$folder = "$env:ProgramFiles\Roomler"
+$exe = Join-Path $folder 'roomlerd.exe'
+$record = "$env:LOCALAPPDATA\roomler\roomler\data\logs\last-install.json"
+
+# Somebody else's program: it opens a file to read it, sharing read only, until
+# it is told to stop, or for so many seconds after the service has stopped.
+$holderExe = Join-Path $env:RUNNER_TEMP 'smoke-holder.exe'
+@'
+[assembly: System.Reflection.AssemblyTitle("smoke-holder")]
+static class P {
+  static int Main(string[] a) {
+    using (var f = new System.IO.FileStream(a[0], System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)) {
+      f.ReadByte();
+      System.IO.File.WriteAllText(a[1], "open");
+      int after = int.Parse(a[2]);
+      while (!System.IO.File.Exists(a[1] + ".stop")) {
+        if (after > 0 && new System.ServiceProcess.ServiceController("Roomler").Status == System.ServiceProcess.ServiceControllerStatus.Stopped) { System.Threading.Thread.Sleep(after * 1000); break; }
+        System.Threading.Thread.Sleep(50);
+      }
+    }
+    return 0;
+  }
+}
+'@ | Set-Content -LiteralPath "$holderExe.cs" -Encoding ascii
+& "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /r:System.ServiceProcess.dll "/out:$holderExe" "$holderExe.cs" | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "csc exited $LASTEXITCODE" }
+function Start-Holder([string]$label, [int]$secondsAfterTheStop = 0) {
+  $flag = Join-Path $env:RUNNER_TEMP "$label.hold"
+  $p = Start-Process -FilePath $holderExe -ArgumentList "`"$exe`" `"$flag`" $secondsAfterTheStop" -PassThru -WindowStyle Hidden
+  $null = $p.Handle
+  foreach ($i in 1..200) { if ((Test-Path -LiteralPath $flag) -or $p.HasExited) { break }; Start-Sleep -Milliseconds 50 }
+  if ($p.HasExited -or -not (Test-Path -LiteralPath $flag)) { throw "${label}: the holder did not open $exe, so this cell proves nothing" }
+  [pscustomobject]@{ P = $p; Flag = $flag }
+}
+function Stop-Holder($h) { Set-Content -LiteralPath "$($h.Flag).stop" -Value 'stop'; $null = $h.P.WaitForExit(10000) }
+
+$wrong = @()
+function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error title=#5122, a held file::$what" }
+function Read-Record { try { Get-Content -LiteralPath $record -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null } }
+# What is at the path, by its file id: Windows Installer puts another file there.
+function Get-FileId { (& fsutil.exe file queryFileID $exe | Out-String).Trim() }
+function Get-ServicePid { (Get-CimInstance Win32_Service -Filter "Name='Roomler'" -OperationTimeoutSec 30).ProcessId }
+# The renames onto roomlerd.exe that wait for the boot.
+function Get-Onto {
+  $sm = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+  foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+    $ops = [string[]]@($sm.GetValue($name) | Where-Object { $null -ne $_ })
+    for ($i = 0; $i -lt $ops.Count; $i += 2) { if ($ops[$i + 1] -like "*$exe") { "$($ops[$i]) -> $($ops[$i + 1])" } }
+  }
+}
+# msiexec to its end; its exit code.
+function Invoke-Run([string]$label, [string]$arguments) {
+  try {
+    Invoke-Installer -Label "msiexec, $label" -FilePath 'msiexec.exe' -Log (Join-Path $logDir "$label.log") -NoAnnotation -Tail 0 -Arguments "$arguments /l*v `"$(Join-Path $logDir "$label.log")`""
+    0
+  } catch {
+    if ($_.Exception.Message -notmatch ' exited (\d+)\b') { throw }
+    [int]$Matches[1]
+  }
+}
+# One update check by the installed daemon's own updater, to the end of the
+# watcher of the install it starts, if it starts one.
+function Invoke-Update([string]$label) {
+  $before = Read-Record
+  $since = [DateTime]::UtcNow
+  $was = @{ Id = Get-FileId; Pid = Get-ServicePid }
+  $env:ROOMLERD_UPDATE_URL = "$feed/releases"
+  try { $said = @(& $exe self-update | ForEach-Object { "$_" }) } finally { Remove-Item Env:ROOMLERD_UPDATE_URL }
+  $said | ForEach-Object { Write-Host "${label}: $_" }
+  if ($LASTEXITCODE -ne 0) { throw "${label}: self-update exited $LASTEXITCODE" }
+  $started = [bool]($said -match 'Spawning')
+  if ($started) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+      $r = Read-Record
+      if ($r -and $r.started_unix -ne $before.started_unix -and $r.status -ne 'InProgress' -and -not (Get-Process -Name 'roomlerd-watch*' -ErrorAction SilentlyContinue)) { break }
+      if ($clock.Elapsed.TotalSeconds -gt 200) { Save-InstallerEvidence $label; throw "${label}: the watcher had not ended 200 s after the self-update" }
+      Start-Sleep -Milliseconds 500
+    }
+    Copy-Item -LiteralPath "$($r.installer_path).log" -Destination (Join-Path $logDir "$label.log") -Force -ErrorAction SilentlyContinue
+  }
+  $r = Read-Record
+  Copy-Item -LiteralPath $record -Destination (Join-Path $logDir "last-install-$label.json") -Force -ErrorAction SilentlyContinue
+  $stops = @(Get-InstallerLog $since 'stopped for the upgrade service=')
+  $out = [pscustomobject]@{
+    Said = $said -join ' '; Started = $started; Record = $r
+    NewFile = (Get-FileId) -ne $was.Id; NewProcess = (Get-ServicePid) -ne $was.Pid; Stops = $stops.Count
+  }
+  Write-Host "${label}: an install $(if ($started) { "ran, exit $($r.installer_exit_code), $($r.status)" } else { 'did not run' }); our own stop: $($stops.Count); roomlerd.exe $(if ($out.NewFile) { 'replaced' } else { 'as it was' }); the service $(if ($out.NewProcess) { 'started again' } else { 'ran on' })"
+  Write-Host "${label}: the record's note: $($r.note)"
+  $out
+}
+
+# The feed the updater reads and the server install.ps1 asks, on this machine.
+$source = Get-Content 'agents/roomlerd/src/code_signature.rs' -Raw
+if ($source -notmatch 'pub const EXPECTED_PUBLISHER: &str = "([^"]+)"') { throw 'EXPECTED_PUBLISHER is not where this step reads it' }
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=$($Matches[1])" -CertStoreLocation Cert:\LocalMachine\My -NotAfter (Get-Date).AddHours(3)
+$public = Join-Path $env:RUNNER_TEMP 'smoke-held.cer'
+Export-Certificate -Cert $cert -FilePath $public | Out-Null
+foreach ($store in 'Root', 'TrustedPublisher') { $null = Import-Certificate -FilePath $public -CertStoreLocation "Cert:\LocalMachine\$store" }
+$feedDir = Join-Path $env:RUNNER_TEMP 'smoke-held-feed'
+New-Item -ItemType Directory -Path "$feedDir\api\agent\installer\permachine" -Force | Out-Null
+$port = 18122
+$feed = "http://127.0.0.1:$port"
+@'
+import functools, http.server, sys
+class H(http.server.SimpleHTTPRequestHandler):
+    def guess_type(self, path):
+        return 'application/octet-stream' if path.endswith('.msi') else 'application/json'
+http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), functools.partial(H, directory=sys.argv[2])).serve_forever()
+'@ | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'smoke-feed.py') -Encoding ascii
+# $path as the one release there is, signed with this job's own certificate.
+function Publish-Release([string]$path, [string]$version) {
+  $signed = Set-AuthenticodeSignature -FilePath $path -Certificate $cert -HashAlgorithm SHA256
+  if ($signed.Status -ne 'Valid') { throw "signing ${path}: $($signed.Status) $($signed.StatusMessage)" }
+  $asset = "roomlerd-$version-perMachine-x86_64-pc-windows-msvc.msi"
+  Copy-Item -LiteralPath $path -Destination (Join-Path $feedDir $asset) -Force
+  $digest = 'sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+  ConvertTo-Json -Depth 5 -InputObject @(@{
+    tag_name = "agent-v$version"; draft = $false; prerelease = $false
+    assets = @(@{ name = $asset; browser_download_url = "$feed/$asset"; size = (Get-Item -LiteralPath $path).Length; digest = $digest })
+  }) | Set-Content -LiteralPath (Join-Path $feedDir 'releases') -Encoding utf8NoBOM
+  ConvertTo-Json -InputObject @{ filename = $asset; uri = "/$asset"; digest = $digest } |
+    Set-Content -LiteralPath "$feedDir\api\agent\installer\permachine\health" -Encoding utf8NoBOM
+}

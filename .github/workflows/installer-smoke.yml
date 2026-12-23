@@ -98,6 +98,9 @@ on:
       # that an update left unregistered.
       - 'agents/roomlerd/src/post_install.rs'
       - 'agents/roomlerd/src/post_install/**'
+      - 'agents/roomlerd/src/held_files.rs'
+      - 'scripts/install.ps1'
+      - 'scripts/installer-smoke/**'
       - '.github/workflows/installer-smoke.yml'
       - 'scripts/macos-productbuild-gated.sh'
   workflow_dispatch: {}
@@ -3089,6 +3092,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+      # #5122 — what the job "windows-held-files" below runs on: pm-7.msi as built,
+      # which its cells make every release of theirs from, and the two helper files
+      # of this job. A CI build, unsigned: never ship it.
+      - name: Hand the per-Machine MSI to the held-file job (#5122)
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-smoke-held-files${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: |
+            ${{ runner.temp }}/pm-msi/pm-7.msi
+            ${{ runner.temp }}/pm-cells.ps1
+            ${{ runner.temp }}/installer-run.ps1
+          if-no-files-found: error
+          retention-days: 3
+
       # #3754 — what a failure leaves for its reader, taken before the runner
       # cleans up: every process with its image path, and the service's and the
       # per-User daemon's logs. A failed installer run has saved its own already.
@@ -3141,6 +3158,59 @@ jobs:
           family: installer-smoke-windows
           key: ${{ steps.seed.outputs.key }}
           exact: ${{ steps.seed.outputs.exact }}
+
+  # #5122 — a program of somebody else's that has roomlerd.exe open without sharing
+  # deletes, through updates by the daemon's own updater, a `/passive` run and
+  # scripts/install.ps1. Then the update the fleet makes next: the newest published
+  # release to this build, by that release's own updater, with Restart Manager as
+  # Windows has it and SystemContext on.
+  #
+  # A job of its own for that last step. Restart Manager shuts down whoever has a
+  # file of ours open, and on a hosted runner that has been the runner's own daemon
+  # (#3810), so the step can lose its machine. Here it takes nothing with it but
+  # itself: re-run this job alone. The cells are in scripts/installer-smoke/.
+  windows-held-files:
+    name: A held file, and the update the fleet makes next (windows-latest)
+    needs: windows-msi-install-uninstall
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-smoke-held-files*
+          merge-multiple: true
+          path: ${{ runner.temp }}/held
+      - name: Put the main job's helpers in place, and opt out of the live update channel
+        shell: pwsh
+        run: |
+          $from = Join-Path $env:RUNNER_TEMP 'held'
+          New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'pm-msi'), (Join-Path $env:RUNNER_TEMP 'msi-logs') -Force | Out-Null
+          Move-Item -LiteralPath (Join-Path $from 'pm-msi\pm-7.msi') -Destination (Join-Path $env:RUNNER_TEMP 'pm-msi\pm-7.msi')
+          foreach ($file in 'pm-cells.ps1', 'installer-run.ps1') { Move-Item -LiteralPath (Join-Path $from $file) -Destination (Join-Path $env:RUNNER_TEMP $file) }
+          'PM_CELLS=' + (Join-Path $env:RUNNER_TEMP 'pm-cells.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          'INSTALLER_RUN=' + (Join-Path $env:RUNNER_TEMP 'installer-run.ps1') | Out-File -FilePath $env:GITHUB_ENV -Append
+          # As in the main job (#3810): in place before the service first starts.
+          [Environment]::SetEnvironmentVariable('ROOMLERD_AUTO_UPDATE', '0', 'Machine')
+      - name: "A held roomlerd.exe: one update, then the updater waits, and finishes by itself (#5122)"
+        timeout-minutes: 15
+        shell: pwsh
+        run: ./scripts/installer-smoke/held-file.ps1
+      - name: "The newest release updates itself to this build, and this build to the next (#5122)"
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/installer-smoke/next-update.ps1
+      - name: Upload the held-file logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: held-file-logs${{ github.run_attempt != '1' && format('-attempt-{0}', github.run_attempt) || '' }}
+          path: ${{ runner.temp }}/msi-logs/
+          retention-days: 7
 
   # macOS had NO installer coverage at all until rc.454, and the platform
   # shipped for months with an install that could not work: the pkg payload was
