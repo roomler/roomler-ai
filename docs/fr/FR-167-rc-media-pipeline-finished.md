@@ -1,10 +1,21 @@
 # FR-167: One RC media pipeline, finished — FR-135's unbuilt phases, its owed reads and its moved criteria
 
-**Issue:** [#4958](https://github.com/roomler/roomler-ai/issues/4958) · **Status:** claimed 2026-12-13 on the operator's decision of that day; nothing built yet, and the first step is FR-135's owed reads on agent 0.4.248 (§3.4) · **Successor of:** [FR-135](FR-135-one-rc-media-pipeline.md) ([#3293](https://github.com/roomler/roomler-ai/issues/3293)), which closes on what it built · **Design:** FR-135 §6 and §7, read at FR-135's closing pin (§3) · **Anchors:** master `02e46d392`, a doc-level pin for this spec's own `file:line` anchors; FR-135's text, quoted in §4, reads at FR-135's pins · **Owner:** the agent's capture, encode and session path, and the viewer's decode path, as in FR-135 · **Builds on:** [FR-70](FR-70-media-pipeline-leaves-the-runtime.md), [FR-98](FR-98-input-to-photon-budget.md), [FR-119](FR-119-high-refresh-streaming.md), [FR-132](FR-132-zero-copy-by-default.md), [FR-148](FR-148-path-measured-plan-follows.md)
+**Issue:** [#4958](https://github.com/roomler/roomler-ai/issues/4958) · **Status:** claimed 2026-12-13 on the operator's decision of that day, and **split by him on 2026-12-23**: R8, R10, R11, R11b and R15, with six criteria, are [FR-170](FR-170-rc-media-pipeline-one-loop.md) ([#5157](https://github.com/roomler/roomler-ai/issues/5157))'s. Of the phases that stay, R5, R7 and R12 are built and off by default. FR-135's owed reads (§3.4) come first · **Successor of:** [FR-135](FR-135-one-rc-media-pipeline.md) ([#3293](https://github.com/roomler/roomler-ai/issues/3293)), which closes on what it built · **Design:** FR-135 §6 and §7, read at FR-135's closing pin (§3) · **Anchors:** master `02e46d392`, a doc-level pin for this spec's own `file:line` anchors; FR-135's text, quoted in §4, reads at FR-135's pins · **Owner:** the agent's capture, encode and session path, and the viewer's decode path, as in FR-135 · **Builds on:** [FR-70](FR-70-media-pipeline-leaves-the-runtime.md), [FR-98](FR-98-input-to-photon-budget.md), [FR-119](FR-119-high-refresh-streaming.md), [FR-132](FR-132-zero-copy-by-default.md), [FR-148](FR-148-path-measured-plan-follows.md)
 
 ## Summary, for the operator
 
-**Decided.** On 2026-12-13 the operator picked "Close, pin, successor" and "Read at 0.4.248". FR-135 closes on what it built: Wave A (R0, R1, R2, R3 and R9), R4a, R4b and R17's three PRs, each behind its switch, and R13's first PR. This FR carries the rest of what FR-135 designed: the phases it did not build, the flips and deletes of the ones it built, its owed reads, and 25 of its 27 criteria, which move here as open boxes (§4). The design stays FR-135's §6 and §7, and a change to it is a decision recorded in §5.
+**Decided.** On 2026-12-13 the operator picked "Close, pin, successor" and "Read at 0.4.248". FR-135 closes on what it built: Wave A (R0, R1, R2, R3 and R9), R4a, R4b and R17's three PRs, each behind its switch, and R13's first PR. This FR took the rest of what FR-135 designed: the phases it did not build, the flips and deletes of the ones it built, its owed reads, and 25 of its 27 criteria, which moved here as open boxes (§4). The design stays FR-135's §6 and §7, and a change to it is a decision recorded in §5.
+
+**Split on 2026-12-23,** by the operator's decision of that day, so that this FR can close when its near work is read. The second half is [FR-170](FR-170-rc-media-pipeline-one-loop.md) ([#5157](https://github.com/roomler/roomler-ai/issues/5157)): one encode loop, one cell table, and the old paths deleted.
+
+| | Stays here | Moved to FR-170 |
+|---|---|---|
+| Phases | R5, R7, R12, R13's second PR, R14's record, and R16, the docs | R8, R10, R11, R11b, R15 |
+| Flips, pairs and deletes | those of the paths FR-135 built (§3.2), and of R5, R7 and R12 | only the deletion of R4b's and R7's old code, which goes in R8's delete PR |
+| Criteria | AC1 to AC7, AC10 to AC13, AC17 to AC19, AC21 to AC26 | AC8, AC9, AC14, AC15, AC16, AC20 |
+
+- **AC12 stays for now.** It moves to FR-170 only if it is still red when this FR closes.
+- **Seven criteria that stay need a phase that moved,** as they are worded. §4 names each one. No bar was changed.
 
 **First, the owed reads, on agent 0.4.248,** in a sitting the operator names. They cover R4b's capture stage, and R17 at 120 fps on neo16 under SYSTEM over a direct path (AC21 to AC23). None of them could run on 0.4.246, for two reasons:
 
@@ -13,11 +24,11 @@
 
 Both fixes are queued for 0.4.248. The numbers go into FR-135 §14's rows, and the boxes that track them are here.
 
-**Then, in FR-135 §7.3's order:** R5, R7, R8, R10, R11 and R11b, R12, R13's second PR, R15, R16. R14 was to follow R7 only if its RED read. S5 did not read red on 2026-12-15, so R14 is dropped (§8).
+**Then, in FR-135 §7.3's order:** R5, R7, R12, R13's second PR, R16. R14 was to follow R7 only if its RED read. S5 did not read red on 2026-12-15, so R14 is dropped (§8).
 
-**Why it matters.** This is where the code shrinks. FR-135 planned the media path to grow by about 1,600 lines before it shrinks, and named stopping at that peak the one bad outcome (FR-135 §7.6). Every delete it planned is here: three pumps to one loop, eight readers to one table, two encoder doors to one, the legacy codec rank, and both temporary configuration keys. By FR-135 §7.4's figures these phases hold about 88 of its 144 engineer-days [reasoned, ±50 %], before field time and soak.
+**Why it matters.** These phases are the near gains: capture that paces itself, numbers that count a blocked send, frames that stay on the GPU, and 120 and 144 fps that hold. The deletions stand on them: FR-170's one loop can be the default only when `capture_wait`, `capture_stage` and `dc_sink` are, and all three are flipped here. **The code shrinks there and not here.** FR-135 planned the media path to grow by about 1,600 lines before it shrinks, and named stopping at that peak the one bad outcome (FR-135 §7.6), so this FR's close does not finish the program. By FR-135 §7.4's figures the phases that stay hold about 42 engineer-days, and FR-170's about 40 [reasoned, ±50 %], before field time and soak.
 
-**Decisions (§5):**
+**Decisions (§5).** They all stay here with their numbers. Where one decides R8, R10, R11, R11b or R15, it binds in FR-170.
 
 - FR-135's D2, D7, D12, D14, D16 and D17 stand as FR-135 §10 left them. D3 is taken now, and D4 is amended.
 - **D20**, taken at A on 2026-12-14: neo16 opts in to remote config for the 0.4.248 sitting, so that AC23's pushed switch can be read. neo16 refused that push on 2026-12-09.
@@ -41,19 +52,19 @@ The operator's decision of 2026-12-13, as picked: **"Close, pin, successor (Reco
 - The owed reads run on agent 0.4.248 in a sitting the operator names (§3.4). Their numbers go into FR-135 §14's rows, and their boxes are here.
 - Bugs #4921, #4945 and #4947 close only after their fixes ship and are read in the field (§7).
 
-FR-135's goal is this FR's (FR-135 §1). Every session, on every cell a host can run, goes through one capture contract, one encode loop and one transport interface. Each decision has one owner, each fallback is seen, every stage reports the same typed numbers, and a stated budget holds per frame-rate tier and path.
+FR-135's goal is this FR's and FR-170's together (FR-135 §1). Every session, on every cell a host can run, goes through one capture contract, one encode loop and one transport interface. Each decision has one owner, each fallback is seen, every stage reports the same typed numbers, and a stated budget holds per frame-rate tier and path. The one encode loop, the one table that decides the encoder, and the deletions are FR-170's part.
 
 This FR carries:
 
-- the phases FR-135 did not build (§3.1);
+- the phases FR-135 did not build, except the five that moved to FR-170 (§3.1);
 - the flips and deletes its built phases still owe (§3.2);
 - R13's second PR (§3.3);
 - its owed reads (§3.4);
 - its spikes still to run, each before the phase it unlocks (FR-135 §8.2);
-- its unmet criteria, AC2-AC20 and AC22-AC27 (§4);
+- its unmet criteria, AC2-AC20 and AC22-AC27, except the six that moved on to FR-170 (§4);
 - its open decisions (§5).
 
-It does not carry what FR-135 built and read, nor AC1 and AC21, which are met there.
+It does not carry what FR-135 built and read, nor AC1 and AC21, which are met there. Since 2026-12-23 it does not carry FR-170's phases and criteria either.
 
 ## 2. Evidence
 
@@ -80,10 +91,11 @@ neo16's own logs hold two findings behind the relayed self-session:
 - Its §7.1 binds every phase here, except where a decision in §5 changes it.
 - FR-135 §6.13's invariants bind as well.
 - A change to any of this is a decision, recorded in §5 before the PR that makes it.
-- The order is FR-135 §7.3's graph, with two changes: R8 no longer waits for B2 (D21), and R7 no longer waits for M3b, which R8 builds (D25).
+- The order is FR-135 §7.3's graph, with two changes: R7 no longer waits for M3b, which R8 builds (D25), and R16 no longer waits for R15, which is FR-170's. FR-170 §3.3 has the order between the two FRs.
 
 **FR-135 §7.1's rules, as they bind here.** The table gives each rule and what binds here. A row that names no decision binds as FR-135 states it.
 
+- A row that names R8 or R11 binds in FR-170, which takes this table as its own.
 - D21 records the operator's ruling of 2026-12-15.
 - D22 and D23 record two of the ways to finish sooner approved with it (§5.1).
 
@@ -124,15 +136,14 @@ A phase's kill switch is the `rc_media_legacy` entry FR-135 §7.1 names. A devic
 | Phase | FR-135 | Kill switch | Gate (FR-135 §7.3) | RED → GREEN, in short |
 |---|---|---|---|---|
 | **R5** `gpu-shared` child, then two D3D11 devices | §6.2, §6.3 | `zero_copy_shared` | S13, unread on Intel: R5's own Intel canary answers it before a QSV cell moves. Its `hevc_qsv` and `h264_qsv` flips wait for D2 and D16 | About 15,500 calls per 30 s and a 0.6-0.9 s reopen at a lock edge → ≤ 2,000 calls, encode p90 within ±0.5 ms, no reopen, a planted fault costing the form and not the daemon |
-| **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink`, built and off, its default held (D38); on a relayed path, `fresh_park` beside it (D37), which stays off | R0's first week, met. Not M3b: R7 lands before it, and M3b is built inside R8 (D25) | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds, by its proxy (D26); a week's compare. Under `fresh_park` no frame waits encoded behind the one on the wire: the age falls by that wait on a relayed path, at a cost in frames (D37) |
+| **R7** `DcSink`, the DC mutex out | §6.6, §6.7 | `dc_sink`, built and off, its default held (D38); on a relayed path, `fresh_park` beside it (D37), which stays off | R0's first week, met. Not M3b: R7 lands before it, and M3b is built inside R8 (D25), FR-170's | `dc_lock_ms` shows the wait `send_wait` misses → `send_wait` and age contain it; FR-79's replay holds, by its proxy (D26); a week's compare. Under `fresh_park` no frame waits encoded behind the one on the wire: the age falls by that wait on a relayed path, at a cost in frames (D37) |
 | **R14** SCTP RTO floor, cursor class: **dropped 2026-12-15** | §6.8 | `sctp_rto` | R7, and S5's RED. If S5 does not read red, R14 is dropped, and §8 says why. **S5 did not read red (§8)**: a lossy UDP relay's freezes are sub-second waits behind a fast retransmit, and on a TCP-carried relay a lower floor fires spuriously | A lost chunk's stall on S5's rig → the freeze SLO, a lower floor only on an arm that reads clean |
-| **R8** `EncodeStage`, one loop | §6.1, §6.4 | `encode_stage` | R4b (built) and R7. B2 is not waited for: it lands on the new loop (D4, as D21 amends it). Field time 2 weeks (D21). R8 also builds FR-70's M3b, a controller off the frame path that publishes the `Plan`, read by the stage. Its first canary waits for FR-70's owed driven reads (D25) | VP9's rebuild stall and a silent encoder exit → neither; before the delete, each `S` cell on the new loop or the signed list; and M3b's proof: the stage's loop decides nothing, and the B0 cells give the old pump's targets, skips and dims frame for frame (D25) |
-| **R10** readers flip to `CellTable`, MF out (D3, taken now) | §6.5 | `cell_table` | R9 (built) and R8 | A session advertises what it cannot open → one row for probe, advertise, pick and open; a fleet week with no refused cell opened |
-| **R11** `RtpSink`, `media_pump` deleted; or RTP deleted outright (D24) | §6.7, §6.8 | `rtp_sink` | R8, and W-1 (#3272). **R11 ports RTP**, by the operator's ruling of 2026-12-16 on D24's failed read. A later delete needs #5043's fix landed and field-read, then a fresh D24 read that holds | REMB reaches no controller, and RTP's counters no store → REMB into the controller, RTP's counters in `rc:session.stats`; L4 within spread on the RTP cell |
-| **R11b** one encoder door | §6.4 | `recording_door` | R11 | Recording opens through both doors → one; FR-85's recording read within spread |
 | **R12** high refresh, 120 and 144 | §6.11 | `high_refresh` | R4b (built) and R7; R5 for hosts on the GPU form; S12 | 0.9-42.1 % of windows at 90 % of target → §3.5's delivered rate; L4 at 25 / 35 and 23 / 32 ms on neo16 and the MacBook |
-| **R15** remaining deletions | §4.3, §7.1 | none: it runs only on a counter at zero | R10, R11b, R12, R13 | → the ledger's `delete outright` rows closed, both keys removed, and D18's transfer deleted if no browser class gained |
-| **R16** docs, and the close | §9, AC19 | none: docs only | R15 | → AC18 |
+| **R16** docs, and the close | §9, AC19 | none: docs only | R5, R7, R12 and R13's second PR. Not R15, which is FR-170's | → AC18 |
+
+**Moved to FR-170 on 2026-12-23:** R8 (`encode_stage`), R10 (`cell_table`), R11 (`rtp_sink`), R11b (`recording_door`) and R15, the remaining deletions. Their rows are in FR-170 §3.2, with their gates and what each delete needs.
+
+- **R7's old code goes in R8's delete PR** (FR-135 §7.1), as R4b's does. That PR waits for R7's pair in §9.
 
 ### 3.2 The steps FR-135's built phases still owe
 
@@ -143,9 +154,11 @@ On the master of 2026-12-13, six entries had code, and only `stats` and `media_p
 | R0, instruments | `stats` | its delete, on FR-135 §7.1's gate |
 | R2, `rc:media-plan` | `media_plan` | its delete; the grant cap shipped off, so its turn-on and its pair are left (FR-135 §14) |
 | R4a, the capture wait (#4545) | `capture_wait` | #3275's A/B on FR-98 cells 3 and 4, its flip in a release of its own, and its delete. #3275 is FR-98's C7; it closes with FR-135 on 2026-12-13, and AC5 and AC25 carry its boxes here |
-| R4b, the capture stage (#4782) | `capture_stage`, which stands on `capture_wait` | its pair on 0.4.248 (§3.4), a canary, its flip, and its delete with R8's |
+| R4b, the capture stage (#4782) | `capture_stage`, which stands on `capture_wait` | its pair on 0.4.248 (§3.4), a canary, and its flip. Its old code goes in R8's delete PR, FR-170's, which waits for this pair |
 | R17 PR 2, the COPY-queue readback (#4836) | `copy_readback` | AC22's read, a clean fleet week per panel-adapter vendor, its flip, and its delete, with `Map` kept as the fallback |
 | R17 PR 3, the route across adapters (#4851) | `cross_adapter` | AC21's and AC23's reads, the class's other hosts read or named, its flip, and its delete on forced sessions on neo16 |
+
+**An entry whose old code is still in the tree when this FR closes** is owed by FR-170's AC5, which asks for both keys empty and removed.
 
 ### 3.3 R13's second PR
 
@@ -190,9 +203,11 @@ The RED for `cross_adapter` is FR-135 §13's of 2026-12-03, on 0.4.243. R4b's be
 **How to read a moved criterion.** Its text is FR-135's, verbatim, except AC18, which is reworded as it says.
 
 - Its §, ACk, Dn, Rn, Sn and Nn are FR-135's, read at FR-135's closing pin, and a bare path is under `agents/roomlerd/src/`.
-- Where it cites FR-135 §7.1's steps or delete gate, as AC8 does, they bind as §3 here states them, with D21's and D22's changes.
+- Where it cites FR-135 §7.1's steps or delete gate, they bind as §3 here states them, with D21's and D22's changes.
 - "The close" and "the closing PR" are this FR's.
 - A line after the text that opens **Read in FR-135** or **Owed here** is added here. It holds what FR-135 read of the criterion, so that nothing measured is lost, or what is still owed.
+- A criterion that moved to FR-170 on 2026-12-23 is a plain bullet that names its box there, with its text kept after it.
+- **Needs FR-170** marks a criterion that cannot be met in full, as it is worded, without a phase that moved. The table below says why. The text itself is not changed.
 
 **FR-135 ACk → FR-167 ACj**
 
@@ -206,20 +221,20 @@ The RED for `cross_adapter` is FR-135 §13's of 2026-12-03, on 0.4.243. R4b's be
 | AC6 | AC5 | capture owns pacing | not met |
 | AC7 | AC6 | zero-copy | not met |
 | AC8 | AC7 | the sink | not met |
-| AC9 | AC8 | one loop | not met |
-| AC10 | AC9 | one table | not met |
+| AC9 | AC8 | one loop | not met; moved on to FR-170 AC1 on 2026-12-23 |
+| AC10 | AC9 | one table | not met; moved on to FR-170 AC2 on 2026-12-23 |
 | AC11 | AC10 | a session proves a cell | not met |
 | AC12 | AC11 | the SLOs | not met |
 | AC13 | AC12 | above 60 | partly met |
 | AC14 | AC13 | relays | not met |
-| AC15 | AC14 | the code shrinks | not met |
-| AC16 | AC15 | the debt | not met |
-| AC17 | AC16 | the switches go | not met |
+| AC15 | AC14 | the code shrinks | not met; moved on to FR-170 AC3 on 2026-12-23 |
+| AC16 | AC15 | the debt | not met; moved on to FR-170 AC4 on 2026-12-23 |
+| AC17 | AC16 | the switches go | not met; moved on to FR-170 AC5 on 2026-12-23 |
 | AC18 | AC17 | the field route | not met |
 | AC19 | AC18 | docs: this FR's docs criterion, extending `docs/rc-media-pipeline.md` | not met |
 | AC20 | AC19 | idle spend | not met |
 | AC21 | — | a roll | met; stays in FR-135 |
-| AC22 | AC20 | FR-77's P3 | not met |
+| AC22 | AC20 | FR-77's P3 | not met; moved on to FR-170 AC6 on 2026-12-23 |
 | AC23 | AC21 | R17, the class at 120 | not met; a read on 0.4.248 |
 | AC24 | AC22 | R17, the CPU path's readback | not met; a read on 0.4.248 |
 | AC25 | AC23 | R17, the proof, the states and the switch | partly read; reads on 0.4.248 |
@@ -239,41 +254,59 @@ The RED for `cross_adapter` is FR-135 §13's of 2026-12-03, on 0.4.243. R4b's be
 | R17 PR 3: §3.4 | AC21, AC25 |
 | R2's grant cap, and R13's pair before #4943 merges | AC25 |
 | The headline, input to paint and the delivered rate, at this FR's close | AC25 |
-| R5, R7, R8, R10, R11, R11b, R12, R14 (dropped 2026-12-15, §8), R15, R16: this FR's own, in §9 | AC26 |
+| R5, R7, R12, R14 (dropped 2026-12-15, §8), R16: this FR's own, in §9 | AC26 |
+| R8, R10, R11, R11b, R15: FR-170's since 2026-12-23, in its §9 | FR-170 AC8 |
+
+**What a criterion here needs from FR-170.** Seven criteria that stay name something only a moved phase brings. No bar was changed. How this FR closes on each is the operator's to say.
+
+| Here | The words that need it | Phase in FR-170 | Why |
+|---|---|---|---|
+| AC3 | "every arrow in §6.9, forced, reaches the page with its reason. A stage's exit reaches the viewer. Nothing logs "hardware" for a software MFT" | R8, R10, R11 | VP9's fault ladder and a stage's exit come with R8's loop, and RTP's ladder and its end with no encoder come with R11 (FR-135 §7.5, R2's row). The software MFT goes with Media Foundation, in R10 |
+| AC5 | "no stage sleeps to pace, on any transport" | R8, R11 | The capture stage paces the FFmpeg data-channel path. VP9's path takes it only on R8's loop, and RTP's pump keeps its own pace until R11 |
+| AC10 | "§5's statuses come from one bounded query over N16", and "on the loop then shipping" | R11, R8 | An RTP session writes no cell to its row until R11, so the query cannot count one. When R8's loop becomes the default, the loop that ships is another one, and FR-170's AC1 asks for each proven cell again |
+| AC11 | "each row of §3.4 and §3.5 on a reachable cell reads within its target" | R8, R10, R11 | §3.5's "Pump death" row asks that every exit reaches the viewer with a reason (R8, R11). Its "Colour" row reads 20 against a target of 2 on Media Foundation, which R10 retires |
+| AC17 | "each row of §7.5's reach table is read, or names who owes it and why not" | R8, R10, R11, R11b | Those four rows are FR-170's phases. The words already allow it: each row names FR-170 |
+| AC18 | "`docs/rc-media-pipeline.md`, extended from what FR-135 built to the end state" | all five | The end state is reached at FR-170's close, and its AC9 asks for the doc of it |
+| AC25 | "the end-to-end headline before and after the whole FR" | R8, R10, R11 | At this FR's close a session still runs on the old loops, unless R8 has flipped by then. So the "after" read then is not the whole program's |
+
+- **AC4 needs none.** It is the other way round: R15 deletes D18's channel transfer only once AC4's reads show that no browser class gains from it.
+- **AC7 needs none.** R7's sink is the FFmpeg pump's (D26), and that is where its GREEN is read. VP9's sends move onto the sink inside R8.
+- **AC26 needs none.** It covers the phases this FR builds, and FR-170 has a box of the same kind.
 
 - [ ] **AC1 (FR-135 AC2, moved here from #3293 on 2026-12-13; `hevc_qsv` proven):** FR-132's decision 9 is answered. If yes, FR-132's AC5 and AC6 on that class. Either way the cell's direct L4 in sparse-update mode reads 37 / 50 or a signed move (§3), or a named person owes it (§12). Whatever it shows, §2.1's line on that class reads as measured. **Read 2026-11-08, not met (§13):** on a corporate laptop's CPU form, direct, p50 45.6 / raw p95 103.5 ms. Decision 9 and the office-desktop class itself are unread.
 - [ ] **AC2 (FR-135 AC3, moved here from #3293 on 2026-12-13; recovery):** a forced decode error recovers in ≤ 500 ms, shown RED first at 9.4-10.2 s. **Partly met, on production 2026-11-02:** Firefox 62-116 ms in all 12 rounds; Chromium median 188 ms, 18 of 22 rounds met it, and the worst read 1264 ms. See §13's R1 GREEN row for why it is the typical read and not a bound. **HEVC on a real GPU, 2026-11-07:** Chrome's hardware decoder in the one DC worker, median 149.5 ms, 10 of 12 rounds met it, and the two over waited behind a page stall of about 1 s (§13). Safari is unread. **Owed here, also:** R1's GREEN read again on a build that carries #4644 (FR-148 P4b-6 step 6b), as FR-135 §14's row for it says.
-- [ ] **AC3 (FR-135 AC4, moved here from #3293 on 2026-12-13; nothing silent):** every arrow in §6.9, forced, reaches the page with its reason. A stage's exit reaches the viewer. Nothing logs "hardware" for a software MFT.
+- [ ] **AC3 (FR-135 AC4, moved here from #3293 on 2026-12-13; nothing silent):** every arrow in §6.9, forced, reaches the page with its reason. A stage's exit reaches the viewer. Nothing logs "hardware" for a software MFT. **Needs FR-170:** R8, R10 and R11 (the table above).
 - [ ] **AC4 (FR-135 AC5, moved here from #3293 on 2026-12-13; the viewer's path):** one DC worker for every codec, the main thread out of the DC path where the browser allows it, measured and not assumed.
-- [ ] **AC5 (FR-135 AC6, moved here from #3293 on 2026-12-13; capture owns pacing):** no stage sleeps to pace, on any transport, with two named exceptions: GDI's timer at the cadence, and the floor on a cell S13 keeps on one device. `next_frame`'s six meanings of `Ok(None)` are gone. R4b's GREEN. **Owed here, in part a read:** R4b is FR-135's phase, built behind `capture_stage` (#4782), and its GREEN is read on agent 0.4.248 (§3.4 here). The rest is R4a's flip and delete (#3275), R4b's flip, and R8 and R11 (§3.1, §3.2 here).
+- [ ] **AC5 (FR-135 AC6, moved here from #3293 on 2026-12-13; capture owns pacing):** no stage sleeps to pace, on any transport, with two named exceptions: GDI's timer at the cadence, and the floor on a cell S13 keeps on one device. `next_frame`'s six meanings of `Ok(None)` are gone. R4b's GREEN. **Owed here, in part a read:** R4b is FR-135's phase, built behind `capture_stage` (#4782), and its GREEN is read on agent 0.4.248 (§3.4 here). The rest is R4a's flip and delete (#3275) and R4b's flip (§3.2 here), and R8 and R11, which are FR-170's. **Needs FR-170:** R8 and R11 (the table above).
 - [ ] **AC6 (FR-135 AC7, moved here from #3293 on 2026-12-13; zero-copy):** on each OS and backend in §6.3 the form is used where proven, and the reason is reported where it is not. R5's GREEN, or a per-cell record of why a cell stays on one device.
 - [ ] **AC7 (FR-135 AC8, moved here from #3293 on 2026-12-13; the sink):** R7's GREEN. `send_wait` and age contain the wait, and FR-79's replay holds.
-- [ ] **AC8 (FR-135 AC9, moved here from #3293 on 2026-12-13; one loop):** one encode loop serves every transport. `media_pump`, `media_pump_vp9_444_dc` and `media_pump_ffmpeg_dc` no longer exist, each deleted on §7.1's gate, and the two encoder front doors are one. Each `S` cell is named on the new path or on the list the operator signed. Each `⚠️` and each FR or rc reference in those pumps is carried or named obsolete.
-- [ ] **AC9 (FR-135 AC10, moved here from #3293 on 2026-12-13; one table):** probe, hello, pick and open derive from `CellTable`. Dv1-Dv20 each closed or named. A generated hello is byte-identical except where a PR names the change.
-- [ ] **AC10 (FR-135 AC11, moved here from #3293 on 2026-12-13; a session proves a cell):** §5's statuses come from one bounded query over N16. No cell reads `S` without a painted count on a named build on the loop then shipping.
-- [ ] **AC11 (FR-135 AC12, moved here from #3293 on 2026-12-13; the SLOs):** each row of §3.4 and §3.5 on a reachable cell reads within its target, or a move the operator signed, with its measurement and never below today's baseline. A miss with no signed move stays open. Rows owned elsewhere close with their owner: FR-22, FR-38, the endings FR. Unreachable cells name who owes them (§12).
-- [ ] **AC12 (FR-135 AC13, moved here from #3293 on 2026-12-13; above 60):** R12's GREEN on neo16 and the MacBook, and the first L4 at 120 and at 144. **The first L4 at 120 and at 144, read 2026-11-08** (§13, N1): on the dev box at 1080p in motion, 120 at p50 21.3 / p95 29.6 ms and 144 at 21.5 / 38.1 ms, in a session to the same host. At 2560×1600 its CPU form cannot run 120 (58.1 fps). On the MacBook 120 holds in motion: 46 of 46 windows on `hevc_videotoolbox` at 3024×1964, read 2026-11-08 (§13); its L4 at 120 waits for `probe-target` on macOS. R12's GREEN on neo16 and the MacBook is not read.
+- **AC8 (FR-135 AC9; one loop)** moved to [FR-170](FR-170-rc-media-pipeline-one-loop.md) ([#5157](https://github.com/roomler/roomler-ai/issues/5157)) AC1 on 2026-12-23, not met. The criterion: one encode loop serves every transport. `media_pump`, `media_pump_vp9_444_dc` and `media_pump_ffmpeg_dc` no longer exist, each deleted on §7.1's gate, and the two encoder front doors are one. Each `S` cell is named on the new path or on the list the operator signed. Each `⚠️` and each FR or rc reference in those pumps is carried or named obsolete.
+- **AC9 (FR-135 AC10; one table)** moved to [FR-170](FR-170-rc-media-pipeline-one-loop.md) ([#5157](https://github.com/roomler/roomler-ai/issues/5157)) AC2 on 2026-12-23, not met. The criterion: probe, hello, pick and open derive from `CellTable`. Dv1-Dv20 each closed or named. A generated hello is byte-identical except where a PR names the change.
+- [ ] **AC10 (FR-135 AC11, moved here from #3293 on 2026-12-13; a session proves a cell):** §5's statuses come from one bounded query over N16. No cell reads `S` without a painted count on a named build on the loop then shipping. **Needs FR-170:** R8 and R11 (the table above).
+- [ ] **AC11 (FR-135 AC12, moved here from #3293 on 2026-12-13; the SLOs):** each row of §3.4 and §3.5 on a reachable cell reads within its target, or a move the operator signed, with its measurement and never below today's baseline. A miss with no signed move stays open. Rows owned elsewhere close with their owner: FR-22, FR-38, the endings FR. Unreachable cells name who owes them (§12). **Needs FR-170:** R8, R10 and R11 (the table above).
+- [ ] **AC12 (FR-135 AC13, moved here from #3293 on 2026-12-13; above 60):** R12's GREEN on neo16 and the MacBook, and the first L4 at 120 and at 144. **The first L4 at 120 and at 144, read 2026-11-08** (§13, N1): on the dev box at 1080p in motion, 120 at p50 21.3 / p95 29.6 ms and 144 at 21.5 / 38.1 ms, in a session to the same host. At 2560×1600 its CPU form cannot run 120 (58.1 fps). On the MacBook 120 holds in motion: 46 of 46 windows on `hevc_videotoolbox` at 3024×1964, read 2026-11-08 (§13); its L4 at 120 waits for `probe-target` on macOS. R12's GREEN on neo16 and the MacBook is not read. **Since the split of 2026-12-23:** it stays here, and it moves to FR-170 only if it is still red when this FR closes.
 - [ ] **AC13 (FR-135 AC14, moved here from #3293 on 2026-12-13; relays):** R14's GREEN or S5's recorded reason. D12 answered. **S5's reason, recorded 2026-12-15 (§8):** S5 did not read red, so R14 is dropped and has no GREEN to read. D12 is still owed (FR-148 P3-5), so the box stays open.
-- [ ] **AC14 (FR-135 AC15, moved here from #3293 on 2026-12-13; the code shrinks):** the media path, counted by §4.4's method, is at most 68,220 non-test lines (today's 74,163 less the weakest reading, −5,940), and `peer.rs` at most 7,500. Measured in the closing PR.
-- [ ] **AC15 (FR-135 AC16, moved here from #3293 on 2026-12-13; the debt):** every ledger row is retired by a named PR or marked `stays` with its reason. §4.3's end state holds: ≤ 40 env knobs, 0 read per frame, 1 table, 1 message.
-- [ ] **AC16 (FR-135 AC17, moved here from #3293 on 2026-12-13; the switches go):** `rc_media_legacy` and `rc_media_canary` are empty and removed. The ratchet stays.
-- [ ] **AC17 (FR-135 AC18, moved here from #3293 on 2026-12-13; the field route):** each cell of §12 and each row of §7.5's reach table is read, or names who owes it and why not.
-- [ ] **AC18 (FR-135 AC19, moved here from #3293 on 2026-12-13; docs):** `docs/remote-control.md` (the graph, stages, ladder, `rc:media-plan`), `docs/encoders.md` (`CellTable` and proof), `docs/rate-control.md` (the order and the ceiling), `docs/testing.md` (the instruments), and `docs/rc-media-pipeline.md`, extended from what FR-135 built to the end state, in house style, with mermaid and `file:line` anchors, with its row in `docs/README.md`'s index saying what it now covers. *Reworded at the move: FR-135 AC19 asked for a new `docs/rc-media-pipeline.md`, and FR-135's close creates it for what FR-135 built, so this criterion extends it.*
+- **AC14 (FR-135 AC15; the code shrinks)** moved to [FR-170](FR-170-rc-media-pipeline-one-loop.md) ([#5157](https://github.com/roomler/roomler-ai/issues/5157)) AC3 on 2026-12-23, not met. The criterion: the media path, counted by §4.4's method, is at most 68,220 non-test lines (today's 74,163 less the weakest reading, −5,940), and `peer.rs` at most 7,500. Measured in the closing PR.
+- **AC15 (FR-135 AC16; the debt)** moved to [FR-170](FR-170-rc-media-pipeline-one-loop.md) ([#5157](https://github.com/roomler/roomler-ai/issues/5157)) AC4 on 2026-12-23, not met. The criterion: every ledger row is retired by a named PR or marked `stays` with its reason. §4.3's end state holds: ≤ 40 env knobs, 0 read per frame, 1 table, 1 message.
+- **AC16 (FR-135 AC17; the switches go)** moved to [FR-170](FR-170-rc-media-pipeline-one-loop.md) ([#5157](https://github.com/roomler/roomler-ai/issues/5157)) AC5 on 2026-12-23, not met. The criterion: `rc_media_legacy` and `rc_media_canary` are empty and removed. The ratchet stays.
+- [ ] **AC17 (FR-135 AC18, moved here from #3293 on 2026-12-13; the field route):** each cell of §12 and each row of §7.5's reach table is read, or names who owes it and why not. **Needs FR-170:** R8, R10, R11 and R11b (the table above).
+- [ ] **AC18 (FR-135 AC19, moved here from #3293 on 2026-12-13; docs):** `docs/remote-control.md` (the graph, stages, ladder, `rc:media-plan`), `docs/encoders.md` (`CellTable` and proof), `docs/rate-control.md` (the order and the ceiling), `docs/testing.md` (the instruments), and `docs/rc-media-pipeline.md`, extended from what FR-135 built to the end state, in house style, with mermaid and `file:line` anchors, with its row in `docs/README.md`'s index saying what it now covers. *Reworded at the move: FR-135 AC19 asked for a new `docs/rc-media-pipeline.md`, and FR-135's close creates it for what FR-135 built, so this criterion extends it.* **Needs FR-170:** its five phases (the table above).
 - [ ] **AC19 (FR-135 AC20, moved here from #3293 on 2026-12-13; idle spend):** §3.5's idle row reads within its target on every session-proven cell, or D14's answer names who owes it and until when. Time to crisp no worse.
-- [ ] **AC20 (FR-135 AC22, moved here from #3293 on 2026-12-13; FR-77's P3, moved to FR-135 from #1470):** the FR-74 Notepad++ scroll on each cell FR-77 added, operator-judged, with the cell's ceiling factor recorded. HEVC 4:4:4 on QSV leaves the denylist only on a pass of §5.8's field test on an Iris Xe class host; on a fail it stays denied, and the result is recorded in §5.8 and §13. Carried from FR-77's field log: no cell's scroll is judged. One cell ran and has its factor: H.264 4:4:4 on `h264_nvenc`, a session end to end on 2026-09-08 with software decode, its ceiling at the direct ceiling × 150 % (H.264) × 150 % (the chroma column's built-in value). Owed: the scroll on that cell; HEVC 4:4:4 on QSV and on VAAPI and VP9 4:4:4 on QSV and on VAAPI, all four denied by default and none opened in a session. VP9 4:4:4 on QSV faulted in the probe's child at its first open on 2026-09-08, and §5.8 retires VP9 profile 1 hardware, so a VP9 cell owes its scroll only if it is kept.
+- **AC20 (FR-135 AC22; FR-77's P3, moved to FR-135 from #1470)** moved to [FR-170](FR-170-rc-media-pipeline-one-loop.md) ([#5157](https://github.com/roomler/roomler-ai/issues/5157)) AC6 on 2026-12-23, not met. The criterion: the FR-74 Notepad++ scroll on each cell FR-77 added, operator-judged, with the cell's ceiling factor recorded. HEVC 4:4:4 on QSV leaves the denylist only on a pass of §5.8's field test on an Iris Xe class host; on a fail it stays denied, and the result is recorded in §5.8 and §13. Carried from FR-77's field log: no cell's scroll is judged. One cell ran and has its factor: H.264 4:4:4 on `h264_nvenc`, a session end to end on 2026-09-08 with software decode, its ceiling at the direct ceiling × 150 % (H.264) × 150 % (the chroma column's built-in value). Owed: the scroll on that cell; HEVC 4:4:4 on QSV and on VAAPI and VP9 4:4:4 on QSV and on VAAPI, all four denied by default and none opened in a session. VP9 4:4:4 on QSV faulted in the probe's child at its first open on 2026-09-08, and §5.8 retires VP9 profile 1 hardware, so a VP9 cell owes its scroll only if it is kept.
 - [ ] **AC21 (FR-135 AC23, moved here from #3293 on 2026-12-13; R17, the class at 120):** on neo16 under SYSTEM with `zero_copy` on, at 120 with the field's motion window and a viewer on neo16 itself (a self-session, the operator's ruling of 3 December), and `capture_wait`, `capture_stage` and `cross_adapter` on, with FR-119's trial at 120 concluded `Proven` and 120 granted through the session: §3.5's delivered rate, ≥ 95 % of the granted fps at p50 of moving windows and ≥ 90 % at p5, over all windows and again outside viewer-rate cap episodes. The capture rung `dxgi-direct-cross` in `rc:media-plan`, and the SYSTEM worker's 30 s `backend=` line reading `dxgi-direct-cross` (the heartbeat's `capture_backend` names the arm `system-context`). `input_path=gpu` and no `input_reason`, where the RED reads `adapter_mismatch`. Encode p90 at or below the same day's session with `cross_adapter` off. roomlerd's own share of the Radeon's 3D engine, read per process (the service host and its SYSTEM worker), under 1 %, against 13.5-16.7 % in S2b part 2a and 11.3-14.6 % in the release's RED [M #4812]. The 5090's P-state and link read beside the rate. AC23's read is the build's first 120 session on neo16, or one that comes more than an hour after a `Failed` verdict on that build (`encode/fps_class_cache.rs:35-40` at agent-v0.4.243). A failed trial is a RED read, never a skip. Shown RED first on the release then current. **Owed here, a read only:** R17 is FR-135's phase, built (#4824, #4836, #4851) with `cross_adapter` off by default, and this criterion is read on agent 0.4.248 (§3.4 here). Its RED is FR-135 §13's of 2026-12-03, on 0.4.243. On 0.4.246 it was unread: the self-sessions paired over TURN, and FR-119 refused 120 before any trial (FR-135 §13, 2026-12-09).
 - [ ] **AC22 (FR-135 AC24, moved here from #3293 on 2026-12-13; R17, the CPU path's readback):** on neo16 under SYSTEM at 120 with `copy_readback` on, the readback's p50 and p90 below D3D11's on the same day and the rate at or above it, with R4b's stage on and off, and the service's copies off the Radeon's 3D engine. Each other panel-adapter vendor stays on `Map` until a read on it, or names who owes it. **Owed here, a read only:** R17's PR 2 (#4836) is built, with `copy_readback` off by default, and the read on neo16 is on agent 0.4.248 (§3.4 here). It did not run on 0.4.246 (FR-135 §13, 2026-12-09).
 - [ ] **AC23 (FR-135 AC25, moved here from #3293 on 2026-12-13; R17, the proof, the states and the switch):** `gpu-cross`'s verdict per pair and cell, under stable ids: a planted fault in the child costs that form and not the daemon, a reboot keeps the verdict, and a driver change asks again. On neo16 under SYSTEM, the first session after a build change moves to the route within N seconds, N being the child's p90 run time measured in PR 1 plus the encoder's reopen, with one encoder reopen, one key frame, and no freeze longer than the reopen. A lock, Ctrl+Alt+Del and a UAC prompt in a session cost no encoder reopen, and the route comes back after the unlock; the `Winlogon` desktop runs on the route, or on the CPU path with its reason. One VP9 and one 4:4:4 session with R17 on and off: fps and encode p90 no worse with it on beyond run-to-run spread, or the pump tells the capture its encoder's form, in its own PR, before the flip. No other host class changes, and no User worker's session, cell by cell: the cross step runs only where the panel's adapter has no GPU-input cell and NVENC's adapter is another, with a unit test per class. A pushed `rc_media_legacy=cross_adapter` puts neo16's next session back on today's path (`dxgi-direct-gpu`, `adapter_mismatch`). **Read in FR-135 (§13):** on 0.4.244 (2026-12-04) the child proved every form for the pair in one run of 962 ms, under a key of the pair's PCI ids and driver versions, the build and the OS build, but before it checked for a uniform frame, so that run does not show the frame held a picture (#4921). A fault planted at each of its seven steps cost the forms naming that step and not the daemon. A session on a locked console waited (`waiting:desktop:the console is locked`), with no child and nothing stored. On 0.4.246 (2026-12-09) all three tries read a uniform first frame and cached `could_not_try`, so the move to the route is unread, and the pushed `rc_media_legacy=cross_adapter` was refused: neo16 has not opted in to remote config (D20 here). Unread: a lock, Ctrl+Alt+Del and UAC in a session on the route, `Winlogon`, a driver change, a reboot, and the VP9 and 4:4:4 sessions. **Owed here, reads only:** R17 is FR-135's phase, built, and these run on agent 0.4.248 (§3.4 here), with #4923's fix for #4921.
 - [ ] **AC24 (FR-135 AC26, moved here from #3293 on 2026-12-13; R17's docs):** `docs/encoders.md` (`gpu-cross` and its key), `docs/remote-control.md` (the SYSTEM arm's route, its switches, its states and what a session says), and FR-135's field log for every read above. **Owed here:** the two docs carry R17 on master (`docs/encoders.md`'s "The `gpu-cross` phase", and `docs/remote-control.md`'s three R17 sections). What is owed is FR-135's field log for the reads of AC21 to AC23 on 0.4.248, and a doc's correction wherever a read changes what it says.
-- [ ] **AC25 (FR-135 AC27, moved here from #3293 on 2026-12-13; the measured gain):** at the close, §14 states each phase's measured gain beside §7.4's expected one: the instrument, a before and an after read on the same host, load and method in one window, and the change in absolute and relative terms. Beside them, the end-to-end headline before and after the whole FR: §3.4's input to paint per reachable cell and tier, and §3.5's delivered rate against the granted. A before is read while its old code still exists, by the path's `rc_media_legacy` entry, or a viewer phase's stored switch, on the same build, so no `delete` PR merges before its path's pair is in §14. A phase with no pair says why. **Read in FR-135 (§14):** pairs for R0 (coverage from 0 of 974 sessions to at least 684 of 693 DC sessions, 98.7 %; encode p90 −0.03 ms, −0.4 %, inside spread), R1 (Chromium p50 −10,029 ms, −98.2 %; Firefox's worst −11,356 ms, −99.0 %), R2 (a black page names its reason in 5 of 5 sessions, from 0 of 3) and R3 (no gain outside spread, so the transfer stays off, D18). None for R9, by design. Owed, into FR-135 §14's rows: R4a's (#3275's A/B), R4b's and R17's (§3.4 here), R13's before #4943 merges, R2's grant cap once it is on, and the headline's after, at this FR's close. This FR's own phases go into §9 here (AC26).
-- [ ] **AC26 (this FR's measured gain):** at the close, this spec's §9 states the measured gain of each phase this FR builds beside FR-135 §7.4's expected one: the instrument, a before and an after read on the same host, load and method in one window, and the change in absolute and relative terms, by FR-135 §14's method. A before is read while its old code still exists, by the path's `rc_media_legacy` entry, or a viewer phase's stored switch, on the same build, so no `delete` PR merges before its path's pair is in this spec's §9. A phase with no pair says why. FR-135's owed pairs go into FR-135 §14's rows (AC25), not here.
+- [ ] **AC25 (FR-135 AC27, moved here from #3293 on 2026-12-13; the measured gain):** at the close, §14 states each phase's measured gain beside §7.4's expected one: the instrument, a before and an after read on the same host, load and method in one window, and the change in absolute and relative terms. Beside them, the end-to-end headline before and after the whole FR: §3.4's input to paint per reachable cell and tier, and §3.5's delivered rate against the granted. A before is read while its old code still exists, by the path's `rc_media_legacy` entry, or a viewer phase's stored switch, on the same build, so no `delete` PR merges before its path's pair is in §14. A phase with no pair says why. **Read in FR-135 (§14):** pairs for R0 (coverage from 0 of 974 sessions to at least 684 of 693 DC sessions, 98.7 %; encode p90 −0.03 ms, −0.4 %, inside spread), R1 (Chromium p50 −10,029 ms, −98.2 %; Firefox's worst −11,356 ms, −99.0 %), R2 (a black page names its reason in 5 of 5 sessions, from 0 of 3) and R3 (no gain outside spread, so the transfer stays off, D18). None for R9, by design. Owed, into FR-135 §14's rows: R4a's (#3275's A/B), R4b's and R17's (§3.4 here), R13's before #4943 merges, R2's grant cap once it is on, and the headline's after, at this FR's close. This FR's own phases go into §9 here (AC26). **Needs FR-170:** R8, R10 and R11, for the headline (the table above).
+- [ ] **AC26 (this FR's measured gain):** at the close, this spec's §9 states the measured gain of each phase this FR builds beside FR-135 §7.4's expected one: the instrument, a before and an after read on the same host, load and method in one window, and the change in absolute and relative terms, by FR-135 §14's method. A before is read while its old code still exists, by the path's `rc_media_legacy` entry, or a viewer phase's stored switch, on the same build, so no `delete` PR merges before its path's pair is in this spec's §9. A phase with no pair says why. FR-135's owed pairs go into FR-135 §14's rows (AC25), not here. **Since the split of 2026-12-23** its phases are R5, R7 and R12, and FR-170's AC8 is the same box for the five that moved.
 
 ## 5. Open decisions
 
 FR-135 §10 holds each of its questions, with its options, its recommendation and its reasons, and they are not repeated here.
 
 - The decisions taken there bind here unchanged: D1, D5, D6, D8, D9, D10, D13, D15, D18 and D19.
-- A new decision continues FR-135's numbers from D20, so that a Dn names one decision across both specs.
+- A new decision continues FR-135's numbers from D20, so that a Dn names one decision across every spec that uses the sequence: FR-135, this FR and FR-170. Read both open specs on master before taking one.
+- **Since the split of 2026-12-23, every decision stays here, with its number.** Those that decide R8, R10, R11, R11b or R15 (D3, D4, D24, D25, D28, D33, and the parts of D21, D26 and D32) bind in FR-170. In their text, AC9 is FR-170's AC2, and the §9 row of a moved phase is in FR-170 §9.
 - D21 to D27, taken on 2026-12-15, are written in full in §5.1. A phase PR that relies on one of them cites it.
 - D29, taken on 2026-12-15 for R5's second PR, is written in full in §5.1 too.
 - D31, taken on 2026-12-15 for #5014 (R5's capture hold and its claim), is written in full in §5.1 too.
@@ -1306,8 +1339,9 @@ So on both arms one frame waits, encoded, behind the one on the wire, and starts
 
 ## 6. Out of scope
 
-FR-135 §11 binds here unchanged:
+FR-135 §11 binds here unchanged, and one line is new:
 
+- **One encode loop, one cell table, one encoder door and the deletions:** FR-170's, since 2026-12-23.
 - **Conferencing and the overlay,** except where the RC media path rides them. The ICE fixes (#4946, #4949) are bugs with issues of their own, and this FR reads only their effect on a session's path.
 - **Splitting the rest of `peer.rs`:** another FR.
 - **A rate-control law:** FR-148's.
@@ -1321,7 +1355,8 @@ FR-135 §11 binds here unchanged:
 | | How it touches this FR |
 |---|---|
 | [FR-135](FR-135-one-rc-media-pipeline.md) (#3293) | Its design, evidence and results are this FR's base. It closes on what it built, its unmet criteria move here, and its owed pairs are still read into its §14 |
-| [FR-70](FR-70-media-pipeline-leaves-the-runtime.md) (#1330) | Its three planes are what this FR finishes. Its M3b is built inside R8 (D25), and the driven reads its AC10 still owes gate R8's first canary |
+| [FR-170](FR-170-rc-media-pipeline-one-loop.md) (#5157) | The other half since 2026-12-23: R8, R10, R11, R11b and R15, with AC8, AC9, AC14, AC15, AC16 and AC20. Its first flip waits for `capture_wait`, `capture_stage` and `dc_sink` here (its §3.3) |
+| [FR-70](FR-70-media-pipeline-leaves-the-runtime.md) (#1330) | Its M3b is built inside R8 (D25), so its open criteria are FR-170's AC7. The driven reads its AC10 still owes run beside R7, and gate R8's first canary |
 | [FR-98](FR-98-input-to-photon-budget.md) (#2090) | R4a is its C7 (#3275), whose A/B, flip and delete are left. Its cells 3 and 4 are the L4 cells of R4a's and R4b's pairs and of AC11 |
 | [FR-132](FR-132-zero-copy-by-default.md) (#3141) | D2 and D16 hold its `hevc_qsv` and `h264_qsv` flips, and those flips wait for R5 |
 | [FR-119](FR-119-high-refresh-streaming.md) (#2670) | AC21 needs its 120 trial to conclude `Proven`, and it runs none on a relay. R12's GREEN includes its default-on criteria |
@@ -1331,9 +1366,9 @@ FR-135 §11 binds here unchanged:
 | #4921 | R17's child takes the duplication's first frame, which is uniform on neo16, so the route never proves there. It blocks AC21 and AC23 |
 | #4945 | On Windows, one ICMP port-unreachable ends an ICE candidate's receive loop, so a browser on the same LAN falls to the relay, where FR-119 refuses 120. It blocks a direct self-session on neo16 |
 | #4947 | The Windows interface list byte-reverses every IPv6 address, so a Windows agent offers no IPv6 host candidate, which would be another direct path on the same LAN |
-| #3334 | The FFmpeg DC pump forces a key frame per frame until the channel opens. R8 replaces that pump, and its stage carries the fix or names the defect obsolete (AC8) |
+| #3334 | The FFmpeg DC pump forces a key frame per frame until the channel opens. R8 replaces that pump, so it went to FR-170 with R8 (#5002) |
 | #4664 | The L4 bench's last batch never reaches the server at Disconnect. Until it is fixed, every L4 read here (AC11, AC12 and the pairs) counts only the batches that arrived, and says so |
-| #1152 | On the MacBook, `h264_videotoolbox` reads 10-100 times the viewer age of `hevc_videotoolbox`. It is a cell fact for R10's table on macOS, and AC10 reads it |
+| #1152 | On the MacBook, `h264_videotoolbox` reads 10-100 times the viewer age of `hevc_videotoolbox`. Closed into this FR on 2026-12-23. It was last measured on 0.4.43, so the first step is a new read of H.264 against HEVC on a Mac, and AC10 takes it. What it finds is a cell fact for R10's table (FR-170) |
 | PR #4923 | #4921's fix, a green draft for 0.4.248 |
 | PR #4943 | R13's second PR, a green draft behind the gates in §3.3 |
 | PR #4946 | #4945's fix, a green draft for 0.4.248 |
@@ -1363,6 +1398,7 @@ The first reads are FR-135's owed ones, on agent 0.4.248 (§3.4). Their numbers 
 | 2026-12-22 | D38's canary (D22) on the flip's own build (`433e35e9d5`), the same cell, throttle and session length: no key against `rc_media_legacy=dc_sink`, two rounds planned. Two more rounds were added after the planned read missed. One run before it is void: installing the package had closed the test page, and the screen was still (11 kbit/s) | **Planned read: `dc_sink` misses D27 on the age's p99**, 1,401 ms against 1,398 allowed, and passes every other clause: age 296 / 941 ms against 401 / 913, fps −2.7 %, 17.8 STALL episodes per 5 min against 22.8, 0 drops. **The extra rounds, a second look:** alone they miss p99 too (1,378 against 1,282); all four pooled are inside it by 2 ms. One arm's own sessions differ by up to 56 % at p99 (§5.1, D38) | [#4958](https://github.com/roomler/roomler-ai/issues/4958) |
 | 2026-12-22 | D38's longer read, on commit `96732973db`: the same cell, throttle and session length, no key against `rc_media_legacy=dc_sink`, 16 sessions an arm in randomised pairs. Its size, void rule, verdict and one secondary test were written down before the first session; the 14 sessions before it are not pooled in | **Undecided on p99:** `dc_sink` is inside every limit of D27 at the point read (age 297 / 920 / 1,374 ms against 330 / 905 / 1,390, fps −1.9 %, 17.8 STALL episodes per 5 min against 19.1, 0 drops), and the p99 ratio's 95 % interval, 0.79-1.22, spans the limit of 1.20. **Delivery stops: no difference shown** (3.69 a session against 2.75, one-sided exact p = 0.0715). The flip is held; the stamp lead was unproven then, and is tested in the next row (§5.1, D38) | [#4958](https://github.com/roomler/roomler-ai/issues/4958) |
 | 2026-12-23 | D38's stamp lead, on the sink alone: `dc_sink` against `dc_sink` with the old path's timestamp and `send_wait` given back (a lab branch on `6628f4e090`, not merged). The same cell, throttle and session length, 32 randomised pairs of 180 s, size and rules written down first | **NO: no more cuts shown, and the rise is under the gap seen.** Age, link and transit-stall cuts together 31.3 a session against 30.3: +1.03, 95 % interval −0.30 to 2.37, one-sided p = 0.068. The gate held (rejected windows 64.6 against 42.3), 0 sessions void. Looked at afterwards, untested: fewer stops with the inputs back (3.2 against 4.1). Other guests loaded the host in the last 12 pairs, on both arms | [#4958](https://github.com/roomler/roomler-ai/issues/4958) |
+| 2026-12-23 | **The operator split this FR**, so that it can close when its near work is read | R8, R10, R11, R11b and R15 moved to [FR-170](FR-170-rc-media-pipeline-one-loop.md), with AC8, AC9, AC14, AC15, AC16 and AC20. AC12 stays, and moves only if it is still red at this FR's close. No code, bar or decision changed. Seven criteria that stay need a phase that moved (§4) | [#5157](https://github.com/roomler/roomler-ai/issues/5157) |
 
 - **The two field REDs show D27's episode on a host outside the lab.** neo16's self-sessions are not the only place a pass waits hundreds of ms at the mutex: a held session to a corporate laptop does it too.
 - **They are single STALL lines, not an arm's totals.** So they set no figure for D27's two claims, and D27's bar stands as written. They are recorded here, with their build and switch state, before any GREEN read exists. D27's pair is read after 0.4.249 publishes, on a Windows lab host.
@@ -1372,7 +1408,7 @@ The first reads are FR-135's owed ones, on agent 0.4.248 (§3.4). Their numbers 
 
 AC26 closes on this section, in AC25's form. A pair is read by FR-135 §14's "How a pair is read", unchanged. That section sets the conditions, the statistic, the change, attribution, and the delete gate.
 
-- The rows below are this FR's own phases.
+- The rows below are this FR's own phases. R8, R10, R11, R11b and R15 are FR-170's since 2026-12-23, and their rows are in its §9.
 - FR-135's owed pairs go into FR-135 §14, and so does the headline's after, at this FR's close.
 - The flips and deletes in §3.2 have no row here. Their pairs are FR-135 §14's R4a, R4b and R17 rows, and a delete waits for its row there.
 
@@ -1381,11 +1417,6 @@ AC26 closes on this section, in AC25's form. A pair is read by FR-135 §14's "Ho
 | **R5** | About 1.5 ms mean net wake; no reopen at a lock edge; 15,500 → 2,000 calls per 30 s [reasoned] | `zero_copy_shared`: calls per 30 s, encode p90, a reopen across a lock edge | owed | owed | — |
 | **R7** | Numbers the controller can trust; lag unchanged | `dc_sink`, by D27: the share of the sender-side wait outside `send_wait` (RED 26-47 %) and a window's time at the mutex (RED p90 about 32 %), with D27's four reads of what the user sees; a week's freezes, IDRs and L4 | D27's pair, on the lab's throttled relay (`h264_vaapi`, 0.4.252, 2026-12-22, §8): 36.5 % outside `send_wait`, and 41.8 % of a window at the mutex. The week: owed | 0 % and 0 %. The week: owed, with the switch on a class | −36.5 and −41.8 points (−100 %). What the user sees did not regress: age −9 % / +8 % / +17 % at p50 / p90 / p99, fps −1.3 % |
 | **R14** | Fewer and shorter relay freezes [unmeasured] | `sctp_rto`: freezes per 5 min relayed, on S5's rig | dropped: S5 did not read red (§8, 2026-12-15) | none: not built | — |
-| **R8** | −4,040 lines net; VP9's rebuild stall gone | `encode_stage`: the stall at a dims change on a VP9-only Linux host; N16 on an FFmpeg pair | owed | owed | — |
-| **R10** | The #3245 class unreachable; −2,618 lines with D3 | `cell_table`: sessions advertising what they cannot open | owed | owed | — |
-| **R11** | −978 lines net | `rtp_sink`: L4 on the RTP cell, no worse. R11 ports RTP (D24's ruling of 2026-12-16), so its pair is owed | owed | owed | — |
-| **R11b** | One encoder door | `recording_door`: FR-85's recording read, no worse | owed | owed | — |
 | **R12** | §3.5's delivered rate at 120 and 144 | `high_refresh`: the delivered rate at p50 and p5 of moving windows, L4 at 120 and 144, on neo16 and the MacBook | owed | owed | — |
 | **R13** PR 2 | −1,559 lines, with PR 1 | no pair: a deletion. R13's pair is FR-135 §14's, read before #4943 merges | — | — | — |
-| **R15** | −500 lines; the knobs at §4.3's end state | no pair: deletions on counters at zero (AC14, AC15) | — | — | — |
 | **R16** | The docs criterion | no pair: docs only | — | — | — |
