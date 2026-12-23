@@ -76,6 +76,10 @@ FR-74=2   # E.9 #1442 closed 2026-11-16 not planned: superseded by FR-148 #3953,
 FR-79=2   # E.10 #1524 closed 2026-11-16 not planned: superseded by FR-148 #3953, one FR for the whole program by the operator's decision. AC8 is FR-148's AC6 and AC7, AC9 its AC9 and AC16. V5b (PR #3374) is the first step of its P1.
 FR-14=4   # E.11 #792 closed 2026-11-28 not planned: superseded by FR-148 #3953, in the consolidation the operator asked for on 2026-11-27. Nothing was built under this number. AC1 is FR-148's AC9 and AC28, AC2 and AC3 its AC29, AC4 its AC21.
 FR-15=3   # E.12 #795 closed 2026-11-28 not planned: superseded by FR-148 #3953, in the consolidation the operator asked for on 2026-11-27. The age loop it shipped stays until FR-148's P5, and under inflight_budget = on it acts only past the budget's envelope (D51). AC1 is FR-148's AC29 and AC21, AC2 its AC23, AC29 and AC9, AC3 its AC21.
+FR-76=5   # E.13 #1454 closed 2026-12-23 not planned, by the operator's ruling of that day: two laptops needed it, and they work through today's relay. P3 (#3158, DERP_NETWORKS) stays, opt-in; the tenant's own relay nodes were not built.
+FR-146=8   # E.14 #3768 closed 2026-12-23 not planned, by the operator's ruling of that day: one incident, its cause not proven, nothing built. A WSL2 guest that skips GPU cells is a change of its own.
+FR-153=8   # E.15 #4337 closed 2026-12-23 not planned, by the operator's ruling of that day: no production Windows device is ephemeral. Nothing built; docs/ephemeral-nodes.md says what a stop does today.
+FR-160=5   # E.16 #4528 closed 2026-12-23 not planned, by the operator's ruling of that day: one Mac, once. Nothing built.
 
 # ── nodocs: bound by the docs-before-close rule, and no docs criterion ───────
 #

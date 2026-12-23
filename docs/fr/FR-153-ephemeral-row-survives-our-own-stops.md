@@ -1,6 +1,14 @@
 # FR-153: The product's own stops never delete an ephemeral row; only a leave does
 
-**Issue:** [#4337](https://github.com/gjovanov/roomler-ai/issues/4337) · **Status:** spec, claimed 2026-11-23; nothing
+**CLOSED 2026-12-23, not planned** (#4337), by the operator's ruling of 2026-12-23. On production, 0 of 153 Windows
+devices are ephemeral, so the stops it guards against meet nobody. Nothing of it was built, and D9 falls away. What a
+product stop does to an ephemeral row stays as [`docs/ephemeral-nodes.md`](../ephemeral-nodes.md) says: some of them
+delete it. Reopen it when an organization runs ephemeral devices that update in place.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the question, and its line anchors read at
+that commit, except where a commit is named below.
+
+**Issue:** [#4337](https://github.com/gjovanov/roomler-ai/issues/4337) · **Status before the close:** spec, claimed 2026-11-23; nothing
 built. D1 to D8 were ruled by the operator on 2026-11-23, on #4337; D9 is open, for P1a.
 **From:** [#4322](https://github.com/gjovanov/roomler-ai/issues/4322) (every product stop that deletes an ephemeral row,
 read at `d590ab5a2`) and [#4328](https://github.com/gjovanov/roomler-ai/pull/4328) (`docs/ephemeral-nodes.md`
