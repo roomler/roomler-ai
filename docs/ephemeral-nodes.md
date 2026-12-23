@@ -156,7 +156,7 @@ exec roomlerd run
   ([#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). Run by hand
   (`msiexec`), by `install.ps1`, by the setup wizard or by an RMM push, it writes
   no marker: the updater writes one right before it spawns the installer
-  ([`updater.rs:2042`](../agents/roomlerd/src/updater.rs#L2042)). Every run that
+  ([`updater.rs:2044`](../agents/roomlerd/src/updater.rs#L2044)). Every run that
   is not a full removal restarts the service through the SCM
   (`EnableSystemContext`, `DisableSystemContext` or `KeepSystemContext`,
   [`wix-perMachine/main.wxs:930-938`](../agents/roomlerd/wix-perMachine/main.wxs#L930-L938)),
@@ -227,10 +227,10 @@ flowchart LR
   row ([above](#the-ci--container-recipe),
   [#4322](https://github.com/gjovanov/roomler-ai/issues/4322)). The
   auto-updater's own exit is the internal arm, which never unenrolls
-  ([`updater.rs:3549`](../agents/roomlerd/src/updater.rs#L3549)). A stop its
+  ([`updater.rs:3559`](../agents/roomlerd/src/updater.rs#L3559)). A stop its
   installer issues after that takes the OS-initiated arm, and the
   `update-attempt` marker written before the spawn is what keeps the row
-  ([`updater.rs:2042`](../agents/roomlerd/src/updater.rs#L2042)).
+  ([`updater.rs:2044`](../agents/roomlerd/src/updater.rs#L2044)).
 - **`service uninstall` does not stop the daemon, on purpose.** On a major
   upgrade, Windows Installer runs the old product's uninstall, which runs
   `service uninstall` from the outgoing binary (`UnregisterAutostart` in
@@ -330,7 +330,7 @@ and `ephemeral` (`updater::RunRow`, taken at
 `agents/roomlerd/src/app.rs:4963`). On an OS stop the gate
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:481-487`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
-own row (`updater::stop_removal`, `:6254-6283`, at
+own row (`updater::stop_removal`, `:6264-6293`, at
 `agents/roomlerd/src/app.rs:6341-6369`):
 
 | The file at the stop | The stop removes |
