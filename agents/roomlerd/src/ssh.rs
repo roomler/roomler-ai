@@ -1481,6 +1481,10 @@ mod sshd {
     /// minutes.
     const FORWARD_DIAL_WITHIN: Duration = Duration::from_secs(10);
 
+    /// How long a forward outlives its connection: time for what the client
+    /// sent before it left to reach the destination.
+    const FORWARD_FLUSH_WITHIN: Duration = Duration::from_secs(5);
+
     /// #4641 — what a forward's task starts from: one the device's allowlist
     /// has let through already.
     struct ForwardStart {
@@ -1497,8 +1501,9 @@ mod sshd {
         /// Fires when the connection ends.
         ended: tokio_util::sync::CancellationToken,
         /// The forward's place under the ceiling, and its channel's mark
-        /// ([`ChannelState::forward`]): both go as the task ends.
-        _held: (tokio::sync::OwnedSemaphorePermit, Arc<()>),
+        /// ([`ChannelState::forward`]): both go as the task ends, the place
+        /// not before a lookup still running for it ([`resolve`]).
+        held: (Arc<tokio::sync::OwnedSemaphorePermit>, Arc<()>),
     }
 
     /// #4641 — a forward, from its dial to its end, in a task of its own. The
@@ -1516,7 +1521,7 @@ mod sshd {
             port,
             activity,
             ended,
-            _held,
+            held,
         } = start;
         // Connect BEFORE accepting, so a dead destination is reported as
         // `ConnectFailed` rather than an accepted channel that immediately
@@ -1525,7 +1530,7 @@ mod sshd {
             biased;
             // Nobody is left to answer.
             () = ended.cancelled() => return,
-            dialled = dial_forward(&host, port) => dialled,
+            dialled = dial_forward(&host, port, &held.0) => dialled,
         };
         let mut target = match dialled {
             Ok(s) => s,
@@ -1563,17 +1568,80 @@ mod sshd {
         // already half-closes correctly, which is the thing a hand-rolled
         // select! gets wrong (see `sshcmd::pump`).
         let splice = tokio::io::copy_bidirectional(&mut stream, &mut target);
-        let _ = futures::future::join(ahead, splice).await;
+        // It waits for both ends, and a destination may take the end of the
+        // client's bytes and never say its own. That is a half-close while the
+        // connection lives, and a place held for nobody once it is gone.
+        let left_over = async {
+            ended.cancelled().await;
+            tokio::time::sleep(FORWARD_FLUSH_WITHIN).await;
+        };
+        tokio::select! {
+            _ = futures::future::join(ahead, splice) => {}
+            () = left_over => {}
+        }
     }
 
     /// #4641 — connect to a forward's destination, within
     /// [`FORWARD_DIAL_WITHIN`].
-    async fn dial_forward(host: &str, port: u16) -> std::io::Result<tokio::net::TcpStream> {
+    async fn dial_forward(
+        host: &str,
+        port: u16,
+        place: &Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> std::io::Result<tokio::net::TcpStream> {
         let until = tokio::time::Instant::now() + FORWARD_DIAL_WITHIN;
-        let addrs = tokio::time::timeout_at(until, tokio::net::lookup_host((host, port)))
+        let addrs = tokio::time::timeout_at(until, resolve(host, port, place.clone()))
             .await
             .map_err(|_| std::io::Error::other("its name was not resolved in time"))??;
-        dial_first(&addrs.collect::<Vec<_>>(), until).await
+        dial_first(&addrs, until).await
+    }
+
+    /// The addresses of a forward's destination. An address is its own.
+    ///
+    /// ⚠️ A name's lookup runs on one of the daemon's blocking threads, and
+    /// nothing stops it there: neither the dial's bound nor the end of its
+    /// connection. So it holds the forward's `place` under the ceiling until
+    /// the resolver has answered: no more lookups run at one time than
+    /// forwards are allowed.
+    async fn resolve(
+        host: &str,
+        port: u16,
+        place: Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> LookedUp {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+        }
+        let host = host.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _place = place;
+            look_up(&host, port)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// Test-only: what looks a destination's name up in place of the system's
+    /// resolver, so a cell can have a lookup that hangs. `None` leaves the
+    /// name to the system's.
+    #[cfg(test)]
+    pub(super) static LOOK_UP: std::sync::Mutex<Option<fn(&str) -> Option<LookedUp>>> =
+        std::sync::Mutex::new(None);
+
+    /// What a name's lookup came to.
+    pub(super) type LookedUp = std::io::Result<Vec<std::net::SocketAddr>>;
+
+    /// The addresses of `host`, from the system's resolver. It blocks, for as
+    /// long as the resolver takes.
+    fn look_up(host: &str, port: u16) -> LookedUp {
+        #[cfg(test)]
+        {
+            let seam = *LOOK_UP
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(found) = seam.and_then(|seam| seam(host)) {
+                return found;
+            }
+        }
+        std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map(Iterator::collect)
     }
 
     /// The first of `addrs` that connects, tried in their order. Each is given
@@ -2262,7 +2330,7 @@ mod sshd {
                 port,
                 activity,
                 ended: self.ended.clone(),
-                _held: (permit, live),
+                held: (Arc::new(permit), live),
             }));
             Ok(())
         }
@@ -4547,6 +4615,23 @@ mod tests {
 
     async fn serve_one(cfg: &crate::config::AgentConfig) -> std::net::SocketAddr {
         serve_one_with(cfg).await.0
+    }
+
+    /// [`serve_one`], for every connection that comes, all of them under one
+    /// server's ceilings.
+    #[cfg(target_os = "linux")]
+    async fn serve_every(cfg: &crate::config::AgentConfig) -> std::net::SocketAddr {
+        let ctx = super::sshd::Ctx::build(cfg, test_services()).expect("a usable host key");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, peer)) = listener.accept().await {
+                let handler = super::sshd::Handler::new(ctx.clone(), peer);
+                let served = russh::server::run_stream(ctx.config.clone(), stream, handler).await;
+                drop(served);
+            }
+        });
+        addr
     }
 
     async fn connect(
@@ -10107,24 +10192,34 @@ mod tests {
         /// too. The command ran on to its own end, or to 300 s.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_buffered_command_ends_with_its_client() {
+            /// How long the command runs, once it has written `started`,
+            /// before it writes `ran`.
+            const RUNS_FOR: Duration = Duration::from_secs(6);
+
             let dir = Folder::new();
             let (started, ran) = (dir.0.join("started"), dir.0.join("ran"));
             let command = if cfg!(windows) {
                 format!(
-                    "Set-Content -LiteralPath '{}' -Value started; Start-Sleep -Seconds 30; \
+                    "Set-Content -LiteralPath '{}' -Value started; Start-Sleep -Seconds {}; \
                      Set-Content -LiteralPath '{}' -Value ran",
                     started.display(),
+                    RUNS_FOR.as_secs(),
                     ran.display()
                 )
             } else {
                 format!(
-                    ": > '{}'; sleep 30; : > '{}'",
+                    ": > '{}'; sleep {}; : > '{}'",
                     started.display(),
+                    RUNS_FOR.as_secs(),
                     ran.display()
                 )
             };
             a_buffered_run_ends_with_its_client(91, command, &started, Duration::ZERO).await;
-            assert!(!ran.exists(), "the command ran on to its end");
+            // Past the moment a command nobody ended would have written it.
+            assert!(
+                !within(RUNS_FOR + Duration::from_secs(2), || ran.exists()).await,
+                "the command ran on to its end"
+            );
         }
 
         /// #4612 — the same once the command itself has exited and something
@@ -10142,14 +10237,17 @@ mod tests {
             a_buffered_run_ends_with_its_client(92, command, &started, settle).await;
         }
 
-        /// #4641 — a forward's dial, against a destination that answers
-        /// nothing. Linux only: a loopback listener whose queue is full drops
-        /// what comes to it there, and refuses it on Windows.
+        /// #4641 — a forward, against a destination that answers nothing, a
+        /// name whose lookup hangs and a destination that never says its end.
+        /// Linux only: a loopback listener whose queue is full drops what
+        /// comes to it there, and refuses it on Windows.
         #[cfg(target_os = "linux")]
         mod forward_dial_tests {
             use tokio::net::{TcpListener, TcpStream};
 
-            use super::super::{Read, acl_allowing, assert_refused_in_order, read_in_order};
+            use super::super::{
+                Read, acl_allowing, assert_refused_in_order, read_in_order, serve_every,
+            };
             use super::*;
 
             /// How soon a forward nothing answers is refused, with room for a
@@ -10279,6 +10377,142 @@ mod tests {
                     "{SOON:?} after its client left, a forward's dial still has {} task(s)",
                     tasks() - before
                 );
+            }
+
+            /// A name whose lookup hangs until [`Hangs`] goes.
+            const HANGS: &str = "hangs.invalid";
+
+            /// The lookups of [`HANGS`] running now, and whether they may end.
+            static LOOKUPS: std::sync::Mutex<(usize, bool)> = std::sync::Mutex::new((0, false));
+            static MAY_END: std::sync::Condvar = std::sync::Condvar::new();
+
+            /// The lookups of [`HANGS`] running now.
+            fn lookups() -> usize {
+                LOOKUPS.lock().unwrap().0
+            }
+
+            /// Makes every lookup of [`HANGS`] hang for the life of the
+            /// value, and lets them end as it goes: a runtime waits for its
+            /// blocking threads.
+            struct Hangs;
+
+            impl Hangs {
+                fn new() -> Self {
+                    *super::super::super::sshd::LOOK_UP.lock().unwrap() = Some(|host| {
+                        (host == HANGS).then(|| {
+                            let mut lookups = LOOKUPS.lock().unwrap();
+                            lookups.0 += 1;
+                            let mut lookups =
+                                MAY_END.wait_while(lookups, |(_, end)| !*end).unwrap();
+                            lookups.0 -= 1;
+                            Err(std::io::Error::other("no such name"))
+                        })
+                    });
+                    Self
+                }
+            }
+
+            impl Drop for Hangs {
+                fn drop(&mut self) {
+                    LOOKUPS.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+                    MAY_END.notify_all();
+                }
+            }
+
+            /// Neither the dial's bound nor the end of a connection stops a
+            /// lookup, so one that hangs keeps its forward's place: whoever
+            /// asks, and over however many connections, no more of them run
+            /// than the ceiling on forwards allows. A place came back as its
+            /// connection ended, and the next connection's lookups ran beside
+            /// the last one's.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_lookup_that_hangs_keeps_its_place() {
+                const CEILING: usize = super::super::super::sshd::MAX_CONCURRENT_FORWARDS;
+                const PAST_IT: usize = 6;
+
+                let _hangs = Hangs::new();
+                let (key, line) = client_key(97);
+                let mut cfg = cfg_with_mode(vec![line], Some("daemon"));
+                cfg.forward_acl = acl_allowing(HANGS, 81, 81);
+                let addr = serve_every(&cfg).await;
+
+                for connection in 1..=3 {
+                    let session = connect(addr, key.clone()).await;
+                    let mut opens: futures::stream::FuturesUnordered<_> = (0..CEILING + PAST_IT)
+                        .map(|_| session.channel_open_direct_tcpip(HANGS, 81, "127.0.0.1", 5555))
+                        .collect();
+                    // Those past the ceiling are refused at once; the rest wait
+                    // on their lookups.
+                    let refusals = if connection == 1 {
+                        PAST_IT
+                    } else {
+                        CEILING + PAST_IT
+                    };
+                    for n in 0..refusals {
+                        let opened = tokio::time::timeout(
+                            SOON,
+                            futures::StreamExt::next(&mut opens),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "connection {connection}: {n} of {refusals} forwards past the \
+                                 ceiling were refused; {} lookups run",
+                                lookups()
+                            )
+                        });
+                        assert!(
+                            matches!(
+                                opened,
+                                Some(Err(russh::Error::ChannelOpenFailure(
+                                    russh::ChannelOpenFailure::ResourceShortage
+                                )))
+                            ),
+                            "connection {connection}: a forward was not refused for the ceiling"
+                        );
+                    }
+                    assert!(
+                        within(SOON, || lookups() == CEILING).await,
+                        "connection {connection}: {} lookups run, the ceiling is {CEILING}",
+                        lookups()
+                    );
+                    drop(opens);
+                    drop(session);
+                }
+            }
+
+            /// A destination may take the end of the client's bytes and never
+            /// say its own: it holds its forward while the connection lives,
+            /// and a few seconds longer. It held one, and its place, for as
+            /// long as it liked.
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn a_forward_ends_with_its_connection_whatever_its_destination_does() {
+                use tokio::io::AsyncReadExt;
+
+                let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = destination.local_addr().unwrap().port();
+                let before = tasks();
+                let session = a_connection_that_forwards(98, port).await;
+                let forward = open(&session, port).await.expect("it is listed");
+                let (mut reached, _) = destination.accept().await.unwrap();
+                forward.data(&b"the last words"[..]).await.unwrap();
+
+                drop(forward);
+                drop(session);
+                // What the client sent before it left arrives, and its end.
+                let mut said = Vec::new();
+                tokio::time::timeout(SOON, reached.read_to_end(&mut said))
+                    .await
+                    .expect("the destination is told the client's end")
+                    .unwrap();
+                assert_eq!(said, b"the last words");
+                // It says nothing back, and does not close.
+                assert!(
+                    within(Duration::from_secs(10), || tasks() <= before).await,
+                    "10 s after its client left, a forward still has {} task(s)",
+                    tasks() - before
+                );
+                drop(reached);
             }
 
             /// An address that answers nothing leaves the next one of its name
