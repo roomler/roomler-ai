@@ -62,6 +62,8 @@ CLIENT_PATHS=(
   # #3403 — a dev-dependency of server and agent crates alike, so the weaker
   # side's licence, by the same rule.
   crates/log-capture
+  # #5133 — the MSI's custom actions and the daemon.
+  crates/boot-ops
 )
 
 # CLIENT files inside a SERVER path: a single FILE compiled into both the web
@@ -116,6 +118,7 @@ CLIENT_CRATES=(
   roomler-localapi
   tcp-turn-conn
   roomler-log-capture
+  roomler-boot-ops
 )
 
 # Binaries we actually ship to end users. The licensing workflow asserts that no

@@ -12,7 +12,7 @@ Roomler is split-licensed, and **the licence follows the directory you touch**:
 | You edited… | Your contribution is |
 |---|---|
 | `crates/api`, `services`, `db`, `config`, `derp-relay`, `tests`, `ui/src` | AGPL-3.0-only |
-| `agents/*`, `crates/agent-core`, `roomler-setup-core`, `tunnel-core`, `remote_control`, `localapi`, `tcp-turn-conn` | MPL-2.0 |
+| `agents/*`, `crates/agent-core`, `roomler-setup-core`, `tunnel-core`, `remote_control`, `localapi`, `tcp-turn-conn`, `boot-ops` | MPL-2.0 |
 | `docs/` | CC-BY-4.0 |
 | `crates/vendored/*` | upstream's licence — do not add our headers |
 

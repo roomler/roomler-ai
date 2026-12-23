@@ -16,6 +16,9 @@ members = [
     # #3403 — the one way a test reads its own log lines (a dev-dependency of
     # every crate whose tests do; root clippy.toml refuses any other way).
     "crates/log-capture",
+    # #5133 — the boot-time file operations, for the per-Machine MSI's custom
+    # actions and the daemon's service host.
+    "crates/boot-ops",
     # Standalone regional DERP relay (one per relay PoP; ticket-authenticated,
     # DB-free — see crates/derp-relay/src/main.rs).
     "crates/derp-relay",

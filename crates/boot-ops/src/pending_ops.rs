@@ -10,7 +10,7 @@
 //! An operation is two strings, a source and a destination, and an EMPTY
 //! destination means: delete the source. So the value holds empty strings in
 //! the middle, which a plain multi-string reader drops
-//! ([`crate::carry::split_multi_sz`] does). Here every string is kept as the
+//! (`roomler-msi-ca`'s `split_multi_sz` does). Here every string is kept as the
 //! value holds it, as UTF-16, and a value rebuilt from all of its operations is
 //! the value itself, byte for byte ([`encode`]).
 //!
@@ -1477,7 +1477,7 @@ mod tests {
     /// spare nothing, which shows only on a held upgrade.
     #[test]
     fn the_per_machine_msi_schedules_what_this_module_names() {
-        let wxs = include_str!("../../roomlerd/wix-perMachine/main.wxs");
+        let wxs = include_str!("../../../agents/roomlerd/wix-perMachine/main.wxs");
         // The `<CustomAction … Id='id' … />` element, whatever the line ends.
         let declared = |id: &str| -> String {
             wxs.match_indices(&format!("Id='{id}'"))
@@ -1555,7 +1555,7 @@ mod tests {
         // The per-user MSI has no DLL, and its install runs as the person,
         // who cannot write the Session Manager key; Windows Installer never
         // schedules a boot-time delete in a folder the person can write.
-        let per_user = include_str!("../../roomlerd/wix/main.wxs");
+        let per_user = include_str!("../../../agents/roomlerd/wix/main.wxs");
         assert!(!per_user.contains(SPARE_ACTION) && !per_user.contains(LIST_ACTION));
     }
 }

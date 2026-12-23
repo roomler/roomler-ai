@@ -10,6 +10,9 @@ paths:
   - "crates/modules/fleet/src/agent_release.rs"
   - "agents/roomlerd/Cargo.toml"
   - "agents/roomlerd/src/updater.rs"
+  - "agents/roomlerd/src/win_service/boot_ops.rs"
+  - "agents/roomler-msi-ca/**"
+  - "crates/boot-ops/**"
   - "agents/roomlerd/src/post_install.rs"
   - "agents/roomlerd/src/post_install/**"
   - "agents/roomler-desktop/Cargo.toml"
@@ -177,7 +180,7 @@ paths:
   - In a maintenance run `DropFinishedReplacements` asks the FILE, never the exit code or the `REINSTALLMODE` (#5133): the pair goes only where the file at the path is the waiting copy, byte for byte, or the copy is gone. The same MSI again replaces nothing, and there the pair is what the device waits for.
   - The undo of the removal takes the FIRST delete of the path back, so with an older pair in front this install's own delete stays last, and the boot leaves no `roomlerd.exe`. `SpareInstalledFilesOnRollback` MOVES its own in front of the pair, and never only drops it: the undo then costs the pair its delete, and a rename alone does nothing at the boot. The spare of an install that goes on drops, and never moves: it would complete a rename of an older file.
 - The service host takes out a delete whose replacement has gone missing while it waited (#5133, `agents/roomlerd/src/win_service/boot_ops.rs`): only one that a rename of Windows Installer's own `TBM….tmp` follows, only once that file is not found, never while `Global\_MSIExecute` exists, never without an installed product. ⚠️ A delete that nothing follows is not its to touch: the entry does not say whose it is.
-- Read the values raw: their empty strings are the deletes, which `split_multi_sz` drops. The host compiles the DLL's `pending_ops.rs` and `boot_values.rs` by `#[path]`; as a dependency, cargo would build the DLL into the daemon's target folder without `+crt-static`.
+- Read the values raw: their empty strings are the deletes, which `split_multi_sz` drops. The DLL and the host share that code as `crates/boot-ops`. The daemon never depends on `roomler-msi-ca` itself: cargo would build the DLL into the daemon's target folder without `+crt-static`.
 - The spare's name sorts after `RegisterService` on purpose (WiX numbers the actions after `InstallFiles` by name), and installer-smoke's held upgrade fails on any boot-time delete it leaves in the install folder.
 
 ⚠️ **`RegisterAutostart` stays the last action before `InstallFinalize`.** The task names the launcher, and a rollback onto a release without one would leave a task that starts nothing.

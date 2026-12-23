@@ -8626,6 +8626,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "roomler-boot-ops"
+version = "0.4.255"
+dependencies = [
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "roomler-cli"
 version = "0.4.255"
 dependencies = [
@@ -8761,6 +8768,7 @@ name = "roomler-msi-ca"
 version = "0.4.255"
 dependencies = [
  "embed-resource",
+ "roomler-boot-ops",
  "windows-sys 0.59.0",
 ]
 
@@ -8910,6 +8918,7 @@ dependencies = [
  "ring",
  "roomler-ai-remote-control",
  "roomler-ai-tunnel-core",
+ "roomler-boot-ops",
  "roomler-cli",
  "roomler-log-capture",
  "roomler-node-core",

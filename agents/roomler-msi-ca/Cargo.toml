@@ -19,6 +19,10 @@ name = "roomler_msi_ca"
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
+[dependencies]
+# What waits for the next boot, shared with the daemon's service host (#5133).
+roomler-boot-ops = { path = "../../crates/boot-ops" }
+
 [target.'cfg(windows)'.dependencies]
 # Bindings-only, on the 0.59 line the agent already compiles in every Windows
 # build. msi.dll and advapi32.dll are System32's, so the import audit passes them.

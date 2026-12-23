@@ -1845,8 +1845,8 @@ management tool can, now that the entry is there. It would run the old file or
 none: Windows Installer moves a running file aside, and the SystemContext action
 restarts the service on the new one.
 
-installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1299`,
-`:2182`): an upgrade and a self-update while a
+installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1301`,
+`:2184`): an upgrade and a self-update while a
 process holds the service open, an upgrade with Restart Manager off by policy,
 three that fail with nobody watching, and the uninstall that still deletes the
 service. The updater there is not a child of the service it stops, which only a
@@ -2033,7 +2033,7 @@ and the check goes on as before (#5125).
 
 installer-smoke runs a program of its own that has `roomlerd.exe` open through an upgrade,
 a reinstall, a repair and an uninstall, and through an update from a package without the
-change as the control (`.github/workflows/installer-smoke.yml:2723`).
+change as the control (`.github/workflows/installer-smoke.yml:2725`).
 
 #### The mode a rollback puts back (#5113)
 
@@ -2189,7 +2189,7 @@ checks its imports with a negative control, and checks that it carries the
 payload's signature (`.github/workflows/release-agent.yml:2203`). `ROOMLER_TEST_CA_FAIL=capture` or
 `=restore` (`main.wxs:752`) fails one of the two on purpose; installer-smoke uses
 it to show an upgrade from an older release completing through either failure
-(`.github/workflows/installer-smoke.yml:1299`). Its only effect is that nothing is
+(`.github/workflows/installer-smoke.yml:1301`). Its only effect is that nothing is
 carried.
 
 ```mermaid
@@ -2283,8 +2283,8 @@ actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps
 
 | Action | Runs | Does |
 |---|---|---|
-| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:820`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`agents/roomler-msi-ca/src/pending_ops.rs:59`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
-| `SpareInstalledFiles` (`msi.rs:830`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:220`, `plan`) and writes each value back with every other operation byte for byte as it was |
+| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:820`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:59`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
+| `SpareInstalledFiles` (`msi.rs:830`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:1781`, `plan`) and writes each value back with every other operation byte for byte as it was |
 
 ```mermaid
 sequenceDiagram
@@ -2382,13 +2382,13 @@ The MSI log says what it did, by path, in lines that start
 **How it is tested.** installer-smoke upgrades pm-6 to pm-7 (one binary, one
 version apart) while a test process holds `roomlerd.exe` open the way the lab's
 did, and fails on any boot-time delete of a file in the install folder
-(`.github/workflows/installer-smoke.yml:2018`). A runner cannot boot again, so the
+(`.github/workflows/installer-smoke.yml:2020`). A runner cannot boot again, so the
 cell reads what the next boot would run. Its positive control is the log's own
 1903 line for the file: without it the hold did nothing, and the cell fails. The
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
-(`installer-smoke.yml:1150`). The parsing and the plan are unit-tested on every
-platform (`pending_ops.rs:620`), on the value as Windows 11 writes it.
+(`installer-smoke.yml:1152`). The parsing and the plan are unit-tested on every
+platform (`pending_ops.rs:2036`), on the value as Windows 11 writes it.
 
 ### An older replacement never goes over a newer file (#5113)
 
@@ -2410,13 +2410,13 @@ hops 2 and 5).
 
 **Whose it is, is a matter of time.** `ListInstalledFiles` runs before anything of
 this install is scheduled, so a rename onto one of its files that is pending THEN is
-older (`agents/roomler-msi-ca/src/pending_ops.rs:334`, `replacements_of`). It names
+older (`crates/boot-ops/src/pending_ops.rs:334`, `replacements_of`). It names
 those to two more actions of the same DLL. Where it finds none, on almost every
 device, the first is not even scheduled:
 
 | Action | Runs | Does |
 |---|---|---|
-| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:858`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:560`, `drop_older`), and has the boot delete the older copies |
+| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:858`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:1976`, `drop_older`), and has the boot delete the older copies |
 | `SpareInstalledFilesOnRollback` (`msi.rs:846`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:248`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
 
 ```mermaid
@@ -2480,7 +2480,7 @@ The limits:
    before the spare.
 
 **How it is tested.** installer-smoke runs six upgrades in a row
-(`.github/workflows/installer-smoke.yml:2584`): a rollback held to its end, an upgrade
+(`.github/workflows/installer-smoke.yml:2586`): a rollback held to its end, an upgrade
 that works after it, one that works held to its end, two that fail after that, and one
 more that works. After each it replays the pending entries as `MoveFileEx` documents
 them, and asks what is at `roomlerd.exe` then. That a boot does the same was measured on a
@@ -2520,7 +2520,7 @@ flowchart TD
 removal after that. The action comes in between, right after `RemoveExistingProducts` (1502), so a
 delete of a new file that was held is there to be found, and the old file is not back yet. Up to
 #5128 it ran only where an older pair was pending. Now `ListInstalledFiles` hands it every file of
-the product that is at its path when the run starts (`agents/roomler-msi-ca/src/pending_ops.rs:411`,
+the product that is at its path when the run starts (`crates/boot-ops/src/pending_ops.rs:411`,
 `rollback_files`), so on a first install, whose rollback leaves no product, it does not run. A file
 whose delete was pending before the run is left out: that one is not this run's, and a rollback
 leaves what it found. The delete of the old product's removal goes with it where there is one, and
@@ -2538,7 +2538,7 @@ replaces nothing, and after a finishing run over a file held still, the file is 
 pair stays. A repair's own pair was not there when the repair started, so it stays too.
 
 **While something waits (#5133).** The MSI is over by then, so the service host does it
-(`agents/roomlerd/src/win_service/boot_ops.rs:77`): when it starts, once an hour, and when it stops,
+(`agents/roomlerd/src/win_service/boot_ops.rs:68`): when it starts, once an hour, and when it stops,
 which is also right before a restart. It takes out a delete, and nothing else, where all of this holds:
 
 - it is of one of the package's seven programs and libraries, in the machine's own
@@ -2864,8 +2864,8 @@ What holds it:
 | Check | Where |
 |---|---|
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8485` |
-| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1048` |
-| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1899` |
+| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1050` |
+| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1901` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2278` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 
@@ -3265,7 +3265,7 @@ and with `set -o pipefail` (bash, zsh) the pipeline's status is curl's.
 
 The daemon's `.deb` has to start on a host with nothing on it: a bare server, a
 container, a cluster node. FFmpeg, libvpx and libva ride in the package, so
-`depends` is short (`agents/roomlerd/Cargo.toml:964`), and every name in it backs
+`depends` is short (`agents/roomlerd/Cargo.toml:966`), and every name in it backs
 a library the binary links directly:
 
 | `Depends` | Why it reads this way |

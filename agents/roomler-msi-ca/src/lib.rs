@@ -149,10 +149,9 @@
 
 pub mod carry;
 
-pub mod pending_ops;
-
 #[cfg(windows)]
-pub mod boot_values;
+pub use roomler_boot_ops::boot_values;
+pub use roomler_boot_ops::pending_ops;
 
 #[cfg(windows)]
 pub mod msi;

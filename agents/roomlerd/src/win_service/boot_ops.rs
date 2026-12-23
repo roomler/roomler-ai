@@ -24,24 +24,15 @@
 //!   writes these operations one after the other, and an uninstall needs its deletes.
 //!
 //! The value is written only over what was read ([`boot_values::rewrite`]), as the
-//! MSI's own actions do. The two files are theirs, compiled here: a dependency on
-//! that crate would have cargo build its DLL into this build's target folder, with
-//! the C runtime the MSI's DLL must not need.
+//! MSI's own actions do, by the same code (`crates/boot-ops`).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, KEY_SET_VALUE};
 
-use boot_values::{Change, Stored};
-
-// Each side uses its half of both files.
-#[allow(dead_code)]
-#[path = "../../../roomler-msi-ca/src/boot_values.rs"]
-mod boot_values;
-#[allow(dead_code)]
-#[path = "../../../roomler-msi-ca/src/pending_ops.rs"]
-mod pending_ops;
+use roomler_boot_ops::boot_values::{self, Change, Stored};
+use roomler_boot_ops::pending_ops;
 
 /// How often the host looks while it runs. A look with nothing pending for our
 /// files is two registry reads.

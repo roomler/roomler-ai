@@ -42,6 +42,7 @@ on:
       - 'agents/roomlerd/**'
       - 'agents/roomlerdw/**'
       - 'agents/roomler-msi-ca/**'
+      - 'crates/boot-ops/**'
       - 'crates/agent-core/src/logging.rs'
       - '.github/workflows/installer-smoke.yml'
       - 'scripts/macos-productbuild-gated.sh'
@@ -91,6 +92,7 @@ on:
       # #3375 — the custom-action DLL the per-Machine MSI loads on every
       # upgrade: a change to it changes what an update keeps.
       - 'agents/roomler-msi-ca/**'
+      - 'crates/boot-ops/**'
       # FR-169 — writes the installer step's start line, whose words and
       # `console_window` the per-Machine cells below read.
       - 'crates/agent-core/src/logging.rs'

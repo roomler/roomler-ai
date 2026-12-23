@@ -2078,11 +2078,11 @@ jobs:
       # `#[cfg(windows)]`, so no Linux lane compiles it. The tests hold the
       # carry's encoding and merge rule, and read the per-Machine wxs for the
       # entry points, the hidden properties and the order the carry needs.
-      - name: The MSI's custom-action DLL on Windows — clippy + unit tests (#3375)
+      - name: The MSI's custom-action DLL and roomler-boot-ops on Windows — clippy + unit tests (#3375, #5133)
         if: ${{ !cancelled() && matrix.part == 1 }}
         run: |
-          cargo clippy -p roomler-msi-ca --all-targets -- -D warnings
-          cargo test -p roomler-msi-ca --lib
+          cargo clippy -p roomler-msi-ca -p roomler-boot-ops --all-targets -- -D warnings
+          cargo test -p roomler-msi-ca -p roomler-boot-ops --lib
       # #3116 — the setup wizard's Windows half ran in NO lane: its unit tests
       # run on Linux and its `cargo check` on macOS, so every
       # `#[cfg(target_os = "windows")]` arm of the daemon pipeline (the MSI,

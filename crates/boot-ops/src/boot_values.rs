@@ -3,8 +3,7 @@
 //! The session manager's two values of pending file operations
 //! ([`pending_ops::VALUES`]) as the registry holds them, and the one way they
 //! are written: only over what was read. For the MSI's actions, and for the
-//! service host, which compiles this file and [`pending_ops`] as its own
-//! (`agents/roomlerd/src/win_service/boot_ops.rs`).
+//! service host (`agents/roomlerd/src/win_service/boot_ops.rs`).
 
 use std::ptr;
 
