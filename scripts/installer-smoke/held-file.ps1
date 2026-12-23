@@ -17,12 +17,22 @@ function New-Person {
   New-Item -ItemType Directory -Path $personDir -Force | Out-Null
   & icacls.exe $personDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "icacls exited $LASTEXITCODE" }
+  # The first process makes the profile, and only then its folder is known.
+  $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/c exit' -Credential $person -LoadUserProfile -WorkingDirectory $personDir -WindowStyle Hidden -PassThru
+  if (-not $p.WaitForExit(120000)) { throw 'the first process of the new account had not ended after 120 s' }
+  $sid = ([Security.Principal.NTAccount]"$env:COMPUTERNAME\$($person.UserName)").Translate([Security.Principal.SecurityIdentifier]).Value
+  $script:personHome = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+  if (-not $script:personHome) { throw 'the new account has no profile' }
+  Write-Host "the new account's profile: $script:personHome"
 }
 # What `roomlerd $arguments` says to that person, with this job's feed.
 function Invoke-AsPerson([string]$label, [string]$arguments) {
   $out = Join-Path $personDir "$label.txt"
   $script = Join-Path $personDir "$label.cmd"
-  "@set ROOMLERD_UPDATE_URL=$feed/releases", "@`"$exe`" $arguments > `"$out`" 2>&1", '@exit /b %ERRORLEVEL%' | Set-Content -LiteralPath $script -Encoding ascii
+  # Start-Process hands on this job's variables, and Windows finds a person's folders by
+  # USERPROFILE: without the person's own, roomlerd ends before it looks at anything.
+  $own = "@set USERPROFILE=$script:personHome", "@set APPDATA=$script:personHome\AppData\Roaming", "@set LOCALAPPDATA=$script:personHome\AppData\Local", "@set TEMP=$personDir", "@set TMP=$personDir"
+  $own + "@set ROOMLERD_UPDATE_URL=$feed/releases", "@`"$exe`" $arguments > `"$out`" 2>&1", '@exit /b %ERRORLEVEL%' | Set-Content -LiteralPath $script -Encoding ascii
   $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/c `"$script`"" -Credential $person -LoadUserProfile -WorkingDirectory $personDir -WindowStyle Hidden -PassThru
   $null = $p.Handle
   if (-not $p.WaitForExit(120000)) { $p.Kill($true); throw "${label}: roomlerd $arguments had not ended after 120 s" }
@@ -109,16 +119,16 @@ try {
   # person without administrator rights the look at the file, which used to read as
   # "nobody holds it": the desktop app offered the update at every check, and its button
   # took the device offline for nothing.
-  $waits = '0\.4\.9103 is installed, but roomlerd\.exe is still .*restart of Windows'
-  if ($r.Said -notmatch "^Staying on .*$waits") { Add-Wrong "held-3-next-check: self-update does not say that the release waits for a restart: $($r.Said)" }
+  $waits = 'Staying on [\d.]+: 0\.4\.9103 is installed, but roomlerd\.exe is still .*restart of Windows'
+  if ($r.Said -notmatch $waits) { Add-Wrong "held-3-next-check: self-update does not say that the release waits for a restart: $($r.Said)" }
   New-Person
   $was = @{ Id = Get-FileId; Pid = Get-ServicePid }
   $said = Invoke-AsPerson 'held-3-a-person-checks' 'self-update --check-only'
-  if ($said -notmatch "^Staying on .*$waits") { Add-Wrong "held-3-a-person-checks: a check does not say that the release waits for a restart: $said" }
+  if ($said -notmatch $waits) { Add-Wrong "held-3-a-person-checks: a check does not say that the release waits for a restart: $said" }
   else {
     # Only then: where the check still offers it, this would ask for administrator rights.
     $said = Invoke-AsPerson 'held-3-a-person-updates' 'self-update'
-    if ($said -notmatch "^Staying on .*$waits" -or $said -match 'Spawning') { Add-Wrong "held-3-a-person-updates: self-update does not leave the release to a restart: $said" }
+    if ($said -notmatch $waits -or $said -match 'Spawning') { Add-Wrong "held-3-a-person-updates: self-update does not leave the release to a restart: $said" }
   }
   if ((Get-ServicePid) -ne $was.Pid -or (Get-FileId) -ne $was.Id) { Add-Wrong 'held-3-a-person: the service was stopped, or the file replaced' }
 
