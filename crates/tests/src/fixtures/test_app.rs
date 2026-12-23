@@ -64,6 +64,24 @@ fn cap_pool(opts: &mut ClientOptions) {
     opts.min_pool_size = Some(0);
 }
 
+/// Turns the test server's TTL monitor off (#4894).
+///
+/// Tests seed rows on fixed days. Once such a day is older than its
+/// collection's TTL, the monitor's pass, one a minute, deletes the row in the
+/// middle of whichever test it falls into. No test waits for a pass to delete
+/// something, and the TTL indexes themselves are still built and read.
+///
+/// Here and not in the CI job's `docker run`, so that a local run has it too.
+/// It holds for the whole mongod until that restarts: a dev server on the same
+/// one keeps its expired rows until then.
+async fn stop_ttl_monitor(client: &Client) {
+    client
+        .database("admin")
+        .run_command(bson::doc! { "setParameter": 1, "ttlMonitorEnabled": false })
+        .await
+        .expect("Failed to turn the test MongoDB's TTL monitor off");
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the integration tests' log, into the test writer: not a shipped console (root clippy.toml, #3938)"
@@ -118,6 +136,7 @@ impl TestApp {
         cap_pool(&mut client_options);
         let mongo_client =
             Client::with_options(client_options).expect("Failed to create MongoDB client");
+        stop_ttl_monitor(&mongo_client).await;
         let db = mongo_client.database(&db_name);
 
         ensure_indexes(&db, settings.overlay.multi_block_enabled)
@@ -237,6 +256,7 @@ impl TestApp {
         cap_pool(&mut client_options);
         let mongo_client =
             Client::with_options(client_options).expect("Failed to create MongoDB client");
+        stop_ttl_monitor(&mongo_client).await;
         // Phase A-1: honor a mutator-overridden db name — `spawn_pair`
         // models two pods by pointing two TestApps at ONE database (+ the
         // already-shared Redis). Pre-A-1 this line used the local
@@ -333,6 +353,7 @@ impl TestApp {
         cap_pool(&mut client_options);
         let mongo_client =
             Client::with_options(client_options).expect("Failed to create MongoDB client");
+        stop_ttl_monitor(&mongo_client).await;
         let db = mongo_client.database(&db_name);
 
         ensure_indexes(&db, settings.overlay.multi_block_enabled)

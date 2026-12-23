@@ -22,6 +22,7 @@ Suites, harnesses and the nightly lane: `docs/testing.md`. The counts below were
 
 **Integration** (`crates/tests/`, ~294 tests across 34 modules): a unique UUID-named database per test, real Axum servers on random ports.
 - Needs MongoDB `:27019` + Redis `:6379`.
+- `TestApp` turns that MongoDB's TTL monitor off (#4894), so a row seeded on a fixed day stays. A local mongod keeps it off until it restarts.
 - Run with `RUST_MIN_STACK=8388608`: several tests build seven servers in one body and overflow the harness's default 2 MiB thread otherwise. A `SIGABRT` with `has overflowed its stack` is what a perfectly green suite looks like.
 - Set `RUST_LOG` and `--nocapture`: without a subscriber every `info!`/`warn!` explaining a refusal is discarded.
 
