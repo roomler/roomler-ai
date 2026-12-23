@@ -25,6 +25,9 @@
 //!
 //! The value is written only over what was read ([`boot_values::rewrite`]), as the
 //! MSI's own actions do, by the same code (`crates/boot-ops`).
+//!
+//! The looks by the clock also remove a copy that nothing pending names any more
+//! (#5131, [`left_copies`]).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -35,12 +38,18 @@ use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, KEY_SET_VALUE};
 use roomler_boot_ops::boot_values::{self, Change, Line, Stored};
 use roomler_boot_ops::pending_ops;
 
+use left_copies::{Folder, LeftCopies};
+
+mod left_copies;
+
 /// How often the host looks while it runs. A look with nothing pending for our
-/// files is two registry reads.
+/// files and no copy in the install folder is two registry reads and the listing
+/// of that folder.
 const LOOK_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// How soon it looks again where Windows Installer ran: an update starts this
-/// service while it still does.
+/// service while it still does. And where it has found a copy that nothing needs,
+/// which goes only when a second look finds it so.
 const LOOK_AGAIN: Duration = Duration::from_secs(60);
 
 /// What the machine says, in the order [`look`] asks.
@@ -199,6 +208,7 @@ fn take_out(machine: &Here, files: &[String]) {
 /// The host's looks: one at the first [`BootOps::tick`], then by the clock.
 pub(super) struct BootOps {
     files: Vec<String>,
+    copies: LeftCopies,
     next: Instant,
 }
 
@@ -206,6 +216,7 @@ impl BootOps {
     pub(super) fn new() -> Self {
         Self {
             files: files_here(),
+            copies: LeftCopies::default(),
             next: Instant::now(),
         }
     }
@@ -215,13 +226,15 @@ impl BootOps {
         self.tick_at(Instant::now(), &Here);
     }
 
-    fn tick_at(&mut self, now: Instant, machine: &impl Machine) {
+    fn tick_at(&mut self, now: Instant, machine: &impl Folder) {
         if now >= self.next {
-            self.next = now + self.look_on(machine);
+            let operations = self.look_on(machine);
+            self.next = now + operations.min(self.copies.look(now, machine));
         }
     }
 
-    /// One look, now, as the host stops.
+    /// One look at what waits for the boot, now, as the host stops. Not at the
+    /// copies nothing waits for: they take two looks, and there is no hurry.
     pub(super) fn look(&self) {
         self.look_on(&Here);
     }
@@ -247,6 +260,7 @@ impl BootOps {
 
 #[cfg(test)]
 mod tests {
+    use super::left_copies::{LeftCopy, Removed};
     use super::*;
     use std::cell::RefCell;
 
@@ -301,6 +315,20 @@ mod tests {
         }
         fn take_out(&self, _files: &[String]) {
             self.asked.borrow_mut().push("take out");
+        }
+    }
+
+    /// A folder with no copy in it.
+    impl Folder for Fake {
+        fn copies(&self) -> Vec<LeftCopy> {
+            self.asked.borrow_mut().push("copies");
+            Vec::new()
+        }
+        fn install_suspended(&self) -> bool {
+            unreachable!("there is no copy to ask it for")
+        }
+        fn remove(&self, _copy: &LeftCopy, _still: impl FnOnce() -> bool) -> Removed {
+            unreachable!("there is no copy to remove")
         }
     }
 
@@ -381,6 +409,7 @@ mod tests {
         let start = Instant::now();
         let mut ops = BootOps {
             files: files(),
+            copies: LeftCopies::default(),
             next: start,
         };
         let mut machine = Fake {
@@ -408,10 +437,29 @@ mod tests {
         // And the first tick of a host that finds it so.
         let mut again = BootOps {
             files: files(),
+            copies: LeftCopies::default(),
             next: start,
         };
         again.tick_at(start, &machine);
         assert!(took(&machine));
+    }
+
+    /// #5131 — the look by the clock is also at the copies in the folder. The one as
+    /// the host stops is not, so it takes no longer than it did.
+    #[test]
+    fn only_the_looks_by_the_clock_are_at_the_copies() {
+        let start = Instant::now();
+        let mut ops = BootOps {
+            files: files(),
+            copies: LeftCopies::default(),
+            next: start,
+        };
+        let machine = Fake::new(vec![0, 0]);
+        ops.look_on(&machine);
+        assert!(machine.asked.borrow().is_empty());
+        ops.tick_at(start, &machine);
+        assert_eq!(*machine.asked.borrow(), ["copies"]);
+        assert_eq!(ops.next, start + LOOK_EVERY);
     }
 
     /// The paths are the machine's `Program Files`, whole, so no other folder's file
