@@ -2213,7 +2213,7 @@ and at 8 Mbit/s with 20 ms. At 2 Mbit/s and 80 ms and at 8 Mbit/s and 20 ms that
 floor at the link's rate, ended by the deadline and the budget. Everywhere else it reads
 a floor below the link, and the floor is the association's own ramp, not the path's: a
 session that opens on path C cannot send faster at first either. The ignored
-measurement `path_c_ramp_to_the_link_rate` (`agents/roomlerd/src/media_train.rs:2161`)
+measurement `path_c_ramp_to_the_link_rate` (`agents/roomlerd/src/media_train.rs:2164`)
 keeps 16 messages waiting and records when the last round trip, of 200 ms at least,
 first carried 80 % of the link's payload rate:
 
@@ -3129,12 +3129,17 @@ the quiet grid cell at 8 Mbit/s and 80 ms, and three of 240 noisy runs broke P-a
 Each break went through the rate estimate, whose limits stand as found (above). So
 `cargo test` runs only what timing cannot flip:
 - the forty-one machine tests, which drive the rules on readings made up by hand;
-- the five named cells, which ended on a floor (`budget` or `deadline`) and broke
+- four of the five named cells, which ended on a floor (`budget` or `deadline`) and broke
   nothing in eleven unpaced runs, six of them inside the loaded lib suite. Paced, each run
   alone, they held in four runs of five; in the fifth the two viewer's window cells
   failed, when a stall started the cap (above). With the cap on trial they held in five
   runs of five (the cap on trial, above), and with the claim put to the test as well
-  (4a-3d, above);
+  (4a-3d, above). The fifth, the viewer's window on path I, is a measurement since
+  2026-12-23. In two runs on a busy Windows runner the samples came up to 129 ms apart
+  on a round trip of 82 ms, and one of them put the cap on trial in the first two rounds.
+  The train then spent its write budget at 25,200 and at 54,000 bytes, so it never met
+  the window of 65,536. It read a floor both times. The path C cell still checks the
+  window in CI;
 - the pacer's own tests in the fork, in the check "Vendored webrtc-sctp tests" (`docs/testing.md`).
 
 The stall cells stay measurements. Timing can flip each one that 4a-3b's rule fails and
@@ -3151,17 +3156,17 @@ turns at least one of them red.
 The four ready cells, a first frame ready at 0.3 s (P-g), are measurements too. Each
 checks a ready floor, and a bound on the reading's time: at most 300 ms and ten of the
 writer's 1 ms steps from the first step to the stop (`ready_is_a_floor`,
-`agents/roomlerd/src/media_train.rs:2117`). That time is the runner's, not the machine's.
+`agents/roomlerd/src/media_train.rs:2120`). That time is the runner's, not the machine's.
 A busy runner takes its step late and breaks the bound, as a full lib run did on
 2026-11-28 at 310.1 ms and 4a-3d's first pass on a busy host did at 339 ms (above), and a
 SACK it delivers late can end the train on `delay` before the frame is ready. The gate for
 P-g is the machine test `a_ready_frame_ends_it_with_a_floor`
-(`:2328`): on readings made up by hand, a step that reads the frame ready stops the train
+(`:2331`): on readings made up by hand, a step that reads the frame ready stops the train
 at that step, on `ready`, a floor with no high edge.
 
-The 24 grid cells, the four noise cells, the twelve stall cells and the four ready cells
-are ignored. They are run alone before a change to the train merges, and their numbers
-are recorded here:
+The 24 grid cells, the four noise cells, the twelve stall cells, the four ready cells and
+the path I window cell are ignored. They are run alone before a change to the train merges,
+and their numbers are recorded here:
 
 ```
 cargo test -p roomlerd --lib media_train::cells -- --ignored --skip shallow_buffer_stops_on_loss --skip grid_under_noise --skip ramp
@@ -3171,7 +3176,8 @@ cargo test -p roomlerd --lib media_train::cells -- --ignored --skip shallow_buff
 |---|---|
 | `cells::path_{i,c}_{0_4,2,8,50}_mbps_{20,80,250}_ms` | ignored, a measurement (D44): the 24 grid cells |
 | `cells::path_{i,c}_{0_4,2}_mbps_250_ms_under_noise` | ignored, a measurement (D44): the four noise cells, a busy runner's seeded noise on the slow links at 250 ms |
-| `cells::path_c_a_shallow_buffer_reads_a_floor_or_stops_on_loss`, `cells::path_{i,c}_a_peer_window_limit_is_a_floor`, `cells::path_{i,c}_a_link_with_room_ends_on_budget_or_deadline` | the named cells, run by `cargo test` |
+| `cells::path_c_a_shallow_buffer_reads_a_floor_or_stops_on_loss`, `cells::path_c_a_peer_window_limit_is_a_floor`, `cells::path_{i,c}_a_link_with_room_ends_on_budget_or_deadline` | the named cells, run by `cargo test` |
+| `cells::path_i_a_peer_window_limit_is_a_floor` | ignored, a measurement (D44): the viewer's window on path I, a floor that the window and not the congestion window holds, on a runner that delivers its SACKs in time |
 | `cells::path_i_a_shallow_buffer_stops_on_loss` | ignored, a measurement (D44): D43's cell, green paced, run with `--ignored` |
 | `cells::path_{i,c}_a_window_of_0_3_s_at_{80,250}_ms_reads_a_floor` | ignored, a measurement (D44): the four ready cells, a first frame ready at 0.3 s (P-g), each a ready floor within 300 ms and ten steps; the gate is `machine::a_ready_frame_ends_it_with_a_floor` |
 | `cells::path_i_8_mbps_20_ms_stalls_{in_the_first_round,mid_climb,before_the_cap}`, `cells::path_i_a_shallow_buffer_stalls_{in_the_first_round,mid_climb,before_the_cap}`, `cells::path_{i,c}_a_peer_window_stalls_{in_the_first_round,mid_climb,before_the_stop}` | ignored, a measurement (D44): the twelve stall cells, each a cell above with a host stall of 40 ms; each must read as its cell does without it |
@@ -4477,7 +4483,7 @@ cells, which gate CI, and its shaped-link cells, which measure it.
 (`media_train.rs:817`), `extend_run` (`:1023`), `run_stands` (`:1053`), `run_rates` (`:1066`),
 `disperse` (`:966`) and `close_round` (`:1214`). It never calls `judge` (`:841`). Beside a stream
 the cap is the target's from the first step, so no round is held at a cap, and `close_round`
-judges delay alone. The module is a child of `media_train` (`media_train.rs:3726`), so it sees the
+judges delay alone. The module is a child of `media_train` (`media_train.rs:3729`), so it sees the
 train's private items. The open-time train is unchanged: `Train::step` (`:659`), its helpers and
 every constant it reads are byte for byte as they were, and its 46 non-ignored cells pass.
 
