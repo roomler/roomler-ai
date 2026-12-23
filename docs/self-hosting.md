@@ -707,6 +707,9 @@ docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost up -d
 `pull` alone fetches what the file you already have names. A source install replaces the last
 two lines with `up -d --build`.
 
+If your copy of the file names no `coturn_data` volume before that `git pull`, this `up -d` leaves two small
+volumes behind. To remove them later, [note their names first](#volumes-an-older-install-left-behind).
+
 Schema migrations run at startup and are leader-gated, so it is safe to restart
 into a newer build. They only run forward, so take a [backup](#backups) before a
 large jump.
@@ -723,18 +726,37 @@ now. The first `up -d` on the new file leaves the old ones without a container, 
 later upgrade adds to them. They hold nothing you need: coturn's has only the `turndb` its
 image ships, and mongo's is empty.
 
-They are small, so leaving them there does no harm. To remove them, list what each unused
-anonymous volume on the host holds:
+They are small, so leaving them there does no harm. To remove them, write down **this stack's**
+two names before that first `up -d`, while its containers still hold them:
 
 ```bash
-for v in $(docker volume ls -q --filter dangling=true --filter label=com.docker.volume.anonymous); do
-  echo "$v: $(docker run --rm -v "$v:/v:ro" busybox ls -A /v | head -5 | tr '\n' ' ')"
-done
+for s in mongo:/data/configdb coturn:/var/lib/coturn; do
+  id=$(docker compose -f docker-compose.selfhost.yml --env-file .env.selfhost ps -aq "${s%%:*}")
+  docker inspect "$id" --format "{{range .Mounts}}{{if eq .Destination \"${s#*:}\"}}{{.Name}}{{end}}{{end}}"
+done | grep -E '^[0-9a-f]{64}$' | tee old-volumes.txt
 ```
 
-Then `docker volume rm <name>` for each that shows only `turndb`, or nothing at all.
-⚠️ Leave every other one, and do not run `docker volume prune` instead: it removes the
-unused anonymous volumes of every stack on the host, and another project's may hold its data.
+It prints one long name for each. If it prints nothing, there is nothing to remove. After the
+update, once the stack is up, read what the two hold:
+
+```bash
+while read -r v; do
+  if docker volume inspect "$v" >/dev/null && out=$(docker run --rm -v "$v:/v:ro" busybox ls -A /v </dev/null); then
+    echo "$v: $(printf '%s' "${out:-(empty)}" | tr '\n' ' ')"
+  else
+    echo "$v: NOT READ, leave it"
+  fi
+done < old-volumes.txt
+```
+
+Then `docker volume rm <name>` for a line that says `turndb` and nothing else, or `(empty)`.
+`NOT READ` means that the read failed, and says nothing about what the volume holds.
+
+⚠️ **Remove no volume whose name you did not note before the update.** Afterwards nothing tells
+this stack's from another's: a second coturn stack that is stopped has an unused volume with only
+`turndb` too. If the update has already run, leave the two where they are. And do not run
+`docker volume prune`: it removes the unused anonymous volumes of every stack on the host, and
+another project's may hold its data.
 
 ### Agent updates
 
