@@ -579,8 +579,8 @@ The docs:
 ## Decisions
 
 **Ruled by the operator on 2026-12-23: one-row Macs only, and one read.** What follows from it: P2, the two-row Mac, is
-not built, and AC7 falls with it. The read is C6, the fast user switch. P3, the root daemon's own panel, is read on a
-one-row Mac too (C17, C18) and the ruling does not name it, so P3 and AC8 stay open.
+not built, AC7 falls with it, and AC9 loses C11 to C14. The read is C6, the fast user switch. P3, the root daemon's own
+panel, is read on a one-row Mac too (C17, C18) and the ruling does not name it, so P3 and AC8 stay open.
 
 The operator decided D1–D4 on 2026-11-20, each as recommended
 ([#4054, the operator's comment](https://github.com/gjovanov/roomler-ai/issues/4054#issuecomment-7045443260)). The
