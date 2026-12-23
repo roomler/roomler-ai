@@ -286,6 +286,8 @@ impl PtyProcess {
         // can both wait on it, and racing over which one closes it.
         let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<u32>();
         let pc_for_waiter = pc.clone();
+        #[cfg(test)]
+        let pid_seen = pi.dwProcessId;
         tokio::task::spawn_blocking(move || {
             let process = process; // whole-value capture; see the pumps below
             // SAFETY: a handle this closure owns for its whole lifetime.
@@ -311,7 +313,11 @@ impl PtyProcess {
             // a timing workaround for a handle bug and never delivered a byte.
             // Removed rather than kept "just in case" — a sleep whose purpose
             // is misremembered is how teardown latency becomes permanent.
+            #[cfg(test)]
+            let exited = std::time::SystemTime::now();
             pc_for_waiter.close();
+            #[cfg(test)]
+            waiter_saw(pid_seen, exited);
             let _ = exit_tx.send(code);
         });
 
@@ -482,6 +488,21 @@ impl Drop for PtyProcess {
         // refilling — the reason a naive teardown hangs.
         self.kill_group();
     }
+}
+
+/// EVIDENCE for #4146, not for merge: when each shell's process exited and its
+/// pseudoconsole was closed.
+#[cfg(test)]
+pub(crate) static WAITER: std::sync::Mutex<
+    Vec<(u32, std::time::SystemTime, std::time::SystemTime)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn waiter_saw(pid: u32, exited: std::time::SystemTime) {
+    WAITER
+        .lock()
+        .unwrap()
+        .push((pid, exited, std::time::SystemTime::now()));
 }
 
 impl PtyHandle {
@@ -873,6 +894,83 @@ mod tests {
             err.contains("credentials"),
             "the refusal must be explicit about WHY, got {err:?}"
         );
+    }
+
+    /// EVIDENCE for #4146, not for merge: how long after its shell's exit a
+    /// terminal's output ends, while this process starts children that inherit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn evidence_4146_a_child_started_beside_a_shell() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let beside: Vec<_> = (0..2)
+            .map(|_| {
+                let (stop, started) = (stop.clone(), started.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let child = std::process::Command::new("ping")
+                            .args(["-n", "30", "127.0.0.1"])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                            .unwrap();
+                        let mut s = started.lock().unwrap();
+                        s.push(child);
+                        if s.len() >= 60 {
+                            let mut c: std::process::Child = s.remove(0);
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        drop(s);
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                })
+            })
+            .collect();
+        let who = crate::exec::RunAs::Daemon;
+        let mut said = String::new();
+        for n in 0..25 {
+            let t0 = std::time::Instant::now();
+            let mut pty = PtyProcess::spawn(
+                Some("exit 7"),
+                "xterm",
+                WinSize { cols: 80, rows: 24 },
+                &who,
+            )
+            .unwrap();
+            let mut buf = [0u8; 4096];
+            let end = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+                while pty.read(&mut buf).await.unwrap() > 0 {}
+            })
+            .await;
+            let ended = std::time::SystemTime::now();
+            let ms = t0.elapsed().as_millis();
+            let gap = match &mut pty.exit_rx {
+                Some(rx) => match rx.try_recv() {
+                    Ok(_) => WAITER
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(_, e, _)| ended.duration_since(*e).unwrap_or_default().as_millis())
+                        .min(),
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            said += &format!(
+                "round {n}: total {ms} ms, end after exit {gap:?} ms, in time {}\n",
+                end.is_ok()
+            );
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for b in beside {
+            b.join().unwrap();
+        }
+        for mut c in started.lock().unwrap().drain(..) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        panic!("EVIDENCE beside\n{said}");
     }
 
     /// `console_user` is now ATTEMPTED (P4b) rather than refused outright — but

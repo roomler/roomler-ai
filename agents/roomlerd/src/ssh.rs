@@ -6272,6 +6272,117 @@ mod tests {
         assert_eq!(exit, Some(0));
     }
 
+    /// EVIDENCE for #4146, not for merge. A shell's channel, timed: what it
+    /// said when, and when its process exited.
+    #[cfg(windows)]
+    async fn timed_shell(
+        session: &russh::client::Handle<TestClient>,
+        early: bool,
+        typed: &str,
+    ) -> String {
+        let t0 = std::time::Instant::now();
+        let mut shell = session.channel_open_session().await.unwrap();
+        shell
+            .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        shell.request_shell(true).await.unwrap();
+        if early {
+            shell.data(typed.as_bytes()).await.unwrap();
+        }
+        let mut out = Vec::new();
+        let (mut first, mut prompt, mut typed_at, mut status) = (None, None, None, None);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while let Some(msg) = shell.wait().await {
+                let now = t0.elapsed().as_millis();
+                match msg {
+                    russh::ChannelMsg::Data { ref data } => {
+                        first.get_or_insert(now);
+                        out.extend_from_slice(data);
+                        if prompt.is_none() && String::from_utf8_lossy(&out).contains("PS ") {
+                            prompt = Some(now);
+                            if !early {
+                                shell.data(typed.as_bytes()).await.unwrap();
+                                typed_at = Some(now);
+                            }
+                        }
+                    }
+                    russh::ChannelMsg::ExitStatus { exit_status } => {
+                        status = Some((exit_status, now));
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .is_ok();
+        let end = t0.elapsed().as_millis();
+        let tail: String = if ended {
+            String::new()
+        } else {
+            format!(" SCREEN {:?}", String::from_utf8_lossy(&out))
+        };
+        format!(
+            "early {early} first {first:?} prompt {prompt:?} typed {typed_at:?} status {status:?} \
+             end {end} ended {ended}{tail}"
+        )
+    }
+
+    #[cfg(windows)]
+    async fn evidence_rounds(seed: u8, early: bool) {
+        let begun = std::time::Instant::now();
+        let mut said = String::new();
+        let mut round = 0;
+        while begun.elapsed() < std::time::Duration::from_secs(200) {
+            let _slot = exec_slot().await;
+            let (key, line) = client_key(seed);
+            let addr = serve_one(&cfg_with_mode(vec![line], Some("daemon"))).await;
+            let session = connect(addr, key).await;
+            let t0 = std::time::Instant::now();
+            let command = exec_in_background(&session, "echo command-ran").await;
+            let ended = timed_shell(&session, early, "exit\r\n").await;
+            let shell_ms = t0.elapsed().as_millis();
+            let ran = command.done.await.unwrap();
+            said += &format!(
+                "round {round}: {ended} | shell {shell_ms} command {} {:?}\n",
+                t0.elapsed().as_millis(),
+                ran.2
+            );
+            round += 1;
+        }
+        panic!("EVIDENCE rounds early={early}\n{said}");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_evidence_4146_early() {
+        evidence_rounds(97, true).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_evidence_4146_after_the_prompt() {
+        evidence_rounds(98, false).await;
+    }
+
+    /// What a shell leaves behind, and when its channel ends: a program with a
+    /// window's subsystem, which no console's close reaches.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_evidence_4146_left_behind() {
+        let dir = std::env::temp_dir().join(format!("roomlerd-4146-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("sleep.vbs");
+        std::fs::write(&script, "WScript.Sleep 45000\r\n").unwrap();
+        let (key, line) = client_key(99);
+        let addr = serve_one(&cfg_with_mode(vec![line], Some("daemon"))).await;
+        let session = connect(addr, key).await;
+        let left = format!("wscript.exe //B '{}'\r\nexit\r\n", script.display());
+        let with = timed_shell(&session, false, &left).await;
+        let without = timed_shell(&session, false, "exit\r\n").await;
+        panic!("EVIDENCE left behind\nwith: {with}\nwithout: {without}\n");
+    }
+
     /// THE session bound (A1): a grant's `session_secs` now ENDS the session.
     /// `ssh_limits::MAX_SESSION_SECS` always said "after which the agent
     /// closes it" — before this slice, nothing did, and the field was carried,
