@@ -706,8 +706,8 @@
       </v-card>
     </v-dialog>
 
-    <!-- Call started notification -->
-    <v-snackbar v-model="callSnackbar" :timeout="8000" color="success" location="top right">
+    <!-- Call started notification: its Join never sits on the remote viewer's Disconnect (#5078) -->
+    <v-snackbar v-model="callSnackbar" :timeout="8000" color="success" :location="route.meta.noticesAtBottom ? 'bottom left' : 'top right'">
       {{ callSnackbarText }}
       <template #actions>
         <v-btn variant="text" @click="joinCallFromSnackbar">Join</v-btn>
