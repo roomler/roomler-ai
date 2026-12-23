@@ -154,9 +154,18 @@ async function bootWebcodecs(init: Record<string, unknown>) {
   await import('@/workers/rc-webcodecs-worker')
   const onmessage = scope.onmessage!
   onmessage({ data: { type: 'init-canvas', canvas: fakeCanvas(), ...init } })
-  const readable = new ReadableStream<unknown>({ start() {} })
+  let ctl!: ReadableStreamDefaultController<unknown>
+  const readable = new ReadableStream<unknown>({
+    start(c) {
+      ctl = c
+    },
+  })
   const writable = new WritableStream<unknown>({ write() {} })
   await scope.onrtctransform!({ transformer: { readable, writable, options: { codec: 'h264' } } })
+  // One encoded frame through the transform: it clears the worker's 3 s
+  // watchdog, which would otherwise outlive the test (#5119).
+  ctl.enqueue({ type: 'key', timestamp: 0, data: new ArrayBuffer(8) })
+  await vi.waitFor(() => expect(posted.some((m) => m.type === 'first-encoded-frame')).toBe(true))
   let ts = 0
   return () => {
     ts += 1
@@ -203,6 +212,19 @@ describe.each([
       // The decoded frame IS the page here, so the score is perfect.
       expect(read.ssim.mean).toBeCloseTo(1, 6)
       expect(read.ssim.p5).toBeCloseTo(1, 6)
+    }
+  })
+})
+
+describe('N15 — the rc-webcodecs-worker boot above', () => {
+  it('leaves no timer of the worker behind: its 3 s watchdog would fire after the test (#5119)', async () => {
+    await import('@/workers/rc-webcodecs-worker')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await bootWebcodecs({})
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
     }
   })
 })
