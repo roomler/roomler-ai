@@ -3353,8 +3353,8 @@ fn owes_a_flush(frame_count: u64, spent: bool) -> bool {
 /// `async_depth=1` it is the only one. So the next frame is answered
 /// `MFX_WRN_DEVICE_BUSY` for good, and the wrapper asks again with no bound
 /// (`:2541-2545`), 500 µs apart, which an MSVC build rounds to `Sleep(0)`
-/// (`libavutil/time.c`): a core, for good. Windows' runtime is closed; the field
-/// saw it do exactly this.
+/// (`libavutil/time.c`): a core, for good. Windows' runtime is closed: the field
+/// saw this error and then a busy core, and nobody took that thread's stack.
 fn spends_the_encoder(name: &str, e: &ffmpeg_next::Error) -> bool {
     name.ends_with("_qsv") && matches!(e, ffmpeg_next::Error::InvalidData)
 }
