@@ -747,14 +747,36 @@
             a later entry puts a file at that path (a replacement, which is what
             this install wants). Every other entry stays as it was.
 
-          Not on an uninstall, whose deletes are wanted. No rollback partner:
-          a rollback takes the delete back itself, or, under a hold that
-          outlasts it, puts the old file in after it (both measured in #5113,
-          docs/installation.md). Both are Return="ignore" and return success
-          after a logged miss: an action failing here would stop updates.
+          Not on an uninstall, whose deletes are wanted. A rollback takes the
+          delete back itself, or, under a hold that outlasts it, puts the old
+          file in after it (both measured in #5113, docs/installation.md), so
+          it needs no partner but where something older is pending, below. Both
+          are Return="ignore": an action failing here would stop updates.
           SpareInstalledFiles sorts after RegisterService, so WiX numbers it
           after every action scheduled after InstallFiles and theirs stay as
           docs/installation.md records them.
+
+          #5113: a replacement an EARLIER install left for the boot is not this
+          install's, and it holds an older file: a failed upgrade's under a hold
+          that outlasted its rollback, or one that worked and still waits for its
+          restart (3010). The spare keeps it, as it keeps this install's own, and
+          the boot would put that file over the new one: product N+1 with the
+          roomlerd.exe of N. ListInstalledFiles runs before anything of this
+          install is scheduled, so what it finds there is older; where it finds
+          any it names them to two more actions, and only then do those run:
+
+          - DropOlderReplacements (commit, LocalSystem) takes them out, with the
+            deletes they completed, and has the boot delete the older copies.
+            Commit, so only once the install has succeeded: after a rollback the
+            older one can still be what the installed product needs. Not in a
+            maintenance run: that may leave the file alone, and what is pending
+            is the same product's. This install's own is not in the list, so it
+            stays.
+          - SpareInstalledFilesOnRollback (the spare, in a rollback, right after
+            RemoveExistingProducts and so right before that removal is undone).
+            Windows Installer takes the FIRST delete of a path back there. With
+            an older pair in front that is not its own, and its own would stay
+            last, with nothing after it: no roomlerd.exe after the boot.
         -->
         <CustomAction
             Id='ListInstalledFiles'
@@ -767,6 +789,20 @@
             BinaryKey='RoomlerMsiCa'
             DllEntry='SpareInstalledFiles'
             Execute='deferred'
+            Impersonate='no'
+            Return='ignore' />
+        <CustomAction
+            Id='SpareInstalledFilesOnRollback'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='SpareInstalledFiles'
+            Execute='rollback'
+            Impersonate='no'
+            Return='ignore' />
+        <CustomAction
+            Id='DropOlderReplacements'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='DropOlderReplacements'
+            Execute='commit'
             Impersonate='no'
             Return='ignore' />
 
@@ -790,6 +826,13 @@
             </Custom>
             <Custom Action='SpareInstalledFiles' After='InstallFiles'>
                 NOT (REMOVE="ALL")
+            </Custom>
+            <!-- #5113: only where an earlier install left a replacement. -->
+            <Custom Action='SpareInstalledFilesOnRollback' After='RemoveExistingProducts'>
+                SpareInstalledFilesOnRollback AND NOT (REMOVE="ALL")
+            </Custom>
+            <Custom Action='DropOlderReplacements' After='SpareInstalledFiles'>
+                DropOlderReplacements AND NOT Installed AND NOT (REMOVE="ALL")
             </Custom>
             <Custom Action='RegisterService' After='InstallFiles'>
                 NOT (REMOVE="ALL")

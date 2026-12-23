@@ -1143,14 +1143,31 @@ jobs:
           $at = [ordered]@{}
           foreach ($a in 'InstallValidate', 'ListInstalledFiles', 'InstallInitialize', 'InstallFiles', 'CleanupLegacyPerUser',
                          'RegisterService', 'SetRestoreServiceEnvironment', 'RestoreServiceEnvironment', 'DisableSystemContext',
-                         'KeepSystemContext', 'RollbackSystemContext', 'EnableSystemContext', 'SpareInstalledFiles') { $at[$a] = Get-Seq $a }
+                         'KeepSystemContext', 'RollbackSystemContext', 'EnableSystemContext', 'SpareInstalledFiles',
+                         'RemoveExistingProducts', 'SpareInstalledFilesOnRollback', 'ProcessComponents', 'DropOlderReplacements') { $at[$a] = Get-Seq $a }
           Write-Host (($at.Keys | ForEach-Object { "$_=$($at[$_])" }) -join ' ')
           if (-not ($at.InstallValidate -lt $at.ListInstalledFiles -and $at.ListInstalledFiles -lt $at.InstallInitialize)) {
             throw 'ListInstalledFiles does not run between InstallValidate and InstallInitialize'
           }
-          $before = @($at.Keys | Where-Object { $_ -notin 'InstallValidate', 'ListInstalledFiles', 'InstallInitialize', 'SpareInstalledFiles' } | ForEach-Object { $at[$_] })
+          $before = @($at.Keys | Where-Object { $_ -notin 'InstallValidate', 'ListInstalledFiles', 'InstallInitialize', 'SpareInstalledFiles', 'DropOlderReplacements' } | ForEach-Object { $at[$_] })
           if ($at.SpareInstalledFiles -le ($before | Measure-Object -Maximum).Maximum) {
             throw "SpareInstalledFiles ($($at.SpareInstalledFiles)) does not come after InstallFiles and every action scheduled after it"
+          }
+          # #5113 — the older replacements, only where the list found one: out in
+          # the commit script (0x200), so only once the install has succeeded, and
+          # never in a maintenance run; the spare again in a rollback (0x100),
+          # right after RemoveExistingProducts, so before that removal is undone.
+          if (-not ($at.RemoveExistingProducts -lt $at.SpareInstalledFilesOnRollback -and $at.SpareInstalledFilesOnRollback -lt $at.ProcessComponents)) {
+            throw 'SpareInstalledFilesOnRollback does not come right after RemoveExistingProducts'
+          }
+          if ($at.DropOlderReplacements -le $at.SpareInstalledFiles) { throw 'DropOlderReplacements does not come after SpareInstalledFiles' }
+          foreach ($r in @('DropOlderReplacements', 'DropOlderReplacements AND NOT Installed AND NOT (REMOVE="ALL")', 0xE40),
+                         @('SpareInstalledFilesOnRollback', 'SpareInstalledFilesOnRollback AND NOT (REMOVE="ALL")', 0xD40)) {
+            $condition = (Get-Field (Get-Row "SELECT Condition FROM InstallExecuteSequence WHERE Action='$($r[0])'") 'StringData').Trim()
+            $type = [int](Get-Field (Get-Row "SELECT Type FROM CustomAction WHERE Action='$($r[0])'") 'IntegerData')
+            Write-Host "$($r[0]) Type $type on $condition"
+            if ($condition -ne $r[1]) { throw "$($r[0]) runs on $condition, want $($r[1])" }
+            if (($type -band 0xFC0) -ne $r[2]) { throw "$($r[0]) has Type $type, want the option bits $($r[2])" }
           }
           # #5113 — a rollback puts SystemContext back as it was: the capture runs
           # before anything touches the service, and RollbackSystemContext runs the
@@ -1236,10 +1253,10 @@ jobs:
             throw 'the custom-action DLL needs a DLL that a fresh Windows does not have'
           }
           $exports = (& $dumpbin /exports $dll) -join "`n"; if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports exited $LASTEXITCODE" }
-          foreach ($e in 'CaptureServiceEnvironment', 'CaptureSystemContext', 'RestoreServiceEnvironment', 'ListInstalledFiles', 'SpareInstalledFiles') {
+          foreach ($e in 'CaptureServiceEnvironment', 'CaptureSystemContext', 'RestoreServiceEnvironment', 'ListInstalledFiles', 'SpareInstalledFiles', 'DropOlderReplacements') {
             if ($exports -notmatch "\b$e\b") { throw "the DLL does not export $e" }
           }
-          Write-Host 'OK: the DLL imports only what Windows ships, and exports its five entry points'
+          Write-Host 'OK: the DLL imports only what Windows ships, and exports its six entry points'
           # Negative control: the same crate built WITHOUT +crt-static imports the
           # VC++ runtime, and the audit has to say so.
           $neg = @(Get-Problems "$env:RUNNER_TEMP\msi-ca\plain-crt.dll")

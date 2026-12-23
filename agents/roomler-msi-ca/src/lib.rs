@@ -91,13 +91,39 @@
 //!   replacement. Every other operation stays, byte for byte.
 //!
 //! An uninstall keeps its deletes: they are what it wants. The spare needs no
-//! rollback partner: a rollback takes the delete back by itself, by the
+//! rollback partner where nothing older is pending for the path (#5113, below):
+//! a rollback takes the delete back by itself, by the
 //! `FileUndoRebootReplace` Windows Installer writes into the rollback script
 //! beside it. Measured in #5113 with a hold that ended before the rollback, and
 //! a new `roomlerd.exe` of an equal version and of a newer one. Under a hold that
 //! outlasted the rollback a delete stayed, as the first half of a replacement:
 //! the entry after it renames the old product's file onto the path. Both actions
 //! are `Return="ignore"` and return success after a logged miss, like the carry's.
+//!
+//! ## #5113 — a replacement an EARLIER install left does not outlive this one
+//!
+//! That pair stays until the next boot, and so does the one of an upgrade that
+//! worked under a hold (exit 3010). An upgrade that succeeds before that boot
+//! would lose its own `roomlerd.exe` to the older one there: the spare keeps
+//! the pair, because by its shape alone it is what an install wants for a
+//! replacement of its own. The difference is whose it is, and that is read off
+//! the time: `ListInstalledFiles` runs before anything of this install is
+//! scheduled, so a rename onto one of its files that is pending THEN is older
+//! ([`pending_ops::replacements_of`]). Where it finds one:
+//!
+//! - [`msi::DropOlderReplacements`]: commit, as LocalSystem, on a first install
+//!   or an upgrade. It takes those renames out, then the deletes that nothing
+//!   completes any more ([`pending_ops::drop_older`]), and leaves the older
+//!   copies to be deleted at the boot. Windows Installer runs a commit action
+//!   only once the install has succeeded, so a rollback finds the older pair as
+//!   it was: it can be the file the installed product still waits for.
+//! - `SpareInstalledFilesOnRollback`: the spare again, in a rollback, before the
+//!   old product's removal is undone. That undo takes the first delete of the
+//!   path back, the older pair's, and leaves this install's own as the last
+//!   entry: no `roomlerd.exe` after the boot.
+//!
+//! Neither runs where rollback is turned off by policy (`DisableRollback`): there
+//! the older pair stays, as before.
 
 pub mod carry;
 
