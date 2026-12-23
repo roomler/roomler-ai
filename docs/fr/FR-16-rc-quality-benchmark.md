@@ -248,7 +248,7 @@ competitors". Engineering may use the numbers; the public pages never print them
       `roomler exec` does not target, so the operator runs those at each console (the
       2026-11-02 decision on #798).
       **Cut 2026-12-23.** L1 stays as shipped: it ran on seven hosts and its `fallback` verdict was seen on real
-      hosts. Not read: zeus and the five console rows named above.
+      hosts. Not read: the hosts named above as still owed.
 - *(cut by the operator on 2026-12-23, not met)* L2 produces an N×N pair matrix with carrier + RTT + goodput.
   **Cut 2026-12-23.** Never started.
 - *(cut by the operator on 2026-12-23, not met)* L3 reproduces a known-bad cell (MacBook → CORPLAP-1 H.265) and a known-good cell
