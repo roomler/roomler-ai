@@ -152,7 +152,7 @@ built **without a wire-format change**: the 13-byte video header already carried
   send-queue wait is *inside* the measured age.
 - **An echo on the same clock.** A new `rc:clock` control verb echoes `t0`
   verbatim plus the agent's epoch µs (`peer.rs:3758` `clock_echo_json`, handled at
-  `:12074`). The browser probes it every stats tick and keeps the **lowest-RTT**
+  `:12086`). The browser probes it every stats tick and keeps the **lowest-RTT**
   sample of the last 8 (`useRemoteControl.ts:7644` `CLOCK_RING`, `:7648`
   `sendClockProbe`): both clocks are fixed-origin, so the offset is a constant and
   min-RTT bounds the asymmetry error to RTT/2 of the best probe.
