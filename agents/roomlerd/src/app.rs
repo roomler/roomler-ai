@@ -1139,8 +1139,8 @@ enum ServiceAction {
         /// (`updater::should_self_unenroll`, #1683).
         ///
         /// With `--as-service`, the per-Machine MSI's (#5110, Windows): the old
-        /// product's removal waits for the service's host to be gone too, and
-        /// leaves the service registered. It records nothing yet: that mark is
+        /// product's removal, and a repair or a reinstall (#5122), waits for the
+        /// service's host to be gone too, and leaves the service registered. It records nothing yet: that mark is
         /// FR-153's (P1b).
         #[arg(long, hide = true)]
         for_upgrade: bool,
@@ -8530,9 +8530,13 @@ mod tests {
     /// apart. The rollback action comes right before the stop, so that a rollback,
     /// which plays the script backwards, runs it once the old product's files are
     /// back. installer-smoke reads the same from the built MSI.
+    ///
+    /// #5122 — a maintenance run (a repair, the same MSI again) stops it too:
+    /// Restart Manager is off for the package, so nothing else would.
     #[test]
     fn an_upgrade_keeps_the_per_machine_service_and_an_uninstall_removes_it() {
-        const UPGRADE: &str = r#"REMOVE="ALL" AND UPGRADINGPRODUCTCODE"#;
+        const UPGRADE: &str =
+            r#"(REMOVE="ALL" AND UPGRADINGPRODUCTCODE) OR (Installed AND NOT (REMOVE="ALL"))"#;
         const UNINSTALL: &str = r#"REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE"#;
         let wxs = include_str!("../wix-perMachine/main.wxs");
         let element = |open: &str, close: &str| -> String {
@@ -8594,6 +8598,26 @@ mod tests {
                 },
             })
         ));
+    }
+
+    /// #5122 — the per-Machine MSI ends no program but its own service: Restart
+    /// Manager is off for it (`Disable`; under `DisableShutdown` an upgrade with a
+    /// UI stops at a dialog), and a silent run that names no REBOOT never restarts
+    /// Windows over a file another program holds. Neither is conditioned on
+    /// anything a release could forget to pass.
+    #[test]
+    fn the_per_machine_msi_ends_no_program_of_somebody_elses() {
+        let wxs = include_str!("../wix-perMachine/main.wxs");
+        let words = wxs.split_whitespace().collect::<Vec<_>>().join(" ");
+        for want in [
+            "<Property Id='MSIRESTARTMANAGERCONTROL' Value='Disable' />",
+            "<CustomAction Id='SilentRunNeverRestarts' Property='REBOOT' Value='ReallySuppress' />",
+            "<Custom Action='SilentRunNeverRestarts' Before='FindRelatedProducts'> \
+             UILevel=2 AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE </Custom>",
+        ] {
+            assert_eq!(words.matches(want).count(), 1, "{want}");
+        }
+        assert_eq!(wxs.matches("Id='MSIRESTARTMANAGERCONTROL'").count(), 1);
     }
 
     /// #3230 — the log role of the commands around those the MSIs run: the same

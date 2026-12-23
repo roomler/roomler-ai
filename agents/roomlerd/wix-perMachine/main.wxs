@@ -354,6 +354,43 @@
         <Property Id='ARPURLINFOABOUT' Value='https://roomler.ai/' />
 
         <!--
+          #5122: an MSI run of ours ends what is ours, and nobody else's program.
+          With no property here Windows Installer hands every file in use to
+          Restart Manager, and in a silent run that shuts down whoever has one
+          of our files open: the `Roomler` service, and with it a scanner, an
+          inventory service, or the program that started the install. So the
+          product stops its own service in every run that replaces or removes
+          its files (StopServiceForUpgrade, UnregisterService), and Restart
+          Manager is off for this package.
+
+          "Disable" and not "DisableShutdown": both leave other programs alone,
+          but under the second an upgrade run by hand with a UI stops at a
+          dialog that asks the person to close the service (Cancel, Retry,
+          Ignore), and under the first it runs through (measured on a hosted
+          runner, docs/installation.md).
+
+          An upgrade opens one Restart Manager session for this product and one
+          for the removal of the old one, each by its own package's property,
+          and only the removal's shuts anything down (measured). So this counts
+          from the first update FROM a release that has it, and every such
+          release has StopServiceForUpgrade (#5110). An update from an older one
+          runs as it always did.
+        -->
+        <Property Id='MSIRESTARTMANAGERCONTROL' Value='Disable' />
+
+        <!--
+          #5122: a file another program holds is replaced beside it, and Windows
+          Installer then asks for a restart. A silent run that was told nothing
+          about restarts does not ask, it restarts Windows, and every program on
+          the machine goes. `msiexec /f` cannot even be told: it takes no
+          property (#3455). So a silent run (UILevel 2) that names no REBOOT
+          ends 3010 instead. A run with a UI still asks the person, and a REBOOT
+          on the command line stands. An old product's removal inside an
+          upgrade leaves this to the run it is part of.
+        -->
+        <CustomAction Id='SilentRunNeverRestarts' Property='REBOOT' Value='ReallySuppress' />
+
+        <!--
           Postinstall hook: register the SCM service immediately
           after the EXE lands on disk. Runs deferred + non-
           impersonated (i.e. as LocalSystem since this is perMachine)
@@ -445,10 +482,14 @@
           wait for a marked entry, the carry of the Environment below and the
           watcher's registration stay for updates from older ones.
 
-          Restart Manager has stopped the service already where it is on (in
-          this removal's InstallValidate). Where it is off by policy this is
-          the stop, before RemoveFiles. A plain stop, as the delete's was:
-          FR-153 (P1b) gives it the mark that keeps an ephemeral device's row.
+          #5122: nothing else stops the service, since Restart Manager is off
+          for this package, and so a maintenance run (a repair, the same MSI
+          again) runs this too, before RemoveFiles and InstallFiles: a repair
+          that replaces files under the running service ended with a restart of
+          Windows (#3455). Every such run ends in a SystemContext action, which
+          starts the service again. A plain stop, as the delete's was, and as
+          that action's own restart is: FR-153 (P1b) gives it the mark that
+          keeps an ephemeral device's row.
         -->
         <CustomAction
             Id='StopServiceForUpgrade'
@@ -466,8 +507,8 @@
           among them. The service is stopped by then, or runs the failed
           product's roomlerd.exe under the name Windows Installer moved it to,
           where RollbackSystemContext restarted it; so this is a restart, not a
-          start. Restart Manager starts what it stopped after a rollback too,
-          but only where it is on, and it leaves a running service alone.
+          start. #5122: a maintenance run that fails is the same, on this
+          product's own files.
           The bound is a transition's: the steps before it may have used most of
           the 10 min after which a self-update's watcher ends msiexec.
         -->
@@ -807,6 +848,10 @@
             Return='ignore' />
 
         <InstallExecuteSequence>
+            <!-- #5122: before anything can decide that a restart is needed. -->
+            <Custom Action='SilentRunNeverRestarts' Before='FindRelatedProducts'>
+                UILevel=2 AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE
+            </Custom>
             <!--
               #3375: before InstallInitialize, so before the old product's
               removal (MajorUpgrade is afterInstallInitialize), which deletes
@@ -887,13 +932,14 @@
             </Custom>
             <!--
               #5110: an upgrade's removal of this product stops the service and
-              keeps it, and the rollback partner comes right before it.
+              keeps it, and the rollback partner comes right before it. #5122:
+              and so does a maintenance run.
             -->
             <Custom Action='StopServiceForUpgrade' Before='UnregisterService'>
-                REMOVE="ALL" AND UPGRADINGPRODUCTCODE
+                (REMOVE="ALL" AND UPGRADINGPRODUCTCODE) OR (Installed AND NOT (REMOVE="ALL"))
             </Custom>
             <Custom Action='RestartServiceOnRollback' Before='StopServiceForUpgrade'>
-                REMOVE="ALL" AND UPGRADINGPRODUCTCODE
+                (REMOVE="ALL" AND UPGRADINGPRODUCTCODE) OR (Installed AND NOT (REMOVE="ALL"))
             </Custom>
         </InstallExecuteSequence>
     </Product>

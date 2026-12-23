@@ -350,8 +350,8 @@ pub fn uninstall() -> Result<()> {
     first_err.map_or(Ok(()), Err)
 }
 
-/// #5110 — the per-Machine MSI's `StopServiceForUpgrade`: the old product's
-/// removal during a major upgrade stops the service and leaves it registered
+/// #5110 — the per-Machine MSI's `StopServiceForUpgrade`: a major upgrade's
+/// removal, and a repair (#5122), stops the service and leaves it registered
 /// ([`lifecycle::stop_and_keep`]), and the new product's [`install`] rewrites
 /// the entry in place. Answers what it found; a service that did not stop in
 /// time is an error, which the MSI ignores and the installer log keeps.

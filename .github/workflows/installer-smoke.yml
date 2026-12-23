@@ -1179,12 +1179,23 @@ jobs:
           Write-Host "RollbackSystemContext runs $undo, declared as $undoVerb; CaptureSystemContext=$(Get-Seq 'CaptureSystemContext') on $undoOn"
           if ($undo -ne '[RoomlerSystemContextUndo]' -or $undoVerb -ne 'disable-system-context') { throw "RollbackSystemContext runs $undo, declared as '$undoVerb'" }
           if ($undoOn -ne 'ENABLE_SYSTEM_CONTEXT="1" AND NOT (REMOVE="ALL")') { throw "CaptureSystemContext runs on $undoOn" }
+          # #5122 — Restart Manager is off for the package, so no run of it ends a
+          # program that is not ours, and a silent run that names no REBOOT never
+          # restarts Windows over a file such a program holds.
+          $rm = Get-Field (Get-Row "SELECT Value FROM Property WHERE Property='MSIRESTARTMANAGERCONTROL'") 'StringData'
+          $quiet = Get-Field (Get-Row "SELECT Target FROM CustomAction WHERE Action='SilentRunNeverRestarts' AND Source='REBOOT'") 'StringData'
+          $quietOn = (Get-Field (Get-Row "SELECT Condition FROM InstallExecuteSequence WHERE Action='SilentRunNeverRestarts'") 'StringData').Trim()
+          Write-Host "MSIRESTARTMANAGERCONTROL=$rm; SilentRunNeverRestarts=$(Get-Seq 'SilentRunNeverRestarts') sets REBOOT=$quiet on $quietOn"
+          if ($rm -ne 'Disable') { throw "MSIRESTARTMANAGERCONTROL is '$rm', want Disable" }
+          if ($quiet -ne 'ReallySuppress' -or $quietOn -ne 'UILevel=2 AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE') { throw "SilentRunNeverRestarts sets REBOOT=$quiet on $quietOn" }
+          if ((Get-Seq 'SilentRunNeverRestarts') -ge (Get-Seq 'InstallValidate')) { throw 'SilentRunNeverRestarts does not run before InstallValidate' }
           # #5110 — the old product's removal in an upgrade stops the service and
           # keeps it; only an uninstall deletes it. The rollback action sits right
           # before the stop, and both before RemoveFiles, so a rollback runs it
           # once the old product's files are back. Rollback 0x100, deferred 0x400,
           # as LocalSystem 0x800, and never able to fail the upgrade 0x40.
-          $upgrade = 'REMOVE="ALL" AND UPGRADINGPRODUCTCODE'
+          # #5122 — and a repair or a reinstall stops it the same way.
+          $upgrade = '(REMOVE="ALL" AND UPGRADINGPRODUCTCODE) OR (Installed AND NOT (REMOVE="ALL"))'
           $removal = @(
             @('RestartServiceOnRollback', $upgrade, 0xD40),
             @('StopServiceForUpgrade', $upgrade, 0xC40),
@@ -1557,9 +1568,11 @@ jobs:
             Edit-Msi $path @("UPDATE ``CustomAction`` SET ``Target``='$verb --refused-by-installer-smoke' WHERE ``Action``='$action'")
           }
           # #5110 — the removal of a release before it: an upgrade deletes the
-          # service, and nothing stops it first or restarts it in a rollback.
+          # service, and nothing stops it first or restarts it in a rollback. It is
+          # from before #5122 as well: Restart Manager is on for it.
           function Set-OldStyle([string]$path) {
             Edit-Msi $path @(
+              "DELETE FROM ``Property`` WHERE ``Property``='MSIRESTARTMANAGERCONTROL'",
               "UPDATE ``InstallExecuteSequence`` SET ``Condition``='REMOVE=""ALL""' WHERE ``Action``='UnregisterService'",
               "UPDATE ``InstallExecuteSequence`` SET ``Condition``='0' WHERE ``Action``='StopServiceForUpgrade'",
               "UPDATE ``InstallExecuteSequence`` SET ``Condition``='0' WHERE ``Action``='RestartServiceOnRollback'"
@@ -1590,8 +1603,15 @@ jobs:
             $path
           }
 
-          # #5110 — Restart Manager stops the service in an upgrade before any step
-          # of ours does. A policy turns it off, and then nothing else does.
+          # #5110 — in an upgrade from a release before #5122 Restart Manager stops the
+          # service before any step of ours does. A policy turns it off for every
+          # package, and then the old product's own step does.
+          #
+          # #5122 — off for every per-Machine step of this job but one, from the first
+          # install on. Restart Manager shuts down whoever has a file of ours open, and
+          # that was the runner's own daemon: jobs were lost to it (#3810). A build of
+          # this branch turns it off for itself; the old-style products and the released
+          # MSIs do not. The step that tests Restart Manager turns it on, and off again.
           function Set-RestartManager([bool]$on) {
             $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer'
             if ($on) { Remove-ItemProperty -Path $policy -Name 'DisableAutomaticApplicationShutdown' -ErrorAction SilentlyContinue; return }
@@ -1769,6 +1789,7 @@ jobs:
             }
           }
 
+          Set-RestartManager $false
           try {
             foreach ($n in 1, 3, 4) { Set-OldStyle (Join-Path $out "pm-$n.msi") }
             Invoke-Msi '/i' (Join-Path $out 'pm-1.msi') (Join-Path $logDir 'pm-1.log') 'ENABLE_SYSTEM_CONTEXT=1'
@@ -1848,12 +1869,7 @@ jobs:
             & sc.exe config Roomler start= disabled | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "sc config exited $LASTEXITCODE" }
             $since = [DateTime]::UtcNow
-            Set-RestartManager $false
-            try {
-              Invoke-Msi '/i' (Join-Path $out 'pm-6.msi') (Join-Path $logDir 'pm-6.log') ''
-            } finally {
-              Set-RestartManager $true
-            }
+            Invoke-Msi '/i' (Join-Path $out 'pm-6.msi') (Join-Path $logDir 'pm-6.log') ''
             Assert-NoRestartManager 'v6' (Join-Path $logDir 'pm-6.log')
             $stops = @(Get-InstallerLog $since 'stopped for the upgrade service=')
             $stops | ForEach-Object { Write-Host "v6: $_" }
@@ -1924,7 +1940,10 @@ jobs:
       # (#3455 measured the same on a lab machine). As `/i REINSTALL=ALL
       # REINSTALLMODE=a` it takes REBOOT=ReallySuppress, and the server's own
       # Command Line in the log has to show it. A repair that still needs a
-      # restart then ends 3010 with its log: that is #3455, the product's half.
+      # restart then ends 3010 with its log: that was #3455, the product's half.
+      # Since #5122 the package stops its service before it replaces the files, and
+      # with Restart Manager off here nothing else could have.
+      # Negative control: with it off and no stop of our own a repair ends 3010.
       # #3810 — it passes in 3 to 4 s; 6 min leaves its one 300 s deadline room.
       - name: "A repair over the running per-Machine service never restarts Windows, and keeps the mode and the entries (#3754, #3455)"
         timeout-minutes: 6
@@ -1934,7 +1953,7 @@ jobs:
           . $env:PM_CELLS
           $msi = Join-Path $out 'pm-6.msi'
           $log = Join-Path $logDir 'pm-6-repair.log'
-          $is3455 = '#3455: the package does not free its own files before InstallFiles on a repair over the running service, so Windows Installer can only replace them at a restart. It is the product''s open bug, not this workflow''s'
+          $is3455 = '#3455, #5122: the package has to stop its own service before InstallFiles on a repair, or Windows Installer can only replace its files at a restart (StopServiceForUpgrade, main.wxs)'
           $cmd = @()
           try {
             # A repair reconfigures the entry in place (#3115): nothing to carry.
@@ -2307,15 +2326,12 @@ jobs:
               $since = [DateTime]::UtcNow
               $log = Join-Path $logDir "pm-9-by-hand-$mode.log"
               $ended = 'exited 0'
-              Set-RestartManager $false
               try {
                 Invoke-Installer -Label "msiexec /i pm-9.msi by hand, SystemContext $mode" -FilePath 'msiexec.exe' -Log $log -NoAnnotation -Tail 0 `
                   -Arguments "/i `"$path`" /qn /norestart /l*v `"$log`" ENABLE_SYSTEM_CONTEXT=1"
               } catch {
                 if ($_.Exception.Message -notlike '*exited 1603*') { throw }
                 $ended = 'exited 1603'
-              } finally {
-                Set-RestartManager $true
               }
               if ($ended -ne 'exited 1603') { throw "the installer $ended, want 1603" }
               Assert-NoRestartManager $label $log

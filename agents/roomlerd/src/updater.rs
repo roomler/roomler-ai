@@ -212,11 +212,11 @@ pub fn decide_defer_as_before(
 }
 
 /// Work an installer would cut short: file transfers in flight, plus an
-/// active screen recording (FR-85). An update restarts the daemon, and the
-/// Windows installer's Restart Manager kills the recorder child outright
-/// (it holds the image being replaced) — the partial survives and is
-/// finalized `interrupted` later, but it is not the recording the person
-/// was making. Same defer budget as a transfer: ≤ MAX_CONSECUTIVE_DEFERS.
+/// active screen recording (FR-85). An update restarts the daemon, and its
+/// recorder child finishes the file then; from a Windows release before #5122
+/// the installer's Restart Manager can kill it first, and the partial is
+/// finalized `interrupted` later. Neither is the recording the person was
+/// making. Same defer budget as a transfer: ≤ MAX_CONSECUTIVE_DEFERS.
 pub(crate) fn active_work() -> usize {
     let transfers = crate::files::active_transfer_count();
     #[cfg(feature = "recording")]
