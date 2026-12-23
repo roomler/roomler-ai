@@ -4,6 +4,33 @@
 # lasts as a 3010, not repeat it at every check, and finish by itself afterwards.
 # Runs on a throwaway Windows runner, as an administrator.
 . "$PSScriptRoot\held-common.ps1"
+# #5132 - somebody without administrator rights, as the person is whom the desktop app
+# and the worker of an attended install run as. The account lives as long as the runner.
+$person = [pscredential]::new('smoke-person', (ConvertTo-SecureString "Aa1!$([guid]::NewGuid())" -AsPlainText -Force))
+$personDir = Join-Path $env:SystemDrive 'smoke-person'
+function New-Person {
+  $user = ([ADSI]"WinNT://$env:COMPUTERNAME,computer").Create('User', $person.UserName)
+  $user.SetPassword($person.GetNetworkCredential().Password)
+  $user.SetInfo()
+  $users = ([Security.Principal.SecurityIdentifier]'S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value.Split('\')[-1]
+  ([ADSI]"WinNT://$env:COMPUTERNAME/$users,group").Add($user.Path)
+  New-Item -ItemType Directory -Path $personDir -Force | Out-Null
+  & icacls.exe $personDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls exited $LASTEXITCODE" }
+}
+# What `roomlerd $arguments` says to that person, with this job's feed.
+function Invoke-AsPerson([string]$label, [string]$arguments) {
+  $out = Join-Path $personDir "$label.txt"
+  $script = Join-Path $personDir "$label.cmd"
+  "@set ROOMLERD_UPDATE_URL=$feed/releases", "@`"$exe`" $arguments > `"$out`" 2>&1", '@exit /b %ERRORLEVEL%' | Set-Content -LiteralPath $script -Encoding ascii
+  $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/c `"$script`"" -Credential $person -LoadUserProfile -WorkingDirectory $personDir -WindowStyle Hidden -PassThru
+  $null = $p.Handle
+  if (-not $p.WaitForExit(120000)) { $p.Kill($true); throw "${label}: roomlerd $arguments had not ended after 120 s" }
+  $said = @(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)
+  $said | ForEach-Object { Write-Host "${label}: $_" }
+  Write-Host "${label}: exit $($p.ExitCode)"
+  $said -join ' '
+}
 # The line of an MSI log that says that the package holds a restart back.
 function Get-HeldBack([string]$label) { @(Select-String -LiteralPath (Join-Path $logDir "$label.log") -Pattern "Adding REBOOT property\. Its value is 'ReallySuppress'" | ForEach-Object { $_.Line.Trim() })[0] }
 $u1 = New-Release '0.4.9101' 'u1.msi'
@@ -76,6 +103,24 @@ try {
   if ($r.Started) { Add-Wrong 'held-3-next-check: the update was repeated over the held file' }
   if ($r.Stops -or $r.NewProcess) { Add-Wrong 'held-3-next-check: the service was stopped' }
   if ($r.Record.note -notmatch 'another program') { Add-Wrong "held-3-next-check: the record does not say what it waits for: $($r.Record.note)" }
+
+  # #5132 - and it is said as what it is: that release is installed, and a restart of
+  # Windows puts the file in. No failed check, and no update on offer. Windows refuses a
+  # person without administrator rights the look at the file, which used to read as
+  # "nobody holds it": the desktop app offered the update at every check, and its button
+  # took the device offline for nothing.
+  $waits = '0\.4\.9103 is installed, but roomlerd\.exe is still .*restart of Windows'
+  if ($r.Said -notmatch "^Staying on .*$waits") { Add-Wrong "held-3-next-check: self-update does not say that the release waits for a restart: $($r.Said)" }
+  New-Person
+  $was = @{ Id = Get-FileId; Pid = Get-ServicePid }
+  $said = Invoke-AsPerson 'held-3-a-person-checks' 'self-update --check-only'
+  if ($said -notmatch "^Staying on .*$waits") { Add-Wrong "held-3-a-person-checks: a check does not say that the release waits for a restart: $said" }
+  else {
+    # Only then: where the check still offers it, this would ask for administrator rights.
+    $said = Invoke-AsPerson 'held-3-a-person-updates' 'self-update'
+    if ($said -notmatch "^Staying on .*$waits" -or $said -match 'Spawning') { Add-Wrong "held-3-a-person-updates: self-update does not leave the release to a restart: $said" }
+  }
+  if ((Get-ServicePid) -ne $was.Pid -or (Get-FileId) -ne $was.Id) { Add-Wrong 'held-3-a-person: the service was stopped, or the file replaced' }
 
   # 4. The program is gone: the same release goes in to the end, without a restart.
   Stop-Holder $h
