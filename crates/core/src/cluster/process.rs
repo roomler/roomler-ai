@@ -16,6 +16,7 @@
 //! | `pod` | its pod id |
 //! | `started_at`, `seen_at` | its first and its last beat, one each [`BEAT`], by the database's clock |
 //! | `stopped_at` | set by an orderly stop ([`stop`]) |
+//! | `asked_at` | set by a pod that found it silent; the next beat takes it off again |
 //!
 //! **A process is gone** when it stopped, or when BOTH stores have lost it:
 //! no beat for [`SILENT_FOR`], and Redis answers that the pod's record is
@@ -23,6 +24,12 @@
 //! pod whose writes to the database wait is slow, not gone. An error is not
 //! an answer: while Redis does not say, nothing is decided. A server that
 //! runs without Redis goes by the beats alone.
+//!
+//! **And it was asked.** Right after the database was away, the first pod to
+//! reach it finds every other one silent, though their beats are seconds
+//! away. So a silence counts only once it was seen while the database
+//! answers: the pod that finds it writes `asked_at`, and only a process that
+//! has not answered with a beat for [`ANSWERS_WITHIN`] is gone.
 //!
 //! The record goes 30 days after its last beat; the rows it speaks for are
 //! ended minutes after it.
@@ -49,6 +56,14 @@ pub const BEAT: Duration = Duration::from_secs(15);
 /// four times what Redis keeps a pod's record.
 pub const SILENT_FOR: Duration = Duration::from_secs(180);
 
+/// A process that has not beaten for this long is asked, long before
+/// [`SILENT_FOR`] is over, so that asking delays nobody's end.
+const ASKED_AFTER: Duration = Duration::from_secs(60);
+
+/// How long a process that was asked has for its next beat: the pause between
+/// two, the most one may take, and as much again.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(50);
+
 /// The most one beat may take. A beat the database took and answered too late
 /// is only a beat.
 const BEAT_WITHIN: Duration = Duration::from_secs(10);
@@ -61,7 +76,8 @@ const STOP_WITHIN: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Life {
     Running,
-    /// Its beats stopped and Redis does not say, so nothing is decided.
+    /// Its beats stopped, and it was not asked long enough ago or Redis does
+    /// not say: nothing is decided.
     Unknown,
     /// It is gone: its last sign of life, and how long ago that was.
     Gone {
@@ -99,8 +115,9 @@ async fn beat(rows: &Collection<Document>, pod: &PodIdentity, stopping: bool, wi
     if stopping {
         set.insert("stopped_at", "$$NOW");
     }
+    let beaten = vec![doc! { "$set": set }, doc! { "$unset": "asked_at" }];
     let write = rows
-        .update_one(doc! { "_id": &pod.epoch }, vec![doc! { "$set": set }])
+        .update_one(doc! { "_id": &pod.epoch }, beaten)
         .upsert(true);
     match tokio::time::timeout(within, async { write.await }).await {
         Ok(Ok(_)) => {}
@@ -146,7 +163,10 @@ pub async fn lives(
         .aggregate(vec![
             doc! { "$match": { "_id": { "$in": epochs } } },
             doc! { "$set": { "last_seen": { "$ifNull": [ "$stopped_at", "$seen_at" ] } } },
-            doc! { "$set": { "silent_ms": { "$subtract": [ "$$NOW", "$last_seen" ] } } },
+            doc! { "$set": {
+                "silent_ms": { "$subtract": [ "$$NOW", "$last_seen" ] },
+                "asked_ms": { "$subtract": [ "$$NOW", "$asked_at" ] },
+            } },
         ])
         .await?;
     while let Some(record) = found.try_next().await? {
@@ -177,8 +197,18 @@ async fn life_of(core: &Core, epoch: &str, record: &Document) -> Life {
     if record.get_datetime("stopped_at").is_ok() {
         return gone;
     }
+    let asked = record
+        .get_i64("asked_ms")
+        .ok()
+        .map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0)));
+    if asked.is_none() && silent >= ASKED_AFTER {
+        ask(core, epoch, last_seen).await;
+    }
     if silent < SILENT_FOR {
         return Life::Running;
+    }
+    if asked.is_none_or(|since| since < ANSWERS_WITHIN) {
+        return Life::Unknown;
     }
     let Some(directory) = &core.cluster_directory else {
         return gone;
@@ -190,6 +220,16 @@ async fn life_of(core: &Core, epoch: &str, record: &Document) -> Life {
             debug!(%pod, %epoch, %e, "pod process: Redis does not say whether it runs");
             Life::Unknown
         }
+    }
+}
+
+/// Ask a silent process for a beat, unless one came since `last_seen`. A write
+/// that fails is tried again by the next look.
+async fn ask(core: &Core, epoch: &str, last_seen: &DateTime) {
+    let silent = doc! { "_id": epoch, "seen_at": last_seen, "asked_at": Bson::Null };
+    let asked = vec![doc! { "$set": { "asked_at": "$$NOW" } }];
+    if let Err(e) = records(core).update_one(silent, asked).await {
+        debug!(%epoch, %e, "pod process: a silent one could not be asked");
     }
 }
 

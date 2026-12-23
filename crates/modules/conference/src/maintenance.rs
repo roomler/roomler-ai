@@ -193,6 +193,10 @@ async fn open_sessions(state: &ConferenceState) -> Result<Vec<OpenSession>, mong
 /// a call that ends under them would put them out of it. A person who is back
 /// by then has a session of their new socket, and stays.
 ///
+/// A leave is several writes, and a run can end between two of them. What such
+/// a run leaves behind has no open session, so each run also finishes the
+/// calls it finds so (`call::finish_cut_leaves`).
+///
 /// Returns how many sessions this pod ended. Two pods at once end each once.
 pub async fn end_call_sessions_of_gone_pods(state: &ConferenceState) -> anyhow::Result<u64> {
     let open = open_sessions(state).await?;
@@ -229,6 +233,12 @@ pub async fn end_call_sessions_of_gone_pods(state: &ConferenceState) -> anyhow::
     }
     if ended > 0 {
         info!(ended, "call sessions of pods that are gone: ended");
+    }
+    let finished = crate::call::finish_cut_leaves(state)
+        .await
+        .map_err(|e| anyhow::anyhow!("the calls nobody is left in: {e}"))?;
+    if finished > 0 {
+        info!(finished, "calls a cut leave left in progress: ended");
     }
     Ok(ended)
 }

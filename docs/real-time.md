@@ -177,9 +177,9 @@ sequenceDiagram
 | Socket back | `stores/conference.ts:825` `onSocketBack`, `:843` `rejoin` | The page's side of a socket close: a page in a call whose socket came back under another connection enters the call again on it, session and media ([below](#a-call-follows-its-pages-socket-5041)) |
 | A miss | `dao/room.rs:973`, the close itself `close_sessions` (`:1047`) | A leave or a socket close whose connection **never held** a session in that room closes the person's open sessions there that have no connection id: a page whose join went out before its socket had an id, or an older client's. A connection that holds its own session never touches them. Nor does one that held a session and closed it, because it is leaving twice: a repeated leave, a leave racing its socket's close, a leave after the call ended. A closed session keeps its `connection_id`, so the filter can tell (`$ne` on `sessions.connection_id`) |
 | Sweep | `maintenance.rs:68` `close_orphaned_call_state`, every rollup cycle | Closes the open sessions in rooms that are **not** `in_progress`. A room in progress is skipped, so the sweep never reaches a session that keeps its call's count above 0 |
-| Nobody in it | `call.rs:41` `start_call_after_an_orphan` (`:585`), `dao/room.rs:1287` `end_orphaned_call` | A call in progress that has held nobody for a minute, such as a start whose join never came, has no leave left to end it. The next `call/start` ends it and begins a new one, which tells the room ([below](#a-call-left-in-progress-with-nobody-in-it-5048)) |
+| Nobody in it | `call.rs:41` `start_call_after_an_orphan` (`:629`), `dao/room.rs:1287` `end_orphaned_call` | A call in progress that has held nobody for a minute, such as a start whose join never came, has no leave left to end it. The next `call/start` ends it and begins a new one, which tells the room ([below](#a-call-left-in-progress-with-nobody-in-it-5048)) |
 | Boot | `maintenance.rs:26` `stale_call_reset`, at startup under the lease (`crates/modules/conference/src/lib.rs:298`) | No call outlives a server start: every `in_progress` room is ended, then the sweep runs |
-| Pod gone | `maintenance.rs:197` `end_call_sessions_of_gone_pods`, on every pod: at boot, whoever holds the lease, and each minute | A dying pod runs no socket's close, so its people's sessions stay open. Each one whose connection a gone process held leaves the call as its socket's close would have had it leave ([below](#what-a-pod-that-is-gone-leaves-open-5056-5059)) |
+| Pod gone | `maintenance.rs:201` `end_call_sessions_of_gone_pods`, on every pod: at boot, whoever holds the lease, and each minute | A dying pod runs no socket's close, so its people's sessions stay open. Each one whose connection a gone process held leaves the call as its socket's close would have had it leave ([below](#what-a-pod-that-is-gone-leaves-open-5056-5059)) |
 | Room deleted | `crates/modules/chat/src/room.rs:373`, `dao/room.rs:348` `cascade_delete` | The room's `room_members` rows go with its document, and their sessions with them. The call ends for everyone in it, on the pod serving it ([below](#a-room-deleted-mid-call-ends-its-call)) |
 
 What a leave naming connection C may close:
@@ -338,11 +338,11 @@ flowchart TD
 
 | Part | Where | Rule |
 |---|---|---|
-| The check | `crates/modules/conference/src/call.rs:41`, `start_call_after_an_orphan` (`:585`) | Every `call/start` runs it before its transition (`start_call`). A check that fails is logged, and the start goes on as before it |
+| The check | `crates/modules/conference/src/call.rs:41`, `start_call_after_an_orphan` (`:629`) | Every `call/start` runs it before its transition (`start_call`). A check that fails is logged, and the start goes on as before it |
 | Nobody in it | `crates/services/src/dao/room.rs:1287` `end_orphaned_call` | The call is `in_progress` with `participant_count` 0, no session of the room is open, and none closed within the window |
-| The window | `ORPHANED_AFTER` (`call.rs:559`), 60 s | Counted from the later of the call's start (`actual_start_time`) and the last close of a session in the room. A call begun or emptied seconds ago is no orphan, however long the meeting has run |
-| The end | `dao/room.rs:1310` | One `find_one_and_update` on the room with every condition in its filter, writing what `end_call` writes: `ended`, `actual_end_time`, `current_call_id` unset. Of two pods' starts racing, one ends the call and one wins the transition. A join landing between the sessions' read and the room's write pushes its session before it bumps the count, so its session belongs to the new call |
-| The stats record | `call.rs:604` | The orphan's `call_sessions` record closes with `end_reason: "orphaned"` (`ORPHANED`, `:562`). The new call gets its own, as every transition does |
+| The window | `ORPHANED_AFTER` (`call.rs:596`), 60 s | Counted from the later of the call's start (`actual_start_time`) and the last close of a session in the room. A call begun or emptied seconds ago is no orphan, however long the meeting has run |
+| The end | `dao/room.rs:1298` | One `find_one_and_update` on the room with every condition in its filter, writing what `end_call` writes: `ended`, `actual_end_time`, `current_call_id` unset. Of two pods' starts racing, one ends the call and one wins the transition. A join landing between the sessions' read and the room's write pushes its session before it bumps the count, so its session belongs to the new call |
+| The stats record | `call.rs:642` | The orphan's `call_sessions` record closes with `end_reason: "orphaned"` (`ORPHANED`, `:599`). The new call gets its own, as every transition does |
 | Left out | | No `room:call_ended`: the start that follows at once says the call is on, and a page rejoining that room would take an end as its leave (`ui/src/stores/ws.ts:906`). The media room stays: the start claims or routes it (`call.rs:56`), and the new call takes it over |
 
 **A pod roll is never taken for an orphan.** What each moment of a roll leaves in the store:
@@ -383,7 +383,9 @@ flowchart TD
     P -->|"ws_sessions.epoch, or the first 8 digits<br/>of the session's connection_id"| D{"its record in pod_processes"}
     D -->|"stopped_at is set"| G["gone"]
     D -->|"a beat within 3 min"| L["running: left alone"]
-    D -->|"no beat for 3 min"| Q{"roomler:pod-alive names<br/>this process?"}
+    D -->|"no beat for 3 min"| A{"asked for a beat<br/>50 s ago or more?"}
+    A -->|no| U
+    A -->|"yes, and none came"| Q{"roomler:pod-alive names<br/>this process?"}
     Q -->|yes| L
     Q -->|"no answer from Redis"| U["not decided: left alone,<br/>asked again in a minute"]
     Q -->|"absent, or another process's"| G
@@ -395,18 +397,22 @@ flowchart TD
 |---|---|---|
 | The process on record | `crates/core/src/cluster/process.rs`, collection `pod_processes` | One record a process, not a pod: a pod id is a node's address, which the next process on it takes over. A beat every 15 s by the database's clock, the first one before the pod serves, and `stopped_at` from an orderly stop (`shutdown_cleanup`) |
 | Gone | `process.rs` `life_of` | It stopped, or both stores have lost it. A pod whose writes to the database wait is slow, and Redis still hears it. A Redis that does not answer decides nothing. A server without Redis goes by the beats alone |
+| Asked first | `process.rs` `ask`, `asked_at` | When both stores were away, the first pod to reach the database finds every other one silent, though its beat is seconds away. So the pod that finds a process silent for a minute writes `asked_at` on its record, which that process's next beat takes off again. Only one that left the question open for 50 s (`ANSWERS_WITHIN`), with the database answering, is gone |
 | Whose a call session is | `crates/core/src/cluster/identity.rs` `connection_id`, `epoch_of` | The connection id is a UUID whose first group is the epoch of the process that holds the socket. The page's `call/join` may reach another pod, so the session cannot ask the pod that wrote it |
 | A socket's row | `crates/core/src/user_analytics.rs` `end_rows_of_gone_pods` | Ends at the process's last sign of life, never at the sweep's clock and never before it began, with `end_source: "pod_gone"`. Should its own pod turn out to be alive, that pod's close still has the last word (`close_row`) |
 | A row that names no process | the same | Written before #5059. It ends when it began before the process now on its pod did, or when nobody runs that pod. Nothing says when its socket ended, so it ends where it began: a visit, with no time |
 | A call session | `maintenance.rs` `end_call_sessions_of_gone_pods` | The normal leave, dated at the last sign of life: media on another pod, session, count, and the call when nobody else is in it. It waits until the process has been gone for `ORPHANED_AFTER` (60 s), so a roll's pages are back by then: a person who joined again holds a session of the new socket and stays |
 | Two pods at once | | Every write is conditional on the row being open, so each row ends once and the count drops once |
+| A leave cut between its writes | `call.rs` `finish_cut_leaves`, `dao/room.rs` `calls_nobody_is_left_in` | A leave closes the session, lowers the count, then ends the call. A pod that stops drops the sweep it is in, and the database can refuse the second write. No session is open then, so nobody is left to leave. Each run therefore also ends the calls in progress that people joined and nobody has been in for 60 s, with `room:call_ended`, and puts a count nobody holds to 0. A call that was started and not joined yet goes on: its page may still be asking for the camera |
 
-A crash is seen 3 to 4 minutes after it, an orderly stop at the next minute. A session with no
+A crash is seen 3 to 4 minutes after it by a pod that ran beside it, and 1 to 3 minutes after its
+own boot by one that starts later; an orderly stop at the next minute. A session with no
 connection id (an older client's join) names no socket: the boot's reset is still what ends it.
 
 **Tests.** `crates/tests/src/gone_pod_tests.rs`: the end time, a slow pod, a pod restarted at the
 same address, a Redis that does not answer, rows from before, a call only a gone pod held, two
-pods at once, a person who came back, and an orderly stop.
+pods at once, a person who came back, an orderly stop, a run cut between its writes, a leave
+under way and a start not yet joined, and a live pod right after both stores were away.
 
 ### Who may use `media:*`: the participants of the call
 

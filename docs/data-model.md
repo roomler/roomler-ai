@@ -306,7 +306,7 @@ Raw event streams with short TTLs, rolled up hourly/daily by an in-server task
 | `stats_sockets` | 90 d | FR-162: one document per pod, process and hour, written by the pod itself: for each socket role how many identities peaked at how many sockets, and what the socket budget did or would have done. Counts, and no identity (`crates/core/src/ws/budget_record.rs`) |
 | `page_views` | 90 d | SPA route-change beacons (paths normalized server-side) |
 | `ws_sessions` | 90 d | One row a person's socket: who, which org, browser, platform, country, from when to when, and the pod and process (`epoch`) that held it. A row whose process is gone is ended by another pod, at that process's last sign of life, with `end_source: "pod_gone"` ([real-time.md](real-time.md#what-a-pod-that-is-gone-leaves-open-5056-5059)) |
-| `pod_processes` | 30 d | One record a server process (`_id` is its epoch): its pod, when it began, its last beat (every 15 s, the database's clock), and `stopped_at` after an orderly stop (`crates/core/src/cluster/process.rs`) |
+| `pod_processes` | 30 d | One record a server process (`_id` is its epoch): its pod, when it began, its last beat (every 15 s, the database's clock), `asked_at` while another pod waits for its next beat, and `stopped_at` after an orderly stop (`crates/core/src/cluster/process.rs`) |
 
 ## Index & retention summary
 
