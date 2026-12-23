@@ -2532,7 +2532,7 @@ jobs:
             Edit-Msi $path @(
               "UPDATE ``Property`` SET ``Value``='$version' WHERE ``Property``='ProductVersion'",
               "UPDATE ``Property`` SET ``Value``='{$([guid]::NewGuid().ToString().ToUpperInvariant())}' WHERE ``Property``='ProductCode'",
-              "UPDATE ``File`` SET ``Version``='$version.0' WHERE ``File``='roomler_agent_exe'",
+              "UPDATE ``File`` SET ``Version``='$version.0' WHERE ``FileName``='roomlerd.exe'",
               "DELETE FROM ``Upgrade``",
               "INSERT INTO ``Upgrade`` (``UpgradeCode``, ``VersionMax``, ``Attributes``, ``ActionProperty``) VALUES ('{$code}', '$version', 1, 'WIX_UPGRADE_DETECTED')",
               "INSERT INTO ``Upgrade`` (``UpgradeCode``, ``VersionMin``, ``Attributes``, ``ActionProperty``) VALUES ('{$code}', '$version', 2, 'WIX_DOWNGRADE_DETECTED')"
