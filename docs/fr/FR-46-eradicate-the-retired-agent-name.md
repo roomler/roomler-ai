@@ -1,6 +1,14 @@
 # FR-46 — Eradicate `roomler-agent` as a live name
 
-**Issue**: [#1051](https://github.com/gjovanov/roomler-ai/issues/1051) · **Status**: P0 (spec) · **Predecessor**: [FR-21](FR-21-retire-obsolete-binary-names.md) (#809, DONE)
+**CLOSED 2026-12-23** (#1051). The goal is reworded by the operator's ruling of 2026-12-23: only documented anchors
+are left, and their count never rises unseen. 628 live anchors remain by design, so `anchors = 0` is not met and is no
+longer asked for.
+The three criteria not met stay open boxes below, pinned in `scripts/fr-ac-debt-baseline.txt`.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit.
+
+**Issue**: [#1051](https://github.com/gjovanov/roomler-ai/issues/1051) · **Status before the close**: P0 (spec) · **Predecessor**: [FR-21](FR-21-retire-obsolete-binary-names.md) (#809, DONE)
 
 ## Goal
 
@@ -345,26 +353,39 @@ that updates across the first tunnel release carrying it, on today's spelling.
 
 ## Acceptance criteria
 
-- [~] `name-audit.sh` reports **`anchors = 0`** — the counter is the LIVE class — and CI blocks on it.
+- [x] **Reworded 2026-12-23 by the operator:** only documented anchors are left, never rising. **Met:** `name-audit.sh
+      --check --strict` blocks in CI with `unclassified=0`, `anchors=628`, `records=8` and `paths=0` at the closing pin, and
+      each class and the condition it waits on is in `docs/retired-names.md`. The count is pinned in both directions, so a
+      rise needs a reviewed line of the baseline in the same PR.
+      *As first written, not met:* `name-audit.sh` reports **`anchors = 0`** — the counter is the LIVE class — and CI
+      blocks on it.
       **Half met 2026-10-26**: CI blocks (the `name-audit` job runs `--check --strict`, `ci.yml:3040`,
       green on master); **open**: `anchors = 651`, the classes and the condition each waits on are in
       the endgame table below and in `docs/retired-names.md`
-- [ ] no runtime path, service name, scheduled task, env var, log filename, wire value or
+- [ ] *(replaced by the reworded goal of 2026-12-23, not met)* no runtime path, service name, scheduled task, env var, log filename, wire value or
       bundle identity read or written by shipping code contains a retired name — **open** (2026-10-26):
       the wire value is half-moved (P4 step 2, legacy arm still answered), the env prefix is
       searched-not-read (P2b), the appdirs tree is read by design (P3 KEEP), the peer-presence
       path is written today, the tunnel lane still publishes the retired asset prefix (P1c)
-- [~] every remaining occurrence is `RECORD`-classified with a stated reason, and the record
+      **Replaced 2026-12-23** by the reworded goal, not met as written. What still reads or writes a retired name is what the anchors
+      document: the config fallback, the MSI identity, the wire arms and the tunnel lane's asset prefix.
+- [~] *(replaced by the reworded goal of 2026-12-23, not met)* every remaining occurrence is `RECORD`-classified with a stated reason, and the record
       count is pinned exactly (a new one is a deliberate, reviewed act). **Half met**: the pin
       (`records == baseline`, both directions, `name-audit.sh:594`) is enforced by CI and moved 3 → 8
       on 2026-10-26 for the rename table in `docs/retired-names.md`; **open**: "every remaining
       occurrence" is RECORD only once `anchors = 0`
-- [ ] a pre-rename host upgrades to the FR-46 build and keeps its enrolled identity **or** is
+      **Replaced 2026-12-23** by the reworded goal, not met as written: an occurrence is a documented anchor or a pinned record.
+- [ ] *(dropped by the operator on 2026-12-23, not met)* a pre-rename host upgrades to the FR-46 build and keeps its enrolled identity **or** is
       re-enrolled by a documented, proven procedure — decided per class, recorded here
+      **Dropped 2026-12-23.** Not proven: no pre-rename host was read end to end across the change. The config
+      fallback that keeps its enrollment stays, by design. P1c step 1's read, a tunnel-only host updating across it,
+      is not recorded here either, and step 2 stays unbuilt.
 - [x] `roomlerd-*` assets are published and every picker in the fleet finds them — **FIELD-PROVEN 2026-08-31 on 0.4.40** (measured, not reasoned; see the log below)
 - [x] macOS: Screen Recording + Accessibility granted in the agent log — **field-verified
       2026-09-01 on 0.4.41** after the operator re-approved (`macOS permissions: Screen
       Recording + Accessibility both granted`, user-session agent, fresh start)
+- [x] **Docs** (added at the close; the FR is older than the rule): [`docs/retired-names.md`](../retired-names.md) has the
+      audit, the two marker classes, the rename table and the classes left, with diagrams, linked from `docs/README.md`.
 
 
 ## What `anchors = 0` actually costs — measured 2026-09-01 at 635
@@ -389,6 +410,9 @@ are region markers):
 someone doing something. None is permanently impossible: a sweep is deletable once no host can
 have the thing it sweeps, a published-asset fixture becomes `RECORD` the moment no picker
 matches it, and the installer identity is a major-upgrade decision rather than a rename.
+
+⚠️ **2026-12-23: the operator reworded the goal.** It is now "only documented anchors, never rising"
+(Acceptance criteria). What follows is the reasoning before it.
 
 ⚠️ **This is a statement about sequencing, not a lowered bar.** The temptation at this point is
 to redefine the criterion down to whatever is currently true; the honest version keeps
