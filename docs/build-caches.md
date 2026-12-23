@@ -155,6 +155,7 @@ days. So before every non-tag build, `seed-cache-restore` runs a GC step
 | Jobs | Cap | Set at |
 |---|---|---|
 | Default (companions, everything else) | 3,000 MB | `seed-cache-restore/action.yml:85` |
+| The wizard's Windows job and both its Linux jobs (wave 41) | 4,500 MB | `release-setup.yml`, the three jobs' `seed-cache-restore` steps |
 | The four daemon jobs (`.deb` ×2, MSI, `.pkg`) | 4,500 MB | `release-agent.yml:393`, `:1134`, `:1654`, `:2745` |
 | The wizard's macOS universal job (two triples) | 5,000 MB | `release-setup.yml:404` |
 | CI caches in the release-asset store (`ci-seed-restore`), default | 4,000 MB | `ci-seed-restore/action.yml:43` |
