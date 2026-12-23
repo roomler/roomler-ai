@@ -171,7 +171,7 @@ sequenceDiagram
 
 | Moment | Where | What happens |
 |---|---|---|
-| Join | `ConferenceView.vue:620`, `stores/rooms.ts:273` `callConnectionId`, `:279` `joinCall`; server `call.rs:163`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:263`, 10 s) for its socket's id (`stores/ws.ts:971` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:407`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:651`). A join on a connection that already holds a session closes that one first |
+| Join | `ConferenceView.vue:621`, `stores/rooms.ts:273` `callConnectionId`, `:279` `joinCall`; server `call.rs:163`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:263`, 10 s) for its socket's id (`stores/ws.ts:971` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:407`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:652`). A join on a connection that already holds a session closes that one first |
 | Leave | `rooms.ts:288` `leaveCall`, `call.rs:236`, `finalize_call_leave_db` (`call.rs:313`), `leave_participant` (`dao/room.rs:951`) | Names the socket's id at leave time and closes that connection's open session. With no body (older clients) it closes every open session of the person in the room |
 | Socket close | `ws_media.rs:84` `on_closed` | The leave the page never sent. The room comes from the socket's media (`media:join`), else from Mongo by the connection id (`:137`), and the same leave runs naming the socket (`:144`) |
 | Socket back | `stores/conference.ts:793` `onSocketBack`, `:811` `rejoin` | The page's side of a socket close: a page in a call whose socket came back under another connection enters the call again on it, session and media ([below](#a-call-follows-its-pages-socket-5041)) |
@@ -267,7 +267,7 @@ sequenceDiagram
 | A leave wins | `callEpoch` (`:140`), moved by every leave (`:694`); `undo` (`:869`) | The person's Leave, or the server's `room:call_ended`, stops a rejoin in flight. The rejoin undoes only its own steps: the media it brought up, the camera it opened and the session it opened, never a call the person joined since |
 | A failed rejoin | `:905` | The page leaves the call as a leave does, and tells the person why: "The call dropped with the connection, and joining it again failed: …" |
 | A folded media room | `handleRoomClosed` (`stores/conference.ts:930`), taken from the join (`:420`) to the leave (`:702`) | `media:room_closed` with `rehomed` goes through the same store rejoin, from the call page and the mini view alike: the store takes the message itself while in a call. A roll can fold the room and end the socket together, and that runs one rejoin, not two joins |
-| The switch | `CALL_REJOIN_KEY` (`:15`), `callRejoinOn` (`:17`) | `localStorage['roomler-call-rejoin'] = '0'` is master's behaviour: a redial leaves the call as it was, and a folded room goes to the call page's own rejoin (`ConferenceView.vue:601`), which the page hands the store (`setRehomedWhenOff`, `stores/conference.ts:941`) and takes back when it leaves the call or unmounts (`:946`). It is read at every trigger. The server's half has no switch: a first start tells the room as before, and an older page sends no `replaces` |
+| The switch | `CALL_REJOIN_KEY` (`:15`), `callRejoinOn` (`:17`) | `localStorage['roomler-call-rejoin'] = '0'` is master's behaviour: a redial leaves the call as it was, and a folded room goes to the call page's own rejoin (`ConferenceView.vue:602`), which the page hands the store (`setRehomedWhenOff`, `stores/conference.ts:941`) and takes back when it leaves the call or unmounts (`:946`). It is read at every trigger. The server's half has no switch: a first start tells the room as before, and an older page sends no `replaces` |
 
 The call stays `isInCall` throughout the rejoin. So the mini view stays on screen, and the
 stale-build watch, which never reloads out of a call (`AppLayout.vue:794`), does not reload
@@ -996,7 +996,7 @@ reaches every viewer whatever their view says. Locked against a real worker by
 scrolling ancestor, and emits `visible: { visible, w, h }` once per change and `false` on
 unmount (`:527`), while its parent still listens. Every layout forwards it with the stream
 key (`layouts/TiledLayout.vue:23`, `SpotlightLayout.vue:25`, `SidebarLayout.vue:25`), the
-call page hands it to the store (`ConferenceView.vue:441`), and the store keeps the tiles on
+call page hands it to the store (`ConferenceView.vue:442`), and the store keeps the tiles on
 screen, maps stream keys to the video producers it consumes
 (`ui/src/stores/conference.ts:519`) and sends one `media:view` at most every 100 ms
 (`:957-1019`) — and again every 15 s while in the call and when the tab returns to the

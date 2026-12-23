@@ -13,7 +13,7 @@
 // broken shape too.
 //
 // #4190 — an id no list here holds (a node or a role since removed, a member
-// who left) reads as its kind and its first 6 characters, `Node 6a70a3…`, as
+// who left) reads as its kind and its last 6 characters, `Node …9f8e01`, as
 // on the Tunnel ACL tab. It read as the bare kind, so two removed nodes looked
 // the same.
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
@@ -230,13 +230,12 @@ describe('OverlayAclSection — a rule that names its sources and via nodes by i
     w.unmount()
   })
 
-  it('names one no list holds by its kind and its first 6 characters (#4190)', async () => {
-    // A node and a role since removed, and a member who left. The first 6
-    // characters are the top of an ObjectId's timestamp: these two nodes were
-    // minted eight days apart (two minted within the same 256 s share them).
+  it('names one no list holds by its kind and its last 6 characters (#4190, #4214)', async () => {
+    // A node and a role since removed, and a member who left. The two nodes
+    // were minted in the same second, so only the ends of their ids differ.
     const gone = {
       node: '6a70a3f15e2d4c1b0a9f8e01',
-      otherNode: '6a7b52e05e2d4c1b0a9f8e02',
+      otherNode: '6a70a3f15e2d4c1b0a9f8e02',
       user: '6a61f4a2c3d4e5f60718293a',
       role: '6a5c9e7b1a2b3c4d5e6f7081',
     }
@@ -258,12 +257,15 @@ describe('OverlayAclSection — a rule that names its sources and via nodes by i
     await flushPromises()
     const rows = [...document.querySelectorAll('tbody tr')]
     expect(rows).toHaveLength(1)
-    expect(chips(rows[0]!, 'Sources')).toEqual(['Node 6a70a3…', 'User 6a61f4…', 'Role 6a5c9e…'])
+    expect(chips(rows[0]!, 'Sources')).toEqual(['Node …9f8e01', 'User …18293a', 'Role …6f7081'])
     // The node it can resolve keeps its name alone, between the two it cannot.
     const via = chips(rows[0]!, 'Via')
-    expect(via).toEqual(['Node 6a70a3…', NODE, 'Node 6a7b52…'])
-    // The issue's own complaint: two removed nodes no longer read the same.
+    expect(via).toEqual(['Node …9f8e01', NODE, 'Node …9f8e02'])
+    // The issues' own complaint: two removed nodes do not read the same, not
+    // even two that were minted in the same second.
     expect(via[0]).not.toBe(via[2])
+    // The whole id is in the chip's title.
+    expect(rows[0]!.querySelector(`[title="${gone.otherNode}"]`)?.textContent?.trim()).toBe('Node …9f8e02')
     expectNothingRaised()
     w.unmount()
   })

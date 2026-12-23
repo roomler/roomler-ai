@@ -398,8 +398,8 @@ Both tabs follow their org (#4248). The route reuses the two sections when only
 the org id in the URL changes, so each watches its `tenantId` prop, from the start
 and on every change, instead of loading once on mount. A change closes an editor
 or a delete prompt left open on the previous org's row, whose save would go to the
-new org (`components/admin/TunnelPoliciesSection.vue:832`,
-`components/admin/OverlayAclSection.vue:686`). The stores the tabs read (devices,
+new org (`components/admin/TunnelPoliciesSection.vue:835`,
+`components/admin/OverlayAclSection.vue:685`). The stores the tabs read (devices,
 tunnel clients, overlay nodes, roles, members and the two policy lists) hold one
 org's rows at a time and record which. A fetch for another org drops the rows at
 once, only the latest fetch writes, and a save answered for another org leaves the
@@ -627,7 +627,7 @@ by their own subject. So every such page, and each dialog it owns, keeps four ru
 |---|---|---|
 | It watches its org from the start | A `watch` with `{ immediate: true }` replaces a one-shot load on mount. A routed view watches its `tenantId` computed, never a `ref` of the route param, which setup reads once (`views/invite/InviteManageView.vue:266` held one). A section watches `() => props.tenantId` | `views/rooms/RoomList.vue:197`, `components/admin/RolesSection.vue:471` |
 | A change closes what was opened under the previous org | An editor, a prompt or a dialog closes, because its save would go to the new org, and a secret minted there goes with its dialog. What names the previous org's rows resets: a device filter, a grid's search and its page. A paging grid fetches again, because nothing fires its `@update:options` on a change of org | `components/admin/EnrollKeysSection.vue:351`, `components/admin/MembersSection.vue:535` |
-| A late answer for the previous org is dropped | A store guards its own rows (next row). A page that keeps rows in its own state notes the org it asked for: its latest load writes its rows, its error and its spinner only while that is still the page's org | `components/admin/ExecAuditSection.vue:231-251` |
+| A late answer for the previous org is dropped | A store guards its own rows (next row). A page that keeps rows in its own state notes the org it asked for: its latest load writes its rows, its error and its spinner only while that is still the page's org | `components/admin/ExecAuditSection.vue:232-252` |
 | A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1109-1112`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5311`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1174`, `:1361`, `:1590`, `:1668`, `:1923`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
 
 Never gate a fetch on an empty list: a list that holds another org's rows is not empty. The
@@ -669,7 +669,7 @@ devices when the fleet nav shows (`:1072-1083`). Nothing else: tunnel clients, r
 settings and each section's own rows are the page's to load. The shell's watches run before a
 page's, so a page that asks for the rooms or the devices with an ensure on a change finds the
 shell's fetch in flight and sends no second GET. Its first run still fetches, as the mount
-did (`views/dashboard/TenantDashboard.vue:355-377`). The org switcher (`selectTenant`,
+did (`views/dashboard/TenantDashboard.vue:356-378`). The org switcher (`selectTenant`,
 `components/layout/AppLayout.vue:1158-1166`) sets the tenant store, then pushes
 `/tenant/<id>`. From the org dashboard it reuses the dashboard. From any other page it mounts
 the dashboard fresh, on stores that may still hold the previous org's rows: the reason a page
@@ -690,7 +690,7 @@ room B's URL: a message typed there went to B, and Leave left B, a call it was n
 while the server still listed the person in A. A remount alone would leave A's call
 running with nothing on the page to say so, because the mini-call widget hides on every
 call page. So the page settles its own call first, in `onBeforeRouteUpdate`
-(`views/conference/ConferenceView.vue:706`), with the question the Join button asks:
+(`views/conference/ConferenceView.vue:707`), with the question the Join button asks:
 
 | The page, when another room's call is pushed onto it | What happens |
 |---|---|
@@ -699,7 +699,7 @@ call page. So the page settles its own call first, in `onBeforeRouteUpdate`
 | in no call here | it remounts for the other room with no question, and joins nothing |
 
 The join crosses the remount as a one-shot hand-off (`composables/callSwitch.ts:22`,
-taken at `ConferenceView.vue:789`). It is for that one room, spent by the next mount
+taken at `ConferenceView.vue:790`). It is for that one room, spent by the next mount
 whatever its room, and void after 10 s. It is never a query or `history.state`, so a reload
 or a back-and-forward cannot put a camera into a call nobody just asked to join.
 `ConferenceViewRoomSwitch.spec.ts` runs the real page against the real route record.
@@ -719,6 +719,12 @@ goes through it. It is the in-app half of #2827's rule for a push card's click. 
 2026-10-24: a consent request clicked in the bell moved a live viewer to the consent page,
 and the device hung that session up 3 s later. ⚠️ A new view that owns a live session needs
 the flag, or the bell will navigate it away. `inAppLink.spec.ts` locks the three records.
+
+**An id with no name to show reads as its last 6 characters**, `…a1b2c3`, through one
+helper (`utils/shortId.ts`, #4214), with its kind before it where the kind is not clear:
+`Node …a1b2c3`. An ObjectId starts with its creation time, so the first characters of two
+devices enrolled together are the same. `shortId.spec.ts` fails on a component that cuts
+an id by itself. The policy tabs' chips hold the whole id in their title.
 
 **Stores** use the Pinia setup pattern: `defineStore('name', () => { … })`.
 

@@ -126,6 +126,7 @@ import { useAgentStore, type ExecAuditEntry } from '@/stores/agents'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { useOpenRows } from '@/composables/useOpenRows'
 import { usePhoneSlice } from '@/composables/usePhoneSlice'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{
   tenantId: string
@@ -195,13 +196,13 @@ const userNames = computed(() => {
 })
 
 function deviceName(id: string): string {
-  return deviceNames.value[id] ?? id.slice(0, 8)
+  return deviceNames.value[id] ?? shortId(id)
 }
 
 function userName(id: string): string {
   // FR-94 — a refused claim names no user: the device's service asked.
   if (/^0{24}$/.test(id)) return "device's service"
-  return userNames.value[id] ?? id.slice(0, 8)
+  return userNames.value[id] ?? shortId(id)
 }
 
 function resultLabel(e: ExecAuditEntry): string {

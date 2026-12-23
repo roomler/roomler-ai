@@ -219,7 +219,7 @@ async function openEditor(row: number) {
 }
 
 describe('TunnelPoliciesSection — a policy that names subjects and targets by id (#3636)', () => {
-  it('names each one, and an id it does not know by its prefix', async () => {
+  it('names each one, and an id it does not know by its last 6 characters', async () => {
     mockApi.get.mockResolvedValue(listOf([namedPolicy(), catchAllPolicy()]))
     const w = mountSection()
     await flushPromises()
@@ -233,9 +233,9 @@ describe('TunnelPoliciesSection — a policy that names subjects and targets by 
       'Role Tunnel operators',
       'Client Field laptop',
       'Device Lab box',
-      'User 5f0c9b…',
+      'User …2c1d0e',
     ])
-    expect(chips(rows[0]!, 'Targets')).toEqual(['Device Lab box', 'Device 4e1d2c…'])
+    expect(chips(rows[0]!, 'Targets')).toEqual(['Device Lab box', 'Device …9b0a1f'])
     expect(chips(rows[1]!, 'Subjects')).toEqual(['All users'])
     expect(chips(rows[1]!, 'Targets')).toEqual(['All devices'])
     expect(document.body.textContent).not.toContain('[object Object]')
@@ -259,11 +259,11 @@ describe('TunnelPoliciesSection — a policy that names subjects and targets by 
       'Device',
       'Lab box',
       'User',
-      '5f0c9b…',
+      '…2c1d0e',
       'Device',
       'Lab box',
       'Device',
-      '4e1d2c…',
+      '…9b0a1f',
       'CIDR',
       'TCP',
     ])

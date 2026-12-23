@@ -50,7 +50,7 @@ describe('UsageTimeline — device names (FR-116 D4)', () => {
       global: { plugins: [vuetify] },
     })
     const labels = w.findAll('.tl-label .text-body-2').map((l) => l.text())
-    expect(labels).toEqual(['Build server', 'kiosk-03', 'aa0003'])
+    expect(labels).toEqual(['Build server', 'kiosk-03', '…aa0003'])
     // FR-120 P1 — a window's own text is read by a tap, into the detail line.
     await w.find('[data-testid="tl-track-aaaaaaaaaaaaaaaaaaaa0001"]').trigger('click')
     expect(w.find('[data-testid="tl-detail"]').text()).toContain('Controlled Build server')

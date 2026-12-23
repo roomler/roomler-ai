@@ -269,6 +269,7 @@ import type { MentionItem } from '@/components/chat/MentionList.vue'
 import TiledLayout from '@/components/conference/layouts/TiledLayout.vue'
 import SpotlightLayout from '@/components/conference/layouts/SpotlightLayout.vue'
 import SidebarLayout from '@/components/conference/layouts/SidebarLayout.vue'
+import { shortId } from '@/utils/shortId'
 
 const route = useRoute()
 const router = useRouter()
@@ -362,7 +363,7 @@ const localDisplayName = computed(() => authStore.user?.display_name ?? 'You')
 
 function getDisplayName(userId: string): string {
   const participant = roomStore.participants.find((p) => p.user_id === userId)
-  return participant?.display_name || userId.slice(0, 8)
+  return participant?.display_name || shortId(userId)
 }
 
 const layoutCtrl = useConferenceLayout(

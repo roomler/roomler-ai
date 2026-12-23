@@ -101,6 +101,7 @@
                 size="x-small"
                 variant="tonal"
                 class="mr-1 mb-1"
+                :title="'id' in s ? s.id : undefined"
               >
                 {{ subjectLabel(s) }}
               </v-chip>
@@ -112,6 +113,7 @@
                 size="x-small"
                 variant="tonal"
                 class="mr-1 mb-1"
+                :title="'id' in t ? t.id : undefined"
               >
                 {{ targetLabel(t) }}
               </v-chip>
@@ -481,6 +483,7 @@ import { useMembersStore, type Member } from '@/stores/members'
 import { useNodeLabel } from '@/composables/useNodeLabel'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { deviceLabel } from '@/composables/useHideDeviceName'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{ tenantId: string }>()
 const store = useTunnelPolicyStore()
@@ -516,7 +519,7 @@ const memberItems = computed(() =>
  *  the members) — so editing a policy never blanks a subject it had. */
 function withCurrent(items: { title: string; value: string }[], current: string) {
   if (!current || items.some((i) => i.value === current)) return items
-  return [...items, { title: `${current.slice(0, 6)}…`, value: current }]
+  return [...items, { title: shortId(current), value: current }]
 }
 
 const subjectKinds = [
@@ -766,10 +769,10 @@ async function doDelete() {
   }
 }
 
-/** A subject by name — the id prefix only when the name is not known here. */
+/** A subject by name — the short id only when the name is not known here. */
 function subjectLabel(s: PolicySubject): string {
   if (s.kind === 'all_users') return 'All users'
-  const id = s.id.length > 8 ? `${s.id.slice(0, 6)}…` : s.id
+  const id = shortId(s.id)
   switch (s.kind) {
     case 'user_id': return `User ${memberItems.value.find((m) => m.value === s.id)?.title ?? id}`
     case 'role_id': return `Role ${roleItems.value.find((r) => r.value === s.id)?.title ?? id}`
@@ -780,7 +783,7 @@ function subjectLabel(s: PolicySubject): string {
 
 function targetLabel(t: PolicyTarget): string {
   if (t.kind === 'all_agents') return 'All devices'
-  const id = t.id.length > 8 ? `${t.id.slice(0, 6)}…` : t.id
+  const id = shortId(t.id)
   return `Device ${agentLabel(t.id, id)}`
 }
 

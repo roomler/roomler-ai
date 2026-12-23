@@ -140,6 +140,7 @@
                 size="x-small"
                 variant="tonal"
                 class="mr-1 mb-1"
+                :title="'id' in s ? s.id : undefined"
               >
                 {{ selectorLabel(s) }}
               </v-chip>
@@ -151,6 +152,7 @@
                 size="x-small"
                 variant="tonal"
                 class="mr-1 mb-1"
+                :title="'id' in t ? t.id : undefined"
               >
                 {{ targetLabel(t) }}
               </v-chip>
@@ -420,6 +422,7 @@ import { useNodeLabel } from '@/composables/useNodeLabel'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import { useRoleStore } from '@/stores/role'
 import { useMembersStore, type Member } from '@/stores/members'
+import { shortId } from '@/utils/shortId'
 
 const props = defineProps<{ tenantId: string }>()
 const store = useOverlayAclStore()
@@ -643,12 +646,8 @@ async function doDelete() {
 }
 
 /** An id no list here holds (a node or role since removed, a member who left)
- *  reads as its kind and these first 6 characters, as on the Tunnel ACL tab,
- *  never as the bare kind: two of them must not read the same (#4190). */
-function shortId(id: string): string {
-  return id.length > 8 ? `${id.slice(0, 6)}…` : id
-}
-
+ *  reads as its kind and its short id, as on the Tunnel ACL tab, never as the
+ *  bare kind: two of them must not read the same (#4190, #4214). */
 function selectorLabel(s: OverlaySelector): string {
   if (s.kind === 'all_nodes') return 'All nodes'
   if (s.kind === 'node_id') {
