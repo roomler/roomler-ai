@@ -140,9 +140,8 @@ const loading = ref(false)
 const error = ref<string | null>(null)
 
 // FR-116 P3d — a phone shows 20 cards at a time. FR-120 P4 — each card shows
-// what decides and opens on a tap for the rest, the whole command included
-// (`title` is the desktop's way to the whole of it, and a touch screen has no
-// hover).
+// what decides and opens on a tap for the rest, the whole command included (the
+// desktop reads it in the `title`, and a touch screen has no hover).
 const { xs } = useDisplay()
 const { visible, remaining, nextCount, showMore } = usePhoneSlice(entries)
 const { isOpen, toggle } = useOpenRows<string>()
