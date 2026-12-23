@@ -6229,7 +6229,7 @@ mod tests {
 
         let command = exec_in_background(&session, "echo command-ran").await;
         questions_once_up(&broker, 1).await;
-        let shell = session.channel_open_session().await.unwrap();
+        let mut shell = session.channel_open_session().await.unwrap();
         shell
             .request_pty(true, "xterm", 80, 24, 0, 0, &[])
             .await
@@ -6246,18 +6246,45 @@ mod tests {
             assert!(broker.record_decision(id, true), "{id} was not asking");
         }
 
-        let leave: &[u8] = if cfg!(windows) {
-            b"exit\r\n"
+        // #4146 — first an answer only a running shell gives, on a bound of
+        // its own: on a loaded runner a PowerShell's start has taken 20-30 s,
+        // and the 20 s below are for the shell's end alone.
+        let (ask, leave): (&[u8], &[u8]) = if cfg!(windows) {
+            (b"echo ('up-' + (6*7))\r\n", b"exit\r\n")
         } else {
-            b"exit 0\n"
+            (b"echo up-$((6*7))\n", b"exit 0\n")
         };
+        shell.data(ask).await.unwrap();
+        let (mut out, mut early) = (Vec::new(), Vec::new());
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while !String::from_utf8_lossy(&out).contains("up-42") {
+                match shell.wait().await {
+                    Some(russh::ChannelMsg::Data { ref data }) => out.extend_from_slice(data),
+                    Some(russh::ChannelMsg::ExtendedData { ref data, .. }) => {
+                        early.extend_from_slice(data);
+                    }
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+            true
+        })
+        .await;
+        let early = String::from_utf8_lossy(&early).into_owned();
+        assert_eq!(
+            answered,
+            Ok(true),
+            "the shell never answered what was typed: stdout {:?}, stderr {early:?}",
+            String::from_utf8_lossy(&out)
+        );
         shell.data(leave).await.unwrap();
         let (_, err, _) = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             read_channel(shell, None),
         )
         .await
-        .expect("the shell leaves when told to");
+        .expect("a shell that answers leaves when told to, and its channel ends");
+        let err = early + &err;
         // Past the line that says it waits, the server says nothing on
         // stderr: a refusal would say why there.
         let refused = err
@@ -6542,6 +6569,74 @@ mod tests {
             );
         }
         drop(session);
+    }
+
+    /// #4146 — a shell's exit ends its channel, whatever the shell left
+    /// running. A program with no console of its own is told nothing as the
+    /// console closes, and it held the console's output pipe, which the shell
+    /// had been handed and passed on: the channel ended when the program did.
+    /// The program ends with its session.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_shells_exit_ends_its_channel_with_a_program_left_running() {
+        use std::time::Duration;
+
+        /// Whether no process has `file` open.
+        fn let_go(file: &std::path::Path) -> bool {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(file)
+                .is_ok()
+        }
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (script, up) = (dir.path().join("stay.vbs"), dir.path().join("up"));
+        // It has `up` open for as long as it runs.
+        std::fs::write(
+            &script,
+            format!(
+                "Set held = CreateObject(\"Scripting.FileSystemObject\").CreateTextFile(\"{}\")\r\n\
+                 WScript.Sleep 90000\r\n",
+                up.display()
+            ),
+        )
+        .unwrap();
+        let (key, line) = client_key(88);
+        let addr = serve_one(&cfg_with_mode(vec![line], Some("daemon"))).await;
+        let session = connect(addr, key).await;
+        let shell = session.channel_open_session().await.unwrap();
+        shell
+            .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        shell.request_shell(true).await.unwrap();
+        // Windows' script host is a program of the windows subsystem, so the
+        // shell does not wait for it.
+        let typed = format!("wscript.exe //B '{}'\r\n", script.display());
+        shell.data(typed.as_bytes()).await.unwrap();
+        let started = tokio::time::timeout(Duration::from_secs(120), async {
+            while !up.exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        started.await.expect("the program the shell leaves started");
+        assert!(!let_go(&up), "the program has its file open while it runs");
+
+        shell.data(&b"exit\r\n"[..]).await.unwrap();
+        let (_, err, exit) =
+            tokio::time::timeout(Duration::from_secs(20), read_channel(shell, None))
+                .await
+                .expect("the channel waits for a program its shell left running");
+        assert_eq!(exit, Some(0), "stderr {err:?}");
+        let gone = tokio::time::timeout(Duration::from_secs(10), async {
+            while !let_go(&up) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        gone.await
+            .expect("the program its shell left running outlived the session");
     }
 
     /// A shell without a terminal is refused with a reason rather than handed
