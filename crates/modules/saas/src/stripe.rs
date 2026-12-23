@@ -434,5 +434,6 @@ fn stripe_err(e: StripeError) -> ApiError {
         StripeError::ApiError(msg) => ApiError::Internal(format!("Stripe API error: {msg}")),
         StripeError::Mongo(e) => ApiError::Internal(e.to_string()),
         StripeError::Storage(msg) => ApiError::Internal(msg),
+        e @ StripeError::Raced => ApiError::Internal(e.to_string()),
     }
 }

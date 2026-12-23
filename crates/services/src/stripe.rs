@@ -182,6 +182,11 @@ pub enum StripeError {
     /// the backfill's marker): a 500, never Stripe's fault.
     #[error("storage error: {0}")]
     Storage(String),
+    /// #4462 — another event changed the org's billing between this one's
+    /// read and its write: nothing was written, and
+    /// [`StripeService::handle_webhook_event`] reads again.
+    #[error("the organization's billing changed while an event was applied")]
+    Raced,
 }
 
 // ---- FR-102 P4: the operator's backfill ------------------------------------
@@ -365,8 +370,17 @@ impl StripeService {
         }
 
         // Reuse or create Stripe customer
-        let customer_id = match tenant.billing.as_ref().and_then(|b| b.customer_id.clone()) {
-            Some(cid) => cid,
+        // (#4462: an empty id is no customer; a list for it is everyone's).
+        let known = tenant
+            .billing
+            .as_ref()
+            .and_then(|b| b.customer_id.clone())
+            .filter(|cid| !cid.is_empty());
+        let customer_id = match known.clone() {
+            Some(cid) => {
+                self.leave_one_way_to_pay(tenant_id, &cid).await?;
+                cid
+            }
             None => self.create_customer(p.email, &tenant_id.to_hex()).await?,
         };
 
@@ -376,12 +390,7 @@ impl StripeService {
         // ("Cannot create field 'customer_id' in element {billing: null}")
         // — live repro 2026-07-27 on the first real prod checkout. Set the
         // whole subdocument in that case (mirrors the webhook path).
-        if tenant
-            .billing
-            .as_ref()
-            .and_then(|b| b.customer_id.as_ref())
-            .is_none()
-        {
+        if known.is_none() {
             let update = if tenant.billing.is_some() {
                 doc! { "$set": { "billing.customer_id": &customer_id } }
             } else {
@@ -442,6 +451,83 @@ impl StripeService {
             "checkout session created"
         );
         Ok(CheckoutResponse { url })
+    }
+
+    /// #4462 — before a new checkout, end every one the org left open: its
+    /// buyer could still pay it from an old tab for a day, and then two
+    /// subscriptions bill. Expiring the session is the call that also cancels
+    /// the `incomplete` subscription it started; Stripe lets neither that
+    /// subscription nor its invoice be changed while the session is open. What
+    /// bills is read AFTER that, so a payment that got in first is seen even
+    /// before its webhook lands. Whatever Stripe does not answer refuses the
+    /// new checkout, before anything is written.
+    async fn leave_one_way_to_pay(
+        &self,
+        tenant_id: &ObjectId,
+        customer: &str,
+    ) -> Result<(), StripeError> {
+        let open = self
+            .list_of(customer, "/v1/checkout/sessions", &[("status", "open")])
+            .await?;
+        for id in open
+            .iter()
+            .filter(|s| s["mode"] == "subscription")
+            .filter_map(|s| s["id"].as_str())
+        {
+            self.post_form(&format!("/v1/checkout/sessions/{id}/expire"), &[])
+                .await?;
+            info!(tenant_id = %tenant_id, session = %id, "an open checkout ended before a new one");
+        }
+        let held = self.list_of(customer, "/v1/subscriptions", &[]).await?;
+        if let Some(sub) = held.iter().find(|s| {
+            let status = s["status"].as_str().unwrap_or_default();
+            matches!(
+                status,
+                "active" | "trialing" | "past_due" | "unpaid" | "paused"
+            )
+        }) {
+            warn!(
+                tenant_id = %tenant_id, subscription_id = %sub["id"].as_str().unwrap_or_default(),
+                "checkout refused: Stripe already bills this org, and its webhook is not in yet"
+            );
+            return Err(StripeError::AlreadySubscribed);
+        }
+        Ok(())
+    }
+
+    /// One Stripe list, page by page, for one customer. An answer that is not
+    /// a list is an error, never an empty one.
+    async fn list_of(
+        &self,
+        customer: &str,
+        path: &str,
+        filter: &[(&str, &str)],
+    ) -> Result<Vec<Value>, StripeError> {
+        let mut rows: Vec<Value> = Vec::new();
+        for _ in 0..CUSTOMER_LIST_PAGES {
+            let mut query = vec![("customer", customer), ("limit", "100")];
+            query.extend_from_slice(filter);
+            let last = rows
+                .last()
+                .and_then(|r| r["id"].as_str())
+                .map(str::to_string);
+            if let Some(last) = &last {
+                query.push(("starting_after", last));
+            }
+            let page = self
+                .send_json(self.client.get(self.api_url(path)).query(&query))
+                .await?;
+            let Some(data) = page["data"].as_array() else {
+                return Err(StripeError::ApiError(format!("no list from {path}")));
+            };
+            rows.extend(data.iter().cloned());
+            if page["has_more"] != true {
+                // Only this customer's, whatever the filter was taken for.
+                rows.retain(|r| r["customer"] == customer);
+                return Ok(rows);
+            }
+        }
+        Err(StripeError::ApiError(format!("{path} has no end")))
     }
 
     /// FR-115 — the currencies a Price is sold in: its own currency plus
@@ -1085,13 +1171,68 @@ impl StripeService {
         if !self.first_time_seeing(db, &event.id).await {
             return Ok(());
         }
-        match self.process(db, event).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.forget_event(db, &event.id).await;
-                Err(e)
+        // #4462 — Stripe sends a subscription's first events within a second,
+        // and two of them can be applied at once. One that lost the race runs
+        // again on what the other wrote (every write here is idempotent).
+        let mut result = self.process(db, event).await;
+        for _ in 0..RACES_RUN_AGAIN {
+            if !matches!(result, Err(StripeError::Raced)) {
+                break;
             }
+            result = self.process(db, event).await;
         }
+        if result.is_err() {
+            self.forget_event(db, &event.id).await;
+        }
+        result
+    }
+
+    /// #4462 — whether Stripe has said that this subscription ended. An end is
+    /// final there, so whatever else arrives about it is late.
+    async fn has_ended(&self, db: &mongodb::Database, sub_id: &str) -> Result<bool, StripeError> {
+        use crate::dao::billing_event::{BILLING_EVENTS, BillingKind};
+        let ended = doc! { "kind": BillingKind::SubscriptionDeleted.as_str(), "stripe_id": sub_id };
+        let events = db.collection::<bson::Document>(BILLING_EVENTS);
+        Ok(events.find_one(ended).await?.is_some())
+    }
+
+    /// #4462 — a subscription ended: record it on the org that holds it, and
+    /// take the plan back only when this subscription granted it
+    /// ([`end_lowers_plan`]).
+    async fn end_subscription(
+        &self,
+        db: &mongodb::Database,
+        sub: &Value,
+    ) -> Result<(), StripeError> {
+        let sub_id = sub["id"].as_str().unwrap_or_default();
+        let tenants = db.collection::<Tenant>(Tenant::COLLECTION);
+        let holder = match sub_id {
+            "" => None,
+            id => {
+                tenants
+                    .find_one(doc! { "billing.subscription_id": id })
+                    .await?
+            }
+        };
+        let Some(tenant) = holder else {
+            info!(subscription_id = %sub_id, "a subscription no org holds ended");
+            return Ok(());
+        };
+        let lowers = end_lowers_plan(&tenant, sub["status"].as_str().unwrap_or_default());
+        let mut set = doc! {
+            "billing.status": bson::to_bson(&SubscriptionStatus::Canceled).unwrap_or_default(),
+            "billing.cancel_at_period_end": false,
+            "updated_at": DateTime::now(),
+        };
+        if lowers {
+            set.insert("plan", Plan::Free.id());
+        }
+        write_as_read(db, &tenant, set).await?;
+        info!(
+            tenant_id = ?tenant.id, subscription_id = %sub_id, plan_ended = lowers,
+            "Subscription ended"
+        );
+        Ok(())
     }
 
     /// The org a billing object belongs to: the `tenant_id` the checkout
@@ -1183,6 +1324,10 @@ impl StripeService {
     /// retry starts a second. [`may_take_over`] decides whether this one is
     /// written over it; one that may not is logged (ids only) and skipped.
     ///
+    /// #4462 — an event that is late ([`is_late`], [`Self::has_ended`]) is
+    /// skipped, and an update that says the subscription ended is its end, as
+    /// `customer.subscription.deleted` is.
+    ///
     /// Read-merge-write of the whole `billing` subdocument: a dotted `$set`
     /// fails on `billing: null` (Mongo error 28, live 2026-07-27).
     async fn apply_subscription(
@@ -1211,6 +1356,17 @@ impl StripeService {
         };
         let tid = tenant.id.ok_or(StripeError::TenantNotFound)?;
         let stripe_status = sub["status"].as_str().unwrap_or_default();
+        if (holds_it && is_late(&tenant, stripe_status)) || self.has_ended(db, sub_id).await? {
+            info!(
+                tenant_id = %tid, subscription_id = %sub_id, status = %stripe_status,
+                "a late event of a subscription: not applied"
+            );
+            return Ok(None);
+        }
+        if holds_it && matches!(stripe_status, "canceled" | "incomplete_expired") {
+            self.end_subscription(db, sub).await?;
+            return Ok(Some(tid));
+        }
         if !holds_it && !may_take_over(&tenant, stripe_status) {
             let holds = tenant
                 .billing
@@ -1298,12 +1454,13 @@ impl StripeService {
             "billing": bson::to_bson(&b).unwrap_or_default(),
             "updated_at": DateTime::now(),
         };
-        if bills && let Some((plan, _)) = sold {
+        if bills
+            && tenant.plan != Plan::Enterprise
+            && let Some((plan, _)) = sold
+        {
             set.insert("plan", plan);
         }
-        tenants
-            .update_one(doc! { "_id": tid }, doc! { "$set": set })
-            .await?;
+        write_as_read(db, &tenant, set).await?;
         Ok(Some(tid))
     }
 
@@ -1350,10 +1507,25 @@ impl StripeService {
                 // recorded, only fill what checkout knows. (Whole-subdoc
                 // $set stays — dotted paths fail on `billing: null`
                 // tenants with Mongo error 28; live repro 2026-07-27.)
-                let existing_billing = collection
-                    .find_one(doc! { "_id": tenant_id })
-                    .await?
-                    .and_then(|t| t.billing);
+                let Some(tenant) = collection.find_one(doc! { "_id": tenant_id }).await? else {
+                    warn!(tenant_id = %tenant_hex, "a checkout completed for no org on this server");
+                    return Ok(());
+                };
+                // #4462 — the subscription this checkout started has ended.
+                let holds = tenant
+                    .billing
+                    .as_ref()
+                    .and_then(|b| b.subscription_id.as_deref());
+                if (holds == Some(subscription_id) && is_late(&tenant, "active"))
+                    || self.has_ended(db, subscription_id).await?
+                {
+                    info!(
+                        tenant_id = %tenant_hex, subscription_id = %subscription_id,
+                        "a checkout's completion came after its subscription's end: not applied"
+                    );
+                    return Ok(());
+                }
+                let existing_billing = tenant.billing.clone();
                 // #4432 — a checkout completing while the org holds ANOTHER
                 // subscription that bills: two checkouts were both paid, and
                 // both subscriptions bill. The org follows this one; the
@@ -1414,18 +1586,14 @@ impl StripeService {
                                 .map(|c| c.as_str().to_string())
                         }),
                 };
-                collection
-                    .update_one(
-                        doc! { "_id": tenant_id },
-                        doc! {
-                            "$set": {
-                                "plan": bson::to_bson(&plan).unwrap_or_default(),
-                                "billing": bson::to_bson(&merged).unwrap_or_default(),
-                                "updated_at": DateTime::now(),
-                            }
-                        },
-                    )
-                    .await?;
+                let mut set = doc! {
+                    "billing": bson::to_bson(&merged).unwrap_or_default(),
+                    "updated_at": DateTime::now(),
+                };
+                if tenant.plan != Plan::Enterprise {
+                    set.insert("plan", bson::to_bson(&plan).unwrap_or_default());
+                }
+                write_as_read(db, &tenant, set).await?;
 
                 info!(
                     tenant_id = %tenant_hex,
@@ -1447,29 +1615,7 @@ impl StripeService {
                 );
             }
 
-            "customer.subscription.deleted" => {
-                let subscription_id = obj["id"].as_str().unwrap_or_default();
-
-                let collection = db.collection::<Tenant>(Tenant::COLLECTION);
-                collection
-                    .update_one(
-                        doc! { "billing.subscription_id": subscription_id },
-                        doc! {
-                            "$set": {
-                                "plan": bson::to_bson(&Plan::Free).unwrap_or_default(),
-                                "billing.status": bson::to_bson(&SubscriptionStatus::Canceled).unwrap_or_default(),
-                                "billing.cancel_at_period_end": false,
-                                "updated_at": DateTime::now(),
-                            }
-                        },
-                    )
-                    .await?;
-
-                info!(
-                    subscription_id = %subscription_id,
-                    "Subscription deleted, reverted to Free plan"
-                );
-            }
+            "customer.subscription.deleted" => self.end_subscription(db, obj).await?,
 
             "invoice.payment_failed" => {
                 // Either API shape: the 2025-03-31 one moved the invoice's
@@ -1500,7 +1646,12 @@ impl StripeService {
                     let collection = db.collection::<Tenant>(Tenant::COLLECTION);
                     collection
                         .update_one(
-                            doc! { "billing.subscription_id": subscription_id.as_str() },
+                            // #4462 — only one that bills: a failure told
+                            // after the end must not read as subscribed.
+                            doc! {
+                                "billing.subscription_id": subscription_id.as_str(),
+                                "billing.status": { "$in": ["active", "trialing", "past_due"] },
+                            },
                             doc! {
                                 "$set": {
                                     "billing.status": bson::to_bson(&SubscriptionStatus::PastDue).unwrap_or_default(),
@@ -1577,6 +1728,10 @@ pub fn has_live_subscription(t: &Tenant) -> bool {
 /// Stripe's `billing_reason` on a subscription's first invoice (#4432).
 const FIRST_INVOICE: &str = "subscription_create";
 
+/// #4462 — the pages of one customer's list read before giving up (100 rows a
+/// page; an org has a handful).
+const CUSTOMER_LIST_PAGES: usize = 10;
+
 /// #4432 — whether an event for a subscription the org does NOT hold (found
 /// by the `tenant_id` on the subscription's metadata) may be written onto it.
 /// Always while the org holds none: an update can land before
@@ -1595,6 +1750,57 @@ fn may_take_over(t: &Tenant, stripe_status: &str) -> bool {
         .is_some_and(|s| !s.is_empty());
     let ended = matches!(stripe_status, "canceled" | "incomplete_expired");
     !holds_another || (!ended && !has_live_subscription(t))
+}
+
+/// #4462 — how often an event that lost a race is run again before it is left
+/// to Stripe's own retry.
+const RACES_RUN_AGAIN: usize = 5;
+
+/// #4462 — whether an event of the subscription the org HOLDS is older than
+/// what the org has recorded of it. `incomplete` is only ever a
+/// subscription's first status and an ended one never changes again, so
+/// neither can follow what is on record.
+fn is_late(t: &Tenant, stripe_status: &str) -> bool {
+    let on_record = t.billing.as_ref().map(|b| &b.status);
+    match on_record {
+        Some(SubscriptionStatus::Canceled) => true,
+        Some(SubscriptionStatus::Incomplete) | None => false,
+        Some(_) => stripe_status == "incomplete",
+    }
+}
+
+/// #4462 — whether the end of the subscription the org holds ends its plan
+/// too: only when that subscription granted it. One that never billed (a
+/// checkout abandoned at 3-D Secure) granted nothing, whichever way Stripe
+/// words its end; and no price sells Enterprise, so no subscription grants it.
+fn end_lowers_plan(t: &Tenant, stripe_status: &str) -> bool {
+    has_live_subscription(t) && stripe_status != "incomplete_expired" && t.plan != Plan::Enterprise
+}
+
+/// #4462 — write onto the org only while it holds the subscription, in the
+/// status, that `read` holds: what an event may change is decided on those two.
+/// A miss writes nothing ([`StripeError::Raced`]).
+async fn write_as_read(
+    db: &mongodb::Database,
+    read: &Tenant,
+    set: bson::Document,
+) -> Result<(), StripeError> {
+    let billing = read.billing.as_ref();
+    // A row without a status reads as the default one.
+    let status = billing.map(|b| bson::to_bson(&b.status).unwrap_or_default());
+    let same = doc! {
+        "_id": read.id,
+        "billing.subscription_id": billing.and_then(|b| b.subscription_id.clone()),
+        "billing.status": { "$in": [status, bson::Bson::Null] },
+    };
+    let written = db
+        .collection::<Tenant>(Tenant::COLLECTION)
+        .update_one(same, doc! { "$set": set })
+        .await?;
+    match written.matched_count {
+        0 => Err(StripeError::Raced),
+        _ => Ok(()),
+    }
 }
 
 /// An org with a Stripe customer (a non-empty `billing.customer_id`): the

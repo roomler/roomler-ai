@@ -1093,7 +1093,7 @@ mod fr115 {
 
     use axum::{
         Router,
-        extract::{Form, Path, State},
+        extract::{Form, Path, Query, State},
         routing::{get, post},
     };
     use bson::{Bson, doc, oid::ObjectId};
@@ -1130,9 +1130,41 @@ mod fr115 {
         /// FR-115 — the currencies every Price is sold in; `None` = USD and
         /// EUR, the shape the live Prices take once their EUR option exists.
         currencies: Arc<Mutex<Option<Vec<String>>>>,
+        /// #4462 — the customer's checkout sessions: (id, status).
+        sessions: Arc<Mutex<Vec<(String, String)>>>,
+        /// #4462 — the customer's subscriptions: (id, status).
+        subscriptions: Arc<Mutex<Vec<(String, String)>>>,
+        /// #4462 — the path this Stripe answers with an error.
+        refuses: Arc<Mutex<Option<String>>>,
     }
 
     impl Fake {
+        /// #4462 — a session left open at 3-D Secure.
+        pub(super) fn leave_open(&self, session: &str) {
+            let row = (session.to_string(), "open".to_string());
+            self.sessions.lock().unwrap().push(row);
+        }
+        pub(super) fn holds_subscription(&self, sub: &str, status: &str) {
+            let row = (sub.to_string(), status.to_string());
+            self.subscriptions.lock().unwrap().push(row);
+        }
+        pub(super) fn refuse(&self, path: &str) {
+            *self.refuses.lock().unwrap() = Some(path.to_string());
+        }
+        /// "GET /v1/prices/…", in the order they came.
+        pub(super) fn paths(&self) -> Vec<String> {
+            let line = |c: Call| format!("{} {}", c.method, c.path);
+            self.calls().into_iter().map(line).collect()
+        }
+        /// The answer to `path`: Stripe's error when it is the one refused.
+        fn answer(&self, path: &str, body: serde_json::Value) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            if self.refuses.lock().unwrap().as_deref() == Some(path) {
+                let error = serde_json::json!({ "error": { "message": "refused by the fake" } });
+                return (axum::http::StatusCode::BAD_REQUEST, axum::Json(error)).into_response();
+            }
+            axum::Json(body).into_response()
+        }
         fn calls(&self) -> Vec<Call> {
             self.calls.lock().unwrap().clone()
         }
@@ -1189,6 +1221,41 @@ mod fr115 {
                 post(|State(f): State<Fake>, Form(form): Form<Vec<(String, String)>>| async move {
                     f.record("POST", "/v1/checkout/sessions".into(), form);
                     axum::Json(serde_json::json!({ "id": "cs_fake", "url": "https://checkout.example/cs_fake" }))
+                })
+                .get(|State(f): State<Fake>, Query(q): Query<Vec<(String, String)>>| async move {
+                    let want = q.iter().find(|(k, _)| k == "status").map(|(_, v)| v.clone());
+                    let customer = q.iter().find(|(k, _)| k == "customer").map(|(_, v)| v.clone());
+                    f.record("GET", "/v1/checkout/sessions".into(), q);
+                    let rows: Vec<_> = f.sessions.lock().unwrap().iter()
+                        .filter(|(_, s)| want.as_ref().is_none_or(|w| w == s))
+                        .map(|(id, s)| serde_json::json!({ "id": id, "status": s, "mode": "subscription", "customer": customer }))
+                        .collect();
+                    let list = serde_json::json!({ "object": "list", "data": rows, "has_more": false });
+                    f.answer("/v1/checkout/sessions", list)
+                }),
+            )
+            .route(
+                "/v1/checkout/sessions/{id}/expire",
+                post(|State(f): State<Fake>, Path(id): Path<String>| async move {
+                    let path = format!("/v1/checkout/sessions/{id}/expire");
+                    f.record("POST", path.clone(), vec![]);
+                    let answer = f.answer(&path, serde_json::json!({ "id": id, "status": "expired" }));
+                    if answer.status().is_success() {
+                        f.sessions.lock().unwrap().retain(|(s, _)| *s != id);
+                    }
+                    answer
+                }),
+            )
+            .route(
+                "/v1/subscriptions",
+                get(|State(f): State<Fake>, Query(q): Query<Vec<(String, String)>>| async move {
+                    let customer = q.iter().find(|(k, _)| k == "customer").map(|(_, v)| v.clone());
+                    f.record("GET", "/v1/subscriptions".into(), q);
+                    let rows: Vec<_> = f.subscriptions.lock().unwrap().iter()
+                        .map(|(id, s)| serde_json::json!({ "id": id, "status": s, "customer": customer }))
+                        .collect();
+                    let list = serde_json::json!({ "object": "list", "data": rows, "has_more": false });
+                    f.answer("/v1/subscriptions", list)
                 }),
             )
             .route(
@@ -2599,17 +2666,17 @@ mod sca {
     static NEXT_EVENT: AtomicUsize = AtomicUsize::new(0);
 
     /// The org as the webhook left it.
-    struct Org {
+    pub(super) struct Org {
         /// The event just delivered: its type and its object's id.
         after: String,
-        plan: String,
-        status: String,
+        pub(super) plan: String,
+        pub(super) status: String,
         subscription: String,
     }
 
     impl Org {
         /// Plan, `billing.status`, `billing.subscription_id`.
-        fn on(&self) -> (&str, &str, &str) {
+        pub(super) fn on(&self) -> (&str, &str, &str) {
             (&self.plan, &self.status, &self.subscription)
         }
     }
@@ -2624,7 +2691,7 @@ mod sca {
         }
     }
 
-    fn now() -> i64 {
+    pub(super) fn now() -> i64 {
         chrono::Utc::now().timestamp()
     }
 
@@ -2638,8 +2705,12 @@ mod sca {
 
     /// A server on the fake Stripe, and a platform admin's token for the
     /// growth views.
-    async fn spawn() -> (TestApp, String) {
-        let base = fake_stripe(Fake::default()).await;
+    pub(super) async fn spawn() -> (TestApp, String) {
+        spawn_on(Fake::default()).await
+    }
+
+    pub(super) async fn spawn_on(fake: Fake) -> (TestApp, String) {
+        let base = fake_stripe(fake).await;
         let admin = ObjectId::new();
         let app = TestApp::spawn_with_settings(|s| {
             configure(s, &base, false);
@@ -2657,10 +2728,10 @@ mod sca {
 
     /// Stripe, for one org: the events it sends about the org's subscriptions
     /// and invoices, each dated `at` (Unix seconds).
-    struct Stripe<'a> {
-        app: &'a TestApp,
-        tenant: &'a str,
-        at: i64,
+    pub(super) struct Stripe<'a> {
+        pub(super) app: &'a TestApp,
+        pub(super) tenant: &'a str,
+        pub(super) at: i64,
     }
 
     impl Stripe<'_> {
@@ -2678,7 +2749,7 @@ mod sca {
 
         /// `customer.subscription.*` for `sub`: one Pro seat a month in EUR,
         /// with the `tenant_id` the checkout stamps on its metadata.
-        fn subscription(&self, kind: &str, sub: &str, status: &str) -> Value {
+        pub(super) fn subscription(&self, kind: &str, sub: &str, status: &str) -> Value {
             self.event(
                 kind,
                 json!({
@@ -2698,7 +2769,7 @@ mod sca {
 
         /// `invoice.paid` or `invoice.payment_failed` for `invoice` of `sub`:
         /// one Pro seat, 8.00 EUR, billed for `reason`.
-        fn invoice(&self, kind: &str, invoice: &str, sub: &str, reason: &str) -> Value {
+        pub(super) fn invoice(&self, kind: &str, invoice: &str, sub: &str, reason: &str) -> Value {
             let paid = kind == "invoice.paid";
             self.event(
                 kind,
@@ -2736,7 +2807,7 @@ mod sca {
         }
 
         /// `checkout.session.completed` for the checkout that started `sub`.
-        fn completed(&self, sub: &str) -> Value {
+        pub(super) fn completed(&self, sub: &str) -> Value {
             self.event(
                 "checkout.session.completed",
                 json!({
@@ -2751,7 +2822,7 @@ mod sca {
         }
 
         /// Deliver one event, signed, and read the org back.
-        async fn send(&self, e: Value) -> Org {
+        pub(super) async fn send(&self, e: Value) -> Org {
             let after = format!(
                 "{} {}",
                 e["type"].as_str().unwrap_or_default(),
@@ -2777,7 +2848,7 @@ mod sca {
         /// A checkout abandoned at 3-D Secure: Stripe creates the
         /// subscription `incomplete` and fails its first invoice's payment,
         /// and the buyer never approves.
-        async fn abandon(&self, sub: &str, invoice: &str) -> Vec<Org> {
+        pub(super) async fn abandon(&self, sub: &str, invoice: &str) -> Vec<Org> {
             let created = self.subscription("customer.subscription.created", sub, "incomplete");
             vec![
                 self.send(created).await,
@@ -3099,5 +3170,354 @@ mod sca {
         let billed = digest_billed(&app, &token, day).await;
         assert_eq!(billed["invoices_paid"]["day"], 1, "{billed}");
         assert_eq!(billed["payment_failures"]["day"], 1, "{billed}");
+    }
+}
+
+/// #4462 — a checkout abandoned at 3-D Secure, and the plan it must not touch.
+/// The buyer may still pay the abandoned session for a day, and Stripe ends
+/// its subscription by itself after that; its events come late, twice and out
+/// of order.
+mod abandoned {
+    use super::fr115::{Fake, billing_of, checkout};
+    use super::sca::{Stripe, now, spawn, spawn_on};
+    use crate::fixtures::test_app::TestApp;
+    use bson::{doc, oid::ObjectId};
+    use serde_json::json;
+
+    const CREATED: &str = "customer.subscription.created";
+    const UPDATED: &str = "customer.subscription.updated";
+    const DELETED: &str = "customer.subscription.deleted";
+
+    /// The operator grants `plan` by hand: written straight into the row.
+    async fn grant(app: &TestApp, tenant: &str, plan: &str) {
+        app.db
+            .collection::<bson::Document>("tenants")
+            .update_one(
+                doc! { "_id": ObjectId::parse_str(tenant).unwrap() },
+                doc! { "$set": { "plan": plan } },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The abandoned session is ended in Stripe before the new one is made, so
+    /// that only one of the two can ever be paid.
+    #[tokio::test]
+    async fn a_new_checkout_first_ends_the_one_left_open() {
+        let fake = Fake::default();
+        let (app, _) = spawn_on(fake.clone()).await;
+        let t = app.seed_tenant("abandoned-retry").await;
+        let stripe = Stripe {
+            app: &app,
+            tenant: &t.tenant_id,
+            at: now(),
+        };
+        stripe.abandon("sub_a", "in_a").await;
+        fake.leave_open("cs_a");
+
+        let resp = checkout(&app, &t, json!({ "plan": "pro" })).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "{}",
+            resp.text().await.unwrap()
+        );
+        let paths = fake.paths();
+        let at = |p: &str| paths.iter().position(|c| c == p);
+        let ended = at("POST /v1/checkout/sessions/cs_a/expire");
+        let read = at("GET /v1/subscriptions");
+        let made = at("POST /v1/checkout/sessions");
+        assert!(
+            ended.is_some() && ended < read && read < made,
+            "the open session is ended, then what bills is read, then the new one is made: {paths:?}"
+        );
+    }
+
+    /// An org whose stored customer id is empty gets a customer of its own: a
+    /// list asked for no customer would be everyone's.
+    #[tokio::test]
+    async fn an_empty_customer_id_is_never_listed() {
+        let fake = Fake::default();
+        let (app, _) = spawn_on(fake.clone()).await;
+        let t = app.seed_tenant("abandoned-no-customer").await;
+        let billing = doc! { "customer_id": "", "subscription_id": bson::Bson::Null,
+        "current_period_end": bson::Bson::Null, "status": "active" };
+        app.db
+            .collection::<bson::Document>("tenants")
+            .update_one(
+                doc! { "_id": ObjectId::parse_str(&t.tenant_id).unwrap() },
+                doc! { "$set": { "billing": billing } },
+            )
+            .await
+            .unwrap();
+        fake.leave_open("cs_other");
+
+        let resp = checkout(&app, &t, json!({ "plan": "pro" })).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let paths = fake.paths();
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p == "GET /v1/checkout/sessions" || p.ends_with("/expire")),
+            "{paths:?}"
+        );
+        let row = billing_of(&app, &t.tenant_id).await;
+        let customer = row.get_document("billing").unwrap().get_str("customer_id");
+        assert_eq!(customer.unwrap(), "cus_fake");
+    }
+
+    /// Stripe refuses to end it, or does not say what is open or what bills:
+    /// the new checkout is refused, no session is made, nothing is written.
+    #[tokio::test]
+    async fn a_checkout_is_refused_when_stripe_does_not_end_the_open_one() {
+        for refused in [
+            "/v1/checkout/sessions/cs_a/expire",
+            "/v1/checkout/sessions",
+            "/v1/subscriptions",
+        ] {
+            let fake = Fake::default();
+            let (app, _) = spawn_on(fake.clone()).await;
+            let t = app.seed_tenant("abandoned-refused").await;
+            let stripe = Stripe {
+                app: &app,
+                tenant: &t.tenant_id,
+                at: now(),
+            };
+            stripe.abandon("sub_a", "in_a").await;
+            fake.leave_open("cs_a");
+            fake.refuse(refused);
+            let before = billing_of(&app, &t.tenant_id).await;
+
+            let resp = checkout(&app, &t, json!({ "plan": "pro" })).await;
+            assert!(
+                !resp.status().is_success(),
+                "{refused}: the checkout went through"
+            );
+            let paths = fake.paths();
+            assert!(
+                !paths.contains(&"POST /v1/checkout/sessions".to_string()),
+                "{refused}: a second session was made: {paths:?}"
+            );
+            assert_eq!(before, billing_of(&app, &t.tenant_id).await, "{refused}");
+        }
+    }
+
+    /// The abandoned checkout was paid after all and its webhook is not in
+    /// yet: Stripe says so, and no second subscription is sold.
+    #[tokio::test]
+    async fn a_checkout_is_refused_while_stripe_already_bills_the_org() {
+        for status in ["active", "trialing", "past_due", "unpaid"] {
+            let fake = Fake::default();
+            let (app, _) = spawn_on(fake.clone()).await;
+            let t = app.seed_tenant("abandoned-paid-late").await;
+            let stripe = Stripe {
+                app: &app,
+                tenant: &t.tenant_id,
+                at: now(),
+            };
+            stripe.abandon("sub_a", "in_a").await;
+            fake.holds_subscription("sub_a", status);
+
+            let resp = checkout(&app, &t, json!({ "plan": "pro" })).await;
+            assert_eq!(resp.status().as_u16(), 409, "{status}");
+            assert!(
+                !fake
+                    .paths()
+                    .contains(&"POST /v1/checkout/sessions".to_string()),
+                "{status}: a second session was made"
+            );
+        }
+    }
+
+    /// An abandoned checkout's end leaves a plan granted by hand as it is,
+    /// whichever way Stripe words that end, and however often it says it.
+    #[tokio::test]
+    async fn the_end_of_a_subscription_that_never_billed_keeps_a_granted_plan() {
+        let ends: [&[(&str, &str)]; 4] = [
+            &[(DELETED, "incomplete_expired")],
+            &[(DELETED, "canceled")],
+            &[
+                (UPDATED, "incomplete_expired"),
+                (DELETED, "incomplete_expired"),
+            ],
+            &[
+                (DELETED, "canceled"),
+                (DELETED, "canceled"),
+                (UPDATED, "canceled"),
+            ],
+        ];
+        let (app, _) = spawn().await;
+        for (i, end) in ends.into_iter().enumerate() {
+            let t = app.seed_tenant(&format!("abandoned-granted-{i}")).await;
+            grant(&app, &t.tenant_id, "business").await;
+            let stripe = Stripe {
+                app: &app,
+                tenant: &t.tenant_id,
+                at: now(),
+            };
+            let sub = format!("sub_a{i}");
+            stripe.abandon(&sub, &format!("in_a{i}")).await;
+            for (kind, status) in end {
+                let o = stripe.send(stripe.subscription(kind, &sub, status)).await;
+                assert_eq!(
+                    o.on(),
+                    ("business", "canceled", sub.as_str()),
+                    "{end:?}: {o}"
+                );
+            }
+        }
+    }
+
+    /// The end of the subscription that pays for the plan still ends the plan,
+    /// when Stripe says it as an update too.
+    #[tokio::test]
+    async fn the_end_of_the_subscription_that_pays_ends_the_plan() {
+        let (app, _) = spawn().await;
+        for (i, kind) in [DELETED, UPDATED].into_iter().enumerate() {
+            let t = app.seed_tenant(&format!("abandoned-paid-{i}")).await;
+            let stripe = Stripe {
+                app: &app,
+                tenant: &t.tenant_id,
+                at: now(),
+            };
+            let sub = format!("sub_p{i}");
+            stripe.abandon(&sub, &format!("in_p{i}")).await;
+            assert_eq!(stripe.send(stripe.completed(&sub)).await.plan, "pro");
+            let o = stripe
+                .send(stripe.subscription(kind, &sub, "canceled"))
+                .await;
+            assert_eq!(o.on(), ("free", "canceled", sub.as_str()), "{kind}: {o}");
+            let o = stripe.send(stripe.completed(&sub)).await;
+            assert_eq!(o.on(), ("free", "canceled", sub.as_str()), "{kind}: {o}");
+            // Said again after the operator granted a plan: no news.
+            grant(&app, &t.tenant_id, "business").await;
+            let o = stripe
+                .send(stripe.subscription(DELETED, &sub, "canceled"))
+                .await;
+            assert_eq!(
+                o.on(),
+                ("business", "canceled", sub.as_str()),
+                "{kind}: {o}"
+            );
+        }
+    }
+
+    /// Events delivered after a subscription's end, or before the org was told
+    /// of the subscription at all, never bring it back.
+    #[tokio::test]
+    async fn an_ended_subscription_is_never_brought_back_by_a_late_event() {
+        let (app, _) = spawn().await;
+        for (i, told_before) in [true, false].into_iter().enumerate() {
+            let t = app.seed_tenant(&format!("abandoned-late-{i}")).await;
+            let stripe = Stripe {
+                app: &app,
+                tenant: &t.tenant_id,
+                at: now(),
+            };
+            let sub = format!("sub_l{i}");
+            if told_before {
+                stripe.send(stripe.completed(&sub)).await;
+            }
+            stripe
+                .send(stripe.subscription(DELETED, &sub, "canceled"))
+                .await;
+            let late = [
+                stripe.subscription(CREATED, &sub, "incomplete"),
+                stripe.subscription(UPDATED, &sub, "active"),
+                stripe.completed(&sub),
+                stripe.invoice("invoice.payment_failed", "in_l", &sub, "subscription_cycle"),
+            ];
+            for e in late {
+                let o = stripe.send(e).await;
+                assert_eq!(o.plan, "free", "told before: {told_before}: {o}");
+                assert!(
+                    !matches!(o.status.as_str(), "active" | "past_due" | "trialing"),
+                    "told before: {told_before}: {o}"
+                );
+            }
+        }
+    }
+
+    /// `created` (still `incomplete`) delivered after the payment: the org
+    /// stays subscribed, so no second checkout is offered, and the end of what
+    /// it pays for still ends the plan.
+    #[tokio::test]
+    async fn a_late_created_does_not_undo_a_payment() {
+        let (app, _) = spawn().await;
+        let t = app.seed_tenant("abandoned-late-created").await;
+        let stripe = Stripe {
+            app: &app,
+            tenant: &t.tenant_id,
+            at: now(),
+        };
+        stripe.send(stripe.completed("sub_c")).await;
+        let o = stripe
+            .send(stripe.subscription(CREATED, "sub_c", "incomplete"))
+            .await;
+        assert_eq!(o.on(), ("pro", "active", "sub_c"), "{o}");
+        let resp = checkout(&app, &t, json!({ "plan": "pro" })).await;
+        assert_eq!(resp.status().as_u16(), 409, "a second checkout was offered");
+        let o = stripe
+            .send(stripe.subscription(DELETED, "sub_c", "canceled"))
+            .await;
+        assert_eq!(o.on(), ("free", "canceled", "sub_c"), "{o}");
+    }
+
+    /// Enterprise is not sold, so no subscription granted it: none of the
+    /// events of one the org also pays for lowers it.
+    #[tokio::test]
+    async fn no_subscription_lowers_an_enterprise_plan() {
+        let (app, _) = spawn().await;
+        let t = app.seed_tenant("abandoned-enterprise").await;
+        let stripe = Stripe {
+            app: &app,
+            tenant: &t.tenant_id,
+            at: now(),
+        };
+        stripe.send(stripe.completed("sub_e")).await;
+        grant(&app, &t.tenant_id, "enterprise").await;
+        for e in [
+            stripe.subscription(UPDATED, "sub_e", "active"),
+            stripe.completed("sub_e"),
+            stripe.subscription(DELETED, "sub_e", "canceled"),
+        ] {
+            let o = stripe.send(e).await;
+            assert_eq!(o.plan, "enterprise", "{o}");
+        }
+    }
+
+    /// Stripe sends a subscription's first events within a second, and they
+    /// may land on two pods at once. Whatever the order, the org ends up as
+    /// what it paid for says.
+    #[tokio::test]
+    async fn events_at_once_leave_the_org_on_what_it_paid_for() {
+        let (app, _) = spawn().await;
+        let t = app.seed_tenant("abandoned-at-once").await;
+        let tid = ObjectId::parse_str(&t.tenant_id).unwrap();
+        for i in 0..12 {
+            // Every round starts from an org that never checked out.
+            let fresh = doc! { "$set": { "plan": "free", "billing": bson::Bson::Null } };
+            let tenants = app.db.collection::<bson::Document>("tenants");
+            tenants
+                .update_one(doc! { "_id": tid }, fresh)
+                .await
+                .unwrap();
+            let stripe = Stripe {
+                app: &app,
+                tenant: &t.tenant_id,
+                at: now(),
+            };
+            let sub = format!("sub_o{i}");
+            let [a, b, c] = [
+                stripe.subscription(CREATED, &sub, "incomplete"),
+                stripe.completed(&sub),
+                stripe.subscription(UPDATED, &sub, "active"),
+            ];
+            tokio::join!(stripe.send(a), stripe.send(b), stripe.send(c));
+            let row = billing_of(&app, &t.tenant_id).await;
+            assert_eq!(row.get_str("plan").unwrap(), "pro", "round {i}");
+            let billing = row.get_document("billing").unwrap();
+            assert_eq!(billing.get_str("status").unwrap(), "active", "round {i}");
+        }
     }
 }
