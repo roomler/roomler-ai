@@ -1620,11 +1620,11 @@ mod sshd {
     }
 
     /// Test-only: what looks a destination's name up in place of the system's
-    /// resolver, so a cell can have a lookup that hangs. `None` leaves the
-    /// name to the system's.
+    /// resolver, for a lookup that hangs. `None` leaves it to the system's.
     #[cfg(test)]
-    pub(super) static LOOK_UP: std::sync::Mutex<Option<fn(&str) -> Option<LookedUp>>> =
-        std::sync::Mutex::new(None);
+    pub(super) static LOOK_UP: std::sync::Mutex<Option<StandIn>> = std::sync::Mutex::new(None);
+    #[cfg(test)]
+    type StandIn = fn(&str) -> Option<LookedUp>;
 
     /// What a name's lookup came to.
     pub(super) type LookedUp = std::io::Result<Vec<std::net::SocketAddr>>;
