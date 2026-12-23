@@ -171,10 +171,10 @@ sequenceDiagram
 
 | Moment | Where | What happens |
 |---|---|---|
-| Join | `ConferenceView.vue:620`, `stores/rooms.ts:273` `callConnectionId`, `:279` `joinCall`; server `call.rs:163`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:263`, 10 s) for its socket's id (`stores/ws.ts:971` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:407`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:651`). A join on a connection that already holds a session closes that one first |
+| Join | `ConferenceView.vue:633`, `stores/rooms.ts:273` `callConnectionId`, `:279` `joinCall`; server `call.rs:163`, `dao/room.rs:749` `join_participant` | The page waits up to `CALL_SOCKET_WAIT_MS` (`rooms.ts:263`, 10 s) for its socket's id (`stores/ws.ts:971` `waitForConnectionId`; the id comes with the `connected` frame, `ws.ts:407`), then starts the call and joins naming it. Past the bound it starts and joins nothing, and says why: "Failed to join call: Not connected to the server…" (`ConferenceView.vue:666`). A join on a connection that already holds a session closes that one first |
 | Leave | `rooms.ts:288` `leaveCall`, `call.rs:236`, `finalize_call_leave_db` (`call.rs:313`), `leave_participant` (`dao/room.rs:951`) | Names the socket's id at leave time and closes that connection's open session. With no body (older clients) it closes every open session of the person in the room |
 | Socket close | `ws_media.rs:84` `on_closed` | The leave the page never sent. The room comes from the socket's media (`media:join`), else from Mongo by the connection id (`:137`), and the same leave runs naming the socket (`:144`) |
-| Socket back | `stores/conference.ts:793` `onSocketBack`, `:811` `rejoin` | The page's side of a socket close: a page in a call whose socket came back under another connection enters the call again on it, session and media ([below](#a-call-follows-its-pages-socket-5041)) |
+| Socket back | `stores/conference.ts:825` `onSocketBack`, `:843` `rejoin` | The page's side of a socket close: a page in a call whose socket came back under another connection enters the call again on it, session and media ([below](#a-call-follows-its-pages-socket-5041)) |
 | A miss | `dao/room.rs:960`, the close itself `close_sessions` (`:1028`) | A leave or a socket close whose connection **never held** a session in that room closes the person's open sessions there that have no connection id: a page whose join went out before its socket had an id, or an older client's. A connection that holds its own session never touches them. Nor does one that held a session and closed it, because it is leaving twice: a repeated leave, a leave racing its socket's close, a leave after the call ended. A closed session keeps its `connection_id`, so the filter can tell (`$ne` on `sessions.connection_id`) |
 | Sweep | `maintenance.rs:63` `close_orphaned_call_state`, every rollup cycle | Closes the open sessions in rooms that are **not** `in_progress`. A room in progress is skipped, so the sweep never reaches a session that keeps its call's count above 0 |
 | Nobody in it | `call.rs:41` `start_call_after_an_orphan` (`:573`), `dao/room.rs:1268` `end_orphaned_call` | A call in progress that has held nobody for a minute, such as a start whose join never came, has no leave left to end it. The next `call/start` ends it and begins a new one, which tells the room ([below](#a-call-left-in-progress-with-nobody-in-it-5048)) |
@@ -202,7 +202,7 @@ while those are in use:
 1. A dead session with no id beside a later session of the same person that has one: that
    later session's leave closes only its own. The boot reset clears it at the next roll.
    An older bundle leaves exactly this when its first `media:join` finds the socket not
-   open yet. The store's retry (`stores/conference.ts:236`) joins again on the open socket,
+   open yet. The store's retry (`stores/conference.ts:246`) joins again on the open socket,
    this time with the id, so the person holds both sessions, and the page's leave closes
    the scoped one.
 2. Two devices of one person that both joined without an id (both older bundles, both
@@ -257,17 +257,17 @@ sequenceDiagram
 
 | Step | Where | What it does |
 |---|---|---|
-| The trigger | `stores/ws.ts:462` dispatches `ws:reconnected` on every connect after the first; the store listens from its join (`stores/conference.ts:418`) to its leave (`:692`) | `onSocketBack` (`:793`) acts when the page is in a call whose media or session is on another connection than the socket's (`ridesThisSocket`, `:787`). The media's connection is the one its join was answered on (`:266`); the session's is the one the rejoin named, or the join's own retry (`:254`) |
+| The trigger | `stores/ws.ts:462` dispatches `ws:reconnected` on every connect after the first; the store listens from its join (`stores/conference.ts:431`) to its leave (`:718`) | `onSocketBack` (`:825`) acts when the page is in a call whose media or session is on another connection than the socket's (`ridesThisSocket`, `:819`). The media's connection is the one its join was answered on (`:278`); the session's is the one the rejoin named, or the join's own retry (`:265`) |
 | The rejoin | `rejoin` (`:811`), one pass in `rejoinOnce` (`:845`) | Closes the media with `dropMedia` (`:721`): what a leave closes, without leaving, and `media:leave` only when the media rides this socket. Then it runs the page's own join: the start (`:885`), since a call the person was alone in ended with the old socket; the join naming the new connection (`:887`); `media:join` naming the connection the media rode before (`:891`); the transports, the producers, and the participant list again |
 | The start tells no one | `crates/modules/conference/src/call.rs:41`, `:95` | `call/start` sends `room:call_started` and `notify_call_started` (a bell row for every member, a web push to the ones offline) only when it flipped the room to `in_progress`. A start of a call already in progress, which every rejoin sends and so does every person's own Join, still claims or routes the media room, which a roll needs (the room is pod-local, and a new pod's boot ends every call), and tells no one. So a roll in a meeting tells the room once, from the first page back, and a Join into a running call never does. A start that finds the call in progress with nobody in it for a minute ends it first, so its transition tells the room ([#5048](#a-call-left-in-progress-with-nobody-in-it-5048)) |
-| The connection it replaces | the page: `joinRoom`'s `replaces` (`stores/conference.ts:226`), the connections its media rode (`:137`, `:267`), skipped (`:547`); the server: `crates/modules/conference/src/ws_media.rs:661` | The old socket's close can reach the server after the rejoin's join: on a phone's network change, or on a socket a middlebox holds open, which the server ends only at its 90 s receive deadline. Until then the old connection held its seat: the others saw a frozen tile of this person beside the live one, and the page was sent its own old producers. Now the join names the connection the media rode before, and the server ends that connection's media at once, as its own `media:leave` would: `media:peer_left` to the others, and its call mark. The page also never consumes a producer from a connection it held in this call |
+| The connection it replaces | the page: `joinRoom`'s `replaces` (`stores/conference.ts:236`), the connections its media rode (`:138`, `:279`), skipped (`:568`); the server: `crates/modules/conference/src/ws_media.rs:661` | The old socket's close can reach the server after the rejoin's join: on a phone's network change, or on a socket a middlebox holds open, which the server ends only at its 90 s receive deadline. Until then the old connection held its seat: the others saw a frozen tile of this person beside the live one, and the page was sent its own old producers. Now the join names the connection the media rode before, and the server ends that connection's media at once, as its own `media:leave` would: `media:peer_left` to the others, and its call mark. The page also never consumes a producer from a connection it held in this call |
 | Whose connection a join may end | `media_gate::seat` (`crates/modules/conference/src/media_gate.rs:151`) | Only the caller's own seat in the room joined: the seat is resolved as this user's. Another person's connection, the caller's seat in another room, an id that names no one, and the joining connection itself are left as they are. The page names only a connection its own media rode, so a second device or tab of the same person is never named. The old seat ends after the new one exists, so a person at the plan's participant limit still counts as present |
 | The person's choices | `produceLocalMedia`, `:444` and `:464` | A microphone or camera the person turned off is off before its track is produced, so not one frame of it goes out. Its producer is then paused and announced, as the person's own toggle does. A first join starts unmuted with the camera on, because every leave resets both, so there this changes nothing |
 | One at a time | `rejoin` | A trigger while a rejoin runs makes it run once more when it ends, if the socket changed under it or the room moved pods again, up to 3 passes (`REJOIN_PASSES_MAX`, `:29`). A folded room overrides a pending socket change: its pass runs even on the socket the call already rides. At the cap, with the socket changed again or the room moved again, the page leaves the call with the snackbar below (`:829`), rather than rest on a connection that is gone |
 | A leave wins | `callEpoch` (`:140`), moved by every leave (`:694`); `undo` (`:869`) | The person's Leave, or the server's `room:call_ended`, stops a rejoin in flight. The rejoin undoes only its own steps: the media it brought up, the camera it opened and the session it opened, never a call the person joined since |
 | A failed rejoin | `:905` | The page leaves the call as a leave does, and tells the person why: "The call dropped with the connection, and joining it again failed: …" |
-| A folded media room | `handleRoomClosed` (`stores/conference.ts:930`), taken from the join (`:420`) to the leave (`:702`) | `media:room_closed` with `rehomed` goes through the same store rejoin, from the call page and the mini view alike: the store takes the message itself while in a call. A roll can fold the room and end the socket together, and that runs one rejoin, not two joins |
-| The switch | `CALL_REJOIN_KEY` (`:15`), `callRejoinOn` (`:17`) | `localStorage['roomler-call-rejoin'] = '0'` is master's behaviour: a redial leaves the call as it was, and a folded room goes to the call page's own rejoin (`ConferenceView.vue:601`), which the page hands the store (`setRehomedWhenOff`, `stores/conference.ts:941`) and takes back when it leaves the call or unmounts (`:946`). It is read at every trigger. The server's half has no switch: a first start tells the room as before, and an older page sends no `replaces` |
+| A folded media room | `handleRoomClosed` (`stores/conference.ts:962`), taken from the join (`:433`) to the leave (`:728`) | `media:room_closed` with `rehomed` goes through the same store rejoin, from the call page and the mini view alike: the store takes the message itself while in a call. A roll can fold the room and end the socket together, and that runs one rejoin, not two joins |
+| The switch | `CALL_REJOIN_KEY` (`:15`), `callRejoinOn` (`:17`) | `localStorage['roomler-call-rejoin'] = '0'` is master's behaviour: a redial leaves the call as it was, and a folded room goes to the call page's own rejoin (`ConferenceView.vue:602`), which the page hands the store (`setRehomedWhenOff`, `stores/conference.ts:973`) and takes back when it leaves the call or unmounts (`:978`). It is read at every trigger. The server's half has no switch: a first start tells the room as before, and an older page sends no `replaces` |
 
 The call stays `isInCall` throughout the rejoin. So the mini view stays on screen, and the
 stale-build watch, which never reloads out of a call (`AppLayout.vue:794`), does not reload
@@ -278,7 +278,7 @@ the page in the gap.
   for the person's own click.
 - A socket that ends during the page's first join, after the server answered `media:join`
   and before the producers, leaves that join on the dead connection, as before. The join's
-  own retry covers a socket that ends before the answer (`stores/conference.ts:236`).
+  own retry covers a socket that ends before the answer (`stores/conference.ts:246`).
 - Everyone else in the call sees this person leave and come back (`media:peer_left`, then
   their new producers).
 - A call left `in_progress` with no one in it, such as a start whose join never came, or a
@@ -348,7 +348,7 @@ flowchart TD
 
 | Moment | What the store holds | What a rejoining page's start does |
 |---|---|---|
-| The dying pod exits | On SIGTERM it runs `shutdown_cleanup` and exits 3 s later without ending its user sockets (`crates/api/src/main.rs:370`), so their close (`crates/api/src/ws/handler.rs:672`) never runs. Every session stays open, the count up, the call in progress | Sessions are open: no orphan. The page's start (`stores/conference.ts:885`) and join (`:887`) tell no one |
+| The dying pod exits | On SIGTERM it runs `shutdown_cleanup` and exits 3 s later without ending its user sockets (`crates/api/src/main.rs:370`), so their close (`crates/api/src/ws/handler.rs:672`) never runs. Every session stays open, the count up, the call in progress | Sessions are open: no orphan. The page's start (`stores/conference.ts:917`) and join (`:919`) tell no one |
 | A new pod boots | The pod that takes the startup lease (`main.rs:235`, 120 s) ends every call in progress and closes their sessions (`maintenance.rs:21`, `:63`) | The first page back flips the call and tells the room once, as since #5047. The other pages' starts find it begun seconds ago: no orphan |
 | The leaves ran, the end did not | Every session closed seconds ago, the count 0, the call in progress since long ago | The room emptied within the window: no orphan |
 
@@ -996,10 +996,10 @@ reaches every viewer whatever their view says. Locked against a real worker by
 scrolling ancestor, and emits `visible: { visible, w, h }` once per change and `false` on
 unmount (`:527`), while its parent still listens. Every layout forwards it with the stream
 key (`layouts/TiledLayout.vue:23`, `SpotlightLayout.vue:25`, `SidebarLayout.vue:25`), the
-call page hands it to the store (`ConferenceView.vue:441`), and the store keeps the tiles on
+call page hands it to the store (`ConferenceView.vue:442`), and the store keeps the tiles on
 screen, maps stream keys to the video producers it consumes
-(`ui/src/stores/conference.ts:519`) and sends one `media:view` at most every 100 ms
-(`:957-1019`) — and again every 15 s while in the call and when the tab returns to the
+(`ui/src/stores/conference.ts:540`) and sends one `media:view` at most every 100 ms
+(`:989-1051`) — and again every 15 s while in the call and when the tab returns to the
 foreground, so a report the socket dropped or a forward the owner pod never got heals
 within the period (`seq` keeps the re-send idempotent, and the server plans nothing for a
 report that changes nothing). A tile never reports for the local stream: nothing is received
@@ -1024,7 +1024,7 @@ picture-in-picture reports itself visible even when its strip has scrolled it ou
 floating window keeps playing.
 
 **Opus DTX.** When `meeting.audio_dtx` is true the microphone producer is created with
-`codecOptions: { opusDtx: true }` (`ui/src/stores/conference.ts:453`); Chrome then sends
+`codecOptions: { opusDtx: true }` (`ui/src/stores/conference.ts:474`); Chrome then sends
 about one packet every 400 ms while the microphone hears silence, and the SFU forwards
 exactly what it gets. FR-127's P0 arithmetic is why: fifty people unmuted and quiet cost
 more packets than one worker carries without it.
@@ -1569,6 +1569,7 @@ sequenceDiagram
 | The rule | `disconnect()` takes all four handlers off (`onopen`, `onmessage`, `onclose`, `onerror`) and then closes the socket, in a `try` (`:1069-1081`), as the page's other closes do: a forced redial (`forceRedial`, `:345`, which takes the open's handler off too since #5061), a dead downward leg, a missed frame or a missed open (`redialDead`, `:534`), and an ended seat (`seatEnded`, `:726`, which leaves only the open's, on a socket already open). Nothing the closed socket does after reaches the page. |
 | What still dials | A close of the store's socket that the page did not make: the server's, the network's, the browser's own handshake timeout. Each takes the close's 3 s redial, as before, if it is the socket the store still holds (`ui/src/stores/ws.ts:432`): the late close of one that another dial has replaced schedules nothing (#5070). |
 | The other ends of a session (#5070) | A session the server refused (`endSessionLocally`, `ui/src/api/client.ts:41-44`) and a sign-out in another tab left the socket open, and once it dropped, the login page dialed every 3 s. Every end now comes to one place (`onSessionEnded`, `ui/src/api/session.ts:58`): `clearSignedIn` here, and in the other tabs the browser's `storage` event for the signed-in hint (`:71`). The store answers it with `disconnect()` (`ui/src/stores/ws.ts:1092`). A tab that was signed out from another one goes to the login page, if its page needs a session (`ui/src/stores/auth.ts:216`). A hint that is back when the event arrives is another sign-in's, and ends nothing. |
+| A call in that page (#5070) | It belongs to the session that joined it, so every end of the session leaves it: the conference store answers `onSessionEnded` with `leaveRoom()` (`ui/src/stores/conference.ts:745`), which stops the camera, the microphone and a screen share and lets go of `ws:reconnected`, so a later sign-in enters no call. A join still in flight stops at its next wait, in the store (`leftGuard`) and in the call page's own steps (`doJoin`), and a camera prompt or a screen picker answered after the end has its tracks stopped. |
 
 The cells are `ui/src/__tests__/stores/wsSignOut.spec.ts` (`#5061:`, `#5070:`), the Logout
 button's path among them, and the sign-out cells of `wsDownwardLiveness.spec.ts`. Both

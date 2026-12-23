@@ -79,6 +79,7 @@ import { useConferenceStore, type RoomClosed } from '@/stores/conference'
 import { useRoomStore } from '@/stores/rooms'
 import { useMessageStore } from '@/stores/messages'
 import { useAuthStore } from '@/stores/auth'
+import { clearSignedIn } from '@/api/session'
 
 const vuetify = createVuetify({ components, directives })
 
@@ -277,6 +278,27 @@ describe('#1637: the call page follows the room in its URL', () => {
     expect(rooms.joinCall).not.toHaveBeenCalled()
     expect(title()).toBe('Room B')
     expect(messages.fetchMessages).toHaveBeenLastCalledWith('T', 'B')
+  })
+})
+
+// #5070 — a join waits for the page's socket and several answers, and the
+// session can end under it. The next sign-in's socket must not carry it on.
+describe('#5070: a join stops when its session ends', () => {
+  it('while it waits for the socket: the next socket joins nothing, and no error shows', async () => {
+    let connected!: (id: string) => void
+    const wait = vi
+      .spyOn(rooms, 'callConnectionId')
+      .mockReturnValue(new Promise<string>((r) => (connected = r)))
+    handOffJoin('A')
+    await openCallPage('A', false)
+    expect(wait).toHaveBeenCalled()
+    clearSignedIn()
+    connected('the next sign-in')
+    await flushPromises()
+    expect(rooms.startCall).not.toHaveBeenCalled()
+    expect(rooms.joinCall).not.toHaveBeenCalled()
+    expect(conference.joinRoom).not.toHaveBeenCalled()
+    expect(document.body.textContent).not.toContain('Failed to join call')
   })
 })
 
