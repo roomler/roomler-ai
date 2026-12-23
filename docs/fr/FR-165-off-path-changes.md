@@ -293,6 +293,10 @@ Each switch is also shown to restore master's lines.
 
 ## Open decisions
 
+**Ruled by the operator on 2026-12-23: the cut to P1, and one log read.** What follows from it: P2 to P5 are not built,
+and D1, whose yes adds a phase after P3, falls with them. The ruling does not name D2 to D4. Left before the close: the
+read in the fleet's logs (AC1, and `real_move` for AC2), and P1's docs.
+
 - **D1 ([#4776](https://github.com/gjovanov/roomler-ai/issues/4776)).** Should a move of the route to the server
   alone probe the control socket? If so, is it damped by the real-move window, or by the race's own 60 s gap? A yes
   adds a phase after P3.

@@ -14,7 +14,7 @@
 > | P1b | the device: the owner's switch, the curtain, the `privacy` channel, the device's own refusals | shipped (0.4.136) |
 > | P1c | the viewer: the toggle, the refusal reasons | shipped |
 > | P1d | the device's account: every curtain up, down (and why) and refused, in `privacy_activity`, including the curtain a killed process could not report | shipped (0.4.139); a killed worker's `worker_exit` field-verified |
-> | P2 | blocking the person's keyboard and mouse (`BlockInput`, Ctrl+Alt+Del to take the computer back) | not built |
+> | P2 | blocking the person's keyboard and mouse (`BlockInput`, Ctrl+Alt+Del to take the computer back) | not built, and dropped on 2026-12-23: **local input still works under the curtain** |
 > | P3a | lock the computer when the last session ends: the device's own `lock_on_end` (Windows, Linux) | shipped (0.4.139); field-verified on Windows |
 > | P3b | an admin asking a device's sessions for a stricter lock | shipped (0.4.139, server deployed); field-verified on Windows |
 > | P3c | a new Windows service install starts at `lock_on_end = auto` | shipped (0.4.140); field-verified: a new service install reads `auto`, a new per-user install `never` |
@@ -321,8 +321,8 @@ The host mute follows the curtain: Windows only, and only where a render endpoin
 
 - ⚠️ **The curtain hides the screen; it does not stop the person at the keyboard.** It must be
   click-through for the controller's input to land, so the person's own mouse passes through it
-  too. Blocking local input is P2 (`BlockInput`, which only the blocking thread can inject past,
-  and which Ctrl+Alt+Del lifts). It is not built.
+  too. **Local input still works:** whoever is at the computer can type and click into the session without
+  seeing it. Blocking it was P2 (`BlockInput`), which was never built and was dropped on 2026-12-23.
 - ⚠️ **The shell draws over every topmost window.** The Start menu, notifications and Alt+Tab's
   thumbnails show above the curtain.
 - **The secure desktop carries no curtain.** On the lock screen, a UAC prompt or Ctrl+Alt+Del the

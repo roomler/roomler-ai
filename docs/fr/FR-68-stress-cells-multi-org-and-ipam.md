@@ -78,8 +78,9 @@ to **approved subnet routes**.
   took the slot* — yet the arm returns the network's existing block, the grow is a silent
   no-op, and the joiner is refused `AddressSpaceExhausted`.
 - **Renumber-after-grow `seq` collision.** The renumber route
-  (`crates/api/src/routes/overlay_block.rs:538-552`) uses the **singular**
-  `find_assigned_for_network` and stamps `seq: 0`; `crates/db/src/indexes.rs:417` is a
+  (`crates/api/src/routes/overlay_block.rs:538-552` when this was written, and
+  `crates/modules/network/src/routes/overlay_block.rs:424` since FR-69, where it now refuses a
+  grown network, `:461-481`) used the **singular** `find_assigned_for_network` and stamped `seq: 0`; `crates/db/src/indexes.rs:417` is a
   plain, non-unique `{network_id, seq}`. A tie on the sort key silently re-points every
   ordinal above it — the exact failure `seq` exists to prevent.
 - **The one-way door.** `ensure_indexes(db, false)` after a network holds two assigned
@@ -222,9 +223,14 @@ the next reader does not assume back-off exists.
       (flowchart, the counters table, the three cells, the overlap WARN); the
       `overlay_blocks` and unique-identity rows in `docs/data-model.md`; the
       `multi-org.md` row in `docs/README.md`'s index — all in the P1-tail PR.
-- [ ] **AC12** (C3) The route guard restores a missing approved subnet route within one
+- [x] **AC12** (C3) The route guard restores a missing approved subnet route within one
       wave and never displaces a route that holds the prefix. Unit cells on Windows, Linux
       and macOS; lab cells on a Windows and a Linux client (#4279).
+      **Met 2026-11-24** by #4366: unit cells on the three systems, and the lab read of #4279. On the published
+      0.4.235 a hand-deleted subnet route was still missing after 90 s on Linux and on Windows; on a candidate of the
+      merged code it was back after 1.0 s and 1.1 s, and the held-prefix cell passed ([the
+      read](https://github.com/roomler/roomler-ai/issues/4279#issuecomment-7126549154)). macOS is unit cells only, as
+      the criterion asks.
 - [ ] **AC13** (C3) A host whose two orgs route overlapping subnet CIDRs emits the overlap
       WARN naming the CIDR and both orgs, and disjoint subnets emit none.
 - [ ] **AC14** (C3) A two-org Linux guest with the same CIDR approved in both orgs shows
