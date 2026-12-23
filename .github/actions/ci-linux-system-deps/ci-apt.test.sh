@@ -24,7 +24,7 @@ export CI_APT_TEST_ACTIVE=1
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HELPER="$HERE/ci-apt.sh"
-EXPECTED_CASES=36
+EXPECTED_CASES=37
 
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT
@@ -368,24 +368,34 @@ expect_not "$OUT" "security.ubuntu.com=" "the arm64 container names"
 
 # --- a mirror that still answers, at a trickle (#4126) --------------------------
 # The case has its own copy of the image's sources, because the helper edits the
-# mirror list. The download really runs into its bound (1 s here).
+# mirror list. The download really runs into its bound (3 s here).
 SLOW='cp -r "$fx" "$S/apt"; echo "azure[.]archive" >"$S/slow-mirrors"'
 downloads() { count_of "$APT" '--download-only'; }
+# The network calls of the case, in order: u(pdate), d(ownload).
+net_calls() { printf '%s\n' "$APT" | sed -n 's/.* update .*/u/p; s/.* --download-only .*/d/p' | tr -d '\n'; }
 
 SETUP=$SLOW
-PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=1'
+PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=3'
 run_case slow-mirror-fallback "$FX_2604" x86_64 -- cmd_fallback cmake libclang-dev
 expect_eq "$RC" 0 "rc when the primary archive is healthy"
-expect_eq "$(downloads)" 2 "download attempts"
+expect_eq "$(net_calls)" udd "refreshes and downloads, with an index that is fresh"
 expect_has "$APT" "--yes install cmake libclang-dev" "the install phase after the retry"
 expect_has "$OUT" "::warning title=apt mirror slow::"
 expect_not "$OUT" "::error"
 expect_not "$(cat "$S/apt/apt-mirrors.txt")" "azure.archive" "the mirror list after the retry"
 expect_has "$(cat "$S/apt/apt-mirrors.txt")" "https://archive.ubuntu.com/ubuntu/" "the mirror list after the retry"
 
+# The refresh before the install did not complete either: the retry gets a new
+# index first, or it asks the primary archive for versions that are gone.
+SETUP="$SLOW"'; echo 124 >"$S/apt-update-rc"'
+PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=3'
+run_case slow-mirror-stale-index "$FX_2604" x86_64 -- cmd_fallback hello
+expect_eq "$RC" 0 rc
+expect_eq "$(net_calls)" udud "refreshes and downloads, with an index that is stale"
+
 # Both archives slow: one retry, never a loop, and still one error.
 SETUP="$SLOW"'; echo "archive[.]ubuntu" >"$S/slow-mirrors"'
-PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=1'
+PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=3'
 run_case slow-mirror-both "$FX_2204" x86_64 -- cmd_install -y -- hello
 expect_eq "$RC" 1 rc
 expect_eq "$(downloads)" 2 "download attempts"
@@ -393,20 +403,22 @@ expect_eq "$(count_of "$OUT" '::error')" 1 "::error count"
 
 # The arm64 image names ports.ubuntu.com alone: there is no other archive to ask.
 SETUP="$SLOW"
-PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=1'
+PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=3'
 run_case slow-mirror-no-other "$FX_ARM" aarch64 -- cmd_install -y -- hello
 expect_eq "$RC" 1 rc
 expect_eq "$(downloads)" 1 "download attempts"
 expect_eq "$(count_of "$OUT" '::error')" 1 "::error count"
 
-# The stand-in never retries: the release lanes' cached step has 8 minutes, and a
-# second download could push that step's timeout into dpkg. The verify step does.
+# The stand-in downloads once: the release lanes' cached step has 8 minutes, and a
+# second download could push that step's timeout into dpkg. It takes the mirror
+# out of the list, so the verify step does not wait a bound on it again.
 SETUP="$SLOW"
-PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=1; MODE=standin'
+PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=3; MODE=standin'
 run_case slow-mirror-standin "$FX_2604" x86_64 -- cmd_apt_fast --yes install hello=1.0
 expect_eq "$RC" 124 rc
 expect_eq "$(downloads)" 1 "download attempts"
-expect_has "$(cat "$S/apt/apt-mirrors.txt")" "azure.archive" "the mirror list after the stand-in"
+expect_has "$OUT" "::warning title=apt mirror slow::"
+expect_not "$(cat "$S/apt/apt-mirrors.txt")" "azure.archive" "the mirror list after the stand-in"
 
 # --- prepare and fallback keep their contract ----------------------------------
 run_case prepare-healthy "$FX_2604" x86_64 -- cmd_prepare

@@ -119,9 +119,11 @@
 #      mirror (*.archive.ubuntu.com) then leaves the mirror list for the rest of
 #      the job, and the download runs once more under the same bound; packages
 #      that did arrive are kept. The index stays valid, because apt files it
-#      under the list's name and not under a mirror's. Where the sources name
-#      one archive only (arm64's ports.ubuntu.com) there is no retry, and the
-#      stand-in never retries: the verify step after it does.
+#      under the list's name and not under a mirror's; one whose refresh did not
+#      complete is refreshed first, or the retry would ask for versions the
+#      archive has dropped. Where the sources name one archive only (arm64's
+#      ports.ubuntu.com) there is no retry. The stand-in takes the mirror out of
+#      the list too and leaves the second download to the verify step after it.
 #
 # No test knob lives here on purpose: the failure paths are exercised by making
 # the resolvers really fail on a throwaway runner (iptables, ci-apt-fault.sh in
@@ -427,8 +429,11 @@ resolvers_in_use() {
 
 # apt-get update exits 0 when index files failed to download, so its status
 # cannot be trusted; the output is what says whether the index is fresh.
+# INDEX_STALE is non-empty when this process's last refresh did not complete.
+INDEX_STALE=""
 refresh_index() {
   local out rc t0
+  INDEX_STALE=""
   out=$(mktemp)
   t0=$(date +%s)
   "${SUDO[@]}" timeout --kill-after=10 "$REFRESH_BOUND" apt-get "${APT_NET_OPTS[@]}" update -qq >"$out" 2>&1
@@ -436,6 +441,7 @@ refresh_index() {
   cat "$out"
   log "apt-get update: rc=$rc in $(($(date +%s) - t0)) s (124 = bound of ${REFRESH_BOUND} s hit)"
   if [ "$rc" -ne 0 ] || grep -qE '^(W|E): (Failed to fetch|Some index files failed)' "$out"; then
+    INDEX_STALE=1
     warn "apt index" "the index refresh did not complete (rc=$rc), so the image's older index stays in use: an install can ask for versions the mirror has dropped, and cache-apt-pkgs-action, which keys on the versions the index names, can MISS the entry master saved (#3698)"
   fi
   rm -f "$out"
@@ -487,10 +493,16 @@ apt_install_bounded() {
   pkgs=("$@")
   download_phase "${opts[@]}" -- "${pkgs[@]}"
   rc=$?
-  # Not in the stand-in: the release lanes' cached step has 8 minutes for all of
-  # it, and a second download could push the end of that step into dpkg.
-  if [ "$rc" -eq 124 ] && [ "$MODE" != standin ] && leave_regional_mirror; then
+  if [ "$rc" -eq 124 ] && leave_regional_mirror; then
+    # The stand-in downloads no second time: the release lanes' cached step has 8
+    # minutes for all of it, and that could push the end of the step into dpkg.
+    # With the mirror out of the list, the verify step's first attempt is the retry.
+    if [ "$MODE" = standin ]; then
+      warn "apt mirror slow" "the packages did not arrive from this runner's regional Ubuntu mirror within ${DOWNLOAD_BOUND} s, so that mirror is out of apt's mirror list for the rest of this job, and the verify step that follows downloads from the primary archive (#4126). apt verifies every package as before."
+      return "$rc"
+    fi
     warn "apt mirror slow" "the packages did not arrive from this runner's regional Ubuntu mirror within ${DOWNLOAD_BOUND} s, so that mirror is out of apt's mirror list for the rest of this job and the download runs once more from the primary archive (#4126). apt verifies every package as before."
+    [ -z "$INDEX_STALE" ] || refresh_index
     download_phase "${opts[@]}" -- "${pkgs[@]}"
     rc=$?
   fi

@@ -27,7 +27,9 @@
 #   slow    no resolver fault: the regional mirror answers, and sends each .deb
 #           at 100 B/s (#4126). A local server under a regional mirror's name
 #           takes the Azure mirror's place in the image's mirror list; what is
-#           not a .deb it redirects to the Azure mirror, so the refresh is quick
+#           not a .deb it redirects to the Azure mirror. The refresh takes
+#           seconds that way on ubuntu-latest and 85 s to its whole 90 s bound
+#           on ubuntu-22.04 (run 51382067376)
 set -uo pipefail
 
 # The slow mode's mirror: a name of the regional shape, and its request log.

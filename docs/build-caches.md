@@ -265,28 +265,28 @@ until its job ceiling.
 
 ```mermaid
 flowchart TD
-    A["probe the names apt's sources use<br/>getent, in parallel (:288)"] -->|all resolve| R
-    A -->|a required name fails| B{"does 1.1.1.1 or 8.8.8.8<br/>answer every name? (dig, :321)"}
-    B -->|yes| C["resolvectl dns on the default link,<br/>flush, probe again (:351)<br/>::warning apt mirror DNS"]
+    A["probe the names apt's sources use<br/>getent, in parallel (:290)"] -->|all resolve| R
+    A -->|a required name fails| B{"does 1.1.1.1 or 8.8.8.8<br/>answer every name? (dig, :323)"}
+    B -->|yes| C["resolvectl dns on the default link,<br/>flush, probe again (:353)<br/>::warning apt mirror DNS"]
     C -->|resolves now| R
     C -->|still fails| X["put the link back"]
     B -->|no| X
     X --> N{"subcommand"}
     N -->|prepare| W["::warning apt mirrors unreachable<br/>refresh skipped, step passes"]
-    N -->|install| O["offline install from the local archive (:508)<br/>else ONE ::error Ubuntu mirrors unreachable"]
+    N -->|install| O["offline install from the local archive (:520)<br/>else ONE ::error Ubuntu mirrors unreachable"]
     N -->|reach| E["ONE ::error apt mirrors unreachable"]
-    R["dpkg --configure -a, bounded refresh (:430)"] --> I["download phase, bounded<br/>then install phase, bounded (:480)<br/>the caller's apt options on both"]
+    R["dpkg --configure -a, bounded refresh (:434)"] --> I["download phase, bounded<br/>then install phase, bounded (:486)<br/>the caller's apt options on both"]
 ```
 
-**The names.** They come from apt's own sources (`derive_hosts`, `ci-apt.sh:252`): one-line
+**The names.** They come from apt's own sources (`derive_hosts`, `ci-apt.sh:254`): one-line
 `.list` files, deb822 `.sources` and the list a `mirror+file:` URI names. The Ubuntu archive
-hosts are **required** (`ci-apt.sh:146`). Any other repository, such as
+hosts are **required** (`ci-apt.sh:148`). Any other repository, such as
 `packages.microsoft.com`, is probed with a shorter wait and only reported, so a dead
 third-party name never blocks an install from the archive. Until #3710 only
 `/etc/apt/apt-mirrors.txt` was read. The arm64 image carries that file, but none of its
 sources names it: they name `ports.ubuntu.com` directly. So the probe tested the amd64 trio,
 passed, and the install waited on a name that did not resolve. `reach --containers` adds the
-container images' mirrors (`ci-apt.sh:143-144`).
+container images' mirrors (`ci-apt.sh:145-146`).
 
 **The failover never weakens apt's verification.** No `--allow-unauthenticated`, no
 `[trusted=yes]`. Every index is checked against Ubuntu's signing keys and every package
@@ -302,7 +302,7 @@ ubuntu-latest and ubuntu-22.04 (D2 of #3710). Some ubuntu-22.04-arm runners have
 Azure upstream. A container's copy then holds only the upstream the switch went around,
 and its `apt-get update` timed out after the failover. So a switch that helped also writes
 its resolvers to `/tmp/ci-apt.docker-dns` as `docker run` arguments (`--dns`, then an
-address, one per line; `ci-apt.sh:184`). Every container step passes them:
+address, one per line; `ci-apt.sh:186`). Every container step passes them:
 `deb-bare-check.sh --dns-file /tmp/ci-apt.docker-dns`, and the two bundle checks read the
 file into an array on their `reach` line. With no failover there is no file, and a
 container starts exactly as before.
@@ -316,11 +316,11 @@ container starts exactly as before.
 
 | Subcommand | Does | Callers |
 |---|---|---|
-| `prepare [BOUND...]` (`:592`) | probe and failover, a bounded refresh, the apt-fast stand-in. It never fails the step | the composite (`ci-linux-system-deps/action.yml:63`); `ffmpeg-encoder-check` (`ci.yml:2532`); `recording-ffmpeg` (`ci.yml:2709`); release-agent's `build-linux` and `build-linux-companion`, before their cached steps (`release-agent.yml:313`, `:793`) |
-| `fallback PKG...` (`:662`) | bounded install, `--no-install-recommends`; with no resolver, one `::error` | the composite's verify steps (`action.yml:130`, `:186`); `ci.yml:2556`, `:2717` |
-| `install [BOUND...] [OPT...] -- PKG...` (`:682`) | `dpkg --configure -a`, probe and failover, bounded refresh, bounded two-phase install with exactly the caller's options. It adds no option, so recommends stay wherever the step had them | the recorder-audio lane's xvfb and xclip (`ci.yml:1284`, `:1320`, `:1428`); release-agent's fallbacks (`:376`, `:795`), `rpm` (`:853`), and the arm64 installs (`:941`, `:1076`); `apt-seed-install` (`action.yml:69`); release-tunnel (`:166`) |
-| `reach [--containers] [HOST...]` (`:720`) | probe and failover alone, for apt that runs elsewhere; one `::error` when the names do not resolve | `ui-phone-smoke.yml:78` (Playwright's `--with-deps` runs apt itself); the bundle checks' containers (`release-agent.yml:665`, `:1240`); every `deb-bare-check.sh` run (`release-agent.yml:1358`, `release-tunnel.yml:334`, `deb-bare-image.yml:78`) |
-| the stand-in (`:623`) | what cache-apt-pkgs-action's cold path runs as `apt-fast`: the bounded two-phase install. On failure it removes `~/cache-apt-pkgs`, so the action saves no empty set | every cached-apt step after a `prepare` |
+| `prepare [BOUND...]` (`:604`) | probe and failover, a bounded refresh, the apt-fast stand-in. It never fails the step | the composite (`ci-linux-system-deps/action.yml:63`); `ffmpeg-encoder-check` (`ci.yml:2532`); `recording-ffmpeg` (`ci.yml:2709`); release-agent's `build-linux` and `build-linux-companion`, before their cached steps (`release-agent.yml:313`, `:793`) |
+| `fallback PKG...` (`:674`) | bounded install, `--no-install-recommends`; with no resolver, one `::error` | the composite's verify steps (`action.yml:130`, `:186`); `ci.yml:2556`, `:2717` |
+| `install [BOUND...] [OPT...] -- PKG...` (`:694`) | `dpkg --configure -a`, probe and failover, bounded refresh, bounded two-phase install with exactly the caller's options. It adds no option, so recommends stay wherever the step had them | the recorder-audio lane's xvfb and xclip (`ci.yml:1284`, `:1320`, `:1428`); release-agent's fallbacks (`:376`, `:795`), `rpm` (`:853`), and the arm64 installs (`:941`, `:1076`); `apt-seed-install` (`action.yml:69`); release-tunnel (`:166`) |
+| `reach [--containers] [HOST...]` (`:732`) | probe and failover alone, for apt that runs elsewhere; one `::error` when the names do not resolve | `ui-phone-smoke.yml:78` (Playwright's `--with-deps` runs apt itself); the bundle checks' containers (`release-agent.yml:665`, `:1240`); every `deb-bare-check.sh` run (`release-agent.yml:1358`, `release-tunnel.yml:334`, `deb-bare-image.yml:78`) |
+| the stand-in (`:635`) | what cache-apt-pkgs-action's cold path runs as `apt-fast`: the bounded two-phase install. On failure it removes `~/cache-apt-pkgs`, so the action saves no empty set | every cached-apt step after a `prepare` |
 
 **Left, and why.**
 
@@ -333,7 +333,7 @@ container starts exactly as before.
 
 ### Bounds
 
-All of them are in seconds (`ci-apt.sh:154-165`). Each phase runs under its own `timeout`,
+All of them are in seconds (`ci-apt.sh:156-167`). Each phase runs under its own `timeout`,
 inside its own process tree. A step-level `timeout-minutes` kills nothing below the step,
 and a composite step cannot carry one at all.
 
@@ -347,7 +347,7 @@ and a composite step cannot carry one at all.
 
 The stand-in's bounds come from `prepare --download-bound 120 --install-bound 180`. `prepare`
 records them in `/usr/local/etc/ci-apt.bounds`, and the stand-in reads that file without
-sourcing it (`:556`). This keeps a failover (~85 s), the download, the install and the
+sourcing it (`:568`). This keeps a failover (~85 s), the download, the install and the
 action's own work inside release-agent's 8-minute cached step, so that step's timeout can
 never land inside dpkg. The defaults (300 + 600 s) would not fit there.
 
@@ -355,21 +355,25 @@ never land inside dpkg. The defaults (300 + 600 s) would not fit there.
 tens of KB/s. apt's own timeout sees bytes and never moves on to the next mirror of the list,
 so the download bound ended the lane. Now a download that hits its bound runs once more,
 under the same bound, from the primary archive:
-- `leave_regional_mirror` (`:447`) takes `*.archive.ubuntu.com` out of the mirror list for
+- `leave_regional_mirror` (`:453`) takes `*.archive.ubuntu.com` out of the mirror list for
   the rest of the job. A job whose first download is slow can so wait two bounds, 10 minutes
   with the defaults.
-- The index stays valid without a second refresh, because apt files it under the list's name
-  and not under a mirror's. Packages that did arrive are kept.
+- The stand-in takes the mirror out too and downloads no second time, because its cached step
+  has no room for it. The verify step after it then starts on the primary archive, so it waits
+  no bound on the slow mirror again.
+- An index whose refresh completed stays valid, because apt files it under the list's name and
+  not under a mirror's. One whose refresh did not complete is refreshed once more before the
+  retry (3–7 s from a healthy archive, one refresh bound at most): the image's older index asks
+  for versions the archive has dropped. Packages that did arrive are kept.
 - No retry where the sources name one archive only, which is the arm64 image's
-  `ports.ubuntu.com`, and none in the stand-in, whose cached step has no room for it: the
-  verify step after it retries.
+  `ports.ubuntu.com`.
 
 ### What a run log says
 
 | Title | Kind | What it asks of you |
 |---|---|---|
 | `apt mirror DNS` | warning | Nothing: the runner's resolver failed and the job now uses a public one. Look at the job if it repeats on every run |
-| `apt mirror slow` | warning | Nothing: a download hit its bound on the regional mirror and ran once more from the primary archive |
+| `apt mirror slow` | warning | Nothing: a download hit its bound on the regional mirror and ran once more from the primary archive, or, after the stand-in, the verify step fetches from it |
 | `apt index` | warning | The refresh did not complete, so the image's older index is in use and a cached set can MISS (below) |
 | `apt mirrors unreachable` | warning from `prepare`; error from `reach` | No resolver resolves the mirrors. `prepare` goes on (a cache HIT needs no mirror); `reach` stops the step. Re-run later |
 | `apt cold path` | warning | The cached set missed and its install was not attempted or failed; the verify step decides |
