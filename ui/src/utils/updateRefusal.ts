@@ -15,6 +15,8 @@
  * word, or no word at all (an older agent), means "unknown": shown as before.
  */
 
+/** What refuses EVERY push. A release the device holds back (#5125) is none of these:
+ *  the next release installs, so it never blocks the menu (`utils/heldRelease.ts`). */
 export type UpdateRefusalCode = 'primary_org' | 'auto_update_off'
 
 export function updateRefusal(caps?: { update_mode?: string } | null): UpdateRefusalCode | null {
@@ -38,6 +40,8 @@ export function refusalShort(code?: string | null): string {
       return 'another organization manages its updates'
     case 'auto_update_off':
       return 'auto-update is off on the device'
+    case 'held_back':
+      return 'it leaves the newest release alone, and takes the next one by itself'
     case 'pin_downgrade':
       return 'the pin would downgrade it'
     case 'version_unreported':

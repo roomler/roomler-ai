@@ -915,6 +915,7 @@ The sites on it since P1:
 | The sweep of the vacated install folder | the folder above it walked from its base, then `remove_file` per product file and `remove_empty_dir` | `agents/roomlerd/src/install_cleanup.rs:349` |
 | #3737's readers (`PrivateFolder::open`, the earlier anchor files' deletes) | `HeldPath::below(ProgramData, dir)` | `crates/agent-core/src/machine_tree.rs:2667` |
 | The machine config's key files the daemon writes: a device key (`peer-auth\<tenant>.json`) and the browser keys (`<tenant>.controllers.json`), #3956 | `HeldPath::base(<machine folder>)`, then `open_or_make_dir("peer-auth", Seal::Private)`: opened as it is, or made sealed, with no leaf policy, since the keys folder is FR-94's to repair; then `write_file(.., Seal::Private)`, so each file comes out as that repair leaves it. A link at `peer-auth` leaves the key unwritten, and the hello offers none | `agents/roomlerd/src/peer_auth.rs:1193`, `crates/agent-core/src/machine_tree/held.rs:609` |
+| #5125 — the release an updater that runs as SYSTEM or an administrator leaves alone (`updates\held-release.json`) | `HeldPath::machine_owned(.., Seal::Readable)`, then `write_file`; read with `PrivateFolder::open_under` and `read`, so a record that anybody else can change holds nothing back; removed below the same walk | `agents/roomlerd/src/held_release.rs:346`, `agents/roomlerd/src/held_release.rs:459` |
 
 P2 put the service logs on it (next table), and P3 every other writer of the machine
 folder and its parent (the table after it), with a test that fails on a new write there by

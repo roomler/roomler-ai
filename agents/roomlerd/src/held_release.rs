@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
+//! #5125, #3346 — the one release this device leaves alone.
+//!
+//! A release whose install fails here, or that this device rolled back from in a
+//! crash loop, used to be taken again at every check: an outage each time, for as
+//! long as it was the newest. Now the device keeps ONE small record of it
+//! ([`Record`]), and everything that installs the newest release asks it first
+//! ([`held`]): the timer, a push that names no version, `roomlerd self-update` and
+//! the root update helper.
+//!
+//! - An install that failed is a **count**: the release is held back from the
+//!   second counted try on ([`TRIES`]). A rollback holds it at once.
+//! - What counts is an installer that ran and failed ([`msi_try_counts`],
+//!   [`PackageRefused`]). Another installer at work, a download, a signature, a
+//!   prompt nobody answered or an end nobody saw is no verdict on the release.
+//! - Only the newest release is ever offered, and the record matches ONE version by
+//!   equality. So a newer release always installs, and a record that is missing,
+//!   torn or unreadable holds nothing: no content of it can stop updates for good.
+//! - A push that names exactly the held version does not ask. When its install goes
+//!   through, or the held version is found running, the record goes.
+//!
+//! It is not [`crate::held_files`] (#5122): there the release IS installed and one
+//! file waits, which is no failure and counts nothing.
+//!
+//! **Where it lives.** With the account the updater runs as. A process that can
+//! change the whole machine (SYSTEM, an administrator, root) reads and writes only a
+//! record that such a process alone can write, so a person cannot hold a machine's
+//! updates with a file of theirs. A person's own updater keeps its own record and
+//! reads the machine's beside it. Never in `config.toml`: the watcher of an update
+//! and the root helper do not write a person's config.
+//!
+//! The whole of it: `docs/update-outcome.md` §10.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::updater::parse_version;
+
+/// How many counted failures hold a release back.
+pub const TRIES: u32 = 2;
+
+/// The record's file, in the folder of whoever keeps it.
+pub const FILE: &str = "held-release.json";
+
+/// A record is a few short fields; anything longer is not one.
+const MAX_BYTES: u64 = 4096;
+
+/// Why a release is left alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// Its installer ran and failed here.
+    InstallFailed,
+    /// It ran here, crash-looped, and the device went back to an older one.
+    RolledBack,
+}
+
+impl Cause {
+    /// The word on the wire (`HeldRelease::cause`).
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::InstallFailed => "install_failed",
+            Self::RolledBack => "rolled_back",
+        }
+    }
+}
+
+/// What the device remembers of one release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// The release, as a plain version (`0.4.256`).
+    pub version: String,
+    pub cause: Cause,
+    /// Its failed installs that counted.
+    #[serde(default)]
+    pub tries: u32,
+    /// When the first of them, or the rollback, was.
+    #[serde(default)]
+    pub since_unix: u64,
+    /// The last counted try, by its start: the same one is not counted again.
+    #[serde(default)]
+    pub last_try_unix: u64,
+    /// The last failure, for a person who reads the file or the log.
+    #[serde(default)]
+    pub why: String,
+}
+
+impl Record {
+    /// The record in `bytes`, or `None` for anything that is not a whole one of a
+    /// version. A newer daemon's extra field is ignored; its new `cause` is not read.
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let record: Self = serde_json::from_slice(bytes).ok()?;
+        parse_version(&record.version)?;
+        Some(record)
+    }
+
+    /// Whether it holds the release back, or only counts so far.
+    pub fn holds(&self) -> bool {
+        match self.cause {
+            Cause::RolledBack => true,
+            Cause::InstallFailed => self.tries >= TRIES,
+        }
+    }
+
+    /// What a log line, the last install's record and `self-update` say.
+    pub fn sentence(&self) -> String {
+        let what = match self.cause {
+            Cause::RolledBack => "this device rolled back from it after a crash loop".to_string(),
+            Cause::InstallFailed => {
+                format!("its install failed {} times on this device", self.tries)
+            }
+        };
+        format!(
+            "{} is held back: {what}. A newer release installs by itself",
+            self.version
+        )
+    }
+}
+
+/// `tag` as a plain version (`agent-v0.4.256` is `0.4.256`).
+fn plain(tag: &str) -> &str {
+    tag.trim()
+        .trim_start_matches("agent-")
+        .trim_start_matches('v')
+}
+
+/// The record that holds `newest` back on a device that runs `running`, if one
+/// does. Only the same version, only while it holds, and only above the running one.
+pub fn held<'a>(records: &'a [Record], newest: &str, running: &str) -> Option<&'a Record> {
+    let newest = parse_version(newest)?;
+    if newest <= parse_version(running)? {
+        return None;
+    }
+    records
+        .iter()
+        .find(|r| r.holds() && parse_version(&r.version) == Some(newest))
+}
+
+/// The record a device that runs `running` tells the server about: one that holds a
+/// release it could still be offered.
+pub fn to_tell<'a>(records: &'a [Record], running: &str) -> Option<&'a Record> {
+    records
+        .iter()
+        .find(|r| held(std::slice::from_ref(r), &r.version, running).is_some())
+}
+
+/// One failed install that counts.
+#[derive(Debug, Clone, Copy)]
+pub struct Failure<'a> {
+    pub version: &'a str,
+    /// The version that was running when it was tried.
+    pub running: &'a str,
+    /// When the try started: what tells it from the next one.
+    pub started_unix: u64,
+    pub why: &'a str,
+}
+
+/// The record after `failure`, or `None` where it changes nothing: a release that is
+/// not newer than the running one (a rollback's own installer), or a try that is
+/// counted already.
+///
+/// The record is about the last release that failed, older or newer than the one
+/// before: only the feed's newest is ever offered, and when a release is pulled that
+/// can be an older one. Keeping the newer record would let the older one fail for ever.
+pub fn after_failure(before: Option<&Record>, failure: &Failure<'_>) -> Option<Record> {
+    let failed = parse_version(failure.version)?;
+    if failed <= parse_version(failure.running)? {
+        return None;
+    }
+    let same = before.filter(|b| parse_version(&b.version) == Some(failed));
+    if same.is_some_and(|b| b.tries > 0 && b.last_try_unix == failure.started_unix) {
+        return None;
+    }
+    Some(Record {
+        version: plain(failure.version).to_string(),
+        cause: same.map_or(Cause::InstallFailed, |b| b.cause),
+        tries: same.map_or(0, |b| b.tries).saturating_add(1),
+        since_unix: same.map_or(failure.started_unix, |b| b.since_unix),
+        last_try_unix: failure.started_unix,
+        why: short(failure.why),
+    })
+}
+
+/// The record of a rollback away from `left`. It holds at once.
+pub fn after_rollback(before: Option<&Record>, left: &str, why: &str, now: u64) -> Option<Record> {
+    let version = parse_version(left)?;
+    let same = before.filter(|b| parse_version(&b.version) == Some(version));
+    Some(Record {
+        version: plain(left).to_string(),
+        cause: Cause::RolledBack,
+        tries: same.map_or(0, |b| b.tries),
+        since_unix: now,
+        last_try_unix: same.map_or(0, |b| b.last_try_unix),
+        why: short(why),
+    })
+}
+
+/// Whether the record goes: `version` was installed or is running, and it is the
+/// release of the record or a newer one.
+pub fn over(record: &Record, version: &str) -> bool {
+    match (parse_version(&record.version), parse_version(version)) {
+        (Some(of), Some(version)) => version >= of,
+        _ => false,
+    }
+}
+
+/// A reason of any length, as the record keeps it.
+fn short(why: &str) -> String {
+    why.chars().take(400).collect()
+}
+
+/// The exit code of an MSI run that failed and was rolled back
+/// (`ERROR_INSTALL_FAILURE`). The one code that is a verdict on the release: the
+/// others say that nothing ran (another installer, a refused or cancelled prompt, a
+/// file that is no package), or that it went in.
+pub const MSI_ROLLED_BACK: i32 = 1603;
+
+/// Whether an MSI try counts, from how its watcher saw it end: `exit_code` where it
+/// read one, or `wedged_twice` where the run and its one retry each used up their
+/// time and were ended.
+pub fn msi_try_counts(exit_code: Option<i32>, wedged_twice: bool) -> bool {
+    wedged_twice || exit_code == Some(MSI_ROLLED_BACK)
+}
+
+/// A package manager that ran as root and would not put the package in: what counts
+/// on Linux and macOS. It is the error of such an install, and the only one there
+/// that counts.
+#[derive(Debug)]
+pub struct PackageRefused(pub String);
+
+impl std::fmt::Display for PackageRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PackageRefused {}
+
+/// Take the end of an install that is over when its spawn returns (Linux, the root
+/// update helper) into the record: [`PackageRefused`] counts, a success clears, and
+/// any other error says nothing about the release.
+#[cfg(any(unix, test))]
+pub(crate) fn package_install_ended<T>(
+    store: &Store,
+    version: &str,
+    started_unix: u64,
+    ended: &anyhow::Result<T>,
+) {
+    match ended {
+        Ok(_) => store.done_with(version, "installed"),
+        Err(e) if e.is::<PackageRefused>() => store.failed(&Failure {
+            version,
+            running: env!("CARGO_PKG_VERSION"),
+            started_unix,
+            why: &format!("{e:#}"),
+        }),
+        Err(_) => {}
+    }
+}
+
+/// Take a watcher's verdict on an MSI into the record. `went_through`: the installer
+/// put the release in, a held file or not.
+pub(crate) fn watched_install_ended(
+    store: &Store,
+    version: &str,
+    started_unix: u64,
+    counts: bool,
+    went_through: bool,
+    why: &str,
+) {
+    if counts {
+        store.failed(&Failure {
+            version,
+            running: env!("CARGO_PKG_VERSION"),
+            started_unix,
+            why,
+        });
+    } else if went_through {
+        store.done_with(version, "installed");
+    }
+}
+
+/// Whether an exit of `dpkg -i` run as root is a verdict on the package. 1 is a
+/// package that could not be processed; 2 is dpkg's own trouble (its lock is taken,
+/// its database is unreadable), and an `apt-get` or `pkexec` code does not say which.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn dpkg_refused(euid: u32, program: &str, code: Option<i32>) -> bool {
+    euid == 0 && program == "dpkg" && code == Some(1)
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Where one record is kept.
+#[derive(Debug, Clone)]
+enum Place {
+    /// The data folder of the account this process runs as.
+    Own(PathBuf),
+    /// The machine folder, below the machine's `%ProgramData%`: an administrator's.
+    #[cfg(windows)]
+    Machine {
+        program_data: PathBuf,
+        folder: PathBuf,
+    },
+    /// Root's folder (`uid` is 0; a test's is its own).
+    #[cfg(unix)]
+    Root { folder: PathBuf, uid: u32 },
+}
+
+impl Place {
+    /// The record here, or `None`: none, or not one this process may believe.
+    fn read(&self) -> Option<Record> {
+        let bytes = self.read_file(FILE)?;
+        let record = Record::parse(&bytes);
+        if record.is_none() {
+            say_once(&format!(
+                "held release: the record in {self:?} is not a whole one; nothing is held back"
+            ));
+        }
+        record
+    }
+
+    fn write(&self, record: &Record) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
+        self.write_file(FILE, &bytes)
+    }
+
+    fn read_file(&self, name: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Own(folder) => read_plain(&folder.join(name)),
+            #[cfg(windows)]
+            Self::Machine {
+                program_data,
+                folder,
+            } => read_machines(program_data, folder, name),
+            #[cfg(unix)]
+            Self::Root { folder, uid } => read_roots(folder, name, *uid),
+        }
+    }
+
+    fn write_file(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Own(folder) => {
+                std::fs::create_dir_all(folder)?;
+                replace_plain(folder, name, bytes, None)
+            }
+            #[cfg(windows)]
+            Self::Machine {
+                program_data,
+                folder,
+            } => {
+                use roomler_node_core::machine_tree::{HeldPath, Seal};
+                HeldPath::machine_owned(program_data, folder, Seal::Readable)
+                    .and_then(|held| held.write_file(name, bytes, Seal::Readable))
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            }
+            #[cfg(unix)]
+            Self::Root { folder, .. } => {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(folder)?;
+                replace_plain(folder, name, bytes, Some(0o644))
+            }
+        }
+    }
+
+    /// Take the file away. `Ok(false)`: there was none.
+    fn remove(&self, name: &str) -> std::io::Result<bool> {
+        let by_path = |path: PathBuf| match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+        match self {
+            Self::Own(folder) => by_path(folder.join(name)),
+            #[cfg(windows)]
+            Self::Machine {
+                program_data,
+                folder,
+            } => {
+                use roomler_node_core::machine_tree::HeldPath;
+                HeldPath::machine_owned_if_there(program_data, folder)
+                    .and_then(|held| held.map_or(Ok(false), |held| held.remove_file(name)))
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            }
+            #[cfg(unix)]
+            Self::Root { folder, .. } => by_path(folder.join(name)),
+        }
+    }
+}
+
+/// Say `what` in the log, once in this process: the records are read every half
+/// minute (`health_words`).
+fn say_once(what: &str) {
+    static SAID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.as_deref() != Some(what) {
+        tracing::warn!("{what}");
+        *said = Some(what.to_string());
+    }
+}
+
+/// The whole of a plain file, where it is short enough to be a record.
+fn read_plain(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
+}
+
+/// A fresh file in `folder`, renamed over `name`: a reader sees the old one or the new
+/// one, never half of either. `mode`: its Unix mode, whatever the umask.
+fn replace_plain(
+    folder: &Path,
+    name: &str,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let fresh = folder.join(format!(".{name}.{}", std::process::id()));
+    // What a killed process left under this name; never written through.
+    let _ = std::fs::remove_file(&fresh);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&fresh)
+        .and_then(|mut file| {
+            #[cfg(unix)]
+            if let Some(mode) = mode {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&fresh, folder.join(name)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&fresh);
+    }
+    written
+}
+
+/// The machine's record: below a folder, and in a file, that only SYSTEM or an
+/// administrator can write.
+#[cfg(windows)]
+fn read_machines(program_data: &Path, folder: &Path, name: &str) -> Option<Vec<u8>> {
+    use roomler_node_core::machine_tree::PrivateFolder;
+    let read = PrivateFolder::open_under(program_data, folder).and_then(|there| {
+        there.map_or(Ok(None), |there| {
+            there.read(name, "the held release's record", MAX_BYTES)
+        })
+    });
+    match read {
+        Ok(file) => file.map(|f| f.text.into_bytes()),
+        Err(why) => {
+            say_once(&format!(
+                "held release: the machine's record is not read, so it holds nothing back: {why}"
+            ));
+            None
+        }
+    }
+}
+
+/// Root's record: a plain file of root's that nobody else can change, in a folder of
+/// the same kind. Only root can swap a name in there, so a look by name holds for the
+/// read that follows.
+#[cfg(unix)]
+fn read_roots(folder: &Path, name: &str, uid: u32) -> Option<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let its = |m: &std::fs::Metadata| m.uid() == uid && m.mode() & 0o022 == 0;
+    let there = std::fs::symlink_metadata(folder).ok()?;
+    let path = folder.join(name);
+    let file = std::fs::symlink_metadata(&path).ok()?;
+    if there.is_dir() && its(&there) && file.is_file() && its(&file) {
+        read_plain(&path)
+    } else {
+        say_once(&format!(
+            "held release: {} is not root's alone to change, so it holds nothing back",
+            path.display()
+        ));
+        None
+    }
+}
+
+/// The records this process goes by: the one it keeps, and the machine's beside it
+/// where that is another.
+#[derive(Debug, Clone)]
+pub struct Store {
+    keeps: Option<Place>,
+    also: Option<Place>,
+}
+
+/// Root's folder for the daemon's own state (`overlay::host_ledger` keeps its there).
+#[cfg(target_os = "linux")]
+const ROOT_FOLDER: &str = "/var/lib/roomler";
+#[cfg(target_os = "macos")]
+const ROOT_FOLDER: &str = "/var/db/roomler";
+
+impl Store {
+    /// The records of this process's own install.
+    pub fn here() -> Self {
+        #[cfg(windows)]
+        let per_machine = crate::updater::current_install_flavour()
+            == crate::updater::WindowsInstallFlavour::PerMachine;
+        #[cfg(not(windows))]
+        let per_machine = true;
+        Self::of(per_machine)
+    }
+
+    /// The records of an install for the whole machine, or of one person's: for the
+    /// watcher of an update, whose own path does not say which it is.
+    pub fn of(per_machine: bool) -> Self {
+        let own = || crate::appdirs::project_dirs().map(|d| Place::Own(d.data_local_dir().into()));
+        #[cfg(windows)]
+        {
+            if !per_machine {
+                return Self {
+                    keeps: own(),
+                    also: None,
+                };
+            }
+            let machine = Place::Machine {
+                program_data: crate::appdirs::machine_program_data(),
+                folder: crate::appdirs::machine_global_dir().join("updates"),
+            };
+            Self::by_right(crate::win_identity::process_is_elevated(), machine, own)
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let _ = per_machine;
+            let root = Place::Root {
+                folder: ROOT_FOLDER.into(),
+                uid: 0,
+            };
+            Self::by_right(crate::appdirs::running_as_root(), root, own)
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = per_machine;
+            Self {
+                keeps: own(),
+                also: None,
+            }
+        }
+    }
+
+    /// One account's records, in `folder`.
+    #[cfg(test)]
+    pub(crate) fn at(folder: &Path) -> Self {
+        Self {
+            keeps: Some(Place::Own(folder.to_path_buf())),
+            also: None,
+        }
+    }
+
+    /// Who may change the machine keeps the machine's record and reads no other.
+    #[cfg(any(windows, unix))]
+    fn by_right(may_change_it: bool, machine: Place, own: impl FnOnce() -> Option<Place>) -> Self {
+        if may_change_it {
+            Self {
+                keeps: Some(machine),
+                also: None,
+            }
+        } else {
+            Self {
+                keeps: own(),
+                also: Some(machine),
+            }
+        }
+    }
+
+    /// Every record this process goes by.
+    pub fn records(&self) -> Vec<Record> {
+        [&self.keeps, &self.also]
+            .into_iter()
+            .flatten()
+            .filter_map(Place::read)
+            .collect()
+    }
+
+    fn kept(&self) -> Option<Record> {
+        self.keeps.as_ref().and_then(Place::read)
+    }
+
+    fn keep(&self, record: &Record) {
+        let Some(place) = &self.keeps else {
+            tracing::warn!(version = %record.version, "held release: no folder to keep its record in");
+            return;
+        };
+        match place.write(record) {
+            Ok(()) if record.holds() => {
+                tracing::warn!(version = %record.version, cause = record.cause.code(), tries = record.tries, why = %record.why, "{}", record.sentence());
+            }
+            Ok(()) => {
+                tracing::warn!(version = %record.version, tries = record.tries, of = TRIES, why = %record.why, "the install of this release failed; after {TRIES} failures it is held back");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, version = %record.version, "held release: its record could not be written; nothing is held back");
+            }
+        }
+    }
+
+    /// Count one failed install.
+    pub fn failed(&self, failure: &Failure<'_>) {
+        if let Some(record) = after_failure(self.kept().as_ref(), failure) {
+            self.keep(&record);
+        }
+    }
+
+    /// This device is about to leave `left` for an older release.
+    pub fn rolled_back(&self, left: &str, why: &str) {
+        if let Some(record) = after_rollback(self.kept().as_ref(), left, why, now_unix()) {
+            self.keep(&record);
+        }
+    }
+
+    /// This device runs `version`: a record of it, or of an older release, is over.
+    /// Not while an installer is at work: an update that fails starts the new release's
+    /// service for a moment before its rollback, and this would forget the failures so
+    /// far at every try. What an installer at work leaves is looked at again after a
+    /// clean run.
+    pub fn found_running(&self, version: &str) {
+        if self.kept().is_some_and(|record| over(&record, version)) && settled(version) {
+            self.done_with(version, "running");
+        }
+    }
+
+    /// The root update helper put `version` in.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn helper_installed(&self, version: &str) {
+        if let Some(place) = &self.keeps
+            && let Err(e) = place.write_file(HELPER_FILE, plain(version).as_bytes())
+        {
+            tracing::warn!(error = %e, %version, "could not note what the update helper installed");
+        }
+    }
+
+    /// The root update helper starts, and the release installed now is `installed`. An
+    /// older one than it put in itself means that somebody put that one back: a
+    /// person's daemon that rolled back with `pkexec` or `sudo`, whose own record root
+    /// must not go by, or the person. Root alone can do either, and root alone wrote
+    /// what it installed, so this is root's own word on it.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn helper_starts(&self, installed: &str) {
+        let Some(place) = &self.keeps else { return };
+        self.done_with(installed, "installed");
+        let noted = place
+            .read_file(HELPER_FILE)
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        let Some(noted) = noted else { return };
+        if crate::updater::is_newer(&noted, installed) {
+            self.rolled_back(&noted, &format!("{installed} was put back after it"));
+            let _ = place.remove(HELPER_FILE);
+        }
+    }
+
+    /// `version` was installed, or is running, or its rollback did not begin: a record
+    /// of it, or of an older release, is over.
+    pub fn done_with(&self, version: &str, how: &str) {
+        let (Some(place), Some(record)) = (&self.keeps, self.kept()) else {
+            return;
+        };
+        if !over(&record, version) {
+            return;
+        }
+        match place.remove(FILE) {
+            Ok(_) => {
+                tracing::info!(version = %record.version, how, "held release: its record is cleared");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, version = %record.version, "held release: its record could not be removed");
+            }
+        }
+    }
+}
+
+/// What the root update helper last installed, beside its record.
+#[cfg(any(target_os = "linux", test))]
+const HELPER_FILE: &str = "update-helper-installed";
+
+/// Whether the release that runs is the one that is installed, with no installer at
+/// work that could still take it back.
+fn settled(running: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use crate::updater::WindowsInstallFlavour as Runs;
+        let per_machine = crate::updater::current_install_flavour() == Runs::PerMachine;
+        !crate::daemon_error::windows_installer_running()
+            && crate::held_files::is_installed(running, per_machine)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = running;
+        let last = crate::post_install::last_install_status();
+        !last.in_progress() || last.never_reported(now_unix())
+    }
+}
+
+#[cfg(test)]
+#[path = "held_release_tests.rs"]
+mod tests;

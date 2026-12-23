@@ -115,6 +115,9 @@ pub mod health_words;
 /// product is updated: the installer's wait for it, and what the updater does
 /// about a release that is installed while its `roomlerd.exe` is not in place.
 pub mod held_files;
+/// #5125, #3346 — the one release this device leaves alone: its install failed here
+/// twice, or this device rolled back from it.
+pub mod held_release;
 /// #3439 — a session asked for before the capability probe's first answer waits
 /// for it, in its connection.
 pub mod held_requests;

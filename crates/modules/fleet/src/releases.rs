@@ -217,7 +217,9 @@ impl ReleasesCache {
         }
     }
 
-    async fn store(&self, payload: Vec<AgentRelease>) {
+    /// Keep `payload` as just fetched. Public for the integration tests, which
+    /// never ask GitHub.
+    pub async fn store(&self, payload: Vec<AgentRelease>) {
         let mut g = self.inner.write().await;
         *g = Some(CacheEntry {
             fetched_at: Instant::now(),
@@ -233,6 +235,20 @@ pub async fn cached(state: &FleetState) -> Result<Vec<AgentRelease>, ApiError> {
         .releases_cache
         .get(Duration::from_secs(state.settings.releases.cache_ttl_secs))
         .await
+}
+
+/// #5125 — the newest daemon release this server knows, for a push that names none,
+/// or `None` when it does not know in time: a push never waits on GitHub.
+pub async fn newest_daemon(state: &FleetState) -> Option<String> {
+    const WITHIN: Duration = Duration::from_secs(3);
+    let releases = tokio::time::timeout(WITHIN, cached(state))
+        .await
+        .ok()?
+        .ok()?;
+    crate::agent_release::filter_component_releases(releases, "agent-v")
+        .into_iter()
+        .next()
+        .map(|r| r.tag_name)
 }
 
 /// One release by exact tag — GitHub's by-tag endpoint stays consistent

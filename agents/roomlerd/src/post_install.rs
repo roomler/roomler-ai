@@ -525,6 +525,9 @@ pub fn watch(
         );
         WaitOutcome::Exited(0)
     };
+    // #5125 — the install and its one retry each used up their time.
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut wedged_twice = false;
     match exit {
         WaitOutcome::Exited(code) => {
             outcome.installer_exit_code = Some(code);
@@ -562,13 +565,15 @@ pub fn watch(
             // and retry the staged installer once — see the module
             // docs, step 5.
             #[cfg(target_os = "windows")]
-            recover_wedged_install(
-                installer_pid,
-                &installer_path,
-                &expected_version,
-                origin_exe.as_deref(),
-                &mut outcome,
-            );
+            {
+                wedged_twice = recover_wedged_install(
+                    installer_pid,
+                    &installer_path,
+                    &expected_version,
+                    origin_exe.as_deref(),
+                    &mut outcome,
+                );
+            }
             #[cfg(not(target_os = "windows"))]
             {
                 outcome.status = InstallStatus::Timeout;
@@ -586,6 +591,17 @@ pub fn watch(
         }
     }
     outcome.finished_unix = Some(unix_now());
+    // #5125 — before the service is seen to below: the daemon that starts there reads
+    // whether this release is one to leave alone.
+    {
+        #[cfg(target_os = "windows")]
+        let per_machine = install_flavour(origin_exe.as_deref())
+            == crate::updater::WindowsInstallFlavour::PerMachine;
+        #[cfg(not(target_os = "windows"))]
+        let per_machine = true;
+        let store = crate::held_release::Store::of(per_machine);
+        tell_the_held_release(&store, &outcome, wedged_twice);
+    }
     // Last act on Windows perMachine: whatever the verdict, never
     // leave the host's SCM service stopped. The settle can take up to
     // SERVICE_SETTLE_BUDGET, so the install's own verdict is on disk
@@ -612,6 +628,31 @@ pub fn watch(
     }
     let _ = write_outcome(&outcome);
     Ok(outcome)
+}
+
+/// #5125 — a verdict in the record of the release this device leaves alone: an MSI
+/// that failed counts as [`crate::held_release::msi_try_counts`] says, and one that
+/// went through is over, a held file (3010) or not. Off Windows a watcher reads no
+/// exit code, and the new binary's own version is what says it went through.
+fn tell_the_held_release(
+    store: &crate::held_release::Store,
+    outcome: &InstallOutcome,
+    wedged_twice: bool,
+) {
+    let code = outcome.installer_exit_code;
+    let went_through = if cfg!(target_os = "windows") {
+        code.is_some_and(installer_went_through)
+    } else {
+        outcome.status == InstallStatus::SucceededVerified
+    };
+    crate::held_release::watched_install_ended(
+        store,
+        &outcome.expected_version,
+        outcome.started_unix,
+        crate::held_release::msi_try_counts(code, wedged_twice),
+        went_through,
+        &outcome.note,
+    );
 }
 
 /// #5122 — what the updater found at a later check, added to the last install's
@@ -998,6 +1039,9 @@ fn retry_killed_installer(
 /// because the retry re-enters Windows Installer, which rolls back /
 /// completes any suspended state before installing (observed in all
 /// three manual recoveries).
+///
+/// The answer is #5125's: whether the retry was wedged too, and ended. No other way
+/// to end here says what this release does to the device.
 #[cfg(target_os = "windows")]
 fn recover_wedged_install(
     wedged_pid: u32,
@@ -1005,7 +1049,7 @@ fn recover_wedged_install(
     expected_version: &str,
     origin: Option<&std::path::Path>,
     outcome: &mut InstallOutcome,
-) {
+) -> bool {
     tracing::error!(
         wedged_pid,
         budget_s = INSTALLER_BUDGET.as_secs(),
@@ -1058,11 +1102,12 @@ fn recover_wedged_install(
             outcome.status = InstallStatus::Timeout;
             outcome.note = format!("installer wedged; retry spawn failed: {e:#}{kept_note}");
             tracing::error!(error = %e, "retry spawn after wedge failed");
-            return;
+            return false;
         }
     };
     outcome.installer_pid = retry_pid;
     let _ = write_outcome(outcome);
+    let mut wedged_twice = false;
     match wait_for_pid(retry_pid, INSTALLER_BUDGET) {
         WaitOutcome::Exited(code) if installer_went_through(code) => {
             outcome.installer_exit_code = Some(code);
@@ -1102,6 +1147,7 @@ fn recover_wedged_install(
                 INSTALLER_BUDGET.as_secs()
             );
             tracing::error!("retry after wedge also timed out");
+            wedged_twice = true;
         }
         WaitOutcome::Error(e) => {
             outcome.status = InstallStatus::Timeout;
@@ -1110,6 +1156,7 @@ fn recover_wedged_install(
         }
     }
     outcome.note.push_str(&kept_note);
+    wedged_twice
 }
 
 /// #2107 — a wedged attempt's log, copied out of the staging dir: the startup sweep
@@ -2632,6 +2679,64 @@ mod tests {
         let out = wait_for_pid(child.id(), Duration::from_secs(20));
         child.wait().expect("wait");
         assert!(matches!(out, WaitOutcome::Exited(1603)), "{out:?}");
+    }
+
+    /// #5125 — which verdicts the record of the held release takes: two runs that ended
+    /// 1603 hold the release, no other end counts, and an install that went through
+    /// clears it, one that waits for the next boot (3010) too.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_verdicts_that_hold_a_release_back() {
+        use crate::held_release::{Store, held};
+        let latest = "agent-v99.0.1";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+        let mut started = 1_795_000_000;
+        let mut verdict = |code: Option<i32>, status, wedged_twice| {
+            started += 100;
+            let outcome = InstallOutcome {
+                installer_exit_code: code,
+                status,
+                ..unreported(latest, started)
+            };
+            tell_the_held_release(&store, &outcome, wedged_twice);
+            let records = store.records();
+            (
+                records.first().map_or(0, |r| r.tries),
+                held(&records, latest, env!("CARGO_PKG_VERSION")).is_some(),
+            )
+        };
+        let failed = InstallStatus::InstallerFailed;
+        assert_eq!(verdict(Some(1618), failed.clone(), false), (0, false));
+        assert_eq!(verdict(Some(1602), failed.clone(), false), (0, false));
+        assert_eq!(verdict(Some(1603), failed.clone(), false), (1, false));
+        // Between two tries: another installer, an end nobody read, one wedge, a
+        // watcher that was stopped.
+        for (code, status) in [
+            (Some(1618), failed.clone()),
+            (None, InstallStatus::SucceededUnverified),
+            (None, InstallStatus::Timeout),
+            (None, InstallStatus::WatcherStopped),
+        ] {
+            assert_eq!(
+                verdict(code, status.clone(), false),
+                (1, false),
+                "{status:?}"
+            );
+        }
+        assert_eq!(verdict(Some(1603), failed.clone(), false), (2, true));
+        assert_eq!(verdict(Some(1618), failed.clone(), false), (2, true));
+        assert_eq!(
+            verdict(Some(3010), InstallStatus::SucceededUnverified, false),
+            (0, false),
+            "installed, with one file for the boot"
+        );
+        assert_eq!(verdict(None, InstallStatus::Timeout, true), (1, false));
+        assert_eq!(verdict(None, InstallStatus::Timeout, true), (2, true));
+        assert_eq!(
+            verdict(Some(0), InstallStatus::SucceededVerified, false),
+            (0, false)
+        );
     }
 
     fn unreported(expected: &str, started_unix: u64) -> InstallOutcome {

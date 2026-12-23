@@ -2426,7 +2426,9 @@ pub struct TriggerUpdateResult {
     pub refused: Option<String>,
     /// FR-67 P7 — the refusal as a stable code a client branches on:
     /// `pin_downgrade`, `version_unreported` (#3565: a pin to a device that
-    /// has not reported its version yet), `primary_org` or `auto_update_off`.
+    /// has not reported its version yet), `primary_org`, `auto_update_off` or
+    /// `held_back` (#5125: the push names no release, and the newest one is the
+    /// one this device leaves alone).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused_code: Option<&'static str>,
 }
@@ -2451,11 +2453,32 @@ impl TriggerUpdateResult {
 /// would ignore (a secondary enrollment) or drop (auto-update off) it. A
 /// frame sent anyway reached the socket, so it counted as `delivered`, while
 /// the device logged `rc:agent.update ignored` and stayed where it was.
+///
+/// #5125 — a release the device holds back refuses only a push that names none
+/// (`pin`) while the newest one known here (`newest`, [`newest_for_the_held`]) is
+/// that one. Refused on the strength of the word alone, "Update all" would skip a
+/// held device on the day the release that fixes it is out.
 pub(crate) fn device_refusal(
     caps: &roomler_ai_remote_control::models::AgentCaps,
+    pin: Option<&str>,
+    newest: Option<&str>,
 ) -> Option<(&'static str, String)> {
     caps.update_refusal()
-        .map(|r| (r.code(), r.reason().to_string()))
+        .filter(|r| r.about_this_push(pin, newest, release_ord))
+        .map(|r| (r.code(), r.reason().into_owned()))
+}
+
+/// #5125 — the newest daemon release, read only when a push needs it: it names no
+/// release, and one of its targets holds one back.
+pub(crate) async fn newest_for_the_held(
+    state: &FleetState,
+    pin: Option<&str>,
+    mut targets: impl Iterator<Item = &roomler_ai_remote_control::models::AgentCaps>,
+) -> Option<String> {
+    if pin.is_some() || !targets.any(|caps| caps.held_release.is_some()) {
+        return None;
+    }
+    crate::releases::newest_daemon(state).await
 }
 
 /// FR-156 P2a — the deadline a push names when its body names none, 15 min
@@ -2598,7 +2621,11 @@ pub async fn trigger_agent_update(
     // FR-67 P7: refuse what the device said it would not act on. `force`
     // does not override this: it overrides OUR downgrade guard, and the
     // device ignores or drops the frame whatever the server sends.
-    if let Some((code, reason)) = device_refusal(&agent.capabilities) {
+    let newest =
+        newest_for_the_held(&state, pin.as_deref(), std::iter::once(&agent.capabilities)).await;
+    if let Some((code, reason)) =
+        device_refusal(&agent.capabilities, pin.as_deref(), newest.as_deref())
+    {
         crate::update_push::record_web_refusal(&state, row, code).await;
         return Err(ApiError::Conflict(reason));
     }
@@ -2735,6 +2762,12 @@ pub async fn trigger_agents_update(
     // their sends, one write per outcome: the CLI leg's order (review r1: a
     // row, a Redis read and a completion per target, one target after
     // another, was some 3,000 round trips on a fleet push).
+    let newest = newest_for_the_held(
+        &state,
+        push.pin.as_deref(),
+        targets.iter().map(|(_, _, caps)| caps),
+    )
+    .await;
     let mut decided = Vec::with_capacity(targets.len());
     let mut refused = 0usize;
     for (aid, version, caps) in &targets {
@@ -2754,7 +2787,7 @@ pub async fn trigger_agents_update(
         }
         // FR-67 P7: skip (never fail the batch) a device that said it would
         // ignore or drop the push, and say why, rather than count it delivered.
-        if let Some((code, reason)) = device_refusal(caps) {
+        if let Some((code, reason)) = device_refusal(caps, push.pin.as_deref(), newest.as_deref()) {
             refused += 1;
             let result = TriggerUpdateResult::refused(*aid, code, reason);
             decided.push(crate::update_push::web_refused(row, code, result));

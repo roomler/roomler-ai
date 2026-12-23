@@ -596,3 +596,100 @@ can name a person.
 - **P6 — a transient systemd unit**, only if P1 leaves a measurable race. The
   10-26 reads say it does not on the `.deb` path: 17 of 17 on one host, and
   the last four on each of three.
+
+## 10. The release a device leaves alone (#5125, #3346)
+
+A release whose install fails on a device, or that the device rolled back from in a
+crash loop, used to be taken again at every check for as long as it was the newest: an
+outage every 4 h on Windows, and on Linux the same crash loop again after every
+rollback. Now the device keeps **one** record of the release it leaves alone
+(`agents/roomlerd/src/held_release.rs`), and everything that installs the newest
+release asks it first.
+
+```mermaid
+flowchart TD
+    C["a check: the timer, a push that names no version,<br/>self-update, the root update helper"] --> N{"is the newest release<br/>newer than this daemon?"}
+    N -->|no| OK["up to date"]
+    N -->|yes| R{"does the record hold<br/>exactly this release?"}
+    R -->|no| I["install it"]
+    R -->|yes| L["leave it alone, and say why"]
+    P["a push that pins exactly it,<br/>or self-update --retry-held"] --> I
+    I -->|"it went in, or it is found running"| G["the record of it, or of an older one, goes"]
+    I -->|"its installer ran and failed"| T["count the try: held from the second on"]
+    B["a crash loop rolls the device back from it"] --> H["held at once"]
+```
+
+- ⚠️ **It is not a held file** (#5122, `docs/installation.md`): there the release IS
+  installed and one file waits. That is no failure, counts nothing, and keeps its own rule,
+  which is asked first.
+- ⚠️ **It matches one version, by equality.** Only the newest release is ever offered, so
+  the next one always installs, and no content of the record can stop updates for good. A
+  record that is missing, torn, over 4 KiB or of an unknown cause holds nothing.
+- The clean-run promotion does not touch it. The build the device went back to runs clean,
+  and that is no verdict on the one it left.
+- A failure of another release replaces the record, an older one too: a release that is
+  pulled makes an older one the newest, and that one has to be held as well if it fails.
+
+**What counts as a failed install** (`msi_try_counts`, `dpkg_refused`):
+
+| Platform | Counts | Does not count |
+|---|---|---|
+| Windows | exit 1603, in the first run or the one retry; the run and its retry both ended after 10 min each (20 min of outage) | 1618 (another install runs), 1602 and a declined prompt, every other code, no exit code read, a wait that failed, `WatcherStopped`; 3010 and a held file, which are installs; a download, digest or signature error, which starts no installer |
+| Linux, root | `dpkg -i` that ran as root and exited 1 | dpkg's 2 (its lock or database), an `apt-get`, `pkexec` or `sudo` code, which does not say which it was; a tarball install's error |
+| macOS, the root update helper | `installer(8)` that ended with a code other than 0 | an end by a signal; `sudo roomlerd self-update`, whose watcher reads no exit code there |
+
+`WatcherStopped` is not counted because nobody saw how that install ended: a restart of
+Windows in the middle of a good one reads the same.
+
+**Where the record is.** `held-release.json`, with the account the updater runs as:
+
+| Who updates | Keeps its record in | Reads |
+|---|---|---|
+| Windows, SYSTEM or an administrator, a per-Machine install | `%ProgramData%\roomler\roomler\updates\` | that one, and only where nobody but SYSTEM and administrators can change it |
+| Windows, a person (an attended worker, a per-user install) | the person's `%LOCALAPPDATA%\roomler\roomler\data\` | that one, and the machine's beside it for a per-Machine install |
+| Linux and macOS, root: the system daemon, the update helper | `/var/lib/roomler/`, `/var/db/roomler/` on a Mac | that one, and only where root alone can change it |
+| Linux and macOS, a person's daemon | its own data folder | that one, and root's beside it |
+
+A process that installs for the whole machine never goes by a file a person can write.
+So on an attended per-Machine host each account that signs in counts for itself, and a
+release that fails there gets at most two tries an account.
+
+**The root update helper** (FR-96, FR-151) goes by root's record. A per-user daemon that
+rolls back with `pkexec` or `sudo` keeps its record in its own folder, which root does not
+read. So the helper notes what it installed itself; where an older release is installed when
+it next starts, somebody put that back, and the noted one is held. A downgrade by hand reads
+the same: the helper does not undo it, and the next release installs. A pin on exactly the
+held release reaches the helper as one more empty file beside its trigger
+(`try_again_path`): the helper still picks the release itself.
+
+**When it goes.** At the install of that release or a newer one, or when the device is
+found running one: at the daemon's start, and again after its clean run. ⚠️ Not while
+Windows Installer is at work. An upgrade that fails starts the new release's service for a
+moment before its rollback, and clearing the record then would forget the failures so far at
+every try.
+
+**Who says it.**
+
+- `roomlerd self-update` and `--check-only`: `… 0.4.256 is held back: its install failed 2
+  times on this device. A newer release installs by itself`, and the flag that installs it
+  all the same, `--retry-held`.
+- `last-install.json`'s note, and the daemon's log at each check.
+- `capabilities.held_release` (`HeldRelease`: `version`, `cause`, `tries`, `since_unix`),
+  stamped as §8's two words are. The devices page shows `0.4.256 held back` in place of
+  `update failed` for that release, and the "Update all" dialog names such devices
+  (`ui/src/utils/heldRelease.ts`).
+- The answer to a push that names no version: the device ends it with the word `held_back`.
+  The server refuses it before that, with the same `refused_code`, only while the newest
+  release it knows is the held one. Where it knows none, it sends the push and the device
+  answers. Neither says to push again.
+
+An older server drops the caps' new field, sends the push and passes the device's word on.
+An older page shows that word as it came.
+
+**Tests.** The rules are pure and run on every platform (`held_release_tests.rs`, `updater.rs`
+from `a_held_release_is_left_alone_and_the_next_one_installs` on). installer-smoke publishes a
+release whose install fails to the daemon's own updater: two tries, then two
+checks that start no installer and leave the service's process as it was, one more try when
+asked by name, and the next release installs (`scripts/installer-smoke/failed-release.ps1`).
+Owed in the field: a failed update on a Windows guest, and a rollback on Linux between two
+builds that both carry this.

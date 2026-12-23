@@ -4639,6 +4639,7 @@ fn compute_caps_with(run_hw_probes: bool, attempt_444: bool, run_libvpx: bool) -
         // `stub_caps` fills both at every announcement.
         last_install: None,
         crash_health: None,
+        held_release: None,
         // FR-156 P2a — `None` HERE too: a push's report is the daemon's live
         // word, never the probe child's. Nothing sets it before FR-156 P2b.
         update_wait: None,

@@ -151,6 +151,14 @@ paths:
 - A program or library added to the per-Machine package goes into `held_files::PROGRAM_FILES` too (a test compares them).
 - installer-smoke keeps Restart Manager off by policy, for the runner's sake, in every per-Machine step of the main Windows job but the one that tests it. The job `windows-held-files` sets no policy: its packages have the property, and only its last step starts from a released one.
 
+⚠️ **One record holds back one release: the one that failed to install here twice, or that the device rolled back from** (#5125, #3346, `agents/roomlerd/src/held_release.rs`, `docs/update-outcome.md` §10).
+- Everything that installs "the newest" goes through `probe_once_with`, which asks it. A new path that installs without that check brings the loop back: an outage every 4 h.
+- It matches one version by equality, and a record that cannot be read holds nothing: nothing in it may stop updates for good.
+- Only an installer that ran and failed counts: exit 1603, a double wedge, root's `dpkg` 1, `installer(8)`. A new exit code counts only once it is shown to be a verdict on the release.
+- A process that installs for the machine reads no record a person can write, and the watcher writes its own before it sees to the service: a daemon that starts first would take the release again.
+- The daemon's start clears it only with no installer at work. A failing upgrade starts the new service for a moment.
+- Not a held file (the block above): that release is installed, and counts nothing.
+
 ⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113, `docs/installation.md`).
 - `RollbackSystemContext` runs the verb in the private property `RoomlerSystemContextUndo`. The table declares `disable-system-context`; `CaptureSystemContext` (`agents/roomler-msi-ca`, before `InstallInitialize`) writes `enable-system-context` when the live switch is on.
 - A rollback that always disabled left the switch and the record at off, and every later install goes by one of the two.

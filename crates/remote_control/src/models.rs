@@ -506,6 +506,16 @@ pub struct AgentCaps {
     /// `waits` alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_wait: Option<UpdateWaitWord>,
+    /// #5125 — the release this device leaves alone ([`HeldRelease`]): its
+    /// install failed there twice, or the device rolled back from it. It acts on
+    /// a newer release, and on a push that names exactly this one, so
+    /// `update_mode` stays `self`. Live and host-wide, like `crash_health`. A
+    /// CLAIM by the host.
+    ///
+    /// `None` = it holds nothing back, or an agent older than the word. The
+    /// server pushes to both as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_release: Option<HeldRelease>,
     /// VP9 chroma format the agent will emit on the
     /// `data-channel-vp9-444` transport. Values: `"yuv444"` (default,
     /// current behaviour, VP9 profile 1) for sharpest text via
@@ -732,26 +742,49 @@ pub struct AgentCaps {
 /// see [`AgentCaps::update_refusal`]. The server refuses such a push up front
 /// (a 409, or a `refused` row in a bulk update) rather than counting a frame
 /// the device will ignore as an update delivered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateRefusal {
     /// A secondary enrollment: only the machine's primary drives its updater.
     PrimaryOrg,
     /// `auto_update = false` on the device.
     AutoUpdateOff,
+    /// #5125 — the device leaves this one release alone. Unlike the other two it
+    /// is about a release, not about every push: [`Self::about_this_push`].
+    HeldBack(HeldRelease),
 }
 
 impl UpdateRefusal {
     /// The stable code a client branches on.
-    pub fn code(self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::PrimaryOrg => "primary_org",
             Self::AutoUpdateOff => "auto_update_off",
+            Self::HeldBack(_) => HeldRelease::CODE,
         }
     }
 
+    /// #5125 — whether it refuses a push of `pin`, the newest release the caller
+    /// knows being `newest`. A held release refuses only a push that names no
+    /// release while that one is the newest: a pin to it is an admin's word that it
+    /// is to be tried again, any other release installs, and where the newest one is
+    /// not known the device answers for itself. `order` reads a release's version.
+    pub fn about_this_push<V: PartialEq>(
+        &self,
+        pin: Option<&str>,
+        newest: Option<&str>,
+        order: impl Fn(&str) -> Option<V>,
+    ) -> bool {
+        let Self::HeldBack(held) = self else {
+            return true;
+        };
+        let known = newest.and_then(&order).zip(order(&held.version));
+        pin.is_none() && known.is_some_and(|(newest, held)| newest == held)
+    }
+
     /// What an admin is told, including the way out.
-    pub fn reason(self) -> &'static str {
-        match self {
+    pub fn reason(&self) -> std::borrow::Cow<'static, str> {
+        let fixed = match self {
+            Self::HeldBack(held) => return held.reason().into(),
             Self::PrimaryOrg => {
                 "this device takes its updates from another organization: only the \
                  machine's primary enrollment drives its self-updater, so an update \
@@ -765,7 +798,8 @@ impl UpdateRefusal {
                  update ordered from here. Switch it on at the device (`roomler config \
                  set auto_update true`, or its Roomler settings), then restart its daemon"
             }
-        }
+        };
+        fixed.into()
     }
 }
 
@@ -1494,11 +1528,13 @@ impl AgentCaps {
     /// FR-67 P7 — why this enrollment will not act on an `rc:agent.update`
     /// pushed from this organization, or `None` when it will — or when it
     /// does not say (an older agent, or a value this server does not know).
+    /// #5125 — last, the release it holds back, which is no refusal of every
+    /// push: ask [`UpdateRefusal::about_this_push`].
     pub fn update_refusal(&self) -> Option<UpdateRefusal> {
         match self.update_mode.as_deref() {
             Some("primary_org") => Some(UpdateRefusal::PrimaryOrg),
             Some("off") => Some(UpdateRefusal::AutoUpdateOff),
-            _ => None,
+            _ => self.held_release.clone().map(UpdateRefusal::HeldBack),
         }
     }
 
@@ -2465,14 +2501,66 @@ impl UpdateWaitWord {
     pub const DONE: &'static str = "done";
     /// The device will not act on the push: auto-update is off on it, or the check, download or install start the push asked for failed.
     pub const DROPPED: &'static str = "dropped";
+    /// #5125 — the push named no release, and the newest one is the one this
+    /// device leaves alone ([`Self::version`], [`AgentCaps::held_release`]).
+    pub const HELD_BACK: &'static str = HeldRelease::CODE;
     /// Every state a daemon may send, in wire spelling.
-    pub const STATES: [&'static str; 5] = [
+    pub const STATES: [&'static str; 6] = [
         Self::WAITING,
         Self::INSTALLING,
         Self::UP_TO_DATE,
         Self::DONE,
         Self::DROPPED,
+        Self::HELD_BACK,
     ];
+}
+
+/// #5125 — the one release a device leaves alone, as its caps carry it
+/// ([`AgentCaps::held_release`]): its install failed there twice, or the device
+/// rolled back from it in a crash loop. A newer release installs as usual, and so
+/// does a push that names this one.
+///
+/// Only words, versions, counts and unix times, as [`LastInstallWord`]. Strings,
+/// not enums, and a default for every field, for the additive-wire reason.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HeldRelease {
+    /// The release, as a plain version (`0.4.256`).
+    #[serde(default)]
+    pub version: String,
+    /// One of [`Self::CAUSES`]. A word a reader does not know still means held.
+    #[serde(default)]
+    pub cause: String,
+    /// Its failed installs that counted.
+    #[serde(default)]
+    pub tries: u32,
+    /// Since when, unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_unix: Option<u64>,
+}
+
+impl HeldRelease {
+    /// The refusal's code, and the push state of the same meaning.
+    pub const CODE: &'static str = "held_back";
+    pub const INSTALL_FAILED: &'static str = "install_failed";
+    pub const ROLLED_BACK: &'static str = "rolled_back";
+    /// Every cause a daemon may send, in wire spelling.
+    pub const CAUSES: [&'static str; 2] = [Self::INSTALL_FAILED, Self::ROLLED_BACK];
+
+    /// What an admin is told, including the way out. Never to order the same update
+    /// again: that is what the device declines.
+    fn reason(&self) -> String {
+        let version = &self.version;
+        let what = match self.cause.as_str() {
+            Self::ROLLED_BACK => "it rolled back from it after a crash loop".to_string(),
+            Self::INSTALL_FAILED => format!("its install failed there {} times", self.tries),
+            _ => "it had trouble with it".to_string(),
+        };
+        format!(
+            "this device holds {version} back: {what}. It takes the next release by itself. To \
+             have it try {version} all the same, name that version in the update (`roomler \
+             update push <device> --pin {version}`)"
+        )
+    }
 }
 
 /// FR-92 P5b — what a device says about its keep busy, on every heartbeat.
@@ -9489,8 +9577,109 @@ mod tests {
     fn the_update_wait_states_are_locked() {
         assert_eq!(
             UpdateWaitWord::STATES,
-            ["waiting", "installing", "up_to_date", "done", "dropped"]
+            [
+                "waiting",
+                "installing",
+                "up_to_date",
+                "done",
+                "dropped",
+                "held_back"
+            ]
         );
+    }
+
+    /// #5125 — the held release on every road the caps take: the hello's JSON, the
+    /// server's BSON, the page's JSON. Absent where nothing is held, so an older
+    /// server and page read the caps they know; an older agent's caps, and a shape
+    /// only a newer one sends, both parse.
+    #[test]
+    fn the_caps_keep_the_held_release() {
+        let sent = caps_json_with(serde_json::json!({
+            "update_mode": "self",
+            "held_release": {
+                "version": "0.4.256", "cause": "install_failed", "tries": 2,
+                "since_unix": 1_796_000_900u64,
+            },
+        }));
+        let caps: AgentCaps = serde_json::from_value(sent.clone()).unwrap();
+        let stored: AgentCaps = bson::from_bson(bson::to_bson(&caps).unwrap()).unwrap();
+        let served = serde_json::to_value(&stored).unwrap();
+        assert_eq!(served["held_release"], sent["held_release"], "{served}");
+
+        let none = serde_json::to_value(AgentCaps::default()).unwrap();
+        assert!(none.get("held_release").is_none(), "{none}");
+        let old: AgentCaps = serde_json::from_value(none).unwrap();
+        assert_eq!((old.update_refusal(), old.held_release), (None, None));
+
+        let newer: AgentCaps = serde_json::from_value(caps_json_with(serde_json::json!({
+            "held_release": { "version": "0.4.256", "cause": "something-new", "by": 1 },
+        })))
+        .unwrap();
+        let refusal = newer
+            .update_refusal()
+            .expect("an unknown cause still holds");
+        assert!(refusal.reason().contains("0.4.256"));
+        assert_eq!(HeldRelease::CAUSES, ["install_failed", "rolled_back"]);
+    }
+
+    /// #5125 — a held release refuses a push that names none while it is the newest,
+    /// and nothing else. The other refusals are about every push.
+    #[test]
+    fn a_held_release_refuses_only_a_push_that_would_bring_it() {
+        let order = |v: &str| {
+            v.trim_start_matches("agent-v")
+                .split('.')
+                .map(|n| n.parse::<u64>().ok())
+                .collect::<Option<Vec<_>>>()
+        };
+        let caps = |mode: &str, cause: &str| AgentCaps {
+            update_mode: Some(mode.into()),
+            held_release: Some(HeldRelease {
+                version: "0.4.256".into(),
+                cause: cause.into(),
+                tries: 2,
+                since_unix: Some(1_796_000_900),
+            }),
+            ..Default::default()
+        };
+        let held = caps("self", HeldRelease::INSTALL_FAILED)
+            .update_refusal()
+            .expect("held");
+        assert_eq!(held.code(), "held_back");
+        let refuses = |pin, newest| held.about_this_push(pin, newest, order);
+        assert!(refuses(None, Some("agent-v0.4.256")));
+        assert!(
+            !refuses(None, Some("agent-v0.4.257")),
+            "a newer one installs"
+        );
+        assert!(
+            !refuses(None, Some("agent-v0.4.255")),
+            "the held one was pulled"
+        );
+        assert!(!refuses(None, None), "not known: the device answers");
+        assert!(!refuses(None, Some("a-tag")));
+        assert!(!refuses(Some("agent-v0.4.256"), Some("agent-v0.4.256")));
+
+        // What an admin reads: why, and the two ways on. Never "push again".
+        for (cause, why) in [
+            (HeldRelease::INSTALL_FAILED, "failed there 2 times"),
+            (HeldRelease::ROLLED_BACK, "rolled back from it"),
+        ] {
+            let said = caps("self", cause).update_refusal().unwrap().reason();
+            assert!(said.contains(why), "{said}");
+            assert!(said.contains("next release by itself"), "{said}");
+            assert!(said.contains("--pin 0.4.256"), "{said}");
+            assert!(!said.to_lowercase().contains("again"), "{said}");
+        }
+
+        // A device that takes no push at all says that first.
+        for (mode, code) in [("off", "auto_update_off"), ("primary_org", "primary_org")] {
+            let refusal = caps(mode, HeldRelease::ROLLED_BACK)
+                .update_refusal()
+                .unwrap();
+            assert_eq!(refusal.code(), code);
+            assert!(refusal.about_this_push(Some("agent-v0.4.256"), None, order));
+        }
     }
 
     /// FR-156 P2a — a push's report survives every road the caps take, as
