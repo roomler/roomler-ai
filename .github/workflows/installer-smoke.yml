@@ -3189,7 +3189,7 @@ jobs:
     name: A held file, and the update the fleet makes next (windows-latest)
     needs: windows-msi-install-uninstall
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -3218,6 +3218,12 @@ jobs:
         timeout-minutes: 8
         shell: pwsh
         run: ./scripts/installer-smoke/held-undo.ps1
+      # Four waits for the service's host, which looks twice, a minute apart, before
+      # it takes a copy: about two minutes each, and to their end where it does not.
+      - name: "A held update that fails leaves no copy of roomlerd.exe behind that nothing waits for (#5131)"
+        timeout-minutes: 20
+        shell: pwsh
+        run: ./scripts/installer-smoke/held-copies.ps1
       - name: "The newest release updates itself to this build, and this build to the next (#5122)"
         timeout-minutes: 10
         shell: pwsh
