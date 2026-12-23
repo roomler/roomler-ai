@@ -24,7 +24,7 @@ export CI_APT_TEST_ACTIVE=1
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HELPER="$HERE/ci-apt.sh"
-EXPECTED_CASES=32
+EXPECTED_CASES=37
 
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT
@@ -47,7 +47,9 @@ count_of() { printf '%s\n' "$1" | grep -c -- "$2" || true; }
 # State lives in $S (reset per case): dead-system lists names the system
 # resolver fails (or ALL), dead-dig lists servers that answer nothing (or ALL),
 # heal-on-switch makes a `resolvectl dns LINK SERVER...` revive the system
-# resolver, apt-*-rc set apt-get's exit codes. Every call is logged.
+# resolver, apt-*-rc set apt-get's exit codes. slow-mirrors holds a pattern: a
+# download hangs for as long as the case's mirror list matches it, as a mirror
+# that trickles does (#4126). Every call is logged.
 cat >"$STUB/getent" <<'EOF'
 #!/usr/bin/env bash
 echo "getent $*" >>"$S/calls.log"
@@ -92,7 +94,10 @@ echo "apt-get $*" >>"$S/apt.log"
 for a in "$@"; do
   case "$a" in
     update) exit "$(cat "$S/apt-update-rc" 2>/dev/null || echo 0)" ;;
-    --download-only) exit "$(cat "$S/apt-download-rc" 2>/dev/null || echo 0)" ;;
+    --download-only)
+      if [ -e "$S/slow-mirrors" ] && grep -qE "$(cat "$S/slow-mirrors")" "$S/apt/apt-mirrors.txt"; then exec sleep 30; fi
+      exit "$(cat "$S/apt-download-rc" 2>/dev/null || echo 0)"
+      ;;
     --no-download) exit "$(cat "$S/apt-offline-rc" 2>/dev/null || echo 100)" ;;
   esac
 done
@@ -360,6 +365,60 @@ expect_has "$OUT" "security.ubuntu.com="
 run_case reach-containers-arm "$FX_ARM" aarch64 -- cmd_reach --containers
 expect_has "$OUT" "deb.debian.org="
 expect_not "$OUT" "security.ubuntu.com=" "the arm64 container names"
+
+# --- a mirror that still answers, at a trickle (#4126) --------------------------
+# The case has its own copy of the image's sources, because the helper edits the
+# mirror list. The download really runs into its bound (3 s here).
+SLOW='cp -r "$fx" "$S/apt"; echo "azure[.]archive" >"$S/slow-mirrors"'
+downloads() { count_of "$APT" '--download-only'; }
+# The network calls of the case, in order: u(pdate), d(ownload).
+net_calls() { printf '%s\n' "$APT" | sed -n 's/.* update .*/u/p; s/.* --download-only .*/d/p' | tr -d '\n'; }
+
+SETUP=$SLOW
+PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=3'
+run_case slow-mirror-fallback "$FX_2604" x86_64 -- cmd_fallback cmake libclang-dev
+expect_eq "$RC" 0 "rc when the primary archive is healthy"
+expect_eq "$(net_calls)" udd "refreshes and downloads, with an index that is fresh"
+expect_has "$APT" "--yes install cmake libclang-dev" "the install phase after the retry"
+expect_has "$OUT" "::warning title=apt mirror slow::"
+expect_not "$OUT" "::error"
+expect_not "$(cat "$S/apt/apt-mirrors.txt")" "azure.archive" "the mirror list after the retry"
+expect_has "$(cat "$S/apt/apt-mirrors.txt")" "https://archive.ubuntu.com/ubuntu/" "the mirror list after the retry"
+
+# The refresh before the install did not complete either: the retry gets a new
+# index first, or it asks the primary archive for versions that are gone.
+SETUP="$SLOW"'; echo 124 >"$S/apt-update-rc"'
+PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=3'
+run_case slow-mirror-stale-index "$FX_2604" x86_64 -- cmd_fallback hello
+expect_eq "$RC" 0 rc
+expect_eq "$(net_calls)" udud "refreshes and downloads, with an index that is stale"
+
+# Both archives slow: one retry, never a loop, and still one error.
+SETUP="$SLOW"'; echo "archive[.]ubuntu" >"$S/slow-mirrors"'
+PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=3'
+run_case slow-mirror-both "$FX_2204" x86_64 -- cmd_install -y -- hello
+expect_eq "$RC" 1 rc
+expect_eq "$(downloads)" 2 "download attempts"
+expect_eq "$(count_of "$OUT" '::error')" 1 "::error count"
+
+# The arm64 image names ports.ubuntu.com alone: there is no other archive to ask.
+SETUP="$SLOW"
+PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=3'
+run_case slow-mirror-no-other "$FX_ARM" aarch64 -- cmd_install -y -- hello
+expect_eq "$RC" 1 rc
+expect_eq "$(downloads)" 1 "download attempts"
+expect_eq "$(count_of "$OUT" '::error')" 1 "::error count"
+
+# The stand-in downloads once: the release lanes' cached step has 8 minutes, and a
+# second download could push that step's timeout into dpkg. It takes the mirror
+# out of the list, so the verify step does not wait a bound on it again.
+SETUP="$SLOW"
+PRE='ETC_APT="$S/apt"; DOWNLOAD_BOUND=3; MODE=standin'
+run_case slow-mirror-standin "$FX_2604" x86_64 -- cmd_apt_fast --yes install hello=1.0
+expect_eq "$RC" 124 rc
+expect_eq "$(downloads)" 1 "download attempts"
+expect_has "$OUT" "::warning title=apt mirror slow::"
+expect_not "$(cat "$S/apt/apt-mirrors.txt")" "azure.archive" "the mirror list after the stand-in"
 
 # --- prepare and fallback keep their contract ----------------------------------
 run_case prepare-healthy "$FX_2604" x86_64 -- cmd_prepare
