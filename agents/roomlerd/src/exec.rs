@@ -799,6 +799,17 @@ impl RunAs {
         }
     }
 
+    /// Who this is, for a sentence a person reads at their terminal (#3929).
+    /// The account's name is the configuration's text, so it is escaped, as
+    /// #3815 escapes it in the logs.
+    pub fn in_words(&self) -> String {
+        match self {
+            Self::Daemon => "the daemon identity".into(),
+            Self::ConsoleUser => "the signed-in user".into(),
+            Self::Named(a) => format!("the local account {a:?}"),
+        }
+    }
+
     /// Does this ask for the daemon's own (privileged) identity?
     pub fn is_privileged(&self) -> bool {
         matches!(self, Self::Daemon)
@@ -2163,7 +2174,7 @@ impl ExecEngine {
     /// Run one command to completion (or timeout / cancel). Its stdin is
     /// empty (NUL / `/dev/null`), which is what Fleet RPC has always given.
     pub async fn run(&self, req: ExecRequest, redactor: &Redactor) -> ExecOutcome {
-        self.run_fed(req, redactor, None).await
+        self.run_fed(req, redactor, None, None).await
     }
 
     /// [`run`](Self::run), with the command's stdin fed from `stdin` when it
@@ -2177,11 +2188,17 @@ impl ExecEngine {
     /// redaction and tree-kill. Output is still buffered, so a command that
     /// PROMPTS waits for input the caller cannot see; `ssh -n` is the answer
     /// for commands that must not read stdin.
+    ///
+    /// `abort` ends the run as [`cancel`](Self::cancel) does, wherever it is:
+    /// Roomler SSH passes its channel's, so a client that leaves ends its
+    /// command on this path as on the streamed one (#4612). Fleet RPC has no
+    /// client to leave, and passes none.
     pub async fn run_fed(
         &self,
         req: ExecRequest,
         redactor: &Redactor,
         stdin: Option<StdinFeed>,
+        abort: Option<tokio_util::sync::CancellationToken>,
     ) -> ExecOutcome {
         // FR-55 — hold the machine awake for as long as this command runs.
         // Dropped on EVERY return below (timeout, refusal, spawn failure, a
@@ -2197,6 +2214,10 @@ impl ExecEngine {
             Ok(v) => v,
             Err(e) => return ExecOutcome::failed(e),
         };
+        // As in `run_streamed`: nothing starts for a caller that left.
+        if abort.as_ref().is_some_and(|a| a.is_cancelled()) {
+            return ExecOutcome::failed("the caller went away before the command started");
+        }
 
         // Refuse rather than queue: a caller blocked on a deadline would
         // rather get a fast "busy" than a slow timeout.
@@ -2229,7 +2250,16 @@ impl ExecEngine {
 
         let started = std::time::Instant::now();
         let cancel = async move {
-            let _ = cancel_rx.await;
+            let left = async {
+                match abort {
+                    Some(abort) => abort.cancelled_owned().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = cancel_rx => {}
+                () = left => {}
+            }
         };
         let mut outcome = self
             .spawn_and_wait(
@@ -3083,7 +3113,7 @@ mod tests {
         tx.send(b"stdin-ok".to_vec()).await.unwrap();
         drop(tx); // end-of-input
         let out = engine()
-            .run_fed(req(cat_stdin()), &Redactor::default(), Some(rx))
+            .run_fed(req(cat_stdin()), &Redactor::default(), Some(rx), None)
             .await;
         assert_eq!(out.error, None, "stderr was: {}", out.stderr);
         assert!(
@@ -3104,7 +3134,7 @@ mod tests {
         crate::busy::EXEC_RUNS_HERE.with(|h| *h.borrow_mut() = Some(runs.clone()));
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let (engine, redactor) = (engine(), Redactor::default());
-        let run = engine.run_fed(req(cat_stdin()), &redactor, Some(rx));
+        let run = engine.run_fed(req(cat_stdin()), &redactor, Some(rx), None);
         tokio::pin!(run);
         let counted = async {
             while runs.load(Ordering::Relaxed) == 0 {
@@ -3244,7 +3274,7 @@ mod tests {
         let (_tx, rx) = tokio::sync::mpsc::channel(4);
         let started = std::time::Instant::now();
         let out = engine()
-            .run_fed(request, &Redactor::default(), Some(rx))
+            .run_fed(request, &Redactor::default(), Some(rx), None)
             .await;
         assert_eq!(out.error, None, "stderr was: {}", out.stderr);
         assert!(out.stdout.contains("hello"), "stdout was: {:?}", out.stdout);
@@ -5177,7 +5207,7 @@ mod session_group_tests {
         let mut run = {
             let req = session(leaves(&dir, "sleep 1000"), "t3361-buffered");
             let eng = eng.clone();
-            tokio::spawn(async move { eng.run_fed(req, &Redactor::default(), None).await })
+            tokio::spawn(async move { eng.run_fed(req, &Redactor::default(), None, None).await })
         };
         let pids = said(&dir.join("pids"), 2, &run).await;
         let (shell, left) = (pids[0], Proc::of(pids[1]));
@@ -5316,7 +5346,7 @@ mod session_group_tests {
             let mut req = session(leaves(&dir, "sleep 1000"), "t3361-fleet");
             req.session_owned = false;
             let eng = eng.clone();
-            tokio::spawn(async move { eng.run_fed(req, &Redactor::default(), None).await })
+            tokio::spawn(async move { eng.run_fed(req, &Redactor::default(), None, None).await })
         };
         let pids = said(&dir.join("pids"), 2, &run).await;
         let (shell, left) = (pids[0], Proc::of(pids[1]));
