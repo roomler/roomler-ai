@@ -316,9 +316,21 @@ pub async fn finalize_call_leave_db(
     user_id: ObjectId,
     connection_id: Option<&str>,
 ) -> Result<bool, ApiError> {
+    finalize_call_leave_at(state, rid, user_id, connection_id, bson::DateTime::now()).await
+}
+
+/// [`finalize_call_leave_db`] with the leave's own time, for a session whose
+/// pod is gone (`maintenance::end_call_sessions_of_gone_pods`).
+pub(crate) async fn finalize_call_leave_at(
+    state: &ConferenceState,
+    rid: ObjectId,
+    user_id: ObjectId,
+    connection_id: Option<&str>,
+    at: bson::DateTime,
+) -> Result<bool, ApiError> {
     let outcome = state
         .rooms
-        .leave_participant(rid, user_id, connection_id)
+        .leave_participant_at(rid, user_id, connection_id, at)
         .await?;
     // Stats PR-2 — book the closed sessions' seconds into the live call,
     // clamped to the call window (a stale orphan closed by the legacy
