@@ -223,7 +223,8 @@ fn next(
                 why: format!(
                     "{newer} is installed, but roomlerd.exe is still {current}, and the update \
                      feed names {latest}, which cannot go in over a newer one. The new file goes \
-                     in at the next restart of Windows, or with a release after {newer}"
+                     in at the next restart of Windows (Restart, not Shut down), or with a \
+                     release after {newer}"
                 ),
             };
         }
@@ -233,7 +234,7 @@ fn next(
         format!(
             "{latest} is installed, but roomlerd.exe is still {current}: another program has the \
              file open. The new one goes in at the first check after that program lets go, or at \
-             the next restart of Windows"
+             the next restart of Windows (Restart, not Shut down)"
         )
     } else if tried_lately() {
         format!(

@@ -778,8 +778,10 @@ that tests it. The re-run stays: a runner can go away for other reasons.
 **A held file, and the update the fleet makes next (#5122).** The job `windows-held-files` runs after the
 main Windows job, on the MSI that job built, and its cells are in `scripts/installer-smoke/`. A program
 of the test's own holds `roomlerd.exe`, sharing read only: for 4 s through an upgrade, through an update
-by the daemon's own updater and the check after it, and through `scripts/install.ps1` and its
-`-Uninstall`. Its last step installs the newest published release with SystemContext on, has it update
+and the check after it, and through `scripts/install.ps1` and its `-Uninstall`. The update there is
+`roomlerd self-update`, run by the runner's administrator with SystemContext off: the service's own
+worker, as SYSTEM, takes the same code but is not what runs. After the script comes the same script
+again, which replaces nothing and has to say so. Its last step installs the newest published release with SystemContext on, has it update
 itself to this build, and this build to the next. That first update still runs the released package's
 removal with Restart Manager on, so the step can lose its runner. It is the last of a job of its own for
 that reason: re-run that job alone.

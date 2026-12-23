@@ -1950,7 +1950,8 @@ The desktop companion is no file of the MSI, and nothing of an MSI run ends it.
 The updater and its watcher read 3010 as an install that went through and say that a
 restart was asked for (`agents/roomlerd/src/post_install.rs:2130`); the wizard shows it as a
 restart that is needed. `scripts/install.ps1` goes on after a 3010 and says at its end that Windows
-needs a restart. An install, an upgrade or an uninstall with a UI other than `/passive` asks the person
+needs a restart, also where the enrollment failed. Run once more, it replaces nothing, because its
+release is the installed one by then: it compares `roomlerd.exe --version` with the MSI's and says so. An install, an upgrade or an uninstall with a UI other than `/passive` asks the person
 "You must restart your system", Yes or No, as Windows Installer does for every package. A repair with
 `/qb` no longer does: it ends 3010.
 
@@ -1965,18 +1966,19 @@ under the "Prohibit use of Restart Manager" policy could have that loop before #
 | Where | What it does (`agents/roomlerd/src/held_files.rs`) |
 |---|---|
 | in the installer, right after our own service has stopped (`wait_for_ours`) | looks whether another program keeps one of the MSI's seven programs and libraries from being deleted, and waits for it, at most 30 s. A scan or an inventory lets go within that. Nothing held costs one look at seven files |
-| in the updater's check (`next`) | where the installed per-Machine product already is the release the feed names, only our file is older. While that file is held, nothing is downloaded and the service is not touched. Once it is free, the same MSI runs once more with `REINSTALL=ALL`, which replaces older files: one restart of the service, none of Windows |
-| the marker `finish-attempt`, beside `update-attempt` | at most one such finish in 24 h, so a device where it does not help is not taken offline at every check |
+| in the updater's check (`next`) | where the installed per-Machine product already is the release the feed names, only our file is older. While that file is held, nothing is downloaded and the service is not touched. Once it is free, the same MSI runs once more with `REINSTALL=ALL`, which replaces older files: one restart of the service, none of Windows. A product newer than that release, where the feed's newest one was pulled, is left alone too: Windows Installer would refuse the older one at every check |
+| the marker `finish-attempt`, beside `update-attempt` | at most one such finish of a release in 24 h, so a device where it does not help is not taken offline at every check. A time ahead of the clock is no try, and neither is a declined prompt or a 1618 (another install runs) that the watcher saw |
 
 ```mermaid
 flowchart TD
     C["the updater's check, every 4 h"] --> N{"is there a newer release<br/>than this roomlerd.exe?"}
     N -->|no| OK["up to date"]
-    N -->|yes| I{"is it the installed<br/>per-Machine product already?"}
-    I -->|no| U["download and install it, as ever"]
-    I -->|yes| H{"is our roomlerd.exe held?"}
+    N -->|yes| I{"which per-Machine product<br/>is installed?"}
+    I -->|an older one, or none| U["download and install it, as ever"]
+    I -->|a newer one| L
+    I -->|that release| H{"is our roomlerd.exe held?"}
     H -->|yes| L["leave it, and say so in last-install.json"]
-    H -->|no| T{"a finish tried within 24 h?"}
+    H -->|no| T{"a finish of it tried within 24 h?"}
     T -->|yes| L
     T -->|no| F["the same MSI with REINSTALL=ALL"]
 ```
@@ -1988,7 +1990,7 @@ A held device, hour by hour:
 | the update | one outage as in any update, up to 30 s longer. It ends 3010, and the device is back online on the old version |
 | each check while the file is held | nothing but a look. The device stays online, the record's note says which release is waiting and why |
 | the first check after the program let go | one more short outage, and the device runs the new version |
-| a restart of Windows at any time | the boot puts the new file in, and the next check is up to date |
+| a restart of Windows at any time | the boot puts the new file in, and the next check is up to date. Restart, not Shut down: with Fast Startup, the default on a client Windows, a shutdown and a start is no boot, and the new file goes on waiting |
 | a newer release while it waits | installed as any update; it takes out what the held one left for the boot (#5113) |
 
 An update that FAILED (1603, say) is another matter: the installed product is then still the old one,
@@ -1998,6 +2000,10 @@ and the check goes on as before (#5125).
 
 - The first update INTO the first release that has this still runs the old package's
   removal, with Restart Manager.
+- The retry of an installer that the watcher ended after 10 min never passes `REINSTALL=ALL`: the
+  registry can still name a product whose install Windows Installer is about to undo, and with that
+  property it would install nothing. Where the product was in, the next check finishes it.
+- The setup wizard run again over a held file replaces nothing either, and does not say so (read, not run).
 - A silent install that a management tool starts without `/norestart` used to restart the
   machine when it had to. It now ends 3010, and the tool decides.
 - Before #5122 Restart Manager could free a file that another program held, by ending that
