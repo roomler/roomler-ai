@@ -42,16 +42,22 @@ fn connection_of(epoch: &str, n: u32) -> String {
     format!("{epoch}-4c1e-4f7a-9f00-{n:012x}")
 }
 
-/// The record a process of `pod` keeps of itself, as it was `last_seen`.
+/// The record a process of `pod` keeps of itself, as it was `last_seen`. One
+/// silent for over a minute was found so by a pod that asked it a minute ago,
+/// and has not answered.
 async fn process(app: &TestApp, pod: &str, epoch: &str, began: DateTime, last_seen: DateTime) {
+    let mut record = doc! {
+        "_id": epoch,
+        "pod": pod,
+        "started_at": began,
+        "seen_at": last_seen,
+    };
+    if last_seen < ago(MINUTE) {
+        record.insert("asked_at", ago(MINUTE));
+    }
     app.db
         .collection::<Document>("pod_processes")
-        .insert_one(doc! {
-            "_id": epoch,
-            "pod": pod,
-            "started_at": began,
-            "seen_at": last_seen,
-        })
+        .insert_one(record)
         .await
         .unwrap();
 }
@@ -380,6 +386,7 @@ async fn rows_from_before_the_process_was_on_record_end_where_they_began() {
     let (rolled, old) = (a_pod("pod-rolled"), a_pod("pod-old"));
     process(&app, &rolled, SLOW, ago(HOUR), ago(0)).await;
     let before = open_row(&app, &rolled, None, ago(3 * HOUR)).await;
+    let since = open_row(&app, &rolled, None, ago(10 * MINUTE)).await;
     let nobodys = open_row(&app, &a_pod("pod-removed"), None, ago(50 * HOUR)).await;
     heard_by_redis(&app, &old, GONE).await;
     let live = open_row(&app, &old, None, ago(3 * HOUR)).await;
@@ -393,6 +400,50 @@ async fn rows_from_before_the_process_was_on_record_end_where_they_began() {
         assert_eq!(row.get_str("end_source"), Ok("pod_gone"), "{row}");
     }
     assert_eq!(ended_at(&row(&app, live).await), None);
+    assert_eq!(
+        ended_at(&row(&app, since).await),
+        None,
+        "a row that began under the process now on its pod"
+    );
+}
+
+/// A pod whose row another ended was alive after all. When its socket closes,
+/// the row takes that end and nobody's word stands beside it.
+#[tokio::test]
+async fn a_live_pods_own_close_has_the_last_word() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("goneheal").await;
+    let (page, _) = connect(&app, &tenant.admin.access_token).await;
+    let rows = app.db.collection::<Document>("ws_sessions");
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rows.count_documents(doc! {}).await.unwrap() == 0 {
+        assert!(tokio::time::Instant::now() < until, "no analytics row");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    rows.update_many(
+        doc! {},
+        vec![doc! { "$set": {
+            "ended_at": "$started_at",
+            "duration_s": 0.0,
+            "end_source": "pod_gone",
+        } }],
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+
+    drop(page);
+
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let row = rows.find_one(doc! {}).await.unwrap().unwrap();
+        if row.get("end_source").is_none() {
+            assert!(row.get_f64("duration_s").unwrap() > 1.0, "{row}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < until, "not corrected: {row}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 // ── #5056: the call sessions ────────────────────────────────────
@@ -591,4 +642,181 @@ async fn a_sockets_connection_id_and_row_name_the_process_that_holds_it() {
         .unwrap()
         .expect("the process's own record");
     assert_eq!(record.get_str("pod"), Ok(app.state.pod.pod_id.as_str()));
+}
+
+/// The room's call as a sweep of a pod that stopped under it left it: the
+/// session of `connection` is closed at the gone pod's last sign of life, and
+/// none of the writes after that one came.
+async fn cut_after_the_close(app: &TestApp, rid: &str, connection: &str) {
+    let closed = app
+        .db
+        .collection::<Document>("room_members")
+        .update_one(
+            doc! { "room_id": oid(rid), "sessions.connection_id": connection },
+            doc! { "$set": { "sessions.$.left_at": ago(10 * MINUTE) } },
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed.modified_count, 1);
+}
+
+async fn count_is(app: &TestApp, rid: &str, count: i32) {
+    app.db
+        .collection::<Document>("rooms")
+        .update_one(
+            doc! { "_id": oid(rid) },
+            doc! { "$set": { "participant_count": count } },
+        )
+        .await
+        .unwrap();
+}
+
+/// A leave is several writes, and a run of the sweep can end between any two
+/// of them: its pod stops, or the database refuses one. No session is open
+/// then, so nobody is left to leave, and the call stood in progress for good,
+/// its count up or down. The next run ends such a call, and tells the room.
+#[tokio::test]
+async fn a_run_cut_between_its_writes_is_finished_by_the_next() {
+    let app = TestApp::spawn().await;
+    for (name, count) in [("gonecut1", 1), ("gonecut0", 0)] {
+        let tenant = app.seed_tenant(name).await;
+        let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
+        let admin = &tenant.admin.access_token;
+        let gone = connection_of(GONE, 1);
+        call(&app, tid, rid, admin, "start", None).await;
+        call(&app, tid, rid, admin, "join", Some(&gone)).await;
+        call_began(&app, rid, HOUR).await;
+        cut_after_the_close(&app, rid, &gone).await;
+        count_is(&app, rid, count).await;
+        let (mut page, _) = connect(&app, admin).await;
+
+        app.state.modules.run_startup_jobs(false).await;
+
+        assert_eq!(
+            room_call(&app, rid).await,
+            ("ended".to_string(), 0),
+            "a call cut with its count at {count}"
+        );
+        assert_eq!(room_frames(&mut page, 1_000).await, ["room:call_ended"]);
+    }
+}
+
+/// What looks like such a call and is none. A leave of a second ago is on its
+/// way: its own pod ends the call. And a call begun by a person whose page
+/// still asks for the camera has held nobody yet: it goes on, and a count
+/// left over from a call before it is put right.
+#[tokio::test]
+async fn a_leave_under_way_and_a_start_not_yet_joined_are_left_alone() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("gonecut2").await;
+    let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
+    let admin = &tenant.admin.access_token;
+    let here = connection_of(SLOW, 1);
+    call(&app, tid, rid, admin, "start", None).await;
+    call(&app, tid, rid, admin, "join", Some(&here)).await;
+    call_began(&app, rid, HOUR).await;
+    app.db
+        .collection::<Document>("room_members")
+        .update_one(
+            doc! { "room_id": oid(rid), "sessions.connection_id": &here },
+            doc! { "$set": { "sessions.$.left_at": ago(1_000) } },
+        )
+        .await
+        .unwrap();
+    app.state.modules.run_startup_jobs(false).await;
+    assert_eq!(room_call(&app, rid).await, ("in_progress".to_string(), 1));
+
+    let tenant = app.seed_tenant("gonecut3").await;
+    let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
+    let admin = &tenant.admin.access_token;
+    call(&app, tid, rid, admin, "start", None).await;
+    call_began(&app, rid, 5 * MINUTE).await;
+    count_is(&app, rid, 1).await;
+    app.state.modules.run_startup_jobs(false).await;
+    assert_eq!(room_call(&app, rid).await, ("in_progress".to_string(), 0));
+}
+
+/// Two browsers of one person on one pod that is gone: each second of each is
+/// booked once, though both sessions end at one time.
+#[tokio::test]
+async fn two_sessions_of_one_person_are_each_counted_once() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("gonetwice").await;
+    let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
+    let admin = &tenant.admin.access_token;
+    process(&app, "pod-gone", GONE, ago(5 * HOUR), ago(10 * MINUTE)).await;
+    call(&app, tid, rid, admin, "start", None).await;
+    for n in 1..=2 {
+        let id = connection_of(GONE, n);
+        call(&app, tid, rid, admin, "join", Some(&id)).await;
+    }
+    call_began(&app, rid, HOUR).await;
+
+    app.state.modules.run_startup_jobs(false).await;
+
+    assert_eq!(room_call(&app, rid).await, ("ended".to_string(), 0));
+    let member = app
+        .db
+        .collection::<Document>("room_members")
+        .find_one(doc! { "room_id": oid(rid), "sessions.0": { "$exists": true } })
+        .await
+        .unwrap()
+        .expect("the member");
+    let total = match member.get("total_duration") {
+        Some(Bson::Int64(n)) => *n,
+        Some(Bson::Int32(n)) => i64::from(*n),
+        other => panic!("total_duration: {other:?}"),
+    };
+    assert!(
+        (5_980..=6_000).contains(&total),
+        "twice 50 minutes: {total}"
+    );
+}
+
+/// Both stores were away for longer than a silent pod is waited for, and the
+/// pod that looks is the first to reach them again. The other one is alive,
+/// its next beat is seconds away, and the person on it stays in their call. A
+/// pod found silent is asked first, and its next beat is its answer.
+#[tokio::test]
+async fn a_live_pod_is_not_gone_right_after_both_stores_were_away() {
+    let (app, live) = TestApp::spawn_pair(|_| {}).await;
+    let tenant = app.seed_tenant("goneaway").await;
+    let (tid, rid) = (&tenant.tenant_id, &tenant.rooms[0].id);
+    let admin = &tenant.admin.access_token;
+    let (_page, id) = connect(&live, admin).await;
+    call(&app, tid, rid, admin, "start", None).await;
+    call(&app, tid, rid, admin, "join", Some(&id)).await;
+    let epoch = &live.state.pod.epoch;
+    let records = app.db.collection::<Document>("pod_processes");
+    records
+        .update_one(
+            doc! { "_id": epoch },
+            doc! { "$set": { "seen_at": ago(4 * MINUTE) } },
+        )
+        .await
+        .unwrap();
+    not_heard_by_redis(&app, &live.state.pod.pod_id, epoch).await;
+
+    app.state.modules.run_startup_jobs(false).await;
+    assert_eq!(
+        room_call(&app, rid).await,
+        ("in_progress".to_string(), 1),
+        "a live person's call was ended"
+    );
+
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let record = records
+            .find_one(doc! { "_id": epoch })
+            .await
+            .unwrap()
+            .unwrap();
+        if *record.get_datetime("seen_at").unwrap() > ago(MINUTE) {
+            assert!(record.get("asked_at").is_none(), "not answered: {record}");
+            break;
+        }
+        assert!(record.get("asked_at").is_some(), "never asked: {record}");
+        assert!(tokio::time::Instant::now() < until, "no beat: {record}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
