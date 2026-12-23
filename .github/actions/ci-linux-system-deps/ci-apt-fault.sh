@@ -24,8 +24,16 @@
 #   runner  *.ubuntu.com, only from the runner's own upstream resolver(s)
 #   all     *.ubuntu.com, from every source (no public resolver helps)
 #   ports   ports.ubuntu.com only, from the upstream (the arm64 image's mirror)
+#   slow    no resolver fault: the regional mirror answers, and sends each .deb
+#           at 100 B/s (#4126). A local server under a regional mirror's name
+#           takes the Azure mirror's place in the image's mirror list; what is
+#           not a .deb it redirects to the Azure mirror, so the refresh is quick
 set -uo pipefail
 
+# The slow mode's mirror: a name of the regional shape, and its request log.
+SLOW_HOST=slow.archive.ubuntu.com
+SLOW_PORT=8126
+SLOW_LOG=/tmp/ci-apt-fault.slow.log
 UBUNTU_COM='|06|ubuntu|03|com|'
 PORTS_UBUNTU_COM='|05|ports|06|ubuntu|03|com|'
 
@@ -83,8 +91,50 @@ drop() { # <iptables|ip6tables> <hex> [source]
   done
 }
 
+inject_slow() {
+  local list=/etc/apt/apt-mirrors.txt
+  grep -q '^http://azure[.]archive[.]ubuntu[.]com/' "$list" || die "$list names no Azure mirror: cannot take its place"
+  cat >/tmp/ci-apt-fault.slow.py <<'PY'
+import sys, time
+from urllib.request import Request, urlopen
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if not self.path.endswith(".deb"):
+            self.send_response(302)
+            self.send_header("Location", "http://azure.archive.ubuntu.com" + self.path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        # apt refuses a wrong size at once and asks the next mirror, so the
+        # real one is what makes it wait.
+        try:
+            r = urlopen(Request("http://azure.archive.ubuntu.com" + self.path, method="HEAD"), timeout=10)
+            size = int(r.headers["Content-Length"])
+        except Exception:
+            size = 1000000
+        self.send_response(200)
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        for _ in range(size // 100):
+            self.wfile.write(b"x" * 100)
+            self.wfile.flush()
+            time.sleep(1)
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+  echo "127.0.0.1 $SLOW_HOST" | sudo tee -a /etc/hosts >/dev/null
+  nohup python3 -u /tmp/ci-apt-fault.slow.py "$SLOW_PORT" >"$SLOW_LOG" 2>&1 </dev/null &
+  sudo sed -i "s#^http://azure[.]archive[.]ubuntu[.]com/#http://$SLOW_HOST:$SLOW_PORT/#" "$list"
+  sleep 2
+  cat "$list"
+}
+
 cmd_inject() {
   local mode=${1:-} hex=$UBUNTU_COM u ups
+  if [ "$mode" = slow ]; then
+    inject_slow
+    return
+  fi
   case "$mode" in
     runner | ports)
       [ "$mode" = ports ] && hex=$PORTS_UBUNTU_COM
@@ -131,6 +181,15 @@ cmd_prove() {
       ! resolves ports.ubuntu.com || die "ports.ubuntu.com still resolves: the fault did not apply"
       resolves archive.ubuntu.com || die "archive.ubuntu.com does not resolve: the fault is wider than ports.ubuntu.com"
       ;;
+    slow)
+      local rc=0
+      curl -sS -o /dev/null -m 20 "http://$SLOW_HOST:$SLOW_PORT/ubuntu/prove.deb" || rc=$?
+      [ "$rc" -eq 28 ] || die "the slow mirror did not hold a download for 20 s (curl rc=$rc, want 28 = timed out)"
+      # The proof's own request must not count as apt's.
+      : >"$SLOW_LOG"
+      say "fault 'slow' is in effect: a .deb from $SLOW_HOST does not arrive"
+      return
+      ;;
     *) die "prove: unknown mode '$mode'" ;;
   esac
   sudo resolvectl flush-caches
@@ -140,6 +199,12 @@ cmd_prove() {
 # Proof, at the end of a cell, that the fault was hit while the cell ran.
 cmd_hits() {
   local n
+  if [ -e "$SLOW_LOG" ]; then
+    n=$(grep -c 'GET .*[.]deb ' "$SLOW_LOG" || true)
+    [ "$n" -gt 0 ] || die "apt asked the slow mirror for no package: nothing in this cell met the fault"
+    say "apt asked the slow mirror for $n packages"
+    return
+  fi
   sudo iptables -t raw -L PREROUTING -v -n -x
   n=$(sudo iptables -t raw -L PREROUTING -v -n -x | awk '$3 == "DROP" {s += $1} END {print s + 0}')
   sudo ip6tables -t raw -L PREROUTING -v -n -x 2>/dev/null | awk '$3 == "DROP"' || true

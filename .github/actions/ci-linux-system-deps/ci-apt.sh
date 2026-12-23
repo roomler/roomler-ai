@@ -112,6 +112,16 @@
 #      download phase left, install against the image's index without the
 #      network, verified as always. Otherwise it fails at once with one
 #      ::error, instead of waiting ~20 s per package for the job's timeout.
+#   6. ONE RETRY FROM THE PRIMARY ARCHIVE when the download bound ends an install
+#      (#4126). The Azure mirror sometimes answers at a trickle: 50 MB did not
+#      arrive in 300 s, and apt's own Timeout never fires because bytes keep
+#      coming, so apt never moves on to the next mirror of its list. The regional
+#      mirror (*.archive.ubuntu.com) then leaves the mirror list for the rest of
+#      the job, and the download runs once more under the same bound; packages
+#      that did arrive are kept. The index stays valid, because apt files it
+#      under the list's name and not under a mirror's. Where the sources name
+#      one archive only (arm64's ports.ubuntu.com) there is no retry, and the
+#      stand-in never retries: the verify step after it does.
 #
 # No test knob lives here on purpose: the failure paths are exercised by making
 # the resolvers really fail on a throwaway runner (iptables, ci-apt-fault.sh in
@@ -134,6 +144,9 @@ CONTAINER_HOSTS_AMD64="archive.ubuntu.com security.ubuntu.com deb.debian.org"
 CONTAINER_HOSTS_PORTS="ports.ubuntu.com deb.debian.org"
 # A required name is an Ubuntu archive host.
 ARCHIVE_HOST_RE='(^|\.)(archive|ports|security)\.ubuntu\.com$'
+# A mirror-list line of a regional mirror, and of the primary archive.
+REGIONAL_LINE_RE='^[[:space:]]*https?://[^/[:space:]]+\.archive\.ubuntu\.com[:/]'
+PRIMARY_LINE_RE='^[[:space:]]*https?://archive\.ubuntu\.com[:/]'
 # Tried in this order; every one that answers all the names is configured.
 PUBLIC_RESOLVERS="1.1.1.1 8.8.8.8"
 # Seconds. `getent` fails by itself after ~10 s on a dead resolver; this caps a
@@ -428,6 +441,37 @@ refresh_index() {
   rm -f "$out"
 }
 
+# Takes the regional mirrors out of every mirror list apt's sources name that
+# also names the primary archive. 0 when a list changed, so a retry asks another
+# server than the first attempt did.
+leave_regional_mirror() {
+  local uri f kept rc=1
+  while read -r uri; do
+    f=${uri#mirror+file:}
+    case "$f" in /etc/apt/*) f="$ETC_APT${f#/etc/apt}" ;; esac
+    [ -r "$f" ] && grep -qE "$REGIONAL_LINE_RE" "$f" && grep -qE "$PRIMARY_LINE_RE" "$f" || continue
+    kept=$(grep -vE "$REGIONAL_LINE_RE" "$f")
+    printf '%s\n' "$kept" | "${SUDO[@]}" tee "$f" >/dev/null && rc=0
+  done < <(source_uris | grep '^mirror+file:' | sort -u)
+  return "$rc"
+}
+
+# The download-only phase, once. download_phase OPTION... -- PACKAGE...
+download_phase() {
+  local opts=() rc t0
+  while [ "$1" != -- ]; do
+    opts+=("$1")
+    shift
+  done
+  shift
+  t0=$(date +%s)
+  "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive timeout --kill-after="$KILL_AFTER" "$DOWNLOAD_BOUND" \
+    apt-get "${APT_NET_OPTS[@]}" "${opts[@]}" --yes --download-only install "$@"
+  rc=$?
+  log "download phase: rc=$rc in $(($(date +%s) - t0)) s ($# package specs; 124 = bound of ${DOWNLOAD_BOUND} s hit)"
+  return "$rc"
+}
+
 # Two bounded phases, under DEBIAN_FRONTEND=noninteractive:
 #   download-only: the only phase that waits on the network;
 #   install: from /var/cache/apt/archives, so a kill never lands mid-download
@@ -441,11 +485,15 @@ apt_install_bounded() {
   done
   [ "${1:-}" = -- ] && shift
   pkgs=("$@")
-  t0=$(date +%s)
-  "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive timeout --kill-after="$KILL_AFTER" "$DOWNLOAD_BOUND" \
-    apt-get "${APT_NET_OPTS[@]}" "${opts[@]}" --yes --download-only install "${pkgs[@]}"
+  download_phase "${opts[@]}" -- "${pkgs[@]}"
   rc=$?
-  log "download phase: rc=$rc in $(($(date +%s) - t0)) s (${#pkgs[@]} package specs; 124 = bound of ${DOWNLOAD_BOUND} s hit)"
+  # Not in the stand-in: the release lanes' cached step has 8 minutes for all of
+  # it, and a second download could push the end of that step into dpkg.
+  if [ "$rc" -eq 124 ] && [ "$MODE" != standin ] && leave_regional_mirror; then
+    warn "apt mirror slow" "the packages did not arrive from this runner's regional Ubuntu mirror within ${DOWNLOAD_BOUND} s, so that mirror is out of apt's mirror list for the rest of this job and the download runs once more from the primary archive (#4126). apt verifies every package as before."
+    download_phase "${opts[@]}" -- "${pkgs[@]}"
+    rc=$?
+  fi
   [ "$rc" -eq 0 ] || return "$rc"
   t0=$(date +%s)
   "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive timeout --kill-after="$KILL_AFTER" "$INSTALL_BOUND" \
