@@ -598,20 +598,20 @@ Three things cost real debugging time and are commented where they live:
   everything the program writes to stdout goes somewhere the session never
   sees. Diagnose it in one line, inside the session:
   `echo a & echo b > CON` — if only the `CON` half comes back, it is this.
-- ⚠️ **Inheritance must be BOUNDED.** `STARTF_USESTDHANDLES` needs
-  `bInheritHandles=TRUE`, which alone hands the child *every* inheritable
-  handle in the process — in a daemon, that is other sessions' pipes, and
-  whoever inherits a write end keeps its owner's reader from ever seeing EOF.
-  A second `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` attribute names exactly the two
-  handles. Take both or neither.
-- **The ends the daemon keeps are never inheritable.** Both pipes are created
-  non-inheritable, so the input's write end and the output's read end, which
-  the daemon holds for the whole session, reach no child of any spawn.
-  The console's two ends are made inheritable only for the handle list, just
-  before `CreateProcess*`, and are closed right after it. A process that
-  another thread starts with unbounded inheritance inside that window gets
-  those two, never the daemon's ends. `CreatePseudoConsole` itself needs no
-  inheritable handle: it duplicates the two it is given.
+- ⚠️ **The shell inherits no handle** (#4146). `bInheritHandles` is off for both
+  spawns: the std handles are three NULLs and the console is an attribute's. On
+  alone, it hands the child *every* inheritable handle in the process: in a
+  daemon, other sessions' pipes, and whoever inherits a write end keeps its
+  owner's reader from ever seeing EOF. Bounded by a handle list, as it was, it
+  still handed the shell the console's two ends, and the shell passed them on. A
+  program of the windows subsystem hears nothing of the console's close, so one
+  the shell left running held the output pipe: the channel ended 45 s after
+  `exit`, when that program did, against 0.2 s without it. Locked by
+  `a_shells_exit_ends_its_channel_with_a_program_left_running`.
+- **No end of the two pipes is ever inheritable**, the daemon's or the console's,
+  so none reaches a child of any spawn. `CreatePseudoConsole` needs none: it
+  duplicates the two it is given, and the daemon closes its copies of them once
+  the shell is created.
 - ⚠️ **The HPCON is passed BY VALUE**, not as a pointer. Get it wrong and
   `CreateProcess` *succeeds*, then the child dies instantly with `0xC0000142`
   (`STATUS_DLL_INIT_FAILED`) because its console never initialised — visible
