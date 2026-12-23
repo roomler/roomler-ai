@@ -10,6 +10,8 @@
 //!
 //! 1. The carrier that holds the peer stays installed, carrying and answering.
 //! 2. It is asked: a forced rekey, which a live path answers in one round trip.
+//!    One lost datagram is no answer to anything, so it is asked again every
+//!    [`FOLLOW_ASK_EVERY`] until [`MAJOR_POKE_DEADLINE`].
 //! 3. Unanswered for [`FOLLOW_PROBE_AFTER`], a `/derp` carrier is built in the
 //!    make-before-break probe slot, and it initiates.
 //! 4. [`follow_tick`] decides: stay, moved or gone.
@@ -40,20 +42,40 @@ pub(super) const FOLLOW_LOOK_EVERY: Duration = Duration::from_millis(100);
 /// before this end sends anything over `/derp`.
 const FOLLOW_PROBE_AFTER: Duration = STAMP_PROBE_INITIATE_AFTER;
 
-/// A peer that relays to us again this soon after a `stay` on the same carrier
-/// is not asked a second time: the answer proved nothing.
+/// The question goes out again this often while nothing answers. boringtun
+/// repeats an initiation only after 5 s, past [`MAJOR_POKE_DEADLINE`], so
+/// without this ONE lost datagram would read as a dead carrier. The deadline
+/// bounds it: four initiations a follow, and [`DERP_FOLLOW_COOLDOWN`] spaces
+/// the follows, whatever the peer sends.
+const FOLLOW_ASK_EVERY: Duration = Duration::from_millis(500);
+
+/// When a peer relays to us again this soon after a `stay` on the same carrier,
+/// that carrier's answer is not believed a second time: it proved nothing.
 ///
 /// A path can pass handshakes and drop data. A peer that left such a path for
 /// `/derp` still answers the question there, on a shadow probe (#33: an init is
 /// always answered from a relay). Then either it stays on `/derp` and this end
-/// does not, or its probe latches on our keepalive and takes it BACK, until its
-/// health check gives the path up once more. Every new frame would ask and read
-/// `stay` again. Before FR-139 the first follow ended that. So the second one
-/// goes by the peer's own packets.
+/// does not, or its probe latches and takes it BACK, until its health check
+/// gives the path up once more. Every new frame would ask and read `stay`
+/// again. Before FR-139 the first follow ended that. So the second one goes by
+/// the peer's own packets, and by the carrier's SILENCE, which still proves
+/// that the path is dead.
 const FOLLOW_STAY_MEMORY: Duration = Duration::from_secs(60);
 
+/// A carrier that is not believed is asked this late. The question can take a
+/// peer back onto the path it left (above), so the `/derp` probe goes first and
+/// a peer that is sending is followed on its packet before the question is out.
+/// Only a peer with nothing to send leaves the carrier's silence to decide.
+const FOLLOW_ASK_LATE: Duration = Duration::from_secs(1);
+
+/// How long a follow waits for the peer's packets on `/derp` when its carrier
+/// answered and is not believed. Shorter than boringtun's 5 s retransmit, so
+/// this end puts ONE initiation on `/derp`: a peer on an older release that
+/// has just restarted gets it inside its promote grace, never past it.
+const FOLLOW_PACKETS_WITHIN: Duration = Duration::from_secs(4);
+
 /// A follow in flight: what [`UpgradeProbe`] needs beyond a probe's own fields.
-/// The entry's `since` is when the question was asked.
+/// The entry's `since` is when the follow began.
 #[derive(Clone)]
 pub(super) struct Follow {
     /// [`Installed::since`] of the carrier the question is about.
@@ -62,23 +84,28 @@ pub(super) struct Follow {
     was: DirectTier,
     /// What the `/derp` probe is built from.
     cfg: PeerConfig,
-    /// The carrier got the question. Not a relay one, and not a direct one that
-    /// answered it within [`FOLLOW_STAY_MEMORY`].
-    asked: bool,
+    /// An answer on the carrier means that the peer stayed. Not on a relay one,
+    /// and not on a direct one that answered within [`FOLLOW_STAY_MEMORY`].
+    believed: bool,
+    /// When the carrier was first asked, and last. A relay one never is.
+    asked: Option<(Instant, Instant)>,
     /// The `/derp` probe exists.
     built: bool,
 }
 
 /// What one look at a follow found.
+#[derive(Clone, Copy)]
 struct FollowLook {
-    /// Since the question was asked.
+    /// Since the follow began.
     since: Duration,
     /// The carrier is direct. A relay carrier is not asked anything: a
     /// relay-to-relay move splits no pair and books no strike, so a latch is
     /// proof enough.
     direct: bool,
-    /// The carrier was asked ([`Follow::asked`]).
-    asked: bool,
+    /// An answer means that the peer stayed ([`Follow::believed`]).
+    believed: bool,
+    /// Since the carrier was first asked, and since it was last.
+    asked: Option<(Duration, Duration)>,
     /// The carrier answered the forced rekey.
     answered: bool,
     built: bool,
@@ -104,28 +131,51 @@ enum FollowVerdict {
     Wait,
 }
 
+/// Is the carrier due the question, for the first time or once more? Pure.
+fn ask_now(l: &FollowLook) -> bool {
+    l.direct
+        && !l.answered
+        && match l.asked {
+            None => l.believed || l.since >= FOLLOW_ASK_LATE,
+            Some((first, last)) => first < MAJOR_POKE_DEADLINE && last >= FOLLOW_ASK_EVERY,
+        }
+}
+
 /// The verdict, first match wins. Pure.
 fn follow_tick(l: &FollowLook) -> FollowVerdict {
-    // A direct carrier that was not asked again is left for the peer's packets
-    // alone. Two ends that never moved can latch each other's probes.
-    let latch_is_proof = !l.direct || (l.asked && l.since > MAJOR_POKE_DEADLINE);
-    if l.asked && l.answered {
+    // A latch alone is no proof while a direct carrier answers, or has not had
+    // its time to: two ends that never moved can latch each other's probes.
+    let silent = !l.answered
+        && l.asked
+            .is_some_and(|(first, _)| first > MAJOR_POKE_DEADLINE);
+    let latch_is_proof = !l.direct || silent;
+    if l.answered && l.believed {
         FollowVerdict::Stay
     } else if l.payload || (l.latched && latch_is_proof) {
         FollowVerdict::Moved
-    } else if l.since >= STAMP_PROBE_DEADLINE {
+    } else if l.since >= STAMP_PROBE_DEADLINE || (l.answered && l.since >= FOLLOW_PACKETS_WITHIN) {
         FollowVerdict::Gone
-    } else if !l.built && (!l.asked || l.since >= FOLLOW_PROBE_AFTER) {
+    } else if !l.built && (!l.believed || l.since >= FOLLOW_PROBE_AFTER) {
         FollowVerdict::Build
     } else {
         FollowVerdict::Wait
     }
 }
 
+/// Has the runtime a follow to look at, in flight or owed?
+pub(super) fn follows_due(
+    upgrade_probes: &HashMap<ObjectId, UpgradeProbe>,
+    by_node: &HashMap<ObjectId, Installed>,
+) -> bool {
+    upgrade_probes.values().any(|p| p.follow.is_some()) || by_node.values().any(|e| e.follow_owed)
+}
+
 impl OverlayRuntime {
     /// Start a follow for a peer held on an established carrier: ask a direct
     /// carrier whether the peer is still there, or go straight to the `/derp`
-    /// probe for a relay one. The caller has run the follow's gates.
+    /// probe for a relay one. The caller has run the follow's gates. Returns
+    /// whether a pair moved, as [`drive_follows`](Self::drive_follows) does:
+    /// this one cannot have yet, another one in flight can.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn begin_follow(
         &self,
@@ -135,17 +185,18 @@ impl OverlayRuntime {
         by_node: &mut HashMap<ObjectId, Installed>,
         relay: &mut Option<RelayCoordinator>,
         tun: &Arc<dyn TunIo>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
         upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
         relay_bq: &mut RelayBuildQueue,
-    ) {
+    ) -> bool {
         let Some(e) = by_node.get(&nid) else {
-            return;
+            return false;
         };
-        let asked = e.is_direct
+        let believed = e.is_direct
             && e.follow_stayed
                 .is_none_or(|t| t.elapsed() >= FOLLOW_STAY_MEMORY);
         debug!(
-            peer = %nid, was = ?e.tier, asked,
+            peer = %nid, was = ?e.tier, believed,
             "overlay relay: a /derp frame from a peer held on another carrier — asking before following (FR-139)"
         );
         upgrade_probes.insert(
@@ -162,17 +213,64 @@ impl OverlayRuntime {
                     incumbent: e.since,
                     was: e.tier,
                     cfg,
-                    asked,
+                    believed,
+                    asked: None,
                     built: false,
                 }),
             },
         );
-        if asked {
-            wg.poke_handshake(&e.pubkey);
-        } else {
-            self.drive_follows(wg, by_node, relay, tun, upgrade_probes, relay_bq)
+        self.drive_follows(
+            wg,
+            by_node,
+            relay,
+            tun,
+            current_peers,
+            upgrade_probes,
+            relay_bq,
+        )
+        .await
+    }
+
+    /// Start the follows that a direct probe held up ([`Installed::follow_owed`]):
+    /// it had the slot when the frame came. Settled now, it left the carrier in
+    /// place, or it replaced it and the mark went with that carrier.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn start_owed_follows(
+        &self,
+        wg: &mut WgDevice,
+        by_node: &mut HashMap<ObjectId, Installed>,
+        relay: &mut Option<RelayCoordinator>,
+        tun: &Arc<dyn TunIo>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+        upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
+        relay_bq: &mut RelayBuildQueue,
+        cooldown: &mut HashMap<ObjectId, Instant>,
+    ) -> bool {
+        let owed: Vec<[u8; 32]> = by_node
+            .iter_mut()
+            .filter(|(nid, e)| e.follow_owed && !upgrade_probes.contains_key(nid))
+            .map(|(_, e)| {
+                e.follow_owed = false;
+                e.pubkey
+            })
+            .collect();
+        let mut moved = false;
+        for pk in owed {
+            moved |= self
+                .demote_follow(
+                    pk,
+                    wg,
+                    by_node,
+                    relay,
+                    tun,
+                    current_peers,
+                    upgrade_probes,
+                    relay_bq,
+                    cooldown,
+                )
                 .await;
         }
+        moved
     }
 
     /// Look at every follow in flight and act on its verdict. Returns whether a
@@ -184,6 +282,7 @@ impl OverlayRuntime {
         by_node: &mut HashMap<ObjectId, Installed>,
         relay: &mut Option<RelayCoordinator>,
         tun: &Arc<dyn TunIo>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
         upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
         relay_bq: &mut RelayBuildQueue,
     ) -> bool {
@@ -218,26 +317,37 @@ impl OverlayRuntime {
                     continue;
                 }
             };
+            let ago = |t: Instant| now.saturating_duration_since(t);
             let look = FollowLook {
-                since: now.saturating_duration_since(p.since),
+                since: ago(p.since),
                 direct,
-                asked: direct && f.asked,
-                answered: direct && wg.peer_initiator_hs_answered(&pk, p.since),
+                believed: direct && f.believed,
+                asked: f.asked.map(|(first, last)| (ago(first), ago(last))),
+                answered: direct
+                    && f.asked
+                        .is_some_and(|(first, _)| wg.peer_initiator_hs_answered(&pk, first)),
                 built: f.built,
                 latched: f.built && wg.probe_handshake_done(&pk) == Some(true),
                 payload: f.built && wg.probe_saw_payload(&pk),
             };
             let was = f.was;
-            // From the question to each answer, by the receive path's stamps.
+            // From the first question to each answer, by the receive path's
+            // stamps.
             let poke_ms = look
-                .answered
-                .then(|| wg.peer_initiator_hs_age(&pk))
-                .flatten()
-                .map(|age| look.since.saturating_sub(age).as_millis() as u64);
+                .asked
+                .filter(|_| look.answered)
+                .zip(wg.peer_initiator_hs_age(&pk))
+                .map(|((first, _), age)| first.saturating_sub(age).as_millis() as u64);
+            let verdict = follow_tick(&look);
+            let settled = !matches!(verdict, FollowVerdict::Wait | FollowVerdict::Build);
+            if !settled && ask_now(&look) {
+                f.asked = Some((f.asked.map_or(now, |(first, _)| first), now));
+                wg.poke_handshake(&pk);
+            }
             let probe_ms = wg
                 .probe_handshake_latency_ms(&pk, p.since)
                 .filter(|_| f.built);
-            match follow_tick(&look) {
+            match verdict {
                 FollowVerdict::Wait => continue,
                 FollowVerdict::Build => {
                     // `None` (the mux is down, or the peer cannot speak DERP) is
@@ -308,6 +418,7 @@ impl OverlayRuntime {
                             },
                         );
                         tun.add_peer_route(p.overlay_ip).await.ok();
+                        self.keep_subnets(wg, tun, nid, pk, current_peers).await;
                         moved = true;
                         crate::evidence::FOLLOW_MOVED.fetch_add(1, Ordering::Relaxed);
                         warn!(
@@ -328,6 +439,7 @@ impl OverlayRuntime {
 mod tests {
     use super::super::tests::{MockTun, synthetic_ipv4, test_netmap_peer, test_relay_bq};
     use super::*;
+    use crate::overlay::router::Cidr;
     use crate::overlay::wg::test_genuine_init;
     use std::sync::atomic::AtomicUsize;
 
@@ -358,10 +470,15 @@ mod tests {
         cooldown: HashMap<ObjectId, Instant>,
         tun: Arc<dyn TunIo>,
         derp_sent: Arc<AtomicUsize>,
+        /// The path between the two LAN sockets, when a cell wants to meddle.
+        hop: Option<Hop>,
         /// What reached B's TUN.
         b_got: mpsc::Receiver<Vec<u8>>,
         _a_got: mpsc::Receiver<Vec<u8>>,
     }
+
+    /// One way over `/derp`: much slower than the loopback LAN, as in the field.
+    const DERP_ONE_WAY: Duration = Duration::from_millis(40);
 
     /// `from`'s outbound frames `[dst || payload]` arrive at `to` as
     /// `[src || payload]`.
@@ -376,9 +493,56 @@ mod tests {
                 if let Some(n) = &sent {
                     n.fetch_add(1, Ordering::Relaxed);
                 }
-                to.deliver(&[&from[..], &frame[32..]].concat());
+                let to = to.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(DERP_ONE_WAY).await;
+                    to.deliver(&[&from[..], &frame[32..]].concat());
+                });
             }
         });
+    }
+
+    /// A UDP hop between B and A. It counts B's handshake initiations, and
+    /// drops the next `lose` of them.
+    struct Hop {
+        addr: SocketAddr,
+        lose: Arc<AtomicUsize>,
+        inits: Arc<AtomicUsize>,
+    }
+
+    async fn hop(a: SocketAddr) -> Hop {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let h = Hop {
+            addr: sock.local_addr().unwrap(),
+            lose: Arc::default(),
+            inits: Arc::default(),
+        };
+        let (lose, inits) = (h.lose.clone(), h.inits.clone());
+        tokio::spawn(async move {
+            let (mut buf, mut b) = ([0u8; 2048], None);
+            loop {
+                let Ok((n, from)) = sock.recv_from(&mut buf).await else {
+                    continue;
+                };
+                if from == a {
+                    if let Some(b) = b {
+                        sock.send_to(&buf[..n], b).await.ok();
+                    }
+                    continue;
+                }
+                b = Some(from);
+                if buf[0] == 1 {
+                    inits.fetch_add(1, Ordering::Relaxed);
+                    let left = lose.load(Ordering::Relaxed);
+                    if left > 0 {
+                        lose.store(left - 1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+                sock.send_to(&buf[..n], a).await.ok();
+            }
+        });
+        h
     }
 
     impl Pair {
@@ -426,6 +590,7 @@ mod tests {
                 cooldown: HashMap::new(),
                 tun: tun_mock,
                 derp_sent,
+                hop: None,
                 b_got,
                 _a_got: a_got,
             }
@@ -434,13 +599,14 @@ mod tests {
         /// B holds A on an established LAN carrier older than the promote
         /// grace. `live`: A answers on it; otherwise its frames go nowhere.
         async fn b_holds_a_on_lan(&mut self, live: bool) {
+            let via = self.hop.as_ref().map(|h| h.addr);
             let dst = if live {
-                self.sock_a.local_addr().unwrap()
+                via.unwrap_or(self.sock_a.local_addr().unwrap())
             } else {
                 "127.0.0.1:9".parse().unwrap()
             };
             if live {
-                let back = self.sock_b.local_addr().unwrap();
+                let back = via.unwrap_or(self.sock_b.local_addr().unwrap());
                 self.a
                     .add_direct_peer(self.sock_a.clone(), self.pk_b, IP_B, back, false)
                     .await;
@@ -489,11 +655,35 @@ mod tests {
                 .add_peer(self.pk_b, IP_B, Carrier::relay(Arc::new(conn), dst), false);
         }
 
+        /// A never left the LAN, and holds a `/derp` probe for B: its own
+        /// follow is asking too.
+        async fn a_probes_on_derp(&mut self) {
+            let conn = self.mux_a.conn_for(self.pk_b);
+            let dst = conn.synth_peer();
+            let carrier = Carrier::relay(Arc::new(conn), dst);
+            self.a
+                .start_relay_probe(self.pk_b, IP_B, carrier, Duration::ZERO)
+                .await;
+        }
+
+        /// A holds B on a relay and B's question reaches it on the LAN: it is
+        /// answered on a shadow probe, as `handle_direct_inbound` does.
+        async fn a_answers_the_lan_on_a_probe(&mut self) {
+            let back = self.sock_b.local_addr().unwrap();
+            self.a
+                .start_direct_probe(self.sock_a.clone(), self.pk_b, IP_B, back, false)
+                .await;
+        }
+
         /// The signal: an unrouted `/derp` frame from A.
         async fn stray_frame(&mut self) -> bool {
+            self.stray_frame_from(self.pk_a).await
+        }
+
+        async fn stray_frame_from(&mut self, pk: [u8; 32]) -> bool {
             self.rt
                 .demote_follow(
-                    self.pk_a,
+                    pk,
                     &mut self.b,
                     &mut self.by_node,
                     &mut self.relay,
@@ -506,26 +696,49 @@ mod tests {
                 .await
         }
 
+        /// The runtime's own arm: what is owed, then what is in flight.
         async fn look(&mut self) -> bool {
-            self.rt
+            let owed = self
+                .rt
+                .start_owed_follows(
+                    &mut self.b,
+                    &mut self.by_node,
+                    &mut self.relay,
+                    &self.tun,
+                    &self.peers,
+                    &mut self.probes,
+                    &mut self.bq,
+                    &mut self.cooldown,
+                )
+                .await;
+            let moved = self
+                .rt
                 .drive_follows(
                     &mut self.b,
                     &mut self.by_node,
                     &mut self.relay,
                     &self.tun,
+                    &self.peers,
                     &mut self.probes,
                     &mut self.bq,
                 )
-                .await
+                .await;
+            owed || moved
         }
 
         /// Look until the follow settles; how long it took, and whether the
-        /// pair moved. `a_talks`: A sends B a packet before every look.
+        /// pair moved. `a_talks`: A sends B a packet before every look. A
+        /// promotes its own direct probe at its latch, as its runtime does.
         async fn settle(&mut self, a_talks: bool) -> (Duration, bool) {
             let t0 = Instant::now();
             let mut moved = false;
             while !self.probes.is_empty() {
                 assert!(t0.elapsed() < Duration::from_secs(10), "never settled");
+                if self.a.probe_carrier_is_direct(&self.pk_b)
+                    && self.a.probe_handshake_done(&self.pk_b) == Some(true)
+                {
+                    self.a.promote_direct_probe(&self.pk_b);
+                }
                 if a_talks {
                     let pkt = synthetic_ipv4(IP_A, IP_B, b"over");
                     self.a.send_ip_packet(&pkt).await;
@@ -534,6 +747,59 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             (t0.elapsed(), moved)
+        }
+
+        /// The signal, then `settle`. A follow that asks nothing moves the pair
+        /// on the frame itself, and reads as `moved` after no time.
+        async fn follow(&mut self, a_talks: bool) -> (Duration, bool) {
+            let at_once = self.stray_frame().await;
+            let (took, moved) = self.settle(a_talks).await;
+            (took, at_once || moved)
+        }
+
+        /// The follow in flight is this much older.
+        fn age_follow(&mut self, by: Duration) {
+            let p = self.probes.get_mut(&self.nid).expect("a follow in flight");
+            p.since -= by;
+            let f = p.follow.as_mut().expect("a follow in flight");
+            f.asked = f.asked.map(|(first, last)| (first - by, last - by));
+        }
+
+        /// A `stay` was read on B's carrier a moment ago.
+        fn just_stayed(&mut self) {
+            self.by_node.get_mut(&self.nid).unwrap().follow_stayed = Some(Instant::now());
+        }
+
+        /// The real health sweep convicts B's carrier: its own question went
+        /// unanswered for 13 s.
+        async fn the_carrier_dies(&mut self) {
+            self.by_node.get_mut(&self.nid).unwrap().poke = Some(PokeArm {
+                at: Instant::now() - Duration::from_secs(13),
+                from_major: false,
+            });
+            self.rt
+                .sweep_carrier_health(
+                    &mut self.b,
+                    &mut self.by_node,
+                    &mut self.relay,
+                    &self.tun,
+                    &mut HashMap::new(),
+                    &self.peers,
+                    ForcedPoke::No,
+                )
+                .await;
+            assert!(!self.by_node.contains_key(&self.nid), "convicted");
+        }
+
+        /// A is approved as the router of `cidr`, and B's carrier has it.
+        async fn a_routes(&mut self, cidr: &str) -> Cidr {
+            self.peers.get_mut(&self.nid).unwrap().routes = vec![cidr.into()];
+            let c = Cidr::parse(cidr).unwrap();
+            let (nid, pk) = (self.nid, self.pk_a);
+            self.rt
+                .install_subnets(&mut self.b, &self.tun, nid, pk, &[c])
+                .await;
+            c
         }
 
         fn kind(&self) -> Option<RelayKind> {
@@ -598,12 +864,11 @@ mod tests {
         let mut p = Pair::new().await;
         p.b_holds_a_on_lan(false).await;
         p.a_is_on_derp();
-        assert!(!p.stray_frame().await);
-        let (took, moved) = p.settle(true).await;
+        let (took, moved) = p.follow(true).await;
         assert!(moved);
         assert!(
             took >= FOLLOW_PROBE_AFTER && took < MAJOR_POKE_DEADLINE,
-            "took {took:?}"
+            "the carrier has 500 ms to answer, and a packet ends it: {took:?}"
         );
         assert_eq!(p.kind(), Some(RelayKind::Derp));
         assert_eq!(p.lan(), (1, false), "a strike and the holdoff");
@@ -616,12 +881,11 @@ mod tests {
         let mut p = Pair::new().await;
         p.b_holds_a_on_lan(false).await;
         p.a_is_on_derp();
-        assert!(!p.stray_frame().await);
-        let (took, moved) = p.settle(false).await;
+        let (took, moved) = p.follow(false).await;
         assert!(moved);
         assert!(
             took >= MAJOR_POKE_DEADLINE && took < Duration::from_secs(4),
-            "took {took:?}"
+            "the carrier has 2 s to answer: {took:?}"
         );
         assert_eq!(p.kind(), Some(RelayKind::Derp));
         assert_eq!(p.lan(), (1, false));
@@ -632,11 +896,15 @@ mod tests {
     async fn a_follow_nobody_answers_books_nothing() {
         let mut p = Pair::new().await;
         p.b_holds_a_on_lan(false).await;
-        assert!(!p.stray_frame().await);
-        p.probes.get_mut(&p.nid).unwrap().since -= FOLLOW_PROBE_AFTER;
+        p.stray_frame().await;
+        assert!(
+            p.by_node[&p.nid].is_direct,
+            "nobody is on /derp, and the pair went there"
+        );
+        p.age_follow(FOLLOW_PROBE_AFTER);
         assert!(!p.look().await);
         assert_eq!(p.b.probe_count(), 1, "the way out is ready");
-        p.probes.get_mut(&p.nid).unwrap().since -= STAMP_PROBE_DEADLINE;
+        p.age_follow(STAMP_PROBE_DEADLINE);
         assert!(!p.look().await);
         assert!(p.probes.is_empty() && p.b.probe_count() == 0);
         assert!(p.by_node[&p.nid].is_direct);
@@ -648,41 +916,312 @@ mod tests {
     async fn a_turn_pair_follows_without_a_gap() {
         let mut p = Pair::new().await;
         p.b_holds_a_on_turn();
-        assert!(!p.stray_frame().await);
-        assert_eq!(p.b.probe_count(), 1, "the probe goes out at once");
-        assert_eq!(p.kind(), Some(RelayKind::Turn), "and TURN carries the pair");
+        p.stray_frame().await;
+        assert_eq!(p.kind(), Some(RelayKind::Turn), "TURN carries the pair");
+        assert_eq!(p.b.probe_count(), 1, "and the probe went out at once");
         p.a_is_on_derp();
         p.probes.clear();
         p.cooldown.clear();
-        assert!(!p.stray_frame().await);
-        let (took, moved) = p.settle(false).await;
+        let (took, moved) = p.follow(false).await;
         assert!(moved && took < MAJOR_POKE_DEADLINE, "took {took:?}");
         assert_eq!(p.kind(), Some(RelayKind::Derp));
         assert_eq!(p.lan(), (0, true));
     }
 
     /// A LAN that passes handshakes and drops data. The peer left it and answers
-    /// the question there all the same, on a shadow probe. That buys one `stay`,
-    /// not one a frame: the next follow goes by the peer's packets.
+    /// the question there all the same, on a shadow probe, which takes it back.
+    /// That buys one `stay`, not one a frame: when it relays again, the pair
+    /// moves on its packets before the question can take it back once more.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_peer_that_relays_again_after_a_stay_is_followed() {
         let mut p = Pair::new().await;
         p.b_holds_a_on_lan(true).await;
         p.a_is_on_derp();
-        let back = p.sock_b.local_addr().unwrap();
-        p.a.start_direct_probe(p.sock_a.clone(), p.pk_b, IP_B, back, false)
-            .await;
-        assert!(!p.stray_frame().await);
-        let (_, moved) = p.settle(true).await;
+        p.a_answers_the_lan_on_a_probe().await;
+        let (_, moved) = p.follow(true).await;
         assert!(!moved && p.by_node[&p.nid].is_direct, "it answered: stay");
 
+        // Its health check gave the LAN up again.
+        p.a_is_on_derp();
+        p.a_answers_the_lan_on_a_probe().await;
         p.cooldown.clear();
-        assert!(!p.stray_frame().await);
-        let (took, moved) = p.settle(true).await;
+        let (took, moved) = p.follow(true).await;
         assert!(moved, "it kept relaying: the answer proved nothing");
-        assert!(took < MAJOR_POKE_DEADLINE, "took {took:?}");
+        assert!(took < FOLLOW_ASK_LATE, "on its packets, not after {took:?}");
         assert_eq!(p.kind(), Some(RelayKind::Derp));
         assert_eq!(p.lan(), (1, false), "a strike and the holdoff");
+    }
+
+    /// The same minute, and the LAN is really dead, under a peer with nothing
+    /// to send. Its silence still says so, though its answer would say nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lan_that_dies_after_a_stay_is_left_without_a_packet() {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_lan(false).await;
+        p.a_is_on_derp();
+        p.just_stayed();
+        let (took, moved) = p.follow(false).await;
+        assert!(moved, "still on the dead LAN after {took:?}");
+        let at = FOLLOW_ASK_LATE + MAJOR_POKE_DEADLINE;
+        assert!(took >= at && took < at + Duration::from_secs(2), "{took:?}");
+        assert_eq!(p.kind(), Some(RelayKind::Derp));
+        assert_eq!(p.lan(), (1, false), "a strike and the holdoff");
+    }
+
+    /// The same minute, on a LAN that works: a peer that restarted a second
+    /// time (`a_asks_too` = false), or one whose own follow is out as well. Neither
+    /// end left, so neither moves, and B says one thing on `/derp`: a second
+    /// initiation could find a peer on an older release past its promote grace.
+    async fn stays_again(a_asks_too: bool) {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_lan(true).await;
+        let since = p.by_node[&p.nid].since;
+        if a_asks_too {
+            p.a_probes_on_derp().await;
+        }
+        p.just_stayed();
+        let (took, moved) = p.follow(false).await;
+        assert!(!moved, "two ends that never moved followed each other");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        let e = &p.by_node[&p.nid];
+        assert!(e.is_direct && e.since == since, "the same carrier");
+        assert_eq!(p.lan(), (0, true), "no strike, no holdoff");
+        assert_eq!(p.b.probe_count(), 0);
+        if !a_asks_too {
+            assert_eq!(p.derp_sent.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_restart_within_the_minute_moves_nothing() {
+        stays_again(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_ends_that_stayed_do_not_follow_each_other() {
+        stays_again(true).await;
+    }
+
+    /// One lost question is not a dead carrier. A's own follow is out too, so
+    /// the `/derp` probe latches, and B has only its LAN to tell it better.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_lost_question_is_asked_again() {
+        let mut p = Pair::new().await;
+        p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+        p.b_holds_a_on_lan(true).await;
+        p.a_probes_on_derp().await;
+        p.hop.as_ref().unwrap().lose.store(1, Ordering::Relaxed);
+        let (took, moved) = p.follow(false).await;
+        assert!(!moved, "one lost datagram moved the pair");
+        assert!(took < MAJOR_POKE_DEADLINE, "{took:?}");
+        assert!(p.by_node[&p.nid].is_direct);
+        assert_eq!(p.lan(), (0, true));
+    }
+
+    /// What one frame can make this end send, when nothing answers: four
+    /// initiations on the carrier and one on `/derp` in the first 3 s.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_carrier_is_asked_four_times() {
+        let mut p = Pair::new().await;
+        p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+        p.b_holds_a_on_lan(true).await;
+        let h = p.hop.as_ref().unwrap();
+        h.lose.store(usize::MAX, Ordering::Relaxed);
+        let (inits, before) = (h.inits.clone(), h.inits.load(Ordering::Relaxed));
+        p.stray_frame().await;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            // More frames ask nothing more.
+            assert!(!p.stray_frame().await && !p.look().await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(inits.load(Ordering::Relaxed) - before, 4);
+        assert_eq!(p.derp_sent.load(Ordering::Relaxed), 1);
+    }
+
+    /// A subnet router whose LAN carrier is convicted while the follow is out:
+    /// the conviction takes its routes along, and the pair that moves must have
+    /// them again. Those the netmap approves NOW, under the rules it was given.
+    async fn dies_mid_follow(revoked: bool) -> (Pair, Cidr) {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_lan(false).await;
+        p.a_is_on_derp();
+        let cidr = p.a_routes("192.168.7.0/24").await;
+        p.peers.get_mut(&p.nid).unwrap().ingress_rules = Some(vec![]);
+        p.b.sync_peer_ingress(&p.peers);
+        p.stray_frame().await;
+        if p.rt.follow_mbb {
+            p.age_follow(FOLLOW_PROBE_AFTER);
+            assert!(!p.look().await && p.b.probe_count() == 1);
+            p.the_carrier_dies().await;
+        }
+        if revoked {
+            p.peers.get_mut(&p.nid).unwrap().routes = vec![];
+        }
+        p.settle(false).await;
+        assert_eq!(p.kind(), Some(RelayKind::Derp));
+        assert_eq!(p.b.test_route(&IP_A), Some(p.pk_a), "its /32");
+        (p, cidr)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_carrier_that_dies_mid_follow_leaves_the_subnets() {
+        let (p, cidr) = dies_mid_follow(false).await;
+        assert_eq!(p.b.peer_subnets(&p.pk_a), [cidr], "its subnets");
+        let host = Ipv4Addr::new(192, 168, 7, 20);
+        assert_eq!(p.b.test_route(&host), Some(p.pk_a));
+        // The ingress rules are the peer's, not the carrier's: `Some([])` still
+        // reads as a denial (counted here; the test device only warns).
+        for _ in 0..100 {
+            p.a.send_ip_packet(&synthetic_ipv4(IP_A, IP_B, b"no")).await;
+            if p.b.peer_rx_denied(&p.pk_a) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(p.b.peer_rx_denied(&p.pk_a) > 0, "the rules are gone");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_route_revoked_mid_follow_stays_gone() {
+        let (p, _) = dies_mid_follow(true).await;
+        assert!(p.b.peer_subnets(&p.pk_a).is_empty());
+    }
+
+    /// The exit peer's split-default is not in its netmap routes, and a move
+    /// that found its carrier alive must not drop it: until the next reconcile
+    /// this host's whole egress would go nowhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_exit_peer_keeps_the_default_across_a_move() {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_lan(false).await;
+        p.a_is_on_derp();
+        p.a_routes("192.168.7.0/24").await;
+        let held = exit_peer_allowed_ips(&p.peers[&p.nid]);
+        p.b.set_peer_subnets(p.pk_a, &held);
+        let (_, moved) = p.follow(true).await;
+        assert!(moved);
+        assert_eq!(p.b.peer_subnets(&p.pk_a), held);
+    }
+
+    /// `/derp` is down when the way out is due. The follow waits for it, and
+    /// goes on when it is back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_follow_waits_out_a_relay_that_is_down() {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_lan(false).await;
+        p.a_is_on_derp();
+        p.stray_frame().await;
+        p.mux_b.mark_down();
+        p.age_follow(Duration::from_secs(3));
+        for _ in 0..5 {
+            assert!(!p.look().await);
+        }
+        assert_eq!(p.b.probe_count(), 0, "nothing is born on a dead socket");
+        assert!(p.by_node[&p.nid].is_direct, "the carrier stays");
+        p.mux_b.mark_up();
+        let (_, moved) = p.settle(false).await;
+        assert!(moved, "the carrier's silence is known by now");
+        assert_eq!(p.lan(), (1, false));
+    }
+
+    /// `/derp` goes down under the probe and stays down: nothing is proven, so
+    /// nothing moves and nothing is booked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_dies_under_the_probe_books_nothing() {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_lan(false).await;
+        p.a_is_on_derp();
+        p.stray_frame().await;
+        p.mux_b.mark_down();
+        // Built a moment before the socket went.
+        let conn = p.mux_b.conn_for(p.pk_a);
+        let dst = conn.synth_peer();
+        let carrier = Carrier::relay(Arc::new(conn), dst);
+        p.b.start_relay_probe(p.pk_a, IP_A, carrier, Duration::ZERO)
+            .await;
+        let f = p.probes.get_mut(&p.nid).unwrap().follow.as_mut();
+        f.expect("a follow in flight").built = true;
+        p.age_follow(Duration::from_secs(3));
+        for _ in 0..10 {
+            assert!(!p.look().await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        p.age_follow(STAMP_PROBE_DEADLINE);
+        assert!(!p.look().await);
+        assert!(p.probes.is_empty() && p.b.probe_count() == 0);
+        assert!(p.by_node[&p.nid].is_direct);
+        assert_eq!(p.lan(), (0, true));
+    }
+
+    /// A frame that comes while a direct probe has the slot is answered when
+    /// that probe settles, and not with the peer's next frame, which may be a
+    /// keepalive interval away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_frame_during_a_direct_probe_is_not_lost() {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_lan(false).await;
+        p.a_is_on_derp();
+        let dead: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        p.b.start_direct_probe(p.sock_b.clone(), p.pk_a, IP_A, dead, false)
+            .await;
+        p.probes.insert(
+            p.nid,
+            UpgradeProbe {
+                pubkey: p.pk_a,
+                overlay_ip: IP_A,
+                dst: dead,
+                tier: DirectTier::Public,
+                since: Instant::now(),
+                initiated: true,
+                local: None,
+                follow: None,
+            },
+        );
+        p.stray_frame().await;
+        assert!(p.by_node[&p.nid].is_direct, "its verdict comes first");
+        assert!(!p.look().await && p.probes[&p.nid].follow.is_none());
+        assert!(follows_due(&p.probes, &p.by_node), "and the frame is owed");
+
+        // It expires (`sweep_upgrade_probes`), and no other frame comes.
+        p.probes.remove(&p.nid);
+        p.b.drop_direct_probe(&p.pk_a).await;
+        p.look().await;
+        assert!(!p.probes.is_empty(), "the carrier is asked now");
+        let (_, moved) = p.settle(false).await;
+        assert!(moved);
+        assert!(!follows_due(&p.probes, &p.by_node), "asked once");
+    }
+
+    /// The first look of one pair's follow can settle another's. The caller
+    /// has to hear of it, or the exit routes and the view lag by a tick.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_found_on_another_pairs_frame_is_reported() {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_turn();
+        p.a_is_on_derp();
+        p.stray_frame().await;
+        for _ in 0..200 {
+            if p.b.probe_handshake_done(&p.pk_a) == Some(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(p.kind(), Some(RelayKind::Turn), "latched, not looked at");
+
+        let (kp, ip) = (WgKeypair::generate(), Ipv4Addr::new(100, 65, 9, 3));
+        let (pk, other) = (kp.public.to_bytes(), ObjectId::new());
+        let conn = DerpMux::new([7; 32]).0.conn_for(pk);
+        let dst = conn.synth_peer();
+        p.b.add_peer(pk, ip, Carrier::relay(Arc::new(conn), dst), false);
+        p.b.test_latch_handshake_done(&pk);
+        p.peers.insert(other, test_netmap_peer(other, ip, &kp));
+        let carrier = Installed::base(pk, ip, DirectTier::Relay, old());
+        p.by_node.insert(other, carrier);
+        let reported = p.stray_frame_from(pk).await;
+        assert_eq!(p.kind(), Some(RelayKind::Derp), "A moved");
+        assert!(p.probes.contains_key(&other), "its own is in flight");
+        assert!(reported);
     }
 
     /// A follow is about ONE carrier: replaced, it ends without a verdict.
@@ -691,8 +1230,9 @@ mod tests {
         let mut p = Pair::new().await;
         p.b_holds_a_on_lan(false).await;
         p.a_is_on_derp();
-        assert!(!p.stray_frame().await);
-        p.probes.get_mut(&p.nid).unwrap().since -= FOLLOW_PROBE_AFTER;
+        p.stray_frame().await;
+        assert!(p.by_node[&p.nid].is_direct, "moved on the frame alone");
+        p.age_follow(FOLLOW_PROBE_AFTER);
         p.look().await;
         assert_eq!(p.b.probe_count(), 1);
         let fresh = Instant::now();
@@ -708,7 +1248,8 @@ mod tests {
     async fn a_direct_init_takes_the_slot_of_a_follow() {
         let mut p = Pair::new().await;
         p.b_holds_a_on_turn();
-        assert!(!p.stray_frame().await);
+        p.stray_frame().await;
+        assert_eq!(p.kind(), Some(RelayKind::Turn), "moved on the frame alone");
         assert!(p.probes[&p.nid].follow.is_some() && p.b.probe_count() == 1);
         let inb = crate::overlay::wg::DirectInbound {
             src: p.sock_a.local_addr().unwrap(),
@@ -733,11 +1274,14 @@ mod tests {
         assert!(p.mux_b.is_alive());
     }
 
+    /// A believed carrier, asked at 0 and every 500 ms, and silent.
     fn look(since_ms: u64) -> FollowLook {
+        let since = Duration::from_millis(since_ms);
         FollowLook {
-            since: Duration::from_millis(since_ms),
+            since,
             direct: true,
-            asked: true,
+            believed: true,
+            asked: Some((since, Duration::from_millis(since_ms % 500))),
             answered: false,
             built: since_ms >= 500,
             latched: false,
@@ -791,25 +1335,79 @@ mod tests {
         assert_eq!(follow_tick(&unbuilt(15_000)), Gone);
     }
 
-    /// Not asked again: the probe goes out at once, and only the peer's packets
-    /// move the pair. A latch alone never does, or two ends that both stayed
-    /// would follow each other.
+    /// Not believed again: the probe goes out at once. The carrier's answer
+    /// never reads as `stay`, and it still keeps a latch from moving the pair,
+    /// or two ends that both stayed would follow each other. Only its silence,
+    /// or the peer's packet, moves it.
     #[test]
-    fn a_carrier_that_just_answered_is_left_for_packets_only() {
+    fn a_carrier_that_just_answered_is_not_believed_again() {
         use FollowVerdict::*;
-        let again = |ms, built, latched, payload| FollowLook {
-            asked: false,
-            answered: true,
-            built,
-            latched,
-            payload,
+        let again = |ms: u64| FollowLook {
+            believed: false,
+            asked: ms.checked_sub(1_000).map(|ms| look(ms).asked.unwrap()),
+            built: true,
+            latched: true,
             ..look(ms)
         };
-        assert_eq!(follow_tick(&again(0, false, false, false)), Build);
-        assert_eq!(follow_tick(&again(40, true, true, false)), Wait);
-        assert_eq!(follow_tick(&again(14_999, true, true, false)), Wait);
-        assert_eq!(follow_tick(&again(40, true, true, true)), Moved);
-        assert_eq!(follow_tick(&again(15_000, true, true, false)), Gone);
+        let unbuilt = FollowLook {
+            built: false,
+            latched: false,
+            ..again(0)
+        };
+        assert_eq!(follow_tick(&unbuilt), Build);
+        // It answers.
+        let answered = |ms| FollowLook {
+            answered: true,
+            ..again(ms)
+        };
+        assert_eq!(follow_tick(&answered(1_001)), Wait);
+        assert_eq!(follow_tick(&answered(3_999)), Wait);
+        assert_eq!(follow_tick(&answered(4_000)), Gone);
+        // It is silent.
+        assert_eq!(follow_tick(&again(40)), Wait);
+        assert_eq!(follow_tick(&again(3_000)), Wait);
+        assert_eq!(follow_tick(&again(3_001)), Moved);
+        // A packet, whatever it says.
+        for l in [again(40), answered(1_001)] {
+            let payload = FollowLook { payload: true, ..l };
+            assert_eq!(follow_tick(&payload), Moved);
+        }
+        // boringtun sends its second initiation at 5 s.
+        assert!(FOLLOW_PACKETS_WITHIN < Duration::from_secs(5));
+        assert!(FOLLOW_PACKETS_WITHIN > FOLLOW_ASK_LATE + MAJOR_POKE_DEADLINE);
+    }
+
+    /// When the question goes out: at once to a carrier that is believed, late
+    /// to one that is not, then every 500 ms until it is answered or 2 s old.
+    #[test]
+    fn the_question_goes_out_until_it_is_answered_or_two_seconds_old() {
+        let ms = Duration::from_millis;
+        let first = |since_ms, believed| FollowLook {
+            asked: None,
+            believed,
+            ..look(since_ms)
+        };
+        assert!(ask_now(&first(0, true)));
+        assert!(!ask_now(&first(999, false)) && ask_now(&first(1_000, false)));
+        let again = |first, last| FollowLook {
+            asked: Some((ms(first), ms(last))),
+            ..look(first)
+        };
+        assert!(!ask_now(&again(499, 499)) && ask_now(&again(500, 500)));
+        assert!(!ask_now(&again(700, 200)) && ask_now(&again(1_999, 500)));
+        assert!(!ask_now(&again(2_000, 500)), "the deadline bounds it");
+        for quiet in [
+            FollowLook {
+                answered: true,
+                ..again(500, 500)
+            },
+            FollowLook {
+                direct: false,
+                ..again(500, 500)
+            },
+        ] {
+            assert!(!ask_now(&quiet));
+        }
     }
 
     /// §3.4: a relay carrier is not asked; the probe goes out at once and its
@@ -819,7 +1417,8 @@ mod tests {
         use FollowVerdict::*;
         let relay = |ms, built, latched| FollowLook {
             direct: false,
-            asked: false,
+            believed: false,
+            asked: None,
             built,
             latched,
             ..look(ms)

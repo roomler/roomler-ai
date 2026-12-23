@@ -2173,6 +2173,7 @@ impl OverlayRuntime {
         by_node: &mut HashMap<ObjectId, Installed>,
         relay: &mut Option<RelayCoordinator>,
         tun: &Arc<dyn TunIo>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
         upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
         relay_bq: &mut RelayBuildQueue,
         cause: SweepCause,
@@ -2223,6 +2224,8 @@ impl OverlayRuntime {
                             },
                         );
                         tun.add_peer_route(p.overlay_ip).await.ok();
+                        self.keep_subnets(wg, tun, *nid, p.pubkey, current_peers)
+                            .await;
                         info!(
                             peer = %nid,
                             probe_ms = now.saturating_duration_since(p.since).as_millis() as u64,
@@ -2300,6 +2303,8 @@ impl OverlayRuntime {
                         },
                     );
                     tun.add_peer_route(p.overlay_ip).await.ok();
+                    self.keep_subnets(wg, tun, *nid, p.pubkey, current_peers)
+                        .await;
                     // PR-E — the latch already cleared the tier's strikes in
                     // the monitor (`on_probe_result(Latched)`, fed above).
                     // `probe_ms` is how long THIS probe took to latch; paired
@@ -2779,8 +2784,8 @@ impl OverlayRuntime {
 
     /// #27 — act on one unroutable inbound `/derp` frame: FOLLOW that peer onto
     /// DERP, because a peer only relays to us once it has demoted, so we are
-    /// holding a carrier it has abandoned. Returns `true` when a carrier was
-    /// actually installed (the caller then re-reconciles + republishes).
+    /// holding a carrier it has abandoned. Returns `true` when a pair moved
+    /// (the caller then re-reconciles + republishes).
     ///
     /// Extracted from the select arm so the decision is testable: the arm is
     /// glue, and every gate below is a rule.
@@ -2860,19 +2865,36 @@ impl OverlayRuntime {
         // (nothing to protect), and a relay carrier beside a direct probe,
         // whose slot the follow would need and whose deadline it would wait out.
         if self.follow_mbb
-            && let Some(e) = by_node.get(&nid)
+            && let Some(e) = by_node.get_mut(&nid)
             && wg.peer_handshake_done(&e.pubkey) == Some(true)
         {
             match upgrade_probes.get(&nid) {
                 None => {
                     cooldown.insert(nid, now + DERP_FOLLOW_COOLDOWN);
-                    self.begin_follow(nid, cfg, wg, by_node, relay, tun, upgrade_probes, relay_bq)
+                    return self
+                        .begin_follow(
+                            nid,
+                            cfg,
+                            wg,
+                            by_node,
+                            relay,
+                            tun,
+                            current_peers,
+                            upgrade_probes,
+                            relay_bq,
+                        )
                         .await;
+                }
+                // A `/derp` probe is out already: its verdict answers this
+                // frame too.
+                Some(p) if p.tier == DirectTier::Relay => return false,
+                // A direct one has the slot. Its verdict comes first, and this
+                // frame is answered when it is in: the next one can be a
+                // keepalive interval away.
+                Some(_) if e.is_direct => {
+                    e.follow_owed = true;
                     return false;
                 }
-                // A `/derp` probe is already asking, or a direct one is: its
-                // verdict comes first, and the next frame asks again.
-                Some(p) if e.is_direct || p.tier == DirectTier::Relay => return false,
                 Some(_) => {}
             }
         }

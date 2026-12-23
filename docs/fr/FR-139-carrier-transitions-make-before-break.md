@@ -491,7 +491,7 @@ shows that per-carrier make-before-break is not enough (D2 = C records that foll
 
 The verify is `crates/tunnel-core/src/overlay/runtime/follow.rs`: `follow_tick` is §3.3's table as a pure
 function, `begin_follow` asks, and `drive_follows` acts on the verdict, every 100 ms while a follow is in
-flight and at a probe's latch. Five points differ from §3.3 and §3.4, or are settled only here:
+flight and at a probe's latch. Nine points differ from §3.3 and §3.4, or are settled only here:
 
 - **The `/derp` probe is built late, not only quiet.** §3.3 builds it at once and holds its first
   initiation for 500 ms. A registered probe session also *answers*, so it would have replied over `/derp` to
@@ -507,13 +507,35 @@ flight and at a probe's latch. Five points differ from §3.3 and §3.4, or are s
   handshakes and drop data. A peer that left it for `/derp` still answers the question there, on a shadow
   probe, because an initiation is always answered from a relay (#33). Then either it stays on `/derp` and this
   end does not, or its probe latches and takes it back onto the dead path until its own health check gives
-  that up again. With §3.3 alone every new frame would repeat that, where today's follow books the holdoff. So a second follow of the same carrier within 60 s does not
-  ask. It builds the `/derp` probe at once and moves on the peer's packets there, never on a latch: two ends
-  that both stayed would otherwise follow each other. The cost is one dark cycle, 5 s when the peer stayed on
-  `/derp`, before the pair settles on the relay. A second restart inside the 60 s has nothing to fear: the peer sends no packets over `/derp`.
+  that up again. With §3.3 alone every new frame would repeat that, where today's follow books the holdoff.
+  So a second follow of the same carrier within 60 s does not take an answer for a `stay`. It builds the
+  `/derp` probe at once and moves on the peer's packets there. It asks the carrier only after 1 s
+  (`FOLLOW_ASK_LATE`): the question itself can pull the peer back onto the path it left, one LAN round trip
+  before its packets arrive over `/derp`. While the carrier answers, a latch moves nothing, or two ends that
+  both stayed would follow each other. When it is silent for 2 s, the latch moves the pair as in §3.3, so a
+  LAN that really dies inside the 60 s is left after 3 s even by a peer with nothing to send. The cost on a
+  path that passes handshakes and drops data is one dark cycle, 5 s when the peer stayed on `/derp`, before
+  the pair settles on the relay.
+- **An older peer that restarts twice within 60 s** gets one initiation over `/derp` from that second follow,
+  at once, so inside its promote grace of 15 s, where it ignores it. The follow ends 4 s after the frame when
+  the carrier answers (`FOLLOW_PACKETS_WITHIN`), before boringtun repeats the initiation at 5 s. Without that
+  end the repeat at 15 s could arrive just past the grace. The older peer would then follow it
+  break-before-make: a strike and a holdoff on its side, and a split of seconds. What remains is an older peer
+  whose `/derp` socket registers more than 15 s after its LAN handshake, twice within a minute. It pays that
+  cost.
+- **The question is asked again every 500 ms until 2 s** (`FOLLOW_ASK_EVERY`). §3.3 asks once, and boringtun
+  repeats an initiation only after 5 s, so one lost datagram read as an unanswered poke. The bound on what a
+  peer can cause: four initiations on the carrier a follow, one follow a peer at a time, one per 5 s.
+- **A frame beside a direct probe is owed** (`Installed::follow_owed`). §3.3 waits for the next frame, which
+  from an idle peer can be a keepalive interval away. The follow starts when that probe settles and the
+  carrier it left in place is still there.
+- **A promotion restores the subnet routes** (`keep_subnets`). The health sweep can convict the carrier while
+  the probe is out, and that takes the peer's approved subnets with it. The promotion brings back what the
+  netmap approves at that moment. It writes nothing when the routes hold, so an exit peer keeps its split
+  default. A stamp probe's promotion and a direct upgrade's had the same hole before this FR.
 - **Today's follow stays** where there is nothing to protect: no carrier for that peer, or one whose
   handshake never completed. It also stays for a relay incumbent beside a direct probe in flight, because
-  the follow would need that probe's slot. A direct incumbent with a direct probe in flight is left alone.
+  the follow would need that probe's slot.
 
 The grace stays the follow's first gate, so §3.6's reverse row with P1 alone heals when the grace ends. The
 *moved* line is a WARN, as the follow's line is today, because the packaged Linux default writes the overlay's

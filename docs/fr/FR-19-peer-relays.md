@@ -172,7 +172,7 @@ first draft's claim that demux is *"unambiguous without a magic number"*; it is 
 | `0x01`–`0x04` (Opt Len 1–4) | **WireGuard types 1–4, every one of them** |
 
 What actually keeps WireGuard disjoint on the existing plane is a **four**-byte test —
-`is_wg_shaped` (`crates/tunnel-core/src/overlay/wg.rs:2912`) requires `pkt[1..4] == 0`, and
+`is_wg_shaped` (`crates/tunnel-core/src/overlay/wg.rs:2920`) requires `pkt[1..4] == 0`, and
 Geneve's bytes 2–3 carry a nonzero Protocol Type. One byte is not enough, and
 `payload_is_wg_or_disco` (`crates/remote_control/src/derp_frame.rs:39`) classifies on the
 first byte alone.
@@ -332,7 +332,7 @@ Plus a **per-source bind-attempt limiter** modelled on `unknown_init_fresh`
   serialise identically (IPv4 vs IPv6 forms; digits sliding into the adjacent field).
 - **Constant-time comparison, using `subtle`.** ⚠️ Every MAC compare in this tree today is a
   plain slice compare — `disco.rs:225` (whose comment says *"Constant-time-ish"* and is not),
-  `wg.rs:2951`, `crates/modules/network/src/derp.rs:688`. For WireGuard's `mac1` that is
+  `wg.rs:2959`, `crates/modules/network/src/derp.rs:688`. For WireGuard's `mac1` that is
   defensible; its own doc calls it *"a ROUTER's pre-filter … not an authenticator"*. Here the
   MAC **is** the authenticator, so "model it on the existing one" would propagate the defect.
   P2a (#881) built the relay's bind check that way: `tag₁`, the cookie and `tag₂` are each
@@ -670,7 +670,7 @@ A new tier would additionally have required navigating four hazards, three of th
 
 | hazard | anchor | why it fails silently |
 |---|---|---|
-| `is_direct()` = `!matches!(self, Relay)` | `lifecycle.rs:98` | a new variant reads as **direct** everywhere: `rx_stale_deadline` gives it the 60 s direct deadline (`:148`), `establish.rs:2936` makes **both ends initiate** the WG handshake, `:2898` books a direct-tier failure on demote-follow |
+| `is_direct()` = `!matches!(self, Relay)` | `lifecycle.rs:98` | a new variant reads as **direct** everywhere: `rx_stale_deadline` gives it the 60 s direct deadline (`:148`), `establish.rs:2958` makes **both ends initiate** the WG handshake, `:2920` books a direct-tier failure on demote-follow |
 | `is_sticky` `_ =>` catch-all | `path.rs:880` | silently inherits LAN/public's 2-strike escalation |
 | `suppression_half_life` `_ =>` catch-all | `path.rs:287` | same |
 | `PathAction` / `Incumbent` | `path.rs:459`, `:447` | neither can represent an org relay; `decide` (`:1091`) iterates `DIRECT_TIERS` and its executor dials directly (`establish.rs:1530`, `:1618`, `:1690`) — an org relay needs a server mint plus an async 3-way bind, so `Install(OrgRelay)` would be handed to a direct-dial executor |
@@ -742,7 +742,7 @@ never have measured, and an unmeasured capability is `None`, never `false` (`Cap
 device has N per-tenant rows with independently-set names; resolving from any other would
 leak tenant A's label for a shared device to tenant B, against `docs/multi-org.md:144-146`.
 It does: the name is the one this network's netmap gives the relay node
-(`crates/tunnel-core/src/overlay/runtime.rs:3333`, `:4522`), and the netmap takes it from that
+(`crates/tunnel-core/src/overlay/runtime.rs:3346`, `:4536`), and the netmap takes it from that
 network's own row (`to_netmap_peer`, `crates/modules/network/src/overlay.rs:3256-3260`). A
 relay node missing from the map shows as its node id in hex.
 
@@ -762,7 +762,7 @@ Verified against `origin/master`, 2026-08-28.
 | Wire model | `crates/remote_control/src/signaling.rs:4189` `NetmapPeer`; `:4062` `RelayStrategyWire` |
 | Reachability report | new `rc:overlay.relay_probe`; **not** `CapVector` (`netcheck.rs:62`) |
 | Carrier health / demotion | `crates/tunnel-core/src/overlay/runtime/establish.rs:319` `sweep_carrier_health` |
-| Shape disjointness standard | `overlay/disco.rs:47-54`; `is_wg_shaped` `wg.rs:2912`; fix `payload_is_wg_or_disco` `remote_control/src/derp_frame.rs:39` |
+| Shape disjointness standard | `overlay/disco.rs:47-54`; `is_wg_shaped` `wg.rs:2920`; fix `payload_is_wg_or_disco` `remote_control/src/derp_frame.rs:39` |
 | Anti-amplification standard | `overlay/disco.rs:71-72` (`FRAME_LEN = 85`) |
 | Per-source limiter model | `overlay/carrier_plane.rs:712` `unknown_init_fresh`; `wg.rs:1009-1010` |
 | SSRF validator to reuse | `crates/api/src/routes/push.rs:24` `validate_push_endpoint` |

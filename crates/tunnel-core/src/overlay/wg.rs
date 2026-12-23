@@ -2321,6 +2321,14 @@ impl WgDevice {
         self.probes.len()
     }
 
+    /// Test-only: is the shadow probe a direct one, not a `/derp` one?
+    #[cfg(test)]
+    pub fn probe_carrier_is_direct(&self, peer_public: &[u8; 32]) -> bool {
+        self.probes
+            .get(peer_public)
+            .is_some_and(|p| p.carrier.is_direct())
+    }
+
     /// Which peer the crypto-router currently resolves `ip` to — so the
     /// recycled-address tests can assert the routing table directly.
     #[cfg(test)]
