@@ -442,7 +442,7 @@ const BY_PATH: &[Row] = &[
     ),
     (
         "agents/roomlerd/src/updater.rs",
-        "record_update_attempt",
+        "write_attempt_marker",
         &["fs::create_dir_all", "fs::write"],
         Why::Switch(HOLDS_NO_LOGS),
     ),

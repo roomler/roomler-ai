@@ -1183,14 +1183,18 @@ jobs:
           if ($undo -ne '[RoomlerSystemContextUndo]' -or $undoVerb -ne 'disable-system-context') { throw "RollbackSystemContext runs $undo, declared as '$undoVerb'" }
           if ($undoOn -ne 'ENABLE_SYSTEM_CONTEXT="1" AND NOT (REMOVE="ALL")') { throw "CaptureSystemContext runs on $undoOn" }
           # #5122 — Restart Manager is off for the package, so no run of it ends a
-          # program that is not ours, and a silent run that names no REBOOT never
-          # restarts Windows over a file such a program holds.
+          # program that is not ours, and a run that would ask nobody (`/qn`, and
+          # `/passive` with its REBOOTPROMPT=S) and names no REBOOT never restarts
+          # Windows over a file such a program holds. Secure, or the server's half of
+          # a run that no administrator started does not get the property.
           $rm = Get-Field (Get-Row "SELECT Value FROM Property WHERE Property='MSIRESTARTMANAGERCONTROL'") 'StringData'
           $quiet = Get-Field (Get-Row "SELECT Target FROM CustomAction WHERE Action='SilentRunNeverRestarts' AND Source='REBOOT'") 'StringData'
           $quietOn = (Get-Field (Get-Row "SELECT Condition FROM InstallExecuteSequence WHERE Action='SilentRunNeverRestarts'") 'StringData').Trim()
           Write-Host "MSIRESTARTMANAGERCONTROL=$rm; SilentRunNeverRestarts=$(Get-Seq 'SilentRunNeverRestarts') sets REBOOT=$quiet on $quietOn"
           if ($rm -ne 'Disable') { throw "MSIRESTARTMANAGERCONTROL is '$rm', want Disable" }
-          if ($quiet -ne 'ReallySuppress' -or $quietOn -ne 'UILevel=2 AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE') { throw "SilentRunNeverRestarts sets REBOOT=$quiet on $quietOn" }
+          if ($quiet -ne 'ReallySuppress' -or $quietOn -ne '(UILevel=2 OR REBOOTPROMPT) AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE') { throw "SilentRunNeverRestarts sets REBOOT=$quiet on $quietOn" }
+          $secure = (Get-Field (Get-Row "SELECT Value FROM Property WHERE Property='SecureCustomProperties'") 'StringData') -split ';'
+          if ($secure -cnotcontains 'REBOOTPROMPT') { throw "REBOOTPROMPT is not among the secure properties: $($secure -join ';')" }
           if ((Get-Seq 'SilentRunNeverRestarts') -ge (Get-Seq 'InstallValidate')) { throw 'SilentRunNeverRestarts does not run before InstallValidate' }
           # #5110 — the old product's removal in an upgrade stops the service and
           # keeps it; only an uninstall deletes it. The rollback action sits right

@@ -259,12 +259,13 @@ pub fn update_attempt_marker_path() -> Option<PathBuf> {
 /// (#3292) calls it too: an upgrade by hand has no installer spawn of ours,
 /// and that caller reads the answer: whether the marker is on disk.
 pub fn record_update_attempt() -> bool {
-    update_attempt_marker_path().is_some_and(|p| write_marker(&p))
+    update_attempt_marker_path().is_some_and(|p| write_attempt_marker(&p))
 }
 
 /// Write one of the updater's markers, whose time is what it says: whether it is
-/// on disk.
-pub(crate) fn write_marker(p: &std::path::Path) -> bool {
+/// on disk. Its by-path branch has the row in FR-145's gate
+/// (`machine_folder_gate::BY_PATH`) that names this function.
+pub(crate) fn write_attempt_marker(p: &std::path::Path) -> bool {
     let stamp = format!("{}\n", chrono::Utc::now().to_rfc3339());
     // FR-145 P2 — in a process that holds its `service-logs`, by handle.
     #[cfg(windows)]

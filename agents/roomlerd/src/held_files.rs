@@ -273,7 +273,7 @@ pub(crate) fn finishes(latest: &str) -> anyhow::Result<bool> {
     ) {
         return Ok(false);
     }
-    let marked = finish_marker().is_some_and(|m| crate::updater::write_marker(&m));
+    let marked = finish_marker().is_some_and(|m| crate::updater::write_attempt_marker(&m));
     anyhow::ensure!(
         marked,
         "{latest} is installed already, and the try to put its files in could not be recorded"
