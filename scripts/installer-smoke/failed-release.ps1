@@ -11,8 +11,8 @@ function Show-Held([string]$label) {
   $text = if (Test-Path -LiteralPath $held) { (Get-Content -LiteralPath $held -Raw) -replace '\s+', ' ' } else { 'none' }
   Write-Host "${label}: the held release's record: $text"
 }
-# One check with the newest release failing in its RegisterService: the installer has
-# to run, fail and be rolled back, or the cells after it prove nothing.
+# One check with the newest release failing in its EnableSystemContext: the installer
+# has to run, fail and be rolled back, or the cells after it prove nothing.
 function Invoke-FailingUpdate([string]$label) {
   $r = Invoke-Update $label
   Show-Held $label
@@ -26,7 +26,12 @@ function Invoke-FailingUpdate([string]$label) {
 $good = New-Release '0.4.9301' 'f1.msi'
 $bad = New-Release '0.4.9302' 'f2.msi'
 $next = New-Release '0.4.9303' 'f3.msi'
-Set-RefusedStep $bad 'RegisterService' 'service install --as-service'
+# The one step whose failure fails the install (Return="check"). It is for a mode this
+# device is not in, so it and its rollback partner run here whatever the mode.
+Set-RefusedStep $bad 'EnableSystemContext' 'enable-system-context'
+Edit-Msi $bad @(foreach ($action in 'RollbackSystemContext', 'EnableSystemContext') {
+  "UPDATE ``InstallExecuteSequence`` SET ``Condition``='NOT (REMOVE=""ALL"")' WHERE ``Action``='$action'"
+})
 Remove-Item -LiteralPath $held -Force -ErrorAction SilentlyContinue
 Invoke-Msi '/i' $good (Join-Path $logDir 'failed-0-first.log') ''
 Assert-Mode 'failed-0-first' $false '0.4.9301'
