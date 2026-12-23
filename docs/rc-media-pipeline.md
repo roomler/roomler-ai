@@ -4,7 +4,7 @@
 > (#3293) built between 2026-11-02 and its close on 2026-12-13: what each one does, where it
 > lives, the PR and release that shipped it, the switch that sends it back, and its default.
 > Then what FR-135 measured, and what [FR-167](fr/FR-167-rc-media-pipeline-finished.md) (#4958)
-> finishes.
+> and [FR-170](fr/FR-170-rc-media-pipeline-one-loop.md) (#5157) finish.
 >
 > This doc is the map. The detail stays where it was written:
 > [`remote-control.md`](remote-control.md) §5.1g, §5.1h and §11 for the agent's pumps and the
@@ -22,7 +22,7 @@ FR-135 did not replace the media path. It added the instruments, the plan a sess
 the capture's two new forms and the viewer's one worker and one rank, each **beside** the code
 it will replace and behind a switch, so that a before and an after can still be read on one
 build. The three pumps are all still there; one encode loop, one table that drives the open,
-and the deletes are FR-167's.
+and the deletes of those pumps are FR-170's.
 
 ```mermaid
 flowchart LR
@@ -146,8 +146,8 @@ default. Two keys of the device's config move a session between the two, as list
 | `dc_packet` | FR-167 D36 (#5043) | the data channels' SCTP packet at 1,188 B, every DATA packet counted with its headers and padding (`rc_transport::Policy::for_paths`; `docs/remote-control.md` §11.25) | **on**; pushable back, since it only takes the new size away. The session's `rc ICE: overlay` line names it, `sctp_packet=1188` (0 on the old code) | webrtc-sctp's own 1,228 B packet and its upstream count, byte for byte, whose full packet no 1,280 B IPv6 path through TURN carries |
 
 The enum names three more (`sctp_rto`, `rtp_sink`, `recording_door`,
-`media_paths.rs:37-76`): FR-167's phases. A canary entry for one of them is refused as
-`not_built`.
+`media_paths.rs:37-76`): R14's, which is dropped (FR-167 §8), and R11's and R11b's, which are
+FR-170's. A canary entry for one of them is refused as `not_built`.
 
 **How a device gets them.**
 
@@ -343,7 +343,7 @@ The gate is its proof: the hellos of 17 host classes, written from fleet records
 held byte for byte against the derive
 (`the_table_derives_every_recorded_hello_byte_for_byte`, `encode/cell_table/tests.rs:140`;
 `agents/roomlerd/tests/fixtures/cell-table.hellos.json`). Making probe, hello, pick and open read
-the table is R10, FR-167's. Detail:
+the table is R10, FR-170's. Detail:
 [encoders.md, the cell table](encoders.md#the-cell-table-the-hellos-encoder-fields-from-one-table-fr-135-r9).
 
 ---
@@ -1466,9 +1466,9 @@ it exactly as before.
 | HEVC only through Media Foundation (`ROOMLERD_USE_FFMPEG=0`, or FFmpeg's HEVC denied) | `h265` in `codecs`, and HEVC on RTP | H.264 |
 | any host, on RTP (AV1 opened through Media Foundation alone) | AV1 on RTP | a browser with neither H.264 nor HEVC is refused by name (`no_common_codec`) |
 
-🛑 **Until D24's read settles RTP's fate (R11), `cell_table` is not canaried on a device whose
-sessions paint over RTP** (D33's canary hold, #5029's review m3). A DataChannel-only device may
-take it.
+🛑 **`cell_table` is not canaried on a device whose sessions paint over RTP** (D33's canary hold,
+#5029's review m3). D24's read failed on 2026-12-16, so R11 ports RTP and the hold stands. A
+DataChannel-only device may take it.
 
 **How it is held.**
 
@@ -1633,34 +1633,49 @@ Every pair, its host, window and evidence, and the rows still owed:
 
 ## 17. What is next
 
-FR-135 closed on 2026-12-13 on what it built. [FR-167](fr/FR-167-rc-media-pipeline-finished.md)
-(#4958) carries the rest, on FR-135's design (§6, §7). Its §5.1 records the changes to §7's rules
-taken on 2026-12-15 (D21 to D26), the first of them the operator's ruling on pace:
+FR-135 closed on 2026-12-13 on what it built. The rest is on FR-135's design (§6, §7), in two FRs
+since the operator's split of 2026-12-23:
+
+- [FR-167](fr/FR-167-rc-media-pipeline-finished.md) (#4958) carries the near work;
+- [FR-170](fr/FR-170-rc-media-pipeline-one-loop.md) (#5157) carries the one loop, the one table and
+  the deletions.
+
+FR-167's §5.1 records the changes to §7's rules taken on 2026-12-15 (D21 to D26), the first of them
+the operator's ruling on pace. They bind in both:
 
 - shorter field times;
 - R8 no longer waits for B2;
 - a path may merge on;
 - a push may turn a path on;
-- R11 may delete RTP instead of porting it;
+- R11 may delete RTP instead of porting it, if a read allows it. The read failed on 2026-12-16, so R11
+  ports RTP;
 - R7 no longer waits for FR-70's M3b, which R8 builds;
 - R7 keeps FR-79's stall proxy, and FR-71 T2's discriminator goes to FR-148.
 
-What it carries:
+What FR-167 carries:
 
 - **The owed reads, first**, on agent 0.4.248 in a sitting the operator names: R4b's pair, and R17
   at 120 on neo16 under SYSTEM over a direct path (the route, the COPY-queue readback, the proof's
   states and the pushed switch). Two fixes they need are queued for 0.4.248: #4923 (#4921, the
   uniform frame) and #4946 (#4945, the self-sessions that paired over the relay, where FR-119
   refuses 120). Their numbers go into FR-135 §14's rows.
-- **The phases FR-135 did not build**: R5 (two D3D11 devices; its two PRs, the proof and the hand-off, are §13), R7 (`DcSink`, built off by default: §9), R14 (if S5's RED
-  reads), R8 (one encode loop, with FR-70's M3b; its first part, the FFmpeg loop, is §14), R10 (readers flip to the cell table; its first part, the hello, the pick and the RTP track, and its second, the DataChannel's pump and open, are §15), R11 and R11b (the RTP sink,
-  or RTP deleted under FR-167's D24, and one encoder door), R12 (120 and 144; its first two PRs are
-  §12), R13's second PR,
-  R15 (the deletions), R16 (the docs).
-- **The flips and deletes** of the paths in §2, each on the delete gate as FR-167 §3 states
-  it (7 days since the flip, by its D21), and then both switch lists, empty and removed.
-- **25 criteria**, moved from FR-135's §9 as open boxes. FR-167's AC18 extends this doc to the end
-  state.
+- **Its phases**: R5 (two D3D11 devices; its two PRs, the proof and the hand-off, are §13), R7
+  (`DcSink`, built off by default: §9), R12 (120 and 144; its first two PRs are §12), R13's second PR,
+  and R16 (the docs). R14 is dropped: S5 did not read red.
+- **The flips and deletes** of the paths in §2 but for `encode_stage` and `cell_table`, each on the
+  delete gate as FR-167 §3 states it (7 days since the flip, by its D21).
+- **19 of the 25 criteria** that moved from FR-135's §9 as open boxes. Seven of them are cut in two: the
+  part that a phase below brings is FR-170's. Its AC18 extends this doc.
+
+What FR-170 carries:
+
+- **R8** (one encode loop, with FR-70's M3b; its two parts, the FFmpeg loop and the VP9 loop, are §14).
+- **R10** (the readers flip to the cell table; its first part, the hello, the pick and the RTP track, and
+  its second, the DataChannel's pump and open, are §15).
+- **R11 and R11b** (the RTP sink, and one encoder door).
+- **R15** (the remaining deletions), and then both switch lists, empty and removed.
+- **The other six criteria**, its part of those seven, FR-70's open ones, and the docs: its AC9 takes
+  this doc to the end state.
 
 ---
 
