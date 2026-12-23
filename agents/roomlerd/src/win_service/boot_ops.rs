@@ -29,6 +29,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, KEY_SET_VALUE};
 
 use roomler_boot_ops::boot_values::{self, Change, Stored};
@@ -50,6 +51,15 @@ trait Machine {
     fn gone(&self, copy: &str) -> bool;
     fn installer_runs(&self) -> bool;
     fn product_installed(&self) -> bool;
+    /// Take those deletes out, and say so.
+    fn take_out(&self, files: &[String]);
+}
+
+/// Whether an install may be running, by what opening Windows Installer's mutex
+/// answered. Only "no such mutex" is no: a wrong no writes in the middle of an
+/// install, a wrong yes looks again a minute later.
+fn may_run(mutex: Result<(), u32>) -> bool {
+    mutex != Err(ERROR_FILE_NOT_FOUND)
 }
 
 /// What one look came to.
@@ -107,13 +117,17 @@ impl Machine for Here {
     }
 
     fn installer_runs(&self) -> bool {
-        crate::daemon_error::windows_installer_running()
+        may_run(crate::daemon_error::windows_installer_mutex())
     }
 
     fn product_installed(&self) -> bool {
         crate::install_detect::enumerate_installed_products()
             .iter()
             .any(|product| product.flavour == crate::install_detect::Flavour::PerMachine)
+    }
+
+    fn take_out(&self, files: &[String]) {
+        take_out(self, files);
     }
 }
 
@@ -135,7 +149,7 @@ fn files_here() -> Vec<String> {
 }
 
 /// Take the deletes out of both values, and say so.
-fn take_out(machine: &impl Machine, files: &[String]) {
+fn take_out(machine: &Here, files: &[String]) {
     let key = match boot_values::session_manager(KEY_QUERY_VALUE | KEY_SET_VALUE) {
         Ok(key) => key,
         Err(rc) => {
@@ -195,14 +209,23 @@ impl BootOps {
 
     /// Called from the supervisor's loop: nothing until the next look is due.
     pub(super) fn tick(&mut self) {
-        if Instant::now() >= self.next {
-            self.next = Instant::now() + self.look();
+        self.tick_at(Instant::now(), &Here);
+    }
+
+    fn tick_at(&mut self, now: Instant, machine: &impl Machine) {
+        if now >= self.next {
+            self.next = now + self.look_on(machine);
         }
     }
 
-    /// One look, now, and how long until the next.
-    pub(super) fn look(&self) -> Duration {
-        match look(&Here, &self.files) {
+    /// One look, now, as the host stops.
+    pub(super) fn look(&self) {
+        self.look_on(&Here);
+    }
+
+    /// One look, and how long until the next.
+    fn look_on(&self, machine: &impl Machine) -> Duration {
+        match look(machine, &self.files) {
             Look::Nothing => LOOK_EVERY,
             Look::InstallerRuns => LOOK_AGAIN,
             Look::NotInstalled => {
@@ -212,7 +235,7 @@ impl BootOps {
                 LOOK_EVERY
             }
             Look::TakeOut => {
-                take_out(&Here, &self.files);
+                machine.take_out(&self.files);
                 LOOK_EVERY
             }
         }
@@ -273,6 +296,9 @@ mod tests {
             self.asked.borrow_mut().push("product");
             self.product
         }
+        fn take_out(&self, _files: &[String]) {
+            self.asked.borrow_mut().push("take out");
+        }
     }
 
     fn files() -> Vec<String> {
@@ -324,6 +350,65 @@ mod tests {
             assert_eq!(look(&fake, &files()), Look::Nothing);
             assert!(fake.asked.borrow().is_empty());
         }
+    }
+
+    /// An answer that is not known is "it may run": a write in the middle of an
+    /// install costs more than another look.
+    #[test]
+    fn only_no_such_mutex_says_that_no_install_runs() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_MEMORY,
+        };
+        assert!(!may_run(Err(ERROR_FILE_NOT_FOUND)));
+        assert!(may_run(Ok(())));
+        for unclear in [
+            ERROR_ACCESS_DENIED,
+            ERROR_INVALID_HANDLE,
+            ERROR_NOT_ENOUGH_MEMORY,
+            0,
+        ] {
+            assert!(may_run(Err(unclear)), "{unclear}");
+        }
+    }
+
+    /// The first tick looks, then one an hour does, or a minute after an install
+    /// was running: a copy that goes missing in between costs its delete then.
+    #[test]
+    fn the_host_looks_at_its_start_and_then_by_the_clock() {
+        let start = Instant::now();
+        let mut ops = BootOps {
+            files: files(),
+            next: start,
+        };
+        let mut machine = Fake {
+            gone: false,
+            ..Fake::new(pair("roomlerd.exe"))
+        };
+        let took = |machine: &Fake| {
+            let mut asked = machine.asked.borrow_mut();
+            asked.drain(..).any(|what| what == "take out")
+        };
+        ops.tick_at(start, &machine);
+        assert!(!took(&machine));
+        // The copy goes, and nobody looks before the hour is over.
+        machine.gone = true;
+        ops.tick_at(start + LOOK_EVERY - LOOK_AGAIN, &machine);
+        assert!(machine.asked.borrow().is_empty());
+        machine.installer_runs = true;
+        ops.tick_at(start + LOOK_EVERY, &machine);
+        assert!(!took(&machine));
+        machine.installer_runs = false;
+        ops.tick_at(start + LOOK_EVERY + LOOK_AGAIN / 2, &machine);
+        assert!(!took(&machine));
+        ops.tick_at(start + LOOK_EVERY + LOOK_AGAIN, &machine);
+        assert!(took(&machine));
+        // And the first tick of a host that finds it so.
+        let mut again = BootOps {
+            files: files(),
+            next: start,
+        };
+        again.tick_at(start, &machine);
+        assert!(took(&machine));
     }
 
     /// The paths are the machine's `Program Files`, whole, so no other folder's file

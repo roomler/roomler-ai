@@ -483,7 +483,9 @@ pub fn finished(older: &[Replacement], copy: impl Fn(&Replacement) -> CopyNow) -
 ///
 /// A delete with no rename after it stays, whatever it names: nothing about it says
 /// whose it is, and to delete the file can be what somebody wants. So does one that
-/// any other rename follows. The renames stay too: with no source they do nothing.
+/// any other rename follows. The renames stay too: with no source they do nothing at
+/// the boot. An upgrade that fails later still finds one, and [`plan_rollback`] then
+/// puts its own delete in front of it: the next look takes that delete out as well.
 pub fn plan_copy_gone(
     value: &[u16],
     other: &[u16],
@@ -1470,6 +1472,30 @@ mod tests {
         assert_eq!(split_replacements(&join_replacements(&older)), older);
         assert!(split_replacements("").is_empty());
         assert!(split_replacements("a|b|c").is_empty(), "not pairs");
+    }
+
+    /// #5133 — the rename of a lost copy stays, and a failed upgrade's own delete goes
+    /// in front of it, because the plan does not know which files are there. That is
+    /// again a delete whose copy is gone, so the host's next look takes it out.
+    #[test]
+    fn a_delete_put_in_front_of_a_lost_copy_goes_at_the_next_look() {
+        let file = r"C:\Program Files\Roomler\roomlerd.exe";
+        let copy = r"*1\??\C:\Program Files\Roomler\TBM54C2.tmp";
+        let (own, onto) = (format!(r"\??\{file}"), format!(r"*1\??\{file}"));
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        let (copy, own, onto) = (wide(copy), wide(&own), wide(&onto));
+        let value = encode(&[(&copy[..], &onto[..]), (&own[..], &[][..])]);
+        let listed = [file.to_string()];
+        let rolled_back = plan_rollback(&value, &listed, &[]).unwrap();
+        assert_eq!(rolled_back.moved.len(), 1);
+        let left = rolled_back.rewritten.unwrap();
+        let looked = plan_copy_gone(&left, &[0, 0], &listed, |_| true).unwrap();
+        assert_eq!(looked.dropped.len(), 1);
+        assert_eq!(
+            looked.rewritten.unwrap(),
+            encode(&[(&copy[..], &onto[..])]),
+            "the rename alone, which does nothing"
+        );
     }
 
     /// The MSI's tables name this module's entry points: a typo on either

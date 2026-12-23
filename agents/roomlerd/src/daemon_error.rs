@@ -383,7 +383,16 @@ pub fn leave_if_an_install_runs(supervisor: Option<&str>) -> Result<(), InstallI
 /// start, where a wrong no only leaves the race P2 closes.
 #[cfg(windows)]
 pub fn windows_installer_running() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError};
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    matches!(windows_installer_mutex(), Ok(()) | Err(ERROR_ACCESS_DENIED))
+}
+
+/// What opening Windows Installer's execution mutex answers: `Ok` where it is
+/// there, or the Win32 code. What a code means is the caller's to say: which wrong
+/// answer costs more differs.
+#[cfg(windows)]
+pub fn windows_installer_mutex() -> Result<(), u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
     let name: Vec<u16> = "Global\\_MSIExecute"
         .encode_utf16()
@@ -394,10 +403,10 @@ pub fn windows_installer_running() -> bool {
     unsafe {
         let handle = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
         if handle.is_null() {
-            return GetLastError() == ERROR_ACCESS_DENIED;
+            return Err(GetLastError());
         }
         CloseHandle(handle);
-        true
+        Ok(())
     }
 }
 
