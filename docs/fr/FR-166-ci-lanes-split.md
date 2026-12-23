@@ -1,13 +1,6 @@
 # FR-166: A warm CI run takes at most 12 minutes, its long lanes split over the organisation's runners
 
-**CLOSED 2026-12-23** (#4928). Every criterion is met: on the eight green master runs after the last phase the slowest
-job's median was 11.4 min and the run's 11.9. P5 was not needed. The bar is a reading of 2026-12-11 to 12-12 and
-nothing holds it: the lanes have grown since (field log, 2026-12-23).
-
-**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
-that commit, except the evidence and the design, which read at master `ba3b4bb86` as said below.
-
-**Issue:** [#4928](https://github.com/roomler/roomler-ai/issues/4928) · **Status before the close:** claimed 2026-12-10, on the operator's
+**Issue:** [#4928](https://github.com/roomler/roomler-ai/issues/4928) · **Status:** open; P0 to P4 and P6 are merged. AC1, AC2, AC3 and AC5 are met. AC4 missed its bar by a second, and on 2026-12-23 the median master run took 14.8 min (field log), so P5 is next. Claimed 2026-12-10, on the operator's
 word that evening ("do A"), after #4927 had moved the integration suite onto the organisation's runner pool. P0, the
 claim, is merged (#4929), and P1 (#4930): the shard planner and its runner, `fallback-family` on the cache restore, and
 the Linux agent lane as three shards beside a job of its other steps. P2 (#4938) is merged: the Windows agent lane
@@ -159,7 +152,7 @@ cold.
 | P2 | The Windows agent lane | revert its PR | merged (#4938) |
 | P3 | Windows overlay clippy, the Windows recorder | revert its PR | merged (#4939) |
 | P4 | The macOS overlay check | revert its PR (P3's) | merged (#4939) |
-| P5 | The 11 to 12 min jobs, if needed | revert its PR | not needed: AC3 held without it |
+| P5 | The 11 to 12 min jobs, if needed | revert its PR | next: `ffmpeg-encoder` reads 13.0 min on 2026-12-23 |
 | P6 | Docs, with a diagram of the lanes | — | merged (#4941) |
 
 ## Acceptance criteria
@@ -176,9 +169,9 @@ cold.
       and so is the median run. The baseline above fails it: five jobs have medians of 17.7 to 22.7 min.
       **Met on eight consecutive green runs**, 48709979822 to 48986100608: the slowest job's median is 11.4 min
       (`ffmpeg-encoder`), the median run 11.9 (field log).
-- [x] AC4: the same on the next five pull requests that run the heavy lanes.
-  **Met on the first five heavy pull-request runs after P6:** the slowest job's median is 11.7 min and the median run
-  12.0, which is 12 min 1 s by the jobs' own stamps, read at the baseline's one decimal (field log).
+- [ ] AC4: the same on the next five pull requests that run the heavy lanes.
+  **Not met.** On the first five heavy pull-request runs after P6 the slowest job's median is 11.7 min, and the median run
+  is 12 min 1 s by the jobs' own stamps, a second over (field log).
 - [x] AC5: docs: `docs/testing.md` and `docs/build-caches.md` say what this built (the shards, the planner, the
       fallback families), with a diagram of the lanes, and `docs/README.md` links them.
       **Met by #4941:** `docs/testing.md`, "Long lanes in parallel (FR-166)", with two diagrams.
@@ -239,5 +232,5 @@ FR-148 (the `tcp_shape` cells).
 - 2026-12-10 to 12-11, AC4, the first five pull-request runs of the heavy lanes after P6 (48676661142, 48677411478,
   48681169942, 48693748981, 48694268743): 11.8, 12.6, 12.0, 12.7 and 11.9 min, median 12.0; `ffmpeg-encoder`'s median
   11.7. With the two after them the median run is 12.1.
-- 2026-12-23, after the close's window: the eight newest green master runs (51209691411 to 51353918578) read a median of
+- 2026-12-23: the eight newest green master runs (51209691411 to 51353918578) read a median of
   14.8 min for the run and 13.0 for `ffmpeg-encoder`, so the bar no longer holds. No criterion keeps it over time.
