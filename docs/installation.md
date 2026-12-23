@@ -1693,6 +1693,14 @@ depends on the run (#3115):
 | A **major upgrade** from an older release | Restart Manager too; where it is off, the OLD product's `UnregisterService` | retired by the old binary, then created by the new one. If the old binary deleted it while it was still stopping (1072), the new one waits for the entry to go first. Into 0.4.200 or later its `Environment` comes back: the new package reads it before the removal and writes it into the new entry ([below](#what-the-services-environment-keeps-3375)) |
 | An uninstall | `UnregisterService` (`main.wxs:885`) | retired (`lifecycle.rs:390`, `retire`), its `Environment` with it |
 
+⚠️ **An MSI of the installed release can end 1603 under another file name.** For a reinstall, Windows
+Installer looks in the file's folder for the name the product was installed under. With only the
+renamed file there it ends 1603, and the MSI's log names the file it looked for (`Note: 1: 1316`;
+measured on 0.4.254's package, given a lab version number). With a copy under the first name beside
+it, it installed. So give the file the name on that line. `install.ps1`, the wizard and the updater
+keep the release's own name, and do not meet this where the release went in under it. An MSI of a
+newer release does not need the old name.
+
 **The waits are derived from the host's own shutdown**, so the two cannot drift
 apart (`lifecycle.rs:85`, pinned by the test
 `the_stop_wait_covers_the_hosts_whole_shutdown`):
