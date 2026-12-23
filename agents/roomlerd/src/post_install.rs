@@ -540,6 +540,10 @@ pub fn watch(
                 outcome.status = InstallStatus::InstallerFailed;
                 outcome.note = format!("installer exited with {code}");
                 tracing::error!(exit = code, "installer failed");
+                #[cfg(target_os = "windows")]
+                if code == crate::held_files::ANOTHER_INSTALL_RUNS {
+                    crate::held_files::never_began();
+                }
             }
         }
         WaitOutcome::AlreadyGone => {
@@ -963,6 +967,23 @@ fn verify_new_binary(
     }
 }
 
+/// The one retry of an installer this watcher has just killed, through `spawn`.
+///
+/// #5122 — it names no release, so the run never gets `REINSTALL=ALL`. A kill
+/// between the product's registration and the commit leaves the product in the
+/// registry, but Windows Installer undoes that install first, and Microsoft says of
+/// `REINSTALL` for a product that is not installed that nothing is installed then.
+/// The removal of the old product would still run. Where the kill came after the
+/// commit, this run replaces nothing, and the next check finishes it.
+#[cfg(target_os = "windows")]
+fn retry_killed_installer(
+    installer_path: &Path,
+    origin: Option<&Path>,
+    spawn: impl FnOnce(&Path, crate::updater::WindowsInstallFlavour, Option<&str>) -> Result<u32>,
+) -> Result<u32> {
+    spawn(installer_path, install_flavour(origin), None)
+}
+
 /// Windows wedge recovery: the initial msiexec sat past
 /// [`INSTALLER_BUDGET`] without exiting. Field pattern (3/3 on the
 /// dev host, rc.226→rc.232): the client msiexec is alive but inert,
@@ -1027,10 +1048,10 @@ fn recover_wedged_install(
     // what it was before the first try: off by now can be a person's doing,
     // and stays off. It can also be the first try's own rollback, where the
     // MSI's DLL did not load; that mode is lost (docs/installation.md).
-    let retry_pid = match crate::updater::spawn_installer_as_flavour(
+    let retry_pid = match retry_killed_installer(
         installer_path,
-        install_flavour(origin),
-        Some(expected_version),
+        origin,
+        crate::updater::spawn_installer_as_flavour,
     ) {
         Ok(pid) => pid,
         Err(e) => {
@@ -2939,6 +2960,27 @@ mod tests {
             WindowsInstallFlavour::PerUser
         );
         assert_eq!(install_flavour(None), WindowsInstallFlavour::PerUser);
+    }
+
+    /// #5122 — the retry after a kill installs the MSI whatever the registry says
+    /// now: named a release, it could go out with `REINSTALL=ALL` for a product whose
+    /// suspended install Windows Installer undoes first, and install nothing.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_retry_of_a_killed_installer_names_no_release() {
+        use crate::updater::WindowsInstallFlavour;
+        let msi = Path::new(r"C:\staged\r.msi");
+        let pid = retry_killed_installer(
+            msi,
+            Some(Path::new(r"C:\Program Files\Roomler\roomlerd.exe")),
+            |path, flavour, release| {
+                assert_eq!(path, msi);
+                assert_eq!(flavour, WindowsInstallFlavour::PerMachine);
+                assert_eq!(release, None, "it could ask for REINSTALL=ALL");
+                Ok(7)
+            },
+        );
+        assert_eq!(pid.expect("spawned"), 7);
     }
 
     /// FR-67 P1 — the watcher must not wait for an install that already

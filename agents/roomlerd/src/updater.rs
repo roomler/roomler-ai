@@ -259,14 +259,14 @@ pub fn update_attempt_marker_path() -> Option<PathBuf> {
 /// (#3292) calls it too: an upgrade by hand has no installer spawn of ours,
 /// and that caller reads the answer: whether the marker is on disk.
 pub fn record_update_attempt() -> bool {
-    update_attempt_marker_path().is_some_and(|p| write_attempt_marker(&p))
+    let stamp = format!("{}\n", chrono::Utc::now().to_rfc3339());
+    update_attempt_marker_path().is_some_and(|p| write_attempt_marker(&p, &stamp))
 }
 
-/// Write one of the updater's markers, whose time is what it says: whether it is
-/// on disk. Its by-path branch has the row in FR-145's gate
-/// (`machine_folder_gate::BY_PATH`) that names this function.
-pub(crate) fn write_attempt_marker(p: &std::path::Path) -> bool {
-    let stamp = format!("{}\n", chrono::Utc::now().to_rfc3339());
+/// Write `stamp` into one of the updater's markers: whether it is on disk. Its
+/// by-path branch has the row in FR-145's gate (`machine_folder_gate::BY_PATH`)
+/// that names this function.
+pub(crate) fn write_attempt_marker(p: &std::path::Path, stamp: &str) -> bool {
     // FR-145 P2 — in a process that holds its `service-logs`, by handle.
     #[cfg(windows)]
     if let Some((held, name)) = crate::logging::held_logs::held_file(p) {
@@ -300,7 +300,7 @@ fn recent_update_attempt(cooldown: Duration) -> bool {
 /// Inner pure-fn variant of `recent_update_attempt`. Takes the marker
 /// path as an explicit argument so unit tests can drive it against a
 /// `tempfile::TempDir` without depending on `logging::init()`.
-pub(crate) fn recent_update_attempt_at(marker_path: &std::path::Path, cooldown: Duration) -> bool {
+fn recent_update_attempt_at(marker_path: &std::path::Path, cooldown: Duration) -> bool {
     let Ok(meta) = std::fs::metadata(marker_path) else {
         return false;
     };
@@ -1949,8 +1949,10 @@ pub async fn probe_once() -> Result<NewerRelease, CheckOutcome> {
     // #5122 — that release can be the installed product already, its
     // `roomlerd.exe` held back by another program. While it is, or after a try to
     // finish it within the day, another install would only restart the service.
-    if let crate::held_files::Next::Leave(why) = crate::held_files::next_here(&latest_parsed) {
-        crate::post_install::note_on_last_install(&latest_parsed, &why);
+    if let crate::held_files::Next::Leave { about, why } =
+        crate::held_files::next_here(&latest_parsed)
+    {
+        crate::post_install::note_on_last_install(&about, &why);
         return Err(CheckOutcome::Skipped(why));
     }
     let asset = match pick_asset_for_platform(&release.assets) {
@@ -2270,7 +2272,8 @@ pub fn spawn_installer_inner(
 /// #5122: `expected_version` is the release of `installer_path`. Where a
 /// per-Machine product of it is installed already, the run is told to put that
 /// product's older files right (`held_files::finishes`): a held `roomlerd.exe` an
-/// earlier run could not replace, and the retry after a wedge that came late.
+/// earlier run could not replace. The retry after a wedge names none
+/// (`post_install::retry_killed_installer`).
 #[cfg(target_os = "windows")]
 pub fn spawn_installer_as_flavour(
     installer_path: &std::path::Path,
@@ -2278,10 +2281,13 @@ pub fn spawn_installer_as_flavour(
     expected_version: Option<&str>,
 ) -> Result<u32> {
     let mut properties = preserve_system_context_property(flavour);
-    if let Some(version) = expected_version
-        && flavour == WindowsInstallFlavour::PerMachine
-        && crate::held_files::finishes(version)?
-    {
+    let finishing = match expected_version {
+        Some(version) if flavour == WindowsInstallFlavour::PerMachine => {
+            crate::held_files::finishes(version)?
+        }
+        _ => false,
+    };
+    if finishing {
         let (name, value) = crate::held_files::FINISH_PROPERTY;
         properties.push((name.to_string(), value.to_string()));
     }
@@ -2289,7 +2295,11 @@ pub fn spawn_installer_as_flavour(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    spawn_installer_for_flavour_with_properties(installer_path, flavour, &props_ref)
+    let spawned = spawn_installer_for_flavour_with_properties(installer_path, flavour, &props_ref);
+    if finishing && spawned.is_err() {
+        crate::held_files::never_began();
+    }
+    spawned
 }
 
 /// rc.56: read the current SCM Environment block. If the perMachine

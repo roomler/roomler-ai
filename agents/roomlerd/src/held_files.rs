@@ -23,8 +23,11 @@
 //!   ([`next`]). While the file is held it leaves it alone and says so in the last
 //!   install's record. Once it is not, it runs the same MSI again with
 //!   `REINSTALL=ALL`, which puts the older file right, with no restart of Windows.
-//!   At most once in [`FINISH_AGAIN_AFTER`], so a device on which that does not
-//!   help is not taken offline at every check.
+//!   At most once in [`FINISH_AGAIN_AFTER`] for one release, so a device on which
+//!   that does not help is not taken offline at every check.
+//! - **A release that was pulled** while its update waits leaves the feed at an
+//!   older one, which Windows Installer refuses to put over the newer product. That
+//!   is left alone too.
 //!
 //! It does not read what is pending for the boot, because nothing hangs on it: a
 //! file that can be replaced is replaced, and one that cannot has to wait whether
@@ -39,6 +42,10 @@
 
 #[cfg(any(target_os = "windows", test))]
 use crate::install_detect::{Flavour, InstalledProduct};
+#[cfg(any(target_os = "windows", test))]
+use chrono::{DateTime, Utc};
+#[cfg(any(target_os = "windows", test))]
+use std::cmp::Ordering;
 use std::path::Path;
 use std::time::Duration;
 
@@ -177,21 +184,25 @@ pub enum Next {
     /// It is, and only our file is older: run the same MSI again, with
     /// `REINSTALL=ALL`.
     Finish,
-    /// It is, and there is nothing to do about it now, for this reason.
-    Leave(String),
+    /// It is, or a newer one is, and there is nothing to do about it now. `about` is
+    /// the installed release, whose install the record is of.
+    Leave { about: String, why: String },
 }
 
-/// Whether a per-Machine product of release `latest` is installed.
+/// The newest installed per-Machine product: how its version compares with release
+/// `latest`, and that version.
 #[cfg(any(target_os = "windows", test))]
-fn installed(latest: &str, products: &[InstalledProduct]) -> bool {
-    let wanted = crate::version_sweep::own_msi_version(&crate::updater::bare_version(latest));
-    products.iter().any(|product| {
-        product.flavour == Flavour::PerMachine
-            && product
-                .version
-                .as_deref()
-                .is_some_and(|v| crate::version_sweep::parse_msi_version(v) == wanted)
-    })
+fn installed<'a>(latest: &str, products: &'a [InstalledProduct]) -> Option<(Ordering, &'a str)> {
+    use crate::version_sweep::{own_msi_version, parse_msi_version};
+    products
+        .iter()
+        .filter(|product| product.flavour == Flavour::PerMachine)
+        .filter_map(|product| product.version.as_deref())
+        .max_by_key(|version| parse_msi_version(version))
+        .map(|version| {
+            let wanted = own_msi_version(&crate::updater::bare_version(latest));
+            (parse_msi_version(version).cmp(&wanted), version)
+        })
 }
 
 /// [`Next`] for the release `latest`, newer than the `current` this process is.
@@ -203,31 +214,88 @@ fn next(
     held: impl FnOnce() -> bool,
     tried_lately: impl FnOnce() -> bool,
 ) -> Next {
-    if !installed(latest, products) {
-        return Next::Go;
-    }
     let latest = crate::updater::bare_version(latest);
-    if held() {
-        return Next::Leave(format!(
+    match installed(&latest, products) {
+        Some((Ordering::Equal, _)) => {}
+        Some((Ordering::Greater, newer)) => {
+            return Next::Leave {
+                about: newer.to_string(),
+                why: format!(
+                    "{newer} is installed, but roomlerd.exe is still {current}, and the update \
+                     feed names {latest}, which cannot go in over a newer one. The new file goes \
+                     in at the next restart of Windows, or with a release after {newer}"
+                ),
+            };
+        }
+        _ => return Next::Go,
+    }
+    let why = if held() {
+        format!(
             "{latest} is installed, but roomlerd.exe is still {current}: another program has the \
              file open. The new one goes in at the first check after that program lets go, or at \
              the next restart of Windows"
-        ));
-    }
-    if tried_lately() {
-        return Next::Leave(format!(
+        )
+    } else if tried_lately() {
+        format!(
             "{latest} is installed, but roomlerd.exe is still {current}, also after a try within \
              the last day to put the new one in. The next try comes a day after that one; a \
              restart of Windows may finish it before"
-        ));
-    }
-    Next::Finish
+        )
+    } else {
+        return Next::Finish;
+    };
+    Next::Leave { about: latest, why }
 }
 
 /// The marker of the last try to finish a held update, beside `update-attempt`.
 #[cfg(target_os = "windows")]
 fn finish_marker() -> Option<std::path::PathBuf> {
     crate::logging::log_dir().map(|dir| dir.join("finish-attempt"))
+}
+
+/// Mark a try to finish `release` in `marker`: whether it is on disk.
+#[cfg(any(target_os = "windows", test))]
+fn mark_try(marker: &Path, release: &str, now: DateTime<Utc>) -> bool {
+    let release = crate::updater::bare_version(release);
+    crate::updater::write_attempt_marker(marker, &format!("{release} {}\n", now.to_rfc3339()))
+}
+
+/// Take that back: the installer never had its turn.
+#[cfg(any(target_os = "windows", test))]
+fn unmark_try(marker: &Path) {
+    crate::updater::write_attempt_marker(marker, "");
+}
+
+/// Whether `marker` tells of a try to finish `release` within
+/// [`FINISH_AGAIN_AFTER`]. A time ahead of `now` was written by a clock that has been
+/// set back since, and says nothing about how long ago that was: no try.
+#[cfg(any(target_os = "windows", test))]
+fn tried_lately(marker: &Path, release: &str, now: DateTime<Utc>) -> bool {
+    let Ok(text) = std::fs::read_to_string(marker) else {
+        return false;
+    };
+    let Some((tried, at)) = text.trim().split_once(' ') else {
+        return false;
+    };
+    let ago = DateTime::parse_from_rfc3339(at)
+        .ok()
+        .and_then(|at| now.signed_duration_since(at).to_std().ok());
+    tried == crate::updater::bare_version(release)
+        && ago.is_some_and(|ago| ago < FINISH_AGAIN_AFTER)
+}
+
+/// What `msiexec` ends with, having done nothing, while another install runs
+/// (`ERROR_INSTALL_ALREADY_RUNNING`).
+#[cfg(target_os = "windows")]
+pub(crate) const ANOTHER_INSTALL_RUNS: i32 = 1618;
+
+/// The try [`finishes`] marked never began: the prompt was declined, or
+/// [`ANOTHER_INSTALL_RUNS`]. The next check may try again.
+#[cfg(target_os = "windows")]
+pub(crate) fn never_began() {
+    if let Some(marker) = finish_marker() {
+        unmark_try(&marker);
+    }
 }
 
 /// [`next`] on this device, for the updater's check. A per-user install is left to
@@ -243,10 +311,7 @@ pub(crate) fn next_here(latest: &str) -> Next {
         env!("CARGO_PKG_VERSION"),
         &crate::install_detect::enumerate_installed_products(),
         || std::env::current_exe().is_ok_and(|exe| is_held(&exe)),
-        || {
-            finish_marker()
-                .is_some_and(|m| crate::updater::recent_update_attempt_at(&m, FINISH_AGAIN_AFTER))
-        },
+        || finish_marker().is_some_and(|m| tried_lately(&m, latest, Utc::now())),
     )
 }
 
@@ -269,13 +334,11 @@ pub(crate) const FINISH_PROPERTY: (&str, &str) = ("REINSTALL", "ALL");
 /// would try again, and the one after it.
 #[cfg(target_os = "windows")]
 pub(crate) fn finishes(latest: &str) -> anyhow::Result<bool> {
-    if !installed(
-        latest,
-        &crate::install_detect::enumerate_installed_products(),
-    ) {
+    let products = crate::install_detect::enumerate_installed_products();
+    if !matches!(installed(latest, &products), Some((Ordering::Equal, _))) {
         return Ok(false);
     }
-    let marked = finish_marker().is_some_and(|m| crate::updater::write_attempt_marker(&m));
+    let marked = finish_marker().is_some_and(|m| mark_try(&m, latest, Utc::now()));
     anyhow::ensure!(
         marked,
         "{latest} is installed already, and the try to put its files in could not be recorded"
@@ -309,27 +372,85 @@ mod tests {
     #[test]
     fn an_installed_release_is_not_installed_again_over_a_held_file() {
         let there = [product(Flavour::PerMachine, "0.4.255")];
-        let Next::Leave(why) = asked("agent-v0.4.255", &there, true, false) else {
+        let Next::Leave { about, why } = asked("agent-v0.4.255", &there, true, false) else {
             panic!("repeated over a held file");
         };
+        assert_eq!(about, "0.4.255");
         assert!(why.contains("another program has the file open"), "{why}");
         assert!(why.contains("still 0.4.254"), "{why}");
         // Held, and tried a while ago: it still says what it waits for.
         assert_eq!(
             asked("agent-v0.4.255", &there, true, true),
-            Next::Leave(why)
+            Next::Leave { about, why }
         );
+    }
+
+    /// A release that was pulled while its update waits: the feed names the one before
+    /// it, which Windows Installer refuses to put over the newer product. Nothing is
+    /// tried, and the record of the installed release says why.
+    #[test]
+    fn a_product_newer_than_the_feed_is_left_alone() {
+        let there = [
+            product(Flavour::PerMachine, "0.4.256"),
+            product(Flavour::PerMachine, "0.4.255"),
+        ];
+        let never = || panic!("not asked: no try could go in");
+        for products in [&there[..1], &there[..]] {
+            let next = next("agent-v0.4.255", "0.4.254", products, never, never);
+            let Next::Leave { about, why } = next else {
+                panic!("an install that the newer product refuses: {next:?}");
+            };
+            assert_eq!(about, "0.4.256");
+            assert!(why.contains("0.4.256 is installed"), "{why}");
+            assert!(why.contains("still 0.4.254"), "{why}");
+            assert!(why.contains("0.4.255"), "{why}");
+        }
+        // The next release goes in over it.
+        assert_eq!(asked("agent-v0.4.257", &there, true, true), Next::Go);
     }
 
     #[test]
     fn it_is_finished_once_the_file_is_let_go_and_at_most_once_a_day() {
         let there = [product(Flavour::PerMachine, "0.4.255")];
         assert_eq!(asked("agent-v0.4.255", &there, false, false), Next::Finish);
-        let Next::Leave(why) = asked("agent-v0.4.255", &there, false, true) else {
+        let Next::Leave { why, .. } = asked("agent-v0.4.255", &there, false, true) else {
             panic!("tried again within the day");
         };
         assert!(why.contains("within the last day"), "{why}");
         assert!(FINISH_AGAIN_AFTER >= Duration::from_secs(24 * 3600));
+    }
+
+    /// The day counts for one release, by a clock that was right, and only where
+    /// Windows Installer had its turn.
+    #[test]
+    fn a_try_counts_for_its_own_release_and_not_from_the_future() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let marker = dir.path().join("finish-attempt");
+        let at =
+            |hours: i64| DateTime::from_timestamp(1_800_000_000 + hours * 3600, 0).expect("a time");
+        let lately = |release: &str, hours: i64| tried_lately(&marker, release, at(hours));
+        assert!(!lately("agent-v0.4.255", 0), "no marker");
+        assert!(mark_try(&marker, "agent-v0.4.255", at(0)));
+        assert!(lately("agent-v0.4.255", 0) && lately("0.4.255", 23));
+        assert!(!lately("agent-v0.4.255", 24));
+        // The release after it was held too, a few hours later.
+        assert!(!lately("agent-v0.4.256", 5));
+        // Marked while the clock was ahead, by an hour or by years.
+        assert!(!lately("agent-v0.4.255", -1));
+        assert!(!lately("agent-v0.4.255", -30_000));
+        // The prompt was declined, or another install was running.
+        unmark_try(&marker);
+        assert!(!lately("agent-v0.4.255", 1), "a try that never began");
+        // What is no marker of this updater's tells of no try.
+        for text in [
+            "",
+            "0.4.255",
+            "2026-12-23T08:00:00+00:00\n",
+            "0.4.255 soon\n",
+        ] {
+            std::fs::write(&marker, text).expect("written");
+            assert!(!lately("agent-v0.4.255", 1), "{text:?}");
+        }
     }
 
     /// A release that is not installed is installed as ever, held or not: an
