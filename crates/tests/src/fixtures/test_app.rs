@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
-use mongodb::{Client, Database, options::ClientOptions};
+use mongodb::{
+    Client, Database,
+    error::ErrorKind,
+    options::{ClientOptions, ServerAddress},
+};
 use roomler_ai_api::{build_router, state::AppState};
 use roomler_ai_config::Settings;
 use roomler_ai_db::indexes::ensure_indexes;
@@ -64,6 +68,69 @@ fn cap_pool(opts: &mut ClientOptions) {
     opts.min_pool_size = Some(0);
 }
 
+/// The port the test MongoDB listens on: `docker-compose.yml`, the CI lane
+/// (`integration-tests.yml`) and `database.url`'s default all publish it there.
+const TEST_MONGO_PORT: u16 = 27019;
+/// Every database a `TestApp` makes starts with this.
+const TEST_DB_PREFIX: &str = "roomler_ai_test_";
+
+/// Whether a MongoDB is the throwaway test server, from the addresses the URL
+/// names and the databases the server holds. `Err` says why it is not.
+///
+/// A server-wide setting may be changed on such a server only. The address
+/// alone does not prove it: a port-forward puts any server on loopback
+/// (`docs/production-mongo-reads.md` puts production on 27017 there). What the
+/// server holds does, because a server with anybody's data on it has a
+/// database that no test made.
+fn throwaway_test_server(hosts: &[ServerAddress], databases: &[String]) -> Result<(), String> {
+    for address in hosts {
+        let ServerAddress::Tcp { host, port } = address else {
+            return Err(format!("{address} is not a TCP address"));
+        };
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !loopback || *port != Some(TEST_MONGO_PORT) {
+            return Err(format!(
+                "{address} is not port {TEST_MONGO_PORT} on this machine"
+            ));
+        }
+    }
+    if hosts.is_empty() {
+        return Err("the URL names no server".to_string());
+    }
+    match databases.iter().find(|name| {
+        !matches!(name.as_str(), "admin" | "config" | "local") && !name.starts_with(TEST_DB_PREFIX)
+    }) {
+        Some(name) => Err(format!("it holds the database {name}, which no test made")),
+        None => Ok(()),
+    }
+}
+
+/// [`throwaway_test_server`] for the server behind `url`, which `client` is
+/// connected to. Only reads.
+///
+/// No server at all ends the test here: it could not run, and going on would
+/// spend the driver's 30 s server selection a second time, in every test.
+pub(crate) async fn is_throwaway_test_server(client: &Client, url: &str) -> Result<(), String> {
+    let hosts = ClientOptions::parse(url)
+        .await
+        .map_err(|e| format!("its URL does not parse: {e}"))?
+        .hosts;
+    // The address first, so that a server elsewhere is not even asked.
+    throwaway_test_server(&hosts, &[])?;
+    let databases = client
+        .list_database_names()
+        .await
+        .map_err(|e| match *e.kind {
+            ErrorKind::ServerSelection { .. } => panic!("the test MongoDB does not answer: {e}"),
+            _ => format!("it did not list its databases: {e}"),
+        })?;
+    throwaway_test_server(&hosts, &databases)
+}
+
 /// Turns the test server's TTL monitor off (#4894).
 ///
 /// Tests seed rows on fixed days. Once such a day is older than its
@@ -72,14 +139,25 @@ fn cap_pool(opts: &mut ClientOptions) {
 /// something, and the TTL indexes themselves are still built and read.
 ///
 /// Here and not in the CI job's `docker run`, so that a local run has it too.
-/// It holds for the whole mongod until that restarts: a dev server on the same
-/// one keeps its expired rows until then.
-async fn stop_ttl_monitor(client: &Client) {
-    client
-        .database("admin")
-        .run_command(bson::doc! { "setParameter": 1, "ttlMonitorEnabled": false })
-        .await
-        .expect("Failed to turn the test MongoDB's TTL monitor off");
+/// It holds for the whole mongod until that restarts, so it is done only where
+/// [`throwaway_test_server`] says yes. Any other server keeps its monitor, and
+/// the test says so in one line, which libtest shows if that test fails.
+async fn stop_ttl_monitor(client: &Client, url: &str) {
+    let stopped = match is_throwaway_test_server(client, url).await {
+        Ok(()) => client
+            .database("admin")
+            .run_command(bson::doc! { "setParameter": 1, "ttlMonitorEnabled": false })
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("it refused: {e}")),
+        Err(why) => Err(why),
+    };
+    if let Err(why) = stopped {
+        eprintln!(
+            "this MongoDB's TTL monitor stays as it is ({why}): a row seeded past its TTL can \
+             go while its test runs (#4894)"
+        );
+    }
 }
 
 #[expect(
@@ -109,7 +187,7 @@ impl TestApp {
     /// Each test gets a unique database name for isolation.
     pub async fn spawn() -> Self {
         init_tracing();
-        let db_name = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
+        let db_name = format!("{TEST_DB_PREFIX}{}", uuid::Uuid::new_v4().simple());
 
         let mut settings = Settings::load().unwrap_or_else(|_| {
             // Fallback to minimal settings for tests
@@ -136,7 +214,7 @@ impl TestApp {
         cap_pool(&mut client_options);
         let mongo_client =
             Client::with_options(client_options).expect("Failed to create MongoDB client");
-        stop_ttl_monitor(&mongo_client).await;
+        stop_ttl_monitor(&mongo_client, &settings.database.url).await;
         let db = mongo_client.database(&db_name);
 
         ensure_indexes(&db, settings.overlay.multi_block_enabled)
@@ -201,7 +279,7 @@ impl TestApp {
     /// both pods the address of a fake PoP it has just bound).
     pub async fn spawn_pair(mutator: impl Fn(&mut Settings) + Clone) -> (Self, Self) {
         init_tracing();
-        let shared_db = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
+        let shared_db = format!("{TEST_DB_PREFIX}{}", uuid::Uuid::new_v4().simple());
         let run = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         let (db1, pod1) = (shared_db.clone(), format!("testpod1-{run}"));
         let first = mutator.clone();
@@ -229,7 +307,7 @@ impl TestApp {
     /// allowing tests to tweak specific fields (e.g., TURN config).
     pub async fn spawn_with_settings(mutator: impl FnOnce(&mut Settings)) -> Self {
         init_tracing();
-        let db_name = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
+        let db_name = format!("{TEST_DB_PREFIX}{}", uuid::Uuid::new_v4().simple());
 
         let mut settings = Settings::load().unwrap_or_else(|_| test_settings());
         if let Ok(url) = std::env::var("ROOMLER__DATABASE__URL") {
@@ -256,7 +334,7 @@ impl TestApp {
         cap_pool(&mut client_options);
         let mongo_client =
             Client::with_options(client_options).expect("Failed to create MongoDB client");
-        stop_ttl_monitor(&mongo_client).await;
+        stop_ttl_monitor(&mongo_client, &settings.database.url).await;
         // Phase A-1: honor a mutator-overridden db name — `spawn_pair`
         // models two pods by pointing two TestApps at ONE database (+ the
         // already-shared Redis). Pre-A-1 this line used the local
@@ -317,7 +395,7 @@ impl TestApp {
     /// Uses a no-redirect reqwest client so we can inspect the 302/307 Location header.
     pub async fn spawn_with_oauth() -> Self {
         init_tracing();
-        let db_name = format!("roomler_ai_test_{}", uuid::Uuid::new_v4().simple());
+        let db_name = format!("{TEST_DB_PREFIX}{}", uuid::Uuid::new_v4().simple());
 
         let mut settings = Settings::load().unwrap_or_else(|_| test_settings());
         if let Ok(url) = std::env::var("ROOMLER__DATABASE__URL") {
@@ -353,7 +431,7 @@ impl TestApp {
         cap_pool(&mut client_options);
         let mongo_client =
             Client::with_options(client_options).expect("Failed to create MongoDB client");
-        stop_ttl_monitor(&mongo_client).await;
+        stop_ttl_monitor(&mongo_client, &settings.database.url).await;
         let db = mongo_client.database(&db_name);
 
         ensure_indexes(&db, settings.overlay.multi_block_enabled)
@@ -663,5 +741,62 @@ fn test_settings() -> Settings {
         // 30 s, so existing tests never trip it). The reap test shortens it
         // via `spawn_with_settings`.
         rc: roomler_ai_config::RcSettings::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The decision for `url` on a server that holds `databases`.
+    async fn decide(url: &str, databases: &[&str]) -> Result<(), String> {
+        let hosts = ClientOptions::parse(url).await.expect("url").hosts;
+        let databases: Vec<String> = databases.iter().map(|d| d.to_string()).collect();
+        throwaway_test_server(&hosts, &databases)
+    }
+
+    #[tokio::test]
+    async fn only_the_throwaway_test_server_may_have_its_settings_changed() {
+        let fresh = ["admin", "config", "local"];
+        for url in [
+            "mongodb://localhost:27019",
+            "mongodb://127.0.0.1:27019",
+            "mongodb://[::1]:27019",
+            "mongodb://u:p@localhost:27019/?authSource=admin",
+        ] {
+            assert_eq!(decide(url, &fresh).await, Ok(()), "{url}");
+        }
+        assert_eq!(
+            decide(
+                "mongodb://localhost:27019",
+                &["admin", "local", "roomler_ai_test_0123abcd"]
+            )
+            .await,
+            Ok(()),
+            "another test's database"
+        );
+
+        // Loopback's port 27017 is where a read of production is forwarded.
+        for url in [
+            "mongodb://127.0.0.1:27017",
+            "mongodb://localhost:27017",
+            "mongodb://localhost",
+            "mongodb://u:p@127.0.0.1:27017/?authSource=admin",
+            "mongodb://127.0.0.1:27018",
+            "mongodb://db.example.com:27019",
+            "mongodb://192.0.2.7:27019",
+            "mongodb://localhost:27019,db.example.com:27019",
+        ] {
+            assert!(decide(url, &fresh).await.is_err(), "{url}");
+        }
+        assert!(throwaway_test_server(&[], &[]).is_err(), "no address");
+
+        // The right address, with somebody's data behind it.
+        for name in ["roomler-ai", "roomler", "roomler_ai", "test"] {
+            let why = decide("mongodb://localhost:27019", &["admin", name])
+                .await
+                .expect_err(name);
+            assert!(why.contains(name), "{why}");
+        }
     }
 }

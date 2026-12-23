@@ -24,8 +24,9 @@
 //! protects that workflow. This one travels with the suite — build host, WSL,
 //! a laptop — wherever it is run.
 
-use crate::fixtures::test_app::{DropDatabase, TestApp};
-use mongodb::Client;
+use crate::fixtures::test_app::{DropDatabase, TestApp, is_throwaway_test_server};
+use futures::TryStreamExt;
+use mongodb::{Client, IndexModel};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -138,24 +139,48 @@ async fn testapp_teardown_drops_its_database() {
 /// whenever the pass falls inside the test. The growth digest tests' crashes
 /// of 2026-10-01 went that way from 2026-10-31 on. The pass is asked for once
 /// a second here, so a monitor that is on shows itself at once.
+///
+/// That is a setting of the whole server, so this runs on the throwaway test
+/// server only. CI's is one, so there a skip is a failure.
 #[tokio::test]
 async fn a_row_past_its_ttl_stays_while_its_test_runs() {
     let app = TestApp::spawn().await;
+    if let Err(why) = is_throwaway_test_server(app.db.client(), &app.settings.database.url).await {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI's MongoDB must be recognised as the throwaway test server: {why}"
+        );
+        eprintln!("skipping: not the throwaway test server ({why})");
+        return;
+    }
+    let reported_at = bson::DateTime::from_millis(1_790_812_800_000); // 2026-10-01
+    let age = std::time::SystemTime::now()
+        .duration_since(reported_at.to_system_time())
+        .expect("2026-10-01 is in the past");
     let crashes = app.db.collection::<bson::Document>("agent_crashes");
-    let indexes = crashes
-        .list_index_names()
+    let indexes: Vec<IndexModel> = crashes
+        .list_indexes()
         .await
-        .expect("listIndexes should succeed");
-    // ⚠️ Load-bearing: without the TTL index the row stays whatever the
-    // monitor does.
+        .expect("listIndexes should succeed")
+        .try_collect()
+        .await
+        .expect("the indexes");
+    // ⚠️ Load-bearing: without a TTL index the row is past, it stays whatever
+    // the monitor does. The name alone does not say that the index has a TTL.
     assert!(
-        indexes.iter().any(|n| n == "reported_at_1"),
-        "precondition failed: agent_crashes has no reported_at index: {indexes:?}"
+        indexes.iter().any(|index| {
+            index.keys == bson::doc! { "reported_at": 1 }
+                && index
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.expire_after)
+                    .is_some_and(|ttl| ttl < age)
+        }),
+        "precondition failed: agent_crashes has no TTL on reported_at that a \
+         row of 2026-10-01 is past: {indexes:?}"
     );
     crashes
-        .insert_one(bson::doc! {
-            "reported_at": bson::DateTime::from_millis(1_790_812_800_000), // 2026-10-01
-        })
+        .insert_one(bson::doc! { "reported_at": reported_at })
         .await
         .expect("the expired row");
 
