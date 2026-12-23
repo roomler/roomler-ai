@@ -547,7 +547,8 @@ impl Store {
                 folder: ROOT_FOLDER.into(),
                 uid: 0,
             };
-            Self::by_right(crate::appdirs::running_as_root(), root, own)
+            // SAFETY: `geteuid` takes no arguments and cannot fail.
+            Self::by_right(unsafe { libc::geteuid() } == 0, root, own)
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
