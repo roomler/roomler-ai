@@ -891,6 +891,9 @@ pub struct Observed {
     pub console: ConsoleLock,
     /// This worker is the SystemContext arm.
     system: bool,
+    /// The desktop question had no answer: its probe failed, or the read did
+    /// not come ([`failed_read`]).
+    desktop_failed: bool,
 }
 
 impl Observed {
@@ -900,6 +903,17 @@ impl Observed {
     /// input desktop, so the person at the viewer can unlock.
     pub fn holds(self) -> bool {
         !self.system && (self.console.is_locked() || self.desktop_locked())
+    }
+
+    /// #3316 — [`Self::holds`] by something that was read of the host, so it
+    /// is the hold of every session. A read that failed says nothing of the
+    /// host: it holds the session whose read it was, and another session's may
+    /// have answered. The session's own state that says locked is an answer,
+    /// whatever became of the desktop's.
+    pub fn host_holds(self) -> bool {
+        let session_locked =
+            self.console.is_locked() && self.console.source() != Some(LockSource::Desktop);
+        self.holds() && (session_locked || !self.desktop_failed)
     }
 
     /// `rc:host_locked`, the viewer's chip: what holds a User worker; under
@@ -942,6 +956,17 @@ impl Observed {
             desktop,
             console: ConsoleLock::UNREAD,
             system: false,
+            desktop_failed: false,
+        }
+    }
+
+    /// A User worker's row for a read that failed or did not come
+    /// ([`failed_read`]), on every OS.
+    #[cfg(test)]
+    pub(crate) fn failed_probe() -> Observed {
+        Observed {
+            desktop_failed: true,
+            ..Observed::user_desktop(LockState::Locked)
         }
     }
 
@@ -1023,6 +1048,7 @@ fn observed_from(
         desktop: read.state(),
         console,
         system,
+        desktop_failed: matches!(read, Desktop::ProbeError),
     };
     (seen, read.name().to_string())
 }
@@ -1050,6 +1076,7 @@ fn nothing_observed(system: bool) -> (Observed, String) {
         desktop: LockState::Unlocked,
         console: ConsoleLock::UNREAD,
         system,
+        desktop_failed: false,
     };
     (seen, "Default".to_string())
 }
@@ -1458,7 +1485,12 @@ where
             let Some((current, observed_name)) = read else {
                 continue;
             };
-            if current.desktop != last.desktop || current.console.state() != last.console.state() {
+            // #3316 — and whether it says something of the host: a prompt read
+            // after a failed read, or the other way round, moves nothing else.
+            if current.desktop != last.desktop
+                || current.console.state() != last.console.state()
+                || current.host_holds() != last.host_holds()
+            {
                 tracing::info!(
                     from = ?last.desktop,
                     to = ?current.desktop,
@@ -2683,6 +2715,7 @@ pub(crate) mod tests {
             desktop,
             console,
             system,
+            desktop_failed: false,
         }
     }
 
@@ -3350,6 +3383,78 @@ pub(crate) mod tests {
             assert!(!user.holds() && !user.chip(), "{user:?}");
             assert_eq!(name, "Default");
         }
+    }
+
+    /// #3316 — a hold is the host's when something was read of the host: a
+    /// refused or another desktop, or the session's own state beside a probe
+    /// that failed. A failed read alone is not, also where the kill switch
+    /// lets it answer the lock question, nor is it under SystemContext.
+    #[test]
+    fn a_failed_reading_alone_is_no_hold_of_the_host() {
+        // The lock question is given apart: another cell may flip its switch.
+        let row = |system, desktop: Desktop, console: ConsoleLock| Observed {
+            console,
+            ..observed_from(system, &desktop, |_| Session::Unread, || true).0
+        };
+        let named = |name: &str| Desktop::Named(name.into());
+        let locked = session_says(LockState::Locked);
+        let unlocked = session_says(LockState::Unlocked);
+        let by_name = answer(
+            Reading::DesktopName,
+            LockSource::Wts,
+            |_| Session::Unread,
+            || Desktop::ProbeError.says(|| true),
+        );
+        assert!(by_name.is_locked());
+        for console in [unlocked, nothing_answers(), by_name] {
+            let failed = row(false, Desktop::ProbeError, console);
+            assert!(failed.holds() && !failed.host_holds(), "{failed:?}");
+        }
+        for held in [
+            row(false, Desktop::AccessDenied, unlocked),
+            row(false, named("Winlogon"), unlocked),
+            row(false, Desktop::ProbeError, locked),
+            row(false, named("Default"), locked),
+        ] {
+            assert!(held.holds() && held.host_holds(), "{held:?}");
+        }
+        for free in [
+            row(false, named("Default"), unlocked),
+            row(true, Desktop::AccessDenied, locked),
+        ] {
+            assert!(!free.holds() && !free.host_holds(), "{free:?}");
+        }
+        assert!(!failed_read(false).0.host_holds());
+    }
+
+    /// #3316 — a prompt read after a failed read, and the other way round,
+    /// moves neither the desktop's reading nor the console's, and still
+    /// reaches the row: the one holds every session, the other its own.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prompt_after_a_failed_reading_is_a_transition() {
+        const TICK: Duration = Duration::from_millis(20);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let probe = move |_: bool| {
+            let row = match reads.fetch_add(1, Ordering::Relaxed) {
+                1 => Observed::user_desktop(LockState::Locked),
+                _ => Observed::failed_probe(),
+            };
+            (row, "a stand-in's".to_string())
+        };
+        let until = tokio_util::sync::CancellationToken::new();
+        let (mut rx, _monitor) =
+            spawn_monitor_with(at(TICK), stand_in::fresh(), until.clone(), false, probe).await;
+        assert!(!rx.borrow().host_holds());
+        for host_holds in [true, false] {
+            tokio::time::timeout(stand_in::WITHIN, rx.changed())
+                .await
+                .expect("a transition")
+                .unwrap();
+            let row = *rx.borrow();
+            assert!(row.holds(), "{row:?}");
+            assert_eq!(row.host_holds(), host_holds, "{row:?}");
+        }
+        until.cancel();
     }
 
     /// FR-164 — the session's start awaits the monitor's first read inside

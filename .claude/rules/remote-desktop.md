@@ -50,7 +50,10 @@ Design: `docs/remote-control.md` · encoders: `docs/encoders.md` + the `encoder-
 
 ### Input: a release always reaches the host (#3316, #3701)
 
-- ⚠️ While a per-user Windows worker is locked or on UAC (`Observed::holds`) nothing is injected, whoever asks: every release goes through `let_go` or the `Event` arm, which owe it to `HeldBack` until the hold is over. A new road to the injector takes the same gate.
+- ⚠️ While a per-user Windows worker is locked or on UAC (`Observed::holds`) no session's input is injected: every release goes through `let_go` or the `Event` arm, which owe it to `HeldBack` until the hold is over. A new road to the injector takes the same gate.
+  - Keep busy's moves do not pass it: they have a lock gate of their own (`keep_busy::host_win`, `session`).
+  - ⚠️ A FAILED lock read holds its own session alone (`Observed::host_holds`). Counted for everyone, one viewer's slow probe drops every other viewer's input in silence.
+  - `peer.rs` reaches the arbiter through `SessionInput::takes` alone, which hands an event on BEFORE it asks whether the host is held. The other order loses the release.
 - ⚠️ The arbiter's queue never merges, evicts or reorders, and a full one still takes a release and a session's end (`Cmd::always_arrives`). A new command that ends something goes there too.
 - ⚠️ An input is noted before it is injected (`input::noted`), and presence reads the idle clock before the notes. The other order makes the controller a person at the machine.
 

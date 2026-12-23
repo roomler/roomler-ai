@@ -11310,7 +11310,8 @@ fn attach_input_handler(
     // session (one fenced injection worker).
     session_id: bson::oid::ObjectId,
 ) {
-    crate::input::arbiter::global().follow_lock(session_id, lock_state_rx.clone());
+    let session_input =
+        Arc::new(crate::input::arbiter::global().session_input(session_id, lock_state_rx));
     // rc.57 — reset the per-process `to_pixels` diagnostic counter so
     // the FIRST 50 input events of THIS session land at INFO level
     // again. Without the reset, the static counter is exhausted after
@@ -11319,12 +11320,6 @@ fn attach_input_handler(
     // auto-downscale path, where the misposition reproduces but the
     // earlier rc.55 field log had no INFO dispatch lines to inspect).
     input::reset_input_diag_counter();
-    // Counter for batched suppression logging. Without this, a busy
-    // session with the host locked would spam one debug line per
-    // mouse-move (~60 Hz when the operator is jiggling). Log every
-    // 60th drop so the field gets a steady "yes, the suppression is
-    // working" signal without filling the log file.
-    let suppressed_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // rc.26 — gate the Locked-state suppression on worker role.
     // SystemContext (LocalSystem) can drive Winlogon via `SendInput`
     // because it holds SE_TCB; suppressing input in that case blocks
@@ -11346,8 +11341,7 @@ fn attach_input_handler(
         })
     }));
     dc.on_message(Box::new(move |msg| {
-        let lock_state_rx = lock_state_rx.clone();
-        let suppressed_count = suppressed_count.clone();
+        let session_input = session_input.clone();
         Box::pin(async move {
             let Ok(text) = std::str::from_utf8(&msg.data) else {
                 debug!("input: non-utf8 payload dropped");
@@ -11369,11 +11363,13 @@ fn attach_input_handler(
             // FR-101 P4b-2 — the controller is here, whether or not what it
             // sent is injected (the lock below may suppress it).
             crate::session_telemetry::counters(session_id).note_input_seen();
-            // M3 Z-path: drop input early when the host is locked.
-            // The browser's auto-reconnect ladder will keep the peer
-            // alive across short lock screens; the operator just
-            // can't drive the lock UI itself (that's the A1-path
-            // future work).
+            // P6 — hand the event to the arbiter (serialized injection,
+            // cross-session modifier fencing, floor control, ghosting).
+            //
+            // M3 Z-path: it is dropped there while the host is locked,
+            // a release excepted (#3316). The browser's auto-reconnect
+            // ladder will keep the peer alive across short lock
+            // screens; the operator just can't drive the lock UI itself.
             //
             // rc.26 — A1-path: under SystemContext, allow input
             // through. The injector thread runs as LocalSystem with
@@ -11382,38 +11378,10 @@ fn attach_input_handler(
             // remotely" path documented in
             // `docs/remote-control.md (§19 appendix)`
             // Change C ("refine the suppression policy under
-            // SystemContext"). FR-164 D1 — `holds`: a User worker's
-            // question (the console locked, or input not on its
-            // desktop), never true under SystemContext.
-            let seen = *lock_state_rx.borrow();
-            // P6 — hand the event to the arbiter (serialized injection,
-            // cross-session modifier fencing, floor control, ghosting).
-            crate::input::arbiter::global().event_seen(session_id, seen, parsed);
-            if seen.holds() {
-                let n = suppressed_count
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    .wrapping_add(1);
-                // rc.25 — promote the FIRST suppressed event of a
-                // run to INFO so the field gets a clear signal in
-                // the default log level, then drop back to DEBUG
-                // every 60th. Pre-rc.25 this was DEBUG-only, which
-                // was invisible at the default INFO level and made
-                // "input suppressed when admin pwsh hovered"
-                // reports hard to confirm from the log.
-                if n == 1 {
-                    info!(
-                        source = %seen.hold_source(),
-                        "input: lock_state=Locked — suppressing input (first event); see `lock_state: transition observed` for the observed desktop name"
-                    );
-                } else if n.is_multiple_of(60) {
-                    debug!(
-                        suppressed_total = n,
-                        "input: host locked — suppressing input events"
-                    );
-                }
-                return;
+            // SystemContext").
+            if session_input.takes(parsed) {
+                crate::session_telemetry::counters(session_id).note_input();
             }
-            crate::session_telemetry::counters(session_id).note_input();
         })
     }));
 }

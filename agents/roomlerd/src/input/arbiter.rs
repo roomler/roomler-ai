@@ -42,7 +42,7 @@
 //! layer executes plans against the real injector and the DC stashes.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -102,7 +102,7 @@ pub const GHOST_MIN_INTERVAL: Duration = Duration::from_millis(33);
 
 /// Field diagnostic — ghost-cursor payloads handed to the DC layer since
 /// process start (see the log in `ghost_broadcast`).
-static GHOSTS_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GHOSTS_SENT: AtomicU64 = AtomicU64::new(0);
 
 /// Input arbitration mode. `Free` (the program's decided default) lets
 /// every INPUT-granted session inject, serialized + modifier-fenced;
@@ -795,7 +795,10 @@ enum Cmd {
         session: ObjectId,
     },
     /// #3316 — the watch for the end of a hold read that it is over.
-    HoldOver,
+    HoldOver {
+        /// Whether the host was held when the watch for that began.
+        held: bool,
+    },
     RequestFloor {
         session: ObjectId,
     },
@@ -903,7 +906,7 @@ impl Cmd {
             | Cmd::ControlReady { .. }
             | Cmd::LockRow { .. }
             | Cmd::LockMoved { .. }
-            | Cmd::HoldOver => true,
+            | Cmd::HoldOver { .. } => true,
             Cmd::Event { msg, .. } => Held::let_go_by(msg).is_some(),
             _ => false,
         }
@@ -981,14 +984,8 @@ pub struct Arbiter {
 pub fn global() -> &'static Arbiter {
     static ARBITER: OnceLock<Arbiter> = OnceLock::new();
     ARBITER.get_or_init(|| {
-        let (tx, rx) = queue(QUEUE);
         let handle = tokio::runtime::Handle::current();
-        let held_back = {
-            let (tx, handle) = (tx.clone(), handle.clone());
-            HeldBack::new(move || {
-                handle.spawn(tell_when_the_hold_is_over(tx.clone()));
-            })
-        };
+        let (arbiter, rx, held_back) = wired(&handle, a_monitor_of_its_own);
         std::thread::Builder::new()
             .name("input-arbiter".into())
             .spawn(move || worker(rx, handle, held_back))
@@ -997,23 +994,57 @@ pub fn global() -> &'static Arbiter {
         // as the arbiter starts, so a capture in a process without one tells
         // nobody, and the edge never starts it.
         #[cfg(all(target_os = "linux", feature = "drm-capture"))]
-        crate::capture::seat_guard::on_live(live_edge(tx.clone()));
-        Arbiter { tx }
+        crate::capture::seat_guard::on_live(live_edge(arbiter.tx.clone()));
+        arbiter
     })
 }
 
-/// #3316 — waits for the host's hold to end and tells the worker, once. On a
-/// monitor of its own (which joins the sessions' reads, FR-164 P2a), because
-/// the session that owes a release may be gone, and its monitor with it. It
-/// starts a poll late: a session's reading can be a poll older than this one,
-/// and the worker then asks again.
-async fn tell_when_the_hold_is_over(tx: CmdSender) {
-    tokio::time::sleep(crate::lock_state::POLL_INTERVAL).await;
+/// #3316 — the arbiter's two ends, and what the worker keeps of a hold, whose
+/// end a task on `handle` waits for. A test's worker has the same.
+/// `monitor` starts a reading of the host's lock, which lasts as long as its
+/// second half is kept.
+fn wired<M, G>(
+    handle: &tokio::runtime::Handle,
+    monitor: impl Fn() -> M + Send + 'static,
+) -> (Arbiter, CmdReceiver, HeldBack)
+where
+    M: Future<Output = (tokio::sync::watch::Receiver<Observed>, G)> + Send + 'static,
+    G: Send + 'static,
+{
+    let (tx, rx) = queue(QUEUE);
+    let (to_worker, handle) = (tx.clone(), handle.clone());
+    let held_back = HeldBack::new(move || {
+        handle.spawn(tell_when_the_hold_is_over(to_worker.clone(), monitor()));
+    });
+    (Arbiter { tx }, rx, held_back)
+}
+
+/// A lock monitor no session's end ends. It joins the sessions' reads (FR-164
+/// P2a), and ends when the guard goes.
+async fn a_monitor_of_its_own() -> (
+    tokio::sync::watch::Receiver<Observed>,
+    tokio_util::sync::DropGuard,
+) {
     let until = tokio_util::sync::CancellationToken::new();
-    let _end = until.clone().drop_guard();
-    let (mut row, _) = crate::lock_state::spawn_monitor(&until).await;
+    let end = until.clone().drop_guard();
+    (crate::lock_state::spawn_monitor(&until).await.0, end)
+}
+
+/// #3316 — waits for the host's hold to end and tells the worker, once. On a
+/// `monitor` of its own, because the session that owes a release may be gone,
+/// and its monitor with it. It reads at once, and says whether there was a
+/// hold at all: the last session may have ended before it saw one. It tells a
+/// poll late at the earliest: a session's reading can be a poll older than this
+/// one, and the worker then asks again.
+async fn tell_when_the_hold_is_over<G>(
+    tx: CmdSender,
+    monitor: impl Future<Output = (tokio::sync::watch::Receiver<Observed>, G)>,
+) {
+    let (mut row, _end) = monitor.await;
+    let held = row.borrow().holds();
+    tokio::time::sleep(crate::lock_state::POLL_INTERVAL).await;
     let _ = row.wait_for(|seen| !seen.holds()).await;
-    tx.send(Cmd::HoldOver);
+    tx.send(Cmd::HoldOver { held });
 }
 
 /// #4069 — what `seat_guard`'s live edge runs, on the capture's thread: one
@@ -1062,10 +1093,25 @@ impl Arbiter {
     pub fn control_ready(&self, session: ObjectId) {
         self.tx.send(Cmd::ControlReady { session });
     }
+    /// #3316 — the road of one session's input channel to the worker, which
+    /// follows the session's reading of the host's lock (`lock`) from now on.
+    pub fn session_input(
+        &self,
+        session: ObjectId,
+        lock: tokio::sync::watch::Receiver<Observed>,
+    ) -> SessionInput {
+        self.follow_lock(session, lock.clone());
+        SessionInput {
+            arbiter: self.clone(),
+            session,
+            lock,
+            suppressed: AtomicU64::new(0),
+        }
+    }
     /// #3316 — where this session reads whether the host is held, and a task
     /// that tells the worker when that moves. It ends with the monitor behind
     /// `row`, which ends with the session.
-    pub fn follow_lock(&self, session: ObjectId, row: tokio::sync::watch::Receiver<Observed>) {
+    fn follow_lock(&self, session: ObjectId, row: tokio::sync::watch::Receiver<Observed>) {
         let (tx, mut moves) = (self.tx.clone(), row.clone());
         tx.send(Cmd::LockRow { session, row });
         tokio::spawn(async move {
@@ -1077,12 +1123,12 @@ impl Arbiter {
     /// #3316 — an event, and the host's lock as its session read it then.
     /// While that holds, a release alone goes on to the worker, which owes it
     /// until the hold is over; the rest is dropped.
-    pub fn event_seen(&self, session: ObjectId, seen: Observed, msg: InputMsg) {
+    fn event_seen(&self, session: ObjectId, seen: Observed, msg: InputMsg) {
         if !seen.holds() || Held::let_go_by(&msg).is_some() {
             self.event(session, msg);
         }
     }
-    pub fn event(&self, session: ObjectId, msg: InputMsg) {
+    fn event(&self, session: ObjectId, msg: InputMsg) {
         if !self.tx.send(Cmd::Event { session, msg }) {
             tracing::debug!(%session, "input arbiter queue full — event dropped");
         }
@@ -1126,6 +1172,47 @@ impl Arbiter {
     ))]
     pub fn layout_set(&self, session: ObjectId, token: String) {
         self.tx.send(Cmd::LayoutSet { session, token });
+    }
+}
+
+/// #3316 — what the `input` channel's handler hands its events to
+/// ([`Arbiter::session_input`]). It is the only road there: a session whose
+/// reading of the lock nobody follows cannot send one.
+pub struct SessionInput {
+    arbiter: Arbiter,
+    session: ObjectId,
+    lock: tokio::sync::watch::Receiver<Observed>,
+    /// How many events came while the host was held.
+    suppressed: AtomicU64,
+}
+
+impl SessionInput {
+    /// Hands `msg` on, then says whether the host takes input: `false` while
+    /// it is held (`Observed::holds`: the console locked, or input not on this
+    /// worker's desktop; never under SystemContext). In that order: a release
+    /// goes on during a hold too, and the arbiter owes it until the hold ends.
+    pub fn takes(&self, msg: InputMsg) -> bool {
+        let seen = *self.lock.borrow();
+        self.arbiter.event_seen(self.session, seen, msg);
+        if !seen.holds() {
+            return true;
+        }
+        // rc.25 — the first one at INFO, so the field has a clear line at the
+        // default level; then every 60th at DEBUG, since a pointer that moves
+        // over a locked host sends about 60 a second.
+        let n = self.suppressed.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 {
+            tracing::info!(
+                source = %seen.hold_source(),
+                "input: lock_state=Locked — suppressing input (first event); see `lock_state: transition observed` for the observed desktop name"
+            );
+        } else if n.is_multiple_of(60) {
+            tracing::debug!(
+                suppressed_total = n,
+                "input: host locked — suppressing input events"
+            );
+        }
+        false
     }
 }
 
@@ -1295,7 +1382,7 @@ fn run_command(
             // #3918 — its mark goes with it, after what it released was
             // offered under it. #3316 — and so does its reading of the lock.
             follow.closed(session);
-            held_back.closed(session);
+            held_back.closed(session, Instant::now());
             sinks.remove(&session);
             viewers.tell_if(state.session_count() > 0, state, sinks);
         }
@@ -1324,14 +1411,14 @@ fn run_command(
                 let_go(injector, regrant, held_back, releases, session);
             }
         }
-        Cmd::LockRow { session, row } => held_back.row(session, row),
+        Cmd::LockRow { session, row } => held_back.row(session, row, Instant::now()),
         Cmd::LockMoved { session } => {
             held_back.moved(session, Instant::now());
             let due = held_back.due(session);
             make_up(injector, regrant, held_back, due);
         }
-        Cmd::HoldOver => {
-            let due = held_back.over();
+        Cmd::HoldOver { held } => {
+            let due = held_back.over(held);
             make_up(injector, regrant, held_back, due);
         }
         Cmd::Event { session, msg } => 'event: {
@@ -1347,7 +1434,19 @@ fn run_command(
             // came, and a release is owed. Not held any more: what is owed goes
             // ahead of this event, or it would land under a stuck modifier.
             if held_back.on(session) {
-                held_back.owe(session, state.take_release(session, &msg));
+                let release = state.take_release(session, &msg);
+                if release.is_none()
+                    && Held::let_go_by(&msg).is_none()
+                    && msg.is_input()
+                    && let Some(reading) = held_back.first_dropped(session)
+                {
+                    tracing::info!(
+                        %session,
+                        reading,
+                        "input arbiter: the host is held — this session's input is dropped (first event)"
+                    );
+                }
+                held_back.owe(session, release);
                 break 'event;
             }
             let due = held_back.due(session);
@@ -2051,6 +2150,8 @@ struct WorkerHere {
     held_back: HeldBack,
     rt: tokio::runtime::Runtime,
     reached: Arc<std::sync::Mutex<Vec<InputMsg>>>,
+    /// The host's lock, as the watch for the end of a hold reads it.
+    host: tokio::sync::watch::Sender<Observed>,
 }
 
 #[cfg(test)]
@@ -2070,7 +2171,17 @@ impl super::InputInjector for Keeps {
 #[cfg(test)]
 impl WorkerHere {
     fn new() -> (Arbiter, Self) {
-        let (tx, rx) = queue(QUEUE);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a test runtime");
+        let free = Observed::user_desktop(crate::lock_state::LockState::Unlocked);
+        let (host, row) = tokio::sync::watch::channel(free);
+        let (arbiter, rx, held_back) = wired(rt.handle(), move || {
+            let row = row.clone();
+            async move { (row, ()) }
+        });
         let reached = Arc::new(std::sync::Mutex::new(Vec::new()));
         // One the worker opens again (another test's live capture makes this
         // one stale on Linux) keeps in the same list.
@@ -2084,13 +2195,32 @@ impl WorkerHere {
             injector: Some(Box::new(Keeps(reached.clone()))),
             regrant: Regrant::default(),
             follow: Follow::default(),
-            held_back: HeldBack::new(|| ()),
-            rt: tokio::runtime::Builder::new_current_thread()
-                .build()
-                .expect("a test runtime"),
+            held_back,
+            rt,
             reached,
+            host,
         };
-        (Arbiter { tx }, worker)
+        (arbiter, worker)
+    }
+
+    /// What `peer.rs` hands `session`'s events to.
+    fn input(
+        &self,
+        arbiter: &Arbiter,
+        session: ObjectId,
+        lock: &tokio::sync::watch::Sender<Observed>,
+    ) -> SessionInput {
+        let _in = self.rt.enter();
+        arbiter.session_input(session, lock.subscribe())
+    }
+
+    /// [`Self::run`], then `time` passes for the tasks, on a paused clock, and
+    /// it runs what they sent.
+    fn after(&mut self, time: Duration) -> Vec<InputMsg> {
+        let mut reached = self.run();
+        self.rt.block_on(async { tokio::time::sleep(time).await });
+        reached.append(&mut self.run());
+        reached
     }
 
     /// Runs every command that waits, as the worker does: what reached the
@@ -2120,6 +2250,17 @@ mod tests {
         let stash = || Arc::new(tokio::sync::Mutex::new(None));
         arbiter.session_open(session, "viewer".into(), true, mode, stash(), stash());
     }
+
+    fn free() -> Observed {
+        Observed::user_desktop(crate::lock_state::LockState::Unlocked)
+    }
+    fn held() -> Observed {
+        Observed::user_desktop(crate::lock_state::LockState::Locked)
+    }
+    /// The tasks have run, and no poll's time has passed.
+    const MOMENT: Duration = Duration::from_millis(1);
+    /// Many polls.
+    const LONG: Duration = Duration::from_secs(30);
 
     /// #3316 — the controller elevates something: Ctrl is down when the UAC
     /// prompt takes the input, and comes up while it is there. The handler
@@ -2328,10 +2469,174 @@ mod tests {
         arbiter.session_closed(b);
         arbiter.session_closed(a);
         assert_eq!(worker.run(), [], "the session's end, held");
-        arbiter.tx.send(Cmd::HoldOver);
+        arbiter.tx.send(Cmd::HoldOver { held: true });
         assert_eq!(worker.run(), [key(0x04, false)]);
-        arbiter.tx.send(Cmd::HoldOver);
+        arbiter.tx.send(Cmd::HoldOver { held: true });
         assert_eq!(worker.run(), []);
+    }
+
+    /// #3316 — what `peer.rs` hands a session's events to. A release that
+    /// comes during a hold goes on, and is owed; the rest is dropped. The
+    /// session's reading alone says that the hold is over: no event follows,
+    /// and the watch has not seen it yet.
+    #[test]
+    fn the_input_channel_hands_a_release_on_during_a_hold_and_drops_the_rest() {
+        let (free, held) = (free(), held());
+        let (arbiter, mut worker) = WorkerHere::new();
+        let a = sid();
+        joins(&arbiter, a, None);
+        let row = tokio::sync::watch::Sender::new(free);
+        let input = worker.input(&arbiter, a, &row);
+        assert!(input.takes(key(0xe0, true)));
+        assert_eq!(worker.run(), [key(0xe0, true)]);
+
+        worker.host.send_replace(held);
+        row.send_replace(held);
+        assert!(!input.takes(key(0x04, true)));
+        assert!(!input.takes(key(0xe0, false)));
+        assert_eq!(worker.after(LONG), [], "something went in during the hold");
+
+        row.send_replace(free);
+        assert_eq!(worker.after(MOMENT), [key(0xe0, false)]);
+        assert!(input.takes(key(0x04, true)));
+        worker.host.send_replace(free);
+        assert_eq!(worker.after(LONG), [key(0x04, true)], "let go once");
+    }
+
+    /// #3316 — the tab goes while a prompt is up: the session's reading of the
+    /// lock ends with it, and the watch alone can say when the prompt is gone.
+    #[test]
+    fn what_a_session_that_is_gone_owes_comes_up_when_the_hold_ends() {
+        let (arbiter, mut worker) = WorkerHere::new();
+        let a = sid();
+        joins(&arbiter, a, None);
+        let row = tokio::sync::watch::Sender::new(free());
+        let input = worker.input(&arbiter, a, &row);
+        assert!(input.takes(key(0xe0, true)));
+        worker.run();
+        worker.host.send_replace(held());
+        row.send_replace(held());
+        drop(row);
+        arbiter.session_closed(a);
+        assert_eq!(worker.after(LONG), [], "something went in during the hold");
+        worker.host.send_replace(free());
+        assert_eq!(worker.after(MOMENT), [key(0xe0, false)]);
+        assert_eq!(worker.after(LONG), [], "let go once");
+    }
+
+    /// #3316 — the tab goes while a prompt is up that no poll has seen: the
+    /// close lets go of Ctrl onto the prompt, and no session is left whose
+    /// reading would show the hold. With no prompt, the close's release was
+    /// the only one: a person at the machine may hold Ctrl by then.
+    #[test]
+    fn a_last_session_that_ends_on_an_unseen_prompt_leaves_no_modifier_down() {
+        for prompt in [true, false] {
+            let (arbiter, mut worker) = WorkerHere::new();
+            let a = sid();
+            joins(&arbiter, a, None);
+            let row = tokio::sync::watch::Sender::new(free());
+            let input = worker.input(&arbiter, a, &row);
+            assert!(input.takes(key(0xe0, true)));
+            worker.run();
+            if prompt {
+                worker.host.send_replace(held());
+            }
+            drop(row);
+            arbiter.session_closed(a);
+            assert_eq!(worker.run(), [key(0xe0, false)]);
+            assert_eq!(worker.after(LONG), [], "prompt: {prompt}");
+            worker.host.send_replace(free());
+            let again = if prompt {
+                vec![key(0xe0, false)]
+            } else {
+                vec![]
+            };
+            assert_eq!(worker.after(MOMENT), again, "prompt: {prompt}");
+            assert_eq!(worker.after(LONG), [], "prompt: {prompt}");
+        }
+    }
+
+    /// #3316 — A's reading of the lock failed: its first read was late, or its
+    /// probe panicked. That holds A's own input, as it did, and nobody else's:
+    /// B's reading says the host is free. A prompt that one session reads
+    /// still holds everyone.
+    #[test]
+    fn one_viewers_failed_lock_reading_stops_no_other_viewers_input() {
+        let (arbiter, mut worker) = WorkerHere::new();
+        let (a, b) = (sid(), sid());
+        joins(&arbiter, a, None);
+        joins(&arbiter, b, None);
+        let row_a = tokio::sync::watch::Sender::new(Observed::failed_probe());
+        let row_b = tokio::sync::watch::Sender::new(free());
+        let of_a = worker.input(&arbiter, a, &row_a);
+        let of_b = worker.input(&arbiter, b, &row_b);
+        assert!(!of_a.takes(key(0x05, true)));
+        assert!(of_b.takes(key(0xe0, true)));
+        assert_eq!(worker.after(MOMENT), [key(0xe0, true)], "B's input alone");
+
+        // A prompt, which A's poll reads first.
+        row_a.send_replace(held());
+        assert!(of_b.takes(key(0x04, true)));
+        assert!(of_b.takes(key(0xe0, false)));
+        assert_eq!(worker.after(MOMENT), [], "a prompt holds everyone");
+        row_b.send_replace(held());
+        assert_eq!(worker.after(MOMENT), []);
+        // It is gone, and A's probe fails: what is owed is ahead of the next
+        // event all the same.
+        row_a.send_replace(Observed::failed_probe());
+        assert_eq!(worker.after(MOMENT), []);
+        row_b.send_replace(free());
+        assert!(of_b.takes(key(0x04, true)));
+        assert_eq!(worker.run(), [key(0xe0, false), key(0x04, true)]);
+    }
+
+    /// #3316 — B's input is dropped because A read a prompt. B's own handler
+    /// says nothing of it, so the arbiter does: once a run, without a word of
+    /// what was typed. A heartbeat is no input.
+    #[test]
+    fn a_run_of_dropped_input_is_said_once() {
+        let heard = roomler_log_capture::Captured::default();
+        let _log = roomler_log_capture::set_default(
+            roomler_log_capture::fmt(heard.clone())
+                .with_target(false)
+                .without_time()
+                .finish(),
+        );
+        let (arbiter, mut worker) = WorkerHere::new();
+        let (a, b) = (sid(), sid());
+        joins(&arbiter, a, None);
+        joins(&arbiter, b, None);
+        let row_a = tokio::sync::watch::Sender::new(free());
+        let row_b = tokio::sync::watch::Sender::new(free());
+        let _of_a = worker.input(&arbiter, a, &row_a);
+        let of_b = worker.input(&arbiter, b, &row_b);
+        let said = || {
+            let text = heard.text();
+            let lines = text
+                .lines()
+                .filter(|l| l.contains("this session's input is dropped"));
+            lines.map(str::to_owned).collect::<Vec<_>>()
+        };
+        for run in 1..=2 {
+            row_a.send_replace(held());
+            assert!(of_b.takes(InputMsg::Heartbeat { seq: 1, ts_ms: 1 }));
+            assert_eq!(worker.run(), []);
+            assert_eq!(said().len(), run - 1);
+            for text in ["hunter", "two"] {
+                assert!(of_b.takes(InputMsg::KeyText { text: text.into() }));
+            }
+            assert_eq!(worker.run(), []);
+            assert_eq!(said().len(), run, "{}", heard.text());
+            row_a.send_replace(free());
+            assert!(of_b.takes(key(0x04, true)));
+            assert_eq!(worker.run(), [key(0x04, true)]);
+        }
+        let line = &said()[0];
+        assert!(
+            line.contains(&b.to_string()) && line.contains("another session's"),
+            "{line}"
+        );
+        assert!(!heard.text().contains("hunter"), "{}", heard.text());
     }
 
     /// #3701 — the controller's input is noted before the OS has it: presence
