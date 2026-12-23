@@ -228,7 +228,7 @@ the next reader does not assume back-off exists.
       and macOS; lab cells on a Windows and a Linux client (#4279).
       **Met 2026-11-24** by #4366: unit cells on the three systems, and the lab read of #4279. On the published
       0.4.235 a hand-deleted subnet route was still missing after 90 s on Linux and on Windows; on a candidate of the
-      merged code it was back after 1.0 s and 1.1 s, and the held-prefix cell passed ([the
+      merged code it was back after 1.0 s and 1.1 s, and the held-prefix cell passed on Linux ([the
       read](https://github.com/roomler/roomler-ai/issues/4279#issuecomment-7126549154)). macOS is unit cells only, as
       the criterion asks.
 - [ ] **AC13** (C3) A host whose two orgs route overlapping subnet CIDRs emits the overlap

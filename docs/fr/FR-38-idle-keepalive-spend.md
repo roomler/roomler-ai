@@ -1,8 +1,8 @@
 # FR-38: A static screen costs 0.3–0.9 Mbps on a relay — the idle keepalive re-encodes an identical frame for 3–6.5 KB
 
 **CLOSED 2026-12-23** (#949). Its criteria move to FR-148 (#3953) as its AC35, by the operator's ruling of 2026-12-23.
-None was met here; the spend's cause on QSV is found (constant-bitrate filler), and FR-148's `qsv_rate_mode=qvbr` is
-the fix, off by default.
+None was met here. The spend's cause on QSV is found (constant-bitrate filler). FR-148's `qsv_rate_mode=qvbr` is the
+fix for HEVC and H.264, off by default; `av1_qsv` stays at constant bitrate and has no fix yet.
 
 **Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
 that commit.

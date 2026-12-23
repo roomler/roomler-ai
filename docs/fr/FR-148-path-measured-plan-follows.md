@@ -670,7 +670,8 @@ index row.
       FR-38's harness: a keepalive costs at most 1.5 KB a frame and the session at most 0.2 Mbit/s, on the
       default settings; the time to crisp after motion is no worse than FR-31's baseline; and `avg_qp` is set in
       the heartbeat for every hardware encoder. **Read so far:** with `qsv_rate_mode=qvbr`, 479 bytes a frame and
-      0.07 to 0.19 Mbit/s on one QSV laptop (AC13); `avg_qp` on NVENC and `h264_qsv` only.
+      0.07 to 0.19 Mbit/s on one QSV laptop (AC13, `hevc_qsv`); `avg_qp` on NVENC and `h264_qsv` only. That switch
+      is for HEVC and H.264: `av1_qsv` stays at constant bitrate and has no fix yet.
 - [ ] **AC36 (P4, moved here from #3357 on 2026-12-23; the mesh policy of a new device)** — Once O4 is decided: a
       new enrollment starts on the policy O4 names, by every door that makes a device row, shown RED first; a
       re-enrolled row keeps its stored policy; an agent without `rc-overlay-auto` still reads `auto` as off; a
