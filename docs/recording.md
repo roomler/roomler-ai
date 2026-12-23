@@ -595,7 +595,7 @@ sequenceDiagram
 
   | Who installs | What happens to a running recording | Read on 0.4.190 → 0.4.191 |
   |---|---|---|
-  | The Windows MSI | The service stops. The recorder sees stdin close and finishes the file itself, `stop_reason: parent_gone`. The installer's Restart Manager can kill it first, and the file then ends as a crash does: `interrupted` | `parent_gone`, 18.8 s, a complete file |
+  | The Windows MSI | The service stops. The recorder sees stdin close and finishes the file itself, `stop_reason: parent_gone`. In an update from a release before #5122 the installer's Restart Manager can kill it first, and the file then ends as a crash does: `interrupted` | `parent_gone`, 18.8 s, a complete file |
   | The root update helper on a per-user Linux install (FR-96) | Nothing. The helper replaces the binary, the daemon runs on from the old one, and it restarts by itself once idle (`replaced_binary.rs`). A recording counts as busy, and its 240-minute limit is far inside that watch's 24-hour ceiling | ran on to `requested`, 49.3 s; the daemon restarted about 2.6 min later |
 
 - **`roomler record start|stop|status|ls|rm`**

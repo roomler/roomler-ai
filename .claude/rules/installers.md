@@ -134,9 +134,18 @@ paths:
 
 ⚠️ **A per-Machine upgrade never deletes the `Roomler` service: `UnregisterService` runs on `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE` alone** (#5110, `docs/installation.md`).
 - A handle held on a deleted service, as an open Services window can hold one, keeps it marked for deletion. The new product could not register it, and the device ended with no service.
-- The old product's removal runs `StopServiceForUpgrade` instead: with Restart Manager off by policy nothing else stops the service before its files go.
+- The old product's removal runs `StopServiceForUpgrade` instead, and so does a maintenance run (#5122): with Restart Manager off nothing else stops the service before its files go.
 - `RestartServiceOnRollback` stays right before it in the sequence, so that a rollback runs it once the old files are back. Until then the service can run the failed product's file, where `RollbackSystemContext` started it.
 - The removal runs from the OLD product's MSI, so a change to it counts from the first update FROM the release that has it. Keep what serves an update from an older one: the carry, the 1072 wait, the watcher's registration.
+
+⚠️ **The per-Machine MSI ends no program but its own service: `MSIRESTARTMANAGERCONTROL=Disable` stays, and every run that replaces or removes our files has its own stop** (#5122, `docs/installation.md`).
+- Without the property a silent run lets Restart Manager shut down whoever has a file of ours open. That was the hosted runner's own daemon, and Windows' inventory service on two laptops.
+- `Disable`, never `DisableShutdown`: under the second an upgrade by hand with a UI stops at a Cancel/Retry/Ignore dialog over our own service (measured).
+- In an upgrade only the OLD package's property counts (measured), so a change to it counts from the first update FROM the release that has it. A new action that replaces files needs a stop ahead of it: nothing else frees them.
+- `SilentRunNeverRestarts` stays with it: a file somebody else holds now ends in 3010, and a run that asks nobody (`/qn`, and `/passive` with its `REBOOTPROMPT=S`) and names no `REBOOT` (`msiexec /f` cannot name one) would restart Windows. `/f` drops the `REBOOTPROMPT` too, so a repair with a basic UI counts by `UILevel=3 AND REINSTALL`.
+- A held `roomlerd.exe` leaves the new product registered and the old file running. `held_files.rs` keeps the updater from installing that release again at every check: `msiexec /i` of an installed product replaces nothing and restarts the service. Only `REINSTALL=ALL` finishes it, once the file is free and at most once a day.
+- A program or library added to the per-Machine package goes into `held_files::PROGRAM_FILES` too (a test compares them).
+- installer-smoke keeps Restart Manager off by policy, for the runner's sake, in every per-Machine step of the main Windows job but the one that tests it. The job `windows-held-files` sets no policy: its packages have the property, and only its last step starts from a released one.
 
 ⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113, `docs/installation.md`).
 - `RollbackSystemContext` runs the verb in the private property `RoomlerSystemContextUndo`. The table declares `disable-system-context`; `CaptureSystemContext` (`agents/roomler-msi-ca`, before `InstallInitialize`) writes `enable-system-context` when the live switch is on.

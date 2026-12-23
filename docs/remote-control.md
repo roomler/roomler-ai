@@ -258,7 +258,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 > ⚠️ **A supervised Mac's GUI worker runs no overlay** (FR-43: a GUI-session process cannot create a `utun`), yet it builds the peer for two kinds of session, and each needs the overlay's blocks by a different route:
 >
 > - **A session delegated from the daemon:** the daemon resolves the decision *with* its blocks (`agents/roomlerd/src/signaling.rs:5257`) and sends both in `SessionParams.rc_overlay` (`delegate.rs:753`).
-> - **The worker's OWN enrollment's sessions** (the per-user row) never cross the daemon, so the worker resolves them against its own footprint registry. The daemon fills it with `DelegateFrame::OverlayFootprint`: right after `Attached`, then the moment the daemon's footprint grows, ahead of any frame queued for the worker after it grew, and behind a `Pong` should the set have grown unannounced (`delegate.rs:2520`, `delegate.rs:2550`, `delegate.rs:2563`, `delegate.rs:2587`; the worker side is `delegate_worker.rs:524`, wired at `app.rs:5308`). Measured on 0.4.122, before this frame existed: the user row's session logged `overlay_blocks=0` and still offered the `utunN` v4 address, while a daemon-row session logged `overlay_blocks=1` and offered no overlay candidate at all.
+> - **The worker's OWN enrollment's sessions** (the per-user row) never cross the daemon, so the worker resolves them against its own footprint registry. The daemon fills it with `DelegateFrame::OverlayFootprint`: right after `Attached`, then the moment the daemon's footprint grows, ahead of any frame queued for the worker after it grew, and behind a `Pong` should the set have grown unannounced (`delegate.rs:2520`, `delegate.rs:2550`, `delegate.rs:2563`, `delegate.rs:2587`; the worker side is `delegate_worker.rs:524`, wired at `app.rs:5309`). Measured on 0.4.122, before this frame existed: the user row's session logged `overlay_blocks=0` and still offered the `utunN` v4 address, while a daemon-row session logged `overlay_blocks=1` and offered no overlay candidate at all.
 >
 > **Both kinds filter by the worker's footprint as it stands (#3359)**, unioned with what the session carried, so a delegated session handed an empty copy keeps the overlay out from the moment the daemon's push lands. The worker does not wait for a first push before it gathers: the daemon records the blocks before it creates the adapter and pushes them at once, and it writes the push ahead of any frame it queues for the worker afterwards, so an offer never reaches the worker ahead of a block the daemon already had. What is left is the push's own transit: a host candidate the worker gathers after the daemon's adapter has its address but before the push lands. That needs the push (a local socket, read by a worker loop that may be busy with another frame) to take longer than the adapter's creation and its address. The remote-side window above applies to the worker too.
 >
@@ -298,7 +298,7 @@ A session and a tunnel peer offer a host candidate on exactly the IPv6 addresses
 
 | Layout | The process that builds the peers | The switch it follows |
 |---|---|---|
-| Windows, the service | the worker the service starts in the console's session: as SYSTEM where SystemContext runs the machine's own enrollment, else as the person signed in there | the worker's own file, the machine's (`%ProgramData%`) for a SYSTEM worker and the person's (`%APPDATA%`) for the person's (`pick_config_path`, `agents/roomlerd/src/app.rs:1172`), unless the service's environment sets a value: the service reads no file for it, and hands that value on (FR-156's `LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:341`) |
+| Windows, the service | the worker the service starts in the console's session: as SYSTEM where SystemContext runs the machine's own enrollment, else as the person signed in there | the worker's own file, the machine's (`%ProgramData%`) for a SYSTEM worker and the person's (`%APPDATA%`) for the person's (`pick_config_path`, `agents/roomlerd/src/app.rs:1173`), unless the service's environment sets a value: the service reads no file for it, and hands that value on (FR-156's `LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:341`) |
 | Linux, a root daemon or a per-user one; Windows, a daemon run without the service | the daemon | its own file (`/etc/roomler/config.toml` for a Linux root daemon) and environment |
 | A one-row Mac | the root daemon, and the screen worker it starts for the person | the root daemon follows its own read. The worker, which is not root, is on only while the root daemon's status and its own read both say on, as the next row says; the root daemon hands the value it reads, from its environment or else its file, on to the worker as its environment (`worker_env_args`, `agents/roomlerd/src/macos_supervisor.rs:478`), which beats the worker's own file. So the worker's file counts only where the root daemon sets no value |
 | A two-row Mac, with the supervisor off (the default) or on | the per-user half, or the worker the root half supervises: a process that is not root and holds no overlay address | the root half's word and its own read: on only while both are on. The root half's status says the switch it follows (`NodeStatus::ice_host_ipv6`, `crates/localapi/src/lib.rs:535`), and the half's footprint feed (#4591) asks for that status and notes it (`record_machine_switch`, `agents/roomlerd/src/person_socket.rs:1200`), at start, at the next two-second look after the root half's socket is new, and at least once a minute. Until the first answer, and beside a root half older than the field, its own read stands alone; with no answer it keeps the last word it heard. With the supervisor on, the root half hands a value it sets on to the worker as its environment, as on a one-row Mac |
@@ -1216,7 +1216,7 @@ never through a literal of its own.
 ([`macos_supervisor.rs:197-233`](../agents/roomlerd/src/macos_supervisor.rs#L197-L233))
 reads three facts the daemon already holds. The first is its switches: root,
 `macos_supervise_gui_worker` and `macos_one_row`, set once at start
-([`app.rs:5297-5304`](../agents/roomlerd/src/app.rs#L5297-L5304)). The second
+([`app.rs:5298-5305`](../agents/roomlerd/src/app.rs#L5298-L5305)). The second
 is whether a worker holds the delegation channel. The third is the
 supervisor's last `Action`. It is pure, so it is tested on every OS. The map
 from `Action` is one `match` with no catch-all arm, so a new `Action` cannot
@@ -3278,7 +3278,7 @@ that needs it. It is closed when the stage's run ends. Three kinds, the first th
 The wait splits each tick in two ([`split`, `hires_wait.rs:65`](../agents/roomlerd/src/capture/hires_wait.rs#L65)).
 It sleeps on tokio until 2 ms before the tick, where a stop or a command still wakes it, and then
 waits the rest on the timer. Only those ≤ 2 ms block the thread. The daemon's process already
-holds `timeBeginPeriod(1)` from its start (rc.92, [`app.rs:1636`](../agents/roomlerd/src/app.rs#L1636)),
+holds `timeBeginPeriod(1)` from its start (rc.92, [`app.rs:1637`](../agents/roomlerd/src/app.rs#L1637)),
 and this adds none. A timer that fails warns once, and the stage then sleeps for the rest of its
 life. The session's line `FR-135 R12: this session's capture is paced by the stage's cadence
 alone` names the timer's kind.
@@ -4721,7 +4721,7 @@ account owns is refused (`:605`). An answer from the tray, from `roomlerd consen
 or from a native panel reaches the broker in process (`record_decision`, `:925`),
 which writes it there. `roomlerd consent` writes the file itself only when it
 cannot reach the device service, and then only a console-run agent in the same
-profile sees it (`consent_cmd`, [`app.rs:2640`](../agents/roomlerd/src/app.rs#L2640)).
+profile sees it (`consent_cmd`, [`app.rs:2641`](../agents/roomlerd/src/app.rs#L2641)).
 
 | The daemon's own folder | the file channel | questions and answers | the log, once at start |
 |---|---|---|---|
@@ -5060,7 +5060,7 @@ before FR-100 P3; the record is what the fleet's audit week is counted over.
   with its protections: public keys only, 16 per user (the oldest goes first), 256 users. They are why a later
   `enforce` can ask only about a browser the device has never met.
 - **A config does not move by itself** (#3387). A SystemContext worker runs the machine's own enrollment and
-  nothing else ([`pick_config_path`, `app.rs:1172`](../agents/roomlerd/src/app.rs#L1165)), so no daemon copies a
+  nothing else ([`pick_config_path`, `app.rs:1173`](../agents/roomlerd/src/app.rs#L1166)), so no daemon copies a
   person's config, or its `peer-auth/`, to the machine-global path any more: the copy after a healthy run and the
   key adoption #3096 added to it are gone. A key is read from its file or made there
   ([`load_or_make`, `peer_auth.rs:740`](../agents/roomlerd/src/peer_auth.rs#L740)). An administrator who moves an
@@ -7163,7 +7163,7 @@ session not yet live, and an external one, end as before FR-138.
 | What ends it | What the device does | Proven by |
 |---|---|---|
 | a stop or a restart | the `Shutdown` arm closes every peer | `arm_shutdown_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2414`); `a_terminal_exit_closes_kept_sessions_too` (`:2989`) |
-| an update | once the installer is running, the updater sends `true` on the daemon's shutdown watch, which the `Shutdown` arm reads | `an_update_reaches_the_shutdown_that_closes_every_peer` (`agents/roomlerd/src/updater.rs:10842`) |
+| an update | once the installer is running, the updater sends `true` on the daemon's shutdown watch, which the `Shutdown` arm reads | `an_update_reaches_the_shutdown_that_closes_every_peer` (`agents/roomlerd/src/updater.rs:10873`) |
 | sleep, a resume from suspend | the `Sleep` and `ResumeFromSuspend` arms close every peer. A pause of at least 120 s, measured at the RX deadline, is read as a resume (M2) | `arm_sleep_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2415`); `arm_resume_from_suspend_closes_every_peer` (`:2416`); `the_rx_deadline_reads_a_long_pause_as_a_resume_from_suspend` (`:3236`) |
 | `rc:goodbye`, a key rotation | the `Goodbye` and `KeyRotated` arms close every peer | `arm_goodbye_closes_every_peer` (`agents/roomlerd/src/session_table.rs:2429`); `arm_key_rotated_closes_every_peer` (`:2430`) |
 | a token refused at the next dial | every peer closes, kept ones included | `a_refused_token_closes_every_peer_kept_ones_included` (`agents/roomlerd/src/session_table.rs:2977`); `a_device_removed_during_the_gap_is_refused_at_its_redial_and_its_session_ends` (`crates/tests/src/rc_resume_claim_tests.rs:1180`) |
@@ -8296,7 +8296,7 @@ flowchart TD
 | errors slower than that | never make it wait, however many come with no datagram between them |
 | a datagram queued behind N errors | is read at most N × 100 µs + 20 ms after the first of them is, plus how late the last wait ends (one tick of a timer that keeps time), while each wait ends within 20 ms of its time; each wait that ends later adds what is past 20 ms, plus the reads' own time. After 40 ms with no error, the first 400 go at once |
 
-The wait ends 20 ms ahead rather than at none, so a timer that fires late (Windows' default tick is 15.6 ms; `roomlerd` asks for 1 ms, `agents/roomlerd/src/app.rs:1636`) costs none of the rate. 10,000 a second is twice the packets a second of the agent's fastest video (50 Mbit/s, `MAX_HIGH_BPS` at `agents/roomlerd/src/peer.rs:176`, in 1,200-byte packets is about 5,200), more than its own sends can draw back. Windows makes the port-unreachables of its own ports at about 250 a second, and when 2,000 sends drew them at once it queued 100 on a default socket and 191 on one with a 1 MiB buffer (measured on Windows 11, on loopback): 400 at once is more than it queues. A count of the errors since the last datagram cannot tell a flood from errors spread out. One that waited 10 ms before each read past the 64th made 100 port-unreachables 1 ms apart wait 460 ms, read at most 100 a second, fewer than Windows makes, and kept a datagram behind a flood for seconds (the cells below).
+The wait ends 20 ms ahead rather than at none, so a timer that fires late (Windows' default tick is 15.6 ms; `roomlerd` asks for 1 ms, `agents/roomlerd/src/app.rs:1637`) costs none of the rate. 10,000 a second is twice the packets a second of the agent's fastest video (50 Mbit/s, `MAX_HIGH_BPS` at `agents/roomlerd/src/peer.rs:176`, in 1,200-byte packets is about 5,200), more than its own sends can draw back. Windows makes the port-unreachables of its own ports at about 250 a second, and when 2,000 sends drew them at once it queued 100 on a default socket and 191 on one with a 1 MiB buffer (measured on Windows 11, on loopback): 400 at once is more than it queues. A count of the errors since the last datagram cannot tell a flood from errors spread out. One that waited 10 ms before each read past the 64th made 100 port-unreachables 1 ms apart wait 460 ms, read at most 100 a second, fewer than Windows makes, and kept a datagram behind a flood for seconds (the cells below).
 
 **Why a rule in the reader, not `SIO_UDP_CONNRESET` off.** The ioctl would be set at every bind, and the sockets reach the agent as webrtc-util's type-erased `Arc<dyn Conn>`, so each bind would need a downcast, `windows-sys` and `unsafe`. It would not cover 10040, nor 10052 short of a second ioctl (`SIO_UDP_NETRESET`), and a reader that ended for any other reason would still say nothing. One rule in the one reader covers every local candidate, whatever bound its socket, and its cells reach it on every platform.
 
@@ -10978,7 +10978,7 @@ console with such a process is stand-in D. With the launcher's daemon
 (`roomlerdw.exe`) the record reached `SucceededVerified`, with no event 10002.
 Since #4302 a watcher the updater stages in its own staging folder is stand-in C:
 everything the copy loads sits beside it, and `CREATE_NO_WINDOW` alone gives it a
-console of its own (`watcher_creation_flags`, `agents/roomlerd/src/updater.rs:3124`).
+console of its own (`watcher_creation_flags`, `agents/roomlerd/src/updater.rs:3155`).
 Read on per-Machine hops ([the cells](https://github.com/gjovanov/roomler-ai/issues/4302#issuecomment-7099732479)):
 from the released 0.4.233 the installer's second Restart Manager session named the
 staged watcher (event 10002, application type console) and ended it before its verdict;
@@ -10993,9 +10993,9 @@ wedged.
 
 | Log | Written by | Lives |
 |---|---|---|
-| `<msi>.log` | the first attempt (`next_msi_log`, `agents/roomlerd/src/updater.rs:2115`) | next to the MSI, until the startup sweep removes the staging dir, 1 h or more later |
+| `<msi>.log` | the first attempt (`next_msi_log`, `agents/roomlerd/src/updater.rs:2129`) | next to the MSI, until the startup sweep removes the staging dir, 1 h or more later |
 | `<msi>.2.log`, `<msi>.3.log` | each later attempt on the same path | the same |
-| `<log_dir>/msi-wedged.log` | the watcher, copied before its retry (`keep_wedged_log`, `agents/roomlerd/src/post_install.rs:1059`) | until the next wedge moves it to `msi-wedged.prev.log` |
+| `<log_dir>/msi-wedged.log` | the watcher, copied before its retry (`keep_wedged_log`, `agents/roomlerd/src/post_install.rs:1098`) | until the next wedge moves it to `msi-wedged.prev.log` |
 
 The record's `note` in `last-install.json` names the kept copy.
 
@@ -11165,22 +11165,22 @@ Each one now marks its run clean before it ends, through
 
 - `run_cmd` opens the run's book once the start's mark is saved, or kept for
   the start's settle while another run holds the one-row lock (FR-155 P3b)
-  ([`app.rs:4663-4674`](../agents/roomlerd/src/app.rs#L4663-L4674)), and never on the
+  ([`app.rs:4664-4675`](../agents/roomlerd/src/app.rs#L4664-L4675)), and never on the
   read-only view an unenrolled GUI worker runs on (FR-43 P3a). It shares the
   P6 write lock with the book
-  ([`app.rs:5172`](../agents/roomlerd/src/app.rs#L5172)).
+  ([`app.rs:5173`](../agents/roomlerd/src/app.rs#L5173)).
 - The mark takes that lock, reads the file again, calls
   `mark_clean_shutdown` and saves, on a thread of its own. The end waits for
   it at most `MARK_BUDGET` (2 s) and then exits anyway. A mark that comes too
   late leaves the run counted, as before #4292, and never holds the exit.
 - On a Mac, root's daemon takes the one-row lock before that write lock,
   within the same budget (FR-155 P3b): the book holds the run's one-row gate
-  ([`app.rs:5174`](../agents/roomlerd/src/app.rs#L5174)), and the mark's
+  ([`app.rs:5175`](../agents/roomlerd/src/app.rs#L5175)), and the mark's
   thread tries the lock every 100 ms for 1.8 s at most, so it answers inside
   the budget
   ([`run_end.rs:252-282`](../agents/roomlerd/src/run_end.rs#L252-L282)). The
   stop's own mark takes it the same way
-  ([`app.rs:6287-6301`](../agents/roomlerd/src/app.rs#L6287-L6301)). A mark
+  ([`app.rs:6288-6302`](../agents/roomlerd/src/app.rs#L6288-L6302)). A mark
   that cannot have it in time is not written: the next start reads the run as
   ended by its host while the lock is still held, and counts it once the lock
   is free.
@@ -11206,7 +11206,7 @@ which has no API (`boot_id.rs`). Measured on a Win11 guest: the registry's
 copy and KUSER both read 7 before three restarts and 10 after.
 
 ⚠️ **The bookkeeping runs after preflight**
-([`agents/roomlerd/src/app.rs:4665`](../agents/roomlerd/src/app.rs#L4665),
+([`agents/roomlerd/src/app.rs:4666`](../agents/roomlerd/src/app.rs#L4666),
 a 15 s budget). A daemon that dies before it is not counted, and marks
 nothing. This is the one crash loop the ladder cannot see.
 
@@ -11230,12 +11230,12 @@ when digest is absent (pre-2024 releases or proxy that doesn't
 yet forward the field).
 
 **`updater::pin_version(tag)`**
-([`agents/roomlerd/src/updater.rs:1861`](../agents/roomlerd/src/updater.rs#L1861)) fetches one
+([`agents/roomlerd/src/updater.rs:1865`](../agents/roomlerd/src/updater.rs#L1865)) fetches one
 release by its tag, for the rollback and for an operator's pinned update (`rc:agent.update`). It
 looks the release up in the update feed on roomler.ai first (`/api/agent/latest-release`, or
 `ROOMLERD_UPDATE_URL`), the list the update check reads. Only when the feed cannot name the tag
 does it ask GitHub's by-tag endpoint, `https://api.github.com/repos/.../releases/tags/<tag>`, and
-it logs that fallback (#3818, `release_sources`, `:1707`). A tag can be missing from the feed
+it logs that fallback (#3818, `release_sources`, `:1711`). A tag can be missing from the feed
 because the feed lists only GitHub's newest page of releases (48 agent releases on 2026-11-13), or
 the feed can be down. A pinned lookup runs on one device, once per crash loop or once per pin, so
 there reaching the release counts for more than a single origin. Before #3818 it asked GitHub
@@ -11252,7 +11252,7 @@ again. That flag reads "handled" on Windows, where nothing is attempted.
 It is cleared by `record_clean_run_at`, so one sentinel per clean-run
 cycle. The rest depends on whether the installer here can go back at
 all (`updater::ROLLBACK_CAN_DOWNGRADE`,
-[`agents/roomlerd/src/updater.rs:1841`](../agents/roomlerd/src/updater.rs#L1841), #3289):
+[`agents/roomlerd/src/updater.rs:1845`](../agents/roomlerd/src/updater.rs#L1845), #3289):
 
 | Platform | What it does | Read |
 |---|---|---|

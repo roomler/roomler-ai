@@ -93,12 +93,12 @@ proxy for that. Falling back to the tarball when a Debian host somehow lacks the
 New `install_tarball_linux` alongside `run_linux_install_candidates`.
 
 ⚠️ **It has no privilege ladder**, whatever this design first said. It refuses any
-non-root daemon (`agents/roomlerd/src/updater.rs:2507-2516`). It places the files
+non-root daemon (`agents/roomlerd/src/updater.rs:2538-2547`). It places the files
 in-process rather than running one command it could hand to `sudo`, so there is
 nothing to escalate. A per-user tarball install therefore never updated (#2046)
 until FR-96 gave it a root helper ([below](#the-update-half-of-a-per-user-install-fr-96)).
 The `.deb`'s ladder for a non-root daemon is `pkexec`, then `sudo -n`
-(`linux_install_candidates`, `updater.rs:2452-2467`). Every rung hands dpkg the options in
+(`linux_install_candidates`, `updater.rs:2483-2498`). Every rung hands dpkg the options in
 [Every package install keeps an edited configuration file and asks nothing](#every-package-install-keeps-an-edited-configuration-file-and-asks-nothing-3932).
 
 1. Extract to a staging dir under the same filesystem as `/usr`.
@@ -132,8 +132,8 @@ its own updater's next check installed the release a second time.
 
 Since #2724, on Linux, the command restarts the daemon running beside it once its
 install has completed, the way `roomler restart` does
-(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:7066`, called
-at `app.rs:7043`):
+(`restart_daemon_beside_self_update`, `agents/roomlerd/src/app.rs:7084`, called
+at `app.rs:7061`):
 
 ```mermaid
 sequenceDiagram
@@ -155,7 +155,7 @@ sequenceDiagram
 
 - **Only onto a proven binary.** The file the command was started as, read before
   the install replaces it, must answer `--version` as the release just installed
-  (`beside_daemon_after_install`, `agents/roomlerd/src/post_install.rs:2077`).
+  (`beside_daemon_after_install`, `agents/roomlerd/src/post_install.rs:2116`).
   Otherwise the service keeps its image: P2b's rule for the same question.
 - **The daemon's refusals stand** (FR-84 D3, `roomler restart`'s client,
   `agents/roomler-cli/src/localclient.rs:1657`): `local_restart_enabled = false`,
@@ -557,9 +557,9 @@ FR-117 P1 gives it the daemon's version through the same owner, trust path and c
 
 | Host | Who moves the companion | When |
 |---|---|---|
-| system install | the root daemon, inside `run_periodic` (`agents/roomlerd/src/updater.rs:3911`) | after every check that installs nothing; at the start after an update (`:3681`, the cooldown would otherwise make it wait the full interval); after an operator's push (`:3828`) |
-| per-user install, helper enabled | `roomlerd update-helper` (`updater.rs:5568`) | every run, BEFORE the install cooldown: the run the daemon's restart wakes right after an update is exactly the one that must move it |
-| per-user daemon itself | nobody: it cannot install | at its start, a skew it can see wakes the helper (`updater.rs:3585`, `package_needs_sync`) |
+| system install | the root daemon, inside `run_periodic` (`agents/roomlerd/src/updater.rs:3942`) | after every check that installs nothing; at the start after an update (`:3712`, the cooldown would otherwise make it wait the full interval); after an operator's push (`:3859`) |
+| per-user install, helper enabled | `roomlerd update-helper` (`updater.rs:5599`) | every run, BEFORE the install cooldown: the run the daemon's restart wakes right after an update is exactly the one that must move it |
+| per-user daemon itself | nobody: it cannot install | at its start, a skew it can see wakes the helper (`updater.rs:3616`, `package_needs_sync`) |
 | non-root daemon, no helper | nobody | one INFO line, never a password prompt |
 
 - **In the updater's loop, never beside it.** The daemon's own install and the companion's run in
@@ -611,7 +611,7 @@ our stdin.
 
 | Road | Command | stdin |
 |---|---|---|
-| the daemon's own package, as root: a system daemon, or FR-96's helper (`linux_install_candidates`, `agents/roomlerd/src/updater.rs:2452-2467`) | `apt-get install -y -o Dpkg::Options::=--force-confold <deb>`, then `dpkg --force-confold --install <deb>` | `/dev/null` (`run_linux_install_candidates`, `:2649`) |
+| the daemon's own package, as root: a system daemon, or FR-96's helper (`linux_install_candidates`, `agents/roomlerd/src/updater.rs:2483-2498`) | `apt-get install -y -o Dpkg::Options::=--force-confold <deb>`, then `dpkg --force-confold --install <deb>` | `/dev/null` (`run_linux_install_candidates`, `:2680`) |
 | the daemon's own package, not root | `pkexec`, then `sudo -n`, in front of the same `apt-get` | `/dev/null` |
 | the companion's package (`install_commands`, `agents/roomlerd/src/companion/package_sync.rs:138`) | `apt-get install -y --no-remove -o DPkg::Lock::Timeout=60 -o Dpkg::Options::=--force-confold <deb>`, with `INSTALL_ENV` | `/dev/null` (`run_bounded`) |
 | the tunnel CLI's `self-update` (`dpkg_install_args`, `agents/roomler-cli/src/update.rs:740`) | `dpkg --force-confold -i <deb>` | the person's terminal; dpkg asks nothing there either |

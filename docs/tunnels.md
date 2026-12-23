@@ -1330,7 +1330,7 @@ by silence. The wait holds where the stop waits for the loop: the primary org's 
 a stop the daemon decided itself (an update, a rollback, a requested restart) and before
 exit 7. ⚠️ A stop from the operating system (a signal, a service stop) waits 200 ms for
 the loops and then goes on to end the runtime, whatever a loop is still doing
-(`agents/roomlerd/src/app.rs:6213` and `:6224`). No wait in the loop extends that. What
+(`agents/roomlerd/src/app.rs:6214` and `:6225`). No wait in the loop extends that. What
 P5-0 changes there: once the sweep is reached every close starts at once, where before
 each stood behind the one before it.
 
@@ -3108,7 +3108,7 @@ or said not to be used, the two places are compared (`one_place`, `config.rs:279
   config keeps it. Once the profile has synced, the others find none, and each one enrolled
   there is a client of its own.
 - **An uninstall** with `install.ps1 -Uninstall` keeps the client's `config` folder and removes
-  the rest of its install folder (`scripts/install.ps1:595-603`).
+  the rest of its install folder (`scripts/install.ps1:605-613`).
 
 | switch | off means |
 |---|---|
@@ -3804,8 +3804,8 @@ has the builder and its refusals.
   download connects within 30 s, as the setup wizard's download does, so a
   handshake that never finishes ends in half a minute, not ten.
 - **The self-update keeps the daemon's own wholes**: 30 s for its update check
-  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:950`) and 600 s for its
-  download (`download_asset`, `:1445`). The largest tunnel artifact, the macOS
+  (`fetch_releases_from`, `agents/roomlerd/src/updater.rs:954`) and 600 s for its
+  download (`download_asset`, `:1449`). The largest tunnel artifact, the macOS
   tarball (13.0 MiB at tunnel-v0.4.215), arrives within 600 s at an average of
   23 KB/s.
 - **The roster's is the shortest**, because a connection waits on it: a SOCKS
