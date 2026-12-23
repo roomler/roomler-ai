@@ -1664,7 +1664,8 @@ What FR-167 carries:
   and R16 (the docs). R14 is dropped: S5 did not read red.
 - **The flips and deletes** of the paths in §2 but for `encode_stage` and `cell_table`, each on the
   delete gate as FR-167 §3 states it (7 days since the flip, by its D21).
-- **19 of the 25 criteria** that moved from FR-135's §9 as open boxes. Its AC18 extends this doc.
+- **19 of the 25 criteria** that moved from FR-135's §9 as open boxes. Seven of them are cut in two: the
+  part that a phase below brings is FR-170's. Its AC18 extends this doc.
 
 What FR-170 carries:
 
@@ -1673,7 +1674,8 @@ What FR-170 carries:
   its second, the DataChannel's pump and open, are §15).
 - **R11 and R11b** (the RTP sink, and one encoder door).
 - **R15** (the remaining deletions), and then both switch lists, empty and removed.
-- **The other six criteria**, FR-70's open ones, and the docs: its AC9 takes this doc to the end state.
+- **The other six criteria**, its part of those seven, FR-70's open ones, and the docs: its AC9 takes
+  this doc to the end state.
 
 ---
 

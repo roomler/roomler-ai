@@ -27,6 +27,8 @@ Each loop has its own copy of the pacing, rate and recovery rules, so a fix has 
 
 **Why it is an FR of its own.** FR-167 held both the near work, which can be read in the field soon, and this work, which cannot start its deletes until that near work is on by default. The operator split them on 2026-12-23, so that FR-167 can close on what it reads.
 
+**What it also closes.** Six of FR-167's criteria moved here whole. Seven more were cut in two, by the operator's decision: the part that one of these phases brings is an open box here (AC10 to AC16), and the rest closes in FR-167. The two halves together are the whole criterion, so no bar is lower.
+
 **What it waits for (§3.3).** Three of FR-167's paths must be on by default before R8's loop can be. One of them, `dc_sink`, is held for the operator's decision (FR-167's D38).
 
 **Words used below:**
@@ -91,7 +93,7 @@ A phase's kill switch is an entry in `rc_media_legacy`, which sends a session ba
 | **R11** `RtpSink`: RTP as a way out of the loop (D24) | §6.7, §6.8 | `rtp_sink` | R8. W-1 (#3272) is closed | The receiver's bandwidth estimate reaches no controller, RTP's counters reach no store, and the sender does not slow down on loss (#5062) → the estimate and **a rate cut from the loss the receiver reports** both reach the controller, the counters are in `rc:session.stats`, and L4 is within spread on the RTP cell | `media_pump`. Before it: H.264 on `<video>`, forced on each OS |
 | **R11b** one encoder door | §6.4 | `recording_door` | R11 | Recording opens encoders through both old doors → one; FR-85's recording read within spread | none of its own: the two doors go in R15 |
 | **R15** the remaining deletions | §4.3, §7.1 | none: it runs only on a counter at zero | R10 and R11b here; R12 and R13's second PR in FR-167; every entry of the two keys retired | → the ledger's `delete outright` rows closed, both keys removed, and D18's channel transfer deleted if no browser class gained | is the delete |
-| **R16b** the docs, and the close | §9 | none: docs only | R15 | → AC9 | — |
+| **R16b** the docs, and the close | §9 | none: docs only | R15 | → AC9 and AC15 | — |
 
 **What is built, on master `06c49d20b1`.** Every one of these is off by default (`agents/roomlerd/src/media_paths.rs:298-314`).
 
@@ -154,13 +156,14 @@ flowchart TD
 - **An entry whose old code is still in the tree.** AC5 asks for both keys empty, so what FR-167 has not deleted by its close is owed here.
 - **FR-167's AC12 (above 60 fps), only if it is still red then.** It is FR-167's today, and it has no box here. If it moves, it takes the next free number here.
 
-Some criteria that stay in FR-167 need a phase of this FR. FR-167 §4 names each one ("What a criterion here needs from FR-170").
+Seven criteria of FR-167 are cut in two between the FRs: AC10 to AC16 in §4. FR-167 §4 maps the halves ("Where seven criteria were cut in two").
 
 ## 4. Acceptance criteria
 
-**How to read a moved criterion.** AC1 to AC6 keep FR-135's text word for word.
+**How to read a moved criterion.** AC1 to AC6 keep FR-135's text word for word. AC10 to AC16 are each a half of a criterion that stays in FR-167: the box quotes the words it comes from, and then says what is owed here, which phase brings it and what proves it.
 
-- In that text, a §, ACk, Dn, Rn, Sn or Nn is FR-135's, read at FR-135's closing pin, and a bare path is under `agents/roomlerd/src/`.
+- In FR-135's text, a §, ACk, Dn, Rn, Sn or Nn is FR-135's, read at FR-135's closing pin, and a bare path is under `agents/roomlerd/src/`.
+- In AC10 to AC16, outside the quoted words, a § is FR-135's too unless it says "this spec's", and an ACk is this FR's.
 - Where it cites FR-135 §7.1's steps or delete gate, they bind as §3.1 says.
 - "The close" and "the closing PR" are this FR's.
 - An `S` cell is one that a real session has proven (FR-135 §5).
@@ -176,6 +179,13 @@ Some criteria that stay in FR-167 need a phase of this FR. FR-167 §4 names each
 | AC7 | — | — | FR-70's open criteria | R8 |
 | AC8 | — | — | this FR's measured gain | every phase |
 | AC9 | — | — | docs | R16b |
+| AC10 | AC3, in part | AC4 | nothing silent | R8, R10, R11 |
+| AC11 | AC5, in part | AC6 | capture owns pacing | R8, R11 |
+| AC12 | AC10, in part | AC11 | a session proves a cell | R8, R11 |
+| AC13 | AC11, in part | AC12 | the SLOs | R8, R10, R11 |
+| AC14 | AC17, in part | AC18 | the field route | R8, R10, R11, R11b |
+| AC15 | AC18, in part | AC19 | docs, beside AC9 | R16b, for all five |
+| AC16 | AC25, in part | AC27 | the end-to-end headline | R8, R10, R11 |
 
 - [ ] **AC1 (FR-167 AC8, moved here from #4958 on 2026-12-23; one loop):** one encode loop serves every transport. `media_pump`, `media_pump_vp9_444_dc` and `media_pump_ffmpeg_dc` no longer exist, each deleted on §7.1's gate, and the two encoder front doors are one. Each `S` cell is named on the new path or on the list the operator signed. Each `⚠️` and each FR or rc reference in those pumps is carried or named obsolete.
 - [ ] **AC2 (FR-167 AC9, moved here from #4958 on 2026-12-23; one table):** probe, hello, pick and open derive from `CellTable`. Dv1-Dv20 each closed or named. A generated hello is byte-identical except where a PR names the change.
@@ -192,6 +202,35 @@ Some criteria that stay in FR-167 need a phase of this FR. FR-167 §4 names each
   - (f) before R8's first canary, FR-70's driven reads: S1, S2, B3's green, the dims move on QSV and the Priority move on a relayed path, each with `plan_divergences` at zero (FR-70 AC10, whose week is met: 0 of 129 sessions). By FR-70's amendment of 2026-12-15, B3 is the exception to "before": the lab cannot reach its shape, so its green is read on fleet devices during that canary.
 - [ ] **AC8 (this FR's measured gain):** at the close, this spec's §9 states the measured gain of each phase this FR builds beside FR-135 §7.4's expected one: the instrument, a before and an after read on the same host, load and method in one window, and the change in absolute and relative terms, by FR-135 §14's method. A before is read while its old code still exists, by the path's `rc_media_legacy` entry, on the same build, so no `delete` PR merges before its path's pair is in §9. A phase with no pair says why.
 - [ ] **AC9 (docs):** `docs/rc-media-pipeline.md` describes the end state, in house style: one loop with two ways out, one table and one door, its mermaid picture redrawn, and `file:line` anchors read at master. `docs/remote-control.md`, `docs/encoders.md`, `docs/rate-control.md` and `docs/remote-config.md` no longer describe the deleted loops, Media Foundation or the two keys as current. Each doc's row in `docs/README.md`'s index says what it now covers.
+- [ ] **AC10 (the part of FR-167 AC3 that R8, R10 and R11 bring, moved here from #4958 on 2026-12-23; nothing silent):** from "every arrow in §6.9, forced, reaches the page with its reason. A stage's exit reaches the viewer. Nothing logs "hardware" for a software MFT." Owed here:
+  - **on the VP9 loop (R8) and over RTP (R11):** every arrow of §6.9 that a session there can take, forced, reaches the page with its reason, the fall into a software cell and "nothing opens" among them. A stage's exit there, forced, reaches the viewer;
+  - **on every path (R10):** nothing logs "hardware" for a software MFT;
+  - **the proof:** the forced reads of R8's and R11's GREEN (§7.5), each in this spec's §8 with its build, and R10's PR that deletes Media Foundation.
+- [ ] **AC11 (the part of FR-167 AC5 that R8 and R11 bring, moved here from #4958 on 2026-12-23; capture owns pacing):** from "no stage sleeps to pace, on any transport, with two named exceptions: GDI's timer at the cadence, and the floor on a cell S13 keeps on one device. `next_frame`'s six meanings of `Ok(None)` are gone." Owed here:
+  - **on the VP9 loop (R8) and over RTP (R11):** both sentences, with the same two exceptions. Today each of those pumps sleeps to pace itself (`agents/roomlerd/src/peer.rs:4775`, `:2984`) and reads the bare `Ok(None)`;
+  - **the proof:** a session on each path that the capture stage paces, in this spec's §8, and the two delete PRs, which name every sleep and every `Ok(None)` that goes with the pump.
+- [ ] **AC12 (the part of FR-167 AC10 that R8 and R11 bring, moved here from #4958 on 2026-12-23; a session proves a cell):** from "§5's statuses come from one bounded query over N16. No cell reads `S` without a painted count on a named build on the loop then shipping." Owed here:
+  - **R11:** an RTP session writes its cell and its painted count to its row, so that the one query covers RTP's cells too;
+  - **R8 and R11:** at this FR's close, no cell reads `S` without a painted count on a named build on the one loop. AC1 asks that each `S` cell is named; this box asks for its painted count;
+  - **the proof:** the query, run at the close, with its result in this spec's §8.
+- [ ] **AC13 (the part of FR-167 AC11 that R8, R10 and R11 bring, moved here from #4958 on 2026-12-23; the SLOs):** from "each row of §3.4 and §3.5 on a reachable cell reads within its target, or a move the operator signed, with its measurement and never below today's baseline. A miss with no signed move stays open." Owed here, by the same rule:
+  - **"Pump death", on the VP9 loop (R8) and over RTP (R11);**
+  - **"Backpressure drops" and "Superseded frames", on the same two:** the sink and the capture stage that count them reach those paths only with the one loop;
+  - **over RTP, each other row of §3.5 that is read from the session's own counters,** which reach no store before R11;
+  - **"Colour", on Media Foundation's cells:** 20 today, against a target of 2. R10 retires them, and the row closes when no session can open one;
+  - **the proof:** each row's read on the release that carries the flip, in this spec's §8, and R10's delete PR.
+- [ ] **AC14 (the part of FR-167 AC17 that R8, R10, R11 and R11b bring, moved here from #4958 on 2026-12-23; the field route):** from "each cell of §12 and each row of §7.5's reach table is read, or names who owes it and why not." Owed here:
+  - **the reach table's rows R8, R10, R11 and R11b:** the arms and sessions each row names are read before that phase's flip, or the row names who owes them and why not;
+  - **the proof:** one line for each row in this spec's §8, with the build.
+- [ ] **AC15 (the part of FR-167 AC18 that the five phases bring, moved here from #4958 on 2026-12-23; docs):** from "`docs/remote-control.md` (the graph, stages, ladder, `rc:media-plan`), `docs/encoders.md` (`CellTable` and proof), `docs/rate-control.md` (the order and the ceiling), `docs/testing.md` (the instruments), and `docs/rc-media-pipeline.md`, extended from what FR-135 built to the end state". AC9 carries `docs/rc-media-pipeline.md` and the index rows, and of the others it asks only that they no longer describe what was deleted. Owed here, what AC9 lacks: the other four describe the end state, in house style, with mermaid and `file:line` anchors:
+  - `docs/remote-control.md`: the one loop's graph, its stages, and the ladder on both ways out;
+  - `docs/encoders.md`: `CellTable` as what the probe, the offer, the pick and the open all read, and a cell's proof;
+  - `docs/rate-control.md`: the order and the ceiling, as the one loop's controller applies them;
+  - `docs/testing.md`: the instruments these phases add, RTP's counters among them;
+  - **the proof:** R16b's PR.
+- [ ] **AC16 (the part of FR-167 AC25 that R8, R10 and R11 bring, moved here from #4958 on 2026-12-23; the end-to-end headline):** from "Beside them, the end-to-end headline before and after the whole FR: §3.4's input to paint per reachable cell and tier, and §3.5's delivered rate against the granted." FR-167 reads its after when it closes. Owed here:
+  - **the headline read again at this FR's close, on the one loop:** the same hosts, cells, tiers and method, so that the whole program has its after. A cell that nobody can reach then names who owes it. AC8 is each phase's own pair, and does not hold this;
+  - **the proof:** the readings in this spec's §9, beside FR-135 §14's before and FR-167's after.
 
 ## 5. Open decisions
 
@@ -238,11 +277,11 @@ Some criteria that stay in FR-167 need a phase of this FR. FR-167 §4 names each
 | Date | What | Result | Link |
 |---|---|---|---|
 | 2026-12-16 | R8's RED on agent 0.4.249, which has no `encode_stage`: a Linux lab guest with no GPU, libvpx VP9 over the data channel, seven sessions from one headless Edge over a direct path. A resize every 10 s, and an encoder forced to exit | **RED, both.** The encoder was rebuilt inside the loop at 42 of 42 changes, with an open of 18 / 32 / 37 ms at p50 / p90 / max against a 33 ms frame. After the forced exit the agent's log named the reason, and the page got none (`stopped: null`) and tried again without end. The viewer's box was at 91-100 % CPU, so the GREEN has to be read at a like viewer load | [#5004](https://github.com/roomler/roomler-ai/issues/5004#issuecomment-7754345892) |
-| 2026-12-23 | The operator split FR-167: R8, R10, R11, R11b and R15 moved here, with FR-167's AC8, AC9, AC14, AC15, AC16 and AC20, and FR-70's open criteria | No code changed. The phases keep their names, their switches and their issues | [#4958](https://github.com/roomler/roomler-ai/issues/4958) |
+| 2026-12-23 | The operator split FR-167: R8, R10, R11, R11b and R15 moved here, with FR-167's AC8, AC9, AC14, AC15, AC16 and AC20, the part of seven more that these phases bring (AC10 to AC16), and FR-70's open criteria | No code and no bar changed. The phases keep their names, their switches and their issues | [#4958](https://github.com/roomler/roomler-ai/issues/4958) |
 
 ## 9. Results: the measured gain
 
-AC8 closes on this section. A pair is read by FR-135 §14's "How a pair is read", unchanged. The rows came from FR-167 §9 on 2026-12-23.
+AC8 and AC16 close on this section. A pair is read by FR-135 §14's "How a pair is read", unchanged. The rows came from FR-167 §9 on 2026-12-23.
 
 | Phase | Expected gain (FR-135 §7.4) | Pair, by its switch (FR-135 §14's row) | Before | After | Change |
 |---|---|---|---|---|---|
@@ -251,3 +290,5 @@ AC8 closes on this section. A pair is read by FR-135 §14's "How a pair is read"
 | **R11** | −978 lines net | `rtp_sink`: L4 on the RTP cell, no worse. R11 ports RTP (D24's ruling of 2026-12-16), so its pair is owed | owed | owed | — |
 | **R11b** | One encoder door | `recording_door`: FR-85's recording read, no worse | owed | owed | — |
 | **R15** | −500 lines; the knobs at §4.3's end state | no pair: deletions on counters at zero (AC3, AC4) | — | — | — |
+
+**The end-to-end headline (AC16):** owed at the close. Its before is FR-135 §14's, and FR-167's after stands in the same rows.
