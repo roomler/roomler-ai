@@ -130,3 +130,51 @@ async fn testapp_teardown_drops_its_database() {
          mid-run."
     );
 }
+
+/// A row past its TTL stays for as long as its test runs (#4894).
+///
+/// Tests seed rows on fixed days, and MongoDB's TTL pass, one a minute over
+/// the whole server, deletes a seeded row that is past its index's age
+/// whenever the pass falls inside the test. The growth digest tests' crashes
+/// of 2026-10-01 went that way from 2026-10-31 on. The pass is asked for once
+/// a second here, so a monitor that is on shows itself at once.
+#[tokio::test]
+async fn a_row_past_its_ttl_stays_while_its_test_runs() {
+    let app = TestApp::spawn().await;
+    let crashes = app.db.collection::<bson::Document>("agent_crashes");
+    let indexes = crashes
+        .list_index_names()
+        .await
+        .expect("listIndexes should succeed");
+    // ⚠️ Load-bearing: without the TTL index the row stays whatever the
+    // monitor does.
+    assert!(
+        indexes.iter().any(|n| n == "reported_at_1"),
+        "precondition failed: agent_crashes has no reported_at index: {indexes:?}"
+    );
+    crashes
+        .insert_one(bson::doc! {
+            "reported_at": bson::DateTime::from_millis(1_790_812_800_000), // 2026-10-01
+        })
+        .await
+        .expect("the expired row");
+
+    let admin = app.db.client().database("admin");
+    let pass_every = |secs: i32| bson::doc! { "setParameter": 1, "ttlMonitorSleepSecs": secs };
+    admin
+        .run_command(pass_every(1))
+        .await
+        .expect("setParameter ttlMonitorSleepSecs");
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    let left = crashes.count_documents(bson::doc! {}).await;
+    admin
+        .run_command(pass_every(60))
+        .await
+        .expect("setParameter ttlMonitorSleepSecs back");
+
+    assert_eq!(
+        left.expect("count"),
+        1,
+        "a TTL pass deleted a row this test had just seeded"
+    );
+}
