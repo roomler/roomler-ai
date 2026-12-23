@@ -398,8 +398,8 @@ Both tabs follow their org (#4248). The route reuses the two sections when only
 the org id in the URL changes, so each watches its `tenantId` prop, from the start
 and on every change, instead of loading once on mount. A change closes an editor
 or a delete prompt left open on the previous org's row, whose save would go to the
-new org (`components/admin/TunnelPoliciesSection.vue:835`,
-`components/admin/OverlayAclSection.vue:685`). The stores the tabs read (devices,
+new org (`components/admin/TunnelPoliciesSection.vue:836`,
+`components/admin/OverlayAclSection.vue:686`). The stores the tabs read (devices,
 tunnel clients, overlay nodes, roles, members and the two policy lists) hold one
 org's rows at a time and record which. A fetch for another org drops the rows at
 once, only the latest fetch writes, and a save answered for another org leaves the
@@ -724,7 +724,8 @@ the flag, or the bell will navigate it away. `inAppLink.spec.ts` locks the three
 helper (`utils/shortId.ts`, #4214), with its kind before it where the kind is not clear:
 `Node …a1b2c3`. An ObjectId starts with its creation time, so the first characters of two
 devices enrolled together are the same. `shortId.spec.ts` fails on a component that cuts
-an id by itself. The policy tabs' chips hold the whole id in their title.
+an id by itself. The policy tabs' chips (`IdChip.vue`) hold the whole id in their title and
+copy it on a click, a tap, Enter or Space.
 
 **Stores** use the Pinia setup pattern: `defineStore('name', () => { … })`.
 

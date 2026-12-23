@@ -134,28 +134,28 @@
               </div>
             </td>
             <td data-label="Sources">
-              <v-chip
+              <IdChip
                 v-for="(s, i) in p.sources"
                 :key="`s-${i}`"
                 size="x-small"
                 variant="tonal"
                 class="mr-1 mb-1"
-                :title="'id' in s ? s.id : undefined"
+                :id="'id' in s ? s.id : undefined"
               >
                 {{ selectorLabel(s) }}
-              </v-chip>
+              </IdChip>
             </td>
             <td data-label="Via">
-              <v-chip
+              <IdChip
                 v-for="(t, i) in p.via"
                 :key="`t-${i}`"
                 size="x-small"
                 variant="tonal"
                 class="mr-1 mb-1"
-                :title="'id' in t ? t.id : undefined"
+                :id="'id' in t ? t.id : undefined"
               >
                 {{ targetLabel(t) }}
-              </v-chip>
+              </IdChip>
             </td>
             <td data-label="Destinations">
               <div v-for="(d, i) in p.destinations" :key="`d-${i}`" class="text-caption">
@@ -420,6 +420,7 @@ import {
 import { useOverlayRoutesStore } from '@/stores/overlayRoutes'
 import { useNodeLabel } from '@/composables/useNodeLabel'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
+import IdChip from '@/components/common/IdChip.vue'
 import { useRoleStore } from '@/stores/role'
 import { useMembersStore, type Member } from '@/stores/members'
 import { shortId } from '@/utils/shortId'

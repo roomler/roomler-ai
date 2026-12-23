@@ -95,28 +95,28 @@
               </div>
             </td>
             <td data-label="Subjects">
-              <v-chip
+              <IdChip
                 v-for="(s, i) in p.subjects"
                 :key="i"
                 size="x-small"
                 variant="tonal"
                 class="mr-1 mb-1"
-                :title="'id' in s ? s.id : undefined"
+                :id="'id' in s ? s.id : undefined"
               >
                 {{ subjectLabel(s) }}
-              </v-chip>
+              </IdChip>
             </td>
             <td data-label="Targets">
-              <v-chip
+              <IdChip
                 v-for="(t, i) in p.targets"
                 :key="i"
                 size="x-small"
                 variant="tonal"
                 class="mr-1 mb-1"
-                :title="'id' in t ? t.id : undefined"
+                :id="'id' in t ? t.id : undefined"
               >
                 {{ targetLabel(t) }}
-              </v-chip>
+              </IdChip>
             </td>
             <td data-label="Allowlist">
               <div v-for="(r, i) in p.allowlist" :key="i" class="text-caption">
@@ -482,6 +482,7 @@ import { useRoleStore } from '@/stores/role'
 import { useMembersStore, type Member } from '@/stores/members'
 import { useNodeLabel } from '@/composables/useNodeLabel'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
+import IdChip from '@/components/common/IdChip.vue'
 import { deviceLabel } from '@/composables/useHideDeviceName'
 import { shortId } from '@/utils/shortId'
 

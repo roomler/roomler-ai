@@ -71,6 +71,7 @@ vi.mock('@/stores/members', () => ({
 import OverlayAclSection from '@/components/admin/OverlayAclSection.vue'
 import type { OverlayPolicy } from '@/stores/overlayAcl'
 import { api } from '@/api/client'
+import { useSnackbar } from '@/composables/useSnackbar'
 import { pagedRoute, rowId } from '../stores/pagedRoute'
 
 const mockApi = vi.mocked(api)
@@ -268,6 +269,38 @@ describe('OverlayAclSection — a rule that names its sources and via nodes by i
     expect(rows[0]!.querySelector(`[title="${gone.otherNode}"]`)?.textContent?.trim()).toBe('Node …9f8e02')
     expectNothingRaised()
     w.unmount()
+  })
+
+  it('copies the whole id from a chip, by a tap and by a key, and offers none without one', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard: { writeText } }))
+    try {
+      mockApi.get.mockResolvedValue(listOf([namedRule(), catchAllRule()]))
+      const w = mountSection()
+      await flushPromises()
+      const chip = (row: number, column: string) =>
+        document.querySelectorAll('tbody tr')[row]!.querySelector<HTMLElement>(`td[data-label="${column}"] .v-chip`)!
+      chip(0, 'Sources').click()
+      expect(writeText.mock.calls).toEqual([[ids.node]])
+      expect(chip(0, 'Via').tabIndex).toBe(0)
+      chip(0, 'Via').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      expect(writeText).toHaveBeenCalledTimes(2)
+      await flushPromises()
+      expect(useSnackbar().state.text).toBe('ID copied')
+      // A browser that refuses: the message holds the id, to read or select.
+      writeText.mockRejectedValueOnce(new Error('denied'))
+      chip(0, 'Sources').click()
+      await flushPromises()
+      expect(useSnackbar().state.text).toContain(ids.node)
+      // "All nodes" has no id to copy.
+      chip(1, 'Sources').click()
+      expect(chip(1, 'Sources').tabIndex).toBe(-1)
+      expect(writeText).toHaveBeenCalledTimes(3)
+      expectNothingRaised()
+      w.unmount()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('opens the editor with every picker on the value the rule holds', async () => {

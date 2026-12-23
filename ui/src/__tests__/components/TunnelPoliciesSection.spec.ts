@@ -238,6 +238,9 @@ describe('TunnelPoliciesSection — a policy that names subjects and targets by 
     expect(chips(rows[0]!, 'Targets')).toEqual(['Device Lab box', 'Device …9b0a1f'])
     expect(chips(rows[1]!, 'Subjects')).toEqual(['All users'])
     expect(chips(rows[1]!, 'Targets')).toEqual(['All devices'])
+    // A chip that holds an id is a button that copies it (`IdChip`); one without is not.
+    const copyable = (row: Element) => row.querySelectorAll('.v-chip[role="button"][title][tabindex="0"]').length
+    expect(rows.map(copyable)).toEqual([7, 0])
     expect(document.body.textContent).not.toContain('[object Object]')
     expectNothingRaised()
     w.unmount()
