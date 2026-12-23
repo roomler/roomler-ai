@@ -51,7 +51,7 @@ const LOOK_EVERY: Duration = Duration::from_secs(60 * 60);
 /// service while it still does.
 const LOOK_AGAIN: Duration = Duration::from_secs(60);
 
-/// What the machine says, in the order [`doomed_by_a_lost_copy`] asks.
+/// What the machine says, in the order [`look`] asks.
 trait Machine {
     /// Both values as they are stored, empty where one is not there; `None` where
     /// one cannot be read as operations.
