@@ -1,19 +1,11 @@
 # FR-168: A release is field-verified from the repository's own tools — an update push from the root CLI, and a revocable viewer grant in place of a person's browser
 
-**CLOSED 2026-12-23** (#5082). The scope is cut to Part A, by the operator's ruling of 2026-12-23: `roomler update
-push` is live and field-verified from the release host on 0.4.252. Parts B (the viewer grant) and C (the release's
-read end to end) are dropped and were never started, so a release's remote-desktop read still needs a signed-in
-browser.
-
-**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
-that commit, except the design, which reads at the commits named below.
-
-**Issue:** [#5082](https://github.com/roomler/roomler-ai/issues/5082) · **Status before the close:** claimed 2026-12-19, from the 0.4.250
+**Issue:** [#5082](https://github.com/roomler/roomler-ai/issues/5082) · **Status:** claimed 2026-12-19, from the 0.4.250
 release's field verification. Reviewed the same day ([Review r1](#review-r1-2026-12-19): sound with changes, every
 finding folded in below). D1 to D8 are ruled. P1 with P2, Part A, is built and live in 0.4.251 (#5086); its field
 read ran on 2026-12-20 ([field log](#field-log)). Parts B and C are not started.
 
-**The design's anchors:** master `dc766e3748` (2026-12-19). Every `file:line` below reads at that commit, except in the field log's
+**Anchors:** master `dc766e3748` (2026-12-19). Every `file:line` below reads at that commit, except in the field log's
 entries of 2026-12-20, which read at master `1cd2b06379`, the code of the deploy they read, and in its entry of
 2026-12-21, which reads at master `b019cc4bb1`, the code of the deploy it read.
 
@@ -481,10 +473,9 @@ branch.
 
 ## Acceptance criteria
 
-- [x] AC1, reworded at the cut to Part A: FAILING first. Before P2's server half was switched on, no push went out
-      from the release host. **Read 2026-12-20 21:15:59Z** on `hosted-20261220-1cd2b06` with the 0.4.251 CLI: `refused
-      (disabled)`, exit 1 ([field log](#field-log)). Before #5086 the verb did not exist.
-      *As first written it also asked for the same of the viewer rig, which belonged to Part B.*
+- [ ] AC1: FAILING first. On the deploy that is current when P2's server half rolls, from the release host: the root CLI
+      has no `roomler update push` verb, so no repository tool pushes an update; and the rig opens no session without a
+      password in its environment. Recorded in the field log with the version.
 - [x] AC2: Part A pushes, field-verified from the release host, with the origin flagged and `rc.update_request` on.
       An idle Linux device and an idle Windows device each answer `delivered: true` and `waits: true`, then report the
       pushed version. An origin without the flag is refused `origin_not_allowed`, and a device id from another org is
@@ -499,13 +490,12 @@ branch.
 - AC2 and AC3, field-verified on 2026-12-21 at agent 0.4.252 ([field log](#field-log)): the release-host pushes of an
   idle Linux device, an idle Windows device and a Windows device with a live RC session, and a Mac's `would_cut` with
   its own log read; the clauses read on 2026-12-20 stand.
-- *(cut by the operator on 2026-12-23, not met)* AC4: a grant minted from the root CLI opens one view-only RC session from a headless browser on the release host
+- [ ] AC4: a grant minted from the root CLI opens one view-only RC session from a headless browser on the release host
       to a listed device whose `field_view` names that origin. The rig's session line reads rank one with its
       `painted_by`, `rc-pair.cjs` reads the device's lines over `/api/field/`, the device's `remote_audit` row names the
       grant, and the issuer received the mint's notice. A tab of the issuer's own, open at the same time, neither sees
       nor ends the grant's session.
-      **Cut 2026-12-23.** Part B was not built.
-- *(cut by the operator on 2026-12-23, not met)* AC5: the grant refuses everything outside it, each read on production with its refusal: an unlisted device and a
+- [ ] AC5: the grant refuses everything outside it, each read on production with its refusal: an unlisted device and a
       foreign one (404); a device whose `field_view` does not name the origin (refused at the mint); a route outside
       `/api/field/*` (401); input, clipboard, files and recording; a WS frame whose tag is off the allowlist (dropped,
       one `field_grant_audit` row); a session token after a revoke, after expiry and after the session budget; a
@@ -513,20 +503,17 @@ branch.
       session ends at once on the pod that took the revoke. The other-pod path cannot be field-verified as written:
       tenant affinity puts the revoke and the session on one pod. It is held by an integration cell with two pods'
       hubs, which also runs the grant pass with `rc.access_ends` off.
-      **Cut 2026-12-23.** Part B was not built.
-- *(cut by the operator on 2026-12-23, not met)* AC6: a release's field verification runs end to end with `scripts/release-field-read.cjs` on a release version,
+- [ ] AC6: a release's field verification runs end to end with `scripts/release-field-read.cjs` on a release version,
       with no password in its environment and no person's browser connected: the push, the versions and the waiting
       rows, one RC read, the lines the release names, the revoke. Recorded as `## Result — field-verified on <version>`
       on #5082.
-      **Cut 2026-12-23.** Part C was not built. The push and the versions are read from the release host; the RC read
-      is a person's browser.
-- [x] AC7, reworded at the cut to Part A: no permission bit is added, and
-      `no_managed_role_below_administrator_seeds_a_root_shell` (`crates/db/src/models/role.rs:422`) is unchanged and green
-      in CI.
-      *The rest of it was about the field session's tokens, which were not built.*
-- [x] AC8: Docs, for Part A: [`docs/fleet-rpc.md`](../fleet-rpc.md), "The update leg: `roomler update push`", with its
-      sequence, its gates and its audit, linked from `docs/README.md`.
-      *`docs/release-field-verification.md` was Part C's and was not written.*
+- [ ] AC7: no permission bit is added, `no_managed_role_below_administrator_seeds_a_root_shell`
+      (`crates/db/src/models/role.rs:422`) is unchanged and green, and unit tests show that `verify_access_token`
+      refuses `FieldSession` and the field extractor refuses `Access`; that `check_session_party` refuses a person's
+      socket on a grant session and a field socket on the person's; and that a grant session's consent mode is never
+      `owner_consent_mode()`.
+- [ ] AC8: Docs updated/created with diagrams: `docs/release-field-verification.md` and the docs P7 names, linked from
+      `docs/README.md`.
 
 ## Review r1 (2026-12-19)
 

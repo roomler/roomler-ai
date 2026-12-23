@@ -1,12 +1,6 @@
 # FR-1: RustDesk-parity remote-desktop drag smoothness
 
-**CLOSED 2026-12-23** (#767). Seven criteria are met. One is accepted and two are waived by the operator's ruling of
-2026-12-23; none of the three is met as written.
-
-**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
-that commit.
-
-**Status before the close:** phases P1–P4 shipped + field-verified; P2/P3 shipped, relay-gated after field
+**Status:** phases P1–P4 shipped + field-verified; P2/P3 shipped, relay-gated after field
 read; P5 shipped in 0.4.4; P6 + P7-HUD shipped in #793 (0.4.6 + web). **Field reads 2026-10-26 and 2026-11-02 (prod `agent_logs`):** P7's end-to-end age is on 96 % of the week's heartbeat windows, and the pill read in a real viewer matches the agent's `viewer_age_ms` (AC8, met 2026-11-08 once #3566's fix #3568 was on production and read GREEN there); P5's `>=45` fps at 2880x1800 Iris-Xe is reached with the frame on the GPU (`zero_copy`, 60 fps, encode 16.3 ms) and not on today's default path (38 fps; AC6, closes with FR-132 or the operator's call); P6's field read is owed (AC7); AC9 is the operator's A/B. Write-up: `docs/remote-desktop-latency.md`. Tracking issue: `FR-1` in gjovanov/roomler-ai/issues.
 
 ## Goal
@@ -77,22 +71,17 @@ lumpiness-robust estimator (its own follow-up FR when picked up).
       verified from neo16, CORPLAP-1 AND the MacBook viewing WINHOST-J)
 - [x] Relay unaffected vs rc.483 (0.4.3 gating; regression caught same-day on CORPLAP-3 +
       CORPLAP-2 and reverted)
-- *(accepted by the operator on 2026-12-23, not met as written)* P5: ≥45 fps at 2880×1800 on Iris-Xe-class with even cadence (WGC drop ratio no
+- [~] P5: ≥45 fps at 2880×1800 on Iris-Xe-class with even cadence (WGC drop ratio no
       longer ~33 % random; `avg_encode_ms` ≤ ~17 at native). *Met with `zero_copy` on
       (2026-10-30, FR-118 §9.10: 594 of 596 windows at ≥ 50 fps, median 60.0, encode
       16.34 ms). Not met on the default path: 0 of 1 701 windows at ≥ 45 in the week to
       2026-11-02, highest 42.8. WGC drop ratio median 2 % on the one WGC host, which is
       not Iris-Xe. Closes when FR-132 makes the GPU path the default, or on the
       operator's call that the switch-on proof is enough.*
-      **Accepted 2026-12-23.** The proof with `zero_copy` on stands for it: 60 fps at the named geometry. On the
-      default path it is not met (median 37 fps, highest 42.8), and which cells take the GPU path by default is
-      FR-132's (#3141).
-- *(waived by the operator on 2026-12-23, not met)* P6: pointer send rate independent of viewer rAF load. *Two real-pointer tries on
+- [ ] P6: pointer send rate independent of viewer rAF load. *Two real-pointer tries on
       2026-11-03, no result: the second stopped before its controls ran, and the first
       missed its 16 ms control. While input flowed, sends held 125-129/s from rAF 48 down
       to rAF 5. Owed: one run with its controls, on an idle host.*
-      **Waived 2026-12-23.** The code is live. Not proven: that the send rate holds under viewer load, since no run
-      passed its own controls.
 - [x] P7: HUD shows end-to-end age; drag test becomes a number comparable to RustDesk's
       "Delay". *The number exists fleet-wide: 123 375 of 128 325 heartbeat windows in the
       week to 2026-11-02, direct median 15 ms, relay 42 ms. The pill was read in a real
@@ -109,9 +98,8 @@ lumpiness-robust estimator (its own follow-up FR when picked up).
       workers made 225 s and 532 s after their page. The age reads through that same skew
       (`workerAgentOffsetUs`, pinned by `rcClockCal.spec.ts`); that read didn't measure the
       age by itself. A tab loaded before 15:56Z keeps the old arithmetic until it reloads.*
-- *(waived by the operator on 2026-12-23, not met)* Final A/B on the reference pair: subjective parity-or-better vs RustDesk on BOTH
+- [ ] Final A/B on the reference pair: subjective parity-or-better vs RustDesk on BOTH
       transports
-      **Waived 2026-12-23.** Not proven: parity with RustDesk, on either transport. Nobody ran the side-by-side.
 - [x] Docs: `docs/remote-desktop-latency.md` created (P5/P6/P7 design + the 2026-10-26
       field evidence, mermaid pipeline, `file:line` anchors), linked from
       `docs/README.md`'s index

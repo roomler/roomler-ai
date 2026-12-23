@@ -210,8 +210,8 @@ The P4 anchors are verified against #3148's branch, on master `7e7a862ad`.
 
 ## Open decisions
 
-**Ruled by the operator on 2026-12-23: P5, wake-on-LAN, is dropped, with P0's number.** The dozing Mac on mains
-becomes a bug of its own. Left before the close: four short reads.
+**Ruled by the operator on 2026-12-23: P5, wake-on-LAN, is dropped, and the dozing Mac on mains becomes a bug of its
+own.** The other open criteria stay as they are written, P0's number among them: the ruling does not name it.
 
 - Does the standing policy belong in `DesiredConfig` (server-pushable) or stay strictly
   device-owned? Pushing it means an org admin can drain an employee's battery; not

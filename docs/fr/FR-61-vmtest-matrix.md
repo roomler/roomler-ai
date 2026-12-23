@@ -1,13 +1,7 @@
 # FR-61: Throwaway-OS install & verify matrix ("vmtest") — every method, every type, every OS, on demand
 
-**CLOSED 2026-12-23** (#1199). Eleven criteria are met, and the harness runs on every release. AC10's class-level
-evidence is accepted by the operator's ruling of 2026-12-23.
-
-**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
-that commit.
-
 **Issue**: [#1199](https://github.com/gjovanov/roomler-ai/issues/1199)
-**Status before the close**: built and field-verified — all five lanes green on every release since 0.4.48
+**Status**: built and field-verified — all five lanes green on every release since 0.4.48
 (P0–P8, 2026-09-02..06); the regression-issue lifecycle made real and field-verified
 2026-09-25 (P9); docs landed (P10). Open for the operator's call on AC10 and the close.
 **Repos**: `roomler-ai` (this spec, one Playwright spec, [`docs/vmtest.md`](../vmtest.md)),
@@ -199,7 +193,7 @@ COW-clone golden image → boot → SSH in
   either); the fix (`roomler-ai-deploy` #12) filed **#1623** once (run A, after the re-run),
   commented on it (run B), and the green run C retired #1623, #1620 and #1618 with a comment
   naming the run. Runs and rows in the field log.
-- *(accepted by the operator on 2026-12-23, not met as written)* AC10 — fail-first evidence per cell class (P7), each shown failing before its fix or
+- [~] AC10 — fail-first evidence per cell class (P7), each shown failing before its fix or
   expectation, with the run id and the issue the mechanism filed (the table in the field log,
   2026-09-25). **Met** for perMachine SystemContext (`win11/script/system` — three PowerShell
   defects, #1215/#1216), Wayland RD (`ubuntu/*#rd` — cookie auth + the DataChannel transport,
@@ -212,8 +206,6 @@ COW-clone golden image → boot → SSH in
   overlay (netstack, #1214), and the only `.deb` *install-check* fail-firsts on record are the
   ARM ones. Producing an x86 `.deb` install failure would mean shipping a broken `.deb` —
   whether the class-level evidence satisfies this criterion is the operator's call.
-  **Accepted 2026-12-23.** The evidence per cell class is enough. Not shown: a failing run before the first green one
-  for the x86 `.deb` install check, which has never failed.
 - [x] AC11 — invocable as one command from the dev box via mars (`vmtest.sh run --lane/--method/
   --type`, `--keep`); the `vmtest` skill documents it.
 - [x] AC12 — docs: [`docs/vmtest.md`](../vmtest.md) in the house style (mermaid, tables,

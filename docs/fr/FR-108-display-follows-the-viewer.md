@@ -319,7 +319,8 @@ monitor.
   person's input still hands the screen back `attended`.
 ## 6. Open decisions
 
-**Ruled by the operator on 2026-12-23: P3 and P4 are dropped.** Left before the close: P1d.
+**Ruled by the operator on 2026-12-23: P3 and P4 are dropped.** AC9 to AC12 are P4's and fall with it. Left before the
+close: P1d (draft #4942) and the docs (AC8).
 
 1. **`N`, the time without a person's input before a host counts as unattended.** Recommended: 5 minutes,
    the low end of a typical screen-saver or lock timeout.

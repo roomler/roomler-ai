@@ -66,7 +66,11 @@ A bug has no criteria to tick, so the area of the fix says what closes its issue
 | the server, the UI, the docs or the tooling | its merged PR, when that PR shows the test failing on master first |
 | capture, encode, input, transport, the overlay, tunnels or an installer | a field read on a release that carries it, shown failing before it, as an FR's criterion is |
 
+- **A review finding is fixed in the same PR, or dropped with one line in the PR's body.**
+
+Two things follow from the rule. They are not the operator's words:
+
 - **A fix that touches both rows takes the second.** Its cause may sit in the server while its symptom is on a device.
 - **No failing test, no close with the PR.** A fix no test can reach says so in the PR, and closes on a read.
-- **A review finding is fixed in the same PR, or dropped with one line in the PR's body.** It becomes an issue only when a person can meet it on a real device.
-- An FR is untouched by this: its criteria are field-verified or say why not.
+
+An FR is untouched by this: its criteria are field-verified.

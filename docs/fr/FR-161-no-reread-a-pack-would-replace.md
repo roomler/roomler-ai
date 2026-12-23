@@ -408,7 +408,7 @@ The tools follow the design above except in twelve places: eight found while P6 
   P10, the ledger, the kill switches and the known limits.*
 - [ ] **AC10** (P7) In the first week with overage, the ledger shows no main-thread request written at 5 minutes and
   no TTL flip.
-- *(accepted by the operator on 2026-12-23, not met as written)* **AC11** (P8) Seven days after the installs, the first browser-tools load of a session started from a pack, a
+- [ ] *(accepted by the operator on 2026-12-23, not met as written)* **AC11** (P8) Seven days after the installs, the first browser-tools load of a session started from a pack, a
   rotation or a handoff document happens at about 95k or less. *Not met as written, read on 2026-12-07: of the 40 such
   contexts that loaded the browser tools, 5 did so at 95k or less and 12 at 107k or less. P8's own part works: its line
   was due in 19 of them, whose source had loaded the tools, and it arrived in all 19, and the 12 of those that loaded
