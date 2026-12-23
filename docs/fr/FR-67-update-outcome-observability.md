@@ -33,7 +33,7 @@ updates, and not one recorded an outcome.
 handed to the watcher as `--installer-pid`, and `watch()` calls
 `wait_for_pid(installer_pid, INSTALLER_BUDGET)` unconditionally
 (`post_install.rs:421`), polling `kill(pid, 0)` for up to 600 s
-(`post_install.rs:1837-1862`).
+(`post_install.rs:2324-2348`).
 
 So the watcher's only exit condition is the daemon's exit — while the daemon's
 exit is precisely what tears down the cgroup and kills the watcher. There is
@@ -124,7 +124,7 @@ flowchart LR
 | Piece | Where |
 |---|---|
 | The wire word, `LastInstallStatus` — the six words a record can hold, spelled as the file spells them (`WatcherStopped` since #3302), plus `Absent` and `Unreadable`, and the 25 min line past which an `InProgress` never reported | `crates/localapi/src/lib.rs:624`; `NodeStatus.last_install`, `:490` |
-| The read, fresh from disk every time, of the newest record in the two dirs `outcome_paths` lists (#3302) | `post_install::last_install_status` (`agents/roomlerd/src/post_install.rs:2172`), its pure half `summarize` (`:2191`) |
+| The read, fresh from disk every time, of the newest record in the two dirs `outcome_paths` lists (#3302) | `post_install::last_install_status` (`agents/roomlerd/src/post_install.rs:2391`), its pure half `summarize` (`:2410`) |
 | The startup line and its level | `log_at_startup` (`:1829`), `startup_level` (`:1813`); called right after `agent starting` (`agents/roomlerd/src/app.rs:4594`) |
 | The status answer | `DaemonState::status` (`agents/roomlerd/src/localapi_state.rs:1193`) |
 | The `last update` line, one sentence per word | `last_install_line` (`agents/roomler-cli/src/localclient.rs:2987`), printed under `version` (`:2575`) |
@@ -334,7 +334,7 @@ flowchart LR
 
 ## Out of scope
 
-- A Unix `ensure_service_running` equivalent (`post_install.rs:1072`). Windows needs
+- A Unix `ensure_service_running` equivalent (`post_install.rs:1124`). Windows needs
   it because the SCM does not auto-restart; Linux has `Restart=always` +
   `RestartPreventExitStatus=7 8`, and a watcher running `systemctl start` would
   fight the supervisor.
