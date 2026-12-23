@@ -1,10 +1,11 @@
 # FR-169: An update opens no window — the per-Machine MSI runs its installer steps through the windowless launcher
 
-**Issue:** [#5095](https://github.com/roomler/roomler-ai/issues/5095) · **Status:** claimed 2026-12-21, from a
-read-only field read of two per-Machine SystemContext hosts the same day. P1 to P3 are in one PR; P4's
-SystemContext cell is read (Field log), and its attended cell and P5's fleet read follow.
+**Issue:** [#5095](https://github.com/roomler/roomler-ai/issues/5095) · **Status:** CLOSED 2026-12-23. Every
+acceptance criterion is verified, the last one on the fleet with agent 0.4.254 (Field log). P1 to P3 shipped in 0.4.253
+(#5097). How it works today: [`installation.md`](../installation.md#no-installer-step-opens-a-window-fr-169).
 
-**Anchors:** master `383d279ea3` (2026-12-21). Every `file:line` below reads at that commit.
+**Anchors:** master `383d279ea3` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit, the one it was written on.
 
 ## Goal
 
@@ -172,24 +173,24 @@ SystemContext host (WINHOST-J): every step's start line in `roomlerd-installer.l
 
 | Phase | What | Kill switch | Status |
 |---|---|---|---|
-| P1 | the per-Machine MSI ships `roomlerdw.exe` and runs every EXE custom action through it; the start line names the console | the MSI's FileKeys back to `roomlerd.exe`'s File Id | in the PR |
-| P2 | `CREATE_NO_WINDOW` on the spawns above | revert | in the PR |
-| P3 | docs | — | in the PR |
-| P4 | lab cells | — | the SystemContext cell read 2026-12-21; the attended cell open |
-| P5 | fleet read after the release | — | after the roll |
+| P1 | the per-Machine MSI ships `roomlerdw.exe` and runs every EXE custom action through it; the start line names the console | the MSI's FileKeys back to `roomlerd.exe`'s File Id | shipped in 0.4.253 (#5097) |
+| P2 | `CREATE_NO_WINDOW` on the spawns above | revert | shipped in 0.4.253 (#5097) |
+| P3 | docs | — | done (#5097) |
+| P4 | lab cells | — | both read 2026-12-21 |
+| P5 | fleet read after the release | — | read 2026-12-23 on 0.4.254 |
 
 ## Acceptance criteria
 
-- [ ] AC1: every EXE custom action in the BUILT per-Machine MSI runs `roomlerdw.exe` (installer-smoke reads the
+- [x] AC1: every EXE custom action in the BUILT per-Machine MSI runs `roomlerdw.exe` (installer-smoke reads the
   `CustomAction` table), `EnableSystemContext` stays `Return='check'`, and the built launcher passes an exit code
   through.
-- [ ] AC2: lab, Win11 guest, per-Machine SystemContext, a console-window sampler at ≤50 ms: released → released
+- [x] AC2: lab, Win11 guest, per-Machine SystemContext, a console-window sampler at ≤50 ms: released → released
   shows the step windows (the failing test, first); released → candidate shows exactly one, the old product's
   removal; candidate → candidate shows none.
-- [ ] AC3: lab, an attended per-Machine install: the same three hops, or the reason the lab cannot run it.
-- [ ] AC4: field, after the release: the first update from a release with the fix on a fleet per-Machine
+- [x] AC3: lab, an attended per-Machine install: the same three hops, or the reason the lab cannot run it.
+- [x] AC4: field, after the release: the first update from a release with the fix on a fleet per-Machine
   SystemContext host (WINHOST-J): every step's start line says its console has no window, and the install succeeds.
-- [ ] AC5: docs updated/created with diagrams, linked from `docs/README.md`: `docs/installation.md`'s per-Machine
+- [x] AC5: docs updated/created with diagrams, linked from `docs/README.md`: `docs/installation.md`'s per-Machine
   steps section, and the launcher rule in `.claude/rules/installers.md` extended to the per-Machine MSI.
 
 ## Out of scope
@@ -206,3 +207,6 @@ SystemContext host (WINHOST-J): every step's start line in `roomlerd-installer.l
 |---|---|---|---|
 | 2026-12-21 | two fleet per-Machine SystemContext hosts, read-only | the installer log of the last self-update | four steps on one hop, each reporting the session's real display and none the #3438 line (Evidence §1) |
 | 2026-12-21 | a throwaway Windows 11 lab guest (build 26200), per-Machine, P4's SystemContext cell: three self-updates, a sampler of console windows every 11 ms or so ([the full read](https://github.com/roomler/roomler-ai/issues/5095#issuecomment-7929094681)) | the console windows on the desktop, hop by hop | released 0.4.251 → released 0.4.252: 4, one per step; released 0.4.252 → candidate 0.4.951: 1, the old product's removal; candidate 0.4.951 → candidate 0.4.952: 0, and all four steps say `console_window=no` |
+| 2026-12-21 | the same guest image, P4's attended cell: the worker runs as the signed-in person ([the full read](https://github.com/roomler/roomler-ai/issues/5095#issuecomment-7930736369)) | the same | released → released: 3 recorded for 4 steps; released → candidate: 1, the old product's removal; candidate → candidate: 0, and all four steps say `console_window=no` |
+| 2026-12-22 | four fleet per-Machine SystemContext devices, WINHOST-J among them, on the first hop onto the fix (to 0.4.253) | the installer log | the old product's removal has no `console_window` field, the one window still expected; the other three steps say `no` |
+| 2026-12-23 | five fleet per-Machine SystemContext devices, WINHOST-J among them, on their first update FROM a release with the fix (0.4.253 → 0.4.254) | the installer log, the service, the device's row | 20 of 20 steps say `console_window=no`, the old product's removal included; the service runs and each device is online on 0.4.254 |
