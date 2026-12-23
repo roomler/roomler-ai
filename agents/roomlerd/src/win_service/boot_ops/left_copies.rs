@@ -383,6 +383,24 @@ mod tests {
         assert_eq!(fake.tries.get(), 1);
     }
 
+    /// The host's clock follows this look too: with nothing else to come back for, the
+    /// second look is a minute away and not an hour, and after it an hour is enough.
+    #[test]
+    fn a_copy_brings_the_hosts_next_look_a_minute_away() {
+        let start = Instant::now();
+        let mut ops = super::super::BootOps {
+            files: Vec::new(),
+            copies: LeftCopies::default(),
+            next: start,
+        };
+        let machine = Fake::new();
+        ops.tick_at(start, &machine);
+        assert_eq!(ops.next, start + LOOK_AGAIN);
+        ops.tick_at(start + LOOK_AGAIN, &machine);
+        assert!(!machine.there());
+        assert_eq!(ops.next, start + LOOK_AGAIN + LOOK_EVERY);
+    }
+
     /// Condition 4: the same file, not the same name. An install that writes a new
     /// copy under it between the looks loses nothing.
     #[test]
