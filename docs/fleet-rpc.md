@@ -899,7 +899,7 @@ sequenceDiagram
 
 A server older than FR-168 drops the request it does not know, and the daemon's
 call ends after 60 s with "it may predate `roomler update push`"
-(`agents/roomlerd/src/localapi_state.rs:2341`). The leg needs no capability gate
+(`agents/roomlerd/src/localapi_state.rs:2348`). The leg needs no capability gate
 in the other direction: the origin asks, and only a daemon that knows the verb
 sends it.
 
@@ -911,7 +911,7 @@ spawned from the origin's read loop (`crates/modules/fleet/src/socket.rs:851`).
 
 | # | Gate | Refusal | Rows written | Anchor |
 |---|---|---|---|---|
-| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4049` |
+| 0 | The LocalAPI caller: `person_may` answers false, as for `ExecRemote`, so only the system socket (root, SYSTEM, the daemon's administrators) reaches the verb | an `Error` on the pipe | none (the server never hears it) | `crates/localapi/src/lib.rs:4059` |
 | 1 | `rc.update_request` (`ROOMLER__RC__UPDATE_REQUEST`), **off** by default | `disabled` | none | `update_push.rs:946` |
 | 2 | One request per origin per 60 s (`REQUEST_WINDOW`, `:98`), charged before anything in the request is read, keyed by the socket's own origin | `rate_limited` | one per origin per window, however many frames (`RequestLimiter`, `:117`) | `:964` |
 | 3a | At most 1,000 named targets as sent (`MAX_TARGETS`, `:101`), the bulk route's page | `too_many_targets` | one | `:980` |
@@ -1019,7 +1019,7 @@ only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the
 words on its system socket only: the person socket's `person_view` drops them
-from every row (`crates/localapi/src/lib.rs:4105`), so `roomler devices` run
+from every row (`crates/localapi/src/lib.rs:4115`), so `roomler devices` run
 by the person at a flagged device lists no peer's live work.
 
 ### Using it

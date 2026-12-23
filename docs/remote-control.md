@@ -247,7 +247,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 "Overlay address" is **exact**: every v4 block in the process's footprint registry (`crates/tunnel-core/src/overlay_footprint.rs`), plus the derived-v6 ULA `fd72:6f6f:6d6c::/96`. A daemon's own overlay records each org's `cidrs` there; a process that runs no overlay holds what one that does hands it: a supervised Mac's GUI worker its daemon's push, a two-row Mac's per-user half its root half's status (both below).
 
-**The footprint is known before the address exists (#3359).** Each runtime records its org's blocks when the netmap that names them arrives, *before* it calls its TUN factory, so before the adapter holds an overlay address (`crates/tunnel-core/src/overlay/runtime.rs:2199`). A later full netmap records a block the org has grown since (`runtime.rs:4197`). That holds for the first runtime, a secondary org's and a rebuilt one.
+**The footprint is known before the address exists (#3359).** Each runtime records its org's blocks when the netmap that names them arrives, *before* it calls its TUN factory, so before the adapter holds an overlay address (`crates/tunnel-core/src/overlay/runtime.rs:2206`). A later full netmap records a block the org has grown since (`runtime.rs:4226`). That holds for the first runtime, a secondary org's and a rebuilt one.
 
 **Each filter reads the footprint as it stands (#3359).** All four judge an address by the footprint at the moment they judge it (`overlay_footprint::is_overlay_addr_now`), unioned with the copy the session carried (`RcOverlay.v4_nets`, taken at `rc:request`): `RcOverlay::blocks` (`agents/roomlerd/src/rc_overlay.rs:426`) through `is_overlay_now` (`rc_overlay.rs:830`). A session requested during the daemon's start, before the first netmap, carries an empty copy and still filters by every block recorded after it. The footprint only grows, so a later read only filters more. `auto` decided "stays off the mesh" filters exactly as `off` does.
 
@@ -266,7 +266,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 > ⚠️ **A two-row Mac's per-user half runs no overlay either (#4591)**, and it has no delegation channel: launchd starts it, not the daemon. Its own row's sessions are resolved and built in its own process, against its own footprint, which nothing filled before #4591: with `rc_overlay` off, its four filters kept the root half's `utunN` v4 as a host candidate and a viewer's mesh v4 as a remote one. The half now asks its root half for the machine's blocks over the root half's person socket (FR-97 P2g), in a feed of its own that needs no app and no `roomler status` (`person_socket::footprint_feed`, `agents/roomlerd/src/person_socket.rs:1081`):
 >
-> - **What it asks.** `Status`, which the person socket already serves the console person unchanged. A daemon's status names the blocks its own filters hold, `overlay_v4_blocks` (`crates/localapi/src/lib.rs:527`, filled at `agents/roomlerd/src/localapi_state.rs:988`), and the half records them as named (`person_socket.rs:1027`): never the whole `/10` by rule, never by an interface's name. The field is always the daemon's OWN: `with_machine_network` does not lend it, so the half's own status names the blocks its filters hold.
+> - **What it asks.** `Status`, which the person socket already serves the console person unchanged. A daemon's status names the blocks its own filters hold, `overlay_v4_blocks` (`crates/localapi/src/lib.rs:537`, filled at `agents/roomlerd/src/localapi_state.rs:988`), and the half records them as named (`person_socket.rs:1027`): never the whole `/10` by rule, never by an interface's name. The field is always the daemon's OWN: `with_machine_network` does not lend it, so the half's own status names the blocks its filters hold.
 > - **When.** At start; at the next 2 s tick after a new socket is at the root half's path (the root half started again, or serves this person again: one `lstat` a tick); a minute after an answer that named the machine's overlay; and while it learned none, after 2, 4, 8, 16 and 32 s, then each minute (`person_socket.rs:1045`, `person_socket.rs:1053`). Each ask is bounded as the half's other live reads are (1.5 s), and made only while the half holds no overlay address of its own. No session waits for it: the filters read the footprint as it stands.
 > - **An older root half** names no blocks, so the half holds that root half's `overlay_ip` alone, as a `/32` (`person_socket.rs:1004`): the machine's own address stays out, as a host candidate and as a remote one, and a viewer's address elsewhere on the mesh passes. An older root half closes the host side only. **An older per-user half** skips the field, as every reader of `NodeStatus` skips a key it does not know, and its sessions filter as before.
 > - **What is left.** A session in the half's first seconds, before the feed's first answer, and one that starts within the minute after the machine's overlay first comes up, while the half had learned no block. Either keeps what it gathered then for its whole life, as the remote-side window above does.
@@ -301,7 +301,7 @@ A session and a tunnel peer offer a host candidate on exactly the IPv6 addresses
 | Windows, the service | the worker the service starts in the console's session: as SYSTEM where SystemContext runs the machine's own enrollment, else as the person signed in there | the worker's own file, the machine's (`%ProgramData%`) for a SYSTEM worker and the person's (`%APPDATA%`) for the person's (`pick_config_path`, `agents/roomlerd/src/app.rs:1173`), unless the service's environment sets a value: the service reads no file for it, and hands that value on (FR-156's `LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:341`) |
 | Linux, a root daemon or a per-user one; Windows, a daemon run without the service | the daemon | its own file (`/etc/roomler/config.toml` for a Linux root daemon) and environment |
 | A one-row Mac | the root daemon, and the screen worker it starts for the person | the root daemon follows its own read. The worker, which is not root, is on only while the root daemon's status and its own read both say on, as the next row says; the root daemon hands the value it reads, from its environment or else its file, on to the worker as its environment (`worker_env_args`, `agents/roomlerd/src/macos_supervisor.rs:478`), which beats the worker's own file. So the worker's file counts only where the root daemon sets no value |
-| A two-row Mac, with the supervisor off (the default) or on | the per-user half, or the worker the root half supervises: a process that is not root and holds no overlay address | the root half's word and its own read: on only while both are on. The root half's status says the switch it follows (`NodeStatus::ice_host_ipv6`, `crates/localapi/src/lib.rs:535`), and the half's footprint feed (#4591) asks for that status and notes it (`record_machine_switch`, `agents/roomlerd/src/person_socket.rs:1200`), at start, at the next two-second look after the root half's socket is new, and at least once a minute. Until the first answer, and beside a root half older than the field, its own read stands alone; with no answer it keeps the last word it heard. With the supervisor on, the root half hands a value it sets on to the worker as its environment, as on a one-row Mac |
+| A two-row Mac, with the supervisor off (the default) or on | the per-user half, or the worker the root half supervises: a process that is not root and holds no overlay address | the root half's word and its own read: on only while both are on. The root half's status says the switch it follows (`NodeStatus::ice_host_ipv6`, `crates/localapi/src/lib.rs:545`), and the half's footprint feed (#4591) asks for that status and notes it (`record_machine_switch`, `agents/roomlerd/src/person_socket.rs:1200`), at start, at the next two-second look after the root half's socket is new, and at least once a minute. Until the first answer, and beside a root half older than the field, its own read stands alone; with no answer it keeps the last word it heard. With the supervisor on, the root half hands a value it sets on to the worker as its environment, as on a one-row Mac |
 
 So on a two-row Mac an off reaches the person's sessions from either half: the root half's at the per-user half's next session a few seconds after the root half serves its socket again (a restart of the root half applies it), and the per-user half's own at that half's restart. Two cases remain. An on pushed to the person's row (#4967) under the root half's off reads applied and changes nothing, which is the safe direction. And with the supervisor on, as on a one-row Mac, a root half that sets the key hands its value on as the worker's environment, which beats the person's file: there the person's own off in that file counts only while the root half sets no value. Before #4947's review a two-row Mac's per-user half read only its own file, which nothing the companion, `sudo roomler config set` or a push to the root half's row writes.
 
@@ -1293,7 +1293,7 @@ and the word says why. With no worker attached, a Mac's root row still says
 `no-gui-session`.
 
 `roomler status --json` gives the same `state` and `reason` under `gui_worker`
-(FR-157 D5, [`crates/localapi/src/lib.rs:574-585`](../crates/localapi/src/lib.rs#L574-L585)),
+(FR-157 D5, [`crates/localapi/src/lib.rs:584-595`](../crates/localapi/src/lib.rs#L584-L595)),
 beside `attached`, `permissions` and `one_row`, whose meaning does not change.
 That `one_row` is the host's: both switches on. The word's `one_row` is the
 config's `macos_one_row` alone, so the two differ only on a root daemon with
@@ -4731,8 +4731,8 @@ profile sees it (`consent_cmd`, [`app.rs:2641`](../agents/roomlerd/src/app.rs#L2
 With the file channel off, no other folder stands in for the daemon's own. Until
 issue #3939 a folder below the system's temporary folder did, or that folder
 itself. The LocalAPI still lists every question and decides it
-([`consent_pending`](../agents/roomlerd/src/localapi_state.rs#L1346) reads the
-broker's books, `:1361`), so the tray, `roomlerd consent --list` and
+([`consent_pending`](../agents/roomlerd/src/localapi_state.rs#L1353) reads the
+broker's books, `:1368`), so the tray, `roomlerd consent --list` and
 `--approve` / `--deny` and a native panel all work, and a question nobody answers
 ends at its window, as before. A question then takes one answer: the first
 decides, and a second is refused. The broker keeps its configured mode either way,
@@ -4900,7 +4900,7 @@ org or a device that sets nothing.
 | | The org's switch (P2a) | The device's floor (P2b) |
 |---|---|---|
 | Stored in | `TenantSettings.rc_session` ([`tenant.rs:116`](../crates/db/src/models/tenant.rs#L116)) | `rc_clipboard`, `rc_files`, `rc_audio` in the device's `config.toml` |
-| Set through | `GET`/`PUT /api/tenant/{tid}/rc-session-policy` ([`session_policy.rs:85`](../crates/modules/remote/src/session_policy.rs#L85), [`:109`](../crates/modules/remote/src/session_policy.rs#L109)); `PUT` needs `MANAGE_TENANT`, is partial, and reads values strictly. The org settings card "Remote session features" | the LocalAPI, from **the person at the console only** ([`localapi/src/lib.rs:3802`](../crates/localapi/src/lib.rs#L3802), the `CONSOLE_PERSON_KEYS` entries since #2871); live, no restart |
+| Set through | `GET`/`PUT /api/tenant/{tid}/rc-session-policy` ([`session_policy.rs:85`](../crates/modules/remote/src/session_policy.rs#L85), [`:109`](../crates/modules/remote/src/session_policy.rs#L109)); `PUT` needs `MANAGE_TENANT`, is partial, and reads values strictly. The org settings card "Remote session features" | the LocalAPI, from **the person at the console only** ([`localapi/src/lib.rs:3812`](../crates/localapi/src/lib.rs#L3812), the `CONSOLE_PERSON_KEYS` entries since #2871); live, no restart |
 | Pushable by a server | — | **never**: absent from `DesiredConfig`, so a compromised server cannot switch back on what the owner switched off |
 | Reaches the session | in `rc:request.session_policy`, only when it restricts anything | advertised in `AgentCaps.session_policy` ([`models.rs:694`](../crates/remote_control/src/models.rs#L694)) and re-announced on the heartbeat when it changes |
 
@@ -10597,7 +10597,7 @@ So a freeze looks the same on every OS, and a host sleep looks like a
 freeze on Windows only. The wall-vs-monotonic checks (the control WS's
 `RESUME_SKEW_MIN`, `agents/roomlerd/src/signaling.rs:671`, the `/derp`
 WS's, the overlay's `resumed_from_suspend`,
-`crates/tunnel-core/src/overlay/runtime.rs:572`) catch a Linux or macOS
+`crates/tunnel-core/src/overlay/runtime.rs:573`) catch a Linux or macOS
 sleep. They never catch a freeze or a Windows sleep, because there both
 clocks moved. What each watchdog does with the gap:
 
@@ -10695,8 +10695,8 @@ otherwise keep (§11.16). The reconnect is the same either way.
 | control WS, a failed heartbeat send (`agents/roomlerd/src/signaling.rs:3580`) or read (`:4300`) | the larger of two: the keepalive's overdue time, which is the time since its last tick (`skew_mono`) less its 25 s period, and the remembered pause, the lateness of a tick that already ran at the thaw, kept for about 25 s, until a tick comes on time (`RememberedPause`, `:164`, set at `:2942`). Both are read before the send, or on a read error before the closes (`session_ended`, `:126`) | 2 × 25 s, and never under 30 s (`WS_PAUSE_MIN`, `:104`) | the reconnect's `why=heartbeat send: …: this agent did not run for ~N s before it (frozen or suspended)`, or `why=ws read: …` |
 | the reconnect after any of them (`signaling.rs:2042`) | the session's reason, `AgentDidNotRun` (`:88`), which a suspend's A5 cycle carries too | | `signaling: the session ended while this agent did not run; reconnecting`, not `signaling connect failed` |
 | `/derp` RX deadline (`agents/roomlerd/src/derp.rs:493`) | the keepalive's due instant (`:480`) | 2 × 25 s | `… but this agent did not run for ~N s of it (frozen or suspended): the silence is its own, not the relay's; reconnecting` |
-| direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:679`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3325`, `tick_late_ms`) and read once a sweep (`establish.rs:608`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
-| relay carrier rx-stale, at 90 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:779`) | the same | the same | `relay carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the relay's …` |
+| direct carrier rx-stale, at 60 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:683`) | the sweep tick's lateness, stored next to `mono_elapsed` (`runtime.rs:3349`, `tick_late_ms`) and read once a sweep (`establish.rs:612`) | 25 s + 2 ticks (`CARRIER_QUIET_WHILE_RUNNING`, `:28`) | `established direct carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the path's …` |
+| relay carrier rx-stale, at 90 s (`crates/tunnel-core/src/overlay/runtime/establish.rs:783`) | the same | the same | `relay carrier went silent while this agent did not run for ~N s (frozen or suspended): the silence is its own, not the relay's …` |
 
 - ⚠️ The slack is what "about as long" means: how quiet the carrier gets
   while the loop runs. A carrier that had gone quiet before the agent
@@ -10783,7 +10783,7 @@ ruled out by the rule above. The lock behind that borrow is what held it.
   finished, so every field's guard was still held when the next field
   borrowed: ten nested read locks on one lock.
 - The view's one writer is the overlay runtime's `publish_view`
-  (`send_replace`, `crates/tunnel-core/src/overlay/runtime.rs:1995`), on
+  (`send_replace`, `crates/tunnel-core/src/overlay/runtime.rs:2002`), on
   every 5 s sweep and on carrier events. A publish that landed between
   two of `status()`'s borrows left nothing able to move:
 

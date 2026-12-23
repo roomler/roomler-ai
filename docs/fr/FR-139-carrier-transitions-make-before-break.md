@@ -1,6 +1,6 @@
 # FR-139: A daemon restart never splits a pair — every carrier transition is make-before-break on both ends
 
-**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 (§7) open; nothing built · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
+**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 ruled 2026-12-23 (§7); P1 built (§3.12), its lab matrix (§5) not run yet · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
 
 ## Summary, for the operator
 
@@ -25,9 +25,8 @@ really moved. The restarted side stops sending the stray frame, which also prote
 older release. A real move is still followed, within about 2 s, or in under a second when the peer has
 traffic to send. Before the follow existed, it took 67 s.
 
-**What you decide** (§7): the scope (the follow first, or every transition in one program), the model
-(per-carrier sessions, or one session per peer), the deadlines, how it ships, and whether a resume clears
-the holdoff. Each one has a recommendation.
+**What was decided** on 2026-12-23 (§7): the follow only (P1 and P2), on today's per-carrier sessions, with a
+2 s poke and a 15 s probe, on by default once the lab matrix is green, and a resume clears the holdoff.
 
 ## 1. Goal
 
@@ -488,7 +487,35 @@ shows that per-carrier make-before-break is not enough (D2 = C records that foll
   `FOLLOW_GONE`, and `FOLLOW_LEGACY` for a follow taken with the switch off. P0 specifies where they are
   read (`roomler why` or the daemon's stats), and P1 adds them.
 
+### 3.12 As built (P1)
+
+The verify is `crates/tunnel-core/src/overlay/runtime/follow.rs`: `follow_tick` is §3.3's table as a pure
+function, `begin_follow` asks, and `drive_follows` acts on the verdict, every 100 ms while a follow is in
+flight and at a probe's latch. Four points differ from §3.3 and §3.4, or are settled there only here:
+
+- **The `/derp` probe is built late, not only quiet.** §3.3 builds it at once and holds its first
+  initiation for 500 ms. A registered probe session also *answers*, so it would have replied over `/derp` to
+  the peer's own stray initiation, which is the frame an older peer follows (§3.6). So the probe is built
+  after 500 ms, and only if the poke is still unanswered. A relay incumbent's is built at once.
+- **The poke has no class of its own.** §3.3 names a `Follow` class on `PokeArm` that convicts nothing. The
+  follow asks with `poke_handshake` and reads the answer itself, so the health sweep has no arm that it
+  could convict on.
+- **A follow is bound to one carrier**, by its `Installed::since`. When another one replaced it, the follow
+  ends without a verdict. When the carrier died and nothing replaced it, the latch alone moves the pair, and
+  no strike is booked.
+- **Today's follow stays** where there is nothing to protect: no carrier for that peer, or one whose
+  handshake never completed. It also stays for a relay incumbent beside a direct probe in flight, because
+  the follow would need that probe's slot. A direct incumbent with a direct probe in flight is left alone.
+
+The grace stays the follow's first gate, so §3.6's reverse row with P1 alone heals when the grace ends. The
+*moved* line is a WARN, as the follow's line is today, because the packaged Linux default writes the overlay's
+lines from WARN up. *stay* and *gone* are INFO. The counters are on `roomler status` (`follows`) and in
+`NodeStatus.follow_verdicts`.
+
 ## 4. Phases
+
+**D1 = A drops P3 and P4** (2026-12-23), and AC7 and AC8 with them. §3.8 stays as the record of what they
+were.
 
 Each phase is one PR. Each is shown RED on the release before it, in the lab of §5. Every switch is a node
 env read through `node_env`, so `ROOMLERD_<NAME>` and `ROOMLER_NODE_<NAME>` both work (`env.rs:197`, `:254`).
@@ -499,8 +526,8 @@ Setting a switch to `0` restores today's behaviour byte for byte.
 | **P0** | The lab rig and the restart cell as a script. The RED on the current release, 10 runs of §5's LAN cell. The stray frame named, with A at DEBUG; if the existing DEBUG lines cannot name it, one DEBUG line at the `/derp` send path naming each frame's kind (inert). The far-end loss window at a promotion measured, for P3. Each tier's topology proven to classify (`roomler peers` reads the tier) before its RED. **As run (§9): the LAN pair only.** The RED, the named frame, three promotion cells, three reverse cells and two idle cells. The other tiers' topology proof and their REDs open P1's field read, in a lab that can route them | `scripts/` (the cell), the lab | none: a read | — | The RED in §9 | — |
 | **P1** | Verify, then follow, for a direct incumbent (§3.3). A plain make-before-break follow for a relay incumbent (§3.4). The strike only on a *moved* verdict (§3.7). The verdict line and counters (§3.11). A resume clears the holdoff, if D5 = A | `runtime/establish.rs`, `runtime.rs` (`PokeArm`), `relay_link.rs` (the probe variant of the follow), `wg.rs` (payload counted on a probe), `path.rs` | `ROOMLERD_OVERLAY_FOLLOW_MBB`, on (D4) | §5's LAN, public and srflx cells, and the mixed pair (old restarts, new is silent) | §6's AC1–AC3, AC5, AC6 | the switch, one release after the fleet read is GREEN |
 | **P2** | The restarted side sends no stray frame (§3.5) | `relay_link.rs` (`build_floor`), `runtime/establish.rs` (`install_ready`), the `/derp` mux's flush at registration | `ROOMLERD_OVERLAY_DERP_QUIET`, on (D4) | the mixed pair (new restarts, old is silent) | AC4 | as P1 |
-| **P3** | The drain after any switch (§3.8), if D1 = B | `wg.rs` (`promote_direct_probe`, `add_peer`), `carrier_plane.rs` | `ROOMLERD_OVERLAY_SWITCH_DRAIN`, on | P0's far-end window | AC7 | as P1 |
-| **P4** | The DERP→TURN regrade as a probe (§3.8), if D1 = B | `runtime/establish.rs` (`maybe_regrade_derp`), `relay_link.rs` (`derp_regrade_due`, `:1294`) | `ROOMLERD_OVERLAY_REGRADE_MBB`, on | a regrade's carrier-less gap, read in the lab | AC8 | as P1 |
+| ~~**P3**~~ | **Dropped by D1 = A, 2026-12-23.** The drain after any switch (§3.8) | `wg.rs` (`promote_direct_probe`, `add_peer`), `carrier_plane.rs` | `ROOMLERD_OVERLAY_SWITCH_DRAIN`, on | P0's far-end window | AC7 | as P1 |
+| ~~**P4**~~ | **Dropped by D1 = A, 2026-12-23.** The DERP→TURN regrade as a probe (§3.8) | `runtime/establish.rs` (`maybe_regrade_derp`), `relay_link.rs` (`derp_regrade_due`, `:1294`) | `ROOMLERD_OVERLAY_REGRADE_MBB`, on | a regrade's carrier-less gap, read in the lab | AC8 | as P1 |
 | **PF** | The fleet read after the release that carries P1 and P2 rolls (AC10) | a read, with the hub's OK per device | none: a read | — | AC10 | — |
 | **Docs** | AC11 | `docs/overlay-nat-traversal.md`, `docs/overlay-communication.md`, the node-env table, a `docs/README.md` row for any page added | none | — | Written with each phase | — |
 
@@ -605,10 +632,10 @@ Both ends read the pair direct on the cell's tier at +60 s. `roomler why` shows 
   commits (#2820).
 - [ ] **AC6, Windows.** The restart cell on a Windows ↔ Windows LAN pair, on per-machine installs, meets AC1
   and AC2.
-- [ ] **AC7, the drain** (P3, if D1 = B). At a promotion, the far end's frames on the old carrier are
-  delivered, against P0's measured loss window.
-- [ ] **AC8, the regrade** (P4, if D1 = B). A DERP→TURN regrade leaves no gap without a carrier, read in the
-  lab.
+- ~~**AC7, the drain** (P3). At a promotion, the far end's frames on the old carrier are delivered, against
+  P0's measured loss window.~~ Dropped by D1 = A, 2026-12-23.
+- ~~**AC8, the regrade** (P4). A DERP→TURN regrade leaves no gap without a carrier, read in the lab.~~ Dropped
+  by D1 = A, 2026-12-23.
 - [ ] **AC9, the switches.** Each phase's switch set to `0` restores today's behaviour: a unit test per
   switch, and one lab run of the LAN cell with P1's and P2's switches off reproducing the RED.
 - [ ] **AC10, the fleet.** After the release that carries P1 and P2 rolls, a read-only sweep of the
@@ -621,6 +648,9 @@ Both ends read the pair direct on the cell's tier at +60 s. `roomler why` shows 
   switches are in the node-env table, and any page added gets its row in `docs/README.md`.
 
 ## 7. Decisions for the operator
+
+**Ruled on 2026-12-23: D1 = A, D2 = A, D3 = A, D4 = A, D5 = A.** D1 went against the recommendation: this FR is
+the follow only, P1 and P2, and P3, P4, AC7 and AC8 fall away.
 
 | # | Question | Options | Recommend | Why, and what it costs |
 |---|---|---|---|---|

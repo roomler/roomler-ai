@@ -2858,6 +2858,13 @@ fn print_status(s: &NodeStatus) {
         );
     }
 
+    // FR-139 — what the demote-follows those unrouted frames started came to.
+    if let Some((stay, moved, gone, legacy)) = s.follow_verdicts
+        && stay + moved + gone + legacy > 0
+    {
+        println!("  follows     stay={stay} moved={moved} gone={gone} legacy={legacy}");
+    }
+
     // FR-68 — route-guard evidence. Printed only when something actually
     // happened, like every other counter line here. The pair worth reading is
     // evicted vs spared: on a healthy multi-org host `spared` climbs while

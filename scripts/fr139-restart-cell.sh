@@ -240,11 +240,11 @@ counts() {
     /demote-follow declined/ {dd++}
     /within the promote grace/ {ig++}
     /UNREGISTERED receiver index/ {ur++}
-    /follow verdict/ {fv++}
+    /follow verdict/ {fv++; if (/verdict="?stay/) vs++; if (/verdict="?moved/) vm++; if (/verdict="?gone/) vg++}
     /DERP link ready/ {dl++}
     /direct carrier promoted/ {pr++}
-    END { printf "peer=%s demote_follow=%d follow_declined=%d in_grace=%d unregistered=%d follow_verdict=%d derp_link_ready=%d promoted=%d other_follow=%d rekey_timeout_any=%d\n",
-            id, df, dd, ig, ur, fv, dl, pr, all-df, rk }'
+    END { printf "peer=%s demote_follow=%d follow_declined=%d in_grace=%d unregistered=%d follow_verdict=%d stay=%d moved=%d gone=%d derp_link_ready=%d promoted=%d other_follow=%d rekey_timeout_any=%d\n",
+            id, df, dd, ig, ur, fv, vs, vm, vg, dl, pr, all-df, rk }'
 }
 
 cmd_prep() {
@@ -419,7 +419,7 @@ cmd_log() {
   local spec=""
   case "${1:-}" in
     off) rm -f "$DROPIN" ;;
-    silent) spec="roomlerd=info,tunnel_core=info,tunnel_core::overlay::wg=debug,tunnel_core::overlay::runtime::establish=debug,boringtun=debug,warn" ;;
+    silent) spec="roomlerd=info,tunnel_core=info,tunnel_core::overlay::wg=debug,tunnel_core::overlay::runtime::establish=debug,tunnel_core::overlay::runtime::follow=debug,boringtun=debug,warn" ;;
     restarting) spec="roomlerd=info,tunnel_core=debug,boringtun=debug,warn" ;;
     *) echo "log: off | silent | restarting" >&2; return 2 ;;
   esac
@@ -520,7 +520,7 @@ cmd_pstop() {
   echo "P count $(counts "$w" "${pid:-}" "${plan:-}")"
   echo "## carrier lines $L (the peer's only: node ${pid:-?}, LAN ${plan:-?})"
   peerlines "$w" "${pid:-NONE}" "${plan:-NONE}" |
-    grep -E 'direct carrier promoted|onto DERP now \(demote-follow\)|demote-follow declined|within the promote grace|UNREGISTERED receiver index|DERP link ready|pathmon|relay link|stamp|make-before-break' | head -400
+    grep -E 'direct carrier promoted|onto DERP now \(demote-follow\)|follow verdict|demote-follow declined|within the promote grace|UNREGISTERED receiver index|DERP link ready|pathmon|relay link|stamp|make-before-break' | head -400
   echo "## log window $L"
   cat "$w"
 }

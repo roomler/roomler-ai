@@ -58,6 +58,7 @@ use roomler_ai_remote_control::signaling::{ClientMsg, IceServer, NetmapPeer, Ove
 // [`OverlayRuntime`]/[`Installed`] and its `use super::*` inherits this import
 // block unchanged — a pure move, no behavior change.
 mod establish;
+mod follow;
 mod inbound;
 mod route_guard;
 
@@ -146,7 +147,7 @@ impl PathShadow {
             mode,
             demote,
             upward,
-            mon: path::PathMonitor::default(),
+            mon: path::PathMonitor::new(crate::overlay::direct::follow_mbb_enabled()),
             stats: path::ShadowStats::default(),
             last_div_log: HashMap::new(),
             last_demote_log: HashMap::new(),
@@ -1349,6 +1350,10 @@ pub struct OverlayRuntime {
     /// only to word a carrier's rx-stale line, direct or relay.
     /// ⚠️ Log only: no verdict and no carrier action reads it.
     tick_late_ms: std::sync::atomic::AtomicU64,
+    /// FR-139 — the demote-follow asks before it moves
+    /// ([`follow_mbb_enabled`](crate::overlay::direct::follow_mbb_enabled), read
+    /// once at construction).
+    follow_mbb: bool,
 }
 
 /// Opens the node's `/derp` WS (the agent owns `server_url` + the token +
@@ -1567,6 +1572,7 @@ impl OverlayRuntime {
             disco_rounds: std::sync::atomic::AtomicU64::new(0),
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
+            follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
         }
     }
 
@@ -1604,6 +1610,7 @@ impl OverlayRuntime {
             disco_rounds: std::sync::atomic::AtomicU64::new(0),
             disco_paths: std::sync::Mutex::new(Vec::new()),
             tick_late_ms: std::sync::atomic::AtomicU64::new(0),
+            follow_mbb: crate::overlay::direct::follow_mbb_enabled(),
         }
     }
 
@@ -2961,6 +2968,10 @@ impl OverlayRuntime {
         > = None;
         let mut pending_revert: Option<tokio::task::JoinHandle<()>> = None;
 
+        // FR-139 — the clock the follows in flight are judged on.
+        let mut follow_look = tokio::time::interval(follow::FOLLOW_LOOK_EVERY);
+        follow_look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         // Phase 2 — steady state. Control plane ONLY (P1): the data plane
         // runs reader → pump → carriers / demux → inbound writer, entirely
         // off-loop.
@@ -3084,7 +3095,8 @@ impl OverlayRuntime {
                         crate::transport::derp::MuxEvent::Unrouted(pk) => {
                             let installed = self.demote_follow(
                                 pk, &mut wg, &mut by_node, &mut relay, &tun,
-                                &current_peers, &mut relay_bq, &mut derp_follow_cooldown,
+                                &current_peers, &mut upgrade_probes, &mut relay_bq,
+                                &mut derp_follow_cooldown,
                             ).await;
                             if installed {
                                 // Same tail as any other carrier flip: the relay
@@ -3118,6 +3130,18 @@ impl OverlayRuntime {
                         }
                     }
                     warn_if_slow("arm:derp_mux_event", t_arm);
+                },
+                // FR-139 — a follow in flight: read its carrier's answer and its
+                // probe's, and act on the verdict. Idle while there is none.
+                _ = follow_look.tick(), if upgrade_probes.values().any(|p| p.follow.is_some()) => {
+                    let t_arm = Instant::now();
+                    if self.drive_follows(
+                        &mut wg, &mut by_node, &mut relay, &tun, &mut upgrade_probes, &mut relay_bq,
+                    ).await {
+                        self.reconcile_exit_routing(&mut wg, &tun, &by_node, &current_peers, &mut exit_state).await;
+                        self.publish_view(&self_ip, &by_node, &current_peers, &upgrade_probes, exit_node_status(self.exit_node.as_deref(), &exit_state), &wg);
+                    }
+                    warn_if_slow("arm:follow_look", t_arm);
                 },
                 // rc.218 — commit a finished OFF-LOOP relay ALLOCATE (the
                 // spawned DNS + TURN allocate — see `RelayAllocQueue`). Success
@@ -3547,6 +3571,11 @@ impl OverlayRuntime {
                 _ = probe_wake.notified() => {
                     let t_arm = Instant::now();
                     let in_flight = upgrade_probes.len();
+                    // FR-139 — the latch may be a follow's: over a relay
+                    // carrier that is its proof.
+                    self.drive_follows(
+                        &mut wg, &mut by_node, &mut relay, &tun, &mut upgrade_probes, &mut relay_bq,
+                    ).await;
                     self.sweep_upgrade_probes(
                         &mut wg, &mut by_node, &mut relay, &tun,
                         &mut upgrade_probes, &mut relay_bq, SweepCause::Latch,
@@ -4830,7 +4859,7 @@ mod tests {
     /// rc.211 — a fresh off-loop build queue for tests. The receiver is
     /// dropped: these tests exercise direct/LAN paths that never spawn a
     /// QUIC build, and a send into a closed channel is simply ignored.
-    fn test_relay_bq() -> RelayBuildQueue {
+    pub(super) fn test_relay_bq() -> RelayBuildQueue {
         let (tx, _rx) = mpsc::channel(4);
         RelayBuildQueue {
             in_flight: HashMap::new(),
@@ -5543,7 +5572,11 @@ mod tests {
     /// reachable, with no endpoints (the follow resolves by pubkey, not by
     /// candidate). Shared so the two tests cannot drift apart on the fields
     /// that gate the path under test.
-    fn test_netmap_peer(nid: ObjectId, overlay_ip: Ipv4Addr, kp: &WgKeypair) -> NetmapPeer {
+    pub(super) fn test_netmap_peer(
+        nid: ObjectId,
+        overlay_ip: Ipv4Addr,
+        kp: &WgKeypair,
+    ) -> NetmapPeer {
         NetmapPeer {
             node_id: nid,
             overlay_ip: overlay_ip.to_string(),
@@ -5601,7 +5634,8 @@ mod tests {
             let m = tun_mock.clone();
             Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
         };
-        let rt = OverlayRuntime::new_relay(kp.clone(), out_tx.clone(), tf, 1280);
+        let mut rt = OverlayRuntime::new_relay(kp.clone(), out_tx.clone(), tf, 1280);
+        rt.follow_mbb = false; // FR-139: the follow as it is with the switch off
         let mux = DerpMux::new(kp.public.to_bytes()).0;
         let mut relay = Some(RelayCoordinator::new(
             out_tx,
@@ -5643,6 +5677,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -5677,6 +5712,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -5705,7 +5741,8 @@ mod tests {
             let m = tun_mock.clone();
             Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
         };
-        let rt = OverlayRuntime::new_relay(kp.clone(), out_tx.clone(), tf, 1280);
+        let mut rt = OverlayRuntime::new_relay(kp.clone(), out_tx.clone(), tf, 1280);
+        rt.follow_mbb = false; // FR-139: the follow as it is with the switch off
 
         // A coordinator with a LIVE /derp mux — the follow builds over it.
         let mux = DerpMux::new(kp.public.to_bytes()).0;
@@ -5786,6 +5823,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -5803,6 +5841,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -5840,6 +5879,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -5857,6 +5897,7 @@ mod tests {
                 &mut relay,
                 &tun,
                 &current_peers,
+                &mut HashMap::new(),
                 &mut bq,
                 &mut cooldown,
             )
@@ -6819,6 +6860,7 @@ mod tests {
                 since: probe_since,
                 initiated: true,
                 local: None,
+                follow: None,
             },
         );
         (rt, wg, tun_mock, by_node, upgrade_probes, nid, pk)
@@ -7978,6 +8020,7 @@ mod tests {
             since: now,
             initiated: true,
             local: None,
+            follow: None,
         };
         probes.insert(r, dummy_probe());
         probes.insert(d, dummy_probe());
@@ -8050,12 +8093,12 @@ mod tests {
         assert!(view.peers[2].debug.is_none() && view.peers[3].debug.is_none());
     }
 
-    struct MockTun {
+    pub(super) struct MockTun {
         inject: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
         delivered: mpsc::UnboundedSender<Vec<u8>>,
     }
     impl MockTun {
-        fn new() -> (
+        pub(super) fn new() -> (
             Arc<Self>,
             mpsc::UnboundedSender<Vec<u8>>,
             mpsc::UnboundedReceiver<Vec<u8>>,
@@ -8102,7 +8145,7 @@ mod tests {
         }
     }
 
-    fn synthetic_ipv4(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn synthetic_ipv4(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
         let total = 20 + payload.len();
         let mut p = vec![0u8; total];
         p[0] = 0x45;

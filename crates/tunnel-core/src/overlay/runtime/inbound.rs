@@ -132,7 +132,12 @@ impl OverlayRuntime {
         if make_before_break {
             // A retransmitted init while we're already probing this src → just
             // answer it and let the in-flight probe keep converging.
-            if wg.has_direct_probe(&pubkey) {
+            // FR-139 — a follow's `/derp` probe is not one: the direct init
+            // beats it, and takes its slot below.
+            let following = upgrade_probes
+                .get(&node_id)
+                .is_some_and(|p| p.follow.is_some());
+            if wg.has_direct_probe(&pubkey) && !following {
                 record_inbound(Some(path::PathAction::Keep));
                 wg.feed_direct(inb.src, inb.sock.clone(), &inb.packet).await;
                 return;
@@ -161,6 +166,7 @@ impl OverlayRuntime {
                         // the peer initiated the flow.
                         initiated: false,
                         local: inb.sock.local_addr().ok(),
+                        follow: None,
                     },
                 );
                 info!(

@@ -333,6 +333,16 @@ pub struct NodeStatus {
     /// LIVE consumer stopped draining.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derp_inbound_drops: Option<(u64, u64)>,
+    /// FR-139 — `(stay, moved, gone, legacy)`: how the demote-follows that
+    /// those unrouted frames started have ended, cumulative for this process.
+    /// `None` from older daemons.
+    ///
+    /// `stay` climbing at a peer's restart is the follow doing its job: the
+    /// peer still answered on the carrier it is held on. `moved` without a
+    /// network move on either end is what to look into. `legacy` counts the
+    /// follows taken at once, with `ROOMLERD_OVERLAY_FOLLOW_MBB=0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_verdicts: Option<(u64, u64, u64, u64)>,
     /// PR-B1 tripwire — direct-socket binds that walked off the stable base
     /// port this run (`tunnel_core::evidence::DIRECT_BIND_WALKS`). Nonzero on a
     /// host with a configured stable port = external squatter OR an
@@ -7529,6 +7539,7 @@ mod tests {
                 files_dir: None,
                 last_install: None,
                 derp_inbound_drops: None,
+                follow_verdicts: None,
                 netcheck: None,
                 pid: None,
                 started_at_ms: None,

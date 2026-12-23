@@ -522,9 +522,20 @@ pub(crate) struct PathMonitor {
     peers: HashMap<ObjectId, PeerPath>,
     /// Global in-flight probe count (bounds [`decide`]'s Probe proposals).
     probes_in_flight: usize,
+    /// FR-139 D5 — [`on_resume`](Self::on_resume) clears the relayed-instead
+    /// holdoff too. Set once, at construction.
+    resume_clears_holdoff: bool,
 }
 
 impl PathMonitor {
+    /// The runtime's monitor. `resume_clears_holdoff` is `follow_mbb_enabled`.
+    pub(crate) fn new(resume_clears_holdoff: bool) -> Self {
+        Self {
+            resume_clears_holdoff,
+            ..Default::default()
+        }
+    }
+
     // -- evidence events -----------------------------------------------------
 
     /// A direct-tier attempt FAILED (carrier death on that tier, or a probe
@@ -798,6 +809,13 @@ impl PathMonitor {
             }
             p.relay_q = Ewma::default();
             p.last_lan_attempt = None;
+            // FR-139 D5 — the holdoff is a suppression like the rest: where the
+            // peer was before the world moved is no evidence of where it is.
+            if self.resume_clears_holdoff {
+                p.relayed_instead_until = None;
+                p.relayed_instead_strikes = 0;
+                p.relayed_instead_at = None;
+            }
         }
     }
 
@@ -3004,6 +3022,26 @@ mod tests {
             PathAction::Keep,
             "the surviving probe still serializes"
         );
+    }
+
+    /// FR-139 D5 — a resume (and so a Major net change) clears the relayed-
+    /// instead holdoff and its strikes; with the switch off both survive it.
+    #[test]
+    fn a_resume_clears_the_relayed_instead_holdoff_under_its_switch() {
+        let (p, t0) = (oid(1), Instant::now());
+        let at = |s| t0 + Duration::from_secs(s);
+        for clears in [true, false] {
+            let mut m = PathMonitor::new(clears);
+            m.on_peer_relayed_instead(&p, DirectTier::Lan, true, t0);
+            m.on_peer_relayed_instead(&p, DirectTier::Lan, true, at(1));
+            m.on_network_changed();
+            assert_eq!(m.eligible(&p, DirectTier::Lan, at(2)), clears);
+            // The strikes too: the next follow starts at the base rung, 3 min,
+            // where a third in a row would hold for 12.
+            m.on_peer_relayed_instead(&p, DirectTier::Lan, true, at(3));
+            let held = m.peers[&p].relayed_instead_until.unwrap() - at(3);
+            assert_eq!(held == RELAYED_INSTEAD_HOLDOFF, clears, "held {held:?}");
+        }
     }
 
     #[test]

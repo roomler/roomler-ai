@@ -32,12 +32,12 @@ const CARRIER_QUIET_WHILE_RUNNING: Duration = Duration::from_secs(25 + 2 * FALLB
 /// runs on its own event loop, in milliseconds) has registered its DERP
 /// carrier by the time the initiation arrives. Sent earlier, the initiation
 /// is dropped there, and the handshake waits out boringtun's 5 s retransmit.
-const STAMP_PROBE_INITIATE_AFTER: Duration = Duration::from_millis(500);
+pub(super) const STAMP_PROBE_INITIATE_AFTER: Duration = Duration::from_millis(500);
 
 /// #2820 — how long the `/derp` probe waits for the peer's handshake before
 /// the pair stays on TURN: two retransmits past the initiation, so one lost
 /// initiation is not a verdict.
-const STAMP_PROBE_DEADLINE: Duration = Duration::from_secs(15);
+pub(super) const STAMP_PROBE_DEADLINE: Duration = Duration::from_secs(15);
 
 /// #2952 — what ran [`OverlayRuntime::sweep_upgrade_probes`], logged as `via`
 /// on every promotion. A tick that happens to fall just after a latch looks
@@ -294,6 +294,10 @@ pub(super) struct UpgradeProbe {
     /// rc.276 diagnostics — the probe socket's local address, carried into
     /// `Installed.carrier_local` on promote.
     pub(super) local: Option<std::net::SocketAddr>,
+    /// FR-139 — this entry is a demote-follow, and [`OverlayRuntime::drive_follows`]
+    /// settles it, not the sweep. It is here from the moment the question is
+    /// asked, before its `/derp` carrier exists.
+    pub(super) follow: Option<super::follow::Follow>,
 }
 
 impl OverlayRuntime {
@@ -1123,6 +1127,7 @@ impl OverlayRuntime {
                 since: now,
                 initiated: true,
                 local,
+                follow: None,
             },
         );
         info!(
@@ -2145,6 +2150,7 @@ impl OverlayRuntime {
                 since: now,
                 initiated: true,
                 local: probe_local,
+                follow: None,
             },
         );
         info!(
@@ -2179,6 +2185,11 @@ impl OverlayRuntime {
         let mbb = crate::overlay::direct::make_before_break_enabled();
         let mut settled: Vec<ObjectId> = Vec::new();
         for (nid, p) in upgrade_probes.iter() {
+            // FR-139 — a follow's probe answers another question
+            // (`drive_follows`).
+            if p.follow.is_some() {
+                continue;
+            }
             // #2820 — a `/derp` probe (the server's DERP stamp on a live TURN
             // pair, `maybe_probe_stamp_to_derp`): promoted over the TURN carrier
             // on a latched handshake, dropped at its own deadline with the pair
@@ -2782,6 +2793,7 @@ impl OverlayRuntime {
         relay: &mut Option<RelayCoordinator>,
         tun: &Arc<dyn TunIo>,
         current_peers: &HashMap<ObjectId, NetmapPeer>,
+        upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
         relay_bq: &mut RelayBuildQueue,
         cooldown: &mut HashMap<ObjectId, Instant>,
     ) -> bool {
@@ -2842,6 +2854,28 @@ impl OverlayRuntime {
         if cooldown.get(&nid).is_some_and(|&t| now < t) {
             return false;
         }
+        // FR-139 — an ESTABLISHED carrier is asked, or held until `/derp` is
+        // proven, before the pair moves (`follow.rs`). What stays on the follow
+        // below: a peer with no carrier, or with one that never handshook
+        // (nothing to protect), and a relay carrier beside a direct probe,
+        // whose slot the follow would need and whose deadline it would wait out.
+        if self.follow_mbb
+            && let Some(e) = by_node.get(&nid)
+            && wg.peer_handshake_done(&e.pubkey) == Some(true)
+        {
+            match upgrade_probes.get(&nid) {
+                None => {
+                    cooldown.insert(nid, now + DERP_FOLLOW_COOLDOWN);
+                    self.begin_follow(nid, cfg, wg, by_node, relay, tun, upgrade_probes, relay_bq)
+                        .await;
+                    return false;
+                }
+                // A `/derp` probe is already asking, or a direct one is: its
+                // verdict comes first, and the next frame asks again.
+                Some(p) if e.is_direct || p.tier == DirectTier::Relay => return false,
+                Some(_) => {}
+            }
+        }
         let Some(coord) = relay.as_mut() else {
             return false;
         };
@@ -2864,6 +2898,10 @@ impl OverlayRuntime {
                 if let Some(t) = was.filter(|t| t.is_direct()) {
                     let mbb = crate::overlay::direct::make_before_break_enabled();
                     self.shadow(|s| s.mon.on_peer_relayed_instead(&nid, t, mbb, Instant::now()));
+                }
+                if !self.follow_mbb {
+                    crate::evidence::FOLLOW_LEGACY
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.install_ready(wg, by_node, tun, link, relay_bq).await;
                 true

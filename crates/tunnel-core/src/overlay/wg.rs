@@ -2297,6 +2297,15 @@ impl WgDevice {
         })
     }
 
+    /// FR-139 — has an IP packet of the peer's decrypted on its probe? Only a
+    /// peer's ACTIVE carrier sends one, so this says the peer uses the path,
+    /// where the latch says only that the path carries.
+    pub fn probe_saw_payload(&self, peer_public: &[u8; 32]) -> bool {
+        self.probes
+            .get(peer_public)
+            .is_some_and(|p| p.stats.rx.load(Ordering::Relaxed) > 0)
+    }
+
     /// Test-only: latch a probe's handshake-done flag without a live two-device
     /// session (mirrors [`test_latch_handshake_done`] for the shadow map).
     #[cfg(test)]
