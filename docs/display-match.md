@@ -123,7 +123,7 @@ That clock moves for every input, and FR-108's P0 measured both kinds moving it:
 
 | Input | Noted by | On the clock as |
 |---|---|---|
-| the controller's injected events | the input arbiter ([`keep_busy/mod.rs:92`](../agents/roomlerd/src/keep_busy/mod.rs#L92) `note_remote_input`) | the machine's |
+| the controller's injected events | the input arbiter, and again the thread that injects, before and after each one ([`keep_busy/mod.rs:92`](../agents/roomlerd/src/keep_busy/mod.rs#L92) `note_remote_input`) | the machine's |
 | keep busy's own pointer moves | keep busy's mover ([`keep_busy/mod.rs:103`](../agents/roomlerd/src/keep_busy/mod.rs#L103) `note_own_move`) | the machine's |
 | the X server clamping the pointer into a smaller mode, during our own switch (FR-97) | each mode set's run ([`display_match.rs:651`](../agents/roomlerd/src/display_match.rs#L651) `own_switch_explains`) | the machine's |
 | anything else | — | **a person's** |
@@ -133,6 +133,11 @@ A move within 250 ms of a machine input is that input
 every 500 ms from the worker's start ([`presence.rs:480`](../agents/roomlerd/src/presence.rs#L480) `start`),
 so a request mid-session still tells the controller's input from a person's.
 
+- ⚠️ **The note comes before the input, and a reading takes the clock before the notes** (#3701,
+  `input/mod.rs` `noted`, `presence.rs` `clock_then_notes`). So whatever the clock shows, its note is
+  there to read. Either one the other way round leaves a moment in which the controller's own pointer
+  is a person who came back: the screen was handed back between a click's approach and its press,
+  and the click missed.
 - **Before the first reading nothing is known**, and an unknown is never read as an empty chair: the first
   reading counts as a person's.
 - **The decision** ([`presence.rs:87`](../agents/roomlerd/src/presence.rs#L87) `decide`): locked wins over

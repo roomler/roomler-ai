@@ -63,6 +63,7 @@ pub fn parse_virtual_screen_flag(value: Option<&str>) -> bool {
 // release-all on teardown, free|exclusive floor control, ghost cursors.
 // Compiles on every build (injection degrades to NoopInjector).
 pub mod arbiter;
+mod held_back;
 
 // FR-93 P1 — what a session's input can reach, told to the controller
 // (`rc:input-reach`) instead of injecting into nothing in silence.
@@ -532,6 +533,34 @@ pub enum InputMsg {
     /// ⚠️ Sent only to an agent that advertises `sas`: an older agent cannot
     /// parse it.
     Sas,
+}
+
+impl InputMsg {
+    /// Whether the OS counts it as input: a heartbeat reaches no OS.
+    pub(crate) fn is_input(&self) -> bool {
+        !matches!(self, Self::Heartbeat { .. })
+    }
+}
+
+/// #3701 — `inject`, with the controller's input noted on both sides of it.
+///
+/// Ahead of it, because presence tells the controller's input from a person's
+/// by that note, and may read the OS's idle clock the moment the input is on
+/// it: noted only afterwards, the controller's own pointer was a person who
+/// came back, and display match handed the screen back between a click's
+/// approach and its press. Behind it, because keep busy reads the note ahead
+/// of the pointer. It runs where the input is handed on and again on the
+/// thread that injects, which may be later than presence's slack.
+pub(crate) fn noted<T>(is_input: bool, inject: impl FnOnce() -> T) -> T {
+    let note = || {
+        if is_input {
+            crate::keep_busy::note_remote_input();
+        }
+    };
+    note();
+    let done = inject();
+    note();
+    done
 }
 
 pub trait InputInjector: Send {

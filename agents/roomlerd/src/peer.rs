@@ -11297,9 +11297,9 @@ fn ffmpeg_target_fps(constrained: bool) -> u32 {
 /// lock, UAC, etc.). On those transitions the user-context worker is
 /// still attached to `winsta0\Default` and SendInput would silently
 /// dispatch to the wrong desktop — events appear to be delivered from
-/// the WS side but achieve nothing on the host. Dropping them at this
-/// layer keeps the audit trail honest and avoids polluting `enigo`
-/// internal state.
+/// the WS side but achieve nothing on the host. Dropping them here keeps
+/// the audit trail honest. #3316 — a release alone goes on: the arbiter
+/// owes it until the hold is over.
 ///
 /// Unparseable payloads are dropped with a debug log — we don't want a
 /// flood of warnings if the controller sends an unknown event type.
@@ -11307,10 +11307,10 @@ fn attach_input_handler(
     dc: Arc<RTCDataChannel>,
     lock_state_rx: tokio::sync::watch::Receiver<lock_state::Observed>,
     // P6 — events route through the process-global InputArbiter keyed by
-    // session (single fenced injection worker replaces the pre-P6
-    // injector-per-session).
+    // session (one fenced injection worker).
     session_id: bson::oid::ObjectId,
 ) {
+    crate::input::arbiter::global().follow_lock(session_id, lock_state_rx.clone());
     // rc.57 — reset the per-process `to_pixels` diagnostic counter so
     // the FIRST 50 input events of THIS session land at INFO level
     // again. Without the reset, the static counter is exhausted after
@@ -11386,6 +11386,9 @@ fn attach_input_handler(
             // question (the console locked, or input not on its
             // desktop), never true under SystemContext.
             let seen = *lock_state_rx.borrow();
+            // P6 — hand the event to the arbiter (serialized injection,
+            // cross-session modifier fencing, floor control, ghosting).
+            crate::input::arbiter::global().event_seen(session_id, seen, parsed);
             if seen.holds() {
                 let n = suppressed_count
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -11410,10 +11413,7 @@ fn attach_input_handler(
                 }
                 return;
             }
-            // P6 — hand the event to the arbiter (serialized injection,
-            // cross-session modifier fencing, floor control, ghosting).
             crate::session_telemetry::counters(session_id).note_input();
-            crate::input::arbiter::global().event(session_id, parsed);
         })
     }));
 }
@@ -14264,9 +14264,9 @@ async fn handle_files_control(
             // cancel_incoming clears upload state + removes the
             // .roomler-partial/<id>/ staging dir + registry entry so
             // the partial doesn't sit until the 24h orphan sweep.
-            // The viewer sends files:cancel to stop a download; for an
-            // upload only when its resume loop gives up, which since
-            // rc.23's endless retry it never does.
+            // The viewer sends files:cancel for the person's Cancel on a
+            // download, and since #3738 on an upload whose files:begin
+            // went out.
             let out_cancelled = handler.cancel_outgoing(&id).await;
             // #4082 (D1-A) — an upload whose end is placing it is left to
             // that end: it is not stopped, and its staging is not removed

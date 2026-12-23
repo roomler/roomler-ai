@@ -1441,7 +1441,7 @@ machine awake while a session is live, per OS:
 | | Windows | Linux | macOS |
 |---|---|---|---|
 | The lock signal | the lock state of the session the device shows, from WTS; the input desktop's name (`winsta0\Winlogon`) only when WTS cannot answer ([one lock state](#windows-one-lock-state-fr-164), FR-164) | logind's `LockedHint` for seat0's active session, polled every 2 s ([`lock_state.rs:1286`](../agents/roomlerd/src/lock_state.rs#L1286)); GNOME, KDE and light-locker set it | the session dictionary's `CGSSessionScreenIsLocked`, or another user on the console, polled every 2 s ([`lock_state.rs:1296`](../agents/roomlerd/src/lock_state.rs#L1296)); only the GUI session's half can ask, so the root half says nothing |
-| What the session does | paints the "Host locked" overlay and suppresses input: the worker can neither capture nor inject there | **nothing**: the lock screen is captured like any other screen, and input reaches it | **nothing**: no overlay, and input is not suppressed |
+| What the session does | paints the "Host locked" overlay and suppresses input: the worker can neither capture nor inject there. What the controller lets go of meanwhile is released when it is over (§6, #3316) | **nothing**: the lock screen is captured like any other screen, and input reaches it | **nothing**: no overlay, and input is not suppressed |
 | `rc:host_locked` | `{locked}` | `{locked, input: "passes"}` ([`peer.rs:11408`](../agents/roomlerd/src/peer.rs#L11408)), retried until the control DC carries it | `{locked, input: "unknown"}`, the same way: whether the lock screen's password field takes injected keys is not measured |
 | The viewer's chip | "input is suppressed" | "Your input reaches it, so you can type the password to unlock" | "The remote host is on its lock screen.", claiming neither way ([`useRemoteControl.ts:1671`](../ui/src/composables/useRemoteControl.ts#L1671) `hostLockedChipTitle`) |
 | A request that waits for consent | `rc:consent.pending{host_locked}` (FR-34, §11.2) | not yet: the read is a `loginctl` run, which does not belong on the signalling loop | `rc:consent.pending{host_locked}`, from the same session dictionary ([`lock_state.rs:1238-1259`](../agents/roomlerd/src/lock_state.rs#L1238-L1259)) |
@@ -3394,6 +3394,22 @@ Key design choices:
   snapped the host cursor back to where the drag began (FR-93 lab, the
   `close-mid-drag` oracle). The agent's release-all is the path for a page that
   cannot run any code at all (a crash, `crash-mid-drag`).
+- **What is let go is let go on the host, whatever was in its way** (#3316). A
+  release that never reaches the host leaves a key down there, and a held Ctrl
+  turns every later key into a chord. The arbiter used to lose one in three ways:
+
+  | What was in the way | What happens |
+  |---|---|
+  | the lock screen or a UAC prompt, on a per-user Windows worker (§5.1d) | nothing is injected, not even by a session that ends, an input channel that closes or a floor taken over. Each release is owed, and injected when the hold is over, ahead of the next event. A button is let go where the pointer then is |
+  | the same, not seen yet: the lock state is polled every 500 ms | the modifiers let go in the last second before the hold was seen are let go again when it is over. Letters and buttons are not: a second right-button-up would open a menu |
+  | a full queue: 512 commands wait for the injector | a press, a move, the wheel and text are dropped, as stale. A key-up, a button-up, the end of a channel and the end of a session always go in, in their place |
+
+  The hold is read from the sessions' own lock rows, and its end also by a
+  watch of the arbiter's (`agents/roomlerd/src/input/held_back.rs`), because the
+  session that owes a release may be gone by then. The agent logs `the host is no
+  longer held` with `released=` when it makes one up. Nothing in the queue is
+  merged or passes another: a relative move and the press behind it carry no
+  position, so their order is their meaning.
 - **Mouse coalescing on the controller**, not the agent. The browser fires `pointermove` at up to display refresh rate; we coalesce to one msg per RAF (~16 ms), preserving the *last* position but dropping intermediate samples. Click/key events are never coalesced.
 - **The viewer's own inputs keep their keys** (#2869). The key listener sits
   on the `window` in the **capture** phase (rc.18: a focused page button must

@@ -1433,8 +1433,7 @@ capture's live edge runs it again for every session that may input
 The edge is the first automatic capture alive: `ViewingMark`'s count going from
 0 to 1. After the count, it runs the hook the input arbiter set as it started
 (`seat_guard::on_live`, `agents/roomlerd/src/capture/seat_guard.rs:216`): one
-command, handed over with a `try_send`, which drops it on a full queue rather
-than wait. So the capture's code calls no input code, the edge never starts the
+command, handed over without waiting: a full queue drops it. So the capture's code calls no input code, the edge never starts the
 arbiter, and a process without one tells nobody. The caps' `mouse-rel` word reads the same
 prediction (`automatic_uinput_planned`, [relative-mouse.md](relative-mouse.md)).
 A wrong prediction costs the warm-up, never input. A planned capture that never
