@@ -43,6 +43,12 @@
 # so amd64 and arm64 hosts both resolve it. The cost is yours to know: upstream
 # patches reach you only when this file moves, through `git pull` and then `pull`.
 # docs/self-hosting.md has the table, and how to move one yourself.
+#
+# Every path an image declares a VOLUME has a named volume below, even where nothing
+# worth keeping lives there. Without one Docker makes an anonymous volume, and a
+# release, which recreates the server and coturn, could leave it behind where not even
+# `down -v` finds it (#3405). A moved pin can bring a new path: scripts/selfhost-pull-check.sh
+# fails on one that has no name here.
 
 services:
   mongo:
@@ -53,6 +59,8 @@ services:
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in .env.selfhost}
     volumes:
       - mongo_data:/data/db
+      # Empty on a standalone server.
+      - mongo_config:/data/configdb
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
       interval: 10s
@@ -138,6 +146,9 @@ services:
     image: coturn/coturn:4.18.0-r0@sha256:bbefd3e1fdfdc0d58770fe01b581fd8b00d9f3a5580d00acb77cf719a6bc78e3
     restart: unless-stopped
     network_mode: service:roomler
+    # The user database the image ships. With --use-auth-secret coturn keeps nothing here.
+    volumes:
+      - coturn_data:/var/lib/coturn
     # When the server's process dies, Docker brings it back in a new namespace and
     # leaves coturn in the old one, with no address, still `running`. So coturn ends
     # itself, and its restart policy brings it back into the new one. `init` makes
@@ -274,8 +285,10 @@ services:
 
 volumes:
   mongo_data:
+  mongo_config:
   redis_data:
   minio_data:
+  coturn_data:
 
 networks:
   roomler:
