@@ -1835,7 +1835,7 @@ none: Windows Installer moves a running file aside, and the SystemContext action
 restarts the service on the new one.
 
 installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1271`,
-`:2091`): an upgrade and a self-update while a
+`:2110`): an upgrade and a self-update while a
 process holds the service open, an upgrade with Restart Manager off by policy,
 three that fail with nobody watching, and the uninstall that still deletes the
 service. The updater there is not a child of the service it stops, which only a
@@ -2089,8 +2089,8 @@ actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps
 
 | Action | Runs | Does |
 |---|---|---|
-| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:922`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`agents/roomler-msi-ca/src/pending_ops.rs:59`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
-| `SpareInstalledFiles` (`msi.rs:937`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:217`, `plan`) and writes each value back with every other operation byte for byte as it was |
+| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:931`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`agents/roomler-msi-ca/src/pending_ops.rs:59`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
+| `SpareInstalledFiles` (`msi.rs:941`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:220`, `plan`) and writes each value back with every other operation byte for byte as it was |
 
 ```mermaid
 sequenceDiagram
@@ -2191,7 +2191,7 @@ cell reads what the next boot would run. Its positive control is the log's own
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
 (`installer-smoke.yml:1140`). The parsing and the plan are unit-tested on every
-platform (`pending_ops.rs:415`), on the value as Windows 11 writes it.
+platform (`pending_ops.rs:475`), on the value as Windows 11 writes it.
 
 ### An older replacement never goes over a newer file (#5113)
 
@@ -2213,14 +2213,14 @@ hops 2 and 5).
 
 **Whose it is, is a matter of time.** `ListInstalledFiles` runs before anything of
 this install is scheduled, so a rename onto one of its files that is pending THEN is
-older (`agents/roomler-msi-ca/src/pending_ops.rs:275`, `replacements_of`). It names
+older (`agents/roomler-msi-ca/src/pending_ops.rs:334`, `replacements_of`). It names
 those to two more actions of the same DLL. Where it finds none, on almost every
 device, neither is even scheduled:
 
 | Action | Runs | Does |
 |---|---|---|
-| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:947`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:355`, `drop_older`), and has the boot delete the older copies |
-| `SpareInstalledFilesOnRollback` (`msi.rs:937`, the spare's own entry point) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | the spare's rule on the files the older renames are of |
+| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:965`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:415`, `drop_older`), and has the boot delete the older copies |
+| `SpareInstalledFilesOnRollback` (`msi.rs:953`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:248`, `plan_rollback`). With no pair there it drops them, as the spare does |
 
 ```mermaid
 sequenceDiagram
@@ -2239,9 +2239,9 @@ sequenceDiagram
         B->>P: this install's file stays, or its own replacement goes in
     else it rolls back
         M->>D: SpareInstalledFilesOnRollback
-        D->>P: this install's lone delete out
-        M->>P: the undo takes the first delete of the path back
-        B->>P: there is still a roomlerd.exe
+        D->>P: this install's lone delete, in front of the older pair
+        M->>P: the undo takes the first delete of the path back, that one
+        B->>P: the older pair, as it was before this install
     end
 ```
 
@@ -2249,27 +2249,42 @@ sequenceDiagram
 |---|---|
 | this install needs a replacement itself (3010) | it was not pending when the install started, so it stays, with the deletes before it. The older one goes |
 | this install rolls back | a commit action runs only once `InstallFinalize` has succeeded, so the older rename is still there. It can be the file the installed product waits for (the table's second row) |
-| a second failure, whose hold ended early | Windows Installer's undo takes the FIRST delete of the path back. That is the older pair's, and this install's own stayed last, with nothing after it: no `roomlerd.exe` after the boot (measured after a run of the second row, in the same run, hop 4). The spare in the rollback takes that one out |
+| a failure after either run, whose hold ended early | Windows Installer's undo takes the FIRST delete of the path back. That is the older pair's, and this install's own stayed last, with nothing after it: no `roomlerd.exe` after the boot (measured after a run of the second row, in the same run, hop 4). The action in the rollback puts this install's own in front, so the undo takes that one and the pair stays as it was |
+| the same failure again, as the updater's retry | the same: the pair is as it was after each. Only dropping this install's own is not enough. Then each undo costs the pair a delete, and its rename alone, with a file at the path, does nothing: the boot leaves the file from before the installed product ([run 51238404057](https://github.com/roomler/roomler-ai/actions/runs/51238404057), hop 4b) |
+| a failure whose hold ended between the new file's copy and the rollback | the copy's own undo comes before the action, and may have taken the pair's delete already. Windows Installer's rename then gets one of this install's own. Somebody else's rename that never had a delete does not |
 | the older copy | the rename becomes a delete of `TBM….tmp`: a whole `roomlerd.exe` that nothing else would remove. Only where the source has that name and is in the folder of the file it replaces. Any other source is somebody's file: its rename goes, the file stays |
-| a repair, or the same MSI again | nothing changes. Such a run may leave the file alone, and what is pending is that same product's file |
+| a repair, or the same MSI again | nothing changes. Such a run may leave the file alone, and what is pending is that same product's file. Except after the fourth limit below: then it is the older one, and comes at the boot, a repair or not |
 | an uninstall | nothing changes. The boot can put the older file back in the folder of a product that is gone: a leftover, with no service to start it. A later install takes the pair out |
 | both values | read as one: an older rename goes from either, and only one of this install's own keeps a delete in the other |
 | `*1`, `!`, `\??\`, another case | one path, as for the spare |
 
-Three limits. Commit and rollback actions do not run where rollback is off, by policy
-(`DisableRollback`) or on the command line
-([Microsoft](https://learn.microsoft.com/en-us/windows/win32/msi/commit-custom-actions)):
-there the older pair stays, as before. Both actions are `Return="ignore"` like the
-others, so a DLL that cannot load leaves it too. And it counts from the first update
-INTO a release that has it, because both are the new product's. One more is Windows
-Installer's own: a rollback puts back the file it found at the path. Held to its end
-right after an upgrade that worked under a hold, it puts back the file from before
-both, over that upgrade's own (read from the entries, not run). The next upgrade that
-works ends that too.
+The limits:
 
-**How it is tested.** installer-smoke runs the five upgrades in a row
+1. Commit and rollback actions do not run where rollback is off, by policy
+   (`DisableRollback`) or on the command line
+   ([Microsoft](https://learn.microsoft.com/en-us/windows/win32/msi/commit-custom-actions)):
+   there the older pair stays, as before.
+2. Both actions are `Return="ignore"` like the others, so a DLL that cannot load leaves
+   it too.
+3. It counts from the first update INTO a release that has it, because both are the new
+   product's. Until one works, a failed upgrade keeps the pair it found, also one that an
+   earlier release let live and that holds an older file than the installed product's.
+4. A rollback puts back the file it found at the path; that is Windows Installer's own.
+   Held to its end right after an upgrade that worked under a hold, it puts back the
+   file from before both, over that upgrade's own (read from the entries, not run). The
+   next upgrade that works ends that too.
+5. If msiexec was ended in the middle of an install and the next run undoes that one
+   first, what a held undo leaves comes after the list, so it is taken for this install's
+   own and stays, as before (not checked).
+6. An upgrade that fails only after the spare (4009) has no delete of its own left to put
+   in front, so its undo takes one of the pair's, as before. When that was the last one,
+   the boot leaves the file at the path, never no file (read from the entries, not run).
+   The one step of this MSI's own that can fail an upgrade, `EnableSystemContext`, comes
+   before the spare.
+
+**How it is tested.** installer-smoke runs six upgrades in a row
 (`.github/workflows/installer-smoke.yml:2515`): a rollback held to its end, an upgrade
-that works after it, one that works held to its end, one that fails after that, and one
+that works after it, one that works held to its end, two that fail after that, and one
 more that works. After each it replays the pending entries as `MoveFileEx` documents
 them, and asks what is at `roomlerd.exe` then. ⚠️ No machine has booted with such
 entries: that the session manager does what is documented, and that the service starts

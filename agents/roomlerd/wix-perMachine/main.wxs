@@ -770,13 +770,13 @@
             Commit, so only once the install has succeeded: after a rollback the
             older one can still be what the installed product needs. Not in a
             maintenance run: that may leave the file alone, and what is pending
-            is the same product's. This install's own is not in the list, so it
-            stays.
-          - SpareInstalledFilesOnRollback (the spare, in a rollback, right after
-            RemoveExistingProducts and so right before that removal is undone).
-            Windows Installer takes the FIRST delete of a path back there. With
-            an older pair in front that is not its own, and its own would stay
-            last, with nothing after it: no roomlerd.exe after the boot.
+            is mostly the same product's (docs/installation.md has when not).
+            This install's own is not in the list, so it stays.
+          - SpareInstalledFilesOnRollback (LocalSystem, in a rollback, right after
+            RemoveExistingProducts, so right before that removal is undone). The
+            undo takes the FIRST delete of a path back: an older pair's, and this
+            install's own would stay last, with nothing after it: no roomlerd.exe
+            after the boot. Its own goes in front, so the pair keeps its delete.
         -->
         <CustomAction
             Id='ListInstalledFiles'
@@ -794,7 +794,7 @@
         <CustomAction
             Id='SpareInstalledFilesOnRollback'
             BinaryKey='RoomlerMsiCa'
-            DllEntry='SpareInstalledFiles'
+            DllEntry='SpareInstalledFilesOnRollback'
             Execute='rollback'
             Impersonate='no'
             Return='ignore' />

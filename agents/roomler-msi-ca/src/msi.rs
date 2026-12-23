@@ -532,7 +532,7 @@ fn list(install: MSIHANDLE) -> u32 {
 
 /// #5113 — the replacements of `files` that are pending already, so that an
 /// EARLIER install left: handed to [`DropOlderReplacements`] and, as the files
-/// they are of, to the rollback's run of [`SpareInstalledFiles`]. Where there
+/// they are of, to [`SpareInstalledFilesOnRollback`]. Where there
 /// is none, neither property is set, and the MSI schedules neither action.
 fn list_older(install: MSIHANDLE, files: &[String]) {
     let key = match session_manager(KEY_QUERY_VALUE) {
@@ -794,7 +794,8 @@ fn rewrite_in(
     );
 }
 
-/// What [`pending_ops::plan`] did with the deletes, a line each.
+/// What [`pending_ops::plan`] or [`pending_ops::plan_rollback`] did with the
+/// deletes, a line each.
 fn deletes_said(plan: &pending_ops::Plan, value: &str) -> Vec<String> {
     let kept = plan.replaced.iter().map(|kept| {
         format!("kept the delete of {kept} in {value}: a later operation puts a file there")
@@ -803,10 +804,18 @@ fn deletes_said(plan: &pending_ops::Plan, value: &str) -> Vec<String> {
         .dropped
         .iter()
         .map(|dropped| format!("dropped the delete of {dropped} from {value}"));
-    kept.chain(dropped).collect()
+    let moved = plan.moved.iter().map(|moved| {
+        format!("put the delete of {moved} in {value} in front of the older replacement")
+    });
+    kept.chain(dropped).chain(moved).collect()
 }
 
-fn spare(install: MSIHANDLE) -> u32 {
+/// How a value's deletes are sorted out: [`pending_ops::plan`], or in a
+/// rollback [`pending_ops::plan_rollback`].
+type SortOut =
+    fn(&[u16], &[String], &[String]) -> Result<pending_ops::Plan, pending_ops::Malformed>;
+
+fn spare(install: MSIHANDLE, sort_out: SortOut) -> u32 {
     let listed = pending_ops::split_list(&property(install, "CustomActionData"));
     if listed.is_empty() {
         log(install, "spare: no file was listed; nothing to check");
@@ -845,7 +854,7 @@ fn spare(install: MSIHANDLE) -> u32 {
             "spare",
             "holds no delete of a file that stays",
             |stored| {
-                let plan = pending_ops::plan(stored, &listed, &renamed[1 - at])?;
+                let plan = sort_out(stored, &listed, &renamed[1 - at])?;
                 Ok(Change {
                     said: deletes_said(&plan, value),
                     left: plan.left,
@@ -928,14 +937,23 @@ pub extern "system" fn ListInstalledFiles(install: MSIHANDLE) -> u32 {
 /// session manager's pending operations ([`pending_ops::plan`]), whoever held
 /// the file when Windows Installer scheduled them. msiexec calls it with the
 /// install session's handle.
-///
-/// #5113 — and again in a rollback, right before Windows Installer undoes the
-/// old product's removal, where an older replacement is pending
-/// (`SpareInstalledFilesOnRollback` in the MSI): that undo takes the first
-/// delete of the path back, which is then not this install's.
 #[unsafe(no_mangle)]
 pub extern "system" fn SpareInstalledFiles(install: MSIHANDLE) -> u32 {
-    guarded(install, "spare", "nothing spared", || spare(install))
+    guarded(install, "spare", "nothing spared", || {
+        spare(install, pending_ops::plan)
+    })
+}
+
+/// #5113 — rollback, as LocalSystem, right before Windows Installer undoes the
+/// old product's removal, and only where an older replacement is pending: puts
+/// this install's own deletes in front of it ([`pending_ops::plan_rollback`]).
+/// That undo takes the first delete of the path back, which would be the older
+/// replacement's. msiexec calls it with the install session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn SpareInstalledFilesOnRollback(install: MSIHANDLE) -> u32 {
+    guarded(install, "spare", "nothing spared", || {
+        spare(install, pending_ops::plan_rollback)
+    })
 }
 
 /// #5113 — commit, as LocalSystem, so only once the install has succeeded, on

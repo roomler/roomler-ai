@@ -198,12 +198,15 @@ pub struct Plan {
     /// The deletes of a listed file that stay, because a later operation puts
     /// a file at that path: a replacement whose first step is the delete.
     pub replaced: Vec<String>,
+    /// The deletes put in front of an older replacement of the same path; only
+    /// [`plan_rollback`] moves one.
+    pub moved: Vec<String>,
     /// How many operations the value holds once the plan is applied.
     pub left: usize,
-    /// The value without the dropped operations, every other string as it
-    /// was; `None` when nothing is dropped, and empty when no operation is
-    /// left, which deletes the value, as the session manager does once it
-    /// has run them.
+    /// The value without the dropped operations and with the moved ones in
+    /// their new place, every string as it was; `None` when nothing is dropped
+    /// or moved, and empty when no operation is left, which deletes the value,
+    /// as the session manager does once it has run them.
     pub rewritten: Option<Vec<u16>>,
 }
 
@@ -219,31 +222,86 @@ pub fn plan(
     listed: &[String],
     renamed_elsewhere: &[String],
 ) -> Result<Plan, Malformed> {
+    sorted_out(value, listed, renamed_elsewhere, false)
+}
+
+/// #5113 — [`plan`] for a rollback, where an older replacement is pending:
+/// a delete that nothing completes goes in FRONT of that replacement, and only
+/// where there is none is it dropped.
+///
+/// Right after this Windows Installer undoes the old product's removal, and
+/// that undo takes the first delete of the path out, whoever left it. With this
+/// install's own in front it takes that one, and the older replacement keeps
+/// its delete: without it the rename, which has no `!`, finds a file at the
+/// path and does nothing, and the boot leaves the file from before the installed
+/// product's own.
+///
+/// "In front" is the first operation up to the last rename onto the path that is
+/// a delete of it or Windows Installer's own rename onto it. In front of a delete
+/// one more changes nothing at the boot, taken back or not. In front of a rename
+/// with no delete of its own (the undo of this install's own copy took it, or an
+/// earlier rollback) it is the delete that rename needs. Somebody else's rename
+/// with no delete is never given one.
+///
+/// Not for an install that goes on: there [`plan`]'s drop is right, because the
+/// older replacement is what has to have no effect.
+pub fn plan_rollback(
+    value: &[u16],
+    listed: &[String],
+    renamed_elsewhere: &[String],
+) -> Result<Plan, Malformed> {
+    sorted_out(value, listed, renamed_elsewhere, true)
+}
+
+fn sorted_out(
+    value: &[u16],
+    listed: &[String],
+    renamed_elsewhere: &[String],
+    in_front: bool,
+) -> Result<Plan, Malformed> {
     let ops = operations(value)?;
     let listed: Vec<String> = listed.iter().map(|p| normalize(p)).collect();
     let onto: Vec<Option<String>> = ops
         .iter()
         .map(|(_, dst)| (!dst.is_empty()).then(|| normalize_units(dst)))
         .collect();
-    let mut kept = Vec::with_capacity(ops.len());
-    let (mut dropped, mut replaced) = (Vec::new(), Vec::new());
+    // Where an older replacement of `path` starts.
+    let front = |path: &String| -> Option<usize> {
+        let last = onto.iter().rposition(|p| p.as_ref() == Some(path))?;
+        (0..=last).find(|&at| match &onto[at] {
+            None => normalize_units(ops[at].0) == *path,
+            Some(p) => p == path && is_installers_copy(&normalize_units(ops[at].0), path),
+        })
+    };
+    // Each operation that stays, by the place it goes to: its own, or the front
+    // of an older replacement. The sort is stable, and a moved one sorts before
+    // what is there.
+    let mut kept: Vec<((usize, bool), Operation<'_>)> = Vec::with_capacity(ops.len());
+    let (mut dropped, mut replaced, mut moved) = (Vec::new(), Vec::new(), Vec::new());
     for (at, &(src, dst)) in ops.iter().enumerate() {
+        let mut place = (at, true);
         if dst.is_empty() && !src.is_empty() {
             let path = normalize_units(src);
             if listed.contains(&path) {
-                let put_back = onto[at + 1..].iter().flatten().any(|p| *p == path)
-                    || renamed_elsewhere.contains(&path);
                 let named = String::from_utf16_lossy(src);
-                if !put_back {
+                if onto[at + 1..].iter().flatten().any(|p| *p == path) {
+                    replaced.push(named);
+                } else if let Some(to) = in_front.then(|| front(&path)).flatten() {
+                    moved.push(named);
+                    place = (to, false);
+                } else if renamed_elsewhere.contains(&path) {
+                    replaced.push(named);
+                } else {
                     dropped.push(named);
                     continue;
                 }
-                replaced.push(named);
             }
         }
-        kept.push((src, dst));
+        kept.push((place, (src, dst)));
     }
-    let rewritten = match (dropped.is_empty(), kept.is_empty()) {
+    kept.sort_by_key(|(place, _)| *place);
+    let kept: Vec<Operation<'_>> = kept.into_iter().map(|(_, op)| op).collect();
+    let rewritten = match (dropped.is_empty() && moved.is_empty(), kept.is_empty()) {
         (true, _) => None,
         (false, true) => Some(Vec::new()),
         (false, false) => Some(encode(&kept)),
@@ -251,6 +309,7 @@ pub fn plan(
     Ok(Plan {
         dropped,
         replaced,
+        moved,
         left: kept.len(),
         rewritten,
     })
@@ -262,8 +321,8 @@ pub fn plan(
 /// there is such an operation, so nowhere else does the action run.
 pub const OLDER_ACTION: &str = "DropOlderReplacements";
 
-/// #5113 — the rollback action that runs [`plan`] on the same files, set and
-/// scheduled in the same way.
+/// #5113 — the rollback action that runs [`plan_rollback`] on the same files,
+/// set and scheduled in the same way.
 pub const SPARE_ROLLBACK_ACTION: &str = "SpareInstalledFilesOnRollback";
 
 /// A pending rename onto an installed file: its source and its destination, as
@@ -351,7 +410,8 @@ pub struct Older {
 ///
 /// Only ever for an install that has succeeded, and that is not a maintenance
 /// run: a failed one still needs what was pending, and a repair may leave the
-/// file alone, where the pending one is its own product's.
+/// file alone, where the pending one is mostly its own product's (not after a
+/// failed upgrade held to its end that followed one which ended 3010).
 pub fn drop_older(value: &[u16], other: &[u16], older: &[Replacement]) -> Result<Older, Malformed> {
     let ops = operations(value)?;
     let older: Vec<Replacement> = older
@@ -807,27 +867,171 @@ mod tests {
         assert!(left.contains(r"TBMFB3D.tmp||"), "{left}");
     }
 
+    /// A pending delete of roomlerd.exe, as one more operation of a list.
+    const DELETE: &str = r"*1\??\C:\Program Files\Roomler\roomlerd.exe||";
+
+    /// What an upgrade that worked under a hold leaves (exit 3010), as
+    /// installer-smoke read it: the old product's delete, the copy's, and the
+    /// rename of the installed product's own file.
+    const OWN_PENDING: &str = concat!(
+        r"*1\??\C:\Program Files\Roomler\roomlerd.exe||",
+        r"*1\??\C:\Program Files\Roomler\roomlerd.exe||",
+        r"*1\??\C:\Program Files\Roomler\TBM54C2.tmp|*1\??\C:\Program Files\Roomler\roomlerd.exe||",
+    );
+
+    /// Windows Installer's undo of one delete (`FileUndoRebootReplace`): the
+    /// first of that path goes, whoever left it.
+    fn undo_a_delete(before: &str) -> String {
+        let before = value(before);
+        let mut ops = operations(&before).unwrap();
+        let first = ops
+            .iter()
+            .position(|(src, dst)| dst.is_empty() && normalize_units(src) == normalize(ROOMLERD));
+        ops.remove(first.expect("a delete to take back"));
+        text(&encode(&ops))
+    }
+
+    /// What the rollback's action leaves of a value, given the replacements
+    /// that were pending before the install.
+    fn in_the_rollback(pending: &str, before: &str) -> String {
+        let files = replaced_files(&replacements_of(&value(before), &listed(&[ROOMLERD])));
+        assert_eq!(files, vec![ROOMLERD.to_lowercase()]);
+        let held = value(pending);
+        let done = plan_rollback(&held, &files, &[]).unwrap().rewritten;
+        // A second run finds nothing to do.
+        let left = done.unwrap_or(held);
+        assert_eq!(plan_rollback(&left, &files, &[]).unwrap().rewritten, None);
+        text(&left)
+    }
+
+    /// The name of the file that is roomlerd.exe after the boot, as
+    /// `MoveFileEx` documents the operations: in order, and a rename onto a
+    /// file that is there only with the `!`. `None` for no file.
+    fn after_the_boot(pending: &str) -> Option<String> {
+        let path = normalize(ROOMLERD);
+        let mut at = Some("roomlerd.exe".to_string());
+        for (src, dst) in operations(&value(pending)).unwrap() {
+            let (src, may_replace) = (normalize_units(src), text(dst).contains('!'));
+            if dst.is_empty() {
+                at = at.filter(|_| src != path);
+            } else if normalize_units(dst) == path && (at.is_none() || may_replace) {
+                at = Some(src.rsplit('\\').next().unwrap().to_string());
+            }
+        }
+        at
+    }
+
     /// Two failures in a row. In a rollback Windows Installer takes the FIRST
     /// delete of the path back, which is the older pair's; its own, the last,
     /// would stay with nothing after it, and the boot would leave no
-    /// roomlerd.exe. The rollback's run of the spare takes that one out,
-    /// before Windows Installer's undo and after it.
+    /// roomlerd.exe. The rollback's action puts its own in front, so the undo
+    /// takes that one, and the pair is as it was before the install.
     #[test]
-    fn a_second_failure_leaves_no_delete_that_nothing_completes() {
-        let files = replaced_files(&replacements_of(
-            &value(HELD_ROLLBACK),
-            &listed(&[ROOMLERD]),
-        ));
-        assert_eq!(files, vec![ROOMLERD.to_lowercase()]);
-        let own = r"*1\??\C:\Program Files\Roomler\roomlerd.exe|||";
-        let before_the_undo = and_then(HELD_ROLLBACK, own);
-        let ran = plan(&before_the_undo, &files, &[]).unwrap();
-        assert_eq!(text(&ran.rewritten.unwrap()), HELD_ROLLBACK);
+    fn a_failed_upgrade_leaves_the_older_replacement_as_it_was() {
+        for older in [HELD_ROLLBACK, HELD_ROLLBACK_NEWER, OWN_PENDING] {
+            let held = text(&and_then(older, &format!("{DELETE}|")));
+            assert_eq!(after_the_boot(&held), None, "the defect: {held}");
+            assert_eq!(after_the_boot(&undo_a_delete(&held)), None);
 
-        let rename = r"*1\??\C:\Program Files\Roomler\TBMFB3D.tmp|*1\??\C:\Program Files\Roomler\roomlerd.exe||";
-        let after_the_undo = and_then(rename, own);
-        let ran = plan(&after_the_undo, &files, &[]).unwrap();
-        assert_eq!(text(&ran.rewritten.unwrap()), rename);
+            let ran = in_the_rollback(&held, older);
+            assert_eq!(undo_a_delete(&ran), older);
+            // And it does no harm where the undo has nothing to take back.
+            assert_eq!(after_the_boot(&ran), after_the_boot(older));
+        }
+    }
+
+    /// An upgrade ended 3010, and before a restart the next one fails, its hold
+    /// ended early, and so does the retry. Each undo takes one delete. The
+    /// installed product's own file is still the one that comes at the boot.
+    #[test]
+    fn two_failures_after_a_3010_keep_the_products_own_file() {
+        assert_eq!(after_the_boot(OWN_PENDING).as_deref(), Some("tbm54c2.tmp"));
+        let mut pending = OWN_PENDING.to_string();
+        for _ in 0..2 {
+            let held = text(&and_then(&pending, &format!("{DELETE}|")));
+            pending = undo_a_delete(&in_the_rollback(&held, &pending));
+        }
+        assert_eq!(pending, OWN_PENDING);
+
+        // Dropping its own instead, each failure cost the pair one of its
+        // deletes. The rename left alone does nothing, and the boot would leave
+        // the file from before the installed product's.
+        let dropped = undo_a_delete(&undo_a_delete(OWN_PENDING));
+        assert_eq!(after_the_boot(&dropped).as_deref(), Some("roomlerd.exe"));
+    }
+
+    /// The same with one failure whose hold ends after the new file's copy: the
+    /// removal and the copy have each added a delete, and the copy's undo, which
+    /// comes before the action, has already taken one of the pair's. Where that
+    /// was its only one the rename stands alone, and one of the install's own
+    /// becomes its delete.
+    #[test]
+    fn a_rename_that_lost_its_delete_to_the_undo_gets_one_back() {
+        let one_delete = OWN_PENDING.strip_prefix(DELETE).unwrap();
+        for older in [OWN_PENDING, one_delete] {
+            let held = text(&and_then(older, &format!("{DELETE}{DELETE}|")));
+            let after_the_copys_undo = undo_a_delete(&held);
+            assert_eq!(after_the_boot(&after_the_copys_undo), None);
+            let ran = in_the_rollback(&after_the_copys_undo, older);
+            assert_eq!(undo_a_delete(&ran), older);
+            assert_eq!(after_the_boot(older).as_deref(), Some("tbm54c2.tmp"));
+        }
+    }
+
+    /// With nothing older for the path in this value the action drops the
+    /// delete, as the spare does; one that the other value completes stays. A
+    /// rename that is somebody else's and has no delete does nothing at the
+    /// boot, and is not given one.
+    #[test]
+    fn only_an_older_replacement_gets_a_delete_in_front() {
+        let files = listed(&[ROOMLERD]);
+        let lone = value(&format!("{DELETE}|"));
+        let ran = plan_rollback(&lone, &files, &[]).unwrap();
+        assert_eq!((ran.dropped.len(), ran.moved.len()), (1, 0));
+        assert_eq!(ran.rewritten, Some(Vec::new()));
+        let elsewhere = [normalize(ROOMLERD)];
+        let ran = plan_rollback(&lone, &files, &elsewhere).unwrap();
+        assert_eq!((ran.replaced.len(), ran.rewritten), (1, None));
+
+        let theirs = r"\??\D:\Staging\new.exe|\??\C:\Program Files\Roomler\roomlerd.exe||";
+        let ran = plan_rollback(&and_then(theirs, &format!("{DELETE}|")), &files, &[]).unwrap();
+        assert_eq!((ran.dropped.len(), ran.moved.len()), (1, 0));
+        assert_eq!(text(&ran.rewritten.unwrap()), theirs);
+    }
+
+    /// A move changes the place of one delete and nothing else: other programs'
+    /// operations keep their order and their strings, and another file's delete
+    /// is sorted out by itself.
+    #[test]
+    fn a_moved_delete_passes_only_the_older_replacement_and_what_follows_it() {
+        let cli = r"*1\??\C:\Program Files\Roomler\roomler.exe||";
+        let theirs = r"\??\C:\Temp\a.txt|!\??\C:\Temp\b.txt|";
+        let pair = r"*1\??\C:\Program Files\Roomler\roomlerd.exe||*1\??\C:\Program Files\Roomler\TBM1.tmp|*1\??\C:\Program Files\Roomler\roomlerd.exe|";
+        let own = r"\??\c:\program files\roomler\ROOMLERD.exe||";
+        let files = listed(&[ROOMLERD, r"C:\Program Files\Roomler\roomler.exe"]);
+        let before = value(&format!("{theirs}{pair}{theirs}{cli}{own}|"));
+        let ran = plan_rollback(&before, &files, &[]).unwrap();
+        assert_eq!(
+            (ran.dropped.len(), ran.moved.len(), ran.replaced.len()),
+            (1, 1, 1)
+        );
+        assert_eq!(ran.left, 5);
+        assert_eq!(
+            text(&ran.rewritten.unwrap()),
+            format!("{theirs}{own}{pair}{theirs}|")
+        );
+        // The spare of an install that goes on drops both.
+        let ran = plan(&before, &files, &[]).unwrap();
+        assert_eq!((ran.dropped.len(), ran.moved.len()), (2, 0));
+    }
+
+    /// Every way a value cannot be read is an error here too, never a write.
+    #[test]
+    fn a_value_that_does_not_pair_up_is_left_alone_in_a_rollback() {
+        let files = listed(&[ROOMLERD]);
+        for raw in ["", "|", "a|b|c||", DELETE] {
+            assert!(plan_rollback(&value(raw), &files, &[]).is_err(), "{raw:?}");
+        }
     }
 
     /// The spellings of one path: no `*1`, the `!` of a destination that may
@@ -946,7 +1150,7 @@ mod tests {
         for (id, entry, execute) in [
             (LIST_ACTION, LIST_ACTION, "immediate"),
             (SPARE_ACTION, SPARE_ACTION, "deferred"),
-            (SPARE_ROLLBACK_ACTION, SPARE_ACTION, "rollback"),
+            (SPARE_ROLLBACK_ACTION, SPARE_ROLLBACK_ACTION, "rollback"),
             (OLDER_ACTION, OLDER_ACTION, "commit"),
         ] {
             let ca = declared(id);

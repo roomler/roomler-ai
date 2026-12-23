@@ -117,10 +117,13 @@
 //!   copies to be deleted at the boot. Windows Installer runs a commit action
 //!   only once the install has succeeded, so a rollback finds the older pair as
 //!   it was: it can be the file the installed product still waits for.
-//! - `SpareInstalledFilesOnRollback`: the spare again, in a rollback, before the
-//!   old product's removal is undone. That undo takes the first delete of the
-//!   path back, the older pair's, and leaves this install's own as the last
-//!   entry: no `roomlerd.exe` after the boot.
+//! - [`msi::SpareInstalledFilesOnRollback`]: in a rollback, before the old
+//!   product's removal is undone. That undo takes the first delete of the path
+//!   back, the older pair's, and leaves this install's own as the last entry: no
+//!   `roomlerd.exe` after the boot. Taking this install's own out is not enough:
+//!   the older rename has then lost its delete, and does nothing. So it goes in
+//!   front of the pair ([`pending_ops::plan_rollback`]), where the undo takes it
+//!   and the pair stays as it was.
 //!
 //! Neither runs where rollback is turned off by policy (`DisableRollback`): there
 //! the older pair stays, as before.

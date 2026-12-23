@@ -1155,7 +1155,7 @@ jobs:
           }
           # #5113 — the older replacements, only where the list found one: out in
           # the commit script (0x200), so only once the install has succeeded, and
-          # never in a maintenance run; the spare again in a rollback (0x100),
+          # never in a maintenance run; this run's own deletes in a rollback (0x100),
           # right after RemoveExistingProducts, so before that removal is undone.
           if (-not ($at.RemoveExistingProducts -lt $at.SpareInstalledFilesOnRollback -and $at.SpareInstalledFilesOnRollback -lt $at.ProcessComponents)) {
             throw 'SpareInstalledFilesOnRollback does not come right after RemoveExistingProducts'
@@ -1253,10 +1253,10 @@ jobs:
             throw 'the custom-action DLL needs a DLL that a fresh Windows does not have'
           }
           $exports = (& $dumpbin /exports $dll) -join "`n"; if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports exited $LASTEXITCODE" }
-          foreach ($e in 'CaptureServiceEnvironment', 'CaptureSystemContext', 'RestoreServiceEnvironment', 'ListInstalledFiles', 'SpareInstalledFiles', 'DropOlderReplacements') {
+          foreach ($e in 'CaptureServiceEnvironment', 'CaptureSystemContext', 'RestoreServiceEnvironment', 'ListInstalledFiles', 'SpareInstalledFiles', 'SpareInstalledFilesOnRollback', 'DropOlderReplacements') {
             if ($exports -notmatch "\b$e\b") { throw "the DLL does not export $e" }
           }
-          Write-Host 'OK: the DLL imports only what Windows ships, and exports its six entry points'
+          Write-Host 'OK: the DLL imports only what Windows ships, and exports its seven entry points'
           # Negative control: the same crate built WITHOUT +crt-static imports the
           # VC++ runtime, and the audit has to say so.
           $neg = @(Get-Problems "$env:RUNNER_TEMP\msi-ca\plain-crt.dll")
