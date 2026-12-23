@@ -334,9 +334,9 @@ measured 2 s after it (kicks that come together cost one lookup):
 
 | Kick | Where |
 |---|---|
-| the steer is written late, once the resolver binds | `runtime.rs:3290` |
-| the resolver gets its socket back | `runtime.rs:3309` |
-| the network materially moves (a VPN connects, the default route changes). netstate publishes at most two such changes per 120 s, and one while a VPN's route war flaps the default route, so the war never drives it | `runtime.rs:3694` |
+| the steer is written late, once the resolver binds | `runtime.rs:3303` |
+| the resolver gets its socket back | `runtime.rs:3322` |
+| the network materially moves (a VPN connects, the default route changes). netstate publishes at most two such changes per 120 s, and one while a VPN's route war flaps the default route, so the war never drives it | `runtime.rs:3708` |
 | the host slept: the wall clock ran more than 30 s past the monotonic one, which stops in a suspend on Linux and macOS | `dns_probe.rs:104` |
 
 Each reading says when the next one comes (`next_at_ms`), so a client reads a

@@ -77,7 +77,7 @@ Master asserts this demotion today: the test
   subscribed once and read only while the ladder waits. A Major kept from the connected period ends its first wait.
 - **A lagged receiver reads as a Major for a tunnel flow's backoff** (`netstate.rs:668-672`). The flow does not read
   its receiver during a cycle's ladder, so on a busy host a lag alone cuts the backoff.
-- **The overlay's DNS probe restarts its waits on each Major** (`runtime.rs:3690-3695`). Those waits grow to 15 min
+- **The overlay's DNS probe restarts its waits on each Major** (`runtime.rs:3704-3709`). Those waits grow to 15 min
   and carry jitter, so that a SOC does not read the lookups as a beacon (`dns_probe.rs:30-37`). A Major every few
   minutes undoes that spacing.
 
@@ -96,11 +96,11 @@ Master asserts this demotion today: the test
 |---|---|---|---|
 | 1 | Control loop, connected (`signaling.rs:2852-2853`; `:3215-3271`) | resets the slowness treadmill, pings now with a 2×10 s verdict, starts FR-22's race; one receiver per org loop | a move of this socket's path |
 | 2 | Reconnect ladder (`:1536-1545`; `:2059-2067`) | ends the wait, restarts the flat redial, resets the treadmill | a control-path move during this wait |
-| 3 | Overlay DNS probe (`runtime.rs:2655-2656`; `:3690-3695`) | measures now and restarts its waits | the resolver's path |
-| 4 | Overlay roam lane (`runtime.rs:3704-3747`, `lifecycle.rs:592-603`) | every material delta, not Major-keyed | out of scope here: D4 |
-| 5 | Overlay Major fast lane (`runtime.rs:3762-3812`) | resets the dialer latch, drops netcheck's vector, wipes path evidence, revalidates every direct carrier | a control-path move, or a plane address lost |
-| 6 | Overlay route wave (`runtime.rs:3817-3869`) | every delta, 3 s apart | unchanged |
-| 7 | Overlay lag (`runtime.rs:3871-3886`) | regathers and re-selects | unchanged |
+| 3 | Overlay DNS probe (`runtime.rs:2663-2664`; `:3704-3709`) | measures now and restarts its waits | the resolver's path |
+| 4 | Overlay roam lane (`runtime.rs:3718-3761`, `lifecycle.rs:592-603`) | every material delta, not Major-keyed | out of scope here: D4 |
+| 5 | Overlay Major fast lane (`runtime.rs:3776-3826`) | resets the dialer latch, drops netcheck's vector, wipes path evidence, revalidates every direct carrier | a control-path move, or a plane address lost |
+| 6 | Overlay route wave (`runtime.rs:3831-3883`) | every delta, 3 s apart | unchanged |
+| 7 | Overlay lag (`runtime.rs:3885-3900`) | regathers and re-selects | unchanged |
 | 8 | Tunnel flow backoff (`client_mgr.rs:2150-2166`, `netwatch.rs:69-79`) | retries now | a control-path move during this wait |
 | 9 | Tunnel re-upgrade schedule (`client_mgr.rs:2414-2421`) | resets the probe timer | a control-path move |
 | 10 | Route reconciler (`route_reconciler.rs:318-335`) | clears every pending route's backoff | a control-path move |
@@ -188,8 +188,8 @@ shipped without P2, that socket would not be probed and would wait for its keepa
   - The treadmill resets (`:3219`, `:2096`) follow the same rule, so container churn no longer re-arms cycling on a
     throttled corporate path (`:487-501`).
 - **P4, the overlay.**
-  - The DNS kick (`runtime.rs:3690`) reads `ControlPathMajor`.
-  - The fast lane (`:3762`) runs on `ControlPathMajor`, or on a published Major after which an address in
+  - The DNS kick (`runtime.rs:3704`) reads `ControlPathMajor`.
+  - The fast lane (`:3776`) runs on `ControlPathMajor`, or on a published Major after which an address in
     `direct_ctx.my_ips` is gone. The snapshot is sent before the delta (`netstate.rs:939-940`).
 - **P5, tunnel flows and the route reconciler.**
   - `netstate::next_major` gains a sibling, `next_control_major`, with the same lag rule.

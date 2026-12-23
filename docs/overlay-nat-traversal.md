@@ -565,16 +565,17 @@ LAN pair for 15.7 s, and an idle pair stayed on `/derp` for a whole holdoff.
 So the follow is a question first
 (`crates/tunnel-core/src/overlay/runtime/follow.rs`). The carrier that holds the
 peer stays installed and answering while it is asked with a forced rekey
-(`poke_handshake`). An established path answers in one round trip. Unanswered for
-500 ms, a `/derp` carrier is built in the make-before-break probe slot. The first
-verdict that holds wins (`follow_tick`):
+(`poke_handshake`). An established path answers in one round trip. A question can be
+lost like any datagram, so it goes out again every 500 ms until it is answered or 2 s
+old. Unanswered for 500 ms, a `/derp` carrier is built in the make-before-break probe
+slot. The first verdict that holds wins (`follow_tick`):
 
 | Verdict | When | Then |
 |---|---|---|
-| **stay** | the rekey is answered | drop the probe, book nothing |
+| **stay** | the rekey is answered, and the answer is believed (below) | drop the probe, book nothing |
 | **moved** | an IP packet decrypts on the `/derp` probe | promote the probe, book the strike and its holdoff |
-| **moved** | 2 s passed unanswered (`MAJOR_POKE_DEADLINE`) and the probe latched | the same |
-| **gone** | 15 s passed (`STAMP_PROBE_DEADLINE`) and neither answered | drop the probe, book nothing; the carrier's own death path decides |
+| **moved** | 2 s passed since the first question (`MAJOR_POKE_DEADLINE`) without an answer, and the probe latched | the same |
+| **gone** | 15 s passed (`STAMP_PROBE_DEADLINE`) and nothing above held, or 4 s when the carrier answered and is not believed | drop the probe, book nothing; the carrier's own death path decides |
 
 ```mermaid
 stateDiagram-v2
@@ -584,7 +585,7 @@ stateDiagram-v2
     Probing --> Stay: the rekey is answered
     Probing --> Moved: an IP packet decrypts on the probe
     Probing --> Moved: 2 s unanswered and the probe latched
-    Probing --> Gone: 15 s and neither answered
+    Probing --> Gone: 15 s and nothing proven
     Stay --> [*]: no strike
     Moved --> [*]: probe promoted, strike booked
     Gone --> [*]: no strike
@@ -623,9 +624,26 @@ sequenceDiagram
 - ⚠️ **A `stay` is believed once in 60 s** (`FOLLOW_STAY_MEMORY`). A path can pass
   handshakes and drop data, and a peer that left it for `/derp` still answers the
   question there: an initiation is always answered from a relay (#33). Its answer says
-  the path carries a handshake, not that the peer uses it. So a second follow of the same carrier within
-  60 s does not ask. It builds the `/derp` probe at once, and only the peer's own packets
-  on it move the pair, never a latch.
+  the path carries a handshake, not that the peer uses it. A second follow of the same
+  carrier within 60 s therefore turns the order round. The `/derp` probe goes out at
+  once, and the peer's own packets on it move the pair. The question follows only after
+  1 s (`FOLLOW_ASK_LATE`), because it can pull the peer back onto the path it left. Its
+  answer proves nothing and ends the follow at 4 s (`FOLLOW_PACKETS_WITHIN`). Its
+  **silence** still proves a dead path: then a latch moves the pair, 3 s after the frame,
+  also when the peer has nothing to send.
+- **What a peer can make this end send:** one follow a peer at a time and one per 5 s
+  (`DERP_FOLLOW_COOLDOWN`), and in each at most four handshake initiations on the
+  carrier. The `/derp` probe adds one, and boringtun repeats it every 5 s only while
+  the carrier stays silent.
+- **A frame that comes while a direct probe is in flight is owed, not lost**
+  (`Installed::follow_owed`). That probe has the slot, for up to 30 s. The follow starts
+  when it settles without replacing the carrier.
+- ⚠️ **A promoted probe brings the peer's subnet routes back** (`keep_subnets`). The
+  health check can convict the carrier while the probe is out, and that removes the peer
+  from the crypto-routes, its approved subnets included. The promotion restores what the
+  netmap approves now, so a route revoked meanwhile stays gone. It writes nothing when
+  the routes still hold: an install would drop an exit peer's split default until the
+  next reconcile. The same holds for a stamp probe and for a direct upgrade.
 - **A relay carrier is not asked.** A pair on TURN or an org relay is probed at once
   and moves on the latch: a relay-to-relay move splits no pair and books no strike.
   Until the latch the old relay keeps the traffic, where it used to be dropped first.

@@ -726,6 +726,37 @@ impl OverlayRuntime {
         }
     }
 
+    /// A promoted probe has to end with the subnet routes an install leaves. A
+    /// probe is promoted INTO the peer's crypto-routes, which hold them as long
+    /// as its old carrier does; but a carrier that died while the probe was out
+    /// (`remove_peer`) took them along, and the `/32` alone comes back with the
+    /// promotion. Then the OS still routes the CIDRs into the TUN and nothing
+    /// there owns them, until the next install.
+    ///
+    /// The routes are the netmap's of NOW, not of the probe's start, so one
+    /// revoked in between stays gone. Nothing is written when they already hold:
+    /// an exit peer keeps its split-default, which
+    /// [`install_subnets`](Self::install_subnets) would drop until the next
+    /// reconcile.
+    pub(super) async fn keep_subnets(
+        &self,
+        wg: &mut WgDevice,
+        tun: &Arc<dyn TunIo>,
+        node_id: ObjectId,
+        pubkey: [u8; 32],
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
+    ) {
+        let approved = current_peers
+            .get(&node_id)
+            .and_then(peer_config_from_netmap)
+            .map(|c| installable_subnets(&c.subnets))
+            .unwrap_or_default();
+        if installable_subnets(&wg.peer_subnets(&pubkey)) != approved {
+            self.install_subnets(wg, tun, node_id, pubkey, &approved)
+                .await;
+        }
+    }
+
     /// P5 exit-node — reconcile default-route capture toward the chosen exit
     /// peer. No-op unless `exit_node` is configured. Idempotent + safe to call
     /// after every carrier change: it pins any newly-needed carrier exemptions
