@@ -90,9 +90,9 @@ Every caller that asks "is the console locked": what its own documentation says 
 
 | Caller | Reads at | Its question | Before FR-164 | Now | `source=none` |
 |---|---|---|---|---|---|
-| `lock_on_end`'s `auto` (FR-99) | `lock_on_end.rs:479`, through presence (`presence.rs:536`); at a session's start, from its kind's read in flight through presence's tracker (`found_with`, `lock_on_end.rs:496`, P2a) | locked or on the secure desktop (`lock_on_end.rs:49`), and nobody at the computer | the input desktop's name; the raw idle clock | `console_lock_or_secure_desktop`; the idle from presence's tracker (`found_from`, `lock_on_end.rs:432`) | read as locked, so the end locks; the line says `lock=unknown source=none` |
+| `lock_on_end`'s `auto` (FR-99) | `lock_on_end.rs:479`, through presence (`presence.rs:551`); at a session's start, from its kind's read in flight through presence's tracker (`found_with`, `lock_on_end.rs:496`, P2a) | locked or on the secure desktop (`lock_on_end.rs:49`), and nobody at the computer | the input desktop's name; the raw idle clock | `console_lock_or_secure_desktop`; the idle from presence's tracker (`found_from`, `lock_on_end.rs:432`) | read as locked, so the end locks; the line says `lock=unknown source=none` |
 | keep busy's gate (FR-92) | `keep_busy/host_win.rs:88` | the lock screen or a secure desktop (`keep_busy/host_win.rs:84`) | the input desktop's name | `console_lock_or_secure_desktop` (`session_of`, `keep_busy/host_win.rs:50`) | waits as `locked` |
-| presence's sampler (FR-108) | `presence.rs:345` | the secure desktop is up: locked, or the logon screen (`presence.rs:18`, `:72`) | the input desktop's name | `console_lock_or_secure_desktop` | `Locked` (`decided`, `presence.rs:521`); the tracker records no lock (`lock_seen`, `:380`) |
+| presence's sampler (FR-108) | `presence.rs:369` | the secure desktop is up: locked, or the logon screen (`presence.rs:18`, `:72`) | the input desktop's name | `console_lock_or_secure_desktop` | `Locked` (`decided`, `presence.rs:536`); the tracker records no lock (`lock_seen`, `:400`) |
 | display match (FR-108) | through presence (`display_match.rs:1700`) | presence's | presence's | presence's | refuses as `locked`, and waits for the unlock |
 | consent's notice, `rc:consent.pending{host_locked}` (FR-34) | `signaling.rs:5857`, on a task of its own (`tell_if_locked`, `:10438`, P2a) | the console is locked | WTS about the console session, then the input desktop's name (FR-34 P3b) | `console_lock`, through its form for an async caller (`console_lock_soon`, `lock_state.rs:639`) | no notice: it is advisory |
 | the cross-adapter trigger (FR-135 R17) | `system_context/gpu_cross.rs:451` | the console is locked, then its own desktop question | WTS about the console session alone | `console_lock`, then its own desktop question, unchanged | waits, in its own words: `the console's lock cannot be read (source=none)` |
@@ -208,7 +208,7 @@ person's, comes before any move of keep busy's. No person's input known is never
 | Line | Adds |
 |---|---|
 | `lock_on_end: decided at the session's start` (`lock_on_end.rs:422`) | `lock=` (`locked`, `secure_desktop`, `unlocked` or `unknown`) and `source=` (`wts`, `desktop`, `hint` or `none`); `-` for a policy that reads nothing |
-| `keep-busy: state` (`keep_busy/mod.rs:709`) | `lock=` and `source=` from the gate's last reading |
+| `keep-busy: state` (`keep_busy/mod.rs:718`) | `lock=` and `source=` from the gate's last reading |
 | `display-match: not switched`, `display-match: switched host display mode`, `display-match: the screen is handed back` (`display_match.rs:1432`, `:1445`, `:1692`) | `lock=` and `source=` of presence's reading; `-` when the decision read none |
 | consent's `consent prompt on a LOCKED host` (`signaling.rs:10454`) | `source=` |
 | the cross-adapter trigger's wait (`system_context/gpu_cross.rs:451`) | `(source=wts)` or `(source=desktop)` in its words, and `(source=none)` when neither answered |
@@ -282,7 +282,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
 | `auto_s_start_reads_the_lock_off_the_runtime_s_threads`, `a_sessions_start_is_taken_once` | `lock_on_end.rs:833`, `:782` | `auto`'s reading at a session's start off Windows (`read_off_runtime`), off the runtime's threads and nothing under `never` or `always`; taken once by the session's start |
 | `auto_s_start_reading_past_its_bound_is_nothing_answered` | `lock_on_end.rs:879` | the bound off Windows: `auto`'s reading past it is nothing answered, so `auto` locks at the end, with one WARN |
 | `keep_busy_waits_on_a_lock_or_a_secure_desktop`, `keep_busy_waits_when_nothing_answers` | `keep_busy/host_win.rs:193`, `:210` | D3, D5 for keep busy |
-| `a_lock_a_secure_desktop_or_no_answer_reads_locked` | `presence.rs:674` | D3, D5 for presence |
+| `a_lock_a_secure_desktop_or_no_answer_reads_locked` | `presence.rs:711` | D3, D5 for presence |
 | `no_code_outside_lock_state_reads_a_raw_probe` | `lock_state.rs:5347` | AC2: the guard |
 | `the_guard_reads_a_comment_only_outside_a_literal` | `lock_state.rs:5306` | AC2: the guard's reader of comments, strings and `#[path]` |
 | `the_guard_reads_each_file_a_line_pulls_in_or_stops` | `lock_state.rs:5233` | AC2: each file a `#[path]` or an `include!` (any of its brackets) pulls in, an attribute read whole on the lines `cargo fmt` wraps it on, whatever whitespace stands between its `#`, `!` and `[`, and a stop at a line the guard cannot read that way or at an attribute still open at the end |

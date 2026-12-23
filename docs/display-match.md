@@ -123,14 +123,14 @@ That clock moves for every input, and FR-108's P0 measured both kinds moving it:
 
 | Input | Noted by | On the clock as |
 |---|---|---|
-| the controller's injected events | the input arbiter, and again the thread that injects, before and after each one ([`keep_busy/mod.rs:92`](../agents/roomlerd/src/keep_busy/mod.rs#L92) `note_remote_input`) | the machine's |
-| keep busy's own pointer moves | keep busy's mover ([`keep_busy/mod.rs:103`](../agents/roomlerd/src/keep_busy/mod.rs#L103) `note_own_move`) | the machine's |
+| the controller's injected events | the input arbiter, and again the thread that injects, before and after each one ([`keep_busy/mod.rs:99`](../agents/roomlerd/src/keep_busy/mod.rs#L99) `note_remote_input`) | the machine's |
+| keep busy's own pointer moves | keep busy's mover ([`keep_busy/mod.rs:112`](../agents/roomlerd/src/keep_busy/mod.rs#L112) `note_own_move`) | the machine's |
 | the X server clamping the pointer into a smaller mode, during our own switch (FR-97) | each mode set's run ([`display_match.rs:651`](../agents/roomlerd/src/display_match.rs#L651) `own_switch_explains`) | the machine's |
 | anything else | — | **a person's** |
 
 A move within 250 ms of a machine input is that input
 ([`presence.rs:58`](../agents/roomlerd/src/presence.rs#L58) `MACHINE_SLACK_MS`). A sampler reads the clock
-every 500 ms from the worker's start ([`presence.rs:480`](../agents/roomlerd/src/presence.rs#L480) `start`),
+every 500 ms from the worker's start ([`presence.rs:495`](../agents/roomlerd/src/presence.rs#L495) `start`),
 so a request mid-session still tells the controller's input from a person's.
 
 - ⚠️ **The note comes before the input, and a reading takes the clock before the notes** (#3701,
@@ -143,7 +143,7 @@ so a request mid-session still tells the controller's input from a person's.
 - **The decision** ([`presence.rs:87`](../agents/roomlerd/src/presence.rs#L87) `decide`): locked wins over
   everything; a lock after the person's last input means away (P1b, below); otherwise a person's input
   inside the window is `attended`.
-- **The source scan** ([`presence.rs:867`](../agents/roomlerd/src/presence.rs#L867)) fails the build on a
+- **The source scan** ([`presence.rs:904`](../agents/roomlerd/src/presence.rs#L904)) fails the build on a
   hook, raw input or a keyboard poll in `presence.rs` or `display_match.rs`, FR-92's rule.
 
 ### Locked waits for the unlock (P1b)
@@ -333,7 +333,7 @@ sequenceDiagram
 
 | | Windows | A person's X11 display |
 |---|---|---|
-| Who is at the screen | `GetLastInputInfo`, and the secure desktop | the X server's idle clock (MIT-SCREEN-SAVER), which XTest input moves as injected input moves Windows' clock, and logind's `LockedHint` ([`presence.rs:211`](../agents/roomlerd/src/presence.rs#L211)) |
+| Who is at the screen | `GetLastInputInfo`, and the secure desktop | the X server's idle clock (MIT-SCREEN-SAVER), which XTest input moves as injected input moves Windows' clock, and logind's `LockedHint` ([`presence.rs:237`](../agents/roomlerd/src/presence.rs#L237)) |
 | The modes | the display's own list | the one active output's list in `xrandr --current`; none is added, this is someone's monitor ([`display_match.rs:370`](../agents/roomlerd/src/display_match.rs#L370) `parse_xrandr_outputs`) |
 | Several displays | the primary only | more than one active output answers `unsupported` |
 | After a crash | `CDS_FULLSCREEN`: Windows reverts the mode itself | a restore guard in `$XDG_RUNTIME_DIR`, written before the switch; the next start puts the start mode back, only while the screen still shows the mode display match set ([`display_match.rs:425`](../agents/roomlerd/src/display_match.rs#L425) `guard_undoes`, [`display_match.rs:610`](../agents/roomlerd/src/display_match.rs#L610) `recover`) |
@@ -344,7 +344,7 @@ sequenceDiagram
 - ⚠️ **The X server says how long ago, not when.** "Now minus the idle time" moves by each read's latency,
   and the tracker would take every such move for a new input, a person's, so nobody would ever read as away.
   A reading within 50 ms of the last names the same input
-  ([`presence.rs:200`](../agents/roomlerd/src/presence.rs#L200) `steady`).
+  ([`presence.rs:226`](../agents/roomlerd/src/presence.rs#L226) `steady`).
 - ⚠️ **No hook, no raw input.** The X idle clock is the Linux twin of `GetLastInputInfo`; the source scan that
   fails the build on a Windows hook now fails it on XRecord, an XInput2 event stream and an input device node
   as well.
@@ -393,7 +393,7 @@ sequenceDiagram
 
 | | A person's X11 display | A Mac's main display |
 |---|---|---|
-| Who is at the screen | the X idle clock | the HID idle clock (`CGEventSourceSecondsSinceLastEventType` over the HID system state), which injected input moves as it moves Windows' clock, and the session's lock as keep busy reads it ([`presence.rs:277`](../agents/roomlerd/src/presence.rs#L277)) |
+| Who is at the screen | the X idle clock | the HID idle clock (`CGEventSourceSecondsSinceLastEventType` over the HID system state), which injected input moves as it moves Windows' clock, and the session's lock as keep busy reads it ([`presence.rs:303`](../agents/roomlerd/src/presence.rs#L303)) |
 | The modes | the active output's list | the display's own list with its low-resolution duplicates, at the scale it shows, so a HiDPI desktop stays HiDPI and its text keeps the size the person reads it at; at the chosen size, its refresh rate where offered, else the highest ([`display_match.rs:119`](../agents/roomlerd/src/display_match.rs#L119) `pick_mac_mode`) |
 | Several displays | more than one active output answers `unsupported` | the same, for more than one active display |
 | After a crash | a restore guard in `$XDG_RUNTIME_DIR` | nothing to do: a mode set by `CGDisplaySetDisplayMode` lasts only as long as the process that set it ([`display_match.rs:677`](../agents/roomlerd/src/display_match.rs#L677)) |

@@ -2043,7 +2043,6 @@ fn ghost_broadcast(
 #[cfg(test)]
 struct WorkerHere {
     rx: CmdReceiver,
-    tx: CmdSender,
     state: ArbiterState,
     sinks: HashMap<ObjectId, Sinks>,
     injector: Option<Box<dyn super::InputInjector + Send>>,
@@ -2080,7 +2079,6 @@ impl WorkerHere {
             .with(|o| *o.borrow_mut() = Some(Box::new(move || Box::new(Keeps(list.clone())))));
         let worker = Self {
             rx,
-            tx: tx.clone(),
             state: ArbiterState::default(),
             sinks: HashMap::new(),
             injector: Some(Box::new(Keeps(reached.clone()))),
