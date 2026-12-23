@@ -357,7 +357,7 @@ so a new token is all `roomlerd enroll` and the companion need. A pushed join ha
 no token the device could send again: each push mints a new one, and the
 picker greys out an organization that already holds the device's live row
 (`crates/modules/fleet/src/agent_org.rs:366-373`,
-`ui/src/components/admin/AgentsSection.vue:2829-2831`), so that row is removed
+`ui/src/components/admin/AgentsSection.vue:2817-2819`), so that row is removed
 before the next push.
 
 ```mermaid

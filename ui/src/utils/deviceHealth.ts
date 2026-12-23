@@ -199,7 +199,7 @@ export function crashSentence(
         'The crash ladder tripped and could not roll back (rollback_failed): ' +
         `${accused || 'the running build'} crash-looped and is still the one running.` +
         `${lastSaid} Install a good release on it by hand` +
-        `${good ? ` (its last good one was ${good})` : ''}.`
+        `${good && good !== accused ? ` (its last good one was ${good})` : ''}.`
       )
     }
     default:

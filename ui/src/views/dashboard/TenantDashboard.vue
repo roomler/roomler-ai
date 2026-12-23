@@ -240,6 +240,7 @@ import { usePolling } from '@/composables/usePolling'
 import { canManageInvites, canQueryAnalytics, canSeeFleetNav } from '@/utils/permissions'
 import TimeSeriesChart from '@/components/stats/TimeSeriesChart.vue'
 import MeshGraph, { type MeshNode } from '@/components/stats/MeshGraph.vue'
+import { shortId } from '@/utils/shortId'
 
 const route = useRoute()
 const router = useRouter()
@@ -308,7 +309,7 @@ const meshNodes = computed<MeshNode[]>(() => {
     return {
       id: n.id,
       // FR-11: the operator's display name wins when set.
-      name: agent?.display_name || agent?.name || n.name || n.overlay_ip || n.id.slice(-6),
+      name: agent?.display_name || agent?.name || n.name || n.overlay_ip || shortId(n.id),
       online: agent?.last_presence === 'online',
       relay_home: agent?.relay_home ?? n.relay_home ?? null,
       version: agent?.agent_version ?? null,
