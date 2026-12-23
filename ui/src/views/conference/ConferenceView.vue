@@ -612,7 +612,17 @@ async function handleMediaRoomClosed(data: RoomClosed) {
   }
 }
 
+// #5070 — heard from the page's start: its load, and the leave a switch makes,
+// wait too, and a session that ends meanwhile takes the join after them along.
+let pageSessionEnded = false
+onUnmounted(
+  onSessionEnded(() => {
+    pageSessionEnded = true
+  }),
+)
+
 async function doJoin() {
+  if (pageSessionEnded) return
   joining.value = true
   // #5070 — the join belongs to the session that began it. Each step waits, the
   // first on the page's socket, and one that ends in another session's time

@@ -300,6 +300,39 @@ describe('#5070: a join stops when its session ends', () => {
     expect(conference.joinRoom).not.toHaveBeenCalled()
     expect(document.body.textContent).not.toContain('Failed to join call')
   })
+
+  // The join comes after the page's load, so an end during the load is before it.
+  it('while the page a switch opened still loads: the join never starts', async () => {
+    let loaded!: () => void
+    vi.mocked(rooms.fetchRoom).mockReturnValueOnce(new Promise<never>((r) => (loaded = r as () => void)))
+    handOffJoin('A')
+    await openCallPage('A', false)
+    expect(rooms.fetchRoom).toHaveBeenCalled()
+    clearSignedIn()
+    loaded()
+    await flushPromises()
+    expect(rooms.startCall).not.toHaveBeenCalled()
+    expect(rooms.joinCall).not.toHaveBeenCalled()
+    expect(conference.joinRoom).not.toHaveBeenCalled()
+  })
+
+  it('while a switch still leaves the other call: the join never starts', async () => {
+    await openCallPage('B', false)
+    conference.isInCall = true
+    conference.tenantId = 'T'
+    conference.roomId = 'A'
+    let left!: () => void
+    vi.mocked(rooms.leaveCall).mockReturnValueOnce(new Promise<never>((r) => (left = r as () => void)))
+    ;[...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('Join'))!.click()
+    ;(await button('call-switch-confirm'))!.click()
+    await flushPromises()
+    expect(rooms.leaveCall).toHaveBeenCalledWith('T', 'A')
+    clearSignedIn()
+    left()
+    await flushPromises()
+    expect(rooms.startCall).not.toHaveBeenCalled()
+    expect(rooms.joinCall).not.toHaveBeenCalled()
+  })
 })
 
 // #4395 — the call page shows its room for the unread check while it is
