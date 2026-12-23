@@ -1,6 +1,13 @@
 # FR-24 — Licensing split: AGPL control plane, MPL everything the customer runs
 
-**Issue:** [#838](https://github.com/gjovanov/roomler-ai/issues/838) · **Status:** P1–P4a shipped, P3-CLA + P4b open · **Owner:** @gjovanov
+**CLOSED 2026-12-23** (#838). 16 of 17 criteria are met. The lawyer's review of the CLA is dropped by the operator's
+ruling of 2026-12-23, until an outside contributor appears.
+That criterion stays an open box below, pinned in `scripts/fr-ac-debt-baseline.txt`.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit.
+
+**Issue:** [#838](https://github.com/gjovanov/roomler-ai/issues/838) · **Status before the close:** P1–P4a shipped, P3-CLA + P4b open · **Owner:** @gjovanov
 
 ## Goal
 
@@ -252,7 +259,9 @@ a win and needs measuring on its own merits, not as a legal necessity.
 - [x] `cargo deny check licenses` passes in CI — three real findings triaged (WTFPL `tun`, MIT-0 `dcv-color-primitives`, and our own AGPL members, fixed with `publish = false` + `private.ignore` rather than allowlisting AGPL)
 - [x] `lgpl-source-offer.yml` dispatched; corresponding-source asset live *(2026-09-24, run 36062315391: the **complete** bundle, with upstream + `patches/` + `vcpkg-port-ffmpeg/` at the recipe's baseline + the recipe, verified on the served asset; the release gate failed against the live release before this dispatch and passes after it. ⚠️ The 2026-08-29 and 2026-09-07 dispatches were live but incomplete: see P4c and the field log.)*
 - [x] CLA rewritten on the Apache ICLA 2.0 skeleton; `cla.yml` present but `if: false`
-- [ ] CLA reviewed by a lawyer and the bot enabled *(the only thing still gating P3)*
+- [ ] *(dropped by the operator on 2026-12-23, not met)* CLA reviewed by a lawyer and the bot enabled *(the only thing still gating P3)*
+  **Dropped 2026-12-23.** The project has one contributor. `cla.yml` stays `if: false`, and the CLA has had no legal
+  review: get one, and enable the bot, before the first outside contribution is merged.
 - [x] OCI `licenses` label set on the runtime stage, landing WITH this FR — plus title/description/url/source/documentation/vendor, and `VERSION`/`GIT_SHA` build-args wired into the deploy recipe
 - [x] LGPL §6 relink right is **exercisable and documented** (`docs/lgpl-relink.md`), not merely offered by mail
 - [x] **Docs updated/created with diagrams, linked from `docs/README.md`**: [`docs/licensing.md`](../licensing.md) (the classification, the four CI checks and how each is shaped, the FFmpeg LGPL obligations with the corresponding-source release gate), plus a new Licensing section in `docs/README.md` indexing it and `lgpl-relink.md`. ⚠️ **Added retroactively (2026-09-25)**: FR-24 opened before the docs-before-close rule (#1401), and closing it binds it. The autopilot board had parked this card as Ready to close with no docs criterion, and the close would have failed the verification-debt guard, as FR-22's did that same day.

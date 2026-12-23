@@ -1,6 +1,15 @@
 # FR-99: Privacy mode — the person at the host sees a notice instead of the desktop, and the session ends locked
 
-**Issue:** [#2091](https://github.com/gjovanov/roomler-ai/issues/2091) · **Status:** proposed 2026-10-13 — spec
+**CLOSED 2026-12-23** (#2091). The curtain, the lock at the end, the host's mute and the audit are live and
+field-verified (0.4.136 to 0.4.140). P2, the block of the local keyboard and mouse, is dropped by the operator's
+ruling of 2026-12-23: the person at the computer can still type and click under the curtain, and
+[`docs/privacy-mode.md`](../privacy-mode.md) says so.
+The three criteria not met stay open boxes below, pinned in `scripts/fr-ac-debt-baseline.txt`.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit, except the evidence of §2, which reads at master `c689d26a0`.
+
+**Issue:** [#2091](https://github.com/gjovanov/roomler-ai/issues/2091) · **Status before the close:** proposed 2026-10-13 — spec
 and claim · **Owner:** the Windows agent (the user-context worker, SystemContext), the hub (the permission
 bit), the viewer (the toggle) · **Anchors:** master `c689d26a0` · **Program:**
 [StarDesk teardown](../plans/stardesk-teardown-program.md), wave 1 · **Builds on:**
@@ -400,7 +409,7 @@ the machine it runs on would mute a developer's laptop.
 | P1b | The agent: `privacy_mode_allowed`, the words, the consent line, the curtain, the `privacy` channel, and the device's own refusal (§3a and §3c as built) | `privacy_mode_allowed=false` | **merged** #2191 (`3fd5e8bcd`): Linux unit + `privacy_dc` 6/6, Windows clippy and units with `viewer-indicator`; NC fails as it should. **Field-verified** with `curtain-smoke` under both capture paths (§8 rows 7 and 8) |
 | P1c | The viewer: the toggle, the refusal reasons, asking for `PRIVACY` only from a device that serves it (§3c as built) | the toggle | **merged** #2199 (`b939f0a69`): `usePrivacyMode.spec.ts` (11), the vitest suite and `vue-tsc`. **Field-verified** (§8 rows 9–10): the toggle reaches the curtain through the channel on agent 0.4.136 |
 | P1d | The device's account (§3c as built): `rc:privacy.activity`, the `privacy_activity` claims collection and its route, the ledger that lets the next process report a curtain this one died holding (`worker_exit`) | none needed: an older server drops the frame, an older agent sends none | **#2258**: unit, channel and integration tests with four negative controls (§3c). **Field-verified on 0.4.139** (§8 rows 15 and 17): killing the curtained worker (`Stop-Process -Force`) left no report on 0.4.138; on 0.4.139 the next worker sent `off {worker_exit}` |
-| P2 | The input block, if P0 cleared it | `privacy_input_block=false` | — |
+| P2 | The input block, if P0 cleared it | `privacy_input_block=false` | dropped (the operator, 2026-12-23) |
 | P3 | Lock on end (Windows, Linux, macOS), in three steps below | `lock_on_end=never` | P3a and P3b merged, both in agent 0.4.139. **AC7 and AC9 are field-verified on 0.4.139** (§8 rows 16, 18–19), AC9 with prod at `hosted-20261016-32a9095`, which carries the server half (#2280) |
 | P3a | The device's own `lock_on_end`: the decision at each session's start, the lock at the last end, Windows and Linux (§3e as built) | `lock_on_end=never` (default) | **#2272** merged `6000b1cc0`: unit tests in four crates. P0's mechanism and AC7's red are field-recorded (§8 rows 11–12). The green waits for the first agent release that carries it |
 | P3b | The server's half: an admin may ask a device's sessions for stricter (`AccessPolicy`, forwarded on `rc:request`), never looser, and the device row's control (§3e as built) | the admin's `never` or unset: nothing is asked | **#2280** merged `7423b9cc0`: unit tests in four crates and an integration cell through the real gate and hub. AC9 is its field cell, on the release that carries it |
@@ -417,15 +426,17 @@ the machine it runs on would mute a developer's laptop.
   and the curtain while it was on. The viewer showed the live desktop inside the same window: the host shot
   is at 00:41:18Z and the viewer's at 00:41:23Z, both within the 17 s the curtain was up. That is five
   seconds apart, not one.
-- [ ] **AC2 (local input):** the "person" (QMP `input-send-event`, `virsh send-key`) does not reach
+- [ ] *(dropped by the operator on 2026-12-23, not met)* **AC2 (local input):** the "person" (QMP `input-send-event`, `virsh send-key`) does not reach
   `roomlerd probe-target` while privacy is on, and remote input does. The negative control comes first:
   without privacy, the person's input does reach it.
-- [ ] **AC3 (the way out, reworded 2026-10-14 by decision 4):** Ctrl+Alt+Del lifts the block. The agent
+  **Dropped 2026-12-23.** P2 is not built. Local input reaches the desktop while privacy is on.
+- [ ] *(dropped by the operator on 2026-12-23, not met)* **AC3 (the way out, reworded 2026-10-14 by decision 4):** Ctrl+Alt+Del lifts the block. The agent
   detects the lift itself (nobody tells the blocking thread, P0 row 4), audits `local_override`, tells the
   controller, and takes the curtain down. FR-27 P10's Disconnect is then one click away. With the curtain
   alone (no block), Disconnect works while privacy is on. *As first written, AC3 said Disconnect works
   "while privacy is on", which P0 showed cannot hold under the block: `BlockInput` swallows the click.*
-- [ ] **AC4 (nothing survives):** `taskkill /F` on the worker clears the curtain and the block within 2 s,
+  **Dropped 2026-12-23.** There is no block to lift. Disconnect works while the curtain is up.
+- [ ] *(the block's half dropped by the operator on 2026-12-23; the curtain's and the audit's halves field-verified)* **AC4 (nothing survives):** `taskkill /F` on the worker clears the curtain and the block within 2 s,
   and `privacy_off {worker_exit}` is audited. After a session end, nothing of privacy mode remains. *Progress
   2026-10-15 (P1d):* the audit half is built, as `privacy_activity` `off {worker_exit}`, reported by the
   next process from a ledger written before each curtain goes up (§3c). *Progress 2026-10-16:* the curtain
@@ -434,6 +445,9 @@ the machine it runs on would mute a developer's laptop.
   - **On 0.4.138:** the curtain went with the process and nothing was reported.
   - **On 0.4.139:** the next worker started 2 s after the kill and reported `off {worker_exit}` 3.7 s
     after it. The host's screenshot 2.6 s after the kill shows the desktop.
+  **2026-12-23.** P2 is dropped, so there is no block to clear. The other two halves read on 0.4.139 as above: the
+  curtain goes with the process, and the audit row comes with the next worker, 3.7 s after the kill, over the 2 s
+  written here. The ruling does not name those 2 s.
 
   The block half needs P2.
 - [x] **AC5 (the gate holds):** an agent without the `privacy-mode` verb never receives `PRIVACY` (an
@@ -459,9 +473,11 @@ the machine it runs on would mute a developer's laptop.
   - **`always`, began unlocked:** locked.
   - **`always`, began locked** (unlocked through the viewer): locked.
   - **`never`, the control** (began locked, unlocked through the viewer): unlocked.
-- [ ] **AC8:** **Docs:** a `docs/privacy-mode.md` page with a mermaid diagram of the curtain, the block and
-  the way out, the per-OS table, and the honest limits (secure desktop, macOS), linked from
-  `docs/README.md`. `docs/remote-control.md`'s consent section links it.
+- [x] **AC8:** **Docs:** [`docs/privacy-mode.md`](../privacy-mode.md) has the curtain, both sides of the consent, the
+  lock, the mute and the audit with mermaid diagrams, what each system does, and the honest limits, the first of which
+  is that local input still works. Linked from `docs/README.md` and from the consent section of
+  `docs/remote-control.md`.
+  *As first written it also asked for the block and the way out, which were not built.*
 - [x] **AC9 (the server's ask, P3b):** on a vmtest Win11 service install whose owner left `lock_on_end` at
   `never`, an admin's **Lock: always** on the device row locks the guest when the session ends
   (`Get-Process LogonUI`), and the request's `session_requested` audit row reads `lock_on_end: always`,
