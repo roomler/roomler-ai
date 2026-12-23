@@ -259,17 +259,20 @@ pub fn update_attempt_marker_path() -> Option<PathBuf> {
 /// (#3292) calls it too: an upgrade by hand has no installer spawn of ours,
 /// and that caller reads the answer: whether the marker is on disk.
 pub fn record_update_attempt() -> bool {
-    let Some(p) = update_attempt_marker_path() else {
-        return false;
-    };
+    update_attempt_marker_path().is_some_and(|p| write_marker(&p))
+}
+
+/// Write one of the updater's markers, whose time is what it says: whether it is
+/// on disk.
+pub(crate) fn write_marker(p: &std::path::Path) -> bool {
     let stamp = format!("{}\n", chrono::Utc::now().to_rfc3339());
     // FR-145 P2 — in a process that holds its `service-logs`, by handle.
     #[cfg(windows)]
-    if let Some((held, name)) = crate::logging::held_logs::held_file(&p) {
+    if let Some((held, name)) = crate::logging::held_logs::held_file(p) {
         return match held.write_file(name, stamp.as_bytes()) {
             Ok(()) => true,
             Err(e) => {
-                tracing::warn!(error = %e, path = %p.display(), "could not write update-attempt marker");
+                tracing::warn!(error = %e, path = %p.display(), "could not write an updater's marker");
                 false
             }
         };
@@ -277,10 +280,10 @@ pub fn record_update_attempt() -> bool {
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    match std::fs::write(&p, stamp) {
+    match std::fs::write(p, stamp) {
         Ok(()) => true,
         Err(e) => {
-            tracing::warn!(error = %e, path = %p.display(), "could not write update-attempt marker");
+            tracing::warn!(error = %e, path = %p.display(), "could not write an updater's marker");
             false
         }
     }
@@ -296,7 +299,7 @@ fn recent_update_attempt(cooldown: Duration) -> bool {
 /// Inner pure-fn variant of `recent_update_attempt`. Takes the marker
 /// path as an explicit argument so unit tests can drive it against a
 /// `tempfile::TempDir` without depending on `logging::init()`.
-fn recent_update_attempt_at(marker_path: &std::path::Path, cooldown: Duration) -> bool {
+pub(crate) fn recent_update_attempt_at(marker_path: &std::path::Path, cooldown: Duration) -> bool {
     let Ok(meta) = std::fs::metadata(marker_path) else {
         return false;
     };
@@ -1942,6 +1945,13 @@ pub async fn probe_once() -> Result<NewerRelease, CheckOutcome> {
             latest: latest_parsed,
         });
     }
+    // #5122 — that release can be the installed product already, its
+    // `roomlerd.exe` held back by another program. While it is, or after a try to
+    // finish it within the day, another install would only restart the service.
+    if let crate::held_files::Next::Leave(why) = crate::held_files::next_here(&latest_parsed) {
+        crate::post_install::note_on_last_install(&latest_parsed, &why);
+        return Err(CheckOutcome::Skipped(why));
+    }
     let asset = match pick_asset_for_platform(&release.assets) {
         Some(a) => a.clone(),
         None => {
@@ -2038,7 +2048,7 @@ pub fn spawn_installer_with_watch(
         .and_then(|before| before.encode());
     #[cfg(not(target_os = "windows"))]
     let service_before: Option<String> = None;
-    let spawned = spawn_installer_inner(installer_path)?;
+    let spawned = spawn_installer_inner(installer_path, expected_version)?;
     if let Some(tag) = expected_version
         && let Err(e) = spawn_watcher(spawned, installer_path, tag, service_before.as_deref())
     {
@@ -2078,9 +2088,12 @@ pub fn spawn_installer_with_watch(
 ///   confirmed via /l*v — the server loops on `SELECT Message FROM
 ///   Error WHERE Error = 1607`), and basic UI can neither display
 ///   nor auto-answer that dialog → msiexec sits at "Gathering
-///   required information…" forever. `/qn` lets Windows Installer
-///   auto-resolve FilesInUse via RestartManager — the exact manual
-///   recovery that worked 4/4.
+///   required information…" forever. Under `/qn` nobody is asked. In
+///   an update FROM a release before #5122 Restart Manager then ends
+///   whoever has a file open, the manual recovery that worked 4/4; from
+///   a later one the package has it off (`MSIRESTARTMANAGERCONTROL`),
+///   stops our own service itself, and replaces a file somebody else
+///   holds beside it (exit 3010).
 ///
 /// Both flavours append `/l*v <installer>.log` — a verbose MSI log
 /// next to the staged installer. Three field wedges (rc.226, rc.228,
@@ -2165,7 +2178,10 @@ pub struct InstallerSpawn {
     pub already_exited: bool,
 }
 
-pub fn spawn_installer_inner(installer_path: &std::path::Path) -> Result<InstallerSpawn> {
+pub fn spawn_installer_inner(
+    installer_path: &std::path::Path,
+    expected_version: Option<&str>,
+) -> Result<InstallerSpawn> {
     // Auto-updater entry point: classify the RUNNING agent EXE's
     // location to decide whether the in-place MSI swap needs UAC
     // elevation. Correct for self-update because the running EXE
@@ -2184,15 +2200,16 @@ pub fn spawn_installer_inner(installer_path: &std::path::Path) -> Result<Install
     {
         // msiexec runs asynchronously; the watcher must observe its exit and
         // `recover_wedged_install` depends on that wait.
-        spawn_installer_as_flavour(installer_path, current_install_flavour()).map(|pid| {
-            InstallerSpawn {
+        spawn_installer_as_flavour(installer_path, current_install_flavour(), expected_version).map(
+            |pid| InstallerSpawn {
                 pid,
                 already_exited: false,
-            }
-        })
+            },
+        )
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = expected_version;
         spawn_installer_for_flavour_inner(installer_path).map(|pid| InstallerSpawn {
             pid,
             // ⚠️ Linux only. BOTH arms of the Linux dispatch complete before
@@ -2248,12 +2265,25 @@ pub fn spawn_installer_inner(installer_path: &std::path::Path) -> Result<Install
 /// enable/disable), which is what saves a person running `msiexec` by
 /// hand. This branch stays: the live Environment it reads is better
 /// evidence than that record.
+///
+/// #5122: `expected_version` is the release of `installer_path`. Where a
+/// per-Machine product of it is installed already, the run is told to put that
+/// product's older files right (`held_files::finishes`): a held `roomlerd.exe` an
+/// earlier run could not replace, and the retry after a wedge that came late.
 #[cfg(target_os = "windows")]
 pub fn spawn_installer_as_flavour(
     installer_path: &std::path::Path,
     flavour: WindowsInstallFlavour,
+    expected_version: Option<&str>,
 ) -> Result<u32> {
-    let properties = preserve_system_context_property(flavour);
+    let mut properties = preserve_system_context_property(flavour);
+    if let Some(version) = expected_version
+        && flavour == WindowsInstallFlavour::PerMachine
+        && crate::held_files::finishes(version)?
+    {
+        let (name, value) = crate::held_files::FINISH_PROPERTY;
+        properties.push((name.to_string(), value.to_string()));
+    }
     let props_ref: Vec<(&str, &str)> = properties
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -6563,7 +6593,7 @@ mod tests {
         }
         // The path is never touched: the euid check comes first, which is the
         // point — a guaranteed-doomed install must not even be attempted.
-        let err = spawn_installer_inner(std::path::Path::new("/tmp/nonexistent-roomler.pkg"))
+        let err = spawn_installer_inner(std::path::Path::new("/tmp/nonexistent-roomler.pkg"), None)
             .expect_err("a non-root self-update must be an error, not a handoff");
         let msg = err.to_string();
         assert!(

@@ -30,6 +30,11 @@
 //!
 //! ## Why the watcher runs from a staged COPY on Windows
 //!
+//! (#5122: an update FROM a release that has it uses no Restart Manager
+//! and ends nobody but the service. What follows is about the updates
+//! from older ones, whose own package decides, and the copy also keeps
+//! the watcher from holding a file the installer replaces.)
+//!
 //! Mapped pages survive the overwrite, but Windows Installer's
 //! RestartManager doesn't care about pages — it enumerates the
 //! *processes holding the files being replaced* and shuts down the
@@ -605,6 +610,37 @@ pub fn watch(
     Ok(outcome)
 }
 
+/// #5122 — what the updater found at a later check, added to the last install's
+/// record where that is about `release`: a `roomlerd.exe` still held, say. Once for
+/// the same words, and never while a watcher can be at work on the record. The
+/// status stays the watcher's, so the devices page says what it said.
+pub(crate) fn note_on_last_install(release: &str, words: &str) {
+    note_on_last_install_in(&outcome_paths(), release, words);
+}
+
+/// [`note_on_last_install`] over given record files. Whether it was written.
+fn note_on_last_install_in(paths: &[PathBuf], release: &str, words: &str) -> bool {
+    let Ok(Some((path, mut outcome))) = read_newest_outcome(paths) else {
+        return false;
+    };
+    let about = crate::updater::parse_version(&outcome.expected_version);
+    if about.is_none()
+        || about != crate::updater::parse_version(release)
+        || outcome.status == InstallStatus::InProgress
+        || outcome.note.contains(words)
+    {
+        return false;
+    }
+    outcome.note = with_note(&outcome.note, words);
+    match write_outcome_at(&path, &outcome) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "could not add to the last install's record");
+            false
+        }
+    }
+}
+
 /// #4302 — the console control events Windows hands a handler (`wincon.h`).
 #[cfg(any(target_os = "windows", test))]
 const CTRL_C_EVENT: u32 = 0;
@@ -991,16 +1027,19 @@ fn recover_wedged_install(
     // what it was before the first try: off by now can be a person's doing,
     // and stays off. It can also be the first try's own rollback, where the
     // MSI's DLL did not load; that mode is lost (docs/installation.md).
-    let retry_pid =
-        match crate::updater::spawn_installer_as_flavour(installer_path, install_flavour(origin)) {
-            Ok(pid) => pid,
-            Err(e) => {
-                outcome.status = InstallStatus::Timeout;
-                outcome.note = format!("installer wedged; retry spawn failed: {e:#}{kept_note}");
-                tracing::error!(error = %e, "retry spawn after wedge failed");
-                return;
-            }
-        };
+    let retry_pid = match crate::updater::spawn_installer_as_flavour(
+        installer_path,
+        install_flavour(origin),
+        Some(expected_version),
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            outcome.status = InstallStatus::Timeout;
+            outcome.note = format!("installer wedged; retry spawn failed: {e:#}{kept_note}");
+            tracing::error!(error = %e, "retry spawn after wedge failed");
+            return;
+        }
+    };
     outcome.installer_pid = retry_pid;
     let _ = write_outcome(outcome);
     match wait_for_pid(retry_pid, INSTALLER_BUDGET) {
@@ -2801,6 +2840,32 @@ mod tests {
             "{ \"status\": \"InProg",
             "the settle writes nothing over a record it could not read"
         );
+    }
+
+    /// #5122 — a later check that leaves a held file alone says so in the record
+    /// of the update that found it held, once, and in no other record.
+    #[test]
+    fn what_a_later_check_waits_for_goes_into_the_record_of_that_release() {
+        let a = tempfile::tempdir().unwrap();
+        let paths = record_paths_in(Some(a.path().to_path_buf()), None);
+        assert!(!note_on_last_install_in(&paths, "agent-v0.4.255", "held"));
+        let mut o = unreported("agent-v0.4.255", 1000);
+        write_outcome_at(&paths[0], &o).unwrap();
+        assert!(
+            !note_on_last_install_in(&paths, "agent-v0.4.255", "held"),
+            "a watcher can still be at work on it"
+        );
+        o.status = InstallStatus::SucceededUnverified;
+        o.installer_exit_code = Some(3010);
+        o.note = "reports 0.4.254".into();
+        write_outcome_at(&paths[0], &o).unwrap();
+        assert!(!note_on_last_install_in(&paths, "agent-v0.4.256", "held"));
+        assert!(note_on_last_install_in(&paths, "agent-v0.4.255", "held"));
+        assert!(!note_on_last_install_in(&paths, "agent-v0.4.255", "held"));
+        let (_, after) = read_newest_outcome(&paths).unwrap().unwrap();
+        assert_eq!(after.note, "reports 0.4.254; held");
+        o.note = after.note.clone();
+        assert_eq!(after, o, "nothing but the note");
     }
 
     #[test]

@@ -1140,8 +1140,9 @@ enum ServiceAction {
         ///
         /// With `--as-service`, the per-Machine MSI's (#5110, Windows): the old
         /// product's removal, and a repair or a reinstall (#5122), waits for the
-        /// service's host to be gone too, and leaves the service registered. It records nothing yet: that mark is
-        /// FR-153's (P1b).
+        /// service's host to be gone too, and leaves the service registered. Then it
+        /// waits, for at most 30 s, for another program that has our files open. It
+        /// records nothing yet: that mark is FR-153's (P1b).
         #[arg(long, hide = true)]
         for_upgrade: bool,
     },
@@ -6620,6 +6621,21 @@ const SYSTEM_CONTEXT_ENV_VAR: &str = "ROOMLERD_ENABLE_SYSTEM_SWAP";
 #[cfg(target_os = "windows")]
 const DEFAULT_RESTART_TIMEOUT_SECS: u64 = 120;
 
+/// #5122 — the switch could not be written. The per-Machine MSI has stopped the
+/// service before this step, in a repair and a reinstall too, where nothing after
+/// it starts the service again and a failure here is ignored. So it is started,
+/// in the mode it had. One that runs is left alone.
+#[cfg(target_os = "windows")]
+fn start_after_a_failed_switch(no_restart: bool) {
+    if no_restart {
+        return;
+    }
+    let bound = std::time::Duration::from_secs(DEFAULT_RESTART_TIMEOUT_SECS);
+    if let Err(e) = win_service::environment::start_service(bound) {
+        tracing::warn!(error = %format!("{e:#}"), "the switch was not written, and the service could not be started");
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn enable_system_context_cmd(no_restart: bool) -> Result<()> {
     use roomlerd::win_service::{environment, system_context_attempt as attempt};
@@ -6640,6 +6656,7 @@ fn enable_system_context_cmd(no_restart: bool) -> Result<()> {
             &e.to_string(),
             hint,
         ));
+        start_after_a_failed_switch(no_restart);
         return Err(e).with_context(|| format!("setting {SYSTEM_CONTEXT_ENV_VAR}=1"));
     }
     // #3230 — each answer reaches the installer log as well as the terminal.
@@ -6695,6 +6712,7 @@ fn disable_system_context_cmd(no_restart: bool) -> Result<()> {
             &e.to_string(),
             hint,
         ));
+        start_after_a_failed_switch(no_restart);
         return Err(e).with_context(|| format!("unsetting {SYSTEM_CONTEXT_ENV_VAR}"));
     }
     // #3230 — each answer reaches the installer log as well as the terminal.
@@ -8602,9 +8620,9 @@ mod tests {
 
     /// #5122 — the per-Machine MSI ends no program but its own service: Restart
     /// Manager is off for it (`Disable`; under `DisableShutdown` an upgrade with a
-    /// UI stops at a dialog), and a silent run that names no REBOOT never restarts
-    /// Windows over a file another program holds. Neither is conditioned on
-    /// anything a release could forget to pass.
+    /// UI stops at a dialog), and a run that would ask nobody (`/qn`, `/passive`) and
+    /// names no REBOOT never restarts Windows over a file another program holds.
+    /// Neither is conditioned on anything a release could forget to pass.
     #[test]
     fn the_per_machine_msi_ends_no_program_of_somebody_elses() {
         let wxs = include_str!("../wix-perMachine/main.wxs");
@@ -8613,7 +8631,10 @@ mod tests {
             "<Property Id='MSIRESTARTMANAGERCONTROL' Value='Disable' />",
             "<CustomAction Id='SilentRunNeverRestarts' Property='REBOOT' Value='ReallySuppress' />",
             "<Custom Action='SilentRunNeverRestarts' Before='FindRelatedProducts'> \
-             UILevel=2 AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE </Custom>",
+             (UILevel=2 OR REBOOTPROMPT) AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE </Custom>",
+            // `/passive` is `/qb!-` with REBOOTPROMPT=S. Secure, so that it also gets
+            // to the server's half of a run that no administrator started.
+            "<Property Id='REBOOTPROMPT' Secure='yes' />",
         ] {
             assert_eq!(words.matches(want).count(), 1, "{want}");
         }

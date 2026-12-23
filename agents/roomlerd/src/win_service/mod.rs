@@ -355,28 +355,38 @@ pub fn uninstall() -> Result<()> {
 /// ([`lifecycle::stop_and_keep`]), and the new product's [`install`] rewrites
 /// the entry in place. Answers what it found; a service that did not stop in
 /// time is an error, which the MSI ignores and the installer log keeps.
+///
+/// #5122 — then it waits, within a bound, for whoever else has our files open
+/// (`held_files::wait_for_ours`). Here, because the next thing Windows Installer
+/// does is delete or replace them: our own processes are gone, and a program that
+/// opened a file at any moment before counts. It is the INSTALLED product's step,
+/// as the Restart Manager property is that product's, so the two come together.
 pub fn stop_for_upgrade() -> Result<String> {
     use lifecycle::Kept;
     let scm = lifecycle::LiveScm::connect(ServiceManagerAccess::CONNECT)?;
-    match lifecycle::stop_and_keep(&scm, NEW_SERVICE_NAME, lifecycle::Bounds::PRODUCTION)? {
-        Kept::Absent => Ok(format!(
-            "{NEW_SERVICE_NAME}: not registered, nothing to stop."
-        )),
-        Kept::Stopped { stopping } => {
-            tracing::info!(
-                service = NEW_SERVICE_NAME,
-                ?stopping,
-                "stopped for the upgrade"
-            );
-            Ok(format!(
-                "{NEW_SERVICE_NAME}: stopped for the upgrade, and still registered."
-            ))
-        }
-        Kept::StillRunning { stopping } => bail!(
-            "{NEW_SERVICE_NAME} did not stop within {} s ({stopping:?}); it stays registered",
-            lifecycle::STOP_WAIT_BOUND.as_secs()
-        ),
-    }
+    let said =
+        match lifecycle::stop_and_keep(&scm, NEW_SERVICE_NAME, lifecycle::Bounds::PRODUCTION)? {
+            Kept::Absent => format!("{NEW_SERVICE_NAME}: not registered, nothing to stop."),
+            Kept::Stopped { stopping } => {
+                tracing::info!(
+                    service = NEW_SERVICE_NAME,
+                    ?stopping,
+                    "stopped for the upgrade"
+                );
+                format!("{NEW_SERVICE_NAME}: stopped for the upgrade, and still registered.")
+            }
+            Kept::StillRunning { stopping } => bail!(
+                "{NEW_SERVICE_NAME} did not stop within {} s ({stopping:?}); it stays registered",
+                lifecycle::STOP_WAIT_BOUND.as_secs()
+            ),
+        };
+    let waited = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(crate::held_files::wait_for_ours(exe.parent()?)));
+    Ok(match waited.and_then(|w| w.words()) {
+        Some(files) => format!("{said} {files}"),
+        None => said,
+    })
 }
 
 fn log_retired(name: &str, retired: &lifecycle::Retired) {

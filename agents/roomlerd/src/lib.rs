@@ -111,6 +111,10 @@ pub(crate) mod handover;
 /// FR-67 P5 / #3332 — the last install's verdict and the crash ladder's state,
 /// read off the signalling loop for every caps announcement.
 pub mod health_words;
+/// #5122 — a file of ours that another program holds open while the per-Machine
+/// product is updated: the installer's wait for it, and what the updater does
+/// about a release that is installed while its `roomlerd.exe` is not in place.
+pub mod held_files;
 /// #3439 — a session asked for before the capability probe's first answer waits
 /// for it, in its connection.
 pub mod held_requests;

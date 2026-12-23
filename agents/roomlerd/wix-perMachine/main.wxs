@@ -383,11 +383,14 @@
           Installer then asks for a restart. A silent run that was told nothing
           about restarts does not ask, it restarts Windows, and every program on
           the machine goes. `msiexec /f` cannot even be told: it takes no
-          property (#3455). So a silent run (UILevel 2) that names no REBOOT
-          ends 3010 instead. A run with a UI still asks the person, and a REBOOT
-          on the command line stands. An old product's removal inside an
-          upgrade leaves this to the run it is part of.
+          property (#3455). `/passive` is no better: it is `/qb!-` with
+          REBOOTPROMPT=S, which means restart and do not ask. So a run that
+          would ask nobody (UILevel 2, or any REBOOTPROMPT) and names no REBOOT
+          ends 3010 instead. Any other run with a UI still asks the person, and
+          a REBOOT on the command line stands. An old product's removal inside
+          an upgrade leaves this to the run it is part of.
         -->
+        <Property Id='REBOOTPROMPT' Secure='yes' />
         <CustomAction Id='SilentRunNeverRestarts' Property='REBOOT' Value='ReallySuppress' />
 
         <!--
@@ -490,6 +493,10 @@
           starts the service again. A plain stop, as the delete's was, and as
           that action's own restart is: FR-153 (P1b) gives it the mark that
           keeps an ephemeral device's row.
+
+          It also waits, at most 30 s, for another program that has our files
+          open (`held_files.rs`): Restart Manager no longer ends one, and a file
+          held without share-delete makes the run end 3010 on the old file.
         -->
         <CustomAction
             Id='StopServiceForUpgrade'
@@ -850,7 +857,7 @@
         <InstallExecuteSequence>
             <!-- #5122: before anything can decide that a restart is needed. -->
             <Custom Action='SilentRunNeverRestarts' Before='FindRelatedProducts'>
-                UILevel=2 AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE
+                (UILevel=2 OR REBOOTPROMPT) AND NOT REBOOT AND NOT UPGRADINGPRODUCTCODE
             </Custom>
             <!--
               #3375: before InstallInitialize, so before the old product's
