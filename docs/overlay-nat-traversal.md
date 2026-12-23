@@ -622,8 +622,8 @@ sequenceDiagram
   pair at once and a latch only after the 2 s.
 - ⚠️ **A `stay` is believed once in 60 s** (`FOLLOW_STAY_MEMORY`). A path can pass
   handshakes and drop data, and a peer that left it for `/derp` still answers the
-  question there: an initiation is always answered from a relay (#33), and the answer
-  takes the peer back onto the dead path. So a second follow of the same carrier within
+  question there: an initiation is always answered from a relay (#33). Its answer says
+  the path carries a handshake, not that the peer uses it. So a second follow of the same carrier within
   60 s does not ask. It builds the `/derp` probe at once, and only the peer's own packets
   on it move the pair, never a latch.
 - **A relay carrier is not asked.** A pair on TURN or an org relay is probed at once

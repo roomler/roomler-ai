@@ -44,11 +44,12 @@ const FOLLOW_PROBE_AFTER: Duration = STAMP_PROBE_INITIATE_AFTER;
 /// is not asked a second time: the answer proved nothing.
 ///
 /// A path can pass handshakes and drop data. A peer that left such a path for
-/// `/derp` still answers the question there, on a shadow probe, and the answer
-/// takes it BACK (#33: an init is always answered from a relay). Its data dies
-/// again, its health check needs 10 to 45 s to give the path up again, and
-/// every new frame would ask and read `stay` once more. Before FR-139 the first
-/// follow ended that. So the second one goes by the peer's own packets.
+/// `/derp` still answers the question there, on a shadow probe (#33: an init is
+/// always answered from a relay). Then either it stays on `/derp` and this end
+/// does not, or its probe latches on our keepalive and takes it BACK, until its
+/// health check gives the path up once more. Every new frame would ask and read
+/// `stay` again. Before FR-139 the first follow ended that. So the second one
+/// goes by the peer's own packets.
 const FOLLOW_STAY_MEMORY: Duration = Duration::from_secs(60);
 
 /// A follow in flight: what [`UpgradeProbe`] needs beyond a probe's own fields.
