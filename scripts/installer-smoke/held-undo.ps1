@@ -54,6 +54,7 @@ if ($LASTEXITCODE -ne 0) { throw "csc exited $LASTEXITCODE" }
 # with the new file held as above. $label's rollback has to have left the delete.
 function Invoke-FailedRun([string]$label, [string]$arguments, [switch]$Held) {
   if ($Held) {
+    if (Get-Deletes) { throw "${label}: a delete of roomlerd.exe is pending before the run, so this cell cannot tell its own apart" }
     $flag = Join-Path $env:RUNNER_TEMP "$label.undo"
     $p = Start-Process -FilePath $undoExe -ArgumentList "`"$exe`" `"$flag`"" -PassThru -WindowStyle Hidden
     $null = $p.Handle
@@ -72,6 +73,11 @@ function Invoke-FailedRun([string]$label, [string]$arguments, [switch]$Held) {
   if (-not (Test-Path -LiteralPath $exe)) { throw "${label}: there is no roomlerd.exe" }
 }
 
+# A repair that works takes every delete of a file it leaves out (#4196).
+function Clear-Deletes([string]$label) {
+  if ((Invoke-Run $label "/fa `"$n1`" /qn") -notin 0, 3010 -or (Get-Deletes)) { throw "${label}: a delete of roomlerd.exe is still pending: $(@(Get-Deletes) -join '; ')" }
+}
+
 $n1 = New-Release '0.4.9201' 'n1.msi'
 $n2 = New-Release '0.4.9202' 'n2.msi'
 foreach ($m in $n1, $n2) { Set-RefusedStep $m 'EnableSystemContext' 'enable-system-context' }
@@ -87,6 +93,7 @@ Write-Host "undo-1-upgrade: the boot would leave $boot"
 if ($boot -ne 'the file at the path') { Add-Wrong "undo-1-upgrade: the boot would leave $boot" }
 
 # 2. A run over the installed product, as the one that finishes a held update is.
+Clear-Deletes 'undo-2-clean'
 Invoke-FailedRun 'undo-2-reinstall' "/i `"$n1`" REINSTALL=ALL REINSTALLMODE=amus" -Held
 Assert-Mode 'undo-2-reinstall' $false '0.4.9201'
 $boot = Get-AfterBoot
@@ -94,15 +101,14 @@ Write-Host "undo-2-reinstall: the boot would leave $boot"
 if ($boot -ne 'the file at the path') { Add-Wrong "undo-2-reinstall: the boot would leave $boot" }
 
 # 3. The control: a delete that was there before the install is somebody else's
-#    business, and a rollback leaves what it found. A repair that works, first,
-#    takes out whatever 1 and 2 left; the last one takes this one out.
-if ((Invoke-Run 'undo-3-clean' "/fa `"$n1`" /qn") -notin 0, 3010 -or (Get-Deletes)) { throw "undo-3-clean: a delete of roomlerd.exe is still pending: $(@(Get-Deletes) -join '; ')" }
+#    business, and a rollback leaves what it found.
+Clear-Deletes 'undo-3-clean'
 Add-Type -Namespace Smoke -Name Boot -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool MoveFileExW(string from, IntPtr to, uint flags);'
 if (-not [Smoke.Boot]::MoveFileExW($exe, [IntPtr]::Zero, 4)) { throw "MoveFileEx: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
 $was = @(Get-Deletes)
 Invoke-FailedRun 'undo-3-from-before' "/i `"$n2`""
 if ((@(Get-Deletes) -join '|') -ne ($was -join '|')) { Add-Wrong "undo-3-from-before: the delete from before the install was $($was -join '; '), and is $(@(Get-Deletes) -join '; ')" }
-if ((Invoke-Run 'undo-3-clean-again' "/fa `"$n1`" /qn") -notin 0, 3010 -or (Get-Deletes)) { throw 'undo-3-clean-again: the delete is still pending' }
+Clear-Deletes 'undo-3-clean-again'
 
 if ((Invoke-Run 'undo-9-uninstall' "/x `"$n1`" /qn") -notin 0, 3010) { throw 'undo-9-uninstall failed' }
 if ($wrong) { throw "#5128: $($wrong -join ' | ')" }
