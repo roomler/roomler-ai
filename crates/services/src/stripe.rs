@@ -149,6 +149,13 @@ pub enum StripeError {
     /// bill the org twice; a plan change goes through `change_plan`.
     #[error("This organization already has a subscription — change the plan instead")]
     AlreadySubscribed,
+    /// #4462 — two checkouts of the org were started in the same moment, and
+    /// the other one is the one that can be paid.
+    #[error(
+        "Another checkout for this organization was started at the same moment. \
+         Finish that one, or try again."
+    )]
+    CheckoutAtOnce,
     /// FR-115 — a plan change or seat sync needs a live subscription.
     #[error("This organization has no active subscription")]
     NotSubscribed,
@@ -371,42 +378,12 @@ impl StripeService {
 
         // Reuse or create Stripe customer
         // (#4462: an empty id is no customer; a list for it is everyone's).
-        let known = tenant
-            .billing
-            .as_ref()
-            .and_then(|b| b.customer_id.clone())
-            .filter(|cid| !cid.is_empty());
-        let customer_id = match known.clone() {
-            Some(cid) => {
-                self.leave_one_way_to_pay(tenant_id, &cid).await?;
-                cid
-            }
-            None => self.create_customer(p.email, &tenant_id.to_hex()).await?,
+        let (customer_id, new) = match customer_of(&tenant) {
+            Some(cid) => (cid, false),
+            None => self.first_customer(db, &tenant, p.email).await?,
         };
-
-        // Persist customer_id if it was just created. Tenants that never
-        // checked out carry an explicit `billing: null`, and a dotted
-        // `billing.customer_id` $set fails on those with Mongo error 28
-        // ("Cannot create field 'customer_id' in element {billing: null}")
-        // — live repro 2026-07-27 on the first real prod checkout. Set the
-        // whole subdocument in that case (mirrors the webhook path).
-        if known.is_none() {
-            let update = if tenant.billing.is_some() {
-                doc! { "$set": { "billing.customer_id": &customer_id } }
-            } else {
-                doc! { "$set": { "billing": bson::to_bson(&BillingInfo {
-                    customer_id: Some(customer_id.clone()),
-                    subscription_id: None,
-                    current_period_end: None,
-                    status: SubscriptionStatus::Active,
-                    cancel_at_period_end: false,
-                    seats: None,
-                    interval: None,
-                    currency: None,
-                }).unwrap_or_default() } }
-            };
-            collection
-                .update_one(doc! { "_id": tenant_id }, update)
+        if !new {
+            self.leave_one_way_to_pay(tenant_id, &customer_id, None)
                 .await?;
         }
 
@@ -444,6 +421,10 @@ impl StripeService {
             .as_str()
             .ok_or_else(|| StripeError::ApiError("No checkout URL in response".to_string()))?
             .to_string();
+        // #4462 — a checkout started in the same moment was not to be seen
+        // above. It is now, and until this answers nobody has the new URL.
+        self.leave_one_way_to_pay(tenant_id, &customer_id, Some(&resp))
+            .await?;
 
         info!(
             tenant_id = %tenant_id, plan = p.plan, interval = p.interval.as_str(),
@@ -461,18 +442,32 @@ impl StripeService {
     /// bills is read AFTER that, so a payment that got in first is seen even
     /// before its webhook lands. Whatever Stripe does not answer refuses the
     /// new checkout, before anything is written.
+    ///
+    /// Asked again with the new session as `made`, before its URL is given
+    /// out: two checkouts at once each make theirs before the other can see
+    /// it. Each looks after making its own, so the last to look sees both, and
+    /// both agree which one stays, the later one ([`made_at`]). The other is
+    /// refused, and the one that stays ends it.
     async fn leave_one_way_to_pay(
         &self,
         tenant_id: &ObjectId,
         customer: &str,
+        made: Option<&Value>,
     ) -> Result<(), StripeError> {
         let open = self
             .list_of(customer, "/v1/checkout/sessions", &[("status", "open")])
             .await?;
-        for id in open
-            .iter()
-            .filter(|s| s["mode"] == "subscription")
+        let open = || open.iter().filter(|s| s["mode"] == "subscription");
+        if let Some(made) = made
+            && open().any(|other| made_at(other) > made_at(made))
+        {
+            info!(tenant_id = %tenant_id, "checkout refused: another one was started at once");
+            return Err(StripeError::CheckoutAtOnce);
+        }
+        let stays = made.and_then(|s| s["id"].as_str());
+        for id in open()
             .filter_map(|s| s["id"].as_str())
+            .filter(|id| Some(*id) != stays)
         {
             self.post_form(&format!("/v1/checkout/sessions/{id}/expire"), &[])
                 .await?;
@@ -493,6 +488,54 @@ impl StripeService {
             return Err(StripeError::AlreadySubscribed);
         }
         Ok(())
+    }
+
+    /// #4462 — the org's first Stripe customer, and whether this checkout made
+    /// it. Of two first checkouts at once each makes one, and one is recorded:
+    /// both sell to that one, so whatever they leave open the next checkout
+    /// finds. The other customer stays empty in Stripe.
+    async fn first_customer(
+        &self,
+        db: &mongodb::Database,
+        tenant: &Tenant,
+        email: &str,
+    ) -> Result<(String, bool), StripeError> {
+        let tenant_id = tenant.id.ok_or(StripeError::TenantNotFound)?;
+        let made = self.create_customer(email, &tenant_id.to_hex()).await?;
+        let mut unrecorded = doc! {
+            "_id": tenant_id,
+            "billing.customer_id": { "$in": [ bson::Bson::Null, "" ] },
+        };
+        // Tenants that never checked out carry an explicit `billing: null`,
+        // and a dotted `billing.customer_id` $set fails on those with Mongo
+        // error 28 ("Cannot create field 'customer_id' in element {billing:
+        // null}") — live repro 2026-07-27 on the first real prod checkout. Set
+        // the whole subdocument in that case (mirrors the webhook path).
+        let update = if tenant.billing.is_some() {
+            doc! { "$set": { "billing.customer_id": &made } }
+        } else {
+            unrecorded.insert("billing", bson::Bson::Null);
+            doc! { "$set": { "billing": bson::to_bson(&BillingInfo {
+                customer_id: Some(made.clone()),
+                subscription_id: None,
+                current_period_end: None,
+                status: SubscriptionStatus::Active,
+                cancel_at_period_end: false,
+                seats: None,
+                interval: None,
+                currency: None,
+            }).unwrap_or_default() } }
+        };
+        let tenants = db.collection::<Tenant>(Tenant::COLLECTION);
+        if tenants.update_one(unrecorded, update).await?.matched_count > 0 {
+            return Ok((made, true));
+        }
+        info!(tenant_id = %tenant_id, "another checkout recorded the org's customer first");
+        let now = tenants.find_one(doc! { "_id": tenant_id }).await?;
+        now.as_ref()
+            .and_then(customer_of)
+            .map(|recorded| (recorded, false))
+            .ok_or(StripeError::Raced)
     }
 
     /// One Stripe list, page by page, for one customer. An answer that is not
@@ -1779,8 +1822,9 @@ fn end_lowers_plan(t: &Tenant, stripe_status: &str) -> bool {
 
 /// #4462 — write onto the org only while it holds the subscription, in the
 /// status, that `read` holds: what an event may change is decided on those two.
-/// A miss writes nothing ([`StripeError::Raced`]).
-async fn write_as_read(
+/// A miss writes nothing ([`StripeError::Raced`]). Public for its cell: no
+/// request can be made to change the row between a webhook's read and write.
+pub async fn write_as_read(
     db: &mongodb::Database,
     read: &Tenant,
     set: bson::Document,
@@ -1806,10 +1850,22 @@ async fn write_as_read(
 /// An org with a Stripe customer (a non-empty `billing.customer_id`): the
 /// billing portal can open for it, whatever its subscription's state.
 pub fn has_billing_account(t: &Tenant) -> bool {
-    t.billing
-        .as_ref()
-        .and_then(|b| b.customer_id.as_deref())
-        .is_some_and(|c| !c.is_empty())
+    customer_of(t).is_some()
+}
+
+/// The org's Stripe customer. An empty id is none.
+fn customer_of(t: &Tenant) -> Option<String> {
+    let id = t.billing.as_ref().and_then(|b| b.customer_id.clone());
+    id.filter(|id| !id.is_empty())
+}
+
+/// #4462 — the order of an org's checkout sessions: Stripe's clock, whose
+/// tick is a second, and the id where two were made in the same one.
+fn made_at(session: &Value) -> (i64, &str) {
+    (
+        session["created"].as_i64().unwrap_or_default(),
+        session["id"].as_str().unwrap_or_default(),
+    )
 }
 
 /// #4433 — the org's plan was set outside billing: above Free, with no live

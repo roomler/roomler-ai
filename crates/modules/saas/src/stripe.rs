@@ -424,9 +424,10 @@ fn stripe_err(e: StripeError) -> ApiError {
         // FR-115 — a second checkout would bill the org twice. #4433 —
         // `create_checkout` answers `PlanManaged` with its own code; anywhere
         // else it would be this plain 409.
-        e @ (StripeError::AlreadySubscribed | StripeError::PlanManaged) => {
-            ApiError::Conflict(e.to_string())
-        }
+        // #4462 — and so would the second of two started at once.
+        e @ (StripeError::AlreadySubscribed
+        | StripeError::PlanManaged
+        | StripeError::CheckoutAtOnce) => ApiError::Conflict(e.to_string()),
         e @ (StripeError::NotSubscribed
         | StripeError::InvalidInterval(_)
         | StripeError::InvalidCurrency(_)

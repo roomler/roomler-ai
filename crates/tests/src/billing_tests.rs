@@ -1122,6 +1122,12 @@ mod fr115 {
         }
     }
 
+    /// A checkout session: (id, status, whose). `None` is whichever customer is
+    /// asked for.
+    type Session = (String, String, Option<String>);
+    /// A path, and the barrier the two POSTs of it wait at.
+    type Meeting = (String, Arc<tokio::sync::Barrier>);
+
     #[derive(Clone, Default)]
     pub(super) struct Fake {
         calls: Arc<Mutex<Vec<Call>>>,
@@ -1130,16 +1136,15 @@ mod fr115 {
         /// FR-115 — the currencies every Price is sold in; `None` = USD and
         /// EUR, the shape the live Prices take once their EUR option exists.
         currencies: Arc<Mutex<Option<Vec<String>>>>,
-        /// #4462 — the checkout sessions: (id, status, whose). `None` is
-        /// whichever customer is asked for.
-        sessions: Arc<Mutex<Vec<(String, String, Option<String>)>>>,
+        /// #4462 — the checkout sessions.
+        sessions: Arc<Mutex<Vec<Session>>>,
         /// #4462 — the customer's subscriptions: (id, status).
         subscriptions: Arc<Mutex<Vec<(String, String)>>>,
         /// #4462 — the path this Stripe answers with an error.
         refuses: Arc<Mutex<Option<String>>>,
         /// #4462 — the POST at which two checkouts meet: neither is answered
         /// before both have asked.
-        meets: Arc<Mutex<Option<(String, Arc<tokio::sync::Barrier>)>>>,
+        meets: Arc<Mutex<Option<Meeting>>>,
     }
 
     impl Fake {
@@ -3615,6 +3620,52 @@ mod abandoned {
             let o = stripe.send(e).await;
             assert_eq!(o.plan, "enterprise", "{o}");
         }
+    }
+
+    /// What an event decided on a row that has changed since is not written, and
+    /// is not taken for written: the caller hears of it and reads again. The
+    /// race itself is the next cell's, which meets it only now and then.
+    #[tokio::test]
+    async fn a_write_decided_on_an_older_row_is_refused() {
+        use roomler_ai_db::models::Tenant;
+        use roomler_ai_services::stripe::{StripeError, write_as_read};
+        let (app, _) = spawn().await;
+        let t = app.seed_tenant("abandoned-raced").await;
+        let stripe = Stripe {
+            app: &app,
+            tenant: &t.tenant_id,
+            at: now(),
+        };
+        let id = doc! { "_id": ObjectId::parse_str(&t.tenant_id).unwrap() };
+        let read = || async {
+            let tenants = app.db.collection::<Tenant>("tenants");
+            tenants.find_one(id.clone()).await.unwrap().unwrap()
+        };
+        let upgrade = || doc! { "plan": "business" };
+
+        stripe.send(stripe.completed("sub_r")).await;
+        let of_the_paid = read().await;
+        // The status moved: the subscription ended.
+        let ended = stripe.subscription(DELETED, "sub_r", "canceled");
+        assert_eq!(stripe.send(ended).await.plan, "free");
+        let of_the_ended = read().await;
+        // The subscription moved: another checkout was paid.
+        stripe.send(stripe.completed("sub_r2")).await;
+
+        for (older, what) in [(of_the_paid, "status"), (of_the_ended, "subscription")] {
+            let wrote = write_as_read(&app.db, &older, upgrade()).await;
+            assert!(
+                matches!(wrote, Err(StripeError::Raced)),
+                "{what}: {wrote:?}"
+            );
+            let row = billing_of(&app, &t.tenant_id).await;
+            assert_eq!(row.get_str("plan").unwrap(), "pro", "{what}");
+        }
+        write_as_read(&app.db, &read().await, upgrade())
+            .await
+            .expect("the row as it is");
+        let row = billing_of(&app, &t.tenant_id).await;
+        assert_eq!(row.get_str("plan").unwrap(), "business");
     }
 
     /// Stripe sends a subscription's first events within a second, and they
