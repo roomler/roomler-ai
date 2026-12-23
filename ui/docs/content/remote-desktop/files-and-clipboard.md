@@ -27,7 +27,10 @@ follow you.
 ## File transfer
 
 Drag files or a whole folder onto the session window to send them to the remote
-machine, or open **Remote files** from the session toolbar to pull one back.
+machine, or pick them in the session's settings: **Upload file → remote** and
+**Upload folder → remote**. On a phone or a tablet the **Remote files** panel has
+the same two buttons, which send into the folder it shows. Open **Remote files**
+from the session toolbar to pull one back.
 
 :::badges
 - **Resumable** icon:download — an upload that is interrupted picks up where it stopped rather than starting again.
@@ -35,7 +38,7 @@ machine, or open **Remote files** from the session toolbar to pull one back.
 - **Both directions** icon:copy — send and retrieve within one session.
 :::
 
-A folder arrives as itself. Drop `Reports`, which holds `q3.pdf` and a subfolder
+A folder arrives as itself, dropped or picked. Send `Reports`, which holds `q3.pdf` and a subfolder
 `old` with `q2.pdf`, and the remote machine gets `Reports/q3.pdf` and
 `Reports/old/q2.pdf`. An empty subfolder is not created there, and hidden files
 (names that start with a dot) stay behind.
@@ -45,10 +48,13 @@ continues while you keep working in the session. A row's percentage counts what
 has reached the other end, so while a transfer runs it only moves forward. If an
 upload has to reconnect, it goes on from what the remote machine kept, and its
 row shows that point. **Cancel** on a row stops that transfer, in either
-direction, and the row reads **Cancelled**. A file you stop sending never shows
-up half-written in the folder: what arrived is kept aside in a hidden
-`.roomler-partial` folder, which Roomler clears of anything older than a day
-when it starts.
+direction, and the row reads **Cancelled**. On a file of a folder you are sending,
+it stops the rest of that folder too; files that already arrived stay. A file you
+stop sending never shows up half-written in the folder: the remote machine
+removes what had arrived of it.
+
+A file you pull back is reported as downloaded only once every byte of it has
+arrived. If some are missing, the row says how many came, and nothing is saved.
 
 ## What the far end sees
 

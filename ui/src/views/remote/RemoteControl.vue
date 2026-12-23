@@ -852,7 +852,7 @@
                   icon
                   size="x-small"
                   variant="text"
-                  title="Cancel"
+                  :title="t.kind === 'upload' && t.name.includes('/') ? 'Cancel this folder' : 'Cancel'"
                   @click="rc.cancelTransfer(t.id)"
                 >
                   <v-icon>mdi-close-circle-outline</v-icon>
@@ -983,6 +983,15 @@
       multiple
       style="display: none"
       @change="onFilePicked"
+    />
+    <!-- #3740 — a whole folder, for Settings' button and the files drawer's. -->
+    <input
+      ref="folderInput"
+      type="file"
+      webkitdirectory
+      style="display: none"
+      data-testid="rc-folder-input"
+      @change="onFolderPicked"
     />
 
     <!-- Viewer. Wrapped in a Material-elevation v-card so the
@@ -2116,6 +2125,20 @@
               Upload file → remote
             </v-btn>
             <v-btn
+              v-if="folderPickable"
+              block
+              variant="tonal"
+              prepend-icon="mdi-folder-upload"
+              :loading="uploadBusy"
+              :disabled="!!filesRefusal"
+              :title="filesRefusal ?? undefined"
+              class="mb-2"
+              data-testid="rc-folder-upload"
+              @click="pickFolder()"
+            >
+              Upload folder → remote
+            </v-btn>
+            <v-btn
               block
               variant="tonal"
               prepend-icon="mdi-folder-open"
@@ -2497,6 +2520,19 @@
           <v-icon>mdi-upload</v-icon>
         </v-btn>
         <input ref="drawerFileInput" type="file" multiple hidden @change="onDrawerFilePicked" />
+        <v-btn
+          v-if="filesTouchOnly && folderPickable"
+          icon
+          variant="text"
+          size="small"
+          :disabled="dirLoading || drawerUploadDestPath() === undefined"
+          title="Upload a folder here"
+          aria-label="Upload a folder here"
+          data-testid="files-upload-folder-here"
+          @click="pickFolder(drawerUploadDestPath())"
+        >
+          <v-icon>mdi-folder-upload</v-icon>
+        </v-btn>
         <v-text-field
           v-model="dirPathInput"
           density="compact"
@@ -2642,6 +2678,7 @@ import {
 } from '@/composables/videoCells'
 import { useI18n } from 'vue-i18n'
 import { useSnackbar } from '@/composables/useSnackbar'
+import { canPickFolder, downloadsOutcomeMessage, pickedFolderEntries, type DownloadOutcome } from '@/composables/fileTransfers'
 import { useResponsiveDialog } from '@/composables/useResponsiveDialog'
 import {
   describeRecordReason,
@@ -3214,6 +3251,25 @@ async function onFilePicked(ev: Event) {
   }
 }
 
+// #3740 — a folder picked instead of dropped: a phone, a tablet and the
+// keyboard have nothing to drag. It goes through the same queue under the same
+// names as a drop (`pickedFolderEntries`), into Downloads or, from the files
+// drawer, into the folder on screen when its button was pressed.
+const folderInput = ref<HTMLInputElement | null>(null)
+const folderPickable = canPickFolder()
+let folderPickDest: string | undefined
+function pickFolder(destPath?: string) {
+  folderPickDest = destPath
+  folderInput.value?.click()
+}
+async function onFolderPicked(ev: Event) {
+  const input = ev.target as HTMLInputElement | null
+  const entries = pickedFolderEntries(input?.files ?? [])
+  if (input) input.value = '' // allow re-picking the same folder
+  if (filesRefusal.value) showError(filesRefusal.value)
+  else await uploadMany(entries, folderPickDest)
+}
+
 // --- staging quick-access ---
 //
 // A SENTINEL, not a path. The agent resolves it against its own layout
@@ -3446,7 +3502,7 @@ function downloadLabel(entry: { name: string; is_dir: boolean }): string {
   return agentSupportsDownload.value ? `Download ${entry.name}` : 'Download needs roomlerd 0.3.0+'
 }
 
-async function downloadEntry(entry: { name: string; is_dir: boolean }) {
+async function downloadEntry(entry: { name: string; is_dir: boolean }): Promise<DownloadOutcome> {
   // Reuse `nextDirPath`'s separator logic via a small wrapper:
   // for file entries the helper returns null (it's "next dir to
   // navigate to", not "next host path"), so flip is_dir=true and
@@ -3458,7 +3514,7 @@ async function downloadEntry(entry: { name: string; is_dir: boolean }) {
     currentDirPath.value,
     isRootsView.value,
   )
-  if (fullPath === null) return
+  if (fullPath === null) return 'failed'
   try {
     if (entry.is_dir) {
       const r = await rc.downloadFolder(fullPath, `${entry.name}.zip`)
@@ -3467,10 +3523,16 @@ async function downloadEntry(entry: { name: string; is_dir: boolean }) {
       const r = await rc.downloadFile(fullPath, entry.name)
       showSuccess(`Downloaded ${r.name} (${formatFileSize(r.bytes)})`)
     }
+    return 'done'
   } catch (e) {
-    // #3726 — the Transfers row's Cancel, which the person chose.
-    if (isTransferCancelled(e)) showSnackbar(`Download cancelled: ${entry.is_dir ? `${entry.name}.zip` : entry.name}`, 'info', 4000)
-    else showError(`Download failed: ${(e as Error).message}`)
+    // #3726 — the Transfers row's Cancel, or the save dialog closed (#3739):
+    // the person chose it.
+    if (isTransferCancelled(e)) {
+      showSnackbar(`Download cancelled: ${entry.is_dir ? `${entry.name}.zip` : entry.name}`, 'info', 4000)
+      return 'cancelled'
+    }
+    showError(`Download failed: ${(e as Error).message}`)
+    return 'failed'
   }
 }
 
@@ -3644,25 +3706,13 @@ function onWindowKeyDownForDrawer(ev: KeyboardEvent) {
 async function downloadEntries(
   entries: { name: string; is_dir: boolean }[]
 ) {
-  let success = 0
-  let failed = 0
-  for (const entry of entries) {
-    try {
-      await downloadEntry(entry)
-      success++
-    } catch (e) {
-      failed++
-      void e
-    }
-  }
+  const outcomes: DownloadOutcome[] = []
+  for (const entry of entries) outcomes.push(await downloadEntry(entry))
   if (entries.length > 1) {
-    if (failed === 0) {
-      showSuccess(`Downloaded ${success} entries`)
-    } else if (success === 0) {
-      showError(`All ${failed} downloads failed`)
-    } else {
-      showError(`Downloaded ${success}/${entries.length} — ${failed} failed`)
-    }
+    const said = downloadsOutcomeMessage(outcomes)
+    if (said.level === 'success') showSuccess(said.text)
+    else if (said.level === 'info') showSnackbar(said.text, 'info', 4000)
+    else showError(said.text)
   }
 }
 
