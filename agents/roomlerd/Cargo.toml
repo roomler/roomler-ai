@@ -517,6 +517,8 @@ dispatch2 = { version = "0.3", optional = true }
 # API (CreateService / DeleteService / QueryServiceStatus). Compatible
 # with the `windows = "0.58"` crate already pulled in by mf-encoder etc.
 windows-service = "0.7"
+# #5133 — what waits for the next boot, sorted out by the service host as by the MSI.
+roomler-boot-ops = { path = "../../crates/boot-ops" }
 
 # GetClipboardSequenceNumber wrapper for the clipboard-v2 change
 # watcher (`raw::seq_num()`): 1 cheap syscall per 200 ms tick, no

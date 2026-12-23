@@ -798,10 +798,10 @@
             this install wants). Every other entry stays as it was.
 
           Not on an uninstall, whose deletes are wanted. A rollback takes the
-          delete back itself, or, under a hold that outlasts it, puts the old
-          file in after it (both measured in #5113, docs/installation.md), so
-          it needs no partner but where something older is pending, below. Both
-          are Return="ignore": an action failing here would stop updates.
+          removal's delete back itself, or, under a hold that outlasts it, puts
+          the old file in after it (both measured in #5113, docs/installation.md).
+          It has a partner of its own for the rest, below. Both are
+          Return="ignore": an action failing here would stop updates.
           SpareInstalledFiles sorts after RegisterService, so WiX numbers it
           after every action scheduled after InstallFiles and theirs stay as
           docs/installation.md records them.
@@ -813,7 +813,7 @@
           the boot would put that file over the new one: product N+1 with the
           roomlerd.exe of N. ListInstalledFiles runs before anything of this
           install is scheduled, so what it finds there is older; where it finds
-          any it names them to two more actions, and only then do those run:
+          any it names them to two more actions, of which one runs:
 
           - DropOlderReplacements (commit, LocalSystem) takes them out, with the
             deletes they completed, and has the boot delete the older copies.
@@ -822,11 +822,21 @@
             maintenance run: that may leave the file alone, and what is pending
             is mostly the same product's (docs/installation.md has when not).
             This install's own is not in the list, so it stays.
-          - SpareInstalledFilesOnRollback (LocalSystem, in a rollback, right after
-            RemoveExistingProducts, so right before that removal is undone). The
-            undo takes the FIRST delete of a path back: an older pair's, and this
-            install's own would stay last, with nothing after it: no roomlerd.exe
-            after the boot. Its own goes in front, so the pair keeps its delete.
+          - DropFinishedReplacements (commit, LocalSystem) is the maintenance run's
+            (#5133). It asks the file: only where the one at the path is the copy
+            that waits, byte for byte, or that copy is gone, does it take the pair
+            out. The run that finishes a held update leaves it so, and the pair's
+            delete would cost the file at a boot after somebody removed the copy.
+
+          In every run that finds its files there, for the rollback:
+          - SpareInstalledFilesOnRollback (LocalSystem, right after
+            RemoveExistingProducts, so in a rollback after the new files are out
+            and right before that removal is undone). A program that has a new
+            file open while the rollback deletes it makes that a delete for the
+            boot, and the old file comes to the same path right after: no
+            roomlerd.exe after the boot (#5128). The action takes that delete out.
+            Where an older pair is pending it puts it in front instead: the undo
+            takes the FIRST delete of a path back, and that would be the pair's.
         -->
         <CustomAction
             Id='ListInstalledFiles'
@@ -852,6 +862,13 @@
             Id='DropOlderReplacements'
             BinaryKey='RoomlerMsiCa'
             DllEntry='DropOlderReplacements'
+            Execute='commit'
+            Impersonate='no'
+            Return='ignore' />
+        <CustomAction
+            Id='DropFinishedReplacements'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='DropFinishedReplacements'
             Execute='commit'
             Impersonate='no'
             Return='ignore' />
@@ -881,12 +898,16 @@
             <Custom Action='SpareInstalledFiles' After='InstallFiles'>
                 NOT (REMOVE="ALL")
             </Custom>
-            <!-- #5113: only where an earlier install left a replacement. -->
+            <!-- #5128: the property names the files a rollback puts back. -->
             <Custom Action='SpareInstalledFilesOnRollback' After='RemoveExistingProducts'>
                 SpareInstalledFilesOnRollback AND NOT (REMOVE="ALL")
             </Custom>
+            <!-- #5113, #5133: only where an earlier install left a replacement. -->
             <Custom Action='DropOlderReplacements' After='SpareInstalledFiles'>
                 DropOlderReplacements AND NOT Installed AND NOT (REMOVE="ALL")
+            </Custom>
+            <Custom Action='DropFinishedReplacements' After='DropOlderReplacements'>
+                DropFinishedReplacements AND Installed AND NOT (REMOVE="ALL")
             </Custom>
             <Custom Action='RegisterService' After='InstallFiles'>
                 NOT (REMOVE="ALL")

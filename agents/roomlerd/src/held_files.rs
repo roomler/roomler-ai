@@ -33,9 +33,10 @@
 //! file that can be replaced is replaced, and one that cannot has to wait whether
 //! the boot has it or not. What the held update left there is the installed
 //! product's own file: its install took out every older one as it succeeded
-//! (#5113, `DropOlderReplacements`). Finishing is a maintenance run, in which that
-//! action does not run and has nothing to do: the boot puts the same release's
-//! file at the path. The next upgrade takes it out.
+//! (#5113, `DropOlderReplacements`). Finishing is a maintenance run: once the file
+//! at the path is that copy, the run takes out what waited (#5133,
+//! `DropFinishedReplacements`). While it waits, the service host sees to it that the
+//! copy is still there (`win_service/boot_ops.rs`).
 //!
 //! An update that FAILED is something else (#5125): there the installed product
 //! is still the old one, so [`next`] says [`Next::Go`].

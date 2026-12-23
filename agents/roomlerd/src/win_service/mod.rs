@@ -30,6 +30,8 @@
 
 #![cfg(target_os = "windows")]
 
+/// #5133 — a delete of ours that waits for the boot, and whose replacement is gone.
+mod boot_ops;
 #[cfg(feature = "wgc-capture")]
 pub mod capture_smoke;
 /// #1686 — find a running companion by the path it was started from, never

@@ -102,6 +102,7 @@ The authoritative statement for any given file is its own
 | Remote-control protocol | `crates/remote_control` | `MPL-2.0` |
 | LocalAPI protocol | `crates/localapi` | `MPL-2.0` |
 | TURNS-over-TCP adapter | `crates/tcp-turn-conn` | `MPL-2.0` |
+| Windows' boot-time file operations | `crates/boot-ops` | `MPL-2.0` |
 | Documentation | `docs/` | `CC-BY-4.0` |
 | Vendored upstream forks | `crates/vendored/*` | upstream terms, unchanged |
 

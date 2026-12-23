@@ -1,0 +1,21 @@
+[package]
+name = "roomler-boot-ops"
+license = "MPL-2.0"
+publish = false
+version.workspace = true
+edition.workspace = true
+description = "The file operations Windows runs at the next boot, and which of them would cost an installed file: for the per-Machine MSI's custom actions and the daemon's service host (#4196, #5113, #5128, #5133)."
+
+# A plain rlib and nothing but bindings. roomler-msi-ca links it into the DLL that
+# msiexec loads, built with `+crt-static` in a target dir of its own, and roomlerd
+# links it too. The daemon must not depend on roomler-msi-ca itself: cargo would
+# build that DLL into the daemon's target folder, without the static C runtime.
+[lib]
+name = "roomler_boot_ops"
+path = "src/lib.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }

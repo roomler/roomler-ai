@@ -781,7 +781,7 @@ next start reads either the same way:
   file: the machine's for a SYSTEM worker, the person's for the person's
   (`pick_config_path`, `agents/roomlerd/src/app.rs:1173`). The service hands on
   only a value its own environment sets
-  (`agents/roomlerd/src/win_service/supervisor.rs:2101`);
+  (`agents/roomlerd/src/win_service/supervisor.rs:2110`);
 - on a two-row Mac, the default, each half is its own enrollment with its own
   control socket and its own file, so a push writes the file of the half whose
   row it goes to: the root half's for its `-daemon` row, the per-user half's for
