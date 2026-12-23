@@ -785,7 +785,7 @@ again, which replaces nothing and has to say so. After the finished update and a
 file it asks what the next boot would leave with Windows Installer's copy removed (#5133). A step of its own
 fails an upgrade and a reinstall while a program opens the NEW file and lets go the moment its delete is
 pending (#5128). Another fails upgrades over the held file and waits until the service host has removed the
-copy that nothing pending names, which takes about a quarter of an hour, as the host looks twice, a minute
+copy that nothing pending names, which takes about twelve minutes, as the host looks twice, a minute
 apart (#5131). The last step installs the newest published release with SystemContext on, has it update
 itself to this build, and this build to the next. That first update still runs the released package's
 removal with Restart Manager on, so the step can lose its runner. It is the last of a job of its own for

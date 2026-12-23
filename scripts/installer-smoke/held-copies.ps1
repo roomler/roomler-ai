@@ -22,22 +22,43 @@ function Write-Copies([string]$label) {
   Get-Copies | ForEach-Object { Write-Host "${label}: $($_.Is), $($_.Size) bytes, $(if ($_.Named) { 'waits for the boot' } else { 'nothing pending names it' })" }
   Get-Pending | ForEach-Object { Write-Host "${label}: pending: $_" }
 }
-# What the service's host has said of them since $since.
+# What the service's host has said of them since $since, and when it started.
 function Get-HostLog([datetime]$since) {
   Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-service.log*' -File -ErrorAction SilentlyContinue |
-    Select-String -SimpleMatch 'copies that Windows Installer left', 'removed a copy of a file of ours', 'could not be removed' |
+    Select-String -SimpleMatch 'copies that Windows Installer left', 'removed a copy of a file of ours', 'could not be removed', 'service started; preparing' |
     Where-Object { $_.Line -match '^(\d{4}-\d\d-\d\dT[\d:.]+Z)\s' -and [datetime]::Parse($Matches[1]).ToUniversalTime() -ge $since } |
-    ForEach-Object { $_.Line.Trim() }
+    ForEach-Object { $_.Line.Trim() } | Sort-Object
+}
+# No removal before the host has seen the copy at two looks a minute apart, both with no
+# install running: a host's first look comes after its start, and one that found an
+# install running or cut off is followed by the next a minute later at the soonest.
+function Assert-TwoLooks([string]$label, [string[]]$said) {
+  $first = $null
+  foreach ($line in $said) {
+    $at = [datetime]::Parse(($line -split '\s')[0]).ToUniversalTime()
+    if ($line -like '*service started; preparing*') { $first = $at }
+    elseif ($line -like '*stay for now*') { $first = $at.AddSeconds(60) }
+    elseif ($line -like '*removed a copy*') {
+      $gap = if ($first) { ($at - $first).TotalSeconds } else { -1 }
+      Write-Host ("{0}: removed {1:n1} s after the first look that can have counted, at the earliest" -f $label, $gap)
+      if ($gap -lt 59.5) { Add-Wrong "${label}: removed after one look: $line" }
+    }
+  }
 }
 $start = [DateTime]::UtcNow
-# Until no copy is left that nothing pending names. The host looks as it starts, which
-# is while the install still runs, a minute later, and a minute after that.
+# Until no copy is left that nothing pending names. The host looks as it starts and a
+# minute later, and once more where the install still ran at the first of the two.
 function Wait-Host([string]$label, [int]$seconds = 210) {
+  $had = Get-Left
   $clock = [Diagnostics.Stopwatch]::StartNew()
   while ($clock.Elapsed.TotalSeconds -lt $seconds -and (Get-Left)) { Start-Sleep -Seconds 2 }
   $left = Get-Left
+  Start-Sleep -Seconds 1
   Write-Copies $label
-  Get-HostLog $script:start | ForEach-Object { Write-Host "${label}: the host: $_" }
+  $said = @(Get-HostLog $script:start)
+  $said | ForEach-Object { Write-Host "${label}: the host: $($_ -replace '^(.{0,400}).*$', '$1')" }
+  Assert-TwoLooks $label $said
+  if ($had -and -not ($said -like '*removed a copy*')) { Add-Wrong "${label}: the host does not say that it removed a copy" }
   $script:start = [DateTime]::UtcNow
   Write-Host ("{0}: after {1:n0} s nothing pending names {2} of the copies" -f $label, $clock.Elapsed.TotalSeconds, $left.Count)
   if ($left) { Add-Wrong "${label}: still in the folder after $seconds s, and nothing pending names it: $(($left | ForEach-Object Is) -join ', ')" }

@@ -2650,9 +2650,11 @@ flowchart TD
 - The folder is opened by handle and never through a link, and what is deleted is the file that was opened
   (`HeldPath::remove_file_if`, `crates/agent-core/src/machine_tree/held.rs`).
 
-The copy can be deleted from the moment the rollback is over. The host looks when it starts, which is while
-that rollback still runs, a minute later, and a minute after that, so the copy is gone two to three minutes
-after the upgrade. Otherwise it looks once an hour. With no such file the look is the listing of one folder.
+The copy can be deleted from the moment the rollback is over. The host looks when it starts. A failed upgrade
+starts it twice, the second time just as msiexec ends: where that look finds no install running it is the
+first of the two, and the copy goes a minute later. Where it finds one, the next two count, and it takes two
+minutes ([run 51423645807](https://github.com/roomler/roomler-ai/actions/runs/51423645807) had both).
+Otherwise the host looks once an hour. With no such file the look is the listing of one folder.
 The look as the host stops has no part in this and takes no longer than before. The service's log says
 `removed a copy of a file of ours that an install which failed left in the install folder`, with the name
 and the size. A delete that is refused, because a program has the copy open, is said once and tried again at
@@ -2673,8 +2675,8 @@ every later look.
 **How it is tested.** installer-smoke's job `windows-held-files` runs
 `scripts/installer-smoke/held-copies.ps1`: an upgrade that fails and whose hold ends before the rollback;
 one held to its end, whose two waiting copies stay, also over a restart of the service; and one that fails
-with one that works right after it. After each it waits for the host's two looks. Without the change every one
-of them ended with a copy that nothing names
+with one that works right after it. After each it waits for the host's two looks, and by the host's own log
+no copy may go before the second. Without the change every one of them ended with a copy that nothing names
 ([run 51403044438](https://github.com/roomler/roomler-ai/actions/runs/51403044438)). A last one ends msiexec
 in the middle: while that run is on record the host removes nothing, and after the next run it does. Each
 condition has a unit test, at the first look, at the second, and right before the delete.
