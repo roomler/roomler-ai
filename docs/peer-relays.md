@@ -78,7 +78,7 @@ actor can turn one device into the org's traffic chokepoint.
 | 2 | overlay ACL grants **each** member the relay node | the policy author | no grant | [`org_relay.rs:377`](../crates/modules/network/src/org_relay.rs#L377) |
 | 3 | per-device approval `peer_relay_policy.serve` | the fleet admin (`MANAGE_AGENTS` **and** `EXEC_DEVICE`) | `false` | [`routes/peer_relay.rs:53`](../crates/modules/network/src/routes/peer_relay.rs#L53) |
 | 4 | the relay device's own `relay_server_enabled` | the relay host's owner, **locally** | off | [`orgrelay/mod.rs:36`](../crates/tunnel-core/src/overlay/orgrelay/mod.rs#L36) |
-| 5 | each member's own `overlay_org_relay` | each member's owner | off | [`direct.rs:878`](../crates/tunnel-core/src/overlay/direct.rs#L878) |
+| 5 | each member's own `overlay_org_relay` | each member's owner | off | [`direct.rs:887`](../crates/tunnel-core/src/overlay/direct.rs#L887) |
 
 ⚠️ **Gate 2 is evaluated regardless of `acl_mode`.** The overlay ACL's own default is
 `off`, which permits everything, and nothing has yet run under `enforce` in the field.

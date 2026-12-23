@@ -1,6 +1,6 @@
 # FR-139: A daemon restart never splits a pair — every carrier transition is make-before-break on both ends
 
-**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 ruled 2026-12-23 (§7); P1 built (§3.12), its lab matrix (§5) not run yet · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
+**Issue:** [#3618](https://github.com/gjovanov/roomler-ai/issues/3618) · **Status:** claimed 2026-11-10; P0 read on 0.4.207 (the RED, §9); D1–D5 ruled 2026-12-23 (§7); P1 and P2 built (§3.12, §3.13), the lab matrix (§5) not run yet · **Owner:** the overlay's carrier state machine (`crates/tunnel-core/src/overlay`) · **Anchors:** master `0d0f55d55`, a doc-level pin: every `file:line` below is at that commit, and a later PR does not shift them · **Opened by:** [#3541](https://github.com/gjovanov/roomler-ai/issues/3541), found by #3528's lab and re-specced by its triage on 2026-11-08 · **Builds on:** [FR-9](FR-9-lan-pairs-converge-direct.md) (the promote grace), the demote-follow and its holdoff (#27, #31 and #34 in the code's notes), the DERP stamp probe (#2820), the shadow `Tunn` (#3602) · **Related:** #3528, [FR-140](FR-140-one-pause-signal.md) (#3619, from #3539)
 
 ## Summary, for the operator
 
@@ -519,6 +519,24 @@ The grace stays the follow's first gate, so §3.6's reverse row with P1 alone he
 *moved* line is a WARN, as the follow's line is today, because the packaged Linux default writes the overlay's
 lines from WARN up. *stay* and *gone* are INFO. The counters are on `roomler status` (`follows`) and in
 `NodeStatus.follow_verdicts`.
+
+### 3.13 As built (P2)
+
+P2 takes §3.5's first shape, *drop what was superseded*. The `/derp` writer (`agents/roomlerd/src/derp.rs`,
+`is_stray`) drops a frame when both hold:
+
+- **It was queued before this socket registered.** Later, an upgrade off `/derp` leaves data in the queue
+  that the peer still reads there, so those frames go out as before.
+- **Its carrier is gone** (`DerpMux::superseded`): the mux holds no overlay route for that peer. A
+  `DerpConn` retires its own route when it drops (#32), and the LAN promote drops the floor. A tunnel's
+  frames are never dropped.
+
+This shape was picked because it delays nothing. Holding the floor's first send back would cost every pair
+whose direct tiers fail at birth the direct probe's deadline.
+
+It does not cover the ordering in which the socket registers before the LAN carrier is up, which §5 read
+once in 10 runs. The frame goes out then. A silent end with P1 verifies it. An older one follows before the
+LAN initiation reaches it, so the pair does not split, but that end books a strike.
 
 ## 4. Phases
 

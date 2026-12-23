@@ -501,12 +501,12 @@ cascade's guarantees while replacing its reactive counters:
   Hive replica streams put `RMHIVE01` · a 12-byte tag · a QUIC packet on a DERP payload
   ([`derp.rs:171`](../crates/tunnel-core/src/transport/derp.rs#L171)). Hive is parked and no build sends one, but a 0.4.199
   peer still does, so `deliver` drops such a frame FIRST and counts it in `hive_drops()`
-  ([`derp.rs:580`](../crates/tunnel-core/src/transport/derp.rs#L580), [`derp.rs:516`](../crates/tunnel-core/src/transport/derp.rs#L516)).
+  ([`derp.rs:601`](../crates/tunnel-core/src/transport/derp.rs#L601), [`derp.rs:516`](../crates/tunnel-core/src/transport/derp.rs#L516)).
   Left to the tunnel/WG split below it, the frame would reach a tunnel's QUIC endpoint,
   boringtun or `Unrouted`, and `Unrouted` sends the overlay after a healthy DIRECT pair onto
   the relay, with a hold-down that grows to 15 minutes. The test is
   `a_parked_hive_frame_is_dropped_and_never_unrouted`
-  ([`derp.rs:921`](../crates/tunnel-core/src/transport/derp.rs#L921)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
+  ([`derp.rs:942`](../crates/tunnel-core/src/transport/derp.rs#L942)). ⚠️ Nothing outside `derp.rs` reads `hive_drops()`, so
   `roomler status` does not print it. ⚠️ The stub goes only once no deployed agent can send
   the magic: past the rollback reach of the last release that compiled Hive
   ([retired-names.md](retired-names.md#reserved-after-fr-90-was-parked-fr-137)).
@@ -645,7 +645,17 @@ back on its own node only, and that node then reads as the old release here:
 | The end that restarts | The silent end | What happens |
 |---|---|---|
 | any release | verifies | no split: the silent end's question is answered |
-| any release | older | split, then the holdoff: the old end follows the stray frame |
+| this release | older | no split: the stray frame is not sent (below) |
+| older | older | split, then the holdoff: the silent end follows the stray frame |
+
+**The restarted end sends no stray frame** (P2), which is what protects a silent end on
+an older release. The `/derp` writer drops a frame that was queued before its socket
+registered, for a carrier a direct one has replaced since (`is_stray`,
+`agents/roomlerd/src/derp.rs`; `DerpMux::superseded` reads the route the floor retired
+when it was dropped). `ROOMLERD_OVERLAY_DERP_QUIET=0` sends it, as before. ⚠️ When the
+socket registers *before* the LAN carrier is up, 1 of 10 restarts on 0.4.207, the frame
+still goes out. An older silent end then follows before the LAN initiation reaches it:
+no split, but a strike.
 
 **What to read.** `roomler status` prints a `follows` line
 (`NodeStatus.follow_verdicts`) when a follow has ended: `stay` climbing at a peer's
