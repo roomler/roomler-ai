@@ -44,6 +44,7 @@ on:
       - 'agents/roomler-msi-ca/**'
       - 'crates/boot-ops/**'
       - 'crates/agent-core/src/logging.rs'
+      - 'crates/agent-core/src/machine_tree/**'
       - '.github/workflows/installer-smoke.yml'
       - 'scripts/macos-productbuild-gated.sh'
   # Also on PRs — but only those touching the INSTALLER surface, not the whole
@@ -66,9 +67,8 @@ on:
     paths:
       - 'agents/roomlerd/wix/**'
       - 'agents/roomlerd/wix-perMachine/**'
-      # #3292 — what the per-user MSI's task, custom actions and shortcut run
-      # (and, FR-169, every per-Machine custom action),
-      # and what the registration writes.
+      # #3292 — what the per-user MSI's task, custom actions and shortcut run (and, FR-169,
+      # every per-Machine custom action), and what the registration writes.
       - 'agents/roomlerdw/**'
       - 'agents/roomlerd/src/service.rs'
       - 'agents/roomlerd/packaging/windows/**'
@@ -82,10 +82,9 @@ on:
       # #1727 — the per-Machine MSI runs `roomlerd keep-system-context`, which
       # decides from this module; a change to it changes what an install does.
       - 'agents/roomlerd/src/win_service/system_context_attempt.rs'
-      # #3115 — what RegisterService / UnregisterService do to the service (its
-      # waits, the in-place reconfigure) and the SystemContext actions' env
-      # writes and restart. #5122 — `mod.rs` has the stop of an upgrade and of a
-      # repair, with its wait for a held file.
+      # #3115 — what RegisterService / UnregisterService do to the service (its waits, the
+      # in-place reconfigure) and the SystemContext actions' env writes and restart. #5122 —
+      # `mod.rs` has the stop of an upgrade and of a repair, with its wait for a held file.
       - 'agents/roomlerd/src/win_service/lifecycle.rs'
       - 'agents/roomlerd/src/win_service/environment.rs'
       - 'agents/roomlerd/src/win_service/mod.rs'
@@ -105,8 +104,9 @@ on:
       - 'agents/roomlerd/src/held_files.rs'
       - 'agents/roomlerd/src/updater.rs'
       - 'agents/roomlerd/src/install_detect/**'
-      # #5133, #5131 — the service host's look at what waits for the boot: boot_ops.rs and boot_ops/.
+      # #5133, #5131 — the service host's look at what waits for the boot (boot_ops.rs, boot_ops/), and its delete by handle.
       - 'agents/roomlerd/src/win_service/boot_ops**'
+      - 'crates/agent-core/src/machine_tree/**'
       - 'agents/roomlerd/src/version_sweep.rs'
       - 'scripts/install.ps1'
       - 'scripts/installer-smoke/**'
