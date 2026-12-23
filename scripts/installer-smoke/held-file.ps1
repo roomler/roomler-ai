@@ -11,6 +11,7 @@ $u2 = New-Release '0.4.9102' 'u2.msi'
 $u3 = New-Release '0.4.9103' 'u3.msi'
 $u4 = New-Release '0.4.9104' 'u4.msi'
 $u5 = New-Release '0.4.9105' 'u5.msi'
+$u6 = New-Release '0.4.9106' 'u6-own.msi'
 Invoke-Msi '/i' $u1 (Join-Path $logDir 'held-0-first.log') ''
 Assert-Mode 'held-0-first' $false '0.4.9101'
 'OUR_EXE_HASH=' + (Get-FileHash -LiteralPath $exe).Hash | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -142,10 +143,16 @@ try {
   if (-not $r.Ended -or $r.Text -notmatch 'enrollment failed') { Add-Wrong 'held-8-again: the enrollment did not fail, so this cell proves nothing' }
   if ($r.Text -notmatch 'replaced nothing') { Add-Wrong 'held-8-again: the script does not say that it replaced nothing' }
   if ($r.Text -notmatch '(?i)restart Windows') { Add-Wrong 'held-8-again: the script does not say that Windows needs a restart' }
-  # And where roomlerd.exe is the release's own, it has nothing to say.
-  Publish-Release $u5 (("$(& $exe --version)") -replace '^.*\s', '')
-  $r = Invoke-Script 'held-8-in-place' "-Role daemon-machine -Server $feed -SkipDesktop -NoEnroll"
-  if ($r.Ended -or $r.Text -match '(?i)replaced nothing|restart Windows') { Add-Wrong "held-8-in-place: a complete install is said to need something: $($r.Ended)" }
+  # And where roomlerd.exe is the release's own, it has nothing to say: not after an
+  # install that put it there, and not after the same again. The name says the version
+  # that roomlerd.exe prints, as a release's does. Another package than $u5, because
+  # Windows Installer refuses an installed one that comes under another file name.
+  Publish-Release $u6 (("$(& $exe --version)") -replace '^.*\s', '')
+  foreach ($label in 'held-8-own', 'held-8-own-again') {
+    $r = Invoke-Script $label "-Role daemon-machine -Server $feed -SkipDesktop -NoEnroll"
+    if ($r.Ended -or $r.Text -match '(?i)replaced nothing|restart Windows') { Add-Wrong "${label}: a complete install is said to need something: $($r.Ended)" }
+  }
+  Assert-Mode 'held-8-own' $false '0.4.9106'
   $h = Start-Holder 'held-9'
   $r = Invoke-Script 'held-9-script-uninstall' '-Uninstall'
   Stop-Holder $h
