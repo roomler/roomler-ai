@@ -8,13 +8,22 @@
 # An uninstall under a hold left a delete of roomlerd.exe for the boot (cell 9).
 $json = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=60"
 if ($LASTEXITCODE -ne 0) { throw 'gh api releases failed' }
-$release = @(($json -join "`n" | ConvertFrom-Json) | Where-Object { $_.tag_name -like 'agent-v*' -and -not $_.draft -and -not $_.prerelease } | Sort-Object { [datetime]$_.published_at } -Descending)[0]
+# At or below this build, as in the main job: Windows Installer puts no older program
+# over a newer one, so on a branch from before the last release the update would fail
+# (2753, 1603), which no real update can ask for.
+$built = [version](Get-MsiValue (Join-Path $out 'pm-7.msi') "SELECT Version FROM File WHERE File='roomlerdw_exe'")
+$release = @(($json -join "`n" | ConvertFrom-Json) | Where-Object {
+    $v = $null
+    $_.tag_name -like 'agent-v*' -and -not $_.draft -and -not $_.prerelease -and
+      [version]::TryParse(($_.tag_name -replace '^agent-v', '') + '.0', [ref]$v) -and $v -le $built
+  } | Sort-Object { [datetime]$_.published_at } -Descending)[0]
+if (-not $release) { throw "no published agent-v* release at or below this build's $built" }
 $a = @($release.assets | Where-Object { $_.name -like '*-perMachine-*.msi' })
 if ($a.Count -ne 1) { throw "$($release.tag_name): want one per-Machine MSI, found $($a.Count)" }
 $released = Join-Path $out 'released.msi'
 Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri $a[0].browser_download_url -OutFile $released
 if (('sha256:' + (Get-FileHash -LiteralPath $released).Hash) -ine $a[0].digest) { throw "$($a[0].name): not the file its release names" }
-Write-Host "the newest release: $($release.tag_name), $($a[0].name) (sha256 verified)"
+Write-Host "this build is $built; the newest release at or below it: $($release.tag_name), $($a[0].name) (sha256 verified)"
 
 $u6 = New-Release '0.4.9106' 'u6.msi'
 $u7 = New-Release '0.4.9107' 'u7.msi'

@@ -55,6 +55,20 @@ function Get-Onto {
     for ($i = 0; $i -lt $ops.Count; $i += 2) { if ($ops[$i + 1] -like "*$exe") { "$($ops[$i]) -> $($ops[$i + 1])" } }
   }
 }
+# What the boot leaves at roomlerd.exe's path, by the pending operations in their
+# order: a delete takes the file, and a rename without `!` onto a file does nothing.
+function Get-AfterBoot {
+  $sm = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+  $at = 'the file at the path'
+  foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+    $ops = [string[]]@($sm.GetValue($name) | Where-Object { $null -ne $_ })
+    for ($i = 0; $i -lt $ops.Count; $i += 2) {
+      if ($ops[$i + 1] -like "*$exe") { if ($at -eq 'no file' -or $ops[$i + 1].StartsWith('!')) { $at = Split-Path -Leaf $ops[$i] } }
+      elseif ($ops[$i] -like "*$exe" -and -not $ops[$i + 1]) { $at = 'no file' }
+    }
+  }
+  $at
+}
 # msiexec to its end; its exit code.
 function Invoke-Run([string]$label, [string]$arguments) {
   try {

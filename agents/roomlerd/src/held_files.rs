@@ -29,8 +29,10 @@
 //! It does not read what is pending for the boot, because nothing hangs on it: a
 //! file that can be replaced is replaced, and one that cannot has to wait whether
 //! the boot has it or not. What the held update left there is the installed
-//! product's own file. Finishing leaves it alone, and the next upgrade takes it
-//! out (#5113, `DropOlderReplacements`).
+//! product's own file: its install took out every older one as it succeeded
+//! (#5113, `DropOlderReplacements`). Finishing is a maintenance run, in which that
+//! action does not run and has nothing to do: the boot puts the same release's
+//! file at the path. The next upgrade takes it out.
 //!
 //! An update that FAILED is something else (#5125): there the installed product
 //! is still the old one, so [`next`] says [`Next::Go`].

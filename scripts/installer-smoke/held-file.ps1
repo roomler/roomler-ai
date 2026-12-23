@@ -52,6 +52,11 @@ try {
   $r = Invoke-Update 'held-2-update'
   if (-not $r.Started -or $r.Record.installer_exit_code -ne 3010 -or $r.NewFile -or -not @(Get-Onto)) { throw 'held-2-update: want an install that ends 3010 with the old file in place and a replacement pending, or the next cells prove nothing' }
   Assert-Mode 'held-2-update' $false '0.4.9103'
+  # Written by the install of 0.4.9103, so it is that product's own roomlerd.exe.
+  $own = @(Get-Onto | ForEach-Object { Split-Path -Leaf (($_ -split ' -> ')[0]) })
+  $boot = Get-AfterBoot
+  Write-Host "held-2-update: the boot would leave $boot; the installed product's own copy: $($own -join ', ')"
+  if ($own.Count -ne 1 -or $boot -ne $own[0]) { Add-Wrong "held-2-update: the boot would leave $boot, want the installed product's own copy" }
 
   # 3. The next check, 4 h later on a device, and the program is still there.
   $r = Invoke-Update 'held-3-next-check'
@@ -67,6 +72,12 @@ try {
   if (-not $r.NewProcess -or (Get-ServiceFile 'held-4-let-go') -ne 'roomlerd.exe') { Add-Wrong 'held-4-let-go: the service does not run the file at the path' }
   if ($r.Started -and $r.Record.installer_exit_code -ne 0) { Add-Wrong "held-4-let-go: msiexec exited $($r.Record.installer_exit_code), want 0" }
   Assert-Mode 'held-4-let-go' $false '0.4.9103'
+  # The finishing run is a maintenance run, in which nothing takes older renames out
+  # (#5113 does that in an upgrade). None is there: what waits is the same product's
+  # own copy, so the boot puts the same release at the path, or leaves this one.
+  $boot = Get-AfterBoot
+  Write-Host "held-4-let-go: the boot would leave $boot"
+  if ($boot -notin @('the file at the path') + $own) { Add-Wrong "held-4-let-go: the boot would leave $boot at the path, want this product's own" }
 
   # 5. And if that had not helped: not again within a day. The version this binary
   #    reports never becomes the release's, so here it always "had not helped".
