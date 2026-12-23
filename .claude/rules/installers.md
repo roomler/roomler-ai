@@ -12,6 +12,7 @@ paths:
   - "agents/roomlerd/src/updater.rs"
   - "agents/roomlerd/src/held_release.rs"
   - "agents/roomlerd/src/win_service/boot_ops.rs"
+  - "agents/roomlerd/src/win_service/boot_ops/**"
   - "agents/roomler-msi-ca/**"
   - "crates/boot-ops/**"
   - "agents/roomlerd/src/post_install.rs"
@@ -192,6 +193,9 @@ paths:
   - In a maintenance run `DropFinishedReplacements` asks the FILE, never the exit code or the `REINSTALLMODE` (#5133): the pair goes only where the file at the path is the waiting copy, byte for byte, or the copy is gone. The same MSI again replaces nothing, and there the pair is what the device waits for.
   - The undo of the removal takes the FIRST delete of the path back, so with an older pair in front this install's own delete stays last, and the boot leaves no `roomlerd.exe`. `SpareInstalledFilesOnRollback` MOVES its own in front of the pair, and never only drops it: the undo then costs the pair its delete, and a rename alone does nothing at the boot. The spare of an install that goes on drops, and never moves: it would complete a rename of an older file.
 - The service host takes out a delete whose replacement has gone missing while it waited (#5133, `agents/roomlerd/src/win_service/boot_ops.rs`): only one that a rename of Windows Installer's own `TBM….tmp` follows, only once that file is not found, never while `Global\_MSIExecute` exists, never without an installed product. ⚠️ A delete that nothing follows is not its to touch: the entry does not say whose it is.
+- The host also removes a `TBM….tmp` that a failed held update left in the install folder (#5131, `agents/roomlerd/src/win_service/boot_ops/left_copies.rs`): the rollback takes its rename back and leaves the file, and then nothing else ever removes it.
+  - ⚠️ It goes by what is pending, never by the file's age: Windows Installer gives a copy the times from the package. Both values read to their end and neither with its name, no install running or suspended (`%SystemRoot%\Installer\inprogressinstallinfo.ipi`, which stays where msiexec was ended; there is no `InProgress` registry key), a product installed, and all of it so at two looks a minute apart for the same file id.
+  - Not at the host's stop: that look stays as short as it is, since Windows may be restarting.
 - Read the values raw: their empty strings are the deletes, which `split_multi_sz` drops. The DLL and the host share that code as `crates/boot-ops`. The daemon never depends on `roomler-msi-ca` itself: cargo would build the DLL into the daemon's target folder without `+crt-static`.
 - The spare's name sorts after `RegisterService` on purpose (WiX numbers the actions after `InstallFiles` by name), and installer-smoke's held upgrade fails on any boot-time delete it leaves in the install folder.
 

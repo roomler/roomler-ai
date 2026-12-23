@@ -8867,7 +8867,7 @@ The order in the hand-off loop is the followers' fan-out first (`pipeline.fan_ou
 withheld packet goes no further (`:10565`); then the hand-off (`:10571`). The `Full` arm reports the shed to
 the gate and asks there (`:10603`). A cell pins that order on the pump's text, since the pump compiles only
 with `ffmpeg-encoder` (`the_ffmpeg_pump_asks_the_chain_rule_after_the_fan_out_and_reports_each_shed`,
-`:16402`).
+`:16414`).
 
 **What ends the withholding** is the packet's own key flag, bit 0 of its record, the bit the viewer's
 leading-delta gate reads. Every FFmpeg backend takes it from the packet's `AV_PKT_FLAG_KEY` in one place,
@@ -9236,7 +9236,7 @@ then a turn on is refused, tested in the same word (`Layering::set`, `:170`).
 | Fact | Stored at | The switch off | Where |
 |---|---|---|---|
 | a follower | the VP9 pump's pass, which takes its pipeline's key frame requests and counts its followers under one lock | at the store, before the same pass's key frame request and encode | `Pump::followed`, `media_deadline.rs:1287`, at `peer.rs:5136` |
-| a report that stops declaring `lanes` | the control channel's `rc:decodestat` arm | at the store, before the pump's next encode. Each pump hands the session's report its switch as it starts | `ViewerRelayReport::note`, `media_deadline.rs:844`, at `peer.rs:11991`; `ViewerRelayReport::hold`, `media_deadline.rs:865`, from `Pump::new`, `:1198` |
+| a report that stops declaring `lanes` | the control channel's `rc:decodestat` arm | at the store, before the pump's next encode. Each pump hands the session's report its switch as it starts | `ViewerRelayReport::note`, `media_deadline.rs:844`, at `peer.rs:12003`; `ViewerRelayReport::hold`, `media_deadline.rs:865`, from `Pump::new`, `:1198` |
 | VBR | the encoder's build, from the `rc_end_usage` its build read | at the build, before its first frame | `Layering::held_by_libvpx`, `layering.rs:212`, from `Vp9Encoder::with_layering`, `libvpx.rs:409` |
 | a refused error resilience | the frame that asked libvpx for it | at the refusal. That encoder dropped the switch and never layers; one rebuilt before the close finds the switch off | `Layering::refused`, `layering.rs:224`, at `libvpx.rs:832` |
 

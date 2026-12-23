@@ -10,19 +10,31 @@ $exe = Join-Path $folder 'roomlerd.exe'
 $record = "$env:LOCALAPPDATA\roomler\roomler\data\logs\last-install.json"
 
 # Somebody else's program: it opens a file to read it, sharing read only, until
-# it is told to stop, or for so many seconds after the service has stopped.
+# it is told to stop, or for so many seconds after the service has stopped, or (-1)
+# until one more file than before waits to be renamed onto that one at the boot.
 $holderExe = Join-Path $env:RUNNER_TEMP 'smoke-holder.exe'
 @'
 [assembly: System.Reflection.AssemblyTitle("smoke-holder")]
 static class P {
+  static System.Collections.Generic.HashSet<string> Onto(string path) {
+    var from = new System.Collections.Generic.HashSet<string>();
+    using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager"))
+      foreach (var name in new[] { "PendingFileRenameOperations", "PendingFileRenameOperations2" }) {
+        var ops = key.GetValue(name) as string[]; if (ops == null) continue;
+        for (int i = 0; i + 1 < ops.Length; i += 2) if (ops[i + 1].EndsWith(path, System.StringComparison.OrdinalIgnoreCase)) from.Add(ops[i]);
+      }
+    return from;
+  }
   static int Main(string[] a) {
+    var before = Onto(a[0]);
     using (var f = new System.IO.FileStream(a[0], System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)) {
       f.ReadByte();
       System.IO.File.WriteAllText(a[1], "open");
       int after = int.Parse(a[2]);
       while (!System.IO.File.Exists(a[1] + ".stop")) {
+        if (after < 0 && !Onto(a[0]).IsSubsetOf(before)) break;
         if (after > 0 && new System.ServiceProcess.ServiceController("Roomler").Status == System.ServiceProcess.ServiceControllerStatus.Stopped) { System.Threading.Thread.Sleep(after * 1000); break; }
-        System.Threading.Thread.Sleep(50);
+        System.Threading.Thread.Sleep(after < 0 ? 5 : 50);
       }
     }
     return 0;

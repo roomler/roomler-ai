@@ -260,6 +260,48 @@ fn short_path(path: &Path) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
 }
 
+/// #5131 — one certain file is removed, and nothing else that is at its name by
+/// then. The number a listing gives is the one its handle gives, or the control
+/// fails.
+#[test]
+fn a_certain_file_is_removed_and_not_another_at_its_name() {
+    let root = tempfile::tempdir().unwrap();
+    let held = base_of(root.path());
+    let id = |name: &str| {
+        let entries = held.entries().unwrap();
+        entries.iter().find(|e| e.name == name).unwrap().id
+    };
+    let write = |name: &str, what: &str| std::fs::write(root.path().join(name), what).unwrap();
+
+    // Another file came to the name meanwhile: the first is still there, so its
+    // number is not given again.
+    write("a.tmp", "the first");
+    let first = id("a.tmp");
+    std::fs::rename(root.path().join("a.tmp"), root.path().join("b.tmp")).unwrap();
+    write("a.tmp", "another");
+    assert_eq!(id("b.tmp"), first);
+    let never = || panic!("asked about a file it is not");
+    assert!(!held.remove_file_if("a.tmp", first, never).unwrap());
+    assert!(!held.remove_file_if("gone.tmp", first, never).unwrap());
+    // The caller's last word, asked with the file still there.
+    let no = || {
+        assert_eq!(names_in(root.path()), ["a.tmp", "b.tmp"]);
+        false
+    };
+    assert!(!held.remove_file_if("b.tmp", first, no).unwrap());
+    assert_eq!(names_in(root.path()), ["a.tmp", "b.tmp"]);
+    // Control.
+    assert!(held.remove_file_if("b.tmp", first, || true).unwrap());
+    assert_eq!(names_in(root.path()), ["a.tmp"]);
+
+    // A link at the name, with the number the listing gives for it.
+    let elsewhere = tempfile::tempdir().unwrap();
+    junction(&root.path().join("link.tmp"), elsewhere.path());
+    held.remove_file_if("link.tmp", id("link.tmp"), || true)
+        .expect_err("a link is refused");
+    assert!(is_link(&root.path().join("link.tmp")));
+}
+
 /// T5 — at the name a write publishes: (a) a file symbolic link, (b) a
 /// junction, (c) a hard link. (a) and (c) are replaced as names, and what
 /// they led to is byte-identical; (b) is refused, nothing left behind.
