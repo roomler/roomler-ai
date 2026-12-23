@@ -42,11 +42,11 @@ FR-56=2   # B.2 #1157 the spec WAIVES both, by the operator's decision of 2026-1
 FR-1=3    # B.3 #767 closed 2026-12-23: the operator accepted the 60 fps proof with zero_copy on (P5) and waived the pointer run (P6) and the RustDesk A/B. Not proven: 45 fps on the default path (median 37), the pointer's send rate under viewer load, parity with RustDesk.
 FR-16=6   # B.4 #798 closed 2026-12-23: the operator cut it to L0, L1 and L4 as shipped. Not run: L1 on the hosts still owed, L2, L3, the agreement of two runs, L4 against a 240 fps camera, the StarDesk cell.
 FR-19=2   # B.5 #805 closed 2026-12-23: the operator struck the two that no build from before the feature is left to test. Not proven: the old parser's tolerance of an unknown tag, and the before-and-after diff of `why --json` with the relays off.
-FR-24=1   # B.6 #838 closed 2026-12-23: the operator dropped the lawyer's review of the CLA until an outside contributor appears. Owed before the first outside contribution is merged; cla.yml stays off until then.
+FR-24=1   # B.6 #838 closed 2026-12-23: the operator dropped the lawyer's review of the CLA until an outside contributor appears. The ruling does not name the criterion's other half, enabling the bot. Both are owed before the first outside contribution is merged; cla.yml stays off until then.
 FR-61=1   # B.7 #1199 closed 2026-12-23: the operator accepted AC10's class-level evidence. Not shown: a failing run of the x86 .deb install check, which has never failed.
 FR-98=6   # B.8 #2090 closed 2026-12-23: the operator declared the goal met on the direct p50, 40 ms, and dropped C2 to C5. Not met and not named by the ruling: the p95 (90.1 ms against 80) and the camera check of AC4, cells 1 and 2 (AC1), C1's field A/B (AC2, AC3), the relay run with every cut (AC5), the rest of the docs (AC7).
 FR-99=3   # B.9 #2091 closed 2026-12-23: the operator dropped the block of the local keyboard and mouse (AC2, AC3, the block's half of AC4), so local input still works under the curtain. AC4's worker_exit row came 3.7 s after the kill, over its 2 s.
-FR-123=4  # B.10 #2941 closed 2026-12-23: the operator cut it to P2 as shipped. AC1's 30 % is not met on Windows (14.3 %); AC4, AC5 and AC6 are about sibling crates, and none was made.
+FR-123=4  # B.10 #2941 closed 2026-12-23: the operator cut it to P2 as shipped. AC1's 30 % is not met on Windows (14.3 %); AC5 and AC6 are about sibling crates, and none was made. The ruling does not name AC4: #2999 records the range audit at 0 faults and no line number moved; anchor-xcheck.pl was not run.
 FR-168=3  # B.11 #5082 closed 2026-12-23: the operator cut it to Part A. AC4, AC5 and AC6 are the viewer grant and the read end to end, never built.
 
 # ── C. closed WITH field evidence on the issue: what the evidence did NOT reach ─
@@ -87,7 +87,7 @@ FR-14=4   # E.11 #792 closed 2026-11-28 not planned: superseded by FR-148 #3953,
 FR-15=3   # E.12 #795 closed 2026-11-28 not planned: superseded by FR-148 #3953, in the consolidation the operator asked for on 2026-11-27. The age loop it shipped stays until FR-148's P5, and under inflight_budget = on it acts only past the budget's envelope (D51). AC1 is FR-148's AC29 and AC21, AC2 its AC23, AC29 and AC9, AC3 its AC21.
 FR-76=5   # E.13 #1454 closed 2026-12-23 not planned, by the operator's ruling of that day: two laptops needed it, and they work through today's relay. P3 (#3158, DERP_NETWORKS) stays, opt-in; the tenant's own relay nodes were not built.
 FR-146=8   # E.14 #3768 closed 2026-12-23 not planned, by the operator's ruling of that day: one incident, its cause not proven, nothing built. A WSL2 guest that skips GPU cells is a change of its own.
-FR-153=8   # E.15 #4337 closed 2026-12-23 not planned, by the operator's ruling of that day: no production Windows device is ephemeral. Nothing built; docs/ephemeral-nodes.md says what a stop does today.
+FR-153=8   # E.15 #4337 closed 2026-12-23 not planned, by the operator's ruling of that day: no production Windows device is ephemeral (Linux and macOS were not counted). Only P6 was built (#4357, 2026-11-24): a stop removes only the row its run started as, and a standard token over a live ephemeral row gets 409. docs/ephemeral-nodes.md says what a stop does today.
 FR-160=5   # E.16 #4528 closed 2026-12-23 not planned, by the operator's ruling of that day: one Mac, once. Nothing built.
 
 # ── nodocs: bound by the docs-before-close rule, and no docs criterion ───────

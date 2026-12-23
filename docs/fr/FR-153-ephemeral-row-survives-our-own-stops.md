@@ -1,15 +1,17 @@
 # FR-153: The product's own stops never delete an ephemeral row; only a leave does
 
-**CLOSED 2026-12-23, not planned** (#4337), by the operator's ruling of 2026-12-23. On production, 0 of 153 Windows
-devices are ephemeral, so the stops it guards against meet nobody. Nothing of it was built, and D9 falls away. What a
-product stop does to an ephemeral row stays as [`docs/ephemeral-nodes.md`](../ephemeral-nodes.md) says: some of them
-delete it. Reopen it when an organization runs ephemeral devices that update in place.
+**CLOSED 2026-12-23, not planned** (#4337), by the operator's ruling of 2026-12-23: 0 of 153 production Windows devices
+are ephemeral. That counts Windows only; Linux and macOS devices were not counted. **Only P6 was built** (#4357,
+2026-11-24): a stop removes only the row its run started as, and a standard token over a live ephemeral row gets 409.
+P1 to P5 and P7 were not, and D9 falls away. So some of the product's own stops still delete an ephemeral row, as
+[`docs/ephemeral-nodes.md`](../ephemeral-nodes.md) says. Reopen it when an organization runs ephemeral devices that
+update in place.
 
 **Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the question, and its line anchors read at
 that commit, except where a commit is named below.
 
-**Issue:** [#4337](https://github.com/gjovanov/roomler-ai/issues/4337) · **Status before the close:** spec, claimed 2026-11-23; nothing
-built. D1 to D8 were ruled by the operator on 2026-11-23, on #4337; D9 is open, for P1a.
+**Issue:** [#4337](https://github.com/gjovanov/roomler-ai/issues/4337) · **Status before the close:** spec, claimed 2026-11-23; only P6
+is built. D1 to D8 were ruled by the operator on 2026-11-23, on #4337; D9 is open, for P1a.
 **From:** [#4322](https://github.com/gjovanov/roomler-ai/issues/4322) (every product stop that deletes an ephemeral row,
 read at `d590ab5a2`) and [#4328](https://github.com/gjovanov/roomler-ai/pull/4328) (`docs/ephemeral-nodes.md`
 corrected, `36469d61d`)
@@ -291,7 +293,7 @@ first of P1c, P2a and P3b to ship, the first phase whose script reads them.
 | P3d | `service install --as-service` marks its bootout of a changed plist (A2, if D4 rules it in) | P3a's | not built |
 | P4 | Docs: `docs/ephemeral-nodes.md` says which stops keep the row and which remove it, per OS, with a mermaid diagram of the keep-or-leave decision and `file:line` anchors; the CI recipe's bullets of #4328 say what holds after P1 to P3; its `docs/README.md` row says so. It rewords "A restart is a NEW device" (the notes below) | none | not built |
 | P5 | The field cells below: RED on the current release, then GREEN on each phase's release | none | not built |
-| P6 | D5's guard, ruled in: a stop removes only the row its run started as. #4352 builds it | an environment variable | in progress, #4352 |
+| P6 | D5's guard, ruled in: a stop removes only the row its run started as. #4352 builds it | an environment variable was planned; it was built without one | **built** (#4357, 2026-11-24, for #4352) |
 | P7 | D7's skip: the shared enroll code, which both `enroll` and the setup wizard's `enroll_step` use, skips the request for an ephemeral key whose server and organization match an enrollment in the config (the primary or any `[[orgs]]` entry) and whose row is proven live. A standard token always reaches the server. Ships no later than the first of P1a, P1b and P3a | an environment variable the shared enroll code reads: off sends every enroll to the server, as today | not built |
 
 ### Notes for later phases

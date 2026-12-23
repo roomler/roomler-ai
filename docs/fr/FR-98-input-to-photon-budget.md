@@ -188,8 +188,8 @@ above 60 fps; `1` pins every session, and `0` never pins (`gpu_clock.rs` L25–2
 - [ ] *(left open at the close, 2026-12-23: the ruling does not name it)* **AC5:** no relay pair regresses: CORPLAP-1 → neo16 L4 p95 and freeze count stay within the baseline's
   spread, with every cut on. *(The baseline is recorded, §9, 2026-10-30: p95 182.9 and 224.3 ms on two runs,
   and 2 and 8 arrival gaps over 200 ms. The run with every cut on is owed.)*
-  **At the close:** no cut beyond C6 is on, so there is no run with every cut to compare. The relay baseline
-  stays recorded in §9.
+  **At the close:** at this cell's 30 fps no cut beyond C6 is on, so there is no run with every cut to compare. The
+  relay baseline stays recorded in §9.
 - [x] **AC6:** C6 either closes the "Chrome ~80 ms jitter-buffer floor" Known Issue with an L4 number on
   the `<video>` path, or rewrites it with the measured floor. **Closed, field-checked on agent 0.4.139**
   (§9). On the `<video>` path with no switch set, C6 is negotiated by default. Chrome's buffer reads 0.1 ms,

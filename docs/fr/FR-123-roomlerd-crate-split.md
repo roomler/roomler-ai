@@ -658,11 +658,11 @@ and its base tree on the **same runner, back to back**, with the lane's seeds re
   tunnel listeners each returned 200 from the API's health endpoint in 0.31–0.33 s. P2's half holds;
   the box waits for the phases after it.*
   **Met for P2, the scope since 2026-12-23:** #2999's lanes and the post-roll check of 0.4.180, above.
-- [ ] *(cut by the operator on 2026-12-23, not met)* **AC4 — the anchors hold.** For every PR: `anchor-xcheck.pl` reports no MISMATCH over all of
+- [ ] *(left open at the close, 2026-12-23: the ruling does not name it)* **AC4 — the anchors hold.** For every PR: `anchor-xcheck.pl` reports no MISMATCH over all of
   `docs/` and `ui/docs/`, `scripts/anchor-range-audit.sh` reports no fault, dated field-log rows keep
   their anchors, and moved files' bodies are byte-identical to their base (rule 2).
-  **Cut 2026-12-23.** It was written for every extraction PR. P2 moved one file at the same line numbers; no reading
-  of the anchor check for it is recorded here.
+  **At the close:** P2 is the one PR it was due on. #2999 records the range audit at 0 faults and that no line number
+  moved. `anchor-xcheck.pl` was not run.
 - [ ] *(cut by the operator on 2026-12-23, not met)* **AC5 — a new crate is a full citizen.** MPL-2.0 header on every file; `CLIENT_PATHS` and
   `CLIENT_CRATES`; `licensing.yml` green; a CI step names its unit tests and runs them (the step's log
   shows the binary ran); `cargo clippy --workspace -- -D warnings` and the feature-gated clippy lines
