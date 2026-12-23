@@ -93,12 +93,14 @@ Write-Host "undo-1-upgrade: the boot would leave $boot"
 if ($boot -ne 'the file at the path') { Add-Wrong "undo-1-upgrade: the boot would leave $boot" }
 
 # 2. A run over the installed product, as the one that finishes a held update is.
+#    Its undo copies the old file over the new one, and where that is held it leaves
+#    a delete AND that copy's rename behind it: the boot puts the old file in.
 Clear-Deletes 'undo-2-clean'
 Invoke-FailedRun 'undo-2-reinstall' "/i `"$n1`" REINSTALL=ALL REINSTALLMODE=amus" -Held
 Assert-Mode 'undo-2-reinstall' $false '0.4.9201'
 $boot = Get-AfterBoot
 Write-Host "undo-2-reinstall: the boot would leave $boot"
-if ($boot -ne 'the file at the path') { Add-Wrong "undo-2-reinstall: the boot would leave $boot" }
+if ($boot -ne 'the file at the path' -and $boot -notlike 'TBM*.tmp') { Add-Wrong "undo-2-reinstall: the boot would leave $boot" }
 
 # 3. The control: a delete that was there before the install is somebody else's
 #    business, and a rollback leaves what it found.

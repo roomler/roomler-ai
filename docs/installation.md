@@ -2317,8 +2317,8 @@ earlier run that never rebooted (an uninstall and a reinstall, or an earlier
 upgrade that hit this): the next install, repair or upgrade drops it. A wait for
 the service would cover only the running images, which need nothing.
 
-**A rollback needs no spare (#5113).** A run that fails never gets to the spare, but
-Windows Installer takes its own delete back: beside the `Info 1903` it writes a
+**What the removal scheduled, a rollback takes back (#5113).** A run that fails never gets to the
+spare, but Windows Installer takes that delete back: beside the `Info 1903` it writes a
 `FileUndoRebootReplace` for that path into the rollback script, and the rollback
 runs it once the old file is back. Measured on a hosted runner, where a process
 held `roomlerd.exe` in the old product's removal, which scheduled the delete, and
@@ -2332,10 +2332,13 @@ the install then failed at `EnableSystemContext`:
 
 The last three runs were made once (run 51197453398); installer-smoke repeats the
 last of them, with a newer file. A runner cannot boot again: that the file is there
-after the boot is read from the order of the entries. All of it holds where nothing
-older was pending for the path. Where something was, the undo takes the wrong delete
-back, and there is a spare in the rollback too
-([below](#an-older-replacement-never-goes-over-a-newer-file-5113)).
+after the boot is read from the order of the entries. Two deletes are not taken back,
+and for both there is a spare in the rollback too:
+
+- where something older was pending for the path, the undo takes the wrong one back
+  ([below](#an-older-replacement-never-goes-over-a-newer-file-5113));
+- the rollback's own, of a new file that is held while it goes
+  ([further below](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)).
 
 **What it takes out, and what it never touches:**
 
@@ -2409,12 +2412,12 @@ hops 2 and 5).
 this install is scheduled, so a rename onto one of its files that is pending THEN is
 older (`agents/roomler-msi-ca/src/pending_ops.rs:334`, `replacements_of`). It names
 those to two more actions of the same DLL. Where it finds none, on almost every
-device, neither is even scheduled:
+device, the first is not even scheduled:
 
 | Action | Runs | Does |
 |---|---|---|
 | `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:965`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:415`, `drop_older`), and has the boot delete the older copies |
-| `SpareInstalledFilesOnRollback` (`msi.rs:953`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:248`, `plan_rollback`). With no pair there it drops them, as the spare does |
+| `SpareInstalledFilesOnRollback` (`msi.rs:953`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:248`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
 
 ```mermaid
 sequenceDiagram
@@ -2447,7 +2450,7 @@ sequenceDiagram
 | the same failure again, as the updater's retry | the same: the pair is as it was after each. Only dropping this install's own is not enough. Then each undo costs the pair a delete, and its rename alone, with a file at the path, does nothing: the boot leaves the file from before the installed product ([run 51238404057](https://github.com/roomler/roomler-ai/actions/runs/51238404057), hop 4b) |
 | a failure whose hold ended between the new file's copy and the rollback | the copy's own undo comes before the action, and may have taken the pair's delete already. Windows Installer's rename then gets one of this install's own. Somebody else's rename that never had a delete does not |
 | the older copy | the rename becomes a delete of `TBM….tmp`: a whole `roomlerd.exe` that nothing else would remove. Only where the source has that name and is in the folder of the file it replaces. Any other source is somebody's file: its rename goes, the file stays |
-| a repair, or the same MSI again | nothing changes. Such a run may leave the file alone, and what is pending is that same product's file. Except after the fourth limit below: then it is the older one, and comes at the boot, a repair or not |
+| a repair, or the same MSI again | nothing changes while the file at the path is another one: such a run may leave it alone, and what is pending is that same product's file. Where the file is that copy already, the pair goes ([#5133](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)). After the fourth limit below what is pending is the older one, and comes at the boot, a repair or not |
 | an uninstall | nothing changes. The boot can put the older file back in the folder of a product that is gone: a leftover, with no service to start it. A later install takes the pair out |
 | both values | read as one: an older rename goes from either, and only one of this install's own keeps a delete in the other |
 | `*1`, `!`, `\??\`, another case | one path, as for the spare |
@@ -2480,10 +2483,97 @@ The limits:
 (`.github/workflows/installer-smoke.yml:2580`): a rollback held to its end, an upgrade
 that works after it, one that works held to its end, two that fail after that, and one
 more that works. After each it replays the pending entries as `MoveFileEx` documents
-them, and asks what is at `roomlerd.exe` then. ⚠️ No machine has booted with such
-entries: that the session manager does what is documented, and that the service starts
-after it, needs a lab guest. The plan is unit-tested on every platform, on the entries
-as the runner's Windows wrote them.
+them, and asks what is at `roomlerd.exe` then. That a boot does the same was measured on a
+Windows 11 guest with the published 0.4.255 and two real restarts (2026-12-23,
+[#5113](https://github.com/roomler/roomler-ai/issues/5113#issuecomment-7991058374)): the
+operations run in their order, a rename without `!` onto a file that is there is refused, and
+a held update that nobody finished puts its own `roomlerd.exe` in. The plan is unit-tested on
+every platform, on the entries as the runner's Windows wrote them.
+
+### The next boot leaves roomlerd.exe in place, after every run (#5128, #5133)
+
+What waits for the boot can wait for weeks. Three ways were left in which it deleted
+`roomlerd.exe` and put nothing there. Nobody has seen one of them on a device. The result
+would be a device that is gone until someone goes there, because nothing on it puts the file back.
+
+| What happens | What was pending then | Since #5128 and #5133 |
+|---|---|---|
+| a run fails, and a program has the NEW `roomlerd.exe` open just as the rollback deletes it | that delete, and nothing after it: the old file came to the same path 39 ms later | `SpareInstalledFilesOnRollback` stands between the two, and takes it out |
+| a held update is finished, and something then removes Windows Installer's copy | the held run's pair: the delete takes the good file, and the rename finds no copy | `DropFinishedReplacements` takes the pair out as the finishing run ends |
+| the same while the update still waits, or after a repair or a failed update over a held file | the pair, and it has to stay | the service host looks at it, and takes the delete out once the copy is gone |
+
+Each stands where it can be told whose the operation is, because the entry does not say: Windows
+Installer's delete of a file looks like anybody's.
+
+```mermaid
+flowchart TD
+    D["a delete of roomlerd.exe waits for the boot"] --> F{"does a rename onto it follow?"}
+    F -->|"no, and a rollback made it"| S["SpareInstalledFilesOnRollback takes it out"]
+    F -->|"no, and it was there before the run"| K["a rollback leaves it,<br/>an install that works takes it out #4196"]
+    F -->|"yes, Windows Installer's copy TBM….tmp"| C{"what is that copy now?"}
+    C -->|"the file at the path, byte for byte,<br/>after a run over the installed product"| P["DropFinishedReplacements takes the pair out"]
+    C -->|"another file"| W["it is what the device waits for: it stays"]
+    C -->|"gone"| H["the service host takes the delete out"]
+```
+
+**In a rollback (#5128).** The rollback deletes the new files first and undoes the old product's
+removal after that. The action comes in between, right after `RemoveExistingProducts` (1502), so a
+delete of a new file that was held is there to be found, and the old file is not back yet. Up to
+#5128 it ran only where an older pair was pending. Now `ListInstalledFiles` hands it every file of
+the product that is at its path when the run starts (`agents/roomler-msi-ca/src/pending_ops.rs:509`,
+`rollback_files`), so on a first install, whose rollback leaves no product, it does not run. A file
+whose delete was pending before the run is left out: that one is not this run's, and a rollback
+leaves what it found. The delete of the old product's removal goes with it where there is one, and
+Windows Installer's own undo then finds nothing to take back.
+
+**After a run over the installed product (#5133).** `DropFinishedReplacements` is a commit action
+(4011, `agents/roomler-msi-ca/src/msi.rs:965`) for `REINSTALL`, a repair and the same MSI again,
+where `DropOlderReplacements` does not run. It does not ask how the run went but what the file at the
+path is (`pending_ops.rs:560`, `finished`): only where that is the waiting copy, byte for byte, or the
+copy is gone, does the pair go, and the boot deletes the copy. After the same MSI again, which
+replaces nothing, and after a finishing run over a file held still, the file is another one and the
+pair stays. A repair's own pair was not there when the repair started, so it stays too.
+
+**While something waits (#5133).** The MSI is over by then, so the service host does it
+(`agents/roomlerd/src/win_service/boot_ops.rs:79`): when it starts, once an hour, and when it stops,
+which is also right before a restart. It takes out a delete, and nothing else, where all of this holds:
+
+- it is of one of the package's seven programs and libraries, in the machine's own
+  `Program Files\Roomler`, by its whole path;
+- a rename of Windows Installer's own copy (`TBM….tmp` in that folder) onto the same path follows,
+  no other rename does, and the copy is gone. "Not found" is the only answer that counts;
+- a per-Machine product is installed, and Windows Installer is not running (its mutex
+  `Global\_MSIExecute`, which a runner had free as soon as `msiexec` had ended). It writes the two
+  operations one after the other, and an uninstall needs its deletes. While it runs, the host looks
+  again after a minute.
+
+It writes a value only over what it has just read, like the actions of the MSI, and says each delete it
+took out in the service's log: `pending for the boot: took the delete of … out of
+PendingFileRenameOperations: the file that was to replace it is gone`. The device then keeps the file
+it runs, and the updater finishes the update once that is free (#5122). A per-user install has no
+service host and no such entries.
+
+⚠️ **Limits.**
+
+- A delete with no rename after it is not the host's to take out. It could be an administrator's or
+  another program's, and nothing in it tells. One that a rollback of a release before #5128 left stays
+  until the next install or repair that works.
+- The rollback action and the commit action do not run where rollback is off by policy, or where the
+  DLL cannot load, as for [#5113](#an-older-replacement-never-goes-over-a-newer-file-5113).
+- A path that an entry spells with a short name (`PROGRA~1`) is not recognised. Windows Installer
+  writes the long one.
+- A copy removed after the host's last look and before a power loss still costs the file. With an
+  orderly restart the last look is the host's stop.
+- It counts from the first update INTO the release that has it for the two actions, and from the
+  moment that release runs for the host.
+
+**How it is tested.** installer-smoke's job `windows-held-files` has all three
+(`scripts/installer-smoke/held-file.ps1`, `held-undo.ps1`): a finished update with its copy removed
+before the boot is replayed, a repair over a held file whose pair stays until its copy is removed,
+and an upgrade and a reinstall that fail while a program opens the new file and lets go the moment
+its delete is pending. Before the change three of them ended with no file
+([run 51336467655](https://github.com/roomler/roomler-ai/actions/runs/51336467655)). A runner cannot
+boot again, so what the boot leaves is read from the entries in the order measured above.
 
 ### What the SYSTEM worker's console carries (#3438)
 
@@ -2580,8 +2670,9 @@ order of their names: `InstallFiles` is 4000, `CleanupLegacyPerUser` 4001 and `R
 fix carry these numbers. #4196's `SpareInstalledFiles` is `After='InstallFiles'` too, and its
 name sorts after `RegisterService`, so it takes 4009, after all of them (installer-smoke prints
 the numbers of the built MSI on every run). #5113's `DropOlderReplacements` follows it at
-4010, and `SpareInstalledFilesOnRollback` follows `RemoveExistingProducts` (1501) at 1502;
-both are scheduled only where an earlier install left a replacement pending. The three of the removal count down from
+4010 and #5133's `DropFinishedReplacements` at 4011, each scheduled only where an earlier install left a
+replacement pending. `SpareInstalledFilesOnRollback` follows `RemoveExistingProducts` (1501) at 1502, in every
+run that finds its files there (#5128). The three of the removal count down from
 `RemoveFiles` (3500): `UnregisterService` 3499, `StopServiceForUpgrade` 3498 and
 `RestartServiceOnRollback` 3497, each `Before` the one it follows here. On a Windows 11 lab guest msiexec's log showed this order on every
 install, repair and upgrade, and the installer log's timestamps agree

@@ -90,9 +90,8 @@
 //!   puts a file at that path, which makes the delete the first half of a
 //!   replacement. Every other operation stays, byte for byte.
 //!
-//! An uninstall keeps its deletes: they are what it wants. The spare needs no
-//! rollback partner where nothing older is pending for the path (#5113, below):
-//! a rollback takes the delete back by itself, by the
+//! An uninstall keeps its deletes: they are what it wants. A rollback takes the
+//! removal's delete back by itself, by the
 //! `FileUndoRebootReplace` Windows Installer writes into the rollback script
 //! beside it. Measured in #5113 with a hold that ended before the rollback, and
 //! a new `roomlerd.exe` of an equal version and of a newer one. Under a hold that
@@ -127,10 +126,33 @@
 //!
 //! Neither runs where rollback is turned off by policy (`DisableRollback`): there
 //! the older pair stays, as before.
+//!
+//! ## #5128 — a new file that is held while the rollback deletes it
+//!
+//! That delete is the rollback's own, and nothing takes it back: Windows Installer
+//! leaves it for the boot, and puts the old file at the same path milliseconds later.
+//! The slot of `SpareInstalledFilesOnRollback` is between the two, so it is handed
+//! every file the rollback puts back ([`pending_ops::rollback_files`]), not only those
+//! with an older replacement, and takes such a delete out.
+//!
+//! ## #5133 — a replacement that has nothing left to do
+//!
+//! The run that finishes a held update puts the file in place, and what waited for
+//! the boot is that same file. Its delete would cost the good one at a boot by which
+//! something has removed the copy. [`msi::DropFinishedReplacements`]: commit, as
+//! LocalSystem, after a run over the installed product. It asks the file at the path,
+//! not how the run went ([`pending_ops::finished`]).
+//!
+//! What has to go on waiting is looked after by the service host, which takes the
+//! delete out once the copy is gone ([`pending_ops::plan_copy_gone`],
+//! `agents/roomlerd/src/win_service/boot_ops.rs`).
 
 pub mod carry;
 
 pub mod pending_ops;
+
+#[cfg(windows)]
+pub mod boot_values;
 
 #[cfg(windows)]
 pub mod msi;

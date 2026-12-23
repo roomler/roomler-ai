@@ -1638,6 +1638,10 @@ pub fn run(
         "supervisor: checked for a worker an earlier host left running"
     );
 
+    // #5133 — what waits for the next boot, looked at now, by the clock, and below
+    // when this host stops.
+    let mut boot_ops = super::boot_ops::BootOps::new();
+
     loop {
         // Drain pending events without blocking, so a flurry of
         // SessionChange notifications gets coalesced into one
@@ -1668,6 +1672,9 @@ pub fn run(
             }
         }
         if shutdown {
+            // #5133 — first, because Windows may be restarting: a look takes no time
+            // to speak of, and what follows can take all there is.
+            boot_ops.look();
             if let Some(w) = current.take() {
                 // #1683 — ask the worker to leave GRACEFULLY first: signal its
                 // stop event and give it a bounded window to self-unenroll (if
@@ -1729,6 +1736,8 @@ pub fn run(
             }
             return Ok(SupervisorEnd::Shutdown);
         }
+
+        boot_ops.tick();
 
         // Track A stage 1 — the netd child's own reap/ladder/respawn,
         // fully independent of the session worker's.
