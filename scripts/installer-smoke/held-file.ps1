@@ -66,6 +66,10 @@ try {
   $boot = Get-AfterBoot
   Write-Host "held-2-update: the boot would leave $boot; the installed product's own copy: $($own -join ', ')"
   if ($own.Count -ne 1 -or $boot -ne $own[0]) { Add-Wrong "held-2-update: the boot would leave $boot, want the installed product's own copy" }
+  # #5133 - and the service's own looks leave that pair as it is: the device waits for it.
+  $was = @(Get-Pending)
+  Restart-Host 'held-2-update'
+  if ((@(Get-Pending) -join '|') -ne ($was -join '|')) { Add-Wrong "held-2-update: the service changed what waits for the boot from $($was -join '; ') to $(@(Get-Pending) -join '; ')" }
 
   # 3. The next check, 4 h later on a device, and the program is still there.
   $r = Invoke-Update 'held-3-next-check'
@@ -81,21 +85,23 @@ try {
   if (-not $r.NewProcess -or (Get-ServiceFile 'held-4-let-go') -ne 'roomlerd.exe') { Add-Wrong 'held-4-let-go: the service does not run the file at the path' }
   if ($r.Started -and $r.Record.installer_exit_code -ne 0) { Add-Wrong "held-4-let-go: msiexec exited $($r.Record.installer_exit_code), want 0" }
   Assert-Mode 'held-4-let-go' $false '0.4.9103'
-  # The finishing run is a maintenance run, in which nothing takes older renames out
-  # (#5113 does that in an upgrade). None is there: what waits is the same product's
-  # own copy, so the boot puts the same release at the path, or leaves this one.
+  # #5133 - what the held update left for the boot has done its work: the file at the
+  # path is that copy, byte for byte. Were its delete still there, a boot after
+  # somebody had removed the copy would leave no roomlerd.exe.
   $boot = Get-AfterBoot
-  Write-Host "held-4-let-go: the boot would leave $boot"
-  if ($boot -notin @('the file at the path') + $own) { Add-Wrong "held-4-let-go: the boot would leave $boot at the path, want this product's own" }
+  $without = Get-AfterBootWithout $own
+  Get-Pending | ForEach-Object { Write-Host "held-4-let-go: pending: $_" }
+  Write-Host "held-4-let-go: the boot would leave $boot, and without the copy $without"
+  if ($boot -ne 'the file at the path') { Add-Wrong "held-4-let-go: the boot would leave $boot at the path, want what the finishing run put there" }
+  if ($without -ne 'the file at the path') { Add-Wrong "held-4-let-go: with the copy removed the boot would leave $without" }
+  if (Get-Deletes) { Add-Wrong "held-4-let-go: a delete of roomlerd.exe still waits for the boot: $(@(Get-Deletes) -join '; ')" }
 
   # 5. And if that had not helped: not again within a day. The version this binary
   #    reports never becomes the release's, so here it always "had not helped".
   $r = Invoke-Update 'held-5-at-once-again'
   if ($r.Started -or $r.Stops -or $r.NewProcess) { Add-Wrong 'held-5-at-once-again: the update was tried again within the day' }
 
-  # 6. The replacement of cell 2 still waits for the boot. An upgrade before that
-  #    boot takes it out (#5113).
-  Write-Host "held-6-next-release: pending onto roomlerd.exe before it: $(@(Get-Onto) -join '; ')"
+  # 6. The next release goes in as ever.
   $exit = Invoke-Run 'held-6-next-release' "/i `"$u4`" /qn /norestart"
   Assert-Mode 'held-6-next-release' $false '0.4.9104'
   if ($exit -ne 0 -or @(Get-Onto)) { Add-Wrong "held-6-next-release: exit $exit, pending onto roomlerd.exe: $(@(Get-Onto) -join '; ')" }
@@ -114,6 +120,23 @@ try {
     Stop-Holder $h
     Write-Host "held-7-passive-held: exit $exit, and Windows is still up"
     if ($exit -ne 3010) { Add-Wrong "held-7-passive-held: exit $exit, want 3010" }
+    # #5133 - a repair over a held file leaves a pair of its own, and it stays: this
+    # run did not put the file there. The service leaves it alone as well.
+    $copy = @(Get-Onto | ForEach-Object { Split-Path -Leaf (($_ -split ' -> ')[0]) })
+    $was = @(Get-Pending)
+    $boot = Get-AfterBoot
+    Write-Host "held-7-passive-held: the boot would leave $boot; the repair's own copy: $($copy -join ', ')"
+    if ($copy.Count -ne 1 -or $boot -ne $copy[0]) { Add-Wrong "held-7-passive-held: the boot would leave $boot, want the repair's own copy" }
+    Restart-Host 'held-7-passive-held'
+    if ((@(Get-Pending) -join '|') -ne ($was -join '|')) { Add-Wrong "held-7-passive-held: the service changed what waits for the boot from $($was -join '; ') to $(@(Get-Pending) -join '; ')" }
+    # And the copy removed while it waits: its delete goes, or the boot leaves nothing.
+    foreach ($name in $copy) { Remove-Item -LiteralPath (Join-Path $folder $name) -Force }
+    Write-Host "held-7-copy-removed: the boot would leave $(Get-AfterBoot)"
+    Restart-Host 'held-7-copy-removed' { -not (Get-Deletes) } 90
+    $boot = Get-AfterBoot
+    Get-Pending | ForEach-Object { Write-Host "held-7-copy-removed: pending: $_" }
+    Write-Host "held-7-copy-removed: after the service's look the boot would leave $boot"
+    if ($boot -ne 'the file at the path') { Add-Wrong "held-7-copy-removed: the copy is gone, and the boot would leave $boot" }
   }
   Assert-Mode 'held-7-passive' $false '0.4.9104'
 

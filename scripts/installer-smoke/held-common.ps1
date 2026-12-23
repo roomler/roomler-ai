@@ -55,6 +55,41 @@ function Get-Onto {
     for ($i = 0; $i -lt $ops.Count; $i += 2) { if ($ops[$i + 1] -like "*$exe") { "$($ops[$i]) -> $($ops[$i + 1])" } }
   }
 }
+# Every pending operation that names roomlerd.exe or is one of Windows Installer's
+# copies beside it, and the deletes of roomlerd.exe among them.
+function Get-Pending {
+  $sm = Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+  foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+    $ops = [string[]]@($sm.GetValue($name) | Where-Object { $null -ne $_ })
+    for ($i = 0; $i -lt $ops.Count; $i += 2) {
+      if ("$($ops[$i])|$($ops[$i + 1])" -like "*$folder\*") { "$($ops[$i]) -> $(if ($ops[$i + 1]) { $ops[$i + 1] } else { '(delete)' })" }
+    }
+  }
+}
+function Get-Deletes { Get-Pending | Where-Object { $_ -like "*$exe -> (delete)" } }
+# What the boot would leave if somebody had removed these copies by then, as a
+# cleanup tool does with a file named *.tmp. They are put back afterwards.
+function Get-AfterBootWithout([string[]]$copies) {
+  $there = @($copies | ForEach-Object { Join-Path $folder $_ } | Where-Object { Test-Path -LiteralPath $_ })
+  $there | ForEach-Object { Move-Item -LiteralPath $_ -Destination "$_.away" }
+  try { Get-AfterBoot } finally { $there | ForEach-Object { Move-Item -LiteralPath "$_.away" -Destination $_ } }
+}
+# The service, stopped and started again: its host looks at what is pending as it
+# starts, unless an install still runs, and then a minute later. $Until ends the wait.
+function Restart-Host([string]$label, [scriptblock]$Until = { $false }, [int]$seconds = 20) {
+  $free = [Diagnostics.Stopwatch]::StartNew()
+  while ($free.Elapsed.TotalSeconds -lt 120) {
+    $m = $null
+    if (-not [Threading.Mutex]::TryOpenExisting('Global\_MSIExecute', [ref]$m)) { break }
+    $m.Dispose(); Start-Sleep -Milliseconds 250
+  }
+  Write-Host ("{0}: Windows Installer's mutex was gone after {1:n1} s" -f $label, $free.Elapsed.TotalSeconds)
+  Restart-Service -Name Roomler -Force
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  while ($clock.Elapsed.TotalSeconds -lt $seconds -and -not (& $Until)) { Start-Sleep -Milliseconds 250 }
+  Write-Host ("{0}: looked for {1:n1} s after the restart of the service" -f $label, $clock.Elapsed.TotalSeconds)
+}
+
 # What the boot leaves at roomlerd.exe's path, by the pending operations in their
 # order: a delete takes the file, and a rename does nothing where its file is not
 # there, or without `!` where one is at the path.
