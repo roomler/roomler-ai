@@ -44,8 +44,8 @@
 //                  heartbeat carries (`capture_wait`, `capture_stage`; R8's `encode_stage`, which the old loop's heartbeat
 //                  lacks, so a heartbeat without it is off: a session refused at its start reads off), or the per-session line
 //                  "FR-135 media paths: rc_media_legacy and rc_media_canary decided this session" (a canary entry not
-//                  refused = on; a legacy entry, listed or implied = off; no line = the build's default, off for every
-//                  path not yet flipped)
+//                  refused = on; a legacy entry, listed or implied = off; a session neither key decided this path for
+//                  = its build's default: off, or on from the release that flipped it, `arm.defaultOnFrom`)
 //   the rounds     a round is a run of consecutive sessions on one arm (a drop and a reconnect inside a round make two
 //                  sessions, still one round); at least two rounds of each arm, which alternate by construction (off
 //                  on off on, or on off on off). A session that logged no arm takes no part, with a note.
@@ -144,7 +144,10 @@ const METRICS = {
 
 /**
  * The phases. `arm.field`: the heartbeat's own boolean says the arm, and `arm.absent` the arm of a heartbeat without it
- * (R8: the old loop logs no `encode_stage`). `arm.paths`: the per-session paths line does.
+ * (R8: the old loop logs no `encode_stage`). `arm.paths`: the per-session paths line does, and `arm.defaultOnFrom` the
+ * release whose build runs the path with no key asking (FR-167 D38: `dc_sink`). ⚠️ A CI build of the flip's own PR
+ * reports the newest release's version, so its sessions read as that release's default: read such a session's own line
+ * (`FR-135 R7 — dc_sink`), not this.
  * `external`: what the phase's pair also needs that no log line carries; printed with every result, so a pair is
  * never read as complete without it.
  */
@@ -198,7 +201,8 @@ const PHASES = {
   R7: {
     title: 'R7, DcSink, the DC mutex out (#4994)',
     switch: 'dc_sink',
-    arm: { paths: true },
+    // FR-167 D38: new by default, so an OFF round is `rc_media_legacy=dc_sink` and an ON round needs no key.
+    arm: { paths: true, defaultOnFrom: '0.4.253' },
     lines: [HB_FFMPEG, HB_VP9],
     metrics: ['fps_moving', 'send_wait_ms', 'viewer_age_ms', 'freezes'],
     // FR-167 D27 (§5.1) is R7's pair, fixed before any GREEN. R7 moves the frame's stamp on purpose, so these two
@@ -424,6 +428,22 @@ function parseWindow(s) {
 
 // ---------------------------------------------------------------- the fold
 
+/** Whether release `a` is `b` or later, by its numbers; null when either is no release's version. */
+function atLeast(a, b) {
+  const nums = (v) => (/^\d+(\.\d+)+/.exec(String(v ?? '')) || [''])[0].split('.').map(Number);
+  const [x, y] = [nums(a), nums(b)];
+  if (x.length < 2 || y.length < 2) return null;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  return true;
+}
+
+/** The arm of a session neither key decided the path for: its build's default. Null when a flipped path's build is unknown. */
+function defaultArm(spec, version) {
+  if (!spec.arm.defaultOnFrom) return 'off';
+  const on = atLeast(version, spec.arm.defaultOnFrom);
+  return on === null ? null : on ? 'on' : 'off';
+}
+
 /**
  * Fold the lines into sessions: each session's arm, carrier, build and windows.
  * Returns { sessions: Map, dropped: {otherAgent, outside}, versions: Set }.
@@ -462,9 +482,12 @@ function fold(lines, phase, host, win) {
         // FR-167 D34: a path an entry brought (`one_clock`, by `high_refresh`) ran its new code as a canary's does.
         const canary = names(l.f.canary).concat(names(l.f.brought));
         const legacy = names(l.f.legacy).concat(names(l.f.implied));
-        const refused = names(l.f.refused).map((r) => r.split(':')[0]);
-        const on = canary.includes(spec.switch) && !refused.includes(spec.switch) && !legacy.includes(spec.switch);
-        setArm(s, on ? 'on' : 'off', 'paths line');
+        const why = (names(l.f.refused).find((r) => r.split(':')[0] === spec.switch) || '').split(':')[1];
+        if (legacy.includes(spec.switch)) setArm(s, 'off', 'paths line');
+        else if (canary.includes(spec.switch) && !why) setArm(s, 'on', 'paths line');
+        // The crash guard takes the entry away, not the release's default (FR-167 D23), and a line that does not name
+        // the path leaves it to the default too. Any other refusal is a path on its old code.
+        else if (why && !['crashed', 'unguarded'].includes(why)) setArm(s, 'off', 'paths line');
       }
       continue;
     }
@@ -490,8 +513,11 @@ function fold(lines, phase, host, win) {
     s.hb.push(l);
   }
   for (const s of sessions.values()) {
-    // No paths line: the build's default, which is the old path for every path this registry reads (none has flipped).
-    if (s.arm === null && spec.arm && spec.arm.paths && s.hb.length > 0) setArm(s, 'off', 'no paths line: the default (off)');
+    // Neither key decided the path: the build's default, off for every path this registry reads but a flipped one.
+    if (s.arm === null && spec.arm && spec.arm.paths && s.hb.length > 0) {
+      const arm = defaultArm(spec, s.version);
+      if (arm) setArm(s, arm, `the build's default (${arm})`);
+    }
     for (let i = 1; i < s.hb.length; i++) s.windows.push(windowOf(s.hb[i - 1], s.hb[i]));
   }
   for (const [id, s] of sessions) if (s.hb.length === 0) sessions.delete(id);
@@ -714,7 +740,7 @@ function readHours(lines, args) {
   const sw = args.switch || null;
   const spec = {
     switch: sw,
-    arm: sw ? (FIELD_ARMS.includes(sw) ? { field: sw, absent: ABSENT_OFF.includes(sw) ? 'off' : undefined } : { paths: true }) : null,
+    arm: sw ? (FIELD_ARMS.includes(sw) ? { field: sw, absent: ABSENT_OFF.includes(sw) ? 'off' : undefined } : { paths: true, defaultOnFrom: Object.values(PHASES).find((p) => p.switch === sw)?.arm.defaultOnFrom }) : null,
     lines: [HB_FFMPEG, HB_VP9],
   };
   const { sessions, dropped, versions } = fold(lines, spec, args.host, args.window);
@@ -1096,6 +1122,33 @@ function selfTest() {
   const r7 = readPair(fixture({ paths: true, pathSwitch: 'dc_sink' }), { phase: 'R7', host: HOST, window: win });
   ok(r7.sequence === 'off on off on' && r7.alternating && r7.pair === false && r7.problems.length === 1 && /D27/.test(r7.problems[0]), "R7: its rounds read, and the verdict is never a pair: R7's pair is FR-167 D27's");
   ok(['send_wait_ms', 'viewer_age_ms'].every((k) => /^meaning changed/.test(r7.metrics.find((m) => m.metric === k).verdict)), 'R7: send_wait and the viewer age change meaning between the arms, so no change is read on them');
+  // FR-167 D38: `dc_sink` is new by default from 0.4.253. There an ON round names no key and logs no paths line, an OFF
+  // round is `rc_media_legacy=dc_sink`, a line about another path leaves the default, and so does a held entry. On the
+  // release before, no line is the old path.
+  const flipRows = (version, edit) => {
+    const rows = fixture({ paths: true, pathSwitch: 'dc_sink', versions: [version, version, version, version] });
+    return rows.filter((l) => !l.msg.startsWith(PATHS_LINE) || edit(l.f, ['1', '3'].some((k) => l.session === `69f00000000000000000000${k}`)));
+  };
+  const r7seq = (version, edit) => {
+    const r = readPair(flipRows(version, edit), { phase: 'R7', host: HOST, window: win });
+    return `${r.sequence} (${r.rounds[1]?.sessions[0].armFrom})`;
+  };
+  const noKey = (f, on) => !on;
+  ok(r7seq('0.4.253', noKey) === "off on off on (the build's default (on))", `R7 from 0.4.253: no key is on, legacy is off (read ${r7seq('0.4.253', noKey)})`);
+  ok(r7seq('0.4.260', noKey).startsWith('off on off on') && r7seq('0.5.0', noKey).startsWith('off on off on'), 'R7 on a later release: the same');
+  ok(r7seq('0.4.252', noKey).startsWith('off off off off'), `R7 on 0.4.252: no key is the old path (read ${r7seq('0.4.252', noKey)})`);
+  const other = (f, on) => { if (on) f.canary = '["capture_wait"]'; return true; };
+  ok(r7seq('0.4.253', other).startsWith('off on off on') && r7seq('0.4.252', other).startsWith('off off off off'), "R7: a paths line about another path leaves dc_sink to its build's default");
+  const held = (f, on) => { if (on) { f.canary = '[]'; f.refused = '["dc_sink:crashed"]'; } return true; };
+  ok(r7seq('0.4.253', held).startsWith('off on off on') && r7seq('0.4.252', held).startsWith('off off off off'), 'R7: a held entry goes to the default, on from 0.4.253 and off before');
+  const both = (f, on) => { if (on) { f.legacy = '["dc_sink"]'; f.canary = '[]'; f.refused = '["dc_sink:legacy"]'; } return true; };
+  ok(r7seq('0.4.253', both).startsWith('off off off off'), 'R7: legacy beats a canary and the default');
+  const noBuild = flipRows('0.4.253', noKey);
+  for (const l of noBuild) l.version = null;
+  const nb = readPair(noBuild, { phase: 'R7', host: HOST, window: win });
+  ok(nb.sequence === 'off off' || nb.warnings.some((w) => /logged no arm/.test(w)), 'R7 with no build named: a session with no key has no arm, never a guessed one');
+  const hoursOn = readHours(flipRows('0.4.253', noKey), { switch: 'dc_sink', host: HOST, window: win });
+  ok(JSON.stringify(hoursOn.sessions.map((r) => r.arm)) === '["off","on","off","on"]', `--hours --switch dc_sink reads the flipped default too (read ${JSON.stringify(hoursOn.sessions.map((r) => r.arm))})`);
   // R8 (#5003 review M1): every session's paths line names the canary, and the last one was refused at its start and
   // ran the old loop: its heartbeats carry no `encode_stage`, so it reads off, whatever its paths line asked.
   const r8rows = fixture({ paths: true, pathSwitch: 'encode_stage', arms: ['off', 'on', 'off', 'on', 'on'] });
@@ -1218,11 +1271,14 @@ function selfTest() {
     const words = [...carrier.matchAll(/SessionCarrier::\w+ => "([a-z_]+)"/g)].map((m) => m[1]);
     const unclassed = words.filter((w) => w !== 'unknown' && carrierClass(w) === 'unknown');
     ok(words.length >= 7 && unclassed.length === 0, `every carrier word the daemon logs has a freeze unit (${words.length} words${unclassed.length ? `; not classed: ${unclassed.join(', ')}` : ''})`);
-    // "No paths line" reads as off only while no registry path is new by default. A flip changes that default.
-    const nbd = /new_by_default:\s*([^,]+),/.exec(paths);
+    // A path neither key decided reads as its build's default, so the registry's `defaultOnFrom` names exactly the
+    // paths this build runs by default: a flip that forgets it reads its ON rounds as off.
+    // Read in `THIS_BUILD`: the first `new_by_default:` of the file is the struct's field, which names no path.
+    const nbd = /const THIS_BUILD[\s\S]*?new_by_default:\s*([^,]+),/.exec(paths);
     const camel = (w) => w.replace(/(^|_)([a-z])/g, (_, __, c) => c.toUpperCase());
     const flipped = nbd ? Object.values(PHASES).filter((p) => nbd[1].includes(`${camel(p.switch)}.bit()`)).map((p) => p.switch) : null;
-    ok(flipped !== null && flipped.length === 0, `no registry path is new by default in this build, so no paths line is off (${flipped === null ? 'new_by_default not found' : flipped.join(', ') || 'none flipped'})`);
+    const named = Object.values(PHASES).filter((p) => p.arm.defaultOnFrom).map((p) => p.switch);
+    ok(flipped !== null && nbd[1].includes('.bit()') && flipped.join() === named.join(), `the registry's defaultOnFrom names the paths this build runs by default (build: ${flipped === null ? 'new_by_default not found' : flipped.join(', ') || 'none'}; registry: ${named.join(', ') || 'none'})`);
     const sources = { 'R17-2': src('agents/roomlerd/src/system_context/copy_readback.rs'), 'R17-3': src('agents/roomlerd/src/system_context/cross_adapter.rs') + src('agents/roomlerd/src/capture/pace.rs') };
     for (const [k, p] of Object.entries(PHASES))
       for (const e of p.effects || []) ok((sources[k] || '').includes(`"${e.msg}`) && new RegExp(`\\b${e.key}\\s*[=,]`).test(sources[k] || ''), `${k}'s line "${e.msg}" is still logged with \`${e.key}\``);

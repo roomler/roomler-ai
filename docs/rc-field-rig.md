@@ -238,7 +238,7 @@ It measures. It decides nothing: a phase's flip and its delete stay with their F
 | One window | `FROM..TO` in UTC with a date; nothing outside it is read | `fold` |
 | One load | invisible in the logs: `--load TEXT` is printed with the result | — |
 | Off and on, alternating, two rounds or more of each | a round is a **run** of consecutive sessions on one arm, so a drop and a reconnect inside a round stay one round; runs alternate by construction | `runsOf`, `:496` |
-| The arm: off by `rc_media_legacy`, on by `rc_media_canary` | the heartbeat's own field (`capture_wait`, `capture_stage`; R8's `encode_stage`, absent = off, `ABSENT_OFF`), or the per-session paths line (`media_paths.rs:345`): a canary entry not refused is on; a legacy entry, listed or implied, is off; no line is the build's default, off for every path not flipped (`new_by_default`, `media_paths.rs:204`) | `fold`; `FIELD_ARMS`, `:691` |
+| The arm: off by `rc_media_legacy`, on by `rc_media_canary` | the heartbeat's own field (`capture_wait`, `capture_stage`; R8's `encode_stage`, absent = off, `ABSENT_OFF`), or the per-session paths line (`media_paths.rs:345`): a canary entry not refused is on; a legacy entry, listed or implied, is off; a session neither key decided the path for ran its build's default (`new_by_default`, `media_paths.rs:204`): off, or on from the release that flipped it (`defaultOnFrom` in `PHASES`; R7's `dc_sink` from 0.4.253, FR-167 D38). A held entry (`dc_sink:crashed`) is that default too | `fold`; `FIELD_ARMS`, `:691` |
 | The statistic | p50 and p90 for a time; p50 and p5 for a delivered rate; the mean for a rate; freezes per 10 min of moving windows direct and per 5 min relayed; every reading when an arm has fewer than ten | `METRICS`, `:86` |
 | The change | after minus before, and that over before in %; no ratio when before is 0; each metric says which direction is better | `readPair` |
 | The spread | each round's own statistic; a change no larger than the larger arm's round-to-round range is "inside spread: no gain" | `readPair` |
@@ -268,7 +268,7 @@ reads another path's arm.
 | R17 PR 2 (#4836) | `copy_readback` | the paths line | readback ms, real fps, encode ms; its own line counted by `form` | the Radeon's 3D engine by process |
 | R17 PR 3 (#4851) | `cross_adapter` | the paths line | real fps, encode ms, freezes; its lines counted by `class` and `form` | roomlerd's share of the panel GPU's 3D engine; the NVIDIA card's P-state and link |
 | R5 (not built) | `zero_copy_shared` | the paths line | capture asks, encode ms, real fps | a reopen across a lock edge |
-| **R7, DcSink (#4994)** | `dc_sink` | the paths line | real fps, and `send_wait` and the viewer age **flagged, not read** | **its pair is FR-167 D27's**, below |
+| **R7, DcSink (#4994)** | `dc_sink`, new by default since FR-167 D38 | the paths line, else the build's default | real fps, and `send_wait` and the viewer age **flagged, not read** | **its pair is FR-167 D27's**, below |
 | R8 part 1 (#5003, built, off) | `encode_stage` | the heartbeat's own `encode_stage`; a heartbeat without it is off (the old loop, and a session refused at its start under a canary entry: review M1) | encode ms, real fps, freezes | VP9's rebuild stall at a dims change; N16's summary |
 | R12 (not built) | `high_refresh` | the paths line | real fps, encode ms | L4 at 120 and 144; the delivered rate against the granted |
 
@@ -281,6 +281,14 @@ what the user sees (the viewer age corrected by the old arm's mutex wait, delive
 episodes, `frames_dropped_backpressure`). For R7 the harness prints the rounds, which D27's setup needs
 (off, on, off, on, two or more of each, one host and build), and the real fps; its verdict always says it is
 not R7's pair (`:626`), and the two moved metrics say why (`:653`).
+
+⚠️ **R7's arms since FR-167 D38.** `dc_sink` is new by default, so an OFF round is
+`rc_media_legacy=dc_sink`, and an ON round is no key at all; clearing `rc_media_canary` no longer
+gives the old path. An ON round then logs no paths line: its proof is the pump's own
+`FR-135 R7 — dc_sink` line. The harness reads such a round by its build's version (`defaultOnFrom`),
+so a session on a CI build made before the release number moves reads as that release's default: read
+its own line instead. The self-test holds the registry to `Rules::THIS_BUILD`, so a later flip that
+forgets it fails there.
 
 ### 3.3 Where the lines come from
 

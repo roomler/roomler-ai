@@ -11,7 +11,7 @@
 //! wait (`dc_lock_ms`, FR-135 R0) is in neither `send_wait` nor the viewer's
 //! age. The sink takes the mutex out of the encode path:
 //!
-//! | | Old path (`rc_media_legacy=dc_sink`) | The sink (`rc_media_canary=dc_sink`) |
+//! | | Old path (`rc_media_legacy=dc_sink`) | The sink (the default since FR-167 D38) |
 //! |---|---|---|
 //! | the encode stage waits | after encode, at the mutex | before capture, while anything is queued ([`DcSink::ready`], pass phase `sink`) |
 //! | the stamp and `send_wait`'s start | after the mutex | at encode end, so both contain the wait |
