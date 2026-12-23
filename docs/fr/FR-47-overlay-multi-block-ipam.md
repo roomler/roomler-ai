@@ -1,7 +1,15 @@
 # FR-47: One address space per org — carve by default, grow without renumbering
 
+**CLOSED 2026-12-23** (#1071). The isolation half is live and field-verified. The growth half ships dark and stays
+off, and its criteria are dropped by the operator's ruling of 2026-12-23: the largest organization has 17 devices in a
+block of 1,022.
+The three criteria not met stay open boxes below, pinned in `scripts/fr-ac-debt-baseline.txt`.
+
+**Anchors:** master `99b06ced17` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit.
+
 **Issue:** [#1071](https://github.com/gjovanov/roomler-ai/issues/1071) ·
-**Status:** shipped — P0–P6 complete; **every criterion an agent can reach is field-verified** (AC1, AC2, AC6, AC7 on prod 2026-08-31; AC3 on a throwaway stack 2026-10-30; the docs). Open, and the operator's: AC4–AC5, the growth half (P5a–e) that ships **dark** behind `overlay.multi_block_enabled` (FR-68 P7 decides the flag), and AC8's page, which nothing wires yet (`[~]`) · **Owner:** overlay/networking
+**Status before the close:** shipped — P0–P6 complete; **every criterion an agent can reach is field-verified** (AC1, AC2, AC6, AC7 on prod 2026-08-31; AC3 on a throwaway stack 2026-10-30; the docs). Open, and the operator's: AC4–AC5, the growth half (P5a–e) that ships **dark** behind `overlay.multi_block_enabled` (FR-68 P7 decides the flag), and AC8's page, which nothing wires yet (`[~]`) · **Owner:** overlay/networking
 
 ## Goal
 
@@ -30,7 +38,8 @@ Two properties, stated as the acceptance bar rather than as slogans:
 
 There is no `ROOMLER__OVERLAY__*` key in the prod configmap
 (`k8s/base/configmap-roomler2-config.yaml` in the deploy repo), so the shipped default
-`blocks_enabled: false` applies (`crates/config/src/settings.rs:162`, `:625`). Every
+`blocks_enabled: false` applies (`crates/config/src/settings.rs:162`, `:625` when this was
+written; P1 made it `true`, `crates/config/src/settings.rs:556`). Every
 organization created today lands on the shared `100.64.0.0/10` with its cursor seeded at 1.
 
 The two legacy rows above are therefore **not merely un-migrated — they overlap right now**.
@@ -100,16 +109,16 @@ verified behaviour.
 
 ## 2. What already exists — the parts this FR must not rebuild
 
-Anchors verified against master at `201e3f5a`:
+Anchors read at the closing pin above (first verified at `201e3f5a`):
 
 | Mechanism | Where |
 |---|---|
 | Lock-free global slot registry — monotonic, buddy-aligned, unique `slot`, `DuplicateKey` retry | `crates/services/src/dao/overlay_block.rs:212-379` (`allocate`, and since FR-68 its two halves `next_free_slot` / `claim_slot`) |
 | Variable width `/16` to `/22`; 4 032 slots above the legacy `/16` reserve | `crates/remote_control/src/models.rs` (`block_slots_for_prefix`, `OVERLAY_BLOCK_FIRST_SLOT`) |
 | `Quarantined` to `Reclaimed`; `take_reclaimed` as the **exhaustion fallback only** | `dao/overlay_block.rs:232-250` (the `Exhausted` arm), `:407` (`take_reclaimed`) |
-| `POST /api/admin/overlay-block/reclaim` — dry-run, age gate, live-occupancy gate | `crates/api/src/routes/overlay_block.rs:866+` |
+| `POST /api/admin/overlay-block/reclaim` — dry-run, age gate, live-occupancy gate | `crates/modules/network/src/routes/overlay_block.rs:968-1055` (`reclaim`) |
 | `headroom { total, used, burned, reclaimed }`, with two readers | `dao/overlay_block.rs:525` |
-| Renumber planner — ordinal preservation, capacity refusal, version floor, WS cycle | `routes/overlay_block.rs:183-255`, `:374+` |
+| Renumber planner — ordinal preservation, capacity refusal, version floor, WS cycle | `crates/modules/network/src/routes/overlay_block.rs:183-254` (`plan_renumber`), `:424` (`renumber`) |
 | Per-address v6 derivation, so blocks follow for free | `overlay::router::derive_overlay_v6(Ipv4Addr)` |
 
 ## 3. Key design
@@ -242,11 +251,14 @@ and the operator's call: FR-68 P7 decides the flag.
       will not help; an operator has to act)` and the server's detail, and the server
       logged the matching `alert="overlay_join_refused"`. The control, a node of the same
       org that joined before the exhaustion, prints no `join` line. Reads in §8.
-- [ ] **AC4** An org that fills its block is given a second one; no device changes address.
+- [ ] *(dropped by the operator on 2026-12-23, not met)* **AC4** An org that fills its block is given a second one; no device changes address.
       Operator: shipped dark behind `overlay.multi_block_enabled`; the flip is FR-68 P7.
-- [ ] **AC5** A pre-P5 agent meshes correctly against a multi-block org — verified with a real old
+      **Dropped 2026-12-23.** `overlay.multi_block_enabled` stays off, so no organization can grow a second block, and
+      one that filled its block would be refused with a reason (AC3). Not proven on a deployment.
+- [ ] *(dropped by the operator on 2026-12-23, not met)* **AC5** A pre-P5 agent meshes correctly against a multi-block org — verified with a real old
       binary, not a decoder test alone.
       Operator: the same test as FR-68 AC2, deferred as the operator's call.
+      **Dropped 2026-12-23.** For the same reason. It must be read, with FR-68's AC2, before anyone turns the flag on.
 - [x] **AC6** The ~17 orphaned ordinals in `100.65.4.0/22` are returned to its pool.
       Prod 2026-08-31: `reconcile-hosts` released exactly 17 (`[1,3,5,8–13,16–23]`) and
       refused 0. The pool then held 18, no pooled ordinal was held by a live node, and a
@@ -260,7 +272,7 @@ and the operator's call: FR-68 P7 decides the flag.
       migrate. It was deleted by operator decision after a backup
       ([#1071](https://github.com/gjovanov/roomler-ai/issues/1071#issuecomment-5485248072)).
       Prod 2026-08-31: 0 live nodes on `100.64.x`.
-- [~] **AC8** Registry `headroom` is alerted on, and the shared-`/10` carve-failure fallback pages.
+- [~] *(accepted by the operator on 2026-12-23, not met as written)* **AC8** Registry `headroom` is alerted on, and the shared-`/10` carve-failure fallback pages.
       Met: both conditions emit a structured alert line. The carve-failure fallback logs
       at ERROR with `alert = "overlay_block_carve_failed"`
       (`crates/services/src/dao/overlay_network.rs:192-198`). Registry pressure logs at
@@ -271,6 +283,8 @@ and the operator's call: FR-68 P7 decides the flag.
       exists in this repository, the deploy repository or the cluster repository
       (searched 2026-10-30). The 2026-08-31 comment ticked this box on the log lines
       alone.
+      **Accepted 2026-12-23.** The two alert lines in the log are enough. No page is wired, so nobody is told of
+      either condition unless they read the log.
 - [x] **AC9 — Docs** updated, with diagrams, linked from `docs/README.md`:
       [`multi-org.md`](../multi-org.md) §4.2 (the registry, carve-on-create, both alert
       lines, growth and its races, with a sequence diagram, and the refused join with its

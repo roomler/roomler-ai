@@ -166,7 +166,7 @@ flowchart TB
 
 The Video tab of the viewer's settings offers **Frame rate**, with 60, 120 and
 144, only for an agent whose hello carries `fps-high`
-(`views/remote/RemoteControl.vue:1779`). The agent's side, the grant and its
+(`views/remote/RemoteControl.vue:1788`). The agent's side, the grant and its
 step-down, is in [`remote-control.md` §5.4](remote-control.md#54-above-60-fps-the-viewer-asks-the-host-proves-it-fr-119).
 
 - **The options** (`frameRateOptions`, `composables/frameRate.ts:52`): 60 is
@@ -185,7 +185,7 @@ step-down, is in [`remote-control.md` §5.4](remote-control.md#54-above-60-fps-t
   …)". A reason word from a newer agent is shown as it came. With no session
   open, the hint reads "Above 60 only where this device has shown it can sustain
   it".
-- **"Try N fps again"** (`views/remote/RemoteControl.vue:1789`) appears under
+- **"Try N fps again"** (`views/remote/RemoteControl.vue:1798`) appears under
   the picker for an `unproven` refusal, from an agent that advertises
   `fps-retry` (`frameRateCanRetry`, `composables/frameRate.ts:166`). It re-sends
   the pick with `retry: true`, and the agent trials the step-down again from the
@@ -317,6 +317,15 @@ needed again, and for a call that reloading leaves it (`bannerHint`,
 `staleBuildPolicy.ts:185`; `components/layout/NewBuildBanner.vue`, rendered by `App.vue:19`
 inside a fullscreen viewer too).
 
+The banner has no timeout, so where it sits matters: at the top of a page, except on the
+remote viewer, whose own toolbar is there. Its two routes carry `meta.noticesAtBottom`
+(`plugins/router.ts:37`), and on them this banner and the "Call started in …" snackbar
+(`AppLayout.vue:710`) show at the bottom, the snackbar over the banner until its 8 seconds
+pass (#5078). The viewer's virtual keys and right stick are along that bottom, so there the
+snackbar only tells, with no Join: the app bar's Active Calls menu joins.
+`ui/e2e-phone/viewer-notices.spec.ts` checks in a real browser that neither covers a toolbar
+button.
+
 **The guards**, each one a way the page could be left worse than before:
 
 | Guard | Why | Where |
@@ -338,7 +347,7 @@ reload that has not happened 20 s later gives the redial back and deletes the re
 or an F5 inside the minute would open the session a second time beside the redial. The next
 load takes the record out of storage before any page renders (`installStaleBuildWatch`,
 `staleBuildWatch.ts:515`, called before the router at `main.ts:46`). The viewer claims it once
-it has its device and the person (`resumeAfterNewBuild`, `RemoteControl.vue:5465`): once,
+it has its device and the person (`resumeAfterNewBuild`, `RemoteControl.vue:5515`): once,
 under a minute old, on the first page that load rendered, for the same person, device,
 organization and path (`resumeArgsFor`, `staleBuildPolicy.ts:318`). It resumes through the
 redial's own ladder (`resumeAfterReload`, `useRemoteControl.ts:10545`), never as a first
@@ -398,7 +407,7 @@ Both tabs follow their org (#4248). The route reuses the two sections when only
 the org id in the URL changes, so each watches its `tenantId` prop, from the start
 and on every change, instead of loading once on mount. A change closes an editor
 or a delete prompt left open on the previous org's row, whose save would go to the
-new org (`components/admin/TunnelPoliciesSection.vue:832`,
+new org (`components/admin/TunnelPoliciesSection.vue:836`,
 `components/admin/OverlayAclSection.vue:686`). The stores the tabs read (devices,
 tunnel clients, overlay nodes, roles, members and the two policy lists) hold one
 org's rows at a time and record which. A fetch for another org drops the rows at
@@ -596,7 +605,7 @@ elements are muted.
 - **Dev proxy**: Vite proxies `/api` + `/ws` to `http://localhost:5001`.
 - ⚠️ **The ws store holds ONE handler per frame type** (`onMediaMessage` is a `Map.set`,
   `stores/ws.ts:989`): a second registration of a type takes the first's frames away. Conference
-  registers its `media:*` types through it (`stores/conference.ts:201-206`).
+  registers its `media:*` types through it (`stores/conference.ts:211-216`).
 
 ## Conventions
 
@@ -613,7 +622,7 @@ that one param. Every other route stays unkeyed on purpose — several views rew
 
 **A page that shows one org's data follows the org in place (#4257).** The org is the
 exception to the rule above. No route is keyed by it (`remountOn` names only `userId`,
-`roomId` and `agentId`: `plugins/router.ts:197`, `:242`, `:374`), so a link, back or forward
+`roomId` and `agentId`: `plugins/router.ts:202`, `:247`, `:379`), so a link, back or forward
 to another org's page, and the app bar's org switcher, reuse the mounted page, and a routed
 section (`props: true`) gets only a new `tenantId` prop. A key would not be enough: a
 remounted page's old instance still finishes its load when its fetch answers and, since its
@@ -628,7 +637,7 @@ by their own subject. So every such page, and each dialog it owns, keeps four ru
 | It watches its org from the start | A `watch` with `{ immediate: true }` replaces a one-shot load on mount. A routed view watches its `tenantId` computed, never a `ref` of the route param, which setup reads once (`views/invite/InviteManageView.vue:266` held one). A section watches `() => props.tenantId` | `views/rooms/RoomList.vue:197`, `components/admin/RolesSection.vue:471` |
 | A change closes what was opened under the previous org | An editor, a prompt or a dialog closes, because its save would go to the new org, and a secret minted there goes with its dialog. What names the previous org's rows resets: a device filter, a grid's search and its page. A paging grid fetches again, because nothing fires its `@update:options` on a change of org | `components/admin/EnrollKeysSection.vue:351`, `components/admin/MembersSection.vue:535` |
 | A late answer for the previous org is dropped | A store guards its own rows (next row). A page that keeps rows in its own state notes the org it asked for: its latest load writes its rows, its error and its spinner only while that is still the page's org | `components/admin/ExecAuditSection.vue:231-251` |
-| A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1109-1112`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5311`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1174`, `:1361`, `:1590`, `:1668`, `:1923`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
+| A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1109-1112`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5361`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1174`, `:1361`, `:1590`, `:1668`, `:1923`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
 
 Never gate a fetch on an empty list: a list that holds another org's rows is not empty. The
 stores that record their org: the devices and the org's people (`stores/agents.ts:1118`,
@@ -669,7 +678,7 @@ devices when the fleet nav shows (`:1072-1083`). Nothing else: tunnel clients, r
 settings and each section's own rows are the page's to load. The shell's watches run before a
 page's, so a page that asks for the rooms or the devices with an ensure on a change finds the
 shell's fetch in flight and sends no second GET. Its first run still fetches, as the mount
-did (`views/dashboard/TenantDashboard.vue:355-377`). The org switcher (`selectTenant`,
+did (`views/dashboard/TenantDashboard.vue:356-378`). The org switcher (`selectTenant`,
 `components/layout/AppLayout.vue:1158-1166`) sets the tenant store, then pushes
 `/tenant/<id>`. From the org dashboard it reuses the dashboard. From any other page it mounts
 the dashboard fresh, on stores that may still hold the previous org's rows: the reason a page
@@ -685,12 +694,12 @@ A's switch), and each store's spec.
 **The call page remounts by room, and asks before it leaves a call (#1637).** The app
 bar's Active Calls menu and the "Call started in …" snackbar push another room's call
 onto the call page in place. Until `room-call` carried `remountOn: 'roomId'`
-(`plugins/router.ts:242`), the page in room A's call kept A's call, chat and name under
+(`plugins/router.ts:247`), the page in room A's call kept A's call, chat and name under
 room B's URL: a message typed there went to B, and Leave left B, a call it was never in,
 while the server still listed the person in A. A remount alone would leave A's call
 running with nothing on the page to say so, because the mini-call widget hides on every
 call page. So the page settles its own call first, in `onBeforeRouteUpdate`
-(`views/conference/ConferenceView.vue:706`), with the question the Join button asks:
+(`views/conference/ConferenceView.vue:732`), with the question the Join button asks:
 
 | The page, when another room's call is pushed onto it | What happens |
 |---|---|
@@ -699,7 +708,7 @@ call page. So the page settles its own call first, in `onBeforeRouteUpdate`
 | in no call here | it remounts for the other room with no question, and joins nothing |
 
 The join crosses the remount as a one-shot hand-off (`composables/callSwitch.ts:22`,
-taken at `ConferenceView.vue:789`). It is for that one room, spent by the next mount
+taken at `ConferenceView.vue:815`). It is for that one room, spent by the next mount
 whatever its room, and void after 10 s. It is never a query or `history.state`, so a reload
 or a back-and-forward cannot put a camera into a call nobody just asked to join.
 `ConferenceViewRoomSwitch.spec.ts` runs the real page against the real route record.
@@ -719,6 +728,13 @@ goes through it. It is the in-app half of #2827's rule for a push card's click. 
 2026-10-24: a consent request clicked in the bell moved a live viewer to the consent page,
 and the device hung that session up 3 s later. ⚠️ A new view that owns a live session needs
 the flag, or the bell will navigate it away. `inAppLink.spec.ts` locks the three records.
+
+**An id with no name to show reads as its last 6 characters**, `…a1b2c3`, through one
+helper (`utils/shortId.ts`, #4214), with its kind before it where the kind is not clear:
+`Node …a1b2c3`. An ObjectId starts with its creation time, so the first characters of two
+devices enrolled together are the same. `shortId.spec.ts` fails on a component that cuts
+an id by itself. The policy tabs' chips (`IdChip.vue`) hold the whole id in their title and
+copy it on a click, a tap, Enter or Space.
 
 **Stores** use the Pinia setup pattern: `defineStore('name', () => { … })`.
 
@@ -780,7 +796,7 @@ its desktop height** for the same data.
 | **A tab window over wide content takes `:touch="false"`; a tab row that can overflow takes `show-arrows`** | `GrowthView.vue`, `AnalyticsView.vue`, the viewer's Settings tabs | a sideways swipe across a wide table switched the **tab**; and below 1280 px Vuetify hides the arrows unless asked, so tabs past the edge gave no sign of themselves |
 | **A number or caption that must be read never sits at the end of a card title** on a phone — it moves into the card's text | `GrowthView.vue` (the weekly-active-orgs north star) | a title never wraps: at 360 px the caption pushed the number off the card |
 | **While a session runs, the remote viewer's toolbar holds only Back, the device's name, Disconnect and Fullscreen**, at every width; the session's state chips and every tool ride their own row under it (`#rc-tb-strip`, one `<Teleport>`: one instance of each control, moved, never copied), state first, scrolling sideways; from 960 px the stats readout comes last, in whole pills only, so it never pushes a tool out of view. Connect's phases keep the one row (below 960 px its items in flex `order`). The stage's alerts overlay the stage | `RemoteControl.vue` (`rc-tb-*`, `sessionToolsOnStrip`, `.rc-stage-alerts`) | the title went to 0 px and Disconnect started off-screen; with every tool still in that one row, the row overflowed and the name was held at its 96 px minimum on a phone ("FR-…" at 360 px) and at 0 px on a 1300 px desktop, with the state chips past the edge or squeezed to stubs (FR-116 P5c); each alert's coming and going resized the frame, re-sent `rc:resolution` and rebuilt the agent's encoder |
-| **On a phone held sideways, a running session takes the whole screen** (FR-125): with a coarse pointer, a page wider than tall and under 500 px tall (`isPhoneSideways`, `composables/useImmersiveViewer.ts:31`), the app bar hides (`AppLayout.vue:414`), the viewer's toolbar and tools strip become an overlay out of view (still mounted: the strip is the session tools' Teleport target), and the stage card loses its margin, border and corners. A pull-tab at the stage's top edge slides the bars back down **over** the stage; they hide again after 4 s without a touch, or on a tap on the stage. A per-browser setting in Settings → Display turns the mode off | `useImmersiveViewer.ts`, `RemoteControl.vue` (`immersive`, `:2799`; the pull-tab, `:949`; `.rc-immersive`, `:5865`) | the bars took 149 of a 340–412 px page, leaving the remote desktop 146–254 px, and every built-in touch preset ran off the stage's top (measured on production at six sizes, FR-125 §2) |
+| **On a phone held sideways, a running session takes the whole screen** (FR-125): with a coarse pointer, a page wider than tall and under 500 px tall (`isPhoneSideways`, `composables/useImmersiveViewer.ts:31`), the app bar hides (`AppLayout.vue:414`), the viewer's toolbar and tools strip become an overlay out of view (still mounted: the strip is the session tools' Teleport target), and the stage card loses its margin, border and corners. A pull-tab at the stage's top edge slides the bars back down **over** the stage; they hide again after 4 s without a touch, or on a tap on the stage. A per-browser setting in Settings → Display turns the mode off | `useImmersiveViewer.ts`, `RemoteControl.vue` (`immersive`, `:2836`; the pull-tab, `:949`; `.rc-immersive`, `:5915`) | the bars took 149 of a 340–412 px page, leaving the remote desktop 146–254 px, and every built-in touch preset ran off the stage's top (measured on production at six sizes, FR-125 §2) |
 | **Text that cannot break still wraps** (`overflow-wrap: anywhere`) | message content (`MessageBubble.vue`), stacked table values | one long URL or email widened a whole list past the screen |
 | **Sign-in fields say what they are**: `autocapitalize="none"`, `autocorrect="off"`, `spellcheck="false"` on the username, `autocomplete` on every credential | `LoginView.vue`, `RegisterView.vue` | iOS capitalised the username, and the server matches it exactly |
 | **The public landing page's sections are a ☰ menu below 960 px**, and its wordmark never shrinks (`flex-0-0` on the title) | `LandingView.vue` | the links were hidden below 600 px with no other way to them, and the wordmark was clipped to "Roo" |

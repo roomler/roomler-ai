@@ -7,7 +7,7 @@ Installed on 2026-11-30 at 18:40Z, after FR-152 closed: hub-guard 0.7.0 (P3, P4)
 of P8 and P10). Installed since: Cache Keeper 0.5.3 (2026-12-02), 0.5.4 (12-03, for FR-154) and 0.5.5 (12-05).
 AC2, AC4 and AC5 are field-verified, and P6's docs are written (AC9). AC4 was reopened on 2026-12-02, after one clear of
 a warm context on Cache Keeper 0.5.2, verified again on 0.5.3 on 12-03, and still held on 12-08 (field log). AC11 is
-not met as written (read on 2026-12-07), and the operator rules on its wording. The other criteria wait for their field
+not met as written (read on 2026-12-07) and was accepted by the operator on 2026-12-23. AC12 failed at D+14. The other criteria wait for their field
 cases and for the ledger's weeks.
 
 Builds on:
@@ -408,18 +408,20 @@ The tools follow the design above except in twelve places: eight found while P6 
   P10, the ledger, the kill switches and the known limits.*
 - [ ] **AC10** (P7) In the first week with overage, the ledger shows no main-thread request written at 5 minutes and
   no TTL flip.
-- [ ] **AC11** (P8) Seven days after the installs, the first browser-tools load of a session started from a pack, a
+- [ ] *(accepted by the operator on 2026-12-23, not met as written)* **AC11** (P8) Seven days after the installs, the first browser-tools load of a session started from a pack, a
   rotation or a handoff document happens at about 95k or less. *Not met as written, read on 2026-12-07: of the 40 such
   contexts that loaded the browser tools, 5 did so at 95k or less and 12 at 107k or less. P8's own part works: its line
   was due in 19 of them, whose source had loaded the tools, and it arrived in all 19, and the 12 of those that loaded
   in their first calls did so at 75k to 107k (median 96.5k). The other 21 came from a source that never used the
   browser, so there was nothing to carry. The operator rules on the wording.*
+  **Accepted 2026-12-23.** P8's line arrived 19 times of 19 that it was due, and the cost it was written to end is not
+  ended.
 - [ ] **AC12** (P10) Seven and fourteen days after the waits rule is in the briefs, the agents' cold re-reads of 150k
   or more from their own waits cost $33 a week or less, against $53.31. A wait is the time after a response (the
   ledger's `wait` and `both`); a response that thinks past the cache is not a wait. This was restated on 2026-11-28 from
   "$50, against $73.17": that figure also counted 16 responses that thought for over 5 minutes, which the rule cannot
   change. The bar keeps its rule: at least $20 and 25 % lower. *D+7, 2026-12-05: $22.79 a week, under the bar. It is
-  ticked only if D+14 holds.*
+  ticked only if D+14 holds. D+14, read on 2026-12-23: $40.05 a week, and $57.30 in the second week alone. Not met.*
 
 ## Open decisions
 
@@ -495,6 +497,7 @@ Cache Keeper 0.5.5: the transcript's clock, the stop over an agent's transcript 
 | 2026-12-02 to 12-08 | Seven real login changes (12-02 07:17Z, 12-03 09:32Z, 12-04 09:17Z, 12-05 10:59Z, 12-06 12:10Z, 12-07 07:52Z and 12-08 06:36Z), each read in the ledger for hours after it (AC1) | None caused a re-read. Each came after the old account had hit its weekly limit, so the contexts were already cold by the clock, or got no prompt before they went cold. After them the gate packed normal sessions whose prompts met cold contexts, and hub-guard rotated the coordinators. Three kinds of prompt of 150k or more got past the tools: a hub's tick at condition 6 (12-03, 197k; #4830: the hub's handoff was older than the last person turn, which a pack built from the transcript would carry), Cache Keeper's pointer in an agent's view (12-04, 12-05; #4877), and the 19-hour replay (12-07). AC1 stays open |
 | 2026-12-02 to 12-08 | P3: hub-guard 0.7.2's first week, read each day: every cold coordinator prompt of 150k or more that Cache Keeper left to it, paired with the hubs' `events.log` and hub-guard's journal | 19 prompts, each with its line: 17 rotations (156k to 360k), a tick dropped during a rotation, and one let-through at condition 6 (12-03, 197k, #4830). No `cold-gate` line carried an error. Twice a hub's line came too late for the check's 10 s window: on 12-04 by 20 s, in a burst at a wake, and on 12-07 by 221 s, when a person pressed Pack & Clear 1.4 s after hub-guard had dropped the tick. Both clears then ran, the pack's pointer resumed the hub in the newest context (79k, no re-read), and hub-guard's resume went in after that turn as a second, warm one. Pairing each case with its own hub's line is the check's follow-up |
 | 2026-12-08 | AC4's check over Cache Keeper 0.5.3 to 0.5.5, 2026-12-02 11:21Z to 12-08 10:33Z, each cold call against its own transcript | AC4 still holds. 115 cold calls: 96 gate holds, 9 typed holds and 10 cold notices. All 96 of the gate's clears met contexts of 151k to 362k, 60 minutes to 121 hours after their last served request, and the transcript's clock let no prompt in. One cold notice, which clears nothing, came 12 s early: it timed the cache from the request before the turn's last |
+| 2026-12-23 | AC12 at D+14, the ledger over 2026-11-28 16:09Z to 12-12 16:09Z | **Not met.** $40.05 a week from the agents' own waits (61 re-reads), over the $33 bar. The second week alone reads $57.30 (46 re-reads), above the baseline's $53.31, where the first read $22.79. So the waits rule held for a week and then stopped holding; why is not read yet. AC12 stays open |
 
 ## Related
 

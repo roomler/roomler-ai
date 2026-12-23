@@ -47,6 +47,10 @@ This file is the always-loaded tier: every session and every subagent pays for i
   - While it is open, each merged PR adds a `## Step log` row to its issue.
   - Tick its boxes in the same breath as the close (`scripts/fr-verification-debt.sh` checks daily). The close comes with `## Result — field-verified on <version>`.
   - A regression reopens it. [The workflow](docs/fr/README.md).
+- **What a bug fix closes on** (the operator, 2026-12-23) depends on where it lives:
+  - A server, UI, docs or tooling fix whose test failed first closes with its PR.
+  - A capture, encode, input, transport, overlay, tunnel or installer fix still closes on a field read: CI green is not a result there. It follows that a fix that touches both closes on the field read.
+  - A review finding is fixed in the same PR, or dropped with one line in it. `.claude/rules/fr-workflow.md`.
 - **One daemon per enrolled machine.** `roomlerd` is the remote-desktop target, the tunnel exit and client, the overlay node and the SSH server, so "just add another install" is almost always wrong:
   - its TUN adapter has a fixed name and GUID;
   - its LocalAPI pipe is a singleton;

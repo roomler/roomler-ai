@@ -94,7 +94,7 @@ jobs:
     name: ci-apt fault cell (${{ matrix.cell }}, ${{ matrix.runner }})
     strategy:
       fail-fast: false
-      # 10 cells, all at once. Until 2026-12-10 at most 4 ran at a time, so
+      # 12 cells, all at once. Until 2026-12-10 at most 4 ran at a time, so
       # that the self-test never held the 20 concurrent jobs of the account
       # the repository lived in until 2026-12-08. The organisation's
       # Enterprise pool has room for every cell; the last run under the cap
@@ -105,6 +105,12 @@ jobs:
         include:
           - runner: ubuntu-22.04-arm
             cell: arm64-names
+          # A regional mirror that answers at a trickle (#4126). amd64 only:
+          # the arm64 image's sources name one archive, so there is no retry.
+          - runner: ubuntu-latest
+            cell: slow-mirror
+          - runner: ubuntu-22.04
+            cell: slow-mirror
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
@@ -128,7 +134,7 @@ jobs:
       - name: Inject the fault and prove it took effect
         if: matrix.cell != 'healthy'
         run: |
-          case "$CELL" in runner-dead) m=runner ;; all-dead) m=all ;; arm64-names) m=ports ;; esac
+          case "$CELL" in runner-dead) m=runner ;; all-dead) m=all ;; arm64-names) m=ports ;; slow-mirror) m=slow ;; esac
           bash "$H/ci-apt-fault.sh" inject "$m"
           bash "$H/ci-apt-fault.sh" prove "$m"
 
@@ -181,7 +187,7 @@ jobs:
         run: |
           s=$(cat /tmp/prepare.secs)
           case "$CELL" in
-            healthy)
+            healthy | slow-mirror)
               ! grep -q '::warning title=apt mirror DNS' /tmp/prepare.log || { echo "::error title=ci-apt self-test::a failover on a healthy runner"; exit 1; }
               [ ! -e /tmp/ci-apt.docker-dns ] || { echo "::error title=ci-apt self-test::container DNS arguments on a healthy runner: its containers would not run as they do today"; exit 1; } ;;
             runner-dead | arm64-names)
@@ -213,7 +219,8 @@ jobs:
         run: |
           set +e
           SECONDS=0
-          bash "$H/ci-apt.sh" install -y --no-install-recommends -- "$PKG" 2>&1 | tee /tmp/install.log
+          BOUND=(); [ "$CELL" != slow-mirror ] || BOUND=(--download-bound 30)
+          bash "$H/ci-apt.sh" install "${BOUND[@]}" -y --no-install-recommends -- "$PKG" 2>&1 | tee /tmp/install.log
           rc=${PIPESTATUS[0]}
           echo "install: rc=$rc in ${SECONDS} s"
           echo "$rc $SECONDS" >/tmp/install.res
@@ -231,7 +238,16 @@ jobs:
             *)
               [ "$rc" -eq 0 ] && dpkg -s "$PKG" >/dev/null 2>&1 || { echo "::error title=ci-apt self-test::the install failed (rc=$rc after $s s)"; exit 1; } ;;
           esac
+          if [ "$CELL" = slow-mirror ]; then
+            grep -q '::warning title=apt mirror slow' /tmp/install.log || { echo "::error title=ci-apt self-test::the install passed without leaving the slow mirror, so this cell proves nothing"; exit 1; }
+          fi
           echo "install judged ok for $CELL (rc=$rc, $s s, $errors ::error)"
+
+      - name: "The primary archive delivers the recording lane's 50 MB inside one bound (#4126)"
+        # The set whose download the bound ended on master, from the archive the
+        # retry asks: the step before took the regional mirror out of the list.
+        if: matrix.cell == 'slow-mirror'
+        run: bash "$H/ci-apt.sh" install -y --no-install-recommends -- pkg-config libclang-dev libasound2-dev cmake libvpx-dev
 
       - name: ci-apt.sh reach --containers
         run: |

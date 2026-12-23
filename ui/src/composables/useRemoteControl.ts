@@ -183,8 +183,7 @@ import {
 import {
   createRelAccumulator,
   relativeAutoSwitchedOff,
-  relativeButtonMessage,
-  shouldAutoEnterRelative,
+  relativeButtonMessage, shouldAutoEnterRelative,
 } from './relativeMouse'
 import {
   createPointerPressTracker,
@@ -207,6 +206,7 @@ import {
 import { modsOf, type ControlsSink, type MouseBtn } from './touchControls'
 import { parseFeaturesRefused } from './useSessionFeatures'
 import { ctrlAltDelFrames } from './ctrlAltDel'
+import { FOLDER_MAX_DEPTH, FOLDER_MAX_FILES, missingBytes, type FolderEntry } from './fileTransfers'
 
 /**
  * Backoff ladder for the auto-reconnect path. The first three steps
@@ -7517,8 +7517,7 @@ export function useRemoteControl(
    *   `files:resume` knows the safest offset to request.
    * - `file` / `relPath` / `destPath` survive the original
    *   closure-only state from rc.18's `uploadOne` so the resume
-   *   loop can call `innerPump` again without rebuilding the
-   *   call-site context.
+   *   loop can call `innerPump` again.
    * - `status: 'pending-resume'` is the in-between state set by
    *   the DC-close handler when the agent has the resume cap;
    *   the wrapper transitions it back to `'pending'` after
@@ -7533,6 +7532,7 @@ export function useRemoteControl(
     file: File
     relPath?: string
     destPath?: string
+    begun?: boolean // its `files:begin` went out: the device may hold a partial
   }
   type RegistryEntry = UploadEntry | DownloadEntry
   const filesRegistry = new Map<string, RegistryEntry>()
@@ -11198,6 +11198,8 @@ export function useRemoteControl(
       stopClipboardSyncTriggers()
     }
     channels.files = pc.createDataChannel('files', { ordered: true })
+    // #3739 — never Blobs, whatever the browser's default is (see `onmessage`).
+    channels.files.binaryType = 'arraybuffer'
     // FR-85 P3c — NOT the `record` channel: no grant has been seen yet (the
     // session request goes out below). `rc:session.created` opens it
     // (`openRecordChannel`).
@@ -11222,16 +11224,14 @@ export function useRemoteControl(
         if (!activeDownloadId) return
         const entry = filesRegistry.get(activeDownloadId)
         if (!entry || entry.kind !== 'download' || entry.status === 'settled') return
-        // ev.data may be ArrayBuffer or Blob depending on the DC's
-        // binaryType. webrtc-rs DCs default to ArrayBuffer.
-        const data = ev.data as ArrayBuffer | Blob
-        if (data instanceof ArrayBuffer) {
-          appendDownloadChunk(entry, data)
-        } else if (data instanceof Blob) {
-          // Async path; we don't await — entries are kept in arrival
-          // order via the same await chain.
-          void data.arrayBuffer().then((buf) => appendDownloadChunk(entry, buf))
-        }
+        // #3739 — an ArrayBuffer always: the channel's `binaryType` says
+        // so. Where the browser's default is Blobs, each chunk was read in
+        // a later turn, and a `files:eof` right behind the last ones ended
+        // the download before they were counted: the file was saved short,
+        // or empty, and its row read complete. Chunks land in the order
+        // they arrive, all of them ahead of their `files:eof`.
+        const chunk = ev.data as ArrayBuffer
+        appendDownloadChunk(entry, chunk)
         return
       }
       let msg: {
@@ -14188,8 +14188,8 @@ export function useRemoteControl(
    * single fresh-begin attempt with the original fail-fast error.
    *
    * #2929 — every upload source (a files paste, a drop on the stage or
-   * on the drawer, the toolbar's file picker, the drawer's Upload here;
-   * a folder arrives only by a drop) ends here,
+   * on the drawer, the toolbar's file and folder pickers, the drawer's
+   * Upload here) ends here,
    * so this is where uploads queue: a transfer shows in the panel at
    * once, as 'queued', and sends its `files:begin` only on its turn.
    */
@@ -14246,8 +14246,7 @@ export function useRemoteControl(
             throw new Error('files channel closed before files:begin could be sent')
           }
           // Folder-upload extension (file-DC v2.1) + path-targeted
-          // upload extension (v2.2). Old agents ignore unknown JSON
-          // fields and use `name` as the basename.
+          // upload extension (v2.2). Old agents read only `name`.
           const beginMsg: Record<string, unknown> = {
             t: 'files:begin',
             id,
@@ -14258,6 +14257,7 @@ export function useRemoteControl(
           if (relPath) beginMsg.rel_path = relPath
           if (destPath) beginMsg.dest_path = destPath
           ch.send(JSON.stringify(beginMsg))
+          entry.begun = true
           return true
         } catch (e) {
           localFail(e instanceof Error ? e : new Error(String(e)))
@@ -14517,8 +14517,14 @@ export function useRemoteControl(
 
   /** Close the writable (Chrome streaming) OR concatenate the Blob
    *  parts and trigger an `<a download>` click (Firefox/Safari
-   *  fallback). Resolves once the bytes are durable. */
+   *  fallback). Rejects, saving nothing, if bytes are missing (#3739). */
   async function finalizeDownload(entry: DownloadEntry, totalBytes: number): Promise<void> {
+    const missing = missingBytes(entry.bytesReceived, totalBytes, entry.expectedSize)
+    if (missing) {
+      entry.blobs = []
+      if (entry.writable) await entry.writable.abort(missing).catch(() => {})
+      throw new Error(missing)
+    }
     if (entry.saveMode === 'stream' && entry.writable) {
       await entry.writable.close()
       return
@@ -14535,19 +14541,13 @@ export function useRemoteControl(
         a.click()
         document.body.removeChild(a)
       } finally {
-        // Schedule the URL revoke after the browser has had a tick
-        // to start the download.
+        // The browser needs a tick to start the download.
         setTimeout(() => URL.revokeObjectURL(url), 1_000)
       }
-      // Free the chunks regardless of success.
-      entry.blobs = []
-      // Sanity: don't surface a totalBytes mismatch as an error here;
-      // the agent already locked the count via files:eof.
-      void totalBytes
+      entry.blobs = [] // free the chunks
       return
     }
-    // 'pending' should never reach here (files:offer flips it to
-    // 'blob' as a fallback); guard anyway.
+    // Never 'pending' here (files:offer makes it 'blob'); guard anyway.
     throw new Error('download finalised in unexpected save mode')
   }
 
@@ -14597,7 +14597,7 @@ export function useRemoteControl(
       } catch (e) {
         // User cancelled or picker errored — propagate as user-facing
         // error so the UI can show "Download cancelled".
-        throw e instanceof Error ? e : new Error(String(e))
+        throw saveDialogError(e)
       }
     } else {
       saveMode = 'blob'
@@ -14688,7 +14688,7 @@ export function useRemoteControl(
       })
       writable = await handle.createWritable()
     } catch (e) {
-      throw e instanceof Error ? e : new Error(String(e))
+      throw saveDialogError(e)
     }
 
     return new Promise<{ name: string; bytes: number }>((resolve, reject) => {
@@ -14731,13 +14731,12 @@ export function useRemoteControl(
   /** Cancel a download (#3726). The row reads Cancelled at once, as an
    *  upload's does, and the Promise rejects with a cancel. The device is
    *  asked to stop (`files:cancel`); since #1730 it stops its pump and
-   *  answers nothing, so the viewer settles the transfer itself. It used
-   *  to wait for a `files:error` that never came: the row stayed running
-   *  and the save target stayed open. The save target is aborted, as for
-   *  a failed download, and a Blob download drops what it held. What the
-   *  device had already sent arrives after this and is dropped:
-   *  `activeDownloadId` no longer names the transfer, and its entry is
-   *  settled, so nothing writes to the aborted target. */
+   *  answers nothing, so the viewer settles the transfer itself. The save
+   *  target is aborted, as for a failed download, and a Blob download
+   *  drops what it held. What the device had already sent arrives after
+   *  this and is dropped: `activeDownloadId` no longer names the
+   *  transfer, and its entry is settled, so nothing writes to the
+   *  aborted target. */
   function cancelDownload(id: string): void {
     const entry = filesRegistry.get(id)
     if (!entry || entry.kind !== 'download' || entry.status === 'settled') return
@@ -14746,25 +14745,27 @@ export function useRemoteControl(
     if (id === activeDownloadId) activeDownloadId = null
     if (settled.writable) void settled.writable.abort('cancelled').catch(() => {})
     settled.blobs = []
-    const ch = channels.files
-    if (ch && ch.readyState === 'open') {
-      try {
-        ch.send(JSON.stringify({ t: 'files:cancel', id }))
-      } catch {
-        /* dropped: the channel is closing, and its close stops the pump */
-      }
-    }
+    sendFilesCancel(id)
     patchTransfer(id, { t: 'cancel' })
     settled.reject(transferCancelledError())
+  }
+
+  /** Tell the device to drop a transfer: now, or once the channel is back. */
+  function sendFilesCancel(id: string): void {
+    const ch = channels.files
+    if (ch?.readyState !== 'open') {
+      void waitForFilesChannel().then((open) => open && sendFilesCancel(id))
+      return
+    }
+    try { ch.send(JSON.stringify({ t: 'files:cancel', id })) } catch { /* closing: its close stops a pump, the 24 h sweep takes a partial */ }
   }
 
   /** Cancel an upload (#3726). Settles the registry entry locally: the
    *  row reads Cancelled and stays so, and `uploadFiles` reports a
    *  cancel, not a failure. The pump checks the entry before each chunk,
-   *  so it sends no more. The device is not told (no `files:cancel`): it
-   *  still writes and acknowledges what was in flight, and those late
-   *  `files:progress` frames move nothing (`moveTransfer`); the partial
-   *  waits in staging for the agent's startup sweep (older than 24 h).
+   *  so it sends no more. #3738 — a device that was sent the begin is told
+   *  (`files:cancel`) and removes its partial. The late `files:progress` of
+   *  what was in flight moves nothing (`moveTransfer`).
    *
    *  Symmetric with `cancelDownload` so the Transfers panel can
    *  render a single "Cancel" affordance regardless of direction. */
@@ -14775,6 +14776,7 @@ export function useRemoteControl(
     if (settled?.kind === 'upload') {
       patchTransfer(id, { t: 'cancel' })
       settled.reject(transferCancelledError())
+      if (settled.begun) sendFilesCancel(id)
     }
   }
 
@@ -14802,8 +14804,8 @@ export function useRemoteControl(
    *  Accepts either bare `File` items (flat upload — file lands in
    *  Downloads/) or `{ file, relPath }` pairs (folder upload — agent
    *  recreates the directory structure under Downloads/<root>/).
-   *  Mixing is allowed — useful when a drag&drop event has both
-   *  individual files and one or more folders. */
+   *  Mixing is allowed. #3738 — a Cancel on a file of a folder stops that
+   *  folder: its later files are not started and count as cancelled. */
   type UploadResult = UploadOutcome
   // `relPath` carries the folder-upload structure (file-DC v2.1).
   // `destPath` is the path-targeted upload root (file-DC v2.2) — when
@@ -14818,6 +14820,7 @@ export function useRemoteControl(
     options?: { destPath?: string }
   ): Promise<UploadResult[]> {
     const results: UploadResult[] = []
+    const cancelledFolders = new Set<string>()
     for (const it of items) {
       const f: File = it instanceof File ? it : it.file
       const relPath: string | undefined = it instanceof File ? undefined : it.relPath
@@ -14825,11 +14828,14 @@ export function useRemoteControl(
       const destPath: string | undefined =
         (it instanceof File ? undefined : it.destPath) ?? options?.destPath
       const reportName = relPath ?? f.name
+      const folder = relPath?.includes('/') ? relPath.slice(0, relPath.indexOf('/')) : ''
       try {
+        if (cancelledFolders.has(folder)) throw transferCancelledError()
         const r = await uploadOne(f, relPath, destPath)
         results.push({ ok: true, name: reportName, path: r.path, bytes: r.bytes })
       } catch (e) {
         // #3726 — a Cancel the person chose is reported as one.
+        if (folder && isTransferCancelled(e)) cancelledFolders.add(folder)
         results.push(
           isTransferCancelled(e)
             ? { ok: false, name: reportName, error: 'cancelled', cancelled: true }
@@ -14852,25 +14858,19 @@ export function useRemoteControl(
    *
    *  #3725 — each entry carries its OWN path: the dropped folder is
    *  `rootName`, and a child is its parent's path plus its name, so a
-   *  file reads `<folder>/<file>` or `<folder>/<sub>/<file>`. The walk
-   *  used to seed the folder with its name as the parent's path and
-   *  then append its name again for its children, so every file
-   *  landed one level too deep (`<folder>/<folder>/<file>`), and the
+   *  file reads `<folder>/<file>` or `<folder>/<sub>/<file>`: the
    *  device places exactly the `rel_path` it is given. An empty
    *  subfolder adds nothing: no message makes a folder on the device. */
-  type FolderWalkEntry = { file: File; relPath: string }
   async function walkFolderEntry(
     entry: FileSystemEntry,
     rootName: string
-  ): Promise<FolderWalkEntry[]> {
-    const out: FolderWalkEntry[] = []
-    const MAX_FILES = 5000
-    const MAX_DEPTH = 32
+  ): Promise<FolderEntry[]> {
+    const out: FolderEntry[] = []
     type Pending = { entry: FileSystemEntry; path: string; depth: number }
     const queue: Pending[] = [{ entry, path: rootName, depth: 0 }]
     while (queue.length > 0) {
       const { entry: cur, path, depth } = queue.shift() as Pending
-      if (depth > MAX_DEPTH) continue
+      if (depth > FOLDER_MAX_DEPTH) continue
       if (cur.name.startsWith('.')) continue // skip dotfiles / dotdirs
       if (cur.isFile) {
         const fileEntry = cur as FileSystemFileEntry
@@ -14878,7 +14878,7 @@ export function useRemoteControl(
           fileEntry.file(resolve, reject)
         )
         out.push({ file: f, relPath: path })
-        if (out.length >= MAX_FILES) break
+        if (out.length >= FOLDER_MAX_FILES) break
       } else if (cur.isDirectory) {
         const dirEntry = cur as FileSystemDirectoryEntry
         const reader = dirEntry.createReader()
@@ -16596,3 +16596,10 @@ export function uploadOutcomeMessage(
 }
 
 export { browserButton, kbdCodeToHid }
+
+/** What a save dialog's rejection means (#3739): dismissed (`AbortError`), the
+ *  person chose not to save, which is a cancel; anything else is a failure. */
+function saveDialogError(e: unknown): Error {
+  if ((e as { name?: unknown } | null)?.name === 'AbortError') return transferCancelledError()
+  return e instanceof Error ? e : new Error(String(e))
+}

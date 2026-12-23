@@ -2,6 +2,7 @@
 // Copyright (C) 2026 G ROX EOOD
 import { ref } from 'vue'
 import { useWsStore } from '@/stores/ws'
+import { onSessionEnded } from '@/api/session'
 
 interface PlaybackMessage {
   action: 'start' | 'stop'
@@ -23,11 +24,20 @@ export function useAudioPlayback() {
       stopCurrentPlayback()
 
       const audio = new Audio(data.file_url)
+      // #5070 — it plays into a call, and stops with the session that joined
+      // it. Held by the file, not by the page: the mini view plays it on.
+      const stopListening = onSessionEnded(() => {
+        stopListening()
+        audio.pause()
+        stopCurrentPlayback()
+      })
       audio.addEventListener('ended', () => {
+        stopListening()
         isPlaying.value = false
         activePlayback.value = null
       })
       audio.addEventListener('error', (e) => {
+        stopListening()
         console.error('Audio playback error:', e)
         isPlaying.value = false
         activePlayback.value = null

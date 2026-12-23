@@ -167,9 +167,18 @@ describe('FR-138 P1c — rc-webcodecs-worker answers the paint-gap mark', () => 
     await import('@/workers/rc-webcodecs-worker')
     const onmessage = scope.onmessage!
     onmessage({ data: { type: 'init-canvas', canvas: fakeCanvas() } })
-    const readable = new ReadableStream<unknown>({ start() {} })
+    let ctl!: ReadableStreamDefaultController<unknown>
+    const readable = new ReadableStream<unknown>({
+      start(c) {
+        ctl = c
+      },
+    })
     const writable = new WritableStream<unknown>({ write() {} })
     await scope.onrtctransform!({ transformer: { readable, writable, options: { codec: 'h264' } } })
+    // One encoded frame through the transform: it clears the worker's 3 s
+    // watchdog, which would otherwise outlive the test (#5119).
+    ctl.enqueue({ type: 'key', timestamp: 0, data: new ArrayBuffer(8) })
+    await vi.waitFor(() => expect(ofType('first-encoded-frame')).toHaveLength(1))
     const send = (msg: Record<string, unknown>) => onmessage({ data: msg })
     let ts = 0
     const paintOne = () => {
@@ -191,5 +200,16 @@ describe('FR-138 P1c — rc-webcodecs-worker answers the paint-gap mark', () => 
     clock += 16
     paintOne()
     expect(ofType('paint-gap')).toHaveLength(1)
+  })
+
+  it('leaves no timer of the worker behind: its 3 s watchdog would fire after the test (#5119)', async () => {
+    await import('@/workers/rc-webcodecs-worker')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await start()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
