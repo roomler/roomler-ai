@@ -41,6 +41,7 @@ import {
   hashClipboardText,
   hashClipboardHtml,
   createClipboardEchoGate,
+  browserHidesKeyUpUnderCmd,
   createHeldInputTracker,
   buildClipboardImageFrames,
   grantAllowsClipboard,
@@ -3114,6 +3115,8 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
     pointerInside: false,
     keyboardLocked: false,
     keyboardPaused: false,
+    hostHolds: () => false,
+    cmdHidesKeyUp: false,
   }
 
   /** Route a REAL key event dispatched on `target`, read by a window-level
@@ -3383,6 +3386,116 @@ describe('routeKeyEvent / applyKeyRoute — one owner per key (#2888)', () => {
       expect(isCopyChord(c, true)).toBe(true)
       expect(isCopyChord(c, false)).toBe(false)
       expect(isCopyChord({ ...c, code: 'KeyV' }, true)).toBe(false)
+    })
+  })
+
+  describe('a chord let go in any order leaves nothing down on the host (#3316)', () => {
+    /** One keyboard over the stage and the host's view of it: what was sent,
+     *  and what the host then holds. */
+    function keyboard(opts: { cmdHidesKeyUp?: boolean; ctrlAsCmd?: boolean; altGraph?: boolean } = {}) {
+      const { stage } = page()
+      const tracker = createHeldInputTracker()
+      const sub = { ctrlHeldAsCmd: false }
+      const sent: Record<string, unknown>[] = []
+      const down = new Set<unknown>()
+      const fx: KeyRouteEffects = {
+        send: (m) => {
+          sent.push(m)
+          if (m.t !== 'key') return
+          if (m.down) down.add(m.code)
+          else down.delete(m.code)
+        },
+        hostKeyCode: (code, d) => translateModifierForHost(code, d, opts.ctrlAsCmd ?? false, sub),
+        held: (code, d) => tracker.key(code, d),
+        heldCount: () => tracker.size(),
+        releaseHeld: () => {},
+        sendCtrlAltDel: () => {},
+        deferPaste: () => {},
+        mirrorClipboard: () => {},
+      }
+      const key = (init: KeyboardEventInit, isDown: boolean) => {
+        const ev = new KeyboardEvent(isDown ? 'keydown' : 'keyup', { cancelable: true, ...init })
+        const verdict = route(
+          stage,
+          init,
+          isDown,
+          {
+            pointerInside: true,
+            hostHolds: (code) => tracker.hasKey(code),
+            cmdHidesKeyUp: opts.cmdHidesKeyUp ?? false,
+          },
+          (k) => k === 'AltGraph' && (opts.altGraph ?? false),
+        )
+        applyKeyRoute(verdict, ev, fx)
+      }
+      return { key, sent, down }
+    }
+    const frame = (code: number, isDown: boolean, mods: number) => ({ t: 'key', code, down: isDown, mods })
+
+    it('Ctrl down, A down, Ctrl up, A up: the A comes up', () => {
+      const k = keyboard()
+      k.key({ key: 'Control', code: 'ControlLeft', ctrlKey: true }, true)
+      k.key({ key: 'a', code: 'KeyA', ctrlKey: true }, true)
+      k.key({ key: 'Control', code: 'ControlLeft' }, false)
+      k.key({ key: 'a', code: 'KeyA' }, false)
+      expect(k.sent).toEqual([frame(0xe0, true, 1), frame(0x04, true, 1), frame(0xe0, false, 0), frame(0x04, false, 0)])
+      expect([...k.down]).toEqual([])
+    })
+
+    it('the same on a Mac host, where the Ctrl went out as Cmd', () => {
+      const k = keyboard({ ctrlAsCmd: true })
+      k.key({ key: 'Control', code: 'ControlLeft', ctrlKey: true }, true)
+      k.key({ key: 'a', code: 'KeyA', ctrlKey: true }, true)
+      k.key({ key: 'Control', code: 'ControlLeft' }, false)
+      k.key({ key: 'a', code: 'KeyA' }, false)
+      expect(k.sent.map((m) => m.code)).toEqual([0xe3, 0x04, 0xe3, 0x04])
+      expect([...k.down]).toEqual([])
+    })
+
+    it('End pressed alone comes up, though Ctrl and Alt are down by then', () => {
+      const k = keyboard()
+      k.key({ key: 'End', code: 'End' }, true)
+      k.key({ key: 'End', code: 'End', ctrlKey: true, altKey: true }, false)
+      expect(k.sent).toEqual([frame(0x4d, true, 0), frame(0x4d, false, 5)])
+    })
+
+    it('a typed character still sends no release, and AltGr text neither', () => {
+      const k = keyboard()
+      k.key({ key: 'a', code: 'KeyA' }, true)
+      k.key({ key: 'a', code: 'KeyA' }, false)
+      expect(k.sent).toEqual([{ t: 'key_text', text: 'a' }])
+      const g = keyboard({ altGraph: true })
+      g.key({ key: '@', code: 'KeyQ', ctrlKey: true, altKey: true }, true)
+      g.key({ key: '@', code: 'KeyQ', ctrlKey: true, altKey: true }, false)
+      expect(g.sent).toEqual([{ t: 'key_text', text: '@' }])
+    })
+
+    it('a Mac viewer: a key pressed under Cmd is let go at once, each time, and Cmd stays down until its own up', () => {
+      const k = keyboard({ cmdHidesKeyUp: true })
+      const z = { key: 'z', code: 'KeyZ', metaKey: true }
+      k.key({ key: 'Meta', code: 'MetaLeft', metaKey: true }, true)
+      k.key(z, true) // the browser sends no keyup for it
+      k.key(z, true)
+      expect([...k.down]).toEqual([0xe3])
+      k.key({ key: 'Meta', code: 'MetaLeft' }, false)
+      const tap = [frame(0x1d, true, 8), frame(0x1d, false, 8)]
+      expect(k.sent).toEqual([frame(0xe3, true, 8), ...tap, ...tap, frame(0xe3, false, 0)])
+      expect([...k.down]).toEqual([])
+    })
+
+    it('a Mac viewer: Shift under Cmd is held, as its up does come', () => {
+      const k = keyboard({ cmdHidesKeyUp: true })
+      k.key({ key: 'Meta', code: 'MetaLeft', metaKey: true }, true)
+      k.key({ key: 'Shift', code: 'ShiftLeft', metaKey: true, shiftKey: true }, true)
+      expect([...k.down]).toEqual([0xe3, 0xe1])
+    })
+
+    it('browserHidesKeyUpUnderCmd: Macs and iPads, and nobody else', () => {
+      const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+      const ipad = 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+      const win = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+      const linux = 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0'
+      expect([mac, ipad, win, linux, ''].map(browserHidesKeyUpUnderCmd)).toEqual([true, true, false, false, false])
     })
   })
 
