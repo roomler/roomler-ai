@@ -90,8 +90,7 @@ try {
 } finally {
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
 }
-foreach ($m in $next, $good) {
-  if ((Invoke-Run "failed-9-uninstall-$(Split-Path -LeafBase $m)" "/x `"$m`" /qn") -notin 0, 3010, 1605) { throw 'failed-9-uninstall failed' }
-}
+$last = if ($r.Started) { $next } else { $good }
+if ((Invoke-Run 'failed-9-uninstall' "/x `"$last`" /qn") -notin 0, 3010) { Add-Failure 'failed-9-uninstall failed' }
 if ($failures) { throw "#5125: $($failures -join ' | ')" }
 Write-Host 'OK: a release that fails to install is tried twice and then left alone, and the next one installs'
