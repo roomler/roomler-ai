@@ -954,14 +954,27 @@ impl RoomDao {
         user_id: ObjectId,
         connection_id: Option<&str>,
     ) -> DaoResult<LeaveOutcome> {
-        let now = DateTime::now();
+        self.leave_participant_at(room_id, user_id, connection_id, DateTime::now())
+            .await
+    }
+
+    /// [`Self::leave_participant`] with the leave's own time, for one that is
+    /// written after it happened (#5056: a session whose pod is gone ends at
+    /// the pod's last sign of life).
+    pub async fn leave_participant_at(
+        &self,
+        room_id: ObjectId,
+        user_id: ObjectId,
+        connection_id: Option<&str>,
+        at: DateTime,
+    ) -> DaoResult<LeaveOutcome> {
         let which = connection_id.map_or(CallSessions::Open, CallSessions::Of);
-        let mut post = self.close_sessions(room_id, user_id, which, now).await?;
+        let mut post = self.close_sessions(room_id, user_id, which, at).await?;
         if post.is_none()
             && let Some(cid) = connection_id
         {
             post = self
-                .close_sessions(room_id, user_id, CallSessions::Unscoped(cid), now)
+                .close_sessions(room_id, user_id, CallSessions::Unscoped(cid), at)
                 .await?;
         }
 
@@ -973,11 +986,17 @@ impl RoomDao {
             });
         };
         let was_last_session = post.sessions.iter().all(|s| s.left_at.is_some());
+        // Two sessions of one person on a pod that is gone end at one time, in
+        // two closes: the connection tells this one's from the other's.
+        let of_this_leave = |held_by: Option<&str>| match (connection_id, held_by) {
+            (Some(leaving), Some(held_by)) => leaving == held_by,
+            _ => true,
+        };
         let closed_sessions: Vec<(DateTime, DateTime)> = post
             .sessions
             .iter()
-            .filter(|s| s.left_at == Some(now))
-            .map(|s| (s.joined_at, now))
+            .filter(|s| s.left_at == Some(at) && of_this_leave(s.connection_id.as_deref()))
+            .map(|s| (s.joined_at, at))
             .collect();
         // Fill the previously-dead lifetime counter from what just closed.
         let closed_secs: i64 = closed_sessions
@@ -1007,7 +1026,7 @@ impl RoomDao {
                     doc! { "_id": room_id, "participant_count": { "$gt": 0 } },
                     doc! {
                         "$inc": { "participant_count": -1 },
-                        "$set": { "updated_at": now },
+                        "$set": { "updated_at": DateTime::now() },
                     },
                 )
                 .await
@@ -1030,9 +1049,9 @@ impl RoomDao {
         room_id: ObjectId,
         user_id: ObjectId,
         which: CallSessions<'_>,
-        now: DateTime,
+        at: DateTime,
     ) -> DaoResult<Option<RoomMember>> {
-        let now_b = bson::Bson::DateTime(now);
+        let at_b = bson::Bson::DateTime(at);
         let filter = match which {
             CallSessions::Of(cid) => doc! {
                 "room_id": room_id,
@@ -1075,16 +1094,16 @@ impl RoomDao {
                 "$cond": [
                     close_cond,
                     { "$mergeObjects": [ "$$s", {
-                        "left_at": now_b.clone(),
+                        "left_at": at_b.clone(),
                         "duration": { "$toLong": { "$divide": [
-                            { "$subtract": [ now_b.clone(), "$$s.joined_at" ] },
+                            { "$subtract": [ at_b.clone(), "$$s.joined_at" ] },
                             1000,
                         ] } },
                     } ] },
                     "$$s",
                 ]
             }}},
-            "updated_at": now_b,
+            "updated_at": bson::Bson::DateTime(DateTime::now()),
         }}];
         let opts = mongodb::options::FindOneAndUpdateOptions::builder()
             .return_document(mongodb::options::ReturnDocument::After)
@@ -1270,19 +1289,7 @@ impl RoomDao {
         room_id: ObjectId,
         empty_since: DateTime,
     ) -> DaoResult<Option<OrphanedCall>> {
-        let held = self
-            .members
-            .collection()
-            .find_one(doc! {
-                "room_id": room_id,
-                "sessions": { "$elemMatch": { "$or": [
-                    { "left_at": null },
-                    { "left_at": { "$gt": empty_since } },
-                ] } },
-            })
-            .await
-            .map_err(DaoError::Mongo)?;
-        if held.is_some() {
+        if self.held_after(room_id, empty_since).await? {
             return Ok(None);
         }
         let pre = self
@@ -1309,6 +1316,84 @@ impl RoomDao {
             call_id: room.current_call_id,
             started_at: room.actual_start_time,
         }))
+    }
+
+    /// #5056 — the calls in progress that people joined and that hold nobody
+    /// since `empty_since`. A last leave ends its call, so in each of these
+    /// one was cut between its writes. A call whose start nobody has joined is
+    /// not among them: its first page may still be asking for the camera.
+    ///
+    /// Such a leave may have kept its person's place in the count, which
+    /// nobody is left to give back: a count with no session open is put to 0,
+    /// the call's own or one left from the call before it. The count is read
+    /// BEFORE the sessions and compared in the write, so a join that opens its
+    /// session between the two either shows there or has moved the count.
+    pub async fn calls_nobody_is_left_in(&self, empty_since: DateTime) -> DaoResult<Vec<ObjectId>> {
+        use futures::TryStreamExt;
+
+        let rooms = self.base.collection().clone_with_type::<bson::Document>();
+        let in_progress: Vec<bson::Document> = rooms
+            .find(doc! {
+                "conference_status": "in_progress",
+                "actual_start_time": { "$lte": empty_since },
+            })
+            .projection(doc! { "participant_count": 1, "actual_start_time": 1 })
+            .await?
+            .try_collect()
+            .await?;
+        let mut left = Vec::new();
+        for room in in_progress {
+            let (Ok(id), Ok(began)) = (
+                room.get_object_id("_id"),
+                room.get_datetime("actual_start_time"),
+            ) else {
+                continue;
+            };
+            if self.held_after(id, empty_since).await? {
+                continue;
+            }
+            let count = room.get("participant_count").cloned();
+            if !matches!(count, Some(bson::Bson::Int32(0) | bson::Bson::Int64(0))) {
+                let read = doc! {
+                    "_id": id,
+                    "actual_start_time": began,
+                    "participant_count": count,
+                };
+                let nobody = doc! { "$set": {
+                    "participant_count": 0_i32,
+                    "updated_at": DateTime::now(),
+                } };
+                if rooms.update_one(read, nobody).await?.matched_count == 0 {
+                    continue;
+                }
+            }
+            let joined = doc! {
+                "room_id": id,
+                "sessions": { "$elemMatch": { "joined_at": { "$gte": began } } },
+            };
+            if self.members.collection().find_one(joined).await?.is_some() {
+                left.push(id);
+            }
+        }
+        Ok(left)
+    }
+
+    /// Whether the room's call held anybody after `since`: a session of the
+    /// room is open, or closed later than that.
+    async fn held_after(&self, room_id: ObjectId, since: DateTime) -> DaoResult<bool> {
+        let held = self
+            .members
+            .collection()
+            .find_one(doc! {
+                "room_id": room_id,
+                "sessions": { "$elemMatch": { "$or": [
+                    { "left_at": null },
+                    { "left_at": { "$gt": since } },
+                ] } },
+            })
+            .await
+            .map_err(DaoError::Mongo)?;
+        Ok(held.is_some())
     }
 }
 

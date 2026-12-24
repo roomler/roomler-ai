@@ -71,6 +71,11 @@ mod conference_view_tests;
 mod export_tests;
 #[cfg(test)]
 mod file_tests;
+/// #5056, #5059 — what a pod that is gone leaves behind: its sockets'
+/// analytics rows and its people's call sessions, ended by another pod at
+/// their pod's last sign of life, and a live or slow pod's left alone.
+#[cfg(test)]
+mod gone_pod_tests;
 /// FR-157 P2 — the server's read of a Mac's screen-worker word: the counts in
 /// both overviews, the device list's filter, and none of it while
 /// `rc.gui_worker_read` is off.
