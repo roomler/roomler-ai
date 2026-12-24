@@ -587,8 +587,8 @@ update to 0.4.249:
 |---|---|
 | 0.25 s | the clean stop is recorded, and the runtime is let go, for 3 s at most |
 | 3.26 s | the budget ends, "a blocking task was left behind": the runtime's own thread, still dropping the overlay's task |
-| 3.74 s | that thread's MagicDNS reverts end, one PowerShell an org. The router's guard is dropped after them |
 | 3.29 s | the exit's purge drops the overlay's routes. The ledger's purge, behind the exit-DNS purge, never writes its line: the host's 8 s end first |
+| 3.74 s | that thread's MagicDNS reverts end, one PowerShell an org. The router's guard is dropped after them |
 | 14.2 s and 16.8 s | the new version's purge removes the instance (2.6 s), then switches forwarding off (6.3 s) |
 
 The two reverts alone took longer than a stop has. So the stop starts them itself,
@@ -603,7 +603,7 @@ sequenceDiagram
     participant R as thread router-stop-revert
     participant P as powershell
     participant L as host ledger
-    H->>W: stop event; 8 s to leave
+    H->>W: stop event, 8 s to leave
     W->>R: note_stopping(): the gate closes, no setup step starts any more
     par the revert
         R->>R: wait for a setup step on its way
