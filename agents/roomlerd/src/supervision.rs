@@ -836,7 +836,8 @@ pub fn restart_after_grant(supervision: Option<Supervision>, root: bool) -> Stri
 /// [`restart_after_grant`] for this process.
 #[cfg(target_os = "macos")]
 pub fn restart_after_grant_here() -> String {
-    restart_after_grant(current(), crate::appdirs::running_as_root())
+    // SAFETY: reads the caller's own credentials; it cannot fail.
+    restart_after_grant(current(), unsafe { libc::geteuid() } == 0)
 }
 
 #[cfg(test)]
