@@ -14,7 +14,8 @@
 //!    [`FOLLOW_ASK_EVERY`] until [`MAJOR_POKE_DEADLINE`].
 //! 3. Unanswered for [`FOLLOW_PROBE_AFTER`], a `/derp` carrier is built in the
 //!    make-before-break probe slot, and it initiates.
-//! 4. [`follow_tick`] decides: stay, moved or gone.
+//! 4. [`follow_tick`] decides: stay, moved or gone. The peer's own initiation on
+//!    the carrier counts as its answer.
 //!
 //! The invariants, each of which a change here has to keep:
 //!
@@ -108,12 +109,20 @@ struct FollowLook {
     asked: Option<(Duration, Duration)>,
     /// The carrier answered the forced rekey.
     answered: bool,
+    /// The peer's own initiation came in on the carrier since the follow began,
+    /// and was answered. It says as much as an answer: the peer wants this
+    /// carrier, and takes it into use when our answer arrives. To leave it then
+    /// is to split the pair. A peer that restarted over a slow path says it
+    /// before it can answer the question, and before its own packets on `/derp`
+    /// ([`Self::payload`]) can be read as a move.
+    inited: bool,
     built: bool,
     /// The `/derp` probe's handshake completed: the peer CAN be reached there.
     latched: bool,
     /// An IP packet decrypted on the `/derp` probe: the peer IS there. Only a
     /// peer's active carrier sends payload; two probes that met each other
-    /// exchange keepalives.
+    /// exchange keepalives. A restarted peer's active carrier is its `/derp`
+    /// floor until its direct handshake is through: see [`Self::inited`].
     payload: bool,
 }
 
@@ -149,7 +158,7 @@ fn follow_tick(l: &FollowLook) -> FollowVerdict {
         && l.asked
             .is_some_and(|(first, _)| first > MAJOR_POKE_DEADLINE);
     let latch_is_proof = !l.direct || silent;
-    if l.answered && l.believed {
+    if l.believed && (l.answered || l.inited) {
         FollowVerdict::Stay
     } else if l.payload || (l.latched && latch_is_proof) {
         FollowVerdict::Moved
@@ -326,6 +335,7 @@ impl OverlayRuntime {
                 answered: direct
                     && f.asked
                         .is_some_and(|(first, _)| wg.peer_initiator_hs_answered(&pk, first)),
+                inited: direct && wg.peer_init_answered(&pk, p.since),
                 built: f.built,
                 latched: f.built && wg.probe_handshake_done(&pk) == Some(true),
                 payload: f.built && wg.probe_saw_payload(&pk),
@@ -377,6 +387,7 @@ impl OverlayRuntime {
                     crate::evidence::FOLLOW_STAY.fetch_add(1, Ordering::Relaxed);
                     info!(
                         peer = %nid, ?was, verdict = "stay", poke_ms, probe_ms,
+                        inited = look.inited,
                         "overlay relay: follow verdict — the peer still answers on the carrier we hold it on"
                     );
                 }
@@ -441,7 +452,7 @@ mod tests {
     use super::*;
     use crate::overlay::router::Cidr;
     use crate::overlay::wg::test_genuine_init;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
     const IP_A: Ipv4Addr = Ipv4Addr::new(100, 65, 9, 1);
     const IP_B: Ipv4Addr = Ipv4Addr::new(100, 65, 9, 2);
@@ -475,6 +486,8 @@ mod tests {
         /// What reached B's TUN.
         b_got: mpsc::Receiver<Vec<u8>>,
         _a_got: mpsc::Receiver<Vec<u8>>,
+        /// The control socket: a relay request needs one to be sent on.
+        _to_server: mpsc::Receiver<ClientMsg>,
     }
 
     /// One way over `/derp`: much slower than the loopback LAN, as in the field.
@@ -508,25 +521,40 @@ mod tests {
         addr: SocketAddr,
         lose: Arc<AtomicUsize>,
         inits: Arc<AtomicUsize>,
+        /// What a datagram takes from one end to the other, in ms.
+        one_way: Arc<AtomicU64>,
+        /// What A sends arrives, and nothing that B sends does.
+        deaf: Arc<AtomicBool>,
     }
 
     async fn hop(a: SocketAddr) -> Hop {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let h = Hop {
             addr: sock.local_addr().unwrap(),
             lose: Arc::default(),
             inits: Arc::default(),
+            one_way: Arc::default(),
+            deaf: Arc::default(),
         };
         let (lose, inits) = (h.lose.clone(), h.inits.clone());
+        let (one_way, deaf) = (h.one_way.clone(), h.deaf.clone());
         tokio::spawn(async move {
             let (mut buf, mut b) = ([0u8; 2048], None);
+            let pass = |d: &[u8], to: SocketAddr| {
+                let (sock, d) = (sock.clone(), d.to_vec());
+                let late = Duration::from_millis(one_way.load(Ordering::Relaxed));
+                tokio::spawn(async move {
+                    tokio::time::sleep(late).await;
+                    sock.send_to(&d, to).await.ok();
+                });
+            };
             loop {
                 let Ok((n, from)) = sock.recv_from(&mut buf).await else {
                     continue;
                 };
                 if from == a {
                     if let Some(b) = b {
-                        sock.send_to(&buf[..n], b).await.ok();
+                        pass(&buf[..n], b);
                     }
                     continue;
                 }
@@ -539,7 +567,9 @@ mod tests {
                         continue;
                     }
                 }
-                sock.send_to(&buf[..n], a).await.ok();
+                if !deaf.load(Ordering::Relaxed) {
+                    pass(&buf[..n], a);
+                }
             }
         });
         h
@@ -554,7 +584,7 @@ mod tests {
             let derp_sent = Arc::new(AtomicUsize::new(0));
             bridge(out_a, pk_a, mux_b.clone(), None);
             bridge(out_b, pk_b, mux_a.clone(), Some(derp_sent.clone()));
-            let (tx, _rx) = mpsc::channel::<ClientMsg>(16);
+            let (tx, to_server) = mpsc::channel::<ClientMsg>(16);
             let (tun_mock, _inj, _del) = MockTun::new();
             let tf: TunFactory = {
                 let m = tun_mock.clone();
@@ -593,6 +623,7 @@ mod tests {
                 hop: None,
                 b_got,
                 _a_got: a_got,
+                _to_server: to_server,
             }
         }
 
@@ -672,6 +703,16 @@ mod tests {
             let back = self.sock_b.local_addr().unwrap();
             self.a
                 .start_direct_probe(self.sock_a.clone(), self.pk_b, IP_B, back, false)
+                .await;
+        }
+
+        /// A's daemon comes back: on its `/derp` floor, with a direct probe out
+        /// to B, which is what a restarted runtime does.
+        async fn a_restarts(&mut self) {
+            self.a_is_on_derp();
+            let b = self.hop.as_ref().expect("a path to meddle with").addr;
+            self.a
+                .start_direct_probe(self.sock_a.clone(), self.pk_b, IP_B, b, true)
                 .await;
         }
 
@@ -1018,6 +1059,134 @@ mod tests {
         assert_eq!(p.lan(), (0, true));
     }
 
+    /// A restart over a slow direct path. The peer sits on its `/derp` floor until
+    /// its own handshake is through, so its packets are there before the carrier
+    /// can answer the question. Its initiation says that it wants this carrier,
+    /// and takes it into use on our answer: to leave now is to split the pair.
+    async fn restart_over(rtt_ms: u64) {
+        let mut p = Pair::new().await;
+        p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+        p.b_holds_a_on_lan(true).await;
+        let since = p.by_node[&p.nid].since;
+        let one_way = &p.hop.as_ref().unwrap().one_way;
+        one_way.store(rtt_ms / 2, Ordering::Relaxed);
+        p.a_restarts().await;
+        tokio::time::sleep(DERP_ONE_WAY).await;
+        let (_, moved) = p.follow(true).await;
+        assert!(!moved, "{rtt_ms} ms: left a carrier the peer initiated on");
+        let e = &p.by_node[&p.nid];
+        assert!(e.is_direct && e.since == since, "{rtt_ms} ms");
+        assert_eq!(p.lan(), (0, true), "{rtt_ms} ms: no strike, no holdoff");
+
+        // And A gets there: its handshake completes on the carrier B kept.
+        let t0 = Instant::now();
+        while p.a.probe_handshake_done(&p.pk_b) == Some(false) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "{rtt_ms} ms: split");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        p.a.promote_direct_probe(&p.pk_b);
+        let pkt = synthetic_ipv4(IP_A, IP_B, b"back on the direct path");
+        assert!(p.a.send_ip_packet(&pkt).await);
+        let arrives = async { while p.b_got.recv().await.unwrap() != pkt {} };
+        let got = tokio::time::timeout(Duration::from_secs(5), arrives).await;
+        assert!(got.is_ok(), "{rtt_ms} ms: nothing arrives");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_over_a_slow_direct_path_moves_nothing() {
+        tokio::join!(restart_over(700), restart_over(850), restart_over(1_000));
+    }
+
+    /// The path that brings the peer's initiation takes nothing back. The peer
+    /// stays on `/derp`, and its next frame moves the pair, on its packets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_that_only_brings_is_left_on_the_next_frame() {
+        let mut p = Pair::new().await;
+        p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+        p.b_holds_a_on_lan(true).await;
+        let h = p.hop.as_ref().unwrap();
+        h.deaf.store(true, Ordering::Relaxed);
+        h.one_way.store(100, Ordering::Relaxed); // the initiation is on its way
+        p.a_restarts().await;
+        let (_, moved) = p.follow(true).await;
+        assert!(!moved && p.by_node[&p.nid].is_direct, "it initiated: stay");
+        p.cooldown.clear();
+        let (took, moved) = p.follow(true).await;
+        assert!(moved && took < FOLLOW_ASK_LATE, "{took:?}");
+        assert_eq!(p.kind(), Some(RelayKind::Derp));
+        assert_eq!(p.lan(), (1, false), "a strike and the holdoff");
+    }
+
+    /// A `stay` older than [`FOLLOW_STAY_MEMORY`] says nothing about now: the
+    /// carrier is believed again, and answers before anything goes over `/derp`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_carrier_is_believed_again_after_a_minute() {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_lan(true).await;
+        let ago = Instant::now() - FOLLOW_STAY_MEMORY;
+        p.by_node.get_mut(&p.nid).unwrap().follow_stayed = Some(ago);
+        let (took, moved) = p.follow(false).await;
+        assert!(!moved);
+        assert!(took < FOLLOW_PROBE_AFTER, "one round trip, not {took:?}");
+        assert_eq!(p.derp_sent.load(Ordering::Relaxed), 0, "nothing on /derp");
+    }
+
+    /// The sweep of the direct probes leaves a follow alone. This one's latch
+    /// proves nothing yet, and the sweep would take it for the `/derp` stamp's
+    /// proof and move the pair.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_probe_sweep_leaves_a_follow_alone() {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_lan(false).await;
+        p.a_is_on_derp();
+        p.stray_frame().await;
+        p.age_follow(FOLLOW_PROBE_AFTER);
+        assert!(!p.look().await && p.b.probe_count() == 1);
+        for _ in 0..200 {
+            if p.b.probe_handshake_done(&p.pk_a) == Some(true) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(p.b.probe_handshake_done(&p.pk_a), Some(true));
+        p.rt.sweep_upgrade_probes(
+            &mut p.b,
+            &mut p.by_node,
+            &mut p.relay,
+            &p.tun,
+            &p.peers,
+            &mut p.probes,
+            &mut p.bq,
+            SweepCause::Latch,
+        )
+        .await;
+        assert!(p.by_node[&p.nid].is_direct, "the sweep moved the pair");
+        assert!(p.probes.contains_key(&p.nid), "the sweep ended the follow");
+        assert_eq!(p.b.probe_count(), 1);
+    }
+
+    /// A move leaves nothing behind that was meant for the relay it left: a
+    /// request still tracked would replace `/derp` when it is granted, and so
+    /// would a build in flight when it is done.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_forgets_the_relay_it_left() {
+        let mut p = Pair::new().await;
+        p.b_holds_a_on_turn();
+        p.a_is_on_derp();
+        p.stray_frame().await;
+        assert_eq!(p.b.probe_count(), 1);
+        // With the probe out, the health sweep asks for a new relay.
+        let cfg = peer_config_from_netmap(&p.peers[&p.nid]).unwrap();
+        let relay = p.relay.as_mut().unwrap();
+        relay.request(p.nid, cfg).await;
+        assert!(relay.is_tracking(&p.nid));
+        let build = p.bq.stamp(p.nid);
+        let (_, moved) = p.settle(false).await;
+        assert!(moved);
+        assert!(!p.relay.as_ref().unwrap().is_tracking(&p.nid), "a request");
+        assert!(!p.bq.take_if_current(&p.nid, build), "a build");
+    }
+
     /// What one frame can make this end send, when nothing answers: four
     /// initiations on the carrier and one on `/derp` in the first 3 s.
     #[tokio::test(flavor = "multi_thread")]
@@ -1283,6 +1452,7 @@ mod tests {
             believed: true,
             asked: Some((since, Duration::from_millis(since_ms % 500))),
             answered: false,
+            inited: false,
             built: since_ms >= 500,
             latched: false,
             payload: false,
@@ -1307,6 +1477,18 @@ mod tests {
         for ms in [1, 600, 1_900, 14_000, 20_000] {
             let l = FollowLook {
                 answered: true,
+                latched: true,
+                payload: true,
+                ..look(ms)
+            };
+            assert_eq!(follow_tick(&l), Stay, "at {ms} ms");
+        }
+
+        // The peer's own initiation says the same, before it can answer, and
+        // over its packets from the floor it started on.
+        for ms in [100, 650, 2_100] {
+            let l = FollowLook {
+                inited: true,
                 latched: true,
                 payload: true,
                 ..look(ms)
@@ -1367,8 +1549,14 @@ mod tests {
         assert_eq!(follow_tick(&again(40)), Wait);
         assert_eq!(follow_tick(&again(3_000)), Wait);
         assert_eq!(follow_tick(&again(3_001)), Moved);
-        // A packet, whatever it says.
-        for l in [again(40), answered(1_001)] {
+        // A packet, whatever it says, and whatever the peer initiated: a path
+        // that passes handshakes and drops data brings the initiation too.
+        let inited = FollowLook {
+            inited: true,
+            ..again(1_001)
+        };
+        assert_eq!(follow_tick(&inited), Wait);
+        for l in [again(40), answered(1_001), inited] {
             let payload = FollowLook { payload: true, ..l };
             assert_eq!(follow_tick(&payload), Moved);
         }

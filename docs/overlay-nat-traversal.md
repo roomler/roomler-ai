@@ -572,7 +572,7 @@ slot. The first verdict that holds wins (`follow_tick`):
 
 | Verdict | When | Then |
 |---|---|---|
-| **stay** | the rekey is answered, and the answer is believed (below) | drop the probe, book nothing |
+| **stay** | the rekey is answered, or the peer's own initiation came in on the carrier since the frame and was answered; and that is believed (below) | drop the probe, book nothing |
 | **moved** | an IP packet decrypts on the `/derp` probe | promote the probe, book the strike and its holdoff |
 | **moved** | 2 s passed since the first question (`MAJOR_POKE_DEADLINE`) without an answer, and the probe latched | the same |
 | **gone** | 15 s passed (`STAMP_PROBE_DEADLINE`) and nothing above held, or 4 s when the carrier answered and is not believed | drop the probe, book nothing; the carrier's own death path decides |
@@ -580,9 +580,9 @@ slot. The first verdict that holds wins (`follow_tick`):
 ```mermaid
 stateDiagram-v2
     [*] --> Asked: a /derp frame from a peer held on a direct carrier
-    Asked --> Stay: the rekey is answered
+    Asked --> Stay: the rekey is answered, or the peer initiates
     Asked --> Probing: 500 ms unanswered, the /derp probe is built
-    Probing --> Stay: the rekey is answered
+    Probing --> Stay: the rekey is answered, or the peer initiates
     Probing --> Moved: an IP packet decrypts on the probe
     Probing --> Moved: 2 s unanswered and the probe latched
     Probing --> Gone: 15 s and nothing proven
@@ -621,6 +621,13 @@ sequenceDiagram
 - ⚠️ **A latch is not a move.** Two probes that met each other latch and exchange
   keepalives. Only a peer's *active* carrier sends IP packets, so a packet moves the
   pair at once and a latch only after the 2 s.
+- ⚠️ **The peer's own initiation on the carrier is an answer** (`peer_init_answered`). A
+  peer that has just restarted sends from its `/derp` floor until its direct handshake is
+  through. Over a slow direct path its packets are there before it can answer the
+  question, and would read as a move. By then the carrier has answered its initiation,
+  and the peer takes the carrier into use on that answer: to leave it now is to split the
+  pair. This holds up to a round trip of about 1.3 s. Above that the packets come before
+  the initiation too: a strike and a stay on the relay, and no split.
 - ⚠️ **A `stay` is believed once in 60 s** (`FOLLOW_STAY_MEMORY`). A path can pass
   handshakes and drop data, and a peer that left it for `/derp` still answers the
   question there: an initiation is always answered from a relay (#33). Its answer says
@@ -669,8 +676,9 @@ back on its own node only, and that node then reads as the old release here:
 (`NodeStatus.follow_verdicts`) when a follow has ended: `stay` climbing at a peer's
 restart is the follow doing its job, `moved` without a network move is what to look
 into, and `legacy` counts follows taken with the switch off. Each verdict is one log
-line, `overlay relay: follow verdict`, with the carrier (`was`), `poke_ms` and
-`probe_ms`: `moved` at WARN, `stay` and `gone` at INFO, which a packaged Linux
+line, `overlay relay: follow verdict`, with the carrier (`was`), `poke_ms`,
+`probe_ms` and, on a `stay`, `inited` (true with no `poke_ms`: the peer's own
+initiation settled it): `moved` at WARN, `stay` and `gone` at INFO, which a packaged Linux
 daemon's default level does not write.
 
 ## Phase D: the relay tiers

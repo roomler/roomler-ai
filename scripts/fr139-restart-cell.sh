@@ -247,13 +247,26 @@ counts() {
             id, df, dd, ig, ur, fv, vs, vm, vg, dl, pr, all-df, rk }'
 }
 
+# One restart the daemon takes. It refuses one within 30 s of the last, and the
+# old daemon would then answer the cell's probe: a green that means nothing.
+restart_taken() {
+  local why="$1" out="$2" rc n
+  while :; do
+    roomler restart --reason "$why" > "$out" 2>&1
+    rc=$?
+    n="$(sed -n 's/.*try again in \([0-9]*\) s.*/\1/p' "$out" | head -1)"
+    [ -n "$n" ] || return "$rc"
+    sleep "$((n + 1))"
+  done
+}
+
 cmd_prep() {
   local p0 p1
   mkdir -p "$UNITD" "$D"
   printf '[Service]\nEnvironment=ROOMLERD_AUTO_UPDATE=0\nLogRateLimitIntervalSec=0\n' > "$BASE"
   systemctl daemon-reload
   p0="$(mainpid)"
-  roomler restart --reason "fr139 prep" > "$D/prep.restart.out" 2>&1
+  restart_taken "fr139 prep" "$D/prep.restart.out" || cat "$D/prep.restart.out"
   p1="$(wait_up "$p0")" || echo "prep: no new daemon with an overlay address within 120 s"
   echo "prep $(hostname): pid $p0->$p1" \
        "version=$(roomlerd --version 2>/dev/null | head -1 | tr ' ' '_')" \
@@ -298,7 +311,7 @@ cmd_a_cell() {
      version="$(roomlerd --version 2>/dev/null | head -1 | tr ' ' '_')" \
      synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null)"
   ev row_before "$(row "$peer")"
-  roomler restart --reason "fr139 $L" > "$D/$L.restart.out" 2>&1
+  restart_taken "fr139 $L" "$D/$L.restart.out"
   ev restart_returned rc=$?
   p1="$(wait_up "$p0")" || ev UP_TIMEOUT
   ev daemon_up pid="$p0->$p1" rust_log="$(envof "$p1" RUST_LOG)"
