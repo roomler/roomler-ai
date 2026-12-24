@@ -1293,10 +1293,10 @@ daemon still holding its event, is stopped as before.
 
 **After every update the daemon runs, or the record says why not (FR-150 P1b).** The
 post-install watcher has always settled a per-Machine service after every verdict
-(`settle_service`, `agents/roomlerd/src/post_install.rs:1933`). Its per-user arm started the
+(`settle_service`, `agents/roomlerd/src/post_install.rs:1917`). Its per-user arm started the
 task only after a failed install, because an exit 0 means the new task's one-shots do it, and
 #3507 was an exit 0 that had registered nothing. So the per-user arm is now a ladder
-(`relaunch_user_daemon`, `post_install.rs:1430`, run by `settle_user_daemon`, `:1657`). "Up"
+(`relaunch_user_daemon`, `post_install.rs:1414`, run by `settle_user_daemon`, `:1641`). "Up"
 is the daemon's stop event held for this config (`user_stop_event_held`,
 `agents/roomlerd/src/win_service/stop_event.rs:514`), in the person's session, where the
 watcher runs too:
@@ -1332,18 +1332,18 @@ flowchart TD
   of the watcher's races Restart Manager's late stop (#2711). A failed install starts at the
   first rung, as #3292's start did.
 - **The rungs run the binary the install laid down** (`--origin-exe`; `UserDaemon::resolve`,
-  `post_install.rs:1608`), never the watcher's own image. That is a copy in the staging
+  `post_install.rs:1592`), never the watcher's own image. That is a copy in the staging
   folder, and a task registered from it would name a launcher in `%TEMP%`. The launcher is
-  spawned with no handle of the watcher's (`:1636`).
+  spawned with no handle of the watcher's (`:1620`).
 - **The record says it in three places.** The field sits in `last-install.json`, in
   `NodeStatus.last_install` (`InstallDaemon`, `crates/localapi/src/lib.rs:663`, additive both
   ways), and in the next daemon's `last install:` line, a WARN when the watcher left no daemon
-  running (`post_install.rs:2653`).
+  running (`post_install.rs:2588`).
 - **The first update onto P1b runs the old release's watcher**, so P1b protects the hops after
   it. P1a's `Roomler start-<SID>` protects that one.
 - `ROOMLERD_WATCHER_RELAUNCH=0` in the daemon's environment, which the watcher inherits, keeps
   the old arm: a start only after a failure (`start_user_daemon_after_a_failure`,
-  `post_install.rs:1300`; the switch, `:1351`).
+  `post_install.rs:1284`; the switch, `:1335`).
 
 **The first update onto the launcher looks a little different.** It runs the old
 product's table and the old daemon's own console: one terminal can flash when the old
@@ -1956,7 +1956,7 @@ somebody started by hand, are no obstacle: Windows Installer moves a running ima
 The desktop companion is no file of the MSI, and nothing of an MSI run ends it.
 
 The updater and its watcher read 3010 as an install that went through and say that a
-restart was asked for (`agents/roomlerd/src/post_install.rs:2167`); the wizard shows it as a
+restart was asked for (`agents/roomlerd/src/post_install.rs:2151`); the wizard shows it as a
 restart that is needed. `scripts/install.ps1` goes on after a 3010 and says at its end that Windows
 needs a restart, also where the enrollment failed. Run once more, it replaces nothing, because its
 release is the installed one by then: it compares `roomlerd.exe --version` with the MSI's and says so. An install, an upgrade or an uninstall with a UI other than `/passive` asks the person
@@ -3047,7 +3047,7 @@ lies outside its root (the profile) or is reached through a link below it (`kept
   wins because the tree a copy sits in does not say which one is live: a device whose config
   stayed in the OLD tree writes its state there (#3747). The update marker's age is what it says
   (`recent_update_attempt_at`, `agents/roomlerd/src/updater.rs:303`), the newest install record
-  is the one its reader takes (`newest_record_path`, `agents/roomlerd/src/post_install.rs:402`),
+  is the one its reader takes (`newest_record_path`, `agents/roomlerd/src/post_install.rs:386`),
   and the host-mute, privacy-curtain and keep-busy files hold the latest state. A move keeps a
   file's modification time. Of two fragments of one day's log both are kept: a kept-beside log
   ages out with the logs (`prune_old_logs_at`, `crates/agent-core/src/logging.rs:1231`), and the
