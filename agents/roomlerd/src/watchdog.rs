@@ -258,6 +258,18 @@ pub const RESTART_REQUESTED_EXIT_CODE: i32 = 9;
 /// meaning. The tests below assert each of these.
 pub const APPKIT_ENDED_EXIT_CODE: i32 = 32;
 
+/// #3750 — the code of a supervised macOS worker whose login session has ended
+/// (`macos_supervisor::login`): the person signed out, and the worker can
+/// capture nothing any more.
+///
+/// The FR-43 macOS supervisor is the only one that starts such a worker, so the
+/// only one that sees the code: no crash record, no backoff, and the next
+/// login's worker starts at its next tick (`macos_supervisor::respawn_after`).
+///
+/// Why 33: the next free one after [`APPKIT_ENDED_EXIT_CODE`], for the reasons
+/// that one gives.
+pub const SESSION_ENDED_EXIT_CODE: i32 = 33;
+
 /// How often the watchdog-of-watchdog looks at the async watchdog's
 /// heartbeat.
 pub const THREAD_WATCHDOG_CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -1226,6 +1238,7 @@ mod tests {
             ALREADY_RUNNING_EXIT_CODE,
             RESTART_REQUESTED_EXIT_CODE,
             APPKIT_ENDED_EXIT_CODE,
+            SESSION_ENDED_EXIT_CODE,
         ];
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
@@ -1239,6 +1252,7 @@ mod tests {
         assert_eq!(ALREADY_RUNNING_EXIT_CODE, 8);
         assert_eq!(RESTART_REQUESTED_EXIT_CODE, 9);
         assert_eq!(APPKIT_ENDED_EXIT_CODE, 32);
+        assert_eq!(SESSION_ENDED_EXIT_CODE, 33);
         // 0 and 1 are the ordinary exits; a sentinel on either would be
         // ambiguous with "done" / "an error" to every supervisor.
         for code in all {
@@ -1246,12 +1260,13 @@ mod tests {
         }
     }
 
-    /// #4119 — the macOS panel's exit net leaves with a code of its own: no
+    /// #4119, #3750 — the macOS panel's exit net and a worker whose login ended
+    /// each leave with a code of their own: no
     /// other code in the tree, so neither a supervisor nor a person reading
     /// `launchctl print` takes it for a requested restart (9) or for anything
     /// else. Outside both units' `RestartPreventExitStatus`: the test below.
     #[test]
-    fn the_appkit_ended_code_is_no_other_code_in_the_tree() {
+    fn the_two_macos_codes_are_no_other_code_in_the_tree() {
         let taken = [
             0,
             1,
@@ -1270,18 +1285,14 @@ mod tests {
             // `roomlerdw` and the CLI shim with no daemon to run.
             127,
         ];
-        assert!(
-            !taken.contains(&APPKIT_ENDED_EXIT_CODE),
-            "APPKIT_ENDED_EXIT_CODE ({APPKIT_ENDED_EXIT_CODE}) is taken: {taken:?}"
-        );
-        // Above Darwin's signal numbers (1 to 31), so not also a signal's
-        // number, as 9 is SIGKILL's; below sysexits.h (64 to 78) and the
-        // shell's 126, 127 and 128 plus a signal, so no convention gives it
-        // another meaning.
-        assert!(
-            (32..64).contains(&APPKIT_ENDED_EXIT_CODE),
-            "{APPKIT_ENDED_EXIT_CODE}"
-        );
+        for code in [APPKIT_ENDED_EXIT_CODE, SESSION_ENDED_EXIT_CODE] {
+            assert!(!taken.contains(&code), "{code} is taken: {taken:?}");
+            // Above Darwin's signal numbers (1 to 31), so not also a signal's
+            // number, as 9 is SIGKILL's; below sysexits.h (64 to 78) and the
+            // shell's 126, 127 and 128 plus a signal, so no convention gives it
+            // another meaning.
+            assert!((32..64).contains(&code), "{code}");
+        }
     }
 
     /// FR-84 D3 — the inverse of the test above for the restart sentinel: a
