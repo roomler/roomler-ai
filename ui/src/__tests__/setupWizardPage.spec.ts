@@ -36,6 +36,7 @@ const agent = (over: Dict = {}): Dict => ({
   featuresAnswered: true,
   roleLimit: 'none',
   tunnelOffered: true,
+  perUserClosed: null,
   defaultRole: 'daemon-system',
   ...over,
 })
@@ -60,11 +61,15 @@ interface Run {
   needsElevation?: boolean
   relaunch?: Dict
   features?: Dict
+  /** What a command answers, over the answers below. */
+  answers?: Record<string, () => unknown>
 }
 
 let calls: Array<[string, Dict | undefined]> = []
 let nextDetection: Dict | null = null
 let nextFeatures: Dict | null = null
+/** What the running install sends the page. */
+let progress: (event: Dict) => void = () => {}
 
 const flush = () => vi.advanceTimersByTimeAsync(0)
 
@@ -82,13 +87,21 @@ async function open(run: Run = {}) {
     cmd_system_context_needs_elevation: () => run.needsElevation === true,
     cmd_relaunch_elevated: () => run.relaunch ?? { kind: 'cancelled' },
     cmd_setup_features: () => nextFeatures ?? { pairing: true, pairingOff: false, daemonOffered: true, answered: true },
+    ...run.answers,
   }
   const invoke = (name: string, payload?: Dict) => {
     calls.push([name, payload])
     return Promise.resolve(answers[name]?.())
   }
   ;(window as unknown as { __TAURI__: unknown }).__TAURI__ = {
-    core: { invoke, Channel: class {} },
+    core: {
+      invoke,
+      Channel: class {
+        set onmessage(handler: typeof progress) {
+          progress = handler
+        }
+      },
+    },
     event: { listen: () => Promise.resolve(() => {}) },
   }
   new Function(`"use strict";\n${SCRIPT}`)()
@@ -364,5 +377,116 @@ describe('"could not ask" is not "switched off" (review finding 7)', () => {
     url.dispatchEvent(new Event('change', { bubbles: true }))
     await vi.advanceTimersByTimeAsync(2_000)
     expect(el('server-features-note').textContent).toContain('does not offer')
+  })
+})
+
+describe('an install for the whole computer closes "this user only" (#3660)', () => {
+  const closed = 'Remove the other install first.'
+
+  it('its card is not there and the page says why, with no warning about a switch', async () => {
+    await open({
+      agent: agent({
+        kind: 'permachine',
+        permachineVersion: '0.4.209',
+        daemonRoles: ['daemon-system', 'daemon-machine'],
+        perUserClosed: closed,
+        defaultRole: 'daemon-system',
+      }),
+    })
+    expect(shownDaemonCards()).toEqual(['daemon-system', 'daemon-machine'])
+    expect(el('per-user-closed-note').hidden).toBe(false)
+    expect(el('per-user-closed-note').textContent).toBe(closed)
+    expect(el('cross-flavour-warning').hidden).toBe(true)
+    expect(canContinue()).toBe(true)
+  })
+
+  it('elsewhere there is no note', async () => {
+    await open({ agent: agent({ kind: 'peruser', defaultRole: 'daemon-user' }) })
+    expect(shownDaemonCards()).toEqual(WINDOWS_ROLES)
+    expect(el('per-user-closed-note').hidden).toBe(true)
+  })
+})
+
+/** On the page: not hidden itself, nor inside something hidden or a closed section. */
+const onThePage = (at: Element | null): boolean => {
+  if (at === null || at === document.documentElement) return at !== null
+  const parent = at.parentElement
+  const folded = parent instanceof HTMLDetailsElement && !parent.open && at.tagName !== 'SUMMARY'
+  return !(at as HTMLElement).hidden && !folded && onThePage(parent)
+}
+
+describe('one Install on the Join page (#3683)', () => {
+  const persisted = { step: 'token', role: 'daemon-system', serverUrl: 'https://x.example', deviceName: 'pc' }
+  const installs = () =>
+    [...document.querySelectorAll<HTMLButtonElement>('#step-token button')]
+      .filter((b) => onThePage(b) && b.textContent?.trim() === 'Install →')
+      .map((b) => b.id)
+  const unfold = async (id: string, open: boolean) => {
+    el<HTMLDetailsElement>(id).open = open
+    el(id).dispatchEvent(new Event('toggle'))
+    await flush()
+  }
+  const approved = {
+    cmd_pair_start: () => ({
+      kind: 'started',
+      userCode: 'BCDF-GHJK',
+      verificationUri: 'https://x.example/pair',
+      expiresIn: 600,
+      interval: 5,
+    }),
+    cmd_pair_poll: () => ({ status: 'approved', orgName: 'Org', approverName: 'Someone' }),
+  }
+
+  it('after an approval it is the one beside the question, whether or not a token was being pasted', async () => {
+    for (const pasting of [false, true]) {
+      await open({ persisted, answers: approved })
+      await unfold('paste-wrap', pasting)
+      await click('pair-start')
+      expect(onThePage(el('pair-active'))).toBe(true)
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(onThePage(el('pair-approved'))).toBe(true)
+      expect(installs()).toEqual(['pair-approved-install'])
+      // A no brings the other way in back.
+      await click('pair-approved-cancel')
+      expect(onThePage(el('paste-wrap'))).toBe(true)
+      expect(installs()).toEqual(pasting ? ['token-continue'] : [])
+    }
+  })
+
+  it("the footer's is the pasted token's", async () => {
+    await open({ persisted })
+    expect(installs()).toEqual([])
+    await unfold('paste-wrap', true)
+    expect(installs()).toEqual(['token-continue'])
+    await unfold('paste-wrap', false)
+    expect(installs()).toEqual([])
+  })
+
+  it('a server without pairing: the paste is open, with its Install', async () => {
+    await open({ persisted, features: { pairingOff: true } })
+    await flush()
+    expect(onThePage(el('pair-card'))).toBe(false)
+    expect(installs()).toEqual(['token-continue'])
+  })
+})
+
+describe('the checklist (#3674)', () => {
+  it('what the service does later is not drawn as an error', async () => {
+    await open({
+      persisted: { step: 'token', role: 'daemon-system', serverUrl: 'https://x.example', deviceName: 'pc' },
+      answers: {
+        cmd_validate_token: () => ({ expiry: 'ok' }),
+        cmd_install: () => new Promise(() => {}),
+        cmd_install_progress_replay: () => [],
+      },
+    })
+    el<HTMLTextAreaElement>('token-input').value = 'a.b.c'
+    el('token-input').dispatchEvent(new Event('input'))
+    await vi.advanceTimersByTimeAsync(400)
+    await click('token-continue')
+    const row = (step: string, state: string) => ({ step, state, label: step, detail: null })
+    progress({ type: 'Steps', data: { rows: [row('companion', 'later'), row('anchor', 'failed')] } })
+    const looks = [...document.querySelectorAll('#install-checklist li')].map((li) => li.className)
+    expect(looks).toEqual(['later', 'error'])
   })
 })

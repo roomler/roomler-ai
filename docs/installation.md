@@ -146,7 +146,8 @@ the last one (`handleProgress`, `agents/roomler-setup/src/front/app.js:1766`;
 | `pending` | the plan names the step and the run has not reached it | ○ |
 | `running` | its begin mark came and its end has not | ⏳ |
 | `done` | the step ended well, or the next one began | ✓, with what the step's last event said |
-| `failed` | the run failed in it, or a best-effort step (the companion) failed and the run went on | ✗; "Cancelled" when the person cancelled |
+| `failed` | the run failed in it, or a best-effort step (the anchor) failed and the run went on | ✗; "Cancelled" when the person cancelled |
+| `later` | the companion was not there when the run ended, and the installed service adds it by itself (#3674) | …, not a failure; the warning's row under it says when |
 | `not_reached` | the run failed before it | –, dimmed |
 | `warning` | a warning-class event, a row of its own after the step it came in | ⚠ and its words |
 
@@ -520,6 +521,7 @@ button.
 |---|---|---|
 | Another account's password was typed at the prompt (the limited copy's `%LOCALAPPDATA%`, passed as `--session-data`, differs from this process's) | the background service only | anything else would install into that administrator's profile and still report Done |
 | The machine's policy refuses prompts from a standard user (`ConsentPromptBehaviorUser=0`, set by the CIS and STIG baselines) | **this user only**, preselected, and the tunnel client | a machine role would lead through pairing and the download into "blocked by your system administrator" |
+| Roomler is installed here for the whole computer, by itself or beside a per-user install (`role::per_user_closed`, #3660) | every other card this run has: **this user only** is closed, and the page says to remove "Roomler (per-Machine)" in Settings, Apps first | that install is an administrator's to remove, so the per-user one landed beside it: two daemons and two devices on one computer |
 
 `cmd_install` and `cmd_pair_start` hold the same rule for a run that resumes past Welcome.
 
@@ -1167,7 +1169,7 @@ Details worth knowing:
   it leaves `roomler-desktop` to the service, waits up to a minute for it
   (`service_places_companion`, `wait_for_file`) and reports what is there, as Done
   and the install trace do on every path (#3174). If the EXE is still absent the
-  checklist says so: the service adds it at its next start, or within 4 hours.
+  checklist marks it for later: the service adds it at its next start, or within 4 hours.
 - Terminal alternative: `irm https://roomler.ai/api/setup/install.ps1 | iex`
   runs the script with its defaults (`-Role daemon-system` from an elevated
   shell, nothing enrolled — it asks for nothing). To pass parameters, which
