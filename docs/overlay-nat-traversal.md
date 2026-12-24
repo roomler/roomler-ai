@@ -80,7 +80,7 @@ flowchart TB
 
 FR-33 gates the LAN tier off when a packet to a LAN neighbour would leave
 through another interface. That is a corporate VPN's split-prefix capture
-(`crates/tunnel-core/src/overlay/path.rs:918`). Routing around a capture is
+(`crates/tunnel-core/src/overlay/path.rs:900`). Routing around a capture is
 VPN policy evasion, so the gate only reports it. The fix belongs in the VPN
 profile.
 

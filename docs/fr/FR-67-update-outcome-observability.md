@@ -130,11 +130,11 @@ flowchart LR
 
 | Piece | Where |
 |---|---|
-| The wire word, `LastInstallStatus` — the six words a record can hold, spelled as the file spells them (`WatcherStopped` since #3302), plus `Absent` and `Unreadable`, and the 25 min line past which an `InProgress` never reported | `crates/localapi/src/lib.rs:634`; `NodeStatus.last_install`, `:500` |
+| The wire word, `LastInstallStatus` — the six words a record can hold, spelled as the file spells them (`WatcherStopped` since #3302), plus `Absent` and `Unreadable`, and the 25 min line past which an `InProgress` never reported | `crates/localapi/src/lib.rs:624`; `NodeStatus.last_install`, `:490` |
 | The read, fresh from disk every time, of the newest record in the two dirs `outcome_paths` lists (#3302) | `post_install::last_install_status` (`agents/roomlerd/src/post_install.rs:2451`), its pure half `summarize` (`:2470`) |
 | The startup line and its level | `log_at_startup` (`:2529`), `startup_level` (`:2513`); called right after `agent starting` (`agents/roomlerd/src/app.rs:4612`) |
-| The status answer | `DaemonState::status` (`agents/roomlerd/src/localapi_state.rs:1200`) |
-| The `last update` line, one sentence per word | `last_install_line` (`agents/roomler-cli/src/localclient.rs:2994`), printed under `version` (`:2575`) |
+| The status answer | `DaemonState::status` (`agents/roomlerd/src/localapi_state.rs:1193`) |
+| The `last update` line, one sentence per word | `last_install_line` (`agents/roomler-cli/src/localclient.rs:2987`), printed under `version` (`:2575`) |
 
 - ⚠️ **Read on every answer, never cached at startup.** On Windows the MSI
   starts the new service while the watcher is still waiting on msiexec, so
