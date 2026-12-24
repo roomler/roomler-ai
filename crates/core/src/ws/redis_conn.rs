@@ -293,7 +293,7 @@ impl RedisConnection {
         if bounds == RedisBounds::NONE {
             return Self::connect(client, bounds).await;
         }
-        let until = Instant::now() + bounds.attempt() * FIRST_ANSWER_BOUNDS;
+        let until = tokio::time::Instant::now() + bounds.attempt() * FIRST_ANSWER_BOUNDS;
         let mut wait = REPLACE_WAIT_FIRST;
         loop {
             let attempt =
@@ -303,7 +303,7 @@ impl RedisConnection {
                 Ok(Err(e)) => e,
                 Err(_) => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
             };
-            if Instant::now() + wait >= until {
+            if tokio::time::Instant::now() + wait >= until {
                 return Err(failed);
             }
             tokio::time::sleep(wait).await;
@@ -623,6 +623,32 @@ mod tests {
         );
         assert_eq!(settings(3000, 3000), RedisBounds::default());
         assert_eq!(settings(0, 0), RedisBounds::NONE);
+    }
+
+    /// The listener opens only after this wait, and a pod that opens none for
+    /// as long as its startup probe allows is restarted before it can decide
+    /// to run without Redis: for ever, where there is none. So the wait is a
+    /// minute whatever the bounds are, its last attempt included.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_boot_waits_a_minute_for_redis_whatever_the_bounds() {
+        // Takes connections and says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("redis://{}", silent.local_addr().unwrap());
+        for connection_timeout_ms in [1000, 3000, 4000, 25_000, 90_000] {
+            let bounds = RedisBounds {
+                connection_timeout: Some(Duration::from_millis(connection_timeout_ms)),
+                ..RedisBounds::default()
+            };
+            let client = redis::Client::open(url.as_str()).unwrap();
+            let start = tokio::time::Instant::now();
+            let connected = RedisConnection::connect_for_the_first_time(client, bounds).await;
+            assert!(connected.is_err(), "nobody answers there");
+            let waited = start.elapsed().as_secs();
+            assert!(
+                (50..=60).contains(&waited),
+                "a connection timeout of {connection_timeout_ms} ms: waited {waited} s"
+            );
+        }
     }
 
     #[test]
