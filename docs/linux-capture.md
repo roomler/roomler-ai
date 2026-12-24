@@ -134,7 +134,7 @@ Two causes are no switch, and the hint names each of them instead (#3730, `wayla
 
 | What was found | The hint says |
 |---|---|
-| the login screen is up, on an install that captures by itself once a person is signed in | nobody is signed in: reconnect once someone is. A system daemon is also told the two keys that read the login screen |
+| the login screen is up, on an install that captures by itself once a person is signed in | the login screen is showing: reconnect once someone has signed in. A system daemon is also told the two keys that read the login screen |
 | `mutter_capture` or `window_capture` is on, and `portal_capture` is not | the key captures nothing alone: turn `portal_capture` on, or clear the key |
 
 A failed arm is never told to "switch it on". It is already on, and its own

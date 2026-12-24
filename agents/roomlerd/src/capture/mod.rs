@@ -1218,7 +1218,7 @@ fn wayland_off(
 fn wayland_hint_with(root: bool, off: WaylandOff, follows_the_screen: bool) -> &'static str {
     macro_rules! login_screen {
         () => {
-            "This computer is showing its login screen: nobody is signed in at it, and a system \
+            "This computer is showing its login screen, and a system \
              install does not capture a Wayland login screen by itself. Reconnect once someone \
              has signed in at the screen. To see the login screen too, on the host an \
              administrator can run sudo roomler config set drm_capture true and sudo roomler \
