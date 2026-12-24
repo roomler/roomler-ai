@@ -612,6 +612,9 @@ pub mod media_deadline;
 /// FR-133 — every needs-attention notice, rendered and read back whole.
 #[cfg(test)]
 mod notice_text_tests;
+/// #5050 — a stop undoes what a Windows router turned on, on a real host.
+#[cfg(all(test, target_os = "windows", feature = "overlay-l3"))]
+mod router_stop_tests;
 /// #4690 — a session's setup in the real signalling loop, across its control
 /// connections.
 #[cfg(test)]
