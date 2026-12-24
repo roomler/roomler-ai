@@ -452,6 +452,7 @@ mod tests {
     use super::*;
     use crate::overlay::router::Cidr;
     use crate::overlay::wg::test_genuine_init;
+    use crate::transport::derp::OutboundFrame;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
     const IP_A: Ipv4Addr = Ipv4Addr::new(100, 65, 9, 1);
@@ -496,7 +497,7 @@ mod tests {
     /// `from`'s outbound frames `[dst || payload]` arrive at `to` as
     /// `[src || payload]`.
     fn bridge(
-        mut out: mpsc::Receiver<crate::transport::derp::OutboundFrame>,
+        mut out: mpsc::Receiver<OutboundFrame>,
         from: [u8; 32],
         to: Arc<DerpMux>,
         sent: Option<Arc<AtomicUsize>>,
@@ -667,7 +668,12 @@ mod tests {
 
         /// B holds A on an established TURN carrier that reaches nobody.
         fn b_holds_a_on_turn(&mut self) {
-            let conn = DerpMux::new([7; 32]).0.conn_for(self.pk_a);
+            self.b_holds_a_on_relay(&DerpMux::new([7; 32]).0);
+        }
+
+        /// The same, with the relay in the test's hands.
+        fn b_holds_a_on_relay(&mut self, mux: &Arc<DerpMux>) {
+            let conn = mux.conn_for(self.pk_a);
             let dst = conn.synth_peer();
             self.b
                 .add_peer(self.pk_a, IP_A, Carrier::relay(Arc::new(conn), dst), false);
@@ -866,7 +872,7 @@ mod tests {
             }
             let kept = self.sweep().await;
             if let Some(e) = self.by_node.get(&self.nid) {
-                assert!(e.last_rx_at.elapsed().as_millis() < 500, "A was not heard");
+                assert!(e.last_rx_at > t0, "A was not heard");
             }
             kept
         }
@@ -916,9 +922,11 @@ mod tests {
         p.the_sweep_asks().await;
         p.a.poke_handshake(&p.pk_b);
         let since = p.by_node[&p.nid].since;
+        // Two ticks that may ask again, and the one that judges, at 15.6 s. An answer
+        // to the first of them has 3.4 s more than its round trip.
         for tick in 1..=3 {
             assert!(
-                p.a_sends_then_sweep(1_300, 5).await,
+                p.a_sends_then_sweep(2_200, 3).await,
                 "twice={twice} lost={lost}: a live carrier was given up at tick {tick}"
             );
         }
@@ -957,16 +965,73 @@ mod tests {
         h.deaf.store(true, Ordering::Relaxed);
         let (inits, before) = (h.inits.clone(), h.inits.load(Ordering::Relaxed));
         p.the_sweep_asks().await;
-        for tick in 1..=2 {
+        // The sweep looks at 5, 10 and 15 s, and the deadline is at 12 s.
+        for tick in 1..=3 {
+            let since = Instant::now();
             p.a.poke_handshake(&p.pk_b);
-            assert!(p.a_sends_then_sweep(200, 5).await, "tick {tick}");
+            for _ in 0..500 {
+                if p.b.peer_init_answered(&p.pk_a, since) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(p.b.peer_init_answered(&p.pk_a, since), "A's initiation");
+            let kept = p.a_sends_then_sweep(1_000, 4).await;
+            assert_eq!(kept, tick < 3, "tick {tick}");
         }
-        p.a.poke_handshake(&p.pk_b);
-        let past = LAN_HANDSHAKE_DEADLINE.as_secs() - 10;
-        let kept = p.a_sends_then_sweep(200, past).await;
-        assert!(!kept, "B still sends into a path that takes nothing");
         assert_eq!(p.lan(), (0, true), "no strike: the rebuild is the evidence");
         assert_eq!(inits.load(Ordering::Relaxed) - before, 3, "questions");
+    }
+
+    /// #5173 — nothing answers B's question and nothing of A's crosses it, so
+    /// boringtun still holds it and repeats it by itself, once in 5 s. A second one
+    /// from the sweep would put two of ours on the path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_repeats_nothing_that_boringtun_still_holds() {
+        let mut p = Pair::new().await;
+        p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+        p.b_holds_a_on_lan(true).await;
+        let h = p.hop.as_ref().unwrap();
+        h.deaf.store(true, Ordering::Relaxed);
+        let (inits, before) = (h.inits.clone(), h.inits.load(Ordering::Relaxed));
+        p.the_sweep_asks().await;
+        assert!(p.a_sends_then_sweep(200, 5).await, "5 s are no verdict");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(inits.load(Ordering::Relaxed) - before, 1, "questions");
+    }
+
+    /// #5173 — a relay is asked again too, once a tick and no sooner. A's own
+    /// initiation came in after B's question, so boringtun repeats nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_on_a_relay_is_asked_again_once_a_tick() {
+        /// The next handshake message B puts on the relay: 1 asks, 2 answers.
+        async fn next(out: &mut mpsc::Receiver<OutboundFrame>, wait_ms: u64) -> Option<u8> {
+            let wait = Duration::from_millis(wait_ms);
+            let hs = async {
+                loop {
+                    let (_, frame) = out.recv().await.expect("the relay is open");
+                    if let kind @ (1 | 2) = frame[32] {
+                        return kind;
+                    }
+                }
+            };
+            tokio::time::timeout(wait, hs).await.ok()
+        }
+        let mut p = Pair::new().await;
+        let (mux, mut out) = DerpMux::new([7; 32]);
+        p.b_holds_a_on_relay(&mux);
+        p.the_sweep_asks().await;
+        assert_eq!(next(&mut out, 5_000).await, Some(1), "the question");
+        let init = test_genuine_init(&p.kp_a.secret, p.pk_b);
+        mux.deliver(&[&p.pk_a[..], &init].concat());
+        assert_eq!(next(&mut out, 5_000).await, Some(2), "A's is answered");
+
+        assert!(p.sweep().await);
+        assert_eq!(next(&mut out, 300).await, None, "asked again too soon");
+        let e = p.by_node.get_mut(&p.nid).unwrap();
+        e.poke.as_mut().unwrap().at -= Duration::from_secs(5);
+        assert!(p.sweep().await);
+        assert_eq!(next(&mut out, 5_000).await, Some(1), "asked again");
     }
 
     /// Installed longer ago than the promote grace.
