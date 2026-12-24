@@ -442,10 +442,12 @@ mod windows {
 mod tests {
     use super::*;
 
+    const LOCATION: &str = r"C:\Roomler";
+
     fn info(version: &str) -> InstallInfo {
         InstallInfo {
             version: Some(version.to_string()),
-            install_location: None,
+            install_location: Some(PathBuf::from(LOCATION)),
         }
     }
 
@@ -561,6 +563,7 @@ mod tests {
                 ),
                 format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{code}"),
             ] {
+                self.set(Hive::Machine, key.clone(), "InstallLocation", LOCATION);
                 self.set(Hive::Machine, key, "DisplayVersion", version);
             }
         }
@@ -631,6 +634,12 @@ mod tests {
                 product(Flavour::PerMachine, MACHINES, Some("0.4.256")),
             ]
         );
+        // The Installer's own record has both, with no entry in Apps.
+        let mut records = device;
+        records.0.retain(|(_, key), _| !key.contains("Uninstall"));
+        let found = enumerate_in(&records, Some(THIS_ACCOUNT));
+        let versions: Vec<_> = found.iter().map(|p| p.version.as_deref()).collect();
+        assert_eq!(versions, [Some("0.4.197"), Some("0.4.256")]);
 
         // One whose record is gone is still installed.
         let device = Device::default()

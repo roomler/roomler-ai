@@ -5925,8 +5925,8 @@ precisely so corporate networks can allow-list `roomler.ai` instead of
   `install.ps1 -Uninstall`; `roomlerd sweep-old-versions` removes older
   same-flavour MSIs when run (nothing runs it after an upgrade). `roomlerd service uninstall` removes a
   manually-installed service/task.
-  From a PowerShell started as administrator, `install.ps1 -Uninstall` removes
-  either flavour and the companion it placed in `C:\Program Files\Roomler`
+  From a PowerShell started as administrator, `install.ps1 -Uninstall` removes the machine-wide install,
+  a per-user one of the account that shell runs as, and the companion it placed in `C:\Program Files\Roomler`
   (`roomler-desktop.exe` with its `.old` and `.version`). A run that is not
   elevated removes this account's own install, a standard user's too (#3331), and names what it left with
   the way on (`scripts/install.ps1:570-582`, #3247). Either way the settings in

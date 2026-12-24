@@ -520,7 +520,7 @@ function Uninstall-Roomler {
     #    elevation, and the per-Machine one, which needs it (#3331).
     $found = @(Get-RoomlerProduct)
     if ($found.Count -eq 0) {
-        Say "no Roomler MSI registered for this account or machine-wide."
+        Say "no Roomler MSI registered for the account $env:USERNAME or machine-wide."
     }
     foreach ($p in $found) {
         if (-not $p.PerUser -and -not (Test-Elevated)) {

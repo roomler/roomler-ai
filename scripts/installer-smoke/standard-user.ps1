@@ -117,7 +117,7 @@ try {
 
   # 4. Another account's look finds nothing of its own, and leaves this one alone.
   $r = Invoke-As $two 'user-4-another' $uninstall
-  if ($r.Text -notmatch 'no Roomler MSI registered for this account') { Add-Wrong 'user-4-another: an account with no install is not told so' }
+  if ($r.Text -notmatch "no Roomler MSI registered for the account $($two.Name) or machine-wide") { Add-Wrong 'user-4-another: an account with no install is not told so, by its name' }
   if (-not (Get-Version $one.Sid)) { Add-Wrong "user-4-another: another account's -Uninstall removed the product" }
 
   # 5. And its owner removes it.
