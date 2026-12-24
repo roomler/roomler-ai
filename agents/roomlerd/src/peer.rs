@@ -6721,7 +6721,8 @@ async fn lan_capture_reason(
         return None;
     }
     let captures = tunnel_core::overlay::netstate::handle()
-        .map(|h| h.snapshot().lan_captures.clone())
+        .and_then(|h| h.snapshot())
+        .map(|s| s.lan_captures.clone())
         .unwrap_or_default();
     if captures.is_empty() {
         return None;

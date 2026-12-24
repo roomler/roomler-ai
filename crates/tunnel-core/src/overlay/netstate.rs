@@ -28,7 +28,9 @@
 //!
 //! The subsystem is spawned lazily on first [`handle`] call and lives for
 //! the process (the OS registration is cancelled at process exit, not per
-//! overlay-runtime rebuild — subscribers come and go via handles).
+//! overlay-runtime rebuild — subscribers come and go via handles). It comes up
+//! on a blocking thread and no caller waits for it (#3471): until then a
+//! subscription is quiet and there is no snapshot.
 //!
 //! Config: `overlay_netmon` (default ON) + `overlay_netmon_debounce_ms`
 //! (default 750, clamped 100–5000) via the standard env bridge
@@ -36,7 +38,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc, watch};
@@ -692,21 +694,31 @@ fn with_baselines(prev: &NetSnapshot, looked_up: ServerRoutes) -> NetSnapshot {
     base
 }
 
-/// A subscriber's view: the latest snapshot (always readable) + the delta
-/// wake-up stream. On `broadcast::error::RecvError::Lagged`, reconcile from
-/// [`Self::snapshot`] — state is never lost, only wake-ups.
+/// A subscriber's view: the latest snapshot (readable once the monitor is up)
+/// + the delta wake-up stream. On `broadcast::error::RecvError::Lagged`,
+/// reconcile from [`Self::snapshot`] — state is never lost, only wake-ups.
+#[derive(Clone)]
 pub struct NetstateHandle {
-    snap_rx: watch::Receiver<Arc<NetSnapshot>>,
-    deltas: broadcast::Sender<NetDelta>,
+    /// Set once the monitor is up.
+    snap_rx: Arc<OnceLock<watch::Receiver<Arc<NetSnapshot>>>>,
+    /// `None` once the monitor could not start: every subscription is closed,
+    /// and its owner goes back to its timers.
+    deltas: Arc<Mutex<Option<broadcast::Sender<NetDelta>>>>,
 }
 
 impl NetstateHandle {
+    /// The deltas from here on. A subscription taken before the monitor is up
+    /// hears its first one.
     pub fn subscribe(&self) -> broadcast::Receiver<NetDelta> {
-        self.deltas.subscribe()
+        match &*self.deltas.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(deltas) => deltas.subscribe(),
+            None => broadcast::channel(1).1,
+        }
     }
-    #[allow(dead_code)] // consumed by the PR-2 subscribers
-    pub fn snapshot(&self) -> Arc<NetSnapshot> {
-        self.snap_rx.borrow().clone()
+    /// The latest snapshot; `None` while the monitor is not up yet, and for
+    /// good where it could not start.
+    pub fn snapshot(&self) -> Option<Arc<NetSnapshot>> {
+        self.snap_rx.get().map(|rx| rx.borrow().clone())
     }
 }
 
@@ -768,8 +780,9 @@ impl MoveKind {
 }
 
 /// The process-wide instance, spawned lazily on first call (needs a tokio
-/// context). `None` = disabled by config or the OS backend failed to
-/// register — subscribers keep their timer fallbacks.
+/// context), which returns before the monitor is up (#3471). `None` =
+/// disabled by config — subscribers keep their timer fallbacks, as they do
+/// where the OS backend fails to register, which closes their subscriptions.
 pub fn handle() -> Option<&'static NetstateHandle> {
     static INSTANCE: OnceLock<Option<NetstateHandle>> = OnceLock::new();
     INSTANCE.get_or_init(spawn).as_ref()
@@ -783,38 +796,58 @@ fn spawn() -> Option<NetstateHandle> {
     let (raw_tx, raw_rx) = mpsc::unbounded_channel();
     // FR-156 P2b1b — a connect asks for its new address's baseline here.
     let _ = FEED.set(raw_tx.downgrade());
-    let _guard = backend::spawn(raw_tx)?;
-    let initial = Arc::new(sample_snapshot());
-    let (snap_tx, snap_rx) = watch::channel(initial.clone());
-    let (delta_tx, _keepalive_rx) = broadcast::channel(16);
-    info!(
-        ifaces = initial.ifaces.len(),
-        v4_default = initial
-            .default_v4
-            .as_ref()
-            .map(|d| d.ifref.as_str())
-            .unwrap_or("-"),
-        "netstate: network monitor up (one OS registration, process-wide)"
-    );
-    tokio::spawn(monitor(raw_rx, snap_tx, delta_tx.clone(), _guard, initial));
-    Some(NetstateHandle {
-        snap_rx,
-        deltas: delta_tx,
-    })
+    Some(start(
+        raw_rx,
+        move || {
+            let guard = backend::spawn(raw_tx)?;
+            Some((guard, sample_snapshot()))
+        },
+        sample_snapshot,
+    ))
 }
 
-async fn monitor(
+/// The monitor on `raw_rx`, started: `bring_up` registers with the OS, whose
+/// guard it returns, and takes the first sample.
+fn start<G: Send + 'static>(
     raw_rx: mpsc::UnboundedReceiver<(RawSignal, String)>,
-    snap_tx: watch::Sender<Arc<NetSnapshot>>,
-    delta_tx: broadcast::Sender<NetDelta>,
-    _guard: backend::BackendGuard,
-    prev: Arc<NetSnapshot>,
-) {
-    run_monitor(raw_rx, snap_tx, delta_tx, prev, sample_snapshot).await
+    bring_up: impl FnOnce() -> Option<(G, NetSnapshot)> + Send + 'static,
+    sampler: fn() -> NetSnapshot,
+) -> NetstateHandle {
+    let (delta_tx, _) = broadcast::channel(16);
+    let handle = NetstateHandle {
+        snap_rx: Arc::default(),
+        deltas: Arc::new(Mutex::new(Some(delta_tx.clone()))),
+    };
+    let up = bring_up();
+    let started = handle.clone();
+    tokio::spawn(async move {
+        let Some((_guard, initial)) = up else {
+            started
+                .deltas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            return;
+        };
+        let initial = Arc::new(initial);
+        let (snap_tx, snap_rx) = watch::channel(initial.clone());
+        let _ = started.snap_rx.set(snap_rx);
+        info!(
+            ifaces = initial.ifaces.len(),
+            v4_default = initial
+                .default_v4
+                .as_ref()
+                .map(|d| d.ifref.as_str())
+                .unwrap_or("-"),
+            "netstate: network monitor up (one OS registration, process-wide)"
+        );
+        run_monitor(raw_rx, snap_tx, delta_tx, initial, sampler).await
+    });
+    handle
 }
 
 /// The monitor loop, with the sampler passed in so a test can stand in a slow
-/// one. `monitor` keeps the OS registration alive for exactly as long as this
+/// one. [`start`] keeps the OS registration alive for exactly as long as this
 /// runs.
 async fn run_monitor(
     raw_rx: mpsc::UnboundedReceiver<(RawSignal, String)>,
@@ -2846,6 +2879,76 @@ sockaddrs: <DST,GATEWAY>
             during >= 3,
             "the runtime ticked {during} times during a 300 ms sample: the sample held it"
         );
+    }
+
+    /// #3471 — asking for the monitor does not wait for it: the OS
+    /// registration and the first sample run off the runtime, whose one thread
+    /// here goes on. Until they end there is no snapshot, and a subscription
+    /// taken before then hears the first delta after.
+    #[tokio::test]
+    async fn asking_for_the_monitor_does_not_wait_for_it() {
+        fn one_new_address() -> NetSnapshot {
+            // A Minor delta: it leaves the process-wide Major clock alone.
+            let mut s = NetSnapshot::default();
+            s.ifaces.insert(
+                "en9".into(),
+                IfaceSnap {
+                    v4: vec![Ipv4Addr::new(192, 0, 2, 7)],
+                    ..Default::default()
+                },
+            );
+            s
+        }
+        let (raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let asked = std::time::Instant::now();
+        let handle = start(
+            raw_rx,
+            || {
+                std::thread::sleep(Duration::from_millis(500));
+                Some(((), NetSnapshot::default()))
+            },
+            one_new_address,
+        );
+        let took = asked.elapsed();
+        assert!(
+            took < Duration::from_millis(250),
+            "asking for the monitor took {took:?}: it waited for a start of 500 ms"
+        );
+        assert!(handle.snapshot().is_none(), "the monitor is not up yet");
+        let mut deltas = handle.subscribe();
+
+        let up = async {
+            while handle.snapshot().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), up)
+            .await
+            .expect("the monitor comes up");
+        raw_tx.send((RawSignal::Addr, String::new())).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+            .await
+            .expect("a subscription from before the start hears the first delta")
+            .unwrap();
+        assert_eq!(*handle.snapshot().unwrap(), one_new_address());
+    }
+
+    /// #3471 — a monitor whose OS registration fails closes the subscriptions
+    /// taken while it was starting, and those taken after: their owners go
+    /// back to their timers (the overlay's route guard to its 2 s tick).
+    #[tokio::test]
+    async fn a_monitor_that_cannot_start_closes_its_subscriptions() {
+        use tokio::sync::broadcast::error::RecvError;
+        let (_raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let handle = start(raw_rx, || None::<((), NetSnapshot)>, NetSnapshot::default);
+        for when in ["while it starts", "once it could not"] {
+            let mut deltas = handle.subscribe();
+            let read = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
+                .await
+                .unwrap_or_else(|_| panic!("a subscription taken {when} stays open"));
+            assert_eq!(read.unwrap_err(), RecvError::Closed, "{when}");
+        }
+        assert!(handle.snapshot().is_none());
     }
 
     // ── FR-156 D6: the move the update gate waits out ────────────────────────
