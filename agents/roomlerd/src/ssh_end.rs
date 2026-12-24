@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
 //! How a Roomler SSH session ends: at its set time, as its access ends, or with
 //! its connection ([`SessionEnd`]).
 //!
