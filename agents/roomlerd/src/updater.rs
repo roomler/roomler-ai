@@ -5947,6 +5947,14 @@ async fn forward_triggers_to(
                 // /var/log/roomler and /etc/roomler; the legacy /var/log/roomler-agent and
                 // /etc/roomler-agent are migrated by the .pkg postinstall. docs/fr/FR-46
                 match queue_update_check_at(wake) {
+                    // #4484 — the file is written, and nobody reads it.
+                    Ok(()) if cfg!(target_os = "macos") && !crate::helper_gate::helper_here() => {
+                        tracing::warn!(
+                            "{asked} installs nothing: this Mac has no update helper \
+                             (com.roomler.update), so updates are manual (sudo roomlerd \
+                             self-update)"
+                        );
+                    }
                     Ok(()) if cfg!(target_os = "macos") => tracing::info!(
                         trigger = %wake.display(),
                         "{asked} queued for the root update helper (com.roomler.update); \

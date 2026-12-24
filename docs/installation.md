@@ -5639,6 +5639,28 @@ or a person who is not at the console) reads as none. The line then says the
 update installs now while the helper waits: it can be wrong toward an install
 that comes later, never toward a wait the helper does not keep.
 
+**First it looks for the helper itself (#4484).** A Mac installed with updates
+turned off has no `com.roomler.update`, and taking the marker away brings none
+back until the installer runs again: nobody reads the wake file there. So before
+it asks or wakes, the command looks for the helper's job file,
+`/Library/LaunchDaemons/com.roomler.update.plist`, which any account may do
+(`helper_seen` and `self_update_queues`, `agents/roomlerd/src/helper_gate.rs`).
+Without it the command records no ask, writes no wake, exits 0 and prints, in
+place of every line above:
+
+```text
+Nothing was queued: this Mac has no update helper (com.roomler.update), because it was installed with updates turned off. Updates here are manual.
+To install the newest release now: sudo roomlerd self-update
+To turn updates back on: remove /etc/roomler/disable-auto-update if it is there, then run the Roomler installer again.
+```
+
+A look that fails counts as a helper that is there. A job file that is there and
+not loaded (its `launchctl bootstrap` failed at the install) reads as a helper too:
+launchd loads it at the next boot.
+
+A daemon that takes an administrator's push on such a Mac still writes the wake file,
+and its log says that the push installs nothing and that updates there are manual.
+
 **Its log lines**, in `/var/log/roomler/update.log`:
 
 | Line | What it means | Where |
