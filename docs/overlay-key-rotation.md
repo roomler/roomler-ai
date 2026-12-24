@@ -145,7 +145,7 @@ a security action and each refusal has a different fix:
 | 5 | queue the same report for the *next* session, then send `rc:agent.key_rotated { rotated, old_pub, new_pub, key_epoch }` on this one; a P3-3 loop notes what it sent, for step 1a; then the arm gives the pump 300 ms | `rotated` | `agents/roomlerd/src/signaling.rs:4930-4959`, `:7928` |
 | 6 | close every peer, tunnel peer and QUIC peer this org loop carries (the `Goodbye` teardown), end the control socket with a close frame and read to the server's answer (#4780, [below](#how-a-rotations-end-reads-on-the-pod-4780)), return `ConnectError::KeyRotated { secret, epoch }` | — | `agents/roomlerd/src/signaling.rs:7932-7947`, `:10363-10369`, `:2277` |
 | 7 | the loop adopts the key + epoch into its one config snapshot and re-enters `connect_once` **immediately** — one device re-joining, not a fleet event, so no stagger | — | `agents/roomlerd/src/signaling.rs:1906-1933` |
-| 8 | `overlay::maybe_start` sees the fingerprint change (it includes the public key), rebuilds the runtime; the join carries the new key and epoch | — | `agents/roomlerd/src/overlay.rs:420` |
+| 8 | `overlay::maybe_start` sees the fingerprint change (it includes the public key), rebuilds the runtime; the join carries the new key and epoch | — | `agents/roomlerd/src/overlay.rs:416` |
 
 ⚠️ **Persist before anything else.** A key that is not written down would be lost at
 the next restart and the device would come back as the identity it just retired —
@@ -381,7 +381,7 @@ under `enforce`, failing closed like the uniqueness check above it.
 reason is `Unknown` — the fallback shipped in the same commit as `supports_join_refusal`
 (#1081) — so they log the refusal at ERROR with its detail, record it for
 `roomler status`, and neither retry nor tear down
-(`agents/roomlerd/src/overlay.rs:1040`). An agent before 0.4.41 never advertised
+(`agents/roomlerd/src/overlay.rs:1036`). An agent before 0.4.41 never advertised
 `supports_join_refusal`, is sent no frame, and waits on a netmap that does not come; the
 server's log and audit carry the reason.
 
@@ -502,7 +502,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | audit DAO + index plan | `crates/services/src/dao/key_rotation_audit.rs`; `crates/modules/network/src/lib.rs:915-923` |
 | device handler · re-send · ceiling · adoption on reconnect | `agents/roomlerd/src/signaling.rs:7905-7948` → `key_order()` `:4754-4964`, `:4465-4507`, `:4509-4530`, `:1906-1933` |
 | the socket's end (#4780): `end_on_key_rotation` · `close_control_socket` · its answer's bound · the cells | `agents/roomlerd/src/signaling.rs:10363-10369`, `:10398-10412`, `:10377`; `control_close_tests` `:17261` |
-| FR-155 P3-3: the wait · the look · the gate · the bind | `agents/roomlerd/src/key_order.rs` (`when` `:56-64`, `with_table_sessions` `:66-74`, `look_interval` `:76-82`, `KeyOrders::arrived` `:155-207`, `carried` `:221-230`); the look `agents/roomlerd/src/signaling.rs:3370-3408`, its interval `:2808-2810`, the bind `:1605-1607`, `OrgCtx.key_orders` `:878-883`; the gate and the switch `agents/roomlerd/src/app.rs:4944-4945`, `:4953-4959`, `:4973`, `:5856`; P3-2's two reads of the same count `agents/roomlerd/src/credential_rotation.rs:1131`, `:1157` |
+| FR-155 P3-3: the wait · the look · the gate · the bind | `agents/roomlerd/src/key_order.rs` (`when` `:56-64`, `with_table_sessions` `:66-74`, `look_interval` `:76-82`, `KeyOrders::arrived` `:155-207`, `carried` `:221-230`); the look `agents/roomlerd/src/signaling.rs:3370-3408`, its interval `:2808-2810`, the bind `:1605-1607`, `OrgCtx.key_orders` `:878-883`; the gate and the switch `agents/roomlerd/src/app.rs:4944-4945`, `:4953-4959`, `:4973`, `:5860`; P3-2's two reads of the same count `agents/roomlerd/src/credential_rotation.rs:1131`, `:1157` |
 | FR-155 P3-3 cells | `agents/roomlerd/src/key_order.rs:233-351` (M43's gate, M46's look, M49's P3-3 part); `agents/roomlerd/src/signaling.rs:16237-17087`, `key_order_tests` (M18's P3-3 part, M43 to M48); `agents/roomlerd/src/credential_rotation.rs:2241` (M49's P3-2 part); `agents/roomlerd/src/remote_config.rs:2482` (M16) |
 | mint · persist | `agents/roomlerd/src/key_rotation.rs`; `agents/roomlerd/src/remote_config.rs:1003-1036` |
 | kill switch · epoch | `crates/agent-core/src/config.rs:1119-1124`, `:1962-1967`, `:2092-2094`; `config_surface.rs:1299-1306` |

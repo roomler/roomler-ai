@@ -768,7 +768,7 @@ restart` under exec's own gates.
 writes the file that the daemon holding the control socket loaded at its start
 (`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5179`, in the `run_cmd`
 that registered that file's fallbacks at `:4387`). `roomler config set` writes the
-same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1672`), so the
+same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1656`), so the
 next start reads either the same way:
 
 - that daemon's own sessions and tunnels read the value as `ICE_HOST_IPV6`'s

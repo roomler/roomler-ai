@@ -1454,8 +1454,8 @@ match this node`), and an org-relay grant that needs them is refused.
   So the child usually exits before the daemon's run loop has heard the stop,
   and #1867's WARN used to go out on every restart. The daemon now marks its
   stop as the first thing each arm of `run`'s shutdown `select!` does
-  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6165`, `:6201`,
-  `:6213`). After the child exits, the supervisor waits out the first part of
+  (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6172`, `:6208`,
+  `:6220`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
   `crates/tunnel-core/src/overlay/netstate.rs:1725`), before it says anything:
 
@@ -1657,7 +1657,7 @@ an installer the old daemon started is still running.
 | macOS | a utun is a socket, and macOS takes no close-on-exec flag at `socket()`, so the descriptor is marked on the line after the create | create → mark. The long-lived children and every child that runs a caller's code sweep everything above stderr ([`roomler-ssh.md`](roomler-ssh.md#interactive-sessions-p4a-unix-p4b-windows)) |
 | Windows | Wintun has no descriptor to inherit | — |
 
-`tun_kernel_tests` (`agents/roomlerd/src/overlay.rs:1415`) checks it against a
+`tun_kernel_tests` (`agents/roomlerd/src/overlay.rs:1411`) checks it against a
 real kernel in CI, as root.
 
 ### A Mac's utun: its own address as peer, and the block routed on it (#4117)
@@ -1965,7 +1965,7 @@ Each org's list is now decided by that org's own control socket and runtime (`fn
   `overlay::runtime_alive` (`agents/roomlerd/src/overlay.rs:122`): the tenant's
   runtime slot exists and its event channel is open. The daemon builds its
   LocalAPI state only with that probe (`DaemonState::for_daemon`,
-  `localapi_state.rs:621`, from `agents/roomlerd/src/app.rs:5453`); the
+  `localapi_state.rs:604`, from `agents/roomlerd/src/app.rs:5453`); the
   constructor without one is test-only.
 - **The mark** (`PeerInfo::control_down`, `crates/localapi/src/lib.rs:1088`) is
   additive. Its `since_ms` is when this device lost that socket, stamped by the
