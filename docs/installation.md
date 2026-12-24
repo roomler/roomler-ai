@@ -46,7 +46,7 @@ The Welcome page opens with a role already picked, which the person can change
 before anything happens: the background service on a machine with nothing
 installed, and an existing install's own flavour otherwise, so a default never
 switches a flavour or changes a device's security posture. Rust decides
-(`agents/roomler-setup/src/role.rs:349`, `default_role`, carried as
+(`agents/roomler-setup/src/role.rs:331`, `default_role`, carried as
 `defaultRole` on the detection); the SPA only applies it, when nothing is picked
 yet, and never saves it (a click does). The "Join the overlay network" box keeps
 its per-OS default, ticked for every preselected daemon role.
@@ -90,7 +90,7 @@ token at enrollment either way.
   clock, so a wall-clock step does not move it. It is used for 5
   minutes by either clock; after that the check asks the server again
   (`agents/roomler-setup/src/server_clock.rs:112`).
-- **The verdict** (`agents/roomler-setup/src/commands.rs:634`, `judge_expiry`):
+- **The verdict** (`agents/roomler-setup/src/commands.rs:608`, `judge_expiry`):
 
 | The server's clock | Expired by the server's clock | Expired by this computer's clock only | Neither |
 |---|---|---|---|
@@ -98,7 +98,7 @@ token at enrollment either way.
 | unknown: no answer, no `Date` that parses, or an answer that is not the server's own | (cannot be known) | warns; Continue stays enabled | continues |
 
 A token with no `exp` blocks, as before. The macOS second token follows the same rule
-(`agents/roomler-setup/src/front/app.js:1110`, `rootTokenProblem`). The expiry the page shows
+(`agents/roomler-setup/src/front/app.js:1105`, `rootTokenProblem`). The expiry the page shows
 ("in N min", "N min ago") is counted on the server's clock when the wizard has a reading of it.
 
 ### The install page: a list of steps, and a failure that says why (#3432, #3590)
@@ -123,7 +123,7 @@ flowchart LR
 ```
 
 **The checklist.** Each pipeline starts the tracker with the steps every run of
-it takes (`Steps::started`, `agents/roomler-setup/src/steps.rs:380`): on Windows
+it takes (`Steps::started`, `agents/roomler-setup/src/steps.rs:377`): on Windows
 preflight, resolve, download, verify, package, enroll
 (`agents/roomler-setup/src/orchestrator_agent.rs:216`); for the tunnel client
 preflight, resolve, download, verify, extract, integrate, enroll
@@ -131,15 +131,15 @@ preflight, resolve, download, verify, extract, integrate, enroll
 preflight, package, the person's steps
 (`agents/roomler-setup/src/orchestrator_unix.rs:115`). The begin and end marks
 the opt-in diagnostics already record move the rows (`Steps::begin`,
-`steps.rs:392`). A step the plan does not name (the service restart, the
+`steps.rs:389`). A step the plan does not name (the service restart, the
 companion, the anchor, the root half) gets its row where the run is when it
-begins (`steps.rs:253`), and a pending row the run passes over is dropped: it
+begins (`steps.rs:250`), and a pending row the run passes over is dropped: it
 did not apply. After every change the tracker sends the whole checklist as one
 `ProgressEvent::Steps { rows }` snapshot
 (`crates/roomler-setup-core/src/progress.rs:227`, each row a
 `StepRow { step, state, label, detail }`, `progress.rs:247`), and the page draws
-the last one (`handleProgress`, `agents/roomler-setup/src/front/app.js:1777`;
-`renderInstall`, `app.js:1857`).
+the last one (`handleProgress`, `agents/roomler-setup/src/front/app.js:1766`;
+`renderInstall`, `app.js:1845`).
 
 | Row state | When | The page shows |
 |---|---|---|
@@ -151,15 +151,15 @@ the last one (`handleProgress`, `agents/roomler-setup/src/front/app.js:1777`;
 | `not_reached` | the run failed before it | –, dimmed |
 | `warning` | a warning-class event, a row of its own after the step it came in | ⚠ and its words |
 
-The looks are `agents/roomler-setup/src/front/styles.css:318-326`.
+The looks are `agents/roomler-setup/src/front/styles.css:318-325`.
 
-Every event is placed in one exhaustive match (`seen`, `steps.rs:568`), so a new
+Every event is placed in one exhaustive match (`seen`, `steps.rs:553`), so a new
 event does not compile until it says what it does to the checklist.
 `PreflightWarning`, `AnchorSkipped`, `DaemonRestartSkipped`, `CompanionAbsent`
 and `ElevationUnavailable` each keep a row of their own, in the order they came
-(`steps.rs:292`). A progress event (the version resolved, the checksum, the
+(`steps.rs:289`). A progress event (the version resolved, the checksum, the
 signer, the installer's exit, the preflight's words) replaces only its own
-step's words (`steps.rs:308`); the download's ticks and a script's lines have
+step's words (`steps.rs:305`); the download's ticks and a script's lines have
 panels of their own. The daemon's and the companion's downloads are separate
 rows. No row names an MSI flavour: `AssetResolving` is drawn nowhere, and the
 preflight says what is installed here already and what the install does to it,
@@ -168,22 +168,22 @@ in a person's words (`label_existing`, `orchestrator_agent.rs:1798`,
 "Roomler is installed for the whole computer (version 0.4.207): this install
 replaces it". A switch to the other kind is the switch's warning row to say.
 Done lists every warning the run raised, each once (`Steps::warnings`,
-`steps.rs:494`, into `DoneReport.warnings`,
-`agents/roomler-setup/src/commands.rs:771`; `renderDone`, `app.js:1946`): the
+`steps.rs:479`, into `DoneReport.warnings`,
+`agents/roomler-setup/src/commands.rs:745`; `renderDone`, `app.js:1934`): the
 anchor's note there carries only its manual command.
 
 **The failure.** An error site hands over the error itself (`.or_fail(code)`
 takes an error, never a `String`) and adds what it was doing with
 `.context(…)`, so no site can format the cause away. The tracker first settles
-every row (`steps.rs:327`: the open step fails and each pending row reads not
-reached) and sends them, then builds the failure (`fail_as`, `steps.rs:542`,
+every row (`steps.rs:324`: the open step fails and each pending row reads not
+reached) and sends them, then builds the failure (`fail_as`, `steps.rs:527`,
 which calls `Failure::build`, `agents/roomler-setup/src/failure.rs:129`, the one
 place the words are made). The step is the tracker's open step, never the
 site's say. One function sends the terminal
 `ProgressEvent::Error { step, kind, status, words, chain }`
 (`progress.rs:216`) to the page and the replay log and writes the same line to
 the wizard's log (`conclude`, `failure.rs:187`). The page titles it "Install
-failed at: ‹the failed row's label›" (`app.js:1900`), shows the words, and keeps
+failed at: ‹the failed row's label›" (`app.js:1888`), shows the words, and keeps
 the whole chain under Details.
 
 The kind (`Kind`, `failure.rs:46`) is decided by walking the error's causes and
@@ -6101,8 +6101,8 @@ codes as text, as it always did: it is a terminal, and no Roomler binary turns V
 processing on.
 
 The readers. The Setup wizard shows the install script's lines as text and strips
-nothing (`agents/roomler-setup/src/front/app.js:1813`, written with `textContent` at
-`:1928`), so a daemon's enrollment lines there read `[2m…[0m` before this change; it
+nothing (`agents/roomler-setup/src/front/app.js:1802`, written with `textContent` at
+`:1916`), so a daemon's enrollment lines there read `[2m…[0m` before this change; it
 keeps them in memory only. The scripts that strip the codes with `sed`
 (`scripts/e2e-nightly.sh:258`, `scripts/fr139-restart-cell.sh:126`,
 `scripts/aws-testbox/guest-roomlerd.sh:31`) change nothing on plain text, and the PoP
