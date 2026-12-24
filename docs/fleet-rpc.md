@@ -124,7 +124,7 @@ Its SYSTEM service keeps each cancel for as long as a request may run, the last
 its result says the caller cancelled it (`cancelled_first`,
 [`exec_service.rs:2343`](../agents/roomlerd/src/exec_service.rs#L2343)). A
 running command is killed with its process tree (`ExecEngine::cancel`,
-[`exec.rs:2124`](../agents/roomlerd/src/exec.rs#L2124)).
+[`exec.rs:2157`](../agents/roomlerd/src/exec.rs#L2157)).
 What each caller does with the delivery:
 
 | `ExecDelivery` | What it means | The read loop | The service route |
@@ -826,6 +826,16 @@ roomler exec "Office PC" -- hostname      # a dashboard display name works too
 roomler diag host winhost-a
 roomler diag pair DEVBOX winhost-a
 ```
+
+The command reaches the device's shell as it was sent, whoever it runs as: its
+quotes, spaces and backslashes included. Windows hands a program one line, which
+PowerShell and `cmd /C` read by two rules, so each gets its own form
+(`shell_argument`, `agents/roomlerd/src/exec.rs:608`): PowerShell one argument
+with the quotes in it escaped, `cmd` the text between two quotes. Up to 0.4.256 a
+double quote broke a PowerShell command that ran as the signed-in person, and a
+`--shell cmd` command under any account. The shell you type in reads quotes too,
+so give the command as one argument:
+`roomler exec devbox -- 'Write-Output "two  spaces"'`.
 
 Exit status mirrors the remote command's, so `roomler exec` composes in a
 script: a refusal or failure is non-zero here too, never a silent 0.
