@@ -231,3 +231,62 @@ fn id_in(value: &str) -> Option<ObjectId> {
     };
     ObjectId::parse_str(hex).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    const NAME: &str = "alert_record::tests::an_alert_after_a_question_to_the_filters_is_kept";
+    const CHILD: &str = "ROOMLER_TEST_ALERT_RECORD_CHILD";
+
+    fn alert(text: &str) {
+        tracing::warn!(alert = "kept", "{text}");
+    }
+
+    /// A library asks whether a line would be logged, and logs none (isahc
+    /// does for each push). The two layers' filters must not take that answer
+    /// for the next alert of the same thread.
+    ///
+    /// In a process of its own, whose one subscriber is this one, as in the
+    /// server. Beside a second one (`roomler_log_capture` holds two) tracing
+    /// asks the filters again for every line, and the fault does not show.
+    #[test]
+    fn an_alert_after_a_question_to_the_filters_is_kept() {
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout);
+            let failed = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success() && said.contains("1 passed"),
+                "{said}{failed}"
+            );
+            return;
+        }
+
+        let log = roomler_log_capture::Captured::default();
+        let alerts = Alerts::default();
+        let printed = roomler_log_capture::layer(log.clone())
+            .with_filter(EnvFilter::new("warn,roomler_ai_api=debug"));
+        tracing_subscriber::registry()
+            .with(printed)
+            .with(alerts.layer())
+            .init();
+
+        alert("the first");
+        let _ = log::log_enabled!(target: "isahc::handler", log::Level::Debug);
+        alert("after a question of the log crate");
+        let _ = tracing::enabled!(tracing::Level::INFO);
+        alert("after a question of tracing");
+
+        let text = log.text();
+        let lines = text.lines().filter(|l| l.contains("alert=")).count();
+        assert_eq!((lines, alerts.take().len()), (3, 3), "{text}");
+    }
+}

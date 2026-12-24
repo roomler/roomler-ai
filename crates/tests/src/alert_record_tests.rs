@@ -56,7 +56,7 @@ async fn a_line_with_an_alert_is_a_row_with_its_ids_and_no_text() {
         id: ObjectId,
     }
     let log = logged("info", &alerts, || {
-        let e = "connect to 192.0.2.7:27017 refused";
+        let e = format!("192.0.2.7:27017 refused {:?}", doc! { "user_id": person });
         let node_ref = Node { id: device };
         tracing::warn!(
             %tenant, room = %room, ?node_ref, user = %person, user_id = ?Some(person.to_hex()),
