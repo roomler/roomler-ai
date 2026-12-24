@@ -5080,7 +5080,7 @@ flowchart TD
   The daemon hears the end only once the mesh carries it: within about a
   minute when the session had output in flight, and at the SSH server's
   10-minute inactivity timeout for a quiet one
-  (`agents/roomlerd/src/ssh.rs:689`). Since FR-156 P1 a quiet one stops
+  (`agents/roomlerd/src/ssh.rs:690`). Since FR-156 P1 a quiet one stops
   counting sooner, 90 s after its client's last packet, so a recheck later
   than that does not hold for it. So a recheck that the gate would defer
   for live work beside a move in the last 10 min holds instead. It runs no
