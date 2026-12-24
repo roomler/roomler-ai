@@ -53,16 +53,17 @@
 #   -SkipDesktop    daemon roles: don't fetch roomler-desktop.exe.
 #   -Uninstall      remove Roomler from this box: every Roomler MSI product
 #                   (either flavour, under its current name or the one it had
-#                   before FR-133) registered for this user (HKCU) or
-#                   machine-wide (HKLM; needs elevation), plus the
+#                   before FR-133) installed for this account (no elevation
+#                   needed) or machine-wide (needs elevation), plus the
 #                   tunnel-client archive install and script-copied leftovers.
-#                   Ignores -Role.
+#                   Another account's per-user install is that account's to
+#                   remove. Ignores -Role.
 #   -AllowElevated  skip the elevated-shell refusal for the per-user roles.
 #                   A per-user install from an elevated shell registers in
 #                   the ELEVATING account's profile (HKCU + %LOCALAPPDATA%):
 #                   under over-the-shoulder elevation that is the ADMIN's
-#                   profile, so the interactive user's Settings > Apps never
-#                   shows it and the autostart lands in the wrong account.
+#                   profile, so the interactive user can neither run nor
+#                   remove it and the autostart lands in the wrong account.
 #                   Only use this on UAC-disabled boxes where the shell is
 #                   unavoidably full-token.
 #
@@ -108,7 +109,7 @@ function Test-MsiWorked([int]$code, [string]$what) {
 }
 
 # FR-133 P1 -- the name Apps & Features lists each MSI under (its ARP
-# DisplayName). Both lookups below match these EXACT names: a 'Roomler*'
+# DisplayName). Get-RoomlerProduct matches these EXACT names: a 'Roomler*'
 # wildcard would also catch another product. An upgrade replaces the entry --
 # Windows Installer matches it by the MSI's UpgradeCode, never by this name --
 # but a machine installed before FR-133 P1 keeps its old entry until then, so
@@ -118,6 +119,32 @@ function Test-MsiWorked([int]$code, [string]$what) {
 # It goes once no machine can still carry an install from before P1.
 $MsiNamesPerUser    = @('Roomler', 'Roomler Agent')
 $MsiNamesPerMachine = @('Roomler (per-Machine)', 'Roomler Agent (per-Machine)')
+
+# #3331 -- the Roomler MSI products that are installed: this account's per-user one
+# and the machine's. Windows Installer keeps a record of each where it belongs, in
+# the account's hive or in the machine's, so that says whose it is. The hive of the
+# entry in Apps does not: Windows 11 puts a per-user one under HKLM too, for every
+# account to see, and it read there as a per-Machine install.
+function Get-RoomlerProduct {
+    foreach ($r in @(
+        @{ PerUser = $true;  Names = $MsiNamesPerUser;    Path = 'HKCU:\Software\Microsoft\Installer\Products' },
+        @{ PerUser = $false; Names = $MsiNamesPerMachine; Path = 'HKLM:\SOFTWARE\Classes\Installer\Products' }
+    )) {
+        foreach ($k in @(Get-ChildItem $r.Path -ErrorAction SilentlyContinue)) {
+            $name = $k.GetValue('ProductName')
+            if (($r.Names -notcontains $name) -or ($k.PSChildName -notmatch '^[0-9A-Fa-f]{32}$')) { continue }
+            # The key's name is the ProductCode with the digits of each part
+            # reversed, and the version is one number: 8 bits, 8 bits, 16 bits.
+            $digits = 7, 6, 5, 4, 3, 2, 1, 0, 11, 10, 9, 8, 15, 14, 13, 12, 17, 16, 19, 18, 21, 20, 23, 22, 25, 24, 27, 26, 29, 28, 31, 30
+            $code = [guid](-join ($digits | ForEach-Object { $k.PSChildName[$_] }))
+            $v = [long]$k.GetValue('Version')
+            @{
+                PerUser = $r.PerUser; Name = $name; Code = $code.ToString('B').ToUpper()
+                Version = '{0}.{1}.{2}' -f ($v -shr 24), (($v -shr 16) -band 0xFF), ($v -band 0xFFFF)
+            }
+        }
+    }
+}
 
 function Test-Elevated {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -204,12 +231,12 @@ if ($machineRole -and -not $DownloadOnly -and -not $Uninstall -and -not (Test-El
 }
 
 # Mirror-image guard: the per-user roles must NOT run elevated. A perUser
-# MSI registers its Add/Remove record ONLY in the installing account's HKCU
+# MSI is registered for the installing account alone, in its HKCU
 # (WiX InstallScope='perUser' emits no ALLUSERS), and %LOCALAPPDATA% follows
 # the same token -- under over-the-shoulder elevation (admin credentials for
 # a standard user's UAC prompt, the norm on corp boxes) BOTH land in the
-# ADMIN's profile: the interactive user's Settings > Apps never shows the
-# install and the Scheduled Task autostart belongs to the wrong account.
+# ADMIN's profile: the install is not the interactive user's to run or
+# remove and the Scheduled Task autostart belongs to the wrong account.
 # Field report 2026-07-31 (winhost-a): invisible daemon-user install ->
 # blind re-install -> two flavours on one box. -AllowElevated overrides for
 # UAC-disabled boxes where every shell is unavoidably full-token.
@@ -298,26 +325,17 @@ function Install-Daemon {
     }
     Say "installed: $installDir (roomlerd.exe + roomler.exe on PATH for new shells)"
 
-    # Surface WHERE this install registered + the uninstall escape hatch. A
-    # perUser MSI's Add/Remove record lives ONLY in the installing account's
-    # HKCU, so print the product code here -- removal must never depend on
-    # the user finding an entry in Settings > Apps.
-    $uninstRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
-    $msiNames = $MsiNamesPerMachine
-    if ($Role -eq 'daemon-user') {
-        $uninstRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
-        $msiNames = $MsiNamesPerUser
-    }
-    $arp = Get-ChildItem $uninstRoot -ErrorAction SilentlyContinue |
-        ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } |
-        Where-Object { $msiNames -contains $_.DisplayName } |
-        Select-Object -First 1
-    if ($arp) {
-        $hive = ($uninstRoot -split ':')[0]
-        Say ("registered: '" + $arp.DisplayName + "' " + $arp.DisplayVersion + " in " + $hive + " (account: " + $env:USERNAME + ")")
-        Say ("uninstall later with: msiexec /x " + $arp.PSChildName + "  (or re-run this script with -Uninstall)")
+    # Surface WHOSE install this is + the uninstall escape hatch: print the
+    # product code here -- removal must never depend on the user finding an
+    # entry in Settings > Apps.
+    $whose = 'for the whole computer'
+    if ($Role -eq 'daemon-user') { $whose = "for the account $env:USERNAME" }
+    $product = Get-RoomlerProduct | Where-Object { $_.PerUser -eq ($Role -eq 'daemon-user') } | Select-Object -First 1
+    if ($product) {
+        Say ("registered: '" + $product.Name + "' " + $product.Version + " " + $whose)
+        Say ("uninstall later with: msiexec /x " + $product.Code + "  (or re-run this script with -Uninstall)")
     } else {
-        Warn "no Roomler entry found in $uninstRoot after install -- uninstall via: install.ps1 -Uninstall"
+        Warn "Windows Installer has no record of this install $whose -- uninstall via: install.ps1 -Uninstall"
     }
 
     if (-not $SkipDesktop) { Install-Desktop -InstallDir $installDir }
@@ -498,31 +516,14 @@ function Test-OwnTask([string]$Name, [string]$Sid) {
 }
 
 function Uninstall-Roomler {
-    # 1) MSI products, both hives. HKCU = perUser flavour (visible only to
-    #    the account that installed it -- the reason -Uninstall exists);
-    #    HKLM = perMachine flavours (need elevation to remove).
-    $roots = @(
-        @{ Hive = 'HKCU'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' },
-        @{ Hive = 'HKLM'; Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' }
-    )
-    #    Either flavour, under its current name or its pre-FR-133 one (the
-    #    $MsiNames* lists at the top): a machine installed before FR-133 P1
-    #    still lists the old name.
-    $msiNames = $MsiNamesPerUser + $MsiNamesPerMachine
-    $found = @()
-    foreach ($r in $roots) {
-        Get-ChildItem $r.Path -ErrorAction SilentlyContinue |
-            ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } |
-            Where-Object { ($msiNames -contains $_.DisplayName) -and $_.PSChildName -like '{*}' } |
-            ForEach-Object {
-                $found += @{ Hive = $r.Hive; Code = $_.PSChildName; Name = $_.DisplayName; Version = $_.DisplayVersion }
-            }
-    }
+    # 1) MSI products: this account's per-user one, which it removes without
+    #    elevation, and the per-Machine one, which needs it (#3331).
+    $found = @(Get-RoomlerProduct)
     if ($found.Count -eq 0) {
-        Say "no Roomler MSI registered for this account or machine-wide."
+        Say "no Roomler MSI registered for the account $env:USERNAME or machine-wide."
     }
     foreach ($p in $found) {
-        if ($p.Hive -eq 'HKLM' -and -not (Test-Elevated)) {
+        if (-not $p.PerUser -and -not (Test-Elevated)) {
             Warn ("'" + $p.Name + "' " + $p.Version + " is a perMachine install -- re-run -Uninstall from an")
             Warn ("ELEVATED PowerShell to remove it, or run: msiexec /x " + $p.Code + " /qn")
             continue
@@ -539,7 +540,7 @@ function Uninstall-Roomler {
         # shared Roomler of a release before #3801 is ended only when it runs
         # as this account, because an elevated run would end another
         # account's daemon too.
-        if ($p.Hive -eq 'HKCU') {
+        if ($p.PerUser) {
             $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
             foreach ($t in @("Roomler-$sid", 'Roomler')) {
                 if ($t -eq 'Roomler' -and -not (Test-OwnTask $t $sid)) { continue }
@@ -547,7 +548,7 @@ function Uninstall-Roomler {
             }
         }
         else { try { Stop-Service -Name Roomler -Force -ErrorAction SilentlyContinue } catch {} }
-        Say ("uninstalling '" + $p.Name + "' " + $p.Version + " (" + $p.Code + ", " + $p.Hive + ")")
+        Say ("uninstalling '" + $p.Name + "' " + $p.Version + " (" + $p.Code + ")")
         $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList ("/x " + $p.Code + " /qn /norestart") -Wait -PassThru
         if (Test-MsiWorked $proc.ExitCode 'finish the uninstall') { Say "uninstalled." } else { Warn ("msiexec /x exited " + $proc.ExitCode) }
     }
