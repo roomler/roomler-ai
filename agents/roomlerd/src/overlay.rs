@@ -413,10 +413,6 @@ pub async fn maybe_start(
             None
         };
 
-    // #4461 — a fresh runtime holds no peer yet, and the channel may still hold
-    // the last list of the one before it.
-    peer_view.send_replace(OverlayView::default());
-
     let rt = OverlayRuntime::new_relay(keypair, outbound, tun_factory, OVERLAY_MTU)
         // FR-40 — the epoch persisted next to the key, bumped per rotation;
         // sent as `key_epoch` on the join.
@@ -1590,5 +1586,74 @@ mod runtime_alive_tests {
             .unwrap_or_else(|e| e.into_inner())
             .remove(tenant);
         assert!(!runtime_alive(tenant), "the overlay was turned off");
+    }
+}
+
+#[cfg(all(test, feature = "overlay-netstack"))]
+mod fresh_view_tests {
+    use super::*;
+
+    /// #4461 — a fresh runtime starts from an empty view: the org's channel may
+    /// hold the last one of a runtime that ended. One that is re-attached
+    /// keeps what it published, for it still carries those peers.
+    ///
+    /// The runtimes this starts never run: a current-thread test polls no
+    /// spawned task before it ends, so nothing binds and nothing joins.
+    #[tokio::test]
+    async fn a_fresh_runtime_clears_the_view_and_a_reattached_one_keeps_it() {
+        // A tenant and a port no other test uses: both maps are process-global.
+        let tenant = "t-4461-fresh-view";
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::test_fixture();
+        cfg.tenant_id = tenant.into();
+        cfg.overlay_enabled = true;
+        cfg.overlay_wg_secret_key = Some(WgKeypair::generate().secret_base64());
+        cfg.netstack_socks_port = Some(41084);
+        let services = crate::ssh::SessionServices {
+            power_activity: None,
+            asker: crate::ssh::Asker::Here {
+                broker: crate::consent::ConsentBroker::new(
+                    crate::consent::Mode::AutoGrant,
+                    dir.path().join("consent"),
+                )
+                .expect("a consent folder"),
+                indicator: crate::indicator::ViewerIndicator::disabled(),
+                companion: crate::companion::Companion::Fixed(false),
+            },
+            activity: None,
+        };
+        let (view, _) = watch::channel(OverlayView::default());
+        let (outbound, _outbound_rx) = mpsc::channel(8);
+        let start = || {
+            maybe_start(
+                &cfg,
+                crate::token_slot::TokenSlot::new("token"),
+                outbound.clone(),
+                view.clone(),
+                Default::default(),
+                services.clone(),
+            )
+        };
+        let published = OverlayView {
+            self_ip: Some("100.64.0.9".into()),
+            ..Default::default()
+        };
+
+        view.send_replace(published.clone());
+        start().await.expect("a fresh runtime");
+        assert_eq!(view.borrow().self_ip, None, "the last runtime's view");
+
+        view.send_replace(published);
+        start().await.expect("the same runtime, re-attached");
+        assert!(
+            view.borrow().self_ip.is_some(),
+            "a running mesh keeps its view"
+        );
+
+        RUNTIME_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tenant);
+        release_org(tenant);
     }
 }

@@ -5733,7 +5733,7 @@ async fn run_cmd(
         let rc_sessions_org = rc_sessions.clone();
         let org_cfg = cfg.for_org(&org);
         // Registered: this is what lets `peers` show this org.
-        let org_view_tx = localapi_state::org_view(&org_views, &org.label);
+        let org_view_tx = localapi_state::org_view(&org_views, &org);
         let org_slot: signaling::RttSampleSlot = Default::default();
         let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
             env!("CARGO_PKG_VERSION").to_string(),
@@ -5905,7 +5905,7 @@ async fn run_cmd(
                 };
                 let org_cfg = base.for_org(&org);
                 // #4461 — the org's own channel, when its loop is re-spawned.
-                let org_view_tx = localapi_state::org_view(&org_views_for_join, &org.label);
+                let org_view_tx = localapi_state::org_view(&org_views_for_join, &org);
                 let org_slot: signaling::RttSampleSlot = Default::default();
                 let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
                     env!("CARGO_PKG_VERSION").to_string(),

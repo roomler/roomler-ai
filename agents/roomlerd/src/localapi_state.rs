@@ -587,19 +587,22 @@ pub type RuntimeAlive = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// [`org_view`].
 pub type OrgViewRegistry = Arc<Mutex<Vec<(String, watch::Sender<OverlayView>)>>>;
 
-/// #4461 — the channel the overlay runtime of the org `label` publishes its
+/// #4461 — the channel the overlay runtime of `org` publishes its
 /// view to: the one the org has when its loop is spawned again, else a new one.
 /// ⚠️ One an org for the daemon's life, never one a loop: a runtime outlives
 /// the loop that started it, and the next loop re-attaches it with its channel
 /// unread (`overlay::maybe_start`), so a new one could stay empty while the
 /// old one holds the org's live peers.
-pub fn org_view(views: &OrgViewRegistry, label: &str) -> watch::Sender<OverlayView> {
+pub fn org_view(
+    views: &OrgViewRegistry,
+    org: &crate::config::OrgEntry,
+) -> watch::Sender<OverlayView> {
     let mut views = views.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, tx)) = views.iter().find(|(l, _)| l == label) {
+    if let Some((_, tx)) = views.iter().find(|(key, _)| *key == org.label) {
         return tx.clone();
     }
     let (tx, _) = watch::channel(OverlayView::default());
-    views.push((label.to_owned(), tx.clone()));
+    views.push((org.label.clone(), tx.clone()));
     tx
 }
 
@@ -5416,7 +5419,7 @@ pub(crate) mod tests {
         let ended = Arc::new(Mutex::new("t1"));
         let probe_ended = ended.clone();
         let views: OrgViewRegistry = Default::default();
-        org_view(&views, "acme").send_replace(view_of("acme", "100.64.1.1"));
+        org_view(&views, &org_entry("acme", "t1")).send_replace(view_of("acme", "100.64.1.1"));
         let st = probed_state(
             "ended-up",
             &up,
@@ -5450,15 +5453,85 @@ pub(crate) mod tests {
             .with_org_views(views.clone());
         let listed = || -> Vec<String> { st.peers().into_iter().map(|p| p.node_id).collect() };
 
-        let first = org_view(&views, "acme");
+        let first = org_view(&views, &org_entry("acme", "t1"));
         first.send_replace(view_of("before", "100.64.1.1"));
         assert_eq!(listed(), ["n2", "before"]);
 
-        let again = org_view(&views, "acme");
+        let again = org_view(&views, &org_entry("acme", "t1"));
         first.send_replace(view_of("reattached", "100.64.1.2"));
         assert_eq!(listed(), ["n2", "reattached"]);
         again.send_replace(view_of("fresh", "100.64.1.3"));
         assert_eq!(listed(), ["n2", "fresh"]);
+    }
+
+    /// The config entry a secondary's view is registered under.
+    fn org_entry(label: &str, tenant: &str) -> crate::config::OrgEntry {
+        crate::config::OrgEntry {
+            label: label.into(),
+            server_url: "https://example.invalid".into(),
+            ws_url: None,
+            agent_token: "token".into(),
+            agent_id: format!("agent-{label}"),
+            tenant_id: tenant.into(),
+            enabled: true,
+            overlay_mode: Default::default(),
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+        }
+    }
+
+    /// Each listed peer as "org/node", for a device whose rows are the
+    /// primary and `rows`, every socket up and every runtime running.
+    fn listed_of(tag: &str, rows: &[(&str, &str)], views: OrgViewRegistry) -> Vec<String> {
+        let up = Arc::new(AtomicBool::new(true));
+        let mut all = vec![org_row("primary", "t0", true, &up, 0)];
+        all.extend(rows.iter().map(|(l, t)| org_row(l, t, false, &up, 0)));
+        let st = probed_state(tag, &up, view(), Arc::new(|_: &str| true))
+            .with_orgs(Arc::new(Mutex::new(all)))
+            .with_org_views(views);
+        st.peers()
+            .iter()
+            .map(|p| format!("{}/{}", p.org, p.node_id))
+            .collect()
+    }
+
+    /// #4461 — an org added under the label of one that left (`org rm` frees
+    /// it while the daemon runs on) lists its own peers alone. Nothing ends the
+    /// left org's runtime before the daemon does: it publishes on, to its own
+    /// view.
+    #[test]
+    fn an_org_given_the_label_of_one_that_left_lists_its_own_peers_alone() {
+        let views: OrgViewRegistry = Default::default();
+        let left = org_view(&views, &org_entry("acme", "t1"));
+        let next = org_view(&views, &org_entry("acme", "t2"));
+        next.send_replace(view_of("next", "100.64.2.1"));
+        left.send_replace(view_of("left", "100.64.1.1"));
+
+        assert_eq!(
+            listed_of("label-reuse", &[("acme", "t2")], views),
+            ["primary/n2", "acme/next"]
+        );
+    }
+
+    /// #4461 — an org that left and is added again under another label is
+    /// listed once, by the new one: its next loop re-attaches the runtime,
+    /// which publishes on to the view it was started with. The row of the
+    /// label it had stays until the daemon restarts.
+    #[test]
+    fn an_org_back_under_another_label_is_listed_once_by_the_new_one() {
+        let views: OrgViewRegistry = Default::default();
+        let first = org_view(&views, &org_entry("acme", "t1"));
+        let _again = org_view(&views, &org_entry("work", "t1"));
+        first.send_replace(view_of("reattached", "100.64.1.1"));
+
+        assert_eq!(
+            listed_of("label-change", &[("acme", "t1"), ("work", "t1")], views),
+            ["primary/n2", "work/reattached"]
+        );
     }
 
     #[test]
