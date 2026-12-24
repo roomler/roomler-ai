@@ -26,7 +26,7 @@ use tunnel_core::env::node_env;
 
 /// GitHub "Releases" repo slug. Centralised here so a fork can redirect
 /// its update feed without grepping the codebase.
-pub const RELEASES_REPO: &str = "gjovanov/roomler-ai";
+pub const RELEASES_REPO: &str = "roomler/roomler-ai";
 
 /// Default proxy endpoint that caches GitHub's releases response on
 /// the roomler-ai API server. Eliminates the per-IP GitHub rate
@@ -11861,7 +11861,7 @@ mod tests {
             urls_of(&sources),
             [
                 "https://roomler.ai/api/agent/latest-release",
-                "https://api.github.com/repos/gjovanov/roomler-ai/releases/tags/agent-v0.4.218",
+                "https://api.github.com/repos/roomler/roomler-ai/releases/tags/agent-v0.4.218",
             ]
         );
     }
@@ -11950,7 +11950,7 @@ mod tests {
             serde_json::json!({
                 "name": name,
                 "browser_download_url":
-                    format!("https://github.com/gjovanov/roomler-ai/releases/download/{tag}/{name}"),
+                    format!("https://github.com/roomler/roomler-ai/releases/download/{tag}/{name}"),
                 "size": 16_000_000,
                 "digest": format!("sha256:{}", "ab".repeat(32)),
             })
@@ -12013,7 +12013,7 @@ mod tests {
             .expect("the desktop companion's EXE");
         assert_eq!(
             desktop.browser_download_url,
-            "https://github.com/gjovanov/roomler-ai/releases/download/agent-v0.4.217/\
+            "https://github.com/roomler/roomler-ai/releases/download/agent-v0.4.217/\
              roomler-desktop-0.4.217-x86_64-pc-windows-msvc.exe"
         );
         assert_eq!(
