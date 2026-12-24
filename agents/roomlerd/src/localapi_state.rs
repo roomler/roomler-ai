@@ -583,8 +583,19 @@ pub type RuntimeAlive = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// channel; before this registry the secondaries' receivers were dropped on
 /// the floor (`main.rs`, `let (tx, _rx) = watch::channel(...)`), so `peers`
 /// could only ever show the primary's mesh. Registered at boot for every
-/// `[[orgs]]` entry and on a live `rc:agent.join_org`.
-pub type OrgViewRegistry = Arc<Mutex<Vec<(String, watch::Receiver<OverlayView>)>>>;
+/// `[[orgs]]` entry and on a live `rc:agent.join_org`, through
+/// [`org_view`].
+pub type OrgViewRegistry = Arc<Mutex<Vec<(String, watch::Sender<OverlayView>)>>>;
+
+/// The channel the overlay runtime of the org `label` publishes its view to.
+pub fn org_view(views: &OrgViewRegistry, label: &str) -> watch::Sender<OverlayView> {
+    let (tx, _) = watch::channel(OverlayView::default());
+    views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((label.to_owned(), tx.clone()));
+    tx
+}
 
 impl DaemonState {
     /// Build from the enrolled config identity + the live handles. `mode` is the
@@ -1290,7 +1301,7 @@ impl LocalApiState for DaemonState {
                 for p in &mut peers {
                     p.org = primary_label.clone();
                 }
-                for (label, rx) in views.iter() {
+                for (label, view) in views.iter() {
                     let listing = match &gates {
                         // The org's own row decides. A view whose org has no
                         // row any more belongs to an org that is gone.
@@ -1306,8 +1317,7 @@ impl LocalApiState for DaemonState {
                     if listing == Listing::Nothing {
                         continue;
                     }
-                    let org_view = rx.borrow().peers.clone();
-                    let mut org_peers = listing.apply(org_view);
+                    let mut org_peers = listing.apply(view.borrow().peers.clone());
                     for p in &mut org_peers {
                         p.org = label.clone();
                     }
@@ -5285,12 +5295,12 @@ pub(crate) mod tests {
             disabled,
             kept,
         ];
-        let views: Vec<(String, watch::Receiver<OverlayView>)> = ["removed", "disabled", "kept"]
+        let views: Vec<(String, watch::Sender<OverlayView>)> = ["removed", "disabled", "kept"]
             .iter()
             .enumerate()
             .map(|(i, label)| {
-                let (_tx, rx) = watch::channel(view_of(label, &format!("100.64.1.{i}")));
-                (label.to_string(), rx)
+                let (tx, _) = watch::channel(view_of(label, &format!("100.64.1.{i}")));
+                (label.to_string(), tx)
             })
             .collect();
         let st = probed_state("ended", &up, view(), Arc::new(|_: &str| true))
@@ -5311,12 +5321,12 @@ pub(crate) mod tests {
     #[test]
     fn a_view_whose_org_has_no_row_lists_none() {
         let up = Arc::new(AtomicBool::new(true));
-        let (_tx, rx) = watch::channel(view_of("ghost", "100.64.1.9"));
+        let (tx, _) = watch::channel(view_of("ghost", "100.64.1.9"));
         let st = probed_state("ghost", &up, view(), Arc::new(|_: &str| true))
             .with_orgs(Arc::new(Mutex::new(vec![org_row(
                 "primary", "t0", true, &up, 0,
             )])))
-            .with_org_views(Arc::new(Mutex::new(vec![("ghost".to_string(), rx)])));
+            .with_org_views(Arc::new(Mutex::new(vec![("ghost".to_string(), tx)])));
 
         assert_eq!(marks_of(&st), vec![("primary".to_string(), None)]);
     }
@@ -5338,12 +5348,12 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(i, label)| org_row(label, &format!("t{i}"), i == 0, &flags[i], 1_000 + i as u64))
             .collect();
-        let views: Vec<(String, watch::Receiver<OverlayView>)> = labels[1..]
+        let views: Vec<(String, watch::Sender<OverlayView>)> = labels[1..]
             .iter()
             .enumerate()
             .map(|(i, label)| {
-                let (_tx, rx) = watch::channel(view_of(label, &format!("100.64.{}.1", i + 1)));
-                (label.to_string(), rx)
+                let (tx, _) = watch::channel(view_of(label, &format!("100.64.{}.1", i + 1)));
+                (label.to_string(), tx)
             })
             .collect();
         let dead: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -5389,6 +5399,60 @@ pub(crate) mod tests {
         flags[0].store(false, Ordering::Release);
         *dead.lock().unwrap() = Some("t0".into());
         assert_eq!(marks_of(&st), vec![live("acme"), live("beta")]);
+    }
+
+    /// #4461 — a runtime that ended on its own, its org's control socket up,
+    /// lists none: its view keeps the last list it published, and nothing
+    /// carries those peers any more.
+    #[test]
+    fn a_runtime_that_ended_lists_none_while_the_socket_is_up() {
+        let up = Arc::new(AtomicBool::new(true));
+        let ended = Arc::new(Mutex::new("t1"));
+        let probe_ended = ended.clone();
+        let views: OrgViewRegistry = Default::default();
+        org_view(&views, "acme").send_replace(view_of("acme", "100.64.1.1"));
+        let st = probed_state(
+            "ended-up",
+            &up,
+            view(),
+            Arc::new(move |t: &str| *probe_ended.lock().unwrap() != t),
+        )
+        .with_orgs(Arc::new(Mutex::new(vec![
+            org_row("primary", "t0", true, &up, 0),
+            org_row("acme", "t1", false, &up, 0),
+        ])))
+        .with_org_views(views);
+
+        assert_eq!(marks_of(&st), vec![("primary".to_string(), None)]);
+        *ended.lock().unwrap() = "t0";
+        assert_eq!(marks_of(&st), vec![("acme".to_string(), None)]);
+    }
+
+    /// #4461 — an org whose loop is spawned again is listed once, from what
+    /// its runtime published last. The runtime may be the one of the loop
+    /// before, which the new loop re-attached and which still publishes to the
+    /// channel it was started with, or a fresh one with the new loop's.
+    #[test]
+    fn a_respawned_org_is_listed_once_whichever_runtime_publishes() {
+        let up = Arc::new(AtomicBool::new(true));
+        let views: OrgViewRegistry = Default::default();
+        let st = probed_state("respawn", &up, view(), Arc::new(|_: &str| true))
+            .with_orgs(Arc::new(Mutex::new(vec![
+                org_row("primary", "t0", true, &up, 0),
+                org_row("acme", "t1", false, &up, 0),
+            ])))
+            .with_org_views(views.clone());
+        let listed = || -> Vec<String> { st.peers().into_iter().map(|p| p.node_id).collect() };
+
+        let first = org_view(&views, "acme");
+        first.send_replace(view_of("before", "100.64.1.1"));
+        assert_eq!(listed(), ["n2", "before"]);
+
+        let again = org_view(&views, "acme");
+        first.send_replace(view_of("reattached", "100.64.1.2"));
+        assert_eq!(listed(), ["n2", "reattached"]);
+        again.send_replace(view_of("fresh", "100.64.1.3"));
+        assert_eq!(listed(), ["n2", "fresh"]);
     }
 
     #[test]

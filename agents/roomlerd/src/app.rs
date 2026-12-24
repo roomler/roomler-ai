@@ -5732,12 +5732,8 @@ async fn run_cmd(
         let remote_cfg_org = remote_cfg.clone();
         let rc_sessions_org = rc_sessions.clone();
         let org_cfg = cfg.for_org(&org);
-        let (org_view_tx, org_view_rx) =
-            tokio::sync::watch::channel(tunnel_core::localapi::OverlayView::default());
-        // Keep the receiver: this is what lets `peers` show this org.
-        if let Ok(mut v) = org_views.lock() {
-            v.push((org.label.clone(), org_view_rx));
-        }
+        // Registered: this is what lets `peers` show this org.
+        let org_view_tx = localapi_state::org_view(&org_views, &org.label);
         let org_slot: signaling::RttSampleSlot = Default::default();
         let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
             env!("CARGO_PKG_VERSION").to_string(),
@@ -5908,11 +5904,8 @@ async fn run_cmd(
                     }
                 };
                 let org_cfg = base.for_org(&org);
-                let (org_view_tx, org_view_rx) =
-                    tokio::sync::watch::channel(tunnel_core::localapi::OverlayView::default());
-                if let Ok(mut v) = org_views_for_join.lock() {
-                    v.push((org.label.clone(), org_view_rx));
-                }
+                // #4461 — the org's own channel, when its loop is re-spawned.
+                let org_view_tx = localapi_state::org_view(&org_views_for_join, &org.label);
                 let org_slot: signaling::RttSampleSlot = Default::default();
                 let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
                     env!("CARGO_PKG_VERSION").to_string(),
