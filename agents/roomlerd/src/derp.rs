@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 
 use crate::relay_probe::DerpTicketSlot;
 use crate::ws_connect::{Credential, Dial};
-use tunnel_core::transport::derp::{DerpDrops, DerpMux};
+use tunnel_core::transport::derp::{DerpDrops, DerpMux, DerpPubKey, pubkey_hex};
 
 /// Hard upper bound on a single `/derp` connect attempt (mirrors the control
 /// WS's `WS_CONNECT_TIMEOUT`): a hung TLS handshake must not stall the backoff.
@@ -459,6 +459,8 @@ async fn run(
                     return;
                 }
                 info!(%relay, "overlay derp: /derp WS connected + registered");
+                // FR-139 — whose strays this socket has dropped, for the log.
+                let mut strays = std::collections::HashSet::new();
 
                 let mut keepalive = tokio::time::interval(DERP_KEEPALIVE);
                 keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -562,11 +564,13 @@ async fn run(
                                     continue;
                                 }
                                 if quiet && is_stray(&mux, queued_at, connected_at, &frame) {
-                                    debug!(
-                                        %relay,
-                                        "overlay derp: dropped a frame queued before /derp registered, \
-                                         for a carrier a direct one has replaced (FR-139)"
-                                    );
+                                    if let Some(peer) = first_stray(&mut strays, &frame) {
+                                        info!(
+                                            %relay, peer = %&pubkey_hex(&peer)[..8],
+                                            "overlay derp: dropped what was queued before /derp registered, \
+                                             for a carrier a direct one has replaced (FR-139)"
+                                        );
+                                    }
                                     continue;
                                 }
                                 if tx.send(Message::Binary(frame.into())).await.is_err() {
@@ -657,6 +661,18 @@ fn is_stray(
     frame: &[u8],
 ) -> bool {
     queued_at < connected_at && mux.upgrade().is_some_and(|m| m.superseded(frame))
+}
+
+/// The peer of a dropped stray, the first time this socket drops one for it: one
+/// line per carrier change, however many frames the carrier had queued. What can
+/// be dropped is what this node queued before the socket registered, so no peer
+/// can add to it.
+fn first_stray(
+    seen: &mut std::collections::HashSet<DerpPubKey>,
+    frame: &[u8],
+) -> Option<DerpPubKey> {
+    let peer = *frame.first_chunk::<32>()?;
+    seen.insert(peer).then_some(peer)
 }
 
 /// #4802 — how long a `/derp` session has to live, counted from its accepted
@@ -1054,6 +1070,19 @@ mod tests {
         assert!(!is_stray(&weak, registered, registered, &frame));
         let _held = mux.conn_for([2; 32]);
         assert!(!is_stray(&weak, before, registered, &frame));
+    }
+
+    /// The carrier's bootstrap byte and its initiation are one line, not two.
+    #[test]
+    fn a_dropped_stray_is_logged_once_a_peer() {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        let frame = |peer: u8, payload: &[u8]| [&[peer; 32][..], payload].concat();
+        assert_eq!(first_stray(&mut seen, &frame(1, &[0])), Some([1; 32]));
+        assert_eq!(first_stray(&mut seen, &frame(1, &[1, 0, 0, 0])), None);
+        assert_eq!(first_stray(&mut seen, &frame(2, &[0])), Some([2; 32]));
+        // The next socket starts over: a new registration, a new carrier change.
+        assert!(first_stray(&mut HashSet::new(), &frame(1, &[0])).is_some());
     }
 
     /// FR-28 — the roll in one process: the front answers 502 until the
