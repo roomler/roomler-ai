@@ -4508,10 +4508,33 @@ crashed with them (the field check below).
 Since #2729 the daemon starts the companion with `--property=KillMode=process`
 (`systemd_run_command_with`, `agents/roomlerd/src/companion.rs:4996`), in a root daemon's system
 unit and a per-user daemon's `--user` unit alike: stopping the unit signals the companion only.
-Its own helpers were expected to end with it, since WebKit's web and network processes exit when
-their UI process's connection closes. ⚠️ Not on every host: on the 0.4.221 lab's Ubuntu VM (software
-rendering), two and then three of them kept running in the stopped unit after each tray stop
-(§10.9).
+
+**Its own WebKit helpers end after it** (#3972). WebKitGTK runs the companion's pages and their
+network in processes of their own (`WebKitWebProcess`, `WebKitNetworkProcess`): its children, in
+its cgroup, its process group and its session, where a browser it opened is too. So nothing that
+stops the unit can signal the one and spare the other, and until #3972 nothing did: a helper went
+only by noticing that its connection to the companion had closed. One that is stuck does not
+notice. On the 0.4.221 lab's Ubuntu VM (software rendering), two and then three of them ran on in
+the stopped unit after each tray stop (§10.9).
+
+Now the companion starts one small process beside itself, named `roomler-helpers`, before anything
+else (`helpers::end_with_the_tray`, `agents/roomler-desktop/src/helpers.rs:118`). It watches the
+companion, and once that is gone, however it went (Quit, a stop, an update's restart, a crash, a
+log-out that takes its display), it gives the helpers 3 s to finish by themselves, ends the ones
+that are still there, and goes too.
+
+- ⚠️ **It can end nothing that is not the companion's own.** It signals through pidfds alone, and
+  takes one only of a process it read, while the companion lived, as a child of the companion
+  itself that runs a WebKit helper's program (`learn`, `helpers.rs:169`). A browser the companion
+  opened does not run that program. A WebKit browser's helpers do, and are that browser's children.
+  A pid used again by a stranger is not the process the pidfd names.
+- It looks every 2 s: a helper younger than that when the companion goes is left to WebKit, as all
+  were before. So is every helper on a kernel without pidfds (before 5.3).
+- The daemon doesn't take it for a tray: `pgrep -x roomler-desktop` matches the name, and the
+  restart after an update passes it over (`replaced_companion_pids`,
+  `agents/roomlerd/src/companion/package_sync.rs:474`).
+- 🔑 **Check it on a host:** where it ended one, the unit's journal has `ended <n> WebKit helper
+  process(es) that ran on after the tray stopped`.
 
 Measured 2026-10-22 on the same box, with a replica of the daemon's unit whose main process starts
 a child and exits after 4 s:

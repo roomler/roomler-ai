@@ -120,6 +120,8 @@ objc2-foundation = { version = "0.3", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 gio = "0.18"
 gtk = "0.18"
+# #3972 — the fork and the pidfds of `helpers.rs`.
+libc = "0.2"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -4812,8 +4812,8 @@ pub(crate) fn linux_companion_path() -> Option<std::path::PathBuf> {
 /// 2026-10-22 on the same box: Chromium in the companion's
 /// `system.slice/run-…service`, and in a replica of this unit a child killed
 /// when the main process exited, alive under `KillMode=process`. The
-/// companion's own helpers need no killing: WebKit's web and network
-/// processes exit when their UI process's connection closes.
+/// companion ends its own WebKit helpers after itself (#3972,
+/// `roomler-desktop`'s `helpers.rs`): no kill mode tells them from a browser.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn systemd_run_command(
     sess: &GraphicalSession,

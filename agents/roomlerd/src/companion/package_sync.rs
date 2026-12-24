@@ -484,6 +484,13 @@ fn replaced_companion_pids() -> Vec<(u32, u32)> {
             if !is_replaced_companion(link.to_str()?) {
                 return None;
             }
+            // #3972 — not the process a tray keeps beside it to end its WebKit
+            // helpers: the same file under a name of its own. It ignores
+            // SIGTERM and goes after its tray.
+            let name = std::fs::read_to_string(e.path().join("comm")).ok()?;
+            if name.trim_end() != "roomler-desktop" {
+                return None;
+            }
             let uid = std::fs::metadata(e.path()).ok()?.uid();
             Some((pid, uid))
         })
@@ -623,6 +630,48 @@ mod tests {
         assert!(pick_asset(&daemon_only, &x86, PkgDb::Dpkg).is_none());
         // An arch the release does not carry picks nothing.
         assert!(pick_asset(&assets, &["riscv64"], PkgDb::Dpkg).is_none());
+    }
+
+    /// #3972 — what an update restarts is the tray, not the process beside it
+    /// that ends its WebKit helpers: that one runs the replaced file too, and
+    /// waiting for it to take a SIGTERM would hold the new tray back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_update_restarts_the_tray_and_not_the_process_beside_it() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().expect("a folder");
+        let program = dir.path().join("roomler-desktop");
+        // By `cp`: a file this process had open to write is "busy" to run
+        // while another test's fork still holds it.
+        let copied = Command::new("cp").arg("/bin/sh").arg(&program).status();
+        assert!(copied.expect("cp runs").success());
+        let start = |script: &str| {
+            let mut child = Command::new(&program)
+                .args(["-c", &format!("{script}echo up; read _")])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("the stand-in runs");
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().expect("its output"))
+                .read_line(&mut line)
+                .expect("a line");
+            assert_eq!(line, "up\n");
+            child
+        };
+        let mut tray = start("");
+        let mut beside = start("echo roomler-helpers > /proc/$$/comm; ");
+        let listed = |pid: u32| replaced_companion_pids().iter().any(|(p, _)| *p == pid);
+        assert!(!listed(tray.id()), "its file is still the installed one");
+        std::fs::remove_file(&program).expect("the update replaces the file");
+        let (tray_listed, beside_listed) = (listed(tray.id()), listed(beside.id()));
+        for child in [&mut tray, &mut beside] {
+            child.kill().expect("ended");
+            child.wait().expect("gone");
+        }
+        assert!(tray_listed, "the tray runs the replaced file");
+        assert!(!beside_listed, "the process beside it is no tray");
     }
 
     #[test]
