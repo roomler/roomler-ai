@@ -4011,7 +4011,7 @@ say the way back. On two rows that is the per-user LaunchAgent: set
 `macos_supervise_gui_worker` false and run the installer again. A one-row Mac holds no
 per-user enrollment, so there that road would leave nothing serving the screen, and the
 package names the real way out instead (FR-141 P2's follow-up,
-`agents/roomlerd/packaging/macos/postinstall:438-458`):
+`agents/roomlerd/packaging/macos/postinstall:468-488`):
 `sudo roomlerd one-row --revert` on a Mac that command made one row (its copy
 `/etc/roomler/config.toml.pre-one-row` is there), and otherwise the uninstall,
 `curl -fsSL <server>/api/setup/install.sh | sh -s -- --uninstall`, with the server from
@@ -4326,7 +4326,7 @@ the grant. Each surface names the restart that exists on the Mac it speaks for (
 | Surface | Which line it prints |
 |---|---|
 | `install.sh` | the daemon's with `--one-row`, else the LaunchAgent's (`scripts/install.sh:1205-1212`) |
-| the package's script, in `/var/log/install.log` | the daemon's where the daemon owns the screen worker, the LaunchAgent's where this install loaded it, else none (`agents/roomlerd/packaging/macos/postinstall:577-594`) |
+| the package's script, in `/var/log/install.log` | the daemon's where the daemon owns the screen worker, the LaunchAgent's where this install loaded it, else none (`agents/roomlerd/packaging/macos/postinstall:607-624`) |
 | roomlerd's log, at its start and at a capture's | the daemon's in a worker of the daemon and in the daemon itself, else the LaunchAgent's (`mac_restart_command`, `agents/roomlerd/src/supervision.rs:817`) |
 
 Accessibility is read live: input works from the next remote event, with no
@@ -4397,17 +4397,17 @@ login items in `~/Library/LaunchAgents`, is made, written and removed by that
 person's own account, so the system applies that account's rights and nothing
 more. With nobody signed in at the console, the three rows that act for the
 console user are skipped and every root row runs as on any install
-(`agents/roomlerd/packaging/macos/postinstall:624-642`, #3783; see
+(`agents/roomlerd/packaging/macos/postinstall:654-672`, #3783; see
 [an update with nobody signed in](#macos-an-update-with-nobody-signed-in-3783)).
 
 | Step | Writes as | Where | Anchor |
 |---|---|---|---|
 | Sweep the bundles of earlier layouts | root | `/Applications`, `/Library/Roomler` | `agents/roomlerd/packaging/macos/postinstall:43-46`, `:61-71` |
 | Move or copy the system config and log folders | root | `/etc`, `/var/log` | `agents/roomlerd/packaging/macos/postinstall:89-118` |
-| Make `~/Library/LaunchAgents`, write `com.roomler.agent.plist` and `com.roomler.desktop.plist` | **the console user** (`sudo -n -u '#<uid>'`) | the person's home | `agents/roomlerd/packaging/macos/postinstall:288-404`, `:459`, `:551` |
-| Remove the agent's login item on a Mac whose root daemon runs the GUI worker | **the console user** | the person's home | `agents/roomlerd/packaging/macos/postinstall:417` |
-| Load the login items into `gui/<uid>` | root, through `launchctl` (no file written) | launchd | `agents/roomlerd/packaging/macos/postinstall:167` |
-| Write, load or remove the root daemon's and the update helper's plists | root | `/Library/LaunchDaemons`, `/etc/roomler`, `/var/log/roomler` | `agents/roomlerd/packaging/macos/postinstall:682-701`, `:722`, `:834-837`, `:855`, `:863`, `:876`, `:755`, `:890` |
+| Make `~/Library/LaunchAgents`, write `com.roomler.agent.plist` and `com.roomler.desktop.plist` | **the console user** (`sudo -n -u '#<uid>'`) | the person's home | `agents/roomlerd/packaging/macos/postinstall:318-434`, `:489`, `:581` |
+| Remove the agent's login item on a Mac whose root daemon runs the GUI worker | **the console user** | the person's home | `agents/roomlerd/packaging/macos/postinstall:447` |
+| Load the login items into `gui/<uid>` | root, through `launchctl` (no file written) | launchd | `agents/roomlerd/packaging/macos/postinstall:168` |
+| Write, load or remove the root daemon's and the update helper's plists | root | `/Library/LaunchDaemons`, `/etc/roomler`, `/var/log/roomler` | `agents/roomlerd/packaging/macos/postinstall:712-731`, `:774`, `:886-889`, `:907`, `:915`, `:928`, `:807`, `:942` |
 | The enrollment `install.sh --one-row` runs under `sudo`, and any other root `roomlerd` command: its log | root | root's own tree, `/var/root/Library/Application Support/live.roomler.roomler/logs`, never the person's home | `crates/agent-core/src/appdirs.rs:347` |
 | `sudo roomlerd one-row`, its undo and `--revert`: the person's config and `com.roomler.agent.plist` | **that person** (`roomlerd one-row-home <verb>`, started by root with the person's uid and gid alone, FR-147) | the person's home | `agents/roomlerd/src/one_row.rs:5136`, `agents/roomlerd/src/one_row_home.rs:3-70` |
 | `sudo roomlerd one-row`: root's copy of its config, its records, its lock and its log | root | `/etc/roomler/config.toml.pre-one-row`, `/etc/roomler/one-row/`, `/etc/roomler/one-row.lock`, `/var/log/roomler/one-row.log` | `agents/roomlerd/src/one_row.rs:284`, `:164` |
@@ -4553,12 +4553,14 @@ console user are skipped and every root row runs as on any install
   `~/Library/LaunchAgents` itself: when that folder is the reason (a link, not a
   folder, missing and the person's account could not make it, or another
   account's), the message says which
-  (`agents/roomlerd/packaging/macos/postinstall:328-361`). A home that `dscl`
+  (`agents/roomlerd/packaging/macos/postinstall:358-391`). A home that `dscl`
   did not give as an absolute path is named as the reason instead, never the
-  folder its path would land on.
+  folder its path would land on. An account of a network directory has no record
+  there: its login items are skipped, and the root daemon and the update helper
+  are handled as on any install (#3809).
 - **A command is printed only for an administrator's own home.** The script
   prints a `sudo` line for a folder only when root's tests and reads find all of
-  this (`agents/roomlerd/packaging/macos/postinstall:311-317`): the person at the
+  this (`agents/roomlerd/packaging/macos/postinstall:341-347`): the person at the
   console is a member of `admin` (`dseditgroup -o checkmember`), so that person
   runs it for themselves; the home is an absolute path to a real folder, not a
   link; and its `Library` is a real folder of the person's own, not a link. The
@@ -5022,14 +5024,14 @@ flowchart TD
   (`agents/roomlerd/packaging/macos/com.roomler.agent.plist:53`). On a
   supervised Mac (`macos_supervise_gui_worker = true`: a one-row Mac, and a
   supervised two-row Mac, whose package removes the LaunchAgent,
-  `agents/roomlerd/packaging/macos/postinstall:416-417`) the root daemon's
+  `agents/roomlerd/packaging/macos/postinstall:446-447`) the root daemon's
   plist is enough: its worker starts through `sudo`, which drops the root's
   environment, so the supervisor hands the switch the root reads to that
   worker ([FR-156 P1d](fr/FR-156-update-never-cuts-live-work-by-surprise.md#kill-switches),
   `worker_env_args`, `agents/roomlerd/src/macos_supervisor.rs:478`). A
   package update writes the plists anew
-  (`agents/roomlerd/packaging/macos/postinstall:459`,
-  `agents/roomlerd/packaging/macos/postinstall:698`), so set it again
+  (`agents/roomlerd/packaging/macos/postinstall:489`,
+  `agents/roomlerd/packaging/macos/postinstall:728`), so set it again
   after one. On Windows `roomlerd set-service-env-var` and `restart-service`
   set it for the `Roomler` service and for its worker: a SystemContext worker
   inherits the service's environment, and one started as the person is handed
@@ -5596,7 +5598,7 @@ Macs on 2026-11-24 ([field log](fr/FR-151-mac-update-waits-for-live-work.md#fiel
 | two rows | both halves | once both are idle; at once on the root half's push; on the person's push or click only while the root half serves no SSH connection, run, transfer or recording and its network has not moved | yes: F4, F5 |
 | two rows, supervised (FR-43 P2) | both. The root daemon's registry holds its own row's sessions (`agents/roomlerd/src/rc_sessions.rs:10-13`) | as two rows. A worker's own transfer or recording outside a session is not read | no cell named it |
 | one row (FR-43 P3, FR-141) | the root half, and the person's own socket, which the root daemon's GUI worker serves (`agents/roomlerd/src/consent_relay.rs:6-11`) | once both are idle; at once on a push, which only the root half takes; on the person's click, over their own desktop's sessions, as on two rows | yes: F1b, F2 at the recheck, F6 |
-| auto-update off (`/etc/roomler/disable-auto-update`) | nothing | never: postinstall removes the helper (`agents/roomlerd/packaging/macos/postinstall:888-932`), and a waiting one exits within 5 s of the marker | F7 started a run with it: the run exited |
+| auto-update off (`/etc/roomler/disable-auto-update`) | nothing | never: postinstall removes the helper (`agents/roomlerd/packaging/macos/postinstall:940-984`), and a waiting one exits within 5 s of the marker | F7 started a run with it: the run exited |
 
 **What `roomlerd self-update` says (#4423).** The person's ask is a `roomlerd
 self-update` run as the console person. The companion's "Install update" runs it
@@ -5667,7 +5669,7 @@ that comes later, never toward a wait the helper does not keep.
 - **An install during a chain that the helper did not start** (`install.sh`,
   `sudo installer -pkg …`, a double-click, MDM; FR-151 D1). postinstall finds
   the waiting helper `state = running` and leaves it alone, as it leaves the
-  helper whose own `installer` child runs it (`postinstall:849-852`;
+  helper whose own `installer` child runs it (`postinstall:901-904`;
   `install.log` says `roomler update helper is running (this very install)`
   for both). The helper took its program's device and inode when it started
   (`program_id`, `updater.rs:6034-6037`, taken at `:5693`) and compares them
@@ -5762,7 +5764,7 @@ The update helper (`com.roomler.update`, a root LaunchDaemon) runs
 while the Mac sits at the login window: a server, a lab Mac, a laptop after a
 restart. The package's post-install script then takes one of two roads, chosen
 once by the owner of `/dev/console`
-(`agents/roomlerd/packaging/macos/postinstall:624-642`). Only the person's half
+(`agents/roomlerd/packaging/macos/postinstall:654-672`). Only the person's half
 differs. The root daemon and the update helper go through the same lines on both
 roads. Until #3783 the road with nobody signed in ended the script at that
 point, so each such update put the new version on disk while the root daemon
@@ -5776,9 +5778,10 @@ flowchart TD
     C -- "no: login window, a system account or nobody" --> N["skipped, and said in install.log:<br/>NO GUI session is logged in"]
     S --> D{"root daemon, where enable-daemon is set:<br/>running, on the same plist?"}
     N --> D
-    D -- "yes, or its state is unread" --> K["kickstart -k:<br/>restarted in place"]
+    D -- "yes, or its state is unread" --> K["kickstart -k: restarted in place,<br/>and a wait of up to 30 s for another process"]
     D -- "no" --> E["bootout, a wait of up to 30 s for it to go,<br/>then bootstrap on the new plist"]
-    K --> U
+    K -- "it runs, or the old one runs on" --> U
+    K -- "none runs" --> E
     E --> U{"the update helper's state, read once"}
     U -- "not loaded" --> B["bootstrap"]
     U -- "loaded, idle" --> R["bootout, then bootstrap:<br/>update helper re-cycled"]
@@ -5788,15 +5791,15 @@ flowchart TD
 
 | | A person signed in | Nobody signed in |
 |---|---|---|
-| The person's login items and menu-bar app | written as that person and reloaded (`postinstall:272-595`) | not touched. The items an earlier install placed in `~/Library/LaunchAgents` load at the next sign-in (`RunAtLoad`: `com.roomler.agent.plist:31-32`, `com.roomler.desktop.plist:32-33`) and start the bundle on disk, this version, with the plists that earlier install wrote |
-| The root daemon (opt-in, `/etc/roomler/enable-daemon`) | reloaded: a new pid on the new version (`postinstall:678-765`) | the same lines |
-| The update helper (default on; `/etc/roomler/disable-auto-update` opts out) | re-armed by its state (`postinstall:830-887`), or removed when opted out and idle (`postinstall:888-932`) | the same lines |
+| The person's login items and menu-bar app | written as that person and reloaded (`postinstall:299-625`) | not touched. The items an earlier install placed in `~/Library/LaunchAgents` load at the next sign-in (`RunAtLoad`: `com.roomler.agent.plist:31-32`, `com.roomler.desktop.plist:32-33`) and start the bundle on disk, this version, with the plists that earlier install wrote |
+| The root daemon (opt-in, `/etc/roomler/enable-daemon`) | reloaded: a new pid on the new version (`postinstall:708-817`) | the same lines |
+| The update helper (default on; `/etc/roomler/disable-auto-update` opts out) | re-armed by its state (`postinstall:882-939`), or removed when opted out and idle (`postinstall:940-984`) | the same lines |
 | `install.log` says | `roomlerd installed and started for <person>` | `NO GUI session is logged in`, what was not touched, and what waits for a sign-in |
 
 **A system account at the console is nobody.** macOS names each of them with a leading
 `_`, as `_mbsetupuser`, which runs Setup Assistant, when a management tool may already
 install packages. The script takes the road with nobody signed in
-(`nobody_signed_in`, `postinstall:624-629`), by the rule roomlerd itself reads the console
+(`nobody_signed_in`, `postinstall:654-659`), by the rule roomlerd itself reads the console
 with (#3809).
 
 **A running daemon is not unloaded for an update that does not change its plist**
@@ -5805,25 +5808,35 @@ bootout leaves the Mac without it. So the script asks two things first:
 
 | The daemon's plist on this Mac | The daemon | What the script does |
 |---|---|---|
-| the same as this package's | runs, or its state cannot be read | `launchctl kickstart -k`: a new process on the new version, in a job that never leaves its domain. If launchctl cannot, the job stays as it is, and the log says so. A bootstrap follows then, which ends nothing: it only loads a daemon that was not there |
+| the same as this package's | runs, or its state cannot be read | `launchctl kickstart -k`: a new process on the new version, in a job that never leaves its domain. Then the script waits until the daemon runs in another process than before (`daemon_came_back`, up to 30 s). If the old one is gone by then and none has come, the next row's road follows. If launchctl refuses the restart and the old one runs on, the job stays as it is, and the log says so. A bootstrap follows a refusal, which ends nothing: it only loads a daemon that was not there |
 | the same | is not running, or not loaded | bootout and bootstrap, below: there is no daemon to lose, and it clears a latched failed init |
 | another one, or none | any | bootout and bootstrap, below. If launchd does not take this package's plist, the one from before goes back in its place and is loaded |
+
+The wait is there because launchctl's answer is not yet a daemon. launchd latches a
+start that failed, and the plist's `KeepAlive` starts nothing after a clean stop
+(`SuccessfulExit` false), so a restart can end the old daemon and bring no new one.
+On such a restart launchd sends the old daemon a SIGTERM, as a bootout does, and the
+daemon stops by itself: it marks the run as ended well (`terminate_signal`) and takes its
+exit routes and its DNS steer out of the Mac (`purge_after_daemon`, both in `app.rs`). One
+that still runs 5 s later (`exit timeout` in `launchctl print`) is killed. CI's macOS 15
+runner reads that whenever the package changes, and also that launchd starts a program
+with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:3975-4029`).
 
 The plist is written beside the one in place and moved over it, so a copy that fails
 leaves the old one whole.
 
 The bootout and the bootstrap are `replace_launchd_service`
-(`postinstall:150-174`): a bootout, a wait for the old daemon to leave its
+(`postinstall:151-175`): a bootout, a wait for the old daemon to leave its
 domain, then up to five bootstraps 2 s apart. The wait ends as soon as the old
 daemon is gone, so the usual update is no slower, and gives up after 30 s
-(`DRAIN_WAIT_MAX`, `postinstall:148`). That outlasts launchd's exit timeout,
-after which launchd kills a job that ignores the bootout's SIGTERM: 20 s by
-default, and no roomler plist sets `ExitTimeOut` (the check below fails if one
-does). Before #3783's review the wait gave up at 15 s, so a daemon that hung on
+(`DRAIN_WAIT_MAX`, `postinstall:149`). That outlasts launchd's exit timeout,
+after which launchd kills a job that ignores the bootout's SIGTERM: 5 s by
+default on macOS 15, 20 s in launchd's older manuals, and no roomler plist sets
+`ExitTimeOut` (the check below fails if one does). Before #3783's review the wait gave up at 15 s, so a daemon that hung on
 shutdown was still leaving when the bootstraps ran out, and stayed unloaded.
 
 The update helper's state is read once, by `read_update_helper`
-(`postinstall:807-824`), and only one reading lets the script boot it out:
+(`postinstall:859-876`), and only one reading lets the script boot it out:
 
 | Reading | launchctl answered | The helper wanted (the default) | Opted out |
 |---|---|---|---|
@@ -5875,7 +5888,7 @@ Two things #3783 did not change:
   before (five bootstraps each, since #3809), stays unloaded, on
   both roads. `install.log` says `WARNING: daemon bootstrap failed after retries`
   with launchd's error and the command that starts it by hand
-  (`postinstall:723-734`). An old daemon that was still leaving after the wait
+  (`postinstall:775-786`). An old daemon that was still leaving after the wait
   is gone by the next boot, and launchd loads the plist then (`RunAtLoad`,
   `com.roomler.daemon.plist:42-43`). A service or plist that launchd refuses is
   refused at boot too, so a boot does not cure it: the owner reads the error in

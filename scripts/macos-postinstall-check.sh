@@ -993,9 +993,9 @@ done_case
 
 # --- N7: a daemon that hangs on shutdown ---------------------------------------
 # launchd answers the bootout with SIGTERM and kills the job with SIGKILL when
-# its exit timeout runs out (20 s by default). This one leaves the domain 5 s
-# after that. Before #3783's review the wait gave up at 15 s and the bootstraps
-# at 22 s, and the daemon stayed unloaded.
+# its exit timeout runs out (20 s in its older manuals, 5 s on macOS 15). This
+# one leaves the domain 5 s after the longer one. Before #3783's review the wait
+# gave up at 15 s and the bootstraps at 22 s, and the daemon stayed unloaded.
 start "login window, the daemon hangs on shutdown: it is loaded again once launchd has killed it"
 login_window_two_rows
 lingers system/com.roomler.daemon 25
