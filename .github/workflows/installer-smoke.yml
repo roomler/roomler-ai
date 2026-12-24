@@ -3936,6 +3936,38 @@ jobs:
           echo "  daemon survived the update"
           daemon_is_interactive
 
+          # #3809: a running daemon whose plist did not change is restarted in
+          # place. Its job never leaves launchd's domain, so no bootstrap can
+          # fail and leave a remote Mac without it. The daemon runs here on a
+          # config with no server behind it: nothing answers on this port, so it
+          # retries and stays up. A reader asks for the job throughout.
+          echo "=== install 2b: plain, over a running daemon ==="
+          printf '%s\n' 'server_url = "http://127.0.0.1:9"' 'agent_token = "smoke"' \
+            'agent_id = "000000000000000000000000"' 'tenant_id = "000000000000000000000000"' \
+            'machine_id = "smoke"' 'machine_name = "smoke"' \
+            | sudo tee /etc/roomler/config.toml >/dev/null
+          sudo chmod 600 /etc/roomler/config.toml
+          sudo launchctl kickstart -k system/com.roomler.daemon
+          daemon_pid() { sudo launchctl print system/com.roomler.daemon 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }' || true; }
+          for _ in $(seq 1 30); do [ -n "$(daemon_pid)" ] && break; sleep 1; done
+          sleep 12
+          before=$(daemon_pid)
+          [ -n "$before" ] || { sudo tail -40 /var/log/roomler/daemon.log || true; echo "::error::the daemon did not stay up on a config with no server, so this proves nothing"; exit 1; }
+          ( while [ ! -e "$RUNNER_TEMP/stop-reader" ]; do
+              sudo launchctl print system/com.roomler.daemon >/dev/null 2>&1 && echo there || echo GONE
+              sleep 0.05
+            done ) > "$RUNNER_TEMP/daemon-job.txt" &
+          reader=$!
+          sudo installer -verbose -pkg dist/smoke.pkg -target /
+          touch "$RUNNER_TEMP/stop-reader"; wait "$reader" || true
+          dump_log
+          for _ in $(seq 1 30); do after=$(daemon_pid); [ -n "$after" ] && [ "$after" != "$before" ] && break; sleep 1; done
+          echo "  the daemon: pid $before, then ${after:-none}; its job, asked throughout: $(sort "$RUNNER_TEMP/daemon-job.txt" | uniq -c | tr -s ' \n' ' ')"
+          [ -n "$after" ] && [ "$after" != "$before" ] || { echo "::error::the daemon was not restarted"; exit 1; }
+          grep -q there "$RUNNER_TEMP/daemon-job.txt" || { echo "::error::the reader read nothing"; exit 1; }
+          ! grep -q GONE "$RUNNER_TEMP/daemon-job.txt" || { echo "::error::the daemon's job left launchd's domain during the install"; exit 1; }
+          sudo rm -f /etc/roomler/config.toml
+
           # And the opt-OUT path must still work: remove the marker, install,
           # daemon goes. Otherwise this test would pass by making the removal
           # branch unreachable, which is the opposite defect.

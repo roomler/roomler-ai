@@ -183,7 +183,7 @@ The child's first statements, before it reads its verb's arguments or any file:
 So the child can do in the home what the person's account can do as its owner, and nothing through another group.
 
 Not through `sudo -u`, the form the worker's start (`macos_supervisor.rs:1469-1508`) and the package's `as_person`
-(`agents/roomlerd/packaging/macos/postinstall:262-264`) use: an enrollment's token and WireGuard key cross these
+(`agents/roomlerd/packaging/macos/postinstall:288-290`) use: an enrollment's token and WireGuard key cross these
 pipes, `sudo` records a command's input and output where it is set to, and it can pass the caller's `HOME` on.
 
 ### Which homes are people
@@ -211,11 +211,11 @@ with "nothing has changed" (exit 1).
 | R5 | the console person has `com.roomler.agent` loaded but is not a person to convert | no command; it says why that person was left alone (the verify would fail after the restart) |
 
 **A command for an administrator is printed only for the console administrator's own home**, when all of these
-hold (the package's `sudo_line_fits`, `postinstall:285-291`, and its owner test, `:326`):
+hold (the package's `sudo_line_fits`, `postinstall:311-317`, and its owner test, `:326`):
 
 1. The home is the console person's (`console_uid()`, `one_row.rs:5434`).
 2. That person is an administrator: `/usr/sbin/dseditgroup -o checkmember -m <name> admin` exits 0
-   (`postinstall:286`), a question to the account database.
+   (`postinstall:312`), a question to the account database.
 3. The child reports that the home is an absolute path to a folder, not a link, and that `<H>/Library` is a folder
    of the person's, not a link.
 4. The child reports that the target is a folder (R1) or a regular file (R3) of uid 0, not a link.
@@ -425,7 +425,7 @@ verb's own name (`"read": {…}`). It is parsed with unknown fields refused.
   plus one byte: a FIFO, a device or a huge file is an error, not a wait. Its writes are a temporary file in the same
   folder, `fsync`, `rename`, as `config::save` does. `put-back` makes the plist with its recorded mode less group
   and other write (0644 when none was recorded), and `<L>` 0755 when it is missing: launchd ignores a plist that
-  group or others can write, and the package sets 644 (`postinstall:360-361`). It writes the config with its
+  group or others can write, and the package sets 644 (`postinstall:386-387`). It writes the config with its
   recorded owner bits, 0600 when none was recorded: the file holds a token and a key.
 - **Root's side.** Config bytes go through `config::parse_text(raw, origin)`, split out of `try_load`
   (`crates/agent-core/src/config.rs:4472-4488`): the same rules, no path, unknown keys noted from the text
@@ -603,7 +603,7 @@ Root copies back only its own kept copy, so a revert of an older Mac writes noth
 | Where its bytes are kept | `/etc/roomler/one-row/<uid>/com.roomler.agent.plist`, root's, 600, written by root from the child's `read`. It no longer moves into the person's folder, and root writes it with `write_root` (`one_row.rs:5358`) |
 | Who puts it back | the person's child, in `put-back`: a temporary file in `<L>`, `fsync`, `rename`, the mode as above. It makes `<L>` 0755 as the person when missing, and refuses (exit 4) where `<L>` is not writable |
 | What `launchctl bootstrap` loads | the file at `<P>`, which launchd opens by path in every form, the person's own login included. No process of ours running as root opens it: `<P>` is only an argument, built by one function, `bootstrap_argv`. Who sends it is D6 |
-| Precedent | the package's login-item file writes are the person's (`as_person`, `postinstall:262-264`, `:391`); its bootstrap is root's, by path (`replace_launchd_service`, `postinstall:145-163`, called at `:445` and `:530`) |
+| Precedent | the package's login-item file writes are the person's (`as_person`, `postinstall:288-290`, `:417`); its bootstrap is root's, by path (`replace_launchd_service`, `postinstall:150-173`, called at `:445` and `:530`) |
 
 Not chosen: leaving the plist in place and running `launchctl disable gui/<uid>/com.roomler.agent`. That keeps no
 file in the home, but every later `bootstrap` of that label (the package's, a two-row reinstall) fails while the job
@@ -649,8 +649,8 @@ or removal is its own issue and pull request, designed there; P1 does not touch 
 | `scripts/install.sh:2061-2082` | the uninstall removes every account's `<L>/com.roomler.agent.plist` and `com.roomler.desktop.plist` as root (`remove_paths`, `:1616-1624`) | remove |
 | `scripts/install.sh:2095-2102` | the uninstall removes every account's roomler folders (`account_config_paths`, `:1664`) as root | remove |
 | `scripts/install.sh:1115` | `as_root grep` of the console person's `config.toml` | read |
-| `postinstall:145-163`, `:445`, `:530` | root's `launchctl bootstrap gui/<uid> <P>`: launchd opens a path in the home | read by launchd (D6) |
-| `postinstall:287-290`, `:326` | root's tests and `stat` of the console home, its `Library` and `<L>` (the writes are the person's) | read |
+| `postinstall:150-173`, `:471`, `:558` | root's `launchctl bootstrap gui/<uid> <P>`: launchd opens a path in the home | read by launchd (D6) |
+| `postinstall:313-316`, `:352` | root's tests and `stat` of the console home, its `Library` and `<L>` (the writes are the person's) | read |
 | `macos_supervisor.rs:1319-1326` | root's `lstat` of the console person's folder | read; P2 moves it into the child |
 | `agents/roomlerd/src/files.rs:220-235` (`process_home`) | `BaseDirs`, from `$HOME`: typed as `sudo roomlerd run`, the daemon's active home is the caller's, not root's `/var/root` | read |
 | `agents/roomlerd/src/files.rs:5492-5502` (`default_download_dir`) | `UserDirs`, from `$HOME`: typed as `sudo roomlerd run`, it names the caller's `~/Downloads` as the folder a received file goes to | write |

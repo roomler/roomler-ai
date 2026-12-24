@@ -128,9 +128,9 @@ impl ScrapCapture {
             tracing::warn!(
                 "macOS Screen Recording permission MISSING — capture will deliver blank/wallpaper-only frames. \
                  Turn on roomlerd under System Settings → Privacy & Security → Screen & System Audio Recording, \
-                 then restart the agent: macOS applies it to a freshly started process only (its own Quit & \
-                 Reopen, Restart in the Roomler menu-bar app, or launchctl kickstart -k \
-                 gui/$UID/com.roomler.agent) (#3164)"
+                 {} (#3164)",
+                // #3751 — by this Mac's layout: the LaunchAgent's restart, or the daemon's.
+                crate::supervision::restart_after_grant_here()
             );
         }
 

@@ -809,6 +809,36 @@ pub fn sanitize_reason(reason: &str) -> String {
         .to_string()
 }
 
+/// #3751 — the command that restarts this roomlerd on a Mac. A worker of the
+/// root daemon has no LaunchAgent and never outlives that daemon, so there the
+/// daemon's own job is restarted, as for the daemon itself. The package's
+/// post-install script prints the same line by the same rule.
+#[cfg(any(target_os = "macos", test))]
+pub fn mac_restart_command(supervision: Option<Supervision>, root: bool) -> &'static str {
+    if root || supervision == Some(Supervision::MacosSupervisor) {
+        "sudo launchctl kickstart -k system/com.roomler.daemon"
+    } else {
+        "launchctl kickstart -k gui/$(id -u)/com.roomler.agent"
+    }
+}
+
+/// #3164, #3751 — how a Screen Recording grant takes effect on this Mac: the
+/// end of each log line that says the grant is missing.
+#[cfg(any(target_os = "macos", test))]
+pub fn restart_after_grant(supervision: Option<Supervision>, root: bool) -> String {
+    format!(
+        "then restart roomlerd: macOS applies that grant to a freshly started process only. Its \
+         own Quit & Reopen restarts it, as does Restart in the Roomler menu-bar app, or {}",
+        mac_restart_command(supervision, root)
+    )
+}
+
+/// [`restart_after_grant`] for this process.
+#[cfg(target_os = "macos")]
+pub fn restart_after_grant_here() -> String {
+    restart_after_grant(current(), crate::appdirs::running_as_root())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,6 +872,27 @@ mod tests {
         name: "roomlerd.service",
         user: false,
     };
+
+    /// #3751 — the restart a Mac is told names the job its layout has: for a
+    /// worker of the root daemon and for that daemon, the daemon's; for a
+    /// per-user roomlerd, the LaunchAgent's.
+    #[test]
+    fn a_macs_restart_names_the_job_its_layout_has() {
+        let none = env_of(&[]);
+        let agent = env_of(&[(LAUNCHD_LABEL_ENV, "com.roomler.agent")]);
+        let daemon = env_of(&[(LAUNCHD_LABEL_ENV, "com.roomler.daemon")]);
+        let system = " sudo launchctl kickstart -k system/com.roomler.daemon";
+        let gui = " or launchctl kickstart -k gui/$(id -u)/com.roomler.agent";
+        for (supervision, root, end) in [
+            (Some(detect(None, true, &none, None)), false, system),
+            (Some(detect(None, false, &daemon, None)), true, system),
+            (Some(detect(None, false, &agent, None)), false, gui),
+            (None, false, gui),
+        ] {
+            let line = restart_after_grant(supervision, root);
+            assert!(line.ends_with(end), "{supervision:?}: {line}");
+        }
+    }
 
     /// The whole table, one row per way a daemon gets started.
     #[test]

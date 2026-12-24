@@ -4054,10 +4054,10 @@ fn macos_permission_preflight() {
         tracing::warn!(
             "macOS Screen Recording is NOT granted — the remote screen will be blank \
              (macOS delivers wallpaper-only frames rather than failing). Turn on roomlerd \
-             under System Settings → Privacy & Security → Screen & System Audio Recording, \
-             then restart the agent: macOS applies that grant to a freshly started process \
-             only. Its own Quit & Reopen restarts it, as does Restart in the Roomler \
-             menu-bar app, or launchctl kickstart -k gui/$(id -u)/com.roomler.agent."
+             under System Settings → Privacy & Security → Screen & System Audio \
+             Recording, {}.",
+            // #3751 — by this Mac's layout: the LaunchAgent's restart, or the daemon's.
+            roomlerd::supervision::restart_after_grant_here()
         );
         tcc::open_settings_pane(tcc::PANE_SCREEN_RECORDING);
     }
