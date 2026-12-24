@@ -288,7 +288,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 #### IPv6 host candidates: the addresses Chrome would offer (#4947)
 
-A session and a tunnel peer offer a host candidate on exactly the IPv6 addresses Chrome would gather on, on Windows, Linux and macOS: Chrome's full enumeration, the mode of a page with camera or microphone permission, which is what a native agent compares with. One selection serves both filters. `HostV6::now` (`crates/tunnel-core/src/transport/host_v6/mod.rs:522`) reads the switch the process follows ([below](#whose-switch-a-peer-follows)), then the OS's list with its flags, once, when a filter is built, on tokio's blocking pool and never on an async worker (`HostV6::read_off_the_workers`, `crates/tunnel-core/src/transport/host_v6/mod.rs:532`): those OS calls block, and Chrome makes them off its I/O thread too (`ScopedBlockingCall`). The session's filter (`RcOverlay::local_ip_filter`, `agents/roomlerd/src/rc_overlay.rs:866`) and a tunnel peer's (`host_ip_filter`, `crates/tunnel-core/src/transport/webrtc_dc.rs:381`) keep an IPv6 address only where the selection does (`HostV6::keeps`, `crates/tunnel-core/src/transport/host_v6/mod.rs:561`). IPv4 addresses, the overlay rule above and the overlay's rank stay as they were.
+A session and a tunnel peer offer a host candidate on exactly the IPv6 addresses Chrome would gather on, on Windows, Linux and macOS: Chrome's full enumeration, the mode of a page with camera or microphone permission, which is what a native agent compares with. One selection serves both filters. `HostV6::now` (`crates/tunnel-core/src/transport/host_v6/mod.rs:522`) reads the switch the process follows ([below](#whose-switch-a-peer-follows)), then the OS's list with its flags, once, when a filter is built, on tokio's blocking pool and never on an async worker (`HostV6::read_off_the_workers`, `crates/tunnel-core/src/transport/host_v6/mod.rs:532`): those OS calls block, and Chrome makes them off its I/O thread too (`ScopedBlockingCall`). The session's filter (`RcOverlay::local_ip_filter`, `agents/roomlerd/src/rc_overlay.rs:866`) and a tunnel peer's (`host_ip_filter`, `crates/tunnel-core/src/transport/webrtc_dc.rs:405`) keep an IPv6 address only where the selection does (`HostV6::keeps`, `crates/tunnel-core/src/transport/host_v6/mod.rs:561`). IPv4 addresses, the overlay rule above and the overlay's rank stay as they were.
 
 **The daemon never turns IPv6 host candidates off by itself**, behind a VPN or anywhere else. It offers what Chrome would offer and lets ICE's checks find a pair that works, as Tailscale does: Tailscale lists the addresses of every interface that is up (`net/netmon/state.go`, `LocalAddresses`), offers each as an endpoint beside the ones STUN learned (`wgengine/magicsock/magicsock.go`, `determineEndpoints`) and picks among the paths that answered by their measured latency (`wgengine/magicsock/endpoint.go`, `betterAddr`), with no VPN test in any of them (revision `d901013859d2`). An admin has two levers, and a restart applies either. One is the device switch: `ice_host_ipv6 = false` (`ROOMLERD_ICE_HOST_IPV6=0`) offers no IPv6 host candidate at all. The other is the push: with `MANAGE_AGENTS`, an admin pushes `off` through remote config to a device that opted in, and on a desktop where nobody can edit the config, such as a GPO-locked one, it is the only lever (the sixth key `MANAGE_AGENTS` alone may push, [remote-config.md](remote-config.md)).
 
@@ -3343,7 +3343,7 @@ FR-167 §9's R12 row.
 
 ## 6. Input injection
 
-Three input planes, all over a single SCTP-unreliable data channel labeled `input`:
+Three input planes, over data channels labelled `input`: keys, text and buttons on a reliable, ordered one, the pointer's motion and the wheel on an unreliable one. A device or a viewer from before that puts all of it on the unreliable one ([§6.5](#65-two-input-channels-3316)):
 
 ```rust
 // shared schema, serialized as msgpack (smaller + faster than JSON)
@@ -3365,9 +3365,9 @@ Key design choices:
 
 - **Normalized coordinates** (0..1 per monitor index), not pixels. The browser doesn't know the agent's resolution, and the agent's resolution can change mid-session (laptop docking, etc.). The agent maps to absolute pixels using its current monitor geometry. An app that captures the pointer needs movement instead of a position: that is relative mode, `mouse_rel` and `mouse_press` under Pointer Lock ([relative-mouse.md](relative-mouse.md), FR-109). A finger on a touch screen is the mouse too, and the stage keeps every touch so the browser cannot cancel a drag halfway through and leave the host's button down ([touch-controls.md](touch-controls.md), FR-111). Its on-screen controls (rows of keys, a d-pad, a mouse stick) send the frames a keyboard and a mouse would, so they work with every deployed agent. ⚠️ The agent turns a pixel wheel into 100 px steps and rounds every frame on its own (`enigo_backend.rs` `wheel_to_steps`). So the viewer gathers pixel-mode wheel events and sends whole steps, carrying the rest and dropping the carry after a 400 ms pause (`useRemoteControl.ts` `onWheel`, #2367). Before that, a precision trackpad's or a high-resolution wheel's frames under 50 px scrolled nothing.
 - **HID usage codes**, not browser key codes or X11 keysyms. Browser keyboard events expose `KeyboardEvent.code` which maps cleanly to HID; the agent maps HID → OS-native scan codes. This is the only way to get layout-independent behavior (a German controller pressing the physical "Z" key sends "Y" on a US-layout host *correctly*, because the host's layout interprets the scan code).
-- **Unreliable DC, ordered=false, maxRetransmits=0** — input is real-time; a dropped move event is replaced by the next one a few ms later. Latency >> reliability.
-- **A chord only `mods` names is tapped whole, on its `down`** (#3046). `mods` says what the viewer believes is down with a key. A physical keyboard's modifiers arrive as frames of their own and stay held, so for those it adds nothing. The soft keyboard's sticky Ctrl, Alt and Win, a controller's one-key chord, and a Ctrl+V flushed after its Ctrl came up have only `mods`. For those the arbiter, ahead of every backend (`chord_tap`, `agents/roomlerd/src/input/arbiter.rs:78`), presses what `mods` names and the session does not hold, then the key, then lets go of the key and those modifiers, all on that one frame. Nothing stays down and nothing is tracked, so the viewer's own up frame has nothing to let go of.
-  ⚠️ That is why the viewer sends no explicit modifier frames for these, and why the release doesn't wait for the up frame: on this channel a lost Ctrl-up would be a stuck Ctrl on the host, which is worse than the bare letter it replaces.
+- **Motion is unreliable: ordered=false, maxRetransmits=0** — a dropped move event is replaced by the next one a few ms later. Latency >> reliability. A key or a button is not replaced by anything, so it has a channel that loses nothing (§6.5).
+- **A chord only `mods` names is tapped whole, on its `down`** (#3046). `mods` says what the viewer believes is down with a key. A physical keyboard's modifiers arrive as frames of their own and stay held, so for those it adds nothing. The soft keyboard's sticky Ctrl, Alt and Win, a controller's one-key chord, and a Ctrl+V flushed after its Ctrl came up have only `mods`. For those the arbiter, ahead of every backend (`chord_tap`, `agents/roomlerd/src/input/arbiter.rs:79`), presses what `mods` names and the session does not hold, then the key, then lets go of the key and those modifiers, all on that one frame. Nothing stays down and nothing is tracked, so the viewer's own up frame has nothing to let go of.
+  ⚠️ That is why the viewer sends no explicit modifier frames for these, and why the release doesn't wait for the up frame: on the one channel of an older viewer a lost Ctrl-up would be a stuck Ctrl on the host, which is worse than the bare letter it replaces.
   ⚠️ A viewer turns Ctrl into Cmd for a Mac host in the key's code and not in `mods` (FR-13), so on a Mac a held Cmd answers the Ctrl bit. Without that rule every Ctrl+C from a viewer would press a second, literal Ctrl.
 
   | | A soft keyboard's chord | A physical Ctrl+C |
@@ -3402,7 +3402,7 @@ Key design choices:
   |---|---|
   | the lock screen or a UAC prompt, on a per-user Windows worker (§5.1d) | nothing is injected, not even by a session that ends, an input channel that closes or a floor taken over. Each release is owed, and injected when the hold is over, ahead of the next event. A button is let go where the pointer then is |
   | the same, not seen yet: the lock state is polled every 500 ms | the modifiers let go in the last second before the hold was seen are let go again when it is over. Letters and buttons are not: a second right-button-up would open a menu. When the last session ends in that time, the arbiter reads the lock itself, and lets them go again only if there was a hold |
-  | a full queue: 512 commands wait for the injector | a press, a move, the wheel and text are dropped, as stale. A key-up, a button-up, the end of a channel and the end of a session always go in, in their place |
+  | a full queue: 512 commands wait for the injector | a press, a move, the wheel and text are dropped, as stale. The release of a key or a button that is down, the end of a channel and the end of a session always go in, in their place. The queue has one bound for every kind of input, and a session has at most 256 keys and buttons down |
 
   The hold is read from the sessions' own lock rows, and its end also by a
   watch of the arbiter's (`agents/roomlerd/src/input/held_back.rs`), because the
@@ -3966,6 +3966,73 @@ a slow target still draining a backlog, can lose the one character it lands on.
 
 ⚠️ Nothing on the per-frame path may call `AttachThreadInput`.
 
+### 6.5 Two input channels (#3316)
+
+On a channel that resends nothing, a lost key-up leaves the key down on the host, and a held Ctrl turns every later key into a chord. A lost text frame is a character that never arrives. So keys, text and buttons have a channel of their own.
+
+| Channel | Kind | Carries |
+|---|---|---|
+| `input`, the first | `ordered: false, maxRetransmits: 0` | `mouse_move`, `mouse_rel`, `mouse_wheel`, and a bench probe |
+| `input`, the second | `ordered: true`, reliable | `key`, `key_text`, `sas`, `mouse_button`, `mouse_press`, `mouse_release` |
+
+Both have the same label. A device tells them apart by their kind, as negotiated (`is_keys_channel`, `agents/roomlerd/src/input/mod.rs:555`), so the one check of the INPUT right, which reads the label, covers both: nothing from a view-only session's channels is injected, whichever they are.
+
+**Who opens the second one.** A viewer does, and only for a device whose `AgentCaps.input` says `reliable-keys` (`agents/roomlerd/src/input/mod.rs:543`, matched by equality in `ui/src/composables/inputChannels.ts:15`). It never guesses by version, and it decides once a session.
+
+| Viewer | Device | What runs |
+|---|---|---|
+| new | new | two channels, motion numbered |
+| new | older | no word, so one channel, and every frame as before |
+| older | new | one channel, handled as before |
+| older | older | as before |
+
+An external session's viewer is not told the device's words, so it keeps one channel.
+
+**A click keeps its position.** Two channels do not keep each other's order. The device reads each on a task of its own, so motion and a click can swap places on a perfect network, and a click that is sent again comes late.
+
+- An absolute press or release says where it is, and the pointer goes there first.
+- A relative one (Pointer Lock, [relative-mouse.md](relative-mouse.md)) has no position, so it names the counts sent right before it.
+- For the motion around both, the viewer numbers every press and release of a button, `edge`, and gives each move and each wheel step the number of the last one before it (`createInputNumbers`, `ui/src/composables/inputChannels.ts:45`). The device's door reads the numbers (`Door::in_order`, `agents/roomlerd/src/input/door.rs:78`):
+
+| Motion that comes | What the device does |
+|---|---|
+| with the number of the newest edge | injects it |
+| with an older number: a press or a release overtook it | drops it, like a lost one: it would drag what was just pressed, or pull the pointer back. A wheel step still scrolls |
+| with a newer number: that press or release is not here yet | keeps it (the newest position, or the sum of the counts or the wheel steps) and injects it right behind that edge. A pen would otherwise draw on past its own release, and the wheel would scroll what is about to be clicked |
+| the same, and motion has waited for 400 ms | injects it. A pointer that moves never stands still for a click that waits behind a long paste. The click then lands late, at its own position, and the pointer goes back to where the person has it. A relative one lands where the pointer then is |
+
+```mermaid
+sequenceDiagram
+    participant V as viewer
+    participant D as door (one a session)
+    participant Q as arbiter's queue
+    V->>D: keys: press at B, edge 1
+    Note over V,D: lost, and sent again
+    V->>D: motion: move to C, edge 1
+    Note over D: edge 1 is not here: C waits
+    V->>D: keys: press at B, edge 1 (again)
+    D->>Q: press at B
+    D->>Q: move to C
+```
+
+**A relative press finds the pointer where the person had it.** Sent right behind a motion, it is often read first, and the door then drops that motion. So each `mouse_rel` has a number, `n`, and a press or a release names the ones sent in the last 100 ms, since the press or release before it:
+
+```jsonc
+{"t":"mouse_rel","dx":5,"dy":0,"edge":0,"n":1}                                  // the first channel
+{"t":"mouse_rel","dx":7,"dy":1,"edge":0,"n":2}
+{"t":"mouse_press","btn":"left","edge":1,"counts":[[1,5,0],[2,7,1]]}            // the second one
+```
+
+The door injects the named counts that did not come, as one `mouse_rel` right ahead of the press (`Door::at_the_edge`). It knows the last 128 numbers, so none moves the pointer twice. What it cannot know, it leaves out. A press that names nothing is injected as it is.
+
+⚠️ Only the last 100 ms (`COUNTS_NAMED_MS`, `ui/src/composables/inputChannels.ts:28`), and never everything since the last click. In relative mode the person steers by the picture, so what a poor link lost a second ago they have already made up for by hand. Put in at the press, it would throw the pointer off what they aim at. So a count that is lost for longer stays lost, as it does on one channel. So does one that waited longer than that in a link that stood still, when a press overtakes it.
+
+Keys and motion are not ordered against each other: a Ctrl that is sent again can come after the wheel step it was meant for.
+
+**One held set.** Both channels feed one session of the arbiter. The motion's channel closing releases nothing while the other lives: what is down is still down in the person's hand. The keys' channel closing releases all of it, and lets the motion go on that waited for a click of that channel. The session's end releases all of it too, once (`channel_closed`, `agents/roomlerd/src/input/arbiter.rs:1156`).
+
+⚠️ **What reliable costs.** On a lossy relay one lost key holds up the keys and clicks behind it until it is sent again: a round trip at the least, and longer when nothing follows it, since only a timer then tells that it is lost. After an outage that the session survives, what was typed and clicked during it arrives at once, where it used to be lost. Motion does not wait, except for a click as above.
+
 ## 7. Signaling protocol (`rc:*` namespace)
 
 Extension to the existing WebSocket. All messages are JSON envelopes; the existing `WS Handler` routes by prefix.
@@ -4173,7 +4240,7 @@ ui/src/
 // useRemoteControl.ts (sketch)
 export function useRemoteControl(sessionId: string) {
     const pc = new RTCPeerConnection({ iceServers: await fetchTurnCreds() });
-    const inputDc    = pc.createDataChannel('input',     { ordered: false, maxRetransmits: 0 });
+    const inputDc    = pc.createDataChannel('input',     { ordered: false, maxRetransmits: 0 }); // + a reliable one, §6.5
     const controlDc  = pc.createDataChannel('control',   { ordered: true });
     const clipDc     = pc.createDataChannel('clipboard', { ordered: true });
     const fileDc     = pc.createDataChannel('files',     { ordered: true });
@@ -8389,7 +8456,7 @@ The budget is 1,191 B (`SCTP_BUDGET`, `agents/roomlerd/src/rc_transport.rs:56`: 
 | vendored webrtc | `SettingEngine::set_sctp_max_packet_size` (`crates/vendored/webrtc/src/api/setting_engine/mod.rs:138`), handed to the association by `RTCSctpTransport::start` (`sctp_transport/mod.rs:180`) | 0 |
 | roomlerd | `rc_transport::Policy::sctp_packet`, set from the session's paths by `Policy::for_paths` (`rc_transport.rs:130`) after `from_env` in `AgentPeer::new` (`agents/roomlerd/src/peer.rs:523`), applied with FR-101's two settings, and logged on the session's `rc ICE: overlay` line as `sctp_packet=` (`:537`) | `rc_media_legacy=dc_packet`: 0 |
 
-Only the remote-desktop peer sets it. Tunnel and overlay peers build their own engines, never call the setter, and send byte for byte what they sent before: FR-148 P4b-1's golden (`association_internal/deadline_test.rs:977`) holds that, untouched. The over-bundle at 1,228 stays theirs (`test_an_unset_size_keeps_upstreams_over_bundle`), for the tunnel side's own issue, [#5063](https://github.com/roomler/roomler-ai/issues/5063).
+The remote-desktop peer sets it, and since [#5063](https://github.com/roomler/roomler-ai/issues/5063) a tunnel's peer too, to the same 1,188 (`SCTP_PACKET`, `crates/tunnel-core/src/transport/webrtc_dc.rs:63`; [tunnels.md](tunnels.md)). With no size set, an association still sends byte for byte what upstream's does, its over-bundle at 1,228 included (`test_an_unset_size_keeps_upstreams_over_bundle`): FR-148 P4b-1's golden holds that, untouched, and a second one beside it holds what an association at 1,188 sends (`association_internal/deadline_test.rs`).
 
 **What it costs.** 1,160 B of payload in 1,253 B on an IPv4 wire instead of 1,200 in 1,293: 0.25 % of goodput, and 3.4 % more packets for the same bytes. The agent's rate and delivery code reads the payload from the association's gauges (`max_payload`, FR-148 P0), not a constant, so it follows. FR-148's path report converts a train's edges to the wire's rate only at D42's packet (`message_len=1200`, `scripts/rc-path-report.cjs:1932`); a `dc_packet` session's train says `message_len=1160`, which the report converts nothing for, and says why. Its path timeline reads a T3's one-packet window as the session's own packet (`packetOf`, `scripts/rc-path-timeline.cjs:319`).
 
@@ -8399,7 +8466,7 @@ Only the remote-desktop peer sets it. Tunnel and overlay peers build their own e
 - every SCTP packet is whole 4-byte words (`crates/vendored/webrtc-sctp/src/packet.rs:172`), so none is the 1,231 B that a 1,300 B ChannelData datagram would carry;
 - the legacy control's ChannelData was 1,297 B, so the relay does not pad it.
 
-So they were Data indications of 1,188 B packets. On the agent's own relay leg it need not be brief: the vendored TURN client never retries a binding whose bind or refresh was answered with an error, so that peer's datagrams ride Send indications for the rest of the allocation (`crates/vendored/turn/src/client/relay_conn.rs:248-250`, `:282`). #5067 owns both. An IPv4 path under 1,257 B still leans on fragmentation, and the legacy CBC suite (`ROOMLERD_DTLS_LEGACY_SUITES=1`) adds 50 to 65 B, not 37. The general cure is path MTU discovery (PLPMTUD), later. Control chunks are not bounded by the size (a SACK's gap blocks), as before. The size also fits the product's own mesh (a 1,280 B TUN, `agents/roomlerd/src/overlay.rs:45`), where a full packet was fragmented before.
+So they were Data indications of 1,188 B packets. On the agent's own relay leg a failed bind or refresh does the same until the next one succeeds: since #4971 the vendored TURN client tries again after 2 s, then after twice as long each time, up to 60 s ([tunnels.md](tunnels.md)); before, it never did, and that peer's datagrams rode Send indications for the rest of the allocation. The viewer's leg is the browser's own TURN client, which that does not touch, so the mid-session cause is still open (#5067). An IPv4 path under 1,257 B still leans on fragmentation, and the legacy CBC suite (`ROOMLERD_DTLS_LEGACY_SUITES=1`) adds 50 to 65 B, not 37. The general cure is path MTU discovery (PLPMTUD), later. Control chunks are not bounded by the size (a SACK's gap blocks), as before. The size also fits the product's own mesh (a 1,280 B TUN, `agents/roomlerd/src/overlay.rs:45`), where a full packet was fragmented before.
 
 **The cells.**
 

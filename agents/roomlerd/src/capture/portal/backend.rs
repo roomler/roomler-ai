@@ -30,7 +30,7 @@ pub struct PortalCapture {
     child: std::process::Child,
     /// Depth 1 and lossy: the pump wants the newest frame, and a queue of
     /// stale ones is latency with extra steps.
-    rx: std::sync::mpsc::Receiver<Frame>,
+    rx: super::newest::NewestReceiver<Frame>,
     width: u32,
     height: u32,
     /// P4 — the generation token of the input route this capture registered,
@@ -163,7 +163,7 @@ impl PortalCapture {
         //    otherwise park that worker forever. A bounded wait fails the
         //    open instead, and the capture cascade falls through with a reason.
         let (hs_tx, hs_rx) = std::sync::mpsc::channel::<Result<super::helper::StreamStarted>>();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = super::newest::newest(1);
         let refused = std::sync::Arc::new(std::sync::Mutex::new(None));
         let refused_by_reader = refused.clone();
         std::thread::spawn(move || {
@@ -176,11 +176,12 @@ impl PortalCapture {
                 return;
             }
             // Frames. Bounded at 1: dropping a stale frame is the correct
-            // behaviour for a live capture.
+            // behaviour for a live capture. #5149 — the one that waits is the
+            // stale one, never the one just read.
             loop {
                 match read_frame(&mut reader) {
                     Ok(Some(f)) => {
-                        let _ = tx.try_send(f);
+                        tx.send(f);
                     }
                     Ok(None) => break, // clean EOF — the helper exited
                     Err(e) => {
@@ -932,6 +933,67 @@ mod tests {
         );
     }
 
+    /// A capture over a stand-in helper that announces a stream, sends `sent`
+    /// and exits with status 3. It is returned once the reader has read all of
+    /// it: a pump that was busy for the whole of it.
+    fn a_capture_read_late(sent: &[u8]) -> PortalCapture {
+        let mut helper = std::process::Command::new("sh")
+            .args(["-c", "cat; exit 3"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = helper.stdin.take().unwrap();
+        let hello = super::super::helper::StreamStarted {
+            width: 4,
+            height: 2,
+            video_format: 8,
+            input_ok: false,
+            cursor_embedded: false,
+        };
+        let marker = super::super::helper::STREAM_MARKER;
+        writeln!(stdin, "{marker}{}", serde_json::to_string(&hello).unwrap()).unwrap();
+        stdin.write_all(sent).unwrap();
+        drop(stdin);
+        let capture = PortalCapture::from_helper(helper, false, false).unwrap();
+        // The reader's half of the refusal goes with its thread, at the end of
+        // the stream.
+        let until = std::time::Instant::now() + STUCK;
+        while std::sync::Arc::strong_count(&capture.refused) > 1 {
+            assert!(
+                std::time::Instant::now() < until,
+                "the reader is still there"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        capture
+    }
+
+    /// #5149 — two frames while the pump was busy, and then a still desktop:
+    /// the pump gets the second, which is what the screen shows. The end of the
+    /// stream still comes after it, with its reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pump_that_was_busy_gets_the_newest_frame_and_then_the_end() {
+        let mut two = framed(hdr(32), 0xAB);
+        two.extend(framed(hdr(32), 0xCD));
+
+        let mut capture = a_capture_read_late(&two);
+        let frame = capture.next_frame().await.unwrap().expect("a frame");
+        assert_eq!(frame.cpu()[0], 0xCD, "the pump got the older frame");
+        let end = capture.next_frame().await.err().expect("the stream ended");
+        assert!(end.to_string().contains("exit status 3"), "{end}");
+
+        // #3695 — a refused frame after them is the reason of the end.
+        let mut short = hdr(32);
+        short.len = 31;
+        two.extend(framed(short, 1));
+        let mut capture = a_capture_read_late(&two);
+        let frame = capture.next_frame().await.unwrap().expect("a frame");
+        assert_eq!(frame.cpu()[0], 0xCD, "the pump got the older frame");
+        let end = capture.next_frame().await.err().expect("the stream ended");
+        assert!(end.is::<Refused>(), "{end}");
+    }
+
     /// How long a test lets a wait that should have ended run on before it
     /// closes the stream: far above one `FRAME_WAIT`, so a slow runner does not
     /// read as a failure.
@@ -940,12 +1002,12 @@ mod tests {
     /// A capture on a stream that never sends a frame, and the stream's other
     /// end. Dropping that end closes the stream, which ends a wait that nothing
     /// else did: a failure below is a failure and not a hang.
-    fn a_capture_with_no_frame() -> (PortalCapture, std::sync::mpsc::SyncSender<Frame>) {
+    fn a_capture_with_no_frame() -> (PortalCapture, super::super::newest::NewestSender<Frame>) {
         let child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .unwrap();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Frame>(1);
+        let (tx, rx) = super::super::newest::newest(1);
         let capture = PortalCapture {
             child,
             rx,

@@ -1276,10 +1276,10 @@ impl OverlayRuntime {
         // FR-33 P2 — the host's captured LAN prefixes, read once per walk: a
         // peer whose LAN candidate lies in one is reported to the monitor
         // below, which refuses the LAN tier outright (`on_lan_capture`). No
-        // handle (monitor off / platform without one) = no captures = no gate.
+        // snapshot (monitor off, not up yet, none here) = no captures = no gate.
         let lan_captures: Vec<crate::overlay::netstate::LanCapture> =
-            crate::overlay::netstate::handle()
-                .map(|h| h.snapshot().lan_captures.clone())
+            crate::overlay::netstate::snapshot()
+                .map(|s| s.lan_captures.clone())
                 .unwrap_or_default();
         for np in peers {
             // P9 — presence: never dial / probe / relay-request a peer the

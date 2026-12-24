@@ -3554,6 +3554,7 @@ async fn connect_once(
                             last_install = c.last_install.as_ref().map_or("-", |w| w.status.as_str()),
                             crash_health = c.crash_health.as_ref().map_or("-", |w| w.state.as_str()),
                             held_release = c.held_release.as_ref().map_or("-", |w| w.version.as_str()),
+                            held_file = c.held_file.as_ref().map_or("-", |w| w.version.as_str()),
                             "announcing changed capabilities on the heartbeat (FR-43 P2c)"
                         );
                         Box::new(c)
@@ -9285,6 +9286,8 @@ struct Announced {
     /// #5125 — the release this host leaves alone, from the same cache: held or
     /// cleared, it is news on the next beat. Host-wide.
     held_release: Option<roomler_ai_remote_control::models::HeldRelease>,
+    /// #5132 — the installed release whose file waits, from the same cache. Host-wide.
+    held_file: Option<roomler_ai_remote_control::models::HeldFile>,
     /// FR-156 P2b — the report's word for the push the updater answers
     /// ([`crate::updater::update_wait_word`]), on the primary enrollment's
     /// connection only: a secondary never acts on a push (Decision 15). A new
@@ -9390,6 +9393,7 @@ impl Announcer<'_> {
             last_install: health.last_install,
             crash_health: health.crash_health,
             held_release: health.held_release,
+            held_file: health.held_file,
             update_wait: if self.is_primary {
                 crate::updater::update_wait_word()
             } else {
@@ -9560,6 +9564,8 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, words: &Announced) -> AgentC
     caps.crash_health = words.crash_health.clone();
     // #5125 — with them, the release this host leaves alone.
     caps.held_release = words.held_release.clone();
+    // #5132 — and the installed one whose file waits.
+    caps.held_file = words.held_file.clone();
     // FR-156 P2b — the report's word for the operator's push (Decision 15),
     // read for the primary enrollment only (`Announcer::now`), so a beat that
     // carries caps keeps it (W17).
@@ -15660,7 +15666,9 @@ mod announce_tests {
     #[test]
     fn a_changed_health_word_is_news_on_the_next_beat_once() {
         use crate::health_words::{Words, restore_after_test, set_for_test};
-        use roomler_ai_remote_control::models::{CrashHealth, HeldRelease, LastInstallWord};
+        use roomler_ai_remote_control::models::{
+            CrashHealth, HeldFile, HeldRelease, LastInstallWord,
+        };
         let _probe = crate::encode::caps::loop_fixture();
         let _restore = restore_after_test();
         let at_work = LastInstallWord {
@@ -15682,7 +15690,7 @@ mod announce_tests {
         set_for_test(Words {
             last_install: Some(at_work.clone()),
             crash_health: Some(crashing.clone()),
-            held_release: None,
+            ..Words::default()
         });
         let announcer = primary();
         let mut hello = announcer.hello(None);
@@ -15710,7 +15718,7 @@ mod announce_tests {
         set_for_test(Words {
             last_install: Some(verified.clone()),
             crash_health: Some(crashing.clone()),
-            held_release: None,
+            ..Words::default()
         });
         let beat = announcer
             .beat(&mut hello.last, None)
@@ -15734,7 +15742,7 @@ mod announce_tests {
         set_for_test(Words {
             last_install: Some(verified.clone()),
             crash_health: Some(ok.clone()),
-            held_release: None,
+            ..Words::default()
         });
         let beat = announcer
             .beat(&mut hello.last, None)
@@ -15754,12 +15762,33 @@ mod announce_tests {
                 last_install: Some(verified.clone()),
                 crash_health: Some(ok.clone()),
                 held_release: word.clone(),
+                ..Words::default()
             });
             let beat = announcer
                 .beat(&mut hello.last, None)
                 .expect("held or cleared, it is news");
             assert_eq!(beat.held_release, word);
             assert_eq!(secondary.hello(None).caps.held_release, word);
+            assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
+        }
+
+        // #5132 — an installed release whose file waits: held, let go, gone in.
+        for file in [Some("held"), Some("free"), None] {
+            let word = file.map(|file| HeldFile {
+                version: "0.4.241".into(),
+                file: file.into(),
+            });
+            set_for_test(Words {
+                last_install: Some(verified.clone()),
+                crash_health: Some(ok.clone()),
+                held_file: word.clone(),
+                ..Words::default()
+            });
+            let beat = announcer
+                .beat(&mut hello.last, None)
+                .expect("what the file does is news");
+            assert_eq!(beat.held_file, word);
+            assert_eq!(secondary.hello(None).caps.held_file, word);
             assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
         }
     }

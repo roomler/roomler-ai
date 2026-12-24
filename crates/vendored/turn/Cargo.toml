@@ -17,6 +17,18 @@
 #     datagram it cannot handle and reads on, where upstream's ended.
 #   - src/read_loops_test.rs, declared in src/lib.rs: the cells of the
 #     three loops and of src/read_past.rs (#4964).
+#   - a peer's channel outlives a failed bind (#4971): src/client/binding.rs
+#     keeps the binding and says when to try again, and
+#     src/client/relay_conn.rs does so in `send_to`, where upstream's forgot
+#     the channel, or kept it as failed for good. `bind` waits for its
+#     answer with no lock on the client: `start_transaction`, the sending
+#     half of `perform_transaction` (src/client/mod.rs), which also takes out
+#     the transaction of a request that could not be sent. A 438 answer's new
+#     nonce is used at once, where upstream's bind threw it away. The first
+#     failure in a row and the bind that ends them are logged from
+#     src/client/binding.rs.
+#   - src/client/relay_conn/rebind_test.rs, declared in
+#     src/client/relay_conn.rs: the cells of those (#4971).
 
 [package]
 edition = "2021"

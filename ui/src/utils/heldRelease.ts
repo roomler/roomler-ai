@@ -73,8 +73,11 @@ export function heldShort(held: HeldRelease): string {
   return `leaves ${held.version} alone: ${why(held)}`
 }
 
-/** Whether `version` (a tag or a plain version) is the release held back. */
-export function isHeld(held: HeldRelease | null | undefined, version: string | undefined): boolean {
+/** Whether `version` (a tag or a plain version) is the release `held` is about. */
+export function isHeld(
+  held: { version?: string } | null | undefined,
+  version: string | undefined,
+): boolean {
   const plain = (version ?? '').trim().replace(/^agent-v/, '').replace(/^v(?=\d)/, '')
   return !!held?.version && plain === held.version
 }

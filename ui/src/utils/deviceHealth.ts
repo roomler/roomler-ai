@@ -18,6 +18,7 @@
  * must never put a marker on a healthy device.
  */
 
+import type { HeldFile } from '@/utils/heldFile'
 import { isHeld, type HeldRelease } from '@/utils/heldRelease'
 
 /** `AgentCaps.last_install` (crates/remote_control/src/models.rs). */
@@ -135,13 +136,17 @@ export function installSentence(
 /** The install marker for a device, or `null` when there is nothing to look
  *  at: no word, no install on record, a verified one, or a word this page does
  *  not know. Nor where it is about the release the device holds back (`held`,
- *  #5125): that marker says it failed, and that nobody has to act. */
+ *  #5125) or the one whose file waits (`waiting`, #5132): the marker of either says
+ *  what became of it, and what is left to do. */
 export function installChip(
   w: LastInstallWord | null | undefined,
   now: number = Date.now(),
   held?: HeldRelease | null,
+  waiting?: HeldFile | null,
 ): HealthChip | null {
-  if (!w || (w.status !== 'InProgress' && isHeld(held, w.expected_version))) return null
+  if (!w) return null
+  const told = [held, waiting].some((it) => isHeld(it, w.expected_version))
+  if (w.status !== 'InProgress' && told) return null
   if (w.status === 'InProgress') {
     return w.never_reported
       ? { text: 'update never reported', color: 'warning', tooltip: installSentence(w, now) }

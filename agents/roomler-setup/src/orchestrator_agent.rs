@@ -774,10 +774,10 @@ async fn run_install_inner(
     // together. Best-effort — a failure never sinks the enrolled
     // install; the operator can always grab it later.
     // (P3b: recorded as its own step — `ok`, or `failed: companion` — and
-    // not at all where it does not apply.)
-    steps.begin(StepId::Companion);
-    let desktop_installed = place_desktop_companion(wfx, staging.root(), on_event).await;
-    steps.best_effort(desktop_installed, ErrorCode::Companion);
+    // not at all where it does not apply. #3674: its row then reads `later`,
+    // which [`companion_step`] holds.)
+    let placing = place_desktop_companion(wfx, staging.root(), on_event);
+    let desktop_installed = companion_step(steps, placing).await;
 
     // --- Step 7b': anchor the device for SYSTEM exec (FR-104) -----------
     // Only for a token the admin minted to anchor, on a machine-wide install
@@ -1830,17 +1830,14 @@ pub(crate) fn label_existing(detected: &ExistingInstall, requested: &str) -> Str
 
 /// Detect a cross-flavour switch; return a warning string the SPA
 /// renders in a yellow banner. `requested` is the flavour string from
-/// [`Role::msi_flavour`].
+/// [`Role::msi_flavour`]. The other direction, from the whole computer to
+/// this user only, has no warning: it is refused before the run
+/// ([`crate::role::per_user_closed`], #3660).
 pub fn cross_flavour_warning(detected: &ExistingInstall, requested: &str) -> Option<String> {
     let requested_is_permachine = requested.starts_with("permachine");
-    let requested_is_peruser = requested == "peruser";
     match detected {
         ExistingInstall::PerUser(_) if requested_is_permachine => Some(
             "Switching from an install for this user only to one for the whole computer. Your existing enrollment will be lost; you'll need a fresh enrollment token from your administrator."
-                .to_string(),
-        ),
-        ExistingInstall::PerMachine(_) if requested_is_peruser => Some(
-            "Switching from an install for the whole computer to one for this user only. Your existing enrollment will be lost; you'll need a fresh enrollment token from your administrator."
                 .to_string(),
         ),
         ExistingInstall::Ambiguous { .. } => Some(
@@ -1864,6 +1861,18 @@ fn msi_exit_code(decoded: &MsiExitDecoded) -> i32 {
     }
 }
 
+/// The desktop app's step around `placing`, which says whether the app is
+/// there afterwards. #3674: an app that is late ends its row as `later`.
+async fn companion_step(
+    steps: &Steps,
+    placing: impl Future<Output = Option<bool>>,
+) -> Option<bool> {
+    steps.begin(StepId::Companion);
+    let present = placing.await;
+    steps.best_effort_or_later(present, ErrorCode::Companion);
+    present
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1873,6 +1882,23 @@ mod tests {
         InstallInfo {
             version: Some(version.to_string()),
             install_location: None,
+        }
+    }
+
+    // #3674 — the run's own step, not the tracker's: a late desktop app is no
+    // error in the checklist, and Done still hears that it is not there.
+    #[tokio::test]
+    async fn a_late_desktop_app_ends_its_step_as_later() {
+        for (present, row) in [
+            (Some(true), Some("done")),
+            (Some(false), Some("later")),
+            (None, None),
+        ] {
+            let (steps, _) = crate::steps::tests::tracker();
+            steps.started(&[], None);
+            assert_eq!(companion_step(&steps, async { present }).await, present);
+            let states: Vec<_> = steps.rows().into_iter().map(|r| r.state).collect();
+            assert_eq!(states, Vec::from_iter(row), "{present:?}");
         }
     }
 
@@ -1940,12 +1966,6 @@ mod tests {
             "{msg}"
         );
         assert!(msg.contains("fresh enrollment token"));
-    }
-
-    #[test]
-    fn cross_flavour_warning_permachine_to_peruser() {
-        let w = cross_flavour_warning(&ExistingInstall::PerMachine(info("0.3.0-rc.26")), "peruser");
-        assert!(w.is_some());
     }
 
     #[test]

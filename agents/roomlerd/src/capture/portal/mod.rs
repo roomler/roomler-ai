@@ -39,6 +39,8 @@ pub mod input;
 pub mod input_route;
 /// FR-45 P5 — `org.gnome.Mutter.ScreenCast` direct, no portal. ⚠️ UNATTENDED.
 pub mod mutter;
+/// #5149 — a hand-over where the newest frame wins.
+pub mod newest;
 /// FR-93 P2d — one attended portal request per host, handed to the newest
 /// session.
 pub mod pending;
@@ -427,7 +429,7 @@ pub mod helper {
     /// Marks the streaming handshake line. A THIRD marker, distinct from the
     /// other two, so a parent expecting a stream can never be handed a
     /// detection result by a helper built from another revision.
-    const STREAM_MARKER: &str = "ROOMLER_PORTAL_STREAM:";
+    pub(super) const STREAM_MARKER: &str = "ROOMLER_PORTAL_STREAM:";
 
     /// FR-93 P2d-4 — marks the line a streaming helper writes when it fails
     /// before its stream starts: why, as a JSON string, in the words the
@@ -719,8 +721,8 @@ pub mod helper {
                 video_format: 8,
                 len: 4,
             };
-            let (tx, frames) = std::sync::mpsc::sync_channel(2);
-            tx.send((header(2), vec![2u8; 4])).unwrap();
+            let (tx, frames) = crate::capture::portal::newest::newest(2);
+            tx.send((header(2), vec![2u8; 4]));
             // The loop ends where the stream does: the sender goes away.
             drop(tx);
             let mut handle = StreamHandle {

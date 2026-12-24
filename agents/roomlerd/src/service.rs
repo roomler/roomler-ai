@@ -869,40 +869,59 @@ mod windows {
     /// account's task, and `Roomler start-<SID>`'s when a daemon should start
     /// (`start_soon` is not empty). With `own_descriptor` off, the task's
     /// definition before FR-150 and no start task.
+    ///
+    /// #4160 — both name `account`, the SID from this process's token, as who
+    /// they run as. A name built from `%USERDOMAIN%` and `%USERNAME%` is
+    /// whatever started this process says it is: under OpenSSH on a workgroup
+    /// computer it was `WORKGROUP\<user>`, an account Windows does not have.
     fn definitions(
         name: &str,
         command: &str,
-        user: &str,
         account: &str,
         start_soon: &str,
         now: chrono::DateTime<chrono::Utc>,
         own_descriptor: bool,
     ) -> (String, Option<String>) {
-        let xml = render_task_xml(name, command, user, start_soon);
+        let xml = render_task_xml(name, command, account, start_soon);
         if !own_descriptor {
             return (xml, None);
         }
         let descriptor = task_descriptor(account);
         let start = (!start_soon.is_empty()).then(|| {
             with_descriptor(
-                &render_start_task_xml(&user_task::start_task(account), command, user, now),
+                &render_start_task_xml(&user_task::start_task(account), command, account, now),
                 &descriptor,
             )
         });
         (with_descriptor(&xml, &descriptor), start)
     }
 
+    /// The accounts Windows keeps for its services: LocalSystem, LocalService and
+    /// NetworkService. #4160 — nobody signs in as one, so none has a per-user task.
+    const SERVICE_ACCOUNTS: [&str; 3] = ["S-1-5-18", "S-1-5-19", "S-1-5-20"];
+
     /// `enrolled`: a config exists, so a started daemon has something to do. A
     /// fresh MSI has none, and starts nothing until `enroll` and `service start`.
     pub fn install(enrolled: bool) -> Result<()> {
+        install_for(&mut Schtasks, &own_account()?, enrolled)
+    }
+
+    /// [`install`] for `account`, the one this process runs as, in `lib`.
+    fn install_for(lib: &mut impl user_task::Library, account: &str, enrolled: bool) -> Result<()> {
+        if SERVICE_ACCOUNTS.contains(&account) {
+            bail!(
+                "this ran as {account}, an account Windows keeps for its services, and such an \
+                 account has no per-user task. Run `roomlerd service install` as the person this \
+                 device is for, or `roomlerd service install --as-service` from an elevated \
+                 prompt for the machine-wide service"
+            );
+        }
         let exe = std::env::current_exe().context("locating current exe")?;
-        let user = current_user_qualified().context("resolving current user")?;
-        let account = own_account()?;
         let own_descriptor = own_descriptor_wanted();
         let mut command = task_command(&exe);
         if command != exe
             && applocker_exe_policy_in_force()
-            && launcher_is_blocked(&command, &user, &account, own_descriptor)
+            && launcher_is_blocked(&command, account, own_descriptor)
         {
             eprintln!(
                 "This machine's AppLocker policy does not let {} start, so the task runs {} \
@@ -921,23 +940,15 @@ mod windows {
         } else {
             String::new()
         };
-        let name = user_task::autostart(&account);
-        let (xml, start) = definitions(
-            &name,
-            &exe_str,
-            &user,
-            &account,
-            &start_soon,
-            now,
-            own_descriptor,
-        );
+        let name = user_task::autostart(account);
+        let (xml, start) = definitions(&name, &exe_str, account, &start_soon, now, own_descriptor);
         // #3801: the account's own task, then a legacy one of its own retired,
         // never another account's. FR-150 P1a: a task its account cannot
         // replace registered again from an elevated token, and the start task
         // left when the replace is refused.
         user_task::register(
-            &mut Schtasks,
-            &account,
+            lib,
+            account,
             &user_task::Registration {
                 xml: &xml,
                 own_descriptor,
@@ -1318,23 +1329,6 @@ mod windows {
         }
     }
 
-    /// Resolve the current user as `DOMAIN\username` (or `COMPUTERNAME\
-    /// username` on a non-domain-joined machine). The Task Scheduler
-    /// `Principal.UserId` field expects exactly that form, and so does
-    /// `LogonTrigger.UserId` if we want the trigger scoped to one
-    /// account rather than every interactive logon on the box.
-    fn current_user_qualified() -> Result<String> {
-        let user = std::env::var("USERNAME").context("reading %USERNAME%")?;
-        let domain = std::env::var("USERDOMAIN")
-            .or_else(|_| std::env::var("COMPUTERNAME"))
-            .unwrap_or_default();
-        Ok(if domain.is_empty() {
-            user
-        } else {
-            format!("{domain}\\{user}")
-        })
-    }
-
     /// #3292 — what the task runs: the windowless launcher the MSI puts beside
     /// this EXE (both MSIs since FR-169). Without one (a developer's build, a
     /// per-Machine install from before FR-169) it is this EXE, as it always was,
@@ -1373,14 +1367,9 @@ mod windows {
     /// The check is a task of the account's own (`user_task::launcher_check`, #3801),
     /// registered only for the seconds this runs. One that a killed install leaves
     /// behind starts nothing that matters, and the account's next one replaces it.
-    fn launcher_is_blocked(launcher: &Path, user: &str, account: &str, own: bool) -> bool {
-        let task = user_task::launcher_check(account);
+    fn launcher_is_blocked(launcher: &Path, account: &str, own: bool) -> bool {
+        let (task, xml) = launcher_check(launcher, account, own);
         let task = task.as_str();
-        let mut xml = render_launcher_check_xml(task, &launcher.to_string_lossy(), user);
-        if own {
-            // FR-150 P1a: one a killed install leaves is the account's to replace.
-            xml = with_descriptor(&xml, &task_descriptor(account));
-        }
         let Ok(path) = write_temp_xml(&xml) else {
             return false;
         };
@@ -1410,6 +1399,17 @@ mod windows {
         }
         let _ = ok(&["/Delete", "/TN", task, "/F"]);
         result == Some(BLOCKED_BY_POLICY)
+    }
+
+    /// The launcher check's name and definition: `account`'s own, as the real task is.
+    fn launcher_check(launcher: &Path, account: &str, own: bool) -> (String, String) {
+        let task = user_task::launcher_check(account);
+        let mut xml = render_launcher_check_xml(&task, &launcher.to_string_lossy(), account);
+        if own {
+            // FR-150 P1a: one a killed install leaves is the account's to replace.
+            xml = with_descriptor(&xml, &task_descriptor(account));
+        }
+        (task, xml)
     }
 
     /// The real task with one change: what it asks the launcher to do.
@@ -1769,15 +1769,8 @@ mod windows {
         #[test]
         fn the_task_names_its_own_descriptor() {
             let soon = start_soon_triggers(at_noon());
-            let (xml, start) = definitions(
-                TASK,
-                "C:\\P\\roomlerdw.exe",
-                "DOM\\u",
-                SID,
-                &soon,
-                at_noon(),
-                true,
-            );
+            let (xml, start) =
+                definitions(TASK, "C:\\P\\roomlerdw.exe", SID, &soon, at_noon(), true);
             let descriptor = format!(
                 "<SecurityDescriptor>O:{SID}D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{SID})\
                  </SecurityDescriptor>"
@@ -1790,26 +1783,48 @@ mod windows {
             // Everything else is the task as it was.
             assert_eq!(
                 xml.replacen(&format!("    {descriptor}\n"), "", 1),
-                render_task_xml(TASK, "C:\\P\\roomlerdw.exe", "DOM\\u", &soon)
+                render_task_xml(TASK, "C:\\P\\roomlerdw.exe", SID, &soon)
             );
             let start = start.expect("a start task on an enrolled device");
             assert_eq!(start.matches(&descriptor).count(), 1, "{start}");
-            // No config, no start task.
-            let (_, start) = definitions(
-                TASK,
-                "C:\\P\\roomlerdw.exe",
-                "DOM\\u",
-                SID,
-                "",
-                at_noon(),
-                true,
-            );
-            assert!(start.is_none());
-            let check = with_descriptor(
-                &render_launcher_check_xml(CHECK, "C:\\P\\roomlerdw.exe", "DOM\\u"),
-                &task_descriptor(SID),
-            );
+            let (_, check) = launcher_check(Path::new("C:\\P\\roomlerdw.exe"), SID, true);
             assert_eq!(check.matches(&descriptor).count(), 1, "{check}");
+            // #4160: they run as the account, by its SID.
+            for xml in [&xml, &start, &check] {
+                assert_eq!(
+                    user_task::principal_user_id(xml).as_deref(),
+                    Some(SID),
+                    "{xml}"
+                );
+            }
+            assert!(
+                xml.contains(&format!(
+                    "<LogonTrigger>\n      <Enabled>true</Enabled>\n      <UserId>{SID}</UserId>"
+                )),
+                "{xml}"
+            );
+            // No config, no start task.
+            let (_, start) = definitions(TASK, "C:\\P\\roomlerdw.exe", SID, "", at_noon(), true);
+            assert!(start.is_none());
+        }
+
+        /// #4160 — `service install` run as one of Windows' service accounts
+        /// registers nothing, and says what to run instead. A person's account
+        /// registers its task.
+        #[test]
+        fn a_service_account_gets_no_per_user_task() {
+            for account in ["S-1-5-18", "S-1-5-19", "S-1-5-20"] {
+                let mut lib = user_task::fake::Library::new(account, true);
+                let said = install_for(&mut lib, account, true).map_err(|e| format!("{e:#}"));
+                assert!(lib.asked.is_empty(), "{account}: {:?}", lib.asked);
+                let said = said.expect_err(account);
+                for word in [account, "as the person", "service install --as-service"] {
+                    assert!(said.contains(word), "{account}: {said}");
+                }
+            }
+            let mut lib = user_task::fake::Library::new(SID, false);
+            install_for(&mut lib, SID, false).expect("a person's account");
+            assert!(lib.asked_for(&user_task::autostart(SID)), "{:?}", lib.asked);
         }
 
         /// FR-150 P1a — `ROOMLERD_TASK_SD=0`: the task's definition before
@@ -1817,18 +1832,11 @@ mod windows {
         #[test]
         fn the_switch_registers_masters_task() {
             let soon = start_soon_triggers(at_noon());
-            let (xml, start) = definitions(
-                TASK,
-                "C:\\P\\roomlerdw.exe",
-                "DOM\\u",
-                SID,
-                &soon,
-                at_noon(),
-                false,
-            );
+            let (xml, start) =
+                definitions(TASK, "C:\\P\\roomlerdw.exe", SID, &soon, at_noon(), false);
             assert_eq!(
                 xml,
-                render_task_xml(TASK, "C:\\P\\roomlerdw.exe", "DOM\\u", &soon)
+                render_task_xml(TASK, "C:\\P\\roomlerdw.exe", SID, &soon)
             );
             assert!(!xml.contains("SecurityDescriptor"), "{xml}");
             assert!(start.is_none());

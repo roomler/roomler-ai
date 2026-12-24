@@ -161,8 +161,8 @@ pub struct DaemonState {
     /// `peers()` is simply empty there.
     overlay: watch::Receiver<OverlayView>,
     /// #4367 — does a tenant's overlay runtime still run? `peers()` asks it for
-    /// an org whose control socket is down, because a runtime's view keeps its
-    /// last list after the runtime ends. The daemon's composition passes
+    /// every org it lists (#4461), because a runtime's view keeps its last list
+    /// after the runtime ends. The daemon's composition passes
     /// `overlay::runtime_alive` ([`Self::for_daemon`]); test states built with
     /// the test-only `DaemonState::new` answer yes.
     runtime_alive: RuntimeAlive,
@@ -237,7 +237,7 @@ pub struct DaemonState {
     /// `None` in unit tests / states built without one → the field is empty
     /// (old-daemon shape).
     orgs: Option<OrgStatusRegistry>,
-    /// Multi-org — every SECONDARY org's live overlay view, labelled (see
+    /// Multi-org — every SECONDARY org's live overlay view, by tenant (see
     /// [`OrgViewRegistry`]). `None`/empty ⇒ single-org: `peers` returns the
     /// primary's flat list exactly as before.
     org_views: Option<OrgViewRegistry>,
@@ -577,14 +577,31 @@ pub type OrgStatusRegistry = Arc<Mutex<Vec<OrgRuntime>>>;
 /// [`DaemonState::for_daemon`].
 pub type RuntimeAlive = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// Multi-org — one SECONDARY org's live overlay view, labelled.
+/// Multi-org — each SECONDARY org's live overlay view, by its tenant.
 ///
 /// Each org runs its own [`OverlayRuntime`] publishing to its own `watch`
-/// channel; before this registry the secondaries' receivers were dropped on
-/// the floor (`main.rs`, `let (tx, _rx) = watch::channel(...)`), so `peers`
-/// could only ever show the primary's mesh. Registered at boot for every
-/// `[[orgs]]` entry and on a live `rc:agent.join_org`.
-pub type OrgViewRegistry = Arc<Mutex<Vec<(String, watch::Receiver<OverlayView>)>>>;
+/// channel; the secondaries' receivers used to be dropped on the floor, so
+/// `peers` could only ever show the primary's mesh. Registered through
+/// [`org_view`]: at boot for every `[[orgs]]` entry, and on a live join.
+pub type OrgViewRegistry = Arc<Mutex<Vec<(String, watch::Sender<OverlayView>)>>>;
+
+/// #4461 — the channel `org`'s overlay runtime publishes its view to. ⚠️ One an
+/// org for the daemon's life, never one a loop: the next loop re-attaches the
+/// runtime with its channel unread (`overlay::maybe_start`), so a new one could
+/// stay empty while the old one holds the org's live peers. ⚠️ By tenant, as the
+/// runtimes are kept: `org rm` frees a label for another org, and ends no runtime.
+pub fn org_view(
+    views: &OrgViewRegistry,
+    org: &crate::config::OrgEntry,
+) -> watch::Sender<OverlayView> {
+    let mut views = views.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, tx)) = views.iter().find(|(t, _)| *t == org.tenant_id) {
+        return tx.clone();
+    }
+    let (tx, _) = watch::channel(OverlayView::default());
+    views.push((org.tenant_id.clone(), tx.clone()));
+    tx
+}
 
 impl DaemonState {
     /// Build from the enrolled config identity + the live handles. `mode` is the
@@ -596,8 +613,8 @@ impl DaemonState {
     /// #4367 — `runtime_alive` answers, for a tenant, whether its overlay
     /// runtime still runs: `overlay::runtime_alive` in an overlay build, and
     /// `|_| false` in one without the overlay, where nothing is held. `peers()`
-    /// asks it before it lists what an org's mesh holds while that org's
-    /// control socket is down. `DaemonState::new` is test-only, so a
+    /// asks it before it lists what an org's mesh holds, that org's control
+    /// socket up or down. `DaemonState::new` is test-only, so a
     /// production build that composes a state without this answer does not
     /// compile.
     #[allow(clippy::too_many_arguments)] // a daemon-state constructor; grouping would obscure
@@ -1019,16 +1036,16 @@ impl LocalApiState for DaemonState {
             srflx,
             // FR-33 — captured LAN prefixes, from the process-wide netstate
             // snapshot (a HOST property, like netcheck). `None` when the
-            // monitor is not running — and, since 2026-09-06, also when the
+            // monitor is not running, or not up yet (#3471)
+            // — and, since 2026-09-06, also when the
             // operator switched the probe OFF: an empty list read as `clear`
             // in the field (CORPLAP-3, kill-switch cycle), the same word as a
             // genuinely clear host. The probe flag travels separately so a
             // new CLI can say "probe OFF" instead of going silent.
             #[cfg(feature = "overlay-l3")]
             lan_captures: if tunnel_core::env::flag("OVERLAY_LAN_CAPTURE_PROBE", true) {
-                tunnel_core::overlay::netstate::handle().map(|h| {
-                    h.snapshot()
-                        .lan_captures
+                tunnel_core::overlay::netstate::snapshot().map(|s| {
+                    s.lan_captures
                         .iter()
                         .map(|c| tunnel_core::localapi::LanCaptureStatus {
                             prefix: c.prefix.clone(),
@@ -1042,7 +1059,7 @@ impl LocalApiState for DaemonState {
                 None
             },
             #[cfg(feature = "overlay-l3")]
-            lan_capture_probe: tunnel_core::overlay::netstate::handle()
+            lan_capture_probe: tunnel_core::overlay::netstate::snapshot()
                 .map(|_| tunnel_core::env::flag("OVERLAY_LAN_CAPTURE_PROBE", true)),
             #[cfg(not(feature = "overlay-l3"))]
             lan_captures: None,
@@ -1208,6 +1225,10 @@ impl LocalApiState for DaemonState {
         Some(crate::encode::caps::summarize_cached())
     }
 
+    async fn update_holds(&self) -> Option<tunnel_core::localapi::UpdateHoldsInfo> {
+        crate::update_holds::here().await
+    }
+
     fn live_work(&self) -> Option<tunnel_core::localapi::LiveWorkInfo> {
         // FR-151 — what an install that restarts this daemon would cut, as
         // its own update gate reads it (`busy::now`), and the newest ask it
@@ -1290,26 +1311,25 @@ impl LocalApiState for DaemonState {
                 for p in &mut peers {
                     p.org = primary_label.clone();
                 }
-                for (label, rx) in views.iter() {
-                    let listing = match &gates {
-                        // The org's own row decides. A view whose org has no
-                        // row any more belongs to an org that is gone.
-                        Some(gates) => gates
-                            .iter()
-                            .rev()
-                            .find(|g| !g.primary && g.label == *label)
-                            .map_or(Listing::Nothing, |g| g.listing(&self.runtime_alive)),
-                        // A test state with no rows: the primary's socket
-                        // decides for every org, as it did before #4367.
-                        None => primary,
-                    };
-                    if listing == Listing::Nothing {
+                for (tenant, view) in views.iter() {
+                    // The org's own row decides, and names it. It is found by
+                    // tenant, as the org's runtime is (#4461): `org rm` frees a
+                    // label while the daemon runs on, and another org may take
+                    // it. The newest row that lists anything: an org back under
+                    // another label has two, and an entry the config repeats has
+                    // one that never runs. A view whose org has no row any more
+                    // belongs to an org that is gone.
+                    let rows = gates.iter().flatten().rev();
+                    let Some((gate, listing)) = rows
+                        .filter(|g| !g.primary && g.tenant_id == *tenant)
+                        .map(|g| (g, g.listing(&self.runtime_alive)))
+                        .find(|(_, listing)| *listing != Listing::Nothing)
+                    else {
                         continue;
-                    }
-                    let org_view = rx.borrow().peers.clone();
-                    let mut org_peers = listing.apply(org_view);
+                    };
+                    let mut org_peers = listing.apply(view.borrow().peers.clone());
                     for p in &mut org_peers {
-                        p.org = label.clone();
+                        p.org = gate.label.clone();
                     }
                     peers.extend(org_peers);
                 }
@@ -2728,11 +2748,11 @@ fn set_aside(stale: &std::path::Path, ts: u64) -> std::io::Result<std::path::Pat
 }
 
 /// #4367 — how one org's peers are listed, decided from that org's own control
-/// socket: live while it is up; kept and marked while it is down and the org's
-/// overlay runtime still runs (the runtime outlives the socket, and its
-/// carriers keep running through the outage); none when the org ended
-/// (disabled, or its loop stopped for good) or its runtime is gone, since a
-/// runtime's view keeps its last list after the runtime ends.
+/// socket and its overlay runtime: live while both are up; kept and marked
+/// while the socket is down and the runtime still runs (the runtime outlives
+/// the socket, and its carriers keep running through the outage); none when the
+/// org ended (disabled, or its loop stopped for good) or its runtime is gone,
+/// the socket up or down (#4461), since a view keeps its last list after that.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Listing {
     Live,
@@ -2742,17 +2762,17 @@ enum Listing {
 
 impl Listing {
     /// `lost_at_ms` is read AFTER `connected` (see `ConnectedGuard`'s drop);
-    /// `runtime_alive` is asked only for a socket that is down.
+    /// `runtime_alive` is not asked for an org that ended.
     fn of(
         connected: bool,
         lost_at_ms: u64,
         ended: bool,
         runtime_alive: impl FnOnce() -> bool,
     ) -> Self {
-        if connected {
-            Self::Live
-        } else if ended || !runtime_alive() {
+        if (!connected && ended) || !runtime_alive() {
             Self::Nothing
+        } else if connected {
+            Self::Live
         } else {
             Self::Kept(ControlDown {
                 since_ms: (lost_at_ms != 0).then_some(lost_at_ms),
@@ -3467,6 +3487,41 @@ pub(crate) mod tests {
             crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
             empty_rtt_cache(),
         )
+    }
+
+    /// #5132 — the question as `self-update` asks it, over the daemon's own dispatcher, to
+    /// a daemon's own state: the release that waits, the one held back after it, not the
+    /// record that is over with the first, and that the machine's own record is closed to
+    /// this daemon as well.
+    #[tokio::test]
+    async fn a_person_is_told_what_this_daemon_does_not_install() {
+        use crate::held_release::Store;
+        use crate::update_holds::tests::{Asks, Here, failed_twice};
+        let dir = tempfile::tempdir().expect("a folder");
+        let store = Store::beside_a_closed_one(dir.path());
+        failed_twice(&store, &["99.0.1", "99.0.2"]);
+        let _here = Here::waits_for("99.0.1", store);
+        let _asks = Asks::of(Arc::new(half(consent_broker("holds"))));
+        let told = crate::update_holds::ask_the_service().await.expect("told");
+        assert_eq!(told.running, env!("CARGO_PKG_VERSION"));
+        let holds: Vec<_> = told
+            .holds
+            .iter()
+            .map(|h| (h.version.as_str(), h.state.as_str(), h.file.as_str()))
+            .collect();
+        assert_eq!(
+            holds,
+            [
+                ("99.0.1", "waits_for_restart", "held"),
+                ("99.0.2", "held_back", "")
+            ]
+        );
+        assert!(told.closed, "{told:?}");
+        // An account that reads all there is says nothing of that.
+        let store = Store::at(dir.path());
+        Store::set_for_test(Some(store));
+        let told = crate::update_holds::ask_the_service().await.expect("told");
+        assert!(!told.closed, "{told:?}");
     }
 
     /// FR-151 D1 — `live_work` counts this daemon's own sessions and answers
@@ -5285,12 +5340,12 @@ pub(crate) mod tests {
             disabled,
             kept,
         ];
-        let views: Vec<(String, watch::Receiver<OverlayView>)> = ["removed", "disabled", "kept"]
+        let views: Vec<(String, watch::Sender<OverlayView>)> = ["removed", "disabled", "kept"]
             .iter()
             .enumerate()
             .map(|(i, label)| {
-                let (_tx, rx) = watch::channel(view_of(label, &format!("100.64.1.{i}")));
-                (label.to_string(), rx)
+                let (tx, _) = watch::channel(view_of(label, &format!("100.64.1.{i}")));
+                (format!("t{}", i + 1), tx)
             })
             .collect();
         let st = probed_state("ended", &up, view(), Arc::new(|_: &str| true))
@@ -5311,12 +5366,12 @@ pub(crate) mod tests {
     #[test]
     fn a_view_whose_org_has_no_row_lists_none() {
         let up = Arc::new(AtomicBool::new(true));
-        let (_tx, rx) = watch::channel(view_of("ghost", "100.64.1.9"));
+        let (tx, _) = watch::channel(view_of("ghost", "100.64.1.9"));
         let st = probed_state("ghost", &up, view(), Arc::new(|_: &str| true))
             .with_orgs(Arc::new(Mutex::new(vec![org_row(
                 "primary", "t0", true, &up, 0,
             )])))
-            .with_org_views(Arc::new(Mutex::new(vec![("ghost".to_string(), rx)])));
+            .with_org_views(Arc::new(Mutex::new(vec![("t1".to_string(), tx)])));
 
         assert_eq!(marks_of(&st), vec![("primary".to_string(), None)]);
     }
@@ -5338,12 +5393,12 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(i, label)| org_row(label, &format!("t{i}"), i == 0, &flags[i], 1_000 + i as u64))
             .collect();
-        let views: Vec<(String, watch::Receiver<OverlayView>)> = labels[1..]
+        let views: Vec<(String, watch::Sender<OverlayView>)> = labels[1..]
             .iter()
             .enumerate()
             .map(|(i, label)| {
-                let (_tx, rx) = watch::channel(view_of(label, &format!("100.64.{}.1", i + 1)));
-                (label.to_string(), rx)
+                let (tx, _) = watch::channel(view_of(label, &format!("100.64.{}.1", i + 1)));
+                (format!("t{}", i + 1), tx)
             })
             .collect();
         let dead: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -5389,6 +5444,178 @@ pub(crate) mod tests {
         flags[0].store(false, Ordering::Release);
         *dead.lock().unwrap() = Some("t0".into());
         assert_eq!(marks_of(&st), vec![live("acme"), live("beta")]);
+    }
+
+    /// #4461 — a runtime that ended on its own, its org's control socket up,
+    /// lists none: its view keeps the last list it published, and nothing
+    /// carries those peers any more.
+    #[test]
+    fn a_runtime_that_ended_lists_none_while_the_socket_is_up() {
+        let up = Arc::new(AtomicBool::new(true));
+        let ended = Arc::new(Mutex::new("t1"));
+        let probe_ended = ended.clone();
+        let views: OrgViewRegistry = Default::default();
+        org_view(&views, &org_entry("acme", "t1")).send_replace(view_of("acme", "100.64.1.1"));
+        let st = probed_state(
+            "ended-up",
+            &up,
+            view(),
+            Arc::new(move |t: &str| *probe_ended.lock().unwrap() != t),
+        )
+        .with_orgs(Arc::new(Mutex::new(vec![
+            org_row("primary", "t0", true, &up, 0),
+            org_row("acme", "t1", false, &up, 0),
+        ])))
+        .with_org_views(views);
+
+        assert_eq!(marks_of(&st), vec![("primary".to_string(), None)]);
+        *ended.lock().unwrap() = "t0";
+        assert_eq!(marks_of(&st), vec![("acme".to_string(), None)]);
+    }
+
+    /// #4461 — an org whose loop is spawned again is listed once, from what
+    /// its runtime published last. The runtime may be the one of the loop
+    /// before, which the new loop re-attached and which still publishes to the
+    /// channel it was started with, or a fresh one with the new loop's.
+    #[test]
+    fn a_respawned_org_is_listed_once_whichever_runtime_publishes() {
+        let up = Arc::new(AtomicBool::new(true));
+        let views: OrgViewRegistry = Default::default();
+        let st = probed_state("respawn", &up, view(), Arc::new(|_: &str| true))
+            .with_orgs(Arc::new(Mutex::new(vec![
+                org_row("primary", "t0", true, &up, 0),
+                org_row("acme", "t1", false, &up, 0),
+            ])))
+            .with_org_views(views.clone());
+        let listed = || -> Vec<String> { st.peers().into_iter().map(|p| p.node_id).collect() };
+
+        let first = org_view(&views, &org_entry("acme", "t1"));
+        first.send_replace(view_of("before", "100.64.1.1"));
+        assert_eq!(listed(), ["n2", "before"]);
+
+        let again = org_view(&views, &org_entry("acme", "t1"));
+        first.send_replace(view_of("reattached", "100.64.1.2"));
+        assert_eq!(listed(), ["n2", "reattached"]);
+        again.send_replace(view_of("fresh", "100.64.1.3"));
+        assert_eq!(listed(), ["n2", "fresh"]);
+    }
+
+    /// The config entry a secondary's view is registered under.
+    fn org_entry(label: &str, tenant: &str) -> crate::config::OrgEntry {
+        crate::config::OrgEntry {
+            label: label.into(),
+            server_url: "https://example.invalid".into(),
+            ws_url: None,
+            agent_token: "token".into(),
+            agent_id: format!("agent-{label}"),
+            tenant_id: tenant.into(),
+            enabled: true,
+            overlay_mode: Default::default(),
+            overlay_wg_secret_key: None,
+            overlay_wg_key_epoch: 0,
+            overlay_advertised_routes: Vec::new(),
+            overlay_exit_node_enabled: false,
+            advertise_routes: Vec::new(),
+            netstack_socks_port: None,
+        }
+    }
+
+    /// Each listed peer as "org/node", for a device whose rows are the
+    /// primary and `rows`, every socket up and every runtime running.
+    fn listed_of(tag: &str, rows: &[(&str, &str)], views: OrgViewRegistry) -> Vec<String> {
+        let up = Arc::new(AtomicBool::new(true));
+        let mut all = vec![org_row("primary", "t0", true, &up, 0)];
+        all.extend(rows.iter().map(|(l, t)| org_row(l, t, false, &up, 0)));
+        let st = probed_state(tag, &up, view(), Arc::new(|_: &str| true))
+            .with_orgs(Arc::new(Mutex::new(all)))
+            .with_org_views(views);
+        st.peers()
+            .iter()
+            .map(|p| format!("{}/{}", p.org, p.node_id))
+            .collect()
+    }
+
+    /// #4461 — an org added under the label of one that left (`org rm` frees
+    /// it while the daemon runs on) lists its own peers alone. Nothing ends the
+    /// left org's runtime before the daemon does: it publishes on, to its own
+    /// view.
+    #[test]
+    fn an_org_given_the_label_of_one_that_left_lists_its_own_peers_alone() {
+        let views: OrgViewRegistry = Default::default();
+        let left = org_view(&views, &org_entry("acme", "t1"));
+        let next = org_view(&views, &org_entry("acme", "t2"));
+        next.send_replace(view_of("next", "100.64.2.1"));
+        left.send_replace(view_of("left", "100.64.1.1"));
+
+        assert_eq!(
+            listed_of("label-reuse", &[("acme", "t2")], views),
+            ["primary/n2", "acme/next"]
+        );
+    }
+
+    /// #4461 — an org that left and is added again under another label is
+    /// listed once, by the new one, whichever loop's runtime publishes: the
+    /// tenant has one view. The row of the label it had stays until the daemon
+    /// restarts.
+    #[test]
+    fn an_org_back_under_another_label_is_listed_once_by_the_new_one() {
+        let views: OrgViewRegistry = Default::default();
+        let first = org_view(&views, &org_entry("acme", "t1"));
+        let _again = org_view(&views, &org_entry("work", "t1"));
+        first.send_replace(view_of("reattached", "100.64.1.1"));
+
+        assert_eq!(
+            listed_of("label-change", &[("acme", "t1"), ("work", "t1")], views),
+            ["primary/n2", "work/reattached"]
+        );
+    }
+
+    /// #4461 — a config that repeats an `[[orgs]]` entry has a row for each, as
+    /// `run_cmd` makes them: the first runs, and the second, refused, never
+    /// does. That newest row hides no peer of the org that runs, and neither row
+    /// lists one once the org's runtime ended.
+    #[test]
+    fn a_repeated_entry_the_daemon_refuses_hides_no_peer_of_the_org_that_runs() {
+        let mut cfg = crate::config::test_fixture();
+        cfg.orgs = vec![org_entry("acme", "t1"), org_entry("acme-2", "t1")];
+        let up = Arc::new(AtomicBool::new(true));
+        let never = Arc::new(AtomicBool::new(false));
+        let views: OrgViewRegistry = Default::default();
+        let mut rows = vec![org_row("primary", "t0", true, &up, 0)];
+        for (org, problem) in cfg.partition_runnable_orgs() {
+            let connected = if problem.is_none() { &up } else { &never };
+            let mut row = org_row(&org.label, &org.tenant_id, false, connected, 0);
+            row.terminal_error = Arc::new(Mutex::new(problem));
+            rows.push(row);
+        }
+        let refused = |r: &OrgRuntime| r.terminal_error.lock().unwrap().is_some();
+        assert_eq!(
+            rows.iter().map(refused).collect::<Vec<_>>(),
+            [false, false, true],
+            "control: the repeated entry alone is refused"
+        );
+        org_view(&views, &cfg.orgs[0]).send_replace(view_of("live", "100.64.1.1"));
+
+        let runs = Arc::new(AtomicBool::new(true));
+        let probe = runs.clone();
+        let st = probed_state(
+            "repeated",
+            &up,
+            view(),
+            Arc::new(move |t: &str| t == "t0" || probe.load(Ordering::Acquire)),
+        )
+        .with_orgs(Arc::new(Mutex::new(rows)))
+        .with_org_views(views);
+        let listed = || -> Vec<String> {
+            st.peers()
+                .iter()
+                .map(|p| format!("{}/{}", p.org, p.node_id))
+                .collect()
+        };
+
+        assert_eq!(listed(), ["primary/n2", "acme/live"]);
+        runs.store(false, Ordering::Release);
+        assert_eq!(listed(), ["primary/n2"]);
     }
 
     #[test]

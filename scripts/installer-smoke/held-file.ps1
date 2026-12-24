@@ -4,6 +4,43 @@
 # lasts as a 3010, not repeat it at every check, and finish by itself afterwards.
 # Runs on a throwaway Windows runner, as an administrator.
 . "$PSScriptRoot\held-common.ps1"
+# #5132 - somebody without administrator rights, as the person is whom the desktop app
+# and the worker of an attended install run as. The account lives as long as the runner.
+$person = [pscredential]::new('smoke-person', (ConvertTo-SecureString "Aa1!$([guid]::NewGuid())" -AsPlainText -Force))
+$personDir = Join-Path $env:SystemDrive 'smoke-person'
+function New-Person {
+  $user = ([ADSI]"WinNT://$env:COMPUTERNAME,computer").Create('User', $person.UserName)
+  $user.SetPassword($person.GetNetworkCredential().Password)
+  $user.SetInfo()
+  $users = ([Security.Principal.SecurityIdentifier]'S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value.Split('\')[-1]
+  ([ADSI]"WinNT://$env:COMPUTERNAME/$users,group").Add($user.Path)
+  New-Item -ItemType Directory -Path $personDir -Force | Out-Null
+  & icacls.exe $personDir /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "icacls exited $LASTEXITCODE" }
+  # The first process makes the profile, and only then its folder is known.
+  $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/c exit' -Credential $person -LoadUserProfile -WorkingDirectory $personDir -WindowStyle Hidden -PassThru
+  if (-not $p.WaitForExit(120000)) { throw 'the first process of the new account had not ended after 120 s' }
+  $sid = ([Security.Principal.NTAccount]"$env:COMPUTERNAME\$($person.UserName)").Translate([Security.Principal.SecurityIdentifier]).Value
+  $script:personHome = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+  if (-not $script:personHome) { throw 'the new account has no profile' }
+  Write-Host "the new account's profile: $script:personHome"
+}
+# What `roomlerd $arguments` says to that person, with this job's feed.
+function Invoke-AsPerson([string]$label, [string]$arguments) {
+  $out = Join-Path $personDir "$label.txt"
+  $script = Join-Path $personDir "$label.cmd"
+  # Start-Process hands on this job's variables, and Windows finds a person's folders by
+  # USERPROFILE: without the person's own, roomlerd ends before it looks at anything.
+  $own = "@set USERPROFILE=$script:personHome", "@set APPDATA=$script:personHome\AppData\Roaming", "@set LOCALAPPDATA=$script:personHome\AppData\Local", "@set TEMP=$personDir", "@set TMP=$personDir"
+  $own + "@set ROOMLERD_UPDATE_URL=$feed/releases", "@`"$exe`" $arguments > `"$out`" 2>&1", '@exit /b %ERRORLEVEL%' | Set-Content -LiteralPath $script -Encoding ascii
+  $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList "/c `"$script`"" -Credential $person -LoadUserProfile -WorkingDirectory $personDir -WindowStyle Hidden -PassThru
+  $null = $p.Handle
+  if (-not $p.WaitForExit(120000)) { $p.Kill($true); throw "${label}: roomlerd $arguments had not ended after 120 s" }
+  $said = @(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)
+  $said | ForEach-Object { Write-Host "${label}: $_" }
+  Write-Host "${label}: exit $($p.ExitCode)"
+  $said -join ' '
+}
 # The line of an MSI log that says that the package holds a restart back.
 function Get-HeldBack([string]$label) { @(Select-String -LiteralPath (Join-Path $logDir "$label.log") -Pattern "Adding REBOOT property\. Its value is 'ReallySuppress'" | ForEach-Object { $_.Line.Trim() })[0] }
 $u1 = New-Release '0.4.9101' 'u1.msi'
@@ -76,6 +113,56 @@ try {
   if ($r.Started) { Add-Wrong 'held-3-next-check: the update was repeated over the held file' }
   if ($r.Stops -or $r.NewProcess) { Add-Wrong 'held-3-next-check: the service was stopped' }
   if ($r.Record.note -notmatch 'another program') { Add-Wrong "held-3-next-check: the record does not say what it waits for: $($r.Record.note)" }
+
+  # #5132 - and it is said as what it is: that release is installed, and a restart of
+  # Windows puts the file in. No failed check, and no update on offer. Windows refuses a
+  # person without administrator rights the look at the file, which used to read as
+  # "nobody holds it": the desktop app offered the update at every check, and its button
+  # took the device offline for nothing.
+  $waits = 'Staying on [\d.]+: 0\.4\.9103 is installed, but roomlerd\.exe is still .*restart of Windows'
+  if ($r.Said -notmatch $waits) { Add-Wrong "held-3-next-check: self-update does not say that the release waits for a restart: $($r.Said)" }
+  New-Person
+  $was = @{ Id = Get-FileId; Pid = Get-ServicePid }
+  $said = Invoke-AsPerson 'held-3-a-person-checks' 'self-update --check-only'
+  if ($said -notmatch $waits) { Add-Wrong "held-3-a-person-checks: a check does not say that the release waits for a restart: $said" }
+  else {
+    # Only then: where the check still offers it, this would ask for administrator rights.
+    $said = Invoke-AsPerson 'held-3-a-person-updates' 'self-update'
+    if ($said -notmatch $waits -or $said -match 'Spawning') { Add-Wrong "held-3-a-person-updates: self-update does not leave the release to a restart: $said" }
+  }
+  if ((Get-ServicePid) -ne $was.Pid -or (Get-FileId) -ne $was.Id) { Add-Wrong 'held-3-a-person: the service was stopped, or the file replaced' }
+
+  # And with a service that answers. So far none did: no device is enrolled here, so no
+  # daemon ran, and that person could only say that the file "was in use". Now one runs
+  # as the service, with a made-up enrollment that reaches no server. It can look at the
+  # file, and the person says what it answered. It is set to not update itself, so
+  # nothing but the restart is promised.
+  $cfg = "$env:ProgramData\roomler\roomler\config.toml"
+  if (Test-Path -LiteralPath $cfg) { throw "held-3-a-service-answers: $cfg is there already" }
+  Wait-NoInstall 'held-3-a-service-answers'
+  Stop-Service -Name Roomler -Force
+  try {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $cfg) | Out-Null
+    'server_url = "http://127.0.0.1:9"', 'agent_token = "none"', 'agent_id = "000000000000000000000001"', 'tenant_id = "000000000000000000000002"', 'machine_id = "smoke"', 'machine_name = "smoke"', 'auto_update = false' | Set-Content -LiteralPath $cfg -Encoding ascii
+    & $exe enable-system-context --no-restart | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "enable-system-context exited $LASTEXITCODE" }
+    Start-Service -Name Roomler
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (@([IO.Directory]::GetFiles('\\.\pipe\')) -contains '\\.\pipe\roomler')) {
+      if ($clock.Elapsed.TotalSeconds -gt 90) { throw 'held-3-a-service-answers: no daemon had its pipe after 90 s, so this cell proves nothing' }
+      Start-Sleep -Milliseconds 500
+    }
+    Write-Host ("held-3-a-service-answers: the daemon's pipe is there after {0:n1} s" -f $clock.Elapsed.TotalSeconds)
+    $said = Invoke-AsPerson 'held-3-a-service-answers' 'self-update --check-only'
+    if ($said -match 'did not say whether') { Add-Wrong "held-3-a-service-answers: the service did not answer: $said" }
+    if ($said -notmatch $waits -or $said -notmatch 'another program has the file open') { Add-Wrong "held-3-a-service-answers: the person is not told what the service sees: $said" }
+    if ($said -match 'at the first check|at an update check') { Add-Wrong "held-3-a-service-answers: a check is promised on a device that does not update itself: $said" }
+  } finally {
+    Stop-Service -Name Roomler -Force
+    Remove-Item -Path "$cfg*" -Force
+    & $exe disable-system-context --no-restart | Out-Host
+    Start-Service -Name Roomler
+  }
 
   # 4. The program is gone: the same release goes in to the end, without a restart.
   Stop-Holder $h
