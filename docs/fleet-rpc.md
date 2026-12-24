@@ -268,7 +268,7 @@ An end (`end_call`, [`access.rs:356`](../crates/modules/fleet/src/access.rs#L356
    connection on the pod that holds the call, as the caller's own cancel route
    sends it. A device that is away at that moment, or connected to another pod,
    runs the command to its own limit (at most 5 min, `exec_limits::MAX_TIMEOUT_MS`,
-   [`models.rs:1956`](../crates/remote_control/src/models.rs#L1956)), and its
+   [`models.rs:1961`](../crates/remote_control/src/models.rs#L1961)), and its
    late result is dropped. The waiter is parked just before the call is sent
    (`exec_on_agent`, [`hub.rs:3444-3453`](../crates/modules/fleet/src/hub.rs#L3444);
    `start_exec`, [`hub.rs:3494-3501`](../crates/modules/fleet/src/hub.rs#L3494)),
@@ -769,10 +769,10 @@ whole command; only the record of it is cut.
 
 | Field | What the row keeps | Anchor |
 |---|---|---|
-| `command` | the first 4,096 bytes, cut on a character boundary (`COMMAND_BYTES`) | `crates/remote_control/src/models.rs:6240` |
+| `command` | the first 4,096 bytes, cut on a character boundary (`COMMAND_BYTES`) | `crates/remote_control/src/models.rs:6245` |
 | `command_bytes` | the whole command's length in bytes: more than `command`'s own when the row keeps only its start | `note_command`, `crates/modules/fleet/src/agent_exec.rs:862` |
 | `command_sha256` | the SHA-256 of the whole command, so a cut command still ties to what was asked | `command_record`, `agent_exec.rs:871` |
-| `shell` | at most 64 bytes (`SHELL_BYTES`); every shell a device runs is a short word | `models.rs:6244` |
+| `shell` | at most 64 bytes (`SHELL_BYTES`); every shell a device runs is a short word | `models.rs:6249` |
 | `output_sample`, `output_sha256`, `output_bytes` | the first 4,096 bytes of the redacted output, its hash and its length | `agent_exec.rs:581` |
 | `request_id` | the server's own id; on a SYSTEM service's refused claim, the path's id cut to 64 bytes (`REQUEST_ID_BYTES`) | `crates/modules/fleet/src/exec_service.rs:368` |
 

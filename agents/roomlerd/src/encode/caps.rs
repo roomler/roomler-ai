@@ -4600,7 +4600,7 @@ fn compute_caps_with(run_hw_probes: bool, attempt_444: bool, run_libvpx: bool) -
         // Noop without enigo-input, but the arbitration/floor semantics
         // hold), so the server can safely lift the P3 single-INPUT-holder
         // downgrade for this agent.
-        input: vec!["arbiter".into(), "exclusive".into(), "ghost-cursor".into()],
+        input: crate::input::fixed_words(),
         // Multi-org — this agent honours `rc:agent.join_org` (enroll into an
         // additional org from a pushed token, no restart). Build-independent:
         // the enroll + config paths are in every flavour.

@@ -342,8 +342,9 @@ export interface AgentCapabilities {
   /** P6 input arbitration, FR-92 and FR-109. Known values, matched by
    *  equality: 'arbiter', 'exclusive', 'ghost-cursor', 'keep-busy' (this
    *  agent can run keep busy here and its owner allows it, so the viewer
-   *  offers the Keep busy menu), and 'mouse-rel' (it takes `mouse_rel` and
-   *  `mouse_press`, so the viewer offers relative mouse). Mirrors
+   *  offers the Keep busy menu), 'mouse-rel' (it takes `mouse_rel` and
+   *  `mouse_press`, so the viewer offers relative mouse), and 'reliable-keys'
+   *  (#3316: it takes keys and buttons on a channel of their own). Mirrors
    *  `AgentCaps.input`. */
   input?: string[]
   /** FR-77 — every cell (codec × chroma format) the host can produce, one

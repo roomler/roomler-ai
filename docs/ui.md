@@ -175,7 +175,7 @@ step-down, is in [`remote-control.md` §5.4](remote-control.md#54-above-60-fps-t
   60 Hz").
 - **The pick** is stored per browser (`roomler-rc-fps`,
   `composables/frameRate.ts:30`) and sent again each time the control channel
-  opens (`sendFrameRatePreference`, `composables/useRemoteControl.ts:8600`), so
+  opens (`sendFrameRatePreference`, `composables/useRemoteControl.ts:8610`), so
   a reload asks again without a click.
 - **The hint under it is the agent's answer**, from `rc:video-info`
   (`frameRateSummary`, `composables/frameRate.ts:149`): "120 fps"; "120 fps, on
@@ -305,7 +305,7 @@ up: an element marked `data-unsaved` (the machine key `GrowthChannels.vue:222` a
 ephemeral enrollment key `EnrollKeysSection.vue:179`, each shown once), an upload in flight
 anywhere on the page (`uploadsInProgress`, `api/client.ts:251`), and a remote session that
 ended within 5 minutes, or whose rating prompt is still up (`RC_ENDED_HOLD_MS`,
-`useRemoteControl.ts:506`). The call page counts as a call whatever the store says
+`useRemoteControl.ts:507`). The call page counts as a call whatever the store says
 (`AppLayout.vue:794`): it leaves and rejoins on a pod roll and stays after the call ends, and a
 reload there asks "Reload site?".
 
@@ -337,7 +337,7 @@ button.
 | the person's hands | a plain reload waits until no key, click or wheel for 5 s | `BUSY_MS`, `staleBuildWatch.ts:72` |
 
 **The resume.** A remote session that a cut put on its redial (`scheduleReconnect`) is handed
-over: its pending retry is stopped (`holdRedial`, `useRemoteControl.ts:10529`), the args its
+over: its pending retry is stopped (`holdRedial`, `useRemoteControl.ts:10539`), the args its
 redial would have used (with the held session it replaces, FR-138's `replaces`,
 [remote-control.md §11.17](remote-control.md#1117-a-session-outlives-its-control-socket-the-viewers-half-fr-138-p1c))
 are written to sessionStorage with the time, the path and the
@@ -350,14 +350,14 @@ load takes the record out of storage before any page renders (`installStaleBuild
 it has its device and the person (`resumeAfterNewBuild`, `RemoteControl.vue:5515`): once,
 under a minute old, on the first page that load rendered, for the same person, device,
 organization and path (`resumeArgsFor`, `staleBuildPolicy.ts:318`). It resumes through the
-redial's own ladder (`resumeAfterReload`, `useRemoteControl.ts:10554`), never as a first
+redial's own ladder (`resumeAfterReload`, `useRemoteControl.ts:10564`), never as a first
 connect: a first connect starts the ladder at 0, and `rc:error` retries `agent_offline` only
 past it, so a tab that reloaded while its device restarted for an update would have stopped
 there, where the redial keeps trying. Its record is `after_drop`, out of FR-22's
 first-attempt numbers ([remote-control.md §11.15](remote-control.md#1115-a-new-build-takes-over-a-redial-3582)).
 
 - ⚠️ **Only on the redial path.** A request or a consent prompt in flight reads `live`
-  (`rcReloadState`, `useRemoteControl.ts:481`). A reload then would abandon a question the
+  (`rcReloadState`, `useRemoteControl.ts:482`). A reload then would abandon a question the
   host may be reading, and the resume would ask it again. On the redial path the device
   decides consent as it would have for the redial, so a resume asks the host nothing more.
 - ⚠️ **Never an external session.** Its login opened one session, and another costs the
@@ -414,7 +414,7 @@ org's rows at a time and record which. A fetch for another org drops the rows at
 once, only the latest fetch writes, and a save answered for another org leaves the
 list alone (`stores/tunnelPolicies.ts:159-165`, `stores/overlayAcl.ts:78-84`). A
 page that only names or picks devices asks with `ensureAgents` or
-`ensureTunnelClients` (`stores/agents.ts:1174`, `stores/tunnelClients.ts:129`),
+`ensureTunnelClients` (`stores/agents.ts:1175`, `stores/tunnelClients.ts:129`),
 which fetch unless the store already holds, or is loading, that org's rows. Never
 gate a fetch on an empty list: a list that holds another org's rows is not empty.
 Every page that shows one org's data keeps the same rules ([Conventions](#conventions),
@@ -637,11 +637,11 @@ by their own subject. So every such page, and each dialog it owns, keeps four ru
 | It watches its org from the start | A `watch` with `{ immediate: true }` replaces a one-shot load on mount. A routed view watches its `tenantId` computed, never a `ref` of the route param, which setup reads once (`views/invite/InviteManageView.vue:266` held one). A section watches `() => props.tenantId` | `views/rooms/RoomList.vue:197`, `components/admin/RolesSection.vue:471` |
 | A change closes what was opened under the previous org | An editor, a prompt or a dialog closes, because its save would go to the new org, and a secret minted there goes with its dialog. What names the previous org's rows resets: a device filter, a grid's search and its page. A paging grid fetches again, because nothing fires its `@update:options` on a change of org | `components/admin/EnrollKeysSection.vue:351`, `components/admin/MembersSection.vue:535` |
 | A late answer for the previous org is dropped | A store guards its own rows (next row). A page that keeps rows in its own state notes the org it asked for: its latest load writes its rows, its error and its spinner only while that is still the page's org | `components/admin/ExecAuditSection.vue:231-251` |
-| A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1109-1112`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5361`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1174`, `:1361`, `:1590`, `:1668`, `:1923`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
+| A store records its org, and a page asks it with an ensure | The store names that ref for its rows (`roomsTenantId`), never `tenantId`: a `${tenantId}` in one of its URLs would read the ref once a parameter is renamed. A fetch for another org drops the rows at once, only the latest fetch writes, and a create or a save answered for another org leaves the list alone (`listIsOf`). A page that only lists, names or picks the rows asks with `ensureRooms`, `ensureAgents`, `ensureTenantMembers`, `ensureRoles` or `ensureTunnelClients`, which fetch unless the store holds this org's rows or is loading them, and fetch again after a failed fetch. `ensureRooms` and `ensureAgents` answer with the fetch in flight, and a fetch that a newer one superseded settles with the newest, so a caller that reads the rows after its await reads this org's newest: the welcome tour counts the devices and the rooms so (`components/layout/AppLayout.vue:1109-1112`), and the remote viewer takes the store's own row of its device (`views/remote/RemoteControl.vue:5361`). A dialog that shows an org switch asks with `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (a single value, below) | `stores/rooms.ts:110`, `:152`, `:159`; `stores/agents.ts:1175`, `:1362`, `:1591`, `:1669`, `:1924`; `stores/role.ts:62`; `stores/tunnelClients.ts:129` |
 
 Never gate a fetch on an empty list: a list that holds another org's rows is not empty. The
-stores that record their org: the devices and the org's people (`stores/agents.ts:1118`,
-`:1331`), rooms (`stores/rooms.ts:110`), roles (`stores/role.ts:29`), members
+stores that record their org: the devices and the org's people (`stores/agents.ts:1119`,
+`:1332`), rooms (`stores/rooms.ts:110`), roles (`stores/role.ts:29`), members
 (`stores/members.ts:49`), tunnel clients (`stores/tunnelClients.ts:67`), overlay nodes
 (`stores/overlayRoutes.ts:86`), the two policy lists (`stores/tunnelPolicies.ts:159`,
 `stores/overlayAcl.ts:78`), files (`stores/files.ts:49`), invites (`stores/invite.ts:95`), and
@@ -654,7 +654,7 @@ clears the current room on a change of org.
 
 | Value | Its org is recorded by | A page asks |
 |---|---|---|
-| An org setting: the exec, SSH and external-access switches, and four more | `orgSettingTracker` (`stores/agents.ts:65`): a fetch for another org drops the value at once, and only the latest fetch writes | `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (`stores/agents.ts:1571`, `:1649`, `:1904`): this org's fetch, in flight or landed with an answer; else a fetch, again after one that ended unknown (refused, failed, or a caller who may not read org settings). The five device dialogs do not wait for it: each shows the store's value, unknown until this org's answer lands |
+| An org setting: the exec, SSH and external-access switches, and four more | `orgSettingTracker` (`stores/agents.ts:65`): a fetch for another org drops the value at once, and only the latest fetch writes | `ensureOrgExecEnabled`, `ensureOrgSshEnabled` or `ensureExternalAccess` (`stores/agents.ts:1572`, `:1650`, `:1905`): this org's fetch, in flight or landed with an answer; else a fetch, again after one that ended unknown (refused, failed, or a caller who may not read org settings). The five device dialogs do not wait for it: each shows the store's value, unknown until this org's answer lands |
 | The current room, the one last opened in a chat | `currentTenantId` (`stores/rooms.ts:75`): `fetchRoom` writes it with the room once the answer has landed; `setCurrent` writes the org it is given, else none | The Files page names the current room only while it is the URL's org; else the org's first room, once the list is the org's; else none (`views/files/FilesBrowser.vue:223-228`) |
 
 Never read the org, or whether a value is known, off the value itself. The API's room carries

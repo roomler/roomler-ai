@@ -206,6 +206,7 @@ import {
 import { modsOf, type ControlsSink, type MouseBtn } from './touchControls'
 import { parseFeaturesRefused } from './useSessionFeatures'
 import { ctrlAltDelFrames } from './ctrlAltDel'
+import { agentTakesReliableKeys, createInputNumbers, type InputNumbers } from './inputChannels'
 import { FOLDER_MAX_DEPTH, FOLDER_MAX_FILES, missingBytes, type FolderEntry } from './fileTransfers'
 
 /**
@@ -6807,6 +6808,9 @@ export function useRemoteControl(
   /** Data channels we open proactively (per docs §5). Labels match the
    *  agent's expected routing: input/control/clipboard/files. */
   const channels: Record<string, RTCDataChannel> = {}
+  /** #3316 — set while `channels.keys` carries this session's keys and
+   *  buttons; `null` when everything goes on `channels.input`. */
+  let inputNumbers: InputNumbers | null = null
   // #2638 - a display-match request made before the control channel opened,
   // sent from its `onopen` (see `sendDisplayMatch`).
   const heldDisplayMatch = new HeldRequest<{ width: number; height: number } | null>()
@@ -7815,7 +7819,8 @@ export function useRemoteControl(
     width: () => controlsSink?.width() ?? 0,
   }
 
-  function flushRel() {
+  /** `withEdge`: a press or a release follows at once. */
+  function flushRel(withEdge = false) {
     if (relTimer !== null) {
       clearTimeout(relTimer)
       relTimer = null
@@ -7823,7 +7828,7 @@ export function useRemoteControl(
     const d = relAcc.take()
     if (!d) return
     lastRelSentAt = performance.now()
-    sendInput({ t: 'mouse_rel', dx: d.dx, dy: d.dy })
+    sendInput({ t: 'mouse_rel', dx: d.dx, dy: d.dy }, withEdge)
   }
 
   function scheduleRel() {
@@ -7881,19 +7886,24 @@ export function useRemoteControl(
     if (!allowed) exitRelativeMouse()
   }
 
-  function sendInput(msg: Record<string, unknown>) {
+  function sendInput(msg: Record<string, unknown>, withEdge = false) {
     // Multi-user P3: a view-effective session (the server stripped INPUT
     // because another live session holds it) sends nothing - the agent's
     // input DC is in drop-only mode anyway; suppressing here saves the
     // wire and makes the state observable (`inputGranted` export).
     if (!inputGranted.value) return
-    const ch = channels.input
+    // #3316 — one road for each kind, for the whole session: never a press on
+    // one channel and its release on the other. Until its channel is open a
+    // frame is dropped, as it always was.
+    const { keys, frame } = inputNumbers?.route(msg, withEdge) ?? { keys: false, frame: msg }
+    const ch = keys ? channels.keys : channels.input
     if (!ch || ch.readyState !== 'open') return
     // FR-101 P4b-2b — this input is activity: the device withdraws its idle
     // warning on its next look, and the countdown goes now, not seconds later.
     if (idleEndsAt.value !== null) idleEndsAt.value = null
     try {
-      ch.send(JSON.stringify(msg))
+      ch.send(JSON.stringify(frame))
+      inputNumbers?.sent(frame)
     } catch {
       /* channel may have closed between the check and send — drop */
     }
@@ -11169,13 +11179,22 @@ export function useRemoteControl(
       pc.addTransceiver('audio', { direction: 'recvonly' })
     }
 
-    // Create the four data channels up front per architecture doc §5.
-    // Reliability profiles match the doc: unreliable+unordered for input,
-    // reliable+ordered for everything else.
+    // Create the data channels up front per architecture doc §5.
+    // Reliability profiles match the doc: unreliable+unordered for the
+    // pointer's motion, reliable+ordered for everything else.
     channels.input = pc.createDataChannel('input', {
       ordered: false,
       maxRetransmits: 0,
     })
+    // #3316 — keys and buttons on a channel of their own, where the agent says
+    // it takes one. The same label: an agent reads what a channel is for from
+    // its kind, and one that turns out older than its row takes both alike.
+    // Decided once a session: it is never closed and opened again.
+    inputNumbers = null
+    if (agentTakesReliableKeys(agent?.value?.capabilities?.input)) {
+      channels.keys = pc.createDataChannel('input', { ordered: true })
+      inputNumbers = createInputNumbers()
+    }
     channels.control = pc.createDataChannel('control', { ordered: true })
     // #2638 - a request held for an earlier session's channel never carries
     // over into this one.
@@ -11800,13 +11819,26 @@ export function useRemoteControl(
 
     // Flag the first open so the input pump can start queuing. FR-16 L4:
     // the bench probe rides this channel, so it starts and stops with it.
+    // #3316 — the session takes input once both of its channels are open.
+    const keysOpen = () => !channels.keys || channels.keys.readyState === 'open'
+    let motionOpen = false
     channels.input.onopen = () => {
-      inputChannelOpen.value = true
+      motionOpen = true
+      inputChannelOpen.value = keysOpen()
       startBench()
     }
     channels.input.onclose = () => {
+      motionOpen = false
       inputChannelOpen.value = false
       stopBench()
+    }
+    if (channels.keys) {
+      channels.keys.onopen = () => {
+        inputChannelOpen.value = motionOpen
+      }
+      channels.keys.onclose = () => {
+        inputChannelOpen.value = false
+      }
     }
 
     // Re-send the restored quality preference as soon as the control
@@ -12970,7 +13002,7 @@ export function useRemoteControl(
       // FR-109 — relative mode presses where the host's pointer is. The
       // motion gathered so far goes first, so the press lands after it.
       if (relativeMouse.value) {
-        flushRel()
+        flushRel(true)
         const btn = browserButton(ev.button)
         sendInput(relativeButtonMessage(btn, true))
         heldInputs.button(btn, true)
@@ -13021,7 +13053,7 @@ export function useRemoteControl(
         return
       }
       if (relativeMouse.value) {
-        flushRel()
+        flushRel(true)
         const btn = browserButton(ev.button)
         sendInput(relativeButtonMessage(btn, false))
         heldInputs.button(btn, false)
@@ -13057,7 +13089,7 @@ export function useRemoteControl(
       const btn = pointerPresses.end(ev.pointerId)
       if (btn === undefined) return
       if (relativeMouse.value) {
-        flushRel()
+        flushRel(true)
       } else {
         try { surface.releasePointerCapture(ev.pointerId) } catch { /* noop */ }
         cancelPendingMove()
@@ -13284,7 +13316,7 @@ export function useRemoteControl(
           case 'release': {
             const down = a.kind === 'press'
             if (rel) {
-              flushRel()
+              flushRel(true)
               sendInput(relativeButtonMessage(a.btn, down))
             } else {
               const p = padPointer ?? hostPointerNorm()
@@ -13351,7 +13383,7 @@ export function useRemoteControl(
         if (down) controlBtns.add(btn)
         else controlBtns.delete(btn)
         if (relativeMouseAllowed.value) {
-          flushRel()
+          flushRel(true)
           sendInput(relativeButtonMessage(btn, down))
         } else {
           const p = padPointer ?? hostPointerNorm()
@@ -13744,7 +13776,7 @@ export function useRemoteControl(
       const locked = globalThis.document.pointerLockElement === surface
       if (locked === relativeMouse.value) return
       if (!locked) {
-        flushRel()
+        flushRel(true)
         relAcc.reset()
         for (const btn of heldInputs.releaseButtons()) {
           sendInput(relativeButtonMessage(btn, false))
@@ -14927,11 +14959,7 @@ export function useRemoteControl(
    *  the lock and sign-in screens answer; to any other, the three keys
    *  in the native order (`ctrlAltDelFrames`). */
   function sendCtrlAltDel() {
-    const ch = channels.input
-    if (!ch || ch.readyState !== 'open') return
-    for (const frame of ctrlAltDelFrames(agent?.value?.capabilities?.input)) {
-      try { ch.send(JSON.stringify(frame)) } catch { /* dropped */ }
-    }
+    for (const frame of ctrlAltDelFrames(agent?.value?.capabilities?.input)) sendInput(frame)
   }
 
   return {

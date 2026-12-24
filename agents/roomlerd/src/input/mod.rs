@@ -63,6 +63,7 @@ pub fn parse_virtual_screen_flag(value: Option<&str>) -> bool {
 // release-all on teardown, free|exclusive floor control, ghost cursors.
 // Compiles on every build (injection degrades to NoopInjector).
 pub mod arbiter;
+mod door;
 mod held_back;
 
 // FR-93 P1 — what a session's input can reach, told to the controller
@@ -533,6 +534,44 @@ pub enum InputMsg {
     /// ⚠️ Sent only to an agent that advertises `sas`: an older agent cannot
     /// parse it.
     Sas,
+}
+
+/// #3316 — the word of an agent that takes a session's keys and buttons on a
+/// channel of their own, reliable and ordered, and keeps the motion beside it
+/// in its order ([`door`]). A viewer opens that channel only for an agent that
+/// says so, and sends everything on one otherwise.
+pub const RELIABLE_KEYS: &str = "reliable-keys";
+
+/// The words every build says in `AgentCaps.input`: the arbiter runs in each.
+pub(crate) fn fixed_words() -> Vec<String> {
+    ["arbiter", "exclusive", "ghost-cursor", RELIABLE_KEYS]
+        .map(String::from)
+        .to_vec()
+}
+
+/// #3316 — whether an `input` channel is the one for keys and buttons. The
+/// two share the label, which every agent since the first knows, and are told
+/// apart by their kind, as the viewer negotiated it.
+pub(crate) fn is_keys_channel(dc: &webrtc::data_channel::RTCDataChannel) -> bool {
+    dc.ordered() && dc.max_retransmits().is_none() && dc.max_packet_lifetime().is_none()
+}
+
+/// One message of an input channel.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Frame {
+    #[serde(flatten)]
+    pub msg: InputMsg,
+    /// #3316 — on a button's press or release its number, which the viewer
+    /// counts from 1; on motion the number of the last one sent before it. Only
+    /// a viewer that uses two channels sends it.
+    #[serde(default)]
+    pub edge: Option<u64>,
+}
+
+impl From<InputMsg> for Frame {
+    fn from(msg: InputMsg) -> Self {
+        Self { msg, edge: None }
+    }
 }
 
 impl InputMsg {

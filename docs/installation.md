@@ -5314,8 +5314,8 @@ the page shows for it (`pushLine`, `ui/src/utils/updateWait.ts:125`):
 | `true` | `true` | set | waits up to 15 min for its live work to end, then installs |
 
 The device's word for the push (`UpdateWaitWord`,
-`crates/remote_control/src/models.rs:2364`, on `AgentCaps::update_wait`,
-`:508`), and the row's chip for it (`pushChip`,
+`crates/remote_control/src/models.rs:2369`, on `AgentCaps::update_wait`,
+`:513`), and the row's chip for it (`pushChip`,
 `ui/src/utils/updateWait.ts:182`):
 
 | `state` | Means | The row's chip |
@@ -5332,10 +5332,10 @@ The device's word for the push (`UpdateWaitWord`,
 | the routes | `trigger_agent_update`, `crates/modules/fleet/src/agent.rs:2553`; `trigger_agents_update`, `:2661` |
 | one push: the pin, the deadline and its id, the same for every target | `Push`, `crates/modules/fleet/src/agent.rs:2486` |
 | the frame | `ServerMsg::UpdateNow`, `crates/remote_control/src/signaling.rs:2875` |
-| the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1291`, matched by equality (`has_rpc`, `:1512`) |
+| the verb | `RpcCap::UpdateWait`, `update-wait`, `crates/remote_control/src/models.rs:1296`, matched by equality (`has_rpc`, `:1517`) |
 | the switch | `RcSettings::update_wait`, `crates/config/src/settings.rs:1242` |
 | what the page reads before it offers a deadline | `features.update_wait`, `crates/api/src/routes/capabilities.rs:46` |
-| the page | the dialogs, each push's result and the row's chip, `ui/src/components/admin/AgentsSection.vue`; the pushes it sent, `sentPushes`, `ui/src/stores/agents.ts:1370` |
+| the page | the dialogs, each push's result and the row's chip, `ui/src/components/admin/AgentsSection.vue`; the pushes it sent, `sentPushes`, `ui/src/stores/agents.ts:1371` |
 
 - **`waits` is not waiting.** It says that the push reached a live socket of
   the device's and that the device advertises `update-wait`, so it will wait
