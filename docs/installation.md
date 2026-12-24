@@ -1174,7 +1174,7 @@ Details worth knowing:
   mirror the sh script's, download it first or use
   `& ([scriptblock]::Create((irm https://roomler.ai/api/setup/install.ps1))) -Role daemon-system -Pair`:
   `-Pair [-PairOrg <slug>]` pairs in the browser instead of taking `-Token`
-  ([above](#pairing-from-a-terminal)). With its output captured (a deployment tool, CI) it ends in `==> done.` with exit 0, or with exit 1 and `enrollment failed (exit N)`: the exit code of `roomlerd enroll` decides, never what it wrote to stderr (#4180).
+  ([above](#pairing-from-a-terminal)). With its output redirected inside PowerShell (`*>`, `2>&1`) it ends in `==> done.` with exit 0, or with exit 1 and `enrollment failed (exit N)`: the exit code of `roomlerd enroll` decides, never what it wrote to stderr (#4180).
 - Binaries are Authenticode-signed; the MSI's payload EXEs are signed before
   packaging.
 - On a perMachine install the SCM host writes the Defender rule

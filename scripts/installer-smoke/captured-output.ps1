@@ -1,6 +1,6 @@
-# #4180 - scripts/install.ps1 as a deployment tool runs it: its output captured, in
-# Windows PowerShell 5.1. There, what a program writes to stderr is an error record
-# while the output is captured, and under $ErrorActionPreference = 'Stop' the first
+# #4180 - scripts/install.ps1 with its output redirected inside Windows PowerShell
+# 5.1 (*> on the script). There, what a program writes to stderr is an error record
+# while the output is redirected, and under $ErrorActionPreference = 'Stop' the first
 # one ended the script. `enroll --machine-global` writes a note there, so a good
 # enrollment read as a failed install, and the service kept running unenrolled.
 #

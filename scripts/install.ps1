@@ -251,8 +251,8 @@ if ($Role -eq 'daemon-system') { $mgFlag = ' --machine-global' }
 Say "roomler install.ps1 -- role=$Role server=$Server"
 
 # #4180 -- runs one of our programs; $LASTEXITCODE is the verdict, never a line it
-# wrote. Where a caller captures this script's output (*> a file, an RMM or MDM
-# agent, a CI runner), Windows PowerShell 5.1 makes an error record of every line
+# wrote. Where the script's error stream is redirected inside PowerShell (*> or
+# 2>&1 on the script), Windows PowerShell 5.1 makes an error record of every line
 # a program writes to stderr, and under 'Stop' the first one ends the script:
 # after a good enroll, whose note goes there, and before the service restart. The
 # program keeps the console, so nothing here redirects it. One that does not

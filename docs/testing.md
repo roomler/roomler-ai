@@ -776,8 +776,8 @@ first install on, and in the per-user half of the released-MSI step after them. 
 that tests it. The re-run stays: a runner can go away for other reasons.
 
 **`install.ps1` with its output captured (#4180).** One step of the main Windows job runs
-`scripts/installer-smoke/captured-output.ps1`: the script as a deployment tool runs it, in Windows
-PowerShell 5.1 with every stream in a file, over the MSIs the job built and a small server of its own. A
+`scripts/installer-smoke/captured-output.ps1`: the script with every stream redirected to a file inside
+Windows PowerShell 5.1 (`*>`), over the MSIs the job built and a small server of its own. A
 good token has to end in `done.`, exit 0 and a service started after the enrollment; the same token again
 has to fail and name the exit code; then the per-user role. There a line on stderr is an error record, so
 a new one in `enroll` would end the script again if the script did not allow for it.
