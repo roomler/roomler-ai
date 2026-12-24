@@ -90,7 +90,7 @@ token at enrollment either way.
   clock, so a wall-clock step does not move it. It is used for 5
   minutes by either clock; after that the check asks the server again
   (`agents/roomler-setup/src/server_clock.rs:112`).
-- **The verdict** (`agents/roomler-setup/src/commands.rs:630`, `judge_expiry`):
+- **The verdict** (`agents/roomler-setup/src/commands.rs:634`, `judge_expiry`):
 
 | The server's clock | Expired by the server's clock | Expired by this computer's clock only | Neither |
 |---|---|---|---|
@@ -169,7 +169,7 @@ in a person's words (`label_existing`, `orchestrator_agent.rs:1798`,
 replaces it". A switch to the other kind is the switch's warning row to say.
 Done lists every warning the run raised, each once (`Steps::warnings`,
 `steps.rs:494`, into `DoneReport.warnings`,
-`agents/roomler-setup/src/commands.rs:767`; `renderDone`, `app.js:1946`): the
+`agents/roomler-setup/src/commands.rs:771`; `renderDone`, `app.js:1946`): the
 anchor's note there carries only its manual command.
 
 **The failure.** An error site hands over the error itself (`.or_fail(code)`

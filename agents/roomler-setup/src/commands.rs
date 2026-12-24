@@ -440,6 +440,10 @@ fn refusal(
              Setup again to install anything for your own account."
         }
         _ if role == Role::DaemonUser => crate::role::PER_USER_CLOSED,
+        _ if crate::role::per_user_closed(os, kind) => {
+            "This computer's policy refuses administrator prompts for your account, so this \
+             role cannot be installed from it. Ask your administrator."
+        }
         _ => {
             "This computer's policy refuses administrator prompts for your account, so this \
              role cannot be installed from it. Pick \"this user only\", or ask your administrator."
@@ -1390,6 +1394,13 @@ mod tests {
         );
         let policy = said(Role::DaemonSystem, RoleLimit::NoElevation, "clean").unwrap();
         assert!(policy.contains("policy"), "{policy}");
+        assert!(policy.contains("Pick \"this user only\""), "{policy}");
+        // Beside an install for the whole computer that card is closed too.
+        for kind in ["permachine", "ambiguous"] {
+            let policy = said(Role::DaemonSystem, RoleLimit::NoElevation, kind).unwrap();
+            assert!(policy.contains("Ask your administrator."), "{policy}");
+            assert!(!policy.contains("this user only"), "{policy}");
+        }
         let other = said(Role::DaemonUser, RoleLimit::AnotherAccount, "permachine").unwrap();
         assert!(other.contains("administrator who approved"), "{other}");
     }
