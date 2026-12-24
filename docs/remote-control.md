@@ -1898,7 +1898,7 @@ DataChannel pumps only under `capture_wait`, which takes their sleep away
 [#4572](https://github.com/gjovanov/roomler-ai/pull/4572) fixed it in 0.4.241
 ([#4570](https://github.com/gjovanov/roomler-ai/issues/4570)): the capture yields
 once after such a wait
-([`portal/backend.rs:648`](../agents/roomlerd/src/capture/portal/backend.rs#L648)).
+([`portal/backend.rs:649`](../agents/roomlerd/src/capture/portal/backend.rs#L649)).
 
 A pump asks for the contract when it opens the capture (`capture::open_async`'s
 `paced`). The RTP pump asks. The two DataChannel pumps ask on a session that runs
@@ -2064,7 +2064,7 @@ frame may leave its pump running, and the screencast with it
 ([#4570](https://github.com/gjovanov/roomler-ai/issues/4570)). From 0.4.241 on the
 capture yields after such a wait
 ([#4572](https://github.com/gjovanov/roomler-ai/pull/4572),
-[`portal/backend.rs:648`](../agents/roomlerd/src/capture/portal/backend.rs#L648)).
+[`portal/backend.rs:649`](../agents/roomlerd/src/capture/portal/backend.rs#L649)).
 
 Each pump reads the switch once, where its capture opens
 (`capture::pace::dc_capture_wait`), and keeps what it read until it ends.

@@ -1961,7 +1961,7 @@ bus asking it anything gets `no-session-bus`, which is the architecture rather
 than a misconfiguration. So the daemon spawns **itself** — the hidden
 `roomlerd portal-helper` subcommand — as the console user, with that session's
 `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `DISPLAY` and `WAYLAND_DISPLAY`
-(`capture/portal/mod.rs:1316`), through a verified privilege drop rather than
+(`capture/portal/mod.rs:1318`), through a verified privilege drop rather than
 `CommandExt::uid()` (which leaves the child in root's supplementary groups — a
 silent retention bug, not a visible failure).
 
@@ -1973,7 +1973,7 @@ never started, and the cascade fell through to Xwayland's empty root — a black
 stream on every per-user install that set `portal_capture`. Every FR-45 field
 run was under root, which hid it until the vmtest per-user cell ran with the
 keys set (#1719 run B). The rule is now three-way (`run_as`,
-`capture/portal/mod.rs:1452`): root drops, the session's owner runs as itself,
+`capture/portal/mod.rs:1454`): root drops, the session's owner runs as itself,
 anyone else is refused with both uids named — and a per-user daemon looks up
 its **own** session, not the first active one.
 
@@ -2028,7 +2028,7 @@ answers without asking anyone — exactly the restore-token case.
 
 The daemon side is `PortalCapture::open` (`portal/backend.rs:117`). It reads
 the handshake under a **120 s deadline** (`HANDSHAKE_DEADLINE`,
-`backend.rs:777`) because a portal `Start` blocks until the dialog is answered
+`backend.rs:778`) because a portal `Start` blocks until the dialog is answered
 and `open_default` runs synchronously on a media-pump worker — an unanswered
 dialog fails the open with *"a consent dialog left unanswered, most likely"*
 and the cascade falls through, instead of parking that worker forever. Frames
@@ -2041,10 +2041,16 @@ at the next boundary rather than reading pixels as a length. ⚠️ After the
 handshake **stdout is binary; diagnostics go to stderr** — a stray `println!`
 in the helper corrupts a frame.
 
+**The newest frame wins (#5149).** Two threads on that way must never wait: PipeWire's,
+which hands frames to the helper's writer, and the daemon's reader, which hands them to
+the pump. When the far side is behind, the oldest waiting frame goes and the new one
+stays (`portal/newest.rs:59`), so a desktop that goes still leaves the viewer on its last
+repaint, not on the one before.
+
 ⚠️ **A helper that fails says why (FR-93 P2d-4).** Before its stream starts,
 a helper that cannot go on writes one marked line of its own,
 `ROOMLER_PORTAL_STREAM_FAILED:` and the reason as a JSON string, then exits
-(`fail_stream`, `portal/mod.rs:443`; read at `:1224`). Before P2d-4 it only
+(`fail_stream`, `portal/mod.rs:445`; read at `:1226`). Before P2d-4 it only
 logged the reason. So a person who declined both dialogs, or a portal that
 ended the request itself, reached the viewer as *"the portal helper exited
 before announcing a stream"*. Both were measured on the KDE guest on 0.4.135.
@@ -2066,7 +2072,7 @@ A root daemon starts the helper with the session user's home and none of the
 daemon's own XDG folder variables (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
 `XDG_STATE_HOME`, `XDG_CACHE_HOME`), so the helper keeps the token in the
 session user's own state folder, whatever the daemon was started with
-(#3866, `portal/mod.rs:1404`).
+(#3866, `portal/mod.rs:1406`).
 
 **What the daemon reads from the helper has a limit (#3695).** The helper
 runs as the person at the screen, so each thing the daemon reads from it is
@@ -2074,10 +2080,10 @@ checked before the daemon acts on it:
 
 | What the daemon reads | The limit | Over it | Where |
 |---|---|---|---|
-| A frame | The payload is exactly its header's rows, `stride × height` bytes (256 MiB at most), in a pixel format the daemon knows | The frame is refused before its payload is read. The refusal is the reason the capture ends, and the media pump logs it as it rebuilds the capturer | `FrameHeader::decode`, `portal/wire.rs:114`; `read_frame`, `portal/backend.rs:587`; `stream_end`, `backend.rs:755` |
-| A frame, the helper's half | The helper sends exactly those rows: a longer buffer is cut after the last row, a buffer missing only the last row's padding gets it as zeros, and a shorter one is sent as it is, for the daemon to refuse | — | `payload`, `portal/wire.rs:136`, called at `portal/pipewire.rs:830` |
-| The handshake | At most 64 lines, each at most 64 KiB (`HANDSHAKE_LINE_MAX`), the size FR-142 gives a control frame. The longest legitimate line is the failure reason, one sentence; a `StreamStarted` line is about 200 bytes | The open fails with the limit named | `read_stream_handshake`, `portal/mod.rs:1212`; the line reader, `line_limit.rs:85` |
-| A one-shot answer: the probe, the screencast session report, the notification probe | 64 KiB in all (`ANSWER_MAX`), the handshake line's limit. The largest answer, the session report, is about 1 KiB | The caller is told why. The rest of the output is read and dropped, so the helper never waits on a full pipe | `read_answer`, `portal/mod.rs:1521`; `spawn_in_session`, `:1501` |
+| A frame | The payload is exactly its header's rows, `stride × height` bytes (256 MiB at most), in a pixel format the daemon knows | The frame is refused before its payload is read. The refusal is the reason the capture ends, and the media pump logs it as it rebuilds the capturer | `FrameHeader::decode`, `portal/wire.rs:114`; `read_frame`, `portal/backend.rs:588`; `stream_end`, `backend.rs:756` |
+| A frame, the helper's half | The helper sends exactly those rows: a longer buffer is cut after the last row, a buffer missing only the last row's padding gets it as zeros, and a shorter one is sent as it is, for the daemon to refuse | — | `payload`, `portal/wire.rs:136`, called at `portal/pipewire.rs:831` |
+| The handshake | At most 64 lines, each at most 64 KiB (`HANDSHAKE_LINE_MAX`), the size FR-142 gives a control frame. The longest legitimate line is the failure reason, one sentence; a `StreamStarted` line is about 200 bytes | The open fails with the limit named | `read_stream_handshake`, `portal/mod.rs:1214`; the line reader, `line_limit.rs:85` |
+| A one-shot answer: the probe, the screencast session report, the notification probe | 64 KiB in all (`ANSWER_MAX`), the handshake line's limit. The largest answer, the session report, is about 1 KiB | The caller is told why. The rest of the output is read and dropped, so the helper never waits on a full pipe | `read_answer`, `portal/mod.rs:1523`; `spawn_in_session`, `:1503` |
 
 ### 4.3 Input rides the same session (P4)
 
@@ -2099,7 +2105,7 @@ scale) and the axis calls (`portal/input.rs`).
   on would make every portal capture — including one already granted and
   persisted — demand a fresh dialog, and block or fall through if unanswered.
   Input must never cost capture: a `WithInput` session that fails is retried
-  capture-only (`portal/mod.rs:683`). The **automatic** portal (§1.2) asks for
+  capture-only (`portal/mod.rs:685`). The **automatic** portal (§1.2) asks for
   remote control unless `portal_input = false` (FR-93 P4b): nothing was granted
   there before, so its first dialog may as well ask for both.
 - ⚠️⚠️ **Every call waits for its reply, and must keep doing so (FR-93 P4b).**
@@ -2184,7 +2190,7 @@ its lock screen on a token a person granted (§1.2). The reasons, from FR-36 P0 
 So the daemon refuses early rather than waiting: `graphical_session()` finding
 no `x11`/`wayland` session that is `Active=yes` ends the open with
 *"nobody is at this machine's screen — the portal is attended-only"*
-(`portal/mod.rs:1197`), and an unanswered dialog ends it at the 120 s
+(`portal/mod.rs:1199`), and an unanswered dialog ends it at the 120 s
 deadline. Both fall through to the rest of the cascade with the reason in the
 log. Unattended access on Linux is FR-36's DRM arm (or §5's mutter arm where
 there is no scanout) — never this one. ⚠️ Where the product says so: the spec,
@@ -2225,7 +2231,7 @@ time, and `CreateSession` timed out activating `…impl.portal.desktop.gnome`.
 ### 4.6 One request per host, and an open that holds no worker (FR-93 P2d)
 
 An attended open shows the person at the screen a dialog and waits for them for
-up to `HANDSHAKE_DEADLINE` (120 s, `portal/backend.rs:777`). The FR-93 lab ran
+up to `HANDSHAKE_DEADLINE` (120 s, `portal/backend.rs:778`). The FR-93 lab ran
 the portal automatically on KDE and measured what that did with nobody answering:
 
 - **A dialog storm.** The viewer's media watchdog re-creates a session that has
@@ -2235,7 +2241,7 @@ the portal automatically on KDE and measured what that did with nobody answering
   session already gone, with the sharing indicator on.
 - **A held worker, then a dead daemon.** The pumps called
   `capture::open_default` inline, so each unanswered dialog blocked one runtime
-  worker for the whole wait (`hs_rx.recv_timeout`, `backend.rs:200`). Four of
+  worker for the whole wait (`hs_rx.recv_timeout`, `backend.rs:201`). Four of
   them is every worker of a 4-core host. Measured on the released **0.4.130**
   (the KDE guest, 4 cores, `portal_capture` on, one viewer trying):
   - The viewer's watchdog re-created the session 4 times in 30 s, raising 4
@@ -2713,7 +2719,7 @@ sequenceDiagram
 | the newer evidence | logind's answer is kept with the time its read began, in one word, and "away" counts only when that read began after the capture's last frame | a frame proves the compositor draws this session. On the way back the frames come before the next read, and a still desktop's first empty tick would otherwise tell the controller "away" again just after its picture came back (measured: the notice went, came back, went) |
 | the notice | `rc:media-waiting` with `for: "session_away"`. The pump holds its keepalives from the first empty frame while away, and tells the controller once it has sent nothing for 2 s (`QUIET_BEFORE_TELL`) | the viewer ends a wait at the first watchdog tick (one a second) that counted a frame, and the notice travels on the control channel while the last frames travel on the video one. Told at once, a keepalive sent just before the notice was counted just after it and cleared it, and the viewer re-created the session 10 s later (measured). The same spell guards P3e's `display_wake` |
 | the hold yields | while it holds, the pump yields to the runtime on every empty tick | mutter's frame wait blocks in place and never yields, so a held pump could not be aborted: a viewer that left during the switch left its pump running, the screencast up (GNOME's sharing indicator with it) and the shared pipeline registered, and each reconnect joined that pipeline as a follower of a pump that sent nothing (measured) |
-| the wait yields | the frame wait passes one yield after every 250 ms with no frame, before it says "nothing this tick" (`portal/backend.rs:648`) | the hold's yield covers a held pump only. A pump with no frame yet holds nothing and reaches no other await, so the same wait kept it past its abort. A recording's first-frame deadline wraps a loop of the same wait (`recording/recorder.rs:437`), and a deadline fires only where the wait it wraps returns to it, so it could not fire while no frame came. Both are #4570, shown by the tests `a_pump_with_no_frame_yet_ends_at_its_abort` and `a_deadline_around_waits_with_no_frame_fires` and not yet read on a host. With no frame an abort or a deadline now lands within one wait |
+| the wait yields | the frame wait passes one yield after every 250 ms with no frame, before it says "nothing this tick" (`portal/backend.rs:649`) | the hold's yield covers a held pump only. A pump with no frame yet holds nothing and reaches no other await, so the same wait kept it past its abort. A recording's first-frame deadline wraps a loop of the same wait (`recording/recorder.rs:437`), and a deadline fires only where the wait it wraps returns to it, so it could not fire while no frame came. Both are #4570, shown by the tests `a_pump_with_no_frame_yet_ends_at_its_abort` and `a_deadline_around_waits_with_no_frame_fires` and not yet read on a host. With no frame an abort or a deadline now lands within one wait |
 | the return | nothing reopens: the session's next frame clears the notice, or, on a still desktop, the keepalive the pump sends again once the session is back | mutter draws the session again by itself, and its stream never ended |
 | per-user only | a root daemon has no watcher | its captures are not one user's: the DRM arm reads whatever the seat shows, the login screen included |
 | both PipeWire arms | the watcher is in `PortalCapture`, which the mutter arm and the desktop portal share | only the mutter arm has been measured through a user switch (§6) |
@@ -3057,6 +3063,7 @@ is still in its file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/capture/drm_cursor.rs` | FR-93 P3c: the published cursor (`publish`, `latest`) and the pure conversions (`straighten_and_crop`, `place`, `shape_id`, `pick_primary`) |
 | `agents/roomlerd/src/capture/drm_idle.rs` | FR-93 P3d: the bounds (`MAX_SKIP`, `IDLE_WAIT`, `SAMPLE_ROWS`), what a tick showed (`Shown`), the gate (`IdleGate`, `unchanged`) and the row hash (`sample_rows`, `sampled_row`) |
 | `agents/roomlerd/src/capture/portal/mod.rs` | `PortalStatus` and the detector (`detect`, P2d-3's bounded `detect_within`, `detect_in_session`); the brief's non-activating `reachable`; `pub mod helper`: the `portal-helper` subcommand, `spawn_streaming`, `spawn_child`; FR-93 P5b: the helper ends with its mutter session, exit 3 on `Closed` (`EXIT_SESSION_CLOSED`, armed in `run_stream_mutter`); FR-93 P5c: and with its stream, exit 4 once that has left *streaming* for good (`EXIT_STREAM_ENDED`, `SOURCE_GONE_AFTER`, `source_gone`, read in the frame loop both arms share, P5d: `write_frames`, which since P5e writes the first frame first); FR-93 P2d-4: a helper that fails before its stream says why (`STREAM_FAILED_MARKER`, `fail_stream`, read in `read_stream_handshake`); FR-93 P6c: who closed the session (`ClosedBy`, mutter's `closed_mutter`, the portal's `closed_portal`, `end_closed`), the person's stop as exit 5 (`EXIT_STOPPED_AT_SCREEN`), the portal arm's watcher armed in `run_stream`, with KWin's bus owner telling a crash apart (`KWIN_BUS`) |
+| `agents/roomlerd/src/capture/portal/newest.rs` | #5149: the hand-over where the newest frame wins (`newest`), from PipeWire's thread to the helper's writer and from the daemon's reader to its pump |
 | `agents/roomlerd/src/capture/portal/pending.rs` | FR-93 P2d: the host's one request (`BROKER`), which the configured arm (`open`) and the automatic one (`open_with`) share; the handoff (`Broker::open`, `Request::land`, `Request::wait`) |
 | `agents/roomlerd/src/companion.rs` | `graphical_session()` — the logind lookup the consent companion, the helper and FR-93's "is a Wayland desktop showing" all share |
 | `agents/roomlerd/src/capture/portal/screencast.rs` | the portal handshake (`open`), `SessionKind`, the `TokenStore`; `OpenError` and the words each refusal reaches the viewer with (FR-93 P2d-4); FR-93 P6c: the session's own `Closed` (`Session::on_closed`) |
