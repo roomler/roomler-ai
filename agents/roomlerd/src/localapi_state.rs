@@ -237,7 +237,7 @@ pub struct DaemonState {
     /// `None` in unit tests / states built without one → the field is empty
     /// (old-daemon shape).
     orgs: Option<OrgStatusRegistry>,
-    /// Multi-org — every SECONDARY org's live overlay view, labelled (see
+    /// Multi-org — every SECONDARY org's live overlay view, by tenant (see
     /// [`OrgViewRegistry`]). `None`/empty ⇒ single-org: `peers` returns the
     /// primary's flat list exactly as before.
     org_views: Option<OrgViewRegistry>,
@@ -577,32 +577,29 @@ pub type OrgStatusRegistry = Arc<Mutex<Vec<OrgRuntime>>>;
 /// [`DaemonState::for_daemon`].
 pub type RuntimeAlive = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// Multi-org — one SECONDARY org's live overlay view, labelled.
+/// Multi-org — each SECONDARY org's live overlay view, by its tenant.
 ///
 /// Each org runs its own [`OverlayRuntime`] publishing to its own `watch`
-/// channel; before this registry the secondaries' receivers were dropped on
-/// the floor (`main.rs`, `let (tx, _rx) = watch::channel(...)`), so `peers`
-/// could only ever show the primary's mesh. Registered at boot for every
-/// `[[orgs]]` entry and on a live `rc:agent.join_org`, through
-/// [`org_view`].
+/// channel; the secondaries' receivers used to be dropped on the floor, so
+/// `peers` could only ever show the primary's mesh. Registered through
+/// [`org_view`]: at boot for every `[[orgs]]` entry, and on a live join.
 pub type OrgViewRegistry = Arc<Mutex<Vec<(String, watch::Sender<OverlayView>)>>>;
 
-/// #4461 — the channel the overlay runtime of `org` publishes its
-/// view to: the one the org has when its loop is spawned again, else a new one.
-/// ⚠️ One an org for the daemon's life, never one a loop: a runtime outlives
-/// the loop that started it, and the next loop re-attaches it with its channel
-/// unread (`overlay::maybe_start`), so a new one could stay empty while the
-/// old one holds the org's live peers.
+/// #4461 — the channel `org`'s overlay runtime publishes its view to. ⚠️ One an
+/// org for the daemon's life, never one a loop: the next loop re-attaches the
+/// runtime with its channel unread (`overlay::maybe_start`), so a new one could
+/// stay empty while the old one holds the org's live peers. ⚠️ By tenant, as the
+/// runtimes are kept: `org rm` frees a label for another org, and ends no runtime.
 pub fn org_view(
     views: &OrgViewRegistry,
     org: &crate::config::OrgEntry,
 ) -> watch::Sender<OverlayView> {
     let mut views = views.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, tx)) = views.iter().find(|(key, _)| *key == org.label) {
+    if let Some((_, tx)) = views.iter().find(|(t, _)| *t == org.tenant_id) {
         return tx.clone();
     }
     let (tx, _) = watch::channel(OverlayView::default());
-    views.push((org.label.clone(), tx.clone()));
+    views.push((org.tenant_id.clone(), tx.clone()));
     tx
 }
 
@@ -1310,25 +1307,25 @@ impl LocalApiState for DaemonState {
                 for p in &mut peers {
                     p.org = primary_label.clone();
                 }
-                for (label, view) in views.iter() {
-                    let listing = match &gates {
-                        // The org's own row decides. A view whose org has no
-                        // row any more belongs to an org that is gone.
-                        Some(gates) => gates
-                            .iter()
-                            .rev()
-                            .find(|g| !g.primary && g.label == *label)
-                            .map_or(Listing::Nothing, |g| g.listing(&self.runtime_alive)),
-                        // A test state with no rows: the primary's socket
-                        // decides for every org, as it did before #4367.
-                        None => primary,
+                for (tenant, view) in views.iter() {
+                    // The org's own row decides, and names it. It is found by
+                    // tenant, as the org's runtime is (#4461): `org rm` frees a
+                    // label while the daemon runs on, and another org may take
+                    // it. The newest row, for an org that left and came back
+                    // under another label has two. A view whose org has no row
+                    // any more belongs to an org that is gone.
+                    let mut rows = gates.iter().flatten().rev();
+                    let Some(gate) = rows.find(|g| !g.primary && g.tenant_id == *tenant) else {
+                        continue;
                     };
+
+                    let listing = gate.listing(&self.runtime_alive);
                     if listing == Listing::Nothing {
                         continue;
                     }
                     let mut org_peers = listing.apply(view.borrow().peers.clone());
                     for p in &mut org_peers {
-                        p.org = label.clone();
+                        p.org = gate.label.clone();
                     }
                     peers.extend(org_peers);
                 }
@@ -5309,7 +5306,7 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(i, label)| {
                 let (tx, _) = watch::channel(view_of(label, &format!("100.64.1.{i}")));
-                (label.to_string(), tx)
+                (format!("t{}", i + 1), tx)
             })
             .collect();
         let st = probed_state("ended", &up, view(), Arc::new(|_: &str| true))
@@ -5335,7 +5332,7 @@ pub(crate) mod tests {
             .with_orgs(Arc::new(Mutex::new(vec![org_row(
                 "primary", "t0", true, &up, 0,
             )])))
-            .with_org_views(Arc::new(Mutex::new(vec![("ghost".to_string(), tx)])));
+            .with_org_views(Arc::new(Mutex::new(vec![("t1".to_string(), tx)])));
 
         assert_eq!(marks_of(&st), vec![("primary".to_string(), None)]);
     }
@@ -5362,7 +5359,7 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(i, label)| {
                 let (tx, _) = watch::channel(view_of(label, &format!("100.64.{}.1", i + 1)));
-                (label.to_string(), tx)
+                (format!("t{}", i + 1), tx)
             })
             .collect();
         let dead: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));

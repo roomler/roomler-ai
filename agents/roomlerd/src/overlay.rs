@@ -413,6 +413,10 @@ pub async fn maybe_start(
             None
         };
 
+    // #4461 — a fresh runtime holds no peer yet, and the channel may still hold
+    // the last list of the one before it.
+    peer_view.send_replace(OverlayView::default());
+
     let rt = OverlayRuntime::new_relay(keypair, outbound, tun_factory, OVERLAY_MTU)
         // FR-40 — the epoch persisted next to the key, bumped per rotation;
         // sent as `key_epoch` on the join.
