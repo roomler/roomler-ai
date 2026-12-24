@@ -44,7 +44,7 @@ pub(super) const DOWN_MOST: usize = 256;
 pub(super) const WAIT_MOST: Duration = Duration::from_millis(400);
 
 /// Motion behind how many different edges waits at most.
-const WAITING_MOST: usize = 16;
+pub(super) const WAITING_MOST: usize = 16;
 
 /// One session's input on its way into the queue. See the module's comment.
 #[derive(Default)]

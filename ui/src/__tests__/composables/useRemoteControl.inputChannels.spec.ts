@@ -14,7 +14,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useWsStore } from '@/stores/ws'
 import type { Agent } from '@/stores/agents'
 import { useRemoteControl } from '@/composables/useRemoteControl'
-import { agentTakesReliableKeys, createInputNumbers } from '@/composables/inputChannels'
+import { agentTakesReliableKeys, COUNTS_NAMED_MS, createInputNumbers } from '@/composables/inputChannels'
 
 type Frame = Record<string, unknown>
 const FIXTURE = JSON.parse(
@@ -26,6 +26,7 @@ const FIXTURE = JSON.parse(
   device_words: { new: string[]; old: string[] }
   two_channels: [string, Frame][]
   one_channel: Frame[]
+  relative: { two_channels: [string, Frame][]; one_channel: Frame[] }
 }
 
 const TENANT = 'a00000000000000000000001'
@@ -146,18 +147,28 @@ async function viewer(words: string[], open = true) {
   stage.releasePointerCapture = () => {}
   document.body.appendChild(stage)
   detach = rc.attachInput(stage)
-  const pointer = (type: string, x: number, y: number) =>
-    stage.dispatchEvent(
-      Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 }), {
-        pointerId: 1,
-        pointerType: 'mouse',
-      }),
-    )
+  const pointer = (type: string, x: number, y: number, more: object = {}) => {
+    const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 })
+    // What a pointer event has beyond a mouse event's own fields.
+    for (const [name, value] of Object.entries({ pointerId: 1, pointerType: 'mouse', ...more })) {
+      Object.defineProperty(ev, name, { value })
+    }
+    stage.dispatchEvent(ev)
+  }
+  /** The person takes the mouse, or gives it back: the browser's Pointer Lock. */
+  const lock = (on: boolean) => {
+    Object.defineProperty(document, 'pointerLockElement', { configurable: true, value: on ? stage : null })
+    document.dispatchEvent(new Event('pointerlockchange'))
+  }
+  /** The mouse moves by this many counts while it is taken. */
+  const counts = (dx: number, dy = 0) => pointer('pointermove', 50, 50, { movementX: dx, movementY: dy })
+  /** What went out since, each on the channel the fixture names. */
+  const sent = () => pc.wire.splice(0).map(([ch, frame]) => [ch === channels[1] ? 'keys' : 'motion', frame])
   const key = (type: 'keydown' | 'keyup', init: KeyboardEventInit) =>
     window.dispatchEvent(new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init }))
   pointer('pointerenter', 50, 50)
   pc.wire.length = 0
-  return { rc, pc, dial, channels, stage, pointer, key, signals, deliver: (m: Frame) => [...listeners].forEach((l) => l(m)), frames: () => pc.wire.map(([, f]) => f) }
+  return { rc, agent, pc, dial, channels, stage, pointer, lock, counts, sent, key, signals, deliver: (m: Frame) => [...listeners].forEach((l) => l(m)), frames: () => pc.wire.map(([, f]) => f) }
 }
 
 type Rig = Awaited<ReturnType<typeof viewer>>
@@ -188,6 +199,7 @@ beforeEach(() => {
   vi.spyOn(console, 'info').mockImplementation(() => {})
 })
 afterEach(() => {
+  Reflect.deleteProperty(document, 'pointerLockElement')
   detach?.()
   detach = null
   document.body.innerHTML = ''
@@ -232,23 +244,49 @@ describe('#3316 — which channel a frame goes on', () => {
     expect(v.rc.inputChannelOpen.value).toBe(false)
   })
 
-  it('sends the counts gathered before a relative press ahead of it, on its channel', async () => {
-    const v = await viewer([...FIXTURE.device_words.new, 'mouse-rel'])
-    v.rc.setRelativeMouseAllowed(true)
-    const sink = v.rc.touchControlsSink
+  it('a session takes input once both channels are open, whichever opens first', async () => {
+    const v = await viewer(FIXTURE.device_words.new, false)
+    const [motion, keys] = v.channels
+    keys!.open()
+    expect(v.rc.inputChannelOpen.value).toBe(false)
+    motion!.open()
+    expect(v.rc.inputChannelOpen.value).toBe(true)
+    const w = await viewer(FIXTURE.device_words.new, false)
+    w.channels[0]!.open()
+    w.channels[0]!.close()
+    w.channels[1]!.open()
+    expect(w.rc.inputChannelOpen.value).toBe(false)
+  })
+
+  it('a second session counts from the start, on the channels its device takes', async () => {
+    const v = await viewer(FIXTURE.device_words.new)
+    v.lock(true)
+    const oneClick = async (pc: FakePc) => {
+      pc.made.filter((c) => c.label === 'input').forEach((c) => c.open())
+      pc.wire.length = 0
+      v.counts(5)
+      v.pointer('pointerdown', 50, 50)
+      v.pointer('pointerup', 50, 50)
+      await vi.advanceTimersByTimeAsync(20)
+      return pc.wire.map(([, frame]) => frame)
+    }
     await vi.advanceTimersByTimeAsync(20)
-    sink.move(5, 0)
-    sink.move(7, 1)
-    sink.button('left', true)
-    sink.move(3, 0)
-    await vi.advanceTimersByTimeAsync(20)
-    sink.button('left', false)
-    expect(v.pc.wire.map(([ch, f]) => [ch === v.channels[1], f])).toEqual([
-      [false, { t: 'mouse_rel', dx: 5, dy: 0, edge: 0 }],
-      [true, { t: 'mouse_rel', dx: 7, dy: 1 }],
-      [true, { t: 'mouse_press', btn: 'left', edge: 1 }],
-      [false, { t: 'mouse_rel', dx: 3, dy: 0, edge: 1 }],
-      [true, { t: 'mouse_release', btn: 'left', edge: 2 }],
+    const first = await oneClick(v.pc)
+    expect(first).toEqual([
+      { t: 'mouse_rel', dx: 5, dy: 0, edge: 0, n: 1 },
+      { t: 'mouse_press', btn: 'left', edge: 1, counts: [[1, 5, 0]] },
+      { t: 'mouse_release', btn: 'left', edge: 2 },
+    ])
+    v.rc.disconnect()
+    expect(await oneClick(await v.dial())).toEqual(first)
+    v.rc.disconnect()
+    v.agent.value = { ...v.agent.value, capabilities: { input: FIXTURE.device_words.old } } as Agent
+    const pc = await v.dial()
+    expect(pc.made.filter((c) => c.label === 'input')).toHaveLength(1)
+    expect(await oneClick(pc)).toEqual([
+      { t: 'mouse_rel', dx: 5, dy: 0 },
+      { t: 'mouse_press', btn: 'left' },
+      { t: 'mouse_release', btn: 'left' },
     ])
   })
 
@@ -258,6 +296,14 @@ describe('#3316 — which channel a frame goes on', () => {
     expect(v.pc.wire.map(([ch]) => ch)).toEqual(Array(6).fill(v.channels[1]))
   })
 
+  it('does not count, and does not name, counts that did not go out', () => {
+    const n = createInputNumbers()
+    const move = { t: 'mouse_rel', dx: 1, dy: 0 }
+    expect(n.route(move).frame.n).toBe(1)
+    expect(n.route(move).frame.n).toBe(1)
+    expect(n.route({ t: 'mouse_press', btn: 'left' }).frame).toEqual({ t: 'mouse_press', btn: 'left', edge: 1 })
+  })
+
   it('does not count an edge that did not go out', () => {
     const n = createInputNumbers()
     const press = { t: 'mouse_press', btn: 'left' }
@@ -265,6 +311,86 @@ describe('#3316 — which channel a frame goes on', () => {
     expect(n.route(press).frame.edge).toBe(1)
     n.sent(n.route(press).frame)
     expect(n.route({ t: 'mouse_rel', dx: 1, dy: 0 }).frame.edge).toBe(1)
+  })
+})
+
+describe('#3316 — a press or a release in relative mode, on the shipped stage', () => {
+  /** A viewer whose person has taken the mouse. One send has just gone, so what
+   *  the mouse moves next is gathered, not sent. */
+  const taken = async (words: string[]) => {
+    const v = await viewer([...words, 'mouse-rel'])
+    v.rc.setRelativeMouseAllowed(true)
+    v.lock(true)
+    await vi.advanceTimersByTimeAsync(20)
+    return v
+  }
+
+  it.each(['new', 'old'] as const)('sends what the fixture says to a device that is %s', async (age) => {
+    const v = await taken(FIXTURE.device_words[age])
+    v.counts(5)
+    v.counts(7, 1)
+    v.pointer('pointerdown', 50, 50)
+    v.counts(3)
+    await vi.advanceTimersByTimeAsync(20)
+    v.pointer('pointerup', 50, 50)
+    if (age === 'new') expect(v.sent()).toEqual(FIXTURE.relative.two_channels)
+    else expect(v.frames()).toEqual(FIXTURE.relative.one_channel)
+  })
+
+  it('names only the counts a person cannot have seen missing yet', async () => {
+    const v = await taken(FIXTURE.device_words.new)
+    v.counts(5)
+    await vi.advanceTimersByTimeAsync(1)
+    v.counts(7)
+    await vi.advanceTimersByTimeAsync(COUNTS_NAMED_MS - 1)
+    v.sent()
+    v.pointer('pointerdown', 50, 50)
+    expect(v.sent()).toEqual([['keys', { t: 'mouse_press', btn: 'left', edge: 1, counts: [[2, 7, 0]] }]])
+    v.pointer('pointerup', 50, 50)
+    expect(v.sent()).toEqual([['keys', { t: 'mouse_release', btn: 'left', edge: 2 }]])
+  })
+
+  /** Every way a press or a release goes out in relative mode. What the mouse
+   *  moved since the last send goes ahead of it, and it names that. */
+  const edges: [string, string, (v: Rig) => void, (v: Rig) => void][] = [
+    ['the mouse presses', 'mouse_press', () => {}, (v) => v.pointer('pointerdown', 50, 50)],
+    ['the mouse lets go', 'mouse_release', (v) => v.pointer('pointerdown', 50, 50), (v) => v.pointer('pointerup', 50, 50)],
+    ['the browser cancels the press', 'mouse_release', (v) => v.pointer('pointerdown', 50, 50), (v) => v.pointer('pointercancel', 50, 50)],
+    ['the person leaves the lock in a drag', 'mouse_release', (v) => v.pointer('pointerdown', 50, 50), (v) => v.lock(false)],
+    ['an on-screen button presses', 'mouse_press', () => {}, (v) => v.rc.touchControlsSink.button('left', true)],
+  ]
+  it.each(edges)('%s: the counts gathered since the last send go first', async (_way, t, before, edge) => {
+    const v = await taken(FIXTURE.device_words.new)
+    before(v)
+    await vi.advanceTimersByTimeAsync(200)
+    v.counts(5)
+    v.counts(7)
+    expect(v.sent().at(-1)).toMatchObject(['motion', { dx: 5 }])
+    edge(v)
+    const [moved, went] = v.sent()
+    expect(moved).toMatchObject(['motion', { t: 'mouse_rel', dx: 7, n: 2 }])
+    expect(went).toMatchObject(['keys', { t, counts: [[1, 5, 0], [2, 7, 0]] }])
+  })
+
+  it('a finger on the trackpad lets go: the same', async () => {
+    const v = await viewer([...FIXTURE.device_words.new, 'mouse-rel'])
+    v.rc.setRelativeMouseAllowed(true)
+    v.rc.setTouchMode('trackpad')
+    v.rc.mediaIntrinsicW.value = 200
+    v.rc.mediaIntrinsicH.value = 100
+    const finger = (type: string, x: number) => v.pointer(type, x, 50, { pointerType: 'touch' })
+    // It rests on the pad for long enough to take hold, then drags.
+    finger('pointerdown', 50)
+    await vi.advanceTimersByTimeAsync(600)
+    expect(v.sent()).toEqual([['keys', { t: 'mouse_press', btn: 'left', edge: 1 }]])
+    finger('pointermove', 55)
+    finger('pointermove', 62)
+    finger('pointerup', 62)
+    expect(v.sent()).toEqual([
+      ['motion', { t: 'mouse_rel', dx: 5, dy: 0, edge: 1, n: 1 }],
+      ['motion', { t: 'mouse_rel', dx: 7, dy: 0, edge: 1, n: 2 }],
+      ['keys', { t: 'mouse_release', btn: 'left', edge: 2, counts: [[1, 5, 0], [2, 7, 0]] }],
+    ])
   })
 })
 

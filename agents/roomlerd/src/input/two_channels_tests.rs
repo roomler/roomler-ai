@@ -4,8 +4,12 @@
 //! ordered one, motion on the one that loses and reorders. Through the
 //! arbiter's queue and its worker's own code, with a stand-in injector.
 
+use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
+use webrtc::peer_connection::RTCPeerConnection;
+
 use super::*;
-use crate::input::door;
+use crate::input::{WheelMode, door};
 
 const SHIFT: u32 = 0xe1;
 const LETTER: u32 = 0x04;
@@ -50,6 +54,46 @@ fn hears(channel: &SessionInput, text: &str, now: Instant) {
     channel.takes_at(serde_json::from_str::<Frame>(text).expect(text), now);
 }
 
+/// How long after a test's start.
+fn ms(at: u64) -> Duration {
+    Duration::from_millis(at)
+}
+
+/// A move to `x`, behind press or release number `edge`.
+fn moves(channel: &SessionInput, x: f32, edge: u64, now: Instant) {
+    let text = format!(r#"{{"t":"mouse_move","x":{x},"y":0,"mon":0,"edge":{edge}}}"#);
+    hears(channel, &text, now);
+}
+
+/// Press or release number `edge`, at `x`.
+fn clicks(channel: &SessionInput, down: bool, x: f32, edge: u64, now: Instant) {
+    let text = format!(
+        r#"{{"t":"mouse_button","btn":"left","down":{down},"x":{x},"y":0,"mon":0,"edge":{edge}}}"#
+    );
+    hears(channel, &text, now);
+}
+
+fn place(x: f32) -> InputMsg {
+    InputMsg::MouseMove { x, y: 0.0, mon: 0 }
+}
+
+fn click(down: bool, x: f32) -> InputMsg {
+    InputMsg::MouseButton {
+        btn: Button::Left,
+        down,
+        x,
+        y: 0.0,
+        mon: 0,
+    }
+}
+
+fn rel(dx: i32, dy: i32) -> InputMsg {
+    InputMsg::MouseRel { dx, dy }
+}
+
+const PRESS: InputMsg = InputMsg::MousePress { btn: Button::Left };
+const RELEASE: InputMsg = InputMsg::MouseRelease { btn: Button::Left };
+
 /// A fixed order of pseudo-random numbers a seed gives (xorshift).
 struct Dice(u64);
 impl Dice {
@@ -61,33 +105,33 @@ impl Dice {
     }
 }
 
-/// What the viewer sent: a drag, a click, a drag. Motion `n` is one bit of
-/// `dx`, or a place along `x`, so what reached the host names it.
+/// What the viewer sent: a drag, a click, a drag. Motion `id` is one bit of
+/// `dx`, or a place along `x`, so what reached the host names it: four behind
+/// each edge. A relative edge names the four before it.
 fn drags(relative: bool) -> (Vec<String>, Vec<(String, u64)>) {
     let (mut keys, mut motion) = (Vec::new(), Vec::new());
-    let mut n = 0;
     for edge in 0..6u64 {
-        for _ in 0..4 {
-            motion.push((
-                if relative {
-                    format!(
-                        r#"{{"t":"mouse_rel","dx":{},"dy":0,"edge":{edge}}}"#,
-                        1 << n
-                    )
-                } else {
-                    format!(r#"{{"t":"mouse_move","x":{n},"y":0,"mon":0,"edge":{edge}}}"#)
-                },
-                edge,
-            ));
-            n += 1;
+        let ids = 4 * edge..4 * edge + 4;
+        for id in ids.clone() {
+            let (n, dx) = (id + 1, 1 << id);
+            let text = if relative {
+                format!(r#"{{"t":"mouse_rel","dx":{dx},"dy":0,"edge":{edge},"n":{n}}}"#)
+            } else {
+                format!(r#"{{"t":"mouse_move","x":{id},"y":0,"mon":0,"edge":{edge}}}"#)
+            };
+            motion.push((text, id));
         }
         let (down, number) = (edge % 2 == 0, edge + 1);
-        keys.push(match (relative, down) {
-            (true, true) => format!(r#"{{"t":"mouse_press","btn":"left","edge":{number}}}"#),
-            (true, false) => format!(r#"{{"t":"mouse_release","btn":"left","edge":{number}}}"#),
-            (false, _) => format!(
-                r#"{{"t":"mouse_button","btn":"left","down":{down},"x":{n},"y":0,"mon":0,"edge":{number}}}"#
-            ),
+        keys.push(if relative {
+            let t = if down { "mouse_press" } else { "mouse_release" };
+            let counts: Vec<_> = ids.map(|id| (id + 1, 1 << id, 0)).collect();
+            let counts = serde_json::to_string::<Vec<(u64, i32, i32)>>(&counts).unwrap();
+            format!(r#"{{"t":"{t}","btn":"left","edge":{number},"counts":{counts}}}"#)
+        } else {
+            let x = ids.end;
+            format!(
+                r#"{{"t":"mouse_button","btn":"left","down":{down},"x":{x},"y":0,"mon":0,"edge":{number}}}"#
+            )
         });
     }
     (keys, motion)
@@ -96,7 +140,9 @@ fn drags(relative: bool) -> (Vec<String>, Vec<(String, u64)>) {
 /// A click keeps its position: whatever the lossy channel loses, delays and
 /// reorders, and however late the reliable one is, no motion the viewer sent
 /// before a press or a release acts after it, and none sent after it acts
-/// before it. Every edge reaches the host, once and in order.
+/// before it. Every edge reaches the host, once and in order. Of positions the
+/// last that came in time between two edges reaches it. Of counts all do, lost
+/// or not, each once and ahead of the edge that names them.
 #[test]
 fn motion_and_a_buttons_edge_never_swap_places() {
     for relative in [false, true] {
@@ -117,14 +163,19 @@ fn motion_and_a_buttons_edge_never_swap_places() {
             }
             let (mut keys, mut motion) = (keys.into_iter(), motion.into_iter());
             let mut came = 0;
+            let mut in_time = [None; 6];
             loop {
                 let first = dice.below(5) == 0;
                 let edge = first.then(|| keys.next()).flatten();
                 if let Some(edge) = edge {
                     came += 1;
                     hears(&two.keys, &edge, now);
-                } else if let Some((text, behind)) = motion.next() {
+                } else if let Some((text, id)) = motion.next() {
+                    let behind = id / 4;
                     waited += usize::from(behind > came);
+                    if behind >= came {
+                        in_time[behind as usize] = Some(id);
+                    }
                     hears(&two.motion, &text, now);
                 } else if let Some(edge) = keys.next() {
                     came += 1;
@@ -133,10 +184,13 @@ fn motion_and_a_buttons_edge_never_swap_places() {
                     break;
                 }
             }
-            let mut edges = 0u64;
+            let (mut edges, mut sum, mut reached) = (0u64, 0, Vec::new());
             for msg in worker.run() {
                 let ids: Vec<u64> = match msg {
-                    InputMsg::MouseRel { dx, .. } => (0..24).filter(|n| dx >> n & 1 == 1).collect(),
+                    InputMsg::MouseRel { dx, .. } => {
+                        sum += dx;
+                        (0..24).filter(|n| dx >> n & 1 == 1).collect()
+                    }
                     InputMsg::MouseMove { x, .. } => vec![x as u64],
                     InputMsg::MousePress { .. } | InputMsg::MouseButton { down: true, .. } => {
                         assert_eq!(edges % 2, 0, "seed {seed}: a press twice");
@@ -155,9 +209,17 @@ fn motion_and_a_buttons_edge_never_swap_places() {
                         edges,
                         "relative {relative}, seed {seed}: motion {id} acted behind {edges} edges"
                     );
+                    reached.push(id);
                 }
             }
             assert_eq!(edges, 6, "seed {seed}: every edge reached the host");
+            if relative {
+                assert_eq!(sum, (1 << 24) - 1, "seed {seed}: every count, once");
+            } else {
+                for id in in_time.into_iter().flatten() {
+                    assert!(reached.contains(&id), "seed {seed}: motion {id} was lost");
+                }
+            }
         }
         assert!(waited > 300, "the edges were hardly ever late: {waited}");
     }
@@ -225,6 +287,53 @@ fn a_sessions_end_lets_go_once_and_ends_both_channels() {
     two.keys.takes(key(LETTER, true));
     two.motion.takes(key(LETTER, true));
     assert_eq!(worker.run(), []);
+    assert!(arbiter.doors().is_empty(), "its door goes with it");
+}
+
+/// The keys' channel is gone and a key comes on the other one all the same.
+/// That one's close lets go of it then, and a full queue makes room for no
+/// release of what the first close let go of.
+#[test]
+fn behind_the_keys_channels_end_the_other_one_lets_go() {
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let two = two(&worker, &arbiter, session);
+    two.keys.takes(key(SHIFT, true));
+    worker.run();
+    two.keys.closed();
+    assert_eq!(worker.run(), [key(SHIFT, false)]);
+    two.motion.takes(key(LETTER, true));
+    assert_eq!(worker.run(), [key(LETTER, true)]);
+    two.motion.closed();
+    assert_eq!(worker.run(), [key(LETTER, false)]);
+    for _ in 0..QUEUE {
+        two.motion.takes(rel(1, 0));
+    }
+    two.motion.takes(key(SHIFT, false));
+    two.motion.takes(key(LETTER, false));
+    assert_eq!(arbiter.tx.waiting.load(Ordering::Relaxed), QUEUE);
+}
+
+/// Every channel of a session reads the same lock, so the worker is told once
+/// that it moved, however many a viewer opens. One that comes behind the
+/// session's end leaves nothing behind.
+#[test]
+fn a_session_follows_the_hosts_lock_once() {
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let lock = free();
+    for n in 0..50 {
+        worker.channel(&arbiter, session, &lock, n % 2 == 0);
+    }
+    worker.run();
+    let follows = |w: &WorkerHere| (w.rt.metrics().num_alive_tasks(), w.held_back.rows_len());
+    assert_eq!(follows(&worker), (1, 1));
+    arbiter.session_closed(session);
+    let late = worker.channel(&arbiter, session, &lock, true);
+    late.takes(key(LETTER, true));
+    drop(lock);
+    assert_eq!(worker.after(ms(5000)), []);
+    assert_eq!(follows(&worker), (0, 0));
 }
 
 /// A session that may not input is refused at the door, on both channels:
@@ -298,20 +407,237 @@ fn a_switch_to_exclusive_lets_go_of_what_the_others_hold() {
     assert_eq!(worker.run(), []);
 }
 
+/// Both hold the same button, and B switches: B still drags, so the button
+/// stays down on the host until B lets go.
+#[test]
+fn a_switch_to_exclusive_keeps_down_what_the_switcher_holds_too() {
+    let (arbiter, mut worker) = WorkerHere::new();
+    let (a, b) = (joins(&arbiter, true), joins(&arbiter, true));
+    arbiter.event(a, PRESS);
+    arbiter.event(a, key(LETTER, true));
+    arbiter.event(b, PRESS);
+    assert_eq!(worker.run().len(), 3);
+    arbiter.set_mode(b, Mode::Exclusive);
+    assert_eq!(worker.run(), [key(LETTER, false)]);
+    arbiter.event(a, RELEASE);
+    assert_eq!(worker.run(), [], "A has no say any more");
+    arbiter.event(b, RELEASE);
+    assert_eq!(worker.run(), [RELEASE]);
+}
+
+/// A switch to free takes nothing from anybody: what the holder has down
+/// stays down, and its own release still comes.
+#[test]
+fn a_switch_to_free_lets_go_of_nothing() {
+    let (arbiter, mut worker) = WorkerHere::new();
+    let (a, b) = (joins(&arbiter, true), joins(&arbiter, true));
+    arbiter.set_mode(b, Mode::Exclusive);
+    arbiter.event(b, key(LETTER, true));
+    assert_eq!(worker.run(), [key(LETTER, true)]);
+    arbiter.set_mode(a, Mode::Free);
+    assert_eq!(worker.run(), []);
+    arbiter.event(b, key(LETTER, false));
+    assert_eq!(worker.run(), [key(LETTER, false)]);
+}
+
+/// A relative press has no position, and it can come ahead of the counts sent
+/// right before it. It names them, so what is not here yet goes ahead of it.
+/// Nothing moves the pointer twice, whatever a viewer names.
+#[test]
+fn counts_a_relative_press_overtook_go_ahead_of_it_once() {
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let two = two(&worker, &arbiter, session);
+    let now = Instant::now();
+    let motion = |n: u64, dx: i32, dy: i32, edge: u64| {
+        let text = format!(r#"{{"t":"mouse_rel","dx":{dx},"dy":{dy},"edge":{edge},"n":{n}}}"#);
+        hears(&two.motion, &text, now);
+    };
+    let button = |t: &str, edge: u64, counts: &str| {
+        let text = format!(r#"{{"t":"{t}","btn":"left","edge":{edge}{counts}}}"#);
+        hears(&two.keys, &text, now);
+    };
+    motion(1, 5, 0, 0);
+    button("mouse_press", 1, r#","counts":[[1,5,0],[2,7,-1]]"#);
+    assert_eq!(worker.run(), [rel(5, 0), rel(7, -1), PRESS]);
+    motion(2, 7, -1, 0);
+    assert_eq!(
+        worker.run(),
+        [],
+        "it moved the pointer again, behind the press"
+    );
+    // One it named before, and two whose sum no count holds.
+    let big = i32::MAX;
+    let counts = format!(r#","counts":[[2,7,-1],[3,{big},1],[4,{big},1]]"#);
+    button("mouse_release", 2, &counts);
+    assert_eq!(worker.run(), [rel(big, 2), RELEASE]);
+    // A viewer that names none.
+    button("mouse_press", 3, "");
+    assert_eq!(worker.run(), [PRESS]);
+    // Behind a number far ahead nobody knows what came: nothing is put in.
+    let counts = format!(r#","counts":[[{},1,0]]"#, u64::MAX);
+    button("mouse_release", 4, &counts);
+    assert_eq!(worker.run(), [rel(1, 0), RELEASE]);
+    button("mouse_press", 5, r#","counts":[[5,9,9]]"#);
+    assert_eq!(worker.run(), [PRESS]);
+}
+
+/// Each wait is a new one. One that ended, with its edge or with the 400 ms,
+/// takes nothing from the next.
+#[test]
+fn motion_waits_again_for_the_next_late_edge() {
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let two = two(&worker, &arbiter, session);
+    let start = Instant::now();
+    moves(&two.motion, 0.125, 1, start);
+    clicks(&two.keys, true, 0.0, 1, start + ms(300));
+    assert_eq!(worker.run(), [click(true, 0.0), place(0.125)]);
+    moves(&two.motion, 0.25, 2, start + ms(600));
+    assert_eq!(worker.run(), [], "ahead of the second edge");
+    moves(&two.motion, 0.5, 2, start + ms(1000));
+    assert_eq!(worker.run(), [place(0.25), place(0.5)]);
+    moves(&two.motion, 0.75, 3, start + ms(1010));
+    assert_eq!(worker.run(), [], "ahead of the third edge");
+}
+
+/// Neither an edge that comes late nor motion the network turned round moves
+/// the rule back to an older number.
+#[test]
+fn an_older_number_never_moves_the_rule_back() {
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let two = two(&worker, &arbiter, session);
+    let start = Instant::now();
+    moves(&two.motion, 0.75, 3, start);
+    moves(&two.motion, 0.5, 2, start + ms(10));
+    assert_eq!(worker.run(), []);
+    moves(&two.motion, 0.25, 1, start + ms(400));
+    assert_eq!(worker.run(), [place(0.75), place(0.5), place(0.25)]);
+    for at in [410, 420] {
+        moves(&two.motion, 0.5, 2, start + ms(at));
+        assert_eq!(worker.run(), [], "older than the third edge");
+        moves(&two.motion, 0.75, 3, start + ms(at + 1));
+        assert_eq!(worker.run(), [place(0.75)]);
+        clicks(&two.keys, true, 0.0, 2, start + ms(at + 2));
+        assert_eq!(worker.run(), [click(true, 0.0)]);
+    }
+    // An edge that never comes takes the motion behind it along.
+    moves(&two.motion, 1.0, 4, start + ms(500));
+    clicks(&two.keys, false, 0.0, 5, start + ms(501));
+    assert_eq!(worker.run(), [click(false, 0.0)]);
+}
+
+/// Whatever numbers a viewer sends, only so many messages wait.
+#[test]
+fn only_so_many_messages_wait() {
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let two = two(&worker, &arbiter, session);
+    let now = Instant::now();
+    let most = door::WAITING_MOST;
+    for edge in 1..=most as u64 {
+        moves(&two.motion, 0.5, edge, now);
+    }
+    assert_eq!(worker.run(), []);
+    moves(&two.motion, 0.5, 100, now);
+    assert_eq!(worker.run().len(), most + 1);
+}
+
+/// A press and its release both come after motion went on without them. They
+/// are a click where it was made, with no drag between them, and then the
+/// pointer is back where the person has it.
+#[test]
+fn a_late_click_stays_a_click_and_the_pointer_comes_back() {
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let two = two(&worker, &arbiter, session);
+    let start = Instant::now();
+    moves(&two.motion, 0.5, 2, start);
+    moves(&two.motion, 0.75, 2, start + ms(400));
+    assert_eq!(worker.run(), [place(0.5), place(0.75)]);
+    clicks(&two.keys, true, 0.125, 1, start + ms(900));
+    clicks(&two.keys, false, 0.125, 2, start + ms(900));
+    assert_eq!(
+        worker.run(),
+        [click(true, 0.125), click(false, 0.125), place(0.75)]
+    );
+    // One that comes in time brings nothing back.
+    moves(&two.motion, 1.0, 2, start + ms(910));
+    clicks(&two.keys, true, 0.25, 3, start + ms(920));
+    assert_eq!(worker.run(), [place(1.0), click(true, 0.25)]);
+}
+
+/// The channel of a press closes with that press on its way. What waited for
+/// it goes on, behind the letting go, so the pointer is not left behind. While
+/// the host is held it goes nowhere, as all motion does.
+#[test]
+fn motion_goes_on_when_the_channel_of_its_edge_closes() {
+    for held in [false, true] {
+        let (arbiter, mut worker) = WorkerHere::new();
+        let session = joins(&arbiter, true);
+        let lock = free();
+        let keys = worker.channel(&arbiter, session, &lock, true);
+        let motion = worker.channel(&arbiter, session, &lock, false);
+        let now = Instant::now();
+        keys.takes(PRESS);
+        moves(&motion, 0.5, 2, now);
+        assert_eq!(worker.run(), [PRESS]);
+        if held {
+            let locked = crate::lock_state::LockState::Locked;
+            lock.send_replace(Observed::user_desktop(locked));
+        }
+        keys.closed();
+        let waiting = arbiter.tx.waiting.load(Ordering::Relaxed);
+        assert_eq!(waiting, if held { 1 } else { 2 });
+        if !held {
+            assert_eq!(worker.run(), [RELEASE, place(0.5)]);
+        }
+    }
+}
+
+/// Click, then scroll, and the click is late: the wheel waits for it, or it
+/// would scroll what is about to be clicked. No step of it is ever dropped.
+#[test]
+fn the_wheel_waits_for_the_click_before_it() {
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let two = two(&worker, &arbiter, session);
+    let now = Instant::now();
+    let scrolls = |dy: u32, mode: &str, edge: u64| {
+        let text =
+            format!(r#"{{"t":"mouse_wheel","dx":0,"dy":{dy},"mode":"{mode}","edge":{edge}}}"#);
+        hears(&two.motion, &text, now);
+    };
+    let wheel = |dy: f32, mode: WheelMode| InputMsg::MouseWheel { dx: 0.0, dy, mode };
+    for _ in 0..20 {
+        scrolls(1, "line", 1);
+    }
+    scrolls(100, "pixel", 1);
+    assert_eq!(worker.run(), []);
+    clicks(&two.keys, true, 0.5, 1, now);
+    assert_eq!(
+        worker.run(),
+        [
+            click(true, 0.5),
+            wheel(20.0, WheelMode::Line),
+            wheel(100.0, WheelMode::Pixel)
+        ]
+    );
+    scrolls(2, "line", 0);
+    assert_eq!(worker.run(), [wheel(2.0, WheelMode::Line)]);
+}
+
 /// Motion does not stand still for an edge that does not come: a click behind
 /// a long paste. The click comes late, once, at its own position, and the
-/// motion goes on.
+/// pointer goes back to where the person has it.
 #[test]
 fn motion_waits_for_an_edge_only_so_long() {
     let (arbiter, mut worker) = WorkerHere::new();
     let session = joins(&arbiter, true);
     let two = two(&worker, &arbiter, session);
     let start = Instant::now();
-    let moves = |x: f32, at: u64| {
-        let text = format!(r#"{{"t":"mouse_move","x":{x},"y":0,"mon":0,"edge":1}}"#);
-        hears(&two.motion, &text, start + Duration::from_millis(at));
-    };
-    let place = |x: f32| InputMsg::MouseMove { x, y: 0.0, mon: 0 };
+    let moves = |x: f32, at: u64| moves(&two.motion, x, 1, start + ms(at));
     moves(0.25, 0);
     moves(0.5, 100);
     assert_eq!(worker.run(), [], "the click is not here yet");
@@ -319,17 +645,10 @@ fn motion_waits_for_an_edge_only_so_long() {
     assert_eq!(worker.run(), [place(0.5), place(0.75)]);
     moves(1.0, 600);
     assert_eq!(worker.run(), [place(1.0)], "it waited twice");
-    let press = r#"{"t":"mouse_button","btn":"left","down":true,"x":0.125,"y":0,"mon":0,"edge":1}"#;
-    hears(&two.keys, press, start + Duration::from_millis(700));
+    clicks(&two.keys, true, 0.125, 1, start + ms(700));
+    assert_eq!(worker.run(), [click(true, 0.125), place(1.0)]);
     moves(0.25, 710);
-    let click = InputMsg::MouseButton {
-        btn: Button::Left,
-        down: true,
-        x: 0.125,
-        y: 0.0,
-        mon: 0,
-    };
-    assert_eq!(worker.run(), [click, place(0.25)]);
+    assert_eq!(worker.run(), [place(0.25)]);
 }
 
 /// One session has a bounded number of things down. A press past that is
@@ -356,7 +675,8 @@ fn a_session_has_a_bounded_number_of_keys_down() {
 /// an older device, which is what an older viewer sends to this one. The host
 /// gets the same input both ways. An older device parses the frames of its one
 /// channel with this same type, `InputMsg`, and they carry nothing it does not
-/// know.
+/// know. One whose row still has the word, from before it went back to an older
+/// release, gets the frames of two channels, and reads the same input in them.
 #[test]
 fn every_pair_of_old_and_new_gives_the_host_the_same_input() {
     let fixture: serde_json::Value =
@@ -366,7 +686,15 @@ fn every_pair_of_old_and_new_gives_the_host_the_same_input() {
     assert_eq!(says("new"), words, "what this device says");
     assert!(!says("old").contains(&crate::input::RELIABLE_KEYS.into()));
 
-    let one = fixture["one_channel"].as_array().unwrap();
+    for fixture in [&fixture, &fixture["relative"]] {
+        the_host_gets_the_same_input(
+            fixture["one_channel"].as_array().unwrap(),
+            fixture["two_channels"].as_array().unwrap(),
+        );
+    }
+}
+
+fn the_host_gets_the_same_input(one: &[serde_json::Value], two_channels: &[serde_json::Value]) {
     let expected: Vec<InputMsg> = one
         .iter()
         .map(|f| serde_json::from_value(f.clone()).unwrap())
@@ -391,7 +719,9 @@ fn every_pair_of_old_and_new_gives_the_host_the_same_input() {
     let (arbiter, mut worker) = WorkerHere::new();
     let session = joins(&arbiter, true);
     let two = two(&worker, &arbiter, session);
-    for frame in fixture["two_channels"].as_array().unwrap() {
+    for (frame, msg) in two_channels.iter().zip(&expected) {
+        let older: InputMsg = serde_json::from_value(frame[1].clone()).unwrap();
+        assert_eq!(older, *msg, "what an older device reads");
         let channel = match frame[0].as_str().unwrap() {
             "keys" => &two.keys,
             _ => &two.motion,
@@ -399,42 +729,152 @@ fn every_pair_of_old_and_new_gives_the_host_the_same_input() {
         hears(channel, &frame[1].to_string(), now);
     }
     assert_eq!(worker.run(), expected, "two channels");
+
+    // The keys' channel ahead of the other one: each press and release still
+    // finds the pointer where the person had it.
+    let mut keys_first: Vec<_> = two_channels.iter().collect();
+    keys_first.sort_by_key(|frame| frame[0] != "keys");
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let two = self::two(&worker, &arbiter, session);
+    for frame in keys_first {
+        let channel = if frame[0] == "keys" {
+            &two.keys
+        } else {
+            &two.motion
+        };
+        hears(channel, &frame[1].to_string(), now);
+    }
+    assert_eq!(edges_and_where(&worker.run()), edges_and_where(&expected));
 }
 
-/// What tells the two channels apart is their kind, as the device's end of a
-/// real connection reads it: the viewer says it when it opens them.
-#[tokio::test]
-async fn the_channel_for_the_keys_is_the_reliable_ordered_one() {
-    use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
-    use webrtc::peer_connection::configuration::RTCConfiguration;
-    let api = crate::test_net::api();
-    let viewer = api.new_peer_connection(RTCConfiguration::default());
-    let viewer = viewer.await.unwrap();
-    let device = api.new_peer_connection(RTCConfiguration::default());
-    let device = device.await.unwrap();
-    let (tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
-    device.on_data_channel(Box::new(move |dc| {
-        let _ = tx.send((dc.protocol().to_owned(), crate::input::is_keys_channel(&dc)));
-        Box::pin(async {})
-    }));
-    for (name, ordered, max_retransmits, max_packet_life_time) in [
-        ("motion", false, Some(0), None),
-        ("keys", true, None, None),
-        ("unordered", false, None, None),
-        ("resent once", true, Some(1), None),
-        ("resent for a while", true, None, Some(100)),
-    ] {
-        let init = RTCDataChannelInit {
-            ordered: Some(ordered),
-            max_retransmits,
-            max_packet_life_time,
-            // Not the shipped viewer's: it names the channel for this test.
-            protocol: Some(name.into()),
-            ..Default::default()
-        };
-        let made = viewer.create_data_channel("input", Some(init)).await;
-        made.unwrap();
+/// Each press and release, and where the pointer is then: its own position, or
+/// the counts so far.
+fn edges_and_where(reached: &[InputMsg]) -> Vec<(InputMsg, i32, i32)> {
+    let mut at = (0, 0);
+    let mut edges = Vec::new();
+    for msg in reached {
+        match msg {
+            InputMsg::MouseRel { dx, dy } => at = (at.0 + dx, at.1 + dy),
+            InputMsg::MousePress { .. }
+            | InputMsg::MouseRelease { .. }
+            | InputMsg::MouseButton { .. } => edges.push((msg.clone(), at.0, at.1)),
+            _ => {}
+        }
     }
+    edges
+}
+
+/// 500 presses over a real connection, each sent right behind ten counts on
+/// the other channel. The device's two readers bring many of them in ahead of
+/// their counts, and each still lands where the person had the pointer.
+#[test]
+fn a_press_right_behind_a_motion_lands_in_its_place_over_a_connection() {
+    let net = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (arbiter, mut worker) = WorkerHere::new();
+    let session = joins(&arbiter, true);
+    let Two { keys, motion } = two(&worker, &arbiter, session);
+    let (keys, motion) = (Arc::new(keys), Arc::new(motion));
+    let (viewer, device, to_motion, to_keys) = net.block_on(async {
+        let (viewer, device) = (peer().await, peer().await);
+        device.on_data_channel(Box::new(move |dc| {
+            let keys_channel = crate::input::is_keys_channel(&dc);
+            let to = if keys_channel { &keys } else { &motion }.clone();
+            dc.on_message(Box::new(move |msg| {
+                to.takes(serde_json::from_slice::<Frame>(&msg.data).unwrap());
+                Box::pin(async {})
+            }));
+            Box::pin(async {})
+        }));
+        let to_motion = opens(&viewer, false, Some(0), None, "motion").await;
+        let to_keys = opens(&viewer, true, None, None, "keys").await;
+        joined(&viewer, &device).await;
+        let open = |dc: &RTCDataChannel| dc.ready_state() == RTCDataChannelState::Open;
+        for _ in 0..1500 {
+            if open(&to_motion) && open(&to_keys) {
+                break;
+            }
+            tokio::time::sleep(ms(10)).await;
+        }
+        (viewer, device, to_motion, to_keys)
+    });
+    let (mut sum, mut presses, mut releases, mut short) = (0, 0, 0, 0);
+    for some in 0..10u64 {
+        net.block_on(async {
+            for press in 50 * some..50 * (some + 1) {
+                let (edge, n) = (2 * press, press + 1);
+                let counts = format!(r#"{{"t":"mouse_rel","dx":10,"dy":0,"edge":{edge},"n":{n}}}"#);
+                to_motion.send_text(counts).await.unwrap();
+                let (down, up) = (edge + 1, edge + 2);
+                let press = format!(
+                    r#"{{"t":"mouse_press","btn":"left","edge":{down},"counts":[[{n},10,0]]}}"#
+                );
+                to_keys.send_text(press).await.unwrap();
+                let release = format!(r#"{{"t":"mouse_release","btn":"left","edge":{up}}}"#);
+                to_keys.send_text(release).await.unwrap();
+                tokio::time::sleep(ms(1)).await;
+            }
+        });
+        for _ in 0..1500 {
+            for msg in worker.run() {
+                match msg {
+                    InputMsg::MouseRel { dx, .. } => sum += dx,
+                    InputMsg::MousePress { .. } => {
+                        presses += 1;
+                        short += usize::from(sum < 10 * presses);
+                    }
+                    _ => releases += 1,
+                }
+            }
+            if releases == 50 * (some + 1) {
+                break;
+            }
+            std::thread::sleep(ms(10));
+        }
+    }
+    net.block_on(async {
+        viewer.close().await.unwrap();
+        device.close().await.unwrap();
+    });
+    assert_eq!(presses, 500);
+    assert_eq!(short, 0, "of 500 presses, this many short of their place");
+    assert_eq!(sum, 5000, "every count, once");
+}
+
+async fn peer() -> RTCPeerConnection {
+    let config = webrtc::peer_connection::configuration::RTCConfiguration::default();
+    crate::test_net::api()
+        .new_peer_connection(config)
+        .await
+        .unwrap()
+}
+
+/// One of the viewer's channels. The `name` is not the shipped viewer's: it
+/// tells a test which one the device saw.
+async fn opens(
+    viewer: &RTCPeerConnection,
+    ordered: bool,
+    max_retransmits: Option<u16>,
+    max_packet_life_time: Option<u16>,
+    name: &str,
+) -> Arc<RTCDataChannel> {
+    let init = RTCDataChannelInit {
+        ordered: Some(ordered),
+        max_retransmits,
+        max_packet_life_time,
+        protocol: Some(name.into()),
+        ..Default::default()
+    };
+    let made = viewer.create_data_channel("input", Some(init)).await;
+    made.unwrap()
+}
+
+/// The two find each other over the loopback.
+async fn joined(viewer: &RTCPeerConnection, device: &RTCPeerConnection) {
     let offer = viewer.create_offer(None).await.unwrap();
     let mut gathered = viewer.gathering_complete_promise().await;
     viewer.set_local_description(offer).await.unwrap();
@@ -447,6 +887,35 @@ async fn the_channel_for_the_keys_is_the_reliable_ordered_one() {
     let _ = gathered.recv().await;
     let answer = device.local_description().await.unwrap();
     viewer.set_remote_description(answer).await.unwrap();
+}
+
+/// What tells the two channels apart is their kind, as the device's end of a
+/// real connection reads it: the viewer says it when it opens them.
+#[tokio::test]
+async fn the_channel_for_the_keys_is_the_reliable_ordered_one() {
+    let (viewer, device) = (peer().await, peer().await);
+    let (tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
+    device.on_data_channel(Box::new(move |dc| {
+        let _ = tx.send((dc.protocol().to_owned(), crate::input::is_keys_channel(&dc)));
+        Box::pin(async {})
+    }));
+    for (name, ordered, max_retransmits, max_packet_life_time) in [
+        ("motion", false, Some(0), None),
+        ("keys", true, None, None),
+        ("unordered", false, None, None),
+        ("resent once", true, Some(1), None),
+        ("resent for a while", true, None, Some(100)),
+    ] {
+        opens(
+            &viewer,
+            ordered,
+            max_retransmits,
+            max_packet_life_time,
+            name,
+        )
+        .await;
+    }
+    joined(&viewer, &device).await;
     let mut seen = Vec::new();
     while seen.len() < 5 {
         let next = tokio::time::timeout(Duration::from_secs(15), opened.recv());
