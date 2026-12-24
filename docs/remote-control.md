@@ -4594,14 +4594,14 @@ panel connects to its display once, when the daemon starts, and keeps that conne
    (Timeout)", whether anything showed it or not.
 
    **Which sentence (#4140).** The companion's verdict keeps why it did not count the app
-   (`TrayVerdict`, [`companion.rs:1212`](../agents/roomlerd/src/companion.rs#L1212)): the tray was
+   (`TrayVerdict`, [`companion.rs:1201`](../agents/roomlerd/src/companion.rs#L1201)): the tray was
    not up, or it was up and a Mac's road from the question to it was closed. That is a one-row
    Mac's screen worker that does not relay (#3864), or a two-row Mac's per-user half that announced
    nothing or did not answer (#3967; `docs/desktop-companion.md` §10.8). An exec question reads it
-   from `ensure_running_verdict` ([`:1202`](../agents/roomlerd/src/companion.rs#L1202)), an SSH
-   question from `Companion::verdict` ([`:1483`](../agents/roomlerd/src/companion.rs#L1483)), in
+   from `ensure_running_verdict` ([`:1191`](../agents/roomlerd/src/companion.rs#L1191)), an SSH
+   question from `Companion::verdict` ([`:1472`](../agents/roomlerd/src/companion.rs#L1472)), in
    `ask_here` ([`ssh.rs:3311`](../agents/roomlerd/src/ssh.rs#L3311)). `TrayVerdict::why_not_shown`
-   ([`companion.rs:1248`](../agents/roomlerd/src/companion.rs#L1248)) picks the closed road's
+   ([`companion.rs:1237`](../agents/roomlerd/src/companion.rs#L1237)) picks the closed road's
    sentence only where the tray was up with the question's marker to read, and FR-27's sentence
    otherwise. Until #4140 both causes were one `false` (`tray_up() && reaches_the_tray()`), so on a
    Mac whose road was closed the caller read that the desktop app was not running, while it ran,

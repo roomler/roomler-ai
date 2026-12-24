@@ -3007,7 +3007,7 @@ signed-in person's local data (`data_local_dir_in_profile`,
 `crates/agent-core/src/appdirs.rs:851`, called from `agents/roomlerd/src/keep_busy/state.rs:215`)
 and the service host's read of the console user's config (`config_dir_in_profile`,
 `crates/agent-core/src/appdirs.rs:878`, called from
-`agents/roomlerd/src/companion/launch_once.rs:619`). On macOS the config and data folders are one
+`agents/roomlerd/src/companion/launch_once.rs:566`). On macOS the config and data folders are one
 folder, so the two cannot disagree (`macos_config_dir_in_home`,
 `crates/agent-core/src/appdirs.rs:402`). The machine folder has a rule of its own: the NEW folder
 if it exists, else the OLD one (`machine_global_dir`, `crates/agent-core/src/appdirs.rs:812`).
