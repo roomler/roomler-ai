@@ -1799,7 +1799,7 @@ sequenceDiagram
 | the start | `notification_for_rc`, [`signaling.rs:10076`](../agents/roomlerd/src/signaling.rs#L10076); `ViewerIndicator::start_notification_prompt`, [`indicator/mod.rs:295`](../agents/roomlerd/src/indicator/mod.rs#L295) | only where the tray cannot show the question, in FR-27's order. It STARTS the show and returns: the show runs on the blocking pool as it always did, and nothing waits for it there. The loop started it until #3888; the consent task starts it now, once the tray's verdict is in (§10.5) |
 | the consent task | `rc_surfaces_up`, [`signaling.rs:10007`](../agents/roomlerd/src/signaling.rs#L10007); `notification_shown`, [`:10091`](../agents/roomlerd/src/signaling.rs#L10091) | waits for the show's verdict. Since #4000 it does so on a task of its own beside the prompt's window, which runs from the request (#3888 had the window start after the show, see §10.5). Then it writes the marker's `Notification` and logs `consent prompt surface` (`native`, `companion` since #3888, `notified`, `have_surface`), as the loop did |
 | the session walk | `graphical_session_within`, [`companion.rs:9234`](../agents/roomlerd/src/companion.rs#L9234); `SESSION_WALKS`, [`:9262`](../agents/roomlerd/src/companion.rs#L9262) | one walk in flight per kind of ask (the uid asked for, and whether only a person's session will do), on a thread named `session-walk`. Each caller waits `SESSION_WALK_WAIT`, 1.5 s ([`:9218`](../agents/roomlerd/src/companion.rs#L9218)), the seat and account lookups' wait. No answer in time is "not known" with its reason (`walked_in_time`, [`:9275`](../agents/roomlerd/src/companion.rs#L9275)), never "nobody at the screen" |
-| a question that ends on the way | `Prompts::coming`, [`indicator/notify.rs:386`](../agents/roomlerd/src/indicator/notify.rs#L386); `launch`, [`:533`](../agents/roomlerd/src/indicator/notify.rs#L533) | the question is on the books as coming before its show starts. `hide_prompt` (a `Terminate`, an answer from another surface, the closed socket the consent task watches) takes it off, and the show then starts no helper, or drops the one it started, whose helper closes the notification and exits. Its verdict is `its question ended while the notification was being put up`, once |
+| a question that ends on the way | `Prompts::coming`, [`indicator/notify.rs:358`](../agents/roomlerd/src/indicator/notify.rs#L358); `launch`, [`:505`](../agents/roomlerd/src/indicator/notify.rs#L505) | the question is on the books as coming before its show starts. `hide_prompt` (a `Terminate`, an answer from another surface, the closed socket the consent task watches) takes it off, and the show then starts no helper, or drops the one it started, whose helper closes the notification and exits. Its verdict is `its question ended while the notification was being put up`, once |
 
 Every caller of the portal's session helper takes the walk through `helper_session`
 ([`capture/portal/mod.rs:1330`](../agents/roomlerd/src/capture/portal/mod.rs#L1330)), all on
@@ -1859,7 +1859,7 @@ closes, and it takes down a notification it did post, then exits. It is killed o
 still there 1 s later. The verdict, "not up", still comes at 5 s.
 
 In that 1 s an answer the helper reports still counts. Its reader passes it on
-([`:619`](../agents/roomlerd/src/indicator/notify.rs#L619)) to the consent broker, and the
+([`:591`](../agents/roomlerd/src/indicator/notify.rs#L591)) to the consent broker, and the
 question is still being asked: "not up" only means that no surface was seen, and the question's
 window runs on. So an Approve reaches the viewer as `granted`, and a Deny as the person's
 refusal, where the viewer would otherwise be told `no_prompt_surface` at the window's end. On a
@@ -1868,8 +1868,8 @@ a press's `ActionInvoked` comes after that reply. Until #3942 the helper took th
 closed the notification and returned, so such a press reached no one.
 
 Now the daemon's close starts a take-down
-([`:1527`](../agents/roomlerd/src/indicator/notify.rs#L1527); `take_down`,
-[`:1561`](../agents/roomlerd/src/indicator/notify.rs#L1561)). The helper sends
+([`:1499`](../agents/roomlerd/src/indicator/notify.rs#L1499); `take_down`,
+[`:1533`](../agents/roomlerd/src/indicator/notify.rs#L1533)). The helper sends
 `CloseNotification` at once, so the notification comes down as early as before. Then it reads
 the server's signals until the server says the notification closed. On the one stream, a press
 the server took while the notification was up comes before the `NotificationClosed` that the
@@ -1884,16 +1884,16 @@ close brings, so the helper passes it on, as an `ACTION` line, and exits.
 | nothing, until the wait is over | exits |
 
 - **The wait** ends 500 ms after the helper heard the daemon's close, at most (`TAKE_DOWN_WAIT`,
-  [`:1296`](../agents/roomlerd/src/indicator/notify.rs#L1296)). That is half of the daemon's 1 s
+  [`:1268`](../agents/roomlerd/src/indicator/notify.rs#L1268)). That is half of the daemon's 1 s
   grace. The other half is margin for the helper's exit and for the daemon's read of it on a
   loaded host, so the helper exits before the kill. It lasts at least 50 ms after the helper's
-  own close (`TAKE_DOWN_LEAST`, [`:1303`](../agents/roomlerd/src/indicator/notify.rs#L1303)).
+  own close (`TAKE_DOWN_LEAST`, [`:1275`](../agents/roomlerd/src/indicator/notify.rs#L1275)).
   That matters for a `Notify` that answered later than the 500 ms. A bus that stalled delivers
   the answer and a press behind it at once, and the press comes off the bus on the signals' own
   thread. A server that keeps the spec says the notification closed within milliseconds of the
   close, and the wait ends there.
 - **The close is sent without waiting for its reply** (`call_noreply`,
-  [`:1341`](../agents/roomlerd/src/indicator/notify.rs#L1341)). A reply on the slow bus could
+  [`:1313`](../agents/roomlerd/src/indicator/notify.rs#L1313)). A reply on the slow bus could
   otherwise hold the helper past the grace. The call returns once the whole message is written to
   the bus's socket, so the close is on its way before the helper exits. That holds on every path
   that closes: an answer, the lifetime's end, the daemon's close (the close goes before the wait),
@@ -1905,7 +1905,7 @@ close brings, so the helper passes it on, as an `ACTION` line, and exits.
   [`consent.rs:934`](../agents/roomlerd/src/consent.rs#L934)). The being-viewed notice is taken
   down only once its session has ended, so its Disconnect then finds no session to end, and no
   kill is sent (`RcSessionRegistry::disconnect`,
-  [`rc_sessions.rs:337`](../agents/roomlerd/src/rc_sessions.rs#L337)).
+  [`rc_sessions.rs:319`](../agents/roomlerd/src/rc_sessions.rs#L319)).
 
 ```mermaid
 sequenceDiagram
@@ -1936,11 +1936,11 @@ sequenceDiagram
 
 | Piece | Where | What |
 |---|---|---|
-| the give-up | `put_up`, [`indicator/notify.rs:571`](../agents/roomlerd/src/indicator/notify.rs#L571); the stdin's drop, [`:644`](../agents/roomlerd/src/indicator/notify.rs#L644) | no "up" line within `SHOW_BUDGET`: the helper's stdin is dropped, which is what takes any of its notifications down, and the verdict is returned at once, as before: `the session helper did not post it within 5 s` |
-| the kill, 1 s later | `let_go`, [`:693`](../agents/roomlerd/src/indicator/notify.rs#L693); `Ended`, [`:660`](../agents/roomlerd/src/indicator/notify.rs#L660); `GIVE_UP_GRACE`, [`:347`](../agents/roomlerd/src/indicator/notify.rs#L347) | a thread named `notify-let-go` waits up to 1 s for the helper's stdout to close, and sends `SIGKILL` only if it has not. The reader marks that close under a lock before it reaps the helper ([`:624`](../agents/roomlerd/src/indicator/notify.rs#L624)), and the kill is sent under the same lock only while unmarked: it reaches our own unreaped child, never a process that took its pid. With no thread for the wait, the kill comes at once, as before |
-| the helper's side | `helper::run`, [`:1391`](../agents/roomlerd/src/indicator/notify.rs#L1391); `serve`, [`:1477`](../agents/roomlerd/src/indicator/notify.rs#L1477) | the helper listens for its stdin's close from its start. A close that comes while it is still reaching the session bus posts nothing, and its stderr says `the daemon took it down before it was posted; nothing posted`. After its `Notify` has answered, the close starts the take-down |
-| the take-down (#3942) | `serve`, [`:1527`](../agents/roomlerd/src/indicator/notify.rs#L1527); `take_down`, [`:1561`](../agents/roomlerd/src/indicator/notify.rs#L1561); the close, [`:1341`](../agents/roomlerd/src/indicator/notify.rs#L1341) | the close goes at once, its reply not waited for. Then the server's signals are read until it says the notification closed: 500 ms from the daemon's close at most, 50 ms from the helper's own close at least. A press the server took before the close is passed on, and the stderr says `passed on a press of notification N that came after the daemon's close` |
-| the expiry | `expire_timeout`, [`:1637`](../agents/roomlerd/src/indicator/notify.rs#L1637); the question's end, [`:1384`](../agents/roomlerd/src/indicator/notify.rs#L1384) | the question is posted to expire at its end: what is left of `lifetime_ms`, counted from the request's arrival, and never 0, which is "never expires". A server that keeps the spec's `expire_timeout` then takes down a notification whose helper was killed with its `Notify` still in flight |
+| the give-up | `put_up`, [`indicator/notify.rs:543`](../agents/roomlerd/src/indicator/notify.rs#L543); the stdin's drop, [`:616`](../agents/roomlerd/src/indicator/notify.rs#L616) | no "up" line within `SHOW_BUDGET`: the helper's stdin is dropped, which is what takes any of its notifications down, and the verdict is returned at once, as before: `the session helper did not post it within 5 s` |
+| the kill, 1 s later | `let_go`, [`:665`](../agents/roomlerd/src/indicator/notify.rs#L665); `Ended`, [`:632`](../agents/roomlerd/src/indicator/notify.rs#L632); `GIVE_UP_GRACE`, [`:319`](../agents/roomlerd/src/indicator/notify.rs#L319) | a thread named `notify-let-go` waits up to 1 s for the helper's stdout to close, and sends `SIGKILL` only if it has not. The reader marks that close under a lock before it reaps the helper ([`:596`](../agents/roomlerd/src/indicator/notify.rs#L596)), and the kill is sent under the same lock only while unmarked: it reaches our own unreaped child, never a process that took its pid. With no thread for the wait, the kill comes at once, as before |
+| the helper's side | `helper::run`, [`:1363`](../agents/roomlerd/src/indicator/notify.rs#L1363); `serve`, [`:1449`](../agents/roomlerd/src/indicator/notify.rs#L1449) | the helper listens for its stdin's close from its start. A close that comes while it is still reaching the session bus posts nothing, and its stderr says `the daemon took it down before it was posted; nothing posted`. After its `Notify` has answered, the close starts the take-down |
+| the take-down (#3942) | `serve`, [`:1499`](../agents/roomlerd/src/indicator/notify.rs#L1499); `take_down`, [`:1533`](../agents/roomlerd/src/indicator/notify.rs#L1533); the close, [`:1313`](../agents/roomlerd/src/indicator/notify.rs#L1313) | the close goes at once, its reply not waited for. Then the server's signals are read until it says the notification closed: 500 ms from the daemon's close at most, 50 ms from the helper's own close at least. A press the server took before the close is passed on, and the stderr says `passed on a press of notification N that came after the daemon's close` |
+| the expiry | `expire_timeout`, [`:1609`](../agents/roomlerd/src/indicator/notify.rs#L1609); the question's end, [`:1356`](../agents/roomlerd/src/indicator/notify.rs#L1356) | the question is posted to expire at its end: what is left of `lifetime_ms`, counted from the request's arrival, and never 0, which is "never expires". A server that keeps the spec's `expire_timeout` then takes down a notification whose helper was killed with its `Notify` still in flight |
 
 - **The bounds:** the verdict comes at 5 s, as before, so the viewer's `no_prompt_surface` keeps
   its timing against the hub's timer (5 s past the window). The 1 s runs on its own thread, after
@@ -1965,7 +1965,7 @@ sequenceDiagram
   Disconnect passed on after its session ended ends nothing (above).
 - **Tested** in rust-agent's "Test agent under vp9-444" (`portal-capture`), with `sh` standing in
   for the helper and a file for its notification: `indicator::notify::parent::given_up_tests`
-  ([`:998`](../agents/roomlerd/src/indicator/notify.rs#L998)). A helper that posts and answers
+  ([`:970`](../agents/roomlerd/src/indicator/notify.rs#L970)). A helper that posts and answers
   only after the give-up gets the verdict "not up" at the give-up, then takes its notification
   down and is gone. It was red before #3886: killed at the give-up, with its notification left
   up. The controls: a helper that ignores its stdin is still killed within the bound, and one
@@ -1973,9 +1973,9 @@ sequenceDiagram
   `indicator::notify::helper::tests::the_notification_expires_with_its_question` pins the
   expiry: never 0, and capped at `i32::MAX`, never wrapped.
 - **Tested (#3942)** in the same step, with a stand-in for the notification server behind the
-  helper's `Server` seam ([`:1322`](../agents/roomlerd/src/indicator/notify.rs#L1322)) and no
+  helper's `Server` seam ([`:1294`](../agents/roomlerd/src/indicator/notify.rs#L1294)) and no
   session bus: `indicator::notify::helper::tests`
-  ([`:1642`](../agents/roomlerd/src/indicator/notify.rs#L1642)).
+  ([`:1614`](../agents/roomlerd/src/indicator/notify.rs#L1614)).
   - `a_press_behind_a_late_notify_answer_is_passed_on`: the server answers `Notify` after the
     daemon's close, with a press behind its answer. The press is passed on and the notification
     closed once, also for an answer later than the wait. Red before #3942: the helper returned at
@@ -1992,7 +1992,7 @@ sequenceDiagram
   - `after_a_late_notify_answer_the_helper_reads_a_moment_after_its_close`: after a late answer
     the helper still reads 50 ms after its close.
   - On the daemon's side, `given_up_tests::a_press_passed_on_after_the_give_up_reaches_the_consent_sender`
-    ([`:1191`](../agents/roomlerd/src/indicator/notify.rs#L1191)): a press the helper passes on
+    ([`:1163`](../agents/roomlerd/src/indicator/notify.rs#L1163)): a press the helper passes on
     after the give-up reaches the consent sender within the grace.
 - **Field cells:** a Linux system install with no companion and a session bus slowed so that the
   helper answers after 5 s: after the viewer is told `no_prompt_surface`, no consent
@@ -2204,7 +2204,7 @@ flowchart TD
   (`start_for_prompt`, `companion.rs:1403`, from `agents/roomlerd/src/signaling.rs:5800`), the exec prompt
   (`exec_surfaces_up`, `agents/roomlerd/src/signaling.rs:10242`), a recording's and an SSH session's question
   (`Companion::verdict`, `companion.rs:1472`, which a recording reads through `Companion::up`),
-  and Linux's being-viewed banner (`indicator/notify.rs:775`). The other callers are
+  and Linux's being-viewed banner (`indicator/notify.rs:747`). The other callers are
   `tray_start_tests`' own.
 - **Tested:** the companion's `first_run::tests` (`startup_table`, the forwarded launches, the
   held tour offered once, `--for-prompt` read by equality, which starts ask on a Mac and what
@@ -3769,12 +3769,12 @@ sessions (`RcSessions`), every 750 ms. That read is now the evidence:
 
 - The person socket's own person reading `RcSessions` over it is noted as theirs
   (`rc_sessions_for_person`, `crates/localapi/src/lib.rs:3297`, dispatched at `:4370`;
-  `RcSessionRegistry::list_for_person`, `agents/roomlerd/src/rc_sessions.rs:262`). The time is
+  `RcSessionRegistry::list_for_person`, `agents/roomlerd/src/rc_sessions.rs:246`). The time is
   taken before the list, so a read counts only for sessions it could list. Root over the same
   socket, and every client of the daemon's own endpoint, read as before, with nothing noted.
 - A session counts as told by the banner only once the companion of the person at the screen
   has read the live sessions after the session was registered, within `TOLD_WITHIN`, 6 s
-  (`agents/roomlerd/src/rc_sessions.rs:416`, `told`, `:435`). The time counts from the
+  (`agents/roomlerd/src/rc_sessions.rs:398`, `told`, `:417`). The time counts from the
   capture's open, or from the registration where that came later, since a banner can list a
   session only once it is registered. Who is at the screen is the person socket's own look
   (`person_at_the_seat_now`, `agents/roomlerd/src/person_socket.rs:515`), the person that
@@ -3784,8 +3784,8 @@ sessions (`RcSessions`), every 750 ms. That read is now the evidence:
   person socket serves whoever is at the screen (nobody signed in there, root, or not known).
 - A told session's companion must go on reading. One that reads nothing for longer than 6 s
   (closed, or its socket lost) brings the notification up
-  (`gone_quiet`, `agents/roomlerd/src/rc_sessions.rs:452`;
-  `while_the_companion_reads`, `agents/roomlerd/src/indicator/notify.rs:894`). The notification
+  (`gone_quiet`, `agents/roomlerd/src/rc_sessions.rs:434`;
+  `while_the_companion_reads`, `agents/roomlerd/src/indicator/notify.rs:866`). The notification
   then stays until the session ends or the person closes it, even if the companion comes back.
 
 ```mermaid
@@ -3806,8 +3806,8 @@ flowchart TD
 |---|---|---|
 | the path check, 1 s | `PATH_CHECK`, `agents/roomlerd/src/person_socket.rs:124` | one `lstat` in a tmpfs; a lost socket is served again within it and one look |
 | the look, 5 s | `POLL`, as before | unchanged |
-| told within, 6 s | `TOLD_WITHIN`, `agents/roomlerd/src/rc_sessions.rs:416` | above the longest gap between two reads of a working companion: it sleeps 750 ms between polls and gives a read 5 s (`WATCH_READ_WITHIN`, `agents/roomler-desktop/src/main.rs:365`). A companion started for the session is waited for 2.5 s at most (`TRAY_START_WAIT`), and polls 750 ms after it is up. One slower than that to its first read gets the notification as well as its banner: the bound errs toward telling |
-| the quiet check, 1 s | `QUIET_CHECK`, `agents/roomlerd/src/indicator/notify.rs:735` | a companion gone quiet is caught within 7 s |
+| told within, 6 s | `TOLD_WITHIN`, `agents/roomlerd/src/rc_sessions.rs:398` | above the longest gap between two reads of a working companion: it sleeps 750 ms between polls and gives a read 5 s (`WATCH_READ_WITHIN`, `agents/roomler-desktop/src/main.rs:365`). A companion started for the session is waited for 2.5 s at most (`TRAY_START_WAIT`), and polls 750 ms after it is up. One slower than that to its first read gets the notification as well as its banner: the bound errs toward telling |
+| the quiet check, 1 s | `QUIET_CHECK`, `agents/roomlerd/src/indicator/notify.rs:707` | a companion gone quiet is caught within 7 s |
 
 **Unchanged:** whom the socket serves and what it answers (`Scope::Person`), the kill switches
 (`ROOMLERD_PERSON_SOCKET=0` now means no read can show the banner, so a DRM session gets the
@@ -3829,9 +3829,9 @@ The tests:
 | `a_runtime_directory_not_there_yet_is_tried_again_at_the_next_look` | `agents/roomlerd/src/person_socket.rs:2165` | a missing runtime directory is tried again at each look, said once for each log-in |
 | `a_person_socket_ends_when_its_path_no_longer_names_it` | `crates/localapi/src/lib.rs:12581` | the listener and its way out: unlinked or replaced, it ends with its connection, and removes nothing it did not bind |
 | `the_live_sessions_read_by_the_sockets_person_are_noted_as_theirs` | `crates/localapi/src/lib.rs:12673` | the dispatcher: only the socket's own person's read is noted, never root's nor the daemon's own endpoint's |
-| `a_session_is_told_only_by_a_read_after_its_registration` | `agents/roomlerd/src/rc_sessions.rs:466` | the decision, with a stubbed clock and record (every OS) |
-| `a_companion_that_stops_reading_for_longer_than_the_bound_has_gone_quiet` | `agents/roomlerd/src/rc_sessions.rs:499` | a told session's companion gone quiet |
-| `a_persons_read_is_noted_for_them_and_a_reannounce_keeps_the_registration` | `agents/roomlerd/src/rc_sessions.rs:523` | the record: per person, after the registration, kept across a re-announce |
+| `a_session_is_told_only_by_a_read_after_its_registration` | `agents/roomlerd/src/rc_sessions.rs:448` | the decision, with a stubbed clock and record (every OS) |
+| `a_companion_that_stops_reading_for_longer_than_the_bound_has_gone_quiet` | `agents/roomlerd/src/rc_sessions.rs:481` | a told session's companion gone quiet |
+| `a_persons_read_is_noted_for_them_and_a_reannounce_keeps_the_registration` | `agents/roomlerd/src/rc_sessions.rs:505` | the record: per person, after the registration, kept across a re-announce |
 
 ## 13. One version: the companion follows the daemon (FR-117)
 
