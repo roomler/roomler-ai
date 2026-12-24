@@ -1,0 +1,42 @@
+name: Scratch, the input door
+on:
+  push:
+    branches: [scratch/rc-input3-door]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: 0
+jobs:
+  door:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/cargo-cache-salt
+      - uses: ./.github/actions/ci-seed-restore
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          family: agent
+          max-target-mb: "7000"
+      - uses: ./.github/actions/ci-linux-system-deps
+      - name: Build
+        run: |
+          set -euo pipefail
+          cargo test -p roomlerd --features vp9-444,vp9-444-bindgen,clipboard,ssh-server,portal-capture,drm-capture,uinput-input,enigo-input,external-access --lib --no-run --message-format=json-render-diagnostics > build.json
+          jq -r 'select(.reason=="compiler-artifact" and .target.name=="roomlerd" and .executable!=null)|.executable' build.json | tail -1 > bin.txt
+          cat bin.txt
+      - name: As it is, then with one part taken out at a time
+        run: |
+          set -uo pipefail
+          BIN=$PWD/$(realpath --relative-to="$PWD" "$(cat bin.txt)")
+          cd agents/roomlerd
+          for n in $(seq 0 40); do
+            RV_MUT=$n timeout 180 "$BIN" input:: > out.txt 2>&1; rc=$?
+            echo "M$n rc=$rc $(grep -oE '^test .* \.\.\. FAILED' out.txt | sed -E 's/^test input::(arbiter::)?(two_channels_tests::)?//; s/ \.\.\. FAILED//' | tr '\n' ' ') $(grep -oE '[0-9]+ passed; [0-9]+ failed' out.txt)"
+            if [ $n = 0 ] && [ $rc != 0 ]; then tail -80 out.txt; fi
+          done
+          for i in 1 2 3 4 5; do RV_MUT=0 "$BIN" input::arbiter::two_channels > out.txt 2>&1; echo "again $i rc=$? $(grep -oE 'finished in .*' out.txt)"; done
