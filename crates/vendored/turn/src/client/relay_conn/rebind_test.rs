@@ -1,0 +1,338 @@
+//! Roomler patch (#4971): what a peer's channel does once a ChannelBind for it
+//! fails, against this crate's own server on loopback.
+//!
+//! Upstream forgot the channel when the request could not be sent, so the
+//! server's ChannelData on it reached no one until the server's channel
+//! expired, and the next bind, on another number, was refused. On any other
+//! failure, a request no one answered among them, it kept the channel and
+//! never tried again, so all it sent that peer went in Send indications for
+//! the rest of the allocation. And while a bind waited for its answer, no
+//! datagram left the client at all.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+use tokio::net::UdpSocket;
+use tokio::time::{sleep, timeout};
+
+use super::*;
+use crate::client::{Client, ClientConfig};
+use crate::read_loops_test::{loopback_server, PASS, REALM, USER, WAIT};
+use crate::server::Server;
+
+/// Past the five minutes after which a send refreshes a channel.
+const REFRESH_DUE: Duration = Duration::from_secs(6 * 60);
+
+/// The client's way to its server, which a cell cuts.
+struct Path {
+    socket: UdpSocket,
+    state: AtomicU8,
+    /// The datagrams that carried a peer's data in ChannelData.
+    channel_data: AtomicUsize,
+}
+
+const UP: u8 = 0;
+/// Every send fails, as while a VPN moves the routes.
+const NO_ROUTE: u8 = 1;
+/// Every send succeeds and nothing arrives.
+const SILENT: u8 = 2;
+/// ChannelBind requests are lost, and nothing else is.
+const BINDS_LOST: u8 = 3;
+
+impl Path {
+    fn set(&self, state: u8) {
+        self.state.store(state, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Conn for Path {
+    async fn connect(&self, addr: SocketAddr) -> std::result::Result<(), util::Error> {
+        Ok(self.socket.connect(addr).await?)
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> std::result::Result<usize, util::Error> {
+        Ok(self.socket.recv(buf).await?)
+    }
+
+    async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> std::result::Result<(usize, SocketAddr), util::Error> {
+        Ok(self.socket.recv_from(buf).await?)
+    }
+
+    async fn send(&self, buf: &[u8]) -> std::result::Result<usize, util::Error> {
+        Ok(self.socket.send(buf).await?)
+    }
+
+    async fn send_to(
+        &self,
+        buf: &[u8],
+        target: SocketAddr,
+    ) -> std::result::Result<usize, util::Error> {
+        let a_bind = buf.starts_with(&[0x00, 0x09]);
+        match self.state.load(Ordering::SeqCst) {
+            NO_ROUTE => {
+                return Err(io::Error::from(io::ErrorKind::NetworkUnreachable).into());
+            }
+            SILENT => return Ok(buf.len()),
+            BINDS_LOST if a_bind => return Ok(buf.len()),
+            _ => {}
+        }
+        if proto::chandata::ChannelData::is_channel_data(buf) {
+            self.channel_data.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(self.socket.send_to(buf, target).await?)
+    }
+
+    fn local_addr(&self) -> std::result::Result<SocketAddr, util::Error> {
+        Ok(self.socket.local_addr()?)
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    async fn close(&self) -> std::result::Result<(), util::Error> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
+/// A client with a relay at a loopback server, and a peer whose channel is
+/// bound.
+struct Bound {
+    _server: Server,
+    client: Client,
+    path: Arc<Path>,
+    bindings: Arc<Mutex<BindingManager>>,
+    relay: Box<dyn Conn + Send + Sync>,
+    relayed: SocketAddr,
+    peer: UdpSocket,
+    /// The peer's channel, which must stay its channel.
+    number: u16,
+}
+
+impl Bound {
+    /// `rto_in_ms`: the first wait for an answer. A transaction gives up
+    /// after about 8.6 s with the default (0), and after 1.3 s with 10.
+    async fn new(rto_in_ms: u16) -> Self {
+        // tokio's clock starts far enough from its origin that
+        // `refresh_is_due` can set a time back, on a host that just booted.
+        tokio::time::pause();
+        tokio::time::advance(REFRESH_DUE * 2).await;
+        tokio::time::resume();
+
+        let (server, turn_addr) = loopback_server().await;
+        let path = Arc::new(Path {
+            socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            state: AtomicU8::new(UP),
+            channel_data: AtomicUsize::new(0),
+        });
+        let client = Client::new(ClientConfig {
+            stun_serv_addr: String::new(),
+            turn_serv_addr: turn_addr.to_string(),
+            username: USER.to_owned(),
+            password: PASS.to_owned(),
+            realm: REALM.to_owned(),
+            software: String::new(),
+            rto_in_ms,
+            conn: path.clone(),
+            vnet: None,
+        })
+        .await
+        .unwrap();
+        client.listen().await.unwrap();
+        let relay = client.allocate().await.unwrap();
+        let bindings = Arc::clone(&client.client_internal.lock().await.binding_mgr);
+        let mut cell = Bound {
+            _server: server,
+            client,
+            path,
+            bindings,
+            relayed: relay.local_addr().unwrap(),
+            relay: Box::new(relay),
+            peer: UdpSocket::bind((IpAddr::from([127, 0, 0, 1]), 0))
+                .await
+                .unwrap(),
+            number: 0,
+        };
+        cell.says(b"first").await.expect("control: the relay sends");
+        cell.until(BindingState::Ready)
+            .await
+            .expect("control: the channel binds");
+        cell.number = cell.binding().await.unwrap().number;
+        cell.hears(b"before")
+            .await
+            .expect("control: the relay hears");
+        cell
+    }
+
+    fn peer_addr(&self) -> SocketAddr {
+        self.peer.local_addr().unwrap()
+    }
+
+    async fn binding(&self) -> Option<Binding> {
+        let bm = self.bindings.lock().await;
+        bm.find_by_addr(&self.peer_addr()).copied()
+    }
+
+    /// The next send refreshes the peer's channel.
+    async fn refresh_is_due(&self) {
+        let mut bm = self.bindings.lock().await;
+        let b = bm.get_by_addr(&self.peer_addr()).unwrap();
+        b.set_refreshed_at(Instant::now() - REFRESH_DUE);
+    }
+
+    /// The refresh a send started has ended, whichever way.
+    async fn refresh_ended(&self) {
+        let ended = async {
+            while self.binding().await.map(|b| b.state()) == Some(BindingState::Refresh) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(WAIT, ended).await.expect("the refresh ends");
+    }
+
+    /// The client's datagram reaches the peer through the relay.
+    async fn says(&self, what: &[u8]) -> std::result::Result<(), String> {
+        self.relay
+            .send_to(what, self.peer_addr())
+            .await
+            .map_err(|e| format!("the send failed: {e}"))?;
+        let mut buf = [0u8; 64];
+        match timeout(WAIT, self.peer.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) if &buf[..n] == what && from == self.relayed => Ok(()),
+            Ok(other) => Err(format!("the peer got {other:?}: {:?}", &buf[..8])),
+            Err(_) => Err(format!("nothing came in {WAIT:?}")),
+        }
+    }
+
+    /// The peer's datagram reaches the client through the relay.
+    async fn hears(&self, what: &[u8]) -> std::result::Result<(), String> {
+        self.peer.send_to(what, self.relayed).await.unwrap();
+        let mut buf = [0u8; 64];
+        match timeout(WAIT, self.relay.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) if &buf[..n] == what && from == self.peer_addr() => Ok(()),
+            Ok(other) => Err(format!("it heard {other:?}: {:?}", &buf[..8])),
+            Err(_) => Err(format!("nothing came in {WAIT:?}")),
+        }
+    }
+
+    /// The peer's channel comes to `state` while the client keeps sending.
+    async fn until(&self, state: BindingState) -> std::result::Result<(), String> {
+        let deadline = Instant::now() + 2 * WAIT;
+        loop {
+            let now = self.binding().await.map(|b| b.state());
+            if now == Some(state) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("it is {now:?} after {:?}", 2 * WAIT));
+            }
+            self.says(b"more").await?;
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The peer has its own channel again, and data for it goes there.
+    async fn is_bound_again(&self) {
+        self.until(BindingState::Ready)
+            .await
+            .expect("the bind is tried again and succeeds");
+        assert_eq!(self.binding().await.unwrap().number, self.number);
+        let before = self.path.channel_data.load(Ordering::SeqCst);
+        self.says(b"channel").await.expect("the relay sends");
+        assert_eq!(
+            self.path.channel_data.load(Ordering::SeqCst),
+            before + 1,
+            "data goes in ChannelData again"
+        );
+        self.hears(b"both ways").await.expect("the relay hears");
+    }
+}
+
+/// A refresh whose request cannot be sent keeps the channel: what the peer
+/// sends on it still arrives, and the channel is bound again.
+#[tokio::test]
+async fn a_refresh_that_cannot_be_sent_keeps_the_peers_channel() {
+    let c = Bound::new(0).await;
+    c.refresh_is_due().await;
+    c.path.set(NO_ROUTE);
+    // The data's own send fails too, as the overlay's does.
+    assert!(c.relay.send_to(b"lost", c.peer_addr()).await.is_err());
+    c.refresh_ended().await;
+    c.path.set(UP);
+
+    c.says(b"back").await.expect("the relay sends");
+    c.hears(b"after")
+        .await
+        .expect("the peer's data arrives on its channel");
+    c.is_bound_again().await;
+    c.client.close().await.unwrap();
+}
+
+/// A refresh no one answers, over an outage that swallows what is sent, is
+/// tried again, and the channel carries the peer's data as before.
+#[tokio::test]
+async fn a_refresh_no_one_answers_is_tried_again() {
+    let c = Bound::new(10).await;
+    c.refresh_is_due().await;
+    c.path.set(SILENT);
+    c.relay.send_to(b"lost", c.peer_addr()).await.unwrap();
+    c.refresh_ended().await;
+    c.path.set(UP);
+
+    c.hears(b"after")
+        .await
+        .expect("the peer's data arrives on its channel");
+    c.is_bound_again().await;
+    c.client.close().await.unwrap();
+}
+
+/// The relay's datagrams go on leaving while a bind waits for its answer.
+/// The overlay sends every peer's packets from one task, so one that waits
+/// here holds them all.
+#[tokio::test]
+async fn sends_go_on_while_a_bind_waits_for_its_answer() {
+    let c = Bound::new(0).await;
+    c.refresh_is_due().await;
+    c.path.set(BINDS_LOST);
+    c.says(b"starts the refresh").await.unwrap();
+    // The request is out, and its answer never comes.
+    sleep(Duration::from_millis(50)).await;
+    for _ in 0..3 {
+        timeout(Duration::from_secs(1), c.says(b"meanwhile"))
+            .await
+            .expect("a send waits for the bind's answer")
+            .unwrap();
+    }
+    assert_eq!(
+        c.binding().await.unwrap().state(),
+        BindingState::Refresh,
+        "the bind still waits"
+    );
+    timeout(Duration::from_secs(1), c.client.close())
+        .await
+        .expect("a close waits for the bind's answer")
+        .unwrap();
+}
+
+/// A request that cannot be sent leaves no transaction behind, so a bind
+/// tried again for as long as an outage lasts keeps nothing.
+#[tokio::test]
+async fn a_request_that_cannot_be_sent_leaves_no_transaction() {
+    let c = Bound::new(0).await;
+    let tr_map = Arc::clone(&c.client.client_internal.lock().await.tr_map);
+    assert_eq!(tr_map.lock().await.size(), 0, "control");
+    c.refresh_is_due().await;
+    c.path.set(NO_ROUTE);
+    assert!(c.relay.send_to(b"lost", c.peer_addr()).await.is_err());
+    c.refresh_ended().await;
+    assert_eq!(tr_map.lock().await.size(), 0);
+    c.client.close().await.unwrap();
+}

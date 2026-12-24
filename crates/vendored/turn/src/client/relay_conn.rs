@@ -1,6 +1,9 @@
 #[cfg(test)]
 mod relay_conn_test;
 
+#[cfg(test)]
+mod rebind_test;
+
 // client implements the API for a TURN client
 use std::io;
 use std::net::SocketAddr;
