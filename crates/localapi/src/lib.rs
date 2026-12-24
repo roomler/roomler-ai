@@ -1966,8 +1966,9 @@ pub enum Request {
     /// failed here (#5125). A person's process on a per-Machine Windows install can
     /// find out neither by itself: it may not ask for the file, and not read the
     /// service's record. The desktop app and `roomlerd self-update` ask before they
-    /// offer or start an install. READ-ONLY, sync and cheap: the record, a few registry
-    /// reads, and one look at the file where a release waits. Returns
+    /// offer or start an install. READ-ONLY and cheap: the record, a few registry reads,
+    /// and one look at the file where a release waits. All of it is the disk's, so the
+    /// daemon does it off the threads that serve it, one look at a time. Returns
     /// [`Response::UpdateHolds`]. A daemon older than the verb answers an unknown verb
     /// ([`is_unknown_verb`]), and the asker goes on as before it. Not on the person
     /// socket ([`person_may`]).
@@ -1984,6 +1985,11 @@ pub struct UpdateHoldsInfo {
     /// One entry a release. Empty: it installs whatever is newer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<UpdateHold>,
+    /// The machine keeps a record of releases held back that this daemon's account may
+    /// not read either, as on an attended install, whose daemon is the signed-in
+    /// person's: `holds` may lack one, and [`Self::CLOSED`] says so to a person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
 }
 
 /// One release a daemon does not install now ([`UpdateHoldsInfo`]).
@@ -2026,6 +2032,11 @@ impl UpdateHold {
 }
 
 impl UpdateHoldsInfo {
+    /// What a person is told where nobody who answered may read the machine's record.
+    pub const CLOSED: &'static str = "This account cannot read which releases this device's \
+                                      service leaves alone because they failed here; an \
+                                      administrator can.";
+
     /// What this daemon says of `version` where it does not install it now.
     pub fn of(&self, version: &str) -> Option<&UpdateHold> {
         self.holds.iter().find(|hold| {
@@ -3675,8 +3686,9 @@ pub trait LocalApiState: Send + Sync {
         None
     }
     /// #5132 — the releases this daemon does not install now ([`Request::UpdateHolds`]).
-    /// `None` = not reported here (mocks, non-daemon impls), answered as an `Error`.
-    fn update_holds(&self) -> Option<UpdateHoldsInfo> {
+    /// Async: it reads the disk, which can be slow. `None` = not reported here (mocks,
+    /// non-daemon impls), or not known in time; answered as an `Error`.
+    async fn update_holds(&self) -> Option<UpdateHoldsInfo> {
         None
     }
     /// FR-151 — record the person's own ask for an update
@@ -4353,13 +4365,6 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
                 message: "live work is not reported on this node".into(),
             },
         },
-        // #5132 — sync by contract: a record, a few registry reads, a look at a file.
-        Request::UpdateHolds => match state.update_holds() {
-            Some(info) => Response::UpdateHolds(info),
-            None => Response::Error {
-                message: "what holds an update is not reported on this node".into(),
-            },
-        },
         Request::AskForUpdate => match state.ask_for_update() {
             Ok(()) => Response::UpdateAskRecorded,
             Err(message) => Response::Error { message },
@@ -4396,6 +4401,7 @@ pub fn handle(req: &Request, state: &dyn LocalApiState) -> Response {
         | Request::Devices { .. }
         | Request::Mesh { .. }
         | Request::ConsentRelaying
+        | Request::UpdateHolds
         | Request::RestartDaemon { .. } => Response::Error {
             message: "this verb must be served on the async path".into(),
         },
@@ -4689,6 +4695,13 @@ where
                     state.devices(&org, &query).await
                 }
                 Ok(Request::Mesh { org }) => state.mesh(&org).await,
+                // #5132 — read-only.
+                Ok(Request::UpdateHolds) => match state.update_holds().await {
+                    Some(info) => Response::UpdateHolds(info),
+                    None => Response::Error {
+                        message: "what holds an update is not reported on this node now".into(),
+                    },
+                },
                 // FR-84 D3 — the daemon decides (and records) here; it leaves only
                 // after the answer below is on the wire.
                 Ok(Request::RestartDaemon { reason }) => state.restart_daemon(&reason).await,
@@ -6522,6 +6535,14 @@ pub async fn connect_unix_stream_served_by_root(
 }
 
 impl Client {
+    /// A client over `stream`, whatever carries it. Whose daemon is at the other end is
+    /// the caller's to know: [`connect`] checks that, and this does not.
+    pub fn over(
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    ) -> Self {
+        Self::new(Box::new(stream))
+    }
+
     fn new(stream: Box<dyn ClientStream>) -> Self {
         Self {
             stream: tokio::io::BufReader::new(stream),
@@ -10912,6 +10933,7 @@ mod tests {
         let with = |file: &str| UpdateHoldsInfo {
             running: "0.4.254".into(),
             holds: vec![waits(file), back.clone()],
+            ..Default::default()
         };
         let j = serde_json::to_string(&Response::UpdateHolds(with("held"))).unwrap();
         assert_eq!(
@@ -10950,6 +10972,21 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Response>(r#"{"t":"update_holds","d":{}}"#).unwrap(),
             Response::UpdateHolds(UpdateHoldsInfo::default())
+        );
+        // A daemon that may not read the machine's record says so. An older one says
+        // nothing of it, and that is no word that the record is closed.
+        let closed = UpdateHoldsInfo {
+            closed: true,
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&closed).unwrap();
+        assert_eq!(j, r#"{"running":"","closed":true}"#);
+        assert_eq!(serde_json::from_str::<UpdateHoldsInfo>(&j).unwrap(), closed);
+        let older = r#"{"running":"0.4.255"}"#;
+        assert!(
+            !serde_json::from_str::<UpdateHoldsInfo>(older)
+                .unwrap()
+                .closed
         );
         // A daemon that does not know the verb, in serde's own words.
         let old = serde_json::from_str::<Request>(r#"{"t":"update_holds_x"}"#)

@@ -932,6 +932,10 @@ fn pick_linux_asset<'a>(
 /// landed. Always pull the full list and let `pick_latest_release`
 /// apply our own filter (draft=false + tag prefix + parseable).
 async fn fetch_latest_release() -> Result<GithubRelease> {
+    #[cfg(test)]
+    if let Some(feed) = FEED_HERE.with(|f| f.borrow().clone()) {
+        return fetch_releases_from(&feed).await;
+    }
     let proxy_url = update_feed_url();
     // Proxy first — handles rate limiting, returns the same JSON shape
     // as GitHub's /releases endpoint (slimmed to fields we read).
@@ -949,6 +953,13 @@ async fn fetch_latest_release() -> Result<GithubRelease> {
     // but fine for occasional use when the proxy is offline.
     let github_url = format!("https://api.github.com/repos/{RELEASES_REPO}/releases?per_page=30");
     fetch_releases_from(&github_url).await
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(url)` is the one feed a check on this thread asks, as [`TRIGGER_HERE`] is
+    /// the trigger.
+    static FEED_HERE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The update feed's URL, read where the update check reads it:
@@ -1996,8 +2007,7 @@ fn may_install(
 /// read which releases the machine's own updater leaves alone
 /// (`held_release::Store::machines_is_closed`), and then neither answer is a plain one.
 pub fn check_says(outcome: &CheckOutcome, check_only: bool, machines_closed: bool) -> String {
-    const CLOSED: &str = "This account cannot read which releases this device's service leaves \
-                          alone because they failed here; an administrator can.";
+    const CLOSED: &str = tunnel_core::localapi::UpdateHoldsInfo::CLOSED;
     match outcome {
         CheckOutcome::UpToDate { current, latest } => {
             let said = format!("Up to date (current: {current}, latest: {latest})");
@@ -2037,6 +2047,26 @@ pub fn check_says(outcome: &CheckOutcome, check_only: bool, machines_closed: boo
     }
 }
 
+/// `roomlerd self-update`'s check under `rule`, for the person who runs it, and what it
+/// prints of it ([`check_says`]).
+///
+/// #5132 — a person's process can tell neither that an installed release's file is still
+/// held nor that the service holds a release back, and the service can: it is asked first.
+/// Who asked for the held release (`--retry-held`) needs no word on what is held (#5125).
+/// Anybody else is told where the machine's record is closed: to the service, where that
+/// answered, and else to this process.
+pub async fn check_for_a_person(rule: HeldRule, check_only: bool) -> (CheckOutcome, String) {
+    let told = crate::update_holds::ask_the_service().await;
+    let machines_closed = rule == HeldRule::LeaveAlone
+        && told.as_ref().map_or_else(
+            || crate::held_release::Store::here().machines_is_closed(),
+            |told| told.closed,
+        );
+    let outcome = check_once_with(rule, &Asker::Person { told }).await;
+    let says = check_says(&outcome, check_only, machines_closed);
+    (outcome, says)
+}
+
 /// #5132 — the outcome of a check that leaves an installed release to a restart of
 /// Windows. The last install's record says it too: that is where a person looks.
 fn waits_for_restart(current: &str, installed: String, why: String) -> CheckOutcome {
@@ -2053,10 +2083,11 @@ fn waits_for_restart(current: &str, installed: String, why: String) -> CheckOutc
 /// names the release asks this too, as a check does ([`Asker::ByName`]). The release
 /// this device holds BACK is not asked about: it is not installed, and a push that
 /// names it installs it (#5125). A tag that is not newer than this daemon is the
-/// repair or the refusal it was.
+/// repair or the refusal it was where nothing waits. While a newer release does, Windows
+/// Installer refuses it, and the outage would be for nothing.
 fn left_to_a_restart(tag: &str, asker: &Asker) -> Option<CheckOutcome> {
     let current = env!("CARGO_PKG_VERSION");
-    if !is_newer(tag, current) {
+    if !is_newer(tag, current) && crate::held_files::waiting_here().is_none() {
         return None;
     }
     match crate::held_files::next_here(tag, asker) {
@@ -3669,6 +3700,20 @@ pub(crate) fn update_mode_for(is_primary: bool, takes_triggers: bool) -> &'stati
     }
 }
 
+/// Whether this device looks for updates by itself, as [`note_updates_itself`] was told.
+static UPDATES_ITSELF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// #5132 — note whether this device looks for updates by itself ([`AutoUpdate::On`]): what
+/// a person is told about a release that waits promises a check only where one comes.
+pub fn note_updates_itself(on: bool) {
+    UPDATES_ITSELF.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`note_updates_itself`], and yes where nobody noted it.
+pub(crate) fn updates_itself() -> bool {
+    UPDATES_ITSELF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Request an immediate update cycle (server-pushed `rc:agent.update`): an
 /// operator's push, which waits for live work until its deadline. `push` carries
 /// its pin (`None` = latest), deadline and id ([`Push::from_frame`]). Returns
@@ -4092,13 +4137,7 @@ pub async fn run_periodic(
                 if let Some(warning) = warning {
                     tracing::warn!("{warning}");
                 }
-                let outcome = match pin {
-                    Some(tag) => match left_to_a_restart(&tag, &Asker::ByName) {
-                        Some(waits) => waits,
-                        None => pin_version(&tag).await,
-                    },
-                    None => check_once_with(HeldRule::LeaveAlone, &Asker::PUSH).await,
-                };
+                let outcome = forced_check(pin.as_deref()).await;
                 // FR-117 P1 — an operator's update moves the companion too: on a
                 // device whose daemon is already current, the companion lagging
                 // behind it is all there is to update.
@@ -4198,6 +4237,18 @@ pub async fn run_periodic(
             return;
         }
         schedule_transport_retry(&mut defer_recheck, retry, transport_failures);
+    }
+}
+
+/// What the forced arm of [`run_periodic`] installs for a push that names `pin`, or no
+/// release.
+async fn forced_check(pin: Option<&str>) -> CheckOutcome {
+    match pin {
+        Some(tag) => match left_to_a_restart(tag, &Asker::ByName) {
+            Some(waits) => waits,
+            None => pin_version(tag).await,
+        },
+        None => check_once_with(HeldRule::LeaveAlone, &Asker::PUSH).await,
     }
 }
 
@@ -5234,7 +5285,18 @@ const PUSH_RECORD_MAX_BYTES: u64 = 1024;
 
 /// FR-156 P2b — the push record the last install left, if any.
 pub(crate) fn read_push_record() -> Option<PushRecord> {
+    #[cfg(test)]
+    if let Some(here) = PUSH_RECORD_HERE.with(|r| r.borrow().clone()) {
+        return Some(here);
+    }
     read_push_record_at(&push_record_path()?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(record)` is the push the last process installed for, on this thread.
+    static PUSH_RECORD_HERE: std::cell::RefCell<Option<PushRecord>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`read_push_record`] at `path`: bounded, and strict.
@@ -8719,7 +8781,7 @@ mod tests {
         assert!(log.text().contains("has the file open"), "{}", log.text());
     }
 
-    /// The device of [`crate::held_files::DEVICE_HERE`], until the guard drops.
+    /// The device of [`crate::held_files::DeviceForTest`], until the guard drops.
     struct OnADevice;
 
     impl OnADevice {
@@ -8728,21 +8790,21 @@ mod tests {
                 installed: installed.into(),
                 hold,
             };
-            crate::held_files::DEVICE_HERE.with(|d| *d.borrow_mut() = Some(device));
+            crate::held_files::DeviceForTest::set(Some(device));
             Self
         }
     }
 
     impl Drop for OnADevice {
         fn drop(&mut self) {
-            crate::held_files::DEVICE_HERE.with(|d| *d.borrow_mut() = None);
+            crate::held_files::DeviceForTest::set(None);
         }
     }
 
     /// #5132 — a push that names a release looks first, as a check does. Installed, with
     /// the file held: no installer. Not installed: it installs, held back (#5125) or
     /// not, because a pin does not ask that record. The release this daemon runs, or an
-    /// older one, is left to what the pin did before.
+    /// older one, is the repair or the refusal it was, unless a newer release waits.
     #[test]
     fn a_push_that_names_the_installed_release_starts_nothing_over_a_held_file() {
         use crate::held_files::Hold;
@@ -8757,8 +8819,29 @@ mod tests {
                     "{hold:?}, {asker:?}"
                 );
             }
-            for other in ["agent-v99.0.2", env!("CARGO_PKG_VERSION"), "agent-v0.0.1"] {
-                assert_eq!(left_to_a_restart(other, &Asker::ByName), None, "{other}");
+            assert_eq!(left_to_a_restart("agent-v99.0.2", &Asker::ByName), None);
+        }
+        // The version this daemon runs, or an older one: Windows Installer refuses it
+        // over the newer product, so its install would be an outage for nothing.
+        for hold in [Hold::Held, Hold::Free, Hold::Unknown] {
+            let _device = OnADevice::with(version, hold);
+            for older in [env!("CARGO_PKG_VERSION"), "agent-v0.0.1"] {
+                let outcome = left_to_a_restart(older, &Asker::ByName).expect(older);
+                assert_eq!(
+                    push_answer(&outcome, None),
+                    ("waits_for_restart", Some(version.into()))
+                );
+                let CheckOutcome::WaitsForRestart { why, .. } = outcome else {
+                    panic!("{outcome:?}");
+                };
+                assert!(why.contains("cannot go in over a newer one"), "{why}");
+            }
+        }
+        // Nothing waits: a pin on the version that runs is the repair it was.
+        for hold in [Hold::Held, Hold::Free] {
+            let _device = OnADevice::with(env!("CARGO_PKG_VERSION"), hold);
+            for older in [env!("CARGO_PKG_VERSION"), "agent-v0.0.1"] {
+                assert_eq!(left_to_a_restart(older, &Asker::ByName), None, "{older}");
             }
         }
         // An older release than the installed one: Windows Installer refuses it.
@@ -8771,6 +8854,121 @@ mod tests {
         for (installed, hold) in [(version, Hold::Free), ("0.0.1", Hold::Held)] {
             let _device = OnADevice::with(installed, hold);
             assert_eq!(left_to_a_restart(named, &Asker::ByName), None);
+        }
+    }
+
+    /// #5132 — the arm a push takes with FR-156's switch off looks first too: nothing is
+    /// asked of the feed, and nothing installed.
+    #[tokio::test]
+    async fn a_forced_push_starts_nothing_over_a_held_file() {
+        let feed = Feed::of(serde_json::json!([])).await;
+        let _device = OnADevice::with("99.0.1", crate::held_files::Hold::Held);
+        for named in ["agent-v99.0.1", env!("CARGO_PKG_VERSION")] {
+            let outcome = forced_check(Some(named)).await;
+            assert_eq!(
+                push_answer(&outcome, None),
+                ("waits_for_restart", Some("99.0.1".into())),
+                "{named}: {outcome:?}"
+            );
+        }
+        assert!(feed.0.requests().is_empty(), "{:?}", feed.0.requests());
+    }
+
+    /// The one update feed of this thread, until it drops.
+    struct Feed(FakeEndpoint);
+
+    impl Feed {
+        async fn of(releases: serde_json::Value) -> Self {
+            let feed = FakeEndpoint::start(FEED_PATH, "200 OK", releases.to_string()).await;
+            FEED_HERE.with(|f| *f.borrow_mut() = Some(feed.url.clone()));
+            Self(feed)
+        }
+
+        /// A release with no installer: a check that would take it says so.
+        fn release(tag: &str) -> serde_json::Value {
+            serde_json::json!([{
+                "tag_name": tag, "draft": false, "prerelease": false, "assets": [],
+            }])
+        }
+    }
+
+    impl Drop for Feed {
+        fn drop(&mut self) {
+            FEED_HERE.with(|f| *f.borrow_mut() = None);
+        }
+    }
+
+    /// #5132 — `self-update` asks the service, over the daemon's own dispatcher, and goes
+    /// by the answer: a release that waits there and one that is held back there are left
+    /// alone in the service's words. Where the machine's record is closed to the service
+    /// too, or the service does not answer, the person is told what is not known.
+    #[tokio::test]
+    async fn a_persons_check_goes_by_what_the_service_answers() {
+        use crate::held_files::Hold;
+        use crate::held_release::Store;
+        use crate::update_holds::tests::Asks;
+        use tunnel_core::localapi::{UpdateHold, UpdateHoldsInfo};
+        struct NoStore;
+        impl Drop for NoStore {
+            fn drop(&mut self) {
+                Store::set_for_test(None);
+            }
+        }
+        const CLOSED: &str = UpdateHoldsInfo::CLOSED;
+        let dir = tempfile::tempdir().expect("a folder");
+        let _no_store = NoStore;
+        Store::set_for_test(Some(Store::beside_a_closed_one(dir.path())));
+        let alone = HeldRule::LeaveAlone;
+        let says = |state: &str, file: &str, closed| UpdateHoldsInfo {
+            running: env!("CARGO_PKG_VERSION").into(),
+            holds: vec![UpdateHold {
+                version: "99.0.1".into(),
+                state: state.into(),
+                file: file.into(),
+                why: format!("the service says {state}"),
+            }],
+            closed,
+        };
+        {
+            let _feed = Feed::of(Feed::release("agent-v99.0.1")).await;
+            for (installed, state, file) in [
+                ("99.0.1", UpdateHold::WAITS_FOR_RESTART, UpdateHold::HELD),
+                (env!("CARGO_PKG_VERSION"), UpdateHold::HELD_BACK, ""),
+            ] {
+                let _device = OnADevice::with(installed, Hold::Unknown);
+                let _asks = Asks::a_service_that_says(Some(says(state, file, true)));
+                let (outcome, said) = check_for_a_person(alone, false).await;
+                assert_eq!(push_answer(&outcome, None).0, state, "{outcome:?}");
+                assert!(said.starts_with("Staying on "), "{said}");
+                assert!(
+                    said.contains(&format!("the service says {state}")),
+                    "{said}"
+                );
+            }
+            // What the service says of another release is nothing about this one.
+            let _device = OnADevice::with(env!("CARGO_PKG_VERSION"), Hold::Unknown);
+            let nothing = UpdateHoldsInfo::default();
+            let _asks = Asks::a_service_that_says(Some(nothing));
+            let (outcome, _) = check_for_a_person(alone, false).await;
+            assert!(matches!(outcome, CheckOutcome::Skipped(_)), "{outcome:?}");
+        }
+        let newest = concat!("agent-v", env!("CARGO_PKG_VERSION"));
+        let _feed = Feed::of(Feed::release(newest)).await;
+        let closed = |closed| UpdateHoldsInfo {
+            closed,
+            ..Default::default()
+        };
+        for (service, not_known) in [
+            (Some(closed(true)), true),
+            (Some(closed(false)), false),
+            (None, true),
+        ] {
+            let _asks = Asks::a_service_that_says(service.clone());
+            let (_, said) = check_for_a_person(alone, true).await;
+            assert!(said.starts_with("Up to date"), "{said}");
+            assert_eq!(said.contains(CLOSED), not_known, "{service:?}: {said}");
+            let (_, said) = check_for_a_person(HeldRule::TryAgain, true).await;
+            assert!(!said.contains(CLOSED), "asked for it: {said}");
         }
     }
 
@@ -8791,6 +8989,7 @@ mod tests {
             told: Some(UpdateHoldsInfo {
                 running: "0.4.9989".into(),
                 holds,
+                ..Default::default()
             }),
         };
         let told = person(vec![hold(UpdateHold::HELD_BACK)]);
@@ -8820,6 +9019,7 @@ mod tests {
     #[tokio::test]
     async fn a_push_ends_at_the_look_that_finds_the_file_held() {
         use crate::held_files::Hold;
+        let _turn = REPORT_TURN.lock().await;
         let registry = crate::rc_sessions::RcSessionRegistry::new();
         let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
         let mut push = Push::from_frame_at(
@@ -8862,6 +9062,55 @@ mod tests {
         }
         assert!(!*shutdown.borrow(), "nothing was installed");
         *REPORTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// One test at a time says what this process reports of its push ([`REPORTED`]).
+    #[cfg(not(target_os = "linux"))]
+    static REPORT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// #5132 — and the loop's own start does it: it keeps the record of the push the last
+    /// process installed for, and the announcement after the health words have read the
+    /// held file says the word. Windows alone has such a file; elsewhere a root helper may
+    /// own the loop.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_start_after_a_held_install_answers_its_push() {
+        let announcers = crate::encode::caps::loop_fixture();
+        let _words = crate::health_words::restore_after_test();
+        PUSH_RECORD_HERE.with(|r| {
+            *r.borrow_mut() = Some(PushRecord {
+                push_id: "p-start".into(),
+                version: "99.0.1".into(),
+                at_unix: now_unix(),
+            })
+        });
+        let word = announcers.block_on(async {
+            let _turn = REPORT_TURN.lock().await;
+            // A loop that is told to end: it does what a start does, and no more.
+            let (shutdown_tx, shutdown) = tokio::sync::watch::channel(true);
+            let (_trigger, asks) = tokio::sync::mpsc::channel(1);
+            let sessions = crate::rc_sessions::RcSessionRegistry::new();
+            run_periodic(shutdown, shutdown_tx, CHECK_INTERVAL, asks, sessions).await;
+            let held = |version: &str| crate::health_words::Words {
+                held_file: Some(roomler_ai_remote_control::models::HeldFile {
+                    version: version.into(),
+                    file: "held".into(),
+                }),
+                ..Default::default()
+            };
+            crate::health_words::set_for_test(held("99.0.0"));
+            assert_eq!(update_wait_word(), None, "another release waits");
+            crate::health_words::set_for_test(held("99.0.1"));
+            let word = update_wait_word();
+            *REPORTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *UNANSWERED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            word
+        });
+        PUSH_RECORD_HERE.with(|r| *r.borrow_mut() = None);
+        let word = word.expect("the push is answered");
+        assert_eq!(word.push_id, "p-start");
+        assert_eq!(word.state, "waits_for_restart");
+        assert_eq!(word.version.as_deref(), Some("99.0.1"));
     }
 
     /// #5132 — the push whose own install met the held file (3010) is answered by the

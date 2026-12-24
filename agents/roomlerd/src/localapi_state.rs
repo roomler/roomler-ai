@@ -1208,8 +1208,8 @@ impl LocalApiState for DaemonState {
         Some(crate::encode::caps::summarize_cached())
     }
 
-    fn update_holds(&self) -> Option<tunnel_core::localapi::UpdateHoldsInfo> {
-        Some(crate::update_holds::here())
+    async fn update_holds(&self) -> Option<tunnel_core::localapi::UpdateHoldsInfo> {
+        crate::update_holds::here().await
     }
 
     fn live_work(&self) -> Option<tunnel_core::localapi::LiveWorkInfo> {
@@ -3471,6 +3471,41 @@ pub(crate) mod tests {
             crate::tunnel::client_mgr::TunnelClientHub::new("test".into()),
             empty_rtt_cache(),
         )
+    }
+
+    /// #5132 — the question as `self-update` asks it, over the daemon's own dispatcher, to
+    /// a daemon's own state: the release that waits, the one held back after it, not the
+    /// record that is over with the first, and that the machine's own record is closed to
+    /// this daemon as well.
+    #[tokio::test]
+    async fn a_person_is_told_what_this_daemon_does_not_install() {
+        use crate::held_release::Store;
+        use crate::update_holds::tests::{Asks, Here, failed_twice};
+        let dir = tempfile::tempdir().expect("a folder");
+        let store = Store::beside_a_closed_one(dir.path());
+        failed_twice(&store, &["99.0.1", "99.0.2"]);
+        let _here = Here::waits_for("99.0.1", store);
+        let _asks = Asks::of(Arc::new(half(consent_broker("holds"))));
+        let told = crate::update_holds::ask_the_service().await.expect("told");
+        assert_eq!(told.running, env!("CARGO_PKG_VERSION"));
+        let holds: Vec<_> = told
+            .holds
+            .iter()
+            .map(|h| (h.version.as_str(), h.state.as_str(), h.file.as_str()))
+            .collect();
+        assert_eq!(
+            holds,
+            [
+                ("99.0.1", "waits_for_restart", "held"),
+                ("99.0.2", "held_back", "")
+            ]
+        );
+        assert!(told.closed, "{told:?}");
+        // An account that reads all there is says nothing of that.
+        let store = Store::at(dir.path());
+        Store::set_for_test(Some(store));
+        let told = crate::update_holds::ask_the_service().await.expect("told");
+        assert!(!told.closed, "{told:?}");
     }
 
     /// FR-151 D1 — `live_work` counts this daemon's own sessions and answers

@@ -281,6 +281,19 @@ pub fn over(record: &Record, version: &str) -> bool {
     }
 }
 
+/// `records` beside the release that is installed here while its file waits
+/// ([`crate::held_files::Waiting`], #5132): the ones that are over with it say nothing
+/// more. That release did not fail in the end, and an older one is passed.
+pub fn beside(
+    mut records: Vec<Record>,
+    waiting: Option<&crate::held_files::Waiting>,
+) -> Vec<Record> {
+    if let Some(waiting) = waiting {
+        records.retain(|record| !over(record, &waiting.installed));
+    }
+    records
+}
+
 /// A reason of any length, as the record keeps it.
 fn short(why: &str) -> String {
     why.chars().take(400).collect()
@@ -631,6 +644,10 @@ const ROOT_FOLDER: &str = "/var/db/roomler";
 impl Store {
     /// The records of this process's own install.
     pub fn here() -> Self {
+        #[cfg(test)]
+        if let Some(store) = Self::for_test() {
+            return store;
+        }
         #[cfg(windows)]
         let per_machine = crate::updater::current_install_flavour()
             == crate::updater::WindowsInstallFlavour::PerMachine;
@@ -674,6 +691,30 @@ impl Store {
                 keeps: own(),
                 also: None,
             }
+        }
+    }
+
+    /// The store [`Self::here`] answers on this thread, if a test set one.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Option<Self> {
+        STORE_HERE.with(|s| s.borrow().clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(store: Option<Self>) {
+        STORE_HERE.with(|s| *s.borrow_mut() = store);
+    }
+
+    /// An account's records in `folder`, beside the machine's, which that account cannot
+    /// read.
+    #[cfg(test)]
+    pub(crate) fn beside_a_closed_one(folder: &Path) -> Self {
+        let closed = folder.join("machine");
+        // A folder in the record's place: no account reads that as a file.
+        std::fs::create_dir_all(closed.join(FILE)).expect("a folder");
+        Self {
+            keeps: Some(Place::Own(folder.to_path_buf())),
+            also: Some(Place::Own(closed)),
         }
     }
 
@@ -847,6 +888,11 @@ impl Store {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static STORE_HERE: std::cell::RefCell<Option<Store>> = const { std::cell::RefCell::new(None) };
 }
 
 /// What the root update helper last installed, beside its record.

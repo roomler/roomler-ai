@@ -2328,7 +2328,7 @@ async fn daemon_main() -> Result<()> {
         Command::SelfUpdate {
             check_only,
             retry_held,
-        } => self_update_cmd(check_only, retry_held).await,
+        } => self_update_cmd(check_only, retry_held, &config_path).await,
         Command::EnableSystemContext { no_restart } => enable_system_context_cmd(no_restart),
         Command::DisableSystemContext { no_restart } => disable_system_context_cmd(no_restart),
         Command::KeepSystemContext { no_restart } => keep_system_context_cmd(no_restart),
@@ -4832,6 +4832,7 @@ async fn run_cmd(
         updater::opt_out_marker(),
     );
     let auto_update_enabled = auto_update == updater::AutoUpdate::On;
+    updater::note_updates_itself(auto_update_enabled);
     let update_interval = updater::resolve_check_interval(&cfg);
     // S1a — forced-update trigger channel (rc:agent.update → run_periodic),
     // installed only when the updater runs: with it off a push reports
@@ -6945,7 +6946,7 @@ fn ask_the_helper_for_the_held_release() -> Result<()> {
         )
 }
 
-async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
+async fn self_update_cmd(check_only: bool, retry_held: bool, config_path: &PathBuf) -> Result<()> {
     // macOS: installs are owned by the root update helper
     // (com.roomler.update). A non-root invocation used to download the
     // whole pkg and then fail the spawn on the euid guard — queue the
@@ -7052,19 +7053,15 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
     } else {
         updater::HeldRule::LeaveAlone
     };
-    // #5132 — a person's process can tell neither that an installed release's file is
-    // still held nor that the service holds a release back, and the service can.
-    let told = roomlerd::update_holds::ask_the_service().await;
-    // #5125 — a person who asked for the held release needs no word on what is held, and
-    // nor does one whom the service told.
-    let machines_closed =
-        !retry_held && told.is_none() && roomlerd::held_release::Store::here().machines_is_closed();
-    let asker = roomlerd::held_files::Asker::Person { told };
-    let outcome = updater::check_once_with(rule, &asker).await;
-    println!(
-        "{}",
-        updater::check_says(&outcome, check_only, machines_closed)
-    );
+    // #5132 — the daemon reads this at its start; here it is only for what is said.
+    let setting = node_env("AUTO_UPDATE").or_else(|| {
+        let cfg = config::load_without_writing(config_path).ok()?;
+        (cfg.auto_update == Some(false)).then(|| "0".to_string())
+    });
+    let auto_update = updater::auto_update_decision(setting.as_deref(), updater::opt_out_marker());
+    updater::note_updates_itself(auto_update == updater::AutoUpdate::On);
+    let (outcome, says) = updater::check_for_a_person(rule, check_only).await;
+    println!("{says}");
     match outcome {
         updater::CheckOutcome::UpdateReady {
             latest,

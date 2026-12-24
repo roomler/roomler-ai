@@ -2540,8 +2540,15 @@ async fn update_holds() -> Option<localapi::UpdateHoldsInfo> {
     if !cfg!(windows) {
         return None;
     }
+    holds_over(connect_service()).await
+}
+
+/// [`update_holds`], over whatever `connects` to the service.
+async fn holds_over(
+    connects: impl Future<Output = std::io::Result<localapi::Client>>,
+) -> Option<localapi::UpdateHoldsInfo> {
     let ask = async {
-        let mut service = connect_service().await?;
+        let mut service = connects.await?;
         service.request(&localapi::Request::UpdateHolds).await
     };
     match tokio::time::timeout(UPDATE_HOLDS_READ, ask).await {
@@ -2590,6 +2597,7 @@ fn update_answer(
     holds: Option<&localapi::UpdateHoldsInfo>,
 ) -> Result<UpdateAnswer, String> {
     let offer = said.as_deref().ok().and_then(offered);
+    let said = said.map(|said| with_what_is_not_known(said, holds));
     if let Some(offer) = &offer {
         return Ok(match left_alone(offer, holds) {
             Some(answer) => answer,
@@ -2618,6 +2626,18 @@ fn update_answer(
         offer: None,
         restart: true,
     })
+}
+
+/// What the check `said`, and that the service cannot read which releases the machine
+/// holds back, where it told so: what is on offer may be one of them. `self-update` says
+/// that itself, and one of before this does not when the service answered it.
+fn with_what_is_not_known(said: String, holds: Option<&localapi::UpdateHoldsInfo>) -> String {
+    const CLOSED: &str = localapi::UpdateHoldsInfo::CLOSED;
+    if holds.is_some_and(|holds| holds.closed) && !said.contains(CLOSED) {
+        format!("{said}\n{CLOSED}")
+    } else {
+        said
+    }
 }
 
 /// Pure: the card for `offer` where the service does not install that release now: it
@@ -2700,10 +2720,19 @@ fn answer_of(printed: &str) -> String {
 /// waits for its file, or has failed here since, nothing is started.
 #[tauri::command]
 pub async fn cmd_apply_update(offer: String) -> Result<UpdateAnswer, String> {
-    if let Some(answer) = left_alone(&offer, update_holds().await.as_ref()) {
+    apply_update(offer, update_holds(), apply_update_blocking).await
+}
+
+/// [`cmd_apply_update`]: `install` runs only where what the service `holds` leaves it to.
+async fn apply_update(
+    offer: String,
+    holds: impl Future<Output = Option<localapi::UpdateHoldsInfo>>,
+    install: impl FnOnce() -> Result<String, String> + Send + 'static,
+) -> Result<UpdateAnswer, String> {
+    if let Some(answer) = left_alone(&offer, holds.await.as_ref()) {
         return Ok(answer);
     }
-    let text = tokio::task::spawn_blocking(apply_update_blocking)
+    let text = tokio::task::spawn_blocking(install)
         .await
         .map_err(|e| format!("task join: {e}"))??;
     // The button stays, as it did: an install that was declined can be tried again.
@@ -6817,6 +6846,7 @@ mod tests {
                 file: file.into(),
                 why: why.into(),
             }],
+            ..Default::default()
         }
     }
 
@@ -6995,6 +7025,99 @@ mod tests {
             assert_eq!(left_alone("0.4.256", Some(&holds)), None);
         }
         assert_eq!(left_alone("0.4.255", Some(&waits_over(H::FREE))), None);
+    }
+
+    /// The service at the other end of a client: it answers the one question with
+    /// `answer`, and counts it.
+    async fn a_service(
+        answer: localapi::Response,
+        asked: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> std::io::Result<localapi::Client> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client, service) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(service);
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                assert_eq!(line, r#"{"t":"update_holds"}"#);
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let said = serde_json::to_string(&answer).unwrap() + "\n";
+                write.write_all(said.as_bytes()).await.unwrap();
+            }
+        });
+        Ok(localapi::Client::over(client))
+    }
+
+    /// #5132 — the click itself: it asks the service before it starts anything, and starts
+    /// nothing over a release that waits or is held back. A file that was let go, a service
+    /// that has nothing to say, or none at all, and the install starts once.
+    #[tokio::test]
+    async fn the_click_asks_the_service_before_it_installs() {
+        use localapi::UpdateHold as H;
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let holds = |info| localapi::Response::UpdateHolds(info);
+        let unknown = localapi::Response::Error {
+            message: "bad request: unknown variant `update_holds`".into(),
+        };
+        for (answer, installs) in [
+            (Some(holds(waits_over(H::HELD))), 0),
+            (Some(holds(waits_over(H::UNKNOWN))), 0),
+            (Some(holds(holds_back())), 0),
+            (Some(holds(waits_over(H::FREE))), 1),
+            (Some(holds(localapi::UpdateHoldsInfo::default())), 1),
+            (Some(unknown), 1),
+            (None, 1),
+        ] {
+            let case = format!("{answer:?}");
+            let asked = std::sync::Arc::new(AtomicU32::new(0));
+            let started = std::sync::Arc::new(AtomicU32::new(0));
+            let (seen, runs) = (asked.clone(), started.clone());
+            let answers = answer.is_some();
+            let connects = async move {
+                match answer {
+                    Some(answer) => a_service(answer, seen).await,
+                    None => Err(std::io::ErrorKind::NotFound.into()),
+                }
+            };
+            let card = apply_update("0.4.255".into(), holds_over(connects), move || {
+                runs.fetch_add(1, SeqCst);
+                Ok("Update started.".into())
+            });
+            let card = card.await.expect("a card");
+            assert_eq!(asked.load(SeqCst), u32::from(answers), "{case}");
+            assert_eq!(started.load(SeqCst), installs, "{case}: {card:?}");
+            assert_eq!(card.offer.is_some(), installs == 1, "{case}: {card:?}");
+        }
+        // And it is this that the button runs.
+        let own = include_str!("commands.rs");
+        let click = own.split("pub async fn cmd_apply_update(").nth(1).unwrap();
+        let click = click.split("\n}").next().unwrap();
+        assert!(
+            click.contains("apply_update(offer, update_holds(), apply_update_blocking).await"),
+            "{click}"
+        );
+    }
+
+    /// #5132 — a service that may not read the machine's record either says so, and the
+    /// card passes it on, once: what is on offer may be a release the machine holds back.
+    #[test]
+    fn a_service_that_cannot_read_the_record_is_told_of() {
+        const CLOSED: &str = localapi::UpdateHoldsInfo::CLOSED;
+        let closed = localapi::UpdateHoldsInfo {
+            closed: true,
+            ..Default::default()
+        };
+        let up_to_date = || Ok("Up to date (current: 0.4.255, latest: 0.4.255)".to_string());
+        for said in [finds("agent-v0.4.255"), up_to_date()] {
+            let open = update_answer(said.clone(), Some(&Default::default())).unwrap();
+            assert!(!open.text.contains(CLOSED), "{}", open.text);
+            let answer = update_answer(said.clone(), Some(&closed)).unwrap();
+            assert_eq!(answer.text, format!("{}\n{CLOSED}", said.unwrap()));
+            assert_eq!(answer.offer, open.offer);
+            // `self-update` says it itself where it was told.
+            let again = update_answer(Ok(answer.text.clone()), Some(&closed)).unwrap();
+            assert_eq!(again.text, answer.text);
+        }
     }
 
     /// #5132 — the page draws that answer: the button says what is left to do, is

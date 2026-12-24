@@ -132,6 +132,38 @@ try {
   }
   if ((Get-ServicePid) -ne $was.Pid -or (Get-FileId) -ne $was.Id) { Add-Wrong 'held-3-a-person: the service was stopped, or the file replaced' }
 
+  # And with a service that answers. So far none did: no device is enrolled here, so no
+  # daemon ran, and that person could only say that the file "was in use". Now one runs
+  # as the service, with a made-up enrollment that reaches no server. It can look at the
+  # file, and the person says what it answered. It is set to not update itself, so
+  # nothing but the restart is promised.
+  $cfg = "$env:ProgramData\roomler\roomler\config.toml"
+  if (Test-Path -LiteralPath $cfg) { throw "held-3-a-service-answers: $cfg is there already" }
+  Wait-NoInstall 'held-3-a-service-answers'
+  Stop-Service -Name Roomler -Force
+  try {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $cfg) | Out-Null
+    'server_url = "http://127.0.0.1:9"', 'agent_token = "none"', 'agent_id = "000000000000000000000001"', 'tenant_id = "000000000000000000000002"', 'machine_id = "smoke"', 'machine_name = "smoke"', 'auto_update = false' | Set-Content -LiteralPath $cfg -Encoding ascii
+    & $exe enable-system-context --no-restart | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "enable-system-context exited $LASTEXITCODE" }
+    Start-Service -Name Roomler
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (@([IO.Directory]::GetFiles('\\.\pipe\')) -contains '\\.\pipe\roomler')) {
+      if ($clock.Elapsed.TotalSeconds -gt 90) { throw 'held-3-a-service-answers: no daemon had its pipe after 90 s, so this cell proves nothing' }
+      Start-Sleep -Milliseconds 500
+    }
+    Write-Host ("held-3-a-service-answers: the daemon's pipe is there after {0:n1} s" -f $clock.Elapsed.TotalSeconds)
+    $said = Invoke-AsPerson 'held-3-a-service-answers' 'self-update --check-only'
+    if ($said -match 'did not say whether') { Add-Wrong "held-3-a-service-answers: the service did not answer: $said" }
+    if ($said -notmatch $waits -or $said -notmatch 'another program has the file open') { Add-Wrong "held-3-a-service-answers: the person is not told what the service sees: $said" }
+    if ($said -match 'at the first check|at an update check') { Add-Wrong "held-3-a-service-answers: a check is promised on a device that does not update itself: $said" }
+  } finally {
+    Stop-Service -Name Roomler -Force
+    Remove-Item -Path "$cfg*" -Force
+    & $exe disable-system-context --no-restart | Out-Host
+    Start-Service -Name Roomler
+  }
+
   # 4. The program is gone: the same release goes in to the end, without a restart.
   Stop-Holder $h
   $r = Invoke-Update 'held-4-let-go'

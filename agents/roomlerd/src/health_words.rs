@@ -142,6 +142,11 @@ fn read_now(config_path: &Path, ladder: &mut Option<CrashLadder>) -> Words {
         ),
     }
     let held = notify::read_all_attention();
+    let waiting = crate::held_files::waiting_here();
+    let records = crate::held_release::beside(
+        crate::held_release::Store::here().records(),
+        waiting.as_ref(),
+    );
     Words {
         last_install: Some(last_install_word(
             &crate::post_install::last_install_status(),
@@ -150,8 +155,8 @@ fn read_now(config_path: &Path, ladder: &mut Option<CrashLadder>) -> Words {
         crash_health: ladder
             .as_ref()
             .map(|ladder| crash_health_from(ladder, &held, running, now)),
-        held_release: held_release_word(&crate::held_release::Store::here().records(), running),
-        held_file: crate::held_files::waiting_here()
+        held_release: held_release_word(&records, running),
+        held_file: waiting
             .map(|waiting| waiting.word())
             .filter(|word| version_word(&word.version).is_some()),
     }
@@ -412,6 +417,38 @@ mod tests {
             })
         );
         assert_eq!(held_release_word(&[record], "0.4.241"), None);
+    }
+
+    /// #5132 — one read of a device where a release waits for its file: the caps' word names
+    /// it, and none calls it held back as well. A later release that is held back keeps its
+    /// word.
+    #[test]
+    fn a_release_that_waits_is_a_word_and_not_a_held_back_one() {
+        use crate::held_release::Store;
+        use crate::update_holds::tests::{Here, failed_twice};
+        let dir = tempfile::tempdir().expect("a folder");
+        let store = Store::at(dir.path());
+        let read = || read_now(&dir.path().join("no-config.toml"), &mut None);
+        failed_twice(&store, &["99.0.1"]);
+        {
+            let _here = Here::waits_for("99.0.1", store.clone());
+            let words = read();
+            let held = words.held_file.expect("it waits");
+            assert_eq!(
+                (held.version.as_str(), held.file.as_str()),
+                ("99.0.1", "held")
+            );
+            assert_eq!(words.held_release, None);
+            failed_twice(&store, &["99.0.2"]);
+            assert_eq!(read().held_release.expect("held back").version, "99.0.2");
+        }
+        // Nothing waits: the same record is a word.
+        let store = Store::at(&dir.path().join("another"));
+        failed_twice(&store, &["99.0.1"]);
+        let _here = Here::waits_for(env!("CARGO_PKG_VERSION"), store);
+        let words = read();
+        assert_eq!(words.held_file, None);
+        assert_eq!(words.held_release.expect("held back").version, "99.0.1");
     }
 
     /// The build that runs in these cells.

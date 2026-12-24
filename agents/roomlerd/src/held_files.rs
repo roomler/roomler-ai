@@ -132,19 +132,104 @@ fn hold_from(opened: Result<(), Option<i32>>) -> Hold {
 /// refused with a sharing violation where it is held. A program that RUNS from the
 /// file does not refuse it, ours included: Windows Installer moves a running image
 /// aside.
+///
+/// ⚠️ It never waits for another program (`FILE_COMPLETE_IF_OPLOCKED`, which only
+/// `NtCreateFile` takes).
 #[cfg(target_os = "windows")]
 pub fn hold(path: &Path) -> Hold {
-    use std::os::windows::fs::OpenOptionsExt;
-    const DELETE: u32 = 0x0001_0000;
-    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
-    hold_from(
-        std::fs::OpenOptions::new()
-            .access_mode(DELETE)
-            .share_mode(FILE_SHARE_ALL)
-            .open(path)
-            .map(drop)
-            .map_err(|e| e.raw_os_error()),
-    )
+    use windows_sys::Win32::Foundation::{
+        RtlNtStatusToDosError, STATUS_OPLOCK_BREAK_IN_PROGRESS, STATUS_SUCCESS,
+    };
+    match open_to_delete(path) {
+        Ok(STATUS_OPLOCK_BREAK_IN_PROGRESS) => Hold::Held,
+        Ok(STATUS_SUCCESS) => hold_from(Ok(())),
+        // SAFETY: a number in, a number out.
+        Ok(status) => hold_from(Err(Some(unsafe { RtlNtStatusToDosError(status) } as i32))),
+        Err(e) => hold_from(Err(e.raw_os_error())),
+    }
+}
+
+/// What Windows answered to opening `path` with the rights `CreateFileW` asks for a
+/// deletion, sharing everything, without a wait ([`hold`]). What it opened is closed
+/// again.
+#[cfg(target_os = "windows")]
+fn open_to_delete(path: &Path) -> std::io::Result<windows_sys::Win32::Foundation::NTSTATUS> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_COMPLETE_IF_OPLOCKED, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
+    use windows_sys::Win32::Foundation::{HANDLE, UNICODE_STRING};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    let mut name = nt_name(&std::path::absolute(path)?);
+    let bytes = u16::try_from(name.len() * 2)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidFilename))?;
+    let name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_mut_ptr(),
+    };
+    let what = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: std::ptr::null_mut(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut opened: HANDLE = std::ptr::null_mut();
+    // SAFETY: a plain-data struct the call fills in; zeroes are valid.
+    let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: `what` points at `name`, and `name` into the buffer: all outlive the call.
+    let status = unsafe {
+        NtCreateFile(
+            &mut opened,
+            DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+            &what,
+            &mut io,
+            std::ptr::null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_COMPLETE_IF_OPLOCKED,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status >= 0 && !opened.is_null() {
+        // SAFETY: a success, the oplock's answer too, leaves this process the handle.
+        drop(unsafe { OwnedHandle::from_raw_handle(opened.cast()) });
+    }
+    Ok(status)
+}
+
+/// The full path `path` as `NtCreateFile` takes it.
+#[cfg(target_os = "windows")]
+fn nt_name(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let starts = |with: &str| {
+        path.iter()
+            .copied()
+            .take(with.len())
+            .eq(with.encode_utf16())
+    };
+    let (root, from) = if starts(r"\\?\") || starts(r"\\.\") {
+        (r"\??\", 4)
+    } else if starts(r"\\") {
+        (r"\??\UNC\", 2)
+    } else {
+        (r"\??\", 0)
+    };
+    root.encode_utf16()
+        .chain(path[from..].iter().copied())
+        .collect()
 }
 
 /// Unix package managers replace a file whoever reads it.
@@ -260,13 +345,17 @@ impl Asker {
         }
     }
 
-    /// What `own`, this process's look at the file, comes to for this asker.
+    /// What `own`, this process's look at the file, comes to for this asker, with the
+    /// service's own sentence where that is what counts.
     #[cfg(any(target_os = "windows", test))]
-    fn sees(&self, own: Hold) -> Hold {
+    fn sees(&self, own: Hold) -> (Hold, Option<&str>) {
         let waits = |hold: &&UpdateHold| hold.state == UpdateHold::WAITS_FOR_RESTART;
         match self.told().iter().find(waits) {
-            Some(hold) if own == Hold::Unknown => Hold::from_code(&hold.file),
-            _ => own,
+            Some(hold) if own == Hold::Unknown => (
+                Hold::from_code(&hold.file),
+                Some(hold.why.as_str()).filter(|why| !why.is_empty()),
+            ),
+            _ => (own, None),
         }
     }
 
@@ -310,13 +399,15 @@ fn installed<'a>(latest: &str, products: &'a [InstalledProduct]) -> Option<(Orde
         })
 }
 
-/// [`Next`] for the release `latest`, newer than the `current` this process is.
+/// [`Next`] for the release `latest` on a device whose `roomlerd.exe` is still `current`.
+/// `itself`: the device looks for updates by itself ([`crate::updater::updates_itself`]).
 #[cfg(any(target_os = "windows", test))]
 fn next(
     latest: &str,
     current: &str,
     products: &[InstalledProduct],
     asker: &Asker,
+    itself: bool,
     hold: impl FnOnce() -> Hold,
     tried_lately: impl FnOnce() -> bool,
 ) -> Next {
@@ -336,39 +427,55 @@ fn next(
         }
         _ => return Next::Go,
     }
-    let why = match asker.sees(hold()) {
-        Hold::Held => still(&latest, current, Hold::Held),
-        Hold::Unknown if *asker != Asker::Timer => still(&latest, current, Hold::Unknown),
-        _ if *asker != Asker::ByName && tried_lately() => format!(
-            "{latest} is installed, but roomlerd.exe is still {current}, also after a try within \
-             the last day to put the new one in. The next try comes a day after that one; a \
-             restart of Windows may finish it before"
-        ),
+    let (hold, told) = asker.sees(hold());
+    let says = || {
+        told.map_or_else(
+            || still(&latest, current, hold, itself),
+            |why| why.trim_end_matches('.').to_string(),
+        )
+    };
+    let why = match hold {
+        Hold::Held => says(),
+        Hold::Unknown if *asker != Asker::Timer => says(),
+        _ if *asker != Asker::ByName && tried_lately() => {
+            let tried = format!(
+                "{latest} is installed, but roomlerd.exe is still {current}, also after a try \
+                 within the last day to put the new one in"
+            );
+            if itself {
+                format!(
+                    "{tried}. The next try comes a day after that one; a restart of Windows may \
+                     finish it before"
+                )
+            } else {
+                format!("{tried}. A restart of Windows may finish it")
+            }
+        }
         _ => return Next::Finish,
     };
     Next::Leave { about: latest, why }
 }
 
 /// The sentence for a device whose installed product is `installed` while its
-/// `roomlerd.exe` is still `running`: why, and what puts the new one in.
-fn still(installed: &str, running: &str, hold: Hold) -> String {
-    let (why, when) = match hold {
+/// `roomlerd.exe` is still `running`: why, and what puts the new one in. Where the device
+/// does not look for updates by itself (`itself`), that is the restart alone.
+fn still(installed: &str, running: &str, hold: Hold, itself: bool) -> String {
+    let (why, check) = match hold {
         Hold::Held => (
             "another program has the file open",
-            "at the first check after that program lets go, or at the next restart of Windows",
+            "at the first check after that program lets go, or ",
         ),
+        // A check tries it once in [`FINISH_AGAIN_AFTER`].
         Hold::Free => (
             "another program had the file open when the update ran",
-            "at the device's next check, or at the next restart of Windows",
+            "at an update check within a day, or ",
         ),
-        Hold::Unknown => (
-            "the file was in use when the update ran",
-            "at the next restart of Windows",
-        ),
+        Hold::Unknown => ("the file was in use when the update ran", ""),
     };
+    let check = if itself { check } else { "" };
     format!(
         "{installed} is installed, but roomlerd.exe is still {running}: {why}. The new one goes \
-         in {when} (Restart, not Shut down)"
+         in {check}at the next restart of Windows (Restart, not Shut down)"
     )
 }
 
@@ -382,9 +489,9 @@ pub struct Waiting {
 }
 
 impl Waiting {
-    /// The sentence for a person at this device.
-    pub fn sentence(&self, running: &str) -> String {
-        still(&self.installed, running, self.hold)
+    /// The sentence for a person at this device. `itself`: it looks for updates by itself.
+    pub fn sentence(&self, running: &str, itself: bool) -> String {
+        still(&self.installed, running, self.hold, itself)
     }
 
     /// The word the caps carry: versions and words only.
@@ -417,6 +524,10 @@ fn waiting(
 #[cfg(target_os = "windows")]
 pub fn waiting_here() -> Option<Waiting> {
     use crate::updater::WindowsInstallFlavour;
+    #[cfg(test)]
+    if let Some(device) = DeviceForTest::here() {
+        return device.waiting();
+    }
     if crate::updater::current_install_flavour() != WindowsInstallFlavour::PerMachine {
         return None;
     }
@@ -430,6 +541,10 @@ pub fn waiting_here() -> Option<Waiting> {
 /// Off Windows no installer leaves a file for the boot.
 #[cfg(not(target_os = "windows"))]
 pub fn waiting_here() -> Option<Waiting> {
+    #[cfg(test)]
+    if let Some(device) = DeviceForTest::here() {
+        return device.waiting();
+    }
     None
 }
 
@@ -524,6 +639,7 @@ pub(crate) fn next_here(latest: &str, asker: &Asker) -> Next {
         env!("CARGO_PKG_VERSION"),
         &crate::install_detect::enumerate_installed_products(),
         asker,
+        crate::updater::updates_itself(),
         own_hold,
         || finish_marker().is_some_and(|m| tried_lately(&m, latest, Utc::now())),
     )
@@ -550,23 +666,43 @@ pub(crate) struct DeviceForTest {
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static DEVICE_HERE: std::cell::RefCell<Option<DeviceForTest>> =
+    static DEVICE_HERE: std::cell::RefCell<Option<DeviceForTest>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
+impl DeviceForTest {
+    pub(crate) fn here() -> Option<Self> {
+        DEVICE_HERE.with(|d| d.borrow().clone())
+    }
+
+    /// This thread is on that device from now on, or on none.
+    pub(crate) fn set(device: Option<Self>) {
+        DEVICE_HERE.with(|d| *d.borrow_mut() = device);
+    }
+
+    fn products(&self) -> [InstalledProduct; 1] {
+        [InstalledProduct {
+            flavour: Flavour::PerMachine,
+            product_code: String::new(),
+            version: Some(self.installed.clone()),
+        }]
+    }
+
+    fn waiting(&self) -> Option<Waiting> {
+        waiting(env!("CARGO_PKG_VERSION"), &self.products(), || self.hold)
+    }
+}
+
+#[cfg(test)]
 fn next_for_test(latest: &str, asker: &Asker) -> Option<Next> {
-    let device = DEVICE_HERE.with(|d| d.borrow().clone())?;
-    let products = [InstalledProduct {
-        flavour: Flavour::PerMachine,
-        product_code: String::new(),
-        version: Some(device.installed),
-    }];
+    let device = DeviceForTest::here()?;
     Some(next(
         latest,
         env!("CARGO_PKG_VERSION"),
-        &products,
+        &device.products(),
         asker,
+        true,
         || device.hold,
         || false,
     ))
@@ -626,7 +762,7 @@ mod tests {
         hold: Hold,
         lately: bool,
     ) -> Next {
-        next(latest, "0.4.254", products, asker, || hold, || lately)
+        next(latest, "0.4.254", products, asker, true, || hold, || lately)
     }
 
     /// The update that ended 3010: the product is the release the feed names, and
@@ -660,7 +796,8 @@ mod tests {
             for asker in &[Asker::Timer, Asker::PUSH, Asker::ByName] {
                 let hold = || panic!("not asked: no try could go in");
                 let lately = || panic!("not asked: no try could go in");
-                let next = next("agent-v0.4.255", "0.4.254", products, asker, hold, lately);
+                let to = "agent-v0.4.255";
+                let next = next(to, "0.4.254", products, asker, true, hold, lately);
                 let Next::Leave { about, why } = next else {
                     panic!("an install that the newer product refuses: {next:?}");
                 };
@@ -700,6 +837,7 @@ mod tests {
                     file: file.code().into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }),
         };
         let leaves =
@@ -748,6 +886,32 @@ mod tests {
                 "{asker:?}, {hold:?}, tried lately {lately}: {why:?}"
             );
         }
+        // The service's own sentence is the one that counts then: it knows whether the
+        // device looks for updates by itself. This process's own look needs none.
+        let mut says = told(Held);
+        if let Asker::Person { told: Some(told) } = &mut says {
+            told.holds[0].why = "0.4.255 is installed; a restart of Windows finishes it.".into();
+        }
+        let leave = |hold| match asks("agent-v0.4.255", &there, &says, hold, false) {
+            Next::Leave { why, .. } => why,
+            next => panic!("{next:?}"),
+        };
+        assert_eq!(
+            leave(Unknown),
+            "0.4.255 is installed; a restart of Windows finishes it"
+        );
+        assert!(leave(Held).contains("another program has"));
+        // Nobody's next try is promised where nobody looks by itself.
+        let tried = |itself| {
+            let to = "agent-v0.4.255";
+            let asker = Asker::PUSH;
+            match next(to, "0.4.254", &there, &asker, itself, || Free, || true) {
+                Next::Leave { why, .. } => why,
+                next => panic!("{next:?}"),
+            }
+        };
+        assert!(tried(true).contains("next try comes a day after"));
+        assert!(tried(false).ends_with("A restart of Windows may finish it"));
         // A service that holds a release back says nothing about the file.
         let back = Asker::Person {
             told: Some(UpdateHoldsInfo {
@@ -758,6 +922,7 @@ mod tests {
                     why: "0.4.256 is held back".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }),
         };
         assert!(leaves(&back, Unknown, false).is_some());
@@ -783,14 +948,14 @@ mod tests {
         );
         for (hold, says) in [
             (Hold::Held, "another program has the file open"),
-            (Hold::Free, "next check"),
+            (Hold::Free, "at an update check within a day"),
             (Hold::Unknown, "in use when the update ran"),
         ] {
             let said = Waiting {
                 hold,
                 ..found.clone()
             }
-            .sentence("0.4.254");
+            .sentence("0.4.254", true);
             assert!(said.starts_with("0.4.255 is installed, but"), "{said}");
             assert!(
                 said.contains("still 0.4.254") && said.contains(says),
@@ -798,6 +963,18 @@ mod tests {
             );
             assert!(said.ends_with("(Restart, not Shut down)"), "{said}");
             assert_eq!(Hold::from_code(hold.code()), hold);
+        }
+        // A device that does not look for updates by itself is promised no check.
+        for hold in [Hold::Held, Hold::Free, Hold::Unknown] {
+            let waiting = Waiting {
+                hold,
+                ..found.clone()
+            };
+            let said = waiting.sentence("0.4.254", false);
+            assert!(said.starts_with("0.4.255 is installed, but"), "{said}");
+            assert!(!said.contains("check"), "{said}");
+            let restart = "goes in at the next restart of Windows (Restart, not Shut down)";
+            assert!(said.ends_with(restart), "{said}");
         }
         assert_eq!(Hold::from_code("a later word"), Hold::Unknown);
         // The common device is asked nothing about its file.
@@ -871,8 +1048,9 @@ mod tests {
             for asker in &[Asker::Timer, Asker::PUSH, Asker::ByName] {
                 let hold = || panic!("not asked: nothing is installed at that release");
                 let lately = || panic!("not asked: nothing is installed at that release");
+                let to = "agent-v0.4.255";
                 assert_eq!(
-                    next("agent-v0.4.255", "0.4.254", &products, asker, hold, lately),
+                    next(to, "0.4.254", &products, asker, true, hold, lately),
                     Next::Go
                 );
             }
@@ -988,5 +1166,112 @@ mod tests {
         }
         assert!(!is_held(&std::env::current_exe().expect("this program")));
         assert_eq!(wait_for_ours(dir.path()).held, Vec::<&str>::new());
+        // A name Windows gives with its long prefix, and a folder.
+        let long = std::fs::canonicalize(&file).expect("its full name");
+        assert!(long.to_string_lossy().starts_with(r"\\?\"), "{long:?}");
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1)
+            .open(&file)
+            .expect("opened");
+        assert_eq!(hold(&long), Hold::Held);
+        drop(reader);
+        assert_eq!(hold(&long), Hold::Free);
+        assert_eq!(hold(dir.path()), Hold::Unknown, "no file");
+        // One of Windows' own, which this account may read and not delete.
+        let windows = std::env::var_os("SystemRoot").expect("a Windows folder");
+        let theirs = Path::new(&windows).join(r"System32\ntdll.dll");
+        assert_eq!(hold(&theirs), Hold::Unknown);
+    }
+
+    /// A reader of `path` that shares everything and has an oplock on it. Ends with the
+    /// drop.
+    #[cfg(target_os = "windows")]
+    struct Told {
+        reader: Option<std::fs::File>,
+        /// Windows writes its answer here until the reader's handle is closed.
+        _asked: Box<windows_sys::Win32::System::IO::OVERLAPPED>,
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Told {
+        const BATCH: u32 = 0x0009_0008;
+        const FILTER: u32 = 0x0009_005C;
+
+        fn about(path: &Path, oplock: u32) -> Self {
+            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+            use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
+            let reader = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1 | 0x2 | 0x4)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(path)
+                .expect("opened");
+            // SAFETY: zeroes are a valid OVERLAPPED.
+            let mut asked: Box<OVERLAPPED> = Box::new(unsafe { std::mem::zeroed() });
+            // SAFETY: the handle is open for overlapped calls, and `asked` lives longer.
+            let done = unsafe {
+                DeviceIoControl(
+                    reader.as_raw_handle().cast(),
+                    oplock,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut *asked,
+                )
+            };
+            let error = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!(
+                (done, error),
+                (0, Some(ERROR_IO_PENDING as i32)),
+                "granted: Windows answers it when somebody else opens the file"
+            );
+            Self {
+                reader: Some(reader),
+                _asked: asked,
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Drop for Told {
+        fn drop(&mut self) {
+            drop(self.reader.take());
+            // The handle's end answers the call; the memory it writes to goes after that.
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// #5132 — a look at the file never waits for another program.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_look_at_the_file_never_waits_for_another_program() {
+        const WITHIN: Duration = Duration::from_secs(5);
+        let looked = |path: &Path| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = path.to_path_buf();
+            std::thread::spawn(move || tx.send(hold(&path)));
+            rx.recv_timeout(WITHIN).ok()
+        };
+        let dir = tempfile::tempdir().expect("a folder");
+        let this = std::env::current_exe().expect("this program");
+        for name in ["a plain file.exe", "roomlerd.exe"] {
+            let file = dir.path().join(name);
+            std::fs::copy(&this, &file).expect("copied");
+            for (what, oplock) in [("batch", Told::BATCH), ("filter", Told::FILTER)] {
+                let told = Told::about(&file, oplock);
+                let said = looked(&file);
+                let began = std::time::Instant::now();
+                drop(told);
+                assert_eq!(said, Some(Hold::Held), "{name}, {what}");
+                assert!(began.elapsed() < WITHIN);
+                assert_eq!(looked(&file), Some(Hold::Free), "{name}, {what}: let go");
+            }
+        }
     }
 }

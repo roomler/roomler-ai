@@ -13,23 +13,78 @@
 //! into the check ([`Asker::Person`](crate::held_files::Asker)).
 
 use crate::held_files::Waiting;
-use crate::held_release::{Record, Store, held};
-use tunnel_core::localapi::{UpdateHold, UpdateHoldsInfo};
+use crate::held_release::{Record, Store, beside, held};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tunnel_core::localapi::{Client, UpdateHold, UpdateHoldsInfo};
+
+/// How long an asker of this daemon waits for its turn and its look together. Shorter
+/// than the asker itself waits (2 s), so that it is told.
+const LOOK_WITHIN: Duration = Duration::from_millis(1500);
 
 /// What this daemon does not install now, read now: somebody waits for the answer, and
-/// a file can have been let go since the last look.
-pub(crate) fn here() -> UpdateHoldsInfo {
-    holds(
-        env!("CARGO_PKG_VERSION"),
-        crate::held_files::waiting_here(),
-        &Store::here().records(),
-    )
+/// a file can have been let go since the last look. `None` where it could not be read in
+/// time.
+pub(crate) async fn here() -> Option<UpdateHoldsInfo> {
+    static TURN: Semaphore = Semaphore::const_new(1);
+    let look = || {
+        let store = Store::here();
+        let closed = store.machines_is_closed();
+        let itself = crate::updater::updates_itself();
+        let waiting = crate::held_files::waiting_here();
+        let running = env!("CARGO_PKG_VERSION");
+        holds(running, itself, waiting, store.records(), closed)
+    };
+    #[cfg(test)]
+    let look = tests::on_this_threads_device(look);
+    one_at_a_time(&TURN, LOOK_WITHIN, look).await
 }
 
-/// [`here`] for a device that runs `running`.
-fn holds(running: &str, waiting: Option<Waiting>, records: &[Record]) -> UpdateHoldsInfo {
+/// `look`, which reads the disk, on a thread of its own, and one at a time (`turn`):
+/// however slow the disk is and however many ask, it costs this process one thread, and
+/// never one that serves something else. `None` after `within`; a look that is still
+/// going then keeps the turn until it ends.
+async fn one_at_a_time<T: Send + 'static>(
+    turn: &'static Semaphore,
+    within: Duration,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let looked = async {
+        let turn = turn.acquire().await.ok()?;
+        let (tell, told) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("update-holds".into())
+            .spawn(move || {
+                let seen = look();
+                drop(turn);
+                let _ = tell.send(seen);
+            })
+            .ok()?;
+        told.await.ok()
+    };
+    let seen = tokio::time::timeout(within, looked).await.ok().flatten();
+    if seen.is_none() {
+        tracing::warn!(
+            ?within,
+            "what holds an update could not be read in time; the asker is told nothing"
+        );
+    }
+    seen
+}
+
+/// [`here`] for a device that runs `running`, and looks for updates by `itself` or not.
+/// A record that is over with the release that waits is left out: that release is
+/// installed. `closed`: the machine's record is not this account's to read.
+fn holds(
+    running: &str,
+    itself: bool,
+    waiting: Option<Waiting>,
+    records: Vec<Record>,
+    closed: bool,
+) -> UpdateHoldsInfo {
+    let records = beside(records, waiting.as_ref());
     let waits = waiting.map(|waiting| UpdateHold {
-        why: waiting.sentence(running),
+        why: waiting.sentence(running, itself),
         file: waiting.hold.code().into(),
         version: waiting.installed,
         state: UpdateHold::WAITS_FOR_RESTART.into(),
@@ -46,6 +101,7 @@ fn holds(running: &str, waiting: Option<Waiting>, records: &[Record]) -> UpdateH
     UpdateHoldsInfo {
         running: running.into(),
         holds: waits.into_iter().chain(back).collect(),
+        closed,
     }
 }
 
@@ -56,30 +112,44 @@ fn holds(running: &str, waiting: Option<Waiting>, records: &[Record]) -> UpdateH
 /// ⚠️ An elevated process does not ask. It reads the machine's record and looks at the
 /// file itself, and the daemon of an attended install is the signed-in person's: a
 /// process that installs for the machine goes by nothing a person can change.
-#[cfg(target_os = "windows")]
 pub async fn ask_the_service() -> Option<UpdateHoldsInfo> {
-    use crate::updater::{WindowsInstallFlavour, current_install_flavour};
-    const WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
-    if current_install_flavour() != WindowsInstallFlavour::PerMachine
-        || crate::win_identity::process_is_elevated()
-    {
+    #[cfg(test)]
+    if let Some(service) = tests::service_here() {
+        return ask_over(async { Ok(service) }).await;
+    }
+    if !cannot_tell_itself() {
         return None;
     }
-    let ask = async { tunnel_core::localapi::connect().await?.update_holds().await };
+    ask_over(tunnel_core::localapi::connect()).await
+}
+
+/// Whether this process is one that asks.
+#[cfg(target_os = "windows")]
+fn cannot_tell_itself() -> bool {
+    use crate::updater::{WindowsInstallFlavour, current_install_flavour};
+    current_install_flavour() == WindowsInstallFlavour::PerMachine
+        && !crate::win_identity::process_is_elevated()
+}
+
+/// Off Windows a person's process reads what the daemon does.
+#[cfg(not(target_os = "windows"))]
+fn cannot_tell_itself() -> bool {
+    false
+}
+
+/// The question, over whatever `connects` to the daemon.
+async fn ask_over(
+    connects: impl Future<Output = std::io::Result<Client>>,
+) -> Option<UpdateHoldsInfo> {
+    const WITHIN: Duration = Duration::from_secs(2);
+    let ask = async { connects.await?.update_holds().await };
     match tokio::time::timeout(WITHIN, ask).await {
         Ok(answer) => told(answer),
         Err(_) => told(Err(std::io::ErrorKind::TimedOut.into())),
     }
 }
 
-/// Off Windows a person's process reads what the daemon does.
-#[cfg(not(target_os = "windows"))]
-pub async fn ask_the_service() -> Option<UpdateHoldsInfo> {
-    None
-}
-
 /// The answer, or `None` where the daemon gave none: the check goes on as before it.
-#[cfg(any(target_os = "windows", test))]
 fn told(answer: std::io::Result<UpdateHoldsInfo>) -> Option<UpdateHoldsInfo> {
     answer
         .inspect_err(|e| {
@@ -89,10 +159,152 @@ fn told(answer: std::io::Result<UpdateHoldsInfo>) -> Option<UpdateHoldsInfo> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::held_files::Hold;
+    use crate::held_files::{DeviceForTest, Hold};
     use crate::held_release::Cause;
+    use tunnel_core::localapi::{
+        ClientPeer, FlowInfo, LocalApiState, NodeStatus, PeerInfo, Scope, serve_connection_scoped,
+    };
+
+    /// `look` on another thread, with this thread's device and records.
+    pub(super) fn on_this_threads_device<T>(
+        look: impl FnOnce() -> T + Send + 'static,
+    ) -> impl FnOnce() -> T + Send + 'static {
+        let (device, store) = (DeviceForTest::here(), Store::for_test());
+        move || {
+            DeviceForTest::set(device);
+            Store::set_for_test(store);
+            look()
+        }
+    }
+
+    type Service = std::sync::Arc<dyn LocalApiState>;
+
+    thread_local! {
+        static SERVICE_HERE: std::cell::RefCell<Option<Service>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A client of `service` over the daemon's own dispatcher, as the pipe serves it.
+    pub(crate) fn client_of(service: Service) -> Client {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            serve_connection_scoped(server, &*service, ClientPeer::UNKNOWN, Scope::Full).await
+        });
+        Client::over(client)
+    }
+
+    pub(super) fn service_here() -> Option<Client> {
+        SERVICE_HERE.with(|s| s.borrow().clone()).map(client_of)
+    }
+
+    /// The device's service, for a person's process on this thread, until the guard drops.
+    pub(crate) struct Asks;
+
+    impl Asks {
+        pub(crate) fn of(service: Service) -> Self {
+            SERVICE_HERE.with(|s| *s.borrow_mut() = Some(service));
+            Self
+        }
+
+        pub(crate) fn a_service_that_says(info: Option<UpdateHoldsInfo>) -> Self {
+            Self::of(std::sync::Arc::new(Says(info)))
+        }
+    }
+
+    /// This thread is on a device where `installed` is installed and its file is held,
+    /// with the records in `folder`, until the guard drops.
+    pub(crate) struct Here;
+
+    impl Here {
+        pub(crate) fn waits_for(installed: &str, store: Store) -> Self {
+            DeviceForTest::set(Some(DeviceForTest {
+                installed: installed.into(),
+                hold: Hold::Held,
+            }));
+            Store::set_for_test(Some(store));
+            Self
+        }
+    }
+
+    impl Drop for Here {
+        fn drop(&mut self) {
+            DeviceForTest::set(None);
+            Store::set_for_test(None);
+        }
+    }
+
+    /// The installs of each of `releases` failed twice, says `store`.
+    pub(crate) fn failed_twice(store: &Store, releases: &[&str]) {
+        for version in releases {
+            for started_unix in [100, 200] {
+                store.failed(&crate::held_release::Failure {
+                    version,
+                    running: env!("CARGO_PKG_VERSION"),
+                    started_unix,
+                    why: "exit code 1603",
+                });
+            }
+        }
+    }
+
+    impl Drop for Asks {
+        fn drop(&mut self) {
+            SERVICE_HERE.with(|s| *s.borrow_mut() = None);
+        }
+    }
+
+    /// A service with this answer; with none it is one that does not know.
+    struct Says(Option<UpdateHoldsInfo>);
+
+    #[async_trait::async_trait]
+    impl LocalApiState for Says {
+        fn status(&self) -> NodeStatus {
+            unreachable!("not asked")
+        }
+        fn peers(&self) -> Vec<PeerInfo> {
+            Vec::new()
+        }
+        fn flows(&self) -> Vec<FlowInfo> {
+            Vec::new()
+        }
+        async fn update_holds(&self) -> Option<UpdateHoldsInfo> {
+            self.0.clone()
+        }
+    }
+
+    /// However many ask while the disk does not answer: one look, no thread that serves
+    /// anything, and each asker is told in time that nothing is known. The next one after
+    /// it gets its answer.
+    #[tokio::test]
+    async fn a_slow_look_keeps_one_thread_and_no_asker() {
+        static TURN: Semaphore = Semaphore::const_new(1);
+        const WITHIN: Duration = Duration::from_millis(200);
+        let looks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(held));
+        let ask = |within| {
+            let (looks, held) = (looks.clone(), held.clone());
+            one_at_a_time(&TURN, within, move || {
+                looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(6))
+                    .is_ok()
+            })
+        };
+        // This runtime has one thread, so a look on it would stop the clock as well.
+        let began = std::time::Instant::now();
+        let asks = futures::future::join_all((0..5).map(|_| ask(WITHIN)));
+        assert_eq!(asks.await, vec![None; 5]);
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert_eq!(looks.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let_go.send(()).unwrap();
+        let_go.send(()).unwrap();
+        assert_eq!(ask(Duration::from_secs(10)).await, Some(true));
+        assert_eq!(looks.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 
     fn record(version: &str, cause: Cause, tries: u32) -> Record {
         Record {
@@ -117,8 +329,9 @@ mod tests {
                 installed: "0.4.255".into(),
                 hold,
             };
-            let said = waiting.sentence("0.4.254");
-            let info = holds("0.4.254", Some(waiting), std::slice::from_ref(&failed));
+            let said = waiting.sentence("0.4.254", true);
+            let records = vec![failed.clone()];
+            let info = holds("0.4.254", true, Some(waiting), records, false);
             assert_eq!(info.running, "0.4.254");
             let [waits, back] = &info.holds[..] else {
                 panic!("{info:?}");
@@ -131,12 +344,51 @@ mod tests {
             assert!(!back.why.contains("a path of this device"));
             assert_eq!(info.of("0.4.256"), Some(back));
         }
-        let rolled_back = [record("0.4.256", Cause::RolledBack, 0)];
-        let info = holds("0.4.255", None, &rolled_back);
+        // A device that does not look for updates by itself is promised no check.
+        let waiting = Waiting {
+            installed: "0.4.255".into(),
+            hold: Hold::Free,
+        };
+        let info = holds("0.4.254", false, Some(waiting), Vec::new(), false);
+        assert!(!info.holds[0].why.contains("check"), "{info:?}");
+        let rolled_back = vec![record("0.4.256", Cause::RolledBack, 0)];
+        let info = holds("0.4.255", true, None, rolled_back, false);
         assert!(info.waiting().is_none() && info.of("0.4.256").is_some());
         for (running, tries) in [("0.4.254", 1), ("0.4.256", 2), ("0.4.257", 2)] {
-            let records = [record("0.4.256", Cause::InstallFailed, tries)];
-            assert_eq!(holds(running, None, &records).holds, [], "{running}");
+            let records = vec![record("0.4.256", Cause::InstallFailed, tries)];
+            let info = holds(running, true, None, records, false);
+            assert_eq!(info.holds, [], "{running}");
+        }
+    }
+
+    /// One release is never both: a record that is over with the release that waits is
+    /// left out, so nothing says "held back" of a release that is installed. A record of
+    /// a later release stays.
+    #[test]
+    fn a_release_that_waits_is_not_held_back_as_well() {
+        let records = [
+            record("0.4.257", Cause::InstallFailed, 2),
+            record("0.4.256", Cause::InstallFailed, 2),
+            record("0.4.255", Cause::RolledBack, 0),
+        ];
+        for hold in [Hold::Held, Hold::Free, Hold::Unknown] {
+            let waiting = Waiting {
+                installed: "0.4.256".into(),
+                hold,
+            };
+            let info = holds("0.4.254", true, Some(waiting), records.to_vec(), false);
+            let said: Vec<_> = info
+                .holds
+                .iter()
+                .map(|hold| (hold.version.as_str(), hold.state.as_str()))
+                .collect();
+            let want = [
+                ("0.4.256", UpdateHold::WAITS_FOR_RESTART),
+                ("0.4.257", UpdateHold::HELD_BACK),
+            ];
+            assert_eq!(said, want, "{hold:?}");
+            // Let go, it is an update to finish, and no old record hides that.
+            assert_eq!(info.of("0.4.256").is_none(), hold == Hold::Free);
         }
     }
 
@@ -161,7 +413,7 @@ mod tests {
     fn an_older_daemon_tells_nothing() {
         let old = std::io::Error::other("localapi error: bad request: unknown variant");
         assert_eq!(told(Err(old)), None);
-        let info = holds("0.4.255", None, &[]);
+        let info = holds("0.4.255", true, None, Vec::new(), false);
         assert_eq!(told(Ok(info.clone())), Some(info));
     }
 }
