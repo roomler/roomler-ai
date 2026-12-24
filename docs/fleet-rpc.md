@@ -827,6 +827,18 @@ roomler diag host winhost-a
 roomler diag pair DEVBOX winhost-a
 ```
 
+The command reaches the device's shell as it was sent, whoever it runs as: its
+quotes, spaces and backslashes included. Windows hands a program one line, which
+PowerShell and `cmd /C` read by two rules, so each gets its own form
+(`shell_argument`, `agents/roomlerd/src/exec.rs:608`): PowerShell one argument
+with the quotes in it escaped, `cmd` the text between two quotes, of which it runs
+the first line only. Up to 0.4.256 a double quote broke a PowerShell command that ran
+as the signed-in person, and a `--shell cmd` command under any account. The shell you
+type in reads quotes too, so give the command as one argument, from bash or PowerShell 7:
+`roomler exec devbox -- 'Write-Output "two  spaces"'`. Windows PowerShell 5.1 drops the
+double quotes in an argument before `roomler` starts, so there each one is `\"`:
+`roomler exec devbox -- 'Write-Output \"two  spaces\"'`.
+
 Exit status mirrors the remote command's, so `roomler exec` composes in a
 script: a refusal or failure is non-zero here too, never a silent 0.
 
