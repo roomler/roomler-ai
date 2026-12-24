@@ -665,17 +665,20 @@ update helper found an older release in the place of the one it had put in.
 
 | Who updates | Keeps its record in | Reads |
 |---|---|---|
-| Windows, SYSTEM or an administrator, a per-Machine install | `%ProgramData%\roomler\roomler\updates\` | that one, and only where nobody but SYSTEM and administrators can change it |
-| Windows, a person (an attended worker, a per-user install) | the person's `%LOCALAPPDATA%\roomler\roomler\data\` | that one. On a per-Machine install the machine's beside it, but ⚠️ **not where Setup enrolled the device**: it closed both folders above the file to everybody but SYSTEM and administrators |
+| Windows, SYSTEM or an administrator, a per-Machine install | `%ProgramData%\roomler\roomler\updates\` | that one, and only where nobody but SYSTEM and administrators can change it. They alone can read it too: each write seals the file and its folder, which holds nothing else |
+| Windows, a person (an attended worker, a per-user install) | the person's `%LOCALAPPDATA%\roomler\roomler\data\` | that one. ⚠️ On a per-Machine install it **cannot read the machine's beside it**, and says so (below) |
 | Linux and macOS, root: the system daemon, the update helper | `/var/lib/roomler/`, `/var/db/roomler/` on a Mac | that one, and only where root alone can change it |
 | Linux and macOS, a person's daemon | its own data folder | that one, and root's beside it |
 
 The write, and a read, are tried three times over 50 ms, as `last-install.json` is (#4302): a
-scanner that has the file open for a moment would otherwise cost a counted failure.
-⚠️ **Where the read is refused for longer because the file is in use** (a Windows sharing
-violation), nothing is written over it: the write could still get through, and would drop
-every hold that could not be read. That one failed install or rollback is then not counted,
-and the log says which. A file that IS read and is no record is replaced at the next write.
+scanner that has the file open for a moment would otherwise cost a counted failure. A failed
+install and a rollback are told once, so while the file is in use (Windows) they go on trying
+for up to 2.5 s (`PATIENCE`): in the watcher once the installer is done, and in a daemon about
+to go back, off its runtime's threads. A check, the health words and the start never wait so long.
+⚠️ **Where the read is still refused then** (a Windows sharing violation), nothing is written
+over the file: the write could still get through, and would drop every hold that could not be
+read. That one failed install or rollback is then not counted, and the log says which. A file
+that IS read and is no record is replaced at the next write.
 
 A process that installs for the whole machine takes **no hold** from a file a person can
 write, so nobody without the right to it can stop a machine's updates. On an attended
@@ -686,8 +689,10 @@ device asking for that release once more. That file names no release, and the in
 takes the feed's newest one alone, with every check it always makes.
 
 ⚠️ **An account that cannot read the machine's file does not know what the service leaves
-alone**, and says so: `self-update` and `--check-only` never answer a plain "Update available"
-or "Up to date" there (`updater::check_says`). The service's own log and the devices page
+alone**, and says so. That is every account but an administrator's elevated one, on any
+per-Machine Windows host whose service has kept a record, or that Setup enrolled:
+`self-update` and `--check-only` never answer a plain "Update available" or "Up to date"
+there (`updater::check_says`). The service's own log and the devices page
 have the answer.
 
 **The root update helper** (FR-96, FR-151) goes by root's record. A per-user daemon that
@@ -700,7 +705,10 @@ A pin on the newest release that is held back, or `--retry-held`, reaches the he
 more empty file beside its trigger (`try_again_path`); the helper still picks the release
 itself, the feed's newest one. ⚠️ So a pin on an older release that is held back too does not
 cross (`pins_the_held_release`): it is ignored there as every other pin is, and the log says
-so. The rule for the ask is `helper_rule`:
+so. ⚠️ Where the newest held release was pulled, that goes the wrong way round: a pin on the
+older held one, which the feed offers then, is ignored, and a pin on the pulled one makes the
+helper try that older one, which nobody named. `--retry-held` on the device is the way there.
+The rule for the ask is `helper_rule`:
 
 - The ask has to be newer than all that is known of the held releases: the last failed try,
   and the time the device left one. A record from a time that is still to come says nothing
@@ -713,6 +721,8 @@ so. The rule for the ask is `helper_rule`:
   keeps the next one out. A run that ends before it looks (opted out, an install in the last
   five minutes, on Linux a system install that updates itself, on a Mac also a stop) leaves
   it, and so does a Mac's helper that waits for live work. The next run judges it by its time.
+  An ask that is made while a Mac's helper looks is left for the next run too
+  (`take_ask_known_to`); an install that this run then makes answers it.
 - ⚠️ **An ask is good for one run, also for one that could not reach the feed** or whose
   download failed. The helper's log says that the ask is used up; `--retry-held` asks again.
 
