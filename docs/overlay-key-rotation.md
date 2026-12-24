@@ -64,7 +64,7 @@ rotation closes.
 
 ## The order — `POST /api/tenant/{tid}/agent/{aid}/overlay-key/rotate`
 
-Owned by the **network** module (`crates/modules/network/src/lib.rs:506-509`, handler
+Owned by the **network** module (`crates/modules/network/src/lib.rs:504-507`, handler
 `crates/modules/network/src/routes/overlay_key.rs:118-250`). It touches no key. In
 order:
 
@@ -226,7 +226,7 @@ the grid can always show the device's current key.
 | record | lives in | written by | what it is |
 |---|---|---|---|
 | the **order** | `agents.key_rotation` (`KeyRotationRequest`, `models.rs:3741`) | the route, or the server itself for a retired key (P2: `trigger: key_retired`, the zero `requested_by`) or after an agent-token rotation (FR-155 P1d: `trigger: credential_rotation`) | what was asked, when, by whom — and `public_key_before`, the key held at that moment |
-| the **decision** | `key_rotation_audit` (`KeyRotationAuditEvent`, `models.rs:6359`; DAO `crates/services/src/dao/key_rotation_audit.rs`) | `place_order`, one call site, both arms, whoever placed the order (`trigger` names the server's) | `pushed` / `queued` / `denied: <reason>`. Records what the **server** decided — never what the device did. 90 d TTL, `(tenant_id, at)`, `(agent_id, at)` (`network/src/lib.rs:917-925`) |
+| the **decision** | `key_rotation_audit` (`KeyRotationAuditEvent`, `models.rs:6359`; DAO `crates/services/src/dao/key_rotation_audit.rs`) | `place_order`, one call site, both arms, whoever placed the order (`trigger` names the server's) | `pushed` / `queued` / `denied: <reason>`. Records what the **server** decided — never what the device did. 90 d TTL, `(tenant_id, at)`, `(agent_id, at)` (`network/src/lib.rs:915-923`) |
 | the **claim** | `agents.key_rotation_report` (`KeyRotationReport`, `models.rs:3800`) | `rc:agent.key_rotated` ingest (`agent_socket.rs:258` → `agent_arms.rs:81-125`) | the device's account; `reported_at` is server-stamped, `detail` re-clamped on receipt |
 | the **proof** | `agents.overlay_identity` (`OverlayIdentity`, `models.rs:3831`) | the overlay join | the public key and epoch the device actually presented, and when |
 
@@ -499,7 +499,7 @@ The server cannot see the device switch, so a switched-off device is still order
 | identity stamp at the join | `crates/modules/network/src/overlay.rs:694-717`; `crates/services/src/dao/agent.rs:1377` |
 | the conditional report write | `crates/services/src/dao/agent.rs:1342-1372` |
 | state resolver + grid view | `crates/modules/fleet/src/agent.rs:1581-1742`, `:3044-3052` |
-| audit DAO + index plan | `crates/services/src/dao/key_rotation_audit.rs`; `crates/modules/network/src/lib.rs:917-925` |
+| audit DAO + index plan | `crates/services/src/dao/key_rotation_audit.rs`; `crates/modules/network/src/lib.rs:915-923` |
 | device handler · re-send · ceiling · adoption on reconnect | `agents/roomlerd/src/signaling.rs:7905-7948` → `key_order()` `:4754-4964`, `:4465-4507`, `:4509-4530`, `:1906-1933` |
 | the socket's end (#4780): `end_on_key_rotation` · `close_control_socket` · its answer's bound · the cells | `agents/roomlerd/src/signaling.rs:10363-10369`, `:10398-10412`, `:10377`; `control_close_tests` `:17261` |
 | FR-155 P3-3: the wait · the look · the gate · the bind | `agents/roomlerd/src/key_order.rs` (`when` `:56-64`, `with_table_sessions` `:66-74`, `look_interval` `:76-82`, `KeyOrders::arrived` `:155-207`, `carried` `:221-230`); the look `agents/roomlerd/src/signaling.rs:3370-3408`, its interval `:2808-2810`, the bind `:1605-1607`, `OrgCtx.key_orders` `:878-883`; the gate and the switch `agents/roomlerd/src/app.rs:4944-4945`, `:4953-4959`, `:4973`, `:5860`; P3-2's two reads of the same count `agents/roomlerd/src/credential_rotation.rs:1131`, `:1157` |
@@ -510,10 +510,10 @@ The server cannot see the device switch, so a switched-off device is still order
 | P2 models: ledger entry · reason · the switch · `trigger` · `order_in_flight` · their tests | `crates/remote_control/src/models.rs:3859`, `:3877`, `:4609`, `:3842`, `:11912`, `:12194`; the node and network fields `:7884`, `:8131` |
 | P2 wire: `key_retired` | `crates/remote_control/src/signaling.rs:496`, `:511`, test `:7677` |
 | P2 join: the check · the refusal · the ledger write · detail · reason · the self-heal | `crates/modules/network/src/overlay.rs:399-441`, `:472-503`, `:854`, `:875`, `:924` |
-| P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:606`, `:664` |
+| P2 order path: `OrderedBy` · `place_order` · the switch route | `crates/modules/network/src/routes/overlay_key.rs:114`, `:156`, `:353`, `:383`; nest `crates/modules/network/src/lib.rs:604`, `:662` |
 | P2 DERP | `crates/modules/network/src/derp.rs:505`, `:688-724` |
 | P2 DAO: the check · the CAS write · the switch | `crates/services/src/dao/overlay_node.rs:170`, `:391-420`; `crates/services/src/dao/overlay_network.rs:326` |
-| P2 indexes | `crates/modules/network/src/lib.rs:864-868` |
+| P2 indexes | `crates/modules/network/src/lib.rs:862-866` |
 | P2 integration tests | `crates/tests/src/retired_key_tests.rs` |
 
 ## Not built

@@ -306,7 +306,7 @@ async fn with_both_bounds_at_0_a_command_waits_as_before() {
         connection_timeout_ms: 0,
         subscriber_probe_ms: 15_000,
     };
-    let ps = RedisPubSub::from_settings(&settings, unique("w14-test/"))
+    let ps = RedisPubSub::from_settings(&settings, unique("w14-test/"), true)
         .await
         .expect("connects");
     assert_eq!(ps.connection().bounds(), RedisBounds::NONE);
@@ -863,7 +863,7 @@ async fn a_bound_under_1_s_is_used_as_1_s_and_the_boot_line_says_what_is_used() 
         connection_timeout_ms: 0,
         subscriber_probe_ms: 15_000,
     };
-    let ps = RedisPubSub::from_settings(&settings, unique("w14-test/"))
+    let ps = RedisPubSub::from_settings(&settings, unique("w14-test/"), true)
         .await
         .expect("connects");
     let used = ps.connection().bounds();

@@ -533,6 +533,7 @@ fn judged(
         missed = verdict.misses,
         receivers = verdict.receivers,
         probe_ms,
+        alert = "redis_subscriber_deaf",
         "{DEAF_LINE}"
     );
     true
