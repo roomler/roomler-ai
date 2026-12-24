@@ -86,16 +86,18 @@ try {
   if (-not $r.NewProcess -or (Get-ServiceFile 'held-4-let-go') -ne 'roomlerd.exe') { Add-Wrong 'held-4-let-go: the service does not run the file at the path' }
   # Where somebody of the runner's has the old file open at the moment it is replaced,
   # Windows Installer moves it aside, puts the new one there and ends 3010 for that alone.
-  # A device can have that. It passes only with the new file in place and nothing more
-  # waiting for the boot than after an exit of 0, the delete of the held update's copy.
+  # A device can have that. It passes only where our own action found nobody at our files,
+  # so it was none of ours, with the new file in place, and with nothing more in the install
+  # folder waiting for the boot than after an exit of 0, the delete of the held update's copy.
   if ($r.Started -and $r.Record.installer_exit_code -ne 0) {
     $log = @(Get-Content -LiteralPath (Join-Path $logDir 'held-4-let-go.log') -ErrorAction SilentlyContinue)
     $at = [array]::FindIndex([string[]]$log, [Predicate[string]]{ $args[0] -match 'Executing op: FileCopy\(SourceName=roomlerd\.exe,' })
     $aside = $at -ge 0 -and @($log[$at..($log.Count - 1)] -match 'roomlerd\.exe is being held in use').Count -and @($log -match "Adding ReplacedInUseFiles property\. Its value is '1'").Count
+    $nobody = @($log -match 'roomler_msi_ca: stop: (the service is stopped.*nobody has a file of ours open|no file of ours is in use)').Count -eq 1
     $waits = @(Get-Pending)
     $copyAlone = $own.Count -eq 1 -and $waits.Count -eq 1 -and $waits[0] -like "*\$($own[0]) -> (delete)"
-    if ($r.Record.installer_exit_code -eq 3010 -and $aside -and $r.NewFile -and $copyAlone) {
-      Write-Host '::notice title=#5122, a held file::held-4-let-go: msiexec exited 3010 and not 0, because somebody had the old roomlerd.exe open as it was replaced. The new one is in place, and only the delete of the copy waits for the boot, as after an exit of 0'
+    if ($r.Record.installer_exit_code -eq 3010 -and $aside -and $nobody -and $r.NewFile -and $copyAlone) {
+      Write-Host '::notice title=#5122, a held file::held-4-let-go: msiexec exited 3010 and not 0, because somebody had the old roomlerd.exe open as it was replaced. The new one is in place, and in the install folder only the delete of the copy waits for the boot, as after an exit of 0'
       $log[$at..($log.Count - 1)] -match 'Executing op: FileCopy\(SourceName=roomlerd\.exe,|held in use' | ForEach-Object { Write-Host "held-4-let-go: $_" }
       $log -match 'roomler_msi_ca: stop:' | ForEach-Object { Write-Host "held-4-let-go: who was at our files before: $_" }
     } else { Add-Wrong "held-4-let-go: msiexec exited $($r.Record.installer_exit_code), want 0" }

@@ -11,8 +11,9 @@
 #   hold <file> <flag> now|stopping|alone|image   has the file open: sharing everything,
 #                                     at once or from the moment the service no longer
 #                                     runs; sharing nothing; or as a running program
-#   scan <file> <flag> <ms> <every ms> now|image <first ms>   has it open so long, again
-#                                     and again
+#   scan <file> <flag> <ms> <every ms> now|image|poll <first ms>   has it open so long,
+#                                     again and again; poll: as a running program, and as
+#                                     another right behind it while the service is away
 #   bring <file> <flag>               starts `hold ... now`, and leaves once it holds
 #   under <pid> <program> <arguments> starts it as a child of that process, with its token
 #   watch <out> <stop>                every change of the service's state, with its time
@@ -86,7 +87,10 @@ static class P {
       var clock = Stopwatch.StartNew();
       while (!File.Exists(a[2] + ".stop")) {
         // Not there for a moment while an install replaces it.
-        try { using (new Held(a[1], a[5])) { times++; Thread.Sleep(int.Parse(a[3])); } } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        try {
+          using (new Held(a[1], a[5] == "poll" ? "image" : a[5])) { times++; Thread.Sleep(int.Parse(a[3])); }
+          if (a[5] == "poll" && State() != "Running") using (new Held(a[1], "image")) { times++; Thread.Sleep(170); }
+        } catch (IOException) { } catch (UnauthorizedAccessException) { }
         long due = (clock.ElapsedMilliseconds / every + 1) * every;
         while (clock.ElapsedMilliseconds < due && !File.Exists(a[2] + ".stop")) Thread.Sleep((int)Math.Min(20, Math.Max(1, due - clock.ElapsedMilliseconds)));
       }
@@ -384,9 +388,10 @@ foreach ($s in @(50, 300, 'has had files of ours open for'), @(100, 2500, 'opens
   Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
 }
 
-# 10. The desktop app of a signed-in person runs roomlerd.exe for its state, every 10 s.
-#     The stop and both looks go between two of these runs. Here they last 0.4 s, and
-#     the first comes while the action watches. After an install or an update it is the
+# 10. The desktop app of a signed-in person runs roomlerd.exe for its state, every 10 s,
+#     for as little as 19 ms, and twice where the service is away. The action sees each of
+#     them, and the stop and both looks go between two. Here a run lasts some 45 ms, and the
+#     first comes while the action watches. After an install or an update it is the
 #     service's host that has started the app: then these runs come from the host too,
 #     through the app, and are still not the service's. The host starts it only for
 #     somebody who is signed in, so here this script makes the app the host's child.
@@ -396,7 +401,7 @@ foreach ($by in 'script', 'service') {
   $label = "first-14-app-of-the-$by"
   $m = New-Next $label
   $parent = if ($by -eq 'service') { Get-ServicePid } else { $PID }
-  $flag = Start-Scan $label 400 10000 'image' 2000 $app $(if ($by -eq 'service') { $parent } else { 0 })
+  $flag = Start-Scan $label 40 10000 'poll' 2000 $app $(if ($by -eq 'service') { $parent } else { 0 })
   $is = @(Get-CimInstance Win32_Process -Filter "Name='roomler-desktop.exe'" -OperationTimeoutSec 30)
   Write-Host "${label}: the app is process $($is.ProcessId -join ', '), and its parent $($is.ParentProcessId -join ', '); want $parent"
   if ($is.Count -ne 1 -or $is[0].ParentProcessId -ne $parent) { Add-Wrong "${label}: the app is not a child of process $parent, so this cell proves nothing" }

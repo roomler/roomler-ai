@@ -3,7 +3,8 @@
 //! #5196 — the live [`Machine`]: the service manager, the processes, and who has a
 //! file open.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ptr;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -46,6 +47,10 @@ const SERVICE: &str = "Roomler";
 const APP: &str = "roomler-desktop.exe";
 /// How long the question who has our files open may take, over all of them.
 const QUESTION_BOUND: Duration = Duration::from_secs(5);
+/// Between two lists of the processes. A list takes 2 ms over 130 of them, 6 over 430
+/// and 40 to 65 over 1,600, where the PC has nothing else to do, and the desktop app's
+/// shortest runs stand in the lists for 28 ms.
+const GLANCE: Duration = Duration::from_millis(1);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -252,29 +257,39 @@ fn using(files: &[String]) -> Result<BTreeSet<u32>, String> {
     Ok(found)
 }
 
-/// [`using`] on a thread of its own, for at most `bound`. A thread that has not
-/// come back runs this DLL's code, so the DLL then stays loaded until msiexec's
-/// process for it ends.
+/// `ask` on a thread of its own, for at most `bound`, and `meanwhile` on this one, again
+/// and again. A thread that has not come back runs this DLL's code, so the DLL then
+/// stays loaded until msiexec's process for it ends.
 fn within<T: Send + 'static>(
     bound: Duration,
     ask: impl FnOnce() -> Result<T, String> + Send + 'static,
+    mut meanwhile: impl FnMut(),
 ) -> Result<T, String> {
+    let began = Instant::now();
     let (tell, told) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .spawn(move || {
             let _ = tell.send(ask());
         })
         .map_err(|e| format!("no thread to ask with: {e}"))?;
-    match told.recv_timeout(bound) {
+    let answer = loop {
+        // Not `recv_timeout`: that comes back with the scheduler's tick, 15 ms later.
+        std::thread::sleep(GLANCE);
+        match told.try_recv() {
+            Err(mpsc::TryRecvError::Empty) if began.elapsed() < bound => meanwhile(),
+            answer => break answer,
+        }
+    };
+    match answer {
         Ok(answer) => {
             let _ = thread.join();
             answer
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        Err(mpsc::TryRecvError::Disconnected) => {
             let _ = thread.join();
             Err("asking who has our files open stopped by a panic".to_string())
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
+        Err(mpsc::TryRecvError::Empty) => {
             let mut module: HMODULE = ptr::null_mut();
             // SAFETY: an address inside this module, taken as an address only.
             unsafe {
@@ -292,6 +307,7 @@ fn within<T: Send + 'static>(
     }
 }
 
+#[derive(Clone)]
 struct Process {
     parent: u32,
     name: String,
@@ -347,6 +363,10 @@ fn image(pid: u32) -> Option<String> {
     }
 }
 
+fn is_app(process: &Process) -> bool {
+    process.name.eq_ignore_ascii_case(APP)
+}
+
 fn same_path(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
@@ -382,7 +402,6 @@ fn user(
     runs_ours: impl Fn(u32, &str) -> bool,
 ) -> User {
     let process = all.get(&pid);
-    let is_app = |p: &Process| p.name.eq_ignore_ascii_case(APP);
     User {
         pid,
         ours: pid == host || descends(all, pid, host, runs_ours),
@@ -401,6 +420,10 @@ pub struct Live<'a> {
     client: Option<u32>,
     log: &'a dyn Fn(&str),
     remember: &'a dyn Fn(bool) -> Result<(), String>,
+    /// The answer of [`Machine::runs`], by pid.
+    runs: RefCell<BTreeMap<u32, User>>,
+    /// Every process of the lists since the last question, its last list included.
+    seen: RefCell<HashMap<u32, Process>>,
 }
 
 impl<'a> Live<'a> {
@@ -416,7 +439,61 @@ impl<'a> Live<'a> {
             client,
             log,
             remember,
+            runs: RefCell::default(),
+            seen: RefCell::default(),
         }
+    }
+
+    fn has_file(&self, name: &str) -> bool {
+        let name = format!("\\{}", name.to_lowercase());
+        let mut files = self.files.iter();
+        files.any(|file| file.to_lowercase().ends_with(&name))
+    }
+
+    /// The processes now. Whatever a list is taken for, it keeps the runs of a program of
+    /// ours that the desktop app started: most are over before the next question.
+    fn list(&self) -> Result<HashMap<u32, Process>, String> {
+        let all = processes()?;
+        for (pid, p) in &all {
+            // By what the list itself says: a moment later Windows may tell nothing more.
+            if let Some(app) = all.get(&p.parent).filter(|parent| is_app(parent))
+                && self.has_file(&p.name)
+            {
+                let run = User {
+                    pid: *pid,
+                    ours: false,
+                    app: true,
+                    name: p.name.clone(),
+                    parent: Some(app.name.clone()),
+                };
+                self.runs.borrow_mut().insert(*pid, run);
+            }
+        }
+        let mut seen = self.seen.borrow_mut();
+        seen.extend(all.iter().map(|(pid, p)| (*pid, p.clone())));
+        Ok(all)
+    }
+
+    /// Who the answer of `ask` names, and the app's runs. The lists go on meanwhile: a
+    /// program can come and go in one question, and then only they know whose it was.
+    fn users_by(
+        &self,
+        host: u32,
+        ask: impl FnOnce() -> Result<BTreeSet<u32>, String> + Send + 'static,
+    ) -> Result<Vec<User>, String> {
+        self.list()?;
+        let pids = within(QUESTION_BOUND, ask, || {
+            let _ = self.list();
+        })?;
+        let last = self.list()?;
+        let all = self.seen.replace(last);
+        let mut users = self.runs();
+        for pid in pids {
+            if !users.iter().any(|run| run.pid == pid) {
+                users.push(user(&all, pid, host, |pid, name| self.runs_ours(pid, name)));
+            }
+        }
+        Ok(users)
     }
 
     /// By its path, and by its name while Windows does not tell that: of a program that
@@ -426,12 +503,10 @@ impl<'a> Live<'a> {
     /// has a file of ours open, the question after the stop finds it, and the service
     /// starts again a few seconds later. As a launcher it is waited for, 30 s at most.
     fn runs_ours(&self, pid: u32, name: &str) -> bool {
-        let path = image(pid);
-        let named = format!("\\{}", name.to_lowercase());
-        self.files.iter().any(|file| match &path {
-            Some(path) => same_path(file, path),
-            None => file.to_lowercase().ends_with(&named),
-        })
+        match image(pid) {
+            Some(path) => self.files.iter().any(|file| same_path(file, &path)),
+            None => self.has_file(name),
+        }
     }
 }
 
@@ -450,14 +525,14 @@ impl Machine for Live<'_> {
     /// Windows does not tell counts by its name: waiting for a stranger costs
     /// seconds, and not waiting for the updater costs the install its watcher.
     fn launcher(&self) -> Option<u32> {
-        let all = processes().ok()?;
+        let all = self.list().ok()?;
         let parent = all.get(&self.client?)?.parent;
         let name = &all.get(&parent)?.name;
         self.runs_ours(parent, name).then_some(parent)
     }
 
     fn app_runs(&self) -> bool {
-        processes().is_ok_and(|all| all.values().any(|p| p.name.eq_ignore_ascii_case(APP)))
+        self.list().is_ok_and(|all| all.values().any(is_app))
     }
 
     fn stoppable(&self) -> Result<u32, String> {
@@ -489,18 +564,21 @@ impl Machine for Live<'_> {
         }
     }
 
+    fn watch(&self, how_long: Duration) {
+        let until = self.now() + how_long;
+        while self.now() < until {
+            let _ = self.list();
+            std::thread::sleep(GLANCE);
+        }
+    }
+
+    fn runs(&self) -> Vec<User> {
+        self.runs.take().into_values().collect()
+    }
+
     fn users(&self, host: u32) -> Result<Vec<User>, String> {
         let files = self.files.clone();
-        let mut all = processes()?;
-        let pids = within(QUESTION_BOUND, move || using(&files))?;
-        if pids.is_empty() {
-            return Ok(Vec::new());
-        }
-        all.extend(processes()?);
-        Ok(pids
-            .into_iter()
-            .map(|pid| user(&all, pid, host, |pid, name| self.runs_ours(pid, name)))
-            .collect())
+        self.users_by(host, move || using(&files))
     }
 
     fn stop(&self) -> Result<(), String> {
@@ -715,6 +793,15 @@ mod tests {
         drop(runs);
         assert!(m.runs_ours(run_pid, "Run.exe"), "one that has just ended");
         assert!(!m.runs_ours(run_pid, "un.exe"));
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::copy(&run, elsewhere.join("run.exe")).unwrap();
+        let namesake = start(&elsewhere.join("run.exe"), None, &dir);
+        assert!(
+            !m.runs_ours(namesake.0.id(), "run.exe"),
+            "a program of the same name from another folder"
+        );
+        drop(namesake);
         let shell = start(&std::env::current_exe().unwrap(), Some(&held), &dir);
         assert!(
             !user(&m, me, shell.0.id()).ours,
@@ -757,6 +844,117 @@ mod tests {
         drop(started);
         // The one it started ends with it, a moment later.
         soon(&[text(&run)], &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The desktop app's run of our program is in the next answer, also when it is over by
+    /// then, and whether it came between two questions or in one.
+    #[test]
+    fn a_run_of_the_app_that_is_over_is_still_in_the_answer() {
+        let dir = folder("app");
+        let app = dir.join("Roomler-Desktop.exe");
+        // Names of its own: a test beside this one sees the played app too.
+        let (run, other) = (dir.join("apps-run.exe"), dir.join("other-run.exe"));
+        for copy in [&app, &run, &other] {
+            std::fs::copy(std::env::current_exe().unwrap(), copy).unwrap();
+        }
+        let (quiet, remember) = (|_: &str| {}, |_: bool| Ok(()));
+        let m = Live::new(vec![text(&run)], None, &quiet, &remember);
+        let names = |users: Vec<User>| -> Vec<(String, bool, bool, Option<String>)> {
+            let of = |u: User| (u.name, u.ours, u.app, u.parent);
+            users.into_iter().map(of).collect()
+        };
+        let parent = Some("Roomler-Desktop.exe".to_string());
+        let want = [("apps-run.exe".to_string(), false, true, parent)];
+
+        // Between two questions.
+        let started = start_and(&app, "", Some(&run), &dir);
+        m.watch(Duration::from_millis(1));
+        drop(started);
+        soon(&[text(&run)], &[]);
+        assert_eq!(names(m.users(4).unwrap()), want, "it was there");
+        assert_eq!(names(m.users(4).unwrap()), [], "each one is told once");
+
+        // In one: the run begins and ends while the question is out, and that names it or
+        // not.
+        for named in [true, false] {
+            let (its_app, its_run, its_dir) = (app.clone(), run.clone(), dir.clone());
+            let users = m.users_by(4, move || {
+                let started = start_and(&its_app, "", Some(&its_run), &its_dir);
+                std::thread::sleep(Duration::from_millis(300));
+                let there = using(&[text(&its_run)])?;
+                drop(started);
+                soon(&[text(&its_run)], &[]);
+                assert_eq!(there.len(), 1);
+                Ok(if named { there } else { BTreeSet::new() })
+            });
+            assert_eq!(names(users.unwrap()), want, "named: {named}");
+        }
+        // Whoever is in no list stays a stranger.
+        let users = m
+            .users_by(4, || Ok(BTreeSet::from([u32::MAX - 3])))
+            .unwrap();
+        let gone = "a process that is gone".to_string();
+        assert_eq!(names(users), [(gone, false, false, None)]);
+        // Who was in one between two questions, or in the last one of a question, has a
+        // name in the next answer too.
+        let me = std::process::id();
+        for between in [true, false] {
+            let started = start(&run, None, &dir);
+            let pid = started.0.id();
+            if between {
+                m.watch(Duration::from_millis(1));
+            } else {
+                m.users_by(me, || Ok(BTreeSet::new())).unwrap();
+            }
+            drop(started);
+            while processes().unwrap().contains_key(&pid) {
+                std::thread::sleep(GLANCE);
+            }
+            let users = m.users_by(me, move || Ok(BTreeSet::from([pid]))).unwrap();
+            assert!(users.len() == 1 && users[0].ours, "{between}: {users:?}");
+        }
+
+        // By the list alone: Windows tells no path of one that has just ended.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::copy(&run, elsewhere.join("apps-run.exe")).unwrap();
+        let started = start_and(&app, "", Some(&elsewhere.join("apps-run.exe")), &dir);
+        m.watch(Duration::from_millis(1));
+        assert_eq!(names(m.runs()), want, "whatever Windows tells of its path");
+        drop(started);
+        soon(&[text(&elsewhere.join("apps-run.exe"))], &[]);
+
+        // Nobody keeps an ended one in the list by a handle to it: that were a visit
+        // without an end.
+        let started = start_and(&app, "", Some(&run), &dir);
+        m.watch(Duration::from_millis(1));
+        let runs = m.runs();
+        // SAFETY: handles closed by their guard, and only there to be open.
+        let kept = [started.0.id(), runs[0].pid]
+            .map(|pid| unsafe { Owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)) });
+        assert!(kept.iter().all(|handle| !handle.0.is_null()));
+        drop(started);
+        let clock = Instant::now();
+        while !m.runs().is_empty() || processes().unwrap().contains_key(&runs[0].pid) {
+            assert!(clock.elapsed() < Duration::from_secs(20), "still listed");
+            m.watch(Duration::from_millis(1));
+        }
+        drop(kept);
+
+        // A program of ours by its name, and the app's by who started it.
+        for (exe, by_app) in [(&other, true), (&run, false)] {
+            let _ = m.runs();
+            let started = if by_app {
+                start_and(&app, "", Some(exe), &dir)
+            } else {
+                start(exe, None, &dir)
+            };
+            m.watch(Duration::from_millis(1));
+            assert_eq!(names(m.runs()), [], "{exe:?}");
+            drop(started);
+        }
+        soon(&[text(&app), text(&run), text(&other)], &[]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -821,17 +1019,26 @@ mod tests {
 
     #[test]
     fn a_question_that_hangs_is_given_up() {
-        assert_eq!(within(S, || Ok(7)), Ok(7));
+        assert_eq!(within(S, || Ok(7), || ()), Ok(7));
         const S: Duration = Duration::from_secs(5);
         let clock = Instant::now();
-        let hung = within(Duration::from_millis(200), || {
-            std::thread::sleep(Duration::from_secs(2));
-            Ok(7)
-        });
+        let mut looks = 0;
+        let hung = within(
+            Duration::from_millis(200),
+            || {
+                std::thread::sleep(Duration::from_secs(2));
+                Ok(7)
+            },
+            || looks += 1,
+        );
+        assert!(
+            looks > 20,
+            "{looks}: 13 are the scheduler's ticks in 200 ms"
+        );
         assert!(hung.unwrap_err().contains("not answered"));
         assert!(clock.elapsed() < Duration::from_secs(1));
         assert!(
-            within(S, || -> Result<(), String> { panic!("on purpose") })
+            within(S, || -> Result<(), String> { panic!("on purpose") }, || ())
                 .unwrap_err()
                 .contains("panic")
         );

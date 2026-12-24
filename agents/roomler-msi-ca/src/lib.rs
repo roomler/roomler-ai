@@ -169,6 +169,8 @@
 //! - It picks its moment: it watches for 3 s first, and a program that opens a file of
 //!   ours again and again leaves the service running. The desktop app's own runs of
 //!   `roomlerd` come every 10 s: the stop goes between two ([`stop_first::APP_ROUND`]).
+//!   They are over before the next question, so they are read from the list of the
+//!   processes, taken one after another.
 //! - It waits for the program of ours that started `msiexec`: the updater starts the
 //!   watcher of its install after that.
 //! - [`msi::StartServiceAgain`]: immediate, as the install ends in an error or is

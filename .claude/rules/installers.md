@@ -168,6 +168,7 @@ paths:
 - `StopServiceFirst` stands right before `InstallValidate`: after everything slow, and before both looks of an upgrade. It runs in an upgrade, a repair and a reinstall, never in an uninstall or in the old product's removal.
 - Nothing is stopped while the updater that started the run lives: it starts the watcher of its install only after `msiexec`.
 - Another program at our files, no answer or no right to stop: the service runs through the look, and its own step stops it later. A program is the service's only where every process between it and the host runs a file of the package: the host starts the desktop app too, whose `roomlerd service status` every 10 s is the app's.
+- That run can be over in 19 ms, and a missed one means a stop at its worst moment. So the action's time passes in `watch`, never in a plain `sleep`, and every list of the processes is `Live::list`, which keeps those runs. Nothing there may wait with `recv_timeout`: it comes back with the scheduler's tick, 15 ms later. While the service is away the app runs twice a round.
 - Every way out that does not install starts the service again (`StartServiceAfterError`, `StartServiceAfterCancel`), and only where this run stopped it.
 
 ⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113, `docs/installation.md`).

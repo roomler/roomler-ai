@@ -2068,7 +2068,7 @@ there, by an action of the NEW package: it counts from the first update INTO a r
 
 | Action | Runs | Does |
 |---|---|---|
-| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:951`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:122`, `stop_first`) |
+| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:951`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:129`, `stop_first`) |
 | `StartServiceAfterError`, `StartServiceAfterCancel` (`main.wxs:954`) | as an install ends in an error or is cancelled, after its rollback | start the service, where `StopServiceFirst` stopped it and it does not run yet. A service a person had stopped before stays stopped |
 
 ```mermaid
@@ -2079,7 +2079,7 @@ flowchart TD
     U -->|no| T
     U -->|yes| H{"watched for 3 s or more: is nobody else at our files, nor due there?"}
     H -->|"somebody stays, or comes again and again, or no answer"| T
-    H -->|yes| S["stop the service, wait until its processes are gone"]
+    H -->|yes| S["stop the service, wait until its processes are gone,<br/>and for a run of the desktop app that is due just then"]
     S --> H2{"and now, has anybody?"}
     H2 -->|no| L["no look, the files are replaced, the service starts on the new ones"]
     H2 -->|"yes, for 2 s on, or no answer"| B["start the service again"] --> T
@@ -2088,7 +2088,7 @@ flowchart TD
 - **STOPPED is not enough.** The host and what it started have our files open until they are gone.
   In a run where Restart Manager had stopped the service 0.6 s before, the look still came. So the
   step waits for the end of those processes, up to 35 s from the stop.
-- **Who has a file open is asked of the file system** (`service.rs:238`, `using`): the same
+- **Who has a file open is asked of the file system** (`service.rs:243`, `using`): the same
   question Restart Manager puts, without its session. It names a plain handle, a loaded library and a
   running program by their pid, whatever they share. Ours is the service's host and what runs from a
   file of the package, where the host started it itself or through such programs alone. With another
@@ -2098,20 +2098,31 @@ flowchart TD
 - **It picks its moment.** A program that opens a file of ours for a moment can be there in one of the
   looks, and then the service is away for all of it. So the action first watches for 3 s, with the
   service running. Somebody who was there and left is given 11 s to come back. Whoever stays for 5 s, or
-  comes back so often that 20 s hold no such pause, leaves the service running, and the update is as slow
+  comes back so often that 25 s hold no such pause, leaves the service running, and the update is as slow
   as before #5196.
 - **The desktop app is such a program.** A signed-in person's app runs `roomlerd service status` every
-  10 s (`agents/roomler-desktop/src/front/app.js:192`): on one busy PC 47 of 57 took under 0.5 s, the
-  longest 2 s (2026-12-24). They are the app's, not the service's, also where the service's host has
+  10 s (`agents/roomler-desktop/src/front/app.js:192`), from the tray too: 19 to 81 ms long on a test
+  machine, 0.1 to 0.5 s on a busy PC, by Windows' own clock (2026-12-24). They are the app's, not the service's, also where the service's host has
   started the app, as it does after an install and each time it has replaced the app with a newer one. So
-  with the app running the action waits for one of them, 11 s at most, and stops the service where the next is 4 s off or more. A
+  with the app running the action waits for one of them, and stops the service where the next is 4 s off or more. A
   virus scanner that opens the file of each new process is there with it, and counts as the same visit.
+- **The app's runs are read from the list of processes**, because most of them are over before the next
+  question. The action takes one list after another, also while a question is on its way, and every list it
+  takes keeps a program of ours whose parent is the app (`service.rs:455`, `Live::list`). An answer is
+  read against every list since the question before: a run that began and ended in one question was a
+  stranger's until then, 5 of 32 on a PC under load. With no run in 11 s it was missed, so the action
+  watches a second round; after 22 s it takes the app for one that asks nothing.
+- **While the service is away the app runs `roomlerd` twice in each round**, 0.2 s in all, by the same
+  clock (`probe_service_state`, `agents/roomler-desktop/src/commands.rs:4244`). Where the stop took so
+  long that a run is due within 2 s, the action waits for it to pass, 3 s at most. From its end to the
+  end of the second look it was 0.5 s at the longest in 39 installs. Neither run starts the service: both are
+  answered before any other part of `roomlerd` (`companion_probe`, `agents/roomlerd/src/service.rs:407`).
 - **It waits for the updater**, because that starts the watcher of its install only after
   `msiexec`: 1 to 5 s later, and its process was gone after up to 11 s (one PC, seven updates). A stop
   before that could end it first, and nobody would watch the install. On a hosted runner the wait
   took 0.8 to 2.5 s, with the service running.
 - **The time offline** stays about what it was: 1.4 to 2.0 s in the hosted cells, 1.1 to 1.3 s
-  without the action. The install itself takes 3 s longer, and with the app running 3 to 17 s, 7 s on
+  without the action. The install itself takes 3 s longer, and with the app running 3 to 12 s, 7 s on
   average, less the time it waits for the updater anyway.
 
 How often a look came with the service away, in hosted installs one after another while a program had
@@ -2127,7 +2138,25 @@ service at the first moment without anybody:
 | 0.2 s, 6 s | 2 of 60 | 0 of 40 |
 | 0.4 s, 10 s, as the app's poll | 4 of 150 | 0 of 120, and 0 of 120 with 0.1 and 0.7 s |
 
-⚠️ **Those are a hosted runner's numbers, with about 135 processes. On a busy PC the watch sees less.** One
+How much of the app's runs the watch sees, by a simulation of this rule with the costs measured on each PC,
+40,000 installs a line. A look with the service away took a run that was missed:
+
+| Processes | One list takes, and the next is there after | Runs of 20 ms seen | of 35 ms | of 50 ms | of 100 ms | of 250 ms | A look with the service away |
+|---|---|---|---|---|---|---|---|
+| 130, runs of 28 to 56 ms | 3 ms, 5 ms | 99.8 % | all | all | all | all | 0 of 40,000 |
+| 430 and load, runs of 19 to 81 ms | 10 ms, 15 ms | 96 % | 99.9 % | all | all | all | 0 of 40,000 |
+| 1,600, runs of 0.1 to 0.5 s | 45 ms, 62 ms | 47 % | 65 % | 79 % | 99 % | all | 0 of 40,000 |
+| the same, slower | 64 ms, 88 ms | 37 % | 50 % | 63 % | 92 % | all | 0 of 40,000 |
+| the same, slower still | 113 ms, 156 ms | 24 % | 33 % | 42 % | 67 % | 99 % | 0.06 % |
+
+The times of the first three lines are measured, whole spreads and not means; the last two are the third with
+longer lists. By the questions alone, as in the first version, it was 0.1, 0.5, 1.0, 1.3 and 1.9 % of the
+installs, and that version missed as many runs in the simulation as on the test machine (3 of 31 idle, 10 of
+32 under load). With one of the inputs wrong by a factor of two it is 0.8 % at most, and 1.7 % with runs half
+as long and lists twice as slow on the last line.
+
+⚠️ **The table of visits above is a hosted runner's, with about 135 processes. On a busy PC the watch sees
+less of everybody but the app.** One
 of its questions took 0.33 s with 1,764 processes, and a visit shorter than that can fall between two. There,
 with the service played by a test, it did not see enough of a visit of 0.05 s every 0.3 s in 1 of 3 tries, of
 0.05 s every 1 s in 4 of 6 and of 0.1 s every 2.5 s in 7 of 8, and stopped the service. By a simulation with
@@ -2153,11 +2182,13 @@ Whoever is named leaves the update as slow as before #5196, and nothing worse.
 - Over a file that somebody else's program has open, or opens again and again, an update is as slow as
   before, because Windows Installer looks either way. The service runs through both looks and stops for its own step alone.
 - **A program that opens one of our files less often than every 3 s is not always seen by the watch**, nor, on a
-  busy PC, one whose visits are shorter than one question. If its next visit falls right into the start of a look (two moments, under 0.1 s and about 0.3 s after the
+  busy PC, one whose visits are shorter than one question. The app's own runs are seen (above). If its next visit falls right into the start of a look (two moments, under 0.1 s and about 0.3 s after the
   service has stopped), the device is offline for as long as the look takes, and comes back by itself: 2 s
   with 135 processes, 209 s for both looks with the 300 programs above. The update takes no longer than
   before #5196. In the lab, with 0.1 s every 4 s, that was 2 of 40 installs in two runs and none of 40 in a
   third. On one busy PC no such program was there in ten minutes.
+- With the app open in the sessions of two or more people, each has a round of its own. Where no moment is
+  clear of all of them, the service runs through the looks, and the update is as slow as before.
 - The service comes back at the end by the package's steps or by the two start actions, and by the check of
   the updater's watcher where the install is ended by force.
 - While Windows tells no path of a program that is just starting or ending, one the service started is
@@ -2180,7 +2211,7 @@ installer-smoke measures both looks in the verbose log
 `/passive`, a repair, runs that fail early, fail late and are cancelled, a service a person had
 stopped, a run without the right, and somebody else's program that has the file open before the
 question, comes during the stop or comes after it, comes and goes, or runs `roomlerd` every 10 s as the app
-does, started by the script and as a child of the service's host. The same package without each of the actions is the
+does, 45 ms long and twice while the service is away, started by the script and as a child of the service's host. The same package without each of the actions is the
 control. `next-update.ps1` reads the same from an update by the newest published release's own updater.
 
 #### The mode a rollback puts back (#5113)

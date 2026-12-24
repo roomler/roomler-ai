@@ -76,12 +76,12 @@ public static int[] Pids(string path) {
   }
 }
 '@
-# Everybody else who has roomlerd.exe open now: not this script, nor who runs from it.
+# Everybody else who has roomlerd.exe open now, not this script; who runs from it says so.
 function Get-OpenBy {
   $by = @(foreach ($id in [Smoke.OpenFile]::Pids($exe)) {
     if ($id -eq $PID) { continue }
     $p = Get-Process -Id $id -ErrorAction SilentlyContinue
-    if ($p.Path -ne $exe) { "$(if ($p) { $p.ProcessName } else { 'a process that is gone' }) ($id)" }
+    "$(if ($p) { $p.ProcessName } else { 'a process that is gone' }) ($id$(if ($p.Path -eq $exe) { ', runs from it' }))"
   })
   if ($by) { $by -join ', ' } else { 'nobody any more' }
 }
