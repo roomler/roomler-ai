@@ -5449,8 +5449,9 @@ fn take_ask_away(ask: &std::path::Path) {
 
 /// The helper's rule for this run: try the held release again when somebody `asked` later
 /// than all that `before` knows, the records as the run found them. An older ask was
-/// answered, or came before that release was held. A record's time that is still to come
-/// says nothing: the clock was ahead when it was written.
+/// answered, or came before that release was held. A time that is still to come says
+/// nothing: the clock was ahead when a record was written, and an ask dated ahead would be
+/// later than every try that follows it.
 #[cfg(any(unix, test))]
 fn helper_rule(
     asked: Option<u64>,
@@ -5463,6 +5464,12 @@ fn helper_rule(
         .filter(|at| *at <= now_unix)
         .max()
         .unwrap_or(0);
+    if asked.is_some_and(|at| at > now_unix) {
+        tracing::warn!(
+            "update-helper: an ask for the held release is dated later than now; it is no ask"
+        );
+        return HeldRule::LeaveAlone;
+    }
     if asked.is_some_and(|at| at > last) {
         tracing::warn!("update-helper: asked for the release this device holds back");
         HeldRule::TryAgain
@@ -5474,20 +5481,35 @@ fn helper_rule(
 /// The Linux helper's start, with `installed` the release it finds: its records brought up
 /// to date, and its rule. The ask is read against the records from before: that an older
 /// release was put back is noted only now, and an ask that followed it is no older ask.
-/// The ask goes at every run, whatever the run then does, so it never answers for a later
-/// release.
+/// The ask goes here, whatever the run then does, so it never answers for a later release.
+/// A run that ends before this (opted out, just installed, a system install's) leaves it,
+/// and the next run judges it by its time.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn helper_opens(
     store: &crate::held_release::Store,
     ask: &std::path::Path,
     installed: &str,
-    now_unix: u64,
 ) -> HeldRule {
     let before = store.records();
     store.helper_starts(installed);
-    let rule = helper_rule(ask_made(ask), &before, now_unix);
+    // The clock after the ask's own time: one that is made meanwhile is not of a time to come.
+    let asked = ask_made(ask);
+    let rule = helper_rule(asked, &before, now_unix());
     take_ask_away(ask);
     rule
+}
+
+/// The helper's run under `rule` ended before it could install anything: the feed was not
+/// reached, or the download failed. An ask it had is used up all the same.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn say_an_unanswered_ask(rule: HeldRule) {
+    if rule == HeldRule::TryAgain {
+        tracing::warn!(
+            "update-helper: the ask for the held release is used up by this run, which did not \
+             get to install it; to ask again, run `{}`",
+            crate::held_release::RETRY
+        );
+    }
 }
 
 /// Where the ask for a held release lies for this platform's helper.
@@ -5806,9 +5828,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// #5125 — whether a push that names `tag` names the release held back here.
+/// #5125 — whether a push that names `tag` names the newest release held back here: the one
+/// the root helper would install if it is asked. An ask names none, so a pin on an older one
+/// that is held back too would have the newest tried again.
 fn pins_the_held_release(tag: &str, records: Vec<crate::held_release::Record>) -> bool {
-    crate::held_release::held(&records, tag, env!("CARGO_PKG_VERSION")).is_some()
+    crate::held_release::to_tell(&records, env!("CARGO_PKG_VERSION"))
+        .is_some_and(|newest| parse_version(&newest.version) == parse_version(tag))
 }
 
 /// The [`run_periodic`] body wherever a root update helper owns updates:
@@ -5882,20 +5907,23 @@ async fn forward_triggers_to(
                 } else if let UpdateAsk::Operator(Push { pin: Some(tag), .. }) = ask {
                     // Deliberate: pins do NOT cross the trigger boundary
                     // (see MACOS_UPDATE_TRIGGER — content is untrusted).
-                    // The helper installs LATEST; a pinned downgrade is a
-                    // manual root install by design, on both platforms.
+                    // The helper installs LATEST, or leaves it alone (#5125); a
+                    // pinned downgrade is a manual root install by design, on
+                    // both platforms.
                     if cfg!(target_os = "macos") {
                         tracing::warn!(
                             %tag,
                             "rc:agent.update pin ignored on macOS — the update helper installs \
-                             the latest release; pinned installs are manual (sudo installer -pkg …)"
+                             the latest release, unless this device holds it back; pinned \
+                             installs are manual (sudo installer -pkg …)"
                         );
                     } else {
                         tracing::warn!(
                             %tag,
                             "rc:agent.update pin ignored — the root update helper \
-                             (roomler-update.service) installs the latest release; a pinned \
-                             install is manual (sudo apt-get install ./<deb>, or the tarball)"
+                             (roomler-update.service) installs the latest release, unless \
+                             this device holds it back; a pinned install is manual \
+                             (sudo apt-get install ./<deb>, or the tarball)"
                         );
                     }
                 }
@@ -6151,8 +6179,7 @@ pub async fn run_update_helper(stop: impl std::future::Future<Output = ()>) -> a
         // It never waits, so it never reads the stop signal either.
         drop(stop);
         let store = crate::held_release::Store::here();
-        let now = now_unix();
-        let rule = helper_opens(&store, &helper_ask(), env!("CARGO_PKG_VERSION"), now);
+        let rule = helper_opens(&store, &helper_ask(), env!("CARGO_PKG_VERSION"));
         match check_once_with(rule, &Asker::Timer).await {
             CheckOutcome::UpToDate { current, latest } => {
                 tracing::info!(%current, %latest, "update-helper: up to date");
@@ -6165,6 +6192,7 @@ pub async fn run_update_helper(stop: impl std::future::Future<Output = ()>) -> a
             // #1755 — no early retry here: the unit owns this helper's cadence.
             CheckOutcome::Skipped(reason) | CheckOutcome::Unreachable(reason) => {
                 tracing::info!(%reason, "update-helper: check skipped");
+                say_an_unanswered_ask(rule);
                 Ok(())
             }
             CheckOutcome::UpdateReady {
@@ -6322,6 +6350,7 @@ mod mac_gate {
             }
             Err(CheckOutcome::Skipped(reason) | CheckOutcome::Unreachable(reason)) => {
                 tracing::info!(%reason, "update-helper: check skipped");
+                say_an_unanswered_ask(rule);
                 return Ok(Ended::Done);
             }
             Err(CheckOutcome::HeldBack { why, .. } | CheckOutcome::WaitsForRestart { why, .. }) => {
@@ -6383,6 +6412,7 @@ mod mac_gate {
             } => (current, latest, installer_path),
             CheckOutcome::Skipped(reason) | CheckOutcome::Unreachable(reason) => {
                 tracing::info!(%reason, "update-helper: download skipped");
+                say_an_unanswered_ask(rule);
                 return Ok(Ended::Done);
             }
             CheckOutcome::HeldBack { why, .. } | CheckOutcome::WaitsForRestart { why, .. } => {
@@ -9411,6 +9441,25 @@ mod tests {
             HeldRule::TryAgain,
             "none known"
         );
+        // An ask from a time to come would be later than every try that follows it.
+        for (asked, rule) in [(now, HeldRule::TryAgain), (now + 1, HeldRule::LeaveAlone)] {
+            let held = [a_record(Cause::InstallFailed, 2)];
+            assert_eq!(helper_rule(Some(asked), &held, now), rule, "{asked}");
+        }
+    }
+
+    /// #5125 — an ask whose run did not get to the feed is gone, and the helper's log says so.
+    #[test]
+    fn a_run_that_could_not_look_says_that_the_ask_is_used_up() {
+        let log = crate::peer::files_log_tests::Logged::start(tracing::Level::WARN);
+        say_an_unanswered_ask(HeldRule::LeaveAlone);
+        assert_eq!(log.text(), "", "nobody asked");
+        say_an_unanswered_ask(HeldRule::TryAgain);
+        let said = log.text();
+        assert!(
+            said.contains("used up by this run") && said.contains("--retry-held"),
+            "{said}"
+        );
     }
 
     /// #5125 — the ask is for one run: whatever lies at its path goes, so it never answers
@@ -9423,7 +9472,7 @@ mod tests {
         let store = crate::held_release::Store::at(&tmp.path().join("root"));
         let canary = tmp.path().join("canary");
         std::fs::write(&canary, b"keep").expect("canary");
-        let opens = || helper_opens(&store, &ask, "0.4.9989", now_unix());
+        let opens = || helper_opens(&store, &ask, "0.4.9989");
         assert_eq!(opens(), HeldRule::LeaveAlone, "nothing there");
 
         std::fs::create_dir(&ask).expect("a planted folder");
@@ -9456,19 +9505,12 @@ mod tests {
             || crate::held_release::held(&store.records(), "0.4.9990", "0.4.9989").is_some();
         store.helper_installed("agent-v0.4.9990");
         queue_update_check_at(&ask).expect("ask");
-        let later = now_unix() + 60;
-        assert_eq!(
-            helper_opens(&store, &ask, "0.4.9989", later),
-            HeldRule::TryAgain
-        );
+        assert_eq!(helper_opens(&store, &ask, "0.4.9989"), HeldRule::TryAgain);
         assert!(
             holds(),
             "noted all the same, for a try that does not get in"
         );
-        assert_eq!(
-            helper_opens(&store, &ask, "0.4.9989", later),
-            HeldRule::LeaveAlone
-        );
+        assert_eq!(helper_opens(&store, &ask, "0.4.9989"), HeldRule::LeaveAlone);
         // An ask that is older than that note is none.
         queue_update_check_at(&ask).expect("ask");
         let old = std::time::SystemTime::now() - Duration::from_secs(3600);
@@ -9477,14 +9519,13 @@ mod tests {
             .open(&ask)
             .expect("open");
         file.set_modified(old).expect("its time");
-        assert_eq!(
-            helper_opens(&store, &ask, "0.4.9989", later),
-            HeldRule::LeaveAlone
-        );
+        assert_eq!(helper_opens(&store, &ask, "0.4.9989"), HeldRule::LeaveAlone);
     }
 
-    /// #5125 — a push that names the release this device holds back is the one pin that
-    /// reaches the root helper, as a file beside the wake that names nothing.
+    /// #5125 — a push that names the newest release this device holds back is the one pin
+    /// that reaches the root helper, as a file beside the wake that names nothing. The
+    /// helper would answer an ask with that newest one, so a pin on an older one that is held
+    /// back too asks for nothing.
     #[tokio::test]
     async fn a_pin_on_the_held_release_asks_the_helper_to_try_it_again() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -9492,14 +9533,20 @@ mod tests {
         let ask = try_again_path(&wake);
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let (trigger_tx, trigger_rx) = tokio::sync::mpsc::channel(4);
-        let here = vec![a_record(crate::held_release::Cause::RolledBack, 0)];
+        let mut newest = a_record(crate::held_release::Cause::RolledBack, 0);
+        newest.version = "0.4.9991".into();
+        let older = a_record(crate::held_release::Cause::InstallFailed, 2);
+        let here = vec![newest, older];
+        let log = crate::peer::files_log_tests::Logged::start(tracing::Level::WARN);
         let book = AskBook::default();
         let forwarding = forward_triggers_to(&wake, &book, shutdown_rx, trigger_rx);
         let pushing = async {
             for (pin, asked) in [
                 (None, false),
                 (Some("agent-v0.4.9989"), false),
-                (Some("agent-v0.4.9990"), true),
+                (Some("agent-v0.4.9990"), false),
+                (Some("agent-v0.4.9992"), false),
+                (Some("agent-v0.4.9991"), true),
             ] {
                 let push = UpdateAsk::Operator(a_push(pin));
                 trigger_tx.send(push).await.expect("push");
@@ -9515,6 +9562,20 @@ mod tests {
             shutdown_tx.send(true).expect("shutdown");
         };
         holding(here, async { tokio::join!(forwarding, pushing) }).await;
+        let said = log.text();
+        let about = |tag: &str| -> String {
+            let of = |line: &&str| line.contains(tag);
+            said.lines().filter(of).collect::<Vec<_>>().join("\n")
+        };
+        for ignored in ["agent-v0.4.9989", "agent-v0.4.9990", "agent-v0.4.9992"] {
+            let said = about(ignored);
+            assert!(
+                said.contains("pin ignored") && said.contains("unless this device holds it back"),
+                "{ignored}: {said}"
+            );
+        }
+        let followed = about("agent-v0.4.9991");
+        assert!(!followed.contains("pin ignored"), "{followed}");
     }
 
     /// A push, on a host whose helper owns updates, writes the wake file and

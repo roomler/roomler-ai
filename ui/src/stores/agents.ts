@@ -1445,7 +1445,8 @@ export const useAgentStore = defineStore('agents', () => {
    *  `triggerUpdate`. MANAGE_AGENTS. A row the server did not push carries
    *  `refused` (a sentence) and `refused_code`: `pin_downgrade` (FR-2),
    *  `version_unreported` (#3565: a pin to a row with no reported version,
-   *  unless forced), `primary_org` or `auto_update_off` (FR-67 P7). */
+   *  unless forced), `primary_org` or `auto_update_off` (FR-67 P7), `held_back`
+   *  (#5125: the newest release is the one the device leaves alone). */
   async function triggerUpdateAll(tenantId: string, deadlineSecs?: number): Promise<BulkUpdateResponse> {
     const resp = await api.post<BulkUpdateResponse>(
       `/tenant/${tenantId}/agent/update`,

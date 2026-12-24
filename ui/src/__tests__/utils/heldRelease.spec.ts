@@ -12,29 +12,46 @@ const rolledBack: HeldRelease = { version: '0.4.256', cause: 'rolled_back', trie
 const putBack: HeldRelease = { version: '0.4.256', cause: 'put_back', tries: 0 }
 const NOW = 1_795_000_000_000
 
+/** The caps of a device that updates itself, with this release held back. */
+const caps = (held_release: HeldRelease, update_mode = 'self') => ({ update_mode, held_release })
+
 describe('#5125 — a release the device holds back', () => {
   it('says nothing with no word', () => {
-    for (const none of [undefined, null, {}]) {
+    for (const none of [undefined, null, {}, caps({})]) {
       expect(heldChip(none)).toBeNull()
       expect(heldSentence(none)).toBe('')
     }
   })
 
   it('says which release, why, and what happens next', () => {
-    expect(heldChip(failed)?.text).toBe('0.4.256 held back')
-    expect(heldSentence(failed)).toContain('its install failed there 2 times')
+    expect(heldChip(caps(failed))?.text).toBe('0.4.256 held back')
+    expect(heldSentence(caps(failed))).toContain('its install failed there 2 times')
     // The crash word's own terms (`crashSentence`), so the two markers agree.
-    expect(heldSentence(rolledBack)).toContain('0.4.256 alone: it crash-looped there and the device rolled itself back')
+    expect(heldSentence(caps(rolledBack))).toContain('0.4.256 alone: it crash-looped there and the device rolled itself back')
     // An older release was put back, by whom the device does not know: no crash loop.
-    expect(heldSentence(putBack)).toContain('0.4.256 alone: an older release was put back there after it.')
-    expect(heldSentence({ version: '0.4.256', cause: 'a-newer-word' })).toContain('0.4.256')
+    expect(heldSentence(caps(putBack))).toContain('0.4.256 alone: an older release was put back there after it.')
+    expect(heldSentence(caps({ version: '0.4.256', cause: 'a-newer-word' }))).toContain('0.4.256')
     for (const held of [failed, rolledBack, putBack]) {
-      expect(heldSentence(held)).toContain('next release installs by itself')
+      expect(heldSentence(caps(held))).toContain('next release installs by itself')
       // The way out that works on every such device. The CLI's push is refused for a Mac,
       // for a Linux device whose root helper installs, and where the server has it off.
-      expect(heldSentence(held)).toContain('run "roomlerd self-update --retry-held" on the device')
-      expect(heldSentence(held)).not.toContain('--pin')
+      expect(heldSentence(caps(held))).toContain('run "roomlerd self-update --retry-held" on the device')
+      expect(heldSentence(caps(held))).not.toContain('--pin')
       expect(heldShort(held)).toContain('leaves 0.4.256 alone')
+    }
+  })
+
+  it('promises the next release only where the device updates itself', () => {
+    // Switched off there, driven by another organization's settings, or not said.
+    for (const device of [caps(failed, 'off'), caps(failed, 'primary_org'), { held_release: failed }]) {
+      const dropped = pushChip({ push_id: 'p', state: 'dropped' }, null, NOW, device)
+      const older = pushChip({ push_id: 'p', state: 'held_back', version: '0.4.255' }, null, NOW, device)
+      for (const text of [heldSentence(device), heldChip(device)?.tooltip, dropped?.tooltip, older?.tooltip]) {
+        expect(text).toContain('alone')
+        expect(text).not.toContain('installs by itself')
+      }
+      expect(heldSentence(device)).toContain('0.4.256 alone: its install failed there 2 times. To have it try')
+      expect(heldChip(device)?.text).toBe('0.4.256 held back')
     }
   })
 
@@ -43,8 +60,8 @@ describe('#5125 — a release the device holds back', () => {
     // From a device whose caps do not say it: the word names the release itself.
     const chip = pushChip(word, null, NOW)
     expect(chip?.text).toBe('0.4.256 held back')
-    const dropped = pushChip({ push_id: 'p', state: 'dropped' }, null, NOW, failed)
-    for (const text of [heldSentence(failed), chip?.tooltip, dropped?.tooltip]) {
+    const dropped = pushChip({ push_id: 'p', state: 'dropped' }, null, NOW, caps(failed))
+    for (const text of [heldSentence(caps(failed)), chip?.tooltip, dropped?.tooltip]) {
       expect(text).toBeTruthy()
       expect(text).not.toMatch(/push again|try again/i)
     }
@@ -55,12 +72,12 @@ describe('#5125 — a release the device holds back', () => {
   it('leaves a declined push to its own marker, and no other push', () => {
     const word = { push_id: 'p', state: 'held_back', version: '0.4.256' }
     const push = (push_id: string): SentPush => ({ push_id, waits: true, deadline_secs: 900, sent_at_ms: NOW })
-    expect(pushChip(word, push('p'), NOW, failed)).toBeNull()
-    expect(pushChip(word, null, NOW, failed)).toBeNull()
+    expect(pushChip(word, push('p'), NOW, caps(failed))).toBeNull()
+    expect(pushChip(word, null, NOW, caps(failed))).toBeNull()
     // The word stays for an hour. A push sent in that hour is not answered by it.
-    expect(pushChip(word, push('q'), NOW, failed)?.text).toBe('update sent, no answer yet')
+    expect(pushChip(word, push('q'), NOW, caps(failed))?.text).toBe('update sent, no answer yet')
     // The marker names the newest release that is left alone; a push can meet an older one.
-    expect(pushChip({ ...word, version: '0.4.255' }, null, NOW, failed)?.text).toBe('0.4.255 held back')
+    expect(pushChip({ ...word, version: '0.4.255' }, null, NOW, caps(failed))?.text).toBe('0.4.255 held back')
   })
 
   it('ends the push it declined', () => {
@@ -69,8 +86,7 @@ describe('#5125 — a release the device holds back', () => {
   })
 
   it('is no refusal of every push: the device takes the next release', () => {
-    const caps = { update_mode: 'self', held_release: failed }
-    expect(updateRefusal(caps)).toBeNull()
+    expect(updateRefusal(caps(failed))).toBeNull()
     expect(refusalShort('held_back')).toContain('leaves the newest release alone')
     const refused = { agent_id: 'a', delivered: false, refused: 'x', refused_code: 'held_back' }
     expect(pushLine(refused)).toContain('leaves the newest release alone')

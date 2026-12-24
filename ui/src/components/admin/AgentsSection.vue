@@ -328,29 +328,29 @@
             </FactChip>
             <!-- #5125 — the one release this device leaves alone, and why. -->
             <FactChip
-              v-if="item.kind === 'agent' && agentFor(item) && heldChip(agentFor(item)!.capabilities?.held_release)"
+              v-if="item.kind === 'agent' && agentFor(item) && heldChip(agentFor(item)!.capabilities)"
               size="x-small"
               variant="tonal"
               class="mt-1"
               prepend-icon="mdi-package-variant-remove"
-              :color="heldChip(agentFor(item)!.capabilities?.held_release)!.color"
-              :explain="heldChip(agentFor(item)!.capabilities?.held_release)!.tooltip"
+              :color="heldChip(agentFor(item)!.capabilities)!.color"
+              :explain="heldChip(agentFor(item)!.capabilities)!.tooltip"
               data-testid="agent-held-chip"
             >
-              {{ heldChip(agentFor(item)!.capabilities?.held_release)!.text }}
+              {{ heldChip(agentFor(item)!.capabilities)!.text }}
             </FactChip>
             <!-- #5132 — the release that is installed and waits for its file. -->
             <FactChip
-              v-if="item.kind === 'agent' && agentFor(item) && waitingChip(agentFor(item)!.capabilities?.held_file)"
+              v-if="item.kind === 'agent' && agentFor(item) && waitingChip(agentFor(item)!.capabilities)"
               size="x-small"
               variant="tonal"
               class="mt-1"
               prepend-icon="mdi-restart"
-              :color="waitingChip(agentFor(item)!.capabilities?.held_file)!.color"
-              :explain="waitingChip(agentFor(item)!.capabilities?.held_file)!.tooltip"
+              :color="waitingChip(agentFor(item)!.capabilities)!.color"
+              :explain="waitingChip(agentFor(item)!.capabilities)!.tooltip"
               data-testid="agent-waiting-chip"
             >
-              {{ waitingChip(agentFor(item)!.capabilities?.held_file)!.text }}
+              {{ waitingChip(agentFor(item)!.capabilities)!.text }}
             </FactChip>
             <!-- FR-156 P2a — an update push: sent and not answered yet, or
                  the device's own word for it (waits, installing, dropped). -->
@@ -790,27 +790,27 @@
                   </FactChip>
                   <!-- #5125 — the one release this device leaves alone, and why. -->
                   <FactChip
-                    v-if="heldChip(agentFor(item)!.capabilities?.held_release)"
+                    v-if="heldChip(agentFor(item)!.capabilities)"
                     size="x-small"
                     variant="tonal"
                     prepend-icon="mdi-package-variant-remove"
-                    :color="heldChip(agentFor(item)!.capabilities?.held_release)!.color"
-                    :explain="heldChip(agentFor(item)!.capabilities?.held_release)!.tooltip"
+                    :color="heldChip(agentFor(item)!.capabilities)!.color"
+                    :explain="heldChip(agentFor(item)!.capabilities)!.tooltip"
                     data-testid="agent-held-chip"
                   >
-                    {{ heldChip(agentFor(item)!.capabilities?.held_release)!.text }}
+                    {{ heldChip(agentFor(item)!.capabilities)!.text }}
                   </FactChip>
                   <!-- #5132 — the release that is installed and waits for its file. -->
                   <FactChip
-                    v-if="waitingChip(agentFor(item)!.capabilities?.held_file)"
+                    v-if="waitingChip(agentFor(item)!.capabilities)"
                     size="x-small"
                     variant="tonal"
                     prepend-icon="mdi-restart"
-                    :color="waitingChip(agentFor(item)!.capabilities?.held_file)!.color"
-                    :explain="waitingChip(agentFor(item)!.capabilities?.held_file)!.tooltip"
+                    :color="waitingChip(agentFor(item)!.capabilities)!.color"
+                    :explain="waitingChip(agentFor(item)!.capabilities)!.tooltip"
                     data-testid="agent-waiting-chip"
                   >
-                    {{ waitingChip(agentFor(item)!.capabilities?.held_file)!.text }}
+                    {{ waitingChip(agentFor(item)!.capabilities)!.text }}
                   </FactChip>
                   <!-- FR-156 P2a — the same push marker as the table view's. -->
                   <FactChip
@@ -1023,16 +1023,16 @@
                           {{ installSentence(agentFor(item)!.capabilities?.last_install) }}
                         </dd>
                       </template>
-                      <template v-if="heldSentence(agentFor(item)?.capabilities?.held_release)">
+                      <template v-if="heldSentence(agentFor(item)?.capabilities)">
                         <dt>Held back</dt>
                         <dd data-testid="agent-held-sentence">
-                          {{ heldSentence(agentFor(item)?.capabilities?.held_release) }}
+                          {{ heldSentence(agentFor(item)?.capabilities) }}
                         </dd>
                       </template>
-                      <template v-if="waitingSentence(agentFor(item)?.capabilities?.held_file)">
+                      <template v-if="waitingSentence(agentFor(item)?.capabilities)">
                         <dt>Waits for a restart</dt>
                         <dd data-testid="agent-waiting-sentence">
-                          {{ waitingSentence(agentFor(item)?.capabilities?.held_file) }}
+                          {{ waitingSentence(agentFor(item)?.capabilities) }}
                         </dd>
                       </template>
                       <template v-if="agentFor(item) && codecChips(agentFor(item)!).length > 0">
@@ -1949,13 +1949,7 @@ function crashChipFor(a: Agent) {
  *  it. "Sent, no answer yet" until a word names the push. */
 function pushChipFor(a: Agent) {
   const caps = a.capabilities
-  return pushChip(
-    caps?.update_wait,
-    agentStore.sentPushes[a.id],
-    Date.now(),
-    caps?.held_release,
-    caps?.held_file,
-  )
+  return pushChip(caps?.update_wait, agentStore.sentPushes[a.id], Date.now(), caps)
 }
 
 /** FR-27 — the companion version to display, or `''` when there is nothing
@@ -2043,8 +2037,8 @@ function cardHasChips(row: DeviceRow): boolean {
     credentialChip(a.token_expires_at) ||
     stallChip(a) ||
     installChipFor(a) ||
-    heldChip(a.capabilities?.held_release) ||
-    waitingChip(a.capabilities?.held_file) ||
+    heldChip(a.capabilities) ||
+    waitingChip(a.capabilities) ||
     pushChipFor(a) ||
     crashChipFor(a) ||
     remoteConfigChip(a) ||

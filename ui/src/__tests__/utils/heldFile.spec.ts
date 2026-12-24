@@ -8,23 +8,23 @@ import { updateStallChip } from '@/utils/updateStall'
 import { pushChip, pushFollowed, type SentPush } from '@/utils/updateWait'
 
 const held: HeldFile = { version: '0.4.256', file: 'held' }
+const self = (held_file?: HeldFile) => ({ held_file, update_mode: 'self' })
 const NOW = 1_795_000_000_000
 const sent: SentPush = { push_id: 'p1', waits: true, deadline_secs: 900, sent_at_ms: NOW }
 
 describe('#5132 — an installed release whose file waits', () => {
   it('says nothing with no word', () => {
-    for (const none of [undefined, null, {}, { file: 'held' }]) {
+    for (const none of [undefined, null, {}, self(), self({ file: 'held' })]) {
       expect(waitingChip(none)).toBeNull()
       expect(waitingSentence(none)).toBe('')
     }
   })
 
   it('says which release, why, and that a restart finishes it, in every state of the file', () => {
-    expect(waitingChip(held)?.text).toBe('0.4.256 waits for a restart')
-    expect(waitingSentence(held)).toContain('another program has the old roomlerd.exe open')
-    expect(waitingSentence({ ...held, file: 'free' })).toContain("at the device's next update check")
+    expect(waitingChip(self(held))?.text).toBe('0.4.256 waits for a restart')
+    expect(waitingSentence(self(held))).toContain('another program has the old roomlerd.exe open')
     for (const file of ['held', 'free', 'unknown', 'a-later-word', undefined]) {
-      const said = waitingSentence({ version: '0.4.256', file })
+      const said = waitingSentence(self({ version: '0.4.256', file }))
       expect(said).toContain('0.4.256 is installed on this device')
       expect(said).toContain('next restart of Windows (Restart, not Shut down)')
       // Not the held-back release's words, and never an advice to send it again.
@@ -32,11 +32,26 @@ describe('#5132 — an installed release whose file waits', () => {
     }
   })
 
+  it('promises an update check only where the device makes one, and within a day', () => {
+    const check = /update check|lets go/
+    const free = waitingSentence(self({ ...held, file: 'free' }))
+    expect(free).toContain('goes in at an update check within a day, or at the next restart')
+    expect(waitingSentence(self(held))).toMatch(check)
+    // Off, a package manager's, a later word, and an agent that does not say.
+    for (const update_mode of ['off', 'package', 'later', undefined]) {
+      for (const file of ['held', 'free', 'unknown']) {
+        const said = waitingSentence({ held_file: { ...held, file }, update_mode })
+        expect(said).not.toMatch(check)
+        expect(said).toMatch(/goes in at the next restart of Windows \(Restart, not Shut down\)\.$/)
+      }
+    }
+  })
+
   it('answers a push in a word of its own, and once a row where the caps have it too', () => {
     const word = { push_id: 'p1', state: 'waits_for_restart', version: '0.4.256' }
     expect(pushFollowed(word, sent, NOW + 1000)).toBe(false)
-    for (const waiting of [{ ...held, version: '0.4.255' }, null, undefined]) {
-      const chip = pushChip(word, sent, NOW + 1000, null, waiting)
+    for (const caps of [self({ ...held, version: '0.4.255' }), self(), null, undefined]) {
+      const chip = pushChip(word, sent, NOW + 1000, caps)
       expect(chip?.text).toBe('0.4.256 waits for a restart')
       expect(chip?.color).toBe('warning')
       expect(chip?.tooltip).not.toMatch(/push|again|held back/i)
@@ -47,11 +62,11 @@ describe('#5132 — an installed release whose file waits', () => {
     expect(pushChip(bare, sent, NOW + 1000)?.text).toBe('the update waits for a restart')
     // `waitingChip` says it already for the release the caps name.
     for (const answer of [word, bare]) {
-      expect(pushChip(answer, sent, NOW + 1000, null, held)).toBeNull()
+      expect(pushChip(answer, sent, NOW + 1000, self(held))).toBeNull()
     }
     // A push that nobody answered yet is not hidden by an answer to an earlier one.
     const earlier = { ...word, push_id: 'p0' }
-    expect(pushChip(earlier, sent, NOW + 1000, null, held)?.text).toContain('sent')
+    expect(pushChip(earlier, sent, NOW + 1000, self(held))?.text).toContain('sent')
   })
 
   it('never blocks the update menu', () => {

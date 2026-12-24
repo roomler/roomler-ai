@@ -75,13 +75,13 @@ describe('AgentsSection — an update push\'s deadline (FR-156 P2a, W14)', () =>
     const chips = byTestId('agent-waiting-chip')
     expect(chips).toHaveLength(2)
     for (const chip of chips) {
-      expect(attr(chip, 'v-if')).toContain('waitingChip(agentFor(item)!.capabilities?.held_file)')
+      expect(attr(chip, 'v-if')).toContain('waitingChip(agentFor(item)!.capabilities)')
     }
     expect(byTestId('agent-waiting-sentence')).toHaveLength(1)
     expect(byTestId('update-all-waiting')).toHaveLength(1)
-    expect(source).toMatch(/function cardHasChips[\s\S]*?waitingChip\(a\.capabilities\?\.held_file\)/)
+    expect(source).toMatch(/function cardHasChips[\s\S]*?waitingChip\(a\.capabilities\)/)
     // Which of the two shows is `pushChip`'s to say, from the caps' own word.
-    expect(source).toMatch(/return pushChip\([\s\S]*?caps\?\.held_file,?\s*\)/)
+    expect(source).toMatch(/return pushChip\([\s\S]*?, caps\)/)
   })
 
   it('opens a dialog for one device\'s push, rather than pushing on the click', () => {

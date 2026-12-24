@@ -22,18 +22,27 @@ export interface HeldFile {
   file?: string
 }
 
-/** Why it waits and what puts it in, or '' with nothing waiting. */
-export function waitingSentence(waiting: HeldFile | null | undefined): string {
+/** What the waiting release's words read of the device's caps. */
+export interface WaitingCaps {
+  held_file?: HeldFile
+  update_mode?: string
+}
+
+/** Why it waits and what puts it in, or '' with nothing waiting. An update check puts
+ *  it in only on a device that says it updates itself. */
+export function waitingSentence(caps: WaitingCaps | null | undefined): string {
+  const waiting = caps?.held_file
   if (!waiting?.version) return ''
   const restart = 'at the next restart of Windows (Restart, not Shut down)'
+  const checks = caps?.update_mode === 'self'
   let why = 'its roomlerd.exe was in use when the update ran'
   let when = restart
   if (waiting.file === 'held') {
     why = 'another program has the old roomlerd.exe open'
-    when = `${restart}, or at a later update check, once that program lets go`
+    if (checks) when = `${restart}, or at a later update check, once that program lets go`
   } else if (waiting.file === 'free') {
     why = 'another program had the old roomlerd.exe open when the update ran'
-    when = `at the device's next update check, or ${restart}`
+    if (checks) when = `at an update check within a day, or ${restart}`
   }
   return (
     `${waiting.version} is installed on this device, which still runs the version before it: ` +
@@ -42,11 +51,12 @@ export function waitingSentence(waiting: HeldFile | null | undefined): string {
 }
 
 /** The row's marker, or `null` with nothing waiting. */
-export function waitingChip(waiting: HeldFile | null | undefined): HealthChip | null {
+export function waitingChip(caps: WaitingCaps | null | undefined): HealthChip | null {
+  const waiting = caps?.held_file
   if (!waiting?.version) return null
   return {
     text: `${waiting.version} waits for a restart`,
     color: 'warning',
-    tooltip: waitingSentence(waiting),
+    tooltip: waitingSentence(caps),
   }
 }

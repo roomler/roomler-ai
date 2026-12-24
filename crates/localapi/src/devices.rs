@@ -132,9 +132,9 @@ pub struct DeviceRowLite {
     pub is_self: bool,
     /// FR-168 — the device's word for an update push (FR-156's
     /// `update_wait`): `waiting` with what it waits for and until when,
-    /// `installing`, `up_to_date`, `done`, `dropped`, `held_back`,
-    /// `waits_for_restart`. The server gives it
-    /// only to a device flagged to push (`cli_origin.update_push`), so a
+    /// `installing`, `up_to_date`, `done`, `dropped`, `held_back` (#5125: it leaves
+    /// that release alone), `waits_for_restart` (#5132). The server gives it only to a
+    /// device flagged to push (`cli_origin.update_push`), so a
     /// release script reads a waiting row instead of blocking on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_wait: Option<UpdateWaitLite>,
