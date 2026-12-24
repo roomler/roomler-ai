@@ -1511,8 +1511,9 @@ match this node`), and an org-relay grant that needs them is refused.
 * **So do the registration with the OS and the first sample** (#3471,
   `netstate::start`). They ran inline in whatever asked for the monitor first,
   which is the signalling loop just before its first connect, and every other
-  caller waited for them on its own worker. Now `netstate::handle` returns at
-  once. A subscription taken before the monitor is up hears its first delta;
+  caller waited for them on its own worker: 45 s once, on a loaded guest. Now
+  `netstate::handle` returns at once, and a start over 30 s is a WARN. A
+  subscription taken before the monitor is up hears its first delta;
   `snapshot()` is `None` until then, which its readers (a wake's log line, the
   desktop app's facts, a peer's network line) already took for a host without
   the monitor; and where the OS refuses the registration, the subscriptions

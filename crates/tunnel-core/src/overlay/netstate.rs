@@ -821,8 +821,14 @@ fn start<G: Send + 'static>(
     };
     let started = handle.clone();
     tokio::spawn(async move {
-        let first = sampler();
-        let up: Result<_, tokio::task::JoinError> = Ok(register().map(|guard| (guard, first)));
+        let mut up = tokio::task::spawn_blocking(move || Some((register()?, sampler())));
+        let up = match tokio::time::timeout(SLOW_START, &mut up).await {
+            Ok(up) => up,
+            Err(_) => {
+                warn!("netstate: the network monitor is not up after 30 s; timers cover it");
+                up.await
+            }
+        };
         if up.as_ref().is_err_and(|e| e.is_panic()) {
             warn!("netstate: the monitor's start panicked; timers cover it");
         }
