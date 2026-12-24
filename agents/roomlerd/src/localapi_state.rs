@@ -161,8 +161,8 @@ pub struct DaemonState {
     /// `peers()` is simply empty there.
     overlay: watch::Receiver<OverlayView>,
     /// #4367 — does a tenant's overlay runtime still run? `peers()` asks it for
-    /// an org whose control socket is down, because a runtime's view keeps its
-    /// last list after the runtime ends. The daemon's composition passes
+    /// every org it lists (#4461), because a runtime's view keeps its last list
+    /// after the runtime ends. The daemon's composition passes
     /// `overlay::runtime_alive` ([`Self::for_daemon`]); test states built with
     /// the test-only `DaemonState::new` answer yes.
     runtime_alive: RuntimeAlive,
@@ -587,13 +587,19 @@ pub type RuntimeAlive = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// [`org_view`].
 pub type OrgViewRegistry = Arc<Mutex<Vec<(String, watch::Sender<OverlayView>)>>>;
 
-/// The channel the overlay runtime of the org `label` publishes its view to.
+/// #4461 — the channel the overlay runtime of the org `label` publishes its
+/// view to: the one the org has when its loop is spawned again, else a new one.
+/// ⚠️ One an org for the daemon's life, never one a loop: a runtime outlives
+/// the loop that started it, and the next loop re-attaches it with its channel
+/// unread (`overlay::maybe_start`), so a new one could stay empty while the
+/// old one holds the org's live peers.
 pub fn org_view(views: &OrgViewRegistry, label: &str) -> watch::Sender<OverlayView> {
+    let mut views = views.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, tx)) = views.iter().find(|(l, _)| l == label) {
+        return tx.clone();
+    }
     let (tx, _) = watch::channel(OverlayView::default());
-    views
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((label.to_owned(), tx.clone()));
+    views.push((label.to_owned(), tx.clone()));
     tx
 }
 
@@ -607,8 +613,8 @@ impl DaemonState {
     /// #4367 — `runtime_alive` answers, for a tenant, whether its overlay
     /// runtime still runs: `overlay::runtime_alive` in an overlay build, and
     /// `|_| false` in one without the overlay, where nothing is held. `peers()`
-    /// asks it before it lists what an org's mesh holds while that org's
-    /// control socket is down. `DaemonState::new` is test-only, so a
+    /// asks it before it lists what an org's mesh holds, that org's control
+    /// socket up or down. `DaemonState::new` is test-only, so a
     /// production build that composes a state without this answer does not
     /// compile.
     #[allow(clippy::too_many_arguments)] // a daemon-state constructor; grouping would obscure
@@ -2738,11 +2744,11 @@ fn set_aside(stale: &std::path::Path, ts: u64) -> std::io::Result<std::path::Pat
 }
 
 /// #4367 — how one org's peers are listed, decided from that org's own control
-/// socket: live while it is up; kept and marked while it is down and the org's
-/// overlay runtime still runs (the runtime outlives the socket, and its
-/// carriers keep running through the outage); none when the org ended
-/// (disabled, or its loop stopped for good) or its runtime is gone, since a
-/// runtime's view keeps its last list after the runtime ends.
+/// socket and its overlay runtime: live while both are up; kept and marked
+/// while the socket is down and the runtime still runs (the runtime outlives
+/// the socket, and its carriers keep running through the outage); none when the
+/// org ended (disabled, or its loop stopped for good) or its runtime is gone,
+/// the socket up or down (#4461), since a view keeps its last list after that.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Listing {
     Live,
@@ -2752,17 +2758,17 @@ enum Listing {
 
 impl Listing {
     /// `lost_at_ms` is read AFTER `connected` (see `ConnectedGuard`'s drop);
-    /// `runtime_alive` is asked only for a socket that is down.
+    /// `runtime_alive` is not asked for an org that ended.
     fn of(
         connected: bool,
         lost_at_ms: u64,
         ended: bool,
         runtime_alive: impl FnOnce() -> bool,
     ) -> Self {
-        if connected {
-            Self::Live
-        } else if ended || !runtime_alive() {
+        if (!connected && ended) || !runtime_alive() {
             Self::Nothing
+        } else if connected {
+            Self::Live
         } else {
             Self::Kept(ControlDown {
                 since_ms: (lost_at_ms != 0).then_some(lost_at_ms),

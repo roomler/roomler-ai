@@ -5443,8 +5443,8 @@ async fn run_cmd(
         });
     }
     // #4367 — how the LocalAPI tells a tenant's live data plane from a dead
-    // one while that org's control socket is down: its overlay runtime still
-    // runs. A build without the overlay holds no mesh at all.
+    // one, that org's control socket up or down (#4461): its overlay runtime
+    // still runs. A build without the overlay holds no mesh at all.
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     let runtime_alive: localapi_state::RuntimeAlive =
         std::sync::Arc::new(roomlerd::overlay::runtime_alive);

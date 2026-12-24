@@ -259,7 +259,7 @@ brings the old `100.65.0.5 ↔ 100.65.0.6` pair back.
 
 **C2 — #1237, the sibling route war (independent; do first).** Two facts from the design pass:
 each per-org adapter already holds a **narrowed** on-link `/(96+plen)` v6 address
-(`agents/roomlerd/src/overlay.rs:686–688` → `tun.rs:7948–7963`), but `defend_self_route` (`tun.rs:6447`) evicted and
+(`agents/roomlerd/src/overlay.rs:690–692` → `tun.rs:7948–7963`), but `defend_self_route` (`tun.rs:6447`) evicted and
 asserted the **whole /96** on every adapter — the damage was the route-change notification storm, not
 a routing hole; and the same missing notion of "own adapters" made `non_overlay_v4_addrs`
 (`tun.rs:6190`) count the sibling's address as a foreign CGNAT address, so the primary's

@@ -111,8 +111,8 @@ static RUNTIME_SLOTS: std::sync::Mutex<std::collections::BTreeMap<String, Runtim
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// #4367 — does this tenant's overlay runtime still run? The LocalAPI's
-/// `peers` answer asks it for an org whose control socket is down, before it
-/// lists what that org's mesh holds: the runtime outlives the socket, but its
+/// `peers` answer asks it before it lists what an org's mesh holds, that org's
+/// control socket up or down (#4461): the runtime outlives the socket, but its
 /// view (a watch) keeps the last list it published after the runtime ends, so
 /// "the view has peers" is no proof that the data plane still holds them.
 ///
@@ -412,6 +412,10 @@ pub async fn maybe_start(
         } else {
             None
         };
+
+    // #4461 — a fresh runtime holds no peer yet, and the channel may still hold
+    // the last list of the one before it.
+    peer_view.send_replace(OverlayView::default());
 
     let rt = OverlayRuntime::new_relay(keypair, outbound, tun_factory, OVERLAY_MTU)
         // FR-40 — the epoch persisted next to the key, bumped per rotation;
