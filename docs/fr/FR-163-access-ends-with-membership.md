@@ -224,7 +224,7 @@ flowchart LR
   `rc.device_access_ends` is on (`ssh_roles_changed`, `crates/modules/network/src/access.rs:422`).
 - **The wire.** New `ServerMsg` tags `rc:ssh.revoke`, `rc:tunnel.tcp.end` and `rc:tunnel.udp.end` (and
   `rc:tunnel.flows`, D6), each sent only to a connection whose `AgentCaps.rpc` holds its verb, `ssh-revoke` or
-  `tunnel-flow-end`, matched by equality (`RpcCap`, `crates/remote_control/src/models.rs:1025`). A device that
+  `tunnel-flow-end`, matched by equality (`RpcCap`, `crates/remote_control/src/models.rs:1020`). A device that
   does not know a tag fails to parse it, drops that one frame and keeps its connection
   (`agents/roomlerd/src/signaling.rs:4249-4262`). The composition baseline is re-recorded for these tags alone, in a
   commit of its own.

@@ -1041,9 +1041,9 @@ writer busy. The rule was written before the counted runs, and it and every run 
 notice (`rc:host_locked`, `agents/roomlerd/src/peer.rs:11421`) was lost, and nothing the agent
 sent on the control channel after it was read. On this guest a locked session sends no video.
 The viewer's media watchdog spares only an agent that said it cannot capture or that it waits
-(`ui/src/composables/useRemoteControl.ts:6035`), and no such word could arrive. So it asked
-for a keyframe 6 s after the last picture and built a new connection at 10 s (`:359-361`,
-`:720-722`): 15.5 s after the lock. The new connection showed "Host locked".
+(`ui/src/composables/useRemoteControl.ts:6034`), and no such word could arrive. So it asked
+for a keyframe 6 s after the last picture and built a new connection at 10 s (`:358-360`,
+`:719-721`): 15.5 s after the lock. The new connection showed "Host locked".
 
 **The defect needs three things at once**, which is why it was rare, and why a one-way test
 never shows it:
@@ -1051,7 +1051,7 @@ never shows it:
 | Condition | Why | Anchor |
 |---|---|---|
 | the video writer is waiting for room in the pending queue | with a wide congestion window the DC pump stops at its own 1 MiB mark first (on a relayed session under `ROOMLERD_INFLIGHT_BUDGET=on`, at the in-flight budget instead, and the mark sheds nothing: [rate-control.md](rate-control.md#the-budget-acts-under-on-d46-b3)) and the queue is empty: a notice then only waits its turn, which was the first cut of every run. A retransmission timeout collapses the window, so the next stall meets a waiting writer | `agents/roomlerd/src/peer.rs:4482`, `:5463`, `crates/vendored/webrtc-sctp/src/association/association_internal.rs:2681` |
-| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7656`, `:2294`, `agents/roomlerd/src/peer.rs:12086`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
+| the stall is in both directions | the viewer's clock probe arrives twice a second. The agent's echo is a send with no timeout: it waits in the full queue and holds the channel's send turn, so the timed notice behind it is cut before it takes a sequence number. With the incoming packets cut too, no probe arrives and nothing covers the notice | `ui/src/composables/useRemoteControl.ts:7652`, `:2293`, `agents/roomlerd/src/peer.rs:12086`, `crates/vendored/webrtc/src/data_channel/mod.rs:403` |
 | the stall outlasts the notice's first attempt | the lock state is polled every 2 s and an attempt has a budget of 2 s, so an attempt can start up to 2 s after the lock and is cut 2 s later | `agents/roomlerd/src/peer.rs:1588`, `:6497`, `agents/roomlerd/src/lock_state.rs:1299` |
 
 A real path failure cuts both directions. The second row is read from the source: two runs on
@@ -1594,7 +1594,7 @@ scope change sets the cell and tells the device again (`reannounce_tunnel`, `res
 `Hub::announce_tunnel_window`, `crates/modules/fleet/src/hub/resume.rs:400`), and a teardown reads its own
 connection's window. The scope's `GET` and `PUT` answer `tunnel_window_secs` beside `window_secs`.
 
-**The record.** `tunnel_sessions` (`TunnelSessionRecord`, `crates/remote_control/src/models.rs:5761`) holds one row
+**The record.** `tunnel_sessions` (`TunnelSessionRecord`, `crates/remote_control/src/models.rs:5756`) holds one row
 per kept session, `_id` the session id, inserted when the exit says ready (`on_quic_ready`, `tunnel_resume.rs:522`,
 from the exit's frame before it is relayed). The insert is spawned, so the relay never waits on MongoDB:
 
@@ -2669,7 +2669,7 @@ The device ends the flow when the frame arrives.
    device, each through its connection, to this pod or to another (below).
 2. It goes only to a device of the org whose policies decide the flow, on a connection
    that advertises `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
-   `crates/remote_control/src/models.rs:1314`), read at registration and at each caps
+   `crates/remote_control/src/models.rs:1309`), read at registration and at each caps
    announcement (`crates/modules/fleet/src/socket.rs:452`, `:1066`) and matched by
    equality. A connection without the verb is sent nothing, with a DEBUG line, and the
    flow goes on there.
@@ -2877,7 +2877,7 @@ enrolled under one name in one org send one hash, and the second lands on the fi
 row (#4479). The `instance_id` is the install's own. A row keeps the `machine_id` it was
 made with for good, because the client's overlay node is keyed by it, and it holds an
 `instance_id` once an FR-159 client has claimed it (`TunnelClient`,
-`crates/remote_control/src/models.rs:4079`). A row an FR-159 client creates takes its
+`crates/remote_control/src/models.rs:4074`). A row an FR-159 client creates takes its
 `instance_id` as its `machine_id` too (`create_row`, `routes/tunnel.rs:490`), so no legacy hash
 ever finds it.
 

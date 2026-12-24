@@ -326,7 +326,7 @@ key, recording nothing (`pushed_tribool`,
 `crates/modules/fleet/src/remote_config.rs:373`). A tribool has no entries a
 device could skip, so an unreadable word would reach every device as a no-op
 reported as applied. Both ends read the word with one function
-(`parse_pushed_tribool`, `crates/remote_control/src/models.rs:3537`), and a test
+(`parse_pushed_tribool`, `crates/remote_control/src/models.rs:3532`), and a test
 holds it to what `roomler config set` reads. A word that reaches a device anyway,
 from some other server, leaves its key as it is, logged, and never fails the
 keys beside it (`agents/roomlerd/src/remote_config.rs:839`).
@@ -368,7 +368,7 @@ cell through (FR-132 P2,
 pushable** (FR-132 decision 1). Turning a cell on stays the device's decision,
 or a release's. `zero_copy` is a PREFIX of `zero_copy_deny`, so the test that
 guards it compares whole keys (`the_device_owned_refusals_are_not_pushable`,
-`crates/remote_control/src/models.rs:11022`); a prefix match would refuse the
+`crates/remote_control/src/models.rs:11005`); a prefix match would refuse the
 kill switch along with the switch. `qsv_rate_mode`, FR-148 P2's switch that opens a QSV encoder off constant bitrate ([encoders.md](encoders.md#qsv-off-constant-bitrate-fr-148-p2)), is not pushable for the same reason: `DesiredConfig` has no such field, and it is not one of `DeviceSwitch`'s keys yet, so a push naming it is dropped unread with the body's other unknown keys and answers 200 having changed nothing. `rc_carrier_rank`, FR-148 P4's switch that ranks a session's mesh candidates below every TURN relay ([remote-control.md](remote-control.md#the-carrier-rank-fr-148-p4)), is not pushable the same way, and neither is `path_model`, FR-148 P1's switch that lets the path memory open a relayed session ([rate-control.md](rate-control.md#the-switch-d28)), nor `inflight_budget`, FR-148 D46's switch that computes the in-flight budget on the data-channel pumps and, under `on`, lets it hold a relayed session's frames in place of the relay byte gate and the VP9-444 watermark ([rate-control.md](rate-control.md#the-budgets-switch)), nor `video_deadline`, FR-148 P4b-3's switch for the deadline-limited video channel ([rate-control.md](rate-control.md#the-deadline-channel-fr-148-p4b-3--a-frame-that-cannot-arrive-in-time-is-not-sent)), nor `path_probe`, FR-148 P0's switch for the open-time train ([rate-control.md](rate-control.md#the-switch-and-its-entry-points)), whose `session` (FR-148 P3-3) also probes the path after the first frame on both data-channel pumps ([rate-control.md](rate-control.md#probes-in-a-session-p3-3)); an agent before P3-3 reads `session` as `off`.
 
 ⚠️ **A push reaches a connected device within seconds, and takes effect at the
@@ -392,7 +392,7 @@ sessions back to code the device already ran, or clears the list back to the
 built-in defaults, and never further, because nothing pushed can turn a path's new
 code on ahead of its default. The server checks the value's shape and refuses a
 spelling no device could read with a 400 (`check_media_path_list`,
-`crates/remote_control/src/models.rs:3561`, called at
+`crates/remote_control/src/models.rs:3556`, called at
 `crates/modules/fleet/src/remote_config.rs:461`), so `media-plan` or `Media_Plan`
 never reads as applied while doing nothing. It does not check the names, which
 belong to the device's build: it stores the value as given
@@ -470,8 +470,8 @@ proof, so it has a line of its own, decided against the **stored** request:
 | the same names, in any order or spacing | nothing extra | — |
 
 - **An add is a set difference of whole names**
-  (`DesiredConfig::adds_media_canary`, `crates/remote_control/src/models.rs:3455`, on
-  `media_path_names`, `:3600`). `none` and blanks name nothing. `none` (managed, no
+  (`DesiredConfig::adds_media_canary`, `crates/remote_control/src/models.rs:3450`, on
+  `media_path_names`, `:3595`). `none` and blanks name nothing. `none` (managed, no
   entries) and an absent key (not managed) stay two requests on the wire, in the
   store, on the device and in the dialog. ⚠️ Not managed is no kill: the device
   keeps what its file holds, a name pushed earlier included. The kill is `none`, a
@@ -601,7 +601,7 @@ hub's second review, P2).
 session through the loss of the control socket, is not pushable.** It
 stays the device's decision, as `ws_flat_redial`, `ws_path_wake` and
 `tunnel_peers_survive_reattach` do: `DesiredConfig` has no such field
-(`crates/remote_control/src/models.rs:3296`), and the daemon reads the key when it
+(`crates/remote_control/src/models.rs:3291`), and the daemon reads the key when it
 starts (`crates/agent-core/src/config_surface.rs:742`). A body that names it is
 refused, as one naming `rc_media_canary` was before FR-167 D23: a 403 whose message names this key,
 audited as `device_owned_switch`, by whole name, so a key that only starts like it
@@ -675,11 +675,11 @@ flowchart LR
 **It meets the rule the five keys above meet.** Each of their reasons in the code
 states it for its own key. A key needs `MANAGE_AGENTS` alone when it is not a gate
 and grants nothing, so a push only ever *removes* what a device would otherwise
-open (`encoder_cells_deny`, `crates/remote_control/src/models.rs:3307-3312`), or
+open (`encoder_cells_deny`, `crates/remote_control/src/models.rs:3302-3307`), or
 sends the device back to code it already ran, or clears the key back to the
-built-in default, "and never further" (`rc_media_legacy`, `:3350-3355`). Turning
+built-in default, "and never further" (`rc_media_legacy`, `:3345-3350`). Turning
 new code on ahead of its default stays the device's decision, or a release's
-(`zero_copy`, `:3343-3347`; the device switches,
+(`zero_copy`, `:3338-3342`; the device switches,
 `crates/modules/fleet/src/remote_config.rs:134-136`). `ice_host_ipv6` meets each
 part:
 
@@ -707,7 +707,7 @@ part:
   turns it back on at the next restart, and nothing at the device says so.
   The allowlist keeps `ssh_exec_streaming` out on exactly that ground: it is the
   owner's kill switch for a data path
-  (`crates/remote_control/src/models.rs:3260-3267`). This key is not one. It
+  (`crates/remote_control/src/models.rs:3255-3262`). This key is not one. It
   chooses which of the device's addresses a session's ICE offers, and the
   session's data flows either way, over its IPv4, server-reflexive and relay
   candidates. The operator kept both directions behind the device's opt-in,

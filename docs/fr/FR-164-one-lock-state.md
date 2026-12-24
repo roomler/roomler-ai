@@ -112,7 +112,7 @@ the cross-adapter child's own bind, and the capture smoke test. Off Windows the 
 | Row | Reads | User worker | SystemContext arm | Where |
 |---|---|---|---|---|
 | 7a the "Host locked" overlay | `Observed::holds` (`lock_state.rs:904`) | the console locked, or input not on its desktop, a failed probe included | never: its capture follows the input desktop | `peer.rs:3182`, `:5021` |
-| 7b the input hold | `holds` for the session's own input, `host_holds` (`lock_state.rs:913`) for every other session's | the same; a failed probe holds the session whose read it was, and no other (#3316) | never: its input follows the input desktop | `input/arbiter.rs:1297` (`SessionInput::takes`), `input/held_back.rs:113`; its first line names `source=` (`input/arbiter.rs:1320`) |
+| 7b the input hold | `holds` for the session's own input, `host_holds` (`lock_state.rs:913`) for every other session's | the same; a failed probe holds the session whose read it was, and no other (#3316) | never: its input follows the input desktop | `input/arbiter.rs:1194` (`SessionInput::takes`), `input/held_back.rs:108`; its first line names `source=` (`input/arbiter.rs:1206`) |
 | 7c keyframe edges | `keyframe_edge` (`lock_state.rs:947`) | an edge of either reading | an edge of either reading | `peer.rs:3182`, `:5021`, `:9808` (`encode/kf_policy.rs:233`) |
 | 7d `rc:host_locked`, the viewer's chip | `chip` (`lock_state.rs:922`) | what holds it | the console's lock alone | `peer.rs:1500`, `:1504` |
 | 7e display match's re-decision | `presence_released_since` (`lock_state.rs:985`) | the falling edge of what presence reads: the console locked, or input not on this worker's desktop | the same | `peer.rs:1512`, `display_match.rs:1619` |
@@ -243,7 +243,7 @@ at the end of a file stops it too. The crate's sources hold no `include!` today.
   or `true` reads the session's own state first; `false` gives each caller the reading it had before. On the config
   surface: remote desktop, advanced, live (`crates/agent-core/src/config_surface.rs:1918`).
 - **Set at the device, as `lock_on_end` is, never pushed.** It is not on the server's pushable list, and a test pins
-  that (`crates/remote_control/src/models.rs:11102`). It is not on the person socket's list. On the daemon's own
+  that (`crates/remote_control/src/models.rs:11085`). It is not on the person socket's list. On the daemon's own
   endpoint only the console person may set it, as for `lock_on_end` (`crates/localapi/src/lib.rs:3756`).
 - **`ROOMLERD_LOCK_FROM_SESSION` wins when set** (`0`, `false`, `no` or `off` switch it off). One pure function resolves
   the switch: the variable, then the key, then on (`from_session_setting`, `lock_state.rs:473`). The variable
