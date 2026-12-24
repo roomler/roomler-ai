@@ -124,7 +124,7 @@ Its SYSTEM service keeps each cancel for as long as a request may run, the last
 its result says the caller cancelled it (`cancelled_first`,
 [`exec_service.rs:2343`](../agents/roomlerd/src/exec_service.rs#L2343)). A
 running command is killed with its process tree (`ExecEngine::cancel`,
-[`exec.rs:2157`](../agents/roomlerd/src/exec.rs#L2157)).
+[`exec.rs:2124`](../agents/roomlerd/src/exec.rs#L2124)).
 What each caller does with the delivery:
 
 | `ExecDelivery` | What it means | The read loop | The service route |

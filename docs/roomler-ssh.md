@@ -566,7 +566,7 @@ Mechanics worth knowing:
   `crates/tunnel-core/src/child.rs:465`; registered at
   `agents/roomlerd/src/pty/unix.rs:277`). It marks and never closes, so it
   cannot undo the drop. A one-shot command and a Fleet RPC command
-  (`agents/roomlerd/src/exec.rs:2568`) and `sftp-server`
+  (`agents/roomlerd/src/exec.rs:2525`) and `sftp-server`
   (`agents/roomlerd/src/ssh.rs:1762`) sweep the same way. The overlay's TUN
   device is close-on-exec too ([overlay-communication.md](overlay-communication.md)).
 - **The parent must close the slave** after spawning, or reads on the master
@@ -911,9 +911,9 @@ Which Windows column applies is the server's decision per grant, recorded in
 The mode means what it means on Windows: the person signed in at the device's own
 screen, and nobody else. The agent finds them at each session, then takes the drop
 a `named` account takes (`unix_priv::drop_to_console`,
-[`exec.rs:1912`](../agents/roomlerd/src/exec.rs#L1912)). Exec, the pty and `sftp`
+[`exec.rs:1879`](../agents/roomlerd/src/exec.rs#L1879)). Exec, the pty and `sftp`
 all go through `apply_run_as`
-([`exec.rs:866`](../agents/roomlerd/src/exec.rs#L866)), so one rule covers all
+([`exec.rs:833`](../agents/roomlerd/src/exec.rs#L833)), so one rule covers all
 three.
 
 ```mermaid
@@ -973,13 +973,13 @@ the account, for as long as it took. It now asks through the one seat0 lookup in
 flight that a received file asks (`files::ask_seat0`, on a thread named
 `seat0-lookup`, [`files.rs:1061`](../agents/roomlerd/src/files.rs#L1061)), awaited
 from the session's own task, `SEAT_LOOKUP_WAIT` (1.5 s) at most
-(`exec::console_account`, [`exec.rs:966`](../agents/roomlerd/src/exec.rs#L966)). It
+(`exec::console_account`, [`exec.rs:933`](../agents/roomlerd/src/exec.rs#L933)). It
 asks at the same point as before: after every gate and the consent prompt, right
 before the drop. A hung logind holds one thread for files, exec and SSH together,
 and each later caller waits on that lookup within its own 1.5 s, starting none.
 
 Only a person's answer is an account (`exec::console_person`,
-[`exec.rs:1019`](../agents/roomlerd/src/exec.rs#L1019)):
+[`exec.rs:986`](../agents/roomlerd/src/exec.rs#L986)):
 
 | The lookup answers | The command or session |
 |---|---|
@@ -1029,10 +1029,10 @@ worker and every socket and timer on it: the shape #3830 measured for a hung log
 The lookup now runs on a thread of its own, named `account-lookup`, through one
 lookup in flight **per account name** (`one_in_flight::OneInFlightPerKey`,
 [`one_in_flight.rs:407`](../agents/roomlerd/src/one_in_flight.rs#L407); the
-daemon's `ACCOUNTS`, [`exec.rs:1597`](../agents/roomlerd/src/exec.rs#L1597)). The
+daemon's `ACCOUNTS`, [`exec.rs:1564`](../agents/roomlerd/src/exec.rs#L1564)). The
 session's own task awaits it `ACCOUNT_LOOKUP_WAIT` (1.5 s) at most
 (`unix_priv::session_account`,
-[`exec.rs:1619`](../agents/roomlerd/src/exec.rs#L1619)), at the same point as
+[`exec.rs:1586`](../agents/roomlerd/src/exec.rs#L1586)), at the same point as
 before: after every gate and the consent prompt, right before the drop.
 
 - **Keyed by the name.** `named:ana` and a `console_user` session whose person is
@@ -1052,7 +1052,7 @@ before: after every gate and the consent prompt, right before the drop.
   memory the drop already owns.
 
 What the lookup gives decides the session (`unix_priv::in_time`,
-[`exec.rs:1652`](../agents/roomlerd/src/exec.rs#L1652)):
+[`exec.rs:1619`](../agents/roomlerd/src/exec.rs#L1619)):
 
 | The lookup, within 1.5 s | The command or session |
 |---|---|
@@ -1063,7 +1063,7 @@ What the lookup gives decides the session (`unix_priv::in_time`,
 `console_user` asks who is at the screen first (#3822's 1.5 s on Linux; on a Mac
 the owner of `/dev/console`, a `stat` child, now asked through one lookup in flight
 on a thread named `console-owner`, `exec::ask_console_owner`,
-[`exec.rs:1062`](../agents/roomlerd/src/exec.rs#L1062), with #3822's
+[`exec.rs:1029`](../agents/roomlerd/src/exec.rs#L1029), with #3822's
 try-again words when it gives no answer), then looks the person's account up as
 above, so it waits 3 s at most. The refusal reaches the caller where every refusal
 does: the Fleet RPC result's `error` (and `exec_audit`), and `roomler-ssh: …` on the
@@ -1091,11 +1091,11 @@ session environment) and `account_ids` / `account_home` (the recorder's and rece
 files' identity). Each looked the account up inline, so while the account database
 hung, every ask held its blocking thread for as long as the hang lasted. They now ask
 the same lookup in flight (`unix_priv::account_blocking`,
-[`exec.rs:1358`](../agents/roomlerd/src/exec.rs#L1358), through
+[`exec.rs:1325`](../agents/roomlerd/src/exec.rs#L1325), through
 `OneInFlightPerKey::ask_blocking`,
 [`one_in_flight.rs:452`](../agents/roomlerd/src/one_in_flight.rs#L452)), 1.5 s at most
 from the caller's own thread. The recorder's uid is looked up through one lookup in
-flight per uid (`account_name`, [`exec.rs:1523`](../agents/roomlerd/src/exec.rs#L1523)).
+flight per uid (`account_name`, [`exec.rs:1490`](../agents/roomlerd/src/exec.rs#L1490)).
 An ask from the recorder's launch and an exec as the same account share one lookup.
 A refusal carries the try-again words above through each caller's own error:
 
@@ -2246,7 +2246,7 @@ flowchart TD
 ```
 
 ⚠️ **Windows `console_user` takes `exec`'s console-user spawn** (FR-97 P4b,
-`exec::run_console_user_program`, `agents/roomlerd/src/exec.rs:1231`).
+`exec::run_console_user_program`, `agents/roomlerd/src/exec.rs:1198`).
 `tokio::process` cannot take a token, so the subsystem goes through
 `supervisor::spawn_in_session_captured`, the piped `CreateProcessAsUserW` spawn
 P5b built and FR-89 made streaming. Three details differ from a shell command
