@@ -220,6 +220,19 @@ A first `roomlerd enroll` ends the same way, by naming the step that connects th
 
 > ⚠️ A device is told only on a socket it holds. One that is offline at its removal hears it at its next connection, as before.
 
+#### Which configuration `roomlerd re-enroll` refreshes (#4763)
+
+The one `--config` names. Without it, on Linux and macOS and on a per-user Windows install, the one of the account that runs it (root's is `/etc/roomler/config.toml`). On a Windows device with the `Roomler` service, an elevated shell's own configuration is often not the one the service runs, so there the command goes by the service (`re_enroll_config`, `agents/roomlerd/src/app.rs`):
+
+| The `Roomler` service | The machine-wide configuration | What is refreshed |
+|---|---|---|
+| SystemContext on | the machine's own | that one, from an elevated prompt |
+| SystemContext on | this process may not read it (a prompt that is not elevated) | nothing: it says to use an elevated prompt, and the token stays unused |
+| SystemContext on | not there, or not the machine's as found | the account's own: the service runs the signed-in person's enrollment then (#3387) |
+| SystemContext off | not looked at | the account's own. Under another administrator's account there is none, and the answer says to run it as the person signed in |
+
+On Windows it prints `Refreshing the enrollment in <path>` before it uses the token. A notice from a daemon that runs the machine-wide configuration says to run the command from an elevated prompt.
+
 ### A registration reads the row after its admit (#4685)
 
 A registration after the kick reads the row and ends as a kicked connection does. In any order of a device's removal and the registration of one of its control sockets, the two end in the same state: the device holds no entry in the hub, and its socket hears `rc:goodbye AgentDeleted`, then the close frame 4003 `agent_deleted`, and closes. This holds for a permanent device, whose row is tombstoned, and for a temporary one, whose row is deleted, with the token rotation off and on.

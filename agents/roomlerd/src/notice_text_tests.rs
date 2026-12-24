@@ -60,7 +60,7 @@ fn written(reason: &str, notice: &str, failed_version: Option<&str>) -> String {
 /// the reason code and the accused build it is written with.
 fn every_notice() -> Vec<(String, &'static str, Option<&'static str>, String)> {
     use crate::app::{crash_loop_no_rollback_msg, rollback_attention_msg};
-    use crate::signaling::{AUTH_NOTICE, goodbye_notice, replaced_notice};
+    use crate::signaling::{auth_notice, goodbye_notice, replaced_notice};
     let rollback = notify::REASON_ROLLBACK;
     let mut all = Vec::new();
     // A pinned rollback's reasons name the release the way the updater asks
@@ -85,11 +85,11 @@ fn every_notice() -> Vec<(String, &'static str, Option<&'static str>, String)> {
         "re-enrol".into(),
         notify::REASON_AUTH,
         None,
-        AUTH_NOTICE.into(),
+        auth_notice(""),
     ));
     for reason in REASONS {
         for install in INSTALLS {
-            let text = goodbye_notice(reason, NEUTRAL, install.after_removal());
+            let text = goodbye_notice(reason, NEUTRAL, "", install.after_removal());
             let label = format!("goodbye, {reason:?}, {install:?}");
             all.push((label, notify::REASON_GOODBYE, None, text));
         }
@@ -123,7 +123,7 @@ fn a_goodbye_says_why_in_words_not_the_wire_name() {
     use crate::signaling::goodbye_notice;
     let mut said = Vec::new();
     for reason in REASONS {
-        let text = goodbye_notice(reason, NEUTRAL, Install::Other.after_removal());
+        let text = goodbye_notice(reason, NEUTRAL, "", Install::Other.after_removal());
         let heading = text.lines().next().unwrap_or_default().to_string();
         assert!(!heading.contains(&format!("{reason:?}")), "{heading}");
         said.push(heading);
@@ -135,6 +135,34 @@ fn a_goodbye_says_why_in_words_not_the_wire_name() {
         REASONS.len(),
         "each reason reads differently: {said:?}"
     );
+}
+
+/// #4763 — a daemon on the machine-wide config says that the command needs an
+/// administrator, right before the command. One on a person's own config says
+/// what it said.
+#[test]
+fn a_notice_says_where_re_enroll_has_to_run() {
+    use crate::signaling::{auth_notice, goodbye_notice, re_enroll_from};
+    let both = |from: &str| {
+        let after = Install::WindowsService.after_removal();
+        let goodbye = goodbye_notice(AgentCloseReason::AgentDeleted, NEUTRAL, from, after);
+        [auth_notice(from), goodbye]
+    };
+    let own = re_enroll_from(std::path::Path::new("config.toml"));
+    assert_eq!(own, "");
+    for text in both(own) {
+        assert!(!text.contains("elevated"), "{text}");
+        assert!(text.contains(":\n\n\troomlerd re-enroll --token"), "{text}");
+    }
+    #[cfg(target_os = "windows")]
+    for text in both(re_enroll_from(&crate::config::machine_global_config_path())) {
+        assert!(
+            text.contains(
+                " from an elevated prompt (Run as administrator):\n\n\troomlerd re-enroll --token"
+            ),
+            "{text}"
+        );
+    }
 }
 
 /// The release a pinned rollback names reaches the file as its version.

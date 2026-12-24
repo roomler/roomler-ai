@@ -1828,7 +1828,8 @@ pub async fn run(
                 // sentinel is primary-only; a secondary org's auth death
                 // is surfaced via the LocalAPI `OrgStatus` + logs.
                 if auth_failures == 3 && ctx.is_primary {
-                    match notify::raise_attention_with_reason(notify::REASON_AUTH, AUTH_NOTICE) {
+                    let notice = auth_notice(re_enroll_from(remote_cfg.config_path()));
+                    match notify::raise_attention_with_reason(notify::REASON_AUTH, &notice) {
                         Ok(path) => warn!(
                             path = %path.display(),
                             "wrote needs-attention sentinel"
@@ -1877,7 +1878,8 @@ pub async fn run(
                 // systemd never restarts exit 7.
                 let after =
                     crate::service::Install::detect(remote_cfg.config_path()).after_removal();
-                let body = goodbye_notice(reason, &message, after);
+                let from = re_enroll_from(remote_cfg.config_path());
+                let body = goodbye_notice(reason, &message, from, after);
                 match notify::raise_attention_machine_aware_with_reason(
                     notify::REASON_GOODBYE,
                     &body,
@@ -2188,15 +2190,35 @@ fn write_replaced_sentinel(message: &str, displacements: usize) {
 }
 
 /// FR-133 — what this loop's sentinels say, held here so a test reads each one whole.
-pub(crate) const AUTH_NOTICE: &str = "roomlerd: re-enrollment required.\n\nThe server is rejecting this \
-    device's token. Either the device was removed or re-enrolled elsewhere, or its token expired and \
-    could not be renewed. Run:\n\n\troomlerd re-enroll --token <new-jwt>\n\nwith a fresh enrollment \
-    JWT from the admin UI to restore service.";
-pub(crate) fn goodbye_notice(reason: AgentCloseReason, message: &str, after: &str) -> String {
+/// `from` is [`re_enroll_from`]'s, in both that name `roomlerd re-enroll`.
+pub(crate) fn auth_notice(from: &str) -> String {
+    format!(
+        "roomlerd: re-enrollment required.\n\nThe server is rejecting this \
+         device's token. Either the device was removed or re-enrolled elsewhere, or its token expired and \
+         could not be renewed. Run{from}:\n\n\troomlerd re-enroll --token <new-jwt>\n\nwith a fresh enrollment \
+         JWT from the admin UI to restore service."
+    )
+}
+/// #4763 — where the command has to run, for a daemon that runs on the config at
+/// `config_path`: only an administrator refreshes the machine-wide one.
+pub(crate) fn re_enroll_from(config_path: &std::path::Path) -> &'static str {
+    #[cfg(target_os = "windows")]
+    if config_path == crate::config::machine_global_config_path() {
+        return " from an elevated prompt (Run as administrator)";
+    }
+    let _ = config_path;
+    ""
+}
+pub(crate) fn goodbye_notice(
+    reason: AgentCloseReason,
+    message: &str,
+    from: &str,
+    after: &str,
+) -> String {
     let why = notify::goodbye_words(reason);
     format!(
         "roomlerd: server-side close — {why}.\n\n{message}\n\nThe daemon will not reconnect. Re-enrol \
-         with a fresh enrollment JWT from the admin UI:\n\n\troomlerd re-enroll --token <new-jwt>\n\n{after}"
+         with a fresh enrollment JWT from the admin UI{from}:\n\n\troomlerd re-enroll --token <new-jwt>\n\n{after}"
     )
 }
 pub(crate) fn replaced_notice(message: &str, displacements: usize) -> String {
