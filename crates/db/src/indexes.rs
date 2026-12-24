@@ -574,6 +574,16 @@ pub fn index_plan(multi_block: bool) -> IndexPlan {
         sets.push(set(coll, idx));
     }
 
+    // #3959 — one row an alert of the server's log, counted by name since a
+    // time. 30 days, like the crashes devices report; no person in it.
+    sets.push(set(
+        "server_alerts",
+        vec![
+            index(bson::doc! { "name": 1, "ts": 1 }),
+            index_ttl(bson::doc! { "ts": 1 }, 30 * 24 * 60 * 60),
+        ],
+    ));
+
     IndexPlan { multi_block, sets }
 }
 
