@@ -134,6 +134,11 @@ impl OverlayRuntime {
             // answer it and let the in-flight probe keep converging.
             if wg.has_direct_probe(&pubkey) {
                 record_inbound(Some(path::PathAction::Keep));
+                // From another source it finds no session and is dropped; the
+                // peer repeats it in 5 s. It does not take the probe's place: it
+                // proves one direction only, and two ends that each gave up
+                // their probe for the other's would both lose the handshake
+                // whose answer is on its way.
                 wg.feed_direct(inb.src, inb.sock.clone(), &inb.packet).await;
                 return;
             }
