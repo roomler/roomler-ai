@@ -1956,13 +1956,13 @@ jobs:
             # Negative control: the field can say yes, or "no" above proves
             # nothing. The installed roomlerd.exe itself, in a console of its
             # own (what a step got before FR-169), with a verb and flag that change nothing.
-            # After the counts, which it is not part of.
-            $direct = Start-Process -FilePath "$env:ProgramFiles\Roomler\roomlerd.exe" -ArgumentList 'cleanup-legacy-install', '--target-flavour', 'perMachine', '--dry-run' -PassThru
+            # After the counts, which it is not part of. Found by its pid AND its start: Windows gives a pid out again.
+            $began = Get-Date; $direct = Start-Process -FilePath "$env:ProgramFiles\Roomler\roomlerd.exe" -ArgumentList 'cleanup-legacy-install', '--target-flavour', 'perMachine', '--dry-run' -PassThru
             $null = $direct.Handle
             if (-not $direct.WaitForExit(60000)) { $direct.Kill(); throw 'FR-169: the direct cleanup-legacy-install --dry-run did not end in 60 s' }
             $line = @(Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-installer.log*' -File |
               Select-String -SimpleMatch 'installer step started: roomlerd cleanup-legacy-install --target-flavour perMachine --dry-run ' |
-              Where-Object { $_.Line -match "\bpid=$($direct.Id)\b" } | ForEach-Object { $_.Line.Trim() })
+              Where-Object { $_.Line -match "\bpid=$($direct.Id)\b" -and [datetime]($_.Line.Trim() -split ' ')[0] -ge $began } | ForEach-Object { $_.Line.Trim() })
             Write-Host "FR-169: started directly, in a console of its own (exit $($direct.ExitCode)): $($line -join ' | ')"
             if ($direct.ExitCode -ne 0) { throw "FR-169: the direct cleanup-legacy-install --dry-run exited $($direct.ExitCode)" }
             if ($line.Count -ne 1 -or $line[0] -notmatch '\bconsole_window=yes\b') { throw "FR-169: want one start line that says console_window=yes from the direct run (pid $($direct.Id)), found: $($line -join ' | ')" }

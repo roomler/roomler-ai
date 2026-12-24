@@ -893,8 +893,9 @@
             goes on as before.
           - It stops the service only where that spares the look. A program of somebody
             else's that has a file of ours open brings it back, and the service would be
-            down all through it, so the action asks who has one open first, and once
-            more when the service is down. Whoever it finds, and any error, leaves the
+            down all through it, so the action watches first who has one open, for
+            3 s or until whoever came has passed, and asks once more when the service is
+            down. Whoever stays or comes again and again, and any error, leaves the
             service to StopServiceForUpgrade (agents/roomler-msi-ca/src/stop_first.rs).
           - StartServiceAfterError and StartServiceAfterCancel start it again as the
             install ends, where StopServiceFirst stopped it and nothing else has: a run

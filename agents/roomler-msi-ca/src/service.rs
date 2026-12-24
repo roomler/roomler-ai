@@ -42,6 +42,8 @@ use windows_sys::Win32::System::Threading::{
 use crate::stop_first::{Machine, State, User};
 
 const SERVICE: &str = "Roomler";
+/// The desktop app (`DESKTOP_EXE`, `agents/roomlerd/src/companion.rs`).
+const APP: &str = "roomler-desktop.exe";
 /// How long the question who has our files open may take, over all of them.
 const QUESTION_BOUND: Duration = Duration::from_secs(5);
 
@@ -362,6 +364,26 @@ fn descends(all: &HashMap<u32, Process>, pid: u32, host: u32) -> bool {
     false
 }
 
+/// Whose process `pid` is, by the processes before and after the question.
+/// `runs_ours`: whether a process of that name runs one of the package's files.
+fn user(
+    all: &HashMap<u32, Process>,
+    pid: u32,
+    host: u32,
+    runs_ours: impl Fn(&str) -> bool,
+) -> User {
+    let process = all.get(&pid);
+    let is_app = |p: &Process| p.name.eq_ignore_ascii_case(APP);
+    let started_by_us = |p: &Process| descends(all, pid, host) && runs_ours(&p.name);
+    User {
+        pid,
+        ours: pid == host || process.is_some_and(started_by_us),
+        app: process.is_some_and(|p| is_app(p) || all.get(&p.parent).is_some_and(is_app)),
+        name: process.map_or_else(|| "a process that is gone".to_string(), |p| p.name.clone()),
+        parent: process.and_then(|p| Some(all.get(&p.parent)?.name.clone())),
+    }
+}
+
 /// This machine, for one custom action.
 pub struct Live<'a> {
     began: Instant,
@@ -389,9 +411,19 @@ impl<'a> Live<'a> {
         }
     }
 
-    /// By its path; `None` where Windows does not tell it.
-    fn runs_ours(&self, pid: u32) -> Option<bool> {
-        image(pid).map(|path| self.files.iter().any(|f| same_path(f, &path)))
+    /// By its path, and by its name while Windows does not tell that: of a program that
+    /// is just starting or ending, as the service's probes of the encoders do. Asked
+    /// only of what the service started, and of what started this install. The worst a
+    /// foreign program of the same name can do there: the service stops while that one
+    /// has a file of ours open, the question after the stop finds it, and the service
+    /// starts again a few seconds later. As a launcher it is waited for, 30 s at most.
+    fn runs_ours(&self, pid: u32, name: &str) -> bool {
+        let path = image(pid);
+        let named = format!("\\{}", name.to_lowercase());
+        self.files.iter().any(|file| match &path {
+            Some(path) => same_path(file, path),
+            None => file.to_lowercase().ends_with(&named),
+        })
     }
 }
 
@@ -413,12 +445,11 @@ impl Machine for Live<'_> {
         let all = processes().ok()?;
         let parent = all.get(&self.client?)?.parent;
         let name = &all.get(&parent)?.name;
-        let ours = self.runs_ours(parent).unwrap_or_else(|| {
-            let dir_and_name = format!("\\{}", name.to_lowercase());
-            let mut files = self.files.iter();
-            files.any(|f| f.to_lowercase().ends_with(&dir_and_name))
-        });
-        ours.then_some(parent)
+        self.runs_ours(parent, name).then_some(parent)
+    }
+
+    fn app_runs(&self) -> bool {
+        processes().is_ok_and(|all| all.values().any(|p| p.name.eq_ignore_ascii_case(APP)))
     }
 
     fn stoppable(&self) -> Result<u32, String> {
@@ -449,21 +480,15 @@ impl Machine for Live<'_> {
 
     fn users(&self, host: u32) -> Result<Vec<User>, String> {
         let files = self.files.clone();
+        let mut all = processes()?;
         let pids = within(QUESTION_BOUND, move || using(&files))?;
         if pids.is_empty() {
             return Ok(Vec::new());
         }
-        let all = processes()?;
+        all.extend(processes()?);
         Ok(pids
             .into_iter()
-            .map(|pid| User {
-                pid,
-                ours: pid == host
-                    || (descends(&all, pid, host) && self.runs_ours(pid) == Some(true)),
-                name: all
-                    .get(&pid)
-                    .map_or_else(|| "a process that is gone".to_string(), |p| p.name.clone()),
-            })
+            .map(|pid| user(&all, pid, host, |name| self.runs_ours(pid, name)))
             .collect())
     }
 
@@ -579,6 +604,21 @@ mod tests {
         path.display().to_string()
     }
 
+    /// Who has the files open, once that is `want`: a virus scanner opens a new file for
+    /// a moment too, and is named like anybody else.
+    fn soon(files: &[String], want: &[u32]) {
+        let want = Ok(want.iter().copied().collect());
+        let mut found = using(files);
+        for _ in 0..100 {
+            if found == want {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            found = using(files);
+        }
+        assert_eq!(found, want);
+    }
+
     #[test]
     fn a_plain_handle_and_a_running_image_are_both_found_and_nobody_else() {
         let dir = folder("using");
@@ -586,10 +626,10 @@ mod tests {
         std::fs::write(&held, "x").unwrap();
         std::fs::copy(std::env::current_exe().unwrap(), &run).unwrap();
         let files = [text(&held), text(&run), text(&dir.join("not-there.dll"))];
-        assert_eq!(using(&files), Ok(BTreeSet::new()));
+        soon(&files, &[]);
 
         let own = std::fs::File::open(&held).unwrap();
-        assert_eq!(using(&files), Ok(BTreeSet::new()), "not ourselves");
+        soon(&files, &[]);
         drop(own);
 
         // Whatever it shares: with nothing shared nobody else gets to the file at all.
@@ -597,14 +637,14 @@ mod tests {
             let path = format!("{share}{}", text(&held));
             let other = start_with(&std::env::current_exe().unwrap(), &path, &dir);
             assert_eq!(std::fs::File::open(&held).is_err(), share == "!");
-            assert_eq!(using(&files), Ok(BTreeSet::from([other.0.id()])));
+            soon(&files, &[other.0.id()]);
             drop(other);
-            assert_eq!(using(&files), Ok(BTreeSet::new()));
+            soon(&files, &[]);
         }
 
         let runs = start(&run, None, &dir);
         let clock = Instant::now();
-        assert_eq!(using(&files), Ok(BTreeSet::from([runs.0.id()])));
+        soon(&files, &[runs.0.id()]);
         eprintln!(
             "asked about three files over {} processes in {:?}",
             processes().unwrap().len(),
@@ -617,7 +657,7 @@ mod tests {
     /// Ours is the service's host, and of what it started only what runs from a file
     /// of ours: a shell in a session of the service that has roomlerd.exe open is not.
     #[test]
-    fn ours_goes_by_the_process_and_its_file_never_by_the_name() {
+    fn ours_goes_by_who_started_it_and_its_file() {
         let dir = folder("ours");
         let (held, run) = (dir.join("held.bin"), dir.join("run.exe"));
         std::fs::write(&held, "x").unwrap();
@@ -630,20 +670,30 @@ mod tests {
         };
         let me = std::process::id();
         let runs = start(&run, None, &dir);
-        let user = |m: &Live, host| m.users(host).unwrap().remove(0);
+        let user = |m: &Live, host, pid| {
+            let mut users = m.users(host).unwrap().into_iter();
+            users.find(|user| user.pid == pid).unwrap()
+        };
+        let run_pid = runs.0.id();
 
         // This process plays the service's host.
         let m = live(&[&held, &run], None);
         assert!(
-            user(&m, me).ours,
+            user(&m, me, run_pid).ours,
             "started by the host, from a file of ours"
         );
-        assert!(user(&m, runs.0.id()).ours, "the host itself");
-        assert!(!user(&m, 4).ours, "nothing to do with the service");
-        assert_eq!(user(&m, me).name, "run.exe");
+        assert!(user(&m, run_pid, run_pid).ours, "the host itself");
+        assert!(!user(&m, 4, run_pid).ours, "nothing to do with the service");
+        assert_eq!(user(&m, me, run_pid).name, "run.exe");
+        assert!(user(&m, me, run_pid).parent.is_some(), "this process");
         drop(runs);
+        assert!(m.runs_ours(run_pid, "Run.exe"), "one that has just ended");
+        assert!(!m.runs_ours(run_pid, "un.exe"));
         let shell = start(&std::env::current_exe().unwrap(), Some(&held), &dir);
-        assert!(!user(&m, me).ours, "started by the host, from another file");
+        assert!(
+            !user(&m, me, shell.0.id()).ours,
+            "started by the host, from another file"
+        );
 
         // And of the program that started msiexec: this process started `shell`.
         let client = Some(shell.0.id());
@@ -653,6 +703,33 @@ mod tests {
         assert_eq!(live(&[&exe], None).launcher(), None);
         drop(shell);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whose_a_process_is_goes_by_who_started_it() {
+        let process = |parent, name: &str| Process {
+            parent,
+            name: name.to_string(),
+        };
+        let all = HashMap::from([
+            (10, process(1, "roomlerd.exe")),
+            (11, process(10, "roomlerd.exe")),
+            (12, process(11, "roomlerd.exe")),
+            (20, process(1, "Roomler-Desktop.exe")),
+            (21, process(20, "roomlerd.exe")),
+            (30, process(1, "scan.exe")),
+        ]);
+        let of = |pid, answer: bool| {
+            let user = user(&all, pid, 10, |_| answer);
+            (user.ours, user.app)
+        };
+        assert_eq!(of(10, false), (true, false), "the host is ours by its pid");
+        assert_eq!(of(12, true), (true, false));
+        assert_eq!(of(12, false), (false, false), "a shell in its session");
+        assert_eq!(of(20, true), (false, true));
+        assert_eq!(of(21, true), (false, true));
+        assert_eq!(of(30, true), (false, false));
+        assert_eq!(of(99, true), (false, false), "one nobody saw is a stranger");
     }
 
     #[test]

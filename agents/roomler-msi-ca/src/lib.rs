@@ -166,6 +166,9 @@
 //!   back, and then the service would be down for all of it (209 s measured). So it
 //!   asks first who has our files open, once more when the service is down, and starts
 //!   it again at once where somebody came ([`stop_first`]).
+//! - It picks its moment: it watches for 3 s first, and a program that opens a file of
+//!   ours again and again leaves the service running. The desktop app's own runs of
+//!   `roomlerd` come every 10 s: the stop goes between two ([`stop_first::APP_ROUND`]).
 //! - It waits for the program of ours that started `msiexec`: the updater starts the
 //!   watcher of its install after that.
 //! - [`msi::StartServiceAgain`]: immediate, as the install ends in an error or is

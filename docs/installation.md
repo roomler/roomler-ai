@@ -1694,7 +1694,7 @@ leaves the service running, that column is what stops it
 | A **reinstall** of the installed version: a maintenance run, such as the wizard over the same release or a hand-run `msiexec /i` of the same MSI, and a repair (`msiexec /f`) | since #5122 `StopServiceForUpgrade`, before any file is replaced; before it the SystemContext action's restart, and in a repair that replaces files Restart Manager | **reconfigured in place**: `ChangeServiceConfigW`, the description and the recovery actions. The SystemContext action starts it again, and its `Environment` survives whole: the SystemContext switch and every entry `set-service-env-var` wrote |
 | A **major upgrade** FROM a release that has #5110: the auto-updater, the wizard, a hand-run install | FROM a release that has #5122 too, the OLD product's `StopServiceForUpgrade` alone. From one without it, Windows Installer's Restart Manager, at the InstallValidate of the old product's removal: `roomlerd.exe` is in use and the run has no UI, so it shuts down whoever holds it. Where Restart Manager is off (the package's own property since [#5122](#only-our-own-service-is-stopped-5122), or the "Prohibit use of Restart Manager" policy), the OLD product's `StopServiceForUpgrade` does (`main.wxs:504`), because `MajorUpgrade` is `afterInstallInitialize` (`main.wxs:90`) and the old product is removed before the new files land | **kept**: stopped, never deleted, then reconfigured in place as in a reinstall ([below](#an-upgrade-keeps-the-service-5110)) |
 | A **major upgrade** from an older release | Restart Manager too; where it is off, the OLD product's `UnregisterService` | retired by the old binary, then created by the new one. If the old binary deleted it while it was still stopping (1072), the new one waits for the entry to go first. Into 0.4.200 or later its `Environment` comes back: the new package reads it before the removal and writes it into the new entry ([below](#what-the-services-environment-keeps-3375)) |
-| An uninstall | `UnregisterService` (`main.wxs:1025`) | retired (`lifecycle.rs:390`, `retire`), its `Environment` with it |
+| An uninstall | `UnregisterService` (`main.wxs:960`) | retired (`lifecycle.rs:390`, `retire`), its `Environment` with it |
 
 ⚠️ **An MSI of the installed release can end 1603 under another file name.** For a reinstall, Windows
 Installer looks in the file's folder for the name the product was installed under. With only the
@@ -1856,8 +1856,8 @@ management tool can, now that the entry is there. It would run the old file or
 none: Windows Installer moves a running file aside, and the SystemContext action
 restarts the service on the new one.
 
-installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1318`,
-`:2201`): an upgrade and a self-update while a
+installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1301`,
+`:2184`): an upgrade and a self-update while a
 process holds the service open, an upgrade with Restart Manager off by policy,
 three that fail with nobody watching, and the uninstall that still deletes the
 service. The updater there is not a child of the service it stops, which only a
@@ -1877,7 +1877,7 @@ So the per-Machine package turns Restart Manager off for itself and stops what i
 | In the MSI | What it does |
 |---|---|
 | the property `MSIRESTARTMANAGERCONTROL=Disable` (`agents/roomlerd/wix-perMachine/main.wxs:379`) | no run of this package opens a Restart Manager session, so none ends a program |
-| `StopServiceForUpgrade` and `RestartServiceOnRollback`, now also on `Installed AND NOT (REMOVE="ALL")` (`main.wxs:1033`) | a repair and a reinstall had no stop of their own (#3455). They stop the service before a file is replaced, the SystemContext action starts it again, and a rollback restarts it |
+| `StopServiceForUpgrade` and `RestartServiceOnRollback`, now also on `Installed AND NOT (REMOVE="ALL")` (`main.wxs:968`) | a repair and a reinstall had no stop of their own (#3455). They stop the service before a file is replaced, the SystemContext action starts it again, and a rollback restarts it |
 | `SilentRunNeverRestarts` (`main.wxs:396`) | a run that would ask nobody (`/qn`, and `/passive`, which is `/qb!-` with `REBOOTPROMPT=S`) and names no `REBOOT` gets `REBOOT=ReallySuppress`: it ends 3010 where it needs a restart, and never restarts Windows by itself. `msiexec /f` takes no property, so its `/norestart` never reached the run (#3455), and neither does `/passive`'s: a repair with a basic UI (`/passive`, `/qb`) ends 3010 too |
 
 ```mermaid
@@ -2045,7 +2045,7 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
 
 installer-smoke runs a program of its own that has `roomlerd.exe` open through an upgrade,
 a reinstall, a repair and an uninstall, and through an update from a package without the
-change as the control (`.github/workflows/installer-smoke.yml:2742`).
+change as the control (`.github/workflows/installer-smoke.yml:2725`).
 
 #### The service stops before Windows Installer looks (#5196)
 
@@ -2068,8 +2068,8 @@ there, by an action of the NEW package: it counts from the first update INTO a r
 
 | Action | Runs | Does |
 |---|---|---|
-| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:950`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:83`, `stop_first`) |
-| `StartServiceAfterError`, `StartServiceAfterCancel` (`main.wxs:953`) | as an install ends in an error or is cancelled, after its rollback | start the service, where `StopServiceFirst` stopped it and it does not run yet. A service a person had stopped before stays stopped |
+| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:951`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:116`, `stop_first`) |
+| `StartServiceAfterError`, `StartServiceAfterCancel` (`main.wxs:954`) | as an install ends in an error or is cancelled, after its rollback | start the service, where `StopServiceFirst` stopped it and it does not run yet. A service a person had stopped before stays stopped |
 
 ```mermaid
 flowchart TD
@@ -2077,9 +2077,9 @@ flowchart TD
     R -->|no| T["as before #5196: Windows Installer looks,<br/>and the service's own step stops it later"]
     R -->|yes| U{"is the updater that started this run gone within 30 s?"}
     U -->|no| T
-    U -->|yes| H{"has anybody but our service a file of ours open?"}
-    H -->|"yes, for 5 s on, or no answer"| T
-    H -->|no| S["stop the service, wait until its processes are gone"]
+    U -->|yes| H{"watched for 3 s or more: is nobody else at our files, nor due there?"}
+    H -->|"somebody stays, or comes again and again, or no answer"| T
+    H -->|yes| S["stop the service, wait until its processes are gone"]
     S --> H2{"and now, has anybody?"}
     H2 -->|no| L["no look, the files are replaced, the service starts on the new ones"]
     H2 -->|"yes, for 2 s on, or no answer"| B["start the service again"] --> T
@@ -2088,27 +2088,72 @@ flowchart TD
 - **STOPPED is not enough.** The host and what it started have our files open until they are gone.
   In a run where Restart Manager had stopped the service 0.6 s before, the look still came. So the
   step waits for the end of those processes, up to 35 s from the stop.
-- **Who has a file open is asked of the file system** (`service.rs:236`, `using`): the same
+- **Who has a file open is asked of the file system** (`service.rs:238`, `using`): the same
   question Restart Manager puts, without its session. It names a plain handle, a loaded library and a
   running program by their pid, whatever they share. Ours is the service's host, and of what it
   started only what runs from a file of the package. Over 1,400 processes it takes 0.2 s, and one
-  that is not answered within 5 s counts as somebody else's.
+  that is not answered within 5 s counts as somebody else's. The line in the installer's log names
+  everybody else by program, pid and parent.
+- **It picks its moment.** A program that opens a file of ours for a moment can be there in one of the
+  looks, and then the service is away for all of it. So the action first watches for 3 s, with the
+  service running. Somebody who was there and left is given 11 s to come back. Whoever stays for 5 s, or
+  comes back so often that 20 s hold no such pause, leaves the service running, and the update is as slow
+  as before #5196.
+- **The desktop app is such a program.** A signed-in person's app runs `roomlerd service status` every
+  10 s (`agents/roomler-desktop/src/front/app.js:192`): on one busy PC 47 of 57 took under 0.5 s, the
+  longest 2 s (2026-12-24). They are the app's children, not the service's. So with the app running the
+  action waits for one of them, 11 s at most, and stops the service where the next is 4 s off or more. A
+  virus scanner that opens the file of each new process is there with it, and counts as the same visit.
 - **It waits for the updater**, because that starts the watcher of its install only after
   `msiexec`: 1 to 5 s later, and its process was gone after up to 11 s (one PC, seven updates). A stop
   before that could end it first, and nobody would watch the install. On a hosted runner the wait
   took 0.8 to 2.5 s, with the service running.
 - **The time offline** stays about what it was: 1.4 to 2.0 s in the hosted cells, 1.1 to 1.3 s
-  without the action.
+  without the action. The install itself takes 3 s longer, and with the app running 3 to 17 s, 7 s on
+  average, less the time it waits for the updater anyway.
+
+How often a look came with the service away, in hosted installs one after another while a program had
+`roomlerd.exe` open for a moment again and again (2026-12-24). Without the watch the action stopped the
+service at the first moment without anybody:
+
+| Open for, every | Without the watch | With it |
+|---|---|---|
+| 0.05 s, 0.3 s | 6 of 20 | 0 of 40, the service left running |
+| 0.05 s, 1 s | 5 of 80 | 0 of 40, the service left running |
+| 0.1 s, 2.5 s | 8 of 80 | 0 of 40, the service left running |
+| 0.1 s, 4 s | 1 of 60 | 4 of 120: see the limits |
+| 0.2 s, 6 s | 2 of 60 | 0 of 40 |
+| 0.4 s, 10 s, as the app's poll | 4 of 150 | 0 of 120, and 0 of 120 with 0.1 and 0.7 s |
+
+**Whom the question can name, besides a stranger.** Its files are the package's: the three programs, the
+four libraries, the licence and the readme in the install folder.
+
+| Of ours | Named? |
+|---|---|
+| the service's host, its worker, netd, the encoder probes | ours: the host and what it started from a file of the package. Their end is waited for |
+| the desktop app | not for itself. It has its C runtime built in and loads none of our files; the programs of its window (WebView2) run from their own folder. Its runs of `roomlerd` are named, see above. A library of somebody else's in its process, as a shell extension in a file dialog, can take `vcruntime140.dll` from the folder the app runs from: then the app is named, and Windows Installer would look too |
+| a `roomlerd` of ours that the service did not start, or whose parent is gone: an orphan, `roomlerd run` in a terminal | yes, as somebody else's. The service's own step does not end it either |
+| the command line program in an open console, a session of `roomler ssh` for one | yes, for as long as it runs |
+| the updater that started the install | waited for, by its pid. So is a `roomlerd self-update` a person ran |
+| the watcher of the install | no: it is a copy in the update's own folder, with its libraries beside it. Two exceptions are named: a copy that could not be made, so that it runs from the install folder, and one from an updater that does not run as SYSTEM. That one has no libraries beside it and, on a PC without Microsoft's own runtime, finds ours through `PATH` |
+
+Whoever is named leaves the update as slow as before #5196, and nothing worse.
 
 ⚠️ **Limits.**
 
-- Over a file that somebody else's program has open, an update is as slow as before, because Windows
-  Installer looks either way. The service runs through both looks and stops for its own step alone.
-- A program that opens one in the moment after the second question (under 0.1 s to the first look,
-  about 0.3 s to the second) brings the looks back with the service down. It is then away for as
-  long as they take: 209 s with the 300 programs above, 2 s with 135 processes. It comes back at the
-  end, by the package's steps or by the two start actions, and by the check of the updater's watcher
-  where the install is ended by force.
+- Over a file that somebody else's program has open, or opens again and again, an update is as slow as
+  before, because Windows Installer looks either way. The service runs through both looks and stops for its own step alone.
+- **A program that opens one of our files less often than every 3 s is not always seen by the watch.** If its
+  next visit falls right into the start of a look (two moments, under 0.1 s and about 0.3 s after the
+  service has stopped), the device is offline for as long as the look takes, and comes back by itself: 2 s
+  with 135 processes, 209 s for both looks with the 300 programs above. The update takes no longer than
+  before #5196. In the lab, with 0.1 s every 4 s, that was 2 of 40 installs in two runs and none of 40 in a
+  third. On one busy PC no such program was there in ten minutes.
+- The service comes back at the end by the package's steps or by the two start actions, and by the check of
+  the updater's watcher where the install is ended by force.
+- While Windows tells no path of a program that is just starting or ending, one the service started is
+  judged by its name. A foreign program of that name can at worst have the service stopped with a file of
+  ours open: the question after the stop finds it, and the service starts again a few seconds later.
 - An install by hand that is ended by force between the stop and the new files leaves the service
   stopped until the next boot, or until somebody starts it. The old files are whole and registered.
 - An install that no administrator started has no right to stop the service there, and goes as before.
@@ -2125,7 +2170,8 @@ installer-smoke measures both looks in the verbose log
 (`scripts/installer-smoke/stop-first.ps1`, in the job `windows-held-files`): an upgrade by `/qn` and
 `/passive`, a repair, runs that fail early, fail late and are cancelled, a service a person had
 stopped, a run without the right, and somebody else's program that has the file open before the
-question, comes during the stop or comes after it. The same package without each of the actions is the
+question, comes during the stop or comes after it, comes and goes, or runs `roomlerd` every 10 s as the app
+does. The same package without each of the actions is the
 control. `next-update.ps1` reads the same from an update by the newest published release's own updater.
 
 #### The mode a rollback puts back (#5113)
@@ -2219,9 +2265,9 @@ DLL, `agents/roomler-msi-ca`:
 
 | Action | Runs | Does |
 |---|---|---|
-| `CaptureServiceEnvironment` (`agents/roomler-msi-ca/src/msi.rs:395`) | immediate, before `InstallInitialize`, on an upgrade (`main.wxs:939`): before the old product's removal | reads the old service's `Environment` into the hidden private property `RoomlerServiceEnvironment` |
-| `SetRestoreServiceEnvironment` (`main.wxs:1007`) | after `RegisterService` | hands that value to the restore as its `CustomActionData` |
-| `RestoreServiceEnvironment` (`msi.rs:405`) | deferred, as LocalSystem, before every SystemContext action (`main.wxs:1010`) | puts the carried entries back into the new service's `Environment` and writes it once |
+| `CaptureServiceEnvironment` (`agents/roomler-msi-ca/src/msi.rs:395`) | immediate, before `InstallInitialize`, on an upgrade (`main.wxs:887`): before the old product's removal | reads the old service's `Environment` into the hidden private property `RoomlerServiceEnvironment` |
+| `SetRestoreServiceEnvironment` (`main.wxs:942`) | after `RegisterService` | hands that value to the restore as its `CustomActionData` |
+| `RestoreServiceEnvironment` (`msi.rs:405`) | deferred, as LocalSystem, before every SystemContext action (`main.wxs:945`) | puts the carried entries back into the new service's `Environment` and writes it once |
 
 Each SystemContext action restarts the service, so what was carried is in
 effect from its first start. The capture belongs to the NEW package, so the
@@ -2282,7 +2328,7 @@ checks its imports with a negative control, and checks that it carries the
 payload's signature (`.github/workflows/release-agent.yml:2203`). `ROOMLER_TEST_CA_FAIL=capture` or
 `=restore` (`main.wxs:752`) fails one of the two on purpose; installer-smoke uses
 it to show an upgrade from an older release completing through either failure
-(`.github/workflows/installer-smoke.yml:1318`). Its only effect is that nothing is
+(`.github/workflows/installer-smoke.yml:1301`). Its only effect is that nothing is
 carried.
 
 ```mermaid
@@ -2372,12 +2418,12 @@ the file to read it, sharing read only, from the old product's
 **The spare.** The per-Machine MSI takes those deletes out again, with two more
 actions in the custom-action DLL of [#3375](#what-the-services-environment-keeps-3375)
 (declared at `agents/roomlerd/wix-perMachine/main.wxs:842` and `:848`, sequenced at
-`:960` and `:963`):
+`:895` and `:898`):
 
 | Action | Runs | Does |
 |---|---|---|
-| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:870`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:59`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
-| `SpareInstalledFiles` (`msi.rs:880`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:220`, `plan`) and writes each value back with every other operation byte for byte as it was |
+| `ListInstalledFiles` (`agents/roomler-msi-ca/src/msi.rs:820`) | immediate, after `InstallValidate` (1401 in the built MSI), where the component states are final; every run but an uninstall | lists the full path of every file whose component is installed when the run ends (`crates/boot-ops/src/pending_ops.rs:59`, `stays_local`) and hands the list on as the spare's `CustomActionData` |
+| `SpareInstalledFiles` (`msi.rs:830`) | deferred, as LocalSystem, after `InstallFiles` and after every action scheduled after it (4009, after `EnableSystemContext`'s 4008); every run but an uninstall | takes every delete of a listed file out of `PendingFileRenameOperations` and `PendingFileRenameOperations2` (`pending_ops.rs:220`, `plan`) and writes each value back with every other operation byte for byte as it was |
 
 ```mermaid
 sequenceDiagram
@@ -2475,7 +2521,7 @@ The MSI log says what it did, by path, in lines that start
 **How it is tested.** installer-smoke upgrades pm-6 to pm-7 (one binary, one
 version apart) while a test process holds `roomlerd.exe` open the way the lab's
 did, and fails on any boot-time delete of a file in the install folder
-(`.github/workflows/installer-smoke.yml:2037`). A runner cannot boot again, so the
+(`.github/workflows/installer-smoke.yml:2020`). A runner cannot boot again, so the
 cell reads what the next boot would run. Its positive control is the log's own
 1903 line for the file: without it the hold did nothing, and the cell fails. The
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
@@ -2509,8 +2555,8 @@ device, the first is not even scheduled:
 
 | Action | Runs | Does |
 |---|---|---|
-| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:908`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:562`, `drop_older`), and has the boot delete the older copies |
-| `SpareInstalledFilesOnRollback` (`msi.rs:896`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:248`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
+| `DropOlderReplacements` (`agents/roomler-msi-ca/src/msi.rs:858`) | commit, as LocalSystem, after the spare (4010); a first install or an upgrade, never a maintenance run | takes the older renames out, then every delete of the same file that no rename still completes (`pending_ops.rs:562`, `drop_older`), and has the boot delete the older copies |
+| `SpareInstalledFilesOnRollback` (`msi.rs:846`) | only in a rollback, right after `RemoveExistingProducts` in the sequence (1502), so right before the old product's removal is undone; every run but an uninstall | puts this install's own deletes, the ones nothing completes, in front of the older pair (`pending_ops.rs:248`, `plan_rollback`). With no pair there it drops them, as the spare does ([#5128](#the-next-boot-leaves-roomlerdexe-in-place-after-every-run-5128-5133)) |
 
 ```mermaid
 sequenceDiagram
@@ -2573,7 +2619,7 @@ The limits:
    before the spare.
 
 **How it is tested.** installer-smoke runs six upgrades in a row
-(`.github/workflows/installer-smoke.yml:2603`): a rollback held to its end, an upgrade
+(`.github/workflows/installer-smoke.yml:2586`): a rollback held to its end, an upgrade
 that works after it, one that works held to its end, two that fail after that, and one
 more that works. After each it replays the pending entries as `MoveFileEx` documents
 them, and asks what is at `roomlerd.exe` then. That a boot does the same was measured on a
@@ -2623,7 +2669,7 @@ delete and the old file's rename behind it, so the boot has a file to put there 
 [run 51338235213](https://github.com/roomler/roomler-ai/actions/runs/51338235213)).
 
 **After a run over the installed product (#5133).** `DropFinishedReplacements` is a commit action
-(4011, `agents/roomler-msi-ca/src/msi.rs:919`) for `REINSTALL`, a repair and the same MSI again,
+(4011, `agents/roomler-msi-ca/src/msi.rs:869`) for `REINSTALL`, a repair and the same MSI again,
 where `DropOlderReplacements` does not run. It does not ask how the run went but what the file at the
 path is (`pending_ops.rs:461`, `finished`): only where that is the waiting copy, byte for byte, or the
 copy is gone, does the pair go, and the boot deletes the copy. After the same MSI again, which
@@ -2851,13 +2897,13 @@ each of which runs the launcher (FileKey `roomlerdw_exe`) with its verb:
 
 | Custom action | The verb | When it runs |
 |---|---|---|
-| `CleanupLegacyPerUser` (`agents/roomlerd/wix-perMachine/main.wxs:550`, sequenced at `:993`) | `cleanup-legacy-install --target-flavour perMachine` | every install, repair and upgrade, first after `InstallFiles` |
-| `RegisterService` (`agents/roomlerd/wix-perMachine/main.wxs:444`, `:977`) | `service install --as-service` | every install, repair and upgrade, right after `CleanupLegacyPerUser` |
-| `EnableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:596`, `:1016`), and its rollback partner `RollbackSystemContext` (`:632`) | `enable-system-context`; the rollback runs the verb of the mode before the install, `enable-system-context` or `disable-system-context` ([#5113](#the-mode-a-rollback-puts-back-5113)) | `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on |
-| `DisableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:671`, `:1019`) | `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=0` |
-| `KeepSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:695`, `:1022`) | `keep-system-context` | no `ENABLE_SYSTEM_CONTEXT`, as in a hand-run install or upgrade |
-| `UnregisterService` (`agents/roomlerd/wix-perMachine/main.wxs:464`, `:1025`) | `service uninstall --as-service` | an uninstall, before `RemoveFiles`. In an upgrade from a release before #5110 too: the old product's removal runs the OLD product's binary, the way the OLD product's table says. Its lines are here only when the old build has #3230 too |
-| `StopServiceForUpgrade` (`agents/roomlerd/wix-perMachine/main.wxs:504`, `:1033`), and its rollback partner `RestartServiceOnRollback` (`:525`) | `service stop --as-service --for-upgrade`; the rollback runs `restart-service --timeout-secs 60` | an upgrade from a release that has #5110: the old product's removal, before `RemoveFiles`. Since #5122 a repair and a reinstall too, by the installed product's own table |
+| `CleanupLegacyPerUser` (`agents/roomlerd/wix-perMachine/main.wxs:550`, sequenced at `:928`) | `cleanup-legacy-install --target-flavour perMachine` | every install, repair and upgrade, first after `InstallFiles` |
+| `RegisterService` (`agents/roomlerd/wix-perMachine/main.wxs:444`, `:912`) | `service install --as-service` | every install, repair and upgrade, right after `CleanupLegacyPerUser` |
+| `EnableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:596`, `:951`), and its rollback partner `RollbackSystemContext` (`:632`) | `enable-system-context`; the rollback runs the verb of the mode before the install, `enable-system-context` or `disable-system-context` ([#5113](#the-mode-a-rollback-puts-back-5113)) | `ENABLE_SYSTEM_CONTEXT=1`, which the updater passes while SystemContext is on |
+| `DisableSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:671`, `:954`) | `disable-system-context` | `ENABLE_SYSTEM_CONTEXT=0` |
+| `KeepSystemContext` (`agents/roomlerd/wix-perMachine/main.wxs:695`, `:957`) | `keep-system-context` | no `ENABLE_SYSTEM_CONTEXT`, as in a hand-run install or upgrade |
+| `UnregisterService` (`agents/roomlerd/wix-perMachine/main.wxs:464`, `:960`) | `service uninstall --as-service` | an uninstall, before `RemoveFiles`. In an upgrade from a release before #5110 too: the old product's removal runs the OLD product's binary, the way the OLD product's table says. Its lines are here only when the old build has #3230 too |
+| `StopServiceForUpgrade` (`agents/roomlerd/wix-perMachine/main.wxs:504`, `:968`), and its rollback partner `RestartServiceOnRollback` (`:525`) | `service stop --as-service --for-upgrade`; the rollback runs `restart-service --timeout-secs 60` | an upgrade from a release that has #5110: the old product's removal, before `RemoveFiles`. Since #5122 a repair and a reinstall too, by the installed product's own table |
 
 The order is the built MSI's `InstallExecuteSequence`, not the order of the file.
 `CleanupLegacyPerUser` and `RegisterService` are both `After='InstallFiles'`, and WiX v3 (which
@@ -3061,7 +3107,7 @@ What holds it:
 |---|---|
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8485` |
 | the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1050` |
-| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1918` |
+| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1901` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2278` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 

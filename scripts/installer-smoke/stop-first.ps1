@@ -11,6 +11,8 @@
 #   hold <file> <flag> now|stopping|alone|image   has the file open: sharing everything,
 #                                     at once or from the moment the service no longer
 #                                     runs; sharing nothing; or as a running program
+#   scan <file> <flag> <ms> <every ms> now|image <first ms>   has it open so long, again
+#                                     and again
 #   bring <file> <flag>               starts `hold ... now`, and leaves once it holds
 #   watch <out> <stop>                every change of the service's state, with its time
 #   cancel <msi> <log> <action>       a silent install, cancelled as <action> starts
@@ -28,21 +30,43 @@ static class P {
   [StructLayout(LayoutKind.Sequential)] struct ProcessInfo { public IntPtr process, thread; public int pid, tid; }
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessW(string app, string line, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr env, string dir, ref StartInfo start, out ProcessInfo made);
   static string State() { try { return new ServiceController("Roomler").Status.ToString(); } catch (InvalidOperationException) { return "Absent"; } }
+  // The file open, by this process or as a program of its own: suspended (4), so it
+  // never runs a line.
+  class Held : IDisposable {
+    FileStream file; Process image;
+    public int Pid; public bool Ended { get { return image != null && image.HasExited; } }
+    public Held(string path, string how) {
+      Pid = Process.GetCurrentProcess().Id;
+      if (how != "image") { file = new FileStream(path, FileMode.Open, FileAccess.Read, how == "alone" ? FileShare.None : FileShare.ReadWrite | FileShare.Delete); return; }
+      var start = new StartInfo(); start.cb = Marshal.SizeOf(typeof(StartInfo)); ProcessInfo made;
+      if (!CreateProcessW(path, null, IntPtr.Zero, IntPtr.Zero, false, 4 | 0x08000000, IntPtr.Zero, null, ref start, out made)) throw new IOException("error " + Marshal.GetLastWin32Error());
+      Pid = made.pid; image = Process.GetProcessById(made.pid);
+    }
+    public void Dispose() { if (file != null) file.Dispose(); if (image != null && !image.HasExited) { image.Kill(); image.WaitForExit(); } }
+  }
+  static void Say(string flag, int pid) { File.WriteAllText(flag, DateTime.Now.ToString("HH:mm:ss.fff") + " " + pid); }
   static int Main(string[] a) {
     if (a[0] == "hold") {
       while (a[3] == "stopping" && State() == "Running") { if (File.Exists(a[2] + ".stop")) return 2; Thread.Sleep(1); }
-      Process image = null; FileStream f = null;
-      if (a[3] == "image") {
-        // Suspended (4): the program at the path, which never runs a line of its own.
-        var start = new StartInfo(); start.cb = Marshal.SizeOf(typeof(StartInfo)); ProcessInfo made;
-        if (!CreateProcessW(a[1], null, IntPtr.Zero, IntPtr.Zero, false, 4 | 0x08000000, IntPtr.Zero, null, ref start, out made)) return 4;
-        image = Process.GetProcessById(made.pid);
-      } else f = new FileStream(a[1], FileMode.Open, FileAccess.Read, a[3] == "alone" ? FileShare.None : FileShare.ReadWrite | FileShare.Delete);
-      File.WriteAllText(a[2], DateTime.Now.ToString("HH:mm:ss.fff") + " " + (image ?? Process.GetCurrentProcess()).Id);
-      while (!File.Exists(a[2] + ".stop")) Thread.Sleep(50);
-      if (f != null) f.Dispose();
-      if (image != null) { if (image.HasExited) return 5; image.Kill(); image.WaitForExit(); }
-      File.WriteAllText(a[2] + ".left", "by itself");
+      using (var held = new Held(a[1], a[3])) {
+        Say(a[2], held.Pid);
+        while (!File.Exists(a[2] + ".stop")) Thread.Sleep(50);
+        if (held.Ended) return 5;
+      }
+      File.WriteAllText(a[2] + ".left", "once");
+      return 0;
+    }
+    if (a[0] == "scan") {
+      int times = 0; long every = int.Parse(a[4]);
+      Thread.Sleep(int.Parse(a[6])); Say(a[2], Process.GetCurrentProcess().Id);
+      var clock = Stopwatch.StartNew();
+      while (!File.Exists(a[2] + ".stop")) {
+        // Not there for a moment while an install replaces it.
+        try { using (new Held(a[1], a[5])) { times++; Thread.Sleep(int.Parse(a[3])); } } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        long due = (clock.ElapsedMilliseconds / every + 1) * every;
+        while (clock.ElapsedMilliseconds < due && !File.Exists(a[2] + ".stop")) Thread.Sleep((int)Math.Min(20, Math.Max(1, due - clock.ElapsedMilliseconds)));
+      }
+      File.WriteAllText(a[2] + ".left", times + " times");
       return 0;
     }
     if (a[0] == "bring") {
@@ -81,15 +105,25 @@ function Start-Other([string]$label, [string]$when) {
   if ($when -ne 'stopping') { foreach ($i in 1..200) { if (Test-Path -LiteralPath $flag) { break }; Start-Sleep -Milliseconds 50 } }
   $flag
 }
+function Start-Scan([string]$label, [int]$long, [int]$every, [string]$how = 'now', [int]$first = 0, [string]$program = $otherExe) {
+  $flag = Join-Path $env:RUNNER_TEMP "$label.other"
+  $p = Start-Process -FilePath $program -ArgumentList "scan `"$exe`" `"$flag`" $long $every $how $first" -PassThru -WindowStyle Hidden
+  $null = $p.Handle
+  $flag
+}
 # Whether the program had the file open, and left by itself: nobody ended it.
 function Stop-Other([string]$label, [string]$flag) {
   if (-not (Test-Path -LiteralPath $flag)) { throw "${label}: the other program never had roomlerd.exe open, so this cell proves nothing" }
   Write-Host "${label}: the other program has had roomlerd.exe open since $(Get-Content -LiteralPath $flag -Raw)"
   Set-Content -LiteralPath "$flag.stop" -Value 'stop'
-  foreach ($i in 1..100) { if (Test-Path -LiteralPath "$flag.left") { return }; Start-Sleep -Milliseconds 50 }
+  foreach ($i in 1..100) {
+    if (Test-Path -LiteralPath "$flag.left") { Write-Host "${label}: it left by itself, after $(Get-Content -LiteralPath "$flag.left" -Raw)"; return }
+    Start-Sleep -Milliseconds 50
+  }
   Add-Wrong "${label}: the other program was ended"
 }
 
+$looked = 0.3   # seconds: no look takes some hundredths
 # One run of $do, which answers an exit code: that code, the looks of its log, what our
 # actions said in it, and the service's states meanwhile, until it runs again or for
 # $wait seconds more.
@@ -115,20 +149,22 @@ function Measure-Run([string]$label, [scriptblock]$do, [int]$wait = 60) {
     } elseif ($at -and $line -match 'is being held in use by the following process') { $at.Named++ }
   }
   $said = @($lines | Where-Object { $_ -match 'roomler_msi_ca: (stop|back):' } | ForEach-Object { $_ -replace '^.*?(roomler_msi_ca: )', '$1' })
-  $away = 0.0; $first = $null; $down = $null
+  $away = 0.0; $first = $null; $down = $null; $downs = @()
   foreach ($s in Get-Content -LiteralPath $states) {
     $time, $state = $s -split ' '
     $t = [timespan]::Parse($time)
     if ($state -ne 'Running') { if ($null -eq $down) { $down = $t; if ($null -eq $first) { $first = $t } } }
-    elseif ($null -ne $down) { $away += ($t - $down).TotalSeconds; $down = $null }
+    elseif ($null -ne $down) { $away += ($t - $down).TotalSeconds; $downs += , @($down, $t); $down = $null }
   }
-  $r = [pscustomobject]@{ Exit = $exit; Looks = $looks; Said = $said; Away = [math]::Round($away, 1); FirstAway = $first; Runs = $null -eq $down; Lines = $lines }
+  if ($null -ne $down) { $downs += , @($down, [timespan]::MaxValue) }
+  # The looks that ran from end to end with the service away.
+  $landed = @($looks | Where-Object { $l = $_; ($l.Named -gt 0 -or $l.Seconds -ge $looked) -and @($downs | Where-Object { $_[0] -le $l.Start -and $_[1] -ge $l.End }).Count })
+  $r = [pscustomobject]@{ Landed = $landed.Count; Stops = $downs.Count; Exit = $exit; Looks = $looks; Said = $said; Away = [math]::Round($away, 1); FirstAway = $first; Runs = $null -eq $down; Lines = $lines }
   Write-Host "${label}: exit $exit; the looks: $(($looks | ForEach-Object { "$($_.Seconds) s, $($_.Named) named" }) -join ' / '); the service was away $($r.Away) s$(if (-not $r.Runs) { ', and still is' })"
   Get-Content -LiteralPath $states | ForEach-Object { Write-Host "  $_" }
   $said | ForEach-Object { Write-Host "  $_" }
   $r
 }
-$looked = 0.3   # seconds: no look takes some hundredths
 function Assert-Looks([string]$label, $r, [int]$sections, [bool]$want) {
   if ($r.Looks.Count -ne $sections) { throw "${label}: $($r.Looks.Count) InstallValidate in the log, want $sections" }
   foreach ($l in $r.Looks) {
@@ -260,7 +296,7 @@ foreach ($h in @('now', 'smoke-other', @(0, 3010)), @('image', 'roomlerd', @(0, 
   Stop-Other $label $flag
   if ($r.Exit -notin $h[2]) { Add-Wrong "${label}: exit $($r.Exit), want $($h[2] -join ' or ')" }
   Assert-Looks $label $r 2 $true
-  Assert-Said $label $r "another program has a file of ours open.*: $($h[1])\.exe \($holder\)\."
+  Assert-Said $label $r "another program has had files of ours open.*: $($h[1])\.exe \($holder, "
   if ($r.FirstAway -and $r.FirstAway -lt $r.Looks[1].End) { Add-Wrong "${label}: the service was away from $($r.FirstAway), and the last look ended at $($r.Looks[1].End)" }
   Assert-Runs $label $r $(if ($h[0] -eq 'alone') { $was } else { "0.4.94$('{0:d2}' -f $n)" })
 }
@@ -297,7 +333,37 @@ foreach ($fails in $false, $true) {
   Assert-Runs $label $r '0.4.9408'
 }
 
-# 9. An install started without an administrator's rights, which policy lets through: our
+# 9. A scanner that opens roomlerd.exe for a moment again and again is there at the look
+#    too, or it is not: nobody can say. So the service runs through both looks, and
+#    stops once, for its own step.
+foreach ($s in @(50, 300, 'has had files of ours open for'), @(100, 2500, 'opens a file of ours again and again')) {
+  $label = "first-13-scan-$($s[0])-of-$($s[1])"
+  $m = New-Next $label
+  $flag = Start-Scan $label $s[0] $s[1]
+  $r = Measure-Run $label { Invoke-Run $label "/i `"$m`" /qn /norestart" }
+  Stop-Other $label $flag
+  if ($r.Exit -notin 0, 3010) { Add-Wrong "${label}: exit $($r.Exit)" }
+  Assert-Said $label $r "another program $($s[2]).*: smoke-other\.exe"
+  if ($r.Stops -ne 1 -or $r.Landed) { Add-Wrong "${label}: the service stopped $($r.Stops) times, with $($r.Landed) looks while it was away" }
+  Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
+}
+
+# 10. The desktop app of a signed-in person runs roomlerd.exe for its state, every 10 s.
+#     The stop and both looks go between two of these runs. Here they last 0.4 s, and
+#     the first comes while the action watches.
+$app = Join-Path $env:RUNNER_TEMP 'roomler-desktop.exe'
+Copy-Item -LiteralPath $otherExe -Destination $app -Force
+$m = New-Next 'first-14-app'
+$flag = Start-Scan 'first-14-app' 400 10000 'image' 2000 $app
+$r = Measure-Run 'first-14-app' { Invoke-Run 'first-14-app' "/i `"$m`" /qn /norestart" }
+Stop-Other 'first-14-app' $flag
+if ($r.Exit -notin 0, 3010) { Add-Wrong "first-14-app: exit $($r.Exit)" }
+Assert-Looks 'first-14-app' $r 2 $false
+Assert-Said 'first-14-app' $r 'the service is stopped.*at our files meanwhile: roomlerd\.exe'
+if ($r.Stops -ne 1) { Add-Wrong "first-14-app: the service stopped $($r.Stops) times" }
+Assert-Runs 'first-14-app' $r "0.4.94$('{0:d2}' -f $n)"
+
+# 11. An install started without an administrator's rights, which policy lets through: our
 #    action runs with the rights of whoever started it, and those do not stop a service.
 #    Everything goes as it did before.
 $policies = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer', 'HKCU:\SOFTWARE\Policies\Microsoft\Windows\Installer'
@@ -324,9 +390,9 @@ Remove-ItemProperty -LiteralPath $policies[0] -Name DisableMSI
 if ($r.Exit -ne 0) { Add-Wrong "first-11-no-right: exit $($r.Exit), want 0" }
 Assert-Said 'first-11-no-right' $r 'no right to stop the service'
 if ($r.Looks.Count -eq 2) { Assert-Looks 'first-11-no-right' $r 2 $true } else { Add-Wrong "first-11-no-right: $($r.Looks.Count) looks in the log, want 2" }
-Assert-Runs 'first-11-no-right' $r '0.4.9409'
+Assert-Runs 'first-11-no-right' $r "0.4.94$('{0:d2}' -f $n)"
 
-# 10. An uninstall is as it was: the service's own step stops and removes it.
+# 12. An uninstall is as it was: the service's own step stops and removes it.
 $r = Measure-Run 'first-12-uninstall' { Invoke-Run 'first-12-uninstall' "/x `"$m`" /qn /norestart" } 0
 if ($r.Exit -notin 0, 3010) { Add-Wrong "first-12-uninstall: exit $($r.Exit)" }
 if ($r.Said) { Add-Wrong "first-12-uninstall: $($r.Said -join '; ')" }

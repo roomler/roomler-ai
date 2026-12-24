@@ -24,9 +24,29 @@ pub const STOPPED_PROPERTY: &str = "RoomlerServiceStopped";
 /// updates). A stop before that could end the worker first, and nobody would watch
 /// the install.
 pub const LAUNCHER_BOUND: Duration = Duration::from_secs(30);
-/// How long another program may keep a file of ours open before the action leaves
-/// the service running. Nothing is offline meanwhile.
+/// How long the action watches who else is at our files before it stops the service.
+/// Whoever is there at the stop is there at the look, for which the service is away.
+/// Nothing is offline meanwhile.
+pub const QUIET: Duration = Duration::from_secs(3);
+/// Somebody else has left when nobody was seen for this long: a scanner opens one file
+/// after another.
+pub const PASSED: Duration = Duration::from_millis(1500);
+/// Somebody seen once may be back a moment later, or at a rhythm of its own: 10 s is a
+/// common one. The service is stopped when nobody has come back for this long.
+pub const ROUND: Duration = Duration::from_secs(11);
+/// How often the desktop app of a signed-in person runs `roomlerd service status`
+/// (`pollStatus`, `front/app.js`): a run of our program that is no child of the
+/// service, 0.1 to 0.7 s long. So the next one is known, and the stop goes between two.
+pub const APP_ROUND: Duration = Duration::from_secs(10);
+/// How long the app's next run has to be off then: the stop and both looks, with room.
+pub const CLEAR_FOR: Duration = Duration::from_secs(4);
+/// How late such a run can be.
+const LATE: Duration = Duration::from_secs(1);
+/// How long another program may keep a file of ours open, or open one after another,
+/// before the action leaves the service running.
 pub const LET_GO_BOUND: Duration = Duration::from_secs(5);
+/// How long the action looks for its moment in all, once the launcher is gone.
+pub const AGAIN_BOUND: Duration = Duration::from_secs(20);
 /// From the stop to the end of the service's host: what the step that stops the
 /// service gives it (`STOP_WAIT_BOUND`, `win_service/lifecycle.rs`).
 pub const STOP_BOUND: Duration = Duration::from_secs(35);
@@ -35,6 +55,10 @@ pub const CAME_BOUND: Duration = Duration::from_secs(2);
 /// How long a start waits for RUNNING.
 pub const START_BOUND: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(100);
+/// How many of those who were at our files a line names.
+const NAMED: usize = 5;
+/// Between two questions who has our files open. A visit can be as short.
+const ASK_EVERY: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -50,7 +74,11 @@ pub struct User {
     pub pid: u32,
     /// The service's host, or a program of ours that descends from it.
     pub ours: bool,
+    /// The desktop app, or a program it started.
+    pub app: bool,
     pub name: String,
+    /// The program that started it, while that runs: it says whose a `roomlerd.exe` is.
+    pub parent: Option<String>,
 }
 
 pub trait Machine {
@@ -59,6 +87,8 @@ pub trait Machine {
     fn log(&self, line: &str);
     /// The program of ours that started this install's `msiexec`, while it runs.
     fn launcher(&self) -> Option<u32>;
+    /// Whether the desktop app runs, in anybody's session.
+    fn app_runs(&self) -> bool;
     /// The pid of the service's host, where the service runs, may be stopped by
     /// this install and could be started again. Otherwise the reason.
     fn stoppable(&self) -> Result<u32, String>;
@@ -73,7 +103,10 @@ pub trait Machine {
 
 fn names<'a>(users: impl Iterator<Item = &'a User>) -> String {
     users
-        .map(|u| format!("{} ({})", u.name, u.pid))
+        .map(|u| {
+            let parent = u.parent.as_deref().unwrap_or("gone");
+            format!("{} ({}, parent {parent})", u.name, u.pid)
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -89,37 +122,126 @@ pub fn stop_first(m: &impl Machine) {
     }
 }
 
-fn stop(m: &impl Machine) -> Result<String, String> {
+/// The moment to stop the service.
+struct Quiet {
+    host: u32,
+    /// Waited for the launcher.
+    launcher: Duration,
+    /// Waited in all.
+    watched: Duration,
+    /// Who else was at our files meanwhile.
+    seen: String,
+}
+
+/// A time somebody else spent at our files.
+struct Stay {
+    since: Duration,
+    last: Duration,
+    /// The desktop app's, whoever else was there with it.
+    app: bool,
+}
+
+/// Wait until the program that started this install is gone, and for a moment at which
+/// nobody else is at our files nor is due there. Whatever does not come to that leaves
+/// the service running.
+fn a_quiet_moment(m: &impl Machine) -> Result<Quiet, String> {
     m.stoppable()?;
     let began = m.now();
-    while let Some(pid) = m.launcher() {
-        if m.now() - began >= LAUNCHER_BOUND {
-            return Err(format!(
-                "the program of ours that started this install ({pid}) still runs"
-            ));
-        }
-        m.sleep(POLL);
-    }
-    let waited = m.now() - began;
-    let host = m.stoppable()?;
-    let began = m.now();
+    let app = m.app_runs();
+    let mut launcher_for = Duration::ZERO;
+    let mut stays: Vec<Stay> = Vec::new();
+    let mut who: Vec<String> = Vec::new();
     loop {
+        let asked = m.now();
+        let launcher = m.launcher();
+        let host = m.stoppable()?;
         let users = m.users(host)?;
-        if users.iter().all(|u| u.ours) {
-            if users.is_empty() {
-                return Err("no file of ours is in use".to_string());
+        if users.is_empty() {
+            return Err("no file of ours is in use".to_string());
+        }
+        let not_ours = |u: &&User| !u.ours && Some(u.pid) != launcher;
+        let others: Vec<&User> = users.iter().filter(not_ours).collect();
+        let now = m.now();
+        if !others.is_empty() {
+            if stays.last().is_none_or(|stay| asked - stay.last >= PASSED) {
+                stays.push(Stay {
+                    since: asked,
+                    last: now,
+                    app: false,
+                });
             }
-            break;
+            if let Some(stay) = stays.last_mut() {
+                stay.last = now;
+                stay.app |= others.iter().any(|u| u.app);
+            }
+            let these = names(others.iter().copied());
+            if who.len() < NAMED && !who.contains(&these) {
+                who.push(these);
+            }
         }
-        if m.now() - began >= LET_GO_BOUND {
-            return Err(format!(
-                "another program has a file of ours open, so Windows Installer looks for it either way: {}",
-                names(users.iter().filter(|u| !u.ours))
-            ));
+        let who = || who.join(", ");
+        if let Some(pid) = launcher {
+            launcher_for = now - began;
+            if launcher_for >= LAUNCHER_BOUND {
+                return Err(format!(
+                    "the program of ours that started this install ({pid}) still runs"
+                ));
+            }
+        } else {
+            let polls = || stays.iter().filter(|stay| stay.app);
+            let stranger = stays.iter().rfind(|stay| !stay.app).map(|stay| stay.last);
+            let watched = match stranger {
+                Some(last) => now - last >= ROUND,
+                None if app && polls().count() == 0 => now - began >= ROUND,
+                None => now - began >= QUIET,
+            };
+            let passed = stays.last().is_none_or(|stay| now - stay.last >= PASSED);
+            let due = polls().any(|stay| {
+                (now.saturating_sub(LATE)..now + CLEAR_FOR).contains(&(stay.since + APP_ROUND))
+            });
+            if watched && passed && !due {
+                let seen = match stays.len() {
+                    0 => "nobody else".to_string(),
+                    n => format!("{}, visits: {n}", who()),
+                };
+                return Ok(Quiet {
+                    host,
+                    launcher: launcher_for,
+                    watched: now - began,
+                    seen,
+                });
+            }
+            let look = "so Windows Installer looks for it either way";
+            if let Some(stay) = stays.last()
+                && !others.is_empty()
+                && now - stay.since >= LET_GO_BOUND
+            {
+                return Err(format!(
+                    "another program has had files of ours open for {:.0} s, {look}: {}",
+                    (now - stay.since).as_secs_f32(),
+                    who()
+                ));
+            }
+            if now >= began + launcher_for + AGAIN_BOUND {
+                return Err(format!(
+                    "another program opens a file of ours again and again, {look}: {}, visits: {} in {:.0} s",
+                    who(),
+                    stays.len(),
+                    (now - began).as_secs_f32()
+                ));
+            }
         }
-        m.sleep(POLL);
+        m.sleep(ASK_EVERY);
     }
+}
 
+fn stop(m: &impl Machine) -> Result<String, String> {
+    let Quiet {
+        host,
+        launcher,
+        watched,
+        seen,
+    } = a_quiet_moment(m)?;
     m.remember(true)?;
     let began = m.now();
     if let Err(why) = m.stop() {
@@ -144,10 +266,11 @@ fn stop(m: &impl Machine) -> Result<String, String> {
         let users = match m.users(host) {
             Ok(users) if users.is_empty() => {
                 return Ok(format!(
-                    "the service is stopped, {:.1} s after it was asked to, its processes were gone {:.1} s later, and nobody has a file of ours open ({:.1} s waited before for the program that started this install)",
+                    "the service is stopped, {:.1} s after it was asked to, its processes were gone {:.1} s later, and nobody has a file of ours open ({:.1} s waited before for the program that started this install, {:.1} s in all; at our files meanwhile: {seen})",
                     (stopped - began).as_secs_f32(),
                     (m.now() - stopped).as_secs_f32(),
-                    waited.as_secs_f32()
+                    launcher.as_secs_f32(),
+                    watched.as_secs_f32()
                 ));
             }
             Ok(users) => users,
@@ -160,7 +283,7 @@ fn stop(m: &impl Machine) -> Result<String, String> {
             let why = format!("a file of ours is open: {}", names(users.iter()));
             return Err(back_at_once(m, &why));
         }
-        m.sleep(POLL);
+        m.sleep(ASK_EVERY);
     }
 }
 
@@ -226,6 +349,14 @@ mod tests {
         stopped_at: Cell<Option<Duration>>,
         launcher_until: Duration,
         holder: Option<(Duration, Duration)>,
+        /// Comes every so often, for so long, the first time at a moment of its own.
+        visitor: Option<(Duration, Duration, Duration)>,
+        /// The desktop app runs, and the visitor is its poll. Somebody looks at each new
+        /// process, and so opens our file a little before it.
+        polls: bool,
+        app: bool,
+        /// The launcher is no child of the service: somebody ran it by hand.
+        launcher_by_hand: bool,
         /// From the stop on, however long it took to come to it.
         holder_after_the_stop: bool,
         stoppable: Result<u32, String>,
@@ -246,6 +377,10 @@ mod tests {
                 stopped_at: Cell::new(None),
                 launcher_until: Duration::ZERO,
                 holder: None,
+                visitor: None,
+                polls: false,
+                app: false,
+                launcher_by_hand: false,
                 holder_after_the_stop: false,
                 stoppable: Ok(HOST),
                 users_fail_after_the_stop: false,
@@ -264,6 +399,11 @@ mod tests {
             let did = self.did.borrow();
             did.iter().filter(|d| !d.contains(':')).cloned().collect()
         }
+        fn visited_at(&self, at: Duration) -> bool {
+            self.visitor.is_some_and(|(every, long, first)| {
+                at >= first && (at - first).as_millis() % every.as_millis() < long.as_millis()
+            })
+        }
         fn said(&self) -> String {
             self.did.borrow().last().cloned().unwrap_or_default()
         }
@@ -281,6 +421,9 @@ mod tests {
         }
         fn launcher(&self) -> Option<u32> {
             (self.now() < self.launcher_until).then_some(77)
+        }
+        fn app_runs(&self) -> bool {
+            self.app
         }
         fn stoppable(&self) -> Result<u32, String> {
             self.stoppable.clone()
@@ -309,18 +452,42 @@ mod tests {
                     users.push(User {
                         pid,
                         ours: true,
+                        app: false,
                         name: "roomlerd.exe".to_string(),
+                        parent: None,
                     });
                 }
             }
             let held = self
                 .holder
                 .is_some_and(|(from, to)| (from..to).contains(&self.now()));
+            if self.launcher_by_hand && self.now() < self.launcher_until {
+                users.push(User {
+                    pid: 77,
+                    ours: false,
+                    app: false,
+                    name: "roomlerd.exe".to_string(),
+                    parent: None,
+                });
+            }
+            let held = held || self.visited_at(self.now());
+            let before = self.now().saturating_sub(Duration::from_millis(40));
+            if self.polls && self.visited_at(self.now()) && self.visited_at(before) {
+                users.push(User {
+                    pid: 98,
+                    ours: false,
+                    app: true,
+                    name: "roomlerd.exe".to_string(),
+                    parent: None,
+                });
+            }
             if held || (self.holder_after_the_stop && stopped.is_some()) {
                 users.push(User {
                     pid: 99,
                     ours: false,
+                    app: false,
                     name: "scan.exe".to_string(),
+                    parent: None,
                 });
             }
             Ok(users)
@@ -360,7 +527,7 @@ mod tests {
         assert_eq!(m.state(), Ok(State::Stopped));
         assert!(m.remembered.get(), "the end of the install has to know");
         assert_eq!(m.users(HOST), Ok(vec![]), "the host is gone");
-        assert!(m.now() < S(2), "{:?}", m.now());
+        assert!(m.now() < QUIET + S(2), "{:?}", m.now());
 
         // The host says STOPPED and takes 3 s to go, with what it started.
         let m = Script {
@@ -370,7 +537,7 @@ mod tests {
         stop_first(&m);
         assert_eq!(m.acts(), ["stop"]);
         assert_eq!(m.users(HOST), Ok(vec![]), "the host is gone");
-        assert!(m.now() >= S(3), "{:?}", m.now());
+        assert!(m.now() >= QUIET + S(3), "{:?}", m.now());
     }
 
     /// The updater starts the watcher of its install after `msiexec`.
@@ -383,6 +550,22 @@ mod tests {
         stop_first(&m);
         assert_eq!(m.acts(), ["stop"]);
         assert!(m.now() >= S(11));
+        assert!(
+            m.now() < S(13),
+            "the watch runs beside that wait: {:?}",
+            m.now()
+        );
+        assert!(m.said().contains("nobody else"), "{}", m.said());
+
+        // One that a person ran is no child of the service, and nobody else's either.
+        let m = Script {
+            launcher_until: S(11),
+            launcher_by_hand: true,
+            ..Script::default()
+        };
+        stop_first(&m);
+        assert_eq!(m.acts(), ["stop"]);
+        assert!(m.now() < S(13), "nor is it a visitor: {:?}", m.now());
 
         let m = Script {
             launcher_until: S(3600),
@@ -401,9 +584,17 @@ mod tests {
         };
         stop_first(&m);
         assert_eq!(m.acts(), [""; 0]);
-        assert!(m.said().contains("scan.exe (99)"), "{}", m.said());
+        assert!(
+            m.said().contains("scan.exe (99, parent gone)"),
+            "{}",
+            m.said()
+        );
         assert!(!m.remembered.get());
-        assert!(m.now() <= LET_GO_BOUND + POLL);
+        assert!(
+            m.now() <= LET_GO_BOUND + POLL,
+            "it is not watched for longer: {:?}",
+            m.now()
+        );
 
         // A scan lets go, and costs nothing but its own time.
         let m = Script {
@@ -413,6 +604,106 @@ mod tests {
         stop_first(&m);
         assert_eq!(m.acts(), ["stop"]);
         assert_eq!(m.state(), Ok(State::Stopped));
+    }
+
+    /// A scanner that opens our files again and again is there at the look as well.
+    #[test]
+    fn a_program_that_comes_and_goes_leaves_the_service_running() {
+        let ms = Duration::from_millis;
+        let quick = [(300, 50), (500, 200), (1000, 50), (1000, 200), (1400, 40)];
+        let slow = [
+            (1600, 50),
+            (2000, 100),
+            (2500, 100),
+            (5000, 200),
+            (10_000, 400),
+        ];
+        for (every, long) in quick.into_iter().chain(slow) {
+            // Whoever first comes after the watch is not seen: nothing knows of it.
+            for first in (0..every.min(QUIET.as_millis() as u64 - 50)).step_by(70) {
+                for app in [false, true] {
+                    let m = Script {
+                        visitor: Some((ms(every), ms(long), ms(first))),
+                        app,
+                        ..Script::default()
+                    };
+                    stop_first(&m);
+                    let case = format!("{long} ms every {every} ms from {first} ms: {}", m.said());
+                    assert_eq!(m.acts(), [""; 0], "{case}");
+                    assert!(m.said().contains("scan.exe (99, parent gone)"), "{case}");
+                    let bound = match every {
+                        ..1500 => ms(first) + LET_GO_BOUND + S(1),
+                        _ => AGAIN_BOUND + POLL,
+                    };
+                    assert!(m.now() <= bound, "{case}: {:?}", m.now());
+                }
+            }
+        }
+        // Once is no rhythm: a while later it has not come back.
+        let m = Script {
+            holder: Some((S(1), S(2))),
+            ..Script::default()
+        };
+        stop_first(&m);
+        assert_eq!(m.acts(), ["stop"]);
+        assert!(m.now() >= S(2) + ROUND, "{:?}", m.now());
+        assert!(m.now() < S(2) + ROUND + S(2), "{:?}", m.now());
+        assert!(
+            m.said().contains("scan.exe (99, parent gone), visits: 1"),
+            "{}",
+            m.said()
+        );
+    }
+
+    /// The desktop app's own runs of our program, 10 s apart: the stop and both looks
+    /// go between two of them, wherever in its round the update begins or its launcher
+    /// leaves, and with a poll that is a bit early or late.
+    #[test]
+    fn the_stop_goes_between_two_polls_of_the_desktop_app() {
+        let ms = Duration::from_millis;
+        for every in [9_700, 10_000, 10_500] {
+            for first in (0..every).step_by(130) {
+                for (long, launcher) in [(120, 0), (400, 0), (750, 0), (120, 9_300), (400, 12_000)]
+                {
+                    let m = Script {
+                        launcher_until: ms(launcher),
+                        visitor: Some((ms(every), ms(long), ms(first))),
+                        polls: true,
+                        app: true,
+                        ..Script::default()
+                    };
+                    stop_first(&m);
+                    let case = format!(
+                        "{long} ms every {every} ms from {first} ms, the launcher {launcher} ms"
+                    );
+                    assert_eq!(m.acts(), ["stop"], "{case}: {}", m.said());
+                    let stopped = m.stopped_at.get().unwrap() - m.stop_takes;
+                    let mut at = stopped;
+                    while at < stopped + S(3) {
+                        assert!(
+                            !m.visited_at(at),
+                            "{case}: one at {at:?}, the stop at {stopped:?}"
+                        );
+                        at += ms(10);
+                    }
+                    let bound = ms(launcher) + APP_ROUND + S(4);
+                    assert!(m.now() < bound, "{case}: {:?}", m.now());
+                }
+            }
+        }
+        // One without a window asks nothing.
+        let m = Script {
+            app: true,
+            ..Script::default()
+        };
+        stop_first(&m);
+        assert_eq!(m.acts(), ["stop"]);
+        let js = include_str!("../../roomler-desktop/src/front/app.js");
+        let every = format!("setInterval(pollStatus, {})", APP_ROUND.as_millis());
+        assert!(
+            js.contains(&every),
+            "the app polls at another rhythm than {APP_ROUND:?}"
+        );
     }
 
     /// The question is old by the time the service has stopped.
@@ -426,9 +717,13 @@ mod tests {
         assert_eq!(m.acts(), ["stop", "start"]);
         assert_eq!(m.state(), Ok(State::Running));
         assert!(!m.remembered.get(), "the end has nothing to bring back");
-        assert!(m.said().contains("scan.exe (99)"), "{}", m.said());
         assert!(
-            m.now() < CAME_BOUND + S(2),
+            m.said().contains("scan.exe (99, parent gone)"),
+            "{}",
+            m.said()
+        );
+        assert!(
+            m.now() < QUIET + CAME_BOUND + S(2),
             "away for as short as that takes: {:?}",
             m.now()
         );
