@@ -218,6 +218,32 @@ mod tests {
         panic!("cat never exited");
     }
 
+    /// #3082 — the child keeps its stdio and nothing else: a descriptor that
+    /// this process holds open without close-on-exec, as a pipe another thread
+    /// has just made is, stays here. Its stderr is still ours.
+    #[test]
+    fn a_disclaimed_child_keeps_only_its_stdio() {
+        // SAFETY: a copy of stderr, ours to close; `dup` sets no close-on-exec.
+        let stray = unsafe { OwnedFd::from_raw_fd(libc::dup(2)) };
+        let n = raw(&stray);
+        assert!(n > 2, "dup(2) answered {n}");
+        let script = format!(
+            "if true >&2; then echo stderr; fi; \
+             if true 2>/dev/null >&{n}; then echo stray; else echo closed; fi"
+        );
+        let s = spawn_disclaimed(Path::new("/bin/sh"), &["-c".into(), script.into()], &[])
+            .expect("spawn");
+        drop(s.stdin);
+        let mut out = String::new();
+        std::fs::File::from(s.stdout)
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "stderr\nclosed\n");
+        while !try_reap(s.pid) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn the_extra_environment_reaches_the_child() {
         let s = spawn_disclaimed(
