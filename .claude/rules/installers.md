@@ -10,6 +10,7 @@ paths:
   - "crates/modules/fleet/src/agent_release.rs"
   - "agents/roomlerd/Cargo.toml"
   - "agents/roomlerd/src/updater.rs"
+  - "agents/roomlerd/src/held_release.rs"
   - "agents/roomlerd/src/win_service/boot_ops.rs"
   - "agents/roomlerd/src/win_service/boot_ops/**"
   - "agents/roomler-msi-ca/**"
@@ -151,6 +152,17 @@ paths:
 - In an update over a held file the NEW package's steps run the OLD `roomlerd.exe`, because the launcher starts the file beside it. ⚠️ So a new verb or flag on `EnableSystemContext`, the one step under `Return="check"`, would roll back every held device with SystemContext on. Ship the verb a release before the package uses it.
 - A program or library added to the per-Machine package goes into `held_files::PROGRAM_FILES` too (a test compares them).
 - installer-smoke keeps Restart Manager off by policy, for the runner's sake, in every per-Machine step of the main Windows job but the one that tests it. The job `windows-held-files` sets no policy: its packages have the property, and only its last step starts from a released one.
+
+⚠️ **A release that failed to install here twice, or that the device rolled back from, is left alone: one record a release, in one short list** (#5125, #3346, `agents/roomlerd/src/held_release.rs`, `docs/update-outcome.md` §10).
+- Everything that installs "the newest" goes through `probe_once_with`, which asks the list, and `download_newer` asks it again. A new path that installs without that check brings the loop back: an outage every 4 h.
+- What happens with one release never touches the record of another. With one record for all, a newer release that failed once and was pulled gave the held one its tries back.
+- A record matches one version by equality, and a list that cannot be read holds nothing: nothing in it may stop updates for good. One bad entry costs the others nothing. A list that is in use (a sharing violation) is never written over: that would drop every hold in it.
+- Only an installer that ran and failed counts: exit 1603, a double wedge, root's `dpkg` 1, `installer(8)`. A new exit code counts only once it is shown to be a verdict on the release.
+- A process that installs for the machine takes no hold from a file a person can write, and the watcher writes its own before it sees to the service: a daemon that starts first would take the release again.
+- The daemon's start clears a record only with no installer at work. A failing upgrade starts the new service for a moment.
+- A text about a held release names a way out that works on that device: `roomlerd self-update --retry-held` there. A pin from the CLI only where the server would send it (a root helper's device gets none).
+- An account that cannot read the machine's list (Setup closes the folders above it) says so, and never plainly "Update available" or "Up to date".
+- Not a held file (the block above): that release is installed, and counts nothing.
 
 ⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113, `docs/installation.md`).
 - `RollbackSystemContext` runs the verb in the private property `RoomlerSystemContextUndo`. The table declares `disable-system-context`; `CaptureSystemContext` (`agents/roomler-msi-ca`, before `InstallInitialize`) writes `enable-system-context` when the live switch is on.

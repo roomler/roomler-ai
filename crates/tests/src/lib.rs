@@ -291,6 +291,11 @@ mod growth_setup_diagnostics_tests;
 /// the exclusion list and the set every growth number applies (AC4).
 #[cfg(test)]
 mod growth_tests;
+/// #5125 — a release a device leaves alone: its word reaches the row, and a push
+/// that would bring it is refused until a newer one is out. A device from before
+/// the word is on the same server.
+#[cfg(test)]
+mod held_release_tests;
 /// FR-102 P3 — the install trace: the token ledger (AC11), the fetch
 /// counters by client class with the updater never counted (AC10), and the
 /// enroll's `install` claim as the row records it.

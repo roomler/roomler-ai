@@ -326,6 +326,19 @@
             >
               {{ installChipFor(agentFor(item)!)!.text }}
             </FactChip>
+            <!-- #5125 — the one release this device leaves alone, and why. -->
+            <FactChip
+              v-if="item.kind === 'agent' && agentFor(item) && heldChip(agentFor(item)!.capabilities)"
+              size="x-small"
+              variant="tonal"
+              class="mt-1"
+              prepend-icon="mdi-package-variant-remove"
+              :color="heldChip(agentFor(item)!.capabilities)!.color"
+              :explain="heldChip(agentFor(item)!.capabilities)!.tooltip"
+              data-testid="agent-held-chip"
+            >
+              {{ heldChip(agentFor(item)!.capabilities)!.text }}
+            </FactChip>
             <!-- FR-156 P2a — an update push: sent and not answered yet, or
                  the device's own word for it (waits, installing, dropped). -->
             <FactChip
@@ -762,6 +775,18 @@
                   >
                     {{ installChipFor(agentFor(item)!)!.text }}
                   </FactChip>
+                  <!-- #5125 — the one release this device leaves alone, and why. -->
+                  <FactChip
+                    v-if="heldChip(agentFor(item)!.capabilities)"
+                    size="x-small"
+                    variant="tonal"
+                    prepend-icon="mdi-package-variant-remove"
+                    :color="heldChip(agentFor(item)!.capabilities)!.color"
+                    :explain="heldChip(agentFor(item)!.capabilities)!.tooltip"
+                    data-testid="agent-held-chip"
+                  >
+                    {{ heldChip(agentFor(item)!.capabilities)!.text }}
+                  </FactChip>
                   <!-- FR-156 P2a — the same push marker as the table view's. -->
                   <FactChip
                     v-if="pushChipFor(agentFor(item)!)"
@@ -971,6 +996,12 @@
                         <dt>Update</dt>
                         <dd data-testid="agent-install-sentence">
                           {{ installSentence(agentFor(item)!.capabilities?.last_install) }}
+                        </dd>
+                      </template>
+                      <template v-if="heldSentence(agentFor(item)?.capabilities)">
+                        <dt>Held back</dt>
+                        <dd data-testid="agent-held-sentence">
+                          {{ heldSentence(agentFor(item)?.capabilities) }}
                         </dd>
                       </template>
                       <template v-if="agentFor(item) && codecChips(agentFor(item)!).length > 0">
@@ -1312,6 +1343,15 @@
             </li>
           </ul>
         </div>
+        <!-- #5125 — they take the update when it is a newer release. -->
+        <div v-if="holdingBack.length > 0" class="mt-3" data-testid="update-all-held">
+          {{ holdingBack.length }} will take only a release newer than one that failed there:
+          <ul class="ml-4">
+            <li v-for="x in holdingBack" :key="x.a.id">
+              <strong>{{ deviceLabel(x.a) }}</strong> — {{ heldShort(x.held) }}
+            </li>
+          </ul>
+        </div>
       </v-card-text>
       <v-card-actions>
         <v-spacer />
@@ -1644,6 +1684,7 @@ import { keepBusyBriefTitle } from '@/composables/keepBusy'
 import { credentialChip } from '@/utils/credentialExpiry'
 import { updateStallChip } from '@/utils/updateStall'
 import { crashChip, crashSentence, installChip, installSentence } from '@/utils/deviceHealth'
+import { heldChip, heldSentence, heldShort } from '@/utils/heldRelease'
 import { reportedVersion, versionLabel } from '@/utils/deviceVersion'
 import { refusalShort, updateRefusal } from '@/utils/updateRefusal'
 import {
@@ -1843,14 +1884,15 @@ function agentFor(row: DeviceRow): Agent | undefined {
  *  reachability truth the presence column renders (`is_online`, patched live
  *  by `applyPresence`). */
 function stallChip(a: Agent) {
-  return updateStallChip(a.agent_version, a.is_online, a.os, agentStore.releases)
+  const held = a.capabilities?.held_release
+  return updateStallChip(a.agent_version, a.is_online, a.os, agentStore.releases, Date.now(), held)
 }
 
 /** FR-67 P5 — the last install's marker for a device, or `null`: the device's
  *  own word (`capabilities.last_install`), shown beside presence and never
  *  instead of it. */
 function installChipFor(a: Agent) {
-  return installChip(a.capabilities?.last_install)
+  return installChip(a.capabilities?.last_install, Date.now(), a.capabilities?.held_release)
 }
 
 /** #3332 — the crash marker for a device, or `null`: the host's crash ladder
@@ -1864,7 +1906,8 @@ function crashChipFor(a: Agent) {
  *  (`capabilities.update_wait`), shown beside presence and never instead of
  *  it. "Sent, no answer yet" until a word names the push. */
 function pushChipFor(a: Agent) {
-  return pushChip(a.capabilities?.update_wait, agentStore.sentPushes[a.id], Date.now())
+  const caps = a.capabilities
+  return pushChip(caps?.update_wait, agentStore.sentPushes[a.id], Date.now(), caps)
 }
 
 /** FR-27 — the companion version to display, or `''` when there is nothing
@@ -1952,6 +1995,7 @@ function cardHasChips(row: DeviceRow): boolean {
     credentialChip(a.token_expires_at) ||
     stallChip(a) ||
     installChipFor(a) ||
+    heldChip(a.capabilities) ||
     pushChipFor(a) ||
     crashChipFor(a) ||
     remoteConfigChip(a) ||
@@ -2502,6 +2546,15 @@ const wontUpdateHere = computed(() =>
   agentStore.agents
     .map((a) => ({ a, code: updateRefusal(a.capabilities) }))
     .filter((x) => x.code !== null),
+)
+
+// #5125 — devices that leave a release alone: named before the click too, and never
+// greyed out, because a newer release installs on them like on any other.
+const holdingBack = computed(() =>
+  agentStore.agents.flatMap((a) => {
+    const held = a.capabilities?.held_release
+    return held?.version && updateRefusal(a.capabilities) === null ? [{ a, held }] : []
+  }),
 )
 
 function updateBlockedText(a: Agent | undefined | null): string | undefined {

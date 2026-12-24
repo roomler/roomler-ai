@@ -300,6 +300,23 @@ pub(crate) fn never_began() {
     }
 }
 
+/// #5125 — whether the installed product is `running`: the program that runs can be a
+/// new one whose install is being taken back.
+#[cfg(target_os = "windows")]
+pub(crate) fn is_installed(running: &str, per_machine: bool) -> bool {
+    use crate::version_sweep::{own_msi_version, parse_msi_version};
+    let flavour = if per_machine {
+        Flavour::PerMachine
+    } else {
+        Flavour::PerUser
+    };
+    let own = own_msi_version(running);
+    crate::install_detect::enumerate_installed_products()
+        .iter()
+        .filter(|product| product.flavour == flavour)
+        .any(|product| product.version.as_deref().map(parse_msi_version) == Some(own))
+}
+
 /// [`next`] on this device, for the updater's check. A per-user install is left to
 /// what it did before: its MSI is another (docs/installation.md).
 #[cfg(target_os = "windows")]

@@ -737,6 +737,10 @@ enum Command {
         /// update is available.
         #[arg(long)]
         check_only: bool,
+        /// Install the newest release even where this device holds it back: its
+        /// install failed here twice, or this device went back from it.
+        #[arg(long, conflicts_with = "check_only")]
+        retry_held: bool,
     },
     /// (internal) Remove cross-flavour MSI install leftovers before
     /// the fresh install lands. Invoked by the MSI's WiX custom action
@@ -2321,7 +2325,10 @@ async fn daemon_main() -> Result<()> {
             }
         }
         Command::Rc { disconnect } => rc_cmd(disconnect.as_deref()).await,
-        Command::SelfUpdate { check_only } => self_update_cmd(check_only).await,
+        Command::SelfUpdate {
+            check_only,
+            retry_held,
+        } => self_update_cmd(check_only, retry_held).await,
         Command::EnableSystemContext { no_restart } => enable_system_context_cmd(no_restart),
         Command::DisableSystemContext { no_restart } => disable_system_context_cmd(no_restart),
         Command::KeepSystemContext { no_restart } => keep_system_context_cmd(no_restart),
@@ -4721,10 +4728,22 @@ async fn run_cmd(
                         path = %installer_path.display(),
                         "rollback installer downloaded — spawning + exiting"
                     );
+                    // #3346 — first the release this leaves, so that the older one
+                    // does not take it again at its next check. Not in the config: the
+                    // clean-run promotion resets what that knows of the crash loop.
+                    // It waits for a record in use, so not on this thread.
+                    let held = roomlerd::held_release::Store::here();
+                    let noted = held.clone();
+                    let why = format!("{} crashes; back to {target}", cfg.crash_count);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        noted.rolled_back(env!("CARGO_PKG_VERSION"), &why)
+                    })
+                    .await;
                     if let Err(e) =
                         updater::spawn_installer_with_watch(&installer_path, Some(&latest))
                     {
                         tracing::error!(error = %e, "rollback installer spawn failed");
+                        held.did_not_leave(current_pkg);
                         // FR-53: the build being accused, so a later healthy
                         // connect from a different one can clear this.
                         let _ = notify::raise_rollback_attention(
@@ -4749,6 +4768,7 @@ async fn run_cmd(
                     }
                 }
                 updater::CheckOutcome::Skipped(reason)
+                | updater::CheckOutcome::HeldBack { why: reason, .. }
                 | updater::CheckOutcome::Unreachable(reason) => {
                     tracing::error!(%reason, "rollback fetch skipped — operator action required");
                     let _ = notify::raise_rollback_attention(
@@ -4793,6 +4813,8 @@ async fn run_cmd(
             );
         }
     }
+    // #5125 — the release that runs is not one to leave alone, whoever put it here.
+    roomlerd::held_release::Store::here().found_running(current_pkg);
     // FR-155 P3b — the bookkeeping's hold ends with the rollback's last mark.
     // What the start kept while another run held the lock is written by its
     // settle, started with the LocalAPI below, once that lock is free.
@@ -6105,6 +6127,8 @@ async fn run_cmd(
                     // at InProgress for good. Healthy this long, this daemon can say.
                     // FR-67 P5 — and the install word says what it settled.
                     let again = post_install::settle_record(&pkg);
+                    // #5125 — the start says nothing while an installer is at work.
+                    roomlerd::held_release::Store::here().found_running(&pkg);
                     roomlerd::health_words::refresh_soon();
                     if let Some(wait) = again {
                         tokio::select! {
@@ -6908,7 +6932,22 @@ async fn netd_cmd() -> Result<()> {
     }
 }
 
-async fn self_update_cmd(check_only: bool) -> Result<()> {
+/// #5125 — `self-update --retry-held` where a root helper installs. What another account
+/// left at the ask's path keeps the ask out, and only the helper can clear it: it is woken
+/// for that.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn ask_the_helper_for_the_held_release() -> Result<()> {
+    updater::ask_helper_to_try_again()
+        .inspect_err(|_| {
+            let _ = updater::queue_update_check();
+        })
+        .context(
+            "could not ask the root update helper for the release it holds back; it clears what \
+             is in the way at its next run, so ask again in a few minutes",
+        )
+}
+
+async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
     // macOS: installs are owned by the root update helper
     // (com.roomler.update). A non-root invocation used to download the
     // whole pkg and then fail the spawn on the euid guard — queue the
@@ -6939,6 +6978,9 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
             .is_ok_and(|asked| asked.is_ok()),
             None => false,
         };
+        if retry_held {
+            ask_the_helper_for_the_held_release()?;
+        }
         return match updater::queue_update_check() {
             Ok(()) => {
                 println!(
@@ -6984,6 +7026,9 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
     // `--check-only` touches nothing.
     #[cfg(target_os = "linux")]
     if !check_only && let Some(link) = updater::helper_owns_updates() {
+        if retry_held {
+            ask_the_helper_for_the_held_release()?;
+        }
         return match updater::queue_update_check() {
             Ok(()) => {
                 println!(
@@ -7004,26 +7049,24 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
     // afterwards `/proc/self/exe` names the replaced image (`… (deleted)`).
     #[cfg(target_os = "linux")]
     let exe_before_install = std::env::current_exe().ok();
-    let outcome = updater::check_once().await;
+    let rule = if retry_held {
+        updater::HeldRule::TryAgain
+    } else {
+        updater::HeldRule::LeaveAlone
+    };
+    let outcome = updater::check_once_with(rule).await;
+    // #5125 — a person who asked for the held release needs no word on what is held.
+    let machines_closed = !retry_held && roomlerd::held_release::Store::here().machines_is_closed();
+    println!(
+        "{}",
+        updater::check_says(&outcome, check_only, machines_closed)
+    );
     match outcome {
-        updater::CheckOutcome::UpToDate { current, latest } => {
-            println!("Up to date (current: {current}, latest: {latest})");
-            Ok(())
-        }
         updater::CheckOutcome::UpdateReady {
-            current,
             latest,
             installer_path,
-        } => {
-            if check_only {
-                println!("Update available: {current} -> {latest}");
-                println!("(skipping install — --check-only)");
-                return Ok(());
-            }
-            println!(
-                "Update available: {current} -> {latest}. Installer at {}. Spawning + exiting.",
-                installer_path.display()
-            );
+            ..
+        } if !check_only => {
             // rc.18: route through spawn_installer_with_watch so the
             // manual self-update produces a `last-install.json` trail
             // (matches the BG auto-update path). The watcher subprocess
@@ -7062,14 +7105,7 @@ async fn self_update_cmd(check_only: bool) -> Result<()> {
             }
             std::process::exit(0);
         }
-        updater::CheckOutcome::Skipped(reason) => {
-            println!("Update check skipped: {reason}");
-            Ok(())
-        }
-        updater::CheckOutcome::Unreachable(reason) => {
-            println!("Update check could not reach the release server: {reason}");
-            Ok(())
-        }
+        _ => Ok(()),
     }
 }
 

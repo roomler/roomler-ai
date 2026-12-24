@@ -18,6 +18,8 @@
  * must never put a marker on a healthy device.
  */
 
+import { isHeld, type HeldRelease } from '@/utils/heldRelease'
+
 /** `AgentCaps.last_install` (crates/remote_control/src/models.rs). */
 export interface LastInstallWord {
   status: string
@@ -132,12 +134,14 @@ export function installSentence(
 
 /** The install marker for a device, or `null` when there is nothing to look
  *  at: no word, no install on record, a verified one, or a word this page does
- *  not know. */
+ *  not know. Nor where it is about the release the device holds back (`held`,
+ *  #5125): that marker says it failed, and that nobody has to act. */
 export function installChip(
   w: LastInstallWord | null | undefined,
   now: number = Date.now(),
+  held?: HeldRelease | null,
 ): HealthChip | null {
-  if (!w) return null
+  if (!w || (w.status !== 'InProgress' && isHeld(held, w.expected_version))) return null
   if (w.status === 'InProgress') {
     return w.never_reported
       ? { text: 'update never reported', color: 'warning', tooltip: installSentence(w, now) }

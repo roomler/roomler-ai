@@ -3553,6 +3553,7 @@ async fn connect_once(
                             video_cells = c.video_cells.len(),
                             last_install = c.last_install.as_ref().map_or("-", |w| w.status.as_str()),
                             crash_health = c.crash_health.as_ref().map_or("-", |w| w.state.as_str()),
+                            held_release = c.held_release.as_ref().map_or("-", |w| w.version.as_str()),
                             "announcing changed capabilities on the heartbeat (FR-43 P2c)"
                         );
                         Box::new(c)
@@ -9281,6 +9282,9 @@ struct Announced {
     /// promotion clearing a count is news on the next beat. Host-wide, so
     /// every org's connection says the same.
     crash_health: Option<roomler_ai_remote_control::models::CrashHealth>,
+    /// #5125 — the release this host leaves alone, from the same cache: held or
+    /// cleared, it is news on the next beat. Host-wide.
+    held_release: Option<roomler_ai_remote_control::models::HeldRelease>,
     /// FR-156 P2b — the report's word for the push the updater answers
     /// ([`crate::updater::update_wait_word`]), on the primary enrollment's
     /// connection only: a secondary never acts on a push (Decision 15). A new
@@ -9347,8 +9351,8 @@ impl Announcer<'_> {
             ),
             None => (None, None, None, None),
         };
-        // FR-67 P5 / #3332 — the host's two health words, one hold of the
-        // refresher's cache, so the pair is always one read's.
+        // FR-67 P5 / #3332 / #5125 — the host's health words, one hold of the
+        // refresher's cache, so they are always one read's.
         let health = crate::health_words::current();
         Announced {
             caps_generation,
@@ -9385,6 +9389,7 @@ impl Announcer<'_> {
             }),
             last_install: health.last_install,
             crash_health: health.crash_health,
+            held_release: health.held_release,
             update_wait: if self.is_primary {
                 crate::updater::update_wait_word()
             } else {
@@ -9553,6 +9558,8 @@ fn stub_caps(multi_org_tun: bool, is_primary: bool, words: &Announced) -> AgentC
     // `Announcer::now`, never from disk on this loop.
     caps.last_install = words.last_install.clone();
     caps.crash_health = words.crash_health.clone();
+    // #5125 — with them, the release this host leaves alone.
+    caps.held_release = words.held_release.clone();
     // FR-156 P2b — the report's word for the operator's push (Decision 15),
     // read for the primary enrollment only (`Announcer::now`), so a beat that
     // carries caps keeps it (W17).
@@ -15653,7 +15660,7 @@ mod announce_tests {
     #[test]
     fn a_changed_health_word_is_news_on_the_next_beat_once() {
         use crate::health_words::{Words, restore_after_test, set_for_test};
-        use roomler_ai_remote_control::models::{CrashHealth, LastInstallWord};
+        use roomler_ai_remote_control::models::{CrashHealth, HeldRelease, LastInstallWord};
         let _probe = crate::encode::caps::loop_fixture();
         let _restore = restore_after_test();
         let at_work = LastInstallWord {
@@ -15675,6 +15682,7 @@ mod announce_tests {
         set_for_test(Words {
             last_install: Some(at_work.clone()),
             crash_health: Some(crashing.clone()),
+            held_release: None,
         });
         let announcer = primary();
         let mut hello = announcer.hello(None);
@@ -15702,6 +15710,7 @@ mod announce_tests {
         set_for_test(Words {
             last_install: Some(verified.clone()),
             crash_health: Some(crashing.clone()),
+            held_release: None,
         });
         let beat = announcer
             .beat(&mut hello.last, None)
@@ -15725,12 +15734,34 @@ mod announce_tests {
         set_for_test(Words {
             last_install: Some(verified.clone()),
             crash_health: Some(ok.clone()),
+            held_release: None,
         });
         let beat = announcer
             .beat(&mut hello.last, None)
             .expect("the promotion is news");
         assert_eq!(beat.crash_health.as_ref(), Some(&ok));
         assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
+
+        // #5125 — a release held back, on every org's row, and cleared.
+        let held = HeldRelease {
+            version: "0.4.241".into(),
+            cause: HeldRelease::INSTALL_FAILED.into(),
+            tries: 2,
+            since_unix: Some(1_795_100_000),
+        };
+        for word in [Some(held), None] {
+            set_for_test(Words {
+                last_install: Some(verified.clone()),
+                crash_health: Some(ok.clone()),
+                held_release: word.clone(),
+            });
+            let beat = announcer
+                .beat(&mut hello.last, None)
+                .expect("held or cleared, it is news");
+            assert_eq!(beat.held_release, word);
+            assert_eq!(secondary.hello(None).caps.held_release, word);
+            assert!(announcer.beat(&mut hello.last, None).is_none(), "once");
+        }
     }
 
     /// FR-156 W17 — the report's word for a push rides the hello and every
