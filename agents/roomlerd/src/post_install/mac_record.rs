@@ -19,9 +19,17 @@ pub(super) fn roots_to_write() -> Option<PathBuf> {
     machine_record().filter(|_| runs_as_root())
 }
 
-/// The records a process reads: `own`, and the machine's beside them.
+/// The records a process reads: the machine's alone where it is there, else `own`.
+/// Every install on a Mac that writes a record writes the machine's, so one of the
+/// process's own is older whatever its file time says: a clock that ran ahead once
+/// would let it speak for as long as it is ahead.
 pub(super) fn beside(mut own: Vec<PathBuf>, machines: Option<PathBuf>) -> Vec<PathBuf> {
-    own.extend(machines);
+    if let Some(machines) = machines {
+        if machines.exists() {
+            return vec![machines];
+        }
+        own.push(machines);
+    }
     own
 }
 

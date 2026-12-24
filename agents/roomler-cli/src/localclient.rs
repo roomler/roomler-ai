@@ -3068,10 +3068,13 @@ fn credentials_word(state: tunnel_core::localapi::Credentials) -> &'static str {
 ///
 /// `running` is the daemon's own version: a verified install of a release
 /// other than the one running is worth a word, because it means this daemon
-/// never restarted onto it. #3808 — unless the release is OLDER than the one
-/// running: a later install left no record then (an install by hand, or by an
-/// update helper from before #3808), so how this version was installed is not
-/// known, and the line says that instead of quoting the old verdict.
+/// never restarted onto it, or that somebody put an older one in by hand since.
+/// #3808 — a record of a release OLDER than the one running does not say how
+/// this version was installed: a later install left no record (one by hand, or
+/// by an update helper from before #3808), or the record is of a step down that
+/// failed. The line says so. A verified success is then not quoted. Every other
+/// verdict is, after that sentence: a step down that failed is told nowhere else.
+/// And an install that failed while its release runs all the same says that too.
 fn last_install_line(
     li: &tunnel_core::localapi::LastInstallStatus,
     running: &str,
@@ -3085,14 +3088,12 @@ fn last_install_line(
         .unwrap_or_else(|| "at an unknown time".to_string());
     let note = li.note.as_deref().unwrap_or("");
     let path = li.path.as_deref().unwrap_or("the log dir");
-    if !li.in_progress() && crate::update::is_newer(running, expected.trim_start_matches("agent-"))
-    {
-        return format!(
-            "none recorded for {running} — the newest record here is about an older release, so \
-             it does not say how this one was installed"
-        );
-    }
-    match li.status.as_str() {
+    let runs_anyway = if expected_is_running(expected, running) {
+        format!("; this daemon runs {running} all the same")
+    } else {
+        String::new()
+    };
+    let verdict = match li.status.as_str() {
         s if s == L::ABSENT => "none recorded — no update has left a record here yet".to_string(),
         s if s == L::IN_PROGRESS && li.never_reported(now_unix.max(0) as u64) => format!(
             "NEVER REPORTED — {expected} started {since} and no verdict followed: the watcher \
@@ -3120,16 +3121,31 @@ fn last_install_line(
              did not confirm it ({note})"
         ),
         s if s == L::INSTALLER_FAILED => format!(
-            "FAILED — {expected} {since}: the installer exited {} ({note})",
+            "FAILED — {expected} {since}: the installer exited {} ({note}){runs_anyway}",
             li.installer_exit_code
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "with no code".to_string())
         ),
-        s if s == L::TIMEOUT => format!("TIMED OUT — {expected} {since}: {note}"),
+        s if s == L::TIMEOUT => {
+            format!("TIMED OUT — {expected} {since}: {note}{runs_anyway}")
+        }
         s if s == L::WATCHER_STOPPED => format!("WATCHER STOPPED — {expected} {since}: {note}"),
         s if s == L::UNREADABLE => format!("record UNREADABLE — {note} ({path})"),
         // A newer daemon's word: shown as it is, never an error.
         other => format!("{other} — {expected} {since} ({note})"),
+    };
+    let older = crate::update::is_newer(running, expected.trim_start_matches("agent-"));
+    if li.in_progress() || !older {
+        return verdict;
+    }
+    let none = format!(
+        "none recorded for {running} — the newest record here is about an older release, so it \
+         does not say how this one was installed"
+    );
+    if li.status == L::SUCCEEDED_VERIFIED {
+        none
+    } else {
+        format!("{none}. That record: {verdict}")
     }
 }
 
@@ -3237,29 +3253,16 @@ mod last_install_tests {
     }
 
     /// #3808 — the issue's record: the person's half of a Mac installed 0.4.93
-    /// itself, 65 days ago, and 0.4.217 runs. Whatever that record's verdict,
-    /// it is not about the version that runs: the line says so and quotes
-    /// neither the old release nor "ok".
+    /// itself, 65 days ago, and 0.4.217 runs. That record is not about the
+    /// version that runs: the line says so and quotes neither the old release
+    /// nor "ok".
     #[test]
-    fn a_record_older_than_the_running_version_is_not_quoted() {
+    fn an_ok_older_than_the_running_version_is_not_quoted() {
         let now = 1_792_967_966 + 65 * 86_400;
-        for verdict in [
-            L::SUCCEEDED_VERIFIED,
-            L::SUCCEEDED_UNVERIFIED,
-            L::INSTALLER_FAILED,
-            L::TIMEOUT,
-            L::WATCHER_STOPPED,
-        ] {
-            let mut old = record(verdict);
-            old.expected_version = Some("agent-v0.4.93".into());
-            old.new_binary_version = Some("roomlerd 0.4.93".into());
-            assert_eq!(
-                last_install_line(&old, "0.4.217", now),
-                "none recorded for 0.4.217 — the newest record here is about an older release, \
-                 so it does not say how this one was installed",
-                "{verdict}"
-            );
-        }
+        let mut old = record(L::SUCCEEDED_VERIFIED);
+        old.expected_version = Some("agent-v0.4.93".into());
+        old.new_binary_version = Some("roomlerd 0.4.93".into());
+        assert_eq!(last_install_line(&old, "0.4.217", now), NONE_FOR_217);
         // Verified, and NEWER than what runs: this daemon never restarted onto it.
         let mut newer = record(L::SUCCEEDED_VERIFIED);
         newer.expected_version = Some("agent-v0.4.218".into());
@@ -3270,6 +3273,53 @@ mod last_install_tests {
         frozen.expected_version = Some("agent-v0.4.16".into());
         let line = last_install_line(&frozen, "0.4.217", now);
         assert!(line.starts_with("NEVER REPORTED — agent-v0.4.16"), "{line}");
+    }
+
+    /// The new sentence, whole.
+    const NONE_FOR_217: &str = "none recorded for 0.4.217 — the newest record here is about an \
+                                older release, so it does not say how this one was installed";
+
+    /// #3808 — a step DOWN that failed (an older release an administrator
+    /// pushed, a rollback) leaves a record older than what runs, and this line
+    /// is where the person at the machine reads it: every verdict that is not a
+    /// success is told, with its release, its age and its reason.
+    #[test]
+    fn a_verdict_older_than_the_running_version_is_told_unless_it_is_a_success() {
+        let now = 1_792_967_966 + 120;
+        for (verdict, word) in [
+            (L::SUCCEEDED_UNVERIFIED, "UNVERIFIED"),
+            (L::INSTALLER_FAILED, "FAILED"),
+            (L::TIMEOUT, "TIMED OUT"),
+            (L::WATCHER_STOPPED, "WATCHER STOPPED"),
+            ("SomethingNew", "SomethingNew"),
+        ] {
+            let mut down = record(verdict);
+            down.expected_version = Some("agent-v0.4.216".into());
+            down.installer_exit_code = Some(1603);
+            down.note = Some("why it did not".into());
+            let line = last_install_line(&down, "0.4.217", now);
+            let told = format!("{NONE_FOR_217}. That record: {word} — agent-v0.4.216 2m ago");
+            assert!(line.starts_with(&told), "{verdict}: {line}");
+            assert!(line.contains("why it did not"), "{verdict}: {line}");
+        }
+    }
+
+    /// #3808 — an installer that failed after the new program was in place, or
+    /// whose release was put in by hand since: the line says that it runs. Where
+    /// it does not run, there is no such word.
+    #[test]
+    fn a_failed_install_of_the_release_that_runs_says_that_it_runs() {
+        let now = 1_792_967_966 + 600;
+        for verdict in [L::INSTALLER_FAILED, L::TIMEOUT] {
+            let failed = record(verdict);
+            let line = last_install_line(&failed, "0.4.172", now);
+            assert!(
+                line.ends_with("; this daemon runs 0.4.172 all the same"),
+                "{line}"
+            );
+            let line = last_install_line(&failed, "0.4.171", now);
+            assert!(!line.contains("all the same"), "{line}");
+        }
     }
 
     /// Every verdict that is not a verified success leads with its word in
@@ -3298,7 +3348,8 @@ mod last_install_tests {
         let line = last_install_line(&timed_out, "0.4.172", now);
         assert_eq!(
             line,
-            "TIMED OUT — agent-v0.4.172 10m ago: installer did not exit within 600s"
+            "TIMED OUT — agent-v0.4.172 10m ago: installer did not exit within 600s; this \
+             daemon runs 0.4.172 all the same"
         );
 
         let mut unreadable = record(L::UNREADABLE);

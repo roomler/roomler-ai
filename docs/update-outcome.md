@@ -313,18 +313,21 @@ say:
 | `Absent` | no record: this daemon's updater has installed nothing yet, or the record sits in another process role's log dir (`path` says where this one looked, §5) | `none recorded — no update has left a record here yet` | INFO |
 | `InProgress`, younger than 25 min | the watcher is still at work (Windows: waiting on msiexec, settling the service) | `in progress — agent-v0.4.172 started 17s ago; the post-install watcher has not reported yet` | INFO |
 | `InProgress`, older | an install that **never reported**: the watcher was killed before it could write a verdict. The bug FR-67 was opened on | `NEVER REPORTED — agent-v0.4.16 started 3d ago and no verdict followed: the watcher was killed before it could write one (<path>)` | **WARN** |
-| `SucceededVerified` | the new binary answers the expected tag: by the watcher's probe after an installer that went through (0, 3010, 1641) or was gone before its exit could be read, or, when the watcher left nothing, by the next daemon being that version (`docs/remote-control.md` §19.2) | `ok — agent-v0.4.172 installed 2h ago, verified: roomlerd 0.4.172` — and `— but this daemon runs 0.4.171` when the record is for a newer release than the one running: this daemon never restarted onto it | INFO |
-| `SucceededUnverified` | the installer went through, the version probe did not confirm it. On macOS the 0 is a stand-in: nothing there reads the installer's exit | `UNVERIFIED — … the installer exited 0 but the version probe did not confirm it (<note>)` | WARN |
-| `InstallerFailed` | the installer exited with anything else, or it was gone before its exit could be read and the expected version is not on disk: `installer_exit_code` is then null, never a stand-in 0 | `FAILED — … the installer exited 1603 (<note>)`, or `exited with no code` | WARN |
+| `SucceededVerified` | the new binary answers the expected tag: by the watcher's probe after an installer that went through (0, 3010, 1641) or was gone before its exit could be read, or, when the watcher left nothing, by the next daemon being that version (`docs/remote-control.md` §19.2) | `ok — agent-v0.4.172 installed 2h ago, verified: roomlerd 0.4.172` — and `— but this daemon runs 0.4.171` when the record is for a newer release than the one running: this daemon never restarted onto it, or somebody put an older one in by hand since | INFO |
+| `SucceededUnverified` | the installer went through, the version probe did not confirm it. After `sudo roomlerd self-update` on macOS the 0 is a stand-in: that watcher does not read the installer's exit. The update helper does | `UNVERIFIED — … the installer exited 0 but the version probe did not confirm it (<note>)` | WARN |
+| `InstallerFailed` | the installer exited with anything else, or it was gone before its exit could be read and the expected version is not on disk: `installer_exit_code` is then null, never a stand-in 0 | `FAILED — … the installer exited 1603 (<note>)`, or `exited with no code`; and `; this daemon runs 0.4.172 all the same` where the release it names is the one running, as after a Mac's package whose script failed with the new program in place | WARN |
 | `Timeout` | the installer did not exit within the watcher's budget (Windows: nor after the kill-and-retry) | `TIMED OUT — … (<note>)` | WARN |
 | `WatcherStopped` | nothing wrote a verdict in the watcher's whole life, and the daemon that settled the record is not the version it was for (#3302) | `WATCHER STOPPED — agent-v0.4.172 started 3d ago: <note>` | WARN |
 | `Unreadable` | a file is there and does not parse; `note` carries the error chain | `record UNREADABLE — <error> (<path>)` | WARN |
 
-**A record older than the version that runs is not quoted (#3808).** A later install left no
-record then: one by hand, or one a Mac's update helper made before it kept any. Whatever
-that record's verdict, `roomler status` says `none recorded for 0.4.217 — the newest record here
-is about an older release, so it does not say how this one was installed` (`last_install_line`,
-`agents/roomler-cli/src/localclient.rs`). A record that is still `InProgress` keeps its own
+**A record older than the version that runs does not say how this version came (#3808).** A
+later install left no record then: one by hand, or one a Mac's update helper made before it kept
+any. `roomler status` says `none recorded for 0.4.217 — the newest record here is about an older
+release, so it does not say how this one was installed` (`last_install_line`,
+`agents/roomler-cli/src/localclient.rs`), and quotes no `ok` of that release. Every other verdict
+follows the sentence (`That record: FAILED — agent-v0.4.216 2m ago: the installer exited 1603
+(…)`): it may be of a step down that failed, an older release somebody pushed or a rollback, and
+the person at the machine reads that nowhere else. A record that is still `InProgress` keeps its own
 sentence: its verdict never came, whatever was installed since. `--json` and the caps carry the
 record as it is.
 
@@ -361,8 +364,8 @@ The reader has to look where the watcher wrote. On every platform's plain
 daemon that is the reader's own `<log_dir>`. It reads two places
 (`post_install::last_install_status`, `post_install.rs:2451`, through
 `outcome_paths`, #3302): its own `<log_dir>` first, then its account's
-profile data dir, and on a Mac the machine's record as well (#3808, below). It reports the record written last, and `path` names that
-record's file. Two topologies split roles:
+profile data dir. It reports the record written last, and `path` names that
+record's file. On a Mac the machine's record speaks before both (#3808, below). Two topologies split roles:
 
 - **Windows perMachine host — an SCM service plus a console-session worker.**
   The SCM host (`roomlerd service-run`, session 0, SYSTEM) spawns a worker in
@@ -405,8 +408,9 @@ record's file. Two topologies split roles:
     watcher, so there is no `InProgress` from it, and a helper that is ended
     first leaves the record of the install before. `sudo roomlerd self-update`
     has a watcher, which runs as root and writes the same file.
-  - **Who reads it.** Both halves, beside their own (`outcome_paths`), and the record
-    written last speaks. Root reads nothing in a person's folder.
+  - **Who reads it.** Both halves (`outcome_paths`). Where it is there, it speaks
+    alone: every install that leaves a record leaves it there, so a half's own is an
+    old one, whatever its file time says. Root reads nothing in a person's folder.
   - **Before the release with #3808** the helper recorded nothing, and the update TO
     that release is still the older helper's: the first record is of the update
     after it. Until then `roomler status` says that none is recorded (§4).
@@ -615,8 +619,8 @@ can name a person.
 ## 9. Not built
 
 - **P4 — macOS.** `com.roomler.update` sets no `AbandonProcessGroup`, so launchd
-  may reap the watcher where the installer genuinely is asynchronous. Open
-  question on a real Mac, in the FR.
+  may reap what the helper leaves behind. The helper spawns no watcher: it waits
+  for the installer and, since #3808, writes the record itself (§5).
 - **P6 — a transient systemd unit**, only if P1 leaves a measurable race. The
   10-26 reads say it does not on the `.deb` path: 17 of 17 on one host, and
   the last four on each of three.

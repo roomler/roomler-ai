@@ -707,8 +707,15 @@ pub(crate) fn write_for_every_account(
     name: &str,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    let folder = folder.to_path_buf();
-    Place::Root { folder, uid: 0 }.write_file(name, bytes)
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::Root {
+        folder: folder.to_path_buf(),
+        uid: 0,
+    };
+    place.write_file(name, bytes)?;
+    // The folder as well: made by a process with a tight umask (`sudo` keeps the
+    // person's), it would shut every account out of a file that all may read.
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755))
 }
 
 impl Store {
