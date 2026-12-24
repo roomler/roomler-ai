@@ -6934,13 +6934,14 @@ async fn netd_cmd() -> Result<()> {
 /// for that.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn ask_the_helper_for_the_held_release() -> Result<()> {
-    updater::ask_helper_to_try_again().or_else(|e| {
-        let _ = updater::queue_update_check();
-        Err(anyhow::anyhow!(e).context(
+    updater::ask_helper_to_try_again()
+        .inspect_err(|_| {
+            let _ = updater::queue_update_check();
+        })
+        .context(
             "could not ask the root update helper for the release it holds back; it clears what \
              is in the way at its next run, so ask again in a few minutes",
-        ))
-    })
+        )
 }
 
 async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
