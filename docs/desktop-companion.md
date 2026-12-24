@@ -1802,7 +1802,7 @@ sequenceDiagram
 | a question that ends on the way | `Prompts::coming`, [`indicator/notify.rs:358`](../agents/roomlerd/src/indicator/notify.rs#L358); `launch`, [`:505`](../agents/roomlerd/src/indicator/notify.rs#L505) | the question is on the books as coming before its show starts. `hide_prompt` (a `Terminate`, an answer from another surface, the closed socket the consent task watches) takes it off, and the show then starts no helper, or drops the one it started, whose helper closes the notification and exits. Its verdict is `its question ended while the notification was being put up`, once |
 
 Every caller of the portal's session helper takes the walk through `helper_session`
-([`capture/portal/mod.rs:1332`](../agents/roomlerd/src/capture/portal/mod.rs#L1332)), all on
+([`capture/portal/mod.rs:1330`](../agents/roomlerd/src/capture/portal/mod.rs#L1330)), all on
 blocking threads: the capture, the portal probe, the audio, keep busy, FR-95's notification
 probe, the notification prompt and the being-viewed notice (FR-93 P6g). So does the recorder's
 launch (`session_of`,
