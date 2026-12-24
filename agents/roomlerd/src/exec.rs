@@ -4542,6 +4542,103 @@ mod win_console {
             assert_eq!(payload.matches('"').count() % 2, 0);
         }
 
+        /// What `shell` says to `command` on each road: from the very line
+        /// `CreateProcessAsUserW` would get (a real child; only the account is
+        /// this test's own), and from the engine's spawn as the daemon.
+        async fn on_both_roads(shell: &str, command: &str) -> [(&'static str, String, String); 2] {
+            use std::os::windows::process::CommandExt;
+            let (program, args) = crate::exec::resolve_shell(shell).unwrap();
+            let line = build_cmdline(program, &args, &crate::exec::utf8_wrapped(program, command));
+            let rest = line.strip_prefix(&format!("\"{program}\" ")).unwrap();
+            let person = std::process::Command::new(program)
+                .raw_arg(rest)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let daemon = crate::exec::ExecEngine::new()
+                .run(
+                    crate::exec::ExecRequest {
+                        request_id: "quoting".into(),
+                        shell: shell.into(),
+                        command: command.into(),
+                        timeout_ms: 60_000,
+                        max_output_bytes: 0,
+                        cwd: None,
+                        caller: "test".into(),
+                        run_as: crate::exec::RunAs::Daemon,
+                        start_in_home: false,
+                        session_owned: false,
+                    },
+                    &crate::exec::Redactor::default(),
+                )
+                .await;
+            assert_eq!(daemon.error, None);
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+            [
+                ("console_user", text(&person.stdout), text(&person.stderr)),
+                (
+                    "daemon",
+                    daemon.stdout.replace("\r\n", "\n"),
+                    daemon.stderr.replace("\r\n", "\n"),
+                ),
+            ]
+        }
+
+        /// A command means the same whoever it runs as: each shell gets it as
+        /// it was sent, its quotes, spaces and backslashes included.
+        #[tokio::test]
+        async fn each_shell_gets_the_command_as_it_was_sent() {
+            let mut wrong = Vec::new();
+            for (shell, command, said) in [
+                ("powershell", r#""a b"; 'c d'"#, "a b\nc d\n"),
+                ("powershell", r#"("x" * 5)"#, "xxxxx\n"),
+                (
+                    "powershell",
+                    r#"Write-Output "two  spaces""#,
+                    "two  spaces\n",
+                ),
+                ("powershell", r#"Write-Output "C:\a b\""#, "C:\\a b\\\n"),
+                ("powershell", r"'x' + 'y\'; # \", "xy\\\n"),
+                ("powershell", "", ""),
+                ("cmd", r#"echo "a b""#, "\"a b\"\n"),
+                ("cmd", r#"echo "two  spaces""#, "\"two  spaces\"\n"),
+                ("cmd", r#"echo "a|b" ^& c"#, "\"a|b\" & c\n"),
+                ("cmd", r#"echo "C:\a b\""#, "\"C:\\a b\\\"\n"),
+                ("cmd", r"echo a\", "a\\\n"),
+                ("cmd", "", ""),
+            ] {
+                for (road, stdout, stderr) in on_both_roads(shell, command).await {
+                    if stdout != said {
+                        let why = stderr.lines().next().unwrap_or_default();
+                        wrong.push(format!(
+                            "{shell} as {road}: {command:?} said {stdout:?}, not {said:?} {why}"
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// Text that looks like a shell's own argument stays the command: at
+        /// its start, and behind a quote that would close the argument.
+        #[tokio::test]
+        async fn nothing_sent_becomes_an_argument_of_the_shell() {
+            // `Write-Output 'ran'`, as `-EncodedCommand` takes it.
+            const RAN: &str = "VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAHIAYQBuACcA";
+            for command in [
+                format!("-EncodedCommand {RAN}"),
+                format!(r#"" -EncodedCommand {RAN}; # ""#),
+                format!(r#"\" -EncodedCommand {RAN}; # \""#),
+            ] {
+                for (road, stdout, _) in on_both_roads("powershell", &command).await {
+                    assert_ne!(stdout.trim(), "ran", "{road}: {command:?}");
+                }
+            }
+            for (road, stdout, _) in on_both_roads("cmd", r#"echo "a" /K echo b"#).await {
+                assert_eq!(stdout, "\"a\" /K echo b\n", "{road}");
+            }
+        }
+
         /// FR-97 P4b — `sftp-server` runs itself: its quoted path, no shell, no
         /// argument. A path with a quote in it is refused, never escaped.
         #[cfg(feature = "ssh-server")]
