@@ -75,7 +75,7 @@ impl Binding {
         }
         self.st = BindingState::Ready;
         self.failures = 0;
-        let _ = now;
+        self.refreshed_at = now;
     }
 
     /// Roomler patch (#4971): whether a send now asks the server for this

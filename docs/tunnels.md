@@ -544,18 +544,29 @@ peer's channel in an outage at that moment, in one of two ways:
 
 | The refresh during the outage | Upstream's client | What the peer got |
 |---|---|---|
-| its request could not be sent (no route while a VPN moves the routes) | forgot the channel and took the next number, which the server refuses while the first is bound | its ChannelData dropped as unknown (`crates/vendored/turn/src/client/mod.rs:443-445`) until the server's channel expired, up to about 5 minutes. Sends still succeeded, so nothing above re-allocated |
-| no answer came in the 8.6 s of its 7 tries, or the server refused | kept the channel as failed and never bound it again | everything, but in Send indications for the rest of the allocation: 36 B or more of header instead of 4 |
+| its request could not be sent (no route while a VPN moves the routes) | forgot the channel and took the next number, which the server refuses while the first is bound | its ChannelData dropped as unknown (`crates/vendored/turn/src/client/mod.rs:443-445`) until the server's channel expired, up to about 5 minutes. A tunnel's or a session's ICE relay stayed so. An overlay relay did where the data itself still left; where its own send failed too, the overlay allocated another within 5 s |
+| no answer came in the 7.8 s of its 7 tries, or the server refused | kept the channel as failed and never bound it again | everything, but in Send indications for the rest of the allocation: 36 B or more of header instead of 4 |
+
+A refusal needs no outage. A server that lets its nonce run out (coturn's `stale-nonce`) answers
+the next request with 438 and a new nonce; upstream's bind threw that away, so one refresh that
+met it cost the channel its bind for good.
 
 Now a failed bind of any kind keeps the channel under its number (`Binding::bind_failed`,
-`crates/vendored/turn/src/client/binding.rs:47`). What the peer sends on it still arrives, data
+`crates/vendored/turn/src/client/binding.rs:53`). What the peer sends on it still arrives, data
 for the peer goes in Send indications meanwhile, and a send binds the same number again: 2 s
-after the failure, then after twice as long each time, up to 60 s. And a bind waits for its
-answer with no lock held (`relay_conn.rs:578-589`): upstream's held the client's, so no datagram
-to any peer of that relay left for up to 8.6 s. The cells are
+after the failure, then after twice as long each time, up to 60 s. A 438 is no failure: the bind
+asks again at once with the nonce it brings (`RelayConnInternal::bind`, `relay_conn.rs:552`). And
+a bind waits for its answer with no lock held (`relay_conn.rs:601-612`): upstream's held the
+client's, so no datagram to any peer of that relay left for up to 7.8 s. The cells are
 `crates/vendored/turn/src/client/relay_conn/rebind_test.rs`: this crate's own server on loopback,
-and a client whose way to it is cut. In the field, `bind() for refresh failed` at WARN is a
-channel lost for now; a relay that recovered says nothing more.
+and a client whose way to it is cut.
+
+In the agent's log a streak of failures is two lines at WARN, from `turn::client::binding`:
+`channel 0x4000 to <peer>: the bind failed (<why>); its data goes in Send indications until one
+succeeds`, and `…: bound again after <n> failed binds`. The first alone is a peer still on Send
+indications, or a relay that went away. `bind() for refresh failed`, upstream's line, never
+reaches that log: the agent keeps `turn::client::relay_conn` at ERROR
+(`crates/agent-core/src/logging.rs:510`), whatever `RUST_LOG` says.
 
 ### ⚠️ The same trap, a third time: a closed ICE agent kept by its mDNS resolution (#1740)
 

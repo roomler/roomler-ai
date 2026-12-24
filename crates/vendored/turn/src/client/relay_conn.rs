@@ -274,9 +274,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                     {
                         let mut bm = binding_mgr.lock().await;
                         if let Some(b) = bm.get_by_addr(&bind_addr) {
-                            if bind_st == BindingState::Idle {
-                                b.set_state(BindingState::Request);
-                            }
+                            b.set_state(BindingState::Request);
                         }
                     }
                     tokio::spawn(async move {
@@ -292,7 +290,11 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                         {
                             let mut bm = binding_mgr.lock().await;
                             if let Err(err) = result {
-                                bm.delete_by_addr(&bind_addr);
+                                // Roomler patch (#4971): upstream forgot the
+                                // channel here on most errors.
+                                if let Some(b) = bm.get_by_addr(&bind_addr) {
+                                    b.bind_failed(Instant::now(), &err);
+                                }
 
                                 // keep going...
                                 log::warn!("bind() failed: {}", err);
@@ -559,7 +561,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
             let integrity = integrity.clone();
             match Self::bind_once(obs, bind_addr, bind_number, nonce, integrity).await? {
                 None => return Ok(()),
-                Some(_) => return Err(Error::ErrUnexpectedResponse),
+                Some(next) => nonce = next,
             }
         }
         Err(Error::ErrTryAgain)
