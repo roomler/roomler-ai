@@ -1,6 +1,13 @@
 # FR-70 — The media pipeline leaves the runtime
 
-**Issue:** [#1330](https://github.com/gjovanov/roomler-ai/issues/1330) · **Status:** proposed 2026-09-04 ·
+**CLOSED 2026-12-23** (#1330). Its open criteria move to [FR-170](FR-170-rc-media-pipeline-one-loop.md) (#5157) as its
+AC7, by the operator's ruling of 2026-12-23. Built and live here: M0's split of the age, M1's encoder thread, M2's
+make-before-break, the plan in shadow (M3a to M3a.5) and P1's two halves. M3b is built in R8, which is FR-170's.
+
+**Anchors:** master `6d4b235b6f` (closed 2026-12-23): this spec is the record of the work, and its line anchors read at
+that commit.
+
+**Issue:** [#1330](https://github.com/gjovanov/roomler-ai/issues/1330) · **Status before the close:** proposed 2026-09-04 ·
 **Plan:** [`media-pipeline-architecture`](../plans/media-pipeline-architecture.md) · **M3b:** built inside R8, which is [FR-170](FR-170-rc-media-pipeline-one-loop.md)'s ([#5157](https://github.com/roomler/roomler-ai/issues/5157)) since 2026-12-23. Where this spec says "FR-167's R8", read FR-170's; the decision, D25, stays in FR-167
 
 ## Goal
@@ -1783,7 +1790,7 @@ escape. Such sessions come from fleet devices on real networks during FR-167 R8'
 corporate laptop behind its VPN, and are read there. The lab does not produce them. FR-167 R8's session controller
 already states B3 as one rule (`encode/controller.rs:79-81`: every new target clears every held one), with a unit
 test (`a_held_target_never_survives_a_newer_one`, `encode/controller.rs:932`). That test is no part of the green,
-and AC10 stays open until a field session is read.
+and AC10 stays open until a field session is read (since 2026-12-23 as FR-170's AC7 (f)).
 
 | Where B3 is read | Its relay leg | Frames within 1.2 s of the relay-tier tick | Can it reach the shape? |
 |---|---|---|---|
@@ -1792,9 +1799,10 @@ and AC10 stays open until a field session is read.
 
 ## Acceptance criteria
 
-- [ ] **AC1** — capture/scale/encode run on a dedicated thread; the async runtime
+- *(moved to FR-170 (#5157) AC7 (a) on 2026-12-23, not met)* **AC1** — capture/scale/encode run on a dedicated thread; the async runtime
       shows no media-path blocking under a canary that records its own lateness.
-- [ ] **AC2** — `open_ms` disappears from the frame path: first-frame latency
+      M1 is the first step of it. The one loop on its own thread is R8's.
+- *(moved to FR-170 (#5157) AC7 (b) on 2026-12-23, not met)* **AC2** — `open_ms` disappears from the frame path: first-frame latency
       drops by the measured open (0.29–0.96 s), before/after on the same host.
       *(Rebuild half met 2026-09-06 on `agent-v0.4.75`: every open after the
       session's first happens off the frame path — `open_ms` shows only in
@@ -1803,16 +1811,17 @@ and AC10 stays open until a field session is read.
       field contact). The session-start half is untouched by design: that
       open IS the first-frame latency, 0.68 s on CORPLAP-3 and 2.9 s on
       CORPLAP-2, and hiding it behind the setup buys ~0.9 s at most; the
-      criterion stays open for it.)*
-- [ ] **AC3** — no rate or geometry decision remains in the media loop.
-- [ ] **AC4** — heuristics 34 → ≤ 10, kill switches 11 → ≤ 4, estimators 8 → 1,
+      criterion stays open for it.)* The rebuild half is met here, as said above. The first open is what moves.
+- *(moved to FR-170 (#5157) AC7 (c) on 2026-12-23, not met)* **AC3** — no rate or geometry decision remains in the media loop.
+      It is M3b, which R8 builds.
+- *(moved to FR-170 (#5157) AC7 (d) on 2026-12-23, not met)* **AC4** — heuristics 34 → ≤ 10, kill switches 11 → ≤ 4, estimators 8 → 1,
       each retirement gated on a counter measured fleet-zero.
 - [x] **AC5 (attribution half)** — a repeat of finding 4 is attributable
       without reading source. **Met by M0's `age_split`, field-verified
       2026-09-05.**
-- [ ] ~~**AC5 (response half)** — a transit stall does not cut the rate~~ —
+- ~~**AC5 (response half)** — a transit stall does not cut the rate~~ —
       **moved to FR-71 (#1362) on 2026-09-05**, per the open question below;
-      it closes there.
+      it closes there. FR-71 closed into FR-148 (#3953), whose AC9 carries it.
 - [x] **AC6 (rate half)** — an unmeasured prior cannot hold a session at the
       floor. **Field-verified 2026-09-04 on 0.4.64** on the pair that failed:
       the prior decayed to `None` at 106 s and the target reached 3.9 Mbps with
@@ -1823,8 +1832,9 @@ and AC10 stays open until a field session is read.
       the pill names the slow-link cap and its remembered rate, and the
       Resolution setting says what caps the session and what lifts it. See the
       log.
-- [ ] **AC7** — every phase carries a before/after from the same instrument, and
+- *(moved to FR-170 (#5157) AC7 (e) on 2026-12-23, not met)* **AC7** — every phase carries a before/after from the same instrument, and
       each field test is shown to FAIL on the current deploy first.
+      It binds the phases FR-170 builds.
 - [x] **AC8 (M3a)** — the plan's fields are produced by ONE pure function from
       explicit inputs, compiled and tested on the default build, with every
       knob resolved once per pump and no env read added to the frame path.
@@ -1839,7 +1849,7 @@ and AC10 stays open until a field session is read.
       the planted `+ 1` fails every cell on its first frame and the shadow's
       own counting test plants one through the pump's `check_*` calls (the
       negative control record in §"M3a — as built").
-- [ ] **AC10 (M3a field gate)** — `plan_divergences` reads zero on every field
+- *(moved to FR-170 (#5157) AC7 (f) on 2026-12-23, met in part)* **AC10 (M3a field gate)** — `plan_divergences` reads zero on every field
       across the fleet's FFmpeg DC sessions over a week on the release carrying
       M3a, and every driven plan move (resolution, Priority, transport) moves
       `plan_epoch` without a divergence. The retirement gate for the inline
@@ -1898,6 +1908,12 @@ and AC10 stays open until a field session is read.
       tick, whose hold forms (`deferred=true`) and is released by the rule after
       the escape. R8's unit test of the rule is no part of that green, and AC10
       stays open until such a session is read.)*
+      **2026-12-23:** the week is met (0 of 129 sessions). The driven reads still owed, S1, S2, B3's green and the two
+      driven moves, gate R8's first canary (FR-167 D25). This replaces the line above that keeps AC10 here until
+      such a session is read: from now on FR-170 holds it open.
+- [x] **Docs** (added at the close; the FR is older than the rule): [`docs/rate-control.md`](../rate-control.md), "The media
+      plan, in shadow (FR-70 M3a)", and [`docs/rc-media-pipeline.md`](../rc-media-pipeline.md), the encoder's thread and the
+      make-before-break swap beside what replaces them, both linked from `docs/README.md`.
 
 ## P1 — as built (2026-09-04, PR #1333)
 

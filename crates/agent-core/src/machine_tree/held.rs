@@ -27,6 +27,7 @@
 //! | [`HeldPath::append_file`] | for logs: a file there must be a plain file of one link owned by SYSTEM or Administrators, else it is deleted by handle and made again |
 //! | [`HeldPath::read_file`], [`HeldPath::entries`] | read below the held folder, never through a link |
 //! | [`HeldPath::remove_file`], [`HeldPath::remove_empty_dir`], [`HeldPath::rename_file`], [`HeldPath::rename_entry_where_none_is`] | opened below the held folder and acted on through that handle; the last renames a file or a folder, a link as itself, and never over an entry already there |
+//! | [`HeldPath::remove_file_if`] | the same for one certain file, told by its [`FileId`]: not another that has come to its name, and only once the caller, asked with the file open, still says so |
 //! | [`HeldPath::remove_tree`] | bottom-up by handle; a link is never followed and never deleted, and [`TreeRemoval::left`] names it |
 //!
 //! The leaf policy, for what [`HeldPath::sealed_dir`] finds at its name:
@@ -91,10 +92,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_EXTD_DIR_INFO, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FileDispositionInfoEx, FileIdExtdDirectoryInfo,
-    FileIdExtdDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetLongPathNameW, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    FileIdExtdDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetLongPathNameW,
+    SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -309,11 +311,17 @@ impl From<Refusal> for std::io::Error {
     }
 }
 
+/// A file's own number on its volume (`FILE_ID_128`). It stays with the file
+/// under another name, and another file that comes to the same name has another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId(pub [u8; 16]);
+
 /// One entry of a held folder, as its listing gives it: never opened, never
 /// followed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldEntry {
     pub name: String,
+    pub id: FileId,
     pub is_dir: bool,
     /// A junction or a symbolic link (any reparse point).
     pub is_link: bool,
@@ -882,6 +890,30 @@ impl HeldPath {
             Ok(Some(file)) => dispose(&file)
                 .map(|()| true)
                 .map_err(|e| self.refuse_at(name, Why::Io(e))),
+            Ok(None) => Ok(false),
+            Err(e) => Err(self.refuse_at(name, why_of_text(&e))),
+        }
+    }
+
+    /// [`HeldPath::remove_file`] of one certain file: the one at `name` has to
+    /// be `file`, as [`HeldPath::entries`] gave it, and `still` is asked once
+    /// it is open, right before the delete. `Ok(false)`: it is not there,
+    /// another file is, or `still` says no; then nothing is deleted.
+    pub fn remove_file_if(
+        &self,
+        name: &str,
+        file: FileId,
+        still: impl FnOnce() -> bool,
+    ) -> Result<bool, Refusal> {
+        let path = self.path().join(name);
+        let refuse = |e| self.refuse_at(name, Why::Io(e));
+        match win::open_below(self.handle(), name, &path, true) {
+            Ok(Some(open)) => {
+                if id_of(&open).map_err(refuse)? != file || !still() {
+                    return Ok(false);
+                }
+                dispose(&open).map(|()| true).map_err(refuse)
+            }
             Ok(None) => Ok(false),
             Err(e) => Err(self.refuse_at(name, why_of_text(&e))),
         }
@@ -1753,6 +1785,24 @@ fn is_link(file: &File) -> std::io::Result<bool> {
     Ok(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
+/// The number of the file behind `file`, as a listing of its folder gives it.
+fn id_of(file: &File) -> std::io::Result<FileId> {
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: a live handle; `info` is the class's struct, of the size given.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileIdInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileId(info.FileId.Identifier))
+}
+
 /// How many names the file behind `file` has (its hard links).
 pub(super) fn links_of(file: &File) -> std::io::Result<u32> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -2000,6 +2050,7 @@ fn list(dir: &File) -> std::io::Result<Vec<HeldEntry>> {
             if name != "." && name != ".." {
                 out.push(HeldEntry {
                     name,
+                    id: FileId(entry.FileId.Identifier),
                     is_dir: entry.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                     is_link: entry.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
                     len: entry.EndOfFile.max(0) as u64,

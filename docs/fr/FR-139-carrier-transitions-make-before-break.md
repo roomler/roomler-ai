@@ -493,7 +493,7 @@ shows that per-carrier make-before-break is not enough (D2 = C records that foll
 
 The verify is `crates/tunnel-core/src/overlay/runtime/follow.rs`: `follow_tick` is §3.3's table as a pure
 function, `begin_follow` asks, and `drive_follows` acts on the verdict, every 100 ms while a follow is in
-flight and at a probe's latch. Nine points differ from §3.3 and §3.4, or are settled only here:
+flight and at a probe's latch. Eleven points differ from §3.3 and §3.4, or are settled only here:
 
 - **The `/derp` probe is built late, not only quiet.** §3.3 builds it at once and holds its first
   initiation for 500 ms. A registered probe session also *answers*, so it would have replied over `/derp` to
@@ -505,6 +505,17 @@ flight and at a probe's latch. Nine points differ from §3.3 and §3.4, or are s
 - **A follow is bound to one carrier**, by its `Installed::since`. When another one replaced it, the follow
   ends without a verdict. When the carrier died and nothing replaced it, the latch alone moves the pair, and
   no strike is booked.
+- **The peer's own initiation is an answer too** (`FollowLook::inited`, `WgDevice::peer_init_answered`). §3.3
+  takes a packet on the `/derp` probe as proof of a move, because only a peer's active carrier sends one. But a
+  peer that has just restarted sits on its `/derp` floor until its direct handshake is through. Over a direct
+  path with a round trip of about 0.64 to 1.1 s its packets were there before it could answer the question, and
+  read as a move. By then the carrier had answered the peer's own initiation. The peer took it into use when that
+  answer arrived, and its other end was gone: a split of about 16 s, a strike and a holdoff at each restart, which
+  the follow of before this FR does not cost. So an initiation that comes in on the carrier after the frame, and
+  is answered, is a *stay*. The table below has what holds by round trip. Only one that the session itself
+  accepted counts: the shadow of #3528 answers a replay too. What an initiation does not say is that
+  our answer gets back. A peer behind a path that only brings stays on `/derp`, and its next frame, 5 s later at
+  the earliest, moves the pair on its packets, because the `stay` is not believed twice (next point).
 - **A `stay` is believed once in 60 s** (`FOLLOW_STAY_MEMORY`), which §3.3 does not have. A path can pass
   handshakes and drop data. A peer that left it for `/derp` still answers the question there, on a shadow
   probe, because an initiation is always answered from a relay (#33). Then either it stays on `/derp` and this
@@ -525,6 +536,13 @@ flight and at a probe's latch. Nine points differ from §3.3 and §3.4, or are s
   break-before-make: a strike and a holdoff on its side, and a split of seconds. What remains is an older peer
   whose `/derp` socket registers more than 15 s after its LAN handshake, twice within a minute. It pays that
   cost.
+- **A second restart within 60 s, by a peer with traffic, can still read *moved*.** The `stay` of the first one is
+  not believed twice, so the `/derp` probe goes out at once, and the restarted peer's first packets, from its
+  floor, are there before its direct probe has started. That books a strike and a 3 min holdoff. It is no split:
+  an initiation is answered in a holdoff too, so the peer's own direct probe brings the pair back, after at most
+  0.2 s over a LAN and 0.75 s over a 700 ms round trip. The follow of before this FR is dark as long and books two
+  strikes. Waiting for the peer's initiation here as well would not help, since the packets come first, and it would
+  hold the pair on a path that passes handshakes and drops data, which is what this rule is for.
 - **The question is asked again every 500 ms until 2 s** (`FOLLOW_ASK_EVERY`). §3.3 asks once, and boringtun
   repeats an initiation only after 5 s, so one lost datagram read as an unanswered poke. The bound on what a
   peer can cause: four initiations on the carrier a follow, one follow a peer at a time, one per 5 s.
@@ -538,6 +556,21 @@ flight and at a probe's latch. Nine points differ from §3.3 and §3.4, or are s
 - **Today's follow stays** where there is nothing to protect: no carrier for that peer, or one whose
   handshake never completed. It also stays for a relay incumbent beside a direct probe in flight, because
   the follow would need that probe's slot.
+
+**What a restart costs by the direct path's round trip**, for a peer with traffic, whose `/derp` frame arrives
+first. Read on two real runtimes in two network namespaces, the relay 20 ms one way, 36 restarts swept over the
+path's delay and the `/derp` socket's registration time:
+
+| Round trip | Verdict | The pair |
+|---|---|---|
+| up to 0.5 s | *stay*, on the answer | nothing goes out over `/derp` |
+| 0.5 to 1.1 s | *stay*, on the peer's initiation, one way after the frame | no strike. The peer's packets arrive after three one-way trips, 0.95 to 1.7 s |
+| 1.1 to 1.3 s | the same | no strike, and up to 3 s until both directions carry: this end's second question can cost the peer its own handshake, because boringtun keeps two handshakes and an initiation that comes in takes a place. The peer then gets there on ours |
+| from about 1.4 s | a false *moved*: the peer's packets are there before its initiation | a strike, and both ends on `/derp` until the holdoff ends. No split. A socket that registers 0.5 s or more after the peer's birth reads *stay* here too, read up to 2 s |
+
+A real move costs what it did (§3.10): 0.65 s for a peer with traffic, 2.1 s for an idle one, in the same runs.
+With 5 % of the packets lost each way, 32 of 32 restarts, over a 4 ms and a 700 ms round trip, kept the pair
+direct with no strike.
 
 The grace stays the follow's first gate, so §3.6's reverse row with P1 alone heals when the grace ends. The
 *moved* line is a WARN, as the follow's line is today, because the packaged Linux default writes the overlay's
@@ -586,7 +619,8 @@ were.
 
 Each phase is one PR. Each is shown RED on the release before it, in the lab of §5. Every switch is a node
 env read through `node_env`, so `ROOMLERD_<NAME>` and `ROOMLER_NODE_<NAME>` both work (`env.rs:197`, `:254`).
-Setting a switch to `0` restores today's behaviour byte for byte.
+Setting a switch to `0` restores today's behaviour, but for one fix that no switch holds: a promoted stamp probe
+or direct upgrade brings the peer's subnet routes back (`keep_subnets`, §3.12).
 
 | Phase | What | Lives in | Kill switch, default | RED | GREEN | Retires |
 |---|---|---|---|---|---|---|

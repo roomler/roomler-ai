@@ -18,5 +18,6 @@ pub(crate) fn observed(desktop_locked: bool) -> Observed {
         },
         console: ConsoleLock::UNREAD,
         system: false,
+        desktop_failed: false,
     }
 }

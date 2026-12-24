@@ -4912,6 +4912,8 @@ export interface HeldInputTracker {
   /** FR-109 — held pointer buttons only, in press order; held keys stay.
    *  Leaving Pointer Lock lets go of the mouse, not of a chord. */
   releaseButtons(): string[]
+  /** #3316 — is this key down on the host? */
+  hasKey(code: number): boolean
   size(): number
 }
 
@@ -4937,6 +4939,9 @@ export function createHeldInputTracker(): HeldInputTracker {
       const out = [...buttons]
       buttons.clear()
       return out
+    },
+    hasKey(code: number) {
+      return keys.has(code)
     },
     size() {
       return keys.size + buttons.size
@@ -6797,6 +6802,8 @@ export function useRemoteControl(
   const decodeDiag = ref<RcDecodeDiag | null>(null)
 
   let pc: RTCPeerConnection | null = null
+  /** #5012 — `pc`'s own candidates, held until its offer has gone. */
+  let trickle: TrickleGate<RTCIceCandidateInit> | null = null
   /** Data channels we open proactively (per docs §5). Labels match the
    *  agent's expected routing: input/control/clipboard/files. */
   const channels: Record<string, RTCDataChannel> = {}
@@ -9915,6 +9922,7 @@ export function useRemoteControl(
       }
       const livePc = pc
       if (!livePc) return // unreachable: 'proceed' implies pc exists (TS narrowing only)
+      const liveTrickle = trickle
       markConnect('ready')
       phase.value = 'negotiating'
       armSignalingTimeout()
@@ -9972,6 +9980,7 @@ export function useRemoteControl(
           })
         }
         ws.sendRaw(offerFrame)
+        liveTrickle?.open()
         markConnect('offer_sent')
       } catch (e) {
         failWith((e as Error).message || 'createOffer failed')
@@ -10644,6 +10653,8 @@ export function useRemoteControl(
     if (pc) {
       try { pc.close() } catch { /* ignore */ }
       pc = null
+      trickle?.close()
+      trickle = null
     }
     remoteStream.value = null
     // Stop + drop the host-audio track so the <audio> sink goes silent
@@ -11065,6 +11076,12 @@ export function useRemoteControl(
       }
     }
 
+    // #5012 — gathering starts with `setLocalDescription`, and signing the offer
+    // awaits after it, so a candidate could reach the device ahead of the offer.
+    const ownTrickle = createTrickleGate<RTCIceCandidateInit>((candidate) =>
+      ws.sendRaw({ t: 'rc:ice', session_id: sessionId.value, candidate }),
+    )
+    trickle = ownTrickle
     pc.onicecandidate = (ev) => {
       if (!sessionId.value) return
       // FR-138 — nothing to trickle to while the session is held: no pod
@@ -11073,11 +11090,7 @@ export function useRemoteControl(
       if (hold.holding()) return
       // Note: null candidate signals end-of-gather — skip it.
       if (!ev.candidate) return
-      ws.sendRaw({
-        t: 'rc:ice',
-        session_id: sessionId.value,
-        candidate: ev.candidate.toJSON(),
-      })
+      ownTrickle.send(ev.candidate.toJSON())
     }
 
     pc.onconnectionstatechange = () => {
@@ -13510,6 +13523,8 @@ export function useRemoteControl(
       mirrorClipboard: scheduleClipboardMirror,
     }
 
+    const cmdHidesKeyUp = browserHidesKeyUpUnderCmd(globalThis.navigator?.userAgent ?? '')
+
     function onKey(ev: KeyboardEvent, down: boolean) {
       applyKeyRoute(
         routeKeyEvent(
@@ -13520,6 +13535,10 @@ export function useRemoteControl(
             keyboardLocked: keyboardLockActive.value,
             keyboardPaused: keyboardPaused.value,
             surface,
+            // An on-screen control's press is that control's to let go.
+            hostHolds: (code) =>
+              heldInputs.hasKey(code) && ![...controlKeys.values()].includes(code),
+            cmdHidesKeyUp,
           },
           (k) => ev.getModifierState(k),
         ),
@@ -15988,6 +16007,16 @@ export interface KeyRouteState {
   keyboardPaused: boolean
   /** The stage the input is attached to; `null` in a bare spec. */
   surface: Element | null
+  /** #3316 — a key frame of this keyboard has this usage down on the host. */
+  hostHolds(code: number): boolean
+  /** `browserHidesKeyUpUnderCmd`: a key let go while Cmd is down says nothing. */
+  cmdHidesKeyUp: boolean
+}
+
+/** #3316 — macOS and iPadOS give a page no `keyup` for a key let go while Cmd
+ *  is down, in any browser: the press of a Cmd chord is all the viewer hears. */
+export function browserHidesKeyUpUnderCmd(userAgent: string): boolean {
+  return /Macintosh|iPad|iPhone/.test(userAgent)
 }
 
 /** `onKey`'s verdict on one key event, as data: what reaches the host, and
@@ -16025,11 +16054,14 @@ export type KeyRoute =
       mirrorClipboard: boolean
     }
   /** A HID key frame: a chord, a named key, Tab, a modifier. `code` is the
-   *  usage BEFORE the mac Ctrl→Cmd substitution (`KeyRouteEffects.hostKeyCode`). */
+   *  usage BEFORE the mac Ctrl→Cmd substitution (`KeyRouteEffects.hostKeyCode`).
+   *  `tap`: a press whose release the browser will not report, so the frame
+   *  that lets go follows at once. */
   | {
       kind: 'key'
       code: number
       down: boolean
+      tap?: true
       mods: number
       preventDefault: boolean
       stopPropagation: boolean
@@ -16088,11 +16120,13 @@ function modifierBits(ev: Pick<KeyboardEvent, 'ctrlKey' | 'shiftKey' | 'altKey' 
  *  1. a paused keyboard (a dialog has the typing) leaves the event alone;
  *  2. a key typed into one of the viewer's OWN inputs is that input's
  *     (`isViewerOwnInput`, #2869);
- *  3. the SAS chord, when the operator is driving the host;
- *  4. the deferred Ctrl+V, when driving (`isDeferredPasteChord`);
- *  5. `decideKeyAction`: IME and unmapped keys are dropped, a printable
+ *  3. the release of a key the host holds is sent, whatever the event reads as
+ *     by then (#3316: Ctrl let go before the A of Ctrl+A);
+ *  4. the SAS chord, when the operator is driving the host;
+ *  5. the deferred Ctrl+V, when driving (`isDeferredPasteChord`);
+ *  6. `decideKeyAction`: IME and unmapped keys are dropped, a printable
  *     character becomes text, everything else a HID frame;
- *  6. `shouldPreventDefault` says whether the browser's own handling of the
+ *  7. `shouldPreventDefault` says whether the browser's own handling of the
  *     key is suppressed; propagation is stopped whenever the operator is
  *     driving (rc.18: a focused page button must not ALSO see the key).
  *
@@ -16142,6 +16176,22 @@ export function routeKeyEvent(
   // printable character the textarea itself (further down).
   const softKeyboard = isSoftKeyboardTarget(ev.target)
   const driving = state.pointerInside || state.keyboardLocked || softKeyboard
+  // #3316 — a chord is let go in either order. With its modifier up first the
+  // letter's own up reads as the end of a typed character, which sends nothing,
+  // and the host kept the letter down.
+  const usage = kbdCodeToHid(ev.code)
+  if (!down && usage !== null && state.hostHolds(usage)) {
+    return {
+      kind: 'key',
+      code: usage,
+      down: false,
+      mods: modifierBits(ev),
+      preventDefault:
+        softKeyboard || shouldPreventDefault(ev, state.pointerInside, state.keyboardLocked),
+      stopPropagation: driving,
+      mirrorClipboard: false,
+    }
+  }
   // Before the Ctrl+V deferral: the chords are disjoint, the ordering keeps
   // this hot path first-match.
   if (driving && isRemoteSasChord(ev, getModifierState)) {
@@ -16187,6 +16237,8 @@ export function routeKeyEvent(
     preventDefault,
     stopPropagation: driving,
     mirrorClipboard,
+    // A modifier's own up does come (usages 0xe0-0xe7).
+    ...(down && ev.metaKey && state.cmdHidesKeyUp && action.code < 0xe0 ? { tap: true as const } : {}),
   }
 }
 
@@ -16253,7 +16305,8 @@ export function applyKeyRoute(
       } else {
         const code = fx.hostKeyCode(route.code, route.down)
         fx.send({ t: 'key', code, down: route.down, mods: route.mods })
-        fx.held(code, route.down)
+        if (route.tap) fx.send({ t: 'key', code, down: false, mods: route.mods })
+        else fx.held(code, route.down)
       }
       if (route.mirrorClipboard) fx.mirrorClipboard()
       return
@@ -16351,6 +16404,36 @@ export function drawerPasteFiles(
   const files: File[] = []
   for (let i = 0; i < dt.files.length; i++) files.push(dt.files[i])
   return files
+}
+
+/** #5012 — one peer's local ICE candidates, held until its offer has gone and
+ *  then sent in the order they were gathered. A closed gate sends nothing any
+ *  more: its attempt is over, and the session id is the next one's. */
+export interface TrickleGate<T> {
+  send(candidate: T): void
+  open(): void
+  close(): void
+}
+
+export function createTrickleGate<T>(out: (candidate: T) => void): TrickleGate<T> {
+  let state: 'waiting' | 'open' | 'closed' = 'waiting'
+  let waiting: T[] = []
+  return {
+    send(candidate) {
+      if (state === 'open') out(candidate)
+      else if (state === 'waiting') waiting.push(candidate)
+    },
+    open() {
+      if (state !== 'waiting') return
+      state = 'open'
+      for (const candidate of waiting) out(candidate)
+      waiting = []
+    },
+    close() {
+      state = 'closed'
+      waiting = []
+    },
+  }
 }
 
 /** A place in the upload queue: `turn` resolves once every upload placed
