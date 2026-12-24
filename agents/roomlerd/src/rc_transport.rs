@@ -20,8 +20,8 @@
 //! obeyed only with the protection disabled through the engine, which the
 //! daemon never does.
 //!
-//! Only the remote-desktop peer reads this. Tunnel and overlay peers build
-//! their own engines and are unchanged.
+//! Only the remote-desktop peer reads this. A tunnel's peer builds its own
+//! engine, with a packet of the same size (tunnel-core's `SCTP_PACKET`, #5063).
 
 use tunnel_core::env::node_env;
 use webrtc::api::setting_engine::SettingEngine;

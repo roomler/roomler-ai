@@ -169,6 +169,16 @@ Flow bytes ride one of the negotiated transports:
 | `quic-v1` (preferred) | quinn; one bidirectional stream per flow | Ephemeral self-signed certs, **SHA-256 fingerprint pinned over signalling** (no CA); low overhead, stream-multiplexed |
 | `webrtc-dc-v1` (fallback) | SCTP DataChannel pool with 4-byte flow-mux framing | `bufferedAmountLow` backpressure; the native⇄native SCTP window is raised to 8 MiB (vendored fork) so throughput stays link-bound at high BDP |
 
+**A packet of `webrtc-dc-v1` fits a 1,280 B path (#5063).** Its largest SCTP packet is 1,188 B
+(`SCTP_PACKET`, `crates/tunnel-core/src/transport/webrtc_dc.rs:63`): 1,225 B in its DTLS record,
+and 1,277 B on an IPv6 path through TURN. It was webrtc-sctp's own 1,228 B, 1,317 B on that
+path, and up to 20 B more when two messages shared a packet. Where a path carries no more than
+1,280 B and says nothing (a nested VPN, a mobile IPv6 leg), the session opened and small flows
+passed, while each full packet was lost and sent again at the same size for good: a forward that
+connects and then hangs. Each end sizes what it sends, so a transfer from an older peer still
+hangs there until that peer updates. The cells are `transport/webrtc_dc/packet_tests.rs`; the
+sizes and the vendored lever are [remote-control.md §11.25](remote-control.md).
+
 QUIC climbs a relay ladder — each side picks its tier independently, so one
 NAT-ed side doesn't drag both onto a relay:
 

@@ -2009,8 +2009,8 @@ fn test_a_fast_retransmission_never_marshals_past_the_packet_size() -> Result<()
 
 /// The known defect, kept where no size is set: upstream's bundler checks the
 /// next chunk's data alone, so 1,150 + 50 B share a packet that marshals to
-/// 1,248 B, 20 past `INITIAL_MTU`. A default association (a tunnel peer's)
-/// still sends it; the fix for it is a size set by its caller.
+/// 1,248 B, 20 past `INITIAL_MTU`. A default association still sends it; the
+/// fix for it is a size set by its caller, as a tunnel's peer does (#5063).
 #[test]
 fn test_an_unset_size_keeps_upstreams_over_bundle() -> Result<()> {
     let a = sized_association(0);
