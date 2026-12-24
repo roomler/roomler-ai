@@ -378,10 +378,14 @@ the pod then lived without Redis until somebody restarted it. With both bounds a
 
 **A deployment without a Redis** is told from one whose Redis is away by its own past: the first
 answer a server gets from Redis is written down once in the database (`locks`, `redis_answered`).
-While that is not there, a boot waits for Redis for up to 40 attempts' time (2 minutes at the
-default), and then runs without one, as the only pod: it runs the jobs that pods share by itself,
-where a Redis that is away has it skip them until another pod or Redis can say whose turn it is.
-`/health/ready` answers 503 there as before. Two things for whoever runs such a server: an empty
+While that is not there, a boot waits for Redis for up to a minute, whatever the two timeouts are
+(`FIRST_ANSWER_WITHIN`, `redis_conn.rs:72`), and then runs without one, as the only pod: it runs the
+jobs that pods share by itself, where a Redis that is away has it skip them until another pod or
+Redis can say whose turn it is. `/health/ready` answers 503 there as before. ⚠️ The server has no
+listener during that minute, `/health` included, so a startup probe has to allow the minute and the
+rest of the boot: one that gives up earlier restarts the pod before it can decide, again and again.
+Production's allows about 160 s (10 s, then 30 tries 5 s apart), and its liveness probe starts after
+it. Two things for whoever runs such a server: an empty
 `ROOMLER__REDIS__URL` skips the wait, and is also the way to say that a Redis which once answered is
 gone for good; and a Redis that is added later is used after a restart.
 

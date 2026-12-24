@@ -66,9 +66,10 @@ pub const REPLACE_WAIT_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait between two replacement attempts.
 pub const REPLACE_WAIT_MAX: Duration = Duration::from_secs(5);
 
-/// How long a boot waits for a Redis that never answered this deployment, in
-/// attempts of the bound's length: two minutes at the default 3 s.
-pub const FIRST_ANSWER_BOUNDS: u32 = 40;
+/// How long a boot waits for a Redis that never answered this deployment,
+/// whatever the bounds are. The server has no listener until then, so a
+/// startup probe must allow it (`docs/multi-pod-scale-out.md`).
+pub const FIRST_ANSWER_WITHIN: Duration = Duration::from_secs(60);
 
 /// The one wording of every timeout. A field read counts this line, and on
 /// a Redis that answers its count is 0.
@@ -281,10 +282,10 @@ impl RedisConnection {
 
     /// #4062 — [`Self::connect`] for a boot whose Redis never answered any
     /// server on this database: a deployment that has none, or one whose Redis
-    /// is only starting. It is waited for, [`FIRST_ANSWER_BOUNDS`] attempts
-    /// long, and then this pod is a server without Redis, as one with no URL
-    /// is: a handle that never answers would have it wait for a turn at each
-    /// job, and for the word of other pods, that there is nobody to give.
+    /// is only starting. It is waited for within [`FIRST_ANSWER_WITHIN`], and
+    /// then this pod is a server without Redis, as one with no URL is: a
+    /// handle that never answers would have it wait for a turn at each job,
+    /// and for the word of other pods, that there is nobody to give.
     /// Without any bound it is [`Self::connect`], as before #3840.
     pub async fn connect_for_the_first_time(
         client: redis::Client,
@@ -293,11 +294,12 @@ impl RedisConnection {
         if bounds == RedisBounds::NONE {
             return Self::connect(client, bounds).await;
         }
-        let until = tokio::time::Instant::now() + bounds.attempt() * FIRST_ANSWER_BOUNDS;
+        let until = tokio::time::Instant::now() + FIRST_ANSWER_WITHIN;
         let mut wait = REPLACE_WAIT_FIRST;
         loop {
-            let attempt =
-                tokio::time::timeout(bounds.attempt(), bounds.connect_once(&client)).await;
+            // The last attempt ends with the wait.
+            let ends = until.min(tokio::time::Instant::now() + bounds.attempt());
+            let attempt = tokio::time::timeout_at(ends, bounds.connect_once(&client)).await;
             let failed = match attempt {
                 Ok(Ok(manager)) => return Ok(Self::with(client, bounds, Some(manager))),
                 Ok(Err(e)) => e,

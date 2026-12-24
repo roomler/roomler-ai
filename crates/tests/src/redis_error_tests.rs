@@ -331,11 +331,7 @@ async fn a_server_whose_redis_never_answered_runs_the_shared_jobs_itself() {
     let nobody = RedisBlackout::start(&test_redis_url()).await;
     let url = nobody.url_for(&test_redis_url());
     nobody.refuse().await;
-    let app = TestApp::spawn_with_settings(move |s| {
-        s.redis.url = url;
-        s.redis.connection_timeout_ms = 1000;
-    })
-    .await;
+    let app = TestApp::spawn_with_settings(move |s| s.redis.url = url).await;
     let ran = roomler_ai_mod_network::relay_allowance::run_job_once(
         app.state.network(),
         bson::DateTime::now(),
