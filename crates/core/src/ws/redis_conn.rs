@@ -634,6 +634,7 @@ mod tests {
         // Takes connections and says nothing.
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("redis://{}", silent.local_addr().unwrap());
+        let mut waits = Vec::new();
         for connection_timeout_ms in [1000, 3000, 4000, 25_000, 90_000] {
             let bounds = RedisBounds {
                 connection_timeout: Some(Duration::from_millis(connection_timeout_ms)),
@@ -643,12 +644,12 @@ mod tests {
             let start = tokio::time::Instant::now();
             let connected = RedisConnection::connect_for_the_first_time(client, bounds).await;
             assert!(connected.is_err(), "nobody answers there");
-            let waited = start.elapsed().as_secs();
-            assert!(
-                (50..=60).contains(&waited),
-                "a connection timeout of {connection_timeout_ms} ms: waited {waited} s"
-            );
+            waits.push((connection_timeout_ms, start.elapsed().as_secs()));
         }
+        assert!(
+            waits.iter().all(|(_, s)| (50..=60).contains(s)),
+            "(connection timeout in ms, wait in s): {waits:?}"
+        );
     }
 
     #[test]
