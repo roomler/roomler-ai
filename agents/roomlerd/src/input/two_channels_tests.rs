@@ -836,9 +836,10 @@ fn a_press_right_behind_a_motion_lands_in_its_place_over_a_connection() {
             std::thread::sleep(ms(10));
         }
     }
+    // The end that closes second can find the link gone; that is no failure here.
     net.block_on(async {
-        viewer.close().await.unwrap();
-        device.close().await.unwrap();
+        let _ = viewer.close().await;
+        let _ = device.close().await;
     });
     assert_eq!(presses, 500);
     assert_eq!(short, 0, "of 500 presses, this many short of their place");
@@ -922,8 +923,8 @@ async fn the_channel_for_the_keys_is_the_reliable_ordered_one() {
         let Ok(Some(channel)) = next.await else { break };
         seen.push(channel);
     }
-    viewer.close().await.unwrap();
-    device.close().await.unwrap();
+    let _ = viewer.close().await;
+    let _ = device.close().await;
     assert_eq!(seen.len(), 5, "every channel opened: {seen:?}");
     let keys: Vec<_> = seen.iter().filter(|(_, keys)| *keys).collect();
     assert_eq!(keys, [&("keys".to_owned(), true)]);
