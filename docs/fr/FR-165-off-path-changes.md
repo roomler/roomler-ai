@@ -24,10 +24,10 @@ to Ethernet. The bound on published Majors stays where netstate's flap guard put
 
 ### What a container's end does on master
 
-- The sample keeps every non-loopback address, link-local IPv4 and IPv6 included (`netstate.rs:1048-1060`). An
+- The sample keeps every non-loopback address, link-local IPv4 and IPv6 included (`netstate.rs:1004-1016`). An
   interface with no address is not in the snapshot.
-- `diff` counts IPv4 losses by address and IPv6 losses by count (`netstate.rs:301-317`), and any loss is a Major
-  (`:331-335`). A host-side veth whose only address is link-local, a Docker bridge, `kube-ipvs0` dropping a
+- `diff` counts IPv4 losses by address and IPv6 losses by count (`netstate.rs:299-315`), and any loss is a Major
+  (`:329-333`). A host-side veth whose only address is link-local, a Docker bridge, `kube-ipvs0` dropping a
   ClusterIP and `vEthernet (WSL)` ending are each a Major.
 - `control_path_moved` (`:386-388`) is set when one of three things happens:
   - the far lookup or the uplink moved;
@@ -48,7 +48,7 @@ The 7-day read of [FR-22](FR-22-time-to-first-frame.md)'s Part 5 (2026-12-06) sh
 
 Every org loop of the daemon probes its control socket and starts FR-22's race on each published Major
 (`signaling.rs:3215-3271`, filter `:586`; `handover.rs:1078-1185`). Neither of the two limits binds at a 6 to 9 minute
-interval: the 120 s cooldown (`netstate.rs:98`) and the race's 60 s gap (`handover.rs:154`). So the device races once
+interval: the 120 s cooldown (`netstate.rs:96`) and the race's 60 s gap (`handover.rs:154`). So the device races once
 per Major.
 
 No record says what ends on that device every 6 to 9 minutes. A WSL machine idling out, a Hyper-V switch, a VPN
@@ -56,7 +56,7 @@ client's re-key, a short IPv6 lifetime and our own adapter all fit. P0 reads it.
 
 ### What hides a real move
 
-`major_demoted(own_capture_only, since_any, since_network)` (`netstate.rs:429-439`) damps two kinds of Major:
+`major_demoted(own_capture_only, since_any, since_network)` (`netstate.rs:427-437`) damps two kinds of Major:
 
 - our own exit's capture, by any recent Major;
 - every other Major, by a recent network Major.
@@ -75,7 +75,7 @@ Master asserts this demotion today: the test
 
 - **The reconnect ladder's receiver is never drained** (`signaling.rs:1567-1576`, read at `:2090-2098`). It is
   subscribed once and read only while the ladder waits. A Major kept from the connected period ends its first wait.
-- **A lagged receiver reads as a Major for a tunnel flow's backoff** (`netstate.rs:670-674`). The flow does not read
+- **A lagged receiver reads as a Major for a tunnel flow's backoff** (`netstate.rs:668-672`). The flow does not read
   its receiver during a cycle's ladder, so on a busy host a lag alone cuts the backoff.
 - **The overlay's DNS probe restarts its waits on each Major** (`runtime.rs:3657-3662`). Those waits grow to 15 min
   and carry jitter, so that a SOC does not read the lookups as a beacon (`dns_probe.rs:30-37`). A Major every few
@@ -83,7 +83,7 @@ Master asserts this demotion today: the test
 
 ### Blind spots of the line today
 
-- The summary names no interface that lost an address (`netstate.rs:368-378`).
+- The summary names no interface that lost an address (`netstate.rs:366-376`).
 - An IPv6 address swapped for another inside one burst keeps the count and is no delta.
 - `lost_on_control_path` names the interfaces the lookups leave by, not the interface the control socket is bound to.
   The two differ after a route move that the socket survived.
@@ -112,7 +112,7 @@ Three comments rest on "at most one Major per 120 s" and move with the phase tha
 ### P0: the read, and the interface on the line
 
 - **The read** runs on the current deploy, before any change. Over a day it counts four kinds of line:
-  - `severity=Major control_path=false` on netstate's line (`netstate.rs:947-955`);
+  - `severity=Major control_path=false` on netstate's line (`netstate.rs:903-911`);
   - `MAJOR network change — probing the control WS now` (`signaling.rs:3228`);
   - the race's record (`handover.rs:70-71`);
   - on the pods, `agent WS closed before its hello: an unused hand-over probe`
@@ -132,7 +132,7 @@ Three comments rest on "at most one Major per 120 s" and move with the phase tha
 - **Every other Major is damped by any recent Major, and stamps only that window.** Our own capture and an off-path
   end are both in this group.
 
-This keeps the purpose of the flap guard (`netstate.rs:88-97`):
+This keeps the purpose of the flap guard (`netstate.rs:86-95`):
 
 - A flapping default route still publishes one Major per 120 s, since every flip is real.
 - Neither our own capture nor an off-path end can demote a real move after it.
@@ -166,13 +166,13 @@ review of P1 found these cases, and the field read expects them:
 
 - **The socket's local address is noted** beside its peer when it connects (`ws_connect.rs:411-427`). It is
   canonicalised, so a v4-mapped address compares as IPv4.
-- **netstate keeps those addresses** (`ControlPeers`, `netstate.rs:533-569`). The sample records which interfaces hold
-  one (`sample_snapshot`, `:1038-1095`), and so does the control-peer baseline (`:871-896`). `lost_on_control_path`
+- **netstate keeps those addresses** (`ControlPeers`, `netstate.rs:531-567`). The sample records which interfaces hold
+  one (`sample_snapshot`, `:994-1051`), and so does the control-peer baseline (`:827-852`). `lost_on_control_path`
   adds those interfaces to the path. This needs no extra route lookup: the sample already lists every address.
 - **`NetDelta::control_known`** is true when the earlier snapshot held a route to a server or a socket's interface. It
-  is false in three cases: with the server-route switch off (`netstate.rs:521-523`, `crates/tunnel-core/src/env.rs:313-319`),
+  is false in three cases: with the server-route switch off (`netstate.rs:519-521`, `crates/tunnel-core/src/env.rs:313-319`),
   with P2's switch off, and before the first connect.
-- **`MoveKind::ControlPathMajor`** (beside `netstate.rs:682-717`) is a material Major with
+- **`MoveKind::ControlPathMajor`** (beside `netstate.rs:680-706`) is a material Major with
   `control_path_moved || !control_known`. A lag counts as one, and a closed stream does not.
 
 **Why P2 comes before P3.** Windows keeps a socket opened on Wi-Fi on Wi-Fi after Ethernet takes the far lookup. When
@@ -190,7 +190,7 @@ shipped without P2, that socket would not be probed and would wait for its keepa
 - **P4, the overlay.**
   - The DNS kick (`runtime.rs:3657`) reads `ControlPathMajor`.
   - The fast lane (`:3729`) runs on `ControlPathMajor`, or on a published Major after which an address in
-    `direct_ctx.my_ips` is gone. The snapshot is sent before the delta (`netstate.rs:983-984`).
+    `direct_ctx.my_ips` is gone. The snapshot is sent before the delta (`netstate.rs:939-940`).
 - **P5, tunnel flows and the route reconciler.**
   - `netstate::next_major` gains a sibling, `next_control_major`, with the same lag rule.
   - Each backoff starts on a fresh receiver (`client_mgr.rs:2150`), and the reconciler takes one after each pass
@@ -203,7 +203,7 @@ The integration race (`crates/tests/src/agent_handover_tests.rs:511-516`, throug
 
 | Environment | What must hold across every phase |
 |---|---|
-| Full-tunnel corporate VPN that reroutes and reaps routes | Connect and disconnect move the far lookup and the server route. Each is a real Major that no off-path Major demotes. A default-route flap still fires the heavy lanes once per 120 s. Reaped routes keep their wake-up (row 6). Classification stays structural, never by name: the adapter of one such VPN is named "Ethernet" (`netstate.rs:120-125`). |
+| Full-tunnel corporate VPN that reroutes and reaps routes | Connect and disconnect move the far lookup and the server route. Each is a real Major that no off-path Major demotes. A default-route flap still fires the heavy lanes once per 120 s. Reaped routes keep their wake-up (row 6). Classification stays structural, never by name: the adapter of one such VPN is named "Ethernet" (`netstate.rs:118-123`). |
 | Split tunnel that takes only the server's address (#4776) | Connect is a material Minor with `control_path=true`, and no lane runs for it, as today until D1 is ruled. Disconnect loses an address on the server route's interface, so it is a real Major that probes, as today. |
 | A socket bound to an address that vanished | Its interface is on the path (P2): IPv4 by address, IPv6 by count. An IPv6 swap inside one burst stays invisible, as today (D3). |
 | Wi-Fi to Ethernet | The lookup's move is a real Major. Wi-Fi's later end probes when the socket is on Wi-Fi. A direct carrier bound to the Wi-Fi address is revalidated (P4). |
@@ -217,7 +217,7 @@ The integration race (`crates/tests/src/agent_handover_tests.rs:511-516`, throug
 
 Each cell fails on master first. The netstate cells use the module's own helpers:
 
-- `snap`, `under_exit` and `Logs` (`netstate.rs:1852`, `:1885`, `:2347-2387`);
+- `snap`, `under_exit` and `Logs` (`netstate.rs:1808`, `:1841`, `:2303-2343`);
 - `Nic`, `host` and `not_as_wanted` (`:2719-2753`);
 - the step-sampler monitor that `:2935-3028` uses.
 
@@ -344,4 +344,4 @@ read in the fleet's logs (AC1, and `real_move` for AC2), and P1's docs.
 | 2026-12-08 | — | The independent review's round (MERGE-WITH-NITS). Both of netstate's lines say `real_move=`, and AC2's fleet clause reads it: our own capture, demoted after a published off-path Major, read like the demotion AC2 forbade. The monitor is handed the switch, and the inverted cell's sequence runs with it off and reads master's demotion. Each new cell failed without its change first: the line's cell without the field, and the switch's with the monitor reading the environment in place of the switch it is handed. The edge cases P1 keeps are named under P1. On no device yet. D5 stays open |
 | 2026-12-08 | — | The operator decided D5 and D6, as recommended. P1's switch is handed on to the worker with FR-156's (`LIVE_WORK_SWITCHES`), so a Windows service's `ROOMLERD_OVERLAY_NETMON_PATH_COOLDOWN=0` reaches the netstate its worker runs, as `UPDATE_SERVER_ROUTE`'s does. The new cell failed without the entry first. On no device yet |
 | 2026-12-09 | a throwaway server | P0's reader rehearsed on a throwaway mongod 7.0.31 seeded with its own invented fixtures: each device's plan a backward index scan with no SORT stage, keys examined equal to documents, the read equal to its expected output line for line (`docs/production-mongo-reads.md` §12) |
-| 2026-12-09 | production | **P0's read, the 24 h to 15:59Z, on the racing device and a cluster node, a Docker host and a WSL host (0.4.245 and 0.4.246, no line dropped on upload).** The racing device made 110 races: 2 after an off-path Major (an adapter ending, its address lost) and 108 after a control-path Major. 102 of those Majors read `default_moved=true` with `ifaces=0 addrs=+0/-0 server_route=false`: the default moved while no interface, no address and no route to the server changed, every 2 to 8 minutes (at times exactly the 120 s cooldown apart), in 14 of the 24 hours. `v4_default` reads the same on every line returned, so the line does not show what moved. Every race was a shadow the old socket answered. A default move alone is a control-path move (`crates/tunnel-core/src/overlay/netstate.rs:397-399`), so P1 to P3 as specced end 2 of those 110 races. The cluster node had no change; the Docker host made 4 races with no Major line stored (a blind spot of the read); the WSL host had 5 Majors (1 off-path) and no probe or race line. **AC1's RED-first sentence does not hold; the premise for the racing device awaits a decision before P3** (#4904) |
+| 2026-12-09 | production | **P0's read, the 24 h to 15:59Z, on the racing device and a cluster node, a Docker host and a WSL host (0.4.245 and 0.4.246, no line dropped on upload).** The racing device made 110 races: 2 after an off-path Major (an adapter ending, its address lost) and 108 after a control-path Major. 102 of those Majors read `default_moved=true` with `ifaces=0 addrs=+0/-0 server_route=false`: the default moved while no interface, no address and no route to the server changed, every 2 to 8 minutes (at times exactly the 120 s cooldown apart), in 14 of the 24 hours. `v4_default` reads the same on every line returned, so the line does not show what moved. Every race was a shadow the old socket answered. A default move alone is a control-path move (`crates/tunnel-core/src/overlay/netstate.rs:395-397`), so P1 to P3 as specced end 2 of those 110 races. The cluster node had no change; the Docker host made 4 races with no Major line stored (a blind spot of the read); the WSL host had 5 Majors (1 off-path) and no probe or race line. **AC1's RED-first sentence does not hold; the premise for the racing device awaits a decision before P3** (#4904) |

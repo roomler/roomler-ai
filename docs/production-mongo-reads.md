@@ -1129,7 +1129,7 @@ and the rule's times it times a race by (`agents/roomlerd/src/handover.rs:2562`,
 the probe's line, its `change` and the arm that starts the race
 (`agents/roomlerd/src/signaling.rs:13840`), the drop note
 (`crates/agent-core/src/logs_upload.rs:621`), and netstate's two lines
-(`crates/tunnel-core/src/overlay/netstate.rs:4553`). netstate's test runs the monitor through
+(`crates/tunnel-core/src/overlay/netstate.rs:4439`). netstate's test runs the monitor through
 three changes and reads each line as the uploader stores it: its message, each field the read
 reads (the flags as bools, `real_move` among them), a published Major's word, and the summary,
 word for word as the read holds it in `SUMMARY_LOST`, `SUMMARY_DEMOTED` and `SUMMARY_ROUTE`
