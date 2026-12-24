@@ -406,6 +406,11 @@ pub struct AgentCaps {
     ///   SYSTEM worker on a host whose policy lets services send it; a viewer
     ///   sends it only to an agent advertising it.
     ///
+    /// * `reliable-keys` — #3316: the agent takes a session's keys and buttons
+    ///   on a second `input` channel, reliable and ordered, and holds the
+    ///   motion on the first to their order. A viewer opens it only for an
+    ///   agent advertising it.
+    ///
     /// Empty / unset = a pre-P6 agent → the P3 single-holder rule stays.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input: Vec<String>,
@@ -9437,6 +9442,18 @@ mod tests {
         assert!(plain.get("unavailable").is_none(), "{plain}");
         let old: AgentCaps = serde_json::from_value(plain).unwrap();
         assert!(old.unavailable.is_empty());
+    }
+
+    /// #3316 — an input word this server does not know costs nothing: it goes
+    /// from the hello to the row and to the viewer beside the others, in order.
+    #[test]
+    fn an_input_word_this_server_does_not_know_is_kept_beside_the_others() {
+        let mut caps = serde_json::to_value(AgentCaps::default()).unwrap();
+        let words = serde_json::json!(["arbiter", "reliable-keys", "a-word-from-tomorrow"]);
+        caps["input"] = words.clone();
+        let hello: AgentCaps = serde_json::from_value(caps).unwrap();
+        let row: AgentCaps = bson::from_bson(bson::to_bson(&hello).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(row).unwrap()["input"], words);
     }
 
     /// FR-67 P7 — the hello's `update_mode`: absent on the wire when unset (an

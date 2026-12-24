@@ -11310,8 +11310,8 @@ fn attach_input_handler(
     // session (one fenced injection worker).
     session_id: bson::oid::ObjectId,
 ) {
-    let session_input =
-        Arc::new(crate::input::arbiter::global().session_input(session_id, lock_state_rx));
+    let (arbiter, keys) = (crate::input::arbiter::global(), input::is_keys_channel(&dc));
+    let session_input = Arc::new(arbiter.session_input(session_id, lock_state_rx, keys));
     // rc.57 — reset the per-process `to_pixels` diagnostic counter so
     // the FIRST 50 input events of THIS session land at INFO level
     // again. Without the reset, the static counter is exhausted after
@@ -11335,10 +11335,10 @@ fn attach_input_handler(
     // kill — paths where the viewer's blur-release can't run), release
     // exactly what THIS session still holds (keys AND mouse buttons — the
     // arbiter tracks them), superseding the old blanket 0xe0..=0xe7 sweep.
+    let closing = session_input.clone();
     dc.on_close(Box::new(move || {
-        Box::pin(async move {
-            crate::input::arbiter::global().release_held(session_id);
-        })
+        let closing = closing.clone();
+        Box::pin(async move { closing.closed() })
     }));
     dc.on_message(Box::new(move |msg| {
         let session_input = session_input.clone();
@@ -11353,7 +11353,7 @@ fn attach_input_handler(
             if crate::capture::synthetic_backend::probe::accept_json(text) {
                 return;
             }
-            let parsed: input::InputMsg = match serde_json::from_str(text) {
+            let parsed: input::Frame = match serde_json::from_str(text) {
                 Ok(v) => v,
                 Err(e) => {
                     debug!(e = ?e.to_string(), "input: parse failed");

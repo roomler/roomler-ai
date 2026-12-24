@@ -3343,7 +3343,7 @@ FR-167 §9's R12 row.
 
 ## 6. Input injection
 
-Three input planes, all over a single SCTP-unreliable data channel labeled `input`:
+Three input planes, over data channels labelled `input`: keys, text and buttons on a reliable, ordered one, the pointer's motion and the wheel on an unreliable one. A device or a viewer from before that puts all of it on the unreliable one ([§6.5](#65-two-input-channels-3316)):
 
 ```rust
 // shared schema, serialized as msgpack (smaller + faster than JSON)
@@ -3365,9 +3365,9 @@ Key design choices:
 
 - **Normalized coordinates** (0..1 per monitor index), not pixels. The browser doesn't know the agent's resolution, and the agent's resolution can change mid-session (laptop docking, etc.). The agent maps to absolute pixels using its current monitor geometry. An app that captures the pointer needs movement instead of a position: that is relative mode, `mouse_rel` and `mouse_press` under Pointer Lock ([relative-mouse.md](relative-mouse.md), FR-109). A finger on a touch screen is the mouse too, and the stage keeps every touch so the browser cannot cancel a drag halfway through and leave the host's button down ([touch-controls.md](touch-controls.md), FR-111). Its on-screen controls (rows of keys, a d-pad, a mouse stick) send the frames a keyboard and a mouse would, so they work with every deployed agent. ⚠️ The agent turns a pixel wheel into 100 px steps and rounds every frame on its own (`enigo_backend.rs` `wheel_to_steps`). So the viewer gathers pixel-mode wheel events and sends whole steps, carrying the rest and dropping the carry after a 400 ms pause (`useRemoteControl.ts` `onWheel`, #2367). Before that, a precision trackpad's or a high-resolution wheel's frames under 50 px scrolled nothing.
 - **HID usage codes**, not browser key codes or X11 keysyms. Browser keyboard events expose `KeyboardEvent.code` which maps cleanly to HID; the agent maps HID → OS-native scan codes. This is the only way to get layout-independent behavior (a German controller pressing the physical "Z" key sends "Y" on a US-layout host *correctly*, because the host's layout interprets the scan code).
-- **Unreliable DC, ordered=false, maxRetransmits=0** — input is real-time; a dropped move event is replaced by the next one a few ms later. Latency >> reliability.
-- **A chord only `mods` names is tapped whole, on its `down`** (#3046). `mods` says what the viewer believes is down with a key. A physical keyboard's modifiers arrive as frames of their own and stay held, so for those it adds nothing. The soft keyboard's sticky Ctrl, Alt and Win, a controller's one-key chord, and a Ctrl+V flushed after its Ctrl came up have only `mods`. For those the arbiter, ahead of every backend (`chord_tap`, `agents/roomlerd/src/input/arbiter.rs:78`), presses what `mods` names and the session does not hold, then the key, then lets go of the key and those modifiers, all on that one frame. Nothing stays down and nothing is tracked, so the viewer's own up frame has nothing to let go of.
-  ⚠️ That is why the viewer sends no explicit modifier frames for these, and why the release doesn't wait for the up frame: on this channel a lost Ctrl-up would be a stuck Ctrl on the host, which is worse than the bare letter it replaces.
+- **Motion is unreliable: ordered=false, maxRetransmits=0** — a dropped move event is replaced by the next one a few ms later. Latency >> reliability. A key or a button is not replaced by anything, so it has a channel that loses nothing (§6.5).
+- **A chord only `mods` names is tapped whole, on its `down`** (#3046). `mods` says what the viewer believes is down with a key. A physical keyboard's modifiers arrive as frames of their own and stay held, so for those it adds nothing. The soft keyboard's sticky Ctrl, Alt and Win, a controller's one-key chord, and a Ctrl+V flushed after its Ctrl came up have only `mods`. For those the arbiter, ahead of every backend (`chord_tap`, `agents/roomlerd/src/input/arbiter.rs:79`), presses what `mods` names and the session does not hold, then the key, then lets go of the key and those modifiers, all on that one frame. Nothing stays down and nothing is tracked, so the viewer's own up frame has nothing to let go of.
+  ⚠️ That is why the viewer sends no explicit modifier frames for these, and why the release doesn't wait for the up frame: on the one channel of an older viewer a lost Ctrl-up would be a stuck Ctrl on the host, which is worse than the bare letter it replaces.
   ⚠️ A viewer turns Ctrl into Cmd for a Mac host in the key's code and not in `mods` (FR-13), so on a Mac a held Cmd answers the Ctrl bit. Without that rule every Ctrl+C from a viewer would press a second, literal Ctrl.
 
   | | A soft keyboard's chord | A physical Ctrl+C |
@@ -3402,7 +3402,7 @@ Key design choices:
   |---|---|
   | the lock screen or a UAC prompt, on a per-user Windows worker (§5.1d) | nothing is injected, not even by a session that ends, an input channel that closes or a floor taken over. Each release is owed, and injected when the hold is over, ahead of the next event. A button is let go where the pointer then is |
   | the same, not seen yet: the lock state is polled every 500 ms | the modifiers let go in the last second before the hold was seen are let go again when it is over. Letters and buttons are not: a second right-button-up would open a menu. When the last session ends in that time, the arbiter reads the lock itself, and lets them go again only if there was a hold |
-  | a full queue: 512 commands wait for the injector | a press, a move, the wheel and text are dropped, as stale. A key-up, a button-up, the end of a channel and the end of a session always go in, in their place |
+  | a full queue: 512 commands wait for the injector | a press, a move, the wheel and text are dropped, as stale. The release of a key or a button that is down, the end of a channel and the end of a session always go in, in their place. The queue has one bound for every kind of input, and a session has at most 256 keys and buttons down |
 
   The hold is read from the sessions' own lock rows, and its end also by a
   watch of the arbiter's (`agents/roomlerd/src/input/held_back.rs`), because the
@@ -3966,6 +3966,73 @@ a slow target still draining a backlog, can lose the one character it lands on.
 
 ⚠️ Nothing on the per-frame path may call `AttachThreadInput`.
 
+### 6.5 Two input channels (#3316)
+
+On a channel that resends nothing, a lost key-up leaves the key down on the host, and a held Ctrl turns every later key into a chord. A lost text frame is a character that never arrives. So keys, text and buttons have a channel of their own.
+
+| Channel | Kind | Carries |
+|---|---|---|
+| `input`, the first | `ordered: false, maxRetransmits: 0` | `mouse_move`, `mouse_rel`, `mouse_wheel`, and a bench probe |
+| `input`, the second | `ordered: true`, reliable | `key`, `key_text`, `sas`, `mouse_button`, `mouse_press`, `mouse_release` |
+
+Both have the same label. A device tells them apart by their kind, as negotiated (`is_keys_channel`, `agents/roomlerd/src/input/mod.rs:555`), so the one check of the INPUT right, which reads the label, covers both: nothing from a view-only session's channels is injected, whichever they are.
+
+**Who opens the second one.** A viewer does, and only for a device whose `AgentCaps.input` says `reliable-keys` (`agents/roomlerd/src/input/mod.rs:543`, matched by equality in `ui/src/composables/inputChannels.ts:15`). It never guesses by version, and it decides once a session.
+
+| Viewer | Device | What runs |
+|---|---|---|
+| new | new | two channels, motion numbered |
+| new | older | no word, so one channel, and every frame as before |
+| older | new | one channel, handled as before |
+| older | older | as before |
+
+An external session's viewer is not told the device's words, so it keeps one channel.
+
+**A click keeps its position.** Two channels do not keep each other's order. The device reads each on a task of its own, so motion and a click can swap places on a perfect network, and a click that is sent again comes late.
+
+- An absolute press or release says where it is, and the pointer goes there first.
+- A relative one (Pointer Lock, [relative-mouse.md](relative-mouse.md)) has no position, so it names the counts sent right before it.
+- For the motion around both, the viewer numbers every press and release of a button, `edge`, and gives each move and each wheel step the number of the last one before it (`createInputNumbers`, `ui/src/composables/inputChannels.ts:45`). The device's door reads the numbers (`Door::in_order`, `agents/roomlerd/src/input/door.rs:78`):
+
+| Motion that comes | What the device does |
+|---|---|
+| with the number of the newest edge | injects it |
+| with an older number: a press or a release overtook it | drops it, like a lost one: it would drag what was just pressed, or pull the pointer back. A wheel step still scrolls |
+| with a newer number: that press or release is not here yet | keeps it (the newest position, or the sum of the counts or the wheel steps) and injects it right behind that edge. A pen would otherwise draw on past its own release, and the wheel would scroll what is about to be clicked |
+| the same, and motion has waited for 400 ms | injects it. A pointer that moves never stands still for a click that waits behind a long paste. The click then lands late, at its own position, and the pointer goes back to where the person has it. A relative one lands where the pointer then is |
+
+```mermaid
+sequenceDiagram
+    participant V as viewer
+    participant D as door (one a session)
+    participant Q as arbiter's queue
+    V->>D: keys: press at B, edge 1
+    Note over V,D: lost, and sent again
+    V->>D: motion: move to C, edge 1
+    Note over D: edge 1 is not here: C waits
+    V->>D: keys: press at B, edge 1 (again)
+    D->>Q: press at B
+    D->>Q: move to C
+```
+
+**A relative press finds the pointer where the person had it.** Sent right behind a motion, it is often read first, and the door then drops that motion. So each `mouse_rel` has a number, `n`, and a press or a release names the ones sent in the last 100 ms, since the press or release before it:
+
+```jsonc
+{"t":"mouse_rel","dx":5,"dy":0,"edge":0,"n":1}                                  // the first channel
+{"t":"mouse_rel","dx":7,"dy":1,"edge":0,"n":2}
+{"t":"mouse_press","btn":"left","edge":1,"counts":[[1,5,0],[2,7,1]]}            // the second one
+```
+
+The door injects the named counts that did not come, as one `mouse_rel` right ahead of the press (`Door::at_the_edge`). It knows the last 128 numbers, so none moves the pointer twice. What it cannot know, it leaves out. A press that names nothing is injected as it is.
+
+⚠️ Only the last 100 ms (`COUNTS_NAMED_MS`, `ui/src/composables/inputChannels.ts:28`), and never everything since the last click. In relative mode the person steers by the picture, so what a poor link lost a second ago they have already made up for by hand. Put in at the press, it would throw the pointer off what they aim at. So a count that is lost for longer stays lost, as it does on one channel. So does one that waited longer than that in a link that stood still, when a press overtakes it.
+
+Keys and motion are not ordered against each other: a Ctrl that is sent again can come after the wheel step it was meant for.
+
+**One held set.** Both channels feed one session of the arbiter. The motion's channel closing releases nothing while the other lives: what is down is still down in the person's hand. The keys' channel closing releases all of it, and lets the motion go on that waited for a click of that channel. The session's end releases all of it too, once (`channel_closed`, `agents/roomlerd/src/input/arbiter.rs:1156`).
+
+⚠️ **What reliable costs.** On a lossy relay one lost key holds up the keys and clicks behind it until it is sent again: a round trip at the least, and longer when nothing follows it, since only a timer then tells that it is lost. After an outage that the session survives, what was typed and clicked during it arrives at once, where it used to be lost. Motion does not wait, except for a click as above.
+
 ## 7. Signaling protocol (`rc:*` namespace)
 
 Extension to the existing WebSocket. All messages are JSON envelopes; the existing `WS Handler` routes by prefix.
@@ -4173,7 +4240,7 @@ ui/src/
 // useRemoteControl.ts (sketch)
 export function useRemoteControl(sessionId: string) {
     const pc = new RTCPeerConnection({ iceServers: await fetchTurnCreds() });
-    const inputDc    = pc.createDataChannel('input',     { ordered: false, maxRetransmits: 0 });
+    const inputDc    = pc.createDataChannel('input',     { ordered: false, maxRetransmits: 0 }); // + a reliable one, §6.5
     const controlDc  = pc.createDataChannel('control',   { ordered: true });
     const clipDc     = pc.createDataChannel('clipboard', { ordered: true });
     const fileDc     = pc.createDataChannel('files',     { ordered: true });
