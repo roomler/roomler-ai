@@ -1014,7 +1014,9 @@ newest first; `audit`, `update_push.rs:1334`, which decides its gate before it r
 
 A device that waits reports its `update_wait` word in its caps (FR-156 P2b).
 `roomler devices --json` carries each row's word, `waiting` with what it waits
-for and until when, then `installing`, `done`, `up_to_date` or `dropped`, but
+for and until when, then `installing`, `done`, `up_to_date`, `dropped`,
+`held_back` or `waits_for_restart`
+([update-outcome.md](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)), but
 only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the

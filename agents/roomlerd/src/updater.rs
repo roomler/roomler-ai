@@ -24,6 +24,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tunnel_core::env::node_env;
 
+use crate::held_files::Asker;
+
 /// GitHub "Releases" repo slug. Centralised here so a fork can redirect
 /// its update feed without grepping the codebase.
 pub const RELEASES_REPO: &str = "gjovanov/roomler-ai";
@@ -531,6 +533,15 @@ pub enum CheckOutcome {
         latest: String,
         why: String,
     },
+    /// #5132 — the release is `installed` here, and only `roomlerd.exe` is still the
+    /// old one: another program had it open. A restart of Windows puts the new file in,
+    /// or that program's end does; another install now would not. Not a held-back
+    /// release ([`Self::HeldBack`]): that one is not installed.
+    WaitsForRestart {
+        current: String,
+        installed: String,
+        why: String,
+    },
     /// Newer release found; installer downloaded to `installer_path`.
     /// Caller is responsible for spawning it and exiting.
     UpdateReady {
@@ -921,6 +932,10 @@ fn pick_linux_asset<'a>(
 /// landed. Always pull the full list and let `pick_latest_release`
 /// apply our own filter (draft=false + tag prefix + parseable).
 async fn fetch_latest_release() -> Result<GithubRelease> {
+    #[cfg(test)]
+    if let Some(feed) = FEED_HERE.with(|f| f.borrow().clone()) {
+        return fetch_releases_from(&feed).await;
+    }
     let proxy_url = update_feed_url();
     // Proxy first — handles rate limiting, returns the same JSON shape
     // as GitHub's /releases endpoint (slimmed to fields we read).
@@ -938,6 +953,13 @@ async fn fetch_latest_release() -> Result<GithubRelease> {
     // but fine for occasional use when the proxy is offline.
     let github_url = format!("https://api.github.com/repos/{RELEASES_REPO}/releases?per_page=30");
     fetch_releases_from(&github_url).await
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(url)` is the one feed a check on this thread asks, as [`TRIGGER_HERE`] is
+    /// the trigger.
+    static FEED_HERE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The update feed's URL, read where the update check reads it:
@@ -1907,13 +1929,15 @@ async fn pin_version_from(sources: &[ReleaseSource], tag: &str) -> CheckOutcome 
 /// spawn the installer. Never panics; network errors fold into
 /// `Unreachable(...)` (#1755) and verdicts into `Skipped(...)`, so a flaky
 /// link doesn't crash the agent.
+///
+/// The timer's: nobody asked for it.
 pub async fn check_once() -> CheckOutcome {
-    check_once_with(HeldRule::LeaveAlone).await
+    check_once_with(HeldRule::LeaveAlone, &Asker::Timer).await
 }
 
-/// [`check_once`], with `rule` for a release this device holds back.
-pub async fn check_once_with(rule: HeldRule) -> CheckOutcome {
-    match probe_once_with(rule).await {
+/// [`check_once`] for `asker`, with `rule` for a release this device holds back.
+pub async fn check_once_with(rule: HeldRule, asker: &Asker) -> CheckOutcome {
+    match probe_once_with(rule, asker).await {
         Ok(newer) => download_newer(newer).await,
         Err(outcome) => outcome,
     }
@@ -1969,10 +1993,7 @@ fn may_install(
         // #5122 — that release can be the installed product already, its
         // `roomlerd.exe` held back by another program. While it is, or after a try to
         // finish it within the day, another install would only restart the service.
-        Next::Leave { about, why } => {
-            crate::post_install::note_on_last_install(&about, &why);
-            return Err(CheckOutcome::Skipped(why));
-        }
+        Next::Leave { about, why } => return Err(waits_for_restart(current, about, why)),
         Next::Finish => return Ok(HeldRule::TryAgain),
         Next::Go => {}
     }
@@ -1986,8 +2007,7 @@ fn may_install(
 /// read which releases the machine's own updater leaves alone
 /// (`held_release::Store::machines_is_closed`), and then neither answer is a plain one.
 pub fn check_says(outcome: &CheckOutcome, check_only: bool, machines_closed: bool) -> String {
-    const CLOSED: &str = "This account cannot read which releases this device's service leaves \
-                          alone because they failed here; an administrator can.";
+    const CLOSED: &str = tunnel_core::localapi::UpdateHoldsInfo::CLOSED;
     match outcome {
         CheckOutcome::UpToDate { current, latest } => {
             let said = format!("Up to date (current: {current}, latest: {latest})");
@@ -1997,7 +2017,10 @@ pub fn check_says(outcome: &CheckOutcome, check_only: bool, machines_closed: boo
                 said
             }
         }
-        CheckOutcome::HeldBack { current, why, .. } => format!("Staying on {current}: {why}."),
+        CheckOutcome::HeldBack { current, why, .. }
+        | CheckOutcome::WaitsForRestart { current, why, .. } => {
+            format!("Staying on {current}: {why}.")
+        }
         CheckOutcome::UpdateReady {
             current,
             latest,
@@ -2024,8 +2047,78 @@ pub fn check_says(outcome: &CheckOutcome, check_only: bool, machines_closed: boo
     }
 }
 
+/// `roomlerd self-update`'s check under `rule`, for the person who runs it, and what it
+/// prints of it ([`check_says`]).
+///
+/// #5132 — a person's process can tell neither that an installed release's file is still
+/// held nor that the service holds a release back, and the service can: it is asked first.
+/// Who asked for the held release (`--retry-held`) needs no word on what is held (#5125).
+/// Anybody else is told where the machine's record is closed: to the service, where that
+/// answered, and else to this process.
+pub async fn check_for_a_person(rule: HeldRule, check_only: bool) -> (CheckOutcome, String) {
+    let told = crate::update_holds::ask_the_service().await;
+    let machines_closed = rule == HeldRule::LeaveAlone
+        && told.as_ref().map_or_else(
+            || crate::held_release::Store::here().machines_is_closed(),
+            |told| told.closed,
+        );
+    let outcome = check_once_with(rule, &Asker::Person { told }).await;
+    let says = check_says(&outcome, check_only, machines_closed);
+    (outcome, says)
+}
+
+/// #5132 — the outcome of a check that leaves an installed release to a restart of
+/// Windows. The last install's record says it too: that is where a person looks.
+fn waits_for_restart(current: &str, installed: String, why: String) -> CheckOutcome {
+    crate::post_install::note_on_last_install(&installed, &why);
+    CheckOutcome::WaitsForRestart {
+        current: current.to_string(),
+        installed,
+        why,
+    }
+}
+
+/// #5132 — why a push of `tag` starts no installer here, or `None` where it does: that
+/// release, or a newer one, is installed, and its `roomlerd.exe` waits. A push that
+/// names the release asks this too, as a check does ([`Asker::ByName`]). The release
+/// this device holds BACK is not asked about: it is not installed, and a push that
+/// names it installs it (#5125). A tag that is not newer than this daemon is the
+/// repair or the refusal it was where nothing waits. While a newer release does, Windows
+/// Installer refuses it, and the outage would be for nothing.
+fn left_to_a_restart(tag: &str, asker: &Asker) -> Option<CheckOutcome> {
+    let current = env!("CARGO_PKG_VERSION");
+    if !is_newer(tag, current) && crate::held_files::waiting_here().is_none() {
+        return None;
+    }
+    match crate::held_files::next_here(tag, asker) {
+        crate::held_files::Next::Leave { about, why } => {
+            Some(waits_for_restart(current, about, why))
+        }
+        crate::held_files::Next::Go | crate::held_files::Next::Finish => None,
+    }
+}
+
+/// #5132 — [`may_install`]'s last word for a person's process on a per-Machine install:
+/// it cannot read the service's record, and the service told it that `latest` is held
+/// back there.
+fn told_held_back(
+    latest: &str,
+    current: &str,
+    asker: &Asker,
+    rule: HeldRule,
+) -> Result<HeldRule, CheckOutcome> {
+    match asker.held_back(latest) {
+        Some(why) if rule == HeldRule::LeaveAlone => Err(CheckOutcome::HeldBack {
+            current: current.to_string(),
+            latest: latest.to_string(),
+            why: why.to_string(),
+        }),
+        _ => Ok(rule),
+    }
+}
+
 /// FR-151 — a newer release with an installer for this platform, found by
-/// [`probe_once`] and not yet downloaded.
+/// [`probe_once_with`] and not yet downloaded.
 #[derive(Debug, Clone)]
 pub struct NewerRelease {
     pub current: String,
@@ -2040,12 +2133,9 @@ pub struct NewerRelease {
 /// the outcome `check_once` gives. The Mac's helper reads live work between
 /// the two halves, so a busy Mac with nothing to install never waits, and a
 /// deferred cycle downloads nothing ([`download_asset`] keeps no cache).
-pub async fn probe_once() -> Result<NewerRelease, CheckOutcome> {
-    probe_once_with(HeldRule::LeaveAlone).await
-}
-
-/// [`probe_once`], with `rule` for a release this device holds back.
-pub async fn probe_once_with(rule: HeldRule) -> Result<NewerRelease, CheckOutcome> {
+/// `rule` is for a release this device holds back, `asker` for one that is installed
+/// and waits for its file, and for what the service told a person's process of both.
+pub async fn probe_once_with(rule: HeldRule, asker: &Asker) -> Result<NewerRelease, CheckOutcome> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let release = match fetch_latest_release().await {
         Ok(r) => r,
@@ -2074,10 +2164,11 @@ pub async fn probe_once_with(rule: HeldRule) -> Result<NewerRelease, CheckOutcom
     let rule = may_install(
         &latest_parsed,
         &current,
-        || crate::held_files::next_here(&latest_parsed),
+        || crate::held_files::next_here(&latest_parsed, asker),
         held_here,
         rule,
     )
+    .and_then(|rule| told_held_back(&latest_parsed, &current, asker, rule))
     .inspect_err(|outcome| {
         // The last install's record says it too: that is where a person looks.
         if let CheckOutcome::HeldBack { latest, why, .. } = outcome {
@@ -3609,6 +3700,20 @@ pub(crate) fn update_mode_for(is_primary: bool, takes_triggers: bool) -> &'stati
     }
 }
 
+/// Whether this device looks for updates by itself, as [`note_updates_itself`] was told.
+static UPDATES_ITSELF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// #5132 — note whether this device looks for updates by itself ([`AutoUpdate::On`]): what
+/// a person is told about a release that waits promises a check only where one comes.
+pub fn note_updates_itself(on: bool) {
+    UPDATES_ITSELF.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`note_updates_itself`], and yes where nobody noted it.
+pub(crate) fn updates_itself() -> bool {
+    UPDATES_ITSELF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Request an immediate update cycle (server-pushed `rc:agent.update`): an
 /// operator's push, which waits for live work until its deadline. `push` carries
 /// its pin (`None` = latest), deadline and id ([`Push::from_frame`]). Returns
@@ -3675,6 +3780,14 @@ fn act_on_outcome_with(
             why,
         } => {
             tracing::info!(%current, %latest, "update check: {why}");
+            false
+        }
+        CheckOutcome::WaitsForRestart {
+            current,
+            installed,
+            why,
+        } => {
+            tracing::info!(%current, %installed, "update check: {why}");
             false
         }
         CheckOutcome::UpdateReady {
@@ -3840,13 +3953,18 @@ pub async fn run_periodic(
     let mut wedge = WedgeClock::default();
     // FR-156 P2b — the push the last process installed for is answered `done`
     // when this process runs the version that install brought.
-    if let Some(word) = done_word(read_push_record(), env!("CARGO_PKG_VERSION"), now_unix()) {
+    let record = read_push_record().filter(|r| r.is_fresh(now_unix()));
+    if let Some(word) = done_word(record.as_ref(), env!("CARGO_PKG_VERSION")) {
         tracing::info!(
             push_id = %word.push_id,
             version = word.version.as_deref().unwrap_or("-"),
             "auto-updater: the operator's push the last process installed for is done"
         );
         report(word);
+    } else {
+        // #5132 — or it went in with a held file, which Windows Installer may not have
+        // registered yet: it is starting this service.
+        *UNANSWERED.lock().unwrap_or_else(|e| e.into_inner()) = record;
     }
     loop {
         if *shutdown.borrow() {
@@ -4013,15 +4131,13 @@ pub async fn run_periodic(
             // S1a — operator-forced cycle (rc:agent.update). Bypasses the
             // live-work gate (explicit operator intent) but keeps the
             // install-storm cooldown; a pinned tag skips the is-newer check
-            // (pin_version semantics — the admin chose the version).
+            // (pin_version semantics — the admin chose the version). Not a
+            // release that is installed and waits for its file (#5132).
             CycleArm::Forced { pin, warning } => {
                 if let Some(warning) = warning {
                     tracing::warn!("{warning}");
                 }
-                let outcome = match pin {
-                    Some(tag) => pin_version(&tag).await,
-                    None => check_once().await,
-                };
+                let outcome = forced_check(pin.as_deref()).await;
                 // FR-117 P1 — an operator's update moves the companion too: on a
                 // device whose daemon is already current, the companion lagging
                 // behind it is all there is to update.
@@ -4124,6 +4240,18 @@ pub async fn run_periodic(
     }
 }
 
+/// What the forced arm of [`run_periodic`] installs for a push that names `pin`, or no
+/// release.
+async fn forced_check(pin: Option<&str>) -> CheckOutcome {
+    match pin {
+        Some(tag) => match left_to_a_restart(tag, &Asker::ByName) {
+            Some(waits) => waits,
+            None => pin_version(tag).await,
+        },
+        None => check_once_with(HeldRule::LeaveAlone, &Asker::PUSH).await,
+    }
+}
+
 /// FR-156 P2b — sleeps until `at`, or for ever when there is none: the
 /// pending push's next look in [`run_periodic`]'s `select!`.
 async fn sleep_until_some(at: Option<tokio::time::Instant>) {
@@ -4168,10 +4296,12 @@ fn after_push_look(
 /// FR-156 P2b — one look at the pending push, on what the gate read (`busy`).
 /// Its first look finds what it installs: the tag a pin names, or the feed's
 /// newer release, and a device already up to date answers `up_to_date` and
-/// ends the push. Then [`push_step`]: a wait looks again in [`PUSH_LOOK`]; an
-/// install downloads and verifies, reads the gate again (W15), and installs or
-/// goes back to waiting. A check that fails, or an installer that does not
-/// start, answers `dropped` and ends the push.
+/// ends the push. So does, at any look, a release that is installed already and
+/// whose file waits for a restart of Windows (#5132, [`left_to_a_restart`]). Then
+/// [`push_step`]: a wait looks again in [`PUSH_LOOK`]; an install downloads and
+/// verifies, reads the gate again (W15), and installs or goes back to waiting. A
+/// check that fails, or an installer that does not start, answers `dropped` and
+/// ends the push.
 async fn look_at_push(
     pending: &mut Option<Pending>,
     busy: &crate::busy::Busy,
@@ -4190,7 +4320,7 @@ async fn look_at_push(
         None => {
             let found = match &p.push.pin {
                 Some(tag) => PushRelease::Pinned(tag.clone()),
-                None => match probe_once().await {
+                None => match probe_once_with(HeldRule::LeaveAlone, &Asker::PUSH).await {
                     Ok(newer) => PushRelease::Newer(newer),
                     Err(outcome) => {
                         let (state, version) = push_answer(&outcome, None);
@@ -4211,6 +4341,20 @@ async fn look_at_push(
             found
         }
     };
+    // Again at every look: it can have waited for live work for hours.
+    if let Some(outcome) = left_to_a_restart(release.tag(), &release.asker()) {
+        let (state, version) = push_answer(&outcome, Some(release.version()));
+        return push_ends(
+            &p.push,
+            state,
+            version,
+            outcome,
+            shutdown_tx,
+            transport_failures,
+            interval,
+        )
+        .await;
+    }
     let version = Some(release.version());
     let backstop = wedge.due(PUSH_CLOCK.now_ms(), !moved_within(BACKSTOP_QUIET));
     let past_deadline = p.push.past_deadline(PUSH_CLOCK.now_ms());
@@ -4312,6 +4456,9 @@ fn push_answer(outcome: &CheckOutcome, sought: Option<String>) -> (&'static str,
     match outcome {
         CheckOutcome::UpToDate { current, .. } => (W::UP_TO_DATE, Some(bare_version(current))),
         CheckOutcome::HeldBack { latest, .. } => (W::HELD_BACK, Some(bare_version(latest))),
+        CheckOutcome::WaitsForRestart { installed, .. } => {
+            (W::WAITS_FOR_RESTART, Some(bare_version(installed)))
+        }
         _ => (W::DROPPED, sought),
     }
 }
@@ -4843,11 +4990,24 @@ pub(crate) enum PushRelease {
 }
 
 impl PushRelease {
+    /// Its tag, as the pin or the feed names it.
+    fn tag(&self) -> &str {
+        match self {
+            PushRelease::Pinned(tag) => tag,
+            PushRelease::Newer(newer) => &newer.latest,
+        }
+    }
+
     /// Its version, as the report names it.
     pub(crate) fn version(&self) -> String {
+        bare_version(self.tag())
+    }
+
+    /// Who asks for it, by whether the push names it.
+    fn asker(&self) -> Asker {
         match self {
-            PushRelease::Pinned(tag) => bare_version(tag),
-            PushRelease::Newer(newer) => bare_version(&newer.latest),
+            PushRelease::Pinned(_) => Asker::ByName,
+            PushRelease::Newer(_) => Asker::PUSH,
         }
     }
 }
@@ -4924,7 +5084,32 @@ static REPORTED: std::sync::Mutex<Option<Reported>> = std::sync::Mutex::new(None
 /// Whether `state` ends its push: nothing more is said about it.
 fn ends_the_push(state: &str) -> bool {
     use roomler_ai_remote_control::models::UpdateWaitWord as W;
-    [W::UP_TO_DATE, W::DONE, W::DROPPED, W::HELD_BACK].contains(&state)
+    [
+        W::UP_TO_DATE,
+        W::DONE,
+        W::DROPPED,
+        W::HELD_BACK,
+        W::WAITS_FOR_RESTART,
+    ]
+    .contains(&state)
+}
+
+/// #5132 — the push the last process installed for, where this one does not run the
+/// version it brought. It ended 3010 perhaps, with the old file still in place, and
+/// then [`waits_word`] answers it once the health words have read the installed
+/// product (`health_words`, every half minute). A failed install says so in its own
+/// record, and leaves this without an answer, as before.
+static UNANSWERED: std::sync::Mutex<Option<PushRecord>> = std::sync::Mutex::new(None);
+
+/// The answer to the push `record` tells of, whose release is installed here while its
+/// file waits (`held`, the caps' word). Pure.
+fn waits_word(
+    record: Option<&PushRecord>,
+    held: Option<&roomler_ai_remote_control::models::HeldFile>,
+) -> Option<roomler_ai_remote_control::models::UpdateWaitWord> {
+    use roomler_ai_remote_control::models::UpdateWaitWord as W;
+    let record = record.filter(|r| held.is_some_and(|held| held.version == r.version))?;
+    Some(record.answer(W::WAITS_FOR_RESTART))
 }
 
 /// FR-156 P2b — say `word` about its push, from the next announcement on.
@@ -4940,7 +5125,19 @@ pub(crate) fn update_wait_word() -> Option<roomler_ai_remote_control::models::Up
     if let Some(here) = WORD_HERE.with(|w| w.borrow().clone()) {
         return here;
     }
-    let reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    if reported.is_none() {
+        // #5132 — a later push's word would stand; none was said yet.
+        let mut unanswered = UNANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+        let held = crate::health_words::current().held_file;
+        if let Some(word) = waits_word(unanswered.as_ref(), held.as_ref()) {
+            *unanswered = None;
+            *reported = Some(Reported {
+                word,
+                ended_at: Some(std::time::Instant::now()),
+            });
+        }
+    }
     let reported = reported.as_ref()?;
     if reported
         .ended_at
@@ -5026,6 +5223,27 @@ pub(crate) struct PushRecord {
     pub at_unix: u64,
 }
 
+impl PushRecord {
+    /// Whether it still answers for its push ([`PUSH_RECORD_FRESH`]; one dated more
+    /// than 5 min ahead of this clock does not), under an id the report may repeat.
+    fn is_fresh(&self, now_unix: u64) -> bool {
+        now_unix.saturating_sub(self.at_unix) <= PUSH_RECORD_FRESH.as_secs()
+            && self.at_unix <= now_unix.saturating_add(300)
+            && push_id_ok(&self.push_id)
+    }
+
+    /// Its push, answered `state`.
+    fn answer(&self, state: &str) -> roomler_ai_remote_control::models::UpdateWaitWord {
+        roomler_ai_remote_control::models::UpdateWaitWord {
+            push_id: self.push_id.clone(),
+            state: state.to_string(),
+            waits_for: Vec::new(),
+            until_unix: None,
+            version: Some(self.version.clone()),
+        }
+    }
+}
+
 /// How long a [`PushRecord`] answers for its push.
 pub(crate) const PUSH_RECORD_FRESH: Duration = Duration::from_secs(3600);
 
@@ -5067,7 +5285,18 @@ const PUSH_RECORD_MAX_BYTES: u64 = 1024;
 
 /// FR-156 P2b — the push record the last install left, if any.
 pub(crate) fn read_push_record() -> Option<PushRecord> {
+    #[cfg(test)]
+    if let Some(here) = PUSH_RECORD_HERE.with(|r| r.borrow().clone()) {
+        return Some(here);
+    }
     read_push_record_at(&push_record_path()?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(record)` is the push the last process installed for, on this thread.
+    static PUSH_RECORD_HERE: std::cell::RefCell<Option<PushRecord>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`read_push_record`] at `path`: bounded, and strict.
@@ -5088,26 +5317,15 @@ fn read_push_record_at(path: &std::path::Path) -> Option<PushRecord> {
 }
 
 /// FR-156 P2b — the `done` word a start says for the push the last process
-/// installed: when this process runs the version the record names, and the
-/// record is fresh ([`PUSH_RECORD_FRESH`]; one dated more than 5 min ahead of
-/// this clock is not). Pure.
+/// installed: when this process runs the version the record names. The record is a
+/// fresh one ([`PushRecord::is_fresh`]). Pure.
 pub(crate) fn done_word(
-    record: Option<PushRecord>,
+    record: Option<&PushRecord>,
     running: &str,
-    now_unix: u64,
 ) -> Option<roomler_ai_remote_control::models::UpdateWaitWord> {
-    let record = record?;
-    let fresh = now_unix.saturating_sub(record.at_unix) <= PUSH_RECORD_FRESH.as_secs()
-        && record.at_unix <= now_unix.saturating_add(300);
-    (fresh && push_id_ok(&record.push_id) && bare_version(running) == record.version).then(|| {
-        roomler_ai_remote_control::models::UpdateWaitWord {
-            push_id: record.push_id,
-            state: roomler_ai_remote_control::models::UpdateWaitWord::DONE.to_string(),
-            waits_for: Vec::new(),
-            until_unix: None,
-            version: Some(record.version),
-        }
-    })
+    record
+        .filter(|record| bare_version(running) == record.version)
+        .map(|record| record.answer(roomler_ai_remote_control::models::UpdateWaitWord::DONE))
 }
 
 /// FR-156 P2b — who installs this daemon's updates, as the verb reads it.
@@ -5977,12 +6195,12 @@ pub async fn run_update_helper(stop: impl std::future::Future<Output = ()>) -> a
         drop(stop);
         let store = crate::held_release::Store::here();
         let rule = helper_opens(&store, &helper_ask(), env!("CARGO_PKG_VERSION"));
-        match check_once_with(rule).await {
+        match check_once_with(rule, &Asker::Timer).await {
             CheckOutcome::UpToDate { current, latest } => {
                 tracing::info!(%current, %latest, "update-helper: up to date");
                 Ok(())
             }
-            CheckOutcome::HeldBack { why, .. } => {
+            CheckOutcome::HeldBack { why, .. } | CheckOutcome::WaitsForRestart { why, .. } => {
                 tracing::info!("update-helper: {why}");
                 Ok(())
             }
@@ -6136,7 +6354,7 @@ mod mac_gate {
                 );
                 return Ok(Ended::Left);
             }
-            probed = probe_once_with(rule) => probed,
+            probed = probe_once_with(rule, &Asker::Timer) => probed,
         };
         let newer = match probed {
             Ok(newer) => newer,
@@ -6151,7 +6369,7 @@ mod mac_gate {
                 say_an_unanswered_ask(rule);
                 return Ok(Ended::Done);
             }
-            Err(CheckOutcome::HeldBack { why, .. }) => {
+            Err(CheckOutcome::HeldBack { why, .. } | CheckOutcome::WaitsForRestart { why, .. }) => {
                 tracing::info!("update-helper: {why}");
                 return Ok(Ended::Done);
             }
@@ -6213,7 +6431,7 @@ mod mac_gate {
                 say_an_unanswered_ask(rule);
                 return Ok(Ended::Done);
             }
-            CheckOutcome::HeldBack { why, .. } => {
+            CheckOutcome::HeldBack { why, .. } | CheckOutcome::WaitsForRestart { why, .. } => {
                 tracing::info!("update-helper: {why}");
                 return Ok(Ended::Done);
             }
@@ -8591,10 +8809,384 @@ mod tests {
             about: "0.4.9990".into(),
             why: "another program has the file open".into(),
         });
-        assert!(
-            matches!(&left, Err(CheckOutcome::Skipped(why)) if why.contains("has the file open")),
-            "{left:?}"
+        // #5132 — and in a word of its own: neither a failed check, which `Skipped`
+        // is, nor a release held back.
+        let Err(outcome @ CheckOutcome::WaitsForRestart { .. }) = left else {
+            panic!("{left:?}");
+        };
+        let word = roomler_ai_remote_control::models::UpdateWaitWord::WAITS_FOR_RESTART;
+        assert_eq!(push_answer(&outcome, None), (word, Some("0.4.9990".into())));
+        assert!(ends_the_push(word));
+        let mut failures = 1;
+        let next = recheck_after(&outcome, &mut failures, CHECK_INTERVAL);
+        assert_eq!((next, failures), (None, 0));
+        let log = crate::peer::files_log_tests::Logged::start(tracing::Level::INFO);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let exits = act_on_outcome_with(outcome, &tx, |_, _| panic!("an installer ran"));
+        assert!(!exits && !*rx.borrow());
+        assert!(log.text().contains("has the file open"), "{}", log.text());
+    }
+
+    /// The device of [`crate::held_files::DeviceForTest`], until the guard drops.
+    struct OnADevice;
+
+    impl OnADevice {
+        fn with(installed: &str, hold: crate::held_files::Hold) -> Self {
+            let device = crate::held_files::DeviceForTest {
+                installed: installed.into(),
+                hold,
+            };
+            crate::held_files::DeviceForTest::set(Some(device));
+            Self
+        }
+    }
+
+    impl Drop for OnADevice {
+        fn drop(&mut self) {
+            crate::held_files::DeviceForTest::set(None);
+        }
+    }
+
+    /// #5132 — a push that names a release looks first, as a check does. Installed, with
+    /// the file held: no installer. Not installed: it installs, held back (#5125) or
+    /// not, because a pin does not ask that record. The release this daemon runs, or an
+    /// older one, is the repair or the refusal it was, unless a newer release waits.
+    #[test]
+    fn a_push_that_names_the_installed_release_starts_nothing_over_a_held_file() {
+        use crate::held_files::Hold;
+        let (named, version) = ("agent-v99.0.1", "99.0.1");
+        for hold in [Hold::Held, Hold::Unknown] {
+            let _device = OnADevice::with(version, hold);
+            for asker in [Asker::ByName, Asker::PUSH] {
+                let outcome = left_to_a_restart(named, &asker).expect("it waits");
+                assert_eq!(
+                    push_answer(&outcome, None),
+                    ("waits_for_restart", Some(version.into())),
+                    "{hold:?}, {asker:?}"
+                );
+            }
+            assert_eq!(left_to_a_restart("agent-v99.0.2", &Asker::ByName), None);
+        }
+        // The version this daemon runs, or an older one: Windows Installer refuses it
+        // over the newer product, so its install would be an outage for nothing.
+        for hold in [Hold::Held, Hold::Free, Hold::Unknown] {
+            let _device = OnADevice::with(version, hold);
+            for older in [env!("CARGO_PKG_VERSION"), "agent-v0.0.1"] {
+                let outcome = left_to_a_restart(older, &Asker::ByName).expect(older);
+                assert_eq!(
+                    push_answer(&outcome, None),
+                    ("waits_for_restart", Some(version.into()))
+                );
+                let CheckOutcome::WaitsForRestart { why, .. } = outcome else {
+                    panic!("{outcome:?}");
+                };
+                assert!(why.contains("cannot go in over a newer one"), "{why}");
+            }
+        }
+        // Nothing waits: a pin on the version that runs is the repair it was.
+        for hold in [Hold::Held, Hold::Free] {
+            let _device = OnADevice::with(env!("CARGO_PKG_VERSION"), hold);
+            for older in [env!("CARGO_PKG_VERSION"), "agent-v0.0.1"] {
+                assert_eq!(left_to_a_restart(older, &Asker::ByName), None, "{older}");
+            }
+        }
+        // An older release than the installed one: Windows Installer refuses it.
+        {
+            let _device = OnADevice::with("99.0.2", Hold::Free);
+            let outcome = left_to_a_restart(named, &Asker::ByName).expect("refused");
+            assert_eq!(push_answer(&outcome, None).1.as_deref(), Some("99.0.2"));
+        }
+        // Let go: the push finishes it. Not installed: it installs.
+        for (installed, hold) in [(version, Hold::Free), ("0.0.1", Hold::Held)] {
+            let _device = OnADevice::with(installed, hold);
+            assert_eq!(left_to_a_restart(named, &Asker::ByName), None);
+        }
+    }
+
+    /// #5132 — the arm a push takes with FR-156's switch off looks first too: nothing is
+    /// asked of the feed, and nothing installed.
+    #[tokio::test]
+    async fn a_forced_push_starts_nothing_over_a_held_file() {
+        let feed = Feed::of(serde_json::json!([])).await;
+        let _device = OnADevice::with("99.0.1", crate::held_files::Hold::Held);
+        for named in ["agent-v99.0.1", env!("CARGO_PKG_VERSION")] {
+            let outcome = forced_check(Some(named)).await;
+            assert_eq!(
+                push_answer(&outcome, None),
+                ("waits_for_restart", Some("99.0.1".into())),
+                "{named}: {outcome:?}"
+            );
+        }
+        assert!(feed.0.requests().is_empty(), "{:?}", feed.0.requests());
+    }
+
+    /// The one update feed of this thread, until it drops.
+    struct Feed(FakeEndpoint);
+
+    impl Feed {
+        async fn of(releases: serde_json::Value) -> Self {
+            let feed = FakeEndpoint::start(FEED_PATH, "200 OK", releases.to_string()).await;
+            FEED_HERE.with(|f| *f.borrow_mut() = Some(feed.url.clone()));
+            Self(feed)
+        }
+
+        /// A release with no installer: a check that would take it says so.
+        fn release(tag: &str) -> serde_json::Value {
+            serde_json::json!([{
+                "tag_name": tag, "draft": false, "prerelease": false, "assets": [],
+            }])
+        }
+    }
+
+    impl Drop for Feed {
+        fn drop(&mut self) {
+            FEED_HERE.with(|f| *f.borrow_mut() = None);
+        }
+    }
+
+    /// #5132 — `self-update` asks the service, over the daemon's own dispatcher, and goes
+    /// by the answer: a release that waits there and one that is held back there are left
+    /// alone in the service's words. Where the machine's record is closed to the service
+    /// too, or the service does not answer, the person is told what is not known.
+    #[tokio::test]
+    async fn a_persons_check_goes_by_what_the_service_answers() {
+        use crate::held_files::Hold;
+        use crate::held_release::Store;
+        use crate::update_holds::tests::Asks;
+        use tunnel_core::localapi::{UpdateHold, UpdateHoldsInfo};
+        struct NoStore;
+        impl Drop for NoStore {
+            fn drop(&mut self) {
+                Store::set_for_test(None);
+            }
+        }
+        const CLOSED: &str = UpdateHoldsInfo::CLOSED;
+        let dir = tempfile::tempdir().expect("a folder");
+        let _no_store = NoStore;
+        Store::set_for_test(Some(Store::beside_a_closed_one(dir.path())));
+        let alone = HeldRule::LeaveAlone;
+        let says = |state: &str, file: &str, closed| UpdateHoldsInfo {
+            running: env!("CARGO_PKG_VERSION").into(),
+            holds: vec![UpdateHold {
+                version: "99.0.1".into(),
+                state: state.into(),
+                file: file.into(),
+                why: format!("the service says {state}"),
+            }],
+            closed,
+        };
+        {
+            let _feed = Feed::of(Feed::release("agent-v99.0.1")).await;
+            for (installed, state, file) in [
+                ("99.0.1", UpdateHold::WAITS_FOR_RESTART, UpdateHold::HELD),
+                (env!("CARGO_PKG_VERSION"), UpdateHold::HELD_BACK, ""),
+            ] {
+                let _device = OnADevice::with(installed, Hold::Unknown);
+                let _asks = Asks::a_service_that_says(Some(says(state, file, true)));
+                let (outcome, said) = check_for_a_person(alone, false).await;
+                assert_eq!(push_answer(&outcome, None).0, state, "{outcome:?}");
+                assert!(said.starts_with("Staying on "), "{said}");
+                assert!(
+                    said.contains(&format!("the service says {state}")),
+                    "{said}"
+                );
+            }
+            // What the service says of another release is nothing about this one.
+            let _device = OnADevice::with(env!("CARGO_PKG_VERSION"), Hold::Unknown);
+            let nothing = UpdateHoldsInfo::default();
+            let _asks = Asks::a_service_that_says(Some(nothing));
+            let (outcome, _) = check_for_a_person(alone, false).await;
+            assert!(matches!(outcome, CheckOutcome::Skipped(_)), "{outcome:?}");
+        }
+        let newest = concat!("agent-v", env!("CARGO_PKG_VERSION"));
+        let _feed = Feed::of(Feed::release(newest)).await;
+        let closed = |closed| UpdateHoldsInfo {
+            closed,
+            ..Default::default()
+        };
+        for (service, not_known) in [
+            (Some(closed(true)), true),
+            (Some(closed(false)), false),
+            (None, true),
+        ] {
+            let _asks = Asks::a_service_that_says(service.clone());
+            let (_, said) = check_for_a_person(alone, true).await;
+            assert!(said.starts_with("Up to date"), "{said}");
+            assert_eq!(said.contains(CLOSED), not_known, "{service:?}: {said}");
+            let (_, said) = check_for_a_person(HeldRule::TryAgain, true).await;
+            assert!(!said.contains(CLOSED), "asked for it: {said}");
+        }
+    }
+
+    /// #5132 — a person's process that cannot read the service's record goes by what the
+    /// service told it: the release it holds back is left alone there too, unless the
+    /// person asks for it again. Every other release installs, and so does this one where
+    /// the service said nothing, as an older one does.
+    #[test]
+    fn a_person_told_that_a_release_is_held_back_is_offered_no_install_of_it() {
+        use tunnel_core::localapi::{UpdateHold, UpdateHoldsInfo};
+        let hold = |state: &str| UpdateHold {
+            version: "0.4.9990".into(),
+            state: state.into(),
+            why: "0.4.9990 is held back: its install failed 2 times on this device".into(),
+            ..Default::default()
+        };
+        let person = |holds| Asker::Person {
+            told: Some(UpdateHoldsInfo {
+                running: "0.4.9989".into(),
+                holds,
+                ..Default::default()
+            }),
+        };
+        let told = person(vec![hold(UpdateHold::HELD_BACK)]);
+        let check = |latest: &str, asker: &Asker, rule| {
+            told_held_back(latest, "0.4.9989", asker, rule).map_err(|outcome| match outcome {
+                CheckOutcome::HeldBack { latest, why, .. } => (latest, why),
+                other => panic!("{other:?}"),
+            })
+        };
+        let (latest, why) = check("0.4.9990", &told, HeldRule::LeaveAlone).unwrap_err();
+        assert_eq!(latest, "0.4.9990");
+        assert!(why.contains("its install failed 2 times"), "{why}");
+        let (again, alone) = (HeldRule::TryAgain, HeldRule::LeaveAlone);
+        assert_eq!(check("0.4.9990", &told, again), Ok(again));
+        assert_eq!(check("0.4.9991", &told, alone), Ok(alone));
+        let waits = person(vec![hold(UpdateHold::WAITS_FOR_RESTART)]);
+        for asker in [&waits, &person(vec![]), &Asker::PUSH, &Asker::Timer] {
+            assert_eq!(check("0.4.9990", asker, alone), Ok(alone));
+        }
+    }
+
+    /// #5132 — the same in the loop's own look: a push that names the release waits for
+    /// live work as before, and ends with the word at the first look that finds the
+    /// release installed and its file held. Not on Linux, where the end of a push moves
+    /// the companion's package.
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn a_push_ends_at_the_look_that_finds_the_file_held() {
+        use crate::held_files::Hold;
+        let _turn = REPORT_TURN.lock().await;
+        let registry = crate::rc_sessions::RcSessionRegistry::new();
+        let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let mut push = Push::from_frame_at(
+            Some("agent-v99.0.1".into()),
+            Some(900),
+            Some("p-5132".into()),
+            PUSH_CLOCK.now_ms(),
+            now_unix(),
         );
+        push.until_unix = now_unix() + 900;
+        let mut pending = None;
+        take_push(&mut pending, push);
+        let busy = busy_in_a_session();
+        let mut wedge = WedgeClock::default();
+        let mut failures = 0;
+        for (installed, waits) in [("0.0.1", true), ("99.0.1", false)] {
+            let _device = OnADevice::with(installed, Hold::Held);
+            let looked = look_at_push(
+                &mut pending,
+                &busy,
+                &mut wedge,
+                &registry,
+                &shutdown_tx,
+                &mut failures,
+                CHECK_INTERVAL,
+            )
+            .await;
+            assert_eq!(looked, PushLook::Settled);
+            assert_eq!(pending.is_some(), waits, "installed: {installed}");
+            let said = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+            let word = &said.as_ref().expect("the push is answered").word;
+            assert_eq!(word.push_id, "p-5132");
+            assert_eq!(word.version.as_deref(), Some("99.0.1"));
+            let state = if waits {
+                "waiting"
+            } else {
+                "waits_for_restart"
+            };
+            assert_eq!(word.state, state);
+        }
+        assert!(!*shutdown.borrow(), "nothing was installed");
+        *REPORTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// One test at a time says what this process reports of its push ([`REPORTED`]).
+    #[cfg(not(target_os = "linux"))]
+    static REPORT_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// #5132 — and the loop's own start does it: it keeps the record of the push the last
+    /// process installed for, and the announcement after the health words have read the
+    /// held file says the word. Windows alone has such a file; elsewhere a root helper may
+    /// own the loop.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_start_after_a_held_install_answers_its_push() {
+        let announcers = crate::encode::caps::loop_fixture();
+        let _words = crate::health_words::restore_after_test();
+        PUSH_RECORD_HERE.with(|r| {
+            *r.borrow_mut() = Some(PushRecord {
+                push_id: "p-start".into(),
+                version: "99.0.1".into(),
+                at_unix: now_unix(),
+            })
+        });
+        let word = announcers.block_on(async {
+            let _turn = REPORT_TURN.lock().await;
+            // A loop that is told to end: it does what a start does, and no more.
+            let (shutdown_tx, shutdown) = tokio::sync::watch::channel(true);
+            let (_trigger, asks) = tokio::sync::mpsc::channel(1);
+            let sessions = crate::rc_sessions::RcSessionRegistry::new();
+            run_periodic(shutdown, shutdown_tx, CHECK_INTERVAL, asks, sessions).await;
+            let held = |version: &str| crate::health_words::Words {
+                held_file: Some(roomler_ai_remote_control::models::HeldFile {
+                    version: version.into(),
+                    file: "held".into(),
+                }),
+                ..Default::default()
+            };
+            crate::health_words::set_for_test(held("99.0.0"));
+            assert_eq!(update_wait_word(), None, "another release waits");
+            crate::health_words::set_for_test(held("99.0.1"));
+            let word = update_wait_word();
+            *REPORTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *UNANSWERED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            word
+        });
+        PUSH_RECORD_HERE.with(|r| *r.borrow_mut() = None);
+        let word = word.expect("the push is answered");
+        assert_eq!(word.push_id, "p-start");
+        assert_eq!(word.state, "waits_for_restart");
+        assert_eq!(word.version.as_deref(), Some("99.0.1"));
+    }
+
+    /// #5132 — the push whose own install met the held file (3010) is answered by the
+    /// start after it, which runs the old version still: once the installed product
+    /// reads as the release the push brought. A failed install, whose release is not
+    /// installed, is not answered so.
+    #[test]
+    fn a_push_whose_install_left_the_file_waiting_is_answered_by_the_next_start() {
+        let record = PushRecord {
+            push_id: "p-3010".into(),
+            version: "0.4.9990".into(),
+            at_unix: 1_795_000_000,
+        };
+        let held = |version: &str| roomler_ai_remote_control::models::HeldFile {
+            version: version.into(),
+            file: "held".into(),
+        };
+        let word = waits_word(Some(&record), Some(&held("0.4.9990"))).expect("answered");
+        assert_eq!(word.push_id, "p-3010");
+        assert_eq!(word.state, "waits_for_restart");
+        assert_eq!(word.version.as_deref(), Some("0.4.9990"));
+        assert_eq!(waits_word(Some(&record), Some(&held("0.4.9991"))), None);
+        assert_eq!(waits_word(Some(&record), None), None);
+        assert_eq!(waits_word(None, Some(&held("0.4.9990"))), None);
+        // An installer that never started leaves a record of no version.
+        let none = PushRecord {
+            version: String::new(),
+            ..record
+        };
+        assert_eq!(waits_word(Some(&none), Some(&held("0.4.9990"))), None);
     }
 
     /// A check that ends held back installs nothing and keeps the timer's interval; as
@@ -8811,6 +9403,16 @@ mod tests {
                 "{said}"
             );
             assert!(!said.contains("Up to date") && !said.contains("Update available"));
+            // #5132 — nor is the installed release that waits for its file.
+            let waits = CheckOutcome::WaitsForRestart {
+                current: "0.4.9989".into(),
+                installed: "0.4.9990".into(),
+                why: "0.4.9990 is installed, but its file is held".into(),
+            };
+            assert_eq!(
+                check_says(&waits, true, closed),
+                "Staying on 0.4.9989: 0.4.9990 is installed, but its file is held."
+            );
         }
     }
 
@@ -11585,14 +12187,15 @@ mod tests {
         record_push_at(&path, &record);
         let read = read_push_record_at(&path);
         assert_eq!(read.as_ref(), Some(&record));
-        let done = done_word(read.clone(), "0.4.243", 1_795_000_060)
-            .expect("the start that runs it says done");
+        let fresh = |now| read.as_ref().filter(|r| r.is_fresh(now));
+        let done =
+            done_word(fresh(1_795_000_060), "0.4.243").expect("the start that runs it says done");
         assert_eq!(done.push_id, "p-done");
         assert_eq!(done.state, UpdateWaitWord::DONE);
         assert_eq!(done.version.as_deref(), Some("0.4.243"));
-        assert_eq!(done_word(read.clone(), "0.4.242", 1_795_000_060), None);
-        assert_eq!(done_word(read, "0.4.243", 1_795_000_000 + 3_601), None);
-        assert_eq!(done_word(None, "0.4.243", 1_795_000_060), None);
+        assert_eq!(done_word(fresh(1_795_000_060), "0.4.242"), None);
+        assert_eq!(fresh(1_795_000_000 + 3_601), None);
+        assert_eq!(done_word(None, "0.4.243"), None);
         std::fs::write(&path, vec![b' '; 4096]).unwrap();
         assert_eq!(read_push_record_at(&path), None, "an oversized record");
     }

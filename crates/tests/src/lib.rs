@@ -291,6 +291,10 @@ mod growth_setup_diagnostics_tests;
 /// the exclusion list and the set every growth number applies (AC4).
 #[cfg(test)]
 mod growth_tests;
+/// #5132 — a release that is installed on a device and waits for its file: its word
+/// and its answer to a push reach the row, and the server refuses it no push.
+#[cfg(test)]
+mod held_file_tests;
 /// #5125 — a release a device leaves alone: its word reaches the row, and a push
 /// that would bring it is refused until a newer one is out. A device from before
 /// the word is on the same server.

@@ -19,6 +19,7 @@
  * empty or failed release list, shows nothing: the absence of a signal must
  * never invent a problem on a healthy device.
  */
+import type { HeldFile } from '@/utils/heldFile'
 import type { HeldRelease } from '@/utils/heldRelease'
 
 export const STALL_HOURS = 24
@@ -61,8 +62,9 @@ const OTHER_REMEDY =
   "Check auto_update in 'roomler config ls' and the log ('roomler logs --grep update') on it."
 
 /** The chip for a device, or `null` when there is nothing to act on. A device that
- *  holds a release back (`held`, #5125) misses it and the ones before it on purpose:
- *  only a release after it that does not install is a stall. */
+ *  holds a release back (`held`, #5125) misses it and the ones before it on purpose,
+ *  and one whose file waits (`waiting`, #5132) has installed that release: only a
+ *  release after it that does not install is a stall. */
 export function updateStallChip(
   version: string | null | undefined,
   online: boolean,
@@ -70,6 +72,7 @@ export function updateStallChip(
   releases: readonly AgentReleaseBrief[] | null | undefined,
   now: number = Date.now(),
   held?: HeldRelease | null,
+  waiting?: HeldFile | null,
 ): UpdateStallChip | null {
   if (!online) return null
   const mine = versionOrdinal(version)
@@ -83,7 +86,11 @@ export function updateStallChip(
       at: r.published_at ? Date.parse(r.published_at) : Number.NaN,
     }))
     .filter((r): r is { version: string; n: number; at: number } => r.n !== null)
-  const past = Math.max(mine, versionOrdinal(held?.version) ?? mine)
+  const past = Math.max(
+    mine,
+    versionOrdinal(held?.version) ?? mine,
+    versionOrdinal(waiting?.version) ?? mine,
+  )
   const missed = listed.filter((r) => r.n > past && !Number.isNaN(r.at))
   if (missed.length === 0) return null
 
