@@ -31,12 +31,14 @@
 //! change the whole machine (SYSTEM, an administrator, root) reads and writes only a
 //! record that such a process alone can write, so a person cannot hold a machine's
 //! updates with a file of theirs. A person's own updater keeps its own record and
-//! reads the machine's beside it. Never in `config.toml`: the watcher of an update
+//! reads root's beside it; on Windows it only learns that it cannot read the machine's
+//! ([`Store::machines_is_closed`]). Never in `config.toml`: the watcher of an update
 //! and the root helper do not write a person's config.
 //!
 //! The whole of it: `docs/update-outcome.md` §10.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -432,6 +434,37 @@ fn in_use(why: &str) -> bool {
     cfg!(windows) && (why.ends_with("(os error 32)") || why.ends_with("(os error 33)"))
 }
 
+/// How long a failed install or a rollback goes on trying while the record is in use: both
+/// are told once. Everything else (what is held, whether a record is over) is looked at
+/// again anyway and has the pauses of [`with_pauses`] alone.
+const PATIENCE: Duration = Duration::from_millis(2500);
+
+/// Do `act` again while it is `refused` for a moment, and until `until` has passed.
+fn go_on<T, E: std::fmt::Display>(
+    until: Instant,
+    refused: fn(&str) -> bool,
+    mut act: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    loop {
+        match act() {
+            Err(e) if refused(&e.to_string()) && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// [`in_use`] for a write: Windows answers ERROR_ACCESS_DENIED to a rename over a file that
+/// somebody has open.
+fn in_use_for_a_write(why: &str) -> bool {
+    in_use(why) || (cfg!(windows) && why.ends_with("(os error 5)"))
+}
+
+/// The record's folder in the machine folder. Nothing else is kept in it.
+#[cfg(windows)]
+const MACHINE_FOLDER: &str = "updates";
+
 /// Where one file of records is kept.
 #[derive(Debug, Clone)]
 enum Place {
@@ -504,8 +537,13 @@ impl Place {
                 folder,
             } => {
                 use roomler_node_core::machine_tree::{HeldPath, Seal};
-                HeldPath::machine_owned(program_data, folder, Seal::Readable)
-                    .and_then(|held| with_pauses(|| held.write_file(name, bytes, Seal::Readable)))
+                // The record and its folder are for administrators to read. The two folders
+                // above hold more than this, so one that is not there yet is made as the
+                // service's logs make it.
+                let above = folder.parent().unwrap_or(folder);
+                HeldPath::machine_owned(program_data, above, Seal::Readable)
+                    .and_then(|above| above.sealed_dir(MACHINE_FOLDER, Seal::Private))
+                    .and_then(|held| with_pauses(|| held.write_file(name, bytes, Seal::Private)))
                     .map_err(|e| std::io::Error::other(e.to_string()))
             }
             #[cfg(unix)]
@@ -703,7 +741,7 @@ impl Store {
             }
             let machine = Place::Machine {
                 program_data: crate::appdirs::machine_program_data(),
-                folder: crate::appdirs::machine_global_dir().join("updates"),
+                folder: crate::appdirs::machine_global_dir().join(MACHINE_FOLDER),
             };
             Self::by_right(crate::win_identity::process_is_elevated(), machine, own)
         }
@@ -786,9 +824,9 @@ impl Store {
     }
 
     /// Whether the machine keeps records beside this account's that this account may not
-    /// read: what they hold back is then not known here. On Windows Setup seals the
-    /// folders above them for SYSTEM and administrators, so a signed-in person may not.
-    /// Not where another program has the record open for the moment.
+    /// read: what they hold back is then not known here. On Windows the file and its folder
+    /// are for SYSTEM and administrators to read, so a signed-in person may not. Not where
+    /// another program has the record open for the moment.
     pub fn machines_is_closed(&self) -> bool {
         self.also
             .as_ref()
@@ -807,12 +845,12 @@ impl Store {
     /// The records this process keeps, to be written anew. A file that is read and is not a
     /// record is replaced, or it would switch all this off. `None` where the file is in use:
     /// what it holds back is not known then, and a write could still get through and drop
-    /// it. The log says what was `not_done`.
-    fn kept(&self, not_done: impl std::fmt::Display) -> Option<Vec<Record>> {
+    /// it. The log says what was `not_done`. It goes on trying `until` then.
+    fn kept(&self, until: Instant, not_done: impl std::fmt::Display) -> Option<Vec<Record>> {
         let Some(place) = &self.keeps else {
             return Some(Vec::new());
         };
-        match place.read() {
+        match go_on(until, in_use, || place.read()) {
             Ok(records) => Some(records),
             Err(why) if in_use(&why) => {
                 tracing::warn!(error = %why, "held release: another program has the record open, so it is left as it is: {not_done}");
@@ -822,8 +860,9 @@ impl Store {
         }
     }
 
-    /// Write `records`, and say what became of the one of `version`.
-    fn keep(&self, records: &[Record], version: &str) {
+    /// Write `records`, and say what became of the one of `version`. It goes on trying
+    /// `until` then.
+    fn keep(&self, until: Instant, records: &[Record], version: &str) {
         let Some(record) = of(records, version) else {
             return;
         };
@@ -831,7 +870,7 @@ impl Store {
             tracing::warn!(version = %record.version, "held release: no folder to keep its record in");
             return;
         };
-        match place.write(records) {
+        match go_on(until, in_use_for_a_write, || place.write(records)) {
             Ok(()) if record.holds() => {
                 tracing::warn!(version = %record.version, cause = record.cause.code(), tries = record.tries, why = %record.why, "{}", record.sentence());
             }
@@ -844,26 +883,30 @@ impl Store {
         }
     }
 
-    /// Count one failed install.
+    /// Count one failed install. It can take [`PATIENCE`]: not for a runtime's thread.
     pub fn failed(&self, failure: &Failure<'_>) {
+        let until = Instant::now() + PATIENCE;
         let not_done = format!("the failed install of {} is not counted", failure.version);
-        if let Some(before) = self.kept(not_done)
+        if let Some(before) = self.kept(until, not_done)
             && let Some(records) = after_failure(&before, failure)
         {
-            self.keep(&records, failure.version);
+            self.keep(until, &records, failure.version);
         }
     }
 
-    /// This device is about to leave `left` for an older release: a crash loop.
+    /// This device is about to leave `left` for an older release: a crash loop. It can take
+    /// [`PATIENCE`]: not for a runtime's thread.
     pub fn rolled_back(&self, left: &str, why: &str) {
         self.leaves(left, Cause::RolledBack, why);
     }
 
     fn leaves(&self, left: &str, cause: Cause, why: &str) {
-        if let Some(before) = self.kept(format!("that this device left {left} is not kept"))
+        let until = Instant::now() + PATIENCE;
+        let not_done = format!("that this device left {left} is not kept");
+        if let Some(before) = self.kept(until, not_done)
             && let Some(records) = after_leaving(&before, left, cause, why, now_unix())
         {
-            self.keep(&records, left);
+            self.keep(until, &records, left);
         }
     }
 
@@ -888,7 +931,7 @@ impl Store {
     /// [`Self::found_running`], with the look at what is installed handed in.
     fn found_running_when(&self, version: &str, settled: impl FnOnce() -> bool) {
         if self
-            .kept(NOT_CLEARED)
+            .kept(Instant::now(), NOT_CLEARED)
             .is_some_and(|kept| kept.iter().any(|record| over(record, version)))
             && settled()
         {
@@ -939,7 +982,7 @@ impl Store {
 
     fn clear(&self, gone: impl Fn(&Record) -> bool, how: &str) {
         let Some(place) = &self.keeps else { return };
-        let Some(kept) = self.kept(NOT_CLEARED) else {
+        let Some(kept) = self.kept(Instant::now(), NOT_CLEARED) else {
             return;
         };
         let (gone, stay): (Vec<_>, Vec<_>) = kept.into_iter().partition(gone);

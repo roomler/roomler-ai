@@ -22,6 +22,14 @@ function Assert-Held([string]$label, [string]$want) {
   $has = Get-Held
   if ($has -ne $want) { Add-Failure "${label}: the record knows '$has', want '$want'" }
 }
+# Who can open the record and its folder: SYSTEM and administrators, and nobody else.
+function Assert-Closed([string]$label) {
+  foreach ($path in $held, (Split-Path $held)) {
+    $who = ((Get-Acl -LiteralPath $path).Access | ForEach-Object { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } | Sort-Object -Unique) -join ', '
+    Write-Host "${label}: $path is open to $who"
+    if ($who -ne 'S-1-5-18, S-1-5-32-544') { Add-Failure "${label}: $path is open to $who, want SYSTEM and administrators alone" }
+  }
+}
 # One check with the newest release failing in its EnableSystemContext: the installer
 # has to run, fail and be rolled back, or the cells after it prove nothing.
 function Invoke-FailingUpdate([string]$label) {
@@ -92,6 +100,7 @@ try {
   # 3. The next two checks, 4 h apart on a device.
   foreach ($n in 1, 2) { Assert-LeftAlone "failed-3-check-$n" }
   Assert-Held 'failed-3-check-2' '0.4.9302 2'
+  Assert-Closed 'failed-3-check-2'
   $env:ROOMLERD_UPDATE_URL = "$feed/releases"
   try { $only = @(& $exe self-update --check-only 2>&1 | ForEach-Object { "$_" }) -join ' ' } finally { Remove-Item Env:ROOMLERD_UPDATE_URL }
   Write-Host "failed-3-check-only: $only"

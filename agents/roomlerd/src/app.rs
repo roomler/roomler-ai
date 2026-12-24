@@ -4731,11 +4731,14 @@ async fn run_cmd(
                     // #3346 — first the release this leaves, so that the older one
                     // does not take it again at its next check. Not in the config: the
                     // clean-run promotion resets what that knows of the crash loop.
+                    // It waits for a record in use, so not on this thread.
                     let held = roomlerd::held_release::Store::here();
-                    held.rolled_back(
-                        current_pkg,
-                        &format!("{} crashes; back to {target}", cfg.crash_count),
-                    );
+                    let noted = held.clone();
+                    let why = format!("{} crashes; back to {target}", cfg.crash_count);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        noted.rolled_back(env!("CARGO_PKG_VERSION"), &why)
+                    })
+                    .await;
                     if let Err(e) =
                         updater::spawn_installer_with_watch(&installer_path, Some(&latest))
                     {
