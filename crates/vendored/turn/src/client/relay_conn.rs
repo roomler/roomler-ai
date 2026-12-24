@@ -274,7 +274,9 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                     {
                         let mut bm = binding_mgr.lock().await;
                         if let Some(b) = bm.get_by_addr(&bind_addr) {
-                            b.set_state(BindingState::Request);
+                            if bind_st == BindingState::Idle {
+                                b.set_state(BindingState::Request);
+                            }
                         }
                     }
                     tokio::spawn(async move {
@@ -290,11 +292,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                         {
                             let mut bm = binding_mgr.lock().await;
                             if let Err(err) = result {
-                                // Roomler patch (#4971): upstream forgot the
-                                // channel here on most errors.
-                                if let Some(b) = bm.get_by_addr(&bind_addr) {
-                                    b.bind_failed(Instant::now());
-                                }
+                                bm.delete_by_addr(&bind_addr);
 
                                 // keep going...
                                 log::warn!("bind() failed: {}", err);
@@ -351,7 +349,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                         if let Err(err) = result {
                             // Roomler patch (#4971): and here.
                             if let Some(b) = bm.get_by_addr(&bind_addr) {
-                                b.bind_failed(Instant::now());
+                                b.bind_failed(Instant::now(), &err);
                             }
 
                             // keep going...
@@ -546,13 +544,36 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
         Ok(())
     }
 
+    /// Roomler patch (#4971): a server whose nonce ran out answers a bind with
+    /// 438 and the next nonce. It is asked again with that one at once, as it
+    /// is for a permission and for the allocation; upstream threw it away.
     async fn bind(
+        rc_obs: Arc<Mutex<T>>,
+        bind_addr: SocketAddr,
+        bind_number: u16,
+        mut nonce: Nonce,
+        integrity: MessageIntegrity,
+    ) -> Result<(), Error> {
+        for _ in 0..MAX_RETRY_ATTEMPTS {
+            let obs = Arc::clone(&rc_obs);
+            let integrity = integrity.clone();
+            match Self::bind_once(obs, bind_addr, bind_number, nonce, integrity).await? {
+                None => return Ok(()),
+                Some(_) => return Err(Error::ErrUnexpectedResponse),
+            }
+        }
+        Err(Error::ErrTryAgain)
+    }
+
+    /// One ChannelBind and its answer: `None` once the server bound the
+    /// channel, or the nonce to ask with next.
+    async fn bind_once(
         rc_obs: Arc<Mutex<T>>,
         bind_addr: SocketAddr,
         bind_number: u16,
         nonce: Nonce,
         integrity: MessageIntegrity,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Nonce>, Error> {
         let (msg, turn_server_addr) = {
             let obs = rc_obs.lock().await;
 
@@ -575,7 +596,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
         };
 
         log::debug!("UDPConn.bind call PerformTransaction 1");
-        // Roomler patch (#4971): the wait for the answer, up to 8.6 s where
+        // Roomler patch (#4971): the wait for the answer, up to 7.8 s where
         // none comes, holds no lock. Upstream held the observer's, and no send
         // left the client meanwhile.
         let result_ch_rx = {
@@ -588,16 +609,29 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
             None => return Err(Error::ErrWaitForResultOnNonResultTransaction),
         };
 
+        // Roomler patch (#4971): no answer is its own error, not an empty one.
+        if let Some(err) = tr_res.err {
+            return Err(err);
+        }
+
         let res = tr_res.msg;
 
         if res.typ != MessageType::new(METHOD_CHANNEL_BIND, CLASS_SUCCESS_RESPONSE) {
-            return Err(Error::ErrUnexpectedResponse);
+            // Roomler patch (#4971): the next nonce, or what the server said.
+            let mut code = ErrorCodeAttribute::default();
+            if code.get_from(&res).is_err() {
+                return Err(Error::ErrUnexpectedResponse);
+            }
+            if code.code == CODE_STALE_NONCE {
+                return Ok(Some(Nonce::get_from_as(&res, ATTR_NONCE)?));
+            }
+            return Err(Error::Other(format!("{} (error {})", res.typ, code)));
         }
 
         log::debug!("channel binding successful: {} {}", bind_addr, bind_number);
 
         // Success.
-        Ok(())
+        Ok(None)
     }
 }
 

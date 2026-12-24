@@ -9,6 +9,7 @@
 //! the rest of the allocation. And while a bind waited for its answer, no
 //! datagram left the client at all.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
@@ -29,6 +30,9 @@ struct Path {
     state: AtomicU8,
     /// The datagrams that carried a peer's data in ChannelData.
     channel_data: AtomicUsize,
+    /// The ChannelBind requests the client made, by their transaction ids:
+    /// one it sends again is one.
+    binds: std::sync::Mutex<HashSet<Vec<u8>>>,
 }
 
 const UP: u8 = 0;
@@ -42,6 +46,10 @@ const BINDS_LOST: u8 = 3;
 impl Path {
     fn set(&self, state: u8) {
         self.state.store(state, Ordering::SeqCst);
+    }
+
+    fn binds(&self) -> usize {
+        self.binds.lock().unwrap().len()
     }
 }
 
@@ -72,6 +80,9 @@ impl Conn for Path {
         target: SocketAddr,
     ) -> std::result::Result<usize, util::Error> {
         let a_bind = buf.starts_with(&[0x00, 0x09]);
+        if a_bind {
+            self.binds.lock().unwrap().insert(buf[8..20].to_vec());
+        }
         match self.state.load(Ordering::SeqCst) {
             NO_ROUTE => {
                 return Err(io::Error::from(io::ErrorKind::NetworkUnreachable).into());
@@ -106,7 +117,7 @@ impl Conn for Path {
 /// A client with a relay at a loopback server, and a peer whose channel is
 /// bound.
 struct Bound {
-    _server: Server,
+    server: Server,
     client: Client,
     path: Arc<Path>,
     bindings: Arc<Mutex<BindingManager>>,
@@ -119,7 +130,7 @@ struct Bound {
 
 impl Bound {
     /// `rto_in_ms`: the first wait for an answer. A transaction gives up
-    /// after about 8.6 s with the default (0), and after 1.3 s with 10.
+    /// after 7.8 s with the default (0), and after 1.3 s with 10.
     async fn new(rto_in_ms: u16) -> Self {
         // tokio's clock starts far enough from its origin that
         // `refresh_is_due` can set a time back, on a host that just booted.
@@ -132,6 +143,7 @@ impl Bound {
             socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
             state: AtomicU8::new(UP),
             channel_data: AtomicUsize::new(0),
+            binds: Default::default(),
         });
         let client = Client::new(ClientConfig {
             stun_serv_addr: String::new(),
@@ -150,7 +162,7 @@ impl Bound {
         let relay = client.allocate().await.unwrap();
         let bindings = Arc::clone(&client.client_internal.lock().await.binding_mgr);
         let mut cell = Bound {
-            _server: server,
+            server,
             client,
             path,
             bindings,
@@ -188,14 +200,17 @@ impl Bound {
         b.set_refreshed_at(Instant::now() - REFRESH_DUE);
     }
 
-    /// The refresh a send started has ended, whichever way.
+    /// The bind or the refresh a send started has ended, whichever way.
     async fn refresh_ended(&self) {
         let ended = async {
-            while self.binding().await.map(|b| b.state()) == Some(BindingState::Refresh) {
+            while matches!(
+                self.binding().await.map(|b| b.state()),
+                Some(BindingState::Request | BindingState::Refresh)
+            ) {
                 sleep(Duration::from_millis(5)).await;
             }
         };
-        timeout(WAIT, ended).await.expect("the refresh ends");
+        timeout(WAIT, ended).await.expect("the bind ends");
     }
 
     /// The client's datagram reaches the peer through the relay.
@@ -294,6 +309,80 @@ async fn a_refresh_no_one_answers_is_tried_again() {
     c.client.close().await.unwrap();
 }
 
+/// A peer's FIRST bind that fails, by a send that fails or by silence, is
+/// tried again on its own number.
+#[tokio::test]
+async fn a_first_bind_that_fails_is_tried_again_on_its_number() {
+    for state in [NO_ROUTE, BINDS_LOST] {
+        let mut c = Bound::new(10).await;
+        // Another peer at the same address, so its permission stands.
+        c.peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c.path.set(state);
+        let _ = c.relay.send_to(b"lost", c.peer_addr()).await;
+        c.refresh_ended().await;
+        let first = c.binding().await.expect("the channel is kept");
+        assert_eq!(first.state(), BindingState::Failed, "path {state}");
+        assert_ne!(first.number, c.number, "two peers, two numbers");
+        c.number = first.number;
+        c.path.set(UP);
+
+        c.is_bound_again().await;
+        c.client.close().await.unwrap();
+    }
+}
+
+/// However many sends ask while a bind is tried again, it is one bind.
+#[tokio::test]
+async fn a_retry_is_one_bind_however_many_sends_ask() {
+    let c = Bound::new(0).await;
+    c.refresh_is_due().await;
+    c.path.set(NO_ROUTE);
+    let _ = c.relay.send_to(b"lost", c.peer_addr()).await;
+    c.refresh_ended().await;
+    c.path.set(BINDS_LOST);
+    // The wait after the first failure, 2 s, is over.
+    sleep(Duration::from_millis(2_100)).await;
+    let before = c.path.binds();
+    for _ in 0..20 {
+        c.relay.send_to(b"many", c.peer_addr()).await.unwrap();
+    }
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(c.path.binds() - before, 1, "binds in flight");
+    c.client.close().await.unwrap();
+}
+
+/// A refresh that succeeded counts from its answer: the sends after it ask for
+/// none until the next is due.
+#[tokio::test]
+async fn a_refreshed_channel_is_not_refreshed_by_the_next_send() {
+    let c = Bound::new(0).await;
+    c.refresh_is_due().await;
+    let before = c.path.binds();
+    for _ in 0..5 {
+        c.says(b"more").await.expect("the relay sends");
+        c.refresh_ended().await;
+    }
+    assert_eq!(c.binding().await.unwrap().state(), BindingState::Ready);
+    assert_eq!(c.path.binds() - before, 1, "refreshes");
+    c.client.close().await.unwrap();
+}
+
+/// A refresh the server answers with 438 and its next nonce is asked again
+/// with that one at once, and the channel is never without its bind.
+#[tokio::test]
+async fn a_stale_nonce_costs_a_refresh_one_round_trip() {
+    let c = Bound::new(0).await;
+    c.server.nonces.lock().await.clear();
+    c.refresh_is_due().await;
+    let before = c.path.binds();
+    c.says(b"starts the refresh").await.expect("the relay sends");
+    c.refresh_ended().await;
+    let b = c.binding().await.unwrap();
+    assert_eq!((b.state(), b.failures), (BindingState::Ready, 0));
+    assert_eq!(c.path.binds() - before, 2, "the 438 and the one after it");
+    c.client.close().await.unwrap();
+}
+
 /// The relay's datagrams go on leaving while a bind waits for its answer.
 /// The overlay sends every peer's packets from one task, so one that waits
 /// here holds them all.
@@ -353,7 +442,7 @@ fn a_failed_bind_waits_longer_each_time_up_to_a_minute() {
     for second in 0..600 {
         if b.bind_is_due(at(second)) {
             asked.push(second);
-            b.bind_failed(at(second));
+            b.bind_failed(at(second), &Error::ErrUnexpectedResponse);
         }
     }
     assert_eq!(
@@ -363,7 +452,7 @@ fn a_failed_bind_waits_longer_each_time_up_to_a_minute() {
 
     b.bound(at(600));
     assert!(!b.bind_is_due(at(700)), "a bound channel asks for no bind");
-    b.bind_failed(at(900));
+    b.bind_failed(at(900), &Error::ErrUnexpectedResponse);
     assert!(!b.bind_is_due(at(901)));
     assert!(b.bind_is_due(at(902)));
 }

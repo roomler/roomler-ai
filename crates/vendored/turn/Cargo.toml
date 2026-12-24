@@ -23,7 +23,10 @@
 #     the channel, or kept it as failed for good. `bind` waits for its
 #     answer with no lock on the client: `start_transaction`, the sending
 #     half of `perform_transaction` (src/client/mod.rs), which also takes out
-#     the transaction of a request that could not be sent.
+#     the transaction of a request that could not be sent. A 438 answer's new
+#     nonce is used at once, where upstream's bind threw it away. The first
+#     failure in a row and the bind that ends them are logged from
+#     src/client/binding.rs.
 #   - src/client/relay_conn/rebind_test.rs, declared in
 #     src/client/relay_conn.rs: the cells of those (#4971).
 

@@ -6,6 +6,8 @@ use std::net::SocketAddr;
 
 use tokio::time::{Duration, Instant};
 
+use crate::Error;
+
 //  Channel number:
 //    0x4000 through 0x7FFF: These values are the allowed channel
 //    numbers (16,383 possible values).
@@ -44,17 +46,36 @@ impl Binding {
     /// Roomler patch (#4971): a bind for this channel failed, its first or its
     /// refresh. The channel stays this peer's: the server may still hold it,
     /// and then sends the peer's data on it and refuses the peer another.
-    pub(crate) fn bind_failed(&mut self, now: Instant) {
+    ///
+    /// The first failure in a row is logged, and the bind that ends them, both
+    /// at WARN and from this module: the agent's filter drops relay_conn.rs's
+    /// warnings, which a relay gone for good repeats, and keeps these.
+    pub(crate) fn bind_failed(&mut self, now: Instant, err: &Error) {
         self.st = BindingState::Failed;
         self.failures = self.failures.saturating_add(1);
         self.failed_at = now;
+        if self.failures == 1 {
+            log::warn!(
+                "channel {:#06x} to {}: the bind failed ({err}); its data goes in Send indications until one succeeds",
+                self.number,
+                self.addr
+            );
+        }
     }
 
     /// Roomler patch (#4971): the server bound this channel.
     pub(crate) fn bound(&mut self, now: Instant) {
+        if self.failures > 0 {
+            log::warn!(
+                "channel {:#06x} to {}: bound again after {} failed binds",
+                self.number,
+                self.addr,
+                self.failures
+            );
+        }
         self.st = BindingState::Ready;
         self.failures = 0;
-        self.refreshed_at = now;
+        let _ = now;
     }
 
     /// Roomler patch (#4971): whether a send now asks the server for this
