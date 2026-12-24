@@ -366,4 +366,16 @@ mod tests {
         assert!(!runs(&up["page"]));
         tray.stop();
     }
+
+    /// #3972 — the daemon tells a tray by its process name, of which the
+    /// kernel keeps 15 bytes: the watcher's is another one within those.
+    #[test]
+    fn the_watchers_process_name_is_not_the_trays() {
+        let kept = |name: &std::ffi::CStr| name.to_bytes().iter().take(15).copied().collect();
+        let (watcher, tray): (Vec<u8>, Vec<u8>) = (kept(NAME), kept(c"roomler-desktop"));
+        assert_ne!(
+            watcher, tray,
+            "the daemon would take the watcher for a tray"
+        );
+    }
 }
