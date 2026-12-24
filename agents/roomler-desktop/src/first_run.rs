@@ -480,8 +480,11 @@ const DEVICE_OFF_NOTE: &str = "Turned off for this device (the companion_autosta
 /// computer: `registered` is the entry that starts it for every account.
 #[cfg(any(windows, all(test, not(target_os = "macos"))))]
 fn machine_note(device_on: bool, registered: bool) -> &'static str {
-    if !device_on || !registered {
+    if !device_on {
         DEVICE_OFF_NOTE
+    } else if !registered {
+        "Unavailable: the start entry for this computer's accounts is missing. The Roomler service \
+         adds it again the next time it starts."
     } else {
         "Roomler is installed for everyone on this computer; this choice is for your account only."
     }

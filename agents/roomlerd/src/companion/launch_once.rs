@@ -316,11 +316,11 @@ const RETRY_AFTER_SPAWN_FAILURE: std::time::Duration = std::time::Duration::from
 /// Who runs the launch, and what it knows.
 pub enum LaunchOwner {
     /// The Windows SCM service host (LocalSystem, session 0) — the perMachine
-    /// launcher. It reads the config the worker uses (machine-global, else
-    /// the console user's), writes its marker under `%PROGRAMDATA%`, and
-    /// launches through `WTSQueryUserToken` + `CreateProcessAsUserW`: the
-    /// console user's own, NON-elevated token, even when that user's worker
-    /// runs elevated.
+    /// launcher. It reads the config the worker uses (machine-global, else,
+    /// without SystemContext, the console user's), writes its marker under
+    /// `%PROGRAMDATA%`, and launches through `WTSQueryUserToken` +
+    /// `CreateProcessAsUserW`: the console user's own, NON-elevated token,
+    /// even when that user's worker runs elevated.
     #[cfg(target_os = "windows")]
     ScmHost,
     /// The daemon worker — the per-user Scheduled Task on Windows, the systemd
@@ -532,16 +532,28 @@ fn platform_worker_launch(
 }
 
 /// The config the service host's worker runs on, for what the host decides for
-/// the whole machine: the `machine` one, else the signed-in `person`'s.
+/// the whole machine: the `machine` one, else, without SystemContext, the
+/// signed-in `person`'s, because the worker is then that person's process.
 /// `None`: none is there yet, or it is not readable.
+///
+/// #3803 — with SystemContext on, the worker runs the machine's enrollment and
+/// no other. A person's config there is from an older per-user install, and
+/// SYSTEM does not open it: it made a fresh machine-wide install look like one
+/// that had run before, and its switch decided the login start of every
+/// account on the machine.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn worker_config(
     machine: &std::path::PathBuf,
     system_context: impl FnOnce() -> bool,
     person: impl FnOnce() -> Option<std::path::PathBuf>,
 ) -> Option<crate::config::AgentConfig> {
-    let _ = system_context;
-    crate::config::read_if_present(machine).or_else(|| crate::config::read_if_present(&person()?))
+    if let Some(cfg) = crate::config::read_if_present(machine) {
+        return Some(cfg);
+    }
+    if system_context() {
+        return None;
+    }
+    crate::config::read_if_present(&person()?)
 }
 
 #[cfg(target_os = "windows")]
@@ -560,14 +572,15 @@ mod windows {
     }
 
     /// The config the worker on this machine uses, as the SCM host can read
-    /// it: the machine-global one (SystemContext), else the console user's
-    /// (plain perMachine). `None` = not enrolled yet, or not readable.
+    /// it: the machine-global one, else the console user's on a plain
+    /// perMachine install ([`worker_config`]). `None` = not enrolled yet, or
+    /// not readable.
     pub(crate) fn scm_worker_config(
         token: Option<&supervisor::OwnedHandle>,
     ) -> Option<crate::config::AgentConfig> {
         worker_config(
             &crate::config::machine_global_config_path(),
-            || false,
+            service_runs_system_context,
             || {
                 // SAFETY: a live WTSQueryUserToken token, held for the call.
                 let roaming = unsafe { companion_spawn::roaming_app_data_for_token(token?.raw()) }?;
@@ -580,6 +593,16 @@ mod windows {
                 Some(tree.join("config.toml"))
             },
         )
+    }
+
+    /// SystemContext, as the service's `Environment` has it: the MSI's
+    /// `service install` asks too, whose own environment does not name it. One
+    /// that cannot be read counts as on, so a person's config never decides on
+    /// a guess.
+    fn service_runs_system_context() -> bool {
+        crate::win_service::environment::read_service_env().map_or(true, |env| {
+            crate::companion::switch_in(Some(&env), "ENABLE_SYSTEM_SWAP", false)
+        })
     }
 
     pub(super) fn step_scm_host(fresh: &mut FreshLatch) -> Step {

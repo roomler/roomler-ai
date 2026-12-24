@@ -631,6 +631,16 @@ pub(crate) fn sync_enabled_in(service_env: Option<&[(String, String)]>) -> bool 
 /// not name the switch, leaves it on.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn switch_on_in(service_env: Option<&[(String, String)]>, switch: &str) -> bool {
+    switch_in(service_env, switch, true)
+}
+
+/// [`switch_on_in`] for a switch that is `default` where nothing names it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn switch_in(
+    service_env: Option<&[(String, String)]>,
+    switch: &str,
+    default: bool,
+) -> bool {
     let value = service_env.and_then(|env| {
         tunnel_core::env::PREFIXES.iter().find_map(|prefix| {
             let name = format!("{prefix}{switch}");
@@ -639,7 +649,7 @@ pub(crate) fn switch_on_in(service_env: Option<&[(String, String)]>, switch: &st
                 .map(|(_, v)| v.as_str())
         })
     });
-    tunnel_core::env::flag_value(value, true)
+    tunnel_core::env::flag_value(value, default)
 }
 
 /// #3814 — [`sync_enabled_in`] for this install's service, as the SCM host was
@@ -1053,8 +1063,9 @@ pub async fn scm_host_startup() {
 }
 
 /// The device's `companion_autostart` as the SCM host can see it: from the
-/// config the worker uses (machine-global, else the console user's); ON when
-/// none is readable yet (a fresh install before enrollment).
+/// config the worker uses (machine-global, else the console user's without
+/// SystemContext, #3803); ON when none is readable yet (a fresh install before
+/// enrollment).
 #[cfg(target_os = "windows")]
 pub fn scm_companion_autostart() -> bool {
     use crate::win_service::supervisor;
@@ -9152,6 +9163,24 @@ mod too_old_tests {
         }
         assert!(on(&[("ROOMLERD_ENABLE_SYSTEM_SWAP", "1")]));
         assert!(on(&[]));
+    }
+
+    /// #3803 — SystemContext from the service's `Environment`: off unless it is
+    /// set on, in either spelling, as the service host reads it.
+    #[test]
+    fn system_context_is_read_from_the_services_environment() {
+        let on = |name: &str, value: &str| {
+            let env = [(name.to_string(), value.to_string())];
+            switch_in(Some(&env), "ENABLE_SYSTEM_SWAP", false)
+        };
+        for value in ["1", "true", "Yes", " on "] {
+            assert!(on("ROOMLERD_ENABLE_SYSTEM_SWAP", value), "{value:?}");
+        }
+        assert!(on("ROOMLER_NODE_ENABLE_SYSTEM_SWAP", "1"));
+        for value in ["0", "", "garbage"] {
+            assert!(!on("ROOMLERD_ENABLE_SYSTEM_SWAP", value), "{value:?}");
+        }
+        assert!(!on("ROOMLERD_COMPANION_SYNC", "1"));
     }
 
     /// #3814 — a service `Environment` value that cannot be read (no key, no

@@ -3007,7 +3007,7 @@ signed-in person's local data (`data_local_dir_in_profile`,
 `crates/agent-core/src/appdirs.rs:851`, called from `agents/roomlerd/src/keep_busy/state.rs:215`)
 and the service host's read of the console user's config (`config_dir_in_profile`,
 `crates/agent-core/src/appdirs.rs:878`, called from
-`agents/roomlerd/src/companion/launch_once.rs:566`). On macOS the config and data folders are one
+`agents/roomlerd/src/companion/launch_once.rs:592`). On macOS the config and data folders are one
 folder, so the two cannot disagree (`macos_config_dir_in_home`,
 `crates/agent-core/src/appdirs.rs:402`). The machine folder has a rule of its own: the NEW folder
 if it exists, else the OLD one (`machine_global_dir`, `crates/agent-core/src/appdirs.rs:812`).
@@ -4918,6 +4918,12 @@ The rules that matter (`agents/roomlerd/src/companion/launch_once.rs`, `decide`)
   *adopted* (marker written, nothing opened by the launcher). Its people meet the
   tour the next time their companion starts — at login, or straight after the
   update where the service's version refresh restarts a running companion.
+- **Whose config the SCM host reads** (#3803, `worker_config` in the same file): the
+  machine's own `config.toml`. Before there is one, a SystemContext install waits, with the
+  login start on, because its worker runs the machine's enrollment and no other: a config left
+  in someone's profile by an older per-user install decides neither *adopted* nor the
+  machine-wide Run value. A plain perMachine install has no config but the signed-in person's,
+  and reads that one.
 - **Nobody signed in** (an RMM install, a headless box): no marker; the login start
   covers the first person to sign in.
 - **Pre-enrollment starts wait**: the wizard's MSI starts the service before it
