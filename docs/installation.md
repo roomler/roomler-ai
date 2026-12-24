@@ -5640,6 +5640,9 @@ A look that fails counts as a helper that is there. A job file that is there and
 not loaded (its `launchctl bootstrap` failed at the install) reads as a helper too:
 launchd loads it at the next boot.
 
+A daemon that takes an administrator's push on such a Mac still writes the wake file,
+and its log says that the push installs nothing and that updates there are manual.
+
 **Its log lines**, in `/var/log/roomler/update.log`:
 
 | Line | What it means | Where |

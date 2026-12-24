@@ -1179,6 +1179,11 @@ pub fn helper_seen(plist: &std::path::Path) -> HelperSeen {
     }
 }
 
+/// #4484 — [`helper_seen`] on this Mac.
+pub fn helper_here() -> bool {
+    helper_seen(std::path::Path::new(HELPER_PLIST)) == HelperSeen::Installed
+}
+
 /// #4484 — what a person's `roomlerd self-update` on a Mac does, decided
 /// before it asks, wakes or prints anything. `Ok`: the line it prints once the
 /// wake is written, before [`ask_recorded_says`] or [`NO_ASK_SAYS`]. `Err`:
