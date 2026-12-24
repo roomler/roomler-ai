@@ -6455,6 +6455,13 @@ async fn install_from_helper(
         None => Err(anyhow::anyhow!("installer(8) was ended: {status}")),
     };
     helper_install_ended(&latest, started_unix, &ended);
+    // #3808 — and in the record `roomler status` reads, on either half.
+    crate::post_install::mac_record::helper_install_ended(
+        &latest,
+        &installer_path,
+        started_unix,
+        ended.map_err(|e| (status.code(), format!("{e:#}"))),
+    );
     if !status.success() {
         // Same operator sentinel act_on_outcome raises: a failed install is
         // otherwise invisible — the fleet version simply never moves.

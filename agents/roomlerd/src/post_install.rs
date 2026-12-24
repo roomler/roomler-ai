@@ -136,6 +136,10 @@ mod rolled_back_mode;
 mod failed_lately;
 pub(crate) use failed_lately::first_check_held;
 
+/// #3808 — the record of an install root makes on a Mac.
+pub(crate) mod mac_record;
+use mac_record::{RECORD_FILE, machine_record};
+
 /// Wall-clock budget for waiting on the installer to finish.
 /// Conservative — the longest-observed install in the field is
 /// ~3 min on a Windows host with active EDR scanning the MSI.
@@ -236,12 +240,13 @@ pub enum InstallStatus {
     WatcherStopped,
 }
 
-/// Resolve the path of the persistent install-outcome JSON file.
+/// Resolve the path this process writes its install record to: its own log
+/// dir, and as root on a Mac the machine's record ([`machine_record`]).
 /// Returns `None` only when [`crate::logging::log_dir`] does (i.e.
 /// the platform doesn't expose a data dir or `logging::init()`
 /// hasn't run).
 pub fn outcome_path() -> Option<PathBuf> {
-    crate::logging::log_dir().map(|d| d.join("last-install.json"))
+    mac_record::record_to_write(crate::logging::log_dir(), mac_record::roots_to_write())
 }
 
 /// Persist the outcome to `<log_dir>/last-install.json`, whole: see
@@ -308,6 +313,13 @@ pub(crate) const RECORD_RENAME_PAUSES: [Duration; 3] = [
 /// deletion), the record is written in place, as before.
 fn write_record_file(path: &Path, outcome: &InstallOutcome) -> Result<()> {
     let json = serde_json::to_string_pretty(outcome).context("serialising install outcome")?;
+    // #3808 — the machine's record is for every account to read, whatever this
+    // process's umask is: `sudo` keeps the person's.
+    #[cfg(unix)]
+    if let (Some(folder), true) = (path.parent(), machine_record().as_deref() == Some(path)) {
+        return crate::held_release::write_for_every_account(folder, RECORD_FILE, json.as_bytes())
+            .with_context(|| format!("writing {}", path.display()));
+    }
     // FR-145 P2 — in a process that holds its `service-logs`, by handle: a
     // fresh file below the held folder, renamed onto the record, with the same
     // pauses. Never written in place: by handle nothing writes into whatever
@@ -355,7 +367,7 @@ fn fresh_record_path(path: &Path) -> PathBuf {
     let write = RECORD_WRITES.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
-        .map_or_else(|| "last-install.json".into(), |n| n.to_string_lossy());
+        .map_or_else(|| RECORD_FILE.into(), |n| n.to_string_lossy());
     path.with_file_name(format!("{name}.{}-{write}.tmp", std::process::id()))
 }
 
@@ -366,8 +378,12 @@ fn fresh_record_path(path: &Path) -> PathBuf {
 /// its own dir, the worker's settle never found a record: read on a per-machine
 /// guest, the record stayed `InProgress` past the clean-run threshold. The watcher is
 /// always the outgoing release's code, so the reader is the side that can be fixed.
+///
+/// #3808 — and on a Mac the machine's record ([`machine_record`]), which either half
+/// may read. Root never looks in a person's folder.
 fn outcome_paths() -> Vec<PathBuf> {
-    record_paths_in(crate::logging::log_dir(), crate::logging::profile_log_dir())
+    let own = record_paths_in(crate::logging::log_dir(), crate::logging::profile_log_dir());
+    mac_record::beside(own, machine_record())
 }
 
 /// [`outcome_paths`] from its two directories: each once, own first.
@@ -2496,8 +2512,12 @@ impl InstallStatus {
 /// ([`outcome_paths`], #3302) and `path` names the file the record came from,
 /// or, with none, the first place it looked.
 pub fn last_install_status() -> LastInstallStatus {
-    let paths = outcome_paths();
-    let path = newest_record_path(&paths).or_else(|| paths.first().cloned());
+    last_install_status_in(&outcome_paths())
+}
+
+/// [`last_install_status`] over given record files.
+fn last_install_status_in(paths: &[PathBuf]) -> LastInstallStatus {
+    let path = newest_record_path(paths).or_else(|| paths.first().cloned());
     let read = match &path {
         Some(p) if p.exists() => read_outcome_at(p).map(Some),
         _ => Ok(None),
@@ -2585,7 +2605,7 @@ pub fn log_at_startup() {
         match status {
             s if s == LastInstallStatus::ABSENT => tracing::info!(
                 path,
-                "last install: no record — this daemon's updater has not installed anything yet"
+                "last install: no record — no update has left one here yet"
             ),
             s if s == LastInstallStatus::IN_PROGRESS => tracing::info!(
                 expected,

@@ -3067,8 +3067,11 @@ fn credentials_word(state: tunnel_core::localapi::Credentials) -> &'static str {
 /// the honest answer is "still at work".
 ///
 /// `running` is the daemon's own version: a verified install of a release
-/// other than the one running is worth a word, because it means either a
-/// later install left no record or this daemon never restarted onto it.
+/// other than the one running is worth a word, because it means this daemon
+/// never restarted onto it. #3808 — unless the release is OLDER than the one
+/// running: a later install left no record then (an install by hand, or by an
+/// update helper from before #3808), so how this version was installed is not
+/// known, and the line says that instead of quoting the old verdict.
 fn last_install_line(
     li: &tunnel_core::localapi::LastInstallStatus,
     running: &str,
@@ -3082,10 +3085,15 @@ fn last_install_line(
         .unwrap_or_else(|| "at an unknown time".to_string());
     let note = li.note.as_deref().unwrap_or("");
     let path = li.path.as_deref().unwrap_or("the log dir");
+    if !li.in_progress() && crate::update::is_newer(running, expected.trim_start_matches("agent-"))
+    {
+        return format!(
+            "none recorded for {running} — the newest record here is about an older release, so \
+             it does not say how this one was installed"
+        );
+    }
     match li.status.as_str() {
-        s if s == L::ABSENT => {
-            "none recorded — this daemon's updater has not installed anything yet".to_string()
-        }
+        s if s == L::ABSENT => "none recorded — no update has left a record here yet".to_string(),
         s if s == L::IN_PROGRESS && li.never_reported(now_unix.max(0) as u64) => format!(
             "NEVER REPORTED — {expected} started {since} and no verdict followed: the watcher \
              was killed before it could write one ({path})"
@@ -3217,8 +3225,8 @@ mod last_install_tests {
             ok,
             "ok — agent-v0.4.172 installed 2h ago, verified: roomlerd 0.4.172"
         );
-        let other = last_install_line(&record(L::SUCCEEDED_VERIFIED), "0.4.175", now);
-        assert!(other.ends_with("— but this daemon runs 0.4.175"), "{other}");
+        let other = last_install_line(&record(L::SUCCEEDED_VERIFIED), "0.4.171", now);
+        assert!(other.ends_with("— but this daemon runs 0.4.171"), "{other}");
         assert!(expected_is_running("agent-v0.4.172", "0.4.172"));
         assert!(expected_is_running("v0.4.172", "0.4.172"));
         assert!(!expected_is_running("agent-v0.4.17", "0.4.172"));
@@ -3226,6 +3234,42 @@ mod last_install_tests {
             !expected_is_running("agent-v", "0.4.172"),
             "an empty tag matches nothing"
         );
+    }
+
+    /// #3808 — the issue's record: the person's half of a Mac installed 0.4.93
+    /// itself, 65 days ago, and 0.4.217 runs. Whatever that record's verdict,
+    /// it is not about the version that runs: the line says so and quotes
+    /// neither the old release nor "ok".
+    #[test]
+    fn a_record_older_than_the_running_version_is_not_quoted() {
+        let now = 1_792_967_966 + 65 * 86_400;
+        for verdict in [
+            L::SUCCEEDED_VERIFIED,
+            L::SUCCEEDED_UNVERIFIED,
+            L::INSTALLER_FAILED,
+            L::TIMEOUT,
+            L::WATCHER_STOPPED,
+        ] {
+            let mut old = record(verdict);
+            old.expected_version = Some("agent-v0.4.93".into());
+            old.new_binary_version = Some("roomlerd 0.4.93".into());
+            assert_eq!(
+                last_install_line(&old, "0.4.217", now),
+                "none recorded for 0.4.217 — the newest record here is about an older release, \
+                 so it does not say how this one was installed",
+                "{verdict}"
+            );
+        }
+        // Verified, and NEWER than what runs: this daemon never restarted onto it.
+        let mut newer = record(L::SUCCEEDED_VERIFIED);
+        newer.expected_version = Some("agent-v0.4.218".into());
+        let line = last_install_line(&newer, "0.4.217", now);
+        assert!(line.ends_with("— but this daemon runs 0.4.217"), "{line}");
+        // A record with no verdict stays the finding it is (FR-67).
+        let mut frozen = record(L::IN_PROGRESS);
+        frozen.expected_version = Some("agent-v0.4.16".into());
+        let line = last_install_line(&frozen, "0.4.217", now);
+        assert!(line.starts_with("NEVER REPORTED — agent-v0.4.16"), "{line}");
     }
 
     /// Every verdict that is not a verified success leads with its word in

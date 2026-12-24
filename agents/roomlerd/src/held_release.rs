@@ -697,7 +697,19 @@ pub struct Store {
 #[cfg(target_os = "linux")]
 const ROOT_FOLDER: &str = "/var/lib/roomler";
 #[cfg(target_os = "macos")]
-const ROOT_FOLDER: &str = "/var/db/roomler";
+pub(crate) const ROOT_FOLDER: &str = "/var/db/roomler";
+
+/// #3808 — root's word in a file of its own beside the record, which every account may
+/// read and only root can change: the last install on a Mac.
+#[cfg(unix)]
+pub(crate) fn write_for_every_account(
+    folder: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let folder = folder.to_path_buf();
+    Place::Root { folder, uid: 0 }.write_file(name, bytes)
+}
 
 impl Store {
     /// The records of this process's own install.
