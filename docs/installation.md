@@ -1543,7 +1543,7 @@ take. Until #3801 every account registered `\Roomler`, one name in the one task 
 machine has, so two accounts with a per-user install each could not both hold it. The second
 account's registration was refused, so its device never started at sign-in. And the per-user
 arm of `cleanup-legacy-install`, run for one account, deleted the task by name whichever
-account's it was, which took that device offline (seen in the agent-v0.4.218 release lab).
+account's it was, which took that device offline (seen in the agent-v0.4.218 release lab). The task's account and the logon it starts at are that SID too, from the token of the process that registers it: a name from `%USERDOMAIN%` and `%USERNAME%` is what the caller's environment says, and in an OpenSSH session on a workgroup computer it was no account at all (#4160).
 
 ```mermaid
 flowchart TD
@@ -1558,7 +1558,7 @@ One rule, in one file, decides which task a path acts on, and every path goes th
 
 | Path | Who runs it | What it acts on |
 |---|---|---|
-| `service install` | the MSI's `RegisterAutostart`, the tray, by hand | registers `Roomler-<SID>` with the account's own descriptor; an elevated run registers again one its account cannot replace, and a refused replace leaves `Roomler start-<SID>` ([FR-150](#what-the-per-user-scheduled-task-runs-3292)); then deletes `Roomler`, or the name before the P3d rename, when its principal is this account, never before its own task is registered (`register`, `agents/roomlerd/src/service/user_task.rs:228`). Run on a per-Machine install, by hand and without `--as-service`, it finds the launcher there too since FR-169, so its task runs `roomlerdw.exe` and opens no window (`task_command`, `agents/roomlerd/src/service.rs:1344`) |
+| `service install` | the MSI's `RegisterAutostart`, the tray, by hand | registers `Roomler-<SID>` with the account's own descriptor; an elevated run registers again one its account cannot replace, and a refused replace leaves `Roomler start-<SID>` ([FR-150](#what-the-per-user-scheduled-task-runs-3292)); then deletes `Roomler`, or the name before the P3d rename, when its principal is this account, never before its own task is registered (`register`, `agents/roomlerd/src/service/user_task.rs:228`). Run on a per-Machine install, by hand and without `--as-service`, it finds the launcher there too since FR-169, so its task runs `roomlerdw.exe` and opens no window (`task_command`, `agents/roomlerd/src/service.rs:1322`) |
 | `service start`; the hard stop's `schtasks /End` | the wizard, the tray's and `roomler restart`'s restart, the updater's watcher after a failed install, the Start menu entry; `service stop` and the MSI's `StopDaemon` and `StopOldDaemon` | `Roomler-<SID>`, else a legacy task whose principal is this account (`own_autostart`, `agents/roomlerd/src/service/user_task.rs:170`). With neither, and no daemon holding its stop event, `StopOldDaemon` has nothing to stop and exits 0 (`nothing_to_stop`, `agents/roomlerd/src/service/user_task.rs:190`) |
 | `service status` | the tray every 10 s, by hand | the same, read (`status`, `agents/roomlerd/src/service/user_task.rs:196`) |
 | `service uninstall` | the MSI's `UnregisterAutostart`, by hand | `Roomler-<SID>`, its start task and its launcher check, and the legacy ones whose principal is this account (`unregister`, `agents/roomlerd/src/service/user_task.rs:353`) |
@@ -1845,8 +1845,8 @@ management tool can, now that the entry is there. It would run the old file or
 none: Windows Installer moves a running file aside, and the SystemContext action
 restarts the service on the new one.
 
-installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1301`,
-`:2184`): an upgrade and a self-update while a
+installer-smoke runs it on a hosted runner (`.github/workflows/installer-smoke.yml:1318`,
+`:2201`): an upgrade and a self-update while a
 process holds the service open, an upgrade with Restart Manager off by policy,
 three that fail with nobody watching, and the uninstall that still deletes the
 service. The updater there is not a child of the service it stops, which only a
@@ -2033,7 +2033,7 @@ and the check goes on as before (#5125).
 
 installer-smoke runs a program of its own that has `roomlerd.exe` open through an upgrade,
 a reinstall, a repair and an uninstall, and through an update from a package without the
-change as the control (`.github/workflows/installer-smoke.yml:2725`).
+change as the control (`.github/workflows/installer-smoke.yml:2742`).
 
 #### The mode a rollback puts back (#5113)
 
@@ -2189,7 +2189,7 @@ checks its imports with a negative control, and checks that it carries the
 payload's signature (`.github/workflows/release-agent.yml:2203`). `ROOMLER_TEST_CA_FAIL=capture` or
 `=restore` (`main.wxs:752`) fails one of the two on purpose; installer-smoke uses
 it to show an upgrade from an older release completing through either failure
-(`.github/workflows/installer-smoke.yml:1301`). Its only effect is that nothing is
+(`.github/workflows/installer-smoke.yml:1318`). Its only effect is that nothing is
 carried.
 
 ```mermaid
@@ -2382,12 +2382,12 @@ The MSI log says what it did, by path, in lines that start
 **How it is tested.** installer-smoke upgrades pm-6 to pm-7 (one binary, one
 version apart) while a test process holds `roomlerd.exe` open the way the lab's
 did, and fails on any boot-time delete of a file in the install folder
-(`.github/workflows/installer-smoke.yml:2020`). A runner cannot boot again, so the
+(`.github/workflows/installer-smoke.yml:2037`). A runner cannot boot again, so the
 cell reads what the next boot would run. Its positive control is the log's own
 1903 line for the file: without it the hold did nothing, and the cell fails. The
 built-MSI step checks the two actions' order, their `Return="ignore"`, the
 spare's deferred LocalSystem type and the DLL's exports
-(`installer-smoke.yml:1152`). The parsing and the plan are unit-tested on every
+(`installer-smoke.yml:1169`). The parsing and the plan are unit-tested on every
 platform (`pending_ops.rs:654`), on the value as Windows 11 writes it.
 
 ### An older replacement never goes over a newer file (#5113)
@@ -2480,7 +2480,7 @@ The limits:
    before the spare.
 
 **How it is tested.** installer-smoke runs six upgrades in a row
-(`.github/workflows/installer-smoke.yml:2586`): a rollback held to its end, an upgrade
+(`.github/workflows/installer-smoke.yml:2603`): a rollback held to its end, an upgrade
 that works after it, one that works held to its end, two that fail after that, and one
 more that works. After each it replays the pending entries as `MoveFileEx` documents
 them, and asks what is at `roomlerd.exe` then. That a boot does the same was measured on a
@@ -2967,8 +2967,8 @@ What holds it:
 | Check | Where |
 |---|---|
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8485` |
-| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1050` |
-| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1901` |
+| the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1067` |
+| over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1918` |
 | a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2278` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 
