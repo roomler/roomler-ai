@@ -52,6 +52,9 @@ const service = {
   connected: true,
   /** The next list asks that find every instance of its pipe taken. */
   busy: 0,
+  /** Up, and it never answers an ask; or its server refuses this device. */
+  hangs: false,
+  refuses: false,
   /** How often the list, and the graph, were asked for. */
   list: 0,
   graph: 0,
@@ -74,6 +77,8 @@ async function invoke(name: string): Promise<unknown> {
       service.busy -= 1
       throw failure('daemon_error', 'connect: All pipe instances are busy. (os error 231)')
     }
+    if (service.hangs) return new Promise(() => {})
+    if (service.refuses) throw failure('forbidden', 'this device may not list devices')
     if (!service.connected) throw failure('server_unreachable', 'the server did not answer')
     return name === 'cmd_mesh'
       ? { nodes: [], edges: [] }
@@ -114,7 +119,7 @@ async function askedDuringTheRestart() {
 
 beforeEach(() => {
   vi.useFakeTimers()
-  Object.assign(service, { up: true, connected: true, busy: 0, list: 0, graph: 0 })
+  Object.assign(service, { up: true, connected: true, busy: 0, hangs: false, refuses: false, list: 0, graph: 0 })
   trackListeners(window)
   trackListeners(document)
 })
@@ -161,6 +166,27 @@ describe('companion Devices view: the device service is back (#3765)', () => {
     Object.assign(service, { up: true, busy: 1 })
     await pass(DEVICE_VIEW_MS * 2)
     expect(stale()).toBe('')
+  })
+
+  it('does not ask a second time after a refusal, which no restart gives', async () => {
+    await open()
+    await askedDuringTheRestart()
+    Object.assign(service, { up: true, refuses: true })
+    const { list, graph } = service
+    await pass(DEVICE_VIEW_MS * 5)
+    expect(stale()).toContain('this device may not list devices')
+    expect([service.list - list, service.graph - graph]).toEqual([1, 1])
+  })
+
+  it('does not ask again while an ask is still out', async () => {
+    await open()
+    await askedDuringTheRestart()
+    Object.assign(service, { up: true, connected: false, hangs: true })
+    const { list, graph } = service
+    await pass(DEVICE_VIEW_MS * 2)
+    service.connected = true
+    await pass(DEVICE_VIEW_MS * 3)
+    expect([service.list - list, service.graph - graph]).toEqual([1, 1])
   })
 
   it('leaves the timer alone while nothing went away', async () => {
