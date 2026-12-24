@@ -128,7 +128,14 @@ The `wayland_not_enabled` hint names the keys **this install** can use,
 because only root can read the scanout or create a uinput device:
 
 - a system daemon is told `drm_capture` + `uinput`;
-- a per-user one is told `portal_capture`, plus `mutter_capture` on GNOME.
+- a per-user one is told to clear `wayland_auto` and the capture keys, so that it chooses by itself again (§1.2).
+
+Two causes are no switch, and the hint names each of them instead (#3730, `wayland_off`):
+
+| What was found | The hint says |
+|---|---|
+| the login screen is up, on an install that captures by itself once a person is signed in | the login screen is showing: reconnect once someone has signed in. A system daemon is also told the two keys that read the login screen |
+| `mutter_capture` or `window_capture` is on, and `portal_capture` is not | the key captures nothing alone: turn `portal_capture` on, or clear the key |
 
 A failed arm is never told to "switch it on". It is already on, and its own
 error is the useful sentence.

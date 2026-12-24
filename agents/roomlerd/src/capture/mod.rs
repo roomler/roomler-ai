@@ -1151,25 +1151,98 @@ fn x11_hint_with(
 /// The `wayland_not_enabled` sentence, by install type: only a root daemon can
 /// read the scanout (DRM) or create a uinput device. A per-user daemon in its
 /// own Wayland session captures by itself (mutter on GNOME, else the portal,
-/// FR-93 P2), so it reads this only when the operator switched that off: the
-/// kill switch, or a capture key set.
+/// FR-93 P2), so it reads this only when the operator switched that off (the
+/// kill switch, or a capture key set), or at the login screen (#3730).
 ///
 /// ⚠️ A hint goes on the wire as a JSON literal, unescaped
 /// (`capture_unavailable_payload`): no double quote, no backslash.
 fn wayland_hint(root: bool) -> &'static str {
+    use std::sync::atomic::Ordering::Relaxed;
     wayland_hint_with(
         root,
-        NO_SURFACE.load(std::sync::atomic::Ordering::Relaxed),
+        wayland_off(
+            capture_key("PORTAL_CAPTURE"),
+            capture_key("MUTTER_CAPTURE") || capture_key("WINDOW_CAPTURE"),
+            NO_SURFACE.load(Relaxed),
+            AT_LOGIN_SCREEN.load(Relaxed),
+        ),
         crate::files::follows_the_screen(),
     )
 }
 
-/// [`wayland_hint`], with the last system plan's "no surface" passed in.
+/// One of [`CAPTURE_KEYS`] is on, as the cascade and the hint both read it.
+fn capture_key(name: &str) -> bool {
+    tunnel_core::env::flag(name, false)
+}
+
+/// #3730 — why nothing captures the Wayland screen, as the hint says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaylandOff {
+    /// It is switched off here: by a switch, or by a key set to off.
+    SwitchedOff,
+    /// A key is on that captures nothing alone.
+    KeyNeedsPortal,
+    /// FR-95 AC3 — nobody at the screen could be told.
+    NoSurface,
+    /// The login screen is up, on an install that captures by itself once a
+    /// person is signed in (FR-95 D-c: never the login screen).
+    LoginScreen,
+}
+
+/// #3730 — the reason, from what was read. A key first: whoever signs in, it
+/// still captures nothing. `portal`: `portal_capture` is on.
+/// `portal_mode`: `mutter_capture` or `window_capture` is, and each of them
+/// only says how `portal_capture` captures.
+fn wayland_off(
+    portal: bool,
+    portal_mode: bool,
+    no_surface: bool,
+    at_login_screen: bool,
+) -> WaylandOff {
+    if portal_mode && !portal {
+        WaylandOff::KeyNeedsPortal
+    } else if no_surface {
+        WaylandOff::NoSurface
+    } else if at_login_screen {
+        WaylandOff::LoginScreen
+    } else {
+        WaylandOff::SwitchedOff
+    }
+}
+
+/// [`wayland_hint`], with the reason passed in.
 /// #3711 — and whether file transfer works only as the person signed in at
-/// the screen (`files::follows_the_screen`): a Wayland login screen reaches
-/// the keys-only sentence too, with nobody signed in. "No surface" finds a
-/// person's session on screen, so it still works there.
-fn wayland_hint_with(root: bool, no_surface: bool, follows_the_screen: bool) -> &'static str {
+/// the screen (`files::follows_the_screen`): the login screen has nobody
+/// signed in, and the sentences about switches and keys may find it up too.
+/// "No surface" finds a person's session on screen, so it still works there.
+fn wayland_hint_with(root: bool, off: WaylandOff, follows_the_screen: bool) -> &'static str {
+    macro_rules! login_screen {
+        () => {
+            "This computer is showing its login screen, and a system \
+             install does not capture a Wayland login screen by itself. Reconnect once someone \
+             has signed in at the screen. To see the login screen too, on the host an \
+             administrator can run sudo roomler config set drm_capture true and sudo roomler \
+             config set uinput true, then sudo roomler restart. "
+        };
+    }
+    macro_rules! key_needs_portal {
+        ($sudo:literal) => {
+            concat!(
+                "This computer is showing a Wayland desktop, and the capture key set on this \
+                 device captures nothing alone: mutter_capture and window_capture only say how \
+                 portal_capture captures, and portal_capture is not on. On the host, run ",
+                $sudo,
+                "roomler config set portal_capture true, or let roomlerd choose by clearing the \
+                 key (",
+                $sudo,
+                "roomler config clear mutter_capture, ",
+                $sudo,
+                "roomler config clear window_capture), then ",
+                $sudo,
+                "roomler restart. "
+            )
+        };
+    }
     // The root keys-only sentence, with either ending below.
     macro_rules! switched_off {
         () => {
@@ -1180,7 +1253,7 @@ fn wayland_hint_with(root: bool, no_surface: bool, follows_the_screen: bool) -> 
              included. "
         };
     }
-    if root && no_surface {
+    if root && off == WaylandOff::NoSurface {
         "This computer is showing a Wayland desktop, and it is not captured by itself because \
          nobody at the screen could be told they are being viewed: the session on screen has no \
          working desktop companion and no notification service. Install the desktop companion (the \
@@ -1188,13 +1261,43 @@ fn wayland_hint_with(root: bool, no_surface: bool, follows_the_screen: bool) -> 
          drm_capture true and sudo roomler config set uinput true, then sudo roomler restart. \
          That capture reads the screen below the desktop, the lock screen included. Remote \
          shell and file transfer still work."
-    } else if root && follows_the_screen {
-        concat!(switched_off!(), files_follow_the_screen!())
     } else if root {
+        match (off, follows_the_screen) {
+            (WaylandOff::LoginScreen, true) => {
+                concat!(login_screen!(), files_follow_the_screen!())
+            }
+            (WaylandOff::LoginScreen, false) => {
+                concat!(
+                    login_screen!(),
+                    "Remote shell and file transfer still work."
+                )
+            }
+            (WaylandOff::KeyNeedsPortal, true) => {
+                concat!(key_needs_portal!("sudo "), files_follow_the_screen!())
+            }
+            (WaylandOff::KeyNeedsPortal, false) => {
+                concat!(
+                    key_needs_portal!("sudo "),
+                    "Remote shell and file transfer still work."
+                )
+            }
+            (_, true) => concat!(switched_off!(), files_follow_the_screen!()),
+            (_, false) => {
+                concat!(
+                    switched_off!(),
+                    "Remote shell and file transfer still work."
+                )
+            }
+        }
+    } else if off == WaylandOff::KeyNeedsPortal {
         concat!(
-            switched_off!(),
+            key_needs_portal!(""),
             "Remote shell and file transfer still work."
         )
+    } else if off == WaylandOff::LoginScreen {
+        "This computer is showing its login screen, and roomlerd captures the desktop of the \
+         person it runs for, who is not signed in at the screen. Reconnect once they have signed \
+         in there. Remote shell and file transfer still work."
     } else {
         "This computer is showing a Wayland desktop, and capturing it is switched off on this \
          device. On the host, run roomler config clear wayland_auto, and roomler config clear for \
@@ -1276,6 +1379,25 @@ pub(crate) enum SeatKind {
 /// screen and nobody to tell them: the hint names that, not only the keys.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 static NO_SURFACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// #3730 — the last Wayland screen refused was the login screen
+/// ([`WaylandOff::LoginScreen`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+static AT_LOGIN_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// #3730 — whether this daemon captures a person's Wayland desktop by itself
+/// once they are signed in at the screen: the switches, the keys and the build
+/// that [`system_plan`] and [`wayland_plan`] ask, without who is there now.
+#[cfg(target_os = "linux")]
+fn captures_a_person_by_itself(root: bool) -> bool {
+    let built = cfg!(feature = "portal-capture") && (!root || cfg!(feature = "drm-capture"));
+    built
+        && wayland_aware()
+        && wayland_auto()
+        && (!root || wayland_auto_system())
+        && !capture_keys_set()
+        && !crate::virtual_desktop::requested()
+}
 
 /// FR-113 D4 — the last system plan found a person's X11 desktop that does not
 /// report its lock to logind: the hint names that, not only the keys.
@@ -2963,6 +3085,17 @@ pub(crate) fn classify_capture_failure(
             wayland_arm_error.is_some(),
             seat_kind,
         );
+        // #3730 — the seat shows a Wayland session that is nobody's: the login
+        // screen. Asked only where signing in is what starts the capture.
+        AT_LOGIN_SCREEN.store(
+            code == CaptureUnavailableCode::WaylandNotEnabled
+                && !wayland_display
+                && captures_a_person_by_itself(running_as_root())
+                && crate::companion::is_login_screen(
+                    &crate::companion::graphical_session_matching(None, true),
+                ),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let detail = match (code, wayland_arm_error) {
             (CaptureUnavailableCode::BackendError, Some(err)) if aware => err.to_string(),
             (CaptureUnavailableCode::WaylandNotEnabled, _) => {
@@ -3679,7 +3812,7 @@ fn open_with(
     // the hosts DRM cannot reach at all.
     #[cfg(all(target_os = "linux", feature = "portal-capture"))]
     {
-        if tunnel_core::env::flag("PORTAL_CAPTURE", false) {
+        if capture_key("PORTAL_CAPTURE") {
             match portal::pending::open(_target_fps) {
                 Ok(c) => {
                     tracing::info!(
@@ -4127,9 +4260,9 @@ mod frame_tests {
 mod wayland_reason_tests {
     use super::CaptureUnavailableCode::{self, *};
     use super::{
-        FILES_FOLLOW_THE_SCREEN, MAC_PERMISSION_HINT, SeatKind, linux_no_pixels_code,
+        FILES_FOLLOW_THE_SCREEN, MAC_PERMISSION_HINT, SeatKind, WaylandOff, linux_no_pixels_code,
         mac_no_display_hint, no_display_hint, wayland_hint, wayland_hint_with,
-        wayland_not_enabled_detail, x11_hint, x11_hint_with, x11_not_enabled_detail,
+        wayland_not_enabled_detail, wayland_off, x11_hint, x11_hint_with, x11_not_enabled_detail,
         xwayland_verdict,
     };
 
@@ -4381,8 +4514,10 @@ mod wayland_reason_tests {
         for follows in [true, false] {
             hints.push(no_display_hint(follows));
             for root in [true, false] {
+                for off in EVERY_WAYLAND_OFF {
+                    hints.push(wayland_hint_with(root, off, follows));
+                }
                 for no_surface in [true, false] {
-                    hints.push(wayland_hint_with(root, no_surface, follows));
                     for no_lock_report in [true, false] {
                         hints.push(x11_hint_with(root, no_surface, no_lock_report, follows));
                     }
@@ -4421,7 +4556,9 @@ mod wayland_reason_tests {
             [
                 no_display_hint(follows),
                 x11_hint_with(true, false, false, follows),
-                wayland_hint_with(true, false, follows),
+                wayland_hint_with(true, WaylandOff::SwitchedOff, follows),
+                wayland_hint_with(true, WaylandOff::KeyNeedsPortal, follows),
+                wayland_hint_with(true, WaylandOff::LoginScreen, follows),
             ]
         };
         for hint in maybe_nobody(true) {
@@ -4448,7 +4585,7 @@ mod wayland_reason_tests {
              and file transfer still work."
         );
         assert_eq!(
-            wayland_hint_with(true, false, false),
+            wayland_hint_with(true, WaylandOff::SwitchedOff, false),
             "This computer is showing a Wayland desktop, and capturing it is switched off on this \
              device. On the host an administrator can run sudo roomler config set drm_capture true \
              and sudo roomler config set uinput true, then sudo roomler restart. That capture reads \
@@ -4460,12 +4597,68 @@ mod wayland_reason_tests {
             for hint in [
                 x11_hint_with(true, true, false, follows),
                 x11_hint_with(true, false, true, follows),
-                wayland_hint_with(true, true, follows),
+                wayland_hint_with(true, WaylandOff::NoSurface, follows),
                 x11_hint_with(false, false, false, follows),
-                wayland_hint_with(false, false, follows),
+                wayland_hint_with(false, WaylandOff::SwitchedOff, follows),
+                wayland_hint_with(false, WaylandOff::KeyNeedsPortal, follows),
+                wayland_hint_with(false, WaylandOff::LoginScreen, follows),
             ] {
                 assert!(hint.ends_with(STILL), "{hint}");
             }
+        }
+    }
+
+    const EVERY_WAYLAND_OFF: [WaylandOff; 4] = [
+        WaylandOff::SwitchedOff,
+        WaylandOff::KeyNeedsPortal,
+        WaylandOff::NoSurface,
+        WaylandOff::LoginScreen,
+    ];
+
+    /// #3730 — the sentence names its cause. Only the one about a switch says
+    /// that capture is switched off: at the login screen nothing is, and with
+    /// `mutter_capture` alone a person had switched something on.
+    #[test]
+    fn a_wayland_hint_names_why_nothing_is_captured() {
+        // portal, a mode of it, no surface, the login screen.
+        assert_eq!(
+            wayland_off(false, true, true, true),
+            WaylandOff::KeyNeedsPortal
+        );
+        assert_eq!(wayland_off(false, false, true, true), WaylandOff::NoSurface);
+        assert_eq!(
+            wayland_off(false, false, false, true),
+            WaylandOff::LoginScreen
+        );
+        assert_eq!(
+            wayland_off(false, false, false, false),
+            WaylandOff::SwitchedOff
+        );
+        assert_eq!(
+            wayland_off(true, true, false, false),
+            WaylandOff::SwitchedOff,
+            "a mode with its portal is complete"
+        );
+
+        for root in [true, false] {
+            for off in EVERY_WAYLAND_OFF {
+                let hint = wayland_hint_with(root, off, true);
+                let switched_off = off == WaylandOff::SwitchedOff
+                    // The surface is the system half's question alone.
+                    || (off == WaylandOff::NoSurface && !root);
+                assert_eq!(hint.contains("switched off"), switched_off, "{hint}");
+                assert_eq!(
+                    hint.contains("login screen"),
+                    off == WaylandOff::LoginScreen,
+                    "{hint}"
+                );
+                assert!(root || !hint.contains("sudo"), "{hint}");
+            }
+            let login = wayland_hint_with(root, WaylandOff::LoginScreen, true);
+            assert!(login.contains("Reconnect once"), "{login}");
+            let key = wayland_hint_with(root, WaylandOff::KeyNeedsPortal, true);
+            assert!(key.contains("config set portal_capture true"), "{key}");
+            assert!(key.contains("config clear mutter_capture"), "{key}");
         }
     }
 
@@ -4543,7 +4736,7 @@ mod wayland_reason_tests {
 /// logind, and one with nobody on screen never starts the probe.
 #[cfg(test)]
 mod system_auto_tests {
-    use super::{AutoKinds, Person, SystemPlan, system_plan, wayland_hint_with};
+    use super::{AutoKinds, Person, SystemPlan, WaylandOff, system_plan, wayland_hint_with};
 
     /// Both halves on: the default.
     const BOTH: AutoKinds = AutoKinds {
@@ -4691,17 +4884,17 @@ mod system_auto_tests {
             system_plan(true, true, BOTH, false, false, alice(), told(false)),
             SystemPlan::NoSurface
         );
-        let hint = wayland_hint_with(true, true, true);
+        let hint = wayland_hint_with(true, WaylandOff::NoSurface, true);
         assert!(hint.contains("being viewed"), "{hint}");
         assert!(hint.contains("desktop companion"), "{hint}");
         assert!(hint.contains("drm_capture"), "{hint}");
         assert!(
-            !wayland_hint_with(true, false, true).contains("being viewed"),
+            !wayland_hint_with(true, WaylandOff::SwitchedOff, true).contains("being viewed"),
             "the keys-only hint stays as it was"
         );
         assert_eq!(
-            wayland_hint_with(false, true, true),
-            wayland_hint_with(false, false, true),
+            wayland_hint_with(false, WaylandOff::NoSurface, true),
+            wayland_hint_with(false, WaylandOff::SwitchedOff, true),
             "a per-user install's hint is not the system half's"
         );
     }
