@@ -8810,7 +8810,7 @@ mod nobody_at_the_screen_tests {
 mod too_old_tests {
     use super::{
         MIN_COMPANION_VERSION, NextRefresh, REFRESH_RETRY, RefreshSchedule, next_refresh_wait,
-        retry_off_where_it_runs, retry_refresh, sync_enabled_in, too_old_to_connect,
+        retry_off_where_it_runs, retry_refresh, switch_in, sync_enabled_in, too_old_to_connect,
     };
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
     use std::sync::{Arc, Mutex};
