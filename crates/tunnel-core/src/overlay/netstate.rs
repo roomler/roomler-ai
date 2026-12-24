@@ -801,23 +801,17 @@ fn spawn() -> Option<NetstateHandle> {
     let (raw_tx, raw_rx) = mpsc::unbounded_channel();
     // FR-156 P2b1b — a connect asks for its new address's baseline here.
     let _ = FEED.set(raw_tx.downgrade());
-    Some(start(
-        raw_rx,
-        move || {
-            let guard = backend::spawn(raw_tx)?;
-            Some((guard, sample_snapshot()))
-        },
-        sample_snapshot,
-    ))
+    let register = move || backend::spawn(raw_tx);
+    Some(start(raw_rx, register, sample_snapshot))
 }
 
-/// The monitor on `raw_rx`, started: `bring_up` registers with the OS, whose
-/// guard it returns, and takes the first sample. #3471 — it runs on a blocking
-/// thread and nothing waits for it: until it ends there is no snapshot, and a
-/// subscription hears nothing.
+const SLOW_START: Duration = Duration::from_secs(30); // one took 45 s under load (#3471)
+
+/// The monitor on `raw_rx`, started on a blocking thread (#3471): `register` with
+/// the OS, then the first sample, which so holds a change between the two.
 fn start<G: Send + 'static>(
     raw_rx: mpsc::UnboundedReceiver<(RawSignal, String)>,
-    bring_up: impl FnOnce() -> Option<(G, NetSnapshot)> + Send + 'static,
+    register: impl FnOnce() -> Option<G> + Send + 'static,
     sampler: fn() -> NetSnapshot,
 ) -> NetstateHandle {
     let (delta_tx, _) = broadcast::channel(16);
@@ -827,12 +821,12 @@ fn start<G: Send + 'static>(
     };
     let started = handle.clone();
     tokio::spawn(async move {
-        let up = tokio::task::spawn_blocking(bring_up).await;
-        let up = up.unwrap_or_else(|e| {
-            warn!(error = %e, "netstate: the monitor's start failed; timers cover it");
-            None
-        });
-        let Some((_guard, initial)) = up else {
+        let first = sampler();
+        let up: Result<_, tokio::task::JoinError> = Ok(register().map(|guard| (guard, first)));
+        if up.as_ref().is_err_and(|e| e.is_panic()) {
+            warn!("netstate: the monitor's start panicked; timers cover it");
+        }
+        let Ok(Some((_guard, initial))) = up else {
             started
                 .deltas
                 .lock()
@@ -2892,56 +2886,128 @@ sockaddrs: <DST,GATEWAY>
         );
     }
 
+    /// A host with one address. From an empty one it is a Minor delta, which
+    /// leaves the process-wide Major clock alone.
+    fn one_address() -> NetSnapshot {
+        let mut s = NetSnapshot::default();
+        s.ifaces.insert(
+            "en9".into(),
+            IfaceSnap {
+                v4: vec![Ipv4Addr::new(192, 0, 2, 7)],
+                ..Default::default()
+            },
+        );
+        s
+    }
+
+    /// The first snapshot of a monitor that [`start`] started.
+    async fn first_snapshot(handle: &NetstateHandle) -> Arc<NetSnapshot> {
+        let up = async {
+            loop {
+                if let Some(s) = handle.snapshot() {
+                    return s;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), up)
+            .await
+            .expect("the monitor comes up")
+    }
+
     /// #3471 — asking for the monitor does not wait for it: the OS
     /// registration and the first sample run off the runtime, whose one thread
     /// here goes on. Until they end there is no snapshot, and a subscription
     /// taken before then hears the first delta after.
     #[tokio::test]
     async fn asking_for_the_monitor_does_not_wait_for_it() {
-        fn one_new_address() -> NetSnapshot {
-            // A Minor delta: it leaves the process-wide Major clock alone.
-            let mut s = NetSnapshot::default();
-            s.ifaces.insert(
-                "en9".into(),
-                IfaceSnap {
-                    v4: vec![Ipv4Addr::new(192, 0, 2, 7)],
-                    ..Default::default()
-                },
-            );
-            s
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static MOVED: AtomicBool = AtomicBool::new(false);
+        fn sampler() -> NetSnapshot {
+            if MOVED.load(Ordering::SeqCst) {
+                one_address()
+            } else {
+                NetSnapshot::default()
+            }
         }
         let (raw_tx, raw_rx) = mpsc::unbounded_channel();
         let asked = std::time::Instant::now();
-        let handle = start(
-            raw_rx,
-            || {
-                std::thread::sleep(Duration::from_millis(500));
-                Some(((), NetSnapshot::default()))
-            },
-            one_new_address,
-        );
+        let register = || {
+            std::thread::sleep(Duration::from_millis(500));
+            Some(())
+        };
+        let handle = start(raw_rx, register, sampler);
+        let mut deltas = handle.subscribe();
+        // The runtime's one thread turns once, with the start under way.
+        tokio::time::sleep(Duration::from_millis(10)).await;
         let took = asked.elapsed();
         assert!(
             took < Duration::from_millis(250),
-            "asking for the monitor took {took:?}: it waited for a start of 500 ms"
+            "asking for the monitor, or the runtime after it, took {took:?}: it waited for a \
+             start of 500 ms"
         );
         assert!(handle.snapshot().is_none(), "the monitor is not up yet");
-        let mut deltas = handle.subscribe();
 
-        let up = async {
-            while handle.snapshot().is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), up)
-            .await
-            .expect("the monitor comes up");
+        first_snapshot(&handle).await;
+        MOVED.store(true, Ordering::SeqCst);
         raw_tx.send((RawSignal::Addr, String::new())).unwrap();
         tokio::time::timeout(Duration::from_secs(10), deltas.recv())
             .await
             .expect("a subscription from before the start hears the first delta")
             .unwrap();
-        assert_eq!(*handle.snapshot().unwrap(), one_new_address());
+        assert_eq!(*handle.snapshot().unwrap(), one_address());
+    }
+
+    /// #3471 — the first sample follows the registration, so a change of the
+    /// network between the two is in it. The other way round no one is told.
+    #[tokio::test]
+    async fn the_first_sample_follows_the_registration() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        let (_raw_tx, raw_rx) = mpsc::unbounded_channel();
+        let register = || {
+            // The address comes up while the OS registration is made.
+            REGISTERED.store(true, Ordering::SeqCst);
+            Some(())
+        };
+        let handle = start(raw_rx, register, || {
+            if REGISTERED.load(Ordering::SeqCst) {
+                one_address()
+            } else {
+                NetSnapshot::default()
+            }
+        });
+        assert_eq!(*first_snapshot(&handle).await, one_address());
+    }
+
+    /// #3471 — a start that takes long is said, once, and still comes up:
+    /// under load one took 45 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_start_is_said_and_still_comes_up() {
+        let (logs, _scope) = Logs::start();
+        let said = || logs.lines("WARN", "the network monitor is not up").len();
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let (_raw_tx, raw_rx) = mpsc::unbounded_channel();
+        // Bounded, so a start on the runtime's own thread fails here, not hangs.
+        let register = move || held.recv_timeout(Duration::from_secs(10)).ok();
+        let handle = start(raw_rx, register, one_address);
+        let turns = async || {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        };
+        turns().await;
+        tokio::time::advance(SLOW_START - Duration::from_secs(1)).await;
+        turns().await;
+        assert_eq!(said(), 0, "not before {SLOW_START:?}");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        turns().await;
+        assert_eq!(said(), 1);
+
+        tokio::time::resume();
+        go_on.send(()).unwrap();
+        assert_eq!(*first_snapshot(&handle).await, one_address());
+        assert_eq!(said(), 1);
     }
 
     /// #3471 — a monitor whose OS registration fails closes the subscriptions
@@ -2951,7 +3017,7 @@ sockaddrs: <DST,GATEWAY>
     async fn a_monitor_that_cannot_start_closes_its_subscriptions() {
         use tokio::sync::broadcast::error::RecvError;
         let (_raw_tx, raw_rx) = mpsc::unbounded_channel();
-        let handle = start(raw_rx, || None::<((), NetSnapshot)>, NetSnapshot::default);
+        let handle = start(raw_rx, || None::<()>, NetSnapshot::default);
         for when in ["while it starts", "once it could not"] {
             let mut deltas = handle.subscribe();
             let read = tokio::time::timeout(Duration::from_secs(10), deltas.recv())
