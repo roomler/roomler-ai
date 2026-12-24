@@ -569,7 +569,7 @@ pub mod system {
     /// The `service status --as-service` answer on Linux and macOS.
     ///
     /// ⚠️ It names its own unit and never reads `Roomler: …`: the companion
-    /// polls this command every 10 s on every OS and reads a `Roomler:` line
+    /// polls this command every 10 s there, and reads a `Roomler:` line
     /// as WINDOWS' SCM service (`scm_answer` in roomler-desktop). A Unix host
     /// answering in that shape would be shown as one. Pinned by a test.
     pub fn status_line(os: Os, loaded: &str, enabled: &str) -> String {
@@ -2913,7 +2913,7 @@ mod tests {
         );
     }
 
-    /// The companion polls `service status --as-service` on every OS and
+    /// The companion polls `service status --as-service` there and
     /// reads a `Roomler:` line as WINDOWS' SCM service (`scm_answer` in
     /// roomler-desktop). A Unix answer must never take that shape.
     #[test]

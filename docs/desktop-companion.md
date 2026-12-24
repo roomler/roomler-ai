@@ -74,7 +74,7 @@ while the prompt window asks a question:
 
 | Poller | Where | Interval | Connections per tick |
 |---|---|---|---|
-| service status | `src/front/app.js:192` | 10 s | 0 (reads config, `stat`s the service's own (§3.2), runs `roomlerd service status`) |
+| service status | `src/front/app.js:192` | 10 s | 0 (reads config, `stat`s the service's own (§3.2), and asks for the service's state: on Linux and macOS it runs `roomlerd service status`, on Windows it asks the service manager itself and starts nothing, §5) |
 | device view (`Status` + `Peers`) | `src/front/app.js:194` → `cmd_device_view`, `src/commands.rs:619` | 2 s | 1 |
 | Routes (`RouteList` + `Flows`) | `src/front/tunnels.js:550` → `cmd_tunnels_view`, `src/commands.rs:3308` | 2 s, visible only | 1 |
 | consent (in-window) | `src/front/consent.js:200` | 1.5 s | 1 |

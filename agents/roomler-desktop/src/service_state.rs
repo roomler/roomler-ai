@@ -513,6 +513,19 @@ mod tests {
         assert!(me.starts_with("S-1-5-"), "{me}");
     }
 
+    /// The installer looks for this event (`asks_itself`, `roomler-msi-ca`).
+    #[cfg(windows)]
+    #[test]
+    fn from_the_first_question_on_the_app_says_that_it_asks_itself() {
+        use windows_sys::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+        live::here();
+        let name = format!("Global\\RoomlerDesktopAsksItself-{}\0", std::process::id());
+        let name: Vec<u16> = name.encode_utf16().collect();
+        // SAFETY: a null-terminated name that outlives the call.
+        let event = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+        assert!(!event.is_null(), "it lives as long as the app");
+    }
+
     /// The same for a service and tasks of this test's own, on a runner alone: a stopped
     /// one, one this account may not ask about, and one that is gone.
     #[cfg(windows)]

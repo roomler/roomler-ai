@@ -1015,6 +1015,37 @@ mod tests {
         assert!(an_app_starts_ours(&all, |pid| pid == 2), "one of each");
     }
 
+    /// One this install may not open is there too: another person's app.
+    #[test]
+    fn an_event_that_may_not_be_opened_is_there() {
+        use windows_sys::Win32::Security::{
+            ACL, ACL_REVISION, InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES,
+            SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+        };
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let pid = 0x7200_0000 + std::process::id();
+        let name = wide(&format!("Global\\RoomlerDesktopAsksItself-{pid}"));
+        // SAFETY: structs of this frame, each of its own size; a list without an entry
+        // gives nobody a right.
+        let event = unsafe {
+            let mut nobody: ACL = std::mem::zeroed();
+            let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            let to = (&raw mut sd).cast();
+            let size = size_of::<ACL>() as u32;
+            assert_ne!(InitializeAcl(&mut nobody, size, ACL_REVISION), 0);
+            assert_ne!(InitializeSecurityDescriptor(to, 1), 0);
+            assert_ne!(SetSecurityDescriptorDacl(to, 1, &nobody, 0), 0);
+            let with = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: to,
+                bInheritHandle: 0,
+            };
+            Owned(CreateEventW(&with, 1, 0, name.as_ptr()))
+        };
+        assert!(!event.0.is_null());
+        assert!(asks_itself(pid));
+    }
+
     #[test]
     fn whose_a_process_is_goes_by_who_started_it() {
         // No process has a pid of this height, so Windows tells no path of any of them,

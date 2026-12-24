@@ -49,7 +49,8 @@ pub const CLEAR_FOR: Duration = Duration::from_secs(4);
 /// How late such a run can be.
 const LATE: Duration = Duration::from_secs(1);
 /// How soon the second run comes behind the first while the service is away: 16 ms at
-/// most on a test machine, up to 0.8 s reckoned for a very busy PC.
+/// most on a test machine, up to 0.8 s reckoned for a very busy PC. At the stop the
+/// app's next run is 4 s off or more, so this matters only after a slow one.
 const SECOND_RUN: Duration = Duration::from_secs(1);
 /// How long another program may keep a file of ours open, or open one after another,
 /// before the action leaves the service running.
