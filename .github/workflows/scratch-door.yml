@@ -31,7 +31,7 @@ jobs:
           cat bin.txt
       - name: As it is, then with one part taken out at a time
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           BIN=$PWD/$(realpath --relative-to="$PWD" "$(cat bin.txt)")
           cd agents/roomlerd
           for n in $(seq 0 40); do
