@@ -1,0 +1,675 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 G ROX EOOD
+//! #5196 — the live [`Machine`]: the service manager, the processes, and who has a
+//! file open.
+
+use std::collections::{BTreeSet, HashMap};
+use std::ptr;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileProcessIdsUsingFileInformation, NtQueryInformationFile,
+};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError, HANDLE, HMODULE,
+    INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+};
+use windows_sys::Win32::System::Services::{
+    ChangeServiceConfigW, CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
+    QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatusEx, SC_HANDLE,
+    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CHANGE_CONFIG, SERVICE_CONTROL_STOP,
+    SERVICE_DISABLED, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
+    SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, StartServiceW,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+
+use crate::stop_first::{Machine, State, User};
+
+const SERVICE: &str = "Roomler";
+/// How long the question who has our files open may take, over all of them.
+const QUESTION_BOUND: Duration = Duration::from_secs(5);
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn last_error() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { GetLastError() }
+}
+
+struct Owned(HANDLE);
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: a handle this module opened and nobody else closes.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+struct Sc(SC_HANDLE);
+impl Drop for Sc {
+    fn drop(&mut self) {
+        // SAFETY: as above, of the service manager's.
+        unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+/// The service, opened with every right this needs: one that may stop it and not
+/// start it would leave it down. Never kept across an install: a handle on the
+/// service holds its entry (#5110).
+fn open() -> Result<Sc, String> {
+    let name = wide(SERVICE);
+    // SAFETY: null-terminated names that outlive the calls.
+    unsafe {
+        let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return Err(format!("no service manager (error {})", last_error()));
+        }
+        let manager = Sc(manager);
+        let rights = SERVICE_QUERY_STATUS
+            | SERVICE_QUERY_CONFIG
+            | SERVICE_CHANGE_CONFIG
+            | SERVICE_STOP
+            | SERVICE_START;
+        let service = OpenServiceW(manager.0, name.as_ptr(), rights);
+        if service.is_null() {
+            return Err(match last_error() {
+                1060 => "there is no Roomler service (error 1060)".to_string(),
+                5 => "this install has no right to stop the service (error 5)".to_string(),
+                code => format!("opening the service failed (error {code})"),
+            });
+        }
+        Ok(Sc(service))
+    }
+}
+
+fn status(service: &Sc) -> Result<SERVICE_STATUS_PROCESS, String> {
+    // SAFETY: a plain struct, and its own size.
+    unsafe {
+        let mut status: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+        let mut needed = 0u32;
+        let size = std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32;
+        if QueryServiceStatusEx(
+            service.0,
+            SC_STATUS_PROCESS_INFO,
+            (&raw mut status).cast(),
+            size,
+            &mut needed,
+        ) == 0
+        {
+            return Err(format!(
+                "asking the service failed (error {})",
+                last_error()
+            ));
+        }
+        Ok(status)
+    }
+}
+
+fn is_disabled(service: &Sc) -> Result<bool, String> {
+    // 8 KB is the most this call ever answers; u64 for the struct's alignment.
+    let mut buf = vec![0u64; 1024];
+    let mut needed = 0u32;
+    // SAFETY: a buffer of the length passed, aligned for the struct at its start.
+    unsafe {
+        if QueryServiceConfigW(service.0, buf.as_mut_ptr().cast(), 8192, &mut needed) == 0 {
+            return Err(format!(
+                "asking the service failed (error {})",
+                last_error()
+            ));
+        }
+        Ok((*buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>()).dwStartType == SERVICE_DISABLED)
+    }
+}
+
+/// A change that changes nothing: refused with 1072 where the entry is marked for
+/// deletion (`is_marked`, `win_service/lifecycle.rs`). Such an entry goes when its
+/// service stops, and its `Environment` with it, which the carry reads after us.
+fn changeable(service: &Sc) -> Result<(), String> {
+    // SAFETY: null is "no change" for every string.
+    let ok = unsafe {
+        ChangeServiceConfigW(
+            service.0,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            SERVICE_NO_CHANGE,
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    match ok {
+        0 => Err(format!(
+            "the service cannot be changed (error {}{})",
+            last_error(),
+            if last_error() == 1072 {
+                ", marked for deletion"
+            } else {
+                ""
+            }
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The processes that have `file` open: a running image, a loaded library and a
+/// plain handle alike, whatever it shares. It is the question Restart Manager puts
+/// to the file system, without a session, its registry keys and its shutdown. The
+/// answer holds this process too: the question opens the file.
+fn using_one(file: &str) -> Result<Vec<u32>, String> {
+    let path = wide(file);
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // SAFETY: a null-terminated path that outlives the call; the handle is closed by
+    // its guard.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            share,
+            ptr::null(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return match last_error() {
+            // Not there yet, in an update that brings a file.
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(Vec::new()),
+            code => Err(format!(
+                "opening {file} to ask about it failed (error {code})"
+            )),
+        };
+    }
+    let handle = Owned(handle);
+    // A count, then the pids, each as wide as a pointer.
+    let mut buf = vec![0usize; 1024];
+    loop {
+        // SAFETY: the buffer and its length in bytes; both outlive the call.
+        let status = unsafe {
+            let mut io: IO_STATUS_BLOCK = std::mem::zeroed();
+            NtQueryInformationFile(
+                handle.0,
+                &mut io,
+                buf.as_mut_ptr().cast(),
+                size_of_val(&buf[..]) as u32,
+                FileProcessIdsUsingFileInformation,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH && buf.len() < 1 << 20 {
+            buf = vec![0usize; buf.len() * 4];
+            continue;
+        }
+        if status < 0 {
+            return Err(format!(
+                "asking who has {file} open failed (status {status:#010x})"
+            ));
+        }
+        let count = buf[0] as u32 as usize;
+        return Ok(buf[1..].iter().take(count).map(|pid| *pid as u32).collect());
+    }
+}
+
+/// [`using_one`] of each file, without this process. All at the same time: Windows
+/// goes through every process for each, 0.12 s a file with 1400 of them, and the
+/// second question is put while the service is down.
+fn using(files: &[String]) -> Result<BTreeSet<u32>, String> {
+    let answers: Vec<_> = std::thread::scope(|scope| {
+        let asked: Vec<_> = files
+            .iter()
+            .map(|file| scope.spawn(move || using_one(file)))
+            .collect();
+        asked.into_iter().map(|thread| thread.join()).collect()
+    });
+    let mut found = BTreeSet::new();
+    for answer in answers {
+        found.extend(answer.map_err(|_| "the question stopped by a panic".to_string())??);
+    }
+    // SAFETY: no arguments.
+    found.remove(&unsafe { GetCurrentProcessId() });
+    Ok(found)
+}
+
+/// [`using`] on a thread of its own, for at most `bound`. A thread that has not
+/// come back runs this DLL's code, so the DLL then stays loaded until msiexec's
+/// process for it ends.
+fn within<T: Send + 'static>(
+    bound: Duration,
+    ask: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (tell, told) = mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tell.send(ask());
+        })
+        .map_err(|e| format!("no thread to ask with: {e}"))?;
+    match told.recv_timeout(bound) {
+        Ok(answer) => {
+            let _ = thread.join();
+            answer
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = thread.join();
+            Err("asking who has our files open stopped by a panic".to_string())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let mut module: HMODULE = ptr::null_mut();
+            // SAFETY: an address inside this module, taken as an address only.
+            unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    open as *const () as *const u16,
+                    &mut module,
+                );
+            }
+            Err(format!(
+                "who has our files open was not answered within {} s",
+                bound.as_secs()
+            ))
+        }
+    }
+}
+
+struct Process {
+    parent: u32,
+    name: String,
+}
+
+fn processes() -> Result<HashMap<u32, Process>, String> {
+    // SAFETY: a snapshot closed by its guard, and an entry of the size it names.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "listing the processes failed (error {})",
+                last_error()
+            ));
+        }
+        let snapshot = Owned(snapshot);
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut all = HashMap::new();
+        let mut more = Process32FirstW(snapshot.0, &mut entry);
+        while more != 0 {
+            let end = entry.szExeFile.iter().position(|c| *c == 0);
+            let name = &entry.szExeFile[..end.unwrap_or(entry.szExeFile.len())];
+            all.insert(
+                entry.th32ProcessID,
+                Process {
+                    parent: entry.th32ParentProcessID,
+                    name: String::from_utf16_lossy(name),
+                },
+            );
+            more = Process32NextW(snapshot.0, &mut entry);
+        }
+        Ok(all)
+    }
+}
+
+fn image(pid: u32) -> Option<String> {
+    // SAFETY: a handle closed by its guard, and a buffer with its length.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let process = Owned(process);
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+            == 0
+        {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// Whether `pid` was started by `host`, or by a process that was.
+fn descends(all: &HashMap<u32, Process>, pid: u32, host: u32) -> bool {
+    let mut at = pid;
+    for _ in 0..32 {
+        match all.get(&at) {
+            Some(p) if p.parent == host => return true,
+            Some(p) if p.parent != 0 && p.parent != at => at = p.parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// This machine, for one custom action.
+pub struct Live<'a> {
+    began: Instant,
+    /// The package's files, by full path.
+    files: Vec<String>,
+    /// The process that asked for this install (`CLIENTPROCESSID`).
+    client: Option<u32>,
+    log: &'a dyn Fn(&str),
+    remember: &'a dyn Fn(bool) -> Result<(), String>,
+}
+
+impl<'a> Live<'a> {
+    pub fn new(
+        files: Vec<String>,
+        client: Option<u32>,
+        log: &'a dyn Fn(&str),
+        remember: &'a dyn Fn(bool) -> Result<(), String>,
+    ) -> Self {
+        Self {
+            began: Instant::now(),
+            files,
+            client,
+            log,
+            remember,
+        }
+    }
+
+    /// By its path; `None` where Windows does not tell it.
+    fn runs_ours(&self, pid: u32) -> Option<bool> {
+        image(pid).map(|path| self.files.iter().any(|f| same_path(f, &path)))
+    }
+}
+
+impl Machine for Live<'_> {
+    fn now(&self) -> Duration {
+        self.began.elapsed()
+    }
+    fn sleep(&self, how_long: Duration) {
+        std::thread::sleep(how_long);
+    }
+    fn log(&self, line: &str) {
+        (self.log)(line);
+    }
+
+    /// The parent of the `msiexec` a person or the updater started. One whose path
+    /// Windows does not tell counts by its name: waiting for a stranger costs
+    /// seconds, and not waiting for the updater costs the install its watcher.
+    fn launcher(&self) -> Option<u32> {
+        let all = processes().ok()?;
+        let parent = all.get(&self.client?)?.parent;
+        let name = &all.get(&parent)?.name;
+        let ours = self.runs_ours(parent).unwrap_or_else(|| {
+            let dir_and_name = format!("\\{}", name.to_lowercase());
+            let mut files = self.files.iter();
+            files.any(|f| f.to_lowercase().ends_with(&dir_and_name))
+        });
+        ours.then_some(parent)
+    }
+
+    fn stoppable(&self) -> Result<u32, String> {
+        let service = open()?;
+        let status = status(&service)?;
+        if status.dwCurrentState != SERVICE_RUNNING || status.dwProcessId == 0 {
+            return Err(format!(
+                "the service is not running (state {})",
+                status.dwCurrentState
+            ));
+        }
+        if is_disabled(&service)? {
+            return Err("the service is disabled, so it could not be started again".to_string());
+        }
+        changeable(&service)?;
+        Ok(status.dwProcessId)
+    }
+
+    fn state(&self) -> Result<State, String> {
+        match status(&open()?)?.dwCurrentState {
+            SERVICE_STOPPED => Ok(State::Stopped),
+            SERVICE_RUNNING => Ok(State::Running),
+            SERVICE_START_PENDING => Ok(State::StartPending),
+            SERVICE_STOP_PENDING => Ok(State::StopPending),
+            other => Err(format!("the service is in state {other}")),
+        }
+    }
+
+    fn users(&self, host: u32) -> Result<Vec<User>, String> {
+        let files = self.files.clone();
+        let pids = within(QUESTION_BOUND, move || using(&files))?;
+        if pids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = processes()?;
+        Ok(pids
+            .into_iter()
+            .map(|pid| User {
+                pid,
+                ours: pid == host
+                    || (descends(&all, pid, host) && self.runs_ours(pid) == Some(true)),
+                name: all
+                    .get(&pid)
+                    .map_or_else(|| "a process that is gone".to_string(), |p| p.name.clone()),
+            })
+            .collect())
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        let service = open()?;
+        // SAFETY: a plain struct the call fills.
+        let ok = unsafe {
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            ControlService(service.0, SERVICE_CONTROL_STOP, &mut status)
+        };
+        match ok {
+            0 => Err(format!(
+                "stopping the service failed (error {})",
+                last_error()
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn start(&self) -> Result<(), String> {
+        let service = open()?;
+        // SAFETY: no arguments for the service.
+        match unsafe { StartServiceW(service.0, 0, ptr::null()) } {
+            0 => match last_error() {
+                1056 => Ok(()),
+                code => Err(format!("starting the service failed (error {code})")),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    fn remember(&self, stopped: bool) -> Result<(), String> {
+        (self.remember)(stopped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+
+    const HELD: &str = "ROOMLER_TEST_HOLD_FILE";
+
+    /// Not a test of its own: the other program of the tests below. It opens the
+    /// file it is told to, sharing everything or, with a `!` before the path, nothing,
+    /// says so, and stays until its stdin ends.
+    #[test]
+    fn hold_a_file_for_the_test_that_started_this() {
+        let Ok(path) = std::env::var(HELD) else {
+            return;
+        };
+        let share = if path.starts_with('!') { 0 } else { 7 };
+        let path = path.trim_start_matches('!');
+        let _held = (!path.is_empty()).then(|| {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut how = std::fs::OpenOptions::new();
+            how.read(true).share_mode(share).open(path).unwrap()
+        });
+        std::fs::write(std::env::var(format!("{HELD}_FLAG")).unwrap(), "open").unwrap();
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+
+    struct Other(Child);
+    impl Drop for Other {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// `exe`, a copy of this test program, holding `path` where there is one.
+    fn start(exe: &Path, path: Option<&Path>, dir: &Path) -> Other {
+        let path = path.map(|p| p.display().to_string());
+        start_with(exe, &path.unwrap_or_default(), dir)
+    }
+
+    fn start_with(exe: &Path, path: &str, dir: &Path) -> Other {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let flag = dir.join("flag");
+        let _ = std::fs::remove_file(&flag);
+        let child = Command::new(exe)
+            .args([
+                "--exact",
+                "service::tests::hold_a_file_for_the_test_that_started_this",
+            ])
+            .env(HELD, path)
+            .env(format!("{HELD}_FLAG"), &flag)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let other = Other(child);
+        for _ in 0..200 {
+            if flag.exists() {
+                return other;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the other program did not open the file");
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rmca-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn text(path: &Path) -> String {
+        path.display().to_string()
+    }
+
+    #[test]
+    fn a_plain_handle_and_a_running_image_are_both_found_and_nobody_else() {
+        let dir = folder("using");
+        let (held, run) = (dir.join("held.bin"), dir.join("run.exe"));
+        std::fs::write(&held, "x").unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &run).unwrap();
+        let files = [text(&held), text(&run), text(&dir.join("not-there.dll"))];
+        assert_eq!(using(&files), Ok(BTreeSet::new()));
+
+        let own = std::fs::File::open(&held).unwrap();
+        assert_eq!(using(&files), Ok(BTreeSet::new()), "not ourselves");
+        drop(own);
+
+        // Whatever it shares: with nothing shared nobody else gets to the file at all.
+        for share in ["", "!"] {
+            let path = format!("{share}{}", text(&held));
+            let other = start_with(&std::env::current_exe().unwrap(), &path, &dir);
+            assert_eq!(std::fs::File::open(&held).is_err(), share == "!");
+            assert_eq!(using(&files), Ok(BTreeSet::from([other.0.id()])));
+            drop(other);
+            assert_eq!(using(&files), Ok(BTreeSet::new()));
+        }
+
+        let runs = start(&run, None, &dir);
+        let clock = Instant::now();
+        assert_eq!(using(&files), Ok(BTreeSet::from([runs.0.id()])));
+        eprintln!(
+            "asked about three files over {} processes in {:?}",
+            processes().unwrap().len(),
+            clock.elapsed()
+        );
+        drop(runs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ours is the service's host, and of what it started only what runs from a file
+    /// of ours: a shell in a session of the service that has roomlerd.exe open is not.
+    #[test]
+    fn ours_goes_by_the_process_and_its_file_never_by_the_name() {
+        let dir = folder("ours");
+        let (held, run) = (dir.join("held.bin"), dir.join("run.exe"));
+        std::fs::write(&held, "x").unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &run).unwrap();
+        let quiet = |_: &str| {};
+        let remember = |_: bool| Ok(());
+        let live = |files: &[&Path], client| {
+            let files = files.iter().map(|p| text(p)).collect();
+            Live::new(files, client, &quiet, &remember)
+        };
+        let me = std::process::id();
+        let runs = start(&run, None, &dir);
+        let user = |m: &Live, host| m.users(host).unwrap().remove(0);
+
+        // This process plays the service's host.
+        let m = live(&[&held, &run], None);
+        assert!(
+            user(&m, me).ours,
+            "started by the host, from a file of ours"
+        );
+        assert!(user(&m, runs.0.id()).ours, "the host itself");
+        assert!(!user(&m, 4).ours, "nothing to do with the service");
+        assert_eq!(user(&m, me).name, "run.exe");
+        drop(runs);
+        let shell = start(&std::env::current_exe().unwrap(), Some(&held), &dir);
+        assert!(!user(&m, me).ours, "started by the host, from another file");
+
+        // And of the program that started msiexec: this process started `shell`.
+        let client = Some(shell.0.id());
+        assert_eq!(live(&[&held], client).launcher(), None);
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(live(&[&exe], client).launcher(), Some(me));
+        assert_eq!(live(&[&exe], None).launcher(), None);
+        drop(shell);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_question_that_hangs_is_given_up() {
+        assert_eq!(within(S, || Ok(7)), Ok(7));
+        const S: Duration = Duration::from_secs(5);
+        let clock = Instant::now();
+        let hung = within(Duration::from_millis(200), || {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(7)
+        });
+        assert!(hung.unwrap_err().contains("not answered"));
+        assert!(clock.elapsed() < Duration::from_secs(1));
+        assert!(
+            within(S, || -> Result<(), String> { panic!("on purpose") })
+                .unwrap_err()
+                .contains("panic")
+        );
+    }
+}

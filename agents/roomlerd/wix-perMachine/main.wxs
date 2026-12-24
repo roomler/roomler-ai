@@ -873,6 +873,58 @@
             Impersonate='no'
             Return='ignore' />
 
+        <!--
+          #5196: our service is stopped before Windows Installer looks for files in
+          use. With Restart Manager off (#5122, above) it looks itself: InstallValidate
+          goes through every module of every process, once for this product and once
+          more for the removal of the old one. On a PC with 1351 processes one look
+          took 7.5 min, and the update ran into the 10 min after which the updater's
+          watcher ends an installer. It looks only where a file of ours, by its path,
+          is open; with the service stopped before both looks they were gone (0.1 s,
+          measured with 300 processes of 141 modules each).
+
+          - StopServiceFirst (immediate, right before InstallValidate, because the old
+            product's look is over before anything deferred runs) stops the service
+            through the service manager and waits for its host to be gone. In the DLL,
+            not through the launcher as StopServiceForUpgrade: a program of ours that
+            runs is a file of ours in use. It works from every release, whatever its
+            roomlerd.exe knows. Immediate, so with the rights of who runs the MSI: an
+            upgrade by hand that asks for the administrator only later has none, and
+            goes on as before.
+          - It stops the service only where that spares the look. A program of somebody
+            else's that has a file of ours open brings it back, and the service would be
+            down all through it, so the action asks who has one open first, and once
+            more when the service is down. Whoever it finds, and any error, leaves the
+            service to StopServiceForUpgrade (agents/roomler-msi-ca/src/stop_first.rs).
+          - StartServiceAfterError and StartServiceAfterCancel start it again as the
+            install ends, where StopServiceFirst stopped it and nothing else has: a run
+            that ends before InstallInitialize has no rollback, and an immediate action
+            no partner in one. They run after a rollback, when the old files are back.
+
+          Not in an uninstall: the stop of an ephemeral device takes its row, and a
+          person can still cancel at that point. The property is private, so no
+          command line sets it. All three are Return="ignore", and succeed after a
+          logged miss.
+        -->
+        <CustomAction
+            Id='StopServiceFirst'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='StopServiceFirst'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='StartServiceAfterError'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='StartServiceAgain'
+            Execute='immediate'
+            Return='ignore' />
+        <CustomAction
+            Id='StartServiceAfterCancel'
+            BinaryKey='RoomlerMsiCa'
+            DllEntry='StartServiceAgain'
+            Execute='immediate'
+            Return='ignore' />
+
         <InstallExecuteSequence>
             <!-- #5122: before anything can decide that a restart is needed. -->
             <Custom Action='SilentRunNeverRestarts' Before='FindRelatedProducts'>
@@ -890,6 +942,19 @@
             <!-- #5113: the mode RollbackSystemContext puts back. -->
             <Custom Action='CaptureSystemContext' Before='InstallInitialize'>
                 ENABLE_SYSTEM_CONTEXT="1" AND NOT (REMOVE="ALL")
+            </Custom>
+            <!--
+              #5196: right before the look for files in use, after everything else that
+              comes before it, and back up on both ways out.
+            -->
+            <Custom Action='StopServiceFirst' Before='InstallValidate'>
+                (WIX_UPGRADE_DETECTED OR Installed) AND NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE="ALL")
+            </Custom>
+            <Custom Action='StartServiceAfterError' OnExit='error'>
+                RoomlerServiceStopped
+            </Custom>
+            <Custom Action='StartServiceAfterCancel' OnExit='cancel'>
+                RoomlerServiceStopped
             </Custom>
             <!-- #4196: the files that stay, then their boot-time deletes out. -->
             <Custom Action='ListInstalledFiles' After='InstallValidate'>

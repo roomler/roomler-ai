@@ -4,7 +4,7 @@ license = "MPL-2.0"
 publish = false
 version.workspace = true
 edition.workspace = true
-description = "The per-Machine MSI's custom actions that carry the Roomler service's Environment across a major upgrade (#3375), tell a rollback the SystemContext mode from before the install (#5113), and keep the files an install puts in place across the next boot (#4196, #5128, #5133)."
+description = "The per-Machine MSI's custom actions that carry the Roomler service's Environment across a major upgrade (#3375), tell a rollback the SystemContext mode from before the install (#5113), stop the service before Windows Installer looks for files in use (#5196), and keep the files an install puts in place across the next boot (#4196, #5128, #5133)."
 
 # msiexec loads this DLL from the MSI's Binary table, on a machine that may have
 # no VC++ redistributable, so the release lane and installer-smoke build it with
@@ -25,11 +25,21 @@ roomler-boot-ops = { path = "../../crates/boot-ops" }
 
 [target.'cfg(windows)'.dependencies]
 # Bindings-only, on the 0.59 line the agent already compiles in every Windows
-# build. msi.dll and advapi32.dll are System32's, so the import audit passes them.
+# build. msi.dll, advapi32.dll and ntdll.dll are System32's, so the import audit
+# passes them.
 windows-sys = { version = "0.59", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Threading",
 ] }
 
 # build.rs embeds a Windows VERSIONINFO resource: AV scans the DLL where
