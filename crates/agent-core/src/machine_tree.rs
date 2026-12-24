@@ -114,7 +114,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 pub mod held;
 #[cfg(windows)]
-pub use held::{HeldEntry, HeldPath, Seal, TreeRemoval, Why};
+pub use held::{FileId, HeldEntry, HeldPath, Seal, TreeRemoval, Why};
 
 /// `S-1-5-18`, LocalSystem.
 pub const SYSTEM: &str = "S-1-5-18";

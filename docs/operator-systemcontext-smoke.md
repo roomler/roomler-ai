@@ -311,7 +311,7 @@ Since FR-145 P3a, a process running as SYSTEM, or elevated, writes the machine c
 `.prev`, the attempt record, the machine attention file (`needs-attention.txt`, which Users may
 read) and the companion's launch marker below the folder that holds each, held by handle at the
 end of a walk from `C:\ProgramData` that never passes through a link
-(`crates/agent-core/src/machine_tree/held.rs:477`). When `C:\ProgramData\roomler` or the machine
+(`crates/agent-core/src/machine_tree/held.rs:485`). When `C:\ProgramData\roomler` or the machine
 folder is owned by an account that is not an administrator of this computer, each of them stops
 before it changes anything, and a save says why (step 6). The repair, the adoption and Setup's
 seal of `C:\ProgramData\roomler` open what they change below the same kind of walk.

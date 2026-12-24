@@ -160,6 +160,32 @@ impl Tracker {
     }
 }
 
+/// #3701 — one reading for [`Tracker::observe`]: the idle clock, and the
+/// ticks of the machine's inputs, read in THAT order. The input arbiter notes
+/// an input before it injects it, so the note of every input the clock shows
+/// is there by the time the notes are read. The other way round, the
+/// controller's input that landed between the two reads was a person's.
+pub fn clock_then_notes<const N: usize>(
+    clock: impl FnOnce() -> Option<u32>,
+    notes: impl FnOnce(u32) -> [Option<u32>; N],
+) -> Option<(u32, [Option<u32>; N])> {
+    let input = clock()?;
+    Some((input, notes(input)))
+}
+
+/// The ticks of the controller's latest injection and keep busy's latest move.
+#[cfg(any(
+    target_os = "windows",
+    all(target_os = "linux", feature = "enigo-input"),
+    all(target_os = "macos", feature = "enigo-input")
+))]
+fn machine_ticks() -> [Option<u32>; 2] {
+    [
+        crate::keep_busy::last_remote_input_tick(),
+        crate::keep_busy::last_own_move_tick(),
+    ]
+}
+
 #[cfg(any(
     target_os = "windows",
     all(target_os = "linux", feature = "enigo-input"),
@@ -314,12 +340,10 @@ mod mac_idle {
 #[cfg(all(target_os = "macos", feature = "enigo-input"))]
 fn sample() -> crate::lock_state::LockedOrSecure {
     let locked = crate::keep_busy::mac_screen_locked().unwrap_or(false);
-    let machine = [
-        crate::keep_busy::last_remote_input_tick(),
-        crate::keep_busy::last_own_move_tick(),
-    ];
     let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(input) = mac_idle::last_input_tick(os_tick()) {
+    if let Some((input, machine)) =
+        clock_then_notes(|| mac_idle::last_input_tick(os_tick()), |_| machine_ticks())
+    {
         t.observe(input, &machine);
     }
     t.observe_lock(locked, os_tick());
@@ -351,12 +375,8 @@ fn sample(caller: crate::lock_state::Caller) -> crate::lock_state::LockedOrSecur
 /// Windows: the idle clock, and a lock already read, into the tracker.
 #[cfg(target_os = "windows")]
 fn note(read: crate::lock_state::LockedOrSecure) {
-    let machine = [
-        crate::keep_busy::last_remote_input_tick(),
-        crate::keep_busy::last_own_move_tick(),
-    ];
     let mut t = TRACKER.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(input) = last_input_tick() {
+    if let Some((input, machine)) = clock_then_notes(last_input_tick, |_| machine_ticks()) {
         t.observe(input, &machine);
     }
     t.observe_lock(lock_seen(read), os_tick());
@@ -408,22 +428,17 @@ pub fn note_linux_lock_hint(locked: bool) {
 #[cfg(all(target_os = "linux", feature = "enigo-input"))]
 fn sample() -> crate::lock_state::LockedOrSecure {
     let locked = LINUX_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
-    let input = x11_idle::last_input_tick(os_tick());
-    if let Some(input) = input {
+    let read = clock_then_notes(|| x11_idle::last_input_tick(os_tick()), |_| machine_ticks());
+    if let Some((input, [remote, own])) = read {
         // An input inside display match's own mode switch was the switch's:
         // the X server clamping the pointer into a smaller mode moves the idle
         // clock as a person would (FR-97 §8, 0.4.148's release check).
         let switched =
             crate::display_match::own_switch_explains(input, MACHINE_SLACK_MS).then_some(input);
-        let machine = [
-            crate::keep_busy::last_remote_input_tick(),
-            crate::keep_busy::last_own_move_tick(),
-            switched,
-        ];
         TRACKER
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .observe(input, &machine);
+            .observe(input, &[remote, own, switched]);
     }
     crate::lock_state::LockedOrSecure::hint(locked)
 }
@@ -591,6 +606,28 @@ mod tests {
     use super::*;
 
     const WINDOW: Duration = Duration::from_secs(300);
+
+    /// #3701 — the controller moves the pointer, after two quiet minutes, just
+    /// as a reading is made: the arbiter's note, then the input on the clock.
+    /// Read in the other order, that input was a person's, display match
+    /// handed the screen back, and the click behind the move missed.
+    #[test]
+    fn an_input_that_lands_during_a_reading_is_still_the_machines() {
+        let note = std::cell::Cell::new(None);
+        let mut t = Tracker::default();
+        t.observe(1_000, &[]);
+        let (input, machine) = clock_then_notes(
+            || {
+                note.set(Some(400_000));
+                Some(400_001)
+            },
+            |_| [note.get(), None],
+        )
+        .unwrap();
+        t.observe(input, &machine);
+        assert_eq!(t.person_ms_ago(401_000), Some(400_000));
+        assert!(clock_then_notes(|| None, |_| [None]).is_none());
+    }
 
     /// FR-97 P3e-2 — the X server says how long ago, so "now minus that"
     /// moves by each read's latency. Unheld, every reading would be a new
