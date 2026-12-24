@@ -498,7 +498,7 @@ asset_field_for() {
 download() {
     url="$1"; out="$2"
     say "downloading $(basename "$out")"
-    curl -fsSL -o "$out" "$url"
+    fetch "$url" "$out"
 }
 
 # FR-129 A4 — how the dry run spells the enroll's credential.
@@ -657,7 +657,7 @@ restart_old_user_daemon() {
 install_daemon_linux() {
     releases="$STAGE/releases.json"
     say "resolving the latest roomlerd release from $SERVER"
-    curl -fsSL -o "$releases" "$SERVER/api/agent/latest-release"
+    fetch "$SERVER/api/agent/latest-release" "$releases"
 
     # Two axes, same rules as the agent's own updater
     # (docs/linux-self-update.md): the arch we are running, and a format this
@@ -855,7 +855,7 @@ place_system_config() {
 install_daemon_macos() {
     releases="$STAGE/releases.json"
     say "resolving the latest roomlerd release from $SERVER"
-    curl -fsSL -o "$releases" "$SERVER/api/agent/latest-release"
+    fetch "$SERVER/api/agent/latest-release" "$releases"
     url="$(asset_field_for "$releases" 'aarch64-apple-darwin[^"]*\.pkg' browser_download_url)"
     digest="$(asset_field_for "$releases" 'aarch64-apple-darwin[^"]*\.pkg' digest)"
     [ -n "$url" ] || { echo "error: no macOS .pkg asset in the latest roomlerd release" >&2; exit 1; }
@@ -1297,8 +1297,8 @@ install_tunnel_linux() {
     # aarch64 builds start with the first tunnel release that has them; before
     # it the proxy answers 404, which on its own says nothing.
     if [ "$tunnel_tar" = linux-aarch64 ] &&
-        ! curl -fs -o /dev/null "$SERVER/api/tunnel/installer/linux-aarch64/health?version=latest"; then
-        echo "error: $SERVER serves no aarch64 build of the roomler CLI yet (its latest tunnel release has none)" >&2
+        ! fetch "$SERVER/api/tunnel/installer/linux-aarch64/health?version=latest" /dev/null; then
+        [ "$fetch_code" != 404 ] || echo "error: $SERVER serves no aarch64 build of the roomler CLI yet (its latest tunnel release has none)" >&2
         exit 1
     fi
     if command -v dpkg >/dev/null 2>&1; then
@@ -1497,7 +1497,7 @@ install_desktop_linux() {
         return 0
     fi
     desktop_pkg="$STAGE/roomler-desktop.${desktop_ext}"
-    download "$desktop_url" "$desktop_pkg"
+    download "$desktop_url" "$desktop_pkg" || { warn "skipping the companion (the daemon is unaffected)"; return 0; }
     verify_sha256 "$desktop_pkg" "$desktop_digest"
 
     if [ "$DOWNLOAD_ONLY" = 1 ]; then
@@ -2225,6 +2225,39 @@ if [ "$UNINSTALL" = 1 ]; then
     esac
     uninstall_finish
 fi
+
+# #3509 — every download of this script. One error GitHub's edge had kept for
+# one address, or one body cut part-way, used to end the install. So up to
+# three tries, 2 s and then 5 s apart, and only where a moment can change the
+# answer: a server's error (5xx), "too many" (429), or a connection or a body
+# that broke off, which curl reports when fewer bytes came than were announced.
+# Any other answer is final at once: a 404 above all, a certificate, a full disk.
+# The kept error was the exact address's, so a later try of an address with no
+# query of its own gets one. That changes no check: the caller still holds the
+# file against the digest the release names. Returns curl's exit code, with the
+# HTTP status in fetch_code.
+fetch() {
+    fetch_n=1; fetch_from="$1"
+    while :; do
+        fetch_rc=0
+        fetch_code="$(curl -fsSL --connect-timeout 20 -w '%{http_code}' -o "$2" "$fetch_from")" || fetch_rc=$?
+        [ "$fetch_rc" != 0 ] || return 0
+        fetch_why="the connection failed or broke off (curl $fetch_rc)"
+        [ "$fetch_rc" != 22 ] || fetch_why="the server answered $fetch_code"
+        case "$fetch_rc:$fetch_code" in
+            22:5??|22:408|22:429) ;;
+            5:*|6:*|7:*|16:*|18:*|28:*|35:*|52:*|55:*|56:*|92:*) ;;
+            *) break ;;
+        esac
+        [ "$fetch_n" -lt 3 ] || break
+        fetch_wait=$((fetch_n * 3 - 1)); fetch_n=$((fetch_n + 1))
+        warn "$fetch_why; try $fetch_n of 3 in $fetch_wait s"
+        sleep "$fetch_wait"
+        case "$1" in *\?*) ;; *) fetch_from="$1?retry=$$-$fetch_n" ;; esac
+    done
+    echo "error: could not fetch $1: $fetch_why (tries: $fetch_n)" >&2
+    return "$fetch_rc"
+}
 
 HALF=""
 [ "$PRIV_STEPS" = 1 ] && HALF=" half=privileged"

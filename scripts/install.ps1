@@ -180,7 +180,7 @@ function Ensure-VcRuntime {
     }
     $redist = Join-Path $stage 'vc_redist.x64.exe'
     Say "downloading the Microsoft VC++ runtime (aka.ms/vs/17/release/vc_redist.x64.exe)"
-    Invoke-WebRequest -UseBasicParsing 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $redist
+    Get-Remote 'https://aka.ms/vs/17/release/vc_redist.x64.exe' $redist
     Say "installing the VC++ runtime (quiet)"
     $p = Start-Process -FilePath $redist -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
     if ($p.ExitCode -eq 1638) {
@@ -257,12 +257,12 @@ function Install-Daemon {
     $flavour = 'permachine'
     if ($Role -eq 'daemon-user') { $flavour = 'peruser' }
     Say "resolving the latest $flavour MSI from $Server"
-    $health = Invoke-RestMethod -UseBasicParsing "$Server/api/agent/installer/$flavour/health?version=latest"
+    $health = Get-Remote "$Server/api/agent/installer/$flavour/health?version=latest"
     $msi = Join-Path $stage $health.filename
     # The file name carries the version; the release tag is a wire name, not
     # something to show (FR-133).
     Say ("downloading " + $health.filename)
-    Invoke-WebRequest -UseBasicParsing ($Server + $health.uri) -OutFile $msi
+    Get-Remote ($Server + $health.uri) $msi $health.size
     Assert-Sha256 -File $msi -Digest $health.digest
 
     $sysCtx = '0'
@@ -403,7 +403,7 @@ function Install-Daemon {
 function Install-Desktop([string]$InstallDir) {
     Say "resolving roomler-desktop from $Server"
     try {
-        $releases = Invoke-RestMethod -UseBasicParsing "$Server/api/agent/latest-release"
+        $releases = Get-Remote "$Server/api/agent/latest-release"
         $asset = $null
         foreach ($r in $releases) {
             if ($r.tag_name -notlike 'agent-v*' -or $r.draft) { continue }
@@ -415,7 +415,7 @@ function Install-Desktop([string]$InstallDir) {
         if (-not $asset) { Warn "no roomler-desktop asset found in the recent roomlerd releases -- skipped"; return }
         $exe = Join-Path $stage 'roomler-desktop.exe'
         Say ("downloading " + $asset.name)
-        Invoke-WebRequest -UseBasicParsing $asset.browser_download_url -OutFile $exe
+        Get-Remote $asset.browser_download_url $exe $asset.size
         Assert-Sha256 -File $exe -Digest $asset.digest
         Copy-Item $exe (Join-Path $InstallDir 'roomler-desktop.exe') -Force
         Say "placed roomler-desktop.exe in $InstallDir"
@@ -432,10 +432,10 @@ function Install-Desktop([string]$InstallDir) {
 
 function Install-TunnelClient {
     Say "resolving the CLI zip via $Server/api/tunnel/installer/windows-x86_64/health"
-    $health = Invoke-RestMethod -UseBasicParsing "$Server/api/tunnel/installer/windows-x86_64/health?version=latest"
+    $health = Get-Remote "$Server/api/tunnel/installer/windows-x86_64/health?version=latest"
     $zip = Join-Path $stage $health.filename
     Say ("downloading " + $health.filename + " (tag " + $health.tag + ")")
-    Invoke-WebRequest -UseBasicParsing ($Server + $health.uri) -OutFile $zip
+    Get-Remote ($Server + $health.uri) $zip $health.size
     Assert-Sha256 -File $zip -Digest $health.digest
 
     # The roomler-setup wizard's canonical per-user install root -- a
@@ -621,6 +621,42 @@ function Uninstall-Roomler {
                 Say "removed $tcRoot"
             }
         } catch { Warn "tunnel-client cleanup: $_" }
+    }
+}
+
+# #3509 -- every download of this script: to a file, or with no file the JSON
+# answer. One error GitHub's edge had kept for one address, or one body cut
+# part-way, used to end the install. So up to three tries, 2 s and then 5 s
+# apart, and only where a moment can change the answer: a server's error (5xx),
+# "too many" (429), no connection, or a file shorter than the size the release
+# names (Windows PowerShell 5.1 can end such a download without an error). Any
+# other answer is final at once, a 404 above all. The kept error was the exact
+# address's, so a later try of an address with no query of its own gets one.
+# That changes no check: the caller still holds the file against its digest.
+function Get-Remote([string]$Uri, [string]$OutFile, [long]$Size) {
+    $from = $Uri
+    for ($try = 1; ; $try++) {
+        $final = $false
+        try {
+            if (-not $OutFile) { return Invoke-RestMethod -UseBasicParsing $from }
+            Invoke-WebRequest -UseBasicParsing $from -OutFile $OutFile
+            $got = (Get-Item -LiteralPath $OutFile).Length
+            if (-not $Size -or $got -eq $Size) { return }
+            $why = "it ended after $got of $Size bytes"
+        } catch {
+            $why = $_.Exception.Message
+            $answer = $_.Exception.PSObject.Properties['Response']
+            if ($answer -and $answer.Value) {
+                $status = [int]$answer.Value.StatusCode
+                $why = "the server answered $status"
+                $final = ($status -lt 500) -and ($status -notin 408, 429)
+            }
+        }
+        if ($final -or $try -eq 3) { throw "could not fetch ${Uri}: $why (tries: $try)" }
+        $wait = $try * 3 - 1
+        Warn "$why; try $($try + 1) of 3 in $wait s"
+        Start-Sleep -Seconds $wait
+        if (-not $Uri.Contains('?')) { $from = $Uri + "?retry=$PID-$($try + 1)" }
     }
 }
 

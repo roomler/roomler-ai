@@ -413,6 +413,22 @@ also fetches the Visual C++ runtime from `aka.ms` when it is missing
 So a daemon host that reaches roomler.ai needs `github.com` and `release-assets.githubusercontent.com`,
 and not `api.github.com`.
 
+**When a download fails** (#3509). GitHub's edge once kept a 504 for minutes under one asset's exact
+address, and a body can end part-way. Who asks again, and how often:
+
+| Who | Tries | Asks again after | Then |
+|---|---|---|---|
+| `install.sh` (`fetch`), `install.ps1` (`Get-Remote`) | 3, after 2 s and 5 s | a 5xx, 408 or 429, no connection, a body shorter than announced | the error names the address, the last answer and the tries |
+| the server's installer routes (`open`, `crates/modules/fleet/src/asset_stream.rs`) | 3, after 1 s and 3 s, none later than 30 s | a 5xx, 408 or 429, or no answer. Not a body that breaks off: the caller sees it end short | a 500 that says the same |
+| the wizard, the daemon's updater, `roomler self-update` | 1 | | the wizard's Retry; the updater's next check |
+
+A 404, or any other answer, is final at once. A later try of an address with no query of its own gets
+`?retry=…`, which leaves the address the error was kept for. Each check of the bytes stays as it is and
+follows the last try. `scripts/install-fetch-check.cjs` runs the two scripts' own functions against a
+local server that fails in these ways, under dash, bash, Windows PowerShell 5.1 and PowerShell 7 (CI:
+`install-fetch`). A short body needs the size the release names: Windows PowerShell 5.1's
+`Invoke-WebRequest` ends one without an error.
+
 `machine_id` is a stable hardware hash and `(tenant_id, machine_id)` is unique —
 re-running an installer on a known machine reuses its identity instead of
 duplicating it.
@@ -3337,7 +3353,7 @@ flowchart TD
 
 | Rule | Where | Why |
 |---|---|---|
-| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2291` | the shell has read every byte before the first command runs |
+| The whole script, below the header's comments, is one function, `main` | `scripts/install.sh:94` to `:2324` | the shell has read every byte before the first command runs |
 | Its first statement is `exec </dev/null` | `:94` | what it starts reads an end of file in every mode: piped, from a file (where stdin would be the person's keystrokes) and from the wizard |
 | The last line, `main "$@"`, is its only call, and nothing follows it | `:2292` | dash runs bytes that arrive in the same read as the call, and any shell runs them from a file |
 | Its last statement is `exit` | `:2290` | a byte after the last line never runs, whatever path `main` takes |
