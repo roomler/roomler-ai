@@ -48,6 +48,15 @@ pub trait RelayConnObserver {
         to: &str,
         ignore_result: bool,
     ) -> Result<TransactionResult, Error>;
+    /// Roomler patch (#4971): sends a request and returns where its result
+    /// comes, so that its caller waits with no lock on the observer, which
+    /// every send takes.
+    async fn start_transaction(
+        &mut self,
+        msg: &Message,
+        to: &str,
+        ignore_result: bool,
+    ) -> Result<Option<mpsc::Receiver<TransactionResult>>, Error>;
 }
 
 /// `RelayConnConfig` is a set of configuration params used by [`RelayConn::new()`].
@@ -236,7 +245,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
         result?;
 
         let number = {
-            let (bind_st, bind_at, bind_number, bind_addr) = {
+            let (bind_st, bind_due, bind_at, bind_number, bind_addr) = {
                 let mut binding_mgr = self.binding_mgr.lock().await;
                 let b = if let Some(b) = binding_mgr.find_by_addr(&addr) {
                     b
@@ -245,7 +254,8 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                         .create(addr)
                         .ok_or_else(|| Error::Other("Addr not found".to_owned()))?
                 };
-                (b.state(), b.refreshed_at(), b.number, b.addr)
+                let bind_due = b.bind_is_due(Instant::now());
+                (b.state(), bind_due, b.refreshed_at(), b.number, b.addr)
             };
 
             if bind_st == BindingState::Idle
@@ -255,7 +265,8 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                 // block only callers with the same binding until
                 // the binding transaction has been complete
                 // binding state may have been changed while waiting. check again.
-                if bind_st == BindingState::Idle {
+                // Roomler patch (#4971): a bind that failed is tried again.
+                if bind_due {
                     let binding_mgr = Arc::clone(&self.binding_mgr);
                     let rc_obs = Arc::clone(&self.obs);
                     let nonce = self.nonce.clone();
@@ -279,16 +290,16 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                         {
                             let mut bm = binding_mgr.lock().await;
                             if let Err(err) = result {
-                                if Error::ErrUnexpectedResponse != err {
-                                    bm.delete_by_addr(&bind_addr);
-                                } else if let Some(b) = bm.get_by_addr(&bind_addr) {
-                                    b.set_state(BindingState::Failed);
+                                // Roomler patch (#4971): upstream forgot the
+                                // channel here on most errors.
+                                if let Some(b) = bm.get_by_addr(&bind_addr) {
+                                    b.bind_failed(Instant::now());
                                 }
 
                                 // keep going...
                                 log::warn!("bind() failed: {}", err);
                             } else if let Some(b) = bm.get_by_addr(&bind_addr) {
-                                b.set_state(BindingState::Ready);
+                                b.bound(Instant::now());
                             }
                         }
                     });
@@ -338,17 +349,15 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                     {
                         let mut bm = binding_mgr.lock().await;
                         if let Err(err) = result {
-                            if Error::ErrUnexpectedResponse != err {
-                                bm.delete_by_addr(&bind_addr);
-                            } else if let Some(b) = bm.get_by_addr(&bind_addr) {
-                                b.set_state(BindingState::Failed);
+                            // Roomler patch (#4971): and here.
+                            if let Some(b) = bm.get_by_addr(&bind_addr) {
+                                b.bind_failed(Instant::now());
                             }
 
                             // keep going...
                             log::warn!("bind() for refresh failed: {}", err);
                         } else if let Some(b) = bm.get_by_addr(&bind_addr) {
-                            b.set_refreshed_at(Instant::now());
-                            b.set_state(BindingState::Ready);
+                            b.bound(Instant::now());
                         }
                     }
                 });
@@ -566,10 +575,17 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
         };
 
         log::debug!("UDPConn.bind call PerformTransaction 1");
-        let tr_res = {
+        // Roomler patch (#4971): the wait for the answer, up to 8.6 s where
+        // none comes, holds no lock. Upstream held the observer's, and no send
+        // left the client meanwhile.
+        let result_ch_rx = {
             let mut obs = rc_obs.lock().await;
-            obs.perform_transaction(&msg, &turn_server_addr, false)
+            obs.start_transaction(&msg, &turn_server_addr, false)
                 .await?
+        };
+        let tr_res = match result_ch_rx {
+            Some(mut rx) => rx.recv().await.ok_or(Error::ErrTransactionClosed)?,
+            None => return Err(Error::ErrWaitForResultOnNonResultTransaction),
         };
 
         let res = tr_res.msg;

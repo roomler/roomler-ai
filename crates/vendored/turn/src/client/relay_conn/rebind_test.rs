@@ -336,3 +336,34 @@ async fn a_request_that_cannot_be_sent_leaves_no_transaction() {
     assert_eq!(tr_map.lock().await.size(), 0);
     c.client.close().await.unwrap();
 }
+
+/// A failed bind is tried again after 2 s, then after twice as long each time,
+/// up to a minute, for as long as it fails; and from 2 s again once a channel
+/// was bound. A send a second for ten minutes, on a clock of the cell's own.
+#[test]
+fn a_failed_bind_waits_longer_each_time_up_to_a_minute() {
+    let mut bm = BindingManager::new();
+    let peer = SocketAddr::from(([127, 0, 0, 1], 1234));
+    bm.create(peer).unwrap();
+    let b = bm.get_by_addr(&peer).unwrap();
+    let t0 = Instant::now();
+    let at = |second: u64| t0 + Duration::from_secs(second);
+
+    let mut asked = vec![];
+    for second in 0..600 {
+        if b.bind_is_due(at(second)) {
+            asked.push(second);
+            b.bind_failed(at(second));
+        }
+    }
+    assert_eq!(
+        asked,
+        [0, 2, 6, 14, 30, 62, 122, 182, 242, 302, 362, 422, 482, 542]
+    );
+
+    b.bound(at(600));
+    assert!(!b.bind_is_due(at(700)), "a bound channel asks for no bind");
+    b.bind_failed(at(900));
+    assert!(!b.bind_is_due(at(901)));
+    assert!(b.bind_is_due(at(902)));
+}
