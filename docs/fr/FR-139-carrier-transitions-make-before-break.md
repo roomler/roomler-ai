@@ -569,8 +569,9 @@ path's delay and the `/derp` socket's registration time:
 | from about 1.4 s | a false *moved*: the peer's packets are there before its initiation | a strike, and both ends on `/derp` until the holdoff ends. No split. A socket that registers 0.5 s or more after the peer's birth reads *stay* here too, read up to 2 s |
 
 A real move costs what it did (§3.10): 0.65 s for a peer with traffic, 2.1 s for an idle one, in the same runs.
-With 5 % of the packets lost each way, 32 of 32 restarts, over a 4 ms and a 700 ms round trip, kept the pair
-direct with no strike.
+With 5 % of the packets lost each way, 64 restarts over a 4 ms and a 700 ms round trip split no pair, and 63 of
+them kept it direct with no strike. In the other one, over 700 ms, the peer's first initiation did not arrive, so
+its packets came first: a false *moved*, as in the last row.
 
 The grace stays the follow's first gate, so §3.6's reverse row with P1 alone heals when the grace ends. The
 *moved* line is a WARN, as the follow's line is today, because the packaged Linux default writes the overlay's
