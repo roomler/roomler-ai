@@ -2721,7 +2721,7 @@ them. The worker says so once at its start: `logging: this console has no window
 every line goes to the log file, stderr's too (#3438)`.
 
 `a_console_with_no_window_gets_no_line_and_stderr_reaches_the_log`
-(`crates/agent-core/src/logging.rs:2670`) pins it. It runs its own test binary again with
+(`crates/agent-core/src/logging.rs:2675`) pins it. It runs its own test binary again with
 `CREATE_NO_WINDOW`, hands the child that console as its stdout and stderr, and reads the
 console's text back; a control line proves the console is read at all. It runs in the
 Windows lane's `logging::tests::stderr_capture` step.
@@ -2846,13 +2846,13 @@ the RC data channel's `logs:fetch` reads only the serving process's own `roomler
 (`agents/roomlerd/src/logs_fetch.rs:52`), and an installer step starts no log upload (a
 follow-up of #3230).
 
-`logging::tests::installer_log` (`crates/agent-core/src/logging.rs:2036`) pins the folder and
+`logging::tests::installer_log` (`crates/agent-core/src/logging.rs:2041`) pins the folder and
 the names, the prune and the source. It runs a failing step in a child with stdout on `NUL`,
 as under msiexec, and finds its start line, all 20,000 of its lines, its answer and its whole
-error chain in the file (`crates/agent-core/src/logging.rs:2245`); run with a console, the same
-step shows what it always showed (`crates/agent-core/src/logging.rs:2311`). A daemon's `init`,
+error chain in the file (`crates/agent-core/src/logging.rs:2250`); run with a console, the same
+step shows what it always showed (`crates/agent-core/src/logging.rs:2316`). A daemon's `init`,
 run in a child with a log file and a console, leaves tracing at the default filter's own level,
-INFO, not TRACE (`crates/agent-core/src/logging.rs:2354`). The Windows lane runs the module
+INFO, not TRACE (`crates/agent-core/src/logging.rs:2359`). The Windows lane runs the module
 beside `stderr_capture` (`.github/workflows/ci.yml:2070`). In `roomlerd`,
 `the_log_role_of_each_command` (`agents/roomlerd/src/app.rs:8619`) and
 `a_failed_step_ends_with_its_whole_chain_and_its_exit_code` (`agents/roomlerd/src/app.rs:8659`)
@@ -2971,7 +2971,7 @@ What holds it:
 | every per-Machine EXE custom action names `roomlerdw_exe`, the per-user ones too except their two rollback actions, and both MSIs ship the launcher's component | `every_msi_step_runs_the_windowless_launcher`, `agents/roomlerd/src/app.rs:8485` |
 | the BUILT per-Machine MSI's `CustomAction` table: nine EXE actions, all from `roomlerdw_exe`, `EnableSystemContext` without `msidbCustomActionTypeContinue`; the built launcher hands back `--version`'s 0, an unknown verb's 2, its own 127000002 with no `roomlerd.exe` beside it, and 127000216 within 20 s beside one that is a text file | installer-smoke, `.github/workflows/installer-smoke.yml:1050` |
 | over the seven per-Machine installer runs on the hosted runner, each verb starts as often as the sequence says (7 `cleanup-legacy-install`, 7 `service install`, 3 `service uninstall`, 2 `service stop --for-upgrade`, 2 `enable-`, 1 `disable-` and 4 `keep-system-context`), and every start line says `console_window=no`; the installed `roomlerd.exe`, started in a console of its own, says `yes` | installer-smoke, `.github/workflows/installer-smoke.yml:1901` |
-| a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2278` |
+| a step started as the launcher starts it says `console_window=no` and leaves its whole record | `a_step_the_launcher_starts_says_its_console_has_no_window`, `crates/agent-core/src/logging.rs:2283` |
 | the launcher is in both shipping MSIs' payloads | release-agent's import audit, `.github/workflows/release-agent.yml:2108`, `:2156` |
 
 The console programs the daemon itself starts on these paths (`sc`, `taskkill`, `powershell`, the
@@ -6120,8 +6120,8 @@ never saw the real daemon's codes.
 Each place has a test that writes one event with a field through the function its
 start-up uses, into a buffer, under a scoped subscriber, and finds no ESC with colour off
 and the codes with colour on: the daemon's compact layer on stdout and through the
-log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2772`,
-`:2777`, `:2783`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
+log-file branch's filtered writer, #3230 (`crates/agent-core/src/logging.rs:2777`,
+`:2782`, `:2788`), the companion (`agents/roomler-desktop/src/desktop_log.rs:333`), the
 CLI (`agents/roomler-cli/src/cli.rs:2499`) and the relay
 (`crates/derp-relay/src/main.rs:2732`). The wizard's binary has no tests (`test = false`,
 the UAC naming rule), so its chain is read, not run.

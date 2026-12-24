@@ -418,14 +418,14 @@ with nothing reading it. Linux and macOS never report the ICMP on an unconnected
 
 | Loop | Its socket in the daemon | Upstream, on a receive error | Since #4964 |
 |---|---|---|---|
-| the client's, `listen` (`crates/vendored/turn/src/client/mod.rs:230`) | a relay candidate's own UDP socket (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:972`); the underlay of tunnel-core's `TurnRelayConn` (`crates/tunnel-core/src/transport/relay.rs:476`); over TURNS/TCP, the adapter (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:1006`, `crates/tunnel-core/src/transport/relay.rs:969`) | ended, with the allocation still refreshed, so its relay went silent | on a UDP socket, reads on past the set; over TURNS/TCP, ends as upstream's did |
+| the client's, `listen` (`crates/vendored/turn/src/client/mod.rs:245`) | a relay candidate's own UDP socket (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:972`); the underlay of tunnel-core's `TurnRelayConn` (`crates/tunnel-core/src/transport/relay.rs:476`); over TURNS/TCP, the adapter (`crates/vendored/webrtc-ice/src/agent/agent_gather.rs:1006`, `crates/tunnel-core/src/transport/relay.rs:969`) | ended, with the allocation still refreshed, so its relay went silent | on a UDP socket, reads on past the set; over TURNS/TCP, ends as upstream's did |
 | the server's, `read_loop` (`crates/vendored/turn/src/server/mod.rs:144`) | the loopback TURN host's socket (`crates/tunnel-core/src/transport/turn_host.rs:98`), which every agent hosts (`agents/roomlerd/src/rc_local_turn.rs`) | ended, closed every allocation (`crates/vendored/turn/src/server/mod.rs:230`) and answered no one again | reads on past the set |
 | an allocation's, `packet_handler` (`crates/vendored/turn/src/allocation/mod.rs:344`) | the relay socket of each allocation on that host | ended and removed the allocation (`crates/vendored/turn/src/allocation/mod.rs:377`) | reads on past the set |
 
 The client's loop also ended on the first datagram it could not handle, on every platform: a
 STUN request, a malformed message, ChannelData on a channel it never bound, each a
 `handle_inbound` error. It now drops that datagram and reads on, on any conn
-(`crates/vendored/turn/src/client/mod.rs:291`).
+(`crates/vendored/turn/src/client/mod.rs:306`).
 
 ```mermaid
 sequenceDiagram
@@ -536,13 +536,37 @@ off-link address, whose ICMP comes from the first router, and the tests bind loo
 - webrtc-ice's UDP mux worker (`crates/vendored/webrtc-ice/src/udp_mux/mod.rs:206-209`) has the
   same shape: it ends on the first receive error that is not a timeout. The daemon configures
   no UDP mux, so it never runs, and #4964 changes nothing there.
-- A channel the client forgot. When a ChannelBind or its refresh fails with no error response, a
-  transaction timeout or a send error, the client forgets the channel
-  (`crates/vendored/turn/src/client/relay_conn.rs:276-283`, `:335-345`). The peer's ChannelData
-  on it is then dropped (`crates/vendored/turn/src/client/mod.rs:428-430`) until the server's
-  channel expires, up to about 5 minutes. The loop survives this but does not recover from it,
-  and sends still succeed, so nothing above it re-allocates. #4971 tracks the code fix.
 - The fleet: the field read on the first release that carries the fork is still to come.
+
+**A channel whose bind failed is kept, and bound again (#4971).** A TURN channel lives 10 minutes
+at the server, and the client refreshes it on the first send after 5. Upstream's client lost a
+peer's channel in an outage at that moment, in one of two ways:
+
+| The refresh during the outage | Upstream's client | What the peer got |
+|---|---|---|
+| its request could not be sent (no route while a VPN moves the routes) | forgot the channel and took the next number, which the server refuses while the first is bound | its ChannelData dropped as unknown (`crates/vendored/turn/src/client/mod.rs:443-445`) until the server's channel expired, up to about 5 minutes. A tunnel's or a session's ICE relay stayed so. An overlay relay did where the data itself still left; where its own send failed too, the overlay allocated another within 5 s |
+| no answer came in the 7.8 s of its 7 tries, or the server refused | kept the channel as failed and never bound it again | everything, but in Send indications for the rest of the allocation: 36 B or more of header instead of 4 |
+
+A refusal needs no outage. A server that lets its nonce run out (coturn's `stale-nonce`) answers
+the next request with 438 and a new nonce; upstream's bind threw that away, so one refresh that
+met it cost the channel its bind for good.
+
+Now a failed bind of any kind keeps the channel under its number (`Binding::bind_failed`,
+`crates/vendored/turn/src/client/binding.rs:53`). What the peer sends on it still arrives, data
+for the peer goes in Send indications meanwhile, and a send binds the same number again: 2 s
+after the failure, then after twice as long each time, up to 60 s. A 438 is no failure: the bind
+asks again at once with the nonce it brings (`RelayConnInternal::bind`, `relay_conn.rs:552`). And
+a bind waits for its answer with no lock held (`relay_conn.rs:601-612`): upstream's held the
+client's, so no datagram to any peer of that relay left for up to 7.8 s. The cells are
+`crates/vendored/turn/src/client/relay_conn/rebind_test.rs`: this crate's own server on loopback,
+and a client whose way to it is cut.
+
+In the agent's log a streak of failures is two lines at WARN, from `turn::client::binding`:
+`channel 0x4000 to <peer>: the bind failed (<why>); its data goes in Send indications until one
+succeeds`, and `…: bound again after <n> failed binds`. The first alone is a peer still on Send
+indications, or a relay that went away. `bind() for refresh failed`, upstream's line, never
+reaches that log: the agent keeps `turn::client::relay_conn` at ERROR
+(`crates/agent-core/src/logging.rs:510`), whatever `RUST_LOG` says.
 
 ### ⚠️ The same trap, a third time: a closed ICE agent kept by its mDNS resolution (#1740)
 

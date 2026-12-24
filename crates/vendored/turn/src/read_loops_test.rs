@@ -38,12 +38,12 @@ use crate::server::config::{ConnConfig, ServerConfig};
 use crate::server::Server;
 use crate::Error;
 
-const REALM: &str = "roomler.test";
-const USER: &str = "cell";
-const PASS: &str = "cell-secret";
+pub(crate) const REALM: &str = "roomler.test";
+pub(crate) const USER: &str = "cell";
+pub(crate) const PASS: &str = "cell-secret";
 
 /// How long a cell waits for what should come.
-const WAIT: Duration = Duration::from_secs(3);
+pub(crate) const WAIT: Duration = Duration::from_secs(3);
 
 /// How long a Windows cell lets the ICMP message come back, after the
 /// datagram that draws it.
@@ -65,7 +65,7 @@ impl AuthHandler for StaticAuth {
 
 /// A TURN server on its own loopback socket, whose allocations relay on
 /// loopback sockets too.
-async fn loopback_server() -> (Server, SocketAddr) {
+pub(crate) async fn loopback_server() -> (Server, SocketAddr) {
     let conn = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = conn.local_addr().unwrap();
     let server = Server::new(ServerConfig {

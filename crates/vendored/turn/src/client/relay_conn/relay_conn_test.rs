@@ -35,6 +35,15 @@ impl RelayConnObserver for DummyRelayConnObserver {
     ) -> Result<TransactionResult> {
         Err(Error::ErrFakeErr)
     }
+
+    async fn start_transaction(
+        &mut self,
+        _msg: &Message,
+        _to: &str,
+        _dont_wait: bool,
+    ) -> Result<Option<mpsc::Receiver<TransactionResult>>> {
+        Err(Error::ErrFakeErr)
+    }
 }
 
 #[tokio::test]
