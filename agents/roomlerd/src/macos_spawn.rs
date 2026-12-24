@@ -28,6 +28,14 @@ use std::sync::OnceLock;
 
 type SetDisclaim = unsafe extern "C" fn(*mut libc::posix_spawnattr_t, c_int) -> c_int;
 
+unsafe extern "C" {
+    /// libSystem's, since macOS 10.7; the `libc` crate does not declare it.
+    fn posix_spawn_file_actions_addinherit_np(
+        actions: *mut libc::posix_spawn_file_actions_t,
+        fd: c_int,
+    ) -> c_int;
+}
+
 /// The private call, looked up once.
 fn set_disclaim() -> Option<SetDisclaim> {
     static FN: OnceLock<usize> = OnceLock::new();
@@ -101,8 +109,10 @@ pub fn spawn_disclaimed(
     let mut pid: libc::pid_t = 0;
     // SAFETY: every pointer outlives the call; the attribute and file-action
     // objects are initialised before use and destroyed after; the child's ends
-    // are dup'd onto 0 and 1, and every pipe end is close-on-exec, so the child
-    // keeps only its stdio (stderr is ours, inherited).
+    // are dup'd onto 0 and 1.
+    // #3082 — `CLOEXEC_DEFAULT` closes every descriptor no file action names,
+    // so the child keeps only its stdio, also when another thread has a pipe
+    // open that is not close-on-exec yet. Stderr is ours, and is named too.
     let rc = unsafe {
         let mut fa: libc::posix_spawn_file_actions_t = std::mem::zeroed();
         let mut attr: libc::posix_spawnattr_t = std::mem::zeroed();
@@ -110,6 +120,7 @@ pub fn spawn_disclaimed(
         libc::posix_spawnattr_init(&mut attr);
         libc::posix_spawn_file_actions_adddup2(&mut fa, raw(&in_r), 0);
         libc::posix_spawn_file_actions_adddup2(&mut fa, raw(&out_w), 1);
+        posix_spawn_file_actions_addinherit_np(&mut fa, 2);
         // What std's own spawn gives a child: no blocked signals, and SIGPIPE
         // back at its default, whatever the spawning thread had.
         let mut empty: libc::sigset_t = std::mem::zeroed();
@@ -121,7 +132,9 @@ pub fn spawn_disclaimed(
         libc::posix_spawnattr_setsigdefault(&mut attr, &defaults);
         libc::posix_spawnattr_setflags(
             &mut attr,
-            (libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF) as libc::c_short,
+            (libc::POSIX_SPAWN_SETSIGMASK
+                | libc::POSIX_SPAWN_SETSIGDEF
+                | libc::POSIX_SPAWN_CLOEXEC_DEFAULT) as libc::c_short,
         );
         let d = disclaim(&mut attr, 1);
         let rc = if d != 0 {
