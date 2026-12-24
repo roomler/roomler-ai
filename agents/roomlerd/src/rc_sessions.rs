@@ -523,14 +523,14 @@ mod tests {
     fn a_persons_read_is_noted_for_them_and_a_reannounce_keeps_the_registration() {
         let (reg, ids, _rx) = reg_with(1);
         let registered = reg.registered_at(&ids[0]).expect("registered");
-        assert_eq!(reg.person_read_at(1000), None);
+        assert_eq!(reg.person_read_at(64_004), None);
         let before = Instant::now();
-        let listed = reg.list_for_person(1000);
+        let listed = reg.list_for_person(64_004);
         let after = Instant::now();
         assert_eq!(listed.len(), 1);
-        let read = reg.person_read_at(1000).expect("noted for 1000");
+        let read = reg.person_read_at(64_004).expect("noted for them");
         assert!(
-            person_last_read(1000).is_some_and(|last| last >= read),
+            person_last_read(64_004).is_some_and(|last| last >= read),
             "and for the whole process, for a caller with no registry (#4204)"
         );
         assert!(before <= read && read <= after, "taken around the list");
@@ -539,7 +539,7 @@ mod tests {
         let _ = reg.list_for_client();
         let _ = reg.list();
         assert_eq!(
-            reg.person_read_at(1000),
+            reg.person_read_at(64_004),
             Some(read),
             "other reads are not theirs"
         );

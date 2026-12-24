@@ -2234,4 +2234,38 @@ mod tests {
         let back: Request = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
     }
+
+    /// #4204 — [`can_tell`] itself asks for that person's own last read. The
+    /// companion is a stand-in: a shell of this account under its process
+    /// name. The probe's helper would be this test program, which knows no
+    /// such argument, so the notification is a no here on any machine.
+    #[test]
+    fn a_companion_counts_at_the_open_by_its_own_persons_read() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        // SAFETY: reads our own credentials; it cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let mut companion = Command::new("sh")
+            .args([
+                "-c",
+                "echo roomler-desktop > /proc/$$/comm; echo up; read _",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the stand-in runs");
+        let mut line = String::new();
+        BufReader::new(companion.stdout.take().expect("its output"))
+            .read_line(&mut line)
+            .expect("a line");
+        let runs = crate::companion::companion_running_for_uid(uid);
+        let before = can_tell(uid);
+        crate::rc_sessions::RcSessionRegistry::new().list_for_person(uid);
+        let after = can_tell(uid);
+        companion.kill().expect("ended");
+        companion.wait().expect("gone");
+        assert!(runs, "the stand-in is a companion that runs");
+        assert!(!before, "it runs and never read the live sessions");
+        assert!(after, "it runs and has just read them");
+    }
 }
