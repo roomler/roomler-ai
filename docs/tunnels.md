@@ -3108,7 +3108,7 @@ or said not to be used, the two places are compared (`one_place`, `config.rs:279
   config keeps it. Once the profile has synced, the others find none, and each one enrolled
   there is a client of its own.
 - **An uninstall** with `install.ps1 -Uninstall` keeps the client's `config` folder and removes
-  the rest of its install folder (`scripts/install.ps1:614-622`).
+  the rest of its install folder (`scripts/install.ps1:615-623`).
 
 | switch | off means |
 |---|---|
