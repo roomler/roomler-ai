@@ -1508,6 +1508,16 @@ match this node`), and an org-relay grant that needs them is refused.
   A sample that panics still stops the monitor, as it did inline: the panic
   hook records one crash, and a sampler that panicked on every burst would
   otherwise record one per burst.
+* **So do the registration with the OS and the first sample** (#3471,
+  `netstate::start`). They ran inline in whatever asked for the monitor first,
+  which is the signalling loop just before its first connect, and every other
+  caller waited for them on its own worker: 45 s once, on a loaded guest. Now
+  `netstate::handle` returns at once, and a start over 30 s is a WARN. A
+  subscription taken before the monitor is up hears its first delta;
+  `snapshot()` is `None` until then, which its readers (a wake's log line, the
+  desktop app's facts, a peer's network line) already took for a host without
+  the monitor; and where the OS refuses the registration, the subscriptions
+  close and their owners go back to their timers.
 * **Evict a competing route only when it wins, and stop when it is futile**
   (#1405, Windows). AnyConnect mirrors our prefixes onto its miniport: every
   peer `/32`, the floor `/24`s, and the derived ULA `/96`. It re-adds a
