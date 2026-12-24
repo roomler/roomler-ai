@@ -1052,13 +1052,13 @@ pub async fn launch_once_after_install(owner: LaunchOwner) {
     launch_once::run(owner).await
 }
 
-/// FR-84 D6 — what the SCM service host does for the companion at every
-/// start, after the version refresh: bring the machine-wide Run value in line
-/// with the device switch and the installed EXE (the self-heal), then run the
-/// post-install launcher.
+/// FR-84 D6 — what the SCM service host does for the companion at every start, after
+/// the version refresh: bring the machine-wide Run value in line with the device switch
+/// and the installed EXE (the self-heal), then run the post-install launcher.
 #[cfg(target_os = "windows")]
 pub async fn scm_host_startup() {
-    sync_machine_autostart_logged(scm_companion_autostart());
+    let on = tokio::task::spawn_blocking(scm_companion_autostart).await; // may wait on a file
+    sync_machine_autostart_logged(on.unwrap_or(true));
     launch_once_after_install(LaunchOwner::ScmHost).await;
 }
 

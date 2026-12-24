@@ -531,27 +531,52 @@ fn platform_worker_launch(
     linux::worker_launch(facts, marker)
 }
 
-/// The config the service host's worker runs on, for what the host decides for
-/// the whole machine: the `machine` one, else, without SystemContext, the
+/// The config that answers for the whole machine when the service host decides
+/// something for it: the `machine` one, else, without SystemContext, the
 /// signed-in `person`'s, because the worker is then that person's process.
-/// `None`: none is there yet, or it is not readable.
+/// `None`: none answers yet, and the host does as with no config at all: the
+/// first run waits, and the login start is on.
 ///
-/// #3803 — with SystemContext on, the worker runs the machine's enrollment and
-/// no other. A person's config there is from an older per-user install, and
-/// SYSTEM does not open it: it made a fresh machine-wide install look like one
-/// that had run before, and its switch decided the login start of every
-/// account on the machine.
+/// #3803 — with SystemContext on, only the machine's own answers, and only
+/// where the service itself would run it (`service_runs`, what the host asks
+/// before it starts the SYSTEM worker). A yes says that the config is there
+/// and decides, not that it can be read at this moment: a read that fails then
+/// answers `None` too. A person's enrollment may run meanwhile, as that person
+/// (#3387), and it decides nothing for the machine: one from an older per-user
+/// install made a fresh machine-wide install look like one that had run
+/// before, and its switch decided the login start of every account.
+///
+/// `service_env` is the service's own `Environment`, because the MSI's
+/// `service install` asks too, and its environment does not name the switch.
+/// One that cannot be read (`None`) counts as SystemContext on, so a person's
+/// config never decides on a guess.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn worker_config(
     machine: &std::path::PathBuf,
-    system_context: impl FnOnce() -> bool,
+    service_env: Option<&[(String, String)]>,
+    service_runs: impl FnOnce(&Path) -> bool,
     person: impl FnOnce() -> Option<std::path::PathBuf>,
 ) -> Option<crate::config::AgentConfig> {
+    let system_context = service_env
+        .is_none_or(|env| crate::companion::switch_in(Some(env), "ENABLE_SYSTEM_SWAP", false));
+    if system_context {
+        if !service_runs(machine) {
+            return None;
+        }
+        let own = crate::config::read_if_present(machine);
+        if own.is_none() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    path = %machine.display(),
+                    "companion: the machine's config cannot be read now: the first run waits, the login start is on"
+                )
+            });
+        }
+        return own;
+    }
     if let Some(cfg) = crate::config::read_if_present(machine) {
         return Some(cfg);
-    }
-    if system_context() {
-        return None;
     }
     crate::config::read_if_present(&person()?)
 }
@@ -563,8 +588,9 @@ pub(crate) use windows::scm_worker_config;
 mod windows {
     use super::*;
     use crate::companion::{DESKTOP_EXE, desktop_running_in_session};
-    use crate::win_service::{companion_spawn, supervisor};
+    use crate::win_service::{companion_spawn, environment, supervisor};
     use roomler_node_core::companion_autostart::FIRST_RUN_ARG;
+    use roomler_node_core::machine_tree::{MachineTree, Switches};
 
     fn sibling_companion() -> Option<std::path::PathBuf> {
         let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
@@ -573,14 +599,15 @@ mod windows {
 
     /// The config the worker on this machine uses, as the SCM host can read
     /// it: the machine-global one, else the console user's on a plain
-    /// perMachine install ([`worker_config`]). `None` = not enrolled yet, or
-    /// not readable.
+    /// perMachine install ([`worker_config`]). `None` = not enrolled yet, not
+    /// readable, or, with SystemContext on, one the service would not run.
     pub(crate) fn scm_worker_config(
         token: Option<&supervisor::OwnedHandle>,
     ) -> Option<crate::config::AgentConfig> {
         worker_config(
             &crate::config::machine_global_config_path(),
-            service_runs_system_context,
+            environment::read_service_env().ok().as_deref(),
+            service_would_run,
             || {
                 // SAFETY: a live WTSQueryUserToken token, held for the call.
                 let roaming = unsafe { companion_spawn::roaming_app_data_for_token(token?.raw()) }?;
@@ -595,14 +622,18 @@ mod windows {
         )
     }
 
-    /// SystemContext, as the service's `Environment` has it: the MSI's
-    /// `service install` asks too, whose own environment does not name it. One
-    /// that cannot be read counts as on, so a person's config never decides on
-    /// a guess.
-    fn service_runs_system_context() -> bool {
-        crate::win_service::environment::read_service_env().map_or(true, |env| {
-            crate::companion::switch_in(Some(&env), "ENABLE_SYSTEM_SWAP", false)
-        })
+    /// Would the service run the machine's config at `path`? What the host asks
+    /// before it starts the SYSTEM worker. The answer may wait for a file in use,
+    /// so it is asked of a file that is there, and, once it was yes, not again at
+    /// the launcher's next looks.
+    fn service_would_run(path: &Path) -> bool {
+        static YES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering::Relaxed;
+        let runs = YES.load(Relaxed)
+            || path.exists()
+                && supervisor::rung_opens(&MachineTree::here(), Switches::from_env(), path);
+        YES.store(runs, Relaxed);
+        runs
     }
 
     pub(super) fn step_scm_host(fresh: &mut FreshLatch) -> Step {
@@ -864,30 +895,98 @@ mod tests {
         (dir, machine, person)
     }
 
+    /// The service's `Environment` with SystemContext set to `value`.
+    fn system_context(value: &str) -> Vec<(String, String)> {
+        vec![("ROOMLERD_ENABLE_SYSTEM_SWAP".into(), value.into())]
+    }
+
     /// #3803 — with SystemContext on the machine has a config of its own, or
     /// none yet. A person's older one decides nothing for the machine: not that
-    /// its first run is over, and not its login start.
+    /// its first run is over, and not its login start. An `Environment` that
+    /// cannot be read counts as on.
     #[test]
     fn with_system_context_on_a_persons_config_decides_nothing_for_the_machine() {
-        let (_dir, machine, person) = an_older_per_user_install();
-        let asked = Cell::new(false);
-        let read = || {
-            worker_config(
-                &machine,
-                || true,
-                || {
-                    asked.set(true);
-                    Some(person.clone())
-                },
-            )
-        };
-        assert!(read().is_none(), "the machine is not enrolled yet");
-        assert!(!asked.get(), "and SYSTEM does not open the person's file");
+        for env in [Some(system_context("1")), None] {
+            let (_dir, machine, person) = an_older_per_user_install();
+            let asked = Cell::new(false);
+            let read = || {
+                worker_config(
+                    &machine,
+                    env.as_deref(),
+                    |path| path.exists(),
+                    || {
+                        asked.set(true);
+                        Some(person.clone())
+                    },
+                )
+            };
+            assert!(read().is_none(), "{env:?}: the machine is not enrolled yet");
+            assert!(!asked.get(), "{env:?}: SYSTEM does not open the person's");
 
+            crate::config::save(&machine, &crate::config::test_fixture()).unwrap();
+            let cfg = read().expect("the machine's own");
+            assert!(cfg.companion_autostart);
+            assert_eq!(cfg.last_known_good_version, None);
+        }
+    }
+
+    /// #3803 — with SystemContext on, a machine config the service would not
+    /// run answers nothing, as if it were not there: the first run is not over
+    /// (no marker), and the login start stays on.
+    #[test]
+    fn a_machine_config_the_service_would_not_run_decides_nothing() {
+        let (_dir, machine, person) = an_older_per_user_install();
+        std::fs::copy(&person, &machine).unwrap();
+        let env = system_context("1");
+        let read = |runs: bool| {
+            let service_runs = |path: &Path| {
+                assert_eq!(path, machine, "asked about the machine's config");
+                runs
+            };
+            worker_config(&machine, Some(&env), service_runs, || Some(person.clone()))
+        };
+        assert!(read(false).is_none(), "the service would not run it");
+        assert!(!read(true).expect("it would").companion_autostart);
+    }
+
+    /// #3803 — a machine config that decides and cannot be read at this moment
+    /// (another program has it open) is not replaced by a person's: nothing is
+    /// decided, and a later look reads it.
+    #[test]
+    fn a_machine_config_that_cannot_be_read_now_is_waited_for() {
+        let (_dir, machine, person) = an_older_per_user_install();
+        let env = system_context("1");
+        let asked = Cell::new(false);
+        let persons = || {
+            asked.set(true);
+            Some(person.clone())
+        };
+        let read = || worker_config(&machine, Some(&env), |_| true, persons);
+        std::fs::write(&machine, "not to be read").unwrap();
+        assert!(read().is_none(), "nothing is decided");
+        assert!(!asked.get(), "and SYSTEM does not open the person's");
         crate::config::save(&machine, &crate::config::test_fixture()).unwrap();
-        let cfg = read().expect("the machine's own");
-        assert!(cfg.companion_autostart);
-        assert_eq!(cfg.last_known_good_version, None);
+        assert!(read().is_some(), "a later look reads it");
+    }
+
+    /// #3803 — what the host hands [`worker_config`]: the service's own
+    /// `Environment`, and the question it asks before it runs the machine's
+    /// config as SYSTEM. No service is on a test's computer to ask, so this
+    /// reads the source.
+    #[test]
+    fn the_host_asks_the_service_what_it_runs_on() {
+        let src = include_str!("launch_once.rs").replace("\r\n", "\n");
+        let host = src
+            .split("\nmod windows {")
+            .nth(1)
+            .and_then(|rest| rest.split("fn step_scm_host(").next())
+            .expect("the host's read");
+        for asks in [
+            "environment::read_service_env().ok().as_deref(),\n            service_would_run,",
+            "&& supervisor::rung_opens(&MachineTree::here(), Switches::from_env(), path);",
+        ] {
+            assert!(host.contains(asks), "{asks} is gone from:\n{host}");
+        }
     }
 
     /// Without SystemContext the worker is the person's process, on the person's
@@ -895,11 +994,14 @@ mod tests {
     #[test]
     fn without_it_the_persons_config_is_the_workers() {
         let (_dir, machine, person) = an_older_per_user_install();
-        let read = || worker_config(&machine, || false, || Some(person.clone()));
+        let env = system_context("0");
+        let never = |_: &Path| unreachable!("the service runs the person's");
+        let read = || worker_config(&machine, Some(&env), never, || Some(person.clone()));
         assert!(!read().expect("the person's").companion_autostart);
         crate::config::save(&machine, &crate::config::test_fixture()).unwrap();
         assert!(read().expect("the machine's own").companion_autostart);
-        assert!(worker_config(&person.with_extension("none"), || false, || None).is_none());
+        let none = person.with_extension("none");
+        assert!(worker_config(&none, Some(&env), never, || None).is_none());
     }
 
     #[test]
