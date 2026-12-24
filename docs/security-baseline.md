@@ -1505,7 +1505,7 @@ each check runs on the connected endpoint, before the client sends anything:
   alone. A per-user daemon serves its own per-user socket, and with no private directory
   it serves none and logs why ([`lib.rs:5177`](../crates/localapi/src/lib.rs#L5177)
   `unix_endpoints`); `roomler`'s "not running" line then says the same
-  ([`localclient.rs:2208`](../agents/roomler-cli/src/localclient.rs#L2208)).
+  ([`localclient.rs:2186`](../agents/roomler-cli/src/localclient.rs#L2186)).
 - **What root is told (#3937).** With no system socket, root's "not running" line names
   that socket and says that a per-user daemon answers only its own account
   ([`lib.rs:5234`](../crates/localapi/src/lib.rs#L5234) `not_running_words_for`). It
