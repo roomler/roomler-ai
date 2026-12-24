@@ -3360,9 +3360,11 @@ answers still ends with the banner. The kill switch is `ROOMLERD_BANNER_WAITS_FO
 ⚠️ **On a system install this banner is what lets a Wayland desktop be captured by itself**
 (FR-95 P2, [`linux-capture.md`](linux-capture.md) §1.2.1). With no capture key set, a root
 daemon switches DRM and `uinput` on for the person's session on screen only where that
-person can be told: the companion runs for them, or their session's notification server
-shows buttons. That is checked live, at every capture open (`indicator::notify::can_tell`).
-An installed companion that is not running does not count on its own. Without either,
+person can be told: the companion runs for them and reaches the daemon, or their session's
+notification server shows buttons. That is checked live, at every capture open
+(`indicator::notify::can_tell`). An installed companion that is not running does not count on
+its own, and since #4204 neither does one that runs and has not read the live sessions in the
+last 6 s: it would show no banner. Without either,
 nothing switches on, and the viewer's hint says so. `ROOMLERD_VIEWING_NOTICE=0` therefore
 also keeps a system install's Wayland capture opt-in.
 
