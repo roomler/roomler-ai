@@ -627,7 +627,13 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
             if code.code == CODE_STALE_NONCE {
                 return Ok(Some(Nonce::get_from_as(&res, ATTR_NONCE)?));
             }
-            return Err(Error::Other(format!("{} (error {})", res.typ, code)));
+            // Not `code`'s own Display: it fails, and `format!` panics, on a
+            // reason that is not UTF-8.
+            let reason = String::from_utf8_lossy(&code.reason);
+            return Err(Error::Other(format!(
+                "{} (error {}: {reason})",
+                res.typ, code.code.0
+            )));
         }
 
         log::debug!("channel binding successful: {} {}", bind_addr, bind_number);

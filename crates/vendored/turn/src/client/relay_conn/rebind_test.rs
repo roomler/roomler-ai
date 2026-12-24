@@ -42,6 +42,25 @@ const NO_ROUTE: u8 = 1;
 const SILENT: u8 = 2;
 /// ChannelBind requests are lost, and nothing else is.
 const BINDS_LOST: u8 = 3;
+/// A ChannelBind is refused, for a reason that is not UTF-8.
+const REFUSED: u8 = 4;
+
+/// The server's refusal of the ChannelBind `request`.
+fn refusal(request: &[u8]) -> Vec<u8> {
+    let mut id = TransactionId::default();
+    id.0.copy_from_slice(&request[8..20]);
+    let mut msg = Message::new();
+    msg.build(&[
+        Box::new(id),
+        Box::new(MessageType::new(METHOD_CHANNEL_BIND, CLASS_ERROR_RESPONSE)),
+        Box::new(ErrorCodeAttribute {
+            code: ErrorCode(403),
+            reason: vec![b'F', 0xff, 0xfe],
+        }),
+    ])
+    .unwrap();
+    msg.raw
+}
 
 impl Path {
     fn set(&self, state: u8) {
@@ -89,6 +108,11 @@ impl Conn for Path {
             }
             SILENT => return Ok(buf.len()),
             BINDS_LOST if a_bind => return Ok(buf.len()),
+            REFUSED if a_bind => {
+                let client = self.socket.local_addr()?;
+                self.socket.send_to(&refusal(buf), client).await?;
+                return Ok(buf.len());
+            }
             _ => {}
         }
         if proto::chandata::ChannelData::is_channel_data(buf) {
@@ -305,6 +329,24 @@ async fn a_refresh_no_one_answers_is_tried_again() {
     c.hears(b"after")
         .await
         .expect("the peer's data arrives on its channel");
+    c.is_bound_again().await;
+    c.client.close().await.unwrap();
+}
+
+/// A refusal whose reason is not UTF-8 is a refusal like any other: the bind
+/// ends as failed, and is tried again.
+#[tokio::test]
+async fn a_refusal_whose_reason_is_not_utf8_is_tried_again() {
+    let c = Bound::new(0).await;
+    c.refresh_is_due().await;
+    c.path.set(REFUSED);
+    c.says(b"starts the refresh")
+        .await
+        .expect("the relay sends");
+    c.refresh_ended().await;
+    assert_eq!(c.binding().await.unwrap().state(), BindingState::Failed);
+    c.path.set(UP);
+
     c.is_bound_again().await;
     c.client.close().await.unwrap();
 }
