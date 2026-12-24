@@ -384,6 +384,7 @@ feed() {
         badtag) printf '[%s,%s]' "$(rel agent-v0.4.222 "$MAC")" "$(rel "agent-v0.4.221$FF" "$LINUX")" ;;
         # The newest release has the companion's package too.
         companion) printf '[%s,%s]' "$(rel agent-v0.4.221 "$LINUX,$MAC,$(asset roomler-desktop-0.4.221-x86_64-unknown-linux-gnu.deb)")" "$OLD" ;;
+        companion-other) DIGEST=$(printf '%064d' 0) feed companion ;;
         # No .deb anywhere: a Debian host falls back to the tarball.
         nodeb) printf '[%s,%s]' "$(rel agent-v0.4.221 "$TGZ,$MAC")" "$(rel agent-v0.4.220 "$TGZ,$MAC")" ;;
     esac
@@ -711,13 +712,17 @@ for SH in $SHELLS; do
     READS_STDIN=1 run pkg/reads-stdin Darwin arm64 0 normal $'roomlerd 0.4.221\n' 0 --role daemon --token check-token
     says agent-v0.4.221 0.4.221 0; want "==> done."; done_case
 
-    # #3509 — the companion's package, and one that cannot be fetched: said, and
-    # the install, whose daemon is in place by then, still ends well.
+    # #3509 — the companion's package, one that cannot be fetched, and one whose
+    # bytes are not the feed's: said, that one is not installed, and the install,
+    # whose daemon is in place by then, still ends well.
     comp=(--role daemon --token check-token --desktop)
     run deb-companion/normal Linux x86_64 1 companion $'roomlerd 0.4.221\n' 0 "${comp[@]}"
     want "==> sha256 verified: roomler-desktop.deb"; want "==> done."; done_case
     FAILS='curl [https://dl.example/roomler-desktop' run deb-companion-lost/normal Linux x86_64 1 companion $'roomlerd 0.4.221\n' 0 "${comp[@]}"
-    want "WARNING: skipping the companion (the daemon is unaffected)"; want "==> done."; done_case
+    want "WARNING: skipping the companion, roomler-desktop (the daemon is unaffected)"; want "==> done."; done_case
+    run deb-companion-other/normal Linux x86_64 1 companion-other $'roomlerd 0.4.221\n' 0 "${comp[@]}"
+    lines "error: sha256 mismatch for " 1
+    want "WARNING: skipping the companion, roomler-desktop (the daemon is unaffected)"; want "==> done."; done_case
 
     # #3919 — a per-user re-run finds the daemon already running, and says
     # which version it runs or moves onto: as the binary names it when that

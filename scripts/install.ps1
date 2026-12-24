@@ -297,7 +297,7 @@ function Install-Daemon {
     $flavour = 'permachine'
     if ($Role -eq 'daemon-user') { $flavour = 'peruser' }
     Say "resolving the latest $flavour MSI from $Server"
-    $health = Get-Remote "$Server/api/agent/installer/$flavour/health?version=latest"
+    $health = Get-Manifest "/api/agent/installer/$flavour"
     $msi = Join-Path $stage $health.filename
     # The file name carries the version; the release tag is a wire name, not
     # something to show (FR-133).
@@ -463,7 +463,7 @@ function Install-Desktop([string]$InstallDir) {
 
 function Install-TunnelClient {
     Say "resolving the CLI zip via $Server/api/tunnel/installer/windows-x86_64/health"
-    $health = Get-Remote "$Server/api/tunnel/installer/windows-x86_64/health?version=latest"
+    $health = Get-Manifest '/api/tunnel/installer/windows-x86_64'
     $zip = Join-Path $stage $health.filename
     Say ("downloading " + $health.filename + " (tag " + $health.tag + ")")
     Get-Remote ($Server + $health.uri) $zip $health.size
@@ -642,7 +642,8 @@ function Uninstall-Roomler {
 # answer. One error GitHub's edge had kept for one address, or one body cut
 # part-way, used to end the install. So up to three tries, 2 s and then 5 s
 # apart, and only where a moment can change the answer: a server's error (5xx),
-# "too many" (429), no connection, or a file shorter than the size the release
+# "too many" (429), no connection, no answer for 300 s (a proxy that scans the
+# whole file first is silent that long), or a file shorter than the size the release
 # names (Windows PowerShell 5.1 can end such a download without an error). Any
 # other answer is final at once, a 404 above all. The kept error was the exact
 # address's, so a later try of an address with no query of its own gets one.
@@ -652,8 +653,8 @@ function Get-Remote([string]$Uri, [string]$OutFile, [long]$Size) {
     for ($try = 1; ; $try++) {
         $final = $false
         try {
-            if (-not $OutFile) { return Invoke-RestMethod -UseBasicParsing -TimeoutSec 120 $from }
-            Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 $from -OutFile $OutFile
+            if (-not $OutFile) { return Invoke-RestMethod -UseBasicParsing -TimeoutSec 300 $from }
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 $from -OutFile $OutFile
             $got = (Get-Item -LiteralPath $OutFile).Length
             if (-not $Size -or $got -eq $Size) { return }
             $why = "it ended after $got of $Size bytes"
@@ -672,6 +673,17 @@ function Get-Remote([string]$Uri, [string]$OutFile, [long]$Size) {
         Start-Sleep -Seconds $wait
         if (-not $Uri.Contains('?')) { $from = $Uri + "?retry=$PID-$($try + 1)" }
     }
+}
+
+# What the server says of the file that $Route serves: its name, size, digest and
+# release. The file is then asked for by that release: "latest" can move on between
+# the two requests, and one release's digest fits no other's file. An answer that is
+# no manifest, a network's sign-in page for one, names no file.
+function Get-Manifest([string]$Route) {
+    $health = Get-Remote "$Server$Route/health?version=latest"
+    if (-not $health.filename) { throw "$Server named no file at $Route" }
+    $health.uri = $health.uri -replace 'version=latest$', "version=$($health.tag)"
+    $health
 }
 
 # --- main -------------------------------------------------------------------

@@ -566,7 +566,7 @@ EOF
     # search that did not run, is not a clean tree.
     fetches_from() {
         git grep -I -nE \
-            "(raw\.githubusercontent\.com|codeload\.github\.com|repos)/$1|github\.com[/:]$1(\.git|/(releases|archive|raw|tarball|zipball))|clone [^ ]*github\.com[/:]$1|(--repo[= ]|-R ?|REPO[:=] ?)$1|[\"']$1[\"']" \
+            "(raw\.githubusercontent\.com|codeload\.github\.com|repos)/$1|github\.com[/:]$1(\.git|/(releases|archive|raw|tarball|zipball))|clone (.* )?([^ ]*github\.com[/:])?$1|(--repo[= ]|-R[= ]?|REPO[:=] ?)$1|[\"']$1[\"']" \
             -- . ':!*.md' ':!ui/**/__tests__/**' ':!scripts/name-audit.sh' ':!.claude/hooks/*-selftest.sh' \
             ':!scripts/signing/90-verify-release.sh' ':!scripts/signing/_common.ps1' \
             ':!crates/api/src/growth/github.rs'

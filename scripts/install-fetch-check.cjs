@@ -8,7 +8,9 @@
 // is installed and nothing outside this machine is asked.
 //
 // The check now reads the callers too, from the scripts' text: each download is
-// made by those functions and its bytes are checked in the next statement. And on
+// made by those functions and its bytes are checked in the next statement. It runs
+// what asks for a manifest and then for the file (`download_tunnel`;
+// Install-TunnelClient and Install-Daemon as -DownloadOnly runs them). And on
 // Windows it runs install.ps1's Ensure-VcRuntime over four files, with stand-ins
 // for the download and for the start: only the one Microsoft signed is started.
 //
@@ -40,7 +42,8 @@ if (!shells.length) shells.push(...(process.platform === 'win32' ? ['powershell'
 
 const WHOLE = Buffer.alloc(300000, 'roomler ')
 const OTHER = Buffer.alloc(300000, 'another ')
-const digest = 'sha256:' + createHash('sha256').update(WHOLE).digest('hex')
+const hex = createHash('sha256').update(WHOLE).digest('hex')
+const digest = 'sha256:' + hex
 
 // The server. `seen` is what one case asked, in order.
 let seen = []
@@ -54,6 +57,17 @@ const server = http.createServer((req, res) => {
   seen.push(req.url)
   const [p, query] = req.url.split('?')
   const first = seen.length === 1
+  // A manifest, and the file it names. Under /moves, "latest" is another release
+  // by the time the file is asked for; under /page, a network's sign-in page
+  // stands in for every answer.
+  const route = p.match(/^\/(moves|page)(\/api\/(?:agent|tunnel)\/installer\/[^/]+)(\/health)?$/)
+  if (route) {
+    const [, how, file, health] = route
+    if (how === 'page') return send(res, Buffer.from('<html>sign in</html>'))
+    if (!health) return send(res, query === 'version=v1' ? WHOLE : OTHER)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    return res.end(JSON.stringify({ tag: 'v1', filename: 'the-file', size: WHOLE.length, digest, uri: `${file}?${query}` }))
+  }
   switch (p) {
     case '/whole': return send(res, WHOLE)
     case '/other': return send(res, OTHER)
@@ -67,25 +81,29 @@ const server = http.createServer((req, res) => {
     case '/cut': return cut(res)
     case '/busy-once': return first ? fail(res, 503) : send(res, WHOLE)
     case '/504': return fail(res, 504)
-    // Taken and never answered; and one that takes longer than the time limit,
-    // but never pauses for as long as it.
+    // Taken and never answered; a first byte held back, as by a proxy that scans
+    // the whole file first, for the 210 s that a limit of 120 s cut; and one that
+    // takes longer than the time limit, but never pauses for as long as it.
     case '/silent': return
+    case '/held': return setTimeout(() => send(res, WHOLE), 210000 / SCALE)
     case '/slow': {
       res.writeHead(200, { 'content-length': WHOLE.length })
       let at = 0
       const tick = setInterval(() => {
         res.write(WHOLE.subarray(at, at += 50000))
         if (at >= WHOLE.length) { clearInterval(tick); res.end() }
-      }, 800)
+      }, 1100)
       return
     }
     default: return fail(res, 404)
   }
 })
 
-// name, address, the requests expected, and the words a failure must say.
+// name, address, the requests expected, the words a failure must say, and the
+// digest where it is not the file's own.
 const cases = [
   ['a whole file', '/whole', ['/whole']],
+  ['a digest in capitals', '/whole', ['/whole'], null, 'sha256:' + hex.toUpperCase()],
   ['a 504 kept for the exact address', '/kept', ['/kept', '/kept?retry=N-2', '/whole']],
   ['a body cut once', '/cut-once', ['/cut-once', '/cut-once?retry=N-2']],
   ['an address with a query keeps it', '/busy-once?version=latest', ['/busy-once?version=latest', '/busy-once?version=latest']],
@@ -93,13 +111,15 @@ const cases = [
   ['a 504 every time', '/504', ['/504', '/504?retry=N-2', '/504?retry=N-3'], /\/504: the server answered 504 \(tries: 3\)/],
   ['a 404 is final at once', '/none', ['/none'], /\/none: the server answered 404 \(tries: 1\)/],
   ['a server that never answers', '/silent', ['/silent', '/silent?retry=N-2', '/silent?retry=N-3'], /\/silent: .*\(tries: 3\)/],
+  ['a first byte held back is waited for', '/held', ['/held']],
   ['a slow body is not cut', '/slow', ['/slow']],
   ['nobody listens', null, [], /\/x: .*\(tries: 3\)/],
   ['a retry that brings other bytes is refused', '/kept-other', ['/kept-other', '/kept-other?retry=N-2', '/other'], /sha256 mismatch/],
 ]
 
-// What the time limit of a silent server is here, in seconds.
-const LIMIT = 2
+// The scripts' own limit on a silent server runs this many times as fast here.
+const SCALE = 60
+const scaled = s => String(Math.ceil(s / SCALE))
 // curl 8.7 (macOS) over HTTP/2: any 4xx or 5xx ends 56, where another ends 22.
 const http2Curl = `curl() { command curl "$@" || { c=$?; [ $c != 22 ] || c=56; return $c; }; }`
 
@@ -108,8 +128,8 @@ function shellFunctions(file) {
   const text = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n')
   const get = n => (text.match(new RegExp(`^${n}\\(\\) +\\{(?:.*\\}$|[^]*?\\n\\}$)`, 'm')) || [''])[0]
   if (!get('download')) throw new Error(`no download() in ${file}`)
-  return ['say', 'warn', 'fetch', 'download', 'verify_sha256'].map(get).join('\n')
-    .replace(/--speed-time 120\b/g, `--speed-time ${LIMIT}`)
+  return ['say', 'warn', 'fetch', 'download', 'verify_sha256', 'download_tunnel'].map(get).join('\n')
+    .replace(/--speed-time (\d+)/g, (_, s) => '--speed-time ' + scaled(s))
 }
 const shDriver = (file, curl) => `${shellFunctions(file)}
 ${curl}
@@ -117,7 +137,15 @@ sleep() { echo "slept $1"; }
 DIGEST_REQUIRED=1
 set -eu
 download "$1" "$2"
+[ $# -lt 4 ] || PATH="$4"
 verify_sha256 "$2" "$3"
+`
+// The CLI's file by its manifest, from the server $1 into $2.
+const shManifestDriver = file => `${shellFunctions(file)}
+DIGEST_REQUIRED=1
+set -eu
+SERVER="$1" STAGE="$(dirname "$2")"
+download_tunnel linux-deb "$2"
 `
 const psDriver = `param([string]$Script, [string]$Url, [string]$Out, [string]$Digest, [long]$Size)
 $ErrorActionPreference = 'Stop'
@@ -127,7 +155,7 @@ $fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.Fu
 function Get-Remote([string]$Uri, [string]$OutFile, [long]$Size) { Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile }
 foreach ($f in $fns) {
     if ($f.Name -in 'Say', 'Warn', 'Get-Sha256Hex', 'Assert-Sha256', 'Get-Remote') {
-        . ([scriptblock]::Create(($f.Extent.Text -replace '-TimeoutSec 120 ', '-TimeoutSec ${LIMIT} ')))
+        . ([scriptblock]::Create([regex]::Replace($f.Extent.Text, '-TimeoutSec ([0-9]+)', { param($m) '-TimeoutSec ' + [math]::Ceiling([int]$m.Groups[1].Value / ${SCALE}) })))
     }
 }
 function Start-Sleep([int]$Seconds) { Write-Host "slept $Seconds" }
@@ -135,6 +163,19 @@ try {
     Get-Remote $Url $Out $Size
     Assert-Sha256 -File $Out -Digest $Digest
 } catch { Write-Host "error: $_"; exit 1 }
+`
+
+// $Function downloads by its manifest and stops where -DownloadOnly does.
+const psManifestDriver = `param([string]$Script, [string]$Server, [string]$Stage, [string]$Function)
+$ErrorActionPreference = 'Stop'
+$DownloadOnly = $SkipDesktop = $true
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+$fns = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+foreach ($f in $fns) {
+    if ($f.Name -in 'Say', 'Warn', 'Get-Sha256Hex', 'Assert-Sha256', 'Get-Remote', 'Get-Manifest', $Function) { . ([scriptblock]::Create($f.Extent.Text)) }
+}
+function Start-Process { throw 'nothing may start here' }
+try { & $Function } catch { Write-Host "error: $_"; exit 1 }
 `
 
 // Ensure-VcRuntime as the script defines it, on a machine that lacks the runtime:
@@ -172,8 +213,7 @@ async function vcRuntime(shell, dir) {
     ['one with no signature is not', file('page.exe'), false],
     ['one that another maker signed is not', process.execPath, false],
   ]) {
-    const r = await run(shell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver,
-      path.resolve(files.ps1), f, dir])
+    const r = await run(shell, ps(driver, f, dir))
     const wrong = []
     if ((r.code === 0) !== starts) wrong.push(`exit code ${r.code}`)
     if (/^started/m.test(r.out) !== starts) wrong.push(starts ? 'it was not started' : 'it was started')
@@ -181,6 +221,56 @@ async function vcRuntime(shell, dir) {
     out.push([`the C++ runtime: ${name}`, wrong, r.out])
   }
   return out
+}
+
+const ps = (driver, ...rest) => ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver,
+  path.resolve(files.ps1), ...rest]
+
+// The manifest and then the file: "latest" moves on between the two, and a
+// sign-in page in the manifest's place.
+async function manifests(shell, dir, base) {
+  const isPs = isPsShell(shell)
+  const driver = path.join(dir, isPs ? 'manifest.ps1' : 'manifest.sh')
+  fs.writeFileSync(driver, isPs ? psManifestDriver : shManifestDriver(files.sh))
+  const out = []
+  for (const [who, file] of isPs
+    ? [['Install-Daemon', '/api/agent/installer/permachine'], ['Install-TunnelClient', '/api/tunnel/installer/windows-x86_64']]
+    : [['download_tunnel', '/api/tunnel/installer/linux-deb']]) {
+    for (const [name, how, asked, words] of [
+      ['"latest" moves on after the manifest', '/moves', ['/health?version=latest', '?version=v1']],
+      ['a sign-in page for a manifest', '/page', ['/health?version=latest'], /named no .*file/],
+    ]) {
+      seen = []
+      const stage = fs.mkdtempSync(path.join(dir, 'stage-')).replace(/\\/g, '/')
+      const r = isPs
+        ? await run(shell, ps(driver, base + how, stage, who))
+        : await run(shell, [...(shell === 'bash' ? ['--posix'] : []), driver, base + how, `${stage}/the-file`])
+      const wrong = []
+      if ((r.code === 0) !== !words) wrong.push(`exit code ${r.code}`)
+      if (JSON.stringify(seen) !== JSON.stringify(asked.map(a => how + file + a))) wrong.push(`asked ${seen.join(', ') || 'nothing'}`)
+      if (!words && !/sha256 verified: the-file/.test(r.out)) wrong.push('the file was not verified')
+      if (words && !words.test(r.out.replace(/\r?\n/g, ''))) wrong.push(`no ${words} in its words`)
+      out.push([`${who}: ${name}`, wrong, r.out])
+    }
+  }
+  return out
+}
+
+// A machine with neither sha256sum nor shasum: PATH leads to the other tools alone.
+async function noDigestTool(shell, dir, base) {
+  const tools = path.join(dir, 'tools')
+  fs.mkdirSync(tools, { recursive: true })
+  for (const t of ['awk', 'basename', 'sed', 'tr']) {
+    const from = process.env.PATH.split(path.delimiter).map(d => path.join(d, t)).find(f => fs.existsSync(f))
+    if (!fs.existsSync(path.join(tools, t))) fs.symlinkSync(from, path.join(tools, t))
+  }
+  const driver = path.join(dir, 'driver.sh')
+  fs.writeFileSync(driver, shDriver(files.sh, ''))
+  const r = await run(shell, [...(shell === 'bash' ? ['--posix'] : []), driver, base + '/whole', path.join(dir, 'unchecked'), digest, tools])
+  const wrong = []
+  if (r.code === 0) wrong.push('exit code 0')
+  if (!/no sha256sum or shasum here/.test(r.out) || /mismatch/.test(r.out)) wrong.push('the missing tool is not named')
+  return ['no tool for a digest', wrong, r.out]
 }
 
 // The callers, from the script's text without its comments. Each entry is a name
@@ -199,7 +289,7 @@ function callers(kind) {
       m = line.match(/^download "[^"]+" ("\$\w+")/)
       if (!m && /(^|[;&|!] *)download /.test(line)) wrong.push(`a download in another shape: ${line}`)
       if (!m) return
-      if (next.startsWith(`verify_sha256 ${m[1]} "$`)) checked++
+      if (next.replace(/^\( /, '').startsWith(`verify_sha256 ${m[1]} "$`)) checked++
       else wrong.push(`no digest check after: ${line}`)
     } else {
       if (/Invoke-(WebRequest|RestMethod)|DownloadFile|Start-BitsTransfer/.test(line)) fetchers++
@@ -222,6 +312,8 @@ function callers(kind) {
   if (fetchers !== (kind === 'sh' ? 1 : 2)) wrong.push(`${fetchers} lines ask a server`)
   return wrong
 }
+
+const isPsShell = shell => shell === 'powershell' || shell === 'pwsh'
 
 function run(cmd, argv) {
   return new Promise((resolve, reject) => {
@@ -253,7 +345,6 @@ async function main() {
     console.log(`${wrong.length ? 'FAIL' : 'ok  '}  ${name}${wrong.length ? ': ' + wrong.join('; ') : ''}`)
     if (wrong.length) { failed++; if (out) console.log(out.trim().replace(/^/gm, '        ')) }
   }
-  const isPsShell = shell => shell === 'powershell' || shell === 'pwsh'
   for (const kind of new Set(shells.map(s => (isPsShell(s) ? 'ps1' : 'sh')))) {
     report(`install.${kind}: each file it downloads is checked by the next statement`, callers(kind))
   }
@@ -262,7 +353,7 @@ async function main() {
     const driver = path.join(dir, isPs ? 'driver.ps1' : 'driver.sh')
     // curl as it ends on a Mac: the same cases, the same words.
     const runs = isPs ? [['', '']] : [['', ''], [' (curl ends 56 for a 4xx or 5xx)', http2Curl]]
-    for (const [how, curl] of runs) for (const [name, address, asked, words] of cases) {
+    for (const [how, curl] of runs) for (const [name, address, asked, words, named = digest] of cases) {
       if (how && !/504|404|query/.test(name)) continue
       fs.writeFileSync(driver, isPs ? psDriver : shDriver(files.sh, curl))
       seen = []
@@ -271,9 +362,8 @@ async function main() {
       const out = path.join(dir, `${shell}-file`).replace(/\\/g, '/')
       fs.rmSync(out, { force: true })
       const r = isPs
-        ? await run(shell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver,
-          path.resolve(files.ps1), url, out, digest, String(WHOLE.length)])
-        : await run(shell, [...(shell === 'bash' ? ['--posix'] : []), driver, url, out, digest])
+        ? await run(shell, ps(driver, url, out, named, String(WHOLE.length)))
+        : await run(shell, [...(shell === 'bash' ? ['--posix'] : []), driver, url, out, named])
       const got = seen.map(u => u.replace(/retry=\d+-/, 'retry=N-'))
       const wrong = []
       if ((r.code === 0) !== !words) wrong.push(`exit code ${r.code}`)
@@ -285,6 +375,11 @@ async function main() {
       const waits = words && /tries: 3/.test(words.source) ? 'slept 2,slept 5' : (asked.length > 1 ? 'slept 2' : '')
       if (slept !== waits) wrong.push(`waits: ${slept || 'none'}`)
       report(`${shell}: ${name}${how}`, wrong, r.out)
+    }
+    for (const [name, wrong, out] of await manifests(shell, dir, base)) report(`${shell}: ${name}`, wrong, out)
+    if (!isPs) {
+      const [name, wrong, out] = await noDigestTool(shell, dir, base)
+      report(`${shell}: ${name}`, wrong, out)
     }
     if (isPs && process.platform === 'win32') {
       for (const [name, wrong, out] of await vcRuntime(shell, dir)) report(`${shell}: ${name}`, wrong, out)

@@ -419,15 +419,22 @@ address, and a body can end part-way. Who asks again, and how often:
 
 | Who | Tries | Asks again after | Then |
 |---|---|---|---|
-| `install.sh` (`fetch`), `install.ps1` (`Get-Remote`) | 3, after 2 s and 5 s | a 5xx, 408 or 429, no connection, 120 s of silence, a body shorter than announced | the error names the address, the last answer and the tries |
+| `install.sh` (`fetch`), `install.ps1` (`Get-Remote`) | 3, after 2 s and 5 s | a 5xx, 408 or 429, no connection, 300 s of silence (in `install.ps1` before the first byte only), a body shorter than announced | the error names the address, the last answer and the tries |
 | the server's installer routes (`open`, `crates/modules/fleet/src/asset_stream.rs`) | 1, under a query of its own | | a 500 that names the last answer; a body that breaks off reaches the caller short |
 | the wizard, the daemon's updater, `roomler self-update` | 1 | | the wizard's Retry; the updater's next check |
+
+300 s, because a proxy that takes the whole file and scans it before its first byte is silent for as long
+as that lasts. A body that goes silent part-way ends by the same limit in `install.sh`; in Windows
+PowerShell 5.1 by .NET's own 5 min, and in PowerShell 7 by none.
 
 So one install asks GitHub for a file three times at most, through the server or not. A 404, or any other
 answer, is final at once. A later try of an address with no query of its own gets `?retry=…`, and the
 server's one request `?at=…`: neither meets an error kept for the exact address. Every package the two
 scripts install is held, after the last try, against the digest the server names; where it names none,
-the script says so and goes on (an elevated half stops). `scripts/install-fetch-check.cjs` runs the two scripts' own functions against a
+the script says so and goes on (an elevated half stops). A file that has a manifest (`…/health`) is asked
+for by that manifest's release, so a release that comes out in between cannot bring other bytes. A
+companion that cannot be fetched, or has another digest, is left out and named; the daemon's install
+goes on. `scripts/install-fetch-check.cjs` runs the two scripts' own functions against a
 local server that fails in these ways, under dash, bash, Windows PowerShell 5.1 and PowerShell 7 (CI:
 `install-fetch`). A short body needs the size the release names: Windows PowerShell 5.1's
 `Invoke-WebRequest` ends one without an error.

@@ -467,11 +467,14 @@ verify_sha256() {
         warn "no sha256 digest published for $(basename "$file") — skipping verification"
         return 0
     fi
-    want="$(printf '%s' "$digest" | sed 's/^sha256://')"
+    want="$(printf '%s' "$digest" | tr 'A-Z' 'a-z' | sed 's/^sha256://')"
     if command -v sha256sum >/dev/null 2>&1; then
         got="$(sha256sum "$file" | awk '{print $1}')"
-    else
+    elif command -v shasum >/dev/null 2>&1; then
         got="$(shasum -a 256 "$file" | awk '{print $1}')"
+    else
+        echo "error: no sha256sum or shasum here, so $(basename "$file") cannot be checked against its digest" >&2
+        exit 1
     fi
     if [ "$got" != "$want" ]; then
         echo "error: sha256 mismatch for $file (got $got, want $want)" >&2
@@ -1285,7 +1288,9 @@ enroll_daemon() {
 # ─── tunnel role ────────────────────────────────────────────────────────────
 
 # The roomler CLI as the proxy's $1 into $2, held against the digest the proxy's
-# manifest names for it, as install.ps1 does.
+# manifest names for it, as install.ps1 does. The file is asked for by the
+# manifest's own release: "latest" can move on between the two requests, and one
+# release's digest fits no other's file.
 download_tunnel() {
     manifest="$STAGE/tunnel.json"
     if ! fetch "$SERVER/api/tunnel/installer/$1/health?version=latest" "$manifest"; then
@@ -1293,12 +1298,13 @@ download_tunnel() {
         [ "$fetch_code" != 404 ] || echo "error: $SERVER serves no $1 build of the roomler CLI (its latest tunnel release has none)" >&2
         exit 1
     fi
-    if ! grep -q '"filename":"[^"]' "$manifest"; then
+    tunnel_tag="$(sed -n 's/.*"tag":"\([A-Za-z0-9._-]*\)".*/\1/p' "$manifest")"
+    if [ -z "$tunnel_tag" ] || ! grep -q '"filename":"[^"]' "$manifest"; then
         echo "error: $SERVER named no $1 file of the roomler CLI" >&2
         exit 1
     fi
     tunnel_digest="$(sed -n 's/.*"digest":"\([^"]*\)".*/\1/p' "$manifest")"
-    download "$SERVER/api/tunnel/installer/$1?version=latest" "$2"
+    download "$SERVER/api/tunnel/installer/$1?version=$tunnel_tag" "$2"
     verify_sha256 "$2" "$tunnel_digest"
 }
 
@@ -1508,8 +1514,10 @@ install_desktop_linux() {
         return 0
     fi
     desktop_pkg="$STAGE/roomler-desktop.${desktop_ext}"
-    download "$desktop_url" "$desktop_pkg" || { warn "skipping the companion (the daemon is unaffected)"; return 0; }
-    verify_sha256 "$desktop_pkg" "$desktop_digest"
+    # Never fatal: the daemon is in place by now. The check ends the shell it
+    # runs in where the bytes are other ones, so it has one of its own.
+    download "$desktop_url" "$desktop_pkg" || { warn "skipping the companion, roomler-desktop (the daemon is unaffected)"; return 0; }
+    ( verify_sha256 "$desktop_pkg" "$desktop_digest" ) || { warn "skipping the companion, roomler-desktop (the daemon is unaffected)"; return 0; }
 
     if [ "$DOWNLOAD_ONLY" = 1 ]; then
         if [ "$desktop_ext" = deb ]; then
@@ -2242,7 +2250,8 @@ fi
 # three tries, 2 s and then 5 s apart, and only where a moment can change the
 # answer: a server's error (5xx), "too many" (429), or a connection or a body
 # that broke off, which curl reports when fewer bytes came than were announced,
-# or that sent nothing for 120 s.
+# or that sent nothing for 300 s. Not less: a proxy that takes the whole file and
+# scans it before its first byte is silent for as long as that lasts.
 # Any other answer is final at once: a 404 above all, a certificate, a full disk.
 # The HTTP status decides first: curl 8.7 (macOS) ends 56 for an HTTP/2 answer
 # of 404, not 22.
@@ -2254,7 +2263,7 @@ fetch() {
     fetch_n=1; fetch_from="$1"
     while :; do
         fetch_rc=0
-        fetch_code="$(curl -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 120 -w '%{http_code}' -o "$2" "$fetch_from")" || fetch_rc=$?
+        fetch_code="$(curl -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 300 -w '%{http_code}' -o "$2" "$fetch_from")" || fetch_rc=$?
         [ "$fetch_rc" != 0 ] || return 0
         fetch_why="the server answered $fetch_code"
         case "$fetch_code" in
