@@ -17,7 +17,6 @@ use roomler_core::ws::writer::{self, Queued, WriteEnd, WsSender};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use uuid::Uuid;
 
 use crate::state::AppState;
 
@@ -283,7 +282,7 @@ async fn handle_socket(
     // #5053 — the socket's analytics row, held by the connection.
     row: crate::user_analytics::SessionRow,
 ) {
-    let connection_id = Uuid::new_v4().to_string();
+    let connection_id = state.pod.connection_id();
     // FR-162 P2 — named in the table ahead of the `connected` frame that
     // tells the page its id, so a call or a session the page starts on this
     // connection finds it there.

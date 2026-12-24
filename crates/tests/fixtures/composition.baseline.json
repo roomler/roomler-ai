@@ -2042,6 +2042,17 @@
         ]
       },
       {
+        "collection": "pod_processes",
+        "indexes": [
+          {
+            "key": {
+              "seen_at": 1
+            },
+            "expireAfterSeconds": 2592000
+          }
+        ]
+      },
+      {
         "collection": "privacy_activity",
         "indexes": [
           {
@@ -4130,6 +4141,17 @@
               "at": 1
             },
             "expireAfterSeconds": 7776000
+          }
+        ]
+      },
+      {
+        "collection": "pod_processes",
+        "indexes": [
+          {
+            "key": {
+              "seen_at": 1
+            },
+            "expireAfterSeconds": 2592000
           }
         ]
       },

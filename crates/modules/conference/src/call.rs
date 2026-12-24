@@ -316,9 +316,21 @@ pub async fn finalize_call_leave_db(
     user_id: ObjectId,
     connection_id: Option<&str>,
 ) -> Result<bool, ApiError> {
+    finalize_call_leave_at(state, rid, user_id, connection_id, bson::DateTime::now()).await
+}
+
+/// [`finalize_call_leave_db`] with the leave's own time, for a session whose
+/// pod is gone (`maintenance::end_call_sessions_of_gone_pods`).
+pub(crate) async fn finalize_call_leave_at(
+    state: &ConferenceState,
+    rid: ObjectId,
+    user_id: ObjectId,
+    connection_id: Option<&str>,
+    at: bson::DateTime,
+) -> Result<bool, ApiError> {
     let outcome = state
         .rooms
-        .leave_participant(rid, user_id, connection_id)
+        .leave_participant_at(rid, user_id, connection_id, at)
         .await?;
     // Stats PR-2 — book the closed sessions' seconds into the live call,
     // clamped to the call window (a stale orphan closed by the legacy
@@ -374,38 +386,75 @@ pub(crate) async fn settle_call_after_departure(
         }
     } else if status.as_deref() == Some("in_progress") {
         let ended_call = state.rooms.end_call(rid).await?;
-        if let Some(call_id) = ended_call
-            && state.settings.stats.enabled
-            && let Err(e) = state.stats.close_call_session(call_id, "last_left").await
-        {
-            tracing::debug!(room = %rid, %e, "call session close failed (last_left)");
-        }
-        // C-4 — the media island may live on another pod.
-        crate::media_cluster::close_room_everywhere(
-            state,
-            &rid,
-            crate::media_cluster::CloseReason::Ended,
-        )
-        .await;
-
-        if !member_ids.is_empty() {
-            let event = serde_json::json!({
-                "type": "room:call_ended",
-                "data": {
-                    "room_id": rid.to_hex(),
-                }
-            });
-            roomler_core::ws::dispatcher::broadcast_with_redis(
-                &state.ws_storage,
-                &state.redis_pubsub,
-                &member_ids,
-                &event,
-            )
-            .await;
-        }
+        after_the_last_left(state, rid, ended_call, &member_ids).await;
     }
 
     Ok(())
+}
+
+/// The call of `rid` has just ended because nobody is left in it: close its
+/// stats record and its media, and tell the room's members.
+async fn after_the_last_left(
+    state: &ConferenceState,
+    rid: ObjectId,
+    ended_call: Option<ObjectId>,
+    member_ids: &[ObjectId],
+) {
+    if let Some(call_id) = ended_call
+        && state.settings.stats.enabled
+        && let Err(e) = state.stats.close_call_session(call_id, "last_left").await
+    {
+        tracing::debug!(room = %rid, %e, "call session close failed (last_left)");
+    }
+    // C-4 — the media island may live on another pod.
+    crate::media_cluster::close_room_everywhere(
+        state,
+        &rid,
+        crate::media_cluster::CloseReason::Ended,
+    )
+    .await;
+
+    if !member_ids.is_empty() {
+        let event = serde_json::json!({
+            "type": "room:call_ended",
+            "data": {
+                "room_id": rid.to_hex(),
+            }
+        });
+        roomler_core::ws::dispatcher::broadcast_with_redis(
+            &state.ws_storage,
+            &state.redis_pubsub,
+            member_ids,
+            &event,
+        )
+        .await;
+    }
+}
+
+/// #5056 — finish the leaves that were cut between their writes: a pod that
+/// stops drops the sweep it is in, and the database can refuse the second
+/// write of a leave whose first it took. The session is closed then, so no
+/// later leave comes, and the call would stay in progress until the next
+/// start, or for good when its count stayed up. Each call that people were in
+/// and nobody has been in for [`ORPHANED_AFTER`] ends here as its last leave
+/// would have ended it, in one conditional write, so that of two pods one
+/// tells the room. Returns how many this pod ended.
+pub(crate) async fn finish_cut_leaves(state: &ConferenceState) -> Result<u64, ApiError> {
+    let empty_since = empty_since_now();
+    let mut ended = 0;
+    for rid in state.rooms.calls_nobody_is_left_in(empty_since).await? {
+        let Some(call) = state.rooms.end_orphaned_call(rid, empty_since).await? else {
+            continue;
+        };
+        let member_ids = state
+            .rooms
+            .find_member_user_ids(rid)
+            .await
+            .unwrap_or_default();
+        after_the_last_left(state, rid, call.call_id, &member_ids).await;
+        ended += 1;
+    }
+    Ok(ended)
 }
 
 /// Stats PR-2 — attribute just-closed session seconds to the room's live
@@ -549,6 +598,13 @@ pub const ORPHANED_AFTER: std::time::Duration = std::time::Duration::from_secs(6
 /// The `stats.call_sessions` end reason of a call a start ended as an orphan.
 pub const ORPHANED: &str = "orphaned";
 
+/// [`ORPHANED_AFTER`] ago.
+fn empty_since_now() -> bson::DateTime {
+    let window = i64::try_from(ORPHANED_AFTER.as_millis()).unwrap_or(i64::MAX);
+    let now = bson::DateTime::now().timestamp_millis();
+    bson::DateTime::from_millis(now.saturating_sub(window))
+}
+
 /// `call/start`'s transition (stats PR-2), after ending the call it finds
 /// orphaned (#5048).
 ///
@@ -575,13 +631,7 @@ async fn start_call_after_an_orphan(
     rid: ObjectId,
     call_id: ObjectId,
 ) -> Result<Option<bson::DateTime>, ApiError> {
-    let window = i64::try_from(ORPHANED_AFTER.as_millis()).unwrap_or(i64::MAX);
-    let empty_since = bson::DateTime::from_millis(
-        bson::DateTime::now()
-            .timestamp_millis()
-            .saturating_sub(window),
-    );
-    match state.rooms.end_orphaned_call(rid, empty_since).await {
+    match state.rooms.end_orphaned_call(rid, empty_since_now()).await {
         Ok(Some(orphan)) => {
             tracing::info!(
                 room = %rid, call = ?orphan.call_id, started_at = ?orphan.started_at,
