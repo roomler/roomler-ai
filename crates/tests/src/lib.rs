@@ -442,6 +442,11 @@ mod rc_session_policy_tests;
 /// response timeout, instead of hanging.
 #[cfg(test)]
 mod redis_bound_tests;
+/// #4062 — an error from Redis is not an answer: it ends nothing another pod
+/// serves, holds no socket's next frame, and a pod that booted during it has
+/// Redis once it answers.
+#[cfg(test)]
+mod redis_error_tests;
 /// #3952 — a Redis subscriber whose own connection goes deaf finds it within
 /// a stated bound and subscribes again; a subscribe that gets no answer gives
 /// up within #3840's bounds; a healthy subscriber never subscribes again.

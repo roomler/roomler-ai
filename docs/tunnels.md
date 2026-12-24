@@ -2670,7 +2670,7 @@ The device ends the flow when the frame arrives.
 2. It goes only to a device of the org whose policies decide the flow, on a connection
    that advertises `tunnel-flow-end` (`RpcCap::TunnelFlowEnd`,
    `crates/remote_control/src/models.rs:1309`), read at registration and at each caps
-   announcement (`crates/modules/fleet/src/socket.rs:452`, `:1064`) and matched by
+   announcement (`crates/modules/fleet/src/socket.rs:452`, `:1066`) and matched by
    equality. A connection without the verb is sent nothing, with a DEBUG line, and the
    flow goes on there.
 3. Once per connection: the send and the connection's memory of it are one step under
@@ -2805,7 +2805,7 @@ socket's arm, `crates/modules/network/src/agent_socket.rs:171`):
 - with `rc.device_access_ends` off, nothing is read.
 
 A server that does not know the tag ignores the frame and keeps the connection
-(`crates/modules/fleet/src/socket.rs:1189`).
+(`crates/modules/fleet/src/socket.rs:1191`).
 
 **The lines and the switch.** Each pod writes one INFO line per recorded flow, the
 first time it has that flow's end sent, through its own hub or another pod's,
@@ -3253,8 +3253,8 @@ which reads the deletion before the status.
   archive does for each of its devices, and the daemon stops on the goodbye: it exits 7
   for its primary org, and a secondary org's loop ends. A deleted or quarantined device
   that connects hears `rc:goodbye` at its connect
-  (`crates/modules/fleet/src/socket.rs:2138-2145`), and one whose row is gone is refused
-  401 before the upgrade (`:2061-2069`). No server path quarantines a device's row
+  (`crates/modules/fleet/src/socket.rs:2159-2166`), and one whose row is gone is refused
+  401 before the upgrade (`:2082-2090`). No server path quarantines a device's row
   while it is connected: the one writer of a device's `quarantined` is a re-enrolment
   that carries it over from a quarantined tombstone
   (`crates/services/src/dao/agent.rs:389-390`). A temporary device's removal deletes its
@@ -3382,7 +3382,7 @@ it opens once more at the next control socket the daemon is given (`Stop`,
 between its row's write and the daemon's stop on the goodbye
 ([step 3b](#a-devices-own-open-is-answered-from-its-own-row-4639)), and a deleted or
 quarantined device that connects hears `rc:goodbye` at its connect
-(`crates/modules/fleet/src/socket.rs:2138-2145`), on which the daemon exits 7 for its
+(`crates/modules/fleet/src/socket.rs:2159-2166`), on which the daemon exits 7 for its
 primary org, and a secondary org's loop ends. So a re-armed flow serves again only on
 a control socket whose row the server admits. The supervisor's `Err` arm reads the
 classifier (`client_mgr.rs:2110`):
@@ -3501,7 +3501,7 @@ live client nor its trail.
 | connect | `last_seen_at` is touched (the check's first run is a full period away); the socket takes a seat on this pod; a client new to this pod gets its token there; the record is claimed with `claim_if_newer`, newest wins by the time each pod minted its token | `handle_tunnel_client_socket` (`crates/modules/network/src/tunnel.rs:197-204`), `PresenceRecord::open` (`:2921`) |
 | every 60 s | the check that re-reads the row and its owner's membership and applies the upgrade's rule to them, `tunnel_admission::admission` (`crates/modules/network/src/tunnel_admission.rs:91`), the rule each `rc:tunnel.open` and the client's HTTP routes ask too ([above](#one-rule-admits-a-tunnel-client-4574)), with the generation the socket was admitted at: a socket the rule refuses is told `rc:tunnel.revoked` with the rule's reason, once its exit is told, and closed; a socket it admits touches `last_seen_at` and refreshes the record with `refresh_if_mine`, the token read live: ours or gone is set again, another pod's is left alone | `spawn_revocation_check` (`crates/modules/network/src/tunnel.rs:2808`), its refresh at `:2852` and, when the row or the membership could not be read, `:2881` |
 | close, 90 s with no frame, or a write past its deadline ([below](#a-socket-that-goes-silent-is-ended-4571)) | the check is aborted and awaited, then the seat leaves; the client's LAST socket on this pod releases the record, compare-and-delete, so an old pod's late close never takes a newer socket's record | `:592-598`, `PresenceRecord::close` (`:2345`) |
-| pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1049`) |
+| pod shutdown | every token this pod holds is taken, so no refresh writes it back, then released | `NetworkState::shutdown` (`crates/modules/network/src/lib.rs:1047`) |
 
 - ⚠️ **The client's sockets on one pod share one token**, as an agent's hub slot holds
   one (`TunnelClientSockets::sit`, `agent.rs:2893`). Two `roomler` processes on one

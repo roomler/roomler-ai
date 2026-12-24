@@ -474,11 +474,9 @@ impl Module for NetworkState {
                         else {
                             continue;
                         };
-                        let key = roomler_core::cluster::directory::derp_key(
-                            &net.to_hex(),
-                            &derp_cluster::pk_hex(&pk),
-                        );
-                        if let Err(e) = dir.refresh_if_mine(&key, &token, 90).await {
+                        if let Err(e) =
+                            derp_cluster::beat_registration(&dir, net, &pk, &token).await
+                        {
                             tracing::debug!(network = %net, %e, "derp directory refresh failed");
                         }
                     }

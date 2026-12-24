@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::redis_conn::{RedisBounds, RedisConnection, bound_ms};
 use super::sub_probe::{Lifetime, ProbeSettings, Prober, Subscriber};
-use tokio::sync::broadcast;
-use tracing::{error, info, warn};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::Instant;
+use tracing::{debug, error, info, warn};
 
 const CHANNEL_NAME: &str = "roomler:ws";
 
@@ -31,7 +33,15 @@ pub struct RedisPubSub {
     publisher: RedisConnection,
     channel: String,
     instance_id: String,
+    /// [`Self::publish_behind`]'s queue.
+    behind: mpsc::Sender<(Instant, String)>,
 }
+
+/// How many events wait in [`RedisPubSub::publish_behind`]'s queue: some
+/// seconds of a busy pod's typing, and a bound on what an outage holds.
+const BEHIND_QUEUE: usize = 256;
+/// An event older than this is no news any more.
+const BEHIND_STALE: Duration = Duration::from_secs(5);
 
 impl RedisPubSub {
     /// C-1: `origin` is the cluster identity's `<pod_id>/<epoch>` string
@@ -43,11 +53,41 @@ impl RedisPubSub {
         let client = redis::Client::open(redis_url)?;
         let publisher = RedisConnection::connect(client.clone(), RedisBounds::default()).await?;
         info!(addr = %client.get_connection_info().addr, "Redis Pub/Sub publisher connected");
-        Ok(Self {
+        Ok(Self::on(publisher, origin))
+    }
+
+    fn on(publisher: RedisConnection, origin: String) -> Self {
+        let (behind, mut queued) = mpsc::channel::<(Instant, String)>(BEHIND_QUEUE);
+        let conn = publisher.clone();
+        tokio::spawn(async move {
+            while let Some((since, message)) = queued.recv().await {
+                if since.elapsed() > BEHIND_STALE {
+                    continue;
+                }
+                let mut conn = conn.clone();
+                let mut publish = redis::cmd("PUBLISH");
+                publish.arg(CHANNEL_NAME).arg(message);
+                if let Err(e) = publish.query_async::<()>(&mut conn).await {
+                    debug!(%e, "an event published behind a read loop was lost");
+                }
+            }
+        });
+        Self {
             publisher,
             channel: CHANNEL_NAME.to_string(),
             instance_id: origin,
-        })
+            behind,
+        }
+    }
+
+    /// #4062 — publish without waiting, for a socket's read loop: an answer
+    /// that takes the 3 s bound would hold that socket's next frames. One
+    /// queue a process keeps the order (a `typing:stop` never overtakes its
+    /// `typing:start`). An outage costs the events it held: one that waited
+    /// longer than [`BEHIND_STALE`] is not sent, and a full queue says
+    /// `false`. Only for events whose loss heals by itself.
+    pub fn publish_behind(&self, message: String) -> bool {
+        self.behind.try_send((Instant::now(), message)).is_ok()
     }
 
     /// Per-process origin id stamped on every published envelope.
@@ -528,25 +568,70 @@ return 0
     /// #3840 — [`RedisPubSub::new`] with the URL and the bounds of the
     /// settings (`ROOMLER__REDIS__RESPONSE_TIMEOUT_MS`,
     /// `ROOMLER__REDIS__CONNECTION_TIMEOUT_MS`); `new` uses the defaults.
+    ///
+    /// `answered_before`: whether Redis ever answered a server on this
+    /// database ([`answered_before`]). One that did and does not now is away,
+    /// and this pod is up without it until it is back. One that never did may
+    /// not exist, and an error then means a server without Redis (#4062).
     pub async fn from_settings(
         settings: &roomler_ai_config::RedisSettings,
         origin: String,
+        answered_before: bool,
     ) -> Result<Self, redis::RedisError> {
         let bounds = RedisBounds::from_settings(settings);
         let client = redis::Client::open(settings.url.as_str())?;
         // Host and port: the line names where Redis is, nothing else of the URL.
         let addr = client.get_connection_info().addr.to_string();
-        let publisher = RedisConnection::connect(client, bounds).await?;
-        info!(
-            addr = %addr,
-            response_timeout_ms = bound_ms(bounds.response_timeout),
-            connection_timeout_ms = bound_ms(bounds.connection_timeout),
-            "Redis Pub/Sub publisher connected"
-        );
-        Ok(Self {
-            publisher,
-            channel: CHANNEL_NAME.to_string(),
-            instance_id: origin,
-        })
+        let (publisher, answered) = if answered_before {
+            RedisConnection::connect_or_keep_trying(client, bounds).await?
+        } else {
+            let first = RedisConnection::connect_for_the_first_time(client, bounds).await?;
+            (first, true)
+        };
+        if answered {
+            info!(
+                addr = %addr,
+                response_timeout_ms = bound_ms(bounds.response_timeout),
+                connection_timeout_ms = bound_ms(bounds.connection_timeout),
+                "Redis Pub/Sub publisher connected"
+            );
+        } else {
+            warn!(
+                addr = %addr,
+                "Redis does not answer at boot: this pod is up without it, not ready, and keeps trying"
+            );
+        }
+        Ok(Self::on(publisher, origin))
+    }
+}
+
+/// #4062 — the document of `locks` that says Redis has answered a server on
+/// this database.
+const REDIS_ANSWERED: &str = "redis_answered";
+
+/// #4062 — whether Redis ever answered a server on this database: what tells
+/// a Redis that is away from one that was never there. A read that fails is
+/// not a "never".
+pub async fn answered_before(db: &mongodb::Database) -> bool {
+    let locks = db.collection::<bson::Document>("locks");
+    match locks.find_one(bson::doc! { "_id": REDIS_ANSWERED }).await {
+        Ok(found) => found.is_some(),
+        Err(e) => {
+            warn!(%e, "could not read whether Redis ever answered; taken as yes");
+            true
+        }
+    }
+}
+
+/// #4062 — Redis answered this server: every later boot knows there is one.
+/// Best effort: a boot that finds no word of it waits longer for Redis.
+pub async fn remember_it_answered(db: &mongodb::Database) {
+    let locks = db.collection::<bson::Document>("locks");
+    let first = bson::doc! { "$setOnInsert": { "at": bson::DateTime::now() } };
+    let write = locks
+        .update_one(bson::doc! { "_id": REDIS_ANSWERED }, first)
+        .upsert(true);
+    if let Err(e) = write.await {
+        debug!(%e, "that Redis answered was not written down");
     }
 }

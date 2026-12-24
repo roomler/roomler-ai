@@ -66,6 +66,11 @@ pub const REPLACE_WAIT_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait between two replacement attempts.
 pub const REPLACE_WAIT_MAX: Duration = Duration::from_secs(5);
 
+/// How long a boot waits for a Redis that never answered this deployment,
+/// whatever the bounds are. The server has no listener until then, so a
+/// startup probe must allow it (`docs/multi-pod-scale-out.md`).
+pub const FIRST_ANSWER_WITHIN: Duration = Duration::from_secs(60);
+
 /// The one wording of every timeout. A field read counts this line, and on
 /// a Redis that answers its count is 0.
 pub const TIMEOUT_LINE: &str = "redis: no answer within the timeout";
@@ -125,6 +130,23 @@ impl RedisBounds {
         config
     }
 
+    /// The bound of one attempt to connect, which it has even with no
+    /// connection timeout set.
+    fn attempt(&self) -> Duration {
+        self.connection_timeout
+            .or(self.response_timeout)
+            .unwrap_or(DEFAULT_CONNECTION_TIMEOUT)
+    }
+
+    /// One attempt: a plain connection first, so that a Redis that refuses
+    /// fails it at once, then the connection the server uses.
+    async fn connect_once(&self, client: &redis::Client) -> RedisResult<ConnectionManager> {
+        client
+            .get_multiplexed_async_connection_with_config(&self.probe_config())
+            .await?;
+        ConnectionManager::new_with_config(client.clone(), self.manager_config()).await
+    }
+
     /// One plain connection with these bounds: a replacement's first step.
     fn probe_config(&self) -> AsyncConnectionConfig {
         let mut config = AsyncConnectionConfig::new();
@@ -150,8 +172,9 @@ struct Shared {
     bounds: RedisBounds,
     db: i64,
     /// Read and cloned per command, written once per replacement; a std lock,
-    /// never held across an await.
-    current: RwLock<ConnectionManager>,
+    /// never held across an await. `None` until Redis first answers a pod that
+    /// booted without it ([`RedisConnection::connect_or_keep_trying`]).
+    current: RwLock<Option<ConnectionManager>>,
     replacing: AtomicBool,
     /// The last word on the connection was a refusal or a close (an io error
     /// that was no timeout): a call that times out now waited for the crate's
@@ -232,8 +255,71 @@ impl RedisConnection {
     pub async fn connect(client: redis::Client, bounds: RedisBounds) -> RedisResult<Self> {
         let manager =
             ConnectionManager::new_with_config(client.clone(), bounds.manager_config()).await?;
+        Ok(Self::with(client, bounds, Some(manager)))
+    }
+
+    /// #4062 — [`Self::connect`] for a server's boot: a Redis that does not
+    /// answer now is not one the pod lives without. After one bounded attempt
+    /// the connection is handed out as it is, its commands fail at once, and
+    /// the attempts go on behind it as after a timeout. Says whether Redis
+    /// answered. Without any bound it is [`Self::connect`], as before #3840.
+    pub async fn connect_or_keep_trying(
+        client: redis::Client,
+        bounds: RedisBounds,
+    ) -> RedisResult<(Self, bool)> {
+        if bounds == RedisBounds::NONE {
+            return Ok((Self::connect(client, bounds).await?, true));
+        }
+        let first = tokio::time::timeout(bounds.attempt(), bounds.connect_once(&client)).await;
+        let manager = first.ok().and_then(Result::ok);
+        let answered = manager.is_some();
+        let connection = Self::with(client, bounds, manager);
+        if !answered {
+            connection.replace();
+        }
+        Ok((connection, answered))
+    }
+
+    /// #4062 — [`Self::connect`] for a boot whose Redis never answered any
+    /// server on this database: a deployment that has none, or one whose Redis
+    /// is only starting. It is waited for within [`FIRST_ANSWER_WITHIN`], and
+    /// then this pod is a server without Redis, as one with no URL is: a
+    /// handle that never answers would have it wait for a turn at each job,
+    /// and for the word of other pods, that there is nobody to give.
+    /// Without any bound it is [`Self::connect`], as before #3840.
+    pub async fn connect_for_the_first_time(
+        client: redis::Client,
+        bounds: RedisBounds,
+    ) -> RedisResult<Self> {
+        if bounds == RedisBounds::NONE {
+            return Self::connect(client, bounds).await;
+        }
+        let until = tokio::time::Instant::now() + FIRST_ANSWER_WITHIN;
+        let mut wait = REPLACE_WAIT_FIRST;
+        loop {
+            // The last attempt ends with the wait.
+            let ends = until.min(tokio::time::Instant::now() + bounds.attempt());
+            let attempt = tokio::time::timeout_at(ends, bounds.connect_once(&client)).await;
+            let failed = match attempt {
+                Ok(Ok(manager)) => return Ok(Self::with(client, bounds, Some(manager))),
+                Ok(Err(e)) => e,
+                Err(_) => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+            };
+            if tokio::time::Instant::now() + wait >= until {
+                return Err(failed);
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(REPLACE_WAIT_MAX);
+        }
+    }
+
+    fn with(
+        client: redis::Client,
+        bounds: RedisBounds,
+        manager: Option<ConnectionManager>,
+    ) -> Self {
         let db = client.get_connection_info().redis.db;
-        Ok(Self {
+        Self {
             shared: Arc::new(Shared {
                 client,
                 bounds,
@@ -247,7 +333,7 @@ impl RedisConnection {
                 connect_lines: LineBound::per_second(),
                 replacements: AtomicU64::new(0),
             }),
-        })
+        }
     }
 
     pub fn bounds(&self) -> RedisBounds {
@@ -273,12 +359,22 @@ impl RedisConnection {
         self.shared.replacements.load(Ordering::Relaxed)
     }
 
-    fn manager(&self) -> ConnectionManager {
-        self.shared
+    /// The connection in use. Redis never answered: an io error at once, which
+    /// every caller reads as it reads one from a Redis that is down.
+    fn manager(&self) -> RedisResult<ConnectionManager> {
+        let current = self
+            .shared
             .current
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone();
+        current.ok_or_else(|| {
+            let kind = std::io::ErrorKind::NotConnected;
+            RedisError::from(std::io::Error::new(
+                kind,
+                "Redis has not answered this pod yet",
+            ))
+        })
     }
 
     /// Run one call under the response timeout. `what` names it in the log,
@@ -324,32 +420,27 @@ impl RedisConnection {
         let client = self.shared.client.clone();
         let bounds = self.shared.bounds;
         tokio::spawn(async move {
-            // One attempt is bounded even with no connection timeout set.
-            let attempt_bound = bounds
-                .connection_timeout
-                .or(bounds.response_timeout)
-                .unwrap_or(DEFAULT_CONNECTION_TIMEOUT);
-            let probe = bounds.probe_config();
+            let attempt_bound = bounds.attempt();
             let mut wait = REPLACE_WAIT_FIRST;
             loop {
-                let attempt = async {
-                    client
-                        .get_multiplexed_async_connection_with_config(&probe)
-                        .await?;
-                    ConnectionManager::new_with_config(client.clone(), bounds.manager_config())
-                        .await
-                };
-                let outcome = tokio::time::timeout(attempt_bound, attempt).await;
+                let outcome =
+                    tokio::time::timeout(attempt_bound, bounds.connect_once(&client)).await;
                 let Some(shared) = weak.upgrade() else {
                     return;
                 };
                 match outcome {
                     Ok(Ok(manager)) => {
-                        *shared
+                        let before = shared
                             .current
                             .write()
-                            .unwrap_or_else(PoisonError::into_inner) = manager;
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .replace(manager);
                         shared.set_down(false);
+                        if before.is_none() {
+                            shared.replacing.store(false, Ordering::Release);
+                            info!("redis: connected; it did not answer when this pod booted");
+                            return;
+                        }
                         let n = shared.replacements.fetch_add(1, Ordering::Relaxed) + 1;
                         shared.replacing.store(false, Ordering::Release);
                         info!(
@@ -384,7 +475,7 @@ fn command_name(cmd: &Cmd) -> String {
 impl ConnectionLike for RedisConnection {
     fn req_packed_command<'a>(&'a mut self, cmd: &'a Cmd) -> RedisFuture<'a, Value> {
         Box::pin(async move {
-            let mut manager = self.manager();
+            let mut manager = self.manager()?;
             self.bounded(|| command_name(cmd), manager.send_packed_command(cmd))
                 .await
         })
@@ -397,7 +488,7 @@ impl ConnectionLike for RedisConnection {
         count: usize,
     ) -> RedisFuture<'a, Vec<Value>> {
         Box::pin(async move {
-            let mut manager = self.manager();
+            let mut manager = self.manager()?;
             self.bounded(
                 || format!("pipeline of {count}"),
                 manager.send_packed_commands(cmd, offset, count),
@@ -534,6 +625,33 @@ mod tests {
         );
         assert_eq!(settings(3000, 3000), RedisBounds::default());
         assert_eq!(settings(0, 0), RedisBounds::NONE);
+    }
+
+    /// The listener opens only after this wait, and a pod that opens none for
+    /// as long as its startup probe allows is restarted before it can decide
+    /// to run without Redis: for ever, where there is none. So the wait is a
+    /// minute whatever the bounds are, its last attempt included.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_boot_waits_a_minute_for_redis_whatever_the_bounds() {
+        // Takes connections and says nothing.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("redis://{}", silent.local_addr().unwrap());
+        let mut waits = Vec::new();
+        for connection_timeout_ms in [1000, 3000, 4000, 25_000, 90_000] {
+            let bounds = RedisBounds {
+                connection_timeout: Some(Duration::from_millis(connection_timeout_ms)),
+                ..RedisBounds::default()
+            };
+            let client = redis::Client::open(url.as_str()).unwrap();
+            let start = tokio::time::Instant::now();
+            let connected = RedisConnection::connect_for_the_first_time(client, bounds).await;
+            assert!(connected.is_err(), "nobody answers there");
+            waits.push((connection_timeout_ms, start.elapsed().as_secs()));
+        }
+        assert!(
+            waits.iter().all(|(_, s)| (50..=60).contains(s)),
+            "(connection timeout in ms, wait in s): {waits:?}"
+        );
     }
 
     #[test]
