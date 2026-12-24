@@ -558,6 +558,13 @@ sequenceDiagram
   pure helpers `front/mesh-util.js` are **generated** from `ui/src/utils/mesh.ts`, and a
   Vitest check fails when the copy is stale. The list refreshes every 30 s only while the
   view is visible (60 → 120 s back-off after an error, the last page kept on screen).
+- **The list and the graph ask again when the device service is back (#3765).** Their timers
+  are 30 s and 60 s, and longer after a failure; the device view asks every 2 s. So when it
+  sees the service answer again, or have its server again, both ask at once, and once more
+  after a first failure, for a try that met a service still coming up (`askWhenBack`,
+  `src/front/devices.js`). Before, a try that fell inside a restart left the stale line up for
+  a minute beside a sidebar that read Connected. Held by
+  `ui/src/__tests__/companion/devices-refresh.spec.ts`.
 - **A note above the list moves no row (#4019).** While a refresh fails, the page keeps the
   last good rows and says so above them: *"Showing data from 1 min ago — … (retrying in
   30 s)."* (`dv-grid-error`). A status line beside it says why a list is short
