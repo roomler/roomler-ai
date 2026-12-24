@@ -8244,6 +8244,7 @@ dependencies = [
  "ipnet",
  "jsonwebtoken",
  "libc",
+ "log",
  "mongodb",
  "nanoid",
  "rand 0.9.4",

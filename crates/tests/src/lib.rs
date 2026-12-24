@@ -28,6 +28,11 @@ mod access_ends_with_membership_tests;
 /// address, both rate limits, and who can ever be mailed.
 #[cfg(test)]
 mod activation_resend_tests;
+/// #3959 — a log line with an `alert` field is also a row that outlives the
+/// log: its name, its time and its ids, counted whole in a burst and across a
+/// database outage.
+#[cfg(test)]
+mod alert_record_tests;
 #[cfg(test)]
 mod auth_tests;
 #[cfg(test)]

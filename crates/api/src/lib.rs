@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
+pub mod alert_record;
 pub mod cluster;
 pub mod compose;
 pub mod core_state;
