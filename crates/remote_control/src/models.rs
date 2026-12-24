@@ -406,6 +406,11 @@ pub struct AgentCaps {
     ///   SYSTEM worker on a host whose policy lets services send it; a viewer
     ///   sends it only to an agent advertising it.
     ///
+    /// * `reliable-keys` — #3316: the agent takes a session's keys and buttons
+    ///   on a second `input` channel, reliable and ordered, and holds the
+    ///   motion on the first to their order. A viewer opens it only for an
+    ///   agent advertising it.
+    ///
     /// Empty / unset = a pre-P6 agent → the P3 single-holder rule stays.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input: Vec<String>,
@@ -516,6 +521,18 @@ pub struct AgentCaps {
     /// server pushes to both as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_release: Option<HeldRelease>,
+    /// #5132 — a release that is installed on this device while its `roomlerd.exe` is
+    /// still the one before it ([`HeldFile`]). Unlike [`Self::held_release`] nothing
+    /// failed and nothing is refused: the file goes in with a restart of Windows, or
+    /// once the program that has it open lets go. Said whether or not anybody pushed,
+    /// live and host-wide, like `crash_health`. A CLAIM by the host.
+    ///
+    /// The server does not refuse a push for it: the device looks at the file as the
+    /// push arrives, and answers [`UpdateWaitWord::WAITS_FOR_RESTART`] or finishes.
+    ///
+    /// `None` = nothing waits, or an agent older than the word.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_file: Option<HeldFile>,
     /// VP9 chroma format the agent will emit on the
     /// `data-channel-vp9-444` transport. Values: `"yuv444"` (default,
     /// current behaviour, VP9 profile 1) for sharpest text via
@@ -2504,15 +2521,49 @@ impl UpdateWaitWord {
     /// #5125 — the push named no release, and the newest one is the one this
     /// device leaves alone ([`Self::version`], [`AgentCaps::held_release`]).
     pub const HELD_BACK: &'static str = HeldRelease::CODE;
+    /// #5132 — the release ([`Self::version`]) is installed already, and its
+    /// `roomlerd.exe` waits: for a restart of Windows, or for the program that has the
+    /// old one open ([`AgentCaps::held_file`]). Another push changes nothing. The word
+    /// reads by itself, because a page older than it shows it as it came.
+    pub const WAITS_FOR_RESTART: &'static str = "waits_for_restart";
     /// Every state a daemon may send, in wire spelling.
-    pub const STATES: [&'static str; 6] = [
+    pub const STATES: [&'static str; 7] = [
         Self::WAITING,
         Self::INSTALLING,
         Self::UP_TO_DATE,
         Self::DONE,
         Self::DROPPED,
         Self::HELD_BACK,
+        Self::WAITS_FOR_RESTART,
     ];
+}
+
+/// #5132 — a release that is installed while the device still runs the one before it,
+/// as its caps carry it ([`AgentCaps::held_file`]): on Windows, another program had
+/// `roomlerd.exe` open while it was updated (`msiexec` ended 3010).
+///
+/// Only words and versions, as [`LastInstallWord`]. Strings, not enums, and a default
+/// for every field, for the additive-wire reason.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct HeldFile {
+    /// The installed release, as a plain version (`0.4.255`).
+    #[serde(default)]
+    pub version: String,
+    /// One of [`Self::WORDS`]: whether another program has the old file open now. A
+    /// word a reader does not know still means that the release waits.
+    #[serde(default)]
+    pub file: String,
+}
+
+impl HeldFile {
+    /// Another program has it open.
+    pub const HELD: &'static str = "held";
+    /// No longer: the device's next check puts the new one in, at most once a day.
+    pub const FREE: &'static str = "free";
+    /// The device's daemon has no right to ask (an attended install).
+    pub const UNKNOWN: &'static str = "unknown";
+    /// Every word a daemon may send, in wire spelling.
+    pub const WORDS: [&'static str; 3] = [Self::HELD, Self::FREE, Self::UNKNOWN];
 }
 
 /// #5125 — the release a device leaves alone, as its caps carry it
@@ -9393,6 +9444,18 @@ mod tests {
         assert!(old.unavailable.is_empty());
     }
 
+    /// #3316 — an input word this server does not know costs nothing: it goes
+    /// from the hello to the row and to the viewer beside the others, in order.
+    #[test]
+    fn an_input_word_this_server_does_not_know_is_kept_beside_the_others() {
+        let mut caps = serde_json::to_value(AgentCaps::default()).unwrap();
+        let words = serde_json::json!(["arbiter", "reliable-keys", "a-word-from-tomorrow"]);
+        caps["input"] = words.clone();
+        let hello: AgentCaps = serde_json::from_value(caps).unwrap();
+        let row: AgentCaps = bson::from_bson(bson::to_bson(&hello).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(row).unwrap()["input"], words);
+    }
+
     /// FR-67 P7 — the hello's `update_mode`: absent on the wire when unset (an
     /// older agent's hello stays byte-identical), round-trips, and maps to a
     /// refusal only for the two values that mean "will not act on it".
@@ -9591,9 +9654,37 @@ mod tests {
                 "up_to_date",
                 "done",
                 "dropped",
-                "held_back"
+                "held_back",
+                "waits_for_restart"
             ]
         );
+    }
+
+    /// #5132 — the installed release whose file waits, on every road the caps take, as
+    /// `the_caps_keep_the_held_release`. It refuses nothing.
+    #[test]
+    fn the_caps_keep_the_held_file() {
+        let sent = caps_json_with(serde_json::json!({
+            "update_mode": "self",
+            "held_file": { "version": "0.4.256", "file": "held" },
+        }));
+        let caps: AgentCaps = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(caps.update_refusal(), None);
+        let stored: AgentCaps = bson::from_bson(bson::to_bson(&caps).unwrap()).unwrap();
+        let served = serde_json::to_value(&stored).unwrap();
+        assert_eq!(served["held_file"], sent["held_file"], "{served}");
+
+        let none = serde_json::to_value(AgentCaps::default()).unwrap();
+        assert!(none.get("held_file").is_none(), "{none}");
+        let old: AgentCaps = serde_json::from_value(none).unwrap();
+        assert_eq!(old.held_file, None);
+
+        let newer: AgentCaps = serde_json::from_value(caps_json_with(serde_json::json!({
+            "held_file": { "version": "0.4.256", "file": "something-new", "by": 1 },
+        })))
+        .unwrap();
+        assert_eq!(newer.held_file.unwrap().version, "0.4.256");
+        assert_eq!(HeldFile::WORDS, ["held", "free", "unknown"]);
     }
 
     /// #5125 — the server rolls apart from the devices. One from before the held

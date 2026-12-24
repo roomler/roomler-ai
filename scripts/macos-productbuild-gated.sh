@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # macos-productbuild-gated.sh — wrap a component .pkg into the product archive we
-# ship, with a minimum macOS that `installer` itself enforces.
+# ship, with a minimum macOS that `installer` itself enforces, and the product's
+# name.
 #
 #   macos-productbuild-gated.sh <component.pkg> <out.pkg> <min-macos> [<installer-identity>]
 #
@@ -21,6 +22,11 @@
 # operator notice ("Self-update to X failed … this Mac is still on Y") and
 # changes nothing.
 #
+# The synthesized Distribution has no <title> either, and Installer takes the
+# product's name from there: its first screen said "Welcome to the  Installer", and
+# `installer` printed an empty package name (#3807). So the title goes in with the
+# gate, and both are read back out of what was built.
+#
 # Used by release-agent.yml (the shipped .pkg) and installer-smoke.yml (which must
 # build its artifact exactly as the release does). The smoke also proves the gate
 # with a negative control: a product gated at an impossible version must be
@@ -31,6 +37,7 @@ comp=${1:?component .pkg}
 out=${2:?output .pkg}
 min=${3:?minimum macOS, e.g. 15.0}
 ident=${4:-}
+title=Roomler
 
 [[ "$min" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "::error::minimum macOS '$min' is not a version"; exit 1; }
 [ -f "$comp" ] || { echo "::error::no component package at $comp"; exit 1; }
@@ -39,13 +46,19 @@ work=$(mktemp -d)
 dist="$work/distribution.xml"
 productbuild --synthesize --package "$comp" "$dist"
 
-# The gate goes right after the root element's opening tag. Refuse to guess if
+# Two titles would leave the name to chance, should productbuild ever write one.
+if grep -q '<title' "$dist"; then
+  echo "::error::unexpected Distribution shape — it has a title already:"; cat "$dist"; exit 1
+fi
+
+# The title and the gate go right after the root element's opening tag. Refuse to guess if
 # that tag is not on one line: inserting inside it would produce invalid XML.
 grep -Eq '^[[:space:]]*<installer-gui-script[^>]*>[[:space:]]*$' "$dist" \
   || { echo "::error::unexpected Distribution shape — the root tag is not on one line:"; cat "$dist"; exit 1; }
-awk -v min="$min" '
+awk -v min="$min" -v title="$title" '
   { print }
   /<installer-gui-script[^>]*>/ && !done {
+    print "    <title>" title "</title>"
     print "    <allowed-os-versions>"
     print "        <os-version min=\"" min "\"/>"
     print "    </allowed-os-versions>"
@@ -60,9 +73,11 @@ args=(--distribution "$dist" --package-path "$(dirname "$comp")")
 [ -n "$ident" ] && args+=(--sign "$ident")
 productbuild "${args[@]}" "$out"
 
-# Read the gate back out of the BUILT product: what ships is what is checked.
+# Read both back out of the BUILT product: what ships is what is checked.
 pkgutil --expand "$out" "$work/expanded"
 grep -q "<os-version min=\"$min\"/>" "$work/expanded/Distribution" \
   || { echo "::error::the built product does not carry the macOS $min gate"; exit 1; }
-echo "gated: $out requires macOS $min or later"
+grep -q "<title>$title</title>" "$work/expanded/Distribution" \
+  || { echo "::error::the built product does not carry the title $title"; exit 1; }
+echo "gated: $out ($title) requires macOS $min or later"
 rm -rf "$work"

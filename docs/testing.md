@@ -791,6 +791,13 @@ itself to this build, and this build to the next. That first update still runs t
 removal with Restart Manager on, so the step can lose its runner. It is the last of a job of its own for
 that reason: re-run that job alone.
 
+**A standard user's per-user install (#3331).** One step of the main Windows job runs
+`scripts/installer-smoke/standard-user.ps1`, as two accounts of its own that are no administrators. The first
+installs the oldest released per-User MSI and this branch's, and `scripts/install.ps1 -Uninstall` has to remove
+each, with its task, although Windows lists a per-user product in Apps under `HKLM`. The second has to be told
+that it has none, and must leave the first one's alone. The machine's own install still asks for an
+administrator. Windows Installer's own record says whose an install is, and `install_detect` reads it too.
+
 ```mermaid
 sequenceDiagram
     participant W as Windows job

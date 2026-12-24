@@ -133,7 +133,8 @@ pub struct DeviceRowLite {
     /// FR-168 — the device's word for an update push (FR-156's
     /// `update_wait`): `waiting` with what it waits for and until when,
     /// `installing`, `up_to_date`, `done`, `dropped`, `held_back` (#5125: it leaves
-    /// that release alone). The server gives it only to a device flagged to push (`cli_origin.update_push`), so a
+    /// that release alone), `waits_for_restart` (#5132). The server gives it only to a
+    /// device flagged to push (`cli_origin.update_push`), so a
     /// release script reads a waiting row instead of blocking on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_wait: Option<UpdateWaitLite>,
@@ -146,8 +147,9 @@ pub struct UpdateWaitLite {
     /// The push this word answers.
     #[serde(default, deserialize_with = "null_as_default")]
     pub push_id: String,
-    /// `waiting` · `installing` · `up_to_date` · `done` · `dropped` · `held_back`, or
-    /// a newer daemon's word.
+    /// `waiting` · `installing` · `up_to_date` · `done` · `dropped` ·
+    /// `held_back` · `waits_for_restart`, or a
+    /// newer daemon's word.
     #[serde(default, deserialize_with = "null_as_default")]
     pub state: String,
     /// While waiting: what a restart would cut, in the device's words.

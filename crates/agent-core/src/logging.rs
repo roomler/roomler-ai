@@ -1717,6 +1717,11 @@ mod tests {
                 !on(|| tracing::enabled!(target: "turn::client::relay_conn", Level::WARN)),
                 "{rust_log:?}"
             );
+            // #4971 — a relay's channel lost and bound again, from binding.rs.
+            assert!(
+                on(|| tracing::enabled!(target: "turn::client::binding", Level::WARN)),
+                "{rust_log:?}"
+            );
         }
     }
 

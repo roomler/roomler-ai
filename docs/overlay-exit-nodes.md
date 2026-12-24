@@ -561,6 +561,7 @@ flowchart LR
 | GUIDs are validated strictly before going back into PowerShell | `host_ledger::is_guid` | The ledger is read back at boot |
 | `New-NetNat` failures carry WinNAT's own message to the log | `nat.rs` Windows `setup` | `-ErrorAction SilentlyContinue` used to hide why a NAT never appeared (an overlapping Docker/WSL prefix) |
 | (P0b-2c) Our adapter comes up **not** forwarding | `tun.rs` Windows `up()`, `winroute::forwarding_enabled_v4` | The boot purge cannot reach it: the adapter goes with the process, and Windows re-applies its forwarding setting when it is created again (field: Enabled after `taskkill /F`) |
+| (#5050) The setup script names an interface **before** it turns it on, and the daemon records it as it reads that line; a WinNAT instance is recorded before it is created. Between the two the script looks for its daemon, by pid and start time, and ends if that is gone | `nat.rs` `forwarding_script`, `turn_forwarding_on`, `create_nat` | What a daemon ended in the middle of a setup had turned on was in no ledger, and the next start read `Enabled` as the administrator's own setting. The script outlives the daemon, so it went on to the next interface with nobody to record it |
 | (P0b-2c) The ledger records our WinNAT instances; the revert forgets them and the purge removes them | `host_ledger::record_nat` / `forget_nat`, `nat::remove_nat_instances` | A crash left `roomler-overlay` behind (field, 0.4.134 and the P0b-2b candidate alike). Only names like ours are removed (`host_ledger::is_nat_name`), never Docker's or WSL's instance for the same prefix |
 
 > ⚠️ Linux is deliberately unchanged: the revert there leaves `ip_forward` on.
@@ -574,6 +575,84 @@ flowchart LR
 > with Hyper-V and Containers off, still absent with Containers on, present
 > once Hyper-V was enabled. A device without it withholds the exit and subnet
 > offer and says so (`roomler status`, and the admin row).
+
+### A stop undoes a Windows router first (#5050)
+
+Up to 0.4.256 a stop could leave a router's WinNAT instance and the forwarding on
+until the next start's purge. Every step of the revert worked. It came last, and
+the service host's 8 s ended before it. Read on a laptop in two orgs, stopped for its
+update to 0.4.249:
+
+| Since the stop | What |
+|---|---|
+| 0.25 s | the clean stop is recorded, and the runtime is let go, for 3 s at most |
+| 3.26 s | the budget ends, "a blocking task was left behind": the runtime's own thread, still dropping the overlay's task |
+| 3.29 s | the exit's purge drops the overlay's routes. The ledger's purge, behind the exit-DNS purge, never writes its line: the host's 8 s end first |
+| 3.74 s | that thread's MagicDNS reverts end, one PowerShell an org. The router's guard is dropped after them |
+| 14.2 s and 16.8 s | the new version's purge removes the instance (2.6 s), then switches forwarding off (6.3 s) |
+
+The two reverts alone took longer than a stop has. So the stop starts them itself,
+as the first thing it does, in one PowerShell instead of two. It names the adapters
+by index: finding one by its GUID there takes `Get-NetAdapter -IncludeHidden`, two
+to three seconds on an idle desktop.
+
+```mermaid
+sequenceDiagram
+    participant H as service host
+    participant W as worker (run loop)
+    participant R as thread router-stop-revert
+    participant P as powershell
+    participant L as host ledger
+    H->>W: stop event, 8 s to leave
+    W->>R: note_stopping(): the gate closes, no setup step starts any more
+    par the revert
+        R->>R: wait for a setup step on its way
+        R->>P: forwarding off, WinNAT out, read both back (a second try if that fails)
+        P-->>R: exit 0: both lists were read, and nothing of ours is in them
+        R->>L: forget what went
+    and the rest of the stop
+        W->>W: clean stop, runtime let go (3 s at most), the exit's purges
+    end
+    W->>R: host_ledger::purge(): wait for the revert, 10 s at most
+    alt all of it undone
+        W->>L: purge what is still recorded (pins), and clear it
+    else something left, or the revert still at work
+        W->>L: purge the pins alone, and keep the router's half for the next start
+    end
+    W-->>H: gone
+    Note over P: the host ends the worker, never its children: a started PowerShell ends its work
+```
+
+| How the daemon ends | What undoes the router | Bound |
+|---|---|---|
+| A service stop: `Stop-Service`, the MSI's stop for an upgrade, Windows shutting down | the stop's revert, from the moment the worker hears it | `WORKER_GRACEFUL_STOP_BUDGET`, 8 s (`agents/roomlerd/src/win_service/supervisor.rs:681`), then the worker is terminated. The revert runs beside the rest of the stop and adds no time to it |
+| The updater's own exit once it has started the MSI, `roomler restart` | the same | `STOP_REVERT_WAIT`, 10 s (`nat.rs`), once for all of an exit's purges. A setup step whose PowerShell never answers held the exit with no bound otherwise. It comes behind the runtime's 3 s and the exit-DNS purge, under 2 s on an idle host, so the exit ends well before the thread watchdog's 60 to 90 s. A service stop never gets that far: the host's 8 s end the worker first, and the 35 s an installer waits for STOPPED are built on those |
+| A fatal goodbye, a duplicate-instance loser, a watchdog exit | the exit's purge, from the ledger | none, as before |
+| A crash, a kill, a power loss, a stop that ran out of its 8 s | the next start's purge, from the ledger | the next start |
+
+| Rule | Where | Why |
+|---|---|---|
+| Every step a router takes on the host, setup or revert, enters the gate, and a stop closes it | `StopGate`, `crates/tunnel-core/src/overlay/nat/stop.rs:31` | An update's stop often finds a worker a few seconds old, in the middle of its setup. That step is waited for and undone, and the next is refused |
+| The ledger is cleared only once PowerShell has read both lists back whole; a read that fails is no answer | `stop::undo_script`, `stop::revert` | A provider that does not answer fails the change and the read alike. Read as "nothing left", it dropped the only record, and the next setup took our forwarding for the administrator's |
+| What the stop did not undo, or had not yet at the bound, stays recorded, and the exit's purge leaves it alone | `HostLedger::due`, `HostLedger::purged` | That purge clears without reading back. The next start's purge undoes it |
+| Only what we turned on goes off, all orgs at once | `ForwardingHolds::release_all` | The process ends, and every org's router with it. While it runs, one org's end still leaves an interface another holds (the refcount above) |
+| A router's guard does nothing once a stop has begun | `nat.rs` `Drop` | A second PowerShell there would only hold the runtime's end up |
+| Windows only | `nat::note_stopping` | On Linux and macOS the reverts are `iptables`, `pfctl` and `sysctl` calls, which end inside the budget |
+
+An update cuts an exit's clients off no longer than before: the overlay itself ends
+0.25 s after the stop, so an earlier revert takes nothing a client still had, and the
+new version finds no router in the ledger, where its purge took 9 s before it went online.
+
+> ⚠️ A PowerShell of the stop's that outlives its daemon is not waited for by the next
+> start, as an exit-DNS purge is (#3440). One still at work once that start has set its
+> router up would switch it off again. It would have to run on past the whole start.
+
+Held by `router_stop_tests` (`agents/roomlerd/src/router_stop_tests.rs`), on
+GitHub's own Windows runner alone since it changes the host's network: a worker
+that serves a route is stopped and ends at the runtime's budget, and the host must
+then be as it was before, for the interfaces set to forward after a restart too. The
+scripts' own order and answers are held by the tests of `nat/stop.rs`, behind functions
+named like the network cmdlets, which change no host.
 
 ### Exit-client pins (FR-97 P0e)
 

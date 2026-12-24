@@ -355,6 +355,9 @@ pub mod thread_dump;
 /// FR-103 — renewing each enrollment's agent token before it expires.
 pub mod token_renewal;
 pub mod tunnel;
+/// #5132 — why this device does not install a release now, told to a person's process
+/// that cannot find out by itself.
+pub mod update_holds;
 pub mod updater;
 pub mod version_sweep;
 pub mod virtual_desktop;
@@ -584,9 +587,16 @@ pub fn purge_exit_routes_unless_owned(daemon_running: bool) -> bool {
 /// supervisor reads that exit as the stop's instead of a death to WARN about
 /// and respawn (`tunnel_core::overlay::netstate::note_stopping`). At the crate
 /// root, like its siblings, so the run loop calls it with no feature gate.
+///
+/// #5050 — and a Windows router's revert starts here, first and beside the rest
+/// of the stop (`tunnel_core::overlay::nat::note_stopping`): left to the
+/// overlay's task it ran as the runtime was let go, and its budget cut it off.
 pub fn note_stopping() {
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-    tunnel_core::overlay::netstate::note_stopping();
+    {
+        tunnel_core::overlay::netstate::note_stopping();
+        tunnel_core::overlay::nat::note_stopping();
+    }
 }
 
 // Here, not in the list above, so that no line the docs anchor in this file moves.
@@ -615,6 +625,9 @@ pub mod media_deadline;
 /// FR-133 — every needs-attention notice, rendered and read back whole.
 #[cfg(test)]
 mod notice_text_tests;
+/// #5050 — a stop undoes what a Windows router turned on, on a real host.
+#[cfg(all(test, target_os = "windows", feature = "overlay-l3"))]
+mod router_stop_tests;
 /// #4690 — a session's setup in the real signalling loop, across its control
 /// connections.
 #[cfg(test)]

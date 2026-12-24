@@ -827,6 +827,18 @@ roomler diag host winhost-a
 roomler diag pair DEVBOX winhost-a
 ```
 
+The command reaches the device's shell as it was sent, whoever it runs as: its
+quotes, spaces and backslashes included. Windows hands a program one line, which
+PowerShell and `cmd /C` read by two rules, so each gets its own form
+(`shell_argument`, `agents/roomlerd/src/exec.rs:608`): PowerShell one argument
+with the quotes in it escaped, `cmd` the text between two quotes, of which it runs
+the first line only. Up to 0.4.256 a double quote broke a PowerShell command that ran
+as the signed-in person, and a `--shell cmd` command under any account. The shell you
+type in reads quotes too, so give the command as one argument, from bash or PowerShell 7:
+`roomler exec devbox -- 'Write-Output "two  spaces"'`. Windows PowerShell 5.1 drops the
+double quotes in an argument before `roomler` starts, so there each one is `\"`:
+`roomler exec devbox -- 'Write-Output \"two  spaces\"'`.
+
 Exit status mirrors the remote command's, so `roomler exec` composes in a
 script: a refusal or failure is non-zero here too, never a silent 0.
 
@@ -1014,7 +1026,9 @@ newest first; `audit`, `update_push.rs:1334`, which decides its gate before it r
 
 A device that waits reports its `update_wait` word in its caps (FR-156 P2b).
 `roomler devices --json` carries each row's word, `waiting` with what it waits
-for and until when, then `installing`, `done`, `up_to_date` or `dropped`, but
+for and until when, then `installing`, `done`, `up_to_date`, `dropped`,
+`held_back` or `waits_for_restart`
+([update-outcome.md](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)), but
 only to a flagged origin (`crates/api/src/routes/agent_self.rs:235`): the word
 names a peer's live work, which only a push's origin needs. The rows are the
 ones the origin's netmap carries, and always its own. The daemon serves the

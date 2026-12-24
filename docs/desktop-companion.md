@@ -558,6 +558,13 @@ sequenceDiagram
   pure helpers `front/mesh-util.js` are **generated** from `ui/src/utils/mesh.ts`, and a
   Vitest check fails when the copy is stale. The list refreshes every 30 s only while the
   view is visible (60 → 120 s back-off after an error, the last page kept on screen).
+- **The list and the graph ask again when the device service is back (#3765).** Their timers
+  are 30 s and 60 s, and longer after a failure; the device view asks every 2 s. So when it
+  sees the service answer again, or have its server again, both ask at once, and once more
+  after a first failure, for a try that met a service still coming up (`askWhenBack`,
+  `src/front/devices.js`). Before, a try that fell inside a restart left the stale line up for
+  a minute beside a sidebar that read Connected. Held by
+  `ui/src/__tests__/companion/devices-refresh.spec.ts`.
 - **A note above the list moves no row (#4019).** While a refresh fails, the page keeps the
   last good rows and says so above them: *"Showing data from 1 min ago — … (retrying in
   30 s)."* (`dv-grid-error`). A status line beside it says why a list is short
@@ -1657,6 +1664,9 @@ flowchart LR
 - **This device** reads "enrolled as … on …", or "Not enrolled yet" with **Enroll this
   device…**. While the device service holds an enrollment this app cannot read and no service
   names it, it reads "Enrollment not known yet", with no enroll offer (§3.2).
+- **Start at login** says what is in the way of it on a per-machine Windows install: the
+  device's `companion_autostart` switch, or a missing machine-wide start entry, which the
+  service writes again at its next start (#3803).
 - The whole device can opt out: `companion_autostart = false` stops the post-install launch
   and removes the Windows login start. On a multi-user server that is the switch to use —
   the machine-wide login start opens a companion in every interactive session.
@@ -3350,9 +3360,11 @@ answers still ends with the banner. The kill switch is `ROOMLERD_BANNER_WAITS_FO
 ⚠️ **On a system install this banner is what lets a Wayland desktop be captured by itself**
 (FR-95 P2, [`linux-capture.md`](linux-capture.md) §1.2.1). With no capture key set, a root
 daemon switches DRM and `uinput` on for the person's session on screen only where that
-person can be told: the companion runs for them, or their session's notification server
-shows buttons. That is checked live, at every capture open (`indicator::notify::can_tell`).
-An installed companion that is not running does not count on its own. Without either,
+person can be told: the companion runs for them and reaches the daemon, or their session's
+notification server shows buttons. That is checked live, at every capture open
+(`indicator::notify::can_tell`). An installed companion that is not running does not count on
+its own, and since #4204 neither does one that runs and has not read the live sessions in the
+last 6 s: it would show no banner. Without either,
 nothing switches on, and the viewer's hint says so. `ROOMLERD_VIEWING_NOTICE=0` therefore
 also keeps a system install's Wayland capture opt-in.
 
@@ -3935,7 +3947,8 @@ sequenceDiagram
     P->>P: switch to Overview, scroll the card into view (instant), ring it once
     P->>C: invoke (off the main thread)
     Note over P: the page becomes visible: scroll again
-    C-->>P: what roomlerd self-update --check-only said
+    C->>C: on Windows, ask the service update_holds as well
+    C-->>P: what roomlerd self-update --check-only said, and which button
     P->>P: after at least 0.7 s, the answer and "Checked at 21:45:25."
     P->>P: "Install update" when one is available, scroll again
 ```
@@ -3944,11 +3957,26 @@ sequenceDiagram
 |---|---|---|
 | the tray's half | `check_updates`, `src/tray.rs:603` | it used to run the check on the menu thread and show the window only afterwards, at the top of Overview. So: seconds of nothing, then a result in the last card, below the fold, and people scrolled down and clicked again |
 | the event and the flag | `tray_check_update_js`, `src/tray.rs:589` | the flag covers a page that is not listening yet. A test pins the event name on both sides (`the_tray_update_check_fires_what_the_overview_listens_for`) |
-| one check | `runUpdateCheck`, `src/front/overview.js:199` | the card's button and the tray share it: a stale "Install update" is hidden first, the button is disabled while it runs, and a failure lands in the card |
+| one check | `runUpdateCheck`, `src/front/overview.js:217` | the card's button and the tray share it: a stale "Install update" is hidden first, the button is disabled while it runs, and a failure lands in the card |
 | a check you can see | `MIN_CHECKING_MS`, `src/front/overview.js:188` | "Checking for updates…" stays up at least 0.7 s, and the answer carries the time it was asked ("Checked at 21:45:25."). On 0.4.177 an answer that came back at once read as no check at all (field, a Mac, 2026-10-26) |
-| into view | `scrollToUpdates`, `src/front/overview.js:229`; `revealUpdates`, `:249` | the Updates card is the last one on Overview, and `#content` is what scrolls. The scroll is INSTANT and repeated: once the page is visible, and when the answer lands. On 0.4.177 a smooth scroll never happened on a Mac: it is driven by animation frames, and the tray runs it while the window is still coming up |
-| the ring | `flashUpdates`, `src/front/overview.js:235`; `.card.flash` in `styles.css` | draws the eye to the card. A static outline instead when the OS asks for reduced motion |
-| off the main thread | `cmd_check_update`, `agents/roomler-desktop/src/commands.rs:2513` | a synchronous Tauri command runs on the app's main thread, and this one waits for a spawned `roomlerd` and a network round-trip |
+| into view | `scrollToUpdates`, `src/front/overview.js:243`; `revealUpdates`, `:263` | the Updates card is the last one on Overview, and `#content` is what scrolls. The scroll is INSTANT and repeated: once the page is visible, and when the answer lands. On 0.4.177 a smooth scroll never happened on a Mac: it is driven by animation frames, and the tray runs it while the window is still coming up |
+| the ring | `flashUpdates`, `src/front/overview.js:249`; `.card.flash` in `styles.css` | draws the eye to the card. A static outline instead when the OS asks for reduced motion |
+| off the main thread | `cmd_check_update`, `agents/roomler-desktop/src/commands.rs:2525` | a synchronous Tauri command runs on the app's main thread, and this one waits for a spawned `roomlerd` and a network round-trip |
+
+**A release the service does not install now (#5132).** There are two, and the app has no right to
+find out about either by itself: it runs as the signed-in person. So on Windows the check and the
+click each ask the service (`update_holds()` in `commands.rs`), and the card says what it answers:
+
+| The service says | The card | Its button |
+|---|---|---|
+| the release is installed and its `roomlerd.exe` waits, held by another program or perhaps held ([update-outcome.md §11](update-outcome.md#11-a-release-that-is-installed-and-waits-for-its-file-5132)) | why, and that a restart of Windows finishes it | **Restart Windows to finish**, disabled |
+| the release is held back, because it failed on this device ([update-outcome.md §10](update-outcome.md#10-the-release-a-device-leaves-alone-5125-3346)) | why, and the command that installs it all the same, `roomlerd self-update --retry-held` | none |
+| neither, or a release after those is out | what the check printed | **Install update** |
+| that it cannot read the machine's record of releases that failed | what the check printed, and that sentence once | as before |
+| nothing: a service from before the question, or a stopped one | what the check printed, as before | as before |
+
+A click that was still on "Install update" while one of the first two became true starts nothing and
+draws that row instead.
 
 ⚠️ **Installing stays a separate click.** The menu item says "Check for Updates", and on macOS
 **Install update** queues the root update helper (FR-27). Since FR-151 that click is also the
@@ -4480,10 +4508,33 @@ crashed with them (the field check below).
 Since #2729 the daemon starts the companion with `--property=KillMode=process`
 (`systemd_run_command_with`, `agents/roomlerd/src/companion.rs:4996`), in a root daemon's system
 unit and a per-user daemon's `--user` unit alike: stopping the unit signals the companion only.
-Its own helpers were expected to end with it, since WebKit's web and network processes exit when
-their UI process's connection closes. ⚠️ Not on every host: on the 0.4.221 lab's Ubuntu VM (software
-rendering), two and then three of them kept running in the stopped unit after each tray stop
-(§10.9).
+
+**Its own WebKit helpers end after it** (#3972). WebKitGTK runs the companion's pages and their
+network in processes of their own (`WebKitWebProcess`, `WebKitNetworkProcess`): its children, in
+its cgroup, its process group and its session, where a browser it opened is too. So nothing that
+stops the unit can signal the one and spare the other, and until #3972 nothing did: a helper went
+only by noticing that its connection to the companion had closed. One that is stuck does not
+notice. On the 0.4.221 lab's Ubuntu VM (software rendering), two and then three of them ran on in
+the stopped unit after each tray stop (§10.9).
+
+Now the companion starts one small process beside itself, named `roomler-helpers`, before anything
+else (`helpers::end_with_the_tray`, `agents/roomler-desktop/src/helpers.rs:118`). It watches the
+companion, and once that is gone, however it went (Quit, a stop, an update's restart, a crash, a
+log-out that takes its display), it gives the helpers 3 s to finish by themselves, ends the ones
+that are still there, and goes too.
+
+- ⚠️ **It can end nothing that is not the companion's own.** It signals through pidfds alone, and
+  takes one only of a process it read, while the companion lived, as a child of the companion
+  itself that runs a WebKit helper's program (`learn`, `helpers.rs:169`). A browser the companion
+  opened does not run that program. A WebKit browser's helpers do, and are that browser's children.
+  A pid used again by a stranger is not the process the pidfd names.
+- It looks every 2 s: a helper younger than that when the companion goes is left to WebKit, as all
+  were before. So is every helper on a kernel without pidfds (before 5.3).
+- The daemon doesn't take it for a tray: `pgrep -x roomler-desktop` matches the name, and the
+  restart after an update passes it over (`replaced_companion_pids`,
+  `agents/roomlerd/src/companion/package_sync.rs:474`).
+- 🔑 **Check it on a host:** where it ended one, the unit's journal has `ended <n> WebKit helper
+  process(es) that ran on after the tray stopped`.
 
 Measured 2026-10-22 on the same box, with a replica of the daemon's unit whose main process starts
 a child and exits after 4 s:

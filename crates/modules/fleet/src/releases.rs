@@ -49,7 +49,7 @@ use roomler_core::ApiError;
 use crate::{FleetState, agent_release::AgentRelease};
 
 /// GitHub repo slug. A fork can override here without touching agents.
-const RELEASES_REPO: &str = "gjovanov/roomler-ai";
+const RELEASES_REPO: &str = "roomler/roomler-ai";
 
 /// GitHub page size — the API max. See the module docs: the shallow
 /// 30-deep page the agent/tunnel caches used loses the rarely-tagged
@@ -699,6 +699,14 @@ mod tests {
         assert!(n.setup.is_some(), "setup: {n:?}");
         assert!(n.tunnel.is_some(), "tunnel: {n:?}");
         eprintln!("newest: {n:?} ({} releases)", releases.len());
+    }
+
+    /// #4968 — the feed asks the repository where it is, not where it was until
+    /// 2026-12-08: the old name answers only through GitHub's redirect, which
+    /// ends for good if anything ever takes that name.
+    #[test]
+    fn the_feed_reads_the_repository_under_its_own_name() {
+        assert_eq!(RELEASES_REPO, "roomler/roomler-ai");
     }
 
     #[test]

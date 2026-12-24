@@ -48,9 +48,11 @@ flowchart TD
   has read the live sessions from the daemon, within 6 s of the capture
   opening. A companion that cannot reach the daemon, or that stops reading for
   longer than that, gets the notification instead, and the daemon's log names
-  which one said it. The companion reaches a root daemon through a socket in the
-  person's own runtime directory, and that socket now follows them through a
-  log-out and log-in by itself
+  which one said it. Since #4204 the open asks the same: a companion that runs
+  and has not read the live sessions in the last 6 s does not count, and with
+  no notification server that shows buttons nothing is captured. The companion
+  reaches a root daemon through a socket in the person's own runtime directory,
+  and that socket now follows them through a log-out and log-in by itself
   ([`desktop-companion.md`](desktop-companion.md) §12.5).
 - **Every refusal names itself.** A Wayland desktop that no arm may capture
   says so, never a black stream and never "headless"

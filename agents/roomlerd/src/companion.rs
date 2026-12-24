@@ -631,6 +631,16 @@ pub(crate) fn sync_enabled_in(service_env: Option<&[(String, String)]>) -> bool 
 /// not name the switch, leaves it on.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn switch_on_in(service_env: Option<&[(String, String)]>, switch: &str) -> bool {
+    switch_in(service_env, switch, true)
+}
+
+/// [`switch_on_in`] for a switch that is `default` where nothing names it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn switch_in(
+    service_env: Option<&[(String, String)]>,
+    switch: &str,
+    default: bool,
+) -> bool {
     let value = service_env.and_then(|env| {
         tunnel_core::env::PREFIXES.iter().find_map(|prefix| {
             let name = format!("{prefix}{switch}");
@@ -639,7 +649,7 @@ pub(crate) fn switch_on_in(service_env: Option<&[(String, String)]>, switch: &st
                 .map(|(_, v)| v.as_str())
         })
     });
-    tunnel_core::env::flag_value(value, true)
+    tunnel_core::env::flag_value(value, default)
 }
 
 /// #3814 — [`sync_enabled_in`] for this install's service, as the SCM host was
@@ -1042,19 +1052,20 @@ pub async fn launch_once_after_install(owner: LaunchOwner) {
     launch_once::run(owner).await
 }
 
-/// FR-84 D6 — what the SCM service host does for the companion at every
-/// start, after the version refresh: bring the machine-wide Run value in line
-/// with the device switch and the installed EXE (the self-heal), then run the
-/// post-install launcher.
+/// FR-84 D6 — what the SCM service host does for the companion at every start, after
+/// the version refresh: bring the machine-wide Run value in line with the device switch
+/// and the installed EXE (the self-heal), then run the post-install launcher.
 #[cfg(target_os = "windows")]
 pub async fn scm_host_startup() {
-    sync_machine_autostart_logged(scm_companion_autostart());
+    let on = tokio::task::spawn_blocking(scm_companion_autostart).await; // may wait on a file
+    sync_machine_autostart_logged(on.unwrap_or(true));
     launch_once_after_install(LaunchOwner::ScmHost).await;
 }
 
 /// The device's `companion_autostart` as the SCM host can see it: from the
-/// config the worker uses (machine-global, else the console user's); ON when
-/// none is readable yet (a fresh install before enrollment).
+/// config the worker uses (machine-global, else the console user's without
+/// SystemContext, #3803); ON when none is readable yet (a fresh install before
+/// enrollment).
 #[cfg(target_os = "windows")]
 pub fn scm_companion_autostart() -> bool {
     use crate::win_service::supervisor;
@@ -4801,8 +4812,8 @@ pub(crate) fn linux_companion_path() -> Option<std::path::PathBuf> {
 /// 2026-10-22 on the same box: Chromium in the companion's
 /// `system.slice/run-…service`, and in a replica of this unit a child killed
 /// when the main process exited, alive under `KillMode=process`. The
-/// companion's own helpers need no killing: WebKit's web and network
-/// processes exit when their UI process's connection closes.
+/// companion ends its own WebKit helpers after itself (#3972,
+/// `roomler-desktop`'s `helpers.rs`): no kill mode tells them from a browser.
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn systemd_run_command(
     sess: &GraphicalSession,
@@ -5174,9 +5185,24 @@ pub(crate) fn graphical_session_via(
         });
     }
     if login_screen {
-        anyhow::bail!("the login screen is showing — nobody is signed in at this machine's screen")
+        anyhow::bail!(LOGIN_SCREEN_SHOWING)
     }
     anyhow::bail!("no active graphical session — nobody is at this machine's screen")
+}
+
+/// Why [`graphical_session_via`] found no person's session: a greeter is up.
+#[cfg(all(unix, not(target_os = "macos")))]
+const LOGIN_SCREEN_SHOWING: &str =
+    "the login screen is showing — nobody is signed in at this machine's screen";
+
+/// #3730 — whether [`graphical_session_matching`], asked for people alone,
+/// answered that the login screen is showing. A logind that did not answer
+/// has not said so.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_login_screen(answer: &Result<GraphicalSession>) -> bool {
+    answer
+        .as_ref()
+        .is_err_and(|e| e.to_string() == LOGIN_SCREEN_SHOWING)
 }
 
 /// One property out of `loginctl show-*` output, which is `key=value` per
@@ -8345,6 +8371,13 @@ mod tests {
             .to_string();
         assert!(e.contains("the login screen is showing"), "{e}");
 
+        // #3730 — and it is told from an empty screen and a person.
+        #[cfg(target_os = "linux")]
+        for (sessions, showing) in [(&[GREETER][..], true), (&[][..], false), (&[PERSON], false)] {
+            let answer = graphical_session_via(None, true, &loginctl(sessions));
+            assert_eq!(super::is_login_screen(&answer), showing, "{answer:?}");
+        }
+
         for order in [[GREETER, PERSON], [PERSON, GREETER]] {
             let session = graphical_session_via(None, true, &loginctl(&order)).unwrap();
             assert_eq!(session.name, "ana");
@@ -8799,7 +8832,7 @@ mod nobody_at_the_screen_tests {
 mod too_old_tests {
     use super::{
         MIN_COMPANION_VERSION, NextRefresh, REFRESH_RETRY, RefreshSchedule, next_refresh_wait,
-        retry_off_where_it_runs, retry_refresh, sync_enabled_in, too_old_to_connect,
+        retry_off_where_it_runs, retry_refresh, switch_in, sync_enabled_in, too_old_to_connect,
     };
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
     use std::sync::{Arc, Mutex};
@@ -9152,6 +9185,24 @@ mod too_old_tests {
         }
         assert!(on(&[("ROOMLERD_ENABLE_SYSTEM_SWAP", "1")]));
         assert!(on(&[]));
+    }
+
+    /// #3803 — SystemContext from the service's `Environment`: off unless it is
+    /// set on, in either spelling, as the service host reads it.
+    #[test]
+    fn system_context_is_read_from_the_services_environment() {
+        let on = |name: &str, value: &str| {
+            let env = [(name.to_string(), value.to_string())];
+            switch_in(Some(&env), "ENABLE_SYSTEM_SWAP", false)
+        };
+        for value in ["1", "true", "Yes", " on "] {
+            assert!(on("ROOMLERD_ENABLE_SYSTEM_SWAP", value), "{value:?}");
+        }
+        assert!(on("ROOMLER_NODE_ENABLE_SYSTEM_SWAP", "1"));
+        for value in ["0", "", "garbage"] {
+            assert!(!on("ROOMLERD_ENABLE_SYSTEM_SWAP", value), "{value:?}");
+        }
+        assert!(!on("ROOMLERD_COMPANION_SYNC", "1"));
     }
 
     /// #3814 — a service `Environment` value that cannot be read (no key, no

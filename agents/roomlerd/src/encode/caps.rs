@@ -4600,7 +4600,7 @@ fn compute_caps_with(run_hw_probes: bool, attempt_444: bool, run_libvpx: bool) -
         // Noop without enigo-input, but the arbitration/floor semantics
         // hold), so the server can safely lift the P3 single-INPUT-holder
         // downgrade for this agent.
-        input: vec!["arbiter".into(), "exclusive".into(), "ghost-cursor".into()],
+        input: crate::input::fixed_words(),
         // Multi-org — this agent honours `rc:agent.join_org` (enroll into an
         // additional org from a pushed token, no restart). Build-independent:
         // the enroll + config paths are in every flavour.
@@ -4640,6 +4640,7 @@ fn compute_caps_with(run_hw_probes: bool, attempt_444: bool, run_libvpx: bool) -
         last_install: None,
         crash_health: None,
         held_release: None,
+        held_file: None,
         // FR-156 P2a — `None` HERE too: a push's report is the daemon's live
         // word, never the probe child's. Nothing sets it before FR-156 P2b.
         update_wait: None,

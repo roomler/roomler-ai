@@ -115,6 +115,31 @@ impl RelayConnObserver for ClientInternal {
         to: &str,
         ignore_result: bool,
     ) -> Result<TransactionResult> {
+        let result_ch_rx = self.start_transaction(msg, to, ignore_result).await?;
+
+        // If dontWait is true, get the transaction going and return immediately
+        if ignore_result {
+            return Ok(TransactionResult::default());
+        }
+
+        // wait_for_result waits for the transaction result
+        if let Some(mut result_ch_rx) = result_ch_rx {
+            match result_ch_rx.recv().await {
+                Some(tr) => Ok(tr),
+                None => Err(Error::ErrTransactionClosed),
+            }
+        } else {
+            Err(Error::ErrWaitForResultOnNonResultTransaction)
+        }
+    }
+
+    /// Roomler patch (#4971): the sending half of `perform_transaction`.
+    async fn start_transaction(
+        &mut self,
+        msg: &Message,
+        to: &str,
+        ignore_result: bool,
+    ) -> Result<Option<mpsc::Receiver<TransactionResult>>> {
         let tr_key = BASE64_STANDARD.encode(msg.transaction_id.0);
 
         let mut tr = Transaction::new(TransactionConfig {
@@ -132,9 +157,12 @@ impl RelayConnObserver for ClientInternal {
             tm.insert(tr_key.clone(), tr);
         }
 
-        self.conn
-            .send_to(&msg.raw, SocketAddr::from_str(to)?)
-            .await?;
+        if let Err(err) = self.conn.send_to(&msg.raw, SocketAddr::from_str(to)?).await {
+            // Roomler patch (#4971): no timer runs for it, so nothing else
+            // would take it out.
+            self.tr_map.lock().await.delete(&tr_key);
+            return Err(err.into());
+        }
 
         let conn2 = Arc::clone(&self.conn);
         let tr_map2 = Arc::clone(&self.tr_map);
@@ -145,20 +173,7 @@ impl RelayConnObserver for ClientInternal {
             }
         }
 
-        // If dontWait is true, get the transaction going and return immediately
-        if ignore_result {
-            return Ok(TransactionResult::default());
-        }
-
-        // wait_for_result waits for the transaction result
-        if let Some(mut result_ch_rx) = result_ch_rx {
-            match result_ch_rx.recv().await {
-                Some(tr) => Ok(tr),
-                None => Err(Error::ErrTransactionClosed),
-            }
-        } else {
-            Err(Error::ErrWaitForResultOnNonResultTransaction)
-        }
+        Ok(result_ch_rx)
     }
 }
 

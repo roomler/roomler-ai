@@ -23,7 +23,7 @@
 //!
 //! No auth: agents call this endpoint before they have a session
 //! and pretty much all the data is already public anyway via
-//! github.com/gjovanov/roomler-ai/releases. CORS-OK by default.
+//! github.com/roomler/roomler-ai/releases. CORS-OK by default.
 
 use axum::{
     Json,

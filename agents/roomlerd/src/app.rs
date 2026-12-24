@@ -2328,7 +2328,7 @@ async fn daemon_main() -> Result<()> {
         Command::SelfUpdate {
             check_only,
             retry_held,
-        } => self_update_cmd(check_only, retry_held).await,
+        } => self_update_cmd(check_only, retry_held, &config_path).await,
         Command::EnableSystemContext { no_restart } => enable_system_context_cmd(no_restart),
         Command::DisableSystemContext { no_restart } => disable_system_context_cmd(no_restart),
         Command::KeepSystemContext { no_restart } => keep_system_context_cmd(no_restart),
@@ -2756,7 +2756,7 @@ pub(crate) fn rollback_attention_msg(
     }
     msg.push_str(
         "\nRecommended action: download the previous installer from\n\
-         https://github.com/gjovanov/roomler-ai/releases\n\
+         https://github.com/roomler/roomler-ai/releases\n\
          and reinstall manually.",
     );
     msg
@@ -2777,7 +2777,7 @@ pub(crate) fn crash_loop_no_rollback_msg(current: &str, target: &str, crash_coun
          usual when a newer release is published.\n\n\
          To go back sooner: set auto_update = false in this device's config.toml, \
          uninstall Roomler, then install {target} from\n\
-         https://github.com/gjovanov/roomler-ai/releases\n\
+         https://github.com/roomler/roomler-ai/releases\n\
          With updates left on, it takes {current} again at its first check.",
         win_min = config::CRASH_WINDOW_SECS / 60,
     )
@@ -4769,6 +4769,7 @@ async fn run_cmd(
                 }
                 updater::CheckOutcome::Skipped(reason)
                 | updater::CheckOutcome::HeldBack { why: reason, .. }
+                | updater::CheckOutcome::WaitsForRestart { why: reason, .. }
                 | updater::CheckOutcome::Unreachable(reason) => {
                     tracing::error!(%reason, "rollback fetch skipped — operator action required");
                     let _ = notify::raise_rollback_attention(
@@ -4834,6 +4835,7 @@ async fn run_cmd(
         updater::opt_out_marker(),
     );
     let auto_update_enabled = auto_update == updater::AutoUpdate::On;
+    updater::note_updates_itself(auto_update_enabled);
     let update_interval = updater::resolve_check_interval(&cfg);
     // S1a — forced-update trigger channel (rc:agent.update → run_periodic),
     // installed only when the updater runs: with it off a push reports
@@ -5465,8 +5467,8 @@ async fn run_cmd(
         });
     }
     // #4367 — how the LocalAPI tells a tenant's live data plane from a dead
-    // one while that org's control socket is down: its overlay runtime still
-    // runs. A build without the overlay holds no mesh at all.
+    // one, that org's control socket up or down (#4461): its overlay runtime
+    // still runs. A build without the overlay holds no mesh at all.
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
     let runtime_alive: localapi_state::RuntimeAlive =
         std::sync::Arc::new(roomlerd::overlay::runtime_alive);
@@ -5754,12 +5756,8 @@ async fn run_cmd(
         let remote_cfg_org = remote_cfg.clone();
         let rc_sessions_org = rc_sessions.clone();
         let org_cfg = cfg.for_org(&org);
-        let (org_view_tx, org_view_rx) =
-            tokio::sync::watch::channel(tunnel_core::localapi::OverlayView::default());
-        // Keep the receiver: this is what lets `peers` show this org.
-        if let Ok(mut v) = org_views.lock() {
-            v.push((org.label.clone(), org_view_rx));
-        }
+        // Registered: this is what lets `peers` show this org.
+        let org_view_tx = localapi_state::org_view(&org_views, &org);
         let org_slot: signaling::RttSampleSlot = Default::default();
         let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
             env!("CARGO_PKG_VERSION").to_string(),
@@ -5930,11 +5928,8 @@ async fn run_cmd(
                     }
                 };
                 let org_cfg = base.for_org(&org);
-                let (org_view_tx, org_view_rx) =
-                    tokio::sync::watch::channel(tunnel_core::localapi::OverlayView::default());
-                if let Ok(mut v) = org_views_for_join.lock() {
-                    v.push((org.label.clone(), org_view_rx));
-                }
+                // #4461 — the org's own channel, when its loop is re-spawned.
+                let org_view_tx = localapi_state::org_view(&org_views_for_join, &org);
                 let org_slot: signaling::RttSampleSlot = Default::default();
                 let org_hub = roomlerd::tunnel::client_mgr::TunnelClientHub::new(
                     env!("CARGO_PKG_VERSION").to_string(),
@@ -6947,7 +6942,7 @@ fn ask_the_helper_for_the_held_release() -> Result<()> {
         )
 }
 
-async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
+async fn self_update_cmd(check_only: bool, retry_held: bool, config_path: &PathBuf) -> Result<()> {
     // macOS: installs are owned by the root update helper
     // (com.roomler.update). A non-root invocation used to download the
     // whole pkg and then fail the spawn on the euid guard — queue the
@@ -6963,6 +6958,11 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
         // this string, so "Apply update" in the companion pointed at a log that no
         // longer exists on any Mac it had migrated. docs/fr/FR-46
         //
+        // #4484 — with no helper on this Mac nobody reads the wake: neither ask nor
+        // wake, and say so.
+        let Some(queued) = roomlerd::helper_gate::queued_or_says_why() else {
+            return Ok(());
+        };
         // FR-151 — first the person's own ask, recorded by the daemon behind
         // this account's OWN socket (never the system one, so it can never land
         // in a root daemon); the helper then installs over this person's own
@@ -6983,12 +6983,7 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
         }
         return match updater::queue_update_check() {
             Ok(()) => {
-                println!(
-                    "Queued for the root update helper (com.roomler.update).\n\
-                     Watch: /var/log/roomler/update.log\n\
-                     (If this Mac set /etc/roomler/disable-auto-update, updates are manual:\n\
-                      sudo installer -pkg <pkg> -target /)"
-                );
+                println!("{queued}");
                 if recorded {
                     // #4423 — what the helper waits for depends on this Mac: a
                     // root half or none. The person's look is the connect alone
@@ -7054,13 +7049,15 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
     } else {
         updater::HeldRule::LeaveAlone
     };
-    let outcome = updater::check_once_with(rule).await;
-    // #5125 — a person who asked for the held release needs no word on what is held.
-    let machines_closed = !retry_held && roomlerd::held_release::Store::here().machines_is_closed();
-    println!(
-        "{}",
-        updater::check_says(&outcome, check_only, machines_closed)
-    );
+    // #5132 — the daemon reads this at its start; here it is only for what is said.
+    let setting = node_env("AUTO_UPDATE").or_else(|| {
+        let cfg = config::load_without_writing(config_path).ok()?;
+        (cfg.auto_update == Some(false)).then(|| "0".to_string())
+    });
+    let auto_update = updater::auto_update_decision(setting.as_deref(), updater::opt_out_marker());
+    updater::note_updates_itself(auto_update == updater::AutoUpdate::On);
+    let (outcome, says) = updater::check_for_a_person(rule, check_only).await;
+    println!("{says}");
     match outcome {
         updater::CheckOutcome::UpdateReady {
             latest,
