@@ -4922,6 +4922,12 @@ The rules that matter (`agents/roomlerd/src/companion/launch_once.rs`, `decide`)
   *adopted* (marker written, nothing opened by the launcher). Its people meet the
   tour the next time their companion starts — at login, or straight after the
   update where the service's version refresh restarts a running companion.
+- **Whose config the SCM host reads** (#3803, `worker_config` in the same file): the machine's own `config.toml`. A SystemContext
+  install counts it only when the service itself would run it (`rung_opens`, the question the host asks before it starts the SYSTEM
+  worker). Until then, and while that file cannot be read, the host does as with no config at all: the launcher waits, the login start
+  is on, and the host looks again. The signed-in person's enrollment may run meanwhile, as that person (#3387), but it decides nothing
+  for the machine: neither *adopted* nor the machine-wide Run value, whatever an older per-user install left in it. A plain
+  perMachine install has no config but the signed-in person's, and reads that one.
 - **Nobody signed in** (an RMM install, a headless box): no marker; the login start
   covers the first person to sign in.
 - **Pre-enrollment starts wait**: the wizard's MSI starts the service before it

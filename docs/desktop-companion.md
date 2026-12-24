@@ -1664,6 +1664,9 @@ flowchart LR
 - **This device** reads "enrolled as … on …", or "Not enrolled yet" with **Enroll this
   device…**. While the device service holds an enrollment this app cannot read and no service
   names it, it reads "Enrollment not known yet", with no enroll offer (§3.2).
+- **Start at login** says what is in the way of it on a per-machine Windows install: the
+  device's `companion_autostart` switch, or a missing machine-wide start entry, which the
+  service writes again at its next start (#3803).
 - The whole device can opt out: `companion_autostart = false` stops the post-install launch
   and removes the Windows login start. On a multi-user server that is the switch to use —
   the machine-wide login start opens a companion in every interactive session.
