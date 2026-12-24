@@ -35,6 +35,8 @@
 #     (FR-148 P4): `SettingEngine::set_ice_carrier_rank`, carried into the
 #     ICE agent's `AgentConfig::carrier_rank` the way the IP filter is (a
 #     patch of the vendored webrtc-ice). Unset, the agent is unchanged.
+#     Likewise `SettingEngine::set_ice_relay_report` (#2781), carried into
+#     `AgentConfig::relay_report`.
 #     And src/ice_transport/mod.rs: `RTCIceTransport::local_candidates()`,
 #     the gathered candidates for a caller outside this crate (the gatherer
 #     is crate-private), read without ever creating an agent.

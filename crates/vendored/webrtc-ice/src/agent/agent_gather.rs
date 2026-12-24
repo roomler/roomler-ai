@@ -6,6 +6,7 @@ use util::vnet::net::*;
 use util::Conn;
 use waitgroup::WaitGroup;
 
+use super::relay_report::{allocation_failed, connect_failed, RelayStep};
 use super::*;
 use crate::candidate::candidate_base::CandidateBaseConfig;
 use crate::candidate::candidate_host::CandidateHostConfig;
@@ -968,11 +969,17 @@ impl Agent {
                     rank.route_engaged().is_some() && rank.turn_off_the_mesh(&url.host)
                 })
                 .then(|| RealTurnSettled(Arc::clone(&agent_internal)));
+            // Roomler patch (#2781): what this URL comes to, for the caller's
+            // report. A return before the allocation is asked for reads as
+            // such (`RelayAttempt`'s drop).
+            let attempt = agent_internal.relay_report.begin(url.proto);
 
             let w = wg.worker();
             tokio::spawn(async move {
                 let _d = w;
                 let _real_turn = real_turn;
+                let attempt = attempt;
+                let mut tls: Option<Arc<tcp_turn_conn::TcpTurnConn>> = None;
 
                 let turn_server_addr = format!("{}:{}", url.host, url.port);
 
@@ -1017,6 +1024,7 @@ impl Agent {
                         let tcp = match tokio::net::TcpStream::connect(&turn_server_addr).await {
                             Ok(s) => s,
                             Err(err) => {
+                                attempt.came_to(connect_failed(&err));
                                 log::warn!(
                                     "[{}]: TURNS/TCP connect failed for {}: {}",
                                     agent_internal2.get_name(),
@@ -1035,8 +1043,13 @@ impl Agent {
                         )
                         .await
                         {
-                            Ok(c) => Arc::new(c) as Arc<dyn util::Conn + Send + Sync>,
+                            Ok(c) => {
+                                let conn = Arc::new(c);
+                                tls = Some(Arc::clone(&conn));
+                                conn as Arc<dyn util::Conn + Send + Sync>
+                            }
                             Err(err) => {
+                                attempt.came_to(RelayStep::TlsFailed);
                                 log::warn!(
                                     "[{}]: TURNS/TCP TLS handshake failed for {}: {}",
                                     agent_internal2.get_name(),
@@ -1107,17 +1120,20 @@ impl Agent {
                     return Ok(());
                 }
 
+                attempt.came_to(RelayStep::Asking);
                 let relay_conn: Arc<dyn Conn + Send + Sync> = match client.allocate().await {
                     Ok(conn) => Arc::new(conn),
                     Err(err) => {
                         let _ = client.close().await;
+                        // Roomler patch (#2781): "no answer" where nobody
+                        // answered, and what the TLS stream showed.
+                        let seen = tls.map(|conn| conn.seen());
+                        let (step, why) = allocation_failed(&err, seen.as_ref());
+                        attempt.came_to(step);
                         // Roomler vendor diagnostic (2026-05-18 a third field-test host
                         // / a second field-test host): include the scheme + transport
                         // so we can correlate which TURN URL flavour
-                        // failed. `err` is typically just "attribute
-                        // not found" — needs investigation downstream of
-                        // this log line via packet capture / coturn
-                        // verbose logs. See `docs/turn-allocate-debug.md`.
+                        // failed.
                         log::warn!(
                             "[{}]: TURN allocate failed addr={} scheme={:?} transport={:?} username={} err={}",
                             agent_internal2.get_name(),
@@ -1129,12 +1145,23 @@ impl Agent {
                             // secret, and it ties the failure to a
                             // specific coturn server-side session).
                             if username_for_log.is_empty() { "<empty>" } else { username_for_log.as_str() },
-                            err
+                            why
                         );
+                        if let (RelayStep::Closed | RelayStep::NoAnswer, Some(seen)) = (step, &seen) {
+                            if let Some(line) = agent_internal2.relay_report.tls_line(seen) {
+                                log::warn!(
+                                    "[{}]: TURN over TLS to {}: {}",
+                                    agent_internal2.get_name(),
+                                    turn_server_addr,
+                                    line
+                                );
+                            }
+                        }
                         return Ok(());
                     }
                 };
 
+                attempt.came_to(RelayStep::Allocated);
                 let raddr = relay_conn.local_addr()?;
                 let relay_config = CandidateRelayConfig {
                     base_config: CandidateBaseConfig {
@@ -1367,6 +1394,107 @@ mod overlay_priority_tests {
         assert_eq!(overlay, 0, "the hatch: the overlay's host");
         assert_eq!(hosts, [0, 0], "the hatch: a tunnel's host");
         assert_eq!(srflx, [0, 0], "the hatch: a srflx mapped to a tunnel");
+    }
+}
+
+/// Roomler patch (#2781): what each TURN URL came to, read from a real gather.
+#[cfg(test)]
+mod relay_report_tests {
+    use std::time::Duration;
+
+    use stun::error_code::{ErrorCodeAttribute, CODE_FORBIDDEN};
+    use stun::message::{Message, MessageType, Setter, CLASS_ERROR_RESPONSE, METHOD_ALLOCATE};
+
+    use super::super::relay_report::{RelayReport, RelayTry};
+    use super::*;
+    use crate::mdns::MulticastDnsMode;
+
+    fn turn_url(url: String) -> Url {
+        let mut url = Url::parse_url(&url).unwrap();
+        url.username = "user".to_owned();
+        url.password = "pass".to_owned();
+        url
+    }
+
+    /// Three relays: one behind a network that drops what is sent to it, one
+    /// that answers and refuses, and one over TLS whose port nobody listens on.
+    /// The report has each by name, while the gather runs and after it.
+    #[tokio::test]
+    async fn each_turn_url_of_a_gather_is_reported_by_what_it_came_to() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let refusing = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let urls = vec![
+            turn_url(format!("turn:{}?transport=udp", silent.local_addr().unwrap())),
+            turn_url(format!("turn:{}?transport=udp", refusing.local_addr().unwrap())),
+            turn_url(format!("turns:127.0.0.1:{closed_port}?transport=tcp")),
+        ];
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = refusing.recv_from(&mut buf).await {
+                let mut request = Message::new();
+                request.raw = buf[..n].to_vec();
+                if request.decode().is_err() {
+                    continue;
+                }
+                let mut answer = Message::new();
+                // The setters are not `Send`: built and dropped before the send.
+                let built = {
+                    let setters: Vec<Box<dyn Setter>> = vec![
+                        Box::new(request),
+                        Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
+                        Box::new(ErrorCodeAttribute {
+                            code: CODE_FORBIDDEN,
+                            reason: b"Forbidden".to_vec(),
+                        }),
+                    ];
+                    answer.build(&setters).is_ok()
+                };
+                if built {
+                    let _ = refusing.send_to(&answer.raw, from).await;
+                }
+            }
+        });
+
+        let report = Arc::new(RelayReport::default());
+        let agent = Agent::new(AgentConfig {
+            urls,
+            candidate_types: vec![CandidateType::Relay],
+            network_types: vec![NetworkType::Udp4],
+            multicast_dns_mode: MulticastDnsMode::Disabled,
+            server_socket_bind: ServerSocketBind::Loopback,
+            relay_report: Some(Arc::clone(&report)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(report.tries().is_empty(), "nothing is asked before the gather");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.on_candidate(Box::new(move |c| {
+            let _ = tx.send(c.is_some());
+            Box::pin(async {})
+        }));
+        agent.gather_candidates().unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let early = report.tries();
+        let ended = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+        // A closed agent's sockets are freed; a dropped one's are not.
+        agent.close().await.unwrap();
+        server.abort();
+
+        assert_eq!(ended.expect("the gather ends"), Some(false), "no candidate");
+        let entry = |proto, step| RelayTry { proto, step };
+        assert_eq!(early[0], entry(ProtoType::Udp, RelayStep::Asking));
+        assert_eq!(
+            report.tries(),
+            [
+                entry(ProtoType::Udp, RelayStep::NoAnswer),
+                entry(ProtoType::Udp, RelayStep::Refused),
+                entry(ProtoType::Tcp, RelayStep::Unreachable),
+            ]
+        );
     }
 }
 

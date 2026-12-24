@@ -385,10 +385,24 @@ export type RcDegradedReason =
  * #2251 - one `error` is final: `limit: 'no_common_codec'`, the device finding
  * no codec in common with this browser's offer. Asking again would send the
  * same offer into the same refusal, so it is said, never retried.
+ * #2781 - so are the two that say no network path from the device can carry a
+ * session (`endedForNoPath`): the next try would find the same network.
  */
 export function isRetryableTerminateReason(reason: unknown, limit?: unknown): boolean {
-  if (limit === 'no_common_codec') return false
+  if (limit === 'no_common_codec' || endedForNoPath(reason, limit)) return false
   return reason === 'agent_disconnect' || reason === 'error'
+}
+
+/**
+ * #2781 - the device ended the session because no network path can carry it:
+ * it reached no relay server, and the mesh is shut by its policy
+ * (`no_path_mesh_off`) or carried nothing (`no_path`). Only the device names
+ * these, and the server passes on nothing else about its network. An older
+ * device never says it, and an older server drops the word: both leave the
+ * plain `error` this page retries.
+ */
+export function endedForNoPath(reason: unknown, limit: unknown): boolean {
+  return reason === 'error' && (limit === 'no_path_mesh_off' || limit === 'no_path')
 }
 
 /**
@@ -981,6 +995,15 @@ export function friendlyEndReason(
   if (reason === 'error' && limit === 'no_common_codec') {
     return "This device and this browser have no video format in common: the browser can't decode what the device sends, or the device can't send what the browser decodes. Try Chrome, Edge or Safari, or turn on the OpenH264 plugin in Firefox's add-ons."
   }
+  // #2781 - no network path from the device can carry a session. One sentence,
+  // with the way out the device's own policy leaves; the setting is named as
+  // its page names it (`DeviceAccessPolicyFields.vue`).
+  if (endedForNoPath(reason, limit)) {
+    const cause = "This device can't reach any relay server from the network it is on"
+    return limit === 'no_path_mesh_off'
+      ? `${cause}, so no connection can form: set "Remote desktop over the mesh" to On for it and connect from a computer on the same mesh, or move the device to another network.`
+      : `${cause}, and the mesh did not connect it to this computer either: connect from a computer on the same mesh, or move the device to another network.`
+  }
   switch (reason) {
     // FR-138 §2.5 — an admin's end said nothing; so did a resume the server
     // refused because this person may no longer control the device.
@@ -1016,6 +1039,10 @@ export function idleSecondsLeft(endsAt: number | null, nowMs: number): number | 
   if (endsAt === null) return null
   return Math.max(0, Math.ceil((endsAt - nowMs) / 1000))
 }
+
+/** What ended the last session when it was neither this viewer nor the server
+ *  (`endedBy`). */
+export type RcEndedBy = 'host' | 'no_path'
 
 /** Degraded classification — pure so the priority order is testable. */
 export function classifyDegraded(inp: {
@@ -5542,8 +5569,10 @@ export function useRemoteControl(
    * `'host'` after a `host_disconnect` (the person at the device clicked
    * Disconnect on their screen). The view renders it as a notice with an
    * explicit Reconnect; cleared by the next user-initiated connect().
+   * #2781 - `'no_path'` when the device's network did (`endedForNoPath`): the
+   * reason is in `error`, and the view offers the next try as a button.
    */
-  const endedBy = ref<'host' | null>(null)
+  const endedBy = ref<RcEndedBy | null>(null)
   /** FR-22 - ms from `rc:session.request` to the first painted frame on
    *  the attempt that succeeded. Null until one does. Exposed so the
    *  viewer HUD and the field can read a NUMBER instead of an anecdote:
@@ -10155,6 +10184,7 @@ export function useRemoteControl(
         return
       }
       phase.value = 'closed'
+      if (endedForNoPath(msg.reason, msg.limit)) endedBy.value = 'no_path'
       if (endedByHost(msg.reason)) {
         // FR-27 P10 - the person at the device ended it. Said as such (the
         // view renders `endedBy`), never as an error, and never retried on
@@ -14966,7 +14996,8 @@ export function useRemoteControl(
     phase,
     error,
     notice,
-    /** FR-27 P10 - `'host'` when the person at the device ended the last session. */
+    /** FR-27 P10 - `'host'` when the person at the device ended the last session.
+     *  #2781 - `'no_path'` when no network path from the device could carry it. */
     endedBy,
     sessionId,
     overrideReason,

@@ -5515,6 +5515,61 @@ Firefox 153 with no H.264 made one request and got one `error/no_common_codec`
 0.4.138 had made 12 requests, each ending in a bare `error`. With prod at
 `2f2cfa9`, before #2326, the sentence had been replaced by the generic one.
 
+#### 11.7.1 A device with no network path: `no_path_mesh_off`, `no_path` (#2781)
+
+On a network that drops UDP and opens TLS up, a device reaches no TURN server on any port, learns no
+address from a STUN server, and by the default policy (`rc_overlay=off`) keeps remote desktop off the
+mesh. No candidate pair can form. The viewer gave each attempt up after 15 s and asked again, without
+end, and neither end said why. The device knows within seconds, so it ends the session itself, with the
+wire shape of `no_common_codec`: `error` plus a `limit`.
+
+```mermaid
+sequenceDiagram
+    participant V as viewer (browser)
+    participant S as hub (server)
+    participant A as roomlerd
+    V->>S: rc:sdp.offer
+    S->>A: rc:sdp.offer
+    Note over A: the gather asks every TURN URL
+    Note over A: 8 to 11 s later: every relay shut, no address seen by STUN, no pair answered
+    A->>S: rc:terminate error, limit=no_path_mesh_off
+    S->>V: rc:terminate error, limit=no_path_mesh_off
+    Note over S: audit: session_ended reason=error, limit=no_path_mesh_off
+    Note over V: says why and what helps, offers "Try again", does not retry by itself
+```
+
+| The device's fact | Read from | What it means |
+|---|---|---|
+| what each TURN URL came to | the relay gather's report (`RelayReport`, `crates/vendored/webrtc-ice/src/agent/relay_report.rs:51`), written while the gather runs: a TCP connect a firewall swallows outlasts the viewer's wait | no answer, closed by the far end, unreachable, TLS failed, or a TCP connect still open at 11 s: shut. Allocated, or refused by a server that answered: the session goes on as before |
+| an address a STUN server saw, a pair whose check was answered | the peer's stats | either one: the session goes on as before |
+| the mesh | the session's `RcOverlay`, after `auto`'s decision | shut by the policy: `no_path_mesh_off`. Allowed, and it carried nothing: `no_path` |
+
+| | |
+|---|---|
+| Decided by | the **agent** (`verdict`, `agents/roomlerd/src/peer/no_path.rs:76`), not before 8 s (an unanswered TURN allocation makes its seven tries in 7.8 s) and not after 11 s (the viewer's own limit is 15 s, `RC_SIGNALING_TIMEOUT_MS`, and runs from `rc:ready`). Where the mesh is allowed it gets the whole 11 s |
+| Wire | `LIMIT_NO_PATH_MESH_OFF` and `LIMIT_NO_PATH` (`crates/remote_control/src/signaling.rs:144`, `:148`). They name no address and no network |
+| Hub | passes only these two words, only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:746`) |
+| Viewer | never retries them (`endedForNoPath`, `ui/src/composables/useRemoteControl.ts:404`), says one sentence (`friendlyEndReason`, `:973`) and shows a **Try again** button (`ui/src/views/remote/RemoteControl.vue:1123`) |
+| Switch | `ROOMLERD_SESSION_WATCHDOG=0` turns it off with the stuck-session watchdog |
+| Older halves | a device without it says nothing, a server without it drops the word, a viewer without it reads a plain `error`: each is the retry of before |
+
+The device's log says the rest, once a session: `rc ICE: no network path can carry this session`, with each
+relay's end, the LAN capture where the viewer sits on the captured LAN (FR-33) and the overlay's policy.
+
+**What a TURN allocation logs.** One that nobody answered ends as `no answer to any try`: the TURN client
+returned the failed transaction's empty message, and reading a NONCE from it said `attribute not found`
+(`answered`, `crates/vendored/turn/src/client/mod.rs:642`). For TURN over TLS one more line, once a session, names who issued the
+certificate the stream showed and when the far end closed it (`TlsSeen`, `crates/tcp-turn-conn/src/lib.rs:148`). An issuer that is
+not the TURN server's own, with a close a few milliseconds after the handshake, is a middlebox that opens TLS up.
+
+**Not covered.** A viewer whose own network is the blocked one: the device's relays then answer. A self-hosted
+server that hands out no TURN URL: the device has no relay to judge by. In both the retry of before stays.
+
+**The cells.** The decision and its words (`no_path::tests`); the real signalling loop against a TURN server that never
+answers (`a_session_no_path_can_carry_ends_by_name`, `agents/roomlerd/src/session_setup_cells.rs:874`); the gather's report on a silent, a refusing and
+a closed relay (`relay_report_tests` in `agent_gather.rs`); the hub (`only_the_device_names_a_session_without_a_path`,
+`crates/modules/fleet/src/hub.rs:4977`); the viewer (`useRemoteControl.spec.ts`, `useRemoteControl.hold.spec.ts`).
+
 ### 11.8 The post-session rating (FR-102 P9b)
 
 After a session of 30 s or more — measured in the viewer from its own request to the attempt's

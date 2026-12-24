@@ -63,6 +63,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -134,6 +135,37 @@ pub struct TcpTurnConn {
     local: SocketAddr,
     remote: SocketAddr,
     closed: AtomicBool,
+    /// #2781 — what [`Self::seen`] tells.
+    issuer: Option<String>,
+    since: Instant,
+    ended_after: OnceLock<Duration>,
+}
+
+/// #2781 — what the TLS stream to a TURN server showed: enough to know a
+/// middlebox that opens TLS up from the server itself, whose certificate has
+/// another issuer, and which closes such a stream on its first STUN bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsSeen {
+    /// The issuer named in the certificate the far end presented.
+    pub issuer: Option<String>,
+    /// How long after the TLS handshake the far end ended the stream. `None`
+    /// while it is open, or when this end closed it.
+    pub closed_after: Option<Duration>,
+}
+
+/// The issuer's distinguished name in the certificate the far end presented,
+/// kept to one short line: it goes into a log, and the far end wrote it.
+fn issuer_of(tls: &TlsStream<TcpStream>) -> Option<String> {
+    let cert = tls.get_ref().1.peer_certificates()?.first()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(cert).ok()?;
+    let name: String = cert
+        .issuer()
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 struct ReadState {
@@ -168,8 +200,14 @@ impl TcpTurnConn {
         })?;
         let connector = TlsConnector::from(tls_client_config());
         let tls = connector.connect(server_name, tcp).await?;
+        Ok(Self::over(tls, local, remote))
+    }
+
+    /// The adapter over a TLS stream whose handshake just ended.
+    fn over(tls: TlsStream<TcpStream>, local: SocketAddr, remote: SocketAddr) -> Self {
+        let issuer = issuer_of(&tls);
         let (rd, wr) = tokio::io::split(tls);
-        Ok(Self {
+        Self {
             read: Mutex::new(ReadState {
                 half: rd,
                 rx_buf: Vec::with_capacity(INITIAL_RX_CAPACITY),
@@ -178,7 +216,23 @@ impl TcpTurnConn {
             local,
             remote,
             closed: AtomicBool::new(false),
-        })
+            issuer,
+            since: Instant::now(),
+            ended_after: OnceLock::new(),
+        }
+    }
+
+    /// #2781 — what the stream showed so far.
+    pub fn seen(&self) -> TlsSeen {
+        TlsSeen {
+            issuer: self.issuer.clone(),
+            closed_after: self.ended_after.get().copied(),
+        }
+    }
+
+    /// The far end ended the stream, by a close or by a reset.
+    fn ended(&self) {
+        let _ = self.ended_after.set(self.since.elapsed());
     }
 }
 
@@ -233,12 +287,12 @@ impl Conn for TcpTurnConn {
             }
             // Append more bytes from the wire.
             let mut chunk = [0u8; 4096];
-            let n = state
-                .half
-                .read(&mut chunk)
-                .await
-                .map_err(|e| Error::Other(format!("tcp-turn read: {e}")))?;
+            let n = state.half.read(&mut chunk).await.map_err(|e| {
+                self.ended();
+                Error::Other(format!("tcp-turn read: {e}"))
+            })?;
             if n == 0 {
+                self.ended();
                 self.closed.store(true, Ordering::Relaxed);
                 return Err(Error::Other("tcp-turn peer closed connection".to_string()));
             }
@@ -537,6 +591,95 @@ mod turn_client_tests {
 
     use super::*;
 
+    /// #2781: a middlebox that opens TLS up answers for the TURN server with a
+    /// certificate of its own CA, and closes the stream on the first STUN
+    /// bytes. The adapter keeps both facts, and the allocation ends as one
+    /// nobody answered, long before its last try.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_inspected_stream_names_its_issuer_and_its_close() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+        use tokio::io::AsyncReadExt;
+
+        let provider = Arc::new(crypto::ring::default_provider());
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.distinguished_name
+            .push(DnType::CommonName, "Example Inspection CA");
+        let ca = ca.self_signed(&ca_key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+
+        let server_config = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut first = [0u8; 20];
+            tls.read_exact(&mut first).await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let client_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(remote).await.unwrap();
+        let local = tcp.local_addr().unwrap();
+        let tls = TlsConnector::from(Arc::new(client_config))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let conn = Arc::new(TcpTurnConn::over(tls, local, remote));
+        assert_eq!(
+            conn.seen().closed_after,
+            None,
+            "open until the first bytes go"
+        );
+
+        let client = turn::client::Client::new(turn::client::ClientConfig {
+            stun_serv_addr: String::new(),
+            turn_serv_addr: remote.to_string(),
+            username: "user".to_string(),
+            password: "pass".to_string(),
+            realm: String::new(),
+            software: String::new(),
+            rto_in_ms: 0,
+            conn: conn.clone(),
+            vnet: None,
+        })
+        .await
+        .unwrap();
+        client.listen().await.unwrap();
+        let started = Instant::now();
+        let err = client.allocate().await.err();
+        let took = started.elapsed();
+        let seen = conn.seen();
+        client.close().await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(err, Some(turn::Error::ErrAllRetransmissionsFailed));
+        assert_eq!(seen.issuer.as_deref(), Some("CN=Example Inspection CA"));
+        assert!(seen.closed_after.is_some(), "{seen:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
     /// A reset of the TCP connection under a listening TURN client ends its
     /// read loop, which then lets go of the adapter.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -582,17 +725,7 @@ mod turn_client_tests {
             .connect(ServerName::try_from("localhost").unwrap(), tcp)
             .await
             .unwrap();
-        let (rd, wr) = tokio::io::split(tls);
-        let conn = Arc::new(TcpTurnConn {
-            read: Mutex::new(ReadState {
-                half: rd,
-                rx_buf: Vec::with_capacity(INITIAL_RX_CAPACITY),
-            }),
-            write: Mutex::new(wr),
-            local,
-            remote,
-            closed: AtomicBool::new(false),
-        });
+        let conn = Arc::new(TcpTurnConn::over(tls, local, remote));
 
         let client = turn::client::Client::new(turn::client::ClientConfig {
             stun_serv_addr: String::new(),

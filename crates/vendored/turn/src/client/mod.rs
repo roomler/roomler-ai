@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod client_test;
+#[cfg(test)]
+mod no_answer_test;
 
 pub mod binding;
 pub mod periodic_timer;
@@ -564,7 +566,7 @@ impl ClientInternal {
         let tr_res = self
             .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
             .await?;
-        let res = tr_res.msg;
+        let res = answered(tr_res)?;
 
         // Anonymous allocate failed, trying to authenticate.
         let nonce = Nonce::get_from_as(&res, ATTR_NONCE)?;
@@ -594,7 +596,7 @@ impl ClientInternal {
         let tr_res = self
             .perform_transaction(&msg, &self.turn_serv_addr.clone(), false)
             .await?;
-        let res = tr_res.msg;
+        let res = answered(tr_res)?;
 
         if res.typ.class == CLASS_ERROR_RESPONSE {
             let mut code = ErrorCodeAttribute::default();
@@ -630,6 +632,17 @@ impl ClientInternal {
             binding_mgr: Arc::clone(&self.binding_mgr),
             read_ch_rx: Arc::new(Mutex::new(read_ch_rx)),
         })
+    }
+}
+
+/// Roomler patch (#2781): the message a transaction was answered with. One
+/// nobody answered ends with its error beside an empty message, and upstream's
+/// `allocate` read that message: "attribute not found", for a server that
+/// never said a word.
+fn answered(res: TransactionResult) -> Result<Message> {
+    match res.err {
+        None => Ok(res.msg),
+        Some(_) => Err(Error::ErrAllRetransmissionsFailed),
     }
 }
 

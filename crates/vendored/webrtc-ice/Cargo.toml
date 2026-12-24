@@ -85,6 +85,15 @@
 #     Windows (on Linux, where Chrome types a Miredo TUN Ethernet: #4969);
 #     never at the carrier rank's 255, which marks the mesh. The hatch turns it
 #     off with the overlay's. Cells: `overlay_priority_tests` in agent_gather.rs.
+#   - src/agent/relay_report.rs, declared in src/agent/mod.rs, with
+#     src/agent/agent_config.rs, agent_internal.rs and agent_gather.rs
+#     (#2781): `AgentConfig::relay_report`, what each TURN URL of the gather
+#     came to, as values a caller reads while the gather runs. The relay
+#     gather's lines say "no answer" for an allocation nobody answered, and,
+#     once an agent, who issued the certificate a TURN server over TLS showed
+#     and when its stream closed. `None`, the default, changes nothing but
+#     those lines. Cells: the same file, and `relay_report_tests` in
+#     agent_gather.rs.
 #   - this Cargo.toml: the `tcp-turn-conn` path dependency below.
 
 [package]

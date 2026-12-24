@@ -804,6 +804,43 @@ describe('FR-138 P1c — without resume_secs, the page is today\'s', () => {
   })
 })
 
+describe('#2781 — a device with no network path', () => {
+  /** An attempt that is negotiating: offered and answered, never connected. */
+  async function negotiating(r: Rig, sid = S1) {
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    r.deliver({ t: 'rc:session.created', session_id: sid, agent_id: AGENT })
+    r.deliver({ t: 'rc:ready', session_id: sid })
+    await flush()
+    r.deliver({ t: 'rc:sdp.answer', session_id: sid, sdp: 'v=0\r\n' })
+    await flush(9_000)
+    expect(r.rc.phase.value).toBe('negotiating')
+  }
+
+  it('ends the attempt with the reason and asks no more, until the person does', async () => {
+    const r = makeRig()
+    await negotiating(r)
+    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'error', limit: 'no_path_mesh_off' })
+    await flush(120_000)
+    expect(r.sentOf('rc:session.request')).toHaveLength(1)
+    expect(r.rc.phase.value).toBe('closed')
+    expect(r.rc.endedBy.value).toBe('no_path')
+    expect(r.rc.error.value).toBe(friendlyEndReason('error', 'no_path_mesh_off'))
+    // The person's button: a new request, and the notice goes.
+    await r.rc.connect(AGENT, PERMS, false, TENANT)
+    expect(r.sentOf('rc:session.request')).toHaveLength(2)
+    expect(r.rc.endedBy.value).toBeNull()
+  })
+
+  it('a server that drops the word leaves a plain error, asked again as before', async () => {
+    const r = makeRig()
+    await negotiating(r)
+    r.deliver({ t: 'rc:terminate', session_id: S1, reason: 'error' })
+    await nextRequest(r)
+    expect(r.rc.endedBy.value).toBeNull()
+    r.rc.disconnect()
+  })
+})
+
 describe('FR-138 P1c — the pure pieces the page reads', () => {
   it('classifyDegraded: a held session reads server link down while its socket is up; the priorities stand', () => {
     expect(classifyDegraded({ pcState: 'connected', wsConnected: true, stallTicks: 0, held: true })).toBe('signalling_offline')

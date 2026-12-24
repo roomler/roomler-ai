@@ -1105,6 +1105,27 @@
             {{ t('remote.session.endedByHost.reconnect') }}
           </v-btn>
         </template>
+        <!-- #2781 - the device's network lets nothing through. The alert above
+             says why and what helps; trying again is the person's to ask for,
+             since this page no longer does it on its own. -->
+        <template v-else-if="rc.endedBy.value === 'no_path'">
+          <v-icon size="96" color="warning">mdi-lan-disconnect</v-icon>
+          <p class="text-h6 mt-2" data-testid="rc-no-path">
+            {{ t('remote.session.noPath.title') }}
+          </p>
+          <v-btn
+            color="primary"
+            variant="flat"
+            size="small"
+            class="mt-3"
+            prepend-icon="mdi-refresh"
+            :disabled="!canConnect"
+            data-testid="rc-no-path-retry"
+            @click="startSession"
+          >
+            {{ t('remote.session.noPath.retry') }}
+          </v-btn>
+        </template>
         <template v-else>
           <v-icon size="96" color="grey-lighten-1">mdi-desktop-classic</v-icon>
           <p class="text-body-1 mt-2">

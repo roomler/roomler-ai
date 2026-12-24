@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 G ROX EOOD
+//
+// #2781 — a session the device ended because no network path can carry it is
+// not retried by the page, so the ended page must offer the next try as a
+// button. RemoteControl.vue is too large to mount, so its template is parsed,
+// as rcBreakGlassOffer.spec.ts does.
+import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { parse as parseSfc } from '@vue/compiler-sfc'
+import { NodeTypes, type ElementNode, type TemplateChildNode } from '@vue/compiler-dom'
+import en from '@/locales/en.json'
+
+const source = readFileSync(resolve(process.cwd(), 'src/views/remote/RemoteControl.vue'), 'utf8')
+const { descriptor } = parseSfc(source, { filename: 'RemoteControl.vue' })
+const root = descriptor.template!.ast as unknown as ElementNode
+
+function elements(node: ElementNode | TemplateChildNode, out: ElementNode[] = []): ElementNode[] {
+  if (node.type === NodeTypes.ELEMENT) out.push(node as ElementNode)
+  if ('children' in node && Array.isArray(node.children)) {
+    for (const c of node.children as TemplateChildNode[]) elements(c, out)
+  }
+  return out
+}
+
+function directive(el: ElementNode, name: string, arg?: string): string | null {
+  for (const p of el.props) {
+    if (p.type !== NodeTypes.DIRECTIVE || p.name !== name) continue
+    if (arg && !(p.arg && 'content' in p.arg && p.arg.content === arg)) continue
+    return p.exp && 'content' in p.exp ? p.exp.content.trim() : ''
+  }
+  return null
+}
+
+const testid = (el: ElementNode) =>
+  el.props.flatMap((p) => (p.type === NodeTypes.ATTRIBUTE && p.name === 'data-testid' ? [p.value?.content] : []))[0]
+
+describe('#2781: the ended page of a device with no network path', () => {
+  it('offers one Try again button, only there, that starts a session', () => {
+    const panels = elements(root).filter((el) => directive(el, 'else-if') === "rc.endedBy.value === 'no_path'")
+    expect(panels).toHaveLength(1)
+    const retries = (el: ElementNode) => elements(el).filter((e) => testid(e) === 'rc-no-path-retry')
+    expect(retries(root)).toHaveLength(1)
+    const [button] = retries(panels[0])
+    expect(directive(button, 'on', 'click')).toBe('startSession')
+    expect(directive(button, 'bind', 'disabled')).toBe('!canConnect')
+  })
+
+  it('has its words', () => {
+    expect(en.remote.session.noPath).toEqual({
+      title: 'No network path to this device.',
+      retry: 'Try again',
+    })
+  })
+})

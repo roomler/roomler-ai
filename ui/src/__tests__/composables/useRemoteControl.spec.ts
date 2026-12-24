@@ -5981,6 +5981,15 @@ describe('S3 resilience: isRetryableTerminateReason', () => {
     expect(isRetryableTerminateReason('error', 'some_future_limit')).toBe(true)
     expect(isRetryableTerminateReason('agent_disconnect', undefined)).toBe(true)
   })
+
+  it('#2781: never retries an error the device named for want of a network path', () => {
+    // The device's network and its policy are what they were a second ago.
+    expect(isRetryableTerminateReason('error', 'no_path_mesh_off')).toBe(false)
+    expect(isRetryableTerminateReason('error', 'no_path')).toBe(false)
+    // Equality, never a prefix: a word of a newer device is a plain error.
+    expect(isRetryableTerminateReason('error', 'no_path_some_day')).toBe(true)
+    expect(isRetryableTerminateReason('agent_disconnect', 'no_path')).toBe(true)
+  })
 })
 
 describe('FR-27: friendlyEndReason', () => {
@@ -6073,6 +6082,24 @@ describe('FR-27: friendlyEndReason', () => {
     // The code explains only the `error` it rides on; a bare error is unchanged.
     expect(friendlyEndReason('error', undefined)).toBe('The session could not be established.')
     expect(friendlyEndReason('idle_timeout', 'no_common_codec')).toBeNull()
+  })
+
+  it('#2781: says that no connection can form, and the way out the policy leaves', () => {
+    const off = friendlyEndReason('error', 'no_path_mesh_off')!
+    const on = friendlyEndReason('error', 'no_path')!
+    for (const msg of [off, on]) {
+      expect(msg).toMatch(/can't reach any relay server from the network it is on/)
+      expect(msg).toMatch(/connect from a computer on the same mesh/)
+      // One sentence, with no word of the wire in it.
+      expect(msg).toMatch(/^[^.]+\.$/)
+      expect(msg).not.toMatch(/no_path|TURN|UDP|ICE|DTLS/)
+    }
+    // The setting is named as the device's page names it, and only where
+    // changing it is the way out.
+    expect(off).toMatch(/"Remote desktop over the mesh" to On/)
+    expect(on).not.toMatch(/Remote desktop over the mesh/)
+    // The words explain only the `error` they ride on.
+    expect(friendlyEndReason('idle_timeout', 'no_path')).toBeNull()
   })
 })
 

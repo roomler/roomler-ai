@@ -77,6 +77,10 @@
         "body": "They ended it from their screen (Disconnect, or their desktop's own Stop for screen sharing), so this viewer stays disconnected. Reconnect asks them again, as any new session does.",
         "reconnect": "Reconnect"
       },
+      "noPath": {
+        "title": "No network path to this device.",
+        "retry": "Try again"
+      },
       "rating": {
         "question": "How was that session?",
         "thumbsUp": "Good",
