@@ -47,6 +47,14 @@ The pub/sub **origin** stamped on every envelope is `<pod_id>/<epoch>`
 user-online SREM semantics are unchanged because the epoch differs per
 process).
 
+Each process also keeps a record in the database (`pod_processes`,
+`crates/core/src/cluster/process.rs`): a beat every 15 s, and `stopped_at`
+from an orderly stop. It says what Redis cannot, when a process that is gone
+was last alive, and a Redis outage does not empty it. What a gone pod leaves
+open is ended by it: [real-time.md](real-time.md#what-a-pod-that-is-gone-leaves-open-5056-5059).
+A user socket's connection id begins with the epoch of the process that holds
+it (`PodIdentity::connection_id`).
+
 ### Ownership directory (`crates/core/src/cluster/directory.rs`)
 
 One Redis STRING per live entity, value = the canonical owner token
@@ -60,7 +68,7 @@ builders live in ONE place per namespace:
 | `roomler:own:tunnel-client:<client_id>` | LWW by mint time (`claim_if_newer`: a socket made later on any pod keeps it). The client's sockets on one pod share one token, and the last of them to close releases it ([`docs/tunnels.md`](tunnels.md#how-a-tunnel-clients-presence-is-read-4553)) | 180 s / the socket's 60 s check | #4553 |
 | `roomler:own:derp:<net>:<pubkey>` | LWW (+ per-network set key) | 90 s / 30 s | C-5 |
 | `roomler:own:media:<room_id>` | **NX mutex** — media rooms have no client-owned socket; two creations = silent split-brain, so creation itself is mutually exclusive | 30 s / 10 s | C-4 |
-| `roomler:pod-alive:<pod_id>` | plain SET | 45 s / 15 s | C-1 (advisory only) |
+| `roomler:pod-alive:<pod_id>` | plain SET | 45 s / 15 s | C-1 (advisory; since #5059 the second opinion on a process whose database beats stopped) |
 
 Three shared operations (Lua where atomicity matters):
 - **claim** — LWW: plain `SET … EX`; NX: `SET … NX EX` (loser learns the
@@ -285,7 +293,7 @@ An external viewer's `rc:terminate` takes the same dispatch. `extauth::intercept
 the socket's route like any relayed frame (`extauth.rs:316`).
 
 **The bound.** The relay is awaited, and a socket's frames are read one at a time
-(`crates/api/src/ws/handler.rs:475-497`). So the owner pod has ended the session before the tab's
+(`crates/api/src/ws/handler.rs:474-496`). So the owner pod has ended the session before the tab's
 next frame is read, and a Connect right after a Disconnect gets a new session. A hang-up across pods
 reaches the device within the same-pod time plus `RPC_DEADLINE` (2 s,
 `crates/core/src/cluster/bus.rs:42`), the longest one relayed frame waits on a live bus. The tests
@@ -438,7 +446,7 @@ whatever its cause, and what heals a write applied behind a lost reply, or one t
 | Redis user | Commands | On an error | A write applied behind the lost reply |
 |---|---|---|---|
 | Fan-out on `roomler:ws` (`crates/core/src/ws/dispatcher.rs:55`, `:110`, `:164`) | PUBLISH | logged; users on other pods miss that one event (at-most-once, never retried); the request that sent it still answers (a chat post: 200 in 3.0 s). `typing:*` comes from a socket's read loop, so it goes through a queue and holds no frame behind it (`publish_behind`, #4062): in order, 256 events at most, and none older than 5 s is sent | delivered: nothing to heal |
-| Online registry (`crates/core/src/ws/redis_pubsub.rs:150`, `:169`) | SADD + EXPIRE, SREM | logged; the 30 s heartbeat (`crates/api/src/state.rs:473`) writes it again | the 90 s TTL |
+| Online registry (`crates/core/src/ws/redis_pubsub.rs:150`, `:169`) | SADD + EXPIRE, SREM | logged; the 30 s heartbeat (`crates/api/src/state.rs:476`) writes it again | the 90 s TTL |
 | Push gate (`crates/core/src/notify.rs:39`) | EXISTS | read as offline: the web push (and a mention's email) is sent | — |
 | Agent presence (`crates/modules/fleet/src/socket.rs:634`, `:1184`, `:1365`, `:1369`; `presence.rs:281`) | SET EX 90, compare-DEL, EXISTS, MGET | logged; a heartbeat's refresh runs beside the socket's read loop, one at a time, so the device's next frame never waits for it (#4062); a teardown announces the device offline and the next sweep (≤ 30 s) corrects it; the sweep skips a cycle | the next heartbeat, or the 90 s TTL |
 | Cycle claims (`try_claim`, `redis_pubsub.rs:287`: alerts, org daily, stats rollup, presence sweep, ephemeral reaper, relay allowance, RC resume sweep, SaaS pulls) | SET NX EX | that pod skips the cycle | the claim is held and run by nobody until its TTL ends: one cycle (the org daily: that day's run, recomputed the next day) |

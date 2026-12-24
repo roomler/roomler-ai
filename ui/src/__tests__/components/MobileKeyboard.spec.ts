@@ -284,6 +284,8 @@ describe('MobileKeyboard', () => {
         keyboardLocked: false,
         keyboardPaused: false,
         surface: null,
+        hostHolds: () => false,
+        cmdHidesKeyUp: false,
         ...state,
       }
       const kd = (e: Event) => applyKeyRoute(routeKeyEvent(e as KeyboardEvent, true, base), e as KeyboardEvent, fx)

@@ -287,7 +287,7 @@ above).
 **As built in P3a ([#4872](https://github.com/gjovanov/roomler-ai/pull/4872)):**
 
 - Each writer of the machine folder or its parent holds its folder with `HeldPath::machine_owned(base, target, seal)`
-  (`crates/agent-core/src/machine_tree/held.rs:477`): `machine`'s walk from an explicit base (the machine's
+  (`crates/agent-core/src/machine_tree/held.rs:485`): `machine`'s walk from an explicit base (the machine's
   `%ProgramData%`, or a test's stand-in). It reads the owner of the parent and of the machine folder through their
   handles, and refuses one that is not an administrator's (`Why::Foreign`) before anything is made, sealed, moved or
   written. A folder on the way that is not there is made with the writer's seal. A removal walks with
@@ -308,9 +308,9 @@ above).
 - A save's close moves what it keeps aside below the machine folder it holds (`kept_by`,
   `crates/agent-core/src/machine_tree.rs:5526`; `rename_below`, `:5550`): each entry is opened as itself below its
   own folder, reached by a walk, and renamed through its handle relative to the machine folder's handle, never over
-  an entry already there (`HeldPath::rename_entry_where_none_is`, `crates/agent-core/src/machine_tree/held.rs:928`).
+  an entry already there (`HeldPath::rename_entry_where_none_is`, `crates/agent-core/src/machine_tree/held.rs:960`).
   The machine folder is held by the keep-aside's own walk (`HeldPath::machine_for_the_keep_aside`,
-  `crates/agent-core/src/machine_tree/held.rs:497`): it never follows a link and makes nothing, and it alone holds a
+  `crates/agent-core/src/machine_tree/held.rs:505`): it never follows a link and makes nothing, and it alone holds a
   machine folder or a parent owned by an account that is not an administrator. Every other writer's walk refuses
   such a folder. So what such a folder holds that was not the machine's is kept aside too, as the keep-aside by path
   kept it before P3b: the closes are written back as found, and the check refuses the tree. A walk that is refused
@@ -420,7 +420,7 @@ above).
   that open access, as at a folder whose DACL keeps Administrators out, the take opens the entry once more as an
   elevated administrator may open it to take it: with backup intent, while the right to restore files and directories
   is in effect on the take's own thread alone, for that one open alone; the process's token is left as it is
-  (`HeldPath::open_any_below_to_take`, `crates/agent-core/src/machine_tree/held.rs:1338`; `restoring`, `:1466`). That
+  (`HeldPath::open_any_below_to_take`, `crates/agent-core/src/machine_tree/held.rs:1370`; `restoring`, `:1498`). That
   open, like every open below a held folder, opens a link as the link, never what it leads to, and checks the entry's
   final path. A thread that already acts as another account is refused it. Where the process does not hold the right,
   as where a policy takes it from Administrators, the take fails with a warning, and the look stops Setup (above).
@@ -447,7 +447,7 @@ above).
     still rename or replace what the parent holds, or change the machine folder;
   - whether the look before the token may open the entry, judged for this process against that state itself, never
     by an open of a state the close will still change (`the_look_may_open`,
-    `crates/agent-core/src/machine_tree/held.rs:1578`).
+    `crates/agent-core/src/machine_tree/held.rs:1610`).
 
   Where either refuses any state, or the entry cannot be read again, Setup stops before the token
   (`NotTaken::OwnerOnly`, `crates/agent-core/src/machine_tree.rs:1543`; `untaken_before_the_token`,
@@ -472,7 +472,7 @@ above).
 - A walk below a held folder reads that folder's own listing when an open of a name is refused access: a name the
   listing shows as a reparse point is refused as a link, as a link the process may open is, by every step of a walk
   and by the opens of the takes and the seal (`HeldPath::as_listed`,
-  `crates/agent-core/src/machine_tree/held.rs:1401`; `open_any_below`, `:1304`). A listing that cannot be read
+  `crates/agent-core/src/machine_tree/held.rs:1433`; `open_any_below`, `:1336`). A listing that cannot be read
   leaves the system's answer as it is.
 - A DACL write that a take or a seal makes in the tree changes nothing that a junction or a directory symbolic link
   inside it leads to: what such a link leads to keeps its owner and DACL after each of Setup's steps before the

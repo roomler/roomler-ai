@@ -655,3 +655,118 @@ async fn a_rejoin_within_the_window_of_the_last_leave_tells_no_one() {
     assert_eq!(call_bells(&app, admin).await, 0, "the admin's call bells");
     drop((old_a, old_m));
 }
+
+/// #5056 item 2 — a call in progress whose count reads 0 while a session in
+/// it is open is no orphan: a join opens its session before it raises the
+/// count (`RoomDao::join_participant`), and a start that races the boot
+/// reset's two writes leaves the same state. A start between the two must not
+/// end the call the person is entering. Without the orphan filter's
+/// open-session branch the start ends it and rings the room.
+#[tokio::test]
+async fn a_start_while_a_session_is_open_and_not_counted_yet_leaves_the_call() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("orphan6").await;
+    let tid = &tenant.tenant_id;
+    let rid = &tenant.rooms[0].id;
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    room_join(&app, tid, rid, member).await;
+    call(&app, tid, rid, admin, "start", None).await;
+    let (_page, id) = connect(&app, member).await;
+    call(&app, tid, rid, member, "join", Some(&id)).await;
+    began_an_hour_ago(&app, rid).await;
+    // The join's session is written, its count is not.
+    app.state
+        .db
+        .collection::<Document>("rooms")
+        .update_one(
+            doc! { "_id": oid(rid) },
+            doc! { "$set": { "participant_count": 0 } },
+        )
+        .await
+        .unwrap();
+    let entered = room_doc(&app, rid)
+        .await
+        .get_object_id("current_call_id")
+        .expect("the call's id");
+
+    call(&app, tid, rid, admin, "start", None).await;
+
+    let room = room_doc(&app, rid).await;
+    assert_eq!(room.get_str("conference_status").unwrap(), "in_progress");
+    assert_eq!(
+        room.get_object_id("current_call_id"),
+        Ok(entered),
+        "the start ended a call with a session open in it"
+    );
+    assert_eq!(call_bells(&app, member).await, 1, "the member's call bells");
+}
+
+/// #5056 item 3 — three pages start the same orphaned call at once. One of
+/// them ends it and one begins the next: the room hears "a call started"
+/// once, everyone but the caller gets one bell, and of the call records one
+/// more reads `orphaned` and exactly one is open. Three rounds, each on the
+/// orphan the round before it left.
+#[tokio::test]
+async fn three_starts_at_once_of_an_orphan_begin_one_call() {
+    let app = TestApp::spawn().await;
+    let tenant = app.seed_tenant("orphan7").await;
+    let tid = &tenant.tenant_id;
+    let rid = &tenant.rooms[0].id;
+    let (admin, member) = (&tenant.admin.access_token, &tenant.member.access_token);
+    room_join(&app, tid, rid, member).await;
+    let (mut page, id) = connect(&app, member).await;
+    call(&app, tid, rid, admin, "start", None).await;
+    next_of(&mut page, "room:call_started", 5).await;
+    let records = app.state.db.collection::<Document>("call_sessions");
+
+    for round in 1..=3 {
+        began_an_hour_ago(&app, rid).await;
+        tokio::join!(
+            call(&app, tid, rid, admin, "start", None),
+            call(&app, tid, rid, admin, "start", None),
+            call(&app, tid, rid, admin, "start", None),
+        );
+        // A join and its leave: the join's count update marks the end of what
+        // the starts sent, and the leave ends nothing, as a call its last
+        // person leaves would (the session is closed in the store alone).
+        call(&app, tid, rid, member, "join", Some(&id)).await;
+        assert_eq!(
+            starts_heard(&mut page, 1).await,
+            1,
+            "round {round}: the room heard other than one start"
+        );
+        conference(&app)
+            .rooms
+            .leave_participant(oid(rid), oid(&tenant.member.id), Some(&id))
+            .await
+            .unwrap();
+        app.state
+            .db
+            .collection::<Document>("room_members")
+            .update_many(
+                doc! { "room_id": oid(rid), "sessions.0": { "$exists": true } },
+                doc! { "$set": {
+                    "sessions.$[].joined_at": ago(2 * AN_HOUR),
+                    "sessions.$[].left_at": ago(AN_HOUR),
+                } },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            call_bells(&app, member).await,
+            1 + round,
+            "round {round}: the member's call bells"
+        );
+        let orphaned = records
+            .count_documents(doc! { "end_reason": "orphaned" })
+            .await
+            .unwrap();
+        assert_eq!(orphaned, round as u64, "round {round}: orphaned records");
+        let open = records
+            .count_documents(doc! { "ended_at": bson::Bson::Null })
+            .await
+            .unwrap();
+        assert_eq!(open, 1, "round {round}: open records");
+    }
+    assert_eq!(call_bells(&app, admin).await, 0, "the caller's call bells");
+}

@@ -618,6 +618,38 @@ pub fn drop_older(value: &[u16], other: &[u16], older: &[Replacement]) -> Result
     Ok(Older { renames, plan })
 }
 
+/// #5131 — whether `name` is, whole, what Windows Installer calls its copy of a file
+/// it could not replace: `TBM`, up to four hexadecimal digits and `.tmp`, which is
+/// how `GetTempFileNameW` makes a name of a prefix and a number of 16 bits. That is a
+/// short (8.3) name already, so the file system gives such a file no second one.
+pub fn is_copy_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.strip_prefix("tbm")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|number| {
+            (1..=4).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+/// #5131 — whether a pending operation of either value names a file called `name`,
+/// as its source or as its destination. The name alone decides: the folder in front
+/// of it can be spelled in more than one way (a short name, a volume's own path), and
+/// a file of that name in another folder only keeps this one until the next boot.
+/// An error where one of the two cannot be read to its end.
+pub fn names_a_file(values: [&[u16]; 2], name: &str) -> Result<bool, Malformed> {
+    let name = name.to_lowercase();
+    let mut named = false;
+    for value in values {
+        named |= operations(value)?.into_iter().any(|(src, dst)| {
+            [src, dst]
+                .map(normalize_units)
+                .iter()
+                .any(|p| p.contains(&name))
+        });
+    }
+    Ok(named)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,6 +704,66 @@ mod tests {
         );
         let source = r"*1\??\C:\Program Files\Roomler\roomlerd.exe";
         assert_eq!(before.len() - after.len(), source.len() + 2);
+    }
+
+    /// #5131 — the whole name, as Windows wrote it in five lab runs, and no other.
+    #[test]
+    fn only_windows_installers_own_name_is_a_copys() {
+        for name in ["TBM8FE9.tmp", "TBM3BEE.tmp", "tbm54c2.TMP", "TBM0.tmp"] {
+            assert!(is_copy_name(name), "{name}");
+        }
+        for name in [
+            "TBM.tmp",
+            "TBM8FE9A.tmp",
+            "TBM8FG9.tmp",
+            "TBM8FE9.tmp.away",
+            "xTBM8FE9.tmp",
+            "TBM8FE9.tmp ",
+            "TBM8FE9",
+            "TBM+FE9.tmp",
+            // Another name Windows Installer uses there, for a file it moved away
+            // and has a pending delete for.
+            "TBD9433.tmp",
+            "roomlerd.exe",
+            "",
+        ] {
+            assert!(!is_copy_name(name), "{name}");
+        }
+    }
+
+    /// #5131 — what a failed upgrade held to its end left on a hosted runner: the
+    /// old file twice, by renames, and nothing for the new release's own copy.
+    #[test]
+    fn a_copy_is_named_as_source_or_destination_in_either_value() {
+        let held = value(concat!(
+            r"*1\??\C:\Program Files\Roomler\roomlerd.exe||",
+            r"*1\??\C:\Program Files\Roomler\TBM93B5.tmp|*1\??\C:\Program Files\Roomler\roomlerd.exe|",
+            r"*1\??\C:\Program Files\Roomler\TBD9433.tmp||",
+            r"*1\??\C:\Program Files\Roomler\TBM954E.tmp|||",
+        ));
+        let none = [0u16, 0];
+        for (name, named) in [
+            ("TBM93B5.tmp", true),
+            ("tbm954e.TMP", true),
+            ("TBM8FE9.tmp", false),
+        ] {
+            assert_eq!(names_a_file([&held, &none], name), Ok(named), "{name}");
+            assert_eq!(names_a_file([&none, &held], name), Ok(named), "{name}");
+        }
+        // However the folder is spelled, and as the destination too.
+        for spelled in [
+            r"*1\??\C:\PROGRA~1\Roomler\TBM8FE9.tmp|||",
+            r"\??\Volume{0b1c}\Program Files\Roomler\TBM8FE9.tmp|||",
+            r"\??\C:\a|*1!\??\C:\Program Files\Roomler\TBM8FE9.tmp||",
+        ] {
+            let spelled = value(spelled);
+            assert_eq!(names_a_file([&spelled, &none], "TBM8FE9.tmp"), Ok(true));
+        }
+        // One that cannot be read may name it, whatever the other says.
+        for broken in [&[][..], &value("a|b|c||")[..], &value("a|b")[..]] {
+            assert!(names_a_file([&held, broken], "TBM8FE9.tmp").is_err());
+            assert!(names_a_file([broken, &held], "TBM93B5.tmp").is_err());
+        }
     }
 
     /// A file held through the NEW product's copy too: Windows Installer

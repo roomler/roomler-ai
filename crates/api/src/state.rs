@@ -353,6 +353,9 @@ impl AppState {
             // once every module is composed.
             mounted: roomler_core::state::MountedModules::default(),
         };
+        // #5059 — this process on record, ahead of the first socket that
+        // names it.
+        roomler_core::cluster::process::start(&core).await;
         // FR-69 P2 — the module crates, after the core and before the host
         // state that mounts them.
         let modules = crate::compose::Modules::init(core.clone(), &core.settings).await?;
@@ -562,6 +565,9 @@ pub async fn shutdown_cleanup(state: &AppState) {
     // FR-162 — the pod's last socket hour, a short one, goes on record: a
     // roll would otherwise leave a gap in every pod's count. Bounded.
     roomler_core::ws::budget_record::record_now(state).await;
+    // #5059 — this process stops now, and says so: what its sockets leave
+    // open is another pod's to end, at this time. Bounded.
+    roomler_core::cluster::process::stop(state).await;
 }
 
 #[cfg(test)]
