@@ -548,6 +548,30 @@ EOF
         rc=1
     fi
 
+    # The repository moved to the `roomler` organisation on 2026-12-08, and the
+    # old name answers only through GitHub's redirect. That ends for good the
+    # day a repository takes the old name, with no build or test to notice
+    # (#4968). So nothing here fetches by it: no API, raw, release or clone
+    # address, no `--repo`, and no bare slug held as a string. A link to an
+    # issue or a commit is history and stays.
+    #
+    # Three files hold the old slug because it is what they compare with, never
+    # an address: the two that check a release built before the move, whose
+    # provenance GitHub keeps under the old owner (docs/code-signing.md §7),
+    # and the reader of the counters stored under it. The site's tests
+    # and the account hook's feed those old links on purpose.
+    OLD_REPO='gjovanov/roomler-ai'
+    old_repo=$(git grep -I -nE \
+        "(api\.github\.com/repos|raw\.githubusercontent\.com|codeload\.github\.com)/$OLD_REPO|github\.com[/:]$OLD_REPO(\.git|/(releases|archive|raw|tarball|zipball))|--repo[= ]$OLD_REPO|[\"']$OLD_REPO[\"']" \
+        -- . ':!*.md' ':!ui/**/__tests__/**' ':!scripts/name-audit.sh' ':!.claude/hooks/*-selftest.sh' \
+        ':!scripts/signing/90-verify-release.sh' ':!scripts/signing/_common.ps1' \
+        ':!crates/api/src/growth/github.rs' || true)
+    if [ -n "$old_repo" ]; then
+        echo "FAIL  a client names the repository's old place (it is roomler/roomler-ai):"
+        printf '%s\n' "$old_repo" | cut -c1-160 | sed 's/^/        /'
+        rc=1
+    fi
+
     base_unclassified=$(read_baseline unclassified 999999)
     base_anchors=$(read_baseline anchors 0)
     base_records=$(read_baseline records 0)

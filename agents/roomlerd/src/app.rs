@@ -2756,7 +2756,7 @@ pub(crate) fn rollback_attention_msg(
     }
     msg.push_str(
         "\nRecommended action: download the previous installer from\n\
-         https://github.com/gjovanov/roomler-ai/releases\n\
+         https://github.com/roomler/roomler-ai/releases\n\
          and reinstall manually.",
     );
     msg
@@ -2777,7 +2777,7 @@ pub(crate) fn crash_loop_no_rollback_msg(current: &str, target: &str, crash_coun
          usual when a newer release is published.\n\n\
          To go back sooner: set auto_update = false in this device's config.toml, \
          uninstall Roomler, then install {target} from\n\
-         https://github.com/gjovanov/roomler-ai/releases\n\
+         https://github.com/roomler/roomler-ai/releases\n\
          With updates left on, it takes {current} again at its first check.",
         win_min = config::CRASH_WINDOW_SECS / 60,
     )
