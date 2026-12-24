@@ -108,6 +108,10 @@ mod tests {
         assert_eq!(rx.recv_timeout(NOW), Ok(2));
         assert_eq!(rx.recv_timeout(NOW), Ok(3));
         assert_eq!(rx.recv_timeout(NOW), Err(RecvTimeoutError::Timeout));
+        // A room of none is a room for one.
+        let (tx, rx) = newest(0);
+        assert_eq!([tx.send(1), tx.send(2)], [None, Some(1)]);
+        assert_eq!(rx.recv_timeout(NOW), Ok(2));
     }
 
     /// The end comes after what was sent before it.
@@ -120,22 +124,25 @@ mod tests {
         assert_eq!(rx.recv_timeout(NOW), Err(RecvTimeoutError::Disconnected));
     }
 
-    /// A reader already waiting is woken by a value, and by the end.
+    /// A reader already waiting is woken by a value, and by the end. What it
+    /// got is heard before the next thing is sent, so each wakes it by itself.
     #[test]
     fn a_waiting_reader_is_woken() {
         const LONG: Duration = Duration::from_secs(30);
         let (tx, rx) = newest(1);
+        let (says, hears) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            let t0 = std::time::Instant::now();
-            let got = (rx.recv_timeout(LONG), rx.recv_timeout(LONG));
-            (got, t0.elapsed())
+            for _ in 0..2 {
+                says.send(rx.recv_timeout(LONG)).unwrap();
+            }
         });
         std::thread::sleep(Duration::from_millis(50));
         tx.send(7);
+        assert_eq!(hears.recv_timeout(LONG / 2), Ok(Ok(7)));
         std::thread::sleep(Duration::from_millis(50));
         drop(tx);
-        let (got, took) = reader.join().unwrap();
-        assert_eq!(got, (Ok(7), Err(RecvTimeoutError::Disconnected)));
-        assert!(took < LONG, "{took:?}");
+        let end = Err(RecvTimeoutError::Disconnected);
+        assert_eq!(hears.recv_timeout(LONG / 2), Ok(end));
+        reader.join().unwrap();
     }
 }
