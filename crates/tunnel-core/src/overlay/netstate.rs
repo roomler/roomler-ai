@@ -21,7 +21,7 @@
 //!   routes in one gulp), samples a [`NetSnapshot`] on the blocking pool
 //!   (#3018: the sample shells out to `route`/`ip`), diffs it against the
 //!   previous one, and publishes a [`NetDelta`] with a severity verdict.
-//! * **Fan-out**: `watch<Arc<NetSnapshot>>` (latest state — always readable)
+//! * **Fan-out**: `watch<Arc<NetSnapshot>>` (latest state, once the monitor is up)
 //!   plus `broadcast<NetDelta>` (wake-ups). A lagged subscriber loses only
 //!   wake-ups, never state: on `Lagged` it reconciles from the watch. The
 //!   monitor never waits on any subscriber.
@@ -644,8 +644,8 @@ static FEED: OnceLock<mpsc::WeakUnboundedSender<(RawSignal, String)>> = OnceLock
 /// (`host:port`), is connected to `peer`: its TCP peer, the server's own
 /// address. netstate looks up the route toward it at each sample, beside the
 /// far lookup ([`NetSnapshot::server_routes`]). An address new to netstate is
-/// looked up at once, as its baseline: netstate starts before the first
-/// connect, and the next OS change may be the very move the update gate
+/// looked up at once, as its baseline (or once netstate is up, which nothing
+/// waits for, #3471): the next OS change may be the very move the update gate
 /// waits out. Nothing with the switch off ([`server_route_enabled`]).
 pub fn note_control_peer(server: &str, peer: std::net::SocketAddr) {
     if !server_route_enabled() {
@@ -694,8 +694,8 @@ fn with_baselines(prev: &NetSnapshot, looked_up: ServerRoutes) -> NetSnapshot {
     base
 }
 
-/// A subscriber's view: the latest snapshot (readable once the monitor is up)
-/// + the delta wake-up stream. On `broadcast::error::RecvError::Lagged`,
+/// A subscriber's view: the latest snapshot, readable once the monitor is up,
+/// and the delta wake-up stream. On `broadcast::error::RecvError::Lagged`,
 /// reconcile from [`Self::snapshot`] — state is never lost, only wake-ups.
 #[derive(Clone)]
 pub struct NetstateHandle {
@@ -788,6 +788,11 @@ pub fn handle() -> Option<&'static NetstateHandle> {
     INSTANCE.get_or_init(spawn).as_ref()
 }
 
+/// [`handle`]'s latest snapshot: `None` also while the monitor is not up yet.
+pub fn snapshot() -> Option<Arc<NetSnapshot>> {
+    handle()?.snapshot()
+}
+
 fn spawn() -> Option<NetstateHandle> {
     if !netmon_enabled() {
         debug!("netstate: disabled (ROOMLERD_OVERLAY_NETMON=0)");
@@ -807,7 +812,9 @@ fn spawn() -> Option<NetstateHandle> {
 }
 
 /// The monitor on `raw_rx`, started: `bring_up` registers with the OS, whose
-/// guard it returns, and takes the first sample.
+/// guard it returns, and takes the first sample. #3471 — it runs on a blocking
+/// thread and nothing waits for it: until it ends there is no snapshot, and a
+/// subscription hears nothing.
 fn start<G: Send + 'static>(
     raw_rx: mpsc::UnboundedReceiver<(RawSignal, String)>,
     bring_up: impl FnOnce() -> Option<(G, NetSnapshot)> + Send + 'static,
@@ -818,9 +825,13 @@ fn start<G: Send + 'static>(
         snap_rx: Arc::default(),
         deltas: Arc::new(Mutex::new(Some(delta_tx.clone()))),
     };
-    let up = bring_up();
     let started = handle.clone();
     tokio::spawn(async move {
+        let up = tokio::task::spawn_blocking(bring_up).await;
+        let up = up.unwrap_or_else(|e| {
+            warn!(error = %e, "netstate: the monitor's start failed; timers cover it");
+            None
+        });
         let Some((_guard, initial)) = up else {
             started
                 .deltas
@@ -1499,10 +1510,10 @@ mod backend {
     use super::RawSignal;
 
     #[cfg(windows)]
-    pub(super) use win::{BackendGuard, spawn};
+    pub(super) use win::spawn;
 
     #[cfg(not(windows))]
-    pub(super) use unix::{BackendGuard, spawn};
+    pub(super) use unix::spawn;
 
     #[cfg(all(test, not(windows)))]
     pub(super) use unix::{supervise, supervise_until};

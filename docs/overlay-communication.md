@@ -1457,7 +1457,7 @@ match this node`), and an org-relay grant that needs them is refused.
   (`roomlerd::note_stopping`, `agents/roomlerd/src/app.rs:6172`, `:6208`,
   `:6220`). After the child exits, the supervisor waits out the first part of
   the backoff, at most 1 s (`STOP_GRACE`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1725`), before it says anything:
+  `crates/tunnel-core/src/overlay/netstate.rs:1769`), before it says anything:
 
   | The child exits | Logged | Respawned |
   |---|---|---|
@@ -1485,7 +1485,7 @@ match this node`), and an org-relay grant that needs them is refused.
   channel closed — monitor stopping (subscribers degrade to timers)` or its
   `mid-burst` twin, so a restart still logged one WARN from netstate. When
   its feed closes, the network monitor now reads the mark (`feed_closed`,
-  `crates/tunnel-core/src/overlay/netstate.rs:1062`), on every OS:
+  `crates/tunnel-core/src/overlay/netstate.rs:1106`), on every OS:
 
   | The feed closes | Logged |
   |---|---|
@@ -1503,11 +1503,20 @@ match this node`), and an org-relay grant that needs them is refused.
   `ip route get` on Linux, and on Windows a route-table read that can also
   repair a LAN route (`lan_repair`). It used to run inline on a tokio worker,
   so every burst of a carrier flap held a worker for the whole sample. It now
-  runs under `spawn_blocking` (`crates/tunnel-core/src/overlay/netstate.rs:924`),
+  runs under `spawn_blocking` (`crates/tunnel-core/src/overlay/netstate.rs:968`),
   the monitor's log lines carry `sample_ms`, and a sample over 1 s is a WARN.
   A sample that panics still stops the monitor, as it did inline: the panic
   hook records one crash, and a sampler that panicked on every burst would
   otherwise record one per burst.
+* **So do the registration with the OS and the first sample** (#3471,
+  `netstate::start`). They ran inline in whatever asked for the monitor first,
+  which is the signalling loop just before its first connect, and every other
+  caller waited for them on its own worker. Now `netstate::handle` returns at
+  once. A subscription taken before the monitor is up hears its first delta;
+  `snapshot()` is `None` until then, which its readers (a wake's log line, the
+  desktop app's facts, a peer's network line) already took for a host without
+  the monitor; and where the OS refuses the registration, the subscriptions
+  close and their owners go back to their timers.
 * **Evict a competing route only when it wins, and stop when it is futile**
   (#1405, Windows). AnyConnect mirrors our prefixes onto its miniport: every
   peer `/32`, the floor `/24`s, and the derived ULA `/96`. It re-adds a
@@ -1751,7 +1760,7 @@ interface holds would be refused, and a refused add still reaches every
 routing-socket listener (measured on the runner: `RTM_ADD: Add Route: …
 errno 17`). The daemon's route monitor counts an `RTM_ADD` whatever its errno
 (`classify_bsd_monitor_line`,
-`crates/tunnel-core/src/overlay/netstate.rs:1446`), so a wave that retried the
+`crates/tunnel-core/src/overlay/netstate.rs:1490`), so a wave that retried the
 add would start the next wave every time.
 
 * **Every wave decides again.** The route guard's wave runs
@@ -1778,7 +1787,7 @@ add would start the next wave every time.
   what the lookup found and what `route` complained about.
 * **A wave that finds the table as decided writes nothing.** Its reads are the
   interface list and two `route -n get` lookups, and the monitor does not count
-  a lookup (`RTM_GET`, `netstate.rs:1454`), so a steady state does not start
+  a lookup (`RTM_GET`, `netstate.rs:1498`), so a steady state does not start
   the next wave. On a Mac, `roomler status`'s `pulled=` does not climb with
   `tick=` (the ⚠️ note above).
 * **What a withhold leaves.** The address stays its own peer with its own host
