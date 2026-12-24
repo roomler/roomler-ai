@@ -5174,9 +5174,24 @@ pub(crate) fn graphical_session_via(
         });
     }
     if login_screen {
-        anyhow::bail!("the login screen is showing — nobody is signed in at this machine's screen")
+        anyhow::bail!(LOGIN_SCREEN_SHOWING)
     }
     anyhow::bail!("no active graphical session — nobody is at this machine's screen")
+}
+
+/// Why [`graphical_session_via`] found no person's session: a greeter is up.
+#[cfg(all(unix, not(target_os = "macos")))]
+const LOGIN_SCREEN_SHOWING: &str =
+    "the login screen is showing — nobody is signed in at this machine's screen";
+
+/// #3730 — whether [`graphical_session_matching`], asked for people alone,
+/// answered that the login screen is showing. A logind that did not answer
+/// has not said so.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_login_screen(answer: &Result<GraphicalSession>) -> bool {
+    answer
+        .as_ref()
+        .is_err_and(|e| e.to_string() == LOGIN_SCREEN_SHOWING)
 }
 
 /// One property out of `loginctl show-*` output, which is `key=value` per
@@ -8344,6 +8359,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("the login screen is showing"), "{e}");
+
+        // #3730 — and it is told from an empty screen and a person.
+        #[cfg(target_os = "linux")]
+        for (sessions, showing) in [(&[GREETER][..], true), (&[][..], false), (&[PERSON], false)] {
+            let answer = graphical_session_via(None, true, &loginctl(sessions));
+            assert_eq!(super::is_login_screen(&answer), showing, "{answer:?}");
+        }
 
         for order in [[GREETER, PERSON], [PERSON, GREETER]] {
             let session = graphical_session_via(None, true, &loginctl(&order)).unwrap();
