@@ -2339,7 +2339,7 @@ stateDiagram-v2
   budget's end, and the budget's end is asked once that read has answered and neither
   goodbye was due (`crates/modules/network/src/tunnel.rs:3571`).
 - **The level a pod runs at is the setting's** (`from_setting`,
-  `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:524`). The build's
+  `crates/core/src/ws/budget.rs:591`, read at `crates/api/src/state.rs:534`). The build's
   ceiling is `act` since P1, because a device's waiting socket hears its end and closes.
   A tunnel client's and the relay's sockets are ended at `act` only where their role's
   settings are set. A person's seats go as far as the level since P2,
@@ -2568,7 +2568,7 @@ connection ends, and a mark kept after its connection's close goes at the next c
 while a keep for a connection whose sender has closed keeps nothing. The pod's table ends
 a person's idle seat at `act` and none at
 `shadow` (`at_act_the_pods_table_ends_a_persons_idle_seat_at_the_ceiling`,
-`crates/api/src/state.rs:619`), and the table's own test holds the same with the hour's
+`crates/api/src/state.rs:629`), and the table's own test holds the same with the hour's
 `seats.level` (`a_persons_seats_go_as_far_as_the_tables_level_and_the_hour_says_it`,
 `crates/core/src/ws/budget.rs:2744`).
 The table keeps a replaced socket that carries a call past its time, wakes its task when

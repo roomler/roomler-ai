@@ -66,6 +66,10 @@ pub const REPLACE_WAIT_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait between two replacement attempts.
 pub const REPLACE_WAIT_MAX: Duration = Duration::from_secs(5);
 
+/// How long a boot waits for a Redis that never answered this deployment, in
+/// attempts of the bound's length: two minutes at the default 3 s.
+pub const FIRST_ANSWER_BOUNDS: u32 = 40;
+
 /// The one wording of every timeout. A field read counts this line, and on
 /// a Redis that answers its count is 0.
 pub const TIMEOUT_LINE: &str = "redis: no answer within the timeout";
@@ -273,6 +277,38 @@ impl RedisConnection {
             connection.replace();
         }
         Ok((connection, answered))
+    }
+
+    /// #4062 — [`Self::connect`] for a boot whose Redis never answered any
+    /// server on this database: a deployment that has none, or one whose Redis
+    /// is only starting. It is waited for, [`FIRST_ANSWER_BOUNDS`] attempts
+    /// long, and then this pod is a server without Redis, as one with no URL
+    /// is: a handle that never answers would have it wait for a turn at each
+    /// job, and for the word of other pods, that there is nobody to give.
+    /// Without any bound it is [`Self::connect`], as before #3840.
+    pub async fn connect_for_the_first_time(
+        client: redis::Client,
+        bounds: RedisBounds,
+    ) -> RedisResult<Self> {
+        if bounds == RedisBounds::NONE {
+            return Self::connect(client, bounds).await;
+        }
+        let until = Instant::now() + bounds.attempt() * FIRST_ANSWER_BOUNDS;
+        let mut wait = REPLACE_WAIT_FIRST;
+        loop {
+            let attempt =
+                tokio::time::timeout(bounds.attempt(), bounds.connect_once(&client)).await;
+            let failed = match attempt {
+                Ok(Ok(manager)) => return Ok(Self::with(client, bounds, Some(manager))),
+                Ok(Err(e)) => e,
+                Err(_) => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+            };
+            if Instant::now() + wait >= until {
+                return Err(failed);
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(REPLACE_WAIT_MAX);
+        }
     }
 
     fn with(

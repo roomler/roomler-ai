@@ -319,8 +319,8 @@ through a viewer's pod still on the old image: at window 0 that one is lost, as 
 
 Every Redis command the server sends, except a subscription, goes through ONE multiplexed
 connection: the fan-out publisher, the presence registries, the ownership directory, the bus and
-the session slots all hold clones of it (`RedisConnection`, `crates/core/src/ws/redis_conn.rs:161`,
-made at `crates/api/src/state.rs:140`). The crate's default connection, which both settings at 0
+the session slots all hold clones of it (`RedisConnection`, `crates/core/src/ws/redis_conn.rs:165`,
+made at `crates/api/src/state.rs:142`). The crate's default connection, which both settings at 0
 restore, turns two kinds of outage into a wait instead of an error:
 
 - **A Redis lost without a TCP reset** (a dropped path, a frozen machine, an address left
@@ -341,13 +341,13 @@ tunnel registrations in the table below.
 
 | Setting | Default | What it bounds | 0 |
 |---|---|---|---|
-| `ROOMLER__REDIS__RESPONSE_TIMEOUT_MS` | 3000 | one command or pipeline, end to end: the queue in front of the socket, the wait for a reconnect, the reply (`redis_conn.rs:344-370`) | no bound |
+| `ROOMLER__REDIS__RESPONSE_TIMEOUT_MS` | 3000 | one command or pipeline, end to end: the queue in front of the socket, the wait for a reconnect, the reply (`redis_conn.rs:380-406`) | no bound |
 | `ROOMLER__REDIS__CONNECTION_TIMEOUT_MS` | 3000 | one connection attempt: TCP connect and the handshake the crate sends (`CLIENT SETINFO`) | no bound |
 | `ROOMLER__REDIS__SUBSCRIBER_PROBE_MS` | 15000 | not a bound: how often each subscriber publishes a probe to itself, so that one gone deaf is found and subscribes again ([the subscriptions](#the-subscriptions-3952)) | no probe: a deaf subscriber stays deaf until the kernel gives its socket up |
 
 A value from 1 to 999 is used as 1000 (`BOUND_FLOOR_MS`, `redis_conn.rs:62`), and the pod says so
 once at boot, at warn: `redis: a timeout setting under 1000 ms is used as 1000 ms`, with `setting`,
-`given_ms` and `used_ms` (`redis_conn.rs:533-544`); for the probe the line is
+`given_ms` and `used_ms` (`redis_conn.rs:569-580`); for the probe the line is
 `redis: a subscriber probe interval under 1000 ms is used as 1000 ms`, with the same fields
 (`crates/core/src/ws/sub_probe.rs:104-118`). A bound under a second would fail commands on a
 Redis that answers: a value of 3, meant as seconds, would put both pods into "Redis down" at once.
@@ -358,7 +358,7 @@ roll. Both at 0 is the crate's default `ConnectionManager` with no outer timeout
 replacement, restored by a setting on the deployment and a restart, with no new image
 (`crates/config/src/settings.rs:1545-1557`). The boot line `Redis Pub/Sub publisher connected`
 names the bounds in use, `response_timeout_ms` and `connection_timeout_ms` (0 is no bound), and
-`addr`, Redis's host and port (`crates/core/src/ws/redis_pubsub.rs:571-592`).
+`addr`, Redis's host and port (`crates/core/src/ws/redis_pubsub.rs:576-603`).
 
 **A pod that boots while Redis does not answer** (#4062) makes one attempt, bounded like every
 other (3 s), and then starts without it: `Redis does not answer at boot: this pod is up without it,
@@ -368,10 +368,19 @@ connects: `redis: connected; it did not answer when this pod booted`. No restart
 #4062 the boot itself waited for the crate's 7 attempts, 5 to 10 minutes without a listener, and
 the pod then lived without Redis until somebody restarted it. With both bounds at 0 it still does.
 
+**A deployment without a Redis** is told from one whose Redis is away by its own past: the first
+answer a server gets from Redis is written down once in the database (`locks`, `redis_answered`).
+While that is not there, a boot waits for Redis for up to 40 attempts' time (2 minutes at the
+default), and then runs without one, as the only pod: it runs the jobs that pods share by itself,
+where a Redis that is away has it skip them until another pod or Redis can say whose turn it is.
+`/health/ready` answers 503 there as before. Two things for whoever runs such a server: an empty
+`ROOMLER__REDIS__URL` skips the wait, and is also the way to say that a Redis which once answered is
+gone for good; and a Redis that is added later is used after a restart.
+
 The crate's own response timeout does not cover the wait for a reconnect or the queue in front of
 the socket, so each call runs under an outer timeout of the same length. A timed-out command does
 not make the crate reconnect, so a timeout starts ONE background replacement
-(`redis_conn.rs:377-426`). Each attempt first makes one plain connection, so a Redis that refuses
+(`redis_conn.rs:413-462`). Each attempt first makes one plain connection, so a Redis that refuses
 fails the attempt at once instead of inside the crate's own retries; then it builds the connection
 like the first one, and swaps it in only once Redis has answered its handshake:
 
@@ -429,7 +438,7 @@ whatever its cause, and what heals a write applied behind a lost reply, or one t
 | Redis user | Commands | On an error | A write applied behind the lost reply |
 |---|---|---|---|
 | Fan-out on `roomler:ws` (`crates/core/src/ws/dispatcher.rs:55`, `:110`, `:164`) | PUBLISH | logged; users on other pods miss that one event (at-most-once, never retried); the request that sent it still answers (a chat post: 200 in 3.0 s). `typing:*` comes from a socket's read loop, so it goes through a queue and holds no frame behind it (`publish_behind`, #4062): in order, 256 events at most, and none older than 5 s is sent | delivered: nothing to heal |
-| Online registry (`crates/core/src/ws/redis_pubsub.rs:150`, `:169`) | SADD + EXPIRE, SREM | logged; the 30 s heartbeat (`crates/api/src/state.rs:463`) writes it again | the 90 s TTL |
+| Online registry (`crates/core/src/ws/redis_pubsub.rs:150`, `:169`) | SADD + EXPIRE, SREM | logged; the 30 s heartbeat (`crates/api/src/state.rs:473`) writes it again | the 90 s TTL |
 | Push gate (`crates/core/src/notify.rs:39`) | EXISTS | read as offline: the web push (and a mention's email) is sent | — |
 | Agent presence (`crates/modules/fleet/src/socket.rs:634`, `:1184`, `:1365`, `:1369`; `presence.rs:281`) | SET EX 90, compare-DEL, EXISTS, MGET | logged; a heartbeat's refresh runs beside the socket's read loop, one at a time, so the device's next frame never waits for it (#4062); a teardown announces the device offline and the next sweep (≤ 30 s) corrects it; the sweep skips a cycle | the next heartbeat, or the 90 s TTL |
 | Cycle claims (`try_claim`, `redis_pubsub.rs:287`: alerts, org daily, stats rollup, presence sweep, ephemeral reaper, relay allowance, RC resume sweep, SaaS pulls) | SET NX EX | that pod skips the cycle | the claim is held and run by nobody until its TTL ends: one cycle (the org daily: that day's run, recomputed the next day) |
@@ -560,14 +569,14 @@ bounds ride #3840's two settings and lift only with them.
 
 Each wording below is one fixed line at warn. The lines of #3840 are written at most once a second
 per pod, with `suppressed`, the lines held back since the one before it (`LineBound`,
-`redis_conn.rs:472`); the counters behind them count every event, so the events a line stands for
+`redis_conn.rs:508`); the counters behind them count every event, so the events a line stands for
 are 1 + `suppressed`. A subscriber's lines come at most once a subscription. On a healthy pod every
 count is 0.
 
 | Wording | What it says | Fields |
 |---|---|---|
-| `redis: no answer within the timeout` (`redis_conn.rs:71`) | Redis took the bytes and said nothing: a command, or a replacement's connection attempt (`command="connect"`), got no answer within its bound | `command`, `timeout_ms`, `timeouts`, `suppressed` |
-| `redis: no connection could be made` (`redis_conn.rs:77`) | Redis refused or closed the connection: a replacement's attempt failed for another reason than a timeout (`error`, `retry_in_ms`), or a command timed out while it waited for the crate's reconnect after one (`command`, `waited_ms`) | those, `connect_failures`, `suppressed` |
+| `redis: no answer within the timeout` (`redis_conn.rs:75`) | Redis took the bytes and said nothing: a command, or a replacement's connection attempt (`command="connect"`), got no answer within its bound | `command`, `timeout_ms`, `timeouts`, `suppressed` |
+| `redis: no connection could be made` (`redis_conn.rs:81`) | Redis refused or closed the connection: a replacement's attempt failed for another reason than a timeout (`error`, `retry_in_ms`), or a command timed out while it waited for the crate's reconnect after one (`command`, `waited_ms`) | those, `connect_failures`, `suppressed` |
 | `rc relay: frame dropped, Redis failed its relay` (`crates/modules/remote/src/relay.rs:652`) | a session frame the relay could not publish, a viewer's hang-up (`frame=rc:terminate`) among them; the route is kept | `frame`, `session`, `suppressed` |
 | `rc relay: sweep stopped, Redis failed a probe` (`relay.rs:656`) | a janitor sweep that Redis stopped; its proxies are kept and asked about at the next sweep | `unsettled` |
 | `redis: a subscriber stopped hearing its probe; subscribing again` (`crates/core/src/ws/sub_probe.rs:65`) | a subscriber missed two of its own probes in a row: its subscription is dropped and made again ([the subscriptions](#the-subscriptions-3952)). With Redis healthy and `receivers` 1 or more, it points at the pod's own runtime or at a path that lost that one connection | `subscriber` (`fanout`, `bus`, `turn`), `missed`, `receivers` (the last reply's count), `probe_ms` |

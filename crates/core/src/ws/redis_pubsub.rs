@@ -568,15 +568,26 @@ return 0
     /// #3840 — [`RedisPubSub::new`] with the URL and the bounds of the
     /// settings (`ROOMLER__REDIS__RESPONSE_TIMEOUT_MS`,
     /// `ROOMLER__REDIS__CONNECTION_TIMEOUT_MS`); `new` uses the defaults.
+    ///
+    /// `answered_before`: whether Redis ever answered a server on this
+    /// database ([`answered_before`]). One that did and does not now is away,
+    /// and this pod is up without it until it is back. One that never did may
+    /// not exist, and an error then means a server without Redis (#4062).
     pub async fn from_settings(
         settings: &roomler_ai_config::RedisSettings,
         origin: String,
+        answered_before: bool,
     ) -> Result<Self, redis::RedisError> {
         let bounds = RedisBounds::from_settings(settings);
         let client = redis::Client::open(settings.url.as_str())?;
         // Host and port: the line names where Redis is, nothing else of the URL.
         let addr = client.get_connection_info().addr.to_string();
-        let (publisher, answered) = RedisConnection::connect_or_keep_trying(client, bounds).await?;
+        let (publisher, answered) = if answered_before {
+            RedisConnection::connect_or_keep_trying(client, bounds).await?
+        } else {
+            let first = RedisConnection::connect_for_the_first_time(client, bounds).await?;
+            (first, true)
+        };
         if answered {
             info!(
                 addr = %addr,
@@ -591,5 +602,36 @@ return 0
             );
         }
         Ok(Self::on(publisher, origin))
+    }
+}
+
+/// #4062 — the document of `locks` that says Redis has answered a server on
+/// this database.
+const REDIS_ANSWERED: &str = "redis_answered";
+
+/// #4062 — whether Redis ever answered a server on this database: what tells
+/// a Redis that is away from one that was never there. A read that fails is
+/// not a "never".
+pub async fn answered_before(db: &mongodb::Database) -> bool {
+    let locks = db.collection::<bson::Document>("locks");
+    match locks.find_one(bson::doc! { "_id": REDIS_ANSWERED }).await {
+        Ok(found) => found.is_some(),
+        Err(e) => {
+            warn!(%e, "could not read whether Redis ever answered; taken as yes");
+            true
+        }
+    }
+}
+
+/// #4062 — Redis answered this server: every later boot knows there is one.
+/// Best effort: a boot that finds no word of it waits longer for Redis.
+pub async fn remember_it_answered(db: &mongodb::Database) {
+    let locks = db.collection::<bson::Document>("locks");
+    let first = bson::doc! { "$setOnInsert": { "at": bson::DateTime::now() } };
+    let write = locks
+        .update_one(bson::doc! { "_id": REDIS_ANSWERED }, first)
+        .upsert(true);
+    if let Err(e) = write.await {
+        debug!(%e, "that Redis answered was not written down");
     }
 }
