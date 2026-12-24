@@ -750,7 +750,7 @@ for SH in $SHELLS; do
     # it: it asks whether the daemon can (adopt-enrollment --help), then has it
     # do so (--from). Either call reads its stdin.
     priv=(--role daemon --privileged-steps --system --config-from "$S/enrolled.toml")
-    fold="==> a config already exists at /etc/roomler/config.toml — folding the new enrollment into it (operator settings kept)"
+    fold="==> a config already exists at /etc/roomler/config.toml — folding the new enrollment into it"
     AS_ROOT=1 HAS_CONFIG=1 run deb-privileged/normal Linux x86_64 1 normal "$new" 0 "${priv[@]}"
     says agent-v0.4.221 0.4.221 0; want "$fold"; want "==> done."; done_case
     AS_ROOT=1 HAS_CONFIG=1 READS='roomlerd [adopt-enrollment] [--help]' \
