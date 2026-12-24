@@ -3546,7 +3546,12 @@ fn service_runs_as_system() -> bool {
 /// Whether nothing is at `path`. A folder closed to this process does not say,
 /// and that is no "not there": the load then names what is in the way.
 fn no_config_at(path: &std::path::Path) -> bool {
-    matches!(path.try_exists(), Ok(false))
+    says_nothing_is_there(path.try_exists())
+}
+
+/// [`no_config_at`]'s decision, on what `try_exists` answered.
+fn says_nothing_is_there(there: std::io::Result<bool>) -> bool {
+    matches!(there, Ok(false))
 }
 
 /// What `re-enroll` says where `path` holds no config. On a Windows install
@@ -10633,6 +10638,18 @@ mod re_enroll_config_tests {
         let tree = config_present(root.path(), ConfigPresent::Sealed);
         let own = root.path().join("own.toml");
         assert_eq!(re_enroll_config(own, &tree, || true), tree.config());
+    }
+
+    /// The decision itself, with the read's answer fed in: it needs no rights,
+    /// so it holds in an elevated process too.
+    #[test]
+    fn a_read_that_is_refused_is_not_no_config() {
+        use std::io::{Error, ErrorKind};
+        assert!(says_nothing_is_there(Ok(false)));
+        assert!(!says_nothing_is_there(Ok(true)));
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Other] {
+            assert!(!says_nothing_is_there(Err(Error::from(kind))), "{kind:?}");
+        }
     }
 
     /// A folder closed to this process holds "no config" for nobody: the load
