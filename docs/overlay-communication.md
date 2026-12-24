@@ -1981,7 +1981,7 @@ Each org's list is now decided by that org's own control socket (`fn peers`,
   longer lists its peers as live.
 - **What reads it.** `roomler peers` prints the rows as it always did, then one
   line per org whose socket is down and which columns are live
-  (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3462`):
+  (`control_down_lines`, `agents/roomler-cli/src/localclient.rs:3547`):
 
   ```
     control plane unreachable (lost 12m ago): peers listed from what this device's mesh still holds.
