@@ -2041,6 +2041,12 @@ at the next boundary rather than reading pixels as a length. ⚠️ After the
 handshake **stdout is binary; diagnostics go to stderr** — a stray `println!`
 in the helper corrupts a frame.
 
+**The newest frame wins (#5149).** Two threads on that way must never wait: PipeWire's,
+which hands frames to the helper's writer, and the daemon's reader, which hands them to
+the pump. When the far side is behind, the oldest waiting frame goes and the new one
+stays (`portal/newest.rs:59`), so a desktop that goes still leaves the viewer on its last
+repaint, not on the one before.
+
 ⚠️ **A helper that fails says why (FR-93 P2d-4).** Before its stream starts,
 a helper that cannot go on writes one marked line of its own,
 `ROOMLER_PORTAL_STREAM_FAILED:` and the reason as a JSON string, then exits
@@ -3057,6 +3063,7 @@ is still in its file (`scripts/code-map-audit.sh`).
 | `agents/roomlerd/src/capture/drm_cursor.rs` | FR-93 P3c: the published cursor (`publish`, `latest`) and the pure conversions (`straighten_and_crop`, `place`, `shape_id`, `pick_primary`) |
 | `agents/roomlerd/src/capture/drm_idle.rs` | FR-93 P3d: the bounds (`MAX_SKIP`, `IDLE_WAIT`, `SAMPLE_ROWS`), what a tick showed (`Shown`), the gate (`IdleGate`, `unchanged`) and the row hash (`sample_rows`, `sampled_row`) |
 | `agents/roomlerd/src/capture/portal/mod.rs` | `PortalStatus` and the detector (`detect`, P2d-3's bounded `detect_within`, `detect_in_session`); the brief's non-activating `reachable`; `pub mod helper`: the `portal-helper` subcommand, `spawn_streaming`, `spawn_child`; FR-93 P5b: the helper ends with its mutter session, exit 3 on `Closed` (`EXIT_SESSION_CLOSED`, armed in `run_stream_mutter`); FR-93 P5c: and with its stream, exit 4 once that has left *streaming* for good (`EXIT_STREAM_ENDED`, `SOURCE_GONE_AFTER`, `source_gone`, read in the frame loop both arms share, P5d: `write_frames`, which since P5e writes the first frame first); FR-93 P2d-4: a helper that fails before its stream says why (`STREAM_FAILED_MARKER`, `fail_stream`, read in `read_stream_handshake`); FR-93 P6c: who closed the session (`ClosedBy`, mutter's `closed_mutter`, the portal's `closed_portal`, `end_closed`), the person's stop as exit 5 (`EXIT_STOPPED_AT_SCREEN`), the portal arm's watcher armed in `run_stream`, with KWin's bus owner telling a crash apart (`KWIN_BUS`) |
+| `agents/roomlerd/src/capture/portal/newest.rs` | #5149: the hand-over where the newest frame wins (`newest`), from PipeWire's thread to the helper's writer and from the daemon's reader to its pump |
 | `agents/roomlerd/src/capture/portal/pending.rs` | FR-93 P2d: the host's one request (`BROKER`), which the configured arm (`open`) and the automatic one (`open_with`) share; the handoff (`Broker::open`, `Request::land`, `Request::wait`) |
 | `agents/roomlerd/src/companion.rs` | `graphical_session()` — the logind lookup the consent companion, the helper and FR-93's "is a Wayland desktop showing" all share |
 | `agents/roomlerd/src/capture/portal/screencast.rs` | the portal handshake (`open`), `SessionKind`, the `TokenStore`; `OpenError` and the words each refusal reaches the viewer with (FR-93 P2d-4); FR-93 P6c: the session's own `Closed` (`Session::on_closed`) |
