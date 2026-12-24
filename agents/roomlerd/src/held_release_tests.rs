@@ -702,26 +702,34 @@ fn a_failure_is_counted_although_a_scanner_has_the_record_open() {
     assert_eq!(known(&store.records()), [("0.4.256", 3)]);
 }
 
-/// Another program has `path` open and shares nothing, until the third refusal after
-/// this: longer than one read of the record lasts, and not until the last try of the write
-/// that would follow it.
+/// The share mode of a program that lets nobody else open the file, and of one that lets
+/// others read it and not replace it.
 #[cfg(windows)]
-fn closed_for_a_read<T>(path: &Path, act: impl FnOnce() -> T) -> T {
+const SHARES_NOTHING: u32 = 0;
+#[cfg(windows)]
+const SHARES_READING: u32 = 1;
+
+/// Another program has `path` open while `act` runs: until the refusal of that number, two
+/// of which are one round of [`with_pauses`], or to the end. How many refusals there were.
+#[cfg(windows)]
+fn while_open(path: &Path, shares: u32, until: Option<u32>, act: impl FnOnce()) -> u32 {
     use std::os::windows::fs::OpenOptionsExt;
     let mut holder = std::fs::OpenOptions::new()
         .read(true)
-        .share_mode(0)
+        .share_mode(shares)
         .open(path)
         .ok();
     assert!(holder.is_some(), "open");
-    let mut refusals = 0;
+    let refusals = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = refusals.clone();
     let lets_go = move || {
-        refusals += 1;
-        if refusals == 3 {
+        count.set(count.get() + 1);
+        if Some(count.get()) == until {
             drop(holder.take());
         }
     };
-    at_a_refusal(lets_go, act)
+    at_a_refusal(lets_go, act);
+    refusals.get()
 }
 
 /// N+2 is held back, N+1 has a try behind it, and the record is in use when something is
@@ -738,9 +746,13 @@ fn a_record_in_use_is_left_as_it_is() {
     let before = std::fs::read_to_string(&path).expect("read");
 
     let log = crate::peer::files_log_tests::Logged::start(tracing::Level::WARN);
-    closed_for_a_read(&path, || store.failed(&failure(N1, 200)));
-    closed_for_a_read(&path, || store.rolled_back("0.4.258", "3 crashes"));
-    closed_for_a_read(&path, || store.done_with("0.4.259", "installed"));
+    let to_the_end = |act: &dyn Fn()| while_open(&path, SHARES_NOTHING, None, act);
+    to_the_end(&|| store.failed(&failure(N1, 200)));
+    to_the_end(&|| store.rolled_back("0.4.258", "3 crashes"));
+    // Free again after the read, when a write would get through.
+    while_open(&path, SHARES_NOTHING, Some(3), || {
+        store.done_with("0.4.259", "installed")
+    });
     assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
     let said = log.text();
     for left_out in [
@@ -753,6 +765,42 @@ fn a_record_in_use_is_left_as_it_is() {
 
     store.failed(&failure(N1, 200));
     assert_eq!(known(&store.records()), [("0.4.257", 0), ("0.4.256", 2)]);
+}
+
+/// A failed install and a rollback are told once, so both go on trying while the record is
+/// in use, whether the read is refused or the write alone. What is looked at again anyway
+/// (what is held, whether a record is over) takes one round and no more.
+#[cfg(windows)]
+#[test]
+fn what_is_told_once_waits_for_a_record_in_use() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = own(dir.path());
+    let path = dir.path().join(FILE);
+    store.failed(&failure(N1, 100));
+    let mut started = 100;
+    for shares in [SHARES_NOTHING, SHARES_READING] {
+        started += 100;
+        while_open(&path, shares, Some(5), || {
+            store.failed(&failure(N1, started))
+        });
+        let tries = store.records()[0].tries;
+        assert_eq!(u64::from(tries), started / 100, "shares {shares}: a try");
+    }
+    for (shares, left) in [(SHARES_NOTHING, "0.4.258"), (SHARES_READING, "0.4.259")] {
+        while_open(&path, shares, Some(5), || {
+            store.rolled_back(left, "3 crashes")
+        });
+        let held = held(&store.records(), left, N).is_some();
+        assert!(held, "shares {shares}: a rollback");
+    }
+
+    let one_round = |act: &dyn Fn()| {
+        assert_eq!(while_open(&path, SHARES_NOTHING, None, act), 2);
+    };
+    one_round(&|| drop(store.records()));
+    one_round(&|| store.found_running_when("0.4.259", || true));
+    one_round(&|| store.done_with("0.4.259", "installed"));
+    one_round(&|| store.did_not_leave("0.4.259"));
 }
 
 /// The daemon's release runs, and no product of it is installed: what a failing upgrade
@@ -824,6 +872,12 @@ fn a_person_knows_that_the_machines_record_is_closed_to_them() {
     open(&inner);
     assert!(closed, "two closed folders");
     assert!(records.is_empty());
+
+    // The record's own folder is closed wherever there is one, whoever enrolled the host.
+    close(&folder);
+    let closed = store.machines_is_closed();
+    open(&folder);
+    assert!(closed, "its own folder, and none above it");
 
     // With the record gone and one folder closed, "nothing there" is a sure answer.
     std::fs::remove_dir_all(&inner).expect("remove");
@@ -927,8 +981,39 @@ fn a_machine_record_a_person_can_change_holds_nothing() {
 
     // In use: left as it is, as an account's own.
     store.rolled_back(N2, "3 crashes");
-    closed_for_a_read(&path, || store.failed(&failure(N1, 300)));
+    while_open(&path, SHARES_NOTHING, None, || {
+        store.failed(&failure(N1, 300))
+    });
     assert_eq!(known(&store.records()), [("0.4.257", 0)]);
     store.failed(&failure(N1, 300));
     assert_eq!(known(&store.records()), [("0.4.257", 0), ("0.4.256", 1)]);
+}
+
+/// SYSTEM and administrators alone can open the machine's record and its folder, one that
+/// an earlier build made for everybody to read included. The two folders above it, which
+/// hold the service's logs too, stay as they are.
+#[cfg(windows)]
+#[test]
+fn the_machines_record_is_for_administrators_to_read() {
+    use roomler_node_core::machine_tree::{HeldPath, Seal, test_support as acl};
+    if !acl::elevated_or_skip("who can read the held release's record") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let program_data = acl::program_data(dir.path());
+    let above = program_data.join("roomler").join("roomler");
+    let folder = above.join("updates");
+    let users_can = |path: &Path| acl::names(&acl::sddl(path), acl::USERS);
+    drop(HeldPath::machine_owned(&program_data, &folder, Seal::Readable).expect("the folder"));
+    assert!(users_can(&folder) && users_can(&above), "as it was made");
+
+    let place = Place::Machine {
+        program_data,
+        folder: folder.clone(),
+    };
+    place.write(&failed_times(2)).expect("the record");
+    assert!(!users_can(&folder), "the folder");
+    assert!(!users_can(&folder.join(FILE)), "the record");
+    assert!(users_can(&above), "what is above stays");
+    assert_eq!(place.records(), failed_times(2));
 }
