@@ -4384,7 +4384,8 @@ half's own enrollments stay "overlay OFF" — they are off the mesh by design, a
 the line under them says that instead of prescribing netstack. `roomler peers`
 reads the same field (`network_from`): it lists the root half's peers and says of
 the per-user half's own enrollment that this Mac's mesh comes from the system
-half, never to join it to one (#3762).
+half, never to join it to one (#3762). Where the root half answers too late to be
+named, `peers` still leaves that advice out: a second daemon runs on this host.
 
 ### Which account each step of the package's script writes as (#3702)
 
