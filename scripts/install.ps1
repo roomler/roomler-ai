@@ -152,6 +152,18 @@ function Assert-Sha256([string]$File, [string]$Digest) {
     Say ("sha256 verified: " + (Split-Path -Leaf $File))
 }
 
+# Only a file with Microsoft's own valid signature passes. The module is named by
+# its path: a Windows PowerShell started from PowerShell 7 can inherit that one's
+# module path, and then does not find its own.
+function Assert-Microsoft([string]$File) {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security') -ErrorAction SilentlyContinue
+    $sig = Get-AuthenticodeSignature -LiteralPath $File
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=Microsoft Corporation, O=Microsoft Corporation, *') {
+        throw ((Split-Path -Leaf $File) + " does not carry Microsoft's valid signature ($($sig.Status)), so it was not started")
+    }
+    Say ("signature verified: " + (Split-Path -Leaf $File))
+}
+
 # The release roomlerd.exe links the MSVC runtime dynamically (its C++
 # encoder objects), and pre-rc.266 MSIs ship no app-local CRT: on a fresh
 # Windows box without any VC++ 2015-2022 x64 redistributable the first
@@ -181,6 +193,7 @@ function Ensure-VcRuntime {
     $redist = Join-Path $stage 'vc_redist.x64.exe'
     Say "downloading the Microsoft VC++ runtime (aka.ms/vs/17/release/vc_redist.x64.exe)"
     Get-Remote 'https://aka.ms/vs/17/release/vc_redist.x64.exe' $redist
+    Assert-Microsoft $redist
     Say "installing the VC++ runtime (quiet)"
     $p = Start-Process -FilePath $redist -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
     if ($p.ExitCode -eq 1638) {
@@ -638,8 +651,8 @@ function Get-Remote([string]$Uri, [string]$OutFile, [long]$Size) {
     for ($try = 1; ; $try++) {
         $final = $false
         try {
-            if (-not $OutFile) { return Invoke-RestMethod -UseBasicParsing $from }
-            Invoke-WebRequest -UseBasicParsing $from -OutFile $OutFile
+            if (-not $OutFile) { return Invoke-RestMethod -UseBasicParsing -TimeoutSec 120 $from }
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 $from -OutFile $OutFile
             $got = (Get-Item -LiteralPath $OutFile).Length
             if (-not $Size -or $got -eq $Size) { return }
             $why = "it ended after $got of $Size bytes"

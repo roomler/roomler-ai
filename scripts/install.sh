@@ -1284,6 +1284,24 @@ enroll_daemon() {
 
 # ─── tunnel role ────────────────────────────────────────────────────────────
 
+# The roomler CLI as the proxy's $1 into $2, held against the digest the proxy's
+# manifest names for it, as install.ps1 does.
+download_tunnel() {
+    manifest="$STAGE/tunnel.json"
+    if ! fetch "$SERVER/api/tunnel/installer/$1/health?version=latest" "$manifest"; then
+        # An aarch64 build starts with the first tunnel release that has one.
+        [ "$fetch_code" != 404 ] || echo "error: $SERVER serves no $1 build of the roomler CLI (its latest tunnel release has none)" >&2
+        exit 1
+    fi
+    if ! grep -q '"filename":"[^"]' "$manifest"; then
+        echo "error: $SERVER named no $1 file of the roomler CLI" >&2
+        exit 1
+    fi
+    tunnel_digest="$(sed -n 's/.*"digest":"\([^"]*\)".*/\1/p' "$manifest")"
+    download "$SERVER/api/tunnel/installer/$1?version=latest" "$2"
+    verify_sha256 "$2" "$tunnel_digest"
+}
+
 install_tunnel_linux() {
     # FR-97 P7b — the build for this host's arch. The x86_64 names are the
     # proxy's first ones (`linux-x86_64`, `linux-deb`), kept as they were.
@@ -1294,17 +1312,10 @@ install_tunnel_linux() {
         aarch64|arm64)  tunnel_tar=linux-aarch64; tunnel_deb=linux-deb-aarch64 ;;
         *) echo "error: unsupported Linux architecture $(uname -m)" >&2; exit 1 ;;
     esac
-    # aarch64 builds start with the first tunnel release that has them; before
-    # it the proxy answers 404, which on its own says nothing.
-    if [ "$tunnel_tar" = linux-aarch64 ] &&
-        ! fetch "$SERVER/api/tunnel/installer/linux-aarch64/health?version=latest" /dev/null; then
-        [ "$fetch_code" != 404 ] || echo "error: $SERVER serves no aarch64 build of the roomler CLI yet (its latest tunnel release has none)" >&2
-        exit 1
-    fi
     if command -v dpkg >/dev/null 2>&1; then
         deb="$STAGE/roomler-cli.deb"
         say "downloading the roomler CLI (.deb, $tunnel_deb) via the proxy"
-        download "$SERVER/api/tunnel/installer/$tunnel_deb?version=latest" "$deb"
+        download_tunnel "$tunnel_deb" "$deb"
         if [ "$DOWNLOAD_ONLY" = 1 ]; then
             say "download-only: would run: sudo dpkg -i $deb (the tarball instead, if its dependencies cannot be met here)"
             return 0
@@ -1317,13 +1328,13 @@ install_tunnel_linux() {
         if ! tunnel_cli_runs; then
             warn "the .deb did not install here (its dependencies cannot be met on this distro) — installing the tarball instead"
             tarball="$STAGE/roomler-cli.tar.gz"
-            download "$SERVER/api/tunnel/installer/$tunnel_tar?version=latest" "$tarball"
+            download_tunnel "$tunnel_tar" "$tarball"
             install_tunnel_tarball "$tarball"
         fi
     else
         tarball="$STAGE/roomler-cli.tar.gz"
         say "downloading the roomler CLI (tarball, $tunnel_tar) via the proxy"
-        download "$SERVER/api/tunnel/installer/$tunnel_tar?version=latest" "$tarball"
+        download_tunnel "$tunnel_tar" "$tarball"
         if [ "$DOWNLOAD_ONLY" = 1 ]; then
             say "download-only: would extract to /usr/local/bin"
             return 0
@@ -1337,7 +1348,7 @@ install_tunnel_linux() {
 install_tunnel_macos() {
     tarball="$STAGE/roomler-cli.tar.gz"
     say "downloading the roomler CLI (universal tarball) via the proxy"
-    download "$SERVER/api/tunnel/installer/macos?version=latest" "$tarball"
+    download_tunnel macos "$tarball"
     if [ "$DOWNLOAD_ONLY" = 1 ]; then
         say "download-only: would extract to /usr/local/bin"
         return 0
@@ -2230,24 +2241,27 @@ fi
 # one address, or one body cut part-way, used to end the install. So up to
 # three tries, 2 s and then 5 s apart, and only where a moment can change the
 # answer: a server's error (5xx), "too many" (429), or a connection or a body
-# that broke off, which curl reports when fewer bytes came than were announced.
+# that broke off, which curl reports when fewer bytes came than were announced,
+# or that sent nothing for 120 s.
 # Any other answer is final at once: a 404 above all, a certificate, a full disk.
+# The HTTP status decides first: curl 8.7 (macOS) ends 56 for an HTTP/2 answer
+# of 404, not 22.
 # The kept error was the exact address's, so a later try of an address with no
 # query of its own gets one. That changes no check: the caller still holds the
-# file against the digest the release names. Returns curl's exit code, with the
+# file against the digest the server names. Returns curl's exit code, with the
 # HTTP status in fetch_code.
 fetch() {
     fetch_n=1; fetch_from="$1"
     while :; do
         fetch_rc=0
-        fetch_code="$(curl -fsSL --connect-timeout 20 -w '%{http_code}' -o "$2" "$fetch_from")" || fetch_rc=$?
+        fetch_code="$(curl -fsSL --connect-timeout 20 --speed-limit 1 --speed-time 120 -w '%{http_code}' -o "$2" "$fetch_from")" || fetch_rc=$?
         [ "$fetch_rc" != 0 ] || return 0
-        fetch_why="the connection failed or broke off (curl $fetch_rc)"
-        [ "$fetch_rc" != 22 ] || fetch_why="the server answered $fetch_code"
-        case "$fetch_rc:$fetch_code" in
-            22:5??|22:408|22:429) ;;
-            5:*|6:*|7:*|16:*|18:*|28:*|35:*|52:*|55:*|56:*|92:*) ;;
-            *) break ;;
+        fetch_why="the server answered $fetch_code"
+        case "$fetch_code" in
+            5??|408|429) ;;
+            4??) break ;;
+            *)  fetch_why="the connection failed or broke off (curl $fetch_rc)"
+                case "$fetch_rc" in 5|6|7|16|18|28|35|52|55|56|92) ;; *) break ;; esac ;;
         esac
         [ "$fetch_n" -lt 3 ] || break
         fetch_wait=$((fetch_n * 3 - 1)); fetch_n=$((fetch_n + 1))

@@ -295,7 +295,7 @@ case "$me" in
         done
         case "$url" in
             */api/agent/latest-release) src=$C/feed.json ;;
-            */api/tunnel/installer/*/health*) src=/dev/null ;;
+            */api/tunnel/installer/*/health*) src=$C/manifest.json ;;
             https://dl.example/* | */api/tunnel/installer/*) src=/standin/artifact ;;
             *) exit 22 ;;
         esac
@@ -348,9 +348,20 @@ NOTUTF8=$'\351' # a Latin-1 e-acute: not text in a UTF-8 locale
 FF=$'\377'
 LONG="agent-v$(printf '9%.0s' $(seq 193))" # 200 characters, every one in the alphabet
 OLD=$(rel agent-v0.4.220 "$LINUX,$MAC")
+# The CLI's manifest, as the server's /health writes it: the digest of what it
+# serves, of other bytes, or none.
+manifest() {
+    printf '{"tag":"tunnel-v0.4.215","platform":"linux-deb","filename":"roomler-cli.deb","size":%s' "$SIZE"
+    case "$1" in
+        cli-other) printf ',"digest":"sha256:%064d"' 0 ;;
+        cli-nodigest) ;;
+        *) printf ',"digest":"sha256:%s"' "$DIGEST" ;;
+    esac
+    printf ',"uri":"/api/tunnel/installer/linux-deb?version=latest"}'
+}
 feed() {
     case "$1" in
-        normal) printf '[%s,%s]' "$(rel agent-v0.4.221 "$LINUX,$MAC")" "$OLD" ;;
+        normal | cli-*) printf '[%s,%s]' "$(rel agent-v0.4.221 "$LINUX,$MAC")" "$OLD" ;;
         # The newest release lacks this host's file: the script takes it from
         # the older one, and that is the release to name.
         lacks-linux) printf '[%s,%s]' "$(rel agent-v0.4.221 "$MAC")" "$OLD" ;;
@@ -371,6 +382,8 @@ feed() {
         badbody) printf '[%s,%s]' "$(rel agent-v0.4.222 "$MAC")" \
             "{\"tag_name\":\"agent-v0.4.221\",\"body\":\"caf$NOTUTF8\",\"assets\":[$LINUX]}" ;;
         badtag) printf '[%s,%s]' "$(rel agent-v0.4.222 "$MAC")" "$(rel "agent-v0.4.221$FF" "$LINUX")" ;;
+        # The newest release has the companion's package too.
+        companion) printf '[%s,%s]' "$(rel agent-v0.4.221 "$LINUX,$MAC,$(asset roomler-desktop-0.4.221-x86_64-unknown-linux-gnu.deb)")" "$OLD" ;;
         # No .deb anywhere: a Debian host falls back to the tarball.
         nodeb) printf '[%s,%s]' "$(rel agent-v0.4.221 "$TGZ,$MAC")" "$(rel agent-v0.4.220 "$TGZ,$MAC")" ;;
     esac
@@ -424,6 +437,7 @@ run() {
     echo "$os" >"$C/os"
     echo "$arch" >"$C/arch"
     feed "$feedname" >"$C/feed.json"
+    manifest "$feedname" >"$C/manifest.json"
     printf '%s' "$answer" >"$C/version.out"
     echo "$answer_rc" >"$C/version.rc"
     [ "${READS_STDIN:-0}" = 0 ] || : >"$C/version.reads-stdin"
@@ -697,6 +711,14 @@ for SH in $SHELLS; do
     READS_STDIN=1 run pkg/reads-stdin Darwin arm64 0 normal $'roomlerd 0.4.221\n' 0 --role daemon --token check-token
     says agent-v0.4.221 0.4.221 0; want "==> done."; done_case
 
+    # #3509 — the companion's package, and one that cannot be fetched: said, and
+    # the install, whose daemon is in place by then, still ends well.
+    comp=(--role daemon --token check-token --desktop)
+    run deb-companion/normal Linux x86_64 1 companion $'roomlerd 0.4.221\n' 0 "${comp[@]}"
+    want "==> sha256 verified: roomler-desktop.deb"; want "==> done."; done_case
+    FAILS='curl [https://dl.example/roomler-desktop' run deb-companion-lost/normal Linux x86_64 1 companion $'roomlerd 0.4.221\n' 0 "${comp[@]}"
+    want "WARNING: skipping the companion (the daemon is unaffected)"; want "==> done."; done_case
+
     # #3919 — a per-user re-run finds the daemon already running, and says
     # which version it runs or moves onto: as the binary names it when that
     # fits the alphabet, in fixed words otherwise. The script still compares
@@ -837,7 +859,14 @@ for SH in $SHELLS; do
     # it fits the alphabet after its `roomler ` name (#3919).
     run tunnel-dl/normal Linux x86_64 1 normal '' 0 --role tunnel --download-only
     lines "$R" 0; lines "$V" 0; lines "$N" 0; done_case
+    # The CLI's file is held against the digest its manifest names, as the
+    # daemon's is: other bytes install nothing, and no digest is said.
+    run tunnel-other/normal Linux x86_64 1 cli-other '' 0 --role tunnel
+    lines "error: sha256 mismatch for " 1; lines "==> done." 0; WANT_RC=1 done_case
+    run tunnel-nodigest/normal Linux x86_64 1 cli-nodigest '' 0 --role tunnel
+    want "WARNING: no sha256 digest published for roomler-cli.deb — skipping verification"; want "==> done."; done_case
     run tunnel/normal Linux x86_64 1 normal '' 0 --role tunnel
+    want "==> sha256 verified: roomler-cli.deb"
     lines "$R" 0; lines "$V" 0; lines "$N" 0; want "==> installed: roomler 0.4.215"; done_case
     CLI="roomler 0.4.215$ESC[2J"$'\n' run tunnel/esc Linux x86_64 1 normal '' 0 --role tunnel
     want "==> installed: $VU"; done_case

@@ -20,12 +20,13 @@
 //! fetch (`releases.rs`, `FETCH_TIMEOUT`) reads a small JSON body at once and
 //! keeps its total deadline.
 //!
-//! #3509 — and [`open`] is how each of them asks: a server's error (5xx) that
-//! GitHub's edge had kept for one exact address failed every install for as long
-//! as it was kept, so it asks again, a few times, under another query. Once the
-//! body has started nothing here can start it over: a body cut part-way reaches
-//! the caller cut, with the whole length announced, and the caller's retry is
-//! what heals it (`fetch` in `install.sh`, `Get-Remote` in `install.ps1`).
+//! #3509 — and [`open`] is how each of them asks: once, under a query of its
+//! own, because GitHub's edge had kept a 504 for one exact address and failed
+//! every install for as long as it was kept, while the same address with any
+//! query answered. The tries are the caller's (`fetch` in `install.sh`,
+//! `Get-Remote` in `install.ps1`): only the caller can heal a body cut part-way,
+//! and tries here as well would multiply with its own, at an address the whole
+//! server shares.
 
 use std::time::Duration;
 
@@ -42,63 +43,33 @@ pub fn client() -> Result<reqwest::Client, ApiError> {
     client_with(CONNECT_TIMEOUT, READ_IDLE_TIMEOUT)
 }
 
-/// The waits before the second and the third try of one asset.
-const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
-
-/// No try starts later than this after the first: somebody waits for the bytes.
-const RETRY_WITHIN: Duration = Duration::from_secs(30);
-
-/// Ask the asset host for `url` and hand back its answer, a success, with the
-/// body unread. `what` names the asset in the error, which says how often it was
-/// asked and what the last answer was.
+/// Ask the asset host for `url`, once, and hand back its answer, a success, with
+/// the body unread. `what` names the asset in the error.
 pub async fn open(url: &str, what: &str) -> Result<reqwest::Response, ApiError> {
-    open_with(&client()?, url, what, &RETRY_WAITS).await
+    open_with(&client()?, url, what).await
 }
 
-/// [`open`] with its client and waits as arguments, so a test can shrink them.
+/// [`open`] with its client as an argument, so a test can shrink the bounds.
 ///
-/// Asked again: a 5xx, a 408, a 429, and a request that got no answer. Any other
-/// answer is final at once, a 404 above all. A later try of an address with no
-/// query of its own gets one, because the error was the exact address's. GitHub
-/// ignores it, and the caller holds the bytes against the release's own digest.
+/// The query makes each request's address new, so no error kept for another one
+/// answers it. GitHub ignores it, and the caller holds the bytes against the
+/// release's own digest.
 async fn open_with(
     client: &reqwest::Client,
     url: &str,
     what: &str,
-    waits: &[Duration],
 ) -> Result<reqwest::Response, ApiError> {
-    let started = std::time::Instant::now();
-    let mut from = url.to_string();
-    let mut tries = 1;
-    loop {
-        let (why, again) = match client.get(&from).send().await {
-            Ok(answer) if answer.status().is_success() => return Ok(answer),
-            Ok(answer) => {
-                let status = answer.status();
-                let again = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
-                (format!("the last answer was {status}"), again)
-            }
-            Err(e) => {
-                let again = !e.is_builder() && !e.is_redirect();
-                (e.without_url().to_string(), again)
-            }
-        };
-        let wait = waits.get(tries - 1).copied();
-        let Some(wait) = wait.filter(|w| again && started.elapsed() + *w < RETRY_WITHIN) else {
-            return Err(ApiError::Internal(format!(
-                "upstream {what} fetch failed (tries: {tries}): {why}"
-            )));
-        };
-        tracing::warn!(%url, tries, %why, "release asset fetch failed; asking again");
-        tokio::time::sleep(wait).await;
-        tries += 1;
-        if !url.contains('?') {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis());
-            from = format!("{url}?retry={now}-{tries}");
-        }
-    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let and = if url.contains('?') { '&' } else { '?' };
+    let why = match client.get(format!("{url}{and}at={now}")).send().await {
+        Ok(answer) if answer.status().is_success() => return Ok(answer),
+        Ok(answer) => format!("returned {}", answer.status()),
+        Err(e) => format!("failed: {}", e.without_url()),
+    };
+    tracing::warn!(%url, %why, "release asset fetch failed");
+    Err(ApiError::Internal(format!("upstream {what} fetch {why}")))
 }
 
 /// [`client`] with its two bounds as arguments, so a test can shrink them.
@@ -217,6 +188,14 @@ mod tests {
     /// as its edge had kept it, and any query on it reaches the file. Returns the
     /// address and the request lines seen.
     async fn edge(kept: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        edge_with(kept, "200 OK").await
+    }
+
+    /// [`edge`] with what an address with a query is answered.
+    async fn edge_with(
+        kept: &'static str,
+        asked: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -227,7 +206,7 @@ mod tests {
                 let n = sock.read(&mut req).await.unwrap_or(0);
                 let head = String::from_utf8_lossy(&req[..n]).to_string();
                 let path = head.split(' ').nth(1).unwrap_or_default().to_string();
-                let status = if path.contains('?') { "200 OK" } else { kept };
+                let status = if path.contains('?') { asked } else { kept };
                 log.lock().unwrap().push(path);
                 let answer = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbytes"
@@ -239,77 +218,63 @@ mod tests {
         (format!("http://{addr}/asset"), seen)
     }
 
-    const NO_WAIT: [Duration; 2] = [Duration::ZERO; 2];
-
-    /// #3509 — an error kept for the exact address costs one more try, not the
-    /// download: the second carries a query, and its answer is the file.
+    /// #3509 — an error kept for the exact address is never met: the one request
+    /// carries a query, and its answer is the file.
     #[tokio::test]
-    async fn an_error_kept_for_one_address_is_asked_past() {
+    async fn an_error_kept_for_one_address_is_not_met() {
         let (url, seen) = edge("504 Gateway Timeout").await;
-        let answer = open_with(&client().unwrap(), &url, "MSI", &NO_WAIT)
-            .await
-            .expect("the second try is the file");
+        let answer = open(&url, "MSI").await.expect("the file");
         assert_eq!(answer.bytes().await.unwrap(), "bytes");
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2, "{seen:?}");
-        assert_eq!(seen[0], "/asset");
-        assert!(seen[1].starts_with("/asset?retry="), "{seen:?}");
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].starts_with("/asset?at="), "{seen:?}");
     }
 
-    /// Bounded: three tries, and the error says so and what came last. An
-    /// address with a query of its own is asked again as it is.
+    /// Whatever else the host answers, a 5xx and a 429 too, is one request: the
+    /// caller asks again, and tries here would multiply with its own.
     #[tokio::test]
-    async fn an_error_every_time_ends_after_three_tries() {
+    async fn an_error_is_one_request() {
+        for status in ["404 Not Found", "429 Too Many Requests", "502 Bad Gateway"] {
+            let (url, seen) = edge_with(status, status).await;
+            let e = open(&format!("{url}?v=1"), "wizard")
+                .await
+                .expect_err("never a success")
+                .to_string();
+            let words = format!("upstream wizard fetch returned {status}");
+            assert!(e.contains(&words), "{e}");
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert!(seen[0].starts_with("/asset?v=1&at="), "{seen:?}");
+        }
+    }
+
+    /// A host that takes the request and says nothing ends it by the idle bound,
+    /// before any answer too.
+    #[tokio::test]
+    async fn a_host_that_never_answers_is_cut_by_the_idle_bound() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/asset?v=1", listener.local_addr().unwrap());
-        let asked = tokio::spawn(async move {
-            let mut asked = Vec::new();
-            while asked.len() < 3 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut req = [0u8; 2048];
-                let n = sock.read(&mut req).await.unwrap_or(0);
-                let head = String::from_utf8_lossy(&req[..n]).to_string();
-                asked.push(head.split(' ').nth(1).unwrap_or_default().to_string());
-                let _ = sock
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-            }
-            asked
+        let url = format!("http://{}/asset", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let held = listener.accept().await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(held);
         });
-        let e = open_with(&client().unwrap(), &url, "wizard", &NO_WAIT)
+        let bound = Duration::from_millis(400);
+        let fixed = client_with(bound, bound).unwrap();
+        let asked = open_with(&fixed, &url, "archive");
+        let e = tokio::time::timeout(Duration::from_secs(10), asked)
             .await
-            .expect_err("never a success")
+            .expect("the bound ends it")
+            .expect_err("no answer")
             .to_string();
-        assert!(
-            e.contains("upstream wizard fetch failed (tries: 3): the last answer was 502"),
-            "{e}"
-        );
-        assert_eq!(asked.await.unwrap(), ["/asset?v=1"; 3]);
-    }
-
-    /// A 404 is the answer, not a moment's error: one request.
-    #[tokio::test]
-    async fn a_404_is_final_at_once() {
-        let (url, seen) = edge("404 Not Found").await;
-        let e = open_with(&client().unwrap(), &url, "archive", &NO_WAIT)
-            .await
-            .expect_err("a 404")
-            .to_string();
-        assert!(e.contains("(tries: 1): the last answer was 404"), "{e}");
-        assert_eq!(*seen.lock().unwrap(), ["/asset"]);
-    }
-
-    /// The waits a person sits through, before any answer: 4 s in all.
-    #[test]
-    fn the_production_waits() {
-        assert_eq!(RETRY_WAITS.iter().sum::<Duration>(), Duration::from_secs(4));
-        assert!(RETRY_WITHIN <= Duration::from_secs(30));
+        assert!(e.contains("upstream archive fetch failed: "), "{e}");
     }
 
     /// A client built right proves nothing about a proxy that builds its own.
     /// Each of the three streams through this one, and has no other client with
     /// a total deadline to cut a download with (the release-list fetch has its
-    /// own, in `releases.rs`, and reads a small JSON body at once).
+    /// own, in `releases.rs`, and reads a small JSON body at once). And this one
+    /// is the bounded one: `open` takes it, and nothing else here builds another.
     #[test]
     fn the_three_proxies_stream_through_this_client() {
         for (file, source) in [
@@ -327,5 +292,17 @@ mod tests {
                 assert!(!body.contains(other), "{file} has its own {other}");
             }
         }
+        let own = include_str!("asset_stream.rs");
+        let own = own.split("#[cfg(test)]").next().unwrap();
+        for once in [
+            "Client::builder()",
+            ".connect_timeout(connect)",
+            ".read_timeout(read_idle)",
+            "client_with(CONNECT_TIMEOUT, READ_IDLE_TIMEOUT)",
+            "open_with(&client()?, url, what)",
+        ] {
+            assert_eq!(own.matches(once).count(), 1, "{once}");
+        }
+        assert!(!own.contains("Client::new("));
     }
 }
