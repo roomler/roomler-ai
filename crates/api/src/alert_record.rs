@@ -20,9 +20,10 @@
 //! however many there were.
 //!
 //! **A row holds a name, a time and ids, and nothing else.** An id is an
-//! ObjectId the line carries, under the line's own field name. No text of the
-//! line goes in, since an error's text can hold an address, and no id of a
-//! person ([`is_a_persons`]).
+//! ObjectId that is a field of the line, under the field's own name. No text
+//! of the line goes in, nor an id that stands in one, since an error's text
+//! can hold an address or a person's id; and no id of a person
+//! ([`is_a_persons`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,8 +32,9 @@ use std::time::Duration;
 use bson::{DateTime, Document, doc, oid::ObjectId};
 use mongodb::{Database, error::ErrorKind};
 use tracing::field::{Field, Visit};
-use tracing::{Event, Subscriber};
-use tracing_subscriber::filter::{LevelFilter, filter_fn};
+use tracing::subscriber::Interest;
+use tracing::{Event, Metadata, Subscriber};
+use tracing_subscriber::filter::{LevelFilter, dynamic_filter_fn};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
@@ -71,11 +73,25 @@ pub struct Alerts {
 impl Alerts {
     /// The layer that notes every event with an `alert` field, at every
     /// level but TRACE, which would have each crate's trace lines asked for.
+    ///
+    /// Its filter answers for a call site "never" or "sometimes", and not
+    /// "always". Two layers with a filter each keep the last answer of both
+    /// for the thread, and a line whose call site both always want is not
+    /// asked about: it would take the answer of an earlier question that no
+    /// line followed (`log_enabled!`), and be in neither the log nor the
+    /// record. "Sometimes" has each alert asked about.
     pub fn layer<S>(&self) -> impl Layer<S> + use<S>
     where
         S: Subscriber + for<'a> LookupSpan<'a>,
     {
-        let has_name = filter_fn(|line| line.is_event() && line.fields().field("alert").is_some())
+        let has_name = dynamic_filter_fn(|line, _| is_an_alert(line))
+            .with_callsite_filter(|line| {
+                if is_an_alert(line) {
+                    Interest::sometimes()
+                } else {
+                    Interest::never()
+                }
+            })
             .with_max_level_hint(LevelFilter::DEBUG);
         Noting(self.clone()).with_filter(has_name)
     }
@@ -180,6 +196,10 @@ fn all_there(e: &mongodb::error::Error) -> bool {
     }
 }
 
+fn is_an_alert(line: &Metadata<'_>) -> bool {
+    line.is_event() && line.fields().field("alert").is_some()
+}
+
 struct Noting(Alerts);
 
 impl<S: Subscriber> Layer<S> for Noting {
@@ -204,7 +224,7 @@ impl Visit for Line {
         if field.name() == "alert" {
             self.name = Some(value.to_string());
         } else if !is_a_persons(field.name())
-            && let Some(id) = id_in(value)
+            && let Some(id) = id_of(field.name(), value)
         {
             self.ids.insert(field.name(), id);
         }
@@ -223,13 +243,23 @@ fn is_a_persons(field: &str) -> bool {
     field.starts_with("user")
 }
 
-/// The id a field's value is, or that its `Debug` holds (`ObjectId("…")`).
-fn id_in(value: &str) -> Option<ObjectId> {
-    let hex = match value.split_once("ObjectId(\"") {
-        Some((_, rest)) => rest.split('"').next()?,
-        None => value,
+/// The id a field's value is: its hex, or the `Debug` of it or of `Some` of
+/// it. One inside a longer text is not taken. `node_ref`, whose `Debug` names
+/// a device around its id, is the one field that is searched.
+fn id_of(field: &str, value: &str) -> Option<ObjectId> {
+    let id = if field == "node_ref" {
+        value.split_once("ObjectId(\"")?.1.split('"').next()?
+    } else {
+        let inner = value
+            .strip_prefix("Some(")
+            .and_then(|v| v.strip_suffix(')'));
+        let value = inner.unwrap_or(value);
+        let hex = value
+            .strip_prefix("ObjectId(")
+            .and_then(|v| v.strip_suffix(')'));
+        hex.unwrap_or(value).trim_matches('"')
     };
-    ObjectId::parse_str(hex).ok()
+    ObjectId::parse_str(id).ok()
 }
 
 #[cfg(test)]
@@ -242,8 +272,9 @@ mod tests {
     const NAME: &str = "alert_record::tests::an_alert_after_a_question_to_the_filters_is_kept";
     const CHILD: &str = "ROOMLER_TEST_ALERT_RECORD_CHILD";
 
+    /// Under a name of the docs' table: `alert_record_tests` reads this line too.
     fn alert(text: &str) {
-        tracing::warn!(alert = "kept", "{text}");
+        tracing::warn!(alert = "overlay_block_grown", "{text}");
     }
 
     /// A library asks whether a line would be logged, and logs none (isahc

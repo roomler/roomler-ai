@@ -582,10 +582,13 @@ flowchart LR
   the line does not hide its row. A line at TRACE is not seen.
 - **An alert never waits for its row.** The layer notes it in memory, and a task writes. While the
   database is away the rows stay noted, bounded in number, with every further alert counted.
-- **What a row holds**: the ObjectIds on the line, under the line's field names, without a person's.
-  No text of the line, since an error can hold an address. For that, find the line by the row's time
+- **What a row holds**: each field of the line that is an ObjectId, under the field's name, without a
+  person's. No text of the line, nor an id inside one, since an error can hold an address or a
+  person's id. For that, find the line by the row's time
   while the log still has it.
-- **What it can miss**: up to 15 s of alerts of a pod that crashes.
+- **What it can miss**: up to 15 s of alerts of a pod that crashes; those of the last seconds of an
+  orderly stop, after its last write; and those noted while the database was away, when the pod stops
+  before it is back.
 - A new `alert` name is a constant of the code and gets a row in the table above:
   `alert_record_tests::every_alert_the_server_can_write_is_in_the_docs` fails without it.
 

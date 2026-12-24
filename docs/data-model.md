@@ -102,7 +102,7 @@ clocks, neither leader-gated.
 - At every boot of every pod, the startup job `room-member-count`
   (`crates/modules/chat/src/lib.rs:213`, `crates/modules/chat/src/member_count.rs:45`) runs
   one pass, on the boot path before the listener binds (`crates/api/src/main.rs:268`,
-  `:350`). It goes on with a sweep under way, or begins one at the first room.
+  `:355`). It goes on with a sweep under way, or begins one at the first room.
 - On every pod, the periodic job `room-member-count-sweep`
   (`crates/modules/chat/src/lib.rs:217`, `crates/modules/chat/src/member_count.rs:53`) asks
   every 10 minutes whether a pass is due (`due`,
