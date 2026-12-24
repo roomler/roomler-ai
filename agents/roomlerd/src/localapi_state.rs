@@ -1208,6 +1208,8 @@ impl LocalApiState for DaemonState {
             // on every answer (a sync read of a 400-byte file). Never cached:
             // on Windows the verdict lands after this process started.
             last_install: Some(crate::post_install::last_install_status()),
+            // #3373 — this daemon's own notice, read on every answer.
+            attention: crate::notify::attention_to_tell(),
             // FR-43 P3c — the GUI worker this Mac's root daemon supervises.
             gui_worker: self
                 .keep_busy_worker

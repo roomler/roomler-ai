@@ -8,7 +8,9 @@
 //! Ok and rejects with the String on Err. The HTML/JS layer in
 //! `src/front/` consumes these via `window.__TAURI__.core.invoke`.
 
-use roomler_localapi::{self as localapi, ConsentRequest, FlowInfo, NodeStatus, PeerInfo};
+use roomler_localapi::{
+    self as localapi, AttentionNote, ConsentRequest, FlowInfo, NodeStatus, PeerInfo,
+};
 use roomler_node_core::config::{self, AgentConfig};
 use roomler_node_core::enrollment::{self, EnrollInputs};
 use roomler_node_core::{logging, notify};
@@ -75,12 +77,52 @@ pub async fn cmd_status() -> StatusReport {
     let mut report = tokio::task::spawn_blocking(status_report)
         .await
         .unwrap_or_else(|_| status_report());
+    // #3373 — asked on every poll, so a daemon that hangs may not hold the page.
+    const WITHIN: Duration = Duration::from_secs(5);
+    let answer = tokio::time::timeout(WITHIN, daemon_node_status())
+        .await
+        .ok()
+        .flatten();
     // #1701 — the file said "not enrolled"; ask the daemon before believing it.
     if !report.enrolled {
-        let answer = daemon_node_status().await;
         take_daemon_word(&mut report, answer.as_ref());
     }
+    static LAST_TOLD: Mutex<Option<AttentionNote>> = Mutex::new(None);
+    let mut last = LAST_TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    take_daemon_attention(&mut report, answer.as_ref(), &mut last);
     report
+}
+
+/// #3373 — what needs attention, as the daemon says it, over the files this
+/// person reads: on a machine-wide install the daemon's file is not theirs, and a
+/// file of their own can be an earlier install's. "Nothing" clears the banner.
+///
+/// A daemon that cannot say leaves what the files said. With no answer the last
+/// notice it told stays (`last`), because a service that stopped over it answers
+/// nobody. Its file is read again where this person may, so that a later reason
+/// is not hidden by the older one.
+fn take_daemon_attention(
+    report: &mut StatusReport,
+    answer: Option<&NodeStatus>,
+    last: &mut Option<AttentionNote>,
+) {
+    if let Some(status) = answer {
+        *last = status.attention.as_ref().and_then(|told| told.held.clone());
+        if status.attention.is_none() {
+            return;
+        }
+    } else {
+        let Some(told) = last else {
+            return;
+        };
+        if let Some(now) = notify::read_attention_at(Path::new(&told.path)) {
+            told.message = now.message;
+            told.reason = now.reason;
+        }
+    }
+    report.attention = last.as_ref().map(|note| note.path.clone());
+    report.attention_message = last.as_ref().map(|note| note.message.clone());
+    report.attention_reason = last.as_ref().and_then(|note| note.reason.clone());
 }
 
 /// #1701 — `answer`, the daemon's `status`, settles a report whose files hold
@@ -4609,6 +4651,80 @@ mod tests {
         assert_eq!(r.tenant_id.as_deref(), Some("6a975e17971e2d55ddcdedb2"));
         assert_eq!(r.server_url.as_deref(), Some("https://roomler.ai"));
         assert_eq!(r.device_name.as_deref(), Some("vmtest-w-ins-sys-104457"));
+    }
+
+    /// #3373 — one reason and message of the daemon's, at `path`.
+    fn told(path: &Path, message: &str) -> NodeStatus {
+        let mut status = daemon_status("6ab7", Some("t"));
+        status.attention = Some(roomler_localapi::AttentionReport {
+            held: Some(AttentionNote {
+                message: message.into(),
+                reason: Some("server_goodbye".into()),
+                failed_version: None,
+                path: path.display().to_string(),
+            }),
+        });
+        status
+    }
+
+    /// #3373 — the banner's source: what the daemon says, else the files. Each
+    /// row with and without a notice in the person's own folder.
+    #[test]
+    fn the_banner_shows_the_daemons_attention_before_a_file_of_this_persons() {
+        let gone = Path::new("/no/such/needs-attention.txt");
+        let mut nothing = daemon_status("6ab7", Some("t"));
+        nothing.attention = Some(Default::default());
+        let older = daemon_status("6ab7", Some("t"));
+        assert_eq!(older.attention, None);
+        let daemons = told(gone, "the daemon's");
+        for own in [None, Some("the person's")] {
+            for (answer, want) in [
+                (Some(&daemons), Some("the daemon's")),
+                (Some(&nothing), None),
+                (Some(&older), own),
+                (None, own),
+            ] {
+                let mut r = report(true);
+                r.attention = own.map(|_| "own.txt".into());
+                r.attention_message = own.map(String::from);
+                take_daemon_attention(&mut r, answer, &mut None);
+                assert_eq!(r.attention_message.as_deref(), want, "own: {own:?}");
+                assert_eq!(r.attention.is_some(), want.is_some());
+            }
+        }
+    }
+
+    /// #3373 — a daemon that told a notice and then stopped: it stays through the
+    /// polls that reach nobody, over a file of this person's, and goes with the
+    /// next answer that has none, or that cannot say.
+    #[test]
+    fn what_the_daemon_told_stays_while_it_does_not_answer() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let file = dir.path().join(notify::ATTENTION_FILENAME);
+        let mut last = None;
+        let mut poll = |answer: Option<&NodeStatus>| {
+            let mut r = report(true);
+            r.attention_message = Some("the person's".into());
+            take_daemon_attention(&mut r, answer, &mut last);
+            (r.attention_message, r.attention_reason)
+        };
+        let goodbye = Some("server_goodbye".to_string());
+        let first = (Some("removed".to_string()), goodbye);
+        assert_eq!(poll(Some(&told(&file, "removed"))), first);
+        assert_eq!(poll(None), first);
+        assert_eq!(poll(None), first, "however long");
+        // It wrote another reason before it stopped, and this person may read it.
+        notify::raise_attention_at_with_reason(dir.path(), "auth_rejected", "refused").unwrap();
+        let second = (Some("refused".to_string()), Some("auth_rejected".into()));
+        assert_eq!(poll(None), second);
+        let mut nothing = daemon_status("6ab7", Some("t"));
+        nothing.attention = Some(Default::default());
+        assert_eq!(poll(Some(&nothing)), (None, None));
+        let own = (Some("the person's".to_string()), None);
+        assert_eq!(poll(None), own, "nothing is remembered");
+        poll(Some(&told(&file, "removed")));
+        assert_eq!(poll(Some(&daemon_status("6ab7", Some("t")))), own);
+        assert_eq!(poll(None), own);
     }
 
     #[test]

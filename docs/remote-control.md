@@ -11385,8 +11385,9 @@ all (`updater::ROLLBACK_CAN_DOWNGRADE`,
 The sentinel goes where its reader looks:
 `notify::raise_rollback_attention` writes through
 `attention_path_for_worker`, so a worker in SystemContext reaches the
-machine-global path, where the companion (running as the person) reads
-it. It has two readers: the companion's Overview
+machine-global path, and the daemon tells it to the companion, which runs
+as the person (#3373, [desktop-companion.md §3.4](desktop-companion.md#34-what-needs-attention-as-the-daemon-tells-it-3373)).
+It has two readers: the companion's Overview
 ([`agents/roomler-desktop/src/commands.rs:133`](../agents/roomler-desktop/src/commands.rs#L133)),
 and since #4534 the daemon's own health-words refresher, which reads the ladder
 and every attention path off the signalling loop and stamps the result into

@@ -194,6 +194,28 @@ fn machine_folder_for_a_write(dir: &Path) -> Result<Option<crate::machine_tree::
 /// parse with `reason: None`.
 pub fn read_attention_at(path: &Path) -> Option<AttentionInfo> {
     let raw = std::fs::read_to_string(path).ok()?;
+    Some(parse_attention(path, &raw))
+}
+
+/// #3373 — the machine attention file, for a daemon that runs as SYSTEM and
+/// tells its text to the person at the device. Read only from a folder and a
+/// file that SYSTEM or Administrators own and nobody else may change, by handle
+/// and never through a link (`machine_tree::read_private`): what SYSTEM reads
+/// aloud is never another account's text, nor a file that account may not open.
+/// `Ok(None)`: there is none. `Err`: it cannot say.
+#[cfg(windows)]
+pub fn read_machine_attention() -> Result<Option<AttentionInfo>, String> {
+    let dir = crate::appdirs::machine_global_dir();
+    let raw = crate::machine_tree::read_private(
+        &dir,
+        ATTENTION_FILENAME,
+        "the machine attention file",
+        64 * 1024,
+    )?;
+    Ok(raw.map(|raw| parse_attention(&dir.join(ATTENTION_FILENAME), &raw)))
+}
+
+fn parse_attention(path: &Path, raw: &str) -> AttentionInfo {
     let mut reason = None;
     let mut failed_version = None;
     let mut message_lines: Vec<&str> = Vec::new();
@@ -207,12 +229,12 @@ pub fn read_attention_at(path: &Path) -> Option<AttentionInfo> {
         }
     }
     let message = message_lines.join("\n").trim().to_string();
-    Some(AttentionInfo {
+    AttentionInfo {
         path: path.to_path_buf(),
         message,
         reason,
         failed_version,
-    })
+    }
 }
 
 /// The machine-global sentinel path (rc.53 SystemContext writers land
@@ -893,6 +915,41 @@ mod tests {
             );
             remove_attention_file(&path);
             assert!(!path.exists(), "removed");
+            println!("{CHECKED}");
+        }
+
+        /// #3373 — SYSTEM reads the machine attention file aloud only where
+        /// nobody else could have written it: its own is read whole, and one
+        /// another account may change, or a link, is not.
+        #[test]
+        fn the_machine_attention_file_is_told_only_when_it_is_the_machines() {
+            use super::super::read_machine_attention;
+            let Some(root) = child() else {
+                return run(
+                    "the_machine_attention_file_is_told_only_when_it_is_the_machines",
+                    "the machine attention file, read to be told",
+                );
+            };
+            let machine = crate::appdirs::machine_global_dir();
+            let sealed = ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F"];
+            assert!(icacls(&machine, &sealed));
+            assert!(icacls(&machine, &["/grant", "*S-1-5-32-544:(OI)(CI)F"]));
+            assert_eq!(read_machine_attention(), Ok(None), "there is none");
+
+            let path = raise_attention_at_with_reason(&machine, REASON_AUTH, "a test").unwrap();
+            let told = read_machine_attention().expect("the machine's").unwrap();
+            assert_eq!(told.message, "a test");
+            assert_eq!(told.reason.as_deref(), Some(REASON_AUTH));
+            assert_eq!(told.path, path);
+
+            assert!(icacls(&path, &["/grant", "*S-1-5-32-545:M"]));
+            assert!(read_machine_attention().is_err(), "Users may change it");
+
+            std::fs::remove_file(&path).unwrap();
+            let elsewhere = root.join("elsewhere");
+            std::fs::write(elsewhere.join("other.txt"), "not to be told").unwrap();
+            junction(&path, &elsewhere);
+            assert!(read_machine_attention().is_err(), "a link");
             println!("{CHECKED}");
         }
 
