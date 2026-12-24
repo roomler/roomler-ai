@@ -531,6 +531,19 @@ fn platform_worker_launch(
     linux::worker_launch(facts, marker)
 }
 
+/// The config the service host's worker runs on, for what the host decides for
+/// the whole machine: the `machine` one, else the signed-in `person`'s.
+/// `None`: none is there yet, or it is not readable.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn worker_config(
+    machine: &std::path::PathBuf,
+    system_context: impl FnOnce() -> bool,
+    person: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<crate::config::AgentConfig> {
+    let _ = system_context;
+    crate::config::read_if_present(machine).or_else(|| crate::config::read_if_present(&person()?))
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) use windows::scm_worker_config;
 
@@ -552,20 +565,21 @@ mod windows {
     pub(crate) fn scm_worker_config(
         token: Option<&supervisor::OwnedHandle>,
     ) -> Option<crate::config::AgentConfig> {
-        if let Some(cfg) =
-            crate::config::read_if_present(&crate::config::machine_global_config_path())
-        {
-            return Some(cfg);
-        }
-        let token = token?;
-        // SAFETY: a live WTSQueryUserToken token, held for the call.
-        let roaming = unsafe { companion_spawn::roaming_app_data_for_token(token.raw()) }?;
-        // #3747: the tree the console user's own processes pick. A config read
-        // needs no local data folder: those decide only where neither tree
-        // holds a config folder, and then neither holds a `config.toml`.
-        let path = roomler_node_core::appdirs::config_dir_in_profile(&roaming, None, Path::exists)
-            .join("config.toml");
-        crate::config::read_if_present(&path)
+        worker_config(
+            &crate::config::machine_global_config_path(),
+            || false,
+            || {
+                // SAFETY: a live WTSQueryUserToken token, held for the call.
+                let roaming = unsafe { companion_spawn::roaming_app_data_for_token(token?.raw()) }?;
+                // #3747: the tree the console user's own processes pick. A config
+                // read needs no local data folder: those decide only where neither
+                // tree holds a config folder, and then neither holds a
+                // `config.toml`.
+                let tree =
+                    roomler_node_core::appdirs::config_dir_in_profile(&roaming, None, Path::exists);
+                Some(tree.join("config.toml"))
+            },
+        )
     }
 
     pub(super) fn step_scm_host(fresh: &mut FreshLatch) -> Step {
@@ -813,6 +827,56 @@ mod tests {
         for (why, facts, want) in table {
             assert_eq!(decide(facts), *want, "{why}: {facts:?}");
         }
+    }
+
+    /// #3803 — a machine folder and a person's, with a config of the person's
+    /// from an older per-user install: it ran before, and its companion is off.
+    fn an_older_per_user_install() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (machine, person) = (dir.path().join("machine.toml"), dir.path().join("own.toml"));
+        let mut own = crate::config::test_fixture();
+        own.companion_autostart = false;
+        own.last_known_good_version = Some("0.4.200".into());
+        crate::config::save(&person, &own).unwrap();
+        (dir, machine, person)
+    }
+
+    /// #3803 — with SystemContext on the machine has a config of its own, or
+    /// none yet. A person's older one decides nothing for the machine: not that
+    /// its first run is over, and not its login start.
+    #[test]
+    fn with_system_context_on_a_persons_config_decides_nothing_for_the_machine() {
+        let (_dir, machine, person) = an_older_per_user_install();
+        let asked = Cell::new(false);
+        let read = || {
+            worker_config(
+                &machine,
+                || true,
+                || {
+                    asked.set(true);
+                    Some(person.clone())
+                },
+            )
+        };
+        assert!(read().is_none(), "the machine is not enrolled yet");
+        assert!(!asked.get(), "and SYSTEM does not open the person's file");
+
+        crate::config::save(&machine, &crate::config::test_fixture()).unwrap();
+        let cfg = read().expect("the machine's own");
+        assert!(cfg.companion_autostart);
+        assert_eq!(cfg.last_known_good_version, None);
+    }
+
+    /// Without SystemContext the worker is the person's process, on the person's
+    /// config, so that is the one to read; the machine's own still comes first.
+    #[test]
+    fn without_it_the_persons_config_is_the_workers() {
+        let (_dir, machine, person) = an_older_per_user_install();
+        let read = || worker_config(&machine, || false, || Some(person.clone()));
+        assert!(!read().expect("the person's").companion_autostart);
+        crate::config::save(&machine, &crate::config::test_fixture()).unwrap();
+        assert!(read().expect("the machine's own").companion_autostart);
+        assert!(worker_config(&person.with_extension("none"), || false, || None).is_none());
     }
 
     #[test]

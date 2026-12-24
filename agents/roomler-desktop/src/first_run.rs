@@ -476,6 +476,17 @@ pub async fn device_autostart_switch() -> Option<bool> {
 const DEVICE_OFF_NOTE: &str = "Turned off for this device (the companion_autostart setting). \
      An administrator can turn it back on in Settings → Device configuration.";
 
+/// The line under "Start at login" where Roomler is installed for the whole
+/// computer: `registered` is the entry that starts it for every account.
+#[cfg(any(windows, all(test, not(target_os = "macos"))))]
+fn machine_note(device_on: bool, registered: bool) -> &'static str {
+    if !device_on || !registered {
+        DEVICE_OFF_NOTE
+    } else {
+        "Roomler is installed for everyone on this computer; this choice is for your account only."
+    }
+}
+
 /// Checks that need the daemon, run once after start:
 ///
 /// * a LOGIN start on a device whose `companion_autostart` is off leaves —
@@ -562,13 +573,7 @@ fn autostart_state(device_on: bool) -> AutostartState {
                 supported: registered && device_on,
                 enabled: registered && device_on && !opted_out,
                 scope: "machine".into(),
-                note: if !device_on || !registered {
-                    DEVICE_OFF_NOTE.into()
-                } else {
-                    "Roomler is installed for everyone on this computer; this choice is for your \
-                     account only."
-                        .into()
-                },
+                note: machine_note(device_on, registered).into(),
             }
         }
         InstallScope::User => {
@@ -739,6 +744,20 @@ fn set_autostart(_enabled: bool, _device_on: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3803 — the note names what is in the way: the device's switch, or the
+    /// missing entry that starts Roomler for every account.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn start_at_login_names_what_is_in_the_way() {
+        for registered in [true, false] {
+            assert_eq!(machine_note(false, registered), DEVICE_OFF_NOTE);
+        }
+        let missing = machine_note(true, false);
+        assert!(!missing.contains("companion_autostart"), "{missing}");
+        assert!(missing.contains("start entry"), "{missing}");
+        assert!(machine_note(true, true).contains("your account only"));
+    }
 
     fn args(v: &[&str]) -> Vec<String> {
         std::iter::once("roomler-desktop")
