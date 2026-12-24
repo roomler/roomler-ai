@@ -1158,17 +1158,21 @@ fn x11_hint_with(
 /// (`capture_unavailable_payload`): no double quote, no backslash.
 fn wayland_hint(root: bool) -> &'static str {
     use std::sync::atomic::Ordering::Relaxed;
-    let key = |name| tunnel_core::env::flag(name, false);
     wayland_hint_with(
         root,
         wayland_off(
-            key("PORTAL_CAPTURE"),
-            key("MUTTER_CAPTURE") || key("WINDOW_CAPTURE"),
+            capture_key("PORTAL_CAPTURE"),
+            capture_key("MUTTER_CAPTURE") || capture_key("WINDOW_CAPTURE"),
             NO_SURFACE.load(Relaxed),
             AT_LOGIN_SCREEN.load(Relaxed),
         ),
         crate::files::follows_the_screen(),
     )
+}
+
+/// One of [`CAPTURE_KEYS`] is on, as the cascade and the hint both read it.
+fn capture_key(name: &str) -> bool {
+    tunnel_core::env::flag(name, false)
 }
 
 /// #3730 — why nothing captures the Wayland screen, as the hint says it.
@@ -3808,7 +3812,7 @@ fn open_with(
     // the hosts DRM cannot reach at all.
     #[cfg(all(target_os = "linux", feature = "portal-capture"))]
     {
-        if tunnel_core::env::flag("PORTAL_CAPTURE", false) {
+        if capture_key("PORTAL_CAPTURE") {
             match portal::pending::open(_target_fps) {
                 Ok(c) => {
                     tracing::info!(
