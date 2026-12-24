@@ -156,7 +156,7 @@ paths:
 ⚠️ **A release that failed to install here twice, or that the device rolled back from, is left alone: one record a release, in one short list** (#5125, #3346, `agents/roomlerd/src/held_release.rs`, `docs/update-outcome.md` §10).
 - Everything that installs "the newest" goes through `probe_once_with`, which asks the list, and `download_newer` asks it again. A new path that installs without that check brings the loop back: an outage every 4 h.
 - What happens with one release never touches the record of another. With one record for all, a newer release that failed once and was pulled gave the held one its tries back.
-- A record matches one version by equality, and a list that cannot be read holds nothing: nothing in it may stop updates for good. One bad entry costs the others nothing.
+- A record matches one version by equality, and a list that cannot be read holds nothing: nothing in it may stop updates for good. One bad entry costs the others nothing. A list that is in use (a sharing violation) is never written over: that would drop every hold in it.
 - Only an installer that ran and failed counts: exit 1603, a double wedge, root's `dpkg` 1, `installer(8)`. A new exit code counts only once it is shown to be a verdict on the release.
 - A process that installs for the machine takes no hold from a file a person can write, and the watcher writes its own before it sees to the service: a daemon that starts first would take the release again.
 - The daemon's start clears a record only with no installer at work. A failing upgrade starts the new service for a moment.

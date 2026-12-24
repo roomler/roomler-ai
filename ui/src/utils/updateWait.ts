@@ -21,7 +21,7 @@
  * Mirrors `UpdateWaitWord` (crates/remote_control). A state this page does
  * not know is shown as the device's own word, never as an error.
  */
-import { heldSentence, type HeldRelease } from '@/utils/heldRelease'
+import { heldSentence, nextRelease, type HeldCaps } from '@/utils/heldRelease'
 import { refusalShort } from '@/utils/updateRefusal'
 
 /** `AgentCaps.update_wait` (crates/remote_control/src/models.rs). */
@@ -181,15 +181,16 @@ function clock(unix: number): string {
  *    answers. "Up to date", "updated" and a state this page does not know
  *    only for the push this dashboard sent: past that, the version says it.
  *
- *  `held` is the release the device leaves alone (#5125). With one, no line here
+ *  `caps` tell which release the device leaves alone (#5125). With one, no line here
  *  says to push again; and a push it declined for that release shows nothing here,
  *  because the release's own marker says it (`heldChip`). */
 export function pushChip(
   word: UpdateWaitWord | null | undefined,
   sent: SentPush | null | undefined,
   nowMs: number,
-  held?: HeldRelease | null,
+  caps?: HeldCaps | null,
 ): PushChip | null {
+  const held = caps?.held_release
   const answers = !!sent && !!word?.push_id && word.push_id === sent.push_id
   if (sent && !answers) {
     if (sent.waits) {
@@ -242,7 +243,7 @@ export function pushChip(
           'The device will not act on this update: auto-update is off on it, or the check or ' +
           'download it asked for failed. ' +
           (held?.version
-            ? heldSentence(held)
+            ? heldSentence(caps)
             : 'Push again when the device can reach the update feed.'),
       }
     case 'held_back': {
@@ -251,7 +252,7 @@ export function pushChip(
       return {
         text: `${known} held back`,
         color: 'warning',
-        tooltip: `The device leaves ${known} alone. The next release installs by itself.`,
+        tooltip: `The device leaves ${known} alone.${nextRelease(caps)}`,
       }
     }
     case 'up_to_date':

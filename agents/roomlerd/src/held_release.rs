@@ -58,7 +58,7 @@ pub const FILE: &str = "held-release.json";
 const MAX_BYTES: u64 = 32 * 1024;
 
 /// Why a release is left alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cause {
     /// Its installer ran and failed here.
@@ -68,16 +68,28 @@ pub enum Cause {
     /// The root update helper had installed it, and found an older one in its place:
     /// a person's daemon went back, or a person did. Root cannot tell which.
     PutBack,
+    /// A word only a later daemon knows, which this device went back from. It holds, as
+    /// the server and the page take it, and stays in the file as it is.
+    #[serde(untagged)]
+    Other(String),
 }
 
 impl Cause {
     /// The word on the wire (`HeldRelease::cause`).
-    pub fn code(self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             Self::InstallFailed => "install_failed",
             Self::RolledBack => "rolled_back",
             Self::PutBack => "put_back",
+            Self::Other(word) => word,
         }
+    }
+
+    /// Whether it is a word at all: a cause goes to the server as it is.
+    fn is_a_word(&self) -> bool {
+        let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c);
+        let word = self.code();
+        (1..=40).contains(&word.len()) && word.chars().all(plain)
     }
 }
 
@@ -109,7 +121,7 @@ struct Written<'a> {
 
 /// The records in `bytes`, or `None` for anything that is not a whole file of them. An
 /// entry that is not a record of a version holds nothing, and costs the others nothing.
-/// A newer daemon's extra field is ignored; an entry with a new `cause` of its is not read.
+/// A newer daemon's extra field is ignored; a new `cause` of its is kept ([`Cause::Other`]).
 pub fn parse(bytes: &[u8]) -> Option<Vec<Record>> {
     #[derive(Deserialize)]
     struct File {
@@ -121,7 +133,9 @@ pub fn parse(bytes: &[u8]) -> Option<Vec<Record>> {
         .releases
         .into_iter()
         .filter_map(|entry| serde_json::from_value(entry).ok())
-        .filter(|record: &Record| parse_version(&record.version).is_some())
+        .filter(|record: &Record| {
+            parse_version(&record.version).is_some() && record.cause.is_a_word()
+        })
         .collect();
     if records.len() < entries {
         say_once(&format!(
@@ -158,15 +172,16 @@ impl Record {
     /// Whether it holds the release back, or only counts so far.
     pub fn holds(&self) -> bool {
         match self.cause {
-            Cause::RolledBack | Cause::PutBack => true,
+            Cause::RolledBack | Cause::PutBack | Cause::Other(_) => true,
             Cause::InstallFailed => self.tries >= TRIES,
         }
     }
 
     /// What a log line, the last install's record and `self-update` say, the way out on
-    /// this device included.
+    /// this device included. It is said on a device that does not update itself too, so it
+    /// promises no install.
     pub fn sentence(&self) -> String {
-        let what = match self.cause {
+        let what = match &self.cause {
             Cause::RolledBack => {
                 "it crash-looped here and this device rolled itself back".to_string()
             }
@@ -174,10 +189,15 @@ impl Record {
                 format!("its install failed {} times on this device", self.tries)
             }
             Cause::PutBack => "an older release was put back on this device after it".to_string(),
+            Cause::Other(word) => {
+                format!(
+                    "a newer roomlerd left it alone here, and this one does not know why ({word})"
+                )
+            }
         };
         format!(
-            "{} is held back: {what}. A newer release installs by itself; to try this one all \
-             the same, run `{RETRY}` on this device",
+            "{} is held back: {what}. A newer release is not held back; to try this one all the \
+             same, run `{RETRY}` on this device",
             self.version
         )
     }
@@ -241,7 +261,7 @@ pub fn after_failure(before: &[Record], failure: &Failure<'_>) -> Option<Vec<Rec
     }
     let record = Record {
         version: plain(failure.version).to_string(),
-        cause: same.map_or(Cause::InstallFailed, |b| b.cause),
+        cause: same.map_or(Cause::InstallFailed, |b| b.cause.clone()),
         tries: same.map_or(0, |b| b.tries).saturating_add(1),
         since_unix: same.map_or(failure.started_unix, |b| b.since_unix),
         last_try_unix: failure.started_unix,
@@ -383,10 +403,20 @@ fn with_pauses<T, E>(mut act: impl FnMut() -> Result<T, E>) -> Result<T, E> {
         if done.is_ok() {
             break;
         }
+        #[cfg(test)]
+        tests::refused();
         std::thread::sleep(pause);
         done = act();
     }
     done
+}
+
+/// Whether a read failed because another program has the file open and does not share it.
+/// Each reader here ends its words with the system's own, code and all: Windows'
+/// ERROR_SHARING_VIOLATION, or ERROR_LOCK_VIOLATION for a locked range. Elsewhere an open
+/// file refuses nobody.
+fn in_use(why: &str) -> bool {
+    cfg!(windows) && (why.ends_with("(os error 32)") || why.ends_with("(os error 33)"))
 }
 
 /// Where one file of records is kept.
@@ -422,12 +452,7 @@ impl Place {
 
     /// The records here, or none.
     fn records(&self) -> Vec<Record> {
-        self.read().unwrap_or_else(|why| {
-            say_once(&format!(
-                "held release: a record is not read, so it holds nothing back: {why}"
-            ));
-            Vec::new()
-        })
+        self.read().unwrap_or_else(not_read)
     }
 
     /// Keep `records`, or no file where there are none.
@@ -509,6 +534,14 @@ impl Place {
             Self::Root { folder, .. } => by_path(folder.join(name)),
         }
     }
+}
+
+/// No records, where they could not be read.
+fn not_read(why: String) -> Vec<Record> {
+    say_once(&format!(
+        "held release: a record is not read, so it holds nothing back: {why}"
+    ));
+    Vec::new()
 }
 
 /// Say `what` in the log, once in this process: the records are read every half
@@ -720,8 +753,22 @@ impl Store {
             .is_some_and(|place| place.read().is_err())
     }
 
-    fn kept(&self) -> Vec<Record> {
-        self.keeps.as_ref().map(Place::records).unwrap_or_default()
+    /// The records this process keeps, to be written anew. A file that is read and is not a
+    /// record is replaced, or it would switch all this off. `None` where the file is in use:
+    /// what it holds back is not known then, and a write could still get through and drop
+    /// it. The log says what was `not_done`.
+    fn kept(&self, not_done: impl std::fmt::Display) -> Option<Vec<Record>> {
+        let Some(place) = &self.keeps else {
+            return Some(Vec::new());
+        };
+        match place.read() {
+            Ok(records) => Some(records),
+            Err(why) if in_use(&why) => {
+                tracing::warn!(error = %why, "held release: another program has the record open, so it is left as it is: {not_done}");
+                None
+            }
+            Err(why) => Some(not_read(why)),
+        }
     }
 
     /// Write `records`, and say what became of the one of `version`.
@@ -748,7 +795,10 @@ impl Store {
 
     /// Count one failed install.
     pub fn failed(&self, failure: &Failure<'_>) {
-        if let Some(records) = after_failure(&self.kept(), failure) {
+        let not_done = format!("the failed install of {} is not counted", failure.version);
+        if let Some(before) = self.kept(not_done)
+            && let Some(records) = after_failure(&before, failure)
+        {
             self.keep(&records, failure.version);
         }
     }
@@ -759,7 +809,9 @@ impl Store {
     }
 
     fn leaves(&self, left: &str, cause: Cause, why: &str) {
-        if let Some(records) = after_leaving(&self.kept(), left, cause, why, now_unix()) {
+        if let Some(before) = self.kept(format!("that this device left {left} is not kept"))
+            && let Some(records) = after_leaving(&before, left, cause, why, now_unix())
+        {
             self.keep(&records, left);
         }
     }
@@ -784,7 +836,11 @@ impl Store {
 
     /// [`Self::found_running`], with the look at what is installed handed in.
     fn found_running_when(&self, version: &str, settled: impl FnOnce() -> bool) {
-        if self.kept().iter().any(|record| over(record, version)) && settled() {
+        if self
+            .kept(NOT_CLEARED)
+            .is_some_and(|kept| kept.iter().any(|record| over(record, version)))
+            && settled()
+        {
             self.done_with(version, "running");
         }
     }
@@ -832,7 +888,10 @@ impl Store {
 
     fn clear(&self, gone: impl Fn(&Record) -> bool, how: &str) {
         let Some(place) = &self.keeps else { return };
-        let (gone, stay): (Vec<_>, Vec<_>) = self.kept().into_iter().partition(gone);
+        let Some(kept) = self.kept(NOT_CLEARED) else {
+            return;
+        };
+        let (gone, stay): (Vec<_>, Vec<_>) = kept.into_iter().partition(gone);
         if gone.is_empty() {
             return;
         }
@@ -848,6 +907,9 @@ impl Store {
         }
     }
 }
+
+/// What [`Store::kept`] says for a caller that would end a record.
+const NOT_CLEARED: &str = "no record is cleared";
 
 /// What the root update helper last installed, beside its record.
 #[cfg(any(target_os = "linux", test))]

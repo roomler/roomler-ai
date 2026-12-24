@@ -37,6 +37,30 @@ fn known(records: &[Record]) -> Vec<(&str, u32)> {
         .collect()
 }
 
+thread_local! {
+    /// What happens on this thread at each refusal that [`with_pauses`] tries again after.
+    static AT_A_REFUSAL: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`with_pauses`] was refused, and will try again.
+pub(super) fn refused() {
+    AT_A_REFUSAL.with(|there| {
+        if let Some(there) = there.borrow_mut().as_mut() {
+            there();
+        }
+    });
+}
+
+/// Do `act`, with `each` at every refusal in it: a scanner that lets go, in the test's own
+/// time and not by a clock.
+fn at_a_refusal<T>(each: impl FnMut() + 'static, act: impl FnOnce() -> T) -> T {
+    AT_A_REFUSAL.with(|there| *there.borrow_mut() = Some(Box::new(each)));
+    let done = act();
+    AT_A_REFUSAL.with(|there| *there.borrow_mut() = None);
+    done
+}
+
 /// The device's own story: N+1 fails twice, is left alone, and N+2 installs.
 #[test]
 fn a_release_that_failed_twice_is_held_and_the_next_one_is_not() {
@@ -58,6 +82,11 @@ fn a_release_that_failed_twice_is_held_and_the_next_one_is_not() {
     assert!(
         said.contains("run `roomlerd self-update --retry-held` on this device"),
         "the way out that works here: {said}"
+    );
+    // It is said on devices that do not update themselves too.
+    assert!(
+        said.contains("A newer release is not") && !said.contains("by itself"),
+        "{said}"
     );
     assert!(held(&records, N2, N).is_none(), "a newer release installs");
     // Its install went through: the record goes. So does it for the held one itself,
@@ -205,7 +234,7 @@ fn the_file_keeps_the_newest_few() {
 fn a_rollback_holds_at_once() {
     let records = left(&[], "0.4.256", 500);
     let record = held(&records, N1, N).expect("held at once");
-    assert_eq!((record.cause, record.tries), (Cause::RolledBack, 0));
+    assert_eq!((&record.cause, record.tries), (&Cause::RolledBack, 0));
     assert_eq!(record.since_unix, 500);
     assert!(
         record.sentence().contains("crash-looped here"),
@@ -213,13 +242,13 @@ fn a_rollback_holds_at_once() {
         record.sentence()
     );
     let pinned = after_failure(&records, &failure(N1, 900)).expect("counted");
-    assert_eq!((pinned[0].cause, pinned[0].tries), (Cause::RolledBack, 1));
+    assert_eq!((&pinned[0].cause, pinned[0].tries), (&Cause::RolledBack, 1));
     assert!(held(&pinned, N1, N).is_some());
     // The failure before it is no obstacle.
     let was_counted = left(&failed_times(1), "0.4.256", 500);
     assert_eq!(
-        (was_counted[0].cause, was_counted[0].tries),
-        (Cause::RolledBack, 1)
+        (&was_counted[0].cause, was_counted[0].tries),
+        (&Cause::RolledBack, 1)
     );
     assert_eq!(after_leaving(&[], "none", Cause::RolledBack, "x", 1), None);
 }
@@ -249,7 +278,10 @@ fn the_server_hears_of_the_newest_that_is_held() {
     );
     let machines = after_leaving(&[], N2, Cause::PutBack, "", 650).expect("a version");
     let both = [own, machines].concat();
-    assert_eq!(to_tell(&both, N).map(|r| r.cause), Some(Cause::RolledBack));
+    assert_eq!(
+        to_tell(&both, N).map(|r| &r.cause),
+        Some(&Cause::RolledBack)
+    );
 }
 
 /// Which ends of an MSI run count. Everything but a rollback of its own, or two runs
@@ -337,7 +369,9 @@ fn a_broken_entry_costs_the_others_nothing() {
         r#""0.4.257""#,
         r#"{"version":"","cause":"rolled_back"}"#,
         r#"{"version":"*","cause":"rolled_back"}"#,
-        r#"{"version":"0.4.257","cause":"because"}"#,
+        r#"{"version":"0.4.257","cause":""}"#,
+        r#"{"version":"0.4.257","cause":"see C:\\x"}"#,
+        r#"{"version":"0.4.257","cause":7}"#,
         r#"{"version":"0.4.257"}"#,
         r#"{"version":"0.4.257","cause":"rolled_back","tries":-1}"#,
     ] {
@@ -355,6 +389,35 @@ fn a_broken_entry_costs_the_others_nothing() {
             assert_eq!(known(&store.records()), [("0.4.257", 1), ("0.4.256", 2)]);
         }
     }
+}
+
+/// A cause that only a later daemon knows holds the release back all the same: this device
+/// can have gone back from that daemon to this one. The word stays in the file when another
+/// release's record is written, and the server hears it.
+#[test]
+fn a_cause_this_daemon_does_not_know_holds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = own(dir.path());
+    let path = dir.path().join(FILE);
+    let later = r#"{"releases":[{"version":"0.4.256","cause":"driver_lost","since_unix":5}]}"#;
+    std::fs::write(&path, later).expect("write");
+    store.failed(&failure(N2, 900));
+    store.failed(&failure(N1, 901));
+    let records = store.records();
+    assert_eq!(known(&records), [("0.4.257", 1), ("0.4.256", 1)]);
+    let record = held(&records, N1, N).expect("held, whatever the word means");
+    assert!(record.sentence().contains("0.4.256 is held back"));
+    assert_eq!(
+        to_tell(&records, N).map(|r| r.cause.code()),
+        Some("driver_lost")
+    );
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+    assert_eq!(file["releases"][1]["cause"], "driver_lost", "{file}");
+    // A cause it does know is still written as its own word.
+    store.rolled_back(N1, "3 crashes");
+    let file = std::fs::read_to_string(&path).expect("read");
+    assert!(file.contains(r#""cause": "rolled_back""#), "{file}");
 }
 
 /// A store over one folder of a test, as an account's own.
@@ -512,8 +575,8 @@ fn the_record_outlives_the_clean_run_promotion() {
     store.done_with(N, "a clean run");
     let records = store.records();
     assert_eq!(
-        held(&records, N1, N).map(|r| r.cause),
-        Some(Cause::RolledBack)
+        held(&records, N1, N).map(|r| &r.cause),
+        Some(&Cause::RolledBack)
     );
 }
 
@@ -564,6 +627,45 @@ fn a_refused_file_is_tried_again() {
     }
 }
 
+/// The read, the write and the removal of the record each use those pauses: what refuses
+/// them once (a folder in the file's place, which every system refuses) is gone at the
+/// second try.
+#[test]
+fn a_read_a_write_and_a_removal_are_tried_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let place = Place::Own(dir.path().to_path_buf());
+    let path = dir.path().join(FILE);
+    let whole = serde_json::to_vec(&Written {
+        releases: &failed_times(2),
+    })
+    .expect("json");
+    let refused_once = |then: Option<Vec<u8>>| {
+        let path = path.clone();
+        std::fs::create_dir(&path).expect("in its place");
+        move || {
+            if std::fs::remove_dir(&path).is_ok()
+                && let Some(bytes) = &then
+            {
+                std::fs::write(&path, bytes).expect("the file");
+            }
+        }
+    };
+    let read = at_a_refusal(refused_once(Some(whole.clone())), || place.records());
+    assert_eq!(read, failed_times(2), "the read");
+
+    std::fs::remove_file(&path).expect("remove");
+    let written = at_a_refusal(refused_once(None), || place.write(&failed_times(2)));
+    assert!(written.is_ok(), "the write: {written:?}");
+    assert_eq!(place.records(), failed_times(2));
+
+    std::fs::remove_file(&path).expect("remove");
+    let removed = at_a_refusal(refused_once(Some(whole)), || place.write(&[]));
+    assert!(
+        removed.is_ok() && !path.exists(),
+        "the removal: {removed:?}"
+    );
+}
+
 /// The same on a disk: another program has the record open and does not share its
 /// removal. The failure in that moment is counted. Held for longer, the file is as it
 /// was, whole, and nothing is left beside it.
@@ -582,27 +684,88 @@ fn a_failure_is_counted_although_a_scanner_has_the_record_open() {
             .expect("open")
     };
     let mut scanner = Some(scans());
-    let mut seen = 0;
-    let written = with_pauses(|| {
-        seen += 1;
-        if seen == 3 {
-            drop(scanner.take());
-        }
-        std::fs::rename(dir.path().join(FILE), dir.path().join("moved"))
-    });
-    assert!(written.is_ok() && seen == 3, "{written:?} after {seen}");
-    std::fs::rename(dir.path().join("moved"), dir.path().join(FILE)).expect("back");
+    at_a_refusal(
+        move || drop(scanner.take()),
+        || store.failed(&failure(N1, 200)),
+    );
+    assert_eq!(known(&store.records()), [("0.4.256", 2)]);
 
     let scanner = scans();
-    store.failed(&failure(N1, 200));
+    store.failed(&failure(N1, 300));
     drop(scanner);
-    assert_eq!(known(&store.records()), [("0.4.256", 1)]);
+    assert_eq!(known(&store.records()), [("0.4.256", 2)]);
     assert_eq!(
         std::fs::read_dir(dir.path()).expect("the folder").count(),
         1
     );
+    store.failed(&failure(N1, 300));
+    assert_eq!(known(&store.records()), [("0.4.256", 3)]);
+}
+
+/// Another program has `path` open and shares nothing, until the third refusal after
+/// this: longer than one read of the record lasts, and not until the last try of the write
+/// that would follow it.
+#[cfg(windows)]
+fn closed_for_a_read<T>(path: &Path, act: impl FnOnce() -> T) -> T {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .ok();
+    assert!(holder.is_some(), "open");
+    let mut refusals = 0;
+    let lets_go = move || {
+        refusals += 1;
+        if refusals == 3 {
+            drop(holder.take());
+        }
+    };
+    at_a_refusal(lets_go, act)
+}
+
+/// N+2 is held back, N+1 has a try behind it, and the record is in use when something is
+/// to be written: nothing is known of what it says, so nothing is written over it, and the
+/// log says what was left out. A second later the same is counted as ever.
+#[cfg(windows)]
+#[test]
+fn a_record_in_use_is_left_as_it_is() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = own(dir.path());
+    let path = dir.path().join(FILE);
+    store.rolled_back(N2, "3 crashes");
+    store.failed(&failure(N1, 100));
+    let before = std::fs::read_to_string(&path).expect("read");
+
+    let log = crate::peer::files_log_tests::Logged::start(tracing::Level::WARN);
+    closed_for_a_read(&path, || store.failed(&failure(N1, 200)));
+    closed_for_a_read(&path, || store.rolled_back("0.4.258", "3 crashes"));
+    closed_for_a_read(&path, || store.done_with("0.4.259", "installed"));
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+    let said = log.text();
+    for left_out in [
+        "the failed install of agent-v0.4.256 is not counted",
+        "that this device left 0.4.258 is not kept",
+        "no record is cleared",
+    ] {
+        assert!(said.contains(left_out), "{left_out}: {said}");
+    }
+
     store.failed(&failure(N1, 200));
-    assert_eq!(known(&store.records()), [("0.4.256", 2)]);
+    assert_eq!(known(&store.records()), [("0.4.257", 0), ("0.4.256", 2)]);
+}
+
+/// The daemon's release runs, and no product of it is installed: what a failing upgrade
+/// looks like while its rollback is on the way. The look at the installed products keeps
+/// the record.
+#[cfg(windows)]
+#[test]
+fn a_running_release_that_is_not_installed_ends_no_record() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = own(dir.path());
+    store.failed(&failure("agent-v99.0.1", 100));
+    store.found_running("99.0.1");
+    assert_eq!(known(&store.records()), [("99.0.1", 1)]);
 }
 
 /// A person's updater goes by its own record and the machine's; it changes its own.
@@ -761,4 +924,11 @@ fn a_machine_record_a_person_can_change_holds_nothing() {
     assert_eq!(store.records().len(), 1);
     store.done_with(N1, "installed");
     assert!(store.records().is_empty() && !path.exists());
+
+    // In use: left as it is, as an account's own.
+    store.rolled_back(N2, "3 crashes");
+    closed_for_a_read(&path, || store.failed(&failure(N1, 300)));
+    assert_eq!(known(&store.records()), [("0.4.257", 0)]);
+    store.failed(&failure(N1, 300));
+    assert_eq!(known(&store.records()), [("0.4.257", 0), ("0.4.256", 1)]);
 }

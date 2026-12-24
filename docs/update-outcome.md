@@ -626,7 +626,9 @@ flowchart TD
 - ⚠️ **A record matches one version, by equality.** Only the newest release is ever offered,
   so the next one always installs, and no content of the file can stop updates for good. A
   file that is missing, torn or over 32 KiB holds nothing. One entry that says nothing (no
-  version, an unknown cause) holds nothing either, and costs the others nothing.
+  version, no cause) holds nothing either, and costs the others nothing. A cause that only a
+  later daemon knows holds, and its word stays in the file: the device can have gone back from
+  that daemon to this one.
 - The clean-run promotion does not touch it. The build the device went back to runs clean,
   and that is no verdict on the one it left.
 - ⚠️ **What happens with one release never touches the record of another.** A release that
@@ -670,6 +672,10 @@ update helper found an older release in the place of the one it had put in.
 
 The write, and a read, are tried three times over 50 ms, as `last-install.json` is (#4302): a
 scanner that has the file open for a moment would otherwise cost a counted failure.
+⚠️ **Where the read is refused for longer because the file is in use** (a Windows sharing
+violation), nothing is written over it: the write could still get through, and would drop
+every hold that could not be read. That one failed install or rollback is then not counted,
+and the log says which. A file that IS read and is no record is replaced at the next write.
 
 A process that installs for the whole machine takes **no hold** from a file a person can
 write, so nobody without the right to it can stop a machine's updates. On an attended
@@ -690,19 +696,25 @@ read. So the helper notes what it installed itself; where an older release is in
 it next starts, somebody put that back, and the noted one is held as `put_back`. A downgrade
 by hand reads the same: the helper does not undo it, and the next release installs.
 
-A pin on exactly the held release, or `--retry-held`, reaches the helper as one more empty
-file beside its trigger (`try_again_path`); the helper still picks the release itself. The
-rule is `helper_rule`:
+A pin on the newest release that is held back, or `--retry-held`, reaches the helper as one
+more empty file beside its trigger (`try_again_path`); the helper still picks the release
+itself, the feed's newest one. ⚠️ So a pin on an older release that is held back too does not
+cross (`pins_the_held_release`): it is ignored there as every other pin is, and the log says
+so. The rule for the ask is `helper_rule`:
 
 - The ask has to be newer than all that is known of the held releases: the last failed try,
   and the time the device left one. A record from a time that is still to come says nothing
-  about when it was, so a clock that was ahead costs nobody an ask.
+  about when it was, so a clock that was ahead then keeps no ask out. An ask dated later than
+  now is none: it would be newer than every try that follows it.
 - It is judged by the records from before this run. The hold that a run notes for a person's
   own rollback is older than an ask that woke that run.
-- Whatever lies at that path goes at every run, also a folder or a link that somebody else
-  put there, so an ask never answers for a later release and never keeps the next one out.
-  A Mac's helper alone leaves it where it has to wait for live work, or ends before it has
-  looked (opted out, just installed, stopped), and reads it again at its next look.
+- Whatever lies at that path goes at every run that looks for a release, also a folder or a
+  link that somebody else put there, so an ask never answers for a later release and never
+  keeps the next one out. A run that ends before it looks (opted out, an install in the last
+  five minutes, on Linux a system install that updates itself, on a Mac also a stop) leaves
+  it, and so does a Mac's helper that waits for live work. The next run judges it by its time.
+- ⚠️ **An ask is good for one run, also for one that could not reach the feed** or whose
+  download failed. The helper's log says that the ask is used up; `--retry-held` asks again.
 
 **When a record goes.** At the install of that release or a newer one, or when the device is
 found running one: at the daemon's start, and again after its clean run. Records of newer
@@ -713,12 +725,14 @@ every try.
 **Who says it.**
 
 - `roomlerd self-update` and `--check-only`: `… 0.4.256 is held back: its install failed 2
-  times on this device. A newer release installs by itself; to try this one all the same, run
-  `roomlerd self-update --retry-held` on this device`.
+  times on this device. A newer release is not held back; to try this one all the same, run
+  `roomlerd self-update --retry-held` on this device`. No install is promised there, because a
+  device with automatic updates off says the same.
 - `last-install.json`'s note, and the daemon's log at each check.
 - `capabilities.held_release` (`HeldRelease`: `version`, `cause`, `tries`, `since_unix`):
   the newest release the device holds back, stamped as §8's two words are. The devices page shows `0.4.256 held back` in place of
-  `update failed` for that release, and the "Update all" dialog names such devices
+  `update failed` for that release, says that the next one installs by itself only where the
+  device's `update_mode` is `self`, and the "Update all" dialog names such devices
   (`ui/src/utils/heldRelease.ts`).
 - The answer to a push that names no version: the device ends it with the word `held_back`.
   The server refuses it before that, with the same `refused_code`, only while the newest
