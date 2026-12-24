@@ -313,12 +313,13 @@ async fn a_refresh_no_one_answers_is_tried_again() {
 /// tried again on its own number.
 #[tokio::test]
 async fn a_first_bind_that_fails_is_tried_again_on_its_number() {
-    for state in [NO_ROUTE, BINDS_LOST] {
+    // Where the bind alone is lost, the send's own data arrives.
+    for (state, arrives) in [(NO_ROUTE, false), (BINDS_LOST, true)] {
         let mut c = Bound::new(10).await;
         // Another peer at the same address, so its permission stands.
         c.peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         c.path.set(state);
-        let _ = c.relay.send_to(b"lost", c.peer_addr()).await;
+        assert_eq!(c.says(b"first").await.is_ok(), arrives, "path {state}");
         c.refresh_ended().await;
         let first = c.binding().await.expect("the channel is kept");
         assert_eq!(first.state(), BindingState::Failed, "path {state}");
@@ -375,7 +376,9 @@ async fn a_stale_nonce_costs_a_refresh_one_round_trip() {
     c.server.nonces.lock().await.clear();
     c.refresh_is_due().await;
     let before = c.path.binds();
-    c.says(b"starts the refresh").await.expect("the relay sends");
+    c.says(b"starts the refresh")
+        .await
+        .expect("the relay sends");
     c.refresh_ended().await;
     let b = c.binding().await.unwrap();
     assert_eq!((b.state(), b.failures), (BindingState::Ready, 0));
