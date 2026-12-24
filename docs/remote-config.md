@@ -238,7 +238,7 @@ row's `agent_version`. And an environment variable beats the file
 for the encoder keys (`crates/tunnel-core/src/env.rs:30`), so a key set in the
 daemon's environment reads `applied` after a restart while the environment's value
 is in force, and no restart changes that. A supervised Mac worker gets the root's
-value that way (`agents/roomlerd/src/macos_supervisor.rs:466`).
+value that way (`agents/roomlerd/src/macos_supervisor.rs:409`).
 
 ⚠️ **`held` (FR-167 D23) is never `applied` either.** The device took the
 document, but its crash guard holds `rc_media_canary` entries a session ran when
@@ -768,7 +768,7 @@ restart` under exec's own gates.
 writes the file that the daemon holding the control socket loaded at its start
 (`RemoteConfigServices::new`, `agents/roomlerd/src/app.rs:5179`, in the `run_cmd`
 that registered that file's fallbacks at `:4387`). `roomler config set` writes the
-same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1664`), so the
+same file (`config_set`, `agents/roomlerd/src/localapi_state.rs:1656`), so the
 next start reads either the same way:
 
 - that daemon's own sessions and tunnels read the value as `ICE_HOST_IPV6`'s
@@ -776,7 +776,7 @@ next start reads either the same way:
 - on a supervised Mac the GUI worker builds the sessions, and the root hands the
   value on as `ROOMLERD_ICE_HOST_IPV6`, as it hands every switch in
   `LIVE_WORK_SWITCHES` (`crates/tunnel-core/src/env.rs:341`; `worker_env_args`,
-  `agents/roomlerd/src/macos_supervisor.rs:535`);
+  `agents/roomlerd/src/macos_supervisor.rs:478`);
 - on Windows the worker the service starts is that daemon, and it reads its own
   file: the machine's for a SYSTEM worker, the person's for the person's
   (`pick_config_path`, `agents/roomlerd/src/app.rs:1173`). The service hands on
@@ -937,7 +937,7 @@ flowchart TD
 
 **A second caller: the daemon itself (FR-96 P2b, 2026-10-13).** A per-user Linux
 daemon whose binary was replaced restarts through the same door once nothing it
-serves would be cut (`RestartHandle::arm_from_within`, `localapi_state.rs:386-445`).
+serves would be cut (`RestartHandle::arm_from_within`, `localapi_state.rs:378-437`).
 It runs the same supervisor proof, record and systemd read-back, but not
 `local_restart_enabled`, because no local client is asking. It is not a server
 lever: what sets it off is a file replaced ON the device, by the root update
