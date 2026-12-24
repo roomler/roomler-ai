@@ -348,12 +348,21 @@ switches DRM and `uinput` on by itself only when all of these hold:
 - **The seat shows a person's Wayland session** (logind class `user`), locked
   or not. Never the greeter. From FR-113 an X11 session counts too (§1.2.2).
 - **That person can be told.** This is checked live at every open
-  (`indicator::notify::can_tell`): the desktop companion runs for them, or
-  their session's notification server shows buttons. That is FR-93 P6g's
-  notice: the companion's banner, else a critical notification, *This screen
-  is being viewed*, with **Disconnect**. Since #2531 the banner counts only
-  once the companion has read the session from the daemon within 6 s, else
-  the notification goes up ([`desktop-companion.md`](desktop-companion.md) §12.5).
+  (`indicator::notify::can_tell`): the desktop companion runs for them and
+  reaches the daemon, or their session's notification server shows buttons.
+  That is FR-93 P6g's notice: the companion's banner, else a critical
+  notification, *This screen is being viewed*, with **Disconnect**. Since
+  #2531 the banner counts only once the companion has read the session from
+  the daemon within 6 s, else the notification goes up
+  ([`desktop-companion.md`](desktop-companion.md) §12.5).
+- ⚠️ **"Reaches the daemon" is read, not presumed** (#4204): the companion
+  counts at an open only when it has read the live sessions over the person
+  socket in the last 6 s (`TOLD_WITHIN`; it reads every 750 ms). One that runs
+  and does not read leaves the answer to the notification server, as a
+  companion that does not run. So does one that has just started, until its
+  first read, and the next open counts it. Before #4204 a companion that ran
+  was enough: one that could not reach the daemon switched the capture on in a
+  session with no other way to tell the person.
 
 ```mermaid
 flowchart TD
@@ -361,7 +370,7 @@ flowchart TD
     K -- no --> C["the cascade of §1, as before FR-95"]
     K -- yes --> P{"logind: the seat shows a person's<br/>Wayland session (class user)?"}
     P -- "no: the greeter, a tty, nobody" --> C
-    P -- yes --> T{"can that person be told?<br/>the companion runs for them, or their<br/>notification server shows buttons"}
+    P -- yes --> T{"can that person be told?<br/>the companion runs for them and read the<br/>live sessions in the last 6 s, or their<br/>notification server shows buttons"}
     T -- no --> N["the cascade of §1: wayland_not_enabled,<br/>the hint names the missing surface"]
     T -- yes --> D["DRM + uinput, AUTOMATIC,<br/>BOUND to that session"]
     D --> G{"the seat guard, every frame:<br/>that session on screen, unlocked?"}

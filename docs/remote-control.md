@@ -999,8 +999,8 @@ per-user config), with one viewer on the daemon's row:
 Every re-created session waited the same 30 s, so each notice reached a session
 already gone, and the page blamed the network
 ([FR-43](fr/FR-43-macos-single-enrollment.md), the black rows). `scrap_open`
-(`agents/roomlerd/src/capture/mod.rs:5211`) now asks `tcc::has_gui_session`
-first, through `open_in_session` (`agents/roomlerd/src/capture/mod.rs:5227`).
+(`agents/roomlerd/src/capture/mod.rs:5251`) now asks `tcc::has_gui_session`
+first, through `open_in_session` (`agents/roomlerd/src/capture/mod.rs:5267`).
 Where it answers no, nothing runs that waits on a window server: TCC's
 preflight and request (`agents/roomlerd/src/capture/scrap_backend.rs:127`), the
 display wake (`agents/roomlerd/src/capture/scrap_backend.rs:177`) and
@@ -5186,11 +5186,11 @@ or an elevated administrator (`docs/desktop-companion.md` §12.4). The badge's
 is the daemon's own and never crosses the pipe.
 
 Each order on that channel names what asked (`rc_sessions::Via`,
-[`rc_sessions.rs:347`](../agents/roomlerd/src/rc_sessions.rs#L347), #4001), and the arm logs
+[`rc_sessions.rs:365`](../agents/roomlerd/src/rc_sessions.rs#L365), #4001), and the arm logs
 `the person at the device ended the session` with it as `via`
 ([`signaling.rs:3812`](../agents/roomlerd/src/signaling.rs#L3812) → `log_device_end`,
 [`:9874`](../agents/roomlerd/src/signaling.rs#L9874) →
-[`rc_sessions.rs:382`](../agents/roomlerd/src/rc_sessions.rs#L382)):
+[`rc_sessions.rs:400`](../agents/roomlerd/src/rc_sessions.rs#L400)):
 
 | `via` | what asked |
 |---|---|

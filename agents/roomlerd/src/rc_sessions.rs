@@ -71,6 +71,22 @@ impl Drop for AskingMark {
     }
 }
 
+/// #4204 — per person (uid), when a client of theirs last read the live
+/// sessions over the person socket, for the whole process: the capture's open
+/// asks it (`indicator::notify::can_tell`) and holds no registry. The daemon
+/// has one registry, so this is that registry's own record.
+static PERSON_READS: LazyLock<Mutex<HashMap<u32, Instant>>> = LazyLock::new(Mutex::default);
+
+/// #4204 — when `uid`'s client last read the live sessions over the person
+/// socket ([`RcSessionRegistry::list_for_person`]), if it ever did.
+pub fn person_last_read(uid: u32) -> Option<Instant> {
+    PERSON_READS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&uid)
+        .copied()
+}
+
 fn asking(session: &ObjectId) -> bool {
     ASKING
         .lock()
@@ -246,12 +262,14 @@ impl RcSessionRegistry {
     pub fn list_for_person(&self, uid: u32) -> Vec<RcSessionInfo> {
         let at = Instant::now();
         let list = self.list_for_client();
-        self.person_reads
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(uid)
-            .and_modify(|last| *last = (*last).max(at))
-            .or_insert(at);
+        for reads in [&*self.person_reads, &*PERSON_READS] {
+            reads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(uid)
+                .and_modify(|last| *last = (*last).max(at))
+                .or_insert(at);
+        }
         list
     }
 
@@ -511,6 +529,10 @@ mod tests {
         let after = Instant::now();
         assert_eq!(listed.len(), 1);
         let read = reg.person_read_at(1000).expect("noted for 1000");
+        assert!(
+            person_last_read(1000).is_some_and(|last| last >= read),
+            "and for the whole process, for a caller with no registry (#4204)"
+        );
         assert!(before <= read && read <= after, "taken around the list");
         assert!(read > registered);
         assert_eq!(reg.person_read_at(1001), None, "nobody else's");

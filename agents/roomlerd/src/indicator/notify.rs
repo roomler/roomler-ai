@@ -212,16 +212,43 @@ const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
 /// surface: the companion's banner where one runs for them, else a
 /// notification with Disconnect. Asked LIVE, at the capture's open: a
 /// companion that is installed but not running for them is not counted on
-/// its own, and a session whose notification server shows no buttons is no
-/// surface. `false` with the notice switched off (`ROOMLERD_VIEWING_NOTICE=0`).
+/// its own, nor (#4204) one that runs and does not read the live sessions,
+/// which would show no banner; and a session whose notification server shows
+/// no buttons is no surface. `false` with the notice switched off
+/// (`ROOMLERD_VIEWING_NOTICE=0`).
 /// Blocking: a helper is started in the session.
 pub(crate) fn can_tell(uid: u32) -> bool {
     if !viewing_enabled() {
         return false;
     }
-    if crate::companion::companion_running_for_uid(uid) {
-        return true;
-    }
+    let runs = crate::companion::companion_running_for_uid(uid);
+    tellable(
+        runs,
+        crate::rc_sessions::person_last_read(uid),
+        std::time::Instant::now(),
+        || notification_can_tell(runs),
+    )
+}
+
+/// #4204 — [`can_tell`]'s decision: whether a companion `runs` for the person,
+/// when a client of theirs last read the live sessions (`last_read`) as of
+/// `now`, and the notification `probe`, asked only where the companion does
+/// not count. ⚠️ A companion that runs is not one that reaches the daemon: it
+/// counts only with a read inside the bound [`viewing`] holds it to (#2531).
+/// Any doubt goes to the probe, whose no captures nothing.
+pub(crate) fn tellable(
+    runs: bool,
+    last_read: Option<std::time::Instant>,
+    now: std::time::Instant,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    use crate::rc_sessions::{TOLD_WITHIN, gone_quiet};
+    (runs && !gone_quiet(now, last_read, TOLD_WITHIN)) || probe()
+}
+
+/// Whether the notification server of the session on screen shows buttons.
+/// `companion_runs` is for the log: one that runs was not counted.
+fn notification_can_tell(companion_runs: bool) -> bool {
     use crate::capture::portal::helper::{SpawnError, spawn_in_session};
     match spawn_in_session(&["--notify-probe"], PROBE_BUDGET) {
         Ok(text) => {
@@ -231,6 +258,7 @@ pub(crate) fn can_tell(uid: u32) -> bool {
             }
             tracing::info!(
                 said = said.unwrap_or("nothing"),
+                companion_runs,
                 "no way to tell the person at the screen they are viewed (FR-95 P2)"
             );
             false

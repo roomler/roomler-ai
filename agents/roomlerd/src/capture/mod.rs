@@ -1128,7 +1128,7 @@ fn x11_hint_with(
     } else if root && no_surface {
         "This computer is showing an X11 desktop, and it is not captured by itself because \
          nobody at the screen could be told they are being viewed: the session on screen has no \
-         desktop companion and no notification service. Install the desktop companion (the \
+         working desktop companion and no notification service. Install the desktop companion (the \
          install script does), or on the host an administrator can run sudo roomler config set \
          drm_capture true and sudo roomler config set uinput true, then sudo roomler restart. \
          That capture reads the screen below the desktop, the lock screen included. Remote \
@@ -1183,7 +1183,7 @@ fn wayland_hint_with(root: bool, no_surface: bool, follows_the_screen: bool) -> 
     if root && no_surface {
         "This computer is showing a Wayland desktop, and it is not captured by itself because \
          nobody at the screen could be told they are being viewed: the session on screen has no \
-         desktop companion and no notification service. Install the desktop companion (the \
+         working desktop companion and no notification service. Install the desktop companion (the \
          install script does), or on the host an administrator can run sudo roomler config set \
          drm_capture true and sudo roomler config set uinput true, then sudo roomler restart. \
          That capture reads the screen below the desktop, the lock screen included. Remote \
@@ -4704,6 +4704,46 @@ mod system_auto_tests {
             wayland_hint_with(false, false, true),
             "a per-user install's hint is not the system half's"
         );
+    }
+
+    /// #4204 — at the open, a companion that runs is a way to tell the person
+    /// only while it reads the live sessions. One that never read them, or not
+    /// within `TOLD_WITHIN`, leaves it to the notification probe, and a desktop
+    /// whose server shows no buttons then switches nothing on.
+    #[cfg(all(target_os = "linux", feature = "portal-capture"))]
+    #[test]
+    fn a_companion_that_runs_and_does_not_read_is_no_way_to_tell() {
+        use crate::indicator::notify::tellable;
+        use crate::rc_sessions::TOLD_WITHIN;
+        use std::time::{Duration, Instant};
+        let read = Instant::now();
+        let plan = |runs: bool, last_read: Option<Instant>, now: Instant, buttons: bool| {
+            system_plan(true, true, BOTH, false, false, alice(), |_| {
+                tellable(runs, last_read, now, || buttons)
+            })
+        };
+        let on = SystemPlan::Auto {
+            session: "3".into(),
+        };
+        let late = read + TOLD_WITHIN + Duration::from_millis(1);
+        // It runs, and cannot reach the daemon: the probe decides.
+        assert_eq!(plan(true, None, read, false), SystemPlan::NoSurface);
+        assert_eq!(plan(true, None, read, true), on);
+        // It read once, and then no more: the same.
+        assert_eq!(plan(true, Some(read), late, false), SystemPlan::NoSurface);
+        assert_eq!(plan(true, Some(read), late, true), on);
+        // It runs and reads: counted, and the probe never starts.
+        assert_eq!(
+            system_plan(true, true, BOTH, false, false, alice(), |_| {
+                tellable(true, Some(read), read + TOLD_WITHIN, || {
+                    panic!("the probe ran beside a companion that reads")
+                })
+            }),
+            on
+        );
+        // It read a moment ago and is gone: not counted either.
+        assert_eq!(plan(false, Some(read), read, false), SystemPlan::NoSurface);
+        assert_eq!(plan(false, Some(read), read, true), on);
     }
 
     /// AC4 — the greeter, a text console, nobody signed in: never by default,
