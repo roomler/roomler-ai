@@ -2665,7 +2665,24 @@ fn check_update_blocking() -> Result<String, String> {
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(answer_of(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Pure: what a check `printed`, without the lines of its log, which it prints in the
+/// same stream. The card has room for the answer, not for how the process started.
+fn answer_of(printed: &str) -> String {
+    let logged = |line: &str| {
+        let line = line.as_bytes();
+        // `2026-12-24T00:29:09.639271Z  INFO ...`
+        line.len() > 11
+            && line[..10].iter().enumerate().all(|(at, b)| match at {
+                4 | 7 => *b == b'-',
+                _ => b.is_ascii_digit(),
+            })
+            && line[10] == b'T'
+    };
+    let said: Vec<&str> = printed.lines().filter(|line| !logged(line)).collect();
+    said.join("\n").trim().to_string()
 }
 
 /// Trigger the actual self-update. On perMachine installs this
@@ -6829,6 +6846,27 @@ mod tests {
         Ok(format!(
             "Update available: 0.4.254 -> {latest}\n(skipping install — --check-only)"
         ))
+    }
+
+    /// The card shows the answer, not the log lines before it.
+    #[test]
+    fn a_checks_log_lines_are_not_its_answer() {
+        let printed = "2026-12-24T00:29:09.639353Z  INFO DPI awareness configured\r\n\
+             2026-12-24T00:29:09.640431Z  INFO config: resolved load path\r\n\
+             Staying on 0.4.255: 0.4.256 is held back: its install failed 2 times.\r\n\
+             To install it all the same: roomlerd self-update --retry-held\r\n";
+        assert_eq!(
+            answer_of(printed),
+            "Staying on 0.4.255: 0.4.256 is held back: its install failed 2 times.\n\
+             To install it all the same: roomlerd self-update --retry-held"
+        );
+        assert_eq!(
+            answer_of("Up to date (current: 0.4.256)\n"),
+            "Up to date (current: 0.4.256)"
+        );
+        // A date in the answer itself stays.
+        assert_eq!(answer_of("2026-12-24 is a day"), "2026-12-24 is a day");
+        assert_eq!(answer_of(""), "");
     }
 
     /// #5132 — a release that is installed and waits for its file is no update to
