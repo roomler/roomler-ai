@@ -269,9 +269,10 @@ async fn a_heartbeat_brings_a_dropped_member_back() {
 /// database knows of a Redis: a pod before it had an answer.
 #[tokio::test]
 async fn a_pod_that_boots_without_redis_has_it_once_it_answers() {
-    let before = TestApp::spawn().await;
-    assert!(before.state.redis_pubsub.is_some(), "this cell needs Redis");
     for refuses in [true, false] {
+        // One a round: a test app takes its database with it.
+        let before = TestApp::spawn().await;
+        assert!(before.state.redis_pubsub.is_some(), "this cell needs Redis");
         let database = before.db.name().to_string();
         let fwd = RedisBlackout::start(&test_redis_url()).await;
         let via = fwd.url_for(&test_redis_url());
