@@ -250,6 +250,18 @@ if ($Role -eq 'daemon-system') { $mgFlag = ' --machine-global' }
 
 Say "roomler install.ps1 -- role=$Role server=$Server"
 
+# #4180 -- runs one of our programs; $LASTEXITCODE is the verdict, never a line it
+# wrote. Where a caller captures this script's output (*> a file, an RMM or MDM
+# agent, a CI runner), Windows PowerShell 5.1 makes an error record of every line
+# a program writes to stderr, and under 'Stop' the first one ends the script:
+# after a good enroll, whose note goes there, and before the service restart. The
+# program keeps the console, so nothing here redirects it. One that does not
+# start at all still ends the script.
+function Invoke-Program([string]$Exe, [string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'
+    try { & $Exe @Arguments } catch { throw }
+}
+
 # --- daemon roles: MSI (carries roomlerd + the roomler CLI) -----------------
 
 function Install-Daemon {
@@ -359,7 +371,7 @@ function Install-Daemon {
     if ($Role -eq 'daemon-user') { $env:ROOMLER_INSTALL_SCOPE = 'per-user' }
     if ($Role -eq 'daemon-machine') { $env:ROOMLER_INSTALL_SCOPE = 'attended' }
     try {
-        & $daemon @enrollArgs
+        Invoke-Program $daemon $enrollArgs
         $enrollExit = $LASTEXITCODE
     } finally {
         # $env: is process-wide, and an `irm | iex` run shares the caller's
@@ -382,7 +394,7 @@ function Install-Daemon {
         # #3801: the task is this account's own (Roomler-<SID>; Roomler on a
         # release before it), and the daemon knows which, so it starts it.
         Say "starting this account's Scheduled Task"
-        & $daemon service start | Out-Null
+        Invoke-Program $daemon @('service', 'start') | Out-Null
         if ($LASTEXITCODE -ne 0) { Warn "roomlerd service start exited $LASTEXITCODE; the daemon starts at the next sign-in" }
     } else {
         Say "restarting the 'Roomler' service so it picks up the enrollment"
@@ -473,7 +485,7 @@ function Install-TunnelClient {
         return
     }
     Say "enrolling this tunnel client as '$Name' against $Server (token is single-use, never echoed)"
-    & $cli enroll --server $Server --token $Token --name $Name
+    Invoke-Program $cli @('enroll', '--server', $Server, '--token', $Token, '--name', $Name)
     if ($LASTEXITCODE -ne 0) { throw "enrollment failed (exit $LASTEXITCODE)" }
 }
 
