@@ -315,6 +315,10 @@ pub mod sleep_notice;
 /// [`overlay`]: without an overlay there is no address to serve on.
 #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
 pub mod ssh;
+/// How a Roomler SSH session ends: what it runs at once, its connection within a
+/// few seconds.
+#[cfg(feature = "ssh-server")]
+pub(crate) mod ssh_end;
 /// #3353 — the SSH host key a start mints, and what a start that cannot make
 /// or keep one does. Only a build with the SSH server mints.
 #[cfg(feature = "ssh-server")]

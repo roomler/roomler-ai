@@ -23,15 +23,20 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
 use tracing::{debug, warn};
 
 use super::WinSize;
 
+/// How long a session's processes have to end by themselves once they are hung
+/// up ([`PtyProcess::end`]): time for a shell to write its history.
+const HANGUP_GRACE: Duration = Duration::from_millis(500);
+
 /// A pseudo-terminal with a process attached to its slave side.
 ///
-/// Dropping this kills the process group — see [`PtyProcess::kill_group`] for
+/// Dropping this hangs the process group up — see [`PtyProcess::kill_group`] for
 /// why that is the group and not just the child.
 #[derive(Debug)]
 pub struct PtyProcess {
@@ -40,10 +45,6 @@ pub struct PtyProcess {
     /// which is exactly the two-pump shape an interactive session needs.
     master: Arc<AsyncFd<OwnedFd>>,
     child: tokio::process::Child,
-    /// The child is a session leader (it called `setsid`), so its pid IS the
-    /// process-group id. Kept separately because `child.id()` returns `None`
-    /// once the child has been reaped.
-    pgid: libc::pid_t,
 }
 
 /// Open a pty pair. Returns `(master, slave)` as owned fds, both
@@ -285,8 +286,6 @@ impl PtyProcess {
         // single easiest thing to get wrong in a pty implementation.
         drop(slave);
 
-        let pgid = child.id().unwrap_or(0) as libc::pid_t;
-
         // Non-blocking is what makes `AsyncFd` legal: readiness tells us a read
         // will not block, and a blocking fd would stall a runtime worker if
         // that turned out to be wrong (spurious wakeups are permitted).
@@ -296,12 +295,8 @@ impl PtyProcess {
             AsyncFd::new(master).map_err(|e| format!("could not register the pty master: {e}"))?,
         );
 
-        debug!(%shell, pgid, cols = size.cols, rows = size.rows, "ssh: pty session started");
-        Ok(Self {
-            master,
-            child,
-            pgid,
-        })
+        debug!(%shell, pgid = child.id(), cols = size.cols, rows = size.rows, "ssh: pty session started");
+        Ok(Self { master, child })
     }
 
     /// A handle for writing client keystrokes into the terminal and resizing
@@ -350,21 +345,162 @@ impl PtyProcess {
         }
     }
 
-    /// Signal the whole process group, not just the shell.
+    /// End the session: hang it up, and kill what is left of it
+    /// [`HANGUP_GRACE`] later.
+    ///
+    /// With `all`, as the session's access ends, that is every process of the
+    /// shell's session (its session id): an interactive shell gives each of its
+    /// jobs a group of its own. Without it, as the client has left, it is the
+    /// shell's own group. The shell hangs its jobs up itself, and a job a person
+    /// started to go on without them (`nohup`) does.
+    ///
+    /// Neither can reach a process that is not the session's:
+    /// - The shell called `setsid`, so its pid is the id of its group and of its
+    ///   session. The daemon, a command of the same person and another terminal
+    ///   each have another.
+    /// - That id is nobody else's until the shell is reaped, which [`wait`] alone
+    ///   does, and nothing is signalled after that ([`leader`]).
+    /// - What made a session of its own (`setsid`, a daemon's double fork) has
+    ///   left this one, and a service started through the system's service
+    ///   manager never was in it.
+    ///
+    /// [`wait`]: Self::wait
+    /// [`leader`]: Self::leader
+    pub async fn end(&mut self, all: bool) {
+        self.signal(all, libc::SIGHUP);
+        tokio::time::sleep(HANGUP_GRACE).await;
+        self.signal(all, libc::SIGKILL);
+    }
+
+    /// Hang up the whole process group, not just the shell.
     ///
     /// The shell is a session leader with children of its own; killing only it
     /// would orphan whatever it was running — a `tail -f` or an editor that
     /// keeps the pty alive and the session's resources with it. SIGHUP is the
     /// signal a terminal hangup actually delivers, so a shell handles it the
     /// way it was designed to.
+    ///
+    /// After [`wait`](Self::wait) it does nothing: the kernel hung the
+    /// terminal's foreground group up as the shell exited.
     pub fn kill_group(&self) {
-        if self.pgid > 0 {
-            // SAFETY: a plain kill(2) on a pid we started. A stale pgid can
-            // only fail with ESRCH, never reach an unrelated process — the pid
-            // is not reaped until `wait`, so it cannot have been recycled.
-            unsafe {
-                libc::killpg(self.pgid, libc::SIGHUP);
+        self.signal(false, libc::SIGHUP);
+    }
+
+    /// Send `signal` to the shell's group, or to `all` of its session.
+    fn signal(&self, all: bool, signal: libc::c_int) {
+        let Some(leader) = self.leader() else {
+            return;
+        };
+        if all && signal_session(leader, signal) {
+            return;
+        }
+        // SAFETY: `killpg(2)` on the group our own child leads, and that child
+        // is not reaped, so the id is still that group's.
+        unsafe {
+            libc::killpg(leader, signal);
+        }
+    }
+
+    /// The shell's pid, the id of its group and of its session, for as long as
+    /// it can be nobody else's: until the shell is reaped.
+    fn leader(&self) -> Option<libc::pid_t> {
+        let pid = self.child.id()? as libc::pid_t;
+        (pid > 1).then_some(pid)
+    }
+}
+
+/// Send `signal` to every process of session `sid`, once each. The leader is a
+/// child of ours that is not reaped, so the id is still that session's.
+///
+/// A kill looks until it finds no other, because a program may start one while
+/// the last look runs, and a killed one starts nothing more. A hangup looks once:
+/// the kill comes after it. `false` when it found none at all, not even the
+/// leader: the list could not be read.
+fn signal_session(sid: libc::pid_t, signal: libc::c_int) -> bool {
+    let looks = if signal == libc::SIGKILL { 64 } else { 1 };
+    let mut told = std::collections::HashSet::new();
+    for look in 1..=looks {
+        let mut found = session_members(sid);
+        found.retain(|pid| told.insert(*pid));
+        if found.is_empty() {
+            break;
+        }
+        if look == 64 {
+            warn!(sid, "ssh: an ended session's processes still start others");
+        }
+        for pid in found {
+            signal_member(pid, sid, signal);
+        }
+    }
+    !told.is_empty()
+}
+
+/// Whether `pid` is a process of session `sid` now.
+fn in_session(pid: libc::pid_t, sid: libc::pid_t) -> bool {
+    // SAFETY: `getsid(2)` only reads.
+    pid > 1 && unsafe { libc::getsid(pid) } == sid
+}
+
+/// The processes of session `sid`.
+#[cfg(target_os = "linux")]
+fn session_members(sid: libc::pid_t) -> Vec<libc::pid_t> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|pid| in_session(*pid, sid))
+        .collect()
+}
+
+/// The processes of session `sid`.
+#[cfg(target_os = "macos")]
+fn session_members(sid: libc::pid_t) -> Vec<libc::pid_t> {
+    // SAFETY: with no buffer it only answers how many there are.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    // Room for those that start before the second call.
+    let mut pids: Vec<libc::pid_t> = vec![0; count.max(0) as usize + 256];
+    let bytes = std::mem::size_of_val(&pids[..]) as libc::c_int;
+    // SAFETY: `pids` is valid for `bytes` bytes of writes.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(count.max(0) as usize);
+    pids.retain(|pid| in_session(*pid, sid));
+    pids
+}
+
+/// Send `signal` to `pid`, a process of session `sid`.
+///
+/// The number may be another process's by the time it is signalled, if this one
+/// has ended and been reaped by its parent since. On Linux 5.3 and later a
+/// descriptor names the process for good, and the session is read again with it
+/// in hand, so the signal reaches that process or none. Elsewhere the look comes
+/// right before the signal: another process would need that very number within
+/// those microseconds, and a kernel hands its numbers out in turn.
+fn signal_member(pid: libc::pid_t, sid: libc::pid_t, signal: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `pidfd_open(2)` touches no memory of ours.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if let Ok(fd) = RawFd::try_from(fd)
+            && fd >= 0
+        {
+            // SAFETY: `fd` was just returned and is owned by nothing else.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            if in_session(pid, sid) {
+                let info = std::ptr::null::<libc::siginfo_t>();
+                // SAFETY: a live descriptor, and no `siginfo_t` to read.
+                unsafe {
+                    libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), signal, info, 0);
+                }
             }
+            return;
+        }
+    }
+    if in_session(pid, sid) {
+        // SAFETY: a plain `kill(2)` on the process just looked at.
+        unsafe {
+            libc::kill(pid, signal);
         }
     }
 }
@@ -373,6 +509,8 @@ impl Drop for PtyProcess {
     fn drop(&mut self) {
         // A dropped session must not leave a shell running against a master
         // nobody reads — that is a process leak reachable from the network.
+        // What ends a session on purpose is `end`; this is for the daemon's
+        // own stop, which drops the task that would.
         self.kill_group();
     }
 }
@@ -471,6 +609,89 @@ mod tests {
         assert!(master.as_raw_fd() >= 0);
         assert!(slave.as_raw_fd() >= 0);
         assert_ne!(master.as_raw_fd(), slave.as_raw_fd());
+    }
+
+    /// A shell that was reaped is signalled no more: its pid may be another
+    /// process's by then.
+    #[tokio::test]
+    async fn a_reaped_shell_is_not_signalled() {
+        let size = WinSize { cols: 80, rows: 24 };
+        let mut pty = PtyProcess::spawn(Some("exit 3"), "xterm", size, &crate::exec::RunAs::Daemon)
+            .await
+            .expect("a shell");
+        assert!(pty.leader().is_some());
+        assert_eq!(pty.wait().await, 3);
+        assert_eq!(pty.leader(), None);
+    }
+
+    /// What the end of a terminal's session reaches: its shell and its jobs. A
+    /// program that made a session of its own, another terminal and this process
+    /// go on.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sessions_end_reaches_its_own_processes_alone() {
+        /// A shell with a job, and with a program in a session of its own, by
+        /// the pids of those two.
+        async fn a_shell_with_a_job() -> (PtyProcess, [libc::pid_t; 2]) {
+            const RUNS: &str = "set -m; sleep 300 & echo job $! .; \
+                setsid sh -c 'echo own $$ .; exec sleep 300' & wait";
+            let size = WinSize { cols: 80, rows: 24 };
+            let mut pty = PtyProcess::spawn(Some(RUNS), "xterm", size, &crate::exec::RunAs::Daemon)
+                .await
+                .expect("a shell");
+            let mut said = String::new();
+            let mut buf = [0u8; 1024];
+            let pids = loop {
+                let pid = |what: &str| {
+                    let (_, after) = said.split_once(what)?;
+                    after.split_once(" .")?.0.trim().parse().ok()
+                };
+                if let (Some(job), Some(own)) = (pid("job "), pid("own ")) {
+                    break [job, own];
+                }
+                let n = tokio::time::timeout(Duration::from_secs(20), pty.read(&mut buf))
+                    .await
+                    .expect("the shell says its pids")
+                    .unwrap();
+                said.push_str(&String::from_utf8_lossy(&buf[..n]));
+            };
+            (pty, pids)
+        }
+
+        /// Whether `pid` runs: it is there, and not a zombie.
+        fn runs(pid: libc::pid_t) -> bool {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        }
+
+        let (mut ended, [job, own]) = a_shell_with_a_job().await;
+        let (mut stays, [its_job, its_own]) = a_shell_with_a_job().await;
+        let (shell, other) = (ended.leader().unwrap(), stays.leader().unwrap());
+        let mut members = session_members(shell);
+        members.sort_unstable();
+        let mut expected = vec![shell, job];
+        expected.sort_unstable();
+        assert_eq!(members, expected);
+
+        ended.end(true).await;
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while (runs(shell) || runs(job)) && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!runs(shell) && !runs(job), "the session's own ended");
+        for (what, pid) in [
+            ("a session of its own", own),
+            ("another terminal's shell", other),
+            ("its job", its_job),
+        ] {
+            assert!(runs(pid), "{what} goes on");
+        }
+
+        stays.end(true).await;
+        for pid in [own, its_own] {
+            // SAFETY: a plain `kill(2)` on a `sleep` this test started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     }
 
     /// The geometry asked for is the geometry the terminal reports — this is
