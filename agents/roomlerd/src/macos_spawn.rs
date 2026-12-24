@@ -236,10 +236,13 @@ mod tests {
     /// has just made is, stays here. Its stderr is still ours.
     #[test]
     fn a_disclaimed_child_keeps_only_its_stdio() {
-        // SAFETY: a copy of stderr, ours to close; `dup` sets no close-on-exec.
-        let stray = unsafe { OwnedFd::from_raw_fd(libc::dup(2)) };
-        let n = raw(&stray);
-        assert!(n > 2, "dup(2) answered {n}");
+        // From 100 up: a shell keeps its own copy of a redirected descriptor at 10,
+        // and asked about that number it answers that it is open.
+        // SAFETY: a copy of stderr; `F_DUPFD` sets no close-on-exec.
+        let n = unsafe { libc::fcntl(2, libc::F_DUPFD, 100) };
+        assert!(n >= 100, "F_DUPFD answered {n}");
+        // SAFETY: just made, and ours alone to close.
+        let stray = unsafe { OwnedFd::from_raw_fd(n) };
         let script = format!(
             "if true >&2; then echo stderr; fi; \
              if true 2>/dev/null >&{n}; then echo stray; else echo closed; fi"
@@ -251,7 +254,8 @@ mod tests {
         std::fs::File::from(s.stdout)
             .read_to_string(&mut out)
             .unwrap();
-        assert_eq!(out, "stderr\nclosed\n");
+        assert_eq!(out, "stderr\nclosed\n", "descriptor {n}");
+        drop(stray);
         while !try_reap(s.pid) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
