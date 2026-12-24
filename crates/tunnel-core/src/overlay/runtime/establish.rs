@@ -105,6 +105,31 @@ pub(super) struct DirectCtx {
     pub(super) my_nat: Option<String>,
 }
 
+impl DirectCtx {
+    /// The context of sockets just bound, on the shared plane or by this runtime.
+    /// `addrs`: [`direct::interface_prefixes`].
+    fn bound(
+        socks: Vec<(Ipv4Addr, Arc<UdpSocket>)>,
+        my_ips: Vec<Ipv4Addr>,
+        endpoints: Vec<String>,
+        public_sock: Option<Arc<UdpSocket>>,
+        addrs: &[(Ipv4Addr, u8)],
+    ) -> Self {
+        Self {
+            socks,
+            wide_lans: direct::wide_lans(&my_ips, addrs),
+            my_ips,
+            endpoints,
+            public_sock,
+            // Set after the startup srflx gather (Phase C) once we know which
+            // interface socket owns our first advertised srflx candidate + the
+            // NAT-type probe on it.
+            punch: None,
+            my_nat: None,
+        }
+    }
+}
+
 /// rc.225 — did a netmap upsert change the peer's DIRECT-dial endpoints (its
 /// LAN addresses or srflx mappings)? Deliberately ignores `endpoints` (the
 /// relay-advert bucket — it churns on every re-allocation and says nothing
@@ -905,15 +930,14 @@ impl OverlayRuntime {
         // punch socket + NAT class are stamped by the plane-side gather.
         if let Some(plane) = &self.carrier_plane {
             let v = plane.ensure_bound().await?;
-            return Some(DirectCtx {
-                socks: v.socks,
-                wide_lans: direct::wide_lans(&v.my_ips),
-                my_ips: v.my_ips,
-                endpoints: v.endpoints,
-                public_sock: v.public_sock,
-                punch: None,
-                my_nat: None,
-            });
+            let addrs = direct::interface_prefixes();
+            return Some(DirectCtx::bound(
+                v.socks,
+                v.my_ips,
+                v.endpoints,
+                v.public_sock,
+                &addrs,
+            ));
         }
         let ifaces = direct::gather_lan_interfaces();
         let my_ips: Vec<Ipv4Addr> = ifaces.iter().map(|(ip, _)| *ip).collect();
@@ -1005,18 +1029,14 @@ impl OverlayRuntime {
         } else {
             None
         };
-        Some(DirectCtx {
+        let addrs = direct::interface_prefixes();
+        Some(DirectCtx::bound(
             socks,
-            wide_lans: direct::wide_lans(&my_ips),
             my_ips,
             endpoints,
             public_sock,
-            // Set after the startup srflx gather (Phase C) once we know which
-            // interface socket owns our first advertised srflx candidate + the
-            // NAT-type probe on it.
-            punch: None,
-            my_nat: None,
-        })
+            &addrs,
+        ))
     }
 
     /// Tear one peer's carrier down: WG peer, crypto-routes, OS `/32`, relay
@@ -3511,6 +3531,16 @@ mod tests {
             CandidateRotation::default(),
         );
         assert!(off_link.lan.is_none());
+    }
+
+    /// #5150 — the context that the sockets are bound into knows the wide LANs, from
+    /// the prefixes this host reports.
+    #[test]
+    fn the_bound_sockets_know_the_wide_lans() {
+        let (me, lo) = (Ipv4Addr::new(10, 1, 4, 10), Ipv4Addr::LOCALHOST);
+        let c = DirectCtx::bound(vec![], vec![me], vec![], None, &[(me, 22), (lo, 8)]);
+        assert_eq!(c.wide_lans, [(me, 22)]);
+        assert!(direct::interface_prefixes().contains(&(lo, 8)));
     }
 
     /// #5150 — a candidate found by our own wider prefix is dialed, and holds no

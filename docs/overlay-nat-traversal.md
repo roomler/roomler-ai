@@ -92,13 +92,26 @@ decides alone, from its own interfaces
 
 Both are guesses. The same private range is in use at many sites, and a hotel's
 /16 isolates its guests. So the LAN is dialed as a probe beside the carrier in use,
-and a wrong guess ends at the probe's 12 s deadline. Rule 2 is wrong more often, and
-is kept cheaper:
+and a wrong guess ends at the probe's 12 s deadline.
+
+**A wrong guess is probed again about every 75 s, for as long as the pair is on a
+relay.** With make-before-break on, a failed LAN probe never earns a longer pause
+(`suppression_half_life` in `crates/tunnel-core/src/overlay/path.rs`). In a
+simulated hour that was 48 probes, and they held the pair's one probe slot for 720 s,
+a fifth of the time. The path prober also pings the guessed address every 5 s, as it
+does every candidate. The relay carries the pair throughout, and the punch gets its
+turns between the probes.
+
+Rule 2 is wrong more often, and is kept cheaper:
 
 - It never holds the srflx punch back. For a pair behind one public address rule 1
   does, until the LAN has failed three times.
 - It is off with make-before-break off (`ROOMLERD_OVERLAY_MBB=0`), where an upgrade
   takes the relay down before the LAN has answered.
+
+Two more networks where rule 2 guesses wrong: a carrier that hands its customers a
+/16 to /23, and a VPN whose pool is one. Most VPN adapters are not among the
+interfaces the LAN tier uses, but it knows them by name and does not know them all.
 
 Nothing a device advertises depends on this.
 

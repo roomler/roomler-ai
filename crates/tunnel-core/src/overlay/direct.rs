@@ -1034,20 +1034,25 @@ const WIDEST_LAN: u8 = 16;
 /// #5150 — those of `my_ips` whose interface has a prefix wider than `/24`, with
 /// that prefix, for [`pick_wide_lan_endpoint`]. An address whose prefix is unknown,
 /// narrower, or wider than [`WIDEST_LAN`] is not in it, and keeps the `/24` rule
-/// alone. Read once, where the sockets are bound.
+/// alone. `addrs`: [`interface_prefixes`], read once, where the sockets are bound.
 ///
 /// Empty with make-before-break off: there an upgrade takes the relay down before
 /// the LAN has answered, and a wider match is wrong more often.
-pub fn wide_lans(my_ips: &[Ipv4Addr]) -> Vec<(Ipv4Addr, u8)> {
+pub fn wide_lans(my_ips: &[Ipv4Addr], addrs: &[(Ipv4Addr, u8)]) -> Vec<(Ipv4Addr, u8)> {
     if !make_before_break_enabled() {
         return Vec::new();
     }
+    wide_lans_among(my_ips, addrs.iter().copied())
+}
+
+/// Every IPv4 address of this host with the prefix of its interface.
+pub fn interface_prefixes() -> Vec<(Ipv4Addr, u8)> {
     let v4 = |a: if_addrs::Interface| match a.addr {
         if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.prefixlen)),
         if_addrs::IfAddr::V6(_) => None,
     };
     let addrs = if_addrs::get_if_addrs().unwrap_or_default();
-    wide_lans_among(my_ips, addrs.into_iter().filter_map(v4))
+    addrs.into_iter().filter_map(v4).collect()
 }
 
 /// The pure half of [`wide_lans`].
@@ -1868,6 +1873,9 @@ mod tests {
         for v in ["0", "false", "FALSE", "No", "off", " off "] {
             unsafe { std::env::set_var(n, v) };
             assert!(!make_before_break_enabled(), "{v:?} → kill-switch OFF");
+            // #5150 — and with it the wider LAN match.
+            let me = Ipv4Addr::new(10, 1, 4, 10);
+            assert!(wide_lans(&[me], &[(me, 22)]).is_empty(), "{v:?}");
         }
         unsafe {
             match rn {
