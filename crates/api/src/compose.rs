@@ -84,6 +84,8 @@ pub struct Modules {
     /// Every mounted module's WebSocket namespace handlers, collected at
     /// init so the socket dispatch can look one up per message.
     ws: Vec<WsHandlerSpec>,
+    /// #5059 — the core's own jobs, which run beside the modules'.
+    core_jobs: Vec<Job>,
 }
 
 impl Modules {
@@ -107,7 +109,10 @@ impl Modules {
         );
 
         #[allow(unused_mut)]
-        let mut modules = Self::default();
+        let mut modules = Self {
+            core_jobs: roomler_core::user_analytics::jobs(&core),
+            ..Self::default()
+        };
 
         #[cfg(feature = "saas")]
         {
@@ -478,10 +483,10 @@ impl Modules {
         sets
     }
 
-    /// Every mounted module's declared jobs, in composition order.
+    /// The core's jobs, then every mounted module's, in composition order.
     fn jobs(&self) -> Vec<Job> {
         #[allow(unused_mut)]
-        let mut jobs = Vec::new();
+        let mut jobs = self.core_jobs.clone();
         #[cfg(feature = "saas")]
         if let Some(saas) = &self.saas {
             jobs.extend(saas.jobs());
