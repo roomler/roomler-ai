@@ -21,29 +21,54 @@ type Frame = Record<string, unknown>
 const MOTION = new Set<unknown>(['mouse_move', 'mouse_rel', 'mouse_wheel'])
 const BUTTON = new Set<unknown>(['mouse_button', 'mouse_press', 'mouse_release'])
 
+/** How old a `mouse_rel` may be for the press or release behind it to name it.
+ *  ⚠️ Shorter than a person needs to see the pointer and correct it. What was
+ *  lost earlier they have made up for by hand: put in at the press, it would
+ *  throw the pointer off what they aim at. */
+export const COUNTS_NAMED_MS = 100
+
 /** Says for each frame which channel it goes on, and numbers it. Every press
- *  and release of a button has the next number, `edge`, and a move that of the
- *  last one before it: the two channels do not keep each other's order, and by
- *  that number the agent keeps a click where it was made. One a session. */
+ *  and release of a button has the next number, `edge`, and motion and the
+ *  wheel that of the last one before them: the two channels do not keep each
+ *  other's order, and by that number the agent keeps a click where it was made.
+ *
+ *  In relative mode a press has no position, so it also names the counts sent
+ *  right before it, `counts: [n, dx, dy][]`: the agent puts in the ones that
+ *  did not come, and by `n` it moves the pointer by none of them twice. One a
+ *  session. */
 export interface InputNumbers {
-  /** `withKeys`: motion that belongs to the edge right behind it. A relative
-   *  press has no position of its own, so the counts gathered before it go
-   *  ahead of it on its channel, where nothing passes them. */
-  route(msg: Frame, withKeys?: boolean): { keys: boolean; frame: Frame }
+  route(msg: Frame): { keys: boolean; frame: Frame }
   /** The frame `route` gave went out. */
   sent(frame: Frame): void
 }
 
 export function createInputNumbers(): InputNumbers {
   let edge = 0
+  let n = 0
+  /** The counts sent since the last edge, as it would name them now. */
+  let counts: { at: number; count: [n: number, dx: unknown, dy: unknown] }[] = []
+  const recent = () => {
+    const now = performance.now()
+    counts = counts.filter((c) => now - c.at < COUNTS_NAMED_MS)
+    return counts
+  }
   return {
-    route(msg, withKeys = false) {
-      if (BUTTON.has(msg.t)) return { keys: true, frame: { ...msg, edge: edge + 1 } }
-      if (!MOTION.has(msg.t) || withKeys) return { keys: true, frame: msg }
-      return { keys: false, frame: msg.t === 'mouse_wheel' ? msg : { ...msg, edge } }
+    route(msg) {
+      if (BUTTON.has(msg.t)) {
+        const named = recent().map((c) => c.count)
+        return { keys: true, frame: { ...msg, edge: edge + 1, ...(named.length > 0 && { counts: named }) } }
+      }
+      if (!MOTION.has(msg.t)) return { keys: true, frame: msg }
+      return { keys: false, frame: msg.t === 'mouse_rel' ? { ...msg, edge, n: n + 1 } : { ...msg, edge } }
     },
     sent(frame) {
-      if (BUTTON.has(frame.t)) edge += 1
+      if (BUTTON.has(frame.t)) {
+        edge += 1
+        counts = []
+      } else if (frame.t === 'mouse_rel') {
+        n += 1
+        recent().push({ at: performance.now(), count: [n, frame.dx, frame.dy] })
+      }
     },
   }
 }

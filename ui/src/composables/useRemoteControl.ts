@@ -7819,8 +7819,8 @@ export function useRemoteControl(
     width: () => controlsSink?.width() ?? 0,
   }
 
-  /** `withEdge`: a press or a release follows at once. */
-  function flushRel(withEdge = false) {
+  /** Ahead of each press and release: it names what just went (`inputChannels.ts`). */
+  function flushRel() {
     if (relTimer !== null) {
       clearTimeout(relTimer)
       relTimer = null
@@ -7828,7 +7828,7 @@ export function useRemoteControl(
     const d = relAcc.take()
     if (!d) return
     lastRelSentAt = performance.now()
-    sendInput({ t: 'mouse_rel', dx: d.dx, dy: d.dy }, withEdge)
+    sendInput({ t: 'mouse_rel', dx: d.dx, dy: d.dy })
   }
 
   function scheduleRel() {
@@ -7886,7 +7886,7 @@ export function useRemoteControl(
     if (!allowed) exitRelativeMouse()
   }
 
-  function sendInput(msg: Record<string, unknown>, withEdge = false) {
+  function sendInput(msg: Record<string, unknown>) {
     // Multi-user P3: a view-effective session (the server stripped INPUT
     // because another live session holds it) sends nothing - the agent's
     // input DC is in drop-only mode anyway; suppressing here saves the
@@ -7895,7 +7895,7 @@ export function useRemoteControl(
     // #3316 — one road for each kind, for the whole session: never a press on
     // one channel and its release on the other. Until its channel is open a
     // frame is dropped, as it always was.
-    const { keys, frame } = inputNumbers?.route(msg, withEdge) ?? { keys: false, frame: msg }
+    const { keys, frame } = inputNumbers?.route(msg) ?? { keys: false, frame: msg }
     const ch = keys ? channels.keys : channels.input
     if (!ch || ch.readyState !== 'open') return
     // FR-101 P4b-2b — this input is activity: the device withdraws its idle
@@ -13002,7 +13002,7 @@ export function useRemoteControl(
       // FR-109 — relative mode presses where the host's pointer is. The
       // motion gathered so far goes first, so the press lands after it.
       if (relativeMouse.value) {
-        flushRel(true)
+        flushRel()
         const btn = browserButton(ev.button)
         sendInput(relativeButtonMessage(btn, true))
         heldInputs.button(btn, true)
@@ -13053,7 +13053,7 @@ export function useRemoteControl(
         return
       }
       if (relativeMouse.value) {
-        flushRel(true)
+        flushRel()
         const btn = browserButton(ev.button)
         sendInput(relativeButtonMessage(btn, false))
         heldInputs.button(btn, false)
@@ -13089,7 +13089,7 @@ export function useRemoteControl(
       const btn = pointerPresses.end(ev.pointerId)
       if (btn === undefined) return
       if (relativeMouse.value) {
-        flushRel(true)
+        flushRel()
       } else {
         try { surface.releasePointerCapture(ev.pointerId) } catch { /* noop */ }
         cancelPendingMove()
@@ -13316,7 +13316,7 @@ export function useRemoteControl(
           case 'release': {
             const down = a.kind === 'press'
             if (rel) {
-              flushRel(true)
+              flushRel()
               sendInput(relativeButtonMessage(a.btn, down))
             } else {
               const p = padPointer ?? hostPointerNorm()
@@ -13383,7 +13383,7 @@ export function useRemoteControl(
         if (down) controlBtns.add(btn)
         else controlBtns.delete(btn)
         if (relativeMouseAllowed.value) {
-          flushRel(true)
+          flushRel()
           sendInput(relativeButtonMessage(btn, down))
         } else {
           const p = padPointer ?? hostPointerNorm()
@@ -13776,7 +13776,7 @@ export function useRemoteControl(
       const locked = globalThis.document.pointerLockElement === surface
       if (locked === relativeMouse.value) return
       if (!locked) {
-        flushRel(true)
+        flushRel()
         relAcc.reset()
         for (const btn of heldInputs.releaseButtons()) {
           sendInput(relativeButtonMessage(btn, false))

@@ -57,7 +57,8 @@ Design: `docs/remote-control.md` · encoders: `docs/encoders.md` + the `encoder-
 - ⚠️ The arbiter's queue never merges, evicts or reorders, and a full one still takes a session's end (`Cmd::always_arrives`) and the release of what is down (`Door::pass`), and no other release. A new command that ends something goes there too.
 - ⚠️ Keys and buttons have a reliable, ordered channel of their own, motion the lossy one (`docs/remote-control.md` §6.5). Both are labelled `input`, so the INPUT check on the label covers both: never give one a label of its own.
   - The viewer opens it only for a device that says `reliable-keys`, by equality, and never sends a press on one and its release on the other.
-  - Everything from either channel goes through the session's one `Door`, under its lock. It holds motion to the order of the clicks around it, by `edge`, and for 400 ms at most: a wait with no end freezes the pointer.
+  - Everything from either channel goes through the session's one `Door`, under its lock. It holds motion and the wheel to the order of the clicks around them, by `edge`, and moving motion for 400 ms at most: a wait with no end freezes the pointer.
+  - ⚠️ A relative press names the counts of the last 100 ms (`COUNTS_NAMED_MS`), and the door puts in those that did not come. Never name more: what a poor link lost earlier the person has made up for by hand, and it would throw the pointer off its target at the click.
   - The motion channel's close releases nothing while the keys' channel lives.
 - ⚠️ An input is noted before it is injected (`input::noted`), and presence reads the idle clock before the notes. The other order makes the controller a person at the machine.
 

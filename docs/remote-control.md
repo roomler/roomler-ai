@@ -3545,7 +3545,7 @@ The arbiter opens the OS injector at the first event, then keeps it. If no backe
 | macOS | the Accessibility grant, read live with `AXIsProcessTrusted` | once a second |
 | Elsewhere | nothing to ask: only opening one tells (a Linux daemon before its display or `/dev/uinput` exists) | after 1 s, doubling to once a minute |
 
-A new session's first event looks at once, from the shortest wait again (`Regrant`, `agents/roomlerd/src/input/arbiter.rs:1777`; `os_grants_input`, `agents/roomlerd/src/input/mod.rs:707`).
+A new session's first event looks at once, from the shortest wait again (`Regrant`, `agents/roomlerd/src/input/arbiter.rs:1798`; `os_grants_input`, `agents/roomlerd/src/input/mod.rs:720`).
 
 ⚠️ A root daemon with no `DISPLAY` can never open enigo, so since #3787 its open is not tried. With no `DISPLAY`, x11rb answers `DisplayNotSet` before any I/O, and enigo printed that and `no successful connection` at ERROR on every try. `agents/roomlerd/src/input/no_display.rs` says why instead, once a session:
 
@@ -3601,7 +3601,7 @@ desktop's generation (`x_follow::opened_under`,
 `x_generation`); an injector that is no X client of the desktop records none.
 Before each of the arbiter's three lazy opens (the warm-up, an event's
 injection and a keep-busy move), and as the last step before it,
-`follow_the_desktop` (`agents/roomlerd/src/input/arbiter.rs:1864`) asks the
+`follow_the_desktop` (`agents/roomlerd/src/input/arbiter.rs:1885`) asks the
 gate (`x_follow::gate_at`, `x_follow.rs:130`):
 
 | The desktop | The cached injector | What happens |
@@ -3645,7 +3645,7 @@ server.
   input would reach the desktop's X server is left behind, and any other marked
   session is taken back. Again at the injection point, on the OS injector's
   branch and only for an injector that is an X client of the desktop
-  (`arbiter.rs:1983`), because the regrant can swap the injector and a route
+  (`arbiter.rs:2004`), because the regrant can swap the injector and a route
   can come or go inside one command. And at a shared pipeline's join (§5.1a).
 - **What a mark never touches.** Input that goes elsewhere: a portal or
   compositor route into a person's real desktop, and uinput. That is decided
@@ -3972,10 +3972,10 @@ On a channel that resends nothing, a lost key-up leaves the key down on the host
 
 | Channel | Kind | Carries |
 |---|---|---|
-| `input`, the first | `ordered: false, maxRetransmits: 0` | `mouse_move`, `mouse_rel`, `mouse_wheel`; a heartbeat and a bench probe |
-| `input`, the second | `ordered: true`, reliable | `key`, `key_text`, `sas`, `mouse_button`, `mouse_press`, `mouse_release`, and the `mouse_rel` gathered right before a relative press or release |
+| `input`, the first | `ordered: false, maxRetransmits: 0` | `mouse_move`, `mouse_rel`, `mouse_wheel`, and a bench probe |
+| `input`, the second | `ordered: true`, reliable | `key`, `key_text`, `sas`, `mouse_button`, `mouse_press`, `mouse_release` |
 
-Both have the same label. A device tells them apart by their kind, as negotiated (`is_keys_channel`, `agents/roomlerd/src/input/mod.rs:555`), so the one check of the INPUT right, which reads the label, covers both: a view-only session's channels are attached with no handler, whichever they are.
+Both have the same label. A device tells them apart by their kind, as negotiated (`is_keys_channel`, `agents/roomlerd/src/input/mod.rs:555`), so the one check of the INPUT right, which reads the label, covers both: nothing from a view-only session's channels is injected, whichever they are.
 
 **Who opens the second one.** A viewer does, and only for a device whose `AgentCaps.input` says `reliable-keys` (`agents/roomlerd/src/input/mod.rs:543`, matched by equality in `ui/src/composables/inputChannels.ts:15`). It never guesses by version, and it decides once a session.
 
@@ -3988,18 +3988,18 @@ Both have the same label. A device tells them apart by their kind, as negotiated
 
 An external session's viewer is not told the device's words, so it keeps one channel.
 
-**A click keeps its position.** Two channels do not keep each other's order. The device reads each on a task of its own, so motion and a click can swap places on a perfect network, and a click that is sent again comes a round trip late.
+**A click keeps its position.** Two channels do not keep each other's order. The device reads each on a task of its own, so motion and a click can swap places on a perfect network, and a click that is sent again comes late.
 
 - An absolute press or release says where it is, and the pointer goes there first.
-- A relative one (Pointer Lock, [relative-mouse.md](relative-mouse.md)) has no position. The viewer sends the counts gathered before it ahead of it, on the same channel.
-- For the motion around both, the viewer numbers every press and release of a button, `edge`, and gives each move the number of the last one before it (`createInputNumbers`, `ui/src/composables/inputChannels.ts:37`). The device's door reads the numbers (`Door::in_order`, `agents/roomlerd/src/input/door.rs:66`):
+- A relative one (Pointer Lock, [relative-mouse.md](relative-mouse.md)) has no position, so it names the counts sent right before it.
+- For the motion around both, the viewer numbers every press and release of a button, `edge`, and gives each move and each wheel step the number of the last one before it (`createInputNumbers`, `ui/src/composables/inputChannels.ts:45`). The device's door reads the numbers (`Door::in_order`, `agents/roomlerd/src/input/door.rs:78`):
 
 | Motion that comes | What the device does |
 |---|---|
 | with the number of the newest edge | injects it |
-| with an older number: a press or a release overtook it | drops it, like a lost one. It would drag what was just pressed, or pull the pointer back |
-| with a newer number: that press or release is not here yet | keeps it (the newest position, or the sum of the counts) and injects it right behind that edge. A pen would otherwise draw on past its own release |
-| the same, for more than 400 ms | injects it. A pointer never stands still for a click that waits behind a long paste; the click then lands late, at its own position |
+| with an older number: a press or a release overtook it | drops it, like a lost one: it would drag what was just pressed, or pull the pointer back. A wheel step still scrolls |
+| with a newer number: that press or release is not here yet | keeps it (the newest position, or the sum of the counts or the wheel steps) and injects it right behind that edge. A pen would otherwise draw on past its own release, and the wheel would scroll what is about to be clicked |
+| the same, and motion has waited for 400 ms | injects it. A pointer that moves never stands still for a click that waits behind a long paste. The click then lands late, at its own position, and the pointer goes back to where the person has it. A relative one lands where the pointer then is |
 
 ```mermaid
 sequenceDiagram
@@ -4015,11 +4015,23 @@ sequenceDiagram
     D->>Q: move to C
 ```
 
-The wheel has no number and never waits. Keys and motion are not ordered against each other: a Ctrl that is sent again can come after the wheel step it was meant for.
+**A relative press finds the pointer where the person had it.** Sent right behind a motion, it is often read first, and the door then drops that motion. So each `mouse_rel` has a number, `n`, and a press or a release names the ones sent in the last 100 ms, since the press or release before it:
 
-**One held set.** Both channels feed one session of the arbiter. The motion's channel closing releases nothing while the other lives: what is down is still down in the person's hand. The keys' channel closing releases all of it, and so does the session's end, once (`channel_closed`, `agents/roomlerd/src/input/arbiter.rs:1148`).
+```jsonc
+{"t":"mouse_rel","dx":5,"dy":0,"edge":0,"n":1}                                  // the first channel
+{"t":"mouse_rel","dx":7,"dy":1,"edge":0,"n":2}
+{"t":"mouse_press","btn":"left","edge":1,"counts":[[1,5,0],[2,7,1]]}            // the second one
+```
 
-⚠️ **What reliable costs.** On a lossy relay one lost key holds up the keys and clicks behind it until it is sent again, about a round trip. After an outage that the session survives, what was typed and clicked during it arrives at once, where it used to be lost. Motion does not wait, except for a click as above.
+The door injects the named counts that did not come, as one `mouse_rel` right ahead of the press (`Door::at_the_edge`). It knows the last 128 numbers, so none moves the pointer twice. What it cannot know, it leaves out. A press that names nothing is injected as it is.
+
+⚠️ Only the last 100 ms (`COUNTS_NAMED_MS`, `ui/src/composables/inputChannels.ts:28`), and never everything since the last click. In relative mode the person steers by the picture, so what a poor link lost a second ago they have already made up for by hand. Put in at the press, it would throw the pointer off what they aim at. So a count that is lost for longer stays lost, as it does on one channel. So does one that waited longer than that in a link that stood still, when a press overtakes it.
+
+Keys and motion are not ordered against each other: a Ctrl that is sent again can come after the wheel step it was meant for.
+
+**One held set.** Both channels feed one session of the arbiter. The motion's channel closing releases nothing while the other lives: what is down is still down in the person's hand. The keys' channel closing releases all of it, and lets the motion go on that waited for a click of that channel. The session's end releases all of it too, once (`channel_closed`, `agents/roomlerd/src/input/arbiter.rs:1156`).
+
+⚠️ **What reliable costs.** On a lossy relay one lost key holds up the keys and clicks behind it until it is sent again: a round trip at the least, and longer when nothing follows it, since only a timer then tells that it is lost. After an outage that the session survives, what was typed and clicked during it arrives at once, where it used to be lost. Motion does not wait, except for a click as above.
 
 ## 7. Signaling protocol (`rc:*` namespace)
 
@@ -10180,7 +10192,7 @@ to drop straight to VK_PACKET (which conhost ignores). Now
 - **FR-97 P3e, on both platforms:** `rc:layout.set` goes through the input
   arbiter, which refuses a session that may not type, and in exclusive mode
   anyone but the floor holder, as keep busy's switch does
-  (`agents/roomlerd/src/input/arbiter.rs:1323`). Before, a view-only session
+  (`agents/roomlerd/src/input/arbiter.rs:1344`). Before, a view-only session
   could switch the host's layout. And the current snapshot goes out once when
   the control DC opens (`agents/roomlerd/src/peer.rs:1335`): the emitter
   starts before the channel does, so the snapshot it starts with found no

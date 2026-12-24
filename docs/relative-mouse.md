@@ -211,8 +211,8 @@ relative event notes remote input, so keep busy and display match read it as the
 person's.
 
 A `mouse_press` has no position, so what comes before it matters. Where the device takes buttons on a
-channel of their own, the viewer sends the counts gathered before a press or a release on that channel
-too, right ahead of it ([remote-control.md §6.5](remote-control.md#65-two-input-channels-3316)).
+channel of their own, a press can come ahead of the motion sent right before it. It names that motion,
+and the device puts in what is not there yet ([remote-control.md §6.5](remote-control.md#65-two-input-channels-3316)).
 
 ## Switching it off
 
@@ -226,7 +226,7 @@ too, right ahead of it ([remote-control.md §6.5](remote-control.md#65-two-input
 
 - It never reads input on the host. The agent only injects; there is no hook and no raw-input reader in
   `roomlerd` (FR-92's rule). A unit test scans the relative-mouse code for any of them
-  ([`input/mod.rs:1146`](../agents/roomlerd/src/input/mod.rs#L1146) `fr109_relative_mouse_reads_no_input`).
+  ([`input/mod.rs:1159`](../agents/roomlerd/src/input/mod.rs#L1159) `fr109_relative_mouse_reads_no_input`).
 - No ghost cursor in relative mode: other viewers see the host's own cursor in the picture.
 - The host's pointer speed and acceleration settings are not changed.
 - Not measured on macOS: an app that reads the GameController framework (`GCMouse`). It reads the mouse

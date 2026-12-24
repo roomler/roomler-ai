@@ -715,7 +715,8 @@ impl ArbiterState {
     }
 
     /// A switch to exclusive leaves the floor to `session`: what every other
-    /// one holds, to let go of now. Nothing on a switch to free.
+    /// one holds, to let go of now. What `session` holds too stays down on the
+    /// host: its own release still comes. Nothing on a switch to free.
     fn release_the_others(
         &mut self,
         session: ObjectId,
@@ -724,11 +725,17 @@ impl ArbiterState {
         if mode == Mode::Free {
             return Vec::new();
         }
+        let own = self.sessions.get(&session).map(|c| c.held.clone());
+        let own = own.unwrap_or_default();
         let others: Vec<_> = self.sessions.keys().copied().collect();
         others
             .into_iter()
             .filter(|other| *other != session)
-            .map(|other| (other, self.release_held(other)))
+            .map(|other| {
+                let mut releases = self.release_held(other);
+                releases.retain(|m| Held::let_go_by(m).is_none_or(|held| !own.contains(&held)));
+                (other, releases)
+            })
             .collect()
     }
 
@@ -1144,35 +1151,48 @@ impl Arbiter {
     /// without removing it from the participants rail. #3316 — not when it
     /// carried the motion alone (`keys` is `false`, and the keys' channel
     /// lives): what is down is still down in the person's hand, and its
-    /// release still comes.
-    fn channel_closed(&self, session: ObjectId, keys: bool) {
+    /// release still comes. Motion that waited for a press or a release of the
+    /// keys' channel waits for nothing now: it goes on, behind the letting go.
+    fn channel_closed(&self, session: ObjectId, keys: bool, seen: Observed) {
         let mut doors = self.doors();
+        let mut waited = Vec::new();
         if let Some(door) = doors.get_mut(&session) {
             if door.keys_apart && !keys {
                 return;
             }
             door.keys_apart = false;
             door.all_let_go();
+            waited = door.waits_no_more();
         }
         self.tx.send(Cmd::ReleaseHeld { session });
+        if !seen.holds() {
+            for msg in waited {
+                self.tx.send(Cmd::Event { session, msg });
+            }
+        }
     }
     /// A session's control DC opened — (re)deliver `rc:control.state`.
     pub fn control_ready(&self, session: ObjectId) {
         self.tx.send(Cmd::ControlReady { session });
     }
     /// #3316 — the road of one of a session's input channels to the worker,
-    /// which follows the session's reading of the host's lock (`lock`) from now
-    /// on. `keys`: the channel is the one for keys and buttons (it is reliable
-    /// and ordered), beside one for motion.
+    /// which follows the session's reading of the host's lock (`lock`) from its
+    /// first channel on: every channel of a session has the same one. `keys`:
+    /// the channel is the one for keys and buttons (it is reliable and
+    /// ordered), beside one for motion.
     pub fn session_input(
         &self,
         session: ObjectId,
         lock: tokio::sync::watch::Receiver<Observed>,
         keys: bool,
     ) -> SessionInput {
-        self.follow_lock(session, lock.clone());
-        if keys && let Some(door) = self.doors().get_mut(&session) {
-            door.keys_apart = true;
+        // No door: the session may not input, or it is over. Nothing of it
+        // reaches the worker, so there is nothing to follow.
+        if let Some(door) = self.doors().get_mut(&session) {
+            if !std::mem::replace(&mut door.follows_lock, true) {
+                self.follow_lock(session, lock.clone());
+            }
+            door.keys_apart |= keys;
         }
         SessionInput {
             arbiter: self.clone(),
@@ -1281,7 +1301,8 @@ impl SessionInput {
     /// The channel closed. What the session still holds is let go, once, by
     /// the channel that carries its keys and buttons, or by the session's end.
     pub fn closed(&self) {
-        self.arbiter.channel_closed(self.session, self.keys);
+        let seen = *self.lock.borrow();
+        self.arbiter.channel_closed(self.session, self.keys, seen);
     }
 
     fn takes_at(&self, frame: impl Into<Frame>, now: Instant) -> bool {
@@ -2365,7 +2386,8 @@ impl Arbiter {
         self.came(session, seen, msg, Instant::now());
     }
     fn release_held(&self, session: ObjectId) {
-        self.channel_closed(session, true);
+        let free = Observed::user_desktop(crate::lock_state::LockState::Unlocked);
+        self.channel_closed(session, true, free);
     }
 }
 

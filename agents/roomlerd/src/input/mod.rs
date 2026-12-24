@@ -562,15 +562,28 @@ pub struct Frame {
     #[serde(flatten)]
     pub msg: InputMsg,
     /// #3316 — on a button's press or release its number, which the viewer
-    /// counts from 1; on motion the number of the last one sent before it. Only
-    /// a viewer that uses two channels sends it.
+    /// counts from 1; on motion and the wheel the number of the last one sent
+    /// before it. Only a viewer that uses two channels sends it.
     #[serde(default)]
     pub edge: Option<u64>,
+    /// #3316 — on a `mouse_rel` its own number, from 1.
+    #[serde(default)]
+    pub n: Option<u64>,
+    /// #3316 — on a press or a release, the `mouse_rel` sent on the motion's
+    /// channel in the last moments before it, each as `[n, dx, dy]`. The two
+    /// channels have no common order, so it can come ahead of them.
+    #[serde(default)]
+    pub counts: Vec<(u64, i32, i32)>,
 }
 
 impl From<InputMsg> for Frame {
     fn from(msg: InputMsg) -> Self {
-        Self { msg, edge: None }
+        Self {
+            msg,
+            edge: None,
+            n: None,
+            counts: Vec::new(),
+        }
     }
 }
 
