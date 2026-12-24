@@ -933,16 +933,16 @@ impl Cmd {
     /// the process. One event does too, the release of what its session has
     /// down: its [`Door`] knows ([`CmdSender::send_past`]).
     fn always_arrives(&self) -> bool {
-        match self {
+        matches!(
+            self,
             Cmd::Open { .. }
-            | Cmd::Close { .. }
-            | Cmd::ReleaseHeld { .. }
-            | Cmd::ControlReady { .. }
-            | Cmd::LockRow { .. }
-            | Cmd::LockMoved { .. }
-            | Cmd::HoldOver { .. } => true,
-            _ => false,
-        }
+                | Cmd::Close { .. }
+                | Cmd::ReleaseHeld { .. }
+                | Cmd::ControlReady { .. }
+                | Cmd::LockRow { .. }
+                | Cmd::LockMoved { .. }
+                | Cmd::HoldOver { .. }
+        )
     }
 }
 
