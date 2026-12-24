@@ -35,8 +35,9 @@ pub const PASSED: Duration = Duration::from_millis(1500);
 /// common one. The service is stopped when nobody has come back for this long.
 pub const ROUND: Duration = Duration::from_secs(11);
 /// How often the desktop app of a signed-in person runs `roomlerd service status`
-/// (`pollStatus`, `front/app.js`): a run of our program that is no child of the
-/// service, 0.1 to 0.7 s long. So the next one is known, and the stop goes between two.
+/// (`pollStatus`, `front/app.js`): a run of our program that is the app's own, whoever
+/// started the app, 0.1 to 0.7 s long. So the next one is known, and the stop goes
+/// between two.
 pub const APP_ROUND: Duration = Duration::from_secs(10);
 /// How long the app's next run has to be off then: the stop and both looks, with room.
 pub const CLEAR_FOR: Duration = Duration::from_secs(4);
@@ -72,7 +73,8 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     pub pid: u32,
-    /// The service's host, or a program of ours that descends from it.
+    /// The service's host, or a program of ours it started, itself or through programs
+    /// of ours alone.
     pub ours: bool,
     /// The desktop app, or a program it started.
     pub app: bool,
@@ -92,6 +94,10 @@ pub trait Machine {
     /// The pid of the service's host, where the service runs, may be stopped by
     /// this install and could be started again. Otherwise the reason.
     fn stoppable(&self) -> Result<u32, String>;
+    /// Whether the service's entry is not marked for deletion: a marked one goes when
+    /// its service stops. The question is a change that changes nothing, so it is put
+    /// before the watch and before the stop, not with every look.
+    fn changeable(&self) -> Result<(), String>;
     fn state(&self) -> Result<State, String>;
     /// Every process that has a file of ours open.
     fn users(&self, host: u32) -> Result<Vec<User>, String>;
@@ -146,6 +152,7 @@ struct Stay {
 /// the service running.
 fn a_quiet_moment(m: &impl Machine) -> Result<Quiet, String> {
     m.stoppable()?;
+    m.changeable()?;
     let began = m.now();
     let app = m.app_runs();
     let mut launcher_for = Duration::ZERO;
@@ -242,6 +249,7 @@ fn stop(m: &impl Machine) -> Result<String, String> {
         watched,
         seen,
     } = a_quiet_moment(m)?;
+    m.changeable()?;
     m.remember(true)?;
     let began = m.now();
     if let Err(why) = m.stop() {
@@ -360,6 +368,12 @@ mod tests {
         /// From the stop on, however long it took to come to it.
         holder_after_the_stop: bool,
         stoppable: Result<u32, String>,
+        /// From when the service is disabled, and from when its entry is marked for
+        /// deletion.
+        disabled: Option<Duration>,
+        marked: Option<Duration>,
+        /// How often it was asked for that mark.
+        asked_to_change: Cell<u32>,
         users_fail_after_the_stop: bool,
         start_fails: bool,
         remembered: Cell<bool>,
@@ -383,6 +397,9 @@ mod tests {
                 launcher_by_hand: false,
                 holder_after_the_stop: false,
                 stoppable: Ok(HOST),
+                disabled: None,
+                marked: None,
+                asked_to_change: Cell::new(0),
                 users_fail_after_the_stop: false,
                 start_fails: false,
                 remembered: Cell::new(false),
@@ -426,7 +443,17 @@ mod tests {
             self.app
         }
         fn stoppable(&self) -> Result<u32, String> {
+            if self.disabled.is_some_and(|from| self.now() >= from) {
+                return Err("the service is disabled".to_string());
+            }
             self.stoppable.clone()
+        }
+        fn changeable(&self) -> Result<(), String> {
+            self.asked_to_change.set(self.asked_to_change.get() + 1);
+            if self.marked.is_some_and(|from| self.now() >= from) {
+                return Err("marked for deletion".to_string());
+            }
+            Ok(())
         }
         fn state(&self) -> Result<State, String> {
             if let Some((at, to)) = self.settles.get()
@@ -528,6 +555,7 @@ mod tests {
         assert!(m.remembered.get(), "the end of the install has to know");
         assert_eq!(m.users(HOST), Ok(vec![]), "the host is gone");
         assert!(m.now() < QUIET + S(2), "{:?}", m.now());
+        assert_eq!(m.asked_to_change.get(), 2, "a write, so not in every look");
 
         // The host says STOPPED and takes 3 s to go, with what it started.
         let m = Script {
@@ -757,6 +785,23 @@ mod tests {
         assert_eq!(m.acts(), [""; 0]);
         assert_eq!(m.now(), Duration::ZERO, "and nothing waits for it");
         assert!(m.said().contains("error 5"), "{}", m.said());
+
+        // A disabled service would not start again, and one marked for deletion goes
+        // with its stop: from before the install, or since a moment in the watch.
+        for (from, waited) in [(S(0), S(0)), (S(2), S(4))] {
+            for (disabled, marked) in [(Some(from), None), (None, Some(from))] {
+                let m = Script {
+                    disabled,
+                    marked,
+                    ..Script::default()
+                };
+                stop_first(&m);
+                assert_eq!(m.acts(), [""; 0], "from {from:?}: {}", m.said());
+                assert_eq!(m.state(), Ok(State::Running));
+                assert!(!m.remembered.get());
+                assert!(m.now() <= waited, "from {from:?}: {:?}", m.now());
+            }
+        }
     }
 
     #[test]

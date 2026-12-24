@@ -2068,7 +2068,7 @@ there, by an action of the NEW package: it counts from the first update INTO a r
 
 | Action | Runs | Does |
 |---|---|---|
-| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:951`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:116`, `stop_first`) |
+| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:951`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:122`, `stop_first`) |
 | `StartServiceAfterError`, `StartServiceAfterCancel` (`main.wxs:954`) | as an install ends in an error or is cancelled, after its rollback | start the service, where `StopServiceFirst` stopped it and it does not run yet. A service a person had stopped before stays stopped |
 
 ```mermaid
@@ -2090,10 +2090,11 @@ flowchart TD
   step waits for the end of those processes, up to 35 s from the stop.
 - **Who has a file open is asked of the file system** (`service.rs:238`, `using`): the same
   question Restart Manager puts, without its session. It names a plain handle, a loaded library and a
-  running program by their pid, whatever they share. Ours is the service's host, and of what it
-  started only what runs from a file of the package. Over 1,400 processes it takes 0.2 s, and one
-  that is not answered within 5 s counts as somebody else's. The line in the installer's log names
-  everybody else by program, pid and parent.
+  running program by their pid, whatever they share. Ours is the service's host and what runs from a
+  file of the package, where the host started it itself or through such programs alone. With another
+  program between, as a shell or the desktop app, it is that program's. Over 1,400 processes the question
+  takes 0.2 s, and one that is not answered within 5 s counts as somebody else's. The line in the
+  installer's log names everybody else by program, pid and parent.
 - **It picks its moment.** A program that opens a file of ours for a moment can be there in one of the
   looks, and then the service is away for all of it. So the action first watches for 3 s, with the
   service running. Somebody who was there and left is given 11 s to come back. Whoever stays for 5 s, or
@@ -2101,8 +2102,9 @@ flowchart TD
   as before #5196.
 - **The desktop app is such a program.** A signed-in person's app runs `roomlerd service status` every
   10 s (`agents/roomler-desktop/src/front/app.js:192`): on one busy PC 47 of 57 took under 0.5 s, the
-  longest 2 s (2026-12-24). They are the app's children, not the service's. So with the app running the
-  action waits for one of them, 11 s at most, and stops the service where the next is 4 s off or more. A
+  longest 2 s (2026-12-24). They are the app's, not the service's, also where the service's host has
+  started the app, as it does after an install and each time it has replaced the app with a newer one. So
+  with the app running the action waits for one of them, 11 s at most, and stops the service where the next is 4 s off or more. A
   virus scanner that opens the file of each new process is there with it, and counts as the same visit.
 - **It waits for the updater**, because that starts the watcher of its install only after
   `msiexec`: 1 to 5 s later, and its process was gone after up to 11 s (one PC, seven updates). A stop
@@ -2125,13 +2127,20 @@ service at the first moment without anybody:
 | 0.2 s, 6 s | 2 of 60 | 0 of 40 |
 | 0.4 s, 10 s, as the app's poll | 4 of 150 | 0 of 120, and 0 of 120 with 0.1 and 0.7 s |
 
+⚠️ **Those are a hosted runner's numbers, with about 135 processes. On a busy PC the watch sees less.** One
+of its questions took 0.33 s with 1,764 processes, and a visit shorter than that can fall between two. There,
+with the service played by a test, it did not see enough of a visit of 0.05 s every 0.3 s in 1 of 3 tries, of
+0.05 s every 1 s in 4 of 6 and of 0.1 s every 2.5 s in 7 of 8, and stopped the service. By a simulation with
+those times a look then comes with the service away in up to about 10 % of such installs. That costs what the
+limits below say, and the update takes no longer than before #5196.
+
 **Whom the question can name, besides a stranger.** Its files are the package's: the three programs, the
 four libraries, the licence and the readme in the install folder.
 
 | Of ours | Named? |
 |---|---|
-| the service's host, its worker, netd, the encoder probes | ours: the host and what it started from a file of the package. Their end is waited for |
-| the desktop app | not for itself. It has its C runtime built in and loads none of our files; the programs of its window (WebView2) run from their own folder. Its runs of `roomlerd` are named, see above. A library of somebody else's in its process, as a shell extension in a file dialog, can take `vcruntime140.dll` from the folder the app runs from: then the app is named, and Windows Installer would look too |
+| the service's host, its worker, netd, the encoder probes | ours: the host and what it started, through programs of the package alone. Their end is waited for |
+| the desktop app | not for itself. It has its C runtime built in and loads none of our files; the programs of its window (WebView2) run from their own folder. Its runs of `roomlerd` are named, whoever started the app, see above. A library of somebody else's in its process, as a shell extension in a file dialog, can take `vcruntime140.dll` from the folder the app runs from: then the app is named, and Windows Installer would look too |
 | a `roomlerd` of ours that the service did not start, or whose parent is gone: an orphan, `roomlerd run` in a terminal | yes, as somebody else's. The service's own step does not end it either |
 | the command line program in an open console, a session of `roomler ssh` for one | yes, for as long as it runs |
 | the updater that started the install | waited for, by its pid. So is a `roomlerd self-update` a person ran |
@@ -2143,8 +2152,8 @@ Whoever is named leaves the update as slow as before #5196, and nothing worse.
 
 - Over a file that somebody else's program has open, or opens again and again, an update is as slow as
   before, because Windows Installer looks either way. The service runs through both looks and stops for its own step alone.
-- **A program that opens one of our files less often than every 3 s is not always seen by the watch.** If its
-  next visit falls right into the start of a look (two moments, under 0.1 s and about 0.3 s after the
+- **A program that opens one of our files less often than every 3 s is not always seen by the watch**, nor, on a
+  busy PC, one whose visits are shorter than one question. If its next visit falls right into the start of a look (two moments, under 0.1 s and about 0.3 s after the
   service has stopped), the device is offline for as long as the look takes, and comes back by itself: 2 s
   with 135 processes, 209 s for both looks with the 300 programs above. The update takes no longer than
   before #5196. In the lab, with 0.1 s every 4 s, that was 2 of 40 installs in two runs and none of 40 in a
@@ -2171,7 +2180,7 @@ installer-smoke measures both looks in the verbose log
 `/passive`, a repair, runs that fail early, fail late and are cancelled, a service a person had
 stopped, a run without the right, and somebody else's program that has the file open before the
 question, comes during the stop or comes after it, comes and goes, or runs `roomlerd` every 10 s as the app
-does. The same package without each of the actions is the
+does, started by the script and as a child of the service's host. The same package without each of the actions is the
 control. `next-update.ps1` reads the same from an update by the newest published release's own updater.
 
 #### The mode a rollback puts back (#5113)

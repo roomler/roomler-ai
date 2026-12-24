@@ -51,7 +51,56 @@ function Start-Holder([string]$label, [int]$secondsAfterTheStop = 0) {
   if ($p.HasExited -or -not (Test-Path -LiteralPath $flag)) { throw "${label}: the holder did not open $exe, so this cell proves nothing" }
   [pscustomobject]@{ P = $p; Flag = $flag }
 }
-function Stop-Holder($h) { Set-Content -LiteralPath "$($h.Flag).stop" -Value 'stop'; $null = $h.P.WaitForExit(10000) }
+# Its process has ended with this, and so has its handle.
+function Stop-Holder($h) {
+  Set-Content -LiteralPath "$($h.Flag).stop" -Value 'stop'
+  if (-not $h.P.WaitForExit(10000)) { throw "the holder (pid $($h.P.Id)) did not end within 10 s, so roomlerd.exe is still held" }
+}
+
+# Whether somebody keeps a file from being moved away, asked as the updater asks
+# (`is_held`, agents/roomlerd/src/held_files.rs), and who has it open, whatever they
+# share, asked as the package asks (`using_one`, agents/roomler-msi-ca/src/service.rs).
+Add-Type -Namespace Smoke -Name OpenFile -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint how, uint flags, IntPtr template);
+[DllImport("ntdll.dll")] static extern int NtQueryInformationFile(Microsoft.Win32.SafeHandles.SafeFileHandle file, [Out] IntPtr[] io, [Out] IntPtr[] answer, int size, int what);
+public static bool IsHeld(string path) {
+  using (var file = CreateFileW(path, 0x10000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) return file.IsInvalid && Marshal.GetLastWin32Error() == 32;
+}
+public static int[] Pids(string path) {
+  using (var file = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+    var answer = new IntPtr[1024];
+    if (file.IsInvalid || NtQueryInformationFile(file, new IntPtr[2], answer, answer.Length * IntPtr.Size, 47) < 0) return new int[0];
+    var pids = new int[(int)(answer[0].ToInt64() & 0xffff)];
+    for (int i = 0; i < pids.Length; i++) pids[i] = (int)answer[i + 1].ToInt64();
+    return pids;
+  }
+}
+'@
+# Everybody else who has roomlerd.exe open now: not this script, nor who runs from it.
+function Get-OpenBy {
+  $by = @(foreach ($id in [Smoke.OpenFile]::Pids($exe)) {
+    if ($id -eq $PID) { continue }
+    $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+    if ($p.Path -ne $exe) { "$(if ($p) { $p.ProcessName } else { 'a process that is gone' }) ($id)" }
+  })
+  if ($by) { $by -join ', ' } else { 'nobody any more' }
+}
+# Until nobody has kept roomlerd.exe from being moved away for 2 s: the holder has ended,
+# and a scan that came meanwhile too. It says who that was.
+function Wait-LetGo([string]$label) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $free = $null; $who = @()
+  while ($null -eq $free -or $clock.Elapsed.TotalSeconds - $free -lt 2) {
+    if ([Smoke.OpenFile]::IsHeld($exe)) {
+      $free = $null
+      $now = Get-OpenBy
+      if ($who -notcontains $now) { $who += $now; Write-Host ("{0}: {1:n1} s after the holder, roomlerd.exe is held by {2}" -f $label, $clock.Elapsed.TotalSeconds, $now) }
+      if ($clock.Elapsed.TotalSeconds -ge 60) { throw "${label}: 60 s after the holder has ended roomlerd.exe is still held, by $now; seen meanwhile: $($who -join ' | ')" }
+    } elseif ($null -eq $free) { $free = $clock.Elapsed.TotalSeconds }
+    Start-Sleep -Milliseconds 50
+  }
+  Write-Host ("{0}: roomlerd.exe is free since {1:n1} s after the holder" -f $label, $free)
+}
 
 $wrong = @()
 function Add-Wrong([string]$what) { $script:wrong += $what; Write-Host "::error title=#5122, a held file::$what" }

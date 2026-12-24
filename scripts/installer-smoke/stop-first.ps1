@@ -14,11 +14,12 @@
 #   scan <file> <flag> <ms> <every ms> now|image <first ms>   has it open so long, again
 #                                     and again
 #   bring <file> <flag>               starts `hold ... now`, and leaves once it holds
+#   under <pid> <program> <arguments> starts it as a child of that process, with its token
 #   watch <out> <stop>                every change of the service's state, with its time
 #   cancel <msi> <log> <action>       a silent install, cancelled as <action> starts
 $otherExe = Join-Path $env:RUNNER_TEMP 'smoke-other.exe'
 @'
-using System; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices; using System.ServiceProcess; using System.Threading;
+using System; using System.Diagnostics; using System.IO; using System.Runtime.InteropServices; using System.ServiceProcess; using System.Text; using System.Threading;
 [assembly: System.Reflection.AssemblyTitle("smoke-other")]
 static class P {
   delegate int Ui(IntPtr context, uint type, [MarshalAs(UnmanagedType.LPWStr)] string message);
@@ -29,6 +30,25 @@ static class P {
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct StartInfo { public int cb; public string a, b, c; public int d, e, f, g, h, i, j, k; public short l, m; public IntPtr n, o, p, q; }
   [StructLayout(LayoutKind.Sequential)] struct ProcessInfo { public IntPtr process, thread; public int pid, tid; }
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessW(string app, string line, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr env, string dir, ref StartInfo start, out ProcessInfo made);
+  [StructLayout(LayoutKind.Sequential)] struct StartInfoEx { public StartInfo info; public IntPtr list; }
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessW(string app, StringBuilder line, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr env, string dir, ref StartInfoEx start, out ProcessInfo made);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint rights, bool inherit, int pid);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr what, IntPtr value, IntPtr size, IntPtr was, IntPtr returned);
+  static void Check(bool ok, string what) { if (!ok) throw new InvalidOperationException(what + ": error " + Marshal.GetLastWin32Error()); }
+  static int Under(int pid, string program, string arguments) {
+    try { Process.EnterDebugMode(); } catch (System.ComponentModel.Win32Exception) { } // a process of SYSTEM's needs it
+    IntPtr parent = OpenProcess(0x80, false, pid), size = IntPtr.Zero, value = Marshal.AllocHGlobal(IntPtr.Size); // PROCESS_CREATE_PROCESS
+    Check(parent != IntPtr.Zero, "opening process " + pid);
+    Marshal.WriteIntPtr(value, parent);
+    InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+    var start = new StartInfoEx(); start.info.cb = Marshal.SizeOf(typeof(StartInfoEx)); start.list = Marshal.AllocHGlobal(size); ProcessInfo made;
+    Check(InitializeProcThreadAttributeList(start.list, 1, 0, ref size), "the attribute list");
+    Check(UpdateProcThreadAttribute(start.list, 0, (IntPtr)0x20000, value, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero), "the parent"); // PROC_THREAD_ATTRIBUTE_PARENT_PROCESS
+    // EXTENDED_STARTUPINFO_PRESENT, DETACHED_PROCESS
+    Check(CreateProcessW(program, new StringBuilder("\"" + program + "\" " + arguments), IntPtr.Zero, IntPtr.Zero, false, 0x80000 | 8, IntPtr.Zero, null, ref start, out made), "starting " + program);
+    return 0;
+  }
   static string State() { try { return new ServiceController("Roomler").Status.ToString(); } catch (InvalidOperationException) { return "Absent"; } }
   // The file open, by this process or as a program of its own: suspended (4), so it
   // never runs a line.
@@ -46,6 +66,10 @@ static class P {
   }
   static void Say(string flag, int pid) { File.WriteAllText(flag, DateTime.Now.ToString("HH:mm:ss.fff") + " " + pid); }
   static int Main(string[] a) {
+    if (a[0] == "under") {
+      try { return Under(int.Parse(a[1]), a[2], a[3].Replace('\'', '"')); }
+      catch (InvalidOperationException e) { Console.WriteLine(e.Message); return 4; }
+    }
     if (a[0] == "hold") {
       while (a[3] == "stopping" && State() == "Running") { if (File.Exists(a[2] + ".stop")) return 2; Thread.Sleep(1); }
       using (var held = new Held(a[1], a[3])) {
@@ -105,10 +129,16 @@ function Start-Other([string]$label, [string]$when) {
   if ($when -ne 'stopping') { foreach ($i in 1..200) { if (Test-Path -LiteralPath $flag) { break }; Start-Sleep -Milliseconds 50 } }
   $flag
 }
-function Start-Scan([string]$label, [int]$long, [int]$every, [string]$how = 'now', [int]$first = 0, [string]$program = $otherExe) {
+function Start-Scan([string]$label, [int]$long, [int]$every, [string]$how = 'now', [int]$first = 0, [string]$program = $otherExe, [int]$under = 0) {
   $flag = Join-Path $env:RUNNER_TEMP "$label.other"
-  $p = Start-Process -FilePath $program -ArgumentList "scan `"$exe`" `"$flag`" $long $every $how $first" -PassThru -WindowStyle Hidden
-  $null = $p.Handle
+  $scan = "scan '$exe' '$flag' $long $every $how $first"
+  if ($under) {
+    & $otherExe under $under $program $scan | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "${label}: $program could not be started as a child of process $under, so this cell proves nothing" }
+  } else {
+    $p = Start-Process -FilePath $program -ArgumentList $scan.Replace("'", '"') -PassThru -WindowStyle Hidden
+    $null = $p.Handle
+  }
   $flag
 }
 # Whether the program had the file open, and left by itself: nobody ended it.
@@ -117,7 +147,12 @@ function Stop-Other([string]$label, [string]$flag) {
   Write-Host "${label}: the other program has had roomlerd.exe open since $(Get-Content -LiteralPath $flag -Raw)"
   Set-Content -LiteralPath "$flag.stop" -Value 'stop'
   foreach ($i in 1..100) {
-    if (Test-Path -LiteralPath "$flag.left") { Write-Host "${label}: it left by itself, after $(Get-Content -LiteralPath "$flag.left" -Raw)"; return }
+    if (Test-Path -LiteralPath "$flag.left") {
+      $times = Get-Content -LiteralPath "$flag.left" -Raw
+      Write-Host "${label}: it left by itself, after $times"
+      if ($times -like '0 times*') { Add-Wrong "${label}: the other program never got roomlerd.exe open, so this cell proves nothing" }
+      return
+    }
     Start-Sleep -Milliseconds 50
   }
   Add-Wrong "${label}: the other program was ended"
@@ -223,6 +258,7 @@ $installed = $m
 # 2. A repair, and an update that shows its progress.
 $r = Measure-Run 'first-3-repair' { Invoke-Run 'first-3-repair' "/fa `"$installed`" /qn" }
 if ($r.Exit -notin 0, 3010) { Add-Wrong "first-3-repair: exit $($r.Exit)" }
+Assert-Looks 'first-3-repair' $r 1 $true
 Assert-Runs 'first-3-repair' $r '0.4.9403'
 $m = New-Next 'first-4'
 $r = Measure-Run 'first-4-passive' { Invoke-Run 'first-4-passive' "/i `"$m`" /passive /norestart" }
@@ -350,18 +386,29 @@ foreach ($s in @(50, 300, 'has had files of ours open for'), @(100, 2500, 'opens
 
 # 10. The desktop app of a signed-in person runs roomlerd.exe for its state, every 10 s.
 #     The stop and both looks go between two of these runs. Here they last 0.4 s, and
-#     the first comes while the action watches.
+#     the first comes while the action watches. After an install or an update it is the
+#     service's host that has started the app: then these runs come from the host too,
+#     through the app, and are still not the service's. The host starts it only for
+#     somebody who is signed in, so here this script makes the app the host's child.
 $app = Join-Path $env:RUNNER_TEMP 'roomler-desktop.exe'
 Copy-Item -LiteralPath $otherExe -Destination $app -Force
-$m = New-Next 'first-14-app'
-$flag = Start-Scan 'first-14-app' 400 10000 'image' 2000 $app
-$r = Measure-Run 'first-14-app' { Invoke-Run 'first-14-app' "/i `"$m`" /qn /norestart" }
-Stop-Other 'first-14-app' $flag
-if ($r.Exit -notin 0, 3010) { Add-Wrong "first-14-app: exit $($r.Exit)" }
-Assert-Looks 'first-14-app' $r 2 $false
-Assert-Said 'first-14-app' $r 'the service is stopped.*at our files meanwhile: roomlerd\.exe'
-if ($r.Stops -ne 1) { Add-Wrong "first-14-app: the service stopped $($r.Stops) times" }
-Assert-Runs 'first-14-app' $r "0.4.94$('{0:d2}' -f $n)"
+foreach ($by in 'script', 'service') {
+  $label = "first-14-app-of-the-$by"
+  $m = New-Next $label
+  $parent = if ($by -eq 'service') { Get-ServicePid } else { $PID }
+  $flag = Start-Scan $label 400 10000 'image' 2000 $app $(if ($by -eq 'service') { $parent } else { 0 })
+  $is = @(Get-CimInstance Win32_Process -Filter "Name='roomler-desktop.exe'" -OperationTimeoutSec 30)
+  Write-Host "${label}: the app is process $($is.ProcessId -join ', '), and its parent $($is.ParentProcessId -join ', '); want $parent"
+  if ($is.Count -ne 1 -or $is[0].ParentProcessId -ne $parent) { Add-Wrong "${label}: the app is not a child of process $parent, so this cell proves nothing" }
+  $r = Measure-Run $label { Invoke-Run $label "/i `"$m`" /qn /norestart" }
+  Stop-Other $label $flag
+  if ($r.Exit -notin 0, 3010) { Add-Wrong "${label}: exit $($r.Exit)" }
+  Assert-Looks $label $r 2 $false
+  Assert-Said $label $r 'the service is stopped.*at our files meanwhile: .*roomlerd\.exe \(\d+, parent roomler-desktop\.exe\)'
+  if ($r.Stops -ne 1) { Add-Wrong "${label}: the service stopped $($r.Stops) times" }
+  Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
+  $null = Wait-Process -Name 'roomler-desktop' -Timeout 10 -ErrorAction SilentlyContinue
+}
 
 # 11. An install started without an administrator's rights, which policy lets through: our
 #    action runs with the rights of whoever started it, and those do not stop a service.

@@ -351,11 +351,20 @@ fn same_path(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-/// Whether `pid` was started by `host`, or by a process that was.
-fn descends(all: &HashMap<u32, Process>, pid: u32, host: u32) -> bool {
+/// Whether `host` started `pid`, itself or through programs of the package alone. The
+/// host and its worker start the desktop app too, and a session's shell: what those
+/// run is theirs, also where it is a file of the package. The host itself is not
+/// asked about: an earlier install can have moved its file aside.
+fn descends(
+    all: &HashMap<u32, Process>,
+    pid: u32,
+    host: u32,
+    runs_ours: impl Fn(u32, &str) -> bool,
+) -> bool {
     let mut at = pid;
     for _ in 0..32 {
         match all.get(&at) {
+            Some(p) if !runs_ours(at, &p.name) => return false,
             Some(p) if p.parent == host => return true,
             Some(p) if p.parent != 0 && p.parent != at => at = p.parent,
             _ => return false,
@@ -365,19 +374,18 @@ fn descends(all: &HashMap<u32, Process>, pid: u32, host: u32) -> bool {
 }
 
 /// Whose process `pid` is, by the processes before and after the question.
-/// `runs_ours`: whether a process of that name runs one of the package's files.
+/// `runs_ours`: whether that process, of that name, runs one of the package's files.
 fn user(
     all: &HashMap<u32, Process>,
     pid: u32,
     host: u32,
-    runs_ours: impl Fn(&str) -> bool,
+    runs_ours: impl Fn(u32, &str) -> bool,
 ) -> User {
     let process = all.get(&pid);
     let is_app = |p: &Process| p.name.eq_ignore_ascii_case(APP);
-    let started_by_us = |p: &Process| descends(all, pid, host) && runs_ours(&p.name);
     User {
         pid,
-        ours: pid == host || process.is_some_and(started_by_us),
+        ours: pid == host || descends(all, pid, host, runs_ours),
         app: process.is_some_and(|p| is_app(p) || all.get(&p.parent).is_some_and(is_app)),
         name: process.map_or_else(|| "a process that is gone".to_string(), |p| p.name.clone()),
         parent: process.and_then(|p| Some(all.get(&p.parent)?.name.clone())),
@@ -412,8 +420,8 @@ impl<'a> Live<'a> {
     }
 
     /// By its path, and by its name while Windows does not tell that: of a program that
-    /// is just starting or ending, as the service's probes of the encoders do. Asked
-    /// only of what the service started, and of what started this install. The worst a
+    /// is just starting or ending, as the service's probes of the encoders do. It counts
+    /// only for what the service started, and for what started this install. The worst a
     /// foreign program of the same name can do there: the service stops while that one
     /// has a file of ours open, the question after the stop finds it, and the service
     /// starts again a few seconds later. As a launcher it is waited for, 30 s at most.
@@ -464,8 +472,11 @@ impl Machine for Live<'_> {
         if is_disabled(&service)? {
             return Err("the service is disabled, so it could not be started again".to_string());
         }
-        changeable(&service)?;
         Ok(status.dwProcessId)
+    }
+
+    fn changeable(&self) -> Result<(), String> {
+        changeable(&open()?)
     }
 
     fn state(&self) -> Result<State, String> {
@@ -488,7 +499,7 @@ impl Machine for Live<'_> {
         all.extend(processes()?);
         Ok(pids
             .into_iter()
-            .map(|pid| user(&all, pid, host, |name| self.runs_ours(pid, name)))
+            .map(|pid| user(&all, pid, host, |pid, name| self.runs_ours(pid, name)))
             .collect())
     }
 
@@ -532,10 +543,11 @@ mod tests {
     use std::process::{Child, Command, Stdio};
 
     const HELD: &str = "ROOMLER_TEST_HOLD_FILE";
+    const RUNS: &str = "ROOMLER_TEST_HOLD_FILE_RUNS";
 
     /// Not a test of its own: the other program of the tests below. It opens the
     /// file it is told to, sharing everything or, with a `!` before the path, nothing,
-    /// says so, and stays until its stdin ends.
+    /// or starts the program it is told to, says so, and stays until its stdin ends.
     #[test]
     fn hold_a_file_for_the_test_that_started_this() {
         let Ok(path) = std::env::var(HELD) else {
@@ -547,6 +559,10 @@ mod tests {
             use std::os::windows::fs::OpenOptionsExt;
             let mut how = std::fs::OpenOptions::new();
             how.read(true).share_mode(share).open(path).unwrap()
+        });
+        let _runs = std::env::var_os(RUNS).map(|exe| {
+            let exe = PathBuf::from(exe);
+            start(&exe, None, exe.parent().unwrap())
         });
         std::fs::write(std::env::var(format!("{HELD}_FLAG")).unwrap(), "open").unwrap();
         let _ = std::io::stdin().read_line(&mut String::new());
@@ -567,11 +583,21 @@ mod tests {
     }
 
     fn start_with(exe: &Path, path: &str, dir: &Path) -> Other {
+        start_and(exe, path, None, dir)
+    }
+
+    /// The same, and once this returns `runs` runs too, started by that program.
+    fn start_and(exe: &Path, path: &str, runs: Option<&Path>, dir: &Path) -> Other {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let flag = dir.join("flag");
         let _ = std::fs::remove_file(&flag);
-        let child = Command::new(exe)
+        let mut command = Command::new(exe);
+        match runs {
+            Some(runs) => command.env(RUNS, runs),
+            None => command.env_remove(RUNS),
+        };
+        let child = command
             .args([
                 "--exact",
                 "service::tests::hold_a_file_for_the_test_that_started_this",
@@ -705,31 +731,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The same with a program between, as the desktop app, which the service starts and
+    /// which runs `roomlerd service status` every 10 s: that run is the app's.
+    #[test]
+    fn what_a_program_of_somebody_elses_started_is_not_ours() {
+        let dir = folder("between");
+        let (between, run) = (dir.join("between.exe"), dir.join("run.exe"));
+        for copy in [&between, &run] {
+            std::fs::copy(std::env::current_exe().unwrap(), copy).unwrap();
+        }
+        let (quiet, remember) = (|_: &str| {}, |_: bool| Ok(()));
+        // This process plays the service's host again, and starts both or one.
+        let started = start_and(&between, "", Some(&run), &dir);
+        let ours = |files: &[&Path], name: &str| {
+            let files = files.iter().map(|p| text(p)).collect();
+            let m = Live::new(files, None, &quiet, &remember);
+            let mut users = m.users(std::process::id()).unwrap().into_iter();
+            let user = users.find(|user| user.name == name).unwrap();
+            assert_ne!(user.pid, std::process::id());
+            user.ours
+        };
+        assert!(!ours(&[&run], "run.exe"), "a stranger is between");
+        assert!(ours(&[&run, &between], "run.exe"), "a program of ours is");
+        assert!(ours(&[&run, &between], "between.exe"));
+        drop(started);
+        // The one it started ends with it, a moment later.
+        soon(&[text(&run)], &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn whose_a_process_is_goes_by_who_started_it() {
-        let process = |parent, name: &str| Process {
-            parent,
-            name: name.to_string(),
-        };
-        let all = HashMap::from([
-            (10, process(1, "roomlerd.exe")),
-            (11, process(10, "roomlerd.exe")),
-            (12, process(11, "roomlerd.exe")),
-            (20, process(1, "Roomler-Desktop.exe")),
-            (21, process(20, "roomlerd.exe")),
-            (30, process(1, "scan.exe")),
-        ]);
-        let of = |pid, answer: bool| {
-            let user = user(&all, pid, 10, |_| answer);
-            (user.ours, user.app)
-        };
-        assert_eq!(of(10, false), (true, false), "the host is ours by its pid");
-        assert_eq!(of(12, true), (true, false));
-        assert_eq!(of(12, false), (false, false), "a shell in its session");
-        assert_eq!(of(20, true), (false, true));
-        assert_eq!(of(21, true), (false, true));
-        assert_eq!(of(30, true), (false, false));
-        assert_eq!(of(99, true), (false, false), "one nobody saw is a stranger");
+        // No process has a pid of this height, so Windows tells no path of any of them,
+        // as of one that is just ending, and each is known by its name.
+        const HOST: u32 = 0x7000_0010;
+        const NOBODY: u32 = HOST + 99;
+        let (ours, app, stranger) = ((true, false), (false, true), (false, false));
+        let rows = [
+            (0, NOBODY, "moved aside.tmp", ours), // the host, by its pid alone
+            (1, HOST, "roomlerd.exe", ours),      // its worker
+            (2, HOST + 1, "ROOMLERD.EXE", ours),  // a probe of the encoders
+            (3, NOBODY, "roomlerd.exe", stranger), // one whose worker is gone
+            // The desktop app of the host, of the worker and of a sign-in, with its poll.
+            (10, HOST, "roomler-desktop.exe", app),
+            (11, HOST + 10, "roomlerd.exe", app),
+            (12, HOST + 1, "Roomler-Desktop.exe", app),
+            (13, HOST + 12, "roomlerd.exe", app),
+            (14, NOBODY, "roomler-desktop.exe", app),
+            (15, HOST + 14, "roomlerd.exe", app),
+            // A shell in a session of the service, and our programs in it.
+            (20, HOST + 1, "cmd.exe", stranger),
+            (21, HOST + 20, "roomler.exe", stranger),
+            (22, HOST + 20, "roomlerd.exe", stranger),
+            (23, HOST + 22, "roomlerd.exe", stranger),
+            (30, NOBODY, "scan.exe", stranger),
+        ];
+        let all: HashMap<u32, Process> = rows
+            .iter()
+            .map(|(pid, parent, name, _)| {
+                let name = name.to_string();
+                let parent = *parent;
+                (HOST + pid, Process { parent, name })
+            })
+            .collect();
+        // The package's own files. The app is none of them: were it one, its poll would
+        // be the service's.
+        let wxs = include_str!("../../roomlerd/wix-perMachine/main.wxs");
+        let files: Vec<String> = wxs
+            .split("<File")
+            .skip(1)
+            .filter(|file| file.starts_with(char::is_whitespace))
+            .map(|file| file.split("Name='").nth(1).unwrap())
+            .map(|name| format!(r"C:\Roomler\{}", name.split('\'').next().unwrap()))
+            .collect();
+        assert!(files.iter().any(|file| file.ends_with(r"\roomlerd.exe")));
+        let (quiet, remember) = (|_: &str| {}, |_: bool| Ok(()));
+        let live = Live::new(files, None, &quiet, &remember);
+        for (pid, _, name, want) in rows {
+            let user = user(&all, HOST + pid, HOST, |link, link_name| {
+                assert_ne!(link, HOST, "the host is known by its pid");
+                assert_eq!(all[&link].name, link_name, "each link with its own pid");
+                live.runs_ours(link, link_name)
+            });
+            assert_eq!((user.ours, user.app), want, "{pid}, {name}");
+        }
+        let gone = user(&all, NOBODY, HOST, |_, _| true);
+        assert!(!gone.ours, "one nobody saw is a stranger");
     }
 
     #[test]
