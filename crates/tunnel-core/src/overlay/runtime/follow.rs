@@ -652,6 +652,9 @@ mod tests {
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                // The stamps count whole milliseconds: this handshake must not read
+                // as the answer to a question that is asked in the same one.
+                tokio::time::sleep(Duration::from_millis(2)).await;
             } else {
                 self.b.test_latch_handshake_done(&self.pk_a);
             }
@@ -960,6 +963,12 @@ mod tests {
         p.stray_frame().await;
         assert_eq!(p.kind(), Some(RelayKind::Turn), "TURN carries the pair");
         assert_eq!(p.b.probe_count(), 1, "and the probe went out at once");
+        // Its initiation is gone before the next follow sends one. Otherwise the
+        // two race, and A does not answer the live one if the other was first.
+        while p.derp_sent.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(DERP_ONE_WAY).await;
         p.a_is_on_derp();
         p.probes.clear();
         p.cooldown.clear();
@@ -1115,6 +1124,69 @@ mod tests {
         assert!(moved && took < FOLLOW_ASK_LATE, "{took:?}");
         assert_eq!(p.kind(), Some(RelayKind::Derp));
         assert_eq!(p.lan(), (1, false), "a strike and the holdoff");
+    }
+
+    /// An initiation from before the frame says nothing about now: whichever end
+    /// opened the session sent one. The peer has left since, so the pair moves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_initiation_from_before_the_frame_is_no_stay() {
+        let mut p = Pair::new().await;
+        p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+        p.b_holds_a_on_lan(true).await;
+        let t0 = Instant::now();
+        p.a.poke_handshake(&p.pk_b);
+        while !p.b.peer_init_answered(&p.pk_a, t0) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "A never initiated");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        p.hop.as_ref().unwrap().deaf.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        p.a_is_on_derp();
+        let (took, moved) = p.follow(true).await;
+        assert!(moved, "an old initiation kept the pair on a carrier A left");
+        assert!(took < MAJOR_POKE_DEADLINE, "on its packets: {took:?}");
+        assert_eq!(p.kind(), Some(RelayKind::Derp));
+    }
+
+    /// The path that only brings, and a peer that goes on initiating on it. That
+    /// is believed once, as an answer is, or the pair would stay split for as
+    /// long as the peer tries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_initiation_over_a_path_that_only_brings_is_not_believed() {
+        let mut p = Pair::new().await;
+        p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+        p.b_holds_a_on_lan(true).await;
+        let h = p.hop.as_ref().unwrap();
+        h.deaf.store(true, Ordering::Relaxed);
+        h.one_way.store(100, Ordering::Relaxed); // the initiation is on its way
+        p.a_restarts().await;
+        let (_, moved) = p.follow(true).await;
+        assert!(!moved && p.by_node[&p.nid].is_direct, "it initiated: stay");
+        p.cooldown.clear();
+        p.a_restarts().await;
+        let (took, moved) = p.follow(true).await;
+        assert!(moved, "its second initiation was believed too");
+        assert!(took < FOLLOW_ASK_LATE, "on its packets: {took:?}");
+        assert_eq!(p.kind(), Some(RelayKind::Derp));
+    }
+
+    /// A `stay` with the `/derp` probe out takes the probe down. Left behind, it
+    /// would go on answering the peer there with nobody to look at it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stay_leaves_no_probe_behind() {
+        let mut p = Pair::new().await;
+        p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+        p.b_holds_a_on_lan(true).await;
+        p.hop.as_ref().unwrap().lose.store(1, Ordering::Relaxed);
+        p.stray_frame().await;
+        while p.b.probe_count() == 0 {
+            assert!(!p.probes.is_empty(), "settled before the probe was due");
+            p.look().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (_, moved) = p.settle(false).await;
+        assert!(!moved && p.by_node[&p.nid].is_direct, "it answered: stay");
+        assert_eq!(p.b.probe_count(), 0, "the probe outlived the follow");
     }
 
     /// A `stay` older than [`FOLLOW_STAY_MEMORY`] says nothing about now: the

@@ -513,9 +513,14 @@ flight and at a probe's latch. Eleven points differ from §3.3 and §3.4, or are
   answer arrived, and its other end was gone: a split of about 16 s, a strike and a holdoff at each restart, which
   the follow of before this FR does not cost. So an initiation that comes in on the carrier after the frame, and
   is answered, is a *stay*. The table below has what holds by round trip. Only one that the session itself
-  accepted counts: the shadow of #3528 answers a replay too. What an initiation does not say is that
-  our answer gets back. A peer behind a path that only brings stays on `/derp`, and its next frame, 5 s later at
-  the earliest, moves the pair on its packets, because the `stay` is not believed twice (next point).
+  accepted counts: the shadow of #3528 answers a replay too. (Suspected from the code, not shown: a session that
+  has accepted no initiation of the peer's yet may take a repeated old one as well, as stock WireGuard does, and
+  read one *stay* from it.) What an initiation does not say is that our answer gets back. **The known limit:** on a
+  direct path slower than `/derp` that brings but does not carry back, or that dies in that first round trip, the
+  answer is lost, and both ends are dark until a later `/derp` frame of the peer's moves the pair (the `stay` is not
+  believed twice, next point) or a health check gives the path up: 10 to 37 s at 350 ms one way, and it ends by
+  itself. In the same case the follow of before this FR moved on the first frame: at most 0.25 s dark in 26 of 30
+  runs and 15 to 35 s in the other four, but 15 to 36 s in all 8 in which the path died 0.4 or 0.7 s after the restart.
 - **A `stay` is believed once in 60 s** (`FOLLOW_STAY_MEMORY`), which §3.3 does not have. A path can pass
   handshakes and drop data. A peer that left it for `/derp` still answers the question there, on a shadow
   probe, because an initiation is always answered from a relay (#33). Then either it stays on `/derp` and this
@@ -558,15 +563,20 @@ flight and at a probe's latch. Eleven points differ from §3.3 and §3.4, or are
   the follow would need that probe's slot.
 
 **What a restart costs by the direct path's round trip**, for a peer with traffic, whose `/derp` frame arrives
-first. Read on two real runtimes in two network namespaces, the relay 20 ms one way, 36 restarts swept over the
-path's delay and the `/derp` socket's registration time:
+first. Read on two real runtimes in two network namespaces, the relay 20 ms one way, 12 restarts swept over the
+path's delay with a `/derp` socket that registers 40 ms after the peer's birth. The last row's way back is from 90 more
+restarts, watched for 9 min each, 48 of them with lost packets:
 
 | Round trip | Verdict | The pair |
 |---|---|---|
 | up to 0.5 s | *stay*, on the answer | nothing goes out over `/derp` |
 | 0.5 to 1.1 s | *stay*, on the peer's initiation, one way after the frame | no strike. The peer's packets arrive after three one-way trips, 0.95 to 1.7 s |
 | 1.1 to 1.3 s | the same | no strike, and up to 3 s until both directions carry: this end's second question can cost the peer its own handshake, because boringtun keeps two handshakes and an initiation that comes in takes a place. The peer then gets there on ours |
-| from about 1.4 s | a false *moved*: the peer's packets are there before its initiation | a strike, and both ends on `/derp` until the holdoff ends. No split. A socket that registers 0.5 s or more after the peer's birth reads *stay* here too, read up to 2 s |
+| from about 1.4 s | a false *moved*: the peer's packets are there before its initiation | a strike on this end, and no split. The pair is on `/derp` until the restarted end, which has no holdoff, probes the direct path again, and an initiation is answered in a holdoff too: all 47 pairs that read a false *moved* came back, 44 of them after 86 to 97 s and three after 2 to 11 s |
+
+A `/derp` socket that registers more than 100 ms after the frame was queued makes this end ask nothing, at any round
+trip: the frame is past FR-18's age bound and is shed, so there is no follow and no verdict. That was so in 24 more
+restarts with the socket at 0.5 and 0.9 s, and in 40 with it at 0.15 s. None booked a strike.
 
 A real move costs what it did (§3.10): 0.65 s for a peer with traffic, 2.1 s for an idle one, in the same runs.
 With 5 % of the packets lost each way, 64 restarts over a 4 ms and a 700 ms round trip split no pair, and 63 of
