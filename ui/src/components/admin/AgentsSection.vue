@@ -1949,19 +1949,13 @@ function crashChipFor(a: Agent) {
  *  it. "Sent, no answer yet" until a word names the push. */
 function pushChipFor(a: Agent) {
   const caps = a.capabilities
-  const chip = pushChip(
+  return pushChip(
     caps?.update_wait,
     agentStore.sentPushes[a.id],
     Date.now(),
     caps?.held_release,
     caps?.held_file,
   )
-  // #5125, #5132 — each has a marker of its own, which says that already.
-  const state = caps?.update_wait?.state
-  const told =
-    (caps?.held_release && state === 'held_back') ||
-    (caps?.held_file && state === 'waits_for_restart')
-  return told ? null : chip
 }
 
 /** FR-27 — the companion version to display, or `''` when there is nothing

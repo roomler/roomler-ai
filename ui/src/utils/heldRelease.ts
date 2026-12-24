@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 G ROX EOOD
 /**
- * #5125 — the one release a device leaves alone, as its caps say it
+ * #5125 — the release a device leaves alone, as its caps say it
  * (`capabilities.held_release`): its install failed there twice, or the device
- * rolled back from it in a crash loop.
+ * went back from it. A device can leave several alone; it tells of the newest.
  *
  * Neither "up to date" nor a failure an admin has to act on. The next release
  * installs by itself, so nothing here ever says to send the same update again:
- * the device declines that. A push that names the held version is tried.
+ * the device declines that. The way out named here is the one that works on every
+ * such device, at the device: no push from this page names a version.
  *
  * No word (nothing held, or an older agent) shows nothing.
  */
@@ -17,7 +18,7 @@ import type { HealthChip } from '@/utils/deviceHealth'
 export interface HeldRelease {
   /** The release, as a plain version (`0.4.256`). */
   version?: string
-  /** `install_failed` · `rolled_back`, and only ever added to. */
+  /** `install_failed` · `rolled_back` · `put_back`, and only ever added to. */
   cause?: string
   /** Its failed installs that counted. */
   tries?: number
@@ -31,6 +32,8 @@ function why(held: HeldRelease): string {
       return 'it crash-looped there and the device rolled itself back'
     case 'install_failed':
       return held.tries ? `its install failed there ${held.tries} times` : 'its install failed there'
+    case 'put_back':
+      return 'an older release was put back there after it'
     default:
       return 'it had trouble with it'
   }
@@ -41,8 +44,7 @@ export function heldSentence(held: HeldRelease | null | undefined): string {
   if (!held?.version) return ''
   return (
     `This device leaves ${held.version} alone: ${why(held)}. The next release installs by itself. ` +
-    `To have it try ${held.version} all the same, name it in the update: ` +
-    `roomler update push <device> --pin ${held.version}`
+    `To have it try ${held.version} all the same, run "roomlerd self-update --retry-held" on the device.`
   )
 }
 

@@ -66,6 +66,9 @@ describe('AgentsSection — an update push\'s deadline (FR-156 P2a, W14)', () =>
     expect(chips).toHaveLength(2)
     for (const chip of chips) expect(attr(chip, 'v-if')).toContain('pushChipFor(agentFor(item)!)')
     expect(source).toMatch(/function cardHasChips[\s\S]*?pushChipFor\(a\)/)
+    // #5125 — which report shows is `pushChip`'s to say: a rule of the page's own here
+    // once hid a push that nobody had answered.
+    expect(source).toMatch(/function pushChipFor\(a: Agent\) \{\s*const caps = a\.capabilities\s*return pushChip\(/)
   })
 
   it('shows the installed release that waits for a restart, and only once a row (#5132)', () => {
@@ -77,7 +80,8 @@ describe('AgentsSection — an update push\'s deadline (FR-156 P2a, W14)', () =>
     expect(byTestId('agent-waiting-sentence')).toHaveLength(1)
     expect(byTestId('update-all-waiting')).toHaveLength(1)
     expect(source).toMatch(/function cardHasChips[\s\S]*?waitingChip\(a\.capabilities\?\.held_file\)/)
-    expect(source).toMatch(/caps\?\.held_file && state === 'waits_for_restart'/)
+    // Which of the two shows is `pushChip`'s to say, from the caps' own word.
+    expect(source).toMatch(/return pushChip\([\s\S]*?caps\?\.held_file,?\s*\)/)
   })
 
   it('opens a dialog for one device\'s push, rather than pushing on the click', () => {

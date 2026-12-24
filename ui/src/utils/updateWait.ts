@@ -22,7 +22,7 @@
  * not know is shown as the device's own word, never as an error.
  */
 import { waitingChip, type HeldFile } from '@/utils/heldFile'
-import { heldChip, heldSentence, type HeldRelease } from '@/utils/heldRelease'
+import { heldSentence, type HeldRelease } from '@/utils/heldRelease'
 import { refusalShort } from '@/utils/updateRefusal'
 
 /** `AgentCaps.update_wait` (crates/remote_control/src/models.rs). */
@@ -183,7 +183,9 @@ function clock(unix: number): string {
  *    only for the push this dashboard sent: past that, the version says it.
  *
  *  `held` is the release the device leaves alone (#5125). With one, no line here
- *  says to push again. `waiting` is the installed one whose file waits (#5132). */
+ *  says to push again; and a push it declined for that release shows nothing here,
+ *  because the release's own marker says it (`heldChip`). `waiting` is the installed
+ *  one whose file waits (#5132), and has a marker of its own too (`waitingChip`). */
 export function pushChip(
   word: UpdateWaitWord | null | undefined,
   sent: SentPush | null | undefined,
@@ -247,20 +249,17 @@ export function pushChip(
             : 'Push again when the device can reach the update feed.'),
       }
     case 'held_back': {
-      // The caps' own word says why; this one names the release alone.
-      const known = held?.version ? held : { version: version || 'the newest release' }
+      if (held?.version && (!version || version === held.version)) return null
+      const known = version || 'the newest release'
       return {
-        text: heldChip(known)!.text,
+        text: `${known} held back`,
         color: 'warning',
-        tooltip: held?.version
-          ? heldSentence(held)
-          : `The device leaves ${known.version} alone. The next release installs by itself.`,
+        tooltip: `The device leaves ${known} alone. The next release installs by itself.`,
       }
     }
     case 'waits_for_restart': {
-      // The caps say what the file does now; without them the push's answer stands.
-      const known = waiting?.version ? waiting : { version: version || 'the update' }
-      return { ...waitingChip(known)!, color: 'warning' }
+      if (waiting?.version && (!version || version === waiting.version)) return null
+      return { ...waitingChip({ version: version || 'the update' })!, color: 'warning' }
     }
     case 'up_to_date':
       return answers

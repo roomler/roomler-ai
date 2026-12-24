@@ -10,7 +10,9 @@ paths:
   - "crates/modules/fleet/src/agent_release.rs"
   - "agents/roomlerd/Cargo.toml"
   - "agents/roomlerd/src/updater.rs"
+  - "agents/roomlerd/src/held_release.rs"
   - "agents/roomlerd/src/win_service/boot_ops.rs"
+  - "agents/roomlerd/src/win_service/boot_ops/**"
   - "agents/roomler-msi-ca/**"
   - "crates/boot-ops/**"
   - "agents/roomlerd/src/post_install.rs"
@@ -152,12 +154,15 @@ paths:
 - A program or library added to the per-Machine package goes into `held_files::PROGRAM_FILES` too (a test compares them).
 - installer-smoke keeps Restart Manager off by policy, for the runner's sake, in every per-Machine step of the main Windows job but the one that tests it. The job `windows-held-files` sets no policy: its packages have the property, and only its last step starts from a released one.
 
-⚠️ **One record holds back one release: the one that failed to install here twice, or that the device rolled back from** (#5125, #3346, `agents/roomlerd/src/held_release.rs`, `docs/update-outcome.md` §10).
-- Everything that installs "the newest" goes through `probe_once_with`, which asks it. A new path that installs without that check brings the loop back: an outage every 4 h.
-- It matches one version by equality, and a record that cannot be read holds nothing: nothing in it may stop updates for good.
+⚠️ **A release that failed to install here twice, or that the device rolled back from, is left alone: one record a release, in one short list** (#5125, #3346, `agents/roomlerd/src/held_release.rs`, `docs/update-outcome.md` §10).
+- Everything that installs "the newest" goes through `probe_once_with`, which asks the list, and `download_newer` asks it again. A new path that installs without that check brings the loop back: an outage every 4 h.
+- What happens with one release never touches the record of another. With one record for all, a newer release that failed once and was pulled gave the held one its tries back.
+- A record matches one version by equality, and a list that cannot be read holds nothing: nothing in it may stop updates for good. One bad entry costs the others nothing.
 - Only an installer that ran and failed counts: exit 1603, a double wedge, root's `dpkg` 1, `installer(8)`. A new exit code counts only once it is shown to be a verdict on the release.
-- A process that installs for the machine reads no record a person can write, and the watcher writes its own before it sees to the service: a daemon that starts first would take the release again.
-- The daemon's start clears it only with no installer at work. A failing upgrade starts the new service for a moment.
+- A process that installs for the machine takes no hold from a file a person can write, and the watcher writes its own before it sees to the service: a daemon that starts first would take the release again.
+- The daemon's start clears a record only with no installer at work. A failing upgrade starts the new service for a moment.
+- A text about a held release names a way out that works on that device: `roomlerd self-update --retry-held` there. A pin from the CLI only where the server would send it (a root helper's device gets none).
+- An account that cannot read the machine's list (Setup closes the folders above it) says so, and never plainly "Update available" or "Up to date".
 - Not a held file (the block above): that release is installed, and counts nothing.
 
 ⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113, `docs/installation.md`).
@@ -189,6 +194,9 @@ paths:
   - In a maintenance run `DropFinishedReplacements` asks the FILE, never the exit code or the `REINSTALLMODE` (#5133): the pair goes only where the file at the path is the waiting copy, byte for byte, or the copy is gone. The same MSI again replaces nothing, and there the pair is what the device waits for.
   - The undo of the removal takes the FIRST delete of the path back, so with an older pair in front this install's own delete stays last, and the boot leaves no `roomlerd.exe`. `SpareInstalledFilesOnRollback` MOVES its own in front of the pair, and never only drops it: the undo then costs the pair its delete, and a rename alone does nothing at the boot. The spare of an install that goes on drops, and never moves: it would complete a rename of an older file.
 - The service host takes out a delete whose replacement has gone missing while it waited (#5133, `agents/roomlerd/src/win_service/boot_ops.rs`): only one that a rename of Windows Installer's own `TBM….tmp` follows, only once that file is not found, never while `Global\_MSIExecute` exists, never without an installed product. ⚠️ A delete that nothing follows is not its to touch: the entry does not say whose it is.
+- The host also removes a `TBM….tmp` that a failed held update left in the install folder (#5131, `agents/roomlerd/src/win_service/boot_ops/left_copies.rs`): the rollback takes its rename back and leaves the file, and then nothing else ever removes it.
+  - ⚠️ It goes by what is pending, never by the file's age: Windows Installer gives a copy the times from the package. Both values read to their end and neither with its name, no install running or suspended (`%SystemRoot%\Installer\inprogressinstallinfo.ipi`, which stays where msiexec was ended; there is no `InProgress` registry key), a product installed, and all of it so at two looks a minute apart for the same file id.
+  - Not at the host's stop: that look stays as short as it is, since Windows may be restarting.
 - Read the values raw: their empty strings are the deletes, which `split_multi_sz` drops. The DLL and the host share that code as `crates/boot-ops`. The daemon never depends on `roomler-msi-ca` itself: cargo would build the DLL into the daemon's target folder without `+crt-static`.
 - The spare's name sorts after `RegisterService` on purpose (WiX numbers the actions after `InstallFiles` by name), and installer-smoke's held upgrade fails on any boot-time delete it leaves in the install folder.
 

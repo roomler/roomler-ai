@@ -738,7 +738,7 @@ enum Command {
         #[arg(long)]
         check_only: bool,
         /// Install the newest release even where this device holds it back: its
-        /// install failed here twice, or this device rolled back from it.
+        /// install failed here twice, or this device went back from it.
         #[arg(long, conflicts_with = "check_only")]
         retry_held: bool,
     },
@@ -4740,7 +4740,7 @@ async fn run_cmd(
                         updater::spawn_installer_with_watch(&installer_path, Some(&latest))
                     {
                         tracing::error!(error = %e, "rollback installer spawn failed");
-                        held.done_with(current_pkg, "its rollback did not start");
+                        held.did_not_leave(current_pkg);
                         // FR-53: the build being accused, so a later healthy
                         // connect from a different one can clear this.
                         let _ = notify::raise_rollback_attention(
@@ -6930,6 +6930,21 @@ async fn netd_cmd() -> Result<()> {
     }
 }
 
+/// #5125 — `self-update --retry-held` where a root helper installs. What another account
+/// left at the ask's path keeps the ask out, and only the helper can clear it: it is woken
+/// for that.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn ask_the_helper_for_the_held_release() -> Result<()> {
+    updater::ask_helper_to_try_again()
+        .inspect_err(|_| {
+            let _ = updater::queue_update_check();
+        })
+        .context(
+            "could not ask the root update helper for the release it holds back; it clears what \
+             is in the way at its next run, so ask again in a few minutes",
+        )
+}
+
 async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
     // macOS: installs are owned by the root update helper
     // (com.roomler.update). A non-root invocation used to download the
@@ -6962,8 +6977,7 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
             None => false,
         };
         if retry_held {
-            updater::ask_helper_to_try_again()
-                .context("asking the root update helper for the release it holds back")?;
+            ask_the_helper_for_the_held_release()?;
         }
         return match updater::queue_update_check() {
             Ok(()) => {
@@ -7011,8 +7025,7 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     if !check_only && let Some(link) = updater::helper_owns_updates() {
         if retry_held {
-            updater::ask_helper_to_try_again()
-                .context("asking the root update helper for the release it holds back")?;
+            ask_the_helper_for_the_held_release()?;
         }
         return match updater::queue_update_check() {
             Ok(()) => {
@@ -7041,38 +7054,23 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
     };
     // #5132 — a person's process can tell neither that an installed release's file is
     // still held nor that the service holds a release back, and the service can.
-    let asker = roomlerd::held_files::Asker::Person {
-        told: roomlerd::update_holds::ask_the_service().await,
-    };
+    let told = roomlerd::update_holds::ask_the_service().await;
+    // #5125 — a person who asked for the held release needs no word on what is held, and
+    // nor does one whom the service told.
+    let machines_closed =
+        !retry_held && told.is_none() && roomlerd::held_release::Store::here().machines_is_closed();
+    let asker = roomlerd::held_files::Asker::Person { told };
     let outcome = updater::check_once_with(rule, &asker).await;
+    println!(
+        "{}",
+        updater::check_says(&outcome, check_only, machines_closed)
+    );
     match outcome {
-        updater::CheckOutcome::UpToDate { current, latest } => {
-            println!("Up to date (current: {current}, latest: {latest})");
-            Ok(())
-        }
-        updater::CheckOutcome::HeldBack { current, why, .. } => {
-            println!("Staying on {current}: {why}.");
-            println!("To install it all the same: roomlerd self-update --retry-held");
-            Ok(())
-        }
-        updater::CheckOutcome::WaitsForRestart { current, why, .. } => {
-            println!("Staying on {current}: {why}.");
-            Ok(())
-        }
         updater::CheckOutcome::UpdateReady {
-            current,
             latest,
             installer_path,
-        } => {
-            if check_only {
-                println!("Update available: {current} -> {latest}");
-                println!("(skipping install — --check-only)");
-                return Ok(());
-            }
-            println!(
-                "Update available: {current} -> {latest}. Installer at {}. Spawning + exiting.",
-                installer_path.display()
-            );
+            ..
+        } if !check_only => {
             // rc.18: route through spawn_installer_with_watch so the
             // manual self-update produces a `last-install.json` trail
             // (matches the BG auto-update path). The watcher subprocess
@@ -7111,14 +7109,7 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
             }
             std::process::exit(0);
         }
-        updater::CheckOutcome::Skipped(reason) => {
-            println!("Update check skipped: {reason}");
-            Ok(())
-        }
-        updater::CheckOutcome::Unreachable(reason) => {
-            println!("Update check could not reach the release server: {reason}");
-            Ok(())
-        }
+        _ => Ok(()),
     }
 }
 

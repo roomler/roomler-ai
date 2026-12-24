@@ -2572,9 +2572,11 @@ fn offered(said: &str) -> Option<String> {
         .lines()
         .find(|line| line.to_ascii_lowercase().contains("update available"))?;
     let latest = line.split_once("->").map_or("", |(_, latest)| latest);
+    // What `self-update` adds behind the version is not the version (#5125).
+    let latest = latest.split([',', ' ']).find(|word| !word.is_empty());
+    let latest = latest.unwrap_or("").trim_end_matches('.');
     Some(
         latest
-            .trim()
             .trim_start_matches(|c: char| !c.is_ascii_digit())
             .to_string(),
     )
@@ -2629,20 +2631,14 @@ fn left_alone(offer: &str, holds: Option<&localapi::UpdateHoldsInfo>) -> Option<
         holds.of(offer)
     }?;
     let restart = hold.waits_for_restart();
-    let again = if hold.state == localapi::UpdateHold::HELD_BACK {
-        // `self-update`'s own line for it.
-        "\nTo install it all the same: roomlerd self-update --retry-held"
-    } else {
-        ""
-    };
     Some(UpdateAnswer {
-        text: sentence(hold) + again,
+        text: sentence(hold),
         offer: None,
         restart,
     })
 }
 
-/// The service's own sentence.
+/// The service's own sentence. For a release held back it names the way out too.
 fn sentence(hold: &localapi::UpdateHold) -> String {
     let why = hold.why.trim_end_matches('.');
     if why.is_empty() {
@@ -6837,7 +6833,9 @@ mod tests {
 
     /// 0.4.255 failed there.
     fn holds_back() -> localapi::UpdateHoldsInfo {
-        let why = "0.4.255 is held back: its install failed 2 times on this device";
+        let why = "0.4.255 is held back: its install failed 2 times on this device. A newer \
+                   release installs by itself; to try this one all the same, run `roomlerd \
+                   self-update --retry-held` on this device";
         holding("0.4.255", localapi::UpdateHold::HELD_BACK, "", why)
     }
 
@@ -6854,11 +6852,11 @@ mod tests {
         let printed = "2026-12-24T00:29:09.639353Z  INFO DPI awareness configured\r\n\
              2026-12-24T00:29:09.640431Z  INFO config: resolved load path\r\n\
              Staying on 0.4.255: 0.4.256 is held back: its install failed 2 times.\r\n\
-             To install it all the same: roomlerd self-update --retry-held\r\n";
+             (a second line)\r\n";
         assert_eq!(
             answer_of(printed),
             "Staying on 0.4.255: 0.4.256 is held back: its install failed 2 times.\n\
-             To install it all the same: roomlerd self-update --retry-held"
+             (a second line)"
         );
         assert_eq!(
             answer_of("Up to date (current: 0.4.256)\n"),
@@ -6955,6 +6953,14 @@ mod tests {
         let holds = waits_over("held");
         let reply = localapi::Response::UpdateHolds(holds.clone());
         assert_eq!(holds_said(Ok(reply)), Some(holds));
+
+        // `self-update` then says that it could not read the record. The version is the
+        // version all the same: the click asks the service for it.
+        let closed = "Update available: 0.4.254 -> agent-v0.4.255, unless this device's service \
+                      leaves it alone. This account cannot read which releases.";
+        let answer = update_answer(Ok(closed.to_string()), None).unwrap();
+        assert_eq!(answer.offer.as_deref(), Some("0.4.255"));
+        assert_eq!(answer.text, closed);
 
         let answer = update_answer(finds("agent-v0.4.255"), None).unwrap();
         assert_eq!(answer.offer.as_deref(), Some("0.4.255"));

@@ -620,7 +620,7 @@ fn rewrite_in(
     nothing: &str,
     plan: impl Fn(&[u16]) -> Result<Change, pending_ops::Malformed>,
 ) {
-    let say = &mut |line: String| log(install, &format!("{action}: {line}"));
+    let say = &mut |_, line: String| log(install, &format!("{action}: {line}"));
     boot_values::rewrite(key, value, nothing, say, plan);
 }
 

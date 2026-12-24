@@ -2561,10 +2561,10 @@ impl HeldFile {
     pub const WORDS: [&'static str; 3] = [Self::HELD, Self::FREE, Self::UNKNOWN];
 }
 
-/// #5125 — the one release a device leaves alone, as its caps carry it
+/// #5125 — the release a device leaves alone, as its caps carry it
 /// ([`AgentCaps::held_release`]): its install failed there twice, or the device
-/// rolled back from it in a crash loop. A newer release installs as usual, and so
-/// does a push that names this one.
+/// went back from it. A newer release installs as usual, and so does a push that
+/// names this one. A device can leave several alone; it tells of the newest.
 ///
 /// Only words, versions, counts and unix times, as [`LastInstallWord`]. Strings,
 /// not enums, and a default for every field, for the additive-wire reason.
@@ -2589,11 +2589,16 @@ impl HeldRelease {
     pub const CODE: &'static str = "held_back";
     pub const INSTALL_FAILED: &'static str = "install_failed";
     pub const ROLLED_BACK: &'static str = "rolled_back";
+    /// The device's root update helper had installed it, and found an older one in its
+    /// place. Who put that back it does not know, so no crash loop is claimed.
+    pub const PUT_BACK: &'static str = "put_back";
     /// Every cause a daemon may send, in wire spelling.
-    pub const CAUSES: [&'static str; 2] = [Self::INSTALL_FAILED, Self::ROLLED_BACK];
+    pub const CAUSES: [&'static str; 3] = [Self::INSTALL_FAILED, Self::ROLLED_BACK, Self::PUT_BACK];
 
-    /// What an admin is told, including the way out. Never to order the same update
-    /// again: that is what the device declines.
+    /// What an admin is told, including the way out that works on every such device: at
+    /// the device itself. Never to order the same update again, which it declines. An
+    /// update that names the version is a way out too, but not on every device nor from
+    /// everywhere: whoever refuses adds it where it knows that one would be taken.
     fn reason(&self) -> String {
         let version = &self.version;
         let what = match self.cause.as_str() {
@@ -2601,12 +2606,13 @@ impl HeldRelease {
                 "it crash-looped there and the device rolled itself back".to_string()
             }
             Self::INSTALL_FAILED => format!("its install failed there {} times", self.tries),
+            Self::PUT_BACK => "an older release was put back there after it".to_string(),
             _ => "it had trouble with it".to_string(),
         };
         format!(
             "this device holds {version} back: {what}. It takes the next release by itself. To \
-             have it try {version} all the same, name that version in the update (`roomler \
-             update push <device> --pin {version}`)"
+             have it try {version} all the same, run `roomlerd self-update --retry-held` on the \
+             device"
         )
     }
 }
@@ -9749,7 +9755,10 @@ mod tests {
             .update_refusal()
             .expect("an unknown cause still holds");
         assert!(refusal.reason().contains("0.4.256"));
-        assert_eq!(HeldRelease::CAUSES, ["install_failed", "rolled_back"]);
+        assert_eq!(
+            HeldRelease::CAUSES,
+            ["install_failed", "rolled_back", "put_back"]
+        );
     }
 
     /// #5125 — a held release refuses a push that names none while it is the newest,
@@ -9790,15 +9799,22 @@ mod tests {
         assert!(!refuses(None, Some("a-tag")));
         assert!(!refuses(Some("agent-v0.4.256"), Some("agent-v0.4.256")));
 
-        // What an admin reads: why, and the two ways on. Never "push again".
+        // What an admin reads: why, and the two ways on, both true of every such device.
+        // Never "push again", and not the push that names a version: a device whose root
+        // helper installs is not sent one from the CLI.
         for (cause, why) in [
             (HeldRelease::INSTALL_FAILED, "failed there 2 times"),
             (HeldRelease::ROLLED_BACK, "rolled itself back"),
+            (HeldRelease::PUT_BACK, "an older release was put back there"),
         ] {
             let said = caps("self", cause).update_refusal().unwrap().reason();
             assert!(said.contains(why), "{said}");
             assert!(said.contains("next release by itself"), "{said}");
-            assert!(said.contains("--pin 0.4.256"), "{said}");
+            assert!(
+                said.contains("run `roomlerd self-update --retry-held` on the device"),
+                "{said}"
+            );
+            assert!(!said.contains("--pin"), "{said}");
             assert!(!said.to_lowercase().contains("again"), "{said}");
         }
 

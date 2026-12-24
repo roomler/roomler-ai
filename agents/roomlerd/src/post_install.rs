@@ -295,7 +295,7 @@ fn write_outcome_at(path: &Path, outcome: &InstallOutcome) -> Result<()> {
 
 /// #4302 — the pauses before each try of a record's rename. A file just written
 /// can be held for a moment by a scanner, which refuses the rename.
-const RECORD_RENAME_PAUSES: [Duration; 3] = [
+pub(crate) const RECORD_RENAME_PAUSES: [Duration; 3] = [
     Duration::ZERO,
     Duration::from_millis(10),
     Duration::from_millis(40),

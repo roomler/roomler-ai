@@ -48,6 +48,15 @@ Design: `docs/remote-control.md` · encoders: `docs/encoders.md` + the `encoder-
 - ⚠️ **Don't split it into a press now and a release on the up frame, and don't have the viewer send modifier frames for it.** The input channel is `ordered: false, maxRetransmits: 0`, so a lost up frame is a stuck Ctrl on the host, which is worse than a bare letter.
 - ⚠️ On a Mac host a held Cmd answers the Ctrl bit, because a viewer rewrites Ctrl to Cmd in the key's code and not in `mods` (FR-13). Without it every Ctrl+C from a viewer presses a second, literal Ctrl.
 
+### Input: a release always reaches the host (#3316, #3701)
+
+- ⚠️ While a per-user Windows worker is locked or on UAC (`Observed::holds`) no session's input is injected: every release goes through `let_go` or the `Event` arm, which owe it to `HeldBack` until the hold is over. A new road to the injector takes the same gate.
+  - Keep busy's moves do not pass it: they have a lock gate of their own (`keep_busy::host_win`, `session`).
+  - ⚠️ A FAILED lock read holds its own session alone (`Observed::host_holds`). Counted for everyone, one viewer's slow probe drops every other viewer's input in silence.
+  - `peer.rs` reaches the arbiter through `SessionInput::takes` alone, which hands an event on BEFORE it asks whether the host is held. The other order loses the release.
+- ⚠️ The arbiter's queue never merges, evicts or reorders, and a full one still takes a release and a session's end (`Cmd::always_arrives`). A new command that ends something goes there too.
+- ⚠️ An input is noted before it is injected (`input::noted`), and presence reads the idle clock before the notes. The other order makes the controller a person at the machine.
+
 ### Encoders — load the `encoder-cells` skill
 
 Preference resolution: **CLI `--encoder` > env `ROOMLERD_ENCODER` > `encoder_preference` in config TOML > `Auto`**.

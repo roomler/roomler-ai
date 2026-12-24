@@ -32,19 +32,26 @@ describe('#5132 — an installed release whose file waits', () => {
     }
   })
 
-  it('answers a push in a word of its own, with the caps word or without it', () => {
+  it('answers a push in a word of its own, and once a row where the caps have it too', () => {
     const word = { push_id: 'p1', state: 'waits_for_restart', version: '0.4.256' }
     expect(pushFollowed(word, sent, NOW + 1000)).toBe(false)
-    for (const waiting of [held, null, undefined]) {
+    for (const waiting of [{ ...held, version: '0.4.255' }, null, undefined]) {
       const chip = pushChip(word, sent, NOW + 1000, null, waiting)
       expect(chip?.text).toBe('0.4.256 waits for a restart')
       expect(chip?.color).toBe('warning')
       expect(chip?.tooltip).not.toMatch(/push|again|held back/i)
     }
     // Another dashboard's push too, as a held-back one.
-    expect(pushChip(word, null, NOW, null, held)?.text).toBe('0.4.256 waits for a restart')
+    expect(pushChip(word, null, NOW)?.text).toBe('0.4.256 waits for a restart')
     const bare = { push_id: 'p1', state: 'waits_for_restart' }
     expect(pushChip(bare, sent, NOW + 1000)?.text).toBe('the update waits for a restart')
+    // `waitingChip` says it already for the release the caps name.
+    for (const answer of [word, bare]) {
+      expect(pushChip(answer, sent, NOW + 1000, null, held)).toBeNull()
+    }
+    // A push that nobody answered yet is not hidden by an answer to an earlier one.
+    const earlier = { ...word, push_id: 'p0' }
+    expect(pushChip(earlier, sent, NOW + 1000, null, held)?.text).toContain('sent')
   })
 
   it('never blocks the update menu', () => {
