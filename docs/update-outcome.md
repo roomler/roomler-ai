@@ -806,8 +806,9 @@ refuses them the question, which used to read as "nobody holds it". That is now 
 | free | finishes the update, at most once in 24 h | the same | finishes it |
 | unknown | tries, at most once in 24 h, as before | leaves it: a restart of Windows is the sure way | leaves it |
 
-The look never waits for another program, and it is taken off the daemon's own threads, one at a time
-(`one_at_a_time`, `update_holds.rs`): a slow disk costs the asker an answer and the daemon nothing.
+The look never waits for another program. Where a person's `self-update` or the app asks the daemon, it is
+taken off the daemon's own threads, one at a time (`one_at_a_time`, `update_holds.rs`): a slow disk costs
+the asker an answer and the daemon nothing. A check and a push look in the updater's own task.
 
 **What is promised.** A free file is finished "at an update check within a day", because a finish that did
 not help is tried again only after 24 h. On a device that does not update itself (`auto_update = false`,
