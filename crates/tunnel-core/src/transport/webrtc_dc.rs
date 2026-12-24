@@ -52,6 +52,16 @@ pub const POOL_BASE_STREAM_ID: u16 = 100;
 /// fork's SettingEngine setter.
 pub const SCTP_RECV_BUFFER_BYTES: u32 = 8 * 1024 * 1024;
 
+/// #5063 — the largest SCTP packet a tunnel peer sends: 1,188 B, the whole
+/// 4-byte words within what a 1,280 B IPv6 path carries through TURN, less the
+/// IPv6 (40), UDP (8) and ChannelData (4) headers and what an AES-128-GCM DTLS
+/// record adds (13 + 8 + 16), the first suite two of these peers offer.
+/// webrtc-sctp's own is 1,228, and up to 20 more for a bundle: on such a path
+/// every full packet is lost, and sent again at the same size, while the
+/// handshakes and every small packet pass, so a forward opens and then hangs.
+/// Each end sizes what it sends itself.
+pub const SCTP_PACKET: u32 = (1_280 - (40 + 8 + 4) - (13 + 8 + 16)) & !3;
+
 #[derive(Debug, thiserror::Error)]
 pub enum PeerError {
     #[error("webrtc: {0}")]
@@ -137,6 +147,7 @@ impl TunnelPeer {
         // round-trips. If the API ever drops, this line stops
         // compiling — caught at build time, not at runtime.
         setting_engine.set_sctp_max_receive_buffer_size(SCTP_RECV_BUFFER_BYTES);
+        setting_engine.set_sctp_max_packet_size(SCTP_PACKET);
         // mDNS is a BROWSER privacy feature: Chrome hides its LAN host
         // candidates behind `.local` names so a page can't learn your private
         // IP. Both ends of a tunnel are our own agents exchanging real

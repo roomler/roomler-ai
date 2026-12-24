@@ -986,10 +986,10 @@ const AGENTS_PACKET: u32 = 1_188;
 /// for #5063, which gave the tunnels it: until then no golden held what a sized
 /// association sends, and the one below held the tunnels'.
 const SIZED: [(u64, u64); 4] = [
-    (0x9e37_79b9_7f4a_7c15, 0),
-    (0x2545_f491_4f6c_dd1d, 0),
-    (0x5851_f42d_4c95_7f2d, 0),
-    (0x1405_7b7e_f767_814f, 0),
+    (0x9e37_79b9_7f4a_7c15, 0xbe16_ca9f_e42e_038c),
+    (0x2545_f491_4f6c_dd1d, 0x4da7_90ef_1b75_4ecf),
+    (0x5851_f42d_4c95_7f2d, 0x3a7c_139e_5828_f451),
+    (0x1405_7b7e_f767_814f, 0xdb2f_0e86_7c78_d2b8),
 ];
 
 /// Each seed and the digest of its run on the crate as it was before FR-148
@@ -1052,7 +1052,10 @@ async fn test_deadline_an_unmarked_association_sends_what_it_sent_before() {
 #[tokio::test]
 async fn test_an_association_with_the_agents_packet_sends_what_is_recorded() {
     let largest = holds(SIZED, AGENTS_PACKET).await;
-    assert_eq!(largest, AGENTS_PACKET as usize, "a full packet, and no larger");
+    assert_eq!(
+        largest, AGENTS_PACKET as usize,
+        "a full packet, and no larger"
+    );
 }
 
 // The mark's own rules.
