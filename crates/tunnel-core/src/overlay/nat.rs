@@ -1042,35 +1042,7 @@ async fn setup(
         "powershell".into(),
         "-NoProfile".into(),
         "-Command".into(),
-        format!(
-            "$fail = 0; $idx = @(); \
-             $o = Get-NetIPInterface -InterfaceAlias '{alias}' -AddressFamily IPv4 \
-               -ErrorAction SilentlyContinue | Select-Object -First 1; \
-             if ($o) {{ $idx += $o.ifIndex; Write-Output ('OVERLAY ' + $o.ifIndex) }} \
-               else {{ $fail = 1 }}; \
-             foreach ($c in @({targets})) {{ \
-               $ip = ($c -split '/')[0]; \
-               $r = Find-NetRoute -RemoteIPAddress $ip -ErrorAction SilentlyContinue | \
-                 Select-Object -First 1; \
-               if ($r) {{ $idx += $r.InterfaceIndex; \
-                 Write-Output ('ROUTE ' + $c + ' ' + $r.InterfaceIndex) }} \
-             }}; \
-             foreach ($i in ($idx | Select-Object -Unique)) {{ \
-               $before = (Get-NetIPInterface -ifIndex $i -AddressFamily IPv4 \
-                 -ErrorAction SilentlyContinue | Select-Object -First 1).Forwarding; \
-               $g = (Get-NetAdapter -InterfaceIndex $i -IncludeHidden \
-                 -ErrorAction SilentlyContinue | Select-Object -First 1).InterfaceGuid; \
-               if (-not $g) {{ $g = '-' }}; \
-               Write-Output ('FWD ' + $g + ' ' + $i + ' ' + $before); \
-               Set-NetIPInterface -ifIndex $i -AddressFamily IPv4 \
-                 -Forwarding Enabled -ErrorAction SilentlyContinue; \
-               $after = (Get-NetIPInterface -ifIndex $i -AddressFamily IPv4 \
-                 -ErrorAction SilentlyContinue | Select-Object -First 1).Forwarding; \
-               if ($after -ne 'Enabled') {{ $fail = 1 }}; \
-               Write-Output ('AFTER ' + $i + ' ' + $after) \
-             }}; \
-             exit $fail"
-        ),
+        forwarding_script(&alias, &targets, std::process::id()),
     ])
     .await;
     if !fwd_ok {
@@ -1094,39 +1066,17 @@ async fn setup(
     // unsuffixed name, so a single-block org creates the identical instance it
     // always did (and an upgrade finds its own NAT rather than orphaning one);
     // later blocks are suffixed by index.
-    let mut failures: Vec<(String, String)> = Vec::new();
     let names = nat_names(overlay_cidrs.len());
     // FR-97 P0b-2c — recorded, so the boot purge removes them after a crash.
     // Every name of ours, created now or found from an earlier run: only an
     // instance with OUR name is ever removed, never the one Docker or WSL
-    // made for the same prefix. #5050 — before the first is created: a stop or
-    // a crash while `New-NetNat` runs left one that nothing knew of.
-    if let Some(_step) = STOP.enter() {
-        super::host_ledger::record_nat(&names);
-    }
-    for (cidr, name) in overlay_cidrs.iter().zip(&names) {
-        // FR-97 P0b-2b — `-ErrorAction Stop` and the message on stderr, so
-        // `run` logs WHY WinNAT refused (an overlapping prefix from Docker
-        // or WSL, a missing class) rather than a bare failure. #3562 — and
-        // that message is the withdrawal's reason.
-        let r = run_step(vec![
-            "powershell".into(),
-            "-NoProfile".into(),
-            "-Command".into(),
-            format!(
-                "if (-not (Get-NetNat -ErrorAction SilentlyContinue | \
-                 Where-Object {{ $_.InternalIPInterfaceAddressPrefix -eq '{cidr}' }})) {{ \
-                 try {{ New-NetNat -Name {name} \
-                   -InternalIPInterfaceAddressPrefix '{cidr}' -ErrorAction Stop | Out-Null }} \
-                 catch {{ [Console]::Error.WriteLine('New-NetNat {name}: ' + \
-                   $_.Exception.Message); exit 1 }} }}"
-            ),
-        ])
-        .await;
-        if let Err(e) = r {
-            failures.push((cidr.clone(), e));
+    // made for the same prefix.
+    let record = |names: &[String]| {
+        if let Some(_step) = STOP.enter() {
+            super::host_ledger::record_nat(names);
         }
-    }
+    };
+    let failures = create_nat(overlay_cidrs, &names, record, run_step).await;
     // #3562 — a refused block that another ACTIVE WinNAT already translates
     // is served; read them (read-only) only when something was refused.
     let nat = if failures.is_empty() {
@@ -1144,6 +1094,91 @@ async fn setup(
         winnat_uncovered(failures, &active)
     };
     (windows_outcome(fwd, nat), forwarding)
+}
+
+/// The Windows setup's forwarding script, for the overlay adapter `alias` and
+/// the quoted CIDRs `targets`: see [`setup`] for what it reports.
+///
+/// #5050 — each adapter is named, then the daemon is looked for, then the
+/// adapter is turned on. This child outlives a daemon that is ended, and an
+/// adapter it then turned on would be in no ledger: the next start would take
+/// its forwarding for the administrator's. The pid alone does not say it: a
+/// daemon that has just ended is still listed, so `HasExited` is read, and by
+/// then the pid can be another process's, so the start time is compared.
+#[cfg(target_os = "windows")]
+fn forwarding_script(alias: &str, targets: &str, daemon: u32) -> String {
+    format!(
+        "$born = (Get-Process -Id {daemon} -ErrorAction SilentlyContinue).StartTime; \
+         $fail = 0; $idx = @(); \
+         $o = Get-NetIPInterface -InterfaceAlias '{alias}' -AddressFamily IPv4 \
+           -ErrorAction SilentlyContinue | Select-Object -First 1; \
+         if ($o) {{ $idx += $o.ifIndex; Write-Output ('OVERLAY ' + $o.ifIndex) }} \
+           else {{ $fail = 1 }}; \
+         foreach ($c in @({targets})) {{ \
+           $ip = ($c -split '/')[0]; \
+           $r = Find-NetRoute -RemoteIPAddress $ip -ErrorAction SilentlyContinue | \
+             Select-Object -First 1; \
+           if ($r) {{ $idx += $r.InterfaceIndex; \
+             Write-Output ('ROUTE ' + $c + ' ' + $r.InterfaceIndex) }} \
+         }}; \
+         foreach ($i in ($idx | Select-Object -Unique)) {{ \
+           $before = (Get-NetIPInterface -ifIndex $i -AddressFamily IPv4 \
+             -ErrorAction SilentlyContinue | Select-Object -First 1).Forwarding; \
+           $g = (Get-NetAdapter -InterfaceIndex $i -IncludeHidden \
+             -ErrorAction SilentlyContinue | Select-Object -First 1).InterfaceGuid; \
+           if (-not $g) {{ $g = '-' }}; \
+           Write-Output ('FWD ' + $g + ' ' + $i + ' ' + $before); \
+           $d = Get-Process -Id {daemon} -ErrorAction SilentlyContinue; \
+           if (-not $d -or $d.HasExited -or $d.StartTime -ne $born) {{ exit 1 }}; \
+           Set-NetIPInterface -ifIndex $i -AddressFamily IPv4 \
+             -Forwarding Enabled -ErrorAction SilentlyContinue; \
+           $after = (Get-NetIPInterface -ifIndex $i -AddressFamily IPv4 \
+             -ErrorAction SilentlyContinue | Select-Object -First 1).Forwarding; \
+           if ($after -ne 'Enabled') {{ $fail = 1 }}; \
+           Write-Output ('AFTER ' + $i + ' ' + $after) \
+         }}; \
+         exit $fail"
+    )
+}
+
+/// One WinNAT instance a block, by its name in `names`. Returns the blocks
+/// WinNAT refused, each with its reason.
+///
+/// #5050 — `record` puts the names in the ledger before the first `step`: a
+/// stop or a crash while `New-NetNat` runs left one that nothing knew of.
+#[cfg(any(target_os = "windows", test))]
+async fn create_nat<F: Future<Output = Result<(), String>>>(
+    overlay_cidrs: &[String],
+    names: &[String],
+    record: impl FnOnce(&[String]),
+    step: impl Fn(Vec<String>) -> F,
+) -> Vec<(String, String)> {
+    let mut failures = Vec::new();
+    record(names);
+    for (cidr, name) in overlay_cidrs.iter().zip(names) {
+        // FR-97 P0b-2b — `-ErrorAction Stop` and the message on stderr, so
+        // `run` logs WHY WinNAT refused (an overlapping prefix from Docker
+        // or WSL, a missing class) rather than a bare failure. #3562 — and
+        // that message is the withdrawal's reason.
+        let r = step(vec![
+            "powershell".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            format!(
+                "if (-not (Get-NetNat -ErrorAction SilentlyContinue | \
+                 Where-Object {{ $_.InternalIPInterfaceAddressPrefix -eq '{cidr}' }})) {{ \
+                 try {{ New-NetNat -Name {name} \
+                   -InternalIPInterfaceAddressPrefix '{cidr}' -ErrorAction Stop | Out-Null }} \
+                 catch {{ [Console]::Error.WriteLine('New-NetNat {name}: ' + \
+                   $_.Exception.Message); exit 1 }} }}"
+            ),
+        ])
+        .await;
+        if let Err(e) = r {
+            failures.push((cidr.clone(), e));
+        }
+    }
+    failures
 }
 
 /// The WinNAT instance names for `blocks` overlay blocks: the historical
@@ -1542,11 +1577,25 @@ pub fn note_stopping() {
     STOP.begin(stop::revert);
 }
 
+/// #5050 — how long an exit waits for the revert its stop began. A setup step on
+/// its way comes before that revert, and one whose PowerShell never answers
+/// held the exit until the thread watchdog ended it, 60 to 90 s on. A start's
+/// purge, the same work the slow way, took 9 s on the laptop the issue was read
+/// on. Past the 8 s a service stop has in all, so only an exit of the worker's
+/// own reaches this.
+#[cfg(target_os = "windows")]
+const STOP_REVERT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// #5050 — wait for the revert a stop began, if one did: the purge that runs
-/// as the process ends must find the ledger as that revert leaves it.
-pub(crate) fn wait_for_stop_revert() {
+/// as the process ends must find the ledger as that revert leaves it. Returns
+/// `false` where the router's state may still be on the host, or the revert is
+/// still at work on it: then it is the next start's to undo.
+pub(crate) fn wait_for_stop_revert() -> bool {
     #[cfg(target_os = "windows")]
-    STOP.wait();
+    let undone = STOP.wait(STOP_REVERT_WAIT);
+    #[cfg(not(target_os = "windows"))]
+    let undone = true;
+    undone
 }
 
 #[cfg(test)]
