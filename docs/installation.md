@@ -5606,7 +5606,7 @@ keeps the connection only when root serves it, sends nothing, and gives up after
 500 ms: the evidence of a root half that `roomler status` reads
 (`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:6045-6058`). The look is
 `root_half_seen` (`agents/roomlerd/src/helper_gate.rs:503-519`), the call is in
-`self_update_cmd` (`agents/roomlerd/src/app.rs:6950-6976`), and the lines are
+`self_update_cmd` (`agents/roomlerd/src/app.rs:6950-6971`), and the lines are
 `ask_recorded_says` and `NO_ASK_SAYS` (`helper_gate.rs:530-558`):
 
 | The ask | What the look finds | The line | Why it holds |
@@ -5691,7 +5691,7 @@ launchd loads it at the next boot.
   `updater.rs:5713-5721`). So leaving it alone costs one 5 s look at most, and
   the next run is the new program's. No field cell has run such an install
   during a chain: this is the code's reading, and the unit cell C16
-  (`next_wake_spaces_wakes_and_exits_on_markers`, `helper_gate.rs:1504`) holds
+  (`next_wake_spaces_wakes_and_exits_on_markers`, `helper_gate.rs:1445`) holds
   the step.
 
 #### A command the SYSTEM service runs (#4244)
