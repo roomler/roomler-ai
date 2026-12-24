@@ -5606,7 +5606,7 @@ keeps the connection only when root serves it, sends nothing, and gives up after
 500 ms: the evidence of a root half that `roomler status` reads
 (`macos_root_half_serves_me`, `crates/localapi/src/lib.rs:6045-6058`). The look is
 `root_half_seen` (`agents/roomlerd/src/helper_gate.rs:503-519`), the call is in
-`self_update_cmd` (`agents/roomlerd/src/app.rs:6950-6971`), and the lines are
+`self_update_cmd` (`agents/roomlerd/src/app.rs:6950-6976`), and the lines are
 `ask_recorded_says` and `NO_ASK_SAYS` (`helper_gate.rs:530-558`):
 
 | The ask | What the look finds | The line | Why it holds |
@@ -5620,6 +5620,25 @@ A root half that runs but serves this person no socket (`ROOMLERD_PERSON_SOCKET=
 or a person who is not at the console) reads as none. The line then says the
 update installs now while the helper waits: it can be wrong toward an install
 that comes later, never toward a wait the helper does not keep.
+
+**First it looks for the helper itself (#4484).** A Mac installed with updates
+turned off has no `com.roomler.update`, and taking the marker away brings none
+back until the installer runs again: nobody reads the wake file there. So before
+it asks or wakes, the command looks for the helper's job file,
+`/Library/LaunchDaemons/com.roomler.update.plist`, which any account may do
+(`helper_seen` and `self_update_queues`, `agents/roomlerd/src/helper_gate.rs`).
+Without it the command records no ask, writes no wake, exits 0 and prints, in
+place of every line above:
+
+```text
+Nothing was queued: this Mac has no update helper (com.roomler.update), because it was installed with updates turned off. Updates here are manual.
+To install the newest release now: sudo roomlerd self-update
+To turn updates back on: remove /etc/roomler/disable-auto-update if it is there, then run the Roomler installer again.
+```
+
+A look that fails counts as a helper that is there. A job file that is there and
+not loaded (its `launchctl bootstrap` failed at the install) reads as a helper too:
+launchd loads it at the next boot.
 
 **Its log lines**, in `/var/log/roomler/update.log`:
 
@@ -5672,7 +5691,7 @@ that comes later, never toward a wait the helper does not keep.
   `updater.rs:5713-5721`). So leaving it alone costs one 5 s look at most, and
   the next run is the new program's. No field cell has run such an install
   during a chain: this is the code's reading, and the unit cell C16
-  (`next_wake_spaces_wakes_and_exits_on_markers`, `helper_gate.rs:1445`) holds
+  (`next_wake_spaces_wakes_and_exits_on_markers`, `helper_gate.rs:1504`) holds
   the step.
 
 #### A command the SYSTEM service runs (#4244)

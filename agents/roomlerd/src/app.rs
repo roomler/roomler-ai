@@ -6963,6 +6963,11 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
         // this string, so "Apply update" in the companion pointed at a log that no
         // longer exists on any Mac it had migrated. docs/fr/FR-46
         //
+        // #4484 — with no helper on this Mac nobody reads the wake: neither ask nor
+        // wake, and say so.
+        let Some(queued) = roomlerd::helper_gate::queued_or_says_why() else {
+            return Ok(());
+        };
         // FR-151 — first the person's own ask, recorded by the daemon behind
         // this account's OWN socket (never the system one, so it can never land
         // in a root daemon); the helper then installs over this person's own
@@ -6983,12 +6988,7 @@ async fn self_update_cmd(check_only: bool, retry_held: bool) -> Result<()> {
         }
         return match updater::queue_update_check() {
             Ok(()) => {
-                println!(
-                    "Queued for the root update helper (com.roomler.update).\n\
-                     Watch: /var/log/roomler/update.log\n\
-                     (If this Mac set /etc/roomler/disable-auto-update, updates are manual:\n\
-                      sudo installer -pkg <pkg> -target /)"
-                );
+                println!("{queued}");
                 if recorded {
                     // #4423 — what the helper waits for depends on this Mac: a
                     // root half or none. The person's look is the connect alone

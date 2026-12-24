@@ -1156,6 +1156,65 @@ pub mod wake {
     }
 }
 
+/// #4484 — the root update helper's job file, which the package's postinstall
+/// writes (`UPDATE_PLIST_TARGET`) and removes at an install with updates turned
+/// off. Any account may look for it, and launchd starts the helper from it.
+pub const HELPER_PLIST: &str = "/Library/LaunchDaemons/com.roomler.update.plist";
+
+/// #4484 — is there a helper on this Mac to read a wake?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperSeen {
+    /// Its job file is there, or could not be looked for.
+    Installed,
+    /// The job file is not there: a wake is read by nobody.
+    Missing,
+}
+
+/// #4484 — the look at `plist` ([`HELPER_PLIST`]). A look that fails is no
+/// evidence that the helper is missing.
+pub fn helper_seen(plist: &std::path::Path) -> HelperSeen {
+    match plist.try_exists() {
+        Ok(false) => HelperSeen::Missing,
+        Ok(true) | Err(_) => HelperSeen::Installed,
+    }
+}
+
+/// #4484 — what a person's `roomlerd self-update` on a Mac does, decided
+/// before it asks, wakes or prints anything. `Ok`: the line it prints once the
+/// wake is written, before [`ask_recorded_says`] or [`NO_ASK_SAYS`]. `Err`:
+/// nobody would read the wake, so it writes none, records no ask, and prints
+/// this instead of all three.
+pub fn self_update_queues(helper: HelperSeen) -> Result<&'static str, &'static str> {
+    match helper {
+        HelperSeen::Installed => Ok(QUEUED_SAYS),
+        HelperSeen::Missing => Err(NO_HELPER_SAYS),
+    }
+}
+
+/// #4484 — [`self_update_queues`] on this Mac: the line for a wake that a helper
+/// will read. With no helper it says why nothing is queued, and `None` is the
+/// caller's word to stop there.
+pub fn queued_or_says_why() -> Option<&'static str> {
+    let helper = helper_seen(std::path::Path::new(HELPER_PLIST));
+    self_update_queues(helper)
+        .inspect_err(|no_helper| println!("{no_helper}"))
+        .ok()
+}
+
+/// #4484 — the wake is written, and a helper is there to read it.
+const QUEUED_SAYS: &str = "Queued for the root update helper (com.roomler.update).\n\
+     Watch: /var/log/roomler/update.log\n\
+     (If this Mac set /etc/roomler/disable-auto-update, updates are manual:\n\
+     sudo installer -pkg <pkg> -target /)";
+
+/// #4484 — no helper: why, and both ways out.
+const NO_HELPER_SAYS: &str = "Nothing was queued: this Mac has no update helper \
+     (com.roomler.update), because it was installed with updates turned off. Updates here are \
+     manual.\n\
+     To install the newest release now: sudo roomlerd self-update\n\
+     To turn updates back on: remove /etc/roomler/disable-auto-update if it is there, then run \
+     the Roomler installer again.";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1846,6 +1905,49 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    /// #4484 — each line of a person's `self-update` on a Mac stands on the
+    /// look for the helper. "Queued" is said where the helper's job file is, and
+    /// only there: the lines about when the update installs come after it.
+    /// With no job file the words say that nothing was queued, why, and both
+    /// ways out, and promise no install.
+    #[test]
+    fn self_update_says_queued_only_where_the_helper_is_installed() {
+        let folder = tempfile::tempdir().unwrap();
+        let plist = folder.path().join("com.roomler.update.plist");
+
+        let missing = helper_seen(&plist);
+        assert_eq!(missing, HelperSeen::Missing);
+        let words = self_update_queues(missing).expect_err("nobody reads a wake there");
+        assert_eq!(
+            words,
+            "Nothing was queued: this Mac has no update helper (com.roomler.update), because it \
+             was installed with updates turned off. Updates here are manual.\n\
+             To install the newest release now: sudo roomlerd self-update\n\
+             To turn updates back on: remove /etc/roomler/disable-auto-update if it is there, \
+             then run the Roomler installer again."
+        );
+
+        std::fs::write(&plist, b"<plist/>").unwrap();
+        let installed = helper_seen(&plist);
+        assert_eq!(installed, HelperSeen::Installed);
+        assert_eq!(
+            self_update_queues(installed),
+            Ok("Queued for the root update helper (com.roomler.update).\n\
+                 Watch: /var/log/roomler/update.log\n\
+                 (If this Mac set /etc/roomler/disable-auto-update, updates are manual:\n\
+                 sudo installer -pkg <pkg> -target /)")
+        );
+    }
+
+    /// #4484 — the file looked for is the one postinstall writes, and removes
+    /// at an install with updates turned off.
+    #[test]
+    fn the_helpers_job_file_is_the_packages() {
+        let postinstall = include_str!("../packaging/macos/postinstall");
+        assert!(postinstall.contains(&format!("UPDATE_PLIST_TARGET=\"{HELPER_PLIST}\"")));
+        assert!(postinstall.contains("rm -f \"$UPDATE_PLIST_TARGET\""));
     }
 
     /// #4423 — a root half that never answers the look is unread within the
