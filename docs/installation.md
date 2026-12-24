@@ -393,13 +393,13 @@ wizard's and `install.ps1`'s) and the tunnel CLI's installers do
 which is GitHub's (`github.com/…/releases/download/…`, redirected to
 `release-assets.githubusercontent.com`, measured 2026-10-18):
 - `install.sh`'s daemon and companion packages (`.deb`, `.rpm`, tarball, `.pkg`);
-- `install.ps1`'s companion, `roomler-desktop.exe` (`scripts/install.ps1:436`);
+- `install.ps1`'s companion, `roomler-desktop.exe` (`scripts/install.ps1:418`);
 - every self-update, and the daemon's own refresh of its companion (`download_asset`,
   `agents/roomlerd/src/updater.rs:1437`).
 
 A host behind an allow-list needs both GitHub hosts for those. `install.ps1`
 also fetches the Visual C++ runtime from `aka.ms` when it is missing
-(`scripts/install.ps1:210`).
+(`scripts/install.ps1:183`).
 
 **The release itself is looked up through roomler.ai** (`GET /api/agent/latest-release`, or
 `ROOMLERD_UPDATE_URL`). Only the bytes come from GitHub's download hosts:
@@ -964,9 +964,9 @@ Details worth knowing:
   A machine installed before P1 lists **Roomler Agent** / **Roomler Agent (per-Machine)**
   until its next update. The name is display only: Windows Installer matches an
   upgrade by the MSI's UpgradeCode, and so does `roomlerd`'s `install_detect`
-  (`agents/roomlerd/src/install_detect/mod.rs:197`), so an update leaves one
+  (`agents/roomlerd/src/install_detect/mod.rs:324`), so an update leaves one
   entry, under the new name. `install.ps1 -Uninstall` matches both names,
-  exactly (`scripts/install.ps1:120`). An IT detection rule (Intune, Configuration
+  exactly (`scripts/install.ps1:119`). An IT detection rule (Intune, Configuration
   Manager) written against a name has to follow it; one written against the
   UpgradeCode never moves (`agents/roomlerd/src/install_detect/upgrade_codes.rs:14`,
   `:17`).
