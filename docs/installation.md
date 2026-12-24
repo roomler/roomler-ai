@@ -3950,7 +3950,7 @@ flowchart TB
 worker serves one login of one person, not the person. Two logins of one person share
 a uid, so a log-out and a login between two reads show only in the console login's
 audit session. The daemon reads that number from `IOConsoleUsers` in the I/O registry
-([`login.rs:472`](../agents/roomlerd/src/macos_supervisor/login.rs#L472)), because the
+([`login.rs:122`](../agents/roomlerd/src/macos_supervisor/login.rs#L122)), because the
 window server does not answer a root process outside every login session.
 
 | What happens at the screen | What the supervisor does |
@@ -3963,7 +3963,7 @@ window server does not answer a root process outside every login session.
 
 The worker looks as well: every 2 s it asks whether it is still in a login session, and
 two misses in a row end it with exit code 33, `SESSION_ENDED_EXIT_CODE`
-([`login.rs:453`](../agents/roomlerd/src/macos_supervisor/login.rs#L453)). That end is
+([`login.rs:103`](../agents/roomlerd/src/macos_supervisor/login.rs#L103)). That end is
 no fault, so it has no backoff, no fast exit counted and no crash recorded
 ([`macos_supervisor.rs:306`](../agents/roomlerd/src/macos_supervisor.rs#L306)).
 

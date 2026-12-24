@@ -1926,9 +1926,9 @@ mod imp {
             one_row,
             "macOS GUI-worker supervisor ON (FR-43 P1) — stands down whenever the LaunchAgent is loaded"
         );
-        let mut worker: Option<(u32, Child, Instant)> = None;
-        // #3750 — the console login read before `worker` was spawned.
-        let mut worker_login: Option<u32> = None;
+        // Whose it is, the console login read before it was spawned (#3750: a
+        // worker with another login than the console's is replaced), and since when.
+        let mut worker: Option<(u32, Option<u32>, Child, Instant)> = None;
         let mut backoff = BACKOFF_MIN;
         let mut fast_exits: u32 = 0;
         // How the last worker ended. The give-up's diagnosis reads it (#2987).
@@ -1955,8 +1955,8 @@ mod imp {
             // this module, so only the macOS lane would have caught it.)
             let exited = worker
                 .as_mut()
-                .and_then(|(uid, child, started)| match child.try_wait() {
-                    Ok(Some(status)) => Some((*uid, started.elapsed(), status)),
+                .and_then(|(uid, _, child, at)| match child.try_wait() {
+                    Ok(Some(status)) => Some((*uid, at.elapsed(), status)),
                     _ => None,
                 });
             if let Some((uid, ran, status)) = exited {
@@ -2008,10 +2008,10 @@ mod imp {
                 console_uid: uid_now,
                 // Only ask launchd when there is a session to ask about.
                 launch_agent_loaded: uid_now.is_some_and(launch_agent_loaded),
-                worker_uid: worker.as_ref().map(|(u, _, _)| *u),
+                worker_uid: worker.as_ref().map(|(u, ..)| *u),
                 consecutive_fast_exits: fast_exits,
                 console_login: login_now,
-                worker_login,
+                worker_login: worker.as_ref().and_then(|(_, login, ..)| *login),
             });
 
             // Log transitions, not every tick: this loop runs every 5 s for
@@ -2062,7 +2062,7 @@ mod imp {
                     // Nobody is logged in, so there is no LaunchAgent to owe a
                     // kickstart to; forget any debt from the last session.
                     kickstart_debt = 0;
-                    if let Some((uid, child, _)) = worker.take() {
+                    if let Some((uid, _, child, _)) = worker.take() {
                         stop_worker(uid, child, "GUI session ended", &delegate);
                     }
                 }
@@ -2098,7 +2098,7 @@ mod imp {
                 }
                 Action::HandBack(uid) => {
                     fast_exits = 0;
-                    if let Some((held, child, _)) = worker.take() {
+                    if let Some((held, _, child, _)) = worker.take() {
                         stop_worker(held, child, "launchd took ownership", &delegate);
                     }
                     kickstart_debt = if kickstart_launch_agent(uid) {
@@ -2109,7 +2109,7 @@ mod imp {
                 }
                 Action::Replace(uid) => {
                     fast_exits = 0;
-                    if let Some((old, child, _)) = worker.take() {
+                    if let Some((old, old_login, child, _)) = worker.take() {
                         let why = if old == uid {
                             "the same person signed in again (#3750)"
                         } else {
@@ -2118,7 +2118,7 @@ mod imp {
                         tracing::info!(
                             old_uid = old,
                             new_uid = uid,
-                            old_login = ?worker_login,
+                            ?old_login,
                             new_login = ?login_now,
                             "macOS supervisor: {why}"
                         );
@@ -2138,8 +2138,8 @@ mod imp {
                         match spawn_worker(uid, &exe, &secret, one_row) {
                             Ok(child) => {
                                 tracing::info!(uid, "macOS supervisor: spawned GUI worker");
-                                worker = Some((uid, child, Instant::now()));
-                                worker_login = login_now;
+                                // The login read above, before the worker could join one.
+                                worker = Some((uid, login_now, child, Instant::now()));
                                 wait_until = None;
                             }
                             Err(e) => {
@@ -2163,7 +2163,7 @@ mod imp {
                 _ = tokio::time::sleep(tick) => {}
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
-                        if let Some((uid, child, _)) = worker.take() {
+                        if let Some((uid, _, child, _)) = worker.take() {
                             stop_worker(uid, child, "daemon shutting down", &delegate);
                         }
                         return;
