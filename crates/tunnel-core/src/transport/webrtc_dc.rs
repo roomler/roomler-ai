@@ -126,6 +126,12 @@ impl TunnelPeer {
         ice_servers: Vec<RTCIceServer>,
         gather: Gather,
     ) -> Result<Self, PeerError> {
+        Self::over(Self::setting_engine(gather).await, ice_servers).await
+    }
+
+    /// The engine of a tunnel peer. Apart from [`Self::over`], so that a cell
+    /// can put this very engine on a virtual network and measure what it sends.
+    async fn setting_engine(gather: Gather) -> SettingEngine {
         let mut setting_engine = SettingEngine::default();
         // The vendored fork's lock-in test guarantees this setter
         // round-trips. If the API ever drops, this line stops
@@ -153,7 +159,14 @@ impl TunnelPeer {
             }
             Gather::LoopbackOnly => confine_to_loopback(&mut setting_engine),
         }
+        setting_engine
+    }
 
+    /// The peer and its pool of channels on `setting_engine`.
+    async fn over(
+        setting_engine: SettingEngine,
+        ice_servers: Vec<RTCIceServer>,
+    ) -> Result<Self, PeerError> {
         let api = APIBuilder::new()
             .with_setting_engine(setting_engine)
             .build();
@@ -408,6 +421,9 @@ const _: () = {
 //   * crates/remote_control/src/signaling.rs comment block
 //   * crates/vendored/webrtc/Cargo.toml patch notes
 const _: () = assert!(SCTP_RECV_BUFFER_BYTES == 8 * 1024 * 1024);
+
+#[cfg(test)]
+mod packet_tests;
 
 #[cfg(test)]
 mod tests {

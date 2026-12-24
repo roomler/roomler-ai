@@ -88,7 +88,8 @@ impl Conn for NoConn {
     }
 }
 
-fn association(name: &str) -> AssociationInternal {
+/// `max_packet_size` as `Config` takes it: 0 sets none.
+fn association(name: &str, max_packet_size: u32) -> AssociationInternal {
     let (close_loop_ch_tx, _) = broadcast::channel(1);
     let (accept_ch_tx, _) = mpsc::channel(1);
     let (handshake_completed_ch_tx, _) = mpsc::channel(1);
@@ -98,7 +99,7 @@ fn association(name: &str) -> AssociationInternal {
             net_conn: Arc::new(NoConn),
             max_receive_buffer_size: 0,
             max_message_size: 0,
-            max_packet_size: 0,
+            max_packet_size,
             name: name.to_owned(),
         },
         close_loop_ch_tx,
@@ -239,8 +240,13 @@ impl Twin {
     /// Both ends, past the handshake that the agent's INIT starts, as
     /// `Association::client` does.
     async fn new() -> Self {
-        let agent = association("agent");
-        let viewer = association("viewer");
+        Self::sized(0).await
+    }
+
+    /// [`Self::new`], both ends with `Config::max_packet_size` (#5043).
+    async fn sized(max_packet_size: u32) -> Self {
+        let agent = association("agent", max_packet_size);
+        let viewer = association("viewer", max_packet_size);
         let drawn = Drawn {
             agent_tag: agent.my_verification_tag,
             viewer_tag: viewer.my_verification_tag,
@@ -908,14 +914,16 @@ struct Exercised {
     forward_tsns: usize,
     fast_retransmits: u64,
     t3_expiries: u64,
+    /// The agent's largest packet, bytes.
+    largest: usize,
 }
 
 /// Four streams (ordered and unordered, reliable, `maxRetransmits: 0` and 2),
 /// messages of 4 to 4,000 bytes on random ticks, and a pipe that loses agent
 /// DATA packets, alone and in bursts, and viewer packets, all drawn from
-/// `seed`; then quiet, with nothing lost.
-async fn random_traffic(seed: u64) -> (u64, Exercised) {
-    let mut twin = Twin::new().await;
+/// `seed`; then quiet, with nothing lost. Both ends have `max_packet_size`.
+async fn random_traffic(seed: u64, max_packet_size: u32) -> (u64, Exercised) {
+    let mut twin = Twin::sized(max_packet_size).await;
     let streams = [
         twin.open(1, false, ReliabilityType::Reliable, 0),
         twin.open(2, true, ReliabilityType::Reliable, 0),
@@ -959,13 +967,35 @@ async fn random_traffic(seed: u64) -> (u64, Exercised) {
         forward_tsns: twin.forward_tsns().len(),
         fast_retransmits: g.fast_retransmits,
         t3_expiries: g.t3_expiries,
+        largest: twin
+            .log
+            .iter()
+            .filter(|p| p.from_agent)
+            .map(|p| p.raw.len())
+            .max()
+            .unwrap_or(0),
     };
     (twin.digest(), exercised)
 }
 
+/// The packet every association the agent opens sets: its remote-desktop
+/// sessions (#5043) and its tunnels (#5063).
+const AGENTS_PACKET: u32 = 1_188;
+
+/// Each seed and the digest of its run with [`AGENTS_PACKET`] set, recorded
+/// for #5063, which gave the tunnels it: until then no golden held what a sized
+/// association sends, and the one below held the tunnels'.
+const SIZED: [(u64, u64); 4] = [
+    (0x9e37_79b9_7f4a_7c15, 0),
+    (0x2545_f491_4f6c_dd1d, 0),
+    (0x5851_f42d_4c95_7f2d, 0),
+    (0x1405_7b7e_f767_814f, 0),
+];
+
 /// Each seed and the digest of its run on the crate as it was before FR-148
-/// P4b-1. A change that moves what an unmarked association sends changes
-/// these; the test prints the new ones.
+/// P4b-1, with no packet size set: since #5063, a remote-desktop session whose
+/// `dc_packet` path is legacy, and nothing else. A change that moves what an
+/// unmarked association sends changes these; the test prints the new ones.
 const BEFORE: [(u64, u64); 4] = [
     (0x9e37_79b9_7f4a_7c15, 0x5c68_2abb_2769_f09e),
     (0x2545_f491_4f6c_dd1d, 0x9351_eb2d_8b5a_80ca),
@@ -973,13 +1003,17 @@ const BEFORE: [(u64, u64); 4] = [
     (0x1405_7b7e_f767_814f, 0x0c9e_d382_b43c_c2e5),
 ];
 
-#[tokio::test]
-async fn test_deadline_an_unmarked_association_sends_what_it_sent_before() {
+/// Runs each seed of `golden` with `max_packet_size` and holds its digest.
+/// Returns the largest packet of all.
+async fn holds(golden: [(u64, u64); 4], max_packet_size: u32) -> usize {
     let mut differ = vec![];
     let mut total = Exercised::default();
-    for (seed, before) in BEFORE {
-        let (digest, e) = random_traffic(seed).await;
-        eprintln!("FR-148 P4b-1 (f): seed {seed:#018x} digest {digest:#018x}: {e:?}");
+    for (seed, before) in golden {
+        let (digest, e) = random_traffic(seed, max_packet_size).await;
+        eprintln!(
+            "FR-148 P4b-1 (f): packet {max_packet_size} seed {seed:#018x} digest {digest:#018x}: \
+             {e:?}"
+        );
         if digest != before {
             differ.push((seed, digest));
         }
@@ -990,6 +1024,7 @@ async fn test_deadline_an_unmarked_association_sends_what_it_sent_before() {
         total.packets += e.packets;
         total.fast_retransmits += e.fast_retransmits;
         total.t3_expiries += e.t3_expiries;
+        total.largest = total.largest.max(e.largest);
     }
     assert!(
         total.fast_retransmits > 0 && total.t3_expiries > 0,
@@ -997,8 +1032,27 @@ async fn test_deadline_an_unmarked_association_sends_what_it_sent_before() {
     );
     assert!(
         differ.is_empty(),
-        "what an unmarked association sends changed: (seed, digest) {differ:x?}"
+        "what an unmarked association sends changed: packet {max_packet_size}, (seed, digest) \
+         {differ:x?}"
     );
+    total.largest
+}
+
+#[tokio::test]
+async fn test_deadline_an_unmarked_association_sends_what_it_sent_before() {
+    let largest = holds(BEFORE, 0).await;
+    assert!(
+        largest > INITIAL_MTU as usize,
+        "with no size set a bundle passes {INITIAL_MTU} B (#5063): {largest}"
+    );
+}
+
+// roomler (#5063): the same traffic with the packet every association of the
+// agent's sets.
+#[tokio::test]
+async fn test_an_association_with_the_agents_packet_sends_what_is_recorded() {
+    let largest = holds(SIZED, AGENTS_PACKET).await;
+    assert_eq!(largest, AGENTS_PACKET as usize, "a full packet, and no larger");
 }
 
 // The mark's own rules.
