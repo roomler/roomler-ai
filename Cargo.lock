@@ -8722,6 +8722,7 @@ dependencies = [
  "gethostname 0.5.0",
  "gio",
  "gtk",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
