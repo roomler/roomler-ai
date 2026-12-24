@@ -537,6 +537,58 @@ the runtime. A dump that fell back to the temp dir dies with the container and i
 | `ROOMLER__DIAG__STALL_THRESHOLD_SECS` | `10` | floor 2; well inside the ~105 s kill budget |
 | `ROOMLER__DIAG__STALL_DUMP_DIR` | `/var/lib/roomler/diag` | the `diag` emptyDir in `roomler-ai-deploy`'s base deployment. Falls back to the temp dir |
 
+## Reading the server's alerts
+
+Some log lines carry an `alert` field: something happened that a person should know about, and the
+field's value names it. A busy pod's log keeps a line for hours and ends with the pod, so each of
+these lines is also a row of the collection `server_alerts`, for 30 days (#3959). Nothing files or
+pages on them. The count of each name since a time, across all pods and rolls, by the reading rules
+of [Reading production Mongo](#reading-production-mongo):
+
+```js
+db.server_alerts.aggregate([
+  { $match: { ts: { $gte: ISODate("2026-12-24T00:00:00Z") } } },
+  { $group: { _id: "$name", count: { $sum: "$n" }, first: { $min: "$ts" }, last: { $max: "$ts" } } },
+])
+```
+
+⚠️ Sum `n`, never count the rows. A row is `{ name, ts, n, ids }`. Every 15 s a pod writes at most
+five rows of one name, one an alert, and one more that counts the rest (`n`), without ids and with
+the time of the last.
+
+```mermaid
+flowchart LR
+    L["a log line with an alert field"] --> P["the log, as RUST_LOG says"]
+    L --> N["noted in memory: name, time, ids"]
+    N -->|"every 15 s, and once as the pod stops"| D[("server_alerts, 30 days")]
+    D -. "no answer: the rows stay noted" .-> N
+```
+
+| `alert` | What happened |
+|---|---|
+| `membership_seat_unreached`, `seat_check_ended`, `seat_check_guard_admits`, `seat_check_odd_document`, `seat_check_switch_unknown` | The seats of a call: each line, what is expected and what a higher count means are in [real-time.md](real-time.md), "The log, read by hand" |
+| `rc_access_unreached` | A pod was not told, or did not answer, that somebody's access to devices changed; its own re-check ends what is no longer admitted |
+| `membership_key_revoke` | The enrollment keys of somebody who left an org could not be revoked |
+| `membership_tunnel_end` | The tunnel clients of somebody who left an org could not all be ended |
+| `update_audit_write` | The audit rows of an update push could not be written; the push went on |
+| `overlay_join_refused` | A device's join of the overlay was refused |
+| `overlay_block_carve_failed` | An org got no address block of its own and shares the default range |
+| `overlay_block_grown` | An org's network filled its blocks and got one more: expected as orgs grow |
+| `overlay_block_registry_pressure` | The registry of address blocks is nearly used up |
+| `redis_subscriber_deaf` | A pod's Redis subscription stopped hearing its own probe, and was made again |
+
+- **How a line gets in** (`crates/api/src/alert_record.rs`): a `tracing` layer beside the one that
+  prints the log reads the field, so a call site does nothing for it, and a `RUST_LOG` that hides
+  the line does not hide its row. A line at TRACE is not seen.
+- **An alert never waits for its row.** The layer notes it in memory, and a task writes. While the
+  database is away the rows stay noted, bounded in number, with every further alert counted.
+- **What a row holds**: the ObjectIds on the line, under the line's field names, without a person's.
+  No text of the line, since an error can hold an address. For that, find the line by the row's time
+  while the log still has it.
+- **What it can miss**: up to 15 s of alerts of a pod that crashes.
+- A new `alert` name is a constant of the code and gets a row in the table above:
+  `alert_record_tests::every_alert_the_server_can_write_is_in_the_docs` fails without it.
+
 ## Scaling beyond one pod
 
 The multi-pod design is settled and documented in

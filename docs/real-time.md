@@ -348,8 +348,8 @@ flowchart TD
 
 | Moment | What the store holds | What a rejoining page's start does |
 |---|---|---|
-| The dying pod exits | On SIGTERM it runs `shutdown_cleanup` and exits 3 s later without ending its user sockets (`crates/api/src/main.rs:370`), so their close (`crates/api/src/ws/handler.rs:672`) never runs. Every session stays open, the count up, the call in progress | Sessions are open: no orphan. The page's start (`stores/conference.ts:917`) and join (`:919`) tell no one |
-| A new pod boots | The pod that takes the startup lease (`main.rs:235`, 120 s) ends every call in progress and closes their sessions (`maintenance.rs:21`, `:63`) | The first page back flips the call and tells the room once, as since #5047. The other pages' starts find it begun seconds ago: no orphan |
+| The dying pod exits | On SIGTERM it runs `shutdown_cleanup` and exits 3 s later without ending its user sockets (`crates/api/src/main.rs:375`), so their close (`crates/api/src/ws/handler.rs:672`) never runs. Every session stays open, the count up, the call in progress | Sessions are open: no orphan. The page's start (`stores/conference.ts:917`) and join (`:919`) tell no one |
+| A new pod boots | The pod that takes the startup lease (`main.rs:240`, 120 s) ends every call in progress and closes their sessions (`maintenance.rs:21`, `:63`) | The first page back flips the call and tells the room once, as since #5047. The other pages' starts find it begun seconds ago: no orphan |
 | The leaves ran, the end did not | Every session closed seconds ago, the count 0, the call in progress since long ago | The room emptied within the window: no orphan |
 
 **Tests.** `crates/tests/src/conference_rejoin_tests.rs`: two orphans, a start whose join
@@ -660,7 +660,9 @@ sequenceDiagram
   `seat check: on this pod` or `seat check: off on this pod` at info; with it off, a seat no
   withdrawal reached keeps its call.
 - **The log, read by hand.** Each line has one wording, and most an `alert` field: a handle
-  for a person reading the pod logs, on which nothing files or pages. Count them with
+  for a person, on which nothing files or pages. The count of an `alert` since a time, across
+  pods and rolls, is in `server_alerts` for 30 days
+  ([deployment.md](deployment.md#reading-the-servers-alerts), #3959). In a pod's log, count with
   `grep -F` on plain text (strip the colour codes from a log older than #4402's roll first):
 
   | Line (its wording, and what it carries) | `alert` | Expected | A count above that means | Seen firing in |

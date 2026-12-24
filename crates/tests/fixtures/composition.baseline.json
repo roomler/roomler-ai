@@ -2294,6 +2294,23 @@
         ]
       },
       {
+        "collection": "server_alerts",
+        "indexes": [
+          {
+            "key": {
+              "name": 1,
+              "ts": 1
+            }
+          },
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 2592000
+          }
+        ]
+      },
+      {
         "collection": "session_feedback",
         "indexes": [
           {
@@ -2319,23 +2336,6 @@
               "ts": 1
             },
             "expireAfterSeconds": 64800000
-          }
-        ]
-      },
-      {
-        "collection": "server_alerts",
-        "indexes": [
-          {
-            "key": {
-              "name": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 2592000
           }
         ]
       },
@@ -4403,6 +4403,23 @@
         ]
       },
       {
+        "collection": "server_alerts",
+        "indexes": [
+          {
+            "key": {
+              "name": 1,
+              "ts": 1
+            }
+          },
+          {
+            "key": {
+              "ts": 1
+            },
+            "expireAfterSeconds": 2592000
+          }
+        ]
+      },
+      {
         "collection": "session_feedback",
         "indexes": [
           {
@@ -4428,23 +4445,6 @@
               "ts": 1
             },
             "expireAfterSeconds": 64800000
-          }
-        ]
-      },
-      {
-        "collection": "server_alerts",
-        "indexes": [
-          {
-            "key": {
-              "name": 1,
-              "ts": 1
-            }
-          },
-          {
-            "key": {
-              "ts": 1
-            },
-            "expireAfterSeconds": 2592000
           }
         ]
       },

@@ -25,11 +25,11 @@
 //! person ([`is_a_persons`]).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use bson::{DateTime, Document};
-use mongodb::Database;
+use bson::{DateTime, Document, doc, oid::ObjectId};
+use mongodb::{Database, error::ErrorKind};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::filter::{LevelFilter, filter_fn};
@@ -81,13 +81,61 @@ impl Alerts {
     }
 
     fn note(&self, name: String, ids: Document) {
-        let _ = (name, ids);
+        let mut noted = self.noted.lock().unwrap_or_else(PoisonError::into_inner);
+        if noted.len() >= NAMES && !noted.contains_key(&name) {
+            return;
+        }
+        let of_name = noted.entry(name.clone()).or_default();
+        let now = DateTime::now();
+        if of_name.rows.len() < ROWS {
+            let mut row = doc! { "_id": ObjectId::new(), "name": name, "ts": now, "n": 1_i64 };
+            if !ids.is_empty() {
+                row.insert("ids", ids);
+            }
+            of_name.rows.push(row);
+        } else {
+            of_name.more += 1;
+            of_name.last = Some(now);
+        }
+    }
+
+    /// The rows of what was noted, which is then noted no more.
+    fn take(&self) -> Vec<Document> {
+        let noted = {
+            let mut noted = self.noted.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *noted)
+        };
+        let mut rows = Vec::new();
+        for (name, of_name) in noted {
+            rows.extend(of_name.rows);
+            if let Some(last) = of_name.last {
+                let rest = doc! {
+                    "_id": ObjectId::new(), "name": name, "ts": last, "n": of_name.more,
+                };
+                rows.push(rest);
+            }
+        }
+        rows
     }
 
     /// Write what was noted. A row that was not confirmed is written by the
     /// next call, under the `_id` it has, so it is there once.
     pub async fn write(&self, db: &Database) -> Result<(), mongodb::error::Error> {
-        let _ = db;
+        let all = db.collection::<Document>(COLLECTION);
+        let mut unwritten = self.unwritten.lock().await;
+        // Twice: what an earlier write left, then what was noted since.
+        for _ in 0..2 {
+            if unwritten.is_empty() {
+                *unwritten = self.take();
+            }
+            if unwritten.is_empty() {
+                break;
+            }
+            match all.insert_many(unwritten.iter()).ordered(false).await {
+                Err(e) if !all_there(&e) => return Err(e),
+                _ => unwritten.clear(),
+            }
+        }
         Ok(())
     }
 
@@ -117,6 +165,21 @@ impl Alerts {
     }
 }
 
+/// Whether all an insert was refused for is that its rows are there: an
+/// earlier one wrote them, and its answer did not come.
+fn all_there(e: &mongodb::error::Error) -> bool {
+    match e.kind.as_ref() {
+        ErrorKind::InsertMany(refused) => {
+            refused.write_concern_error.is_none()
+                && refused
+                    .write_errors
+                    .as_ref()
+                    .is_some_and(|rows| rows.iter().all(|row| row.code == 11000))
+        }
+        _ => false,
+    }
+}
+
 struct Noting(Alerts);
 
 impl<S: Subscriber> Layer<S> for Noting {
@@ -137,5 +200,34 @@ struct Line {
 }
 
 impl Visit for Line {
-    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "alert" {
+            self.name = Some(value.to_string());
+        } else if !is_a_persons(field.name())
+            && let Some(id) = id_in(value)
+        {
+            self.ids.insert(field.name(), id);
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        // `?` quotes a string, `%` does not.
+        let text = format!("{value:?}");
+        self.record_str(field, text.trim_matches('"'));
+    }
+}
+
+/// A person's id stays out of the record: the org, the room and the time lead
+/// to the person, for as long as those rows are kept.
+fn is_a_persons(field: &str) -> bool {
+    field.starts_with("user")
+}
+
+/// The id a field's value is, or that its `Debug` holds (`ObjectId("…")`).
+fn id_in(value: &str) -> Option<ObjectId> {
+    let hex = match value.split_once("ObjectId(\"") {
+        Some((_, rest)) => rest.split('"').next()?,
+        None => value,
+    };
+    ObjectId::parse_str(hex).ok()
 }
