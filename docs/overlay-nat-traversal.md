@@ -20,7 +20,7 @@ order, and demotes to the next tier if it can't establish:
 
 | Tier | Carrier | When it wins | Flag (default) |
 |---|---|---|---|
-| LAN direct | UDP on the shared interface socket | peer shares one of our /24s | `ROOMLERD_OVERLAY_DIRECT` (**on**) |
+| LAN direct | UDP on the shared interface socket | peer is on one of our LANs (the same /24, or our own prefix down to /16) | `ROOMLERD_OVERLAY_DIRECT` (**on**) |
 | **A** direct-to-public | UDP via an unbound egress socket | peer's NIC holds a public IP | `ROOMLERD_OVERLAY_PUBLIC_DIRECT` (**off**) |
 | **C** srflx hole-punch | UDP via the **punch socket** | both ends NAT'd (not both symmetric) | `ROOMLERD_OVERLAY_SRFLX` (**on** since rc.200) |
 | **D** single-relay | ONE coturn allocation + a raw dialer, QUIC-over-TURN | nothing direct works **and ≥1 side is UDP-capable** | `ROOMLERD_OVERLAY_RELAY_SINGLE` (**on** since rc.200) |
@@ -46,7 +46,7 @@ Getting off the relay is the whole point.
 
 ```mermaid
 flowchart TB
-    START["peer appears in netmap"] --> LAN{"shares one of<br/>our /24s?"}
+    START["peer appears in netmap"] --> LAN{"on one of<br/>our LANs?"}
     LAN -->|yes| LOK["LAN direct<br/>(interface socket)"]
     LAN -->|no| PUB{"peer NIC holds<br/>a public IP?<br/>(flag: off)"}
     PUB -->|yes| POK["direct-to-public<br/>(unbound egress socket)"]
@@ -62,10 +62,10 @@ flowchart TB
 
 ## What each direct tier needs
 
-- **LAN direct** — the peer advertised an `ip:port` sharing one of our /24s.
+- **LAN direct** — the peer advertised an `ip:port` on one of our LANs.
   Reliable L2, no NAT games. One socket per interface (bound to the interface
   IP + `IP_UNICAST_IF`-pinned on Windows) so a full-tunnel VPN can't steal the
-  egress.
+  egress. What counts as our LAN is the next section.
 - **Phase A (direct-to-public)** — the peer's NIC holds a **public** IP (bare
   metal / Hetzner, not 1:1-NAT). A NAT'd client dials it directly; WireGuard
   endpoint-roaming + the exit-side *accept* path (below) complete the handshake.
@@ -75,6 +75,32 @@ flowchart TB
   two dial each other simultaneously so both NATs' filters open. This is the
   classic UDP hole-punch, described in detail below.
 - **Phase D (relay)** — last resort; see "Relay" below.
+
+### Which peer counts as on our LAN
+
+A device sends its peers its LAN addresses without their prefix, so each end
+decides alone, from its own interfaces
+(`resolve_direct_candidates` in `crates/tunnel-core/src/overlay/runtime/establish.rs`):
+
+1. **The same /24** as one of our addresses. It needs no prefix, and holds where
+   ours is narrower too (a cloud network's `/32`).
+2. If no address of the peer's passes that: **inside the prefix of one of our
+   interfaces, when that is /16 to /23** (#5150). An office on a /22 is one LAN,
+   and a neighbour's third octet differs. A wider mask (a carrier's or a VPN
+   client's `/8`, a classful one typed by hand) says nothing about the segment, and
+   an unknown one neither: there rule 1 stands alone.
+
+Both are guesses. The same private range is in use at many sites, and a hotel's
+/16 isolates its guests. So the LAN is dialed as a probe beside the carrier in use,
+and a wrong guess ends at the probe's 12 s deadline. Rule 2 is wrong more often, and
+is kept cheaper:
+
+- It never holds the srflx punch back. For a pair behind one public address rule 1
+  does, until the LAN has failed three times.
+- It is off with make-before-break off (`ROOMLERD_OVERLAY_MBB=0`), where an upgrade
+  takes the relay down before the LAN has answered.
+
+Nothing a device advertises depends on this.
 
 ### When the LAN tier is gated: a VPN capture, or a dead own route
 

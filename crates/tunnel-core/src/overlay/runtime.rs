@@ -4975,6 +4975,7 @@ mod tests {
         let ctx = DirectCtx {
             socks: vec![(my_ip, sock)],
             my_ips: vec![my_ip],
+            wide_lans: vec![],
             endpoints: vec![],
             public_sock: None,
             punch: None,
@@ -5040,6 +5041,7 @@ mod tests {
         let ctx = DirectCtx {
             socks: vec![(my_ip, sock)],
             my_ips: vec![my_ip],
+            wide_lans: vec![],
             endpoints: vec![],
             public_sock: None,
             punch: None,
@@ -7555,6 +7557,7 @@ mod tests {
         let ctx = DirectCtx {
             socks: vec![(lo, sock)],
             my_ips: vec![lo],
+            wide_lans: vec![],
             endpoints: vec![],
             public_sock: None,
             punch: None,
@@ -7620,6 +7623,7 @@ mod tests {
         let ctx = DirectCtx {
             socks: vec![(my_ip, sock)],
             my_ips: vec![my_ip],
+            wide_lans: vec![],
             endpoints: vec!["10.1.2.9:41000".into()],
             public_sock: None,
             punch: None,
@@ -7701,6 +7705,7 @@ mod tests {
         let ctx = DirectCtx {
             socks: vec![(my_ip, sock)],
             my_ips: vec![my_ip],
+            wide_lans: vec![],
             endpoints: vec!["10.1.2.9:41000".into()],
             public_sock: None,
             punch: Some(("93.184.216.90:5555".into(), punch_sock)),
@@ -7759,6 +7764,81 @@ mod tests {
         assert_eq!(wg.probe_count(), 1, "no duplicate probe on re-entry");
     }
 
+    /// #5150 — a wrong guess by our own wider prefix: two guests of a hotel that
+    /// isolates its clients, on one /16 and behind one public address. It costs one
+    /// probe beside the relay. The relay stays installed, and the punch is tried
+    /// right after, not once the LAN has failed three times.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wrong_guess_by_the_wider_prefix_costs_one_probe() {
+        let kp = WgKeypair::generate();
+        let peer_kp = WgKeypair::generate();
+        let (out_tx, _out_rx) = mpsc::channel::<ClientMsg>(16);
+        let (tun_mock, _inj, _del) = MockTun::new();
+        let tf: TunFactory = {
+            let m = tun_mock.clone();
+            Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+        };
+        let rt = OverlayRuntime::new_relay(kp.clone(), out_tx, tf, 1280);
+        let (mut wg, _tun_rx) = WgDevice::new(kp.secret.clone());
+        let tun: Arc<dyn TunIo> = tun_mock;
+        // Every datagram goes from loopback to addresses that are not there.
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let my_ip: Ipv4Addr = "10.1.2.9".parse().unwrap();
+        let ctx = DirectCtx {
+            socks: vec![(my_ip, sock.clone())],
+            my_ips: vec![my_ip],
+            wide_lans: vec![(my_ip, 16)],
+            endpoints: vec![],
+            public_sock: None,
+            punch: Some(("93.184.216.34:5555".into(), sock)),
+            my_nat: None,
+        };
+        let mut p = peer(&peer_kp, "100.64.0.7");
+        p.lan_endpoints = vec!["10.1.77.3:1000".into()];
+        p.srflx_endpoints = vec!["93.184.216.34:4444".into()];
+        let peers = HashMap::from([(p.node_id, p.clone())]);
+        let mut relay: Option<RelayCoordinator> = None;
+        let since = Instant::now() - Duration::from_secs(60);
+        let pk = peer_kp.public.to_bytes();
+        let ip: Ipv4Addr = "100.64.0.7".parse().unwrap();
+        let on_relay = Installed::base(pk, ip, DirectTier::Relay, since);
+        let mut by_node = HashMap::from([(p.node_id, on_relay)]);
+        let mut probes = HashMap::new();
+        let mut bq = test_relay_bq();
+        for tier in [DirectTier::Lan, DirectTier::Srflx] {
+            rt.install_peers(
+                &mut wg,
+                &mut by_node,
+                &mut relay,
+                &tun,
+                std::slice::from_ref(&p),
+                Some(&ctx),
+                &mut probes,
+                &mut bq,
+                "test",
+            )
+            .await;
+            let probe = probes.get_mut(&p.node_id).expect("a probe goes out");
+            assert_eq!(probe.tier, tier);
+            // Nobody answers it within the tier's deadline.
+            probe.since -= tier.handshake_deadline() + Duration::from_secs(1);
+            rt.sweep_upgrade_probes(
+                &mut wg,
+                &mut by_node,
+                &mut relay,
+                &tun,
+                &peers,
+                &mut probes,
+                &mut bq,
+                establish::SweepCause::Tick,
+            )
+            .await;
+            assert!(probes.is_empty() && wg.probe_count() == 0);
+            let e = &by_node[&p.node_id];
+            assert!(!e.is_direct && e.since == since, "the relay was touched");
+        }
+    }
+
     /// P9 — a peer the server marked `reachable = false` (ghost enrollment /
     /// stale heartbeat / clean leave) is never dialed: no carrier install, no
     /// shadow probe, no relay request — even with perfectly dialable
@@ -7782,6 +7862,7 @@ mod tests {
         let ctx = DirectCtx {
             socks: vec![(my_ip, sock)],
             my_ips: vec![my_ip],
+            wide_lans: vec![],
             endpoints: vec!["10.1.2.9:41000".into()],
             public_sock: None,
             punch: None,
