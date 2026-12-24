@@ -300,6 +300,10 @@ cascade's guarantees while replacing its reactive counters:
   a responder session proves the peer can reach us, not that we can reach
   them; the rx-anchored rules are structurally blind to a carrier whose tx
   is dead while the peer's own traffic keeps arriving, field 2026-08-08).
+  The question goes out again about every 5 s until it is answered or its
+  deadline passes. WireGuard's own timer does that only until an initiation of
+  the peer's crosses ours, which a long round trip makes likely; from then on the
+  sweep does it (#5173). A repeat never moves the deadline.
   A poke unanswered past the tier's handshake deadline dies
   `RekeyUnanswered` — detection in ~42 s for the VPN-filter class and
   bounded ~2.5 min for the one-way class, vs. the 60/90 s rx-stale backstop

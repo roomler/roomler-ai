@@ -821,6 +821,11 @@ mod tests {
                 at: Instant::now() - Duration::from_secs(13),
                 from_major: false,
             });
+            assert!(!self.sweep().await, "convicted");
+        }
+
+        /// The real health sweep; whether B's carrier is still installed.
+        async fn sweep(&mut self) -> bool {
             self.rt
                 .sweep_carrier_health(
                     &mut self.b,
@@ -832,7 +837,38 @@ mod tests {
                     ForcedPoke::No,
                 )
                 .await;
-            assert!(!self.by_node.contains_key(&self.nid), "convicted");
+            self.by_node.contains_key(&self.nid)
+        }
+
+        /// #5173 — B's last proof that its packets arrive is 121 s old, so the
+        /// sweep asks. It arms its question on a carrier it hears A on.
+        async fn the_sweep_asks(&mut self) {
+            self.b.test_forget_initiator_hs(&self.pk_a);
+            let e = self.by_node.get_mut(&self.nid).unwrap();
+            e.since = Instant::now() - POKE_PROOF_AFTER - Duration::from_secs(1);
+            e.last_rx_at = Instant::now();
+            assert!(e.poke.is_none() && self.sweep().await);
+            assert!(self.by_node[&self.nid].poke.is_some(), "no question");
+        }
+
+        /// #5173 — A sends for `ms`, B's open question gets `older_s` older, and
+        /// the sweep looks at it. Whether the carrier is still installed.
+        async fn a_sends_then_sweep(&mut self, ms: u64, older_s: u64) -> bool {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_millis(ms) {
+                let pkt = synthetic_ipv4(IP_A, IP_B, b"flows");
+                self.a.send_ip_packet(&pkt).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let e = self.by_node.get_mut(&self.nid).unwrap();
+            if let Some(p) = e.poke.as_mut() {
+                p.at -= Duration::from_secs(older_s);
+            }
+            let kept = self.sweep().await;
+            if let Some(e) = self.by_node.get(&self.nid) {
+                assert!(e.last_rx_at.elapsed().as_millis() < 500, "A was not heard");
+            }
+            kept
         }
 
         /// A is approved as the router of `cidr`, and B's carrier has it.
@@ -859,6 +895,78 @@ mod tests {
                 s.mon.eligible(&self.nid, DirectTier::Lan, now),
             )
         }
+    }
+
+    /// #5173 — both ends ask at the same age, so on a path of a 1 s round trip
+    /// their initiations cross. `twice`: WireGuard's own 120 s rekey went out on
+    /// both a moment before the sweep's question. `lost`: how many of B's
+    /// initiations never arrive. The path is alive, so the carrier stays.
+    async fn crossed_rekeys(twice: bool, lost: usize) {
+        let mut p = Pair::new().await;
+        p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+        p.b_holds_a_on_lan(true).await;
+        let h = p.hop.as_ref().unwrap();
+        h.one_way.store(500, Ordering::Relaxed);
+        h.lose.store(lost, Ordering::Relaxed);
+        if twice {
+            p.b.poke_handshake(&p.pk_a);
+            p.a.poke_handshake(&p.pk_b);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        p.the_sweep_asks().await;
+        p.a.poke_handshake(&p.pk_b);
+        let since = p.by_node[&p.nid].since;
+        for tick in 1..=3 {
+            assert!(
+                p.a_sends_then_sweep(1_300, 5).await,
+                "twice={twice} lost={lost}: a live carrier was given up at tick {tick}"
+            );
+        }
+        let e = &p.by_node[&p.nid];
+        assert!(e.is_direct && e.since == since, "the same carrier");
+        assert!(e.poke.is_none(), "the question was answered");
+        assert_eq!(p.lan(), (0, true), "no strike, no holdoff");
+        assert!(p.b_got.try_recv().is_ok(), "A's packets arrived");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crossed_rekeys_leave_a_live_carrier_alone() {
+        crossed_rekeys(false, 0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crossed_rekeys_and_a_lost_datagram_leave_a_live_carrier_alone() {
+        crossed_rekeys(false, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rekeys_that_cross_twice_leave_a_live_carrier_alone() {
+        crossed_rekeys(true, 0).await;
+    }
+
+    /// #5173 — a path that brings A's packets and takes nothing back. They prove
+    /// A's outbound, not B's, and neither do A's initiations. The carrier goes on
+    /// the first sweep past the LAN deadline: B asks three times, and no repeat
+    /// moves that deadline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_that_only_brings_is_given_up_while_it_brings_data() {
+        let mut p = Pair::new().await;
+        p.hop = Some(hop(p.sock_a.local_addr().unwrap()).await);
+        p.b_holds_a_on_lan(true).await;
+        let h = p.hop.as_ref().unwrap();
+        h.deaf.store(true, Ordering::Relaxed);
+        let (inits, before) = (h.inits.clone(), h.inits.load(Ordering::Relaxed));
+        p.the_sweep_asks().await;
+        for tick in 1..=2 {
+            p.a.poke_handshake(&p.pk_b);
+            assert!(p.a_sends_then_sweep(200, 5).await, "tick {tick}");
+        }
+        p.a.poke_handshake(&p.pk_b);
+        let past = LAN_HANDSHAKE_DEADLINE.as_secs() - 10;
+        let kept = p.a_sends_then_sweep(200, past).await;
+        assert!(!kept, "B still sends into a path that takes nothing");
+        assert_eq!(p.lan(), (0, true), "no strike: the rebuild is the evidence");
+        assert_eq!(inits.load(Ordering::Relaxed) - before, 3, "questions");
     }
 
     /// Installed longer ago than the promote grace.
