@@ -1311,18 +1311,18 @@ impl LocalApiState for DaemonState {
                     // The org's own row decides, and names it. It is found by
                     // tenant, as the org's runtime is (#4461): `org rm` frees a
                     // label while the daemon runs on, and another org may take
-                    // it. The newest row, for an org that left and came back
-                    // under another label has two. A view whose org has no row
-                    // any more belongs to an org that is gone.
-                    let mut rows = gates.iter().flatten().rev();
-                    let Some(gate) = rows.find(|g| !g.primary && g.tenant_id == *tenant) else {
+                    // it. The newest row that lists anything: an org back under
+                    // another label has two, and an entry the config repeats has
+                    // one that never runs. A view whose org has no row any more
+                    // belongs to an org that is gone.
+                    let rows = gates.iter().flatten().rev();
+                    let Some((gate, listing)) = rows
+                        .filter(|g| !g.primary && g.tenant_id == *tenant)
+                        .map(|g| (g, g.listing(&self.runtime_alive)))
+                        .find(|(_, listing)| *listing != Listing::Nothing)
+                    else {
                         continue;
                     };
-
-                    let listing = gate.listing(&self.runtime_alive);
-                    if listing == Listing::Nothing {
-                        continue;
-                    }
                     let mut org_peers = listing.apply(view.borrow().peers.clone());
                     for p in &mut org_peers {
                         p.org = gate.label.clone();
@@ -5515,9 +5515,9 @@ pub(crate) mod tests {
     }
 
     /// #4461 — an org that left and is added again under another label is
-    /// listed once, by the new one: its next loop re-attaches the runtime,
-    /// which publishes on to the view it was started with. The row of the
-    /// label it had stays until the daemon restarts.
+    /// listed once, by the new one, whichever loop's runtime publishes: the
+    /// tenant has one view. The row of the label it had stays until the daemon
+    /// restarts.
     #[test]
     fn an_org_back_under_another_label_is_listed_once_by_the_new_one() {
         let views: OrgViewRegistry = Default::default();
@@ -5529,6 +5529,54 @@ pub(crate) mod tests {
             listed_of("label-change", &[("acme", "t1"), ("work", "t1")], views),
             ["primary/n2", "work/reattached"]
         );
+    }
+
+    /// #4461 — a config that repeats an `[[orgs]]` entry has a row for each, as
+    /// `run_cmd` makes them: the first runs, and the second, refused, never
+    /// does. That newest row hides no peer of the org that runs, and neither row
+    /// lists one once the org's runtime ended.
+    #[test]
+    fn a_repeated_entry_the_daemon_refuses_hides_no_peer_of_the_org_that_runs() {
+        let mut cfg = crate::config::test_fixture();
+        cfg.orgs = vec![org_entry("acme", "t1"), org_entry("acme-2", "t1")];
+        let up = Arc::new(AtomicBool::new(true));
+        let never = Arc::new(AtomicBool::new(false));
+        let views: OrgViewRegistry = Default::default();
+        let mut rows = vec![org_row("primary", "t0", true, &up, 0)];
+        for (org, problem) in cfg.partition_runnable_orgs() {
+            let connected = if problem.is_none() { &up } else { &never };
+            let mut row = org_row(&org.label, &org.tenant_id, false, connected, 0);
+            row.terminal_error = Arc::new(Mutex::new(problem));
+            rows.push(row);
+        }
+        let refused = |r: &OrgRuntime| r.terminal_error.lock().unwrap().is_some();
+        assert_eq!(
+            rows.iter().map(refused).collect::<Vec<_>>(),
+            [false, false, true],
+            "control: the repeated entry alone is refused"
+        );
+        org_view(&views, &cfg.orgs[0]).send_replace(view_of("live", "100.64.1.1"));
+
+        let runs = Arc::new(AtomicBool::new(true));
+        let probe = runs.clone();
+        let st = probed_state(
+            "repeated",
+            &up,
+            view(),
+            Arc::new(move |t: &str| t == "t0" || probe.load(Ordering::Acquire)),
+        )
+        .with_orgs(Arc::new(Mutex::new(rows)))
+        .with_org_views(views);
+        let listed = || -> Vec<String> {
+            st.peers()
+                .iter()
+                .map(|p| format!("{}/{}", p.org, p.node_id))
+                .collect()
+        };
+
+        assert_eq!(listed(), ["primary/n2", "acme/live"]);
+        runs.store(false, Ordering::Release);
+        assert_eq!(listed(), ["primary/n2"]);
     }
 
     #[test]
