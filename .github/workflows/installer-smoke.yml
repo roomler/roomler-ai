@@ -4106,16 +4106,6 @@ jobs:
         run: |
           set -euo pipefail
           "$BUNDLE_CHECK"
-          # TRIAL #4484: this Mac was installed with updates off, so it has no helper.
-          wake() { stat -f '%m %z' /private/var/tmp/roomler-update-check 2>/dev/null || echo none; }
-          ls -l /Library/LaunchDaemons
-          ls -l /etc/roomler
-          for marker in there gone; do
-            [ "$marker" = there ] || sudo rm -f /etc/roomler/disable-auto-update
-            before=$(wake); out=$(/usr/local/bin/roomlerd self-update) && rc=0 || rc=$?
-            echo "TRIAL4484 marker=$marker rc=$rc wake before=[$before] after=[$(wake)]"
-            printf '%s\n' "$out" | sed 's/^/TRIAL4484 | /'
-          done
           sudo rm -f /etc/roomler/disable-auto-update
           sudo installer -verbose -pkg dist/smoke.pkg -target /
           test -f /Library/LaunchDaemons/com.roomler.update.plist \
