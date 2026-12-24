@@ -36,6 +36,10 @@
 #[allow(unused_imports)]
 use tracing::{info, warn};
 
+/// #5050 — the stop's own revert of what a Windows router turned on.
+#[cfg(any(target_os = "windows", test))]
+mod stop;
+
 /// WinNAT instance name (Windows only).
 #[cfg(target_os = "windows")]
 const NAT_NAME: &str = "roomler-overlay";
@@ -76,6 +80,11 @@ pub struct SubnetRouterGuard {
 #[cfg(target_os = "windows")]
 static FORWARDING: std::sync::Mutex<super::host_ledger::ForwardingHolds> =
     std::sync::Mutex::new(super::host_ledger::ForwardingHolds::new());
+
+/// #5050 — every step a router takes on the host, setup and revert, enters
+/// here, and the daemon's stop closes it ([`note_stopping`]).
+#[cfg(target_os = "windows")]
+static STOP: stop::StopGate = stop::StopGate::new();
 
 /// Enable forwarding + NAT for `overlay_cidr` when `advertised_routes` is
 /// non-empty. Returns a guard that reverts on `Drop`. A no-op (inert guard) when
@@ -1029,7 +1038,7 @@ async fn setup(
     // historical `roomler` literal. Quote-sanitized like `targets` (the name
     // comes from our own constants/config, but a `'` must never break out).
     let alias = if_name.trim().replace('\'', "");
-    let (fwd_ok, report) = run_capture(vec![
+    let (fwd_ok, report, forwarding) = turn_forwarding_on(vec![
         "powershell".into(),
         "-NoProfile".into(),
         "-Command".into(),
@@ -1052,28 +1061,18 @@ async fn setup(
                $g = (Get-NetAdapter -InterfaceIndex $i -IncludeHidden \
                  -ErrorAction SilentlyContinue | Select-Object -First 1).InterfaceGuid; \
                if (-not $g) {{ $g = '-' }}; \
+               Write-Output ('FWD ' + $g + ' ' + $i + ' ' + $before); \
                Set-NetIPInterface -ifIndex $i -AddressFamily IPv4 \
                  -Forwarding Enabled -ErrorAction SilentlyContinue; \
                $after = (Get-NetIPInterface -ifIndex $i -AddressFamily IPv4 \
                  -ErrorAction SilentlyContinue | Select-Object -First 1).Forwarding; \
                if ($after -ne 'Enabled') {{ $fail = 1 }}; \
-               Write-Output ('FWD ' + $g + ' ' + $i + ' ' + $before); \
                Write-Output ('AFTER ' + $i + ' ' + $after) \
              }}; \
              exit $fail"
         ),
     ])
     .await;
-    // Hold every interface the script touched, whether or not it ended up
-    // Enabled: a partial setup still needs its partial revert.
-    let forwarding = super::host_ledger::parse_forwarding_report(&report);
-    {
-        let mut holds = FORWARDING.lock().unwrap_or_else(|e| e.into_inner());
-        for t in &forwarding {
-            holds.hold(t);
-        }
-        super::host_ledger::record_forwarding(holds.forwarding_guids());
-    }
     if !fwd_ok {
         warn!(
             "overlay: could not enable IPv4 forwarding on the overlay NIC and/or an \
@@ -1097,6 +1096,14 @@ async fn setup(
     // later blocks are suffixed by index.
     let mut failures: Vec<(String, String)> = Vec::new();
     let names = nat_names(overlay_cidrs.len());
+    // FR-97 P0b-2c — recorded, so the boot purge removes them after a crash.
+    // Every name of ours, created now or found from an earlier run: only an
+    // instance with OUR name is ever removed, never the one Docker or WSL
+    // made for the same prefix. #5050 — before the first is created: a stop or
+    // a crash while `New-NetNat` runs left one that nothing knew of.
+    if let Some(_step) = STOP.enter() {
+        super::host_ledger::record_nat(&names);
+    }
     for (cidr, name) in overlay_cidrs.iter().zip(&names) {
         // FR-97 P0b-2b — `-ErrorAction Stop` and the message on stderr, so
         // `run` logs WHY WinNAT refused (an overlapping prefix from Docker
@@ -1120,11 +1127,6 @@ async fn setup(
             failures.push((cidr.clone(), e));
         }
     }
-    // FR-97 P0b-2c — recorded, so the boot purge removes them after a crash.
-    // Every name of ours, created now or found from an earlier run: only an
-    // instance with OUR name is ever removed, never the one Docker or WSL
-    // made for the same prefix.
-    super::host_ledger::record_nat(&names);
     // #3562 — a refused block that another ACTIVE WinNAT already translates
     // is served; read them (read-only) only when something was refused.
     let nat = if failures.is_empty() {
@@ -1286,6 +1288,12 @@ impl Drop for SubnetRouterGuard {
         if !self.active {
             return;
         }
+        // #5050 — once the daemon is stopping, the stop's own revert has all
+        // this ([`note_stopping`]).
+        #[cfg(target_os = "windows")]
+        let Some(_step) = STOP.enter() else {
+            return;
+        };
         // FR-97 P1b — the anchor, the pf tokens, then forwarding as found.
         #[cfg(target_os = "macos")]
         if let Some(serve) = self.pf.take() {
@@ -1414,6 +1422,10 @@ async fn run(args: Vec<String>) -> bool {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn run_step(args: Vec<String>) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        let Some(_step) = STOP.enter() else {
+            return Err(STOPPING.into());
+        };
         let prog = args[0].clone();
         match hidden_command(&args).output() {
             Ok(o) if o.status.success() => Ok(()),
@@ -1465,6 +1477,76 @@ async fn run_capture(args: Vec<String>) -> (bool, String) {
     })
     .await
     .unwrap_or((false, String::new()))
+}
+
+/// #5050 — why a setup's step was not taken.
+#[cfg(target_os = "windows")]
+const STOPPING: &str = "the daemon is stopping";
+
+/// #5050 — the Windows forwarding script, as one step on the host. Each
+/// interface is held and recorded as the script names it, which is before it
+/// turns it on, so whatever ends the daemon after that finds it in the ledger.
+/// Held whether or not it ends up Enabled: a partial setup still needs its
+/// partial revert. Returns whether the script left with 0, what it wrote, and
+/// what is held.
+#[cfg(target_os = "windows")]
+async fn turn_forwarding_on(
+    args: Vec<String>,
+) -> (bool, String, Vec<super::host_ledger::FwdTarget>) {
+    tokio::task::spawn_blocking(move || {
+        let Some(_step) = STOP.enter() else {
+            info!(why = STOPPING, "overlay: IPv4 forwarding not turned on");
+            return (false, String::new(), Vec::new());
+        };
+        let mut held = Vec::new();
+        let run = stop::run_by_line(hidden_command(&args), |line| {
+            for t in super::host_ledger::parse_forwarding_report(line) {
+                let mut holds = FORWARDING.lock().unwrap_or_else(|e| e.into_inner());
+                holds.hold(&t);
+                super::host_ledger::record_forwarding(holds.forwarding_guids());
+                held.push(t);
+            }
+        });
+        let (ok, report) = match run {
+            Ok((ok, report, stderr)) => {
+                if !ok {
+                    warn!(prog = %args[0], stderr = %stderr.trim(),
+                        "overlay: subnet-router command failed");
+                }
+                (ok, report)
+            }
+            Err(e) => {
+                warn!(prog = %args[0], %e, "overlay: subnet-router command spawn failed");
+                (false, String::new())
+            }
+        };
+        (ok, report, held)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// #5050 — the daemon is stopping, and every router of this process ends with
+/// it: undo what they turned on NOW, on a thread of its own, and let no setup
+/// turn on more. Returns at once. The first thing a stop does
+/// (`roomlerd::note_stopping`): the routers' own reverts come only as the
+/// runtime is let go, where its budget cut them off.
+///
+/// Windows only. Linux and macOS revert as before: their steps are not
+/// PowerShell, and end inside the budget.
+///
+/// ⚠️ Never undone, as `netstate::note_stopping`: every caller ends the
+/// process.
+pub fn note_stopping() {
+    #[cfg(target_os = "windows")]
+    STOP.begin(stop::revert);
+}
+
+/// #5050 — wait for the revert a stop began, if one did: the purge that runs
+/// as the process ends must find the ledger as that revert leaves it.
+pub(crate) fn wait_for_stop_revert() {
+    #[cfg(target_os = "windows")]
+    STOP.wait();
 }
 
 #[cfg(test)]

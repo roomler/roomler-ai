@@ -581,9 +581,16 @@ pub fn purge_exit_routes_unless_owned(daemon_running: bool) -> bool {
 /// supervisor reads that exit as the stop's instead of a death to WARN about
 /// and respawn (`tunnel_core::overlay::netstate::note_stopping`). At the crate
 /// root, like its siblings, so the run loop calls it with no feature gate.
+///
+/// #5050 — and a Windows router's revert starts here, first and beside the rest
+/// of the stop (`tunnel_core::overlay::nat::note_stopping`): left to the
+/// overlay's task it ran as the runtime was let go, and its budget cut it off.
 pub fn note_stopping() {
     #[cfg(any(feature = "overlay-l3", feature = "overlay-netstack"))]
-    tunnel_core::overlay::netstate::note_stopping();
+    {
+        tunnel_core::overlay::netstate::note_stopping();
+        tunnel_core::overlay::nat::note_stopping();
+    }
 }
 
 // Here, not in the list above, so that no line the docs anchor in this file moves.

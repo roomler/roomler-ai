@@ -144,6 +144,17 @@ impl ForwardingHolds {
         restore
     }
 
+    /// #5050 — every router ends at once, because the process does: all the
+    /// interfaces to switch back off, and nothing is held any more. One that
+    /// was forwarding before us is not among them.
+    pub(crate) fn release_all(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.by_identity)
+            .into_iter()
+            .filter(|(_, h)| h.restore)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// The persisted half: the GUID-identified interfaces we turned on and
     /// still hold. An `if:` identity is not written: after a reboot that
     /// index can belong to a different interface.
@@ -289,6 +300,12 @@ pub(crate) fn forget_nat(names: &[String]) {
     with_ledger(|l| l.nat.retain(|n| !names.contains(n)));
 }
 
+/// #5050 — the WinNAT instances this process's routers have not taken out yet.
+#[cfg(windows)]
+pub(crate) fn recorded_nat() -> Vec<String> {
+    LEDGER.lock().unwrap_or_else(|e| e.into_inner()).nat.clone()
+}
+
 /// FR-97 P1b — a pf serve is in (or took another token): record it before
 /// anything can kill the daemon. One record per anchor.
 #[cfg(target_os = "macos")]
@@ -352,7 +369,11 @@ pub(crate) fn pin_record(ip: std::net::IpAddr) -> Option<PinRecord> {
 /// anything, and after every exit of the daemon (`roomlerd::purge_exit_routes`).
 /// Context-free and synchronous; a no-op when the ledger is empty. Each OS arm
 /// checks that a route still looks like our pin before it removes it.
+///
+/// #5050 — a stop's own revert of a Windows router ends first, and clears what
+/// it undid.
 pub fn purge() {
+    super::nat::wait_for_stop_revert();
     let on_disk = HostLedger::load();
     if on_disk.is_empty() {
         return;
@@ -665,6 +686,23 @@ mod tests {
             !holds.release(&format!("guid:{GUID_A}")),
             "someone else's setting, never ours to turn off"
         );
+    }
+
+    /// #5050 — a stop ends every router at once: what we turned on goes back
+    /// off however many orgs hold it, and an administrator's setting stays.
+    #[test]
+    fn a_stop_releases_every_hold_and_leaves_what_was_on_before() {
+        let mut holds = ForwardingHolds::default();
+        holds.hold(&target(GUID_A, "Disabled"));
+        holds.hold(&target(GUID_A, "Enabled"));
+        holds.hold(&target(GUID_B, "Enabled"));
+        holds.hold(&parse_forwarding_report("FWD - 9 Disabled").pop().unwrap());
+        assert_eq!(
+            holds.release_all(),
+            [format!("guid:{GUID_A}"), "if:9".to_string()]
+        );
+        assert!(holds.forwarding_guids().is_empty());
+        assert!(holds.release_all().is_empty(), "and only once");
     }
 
     /// Only stable identities reach the disk, and only those we must restore.

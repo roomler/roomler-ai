@@ -192,11 +192,11 @@ tunnel; MTU is 1280 (v6 minimum, safe).
 FR-97 P0b decides the offer from a probe that runs before the first join
 (`nat::gate_offer`): a host that cannot forward or NAT offers nothing. The
 setup itself runs later, after the first netmap (`nat::enable`,
-`crates/tunnel-core/src/overlay/nat.rs:95`), and until #3562 nothing read what
+`crates/tunnel-core/src/overlay/nat.rs:104`), and until #3562 nothing read what
 it did. A setup that failed left the exit offering `/0` with nothing behind it,
 and every client that took it lost its internet. The setup now reports a
-`SetupOutcome` (`nat.rs:302`): IPv4 either came up or names the first step
-that left it dead (`SetupStep`, `nat.rs:244`), and IPv6 is served or not. The
+`SetupOutcome` (`nat.rs:311`): IPv4 either came up or names the first step
+that left it dead (`SetupStep`, `nat.rs:253`), and IPv6 is served or not. The
 offer follows it.
 
 ```mermaid
@@ -222,8 +222,8 @@ the offer, as it always did, with a WARN.
 
 | Platform | Withdraws (`SetupStep`) | Keeps the offer | Where |
 |---|---|---|---|
-| Linux | `net.ipv4.ip_forward` reads 0 after `sysctl -w` (`Forwarding`); the MASQUERADE rule fails (`Nat`); a FORWARD rule fails and the chain's policy drops (`ForwardChain`) | a FORWARD rule fails under an ACCEPT policy (forwarded traffic passes anyway), or under a policy that cannot be read: never withdraw on a guess. `ip_forward` that cannot be read is no failure either | `linux_v4_outcome` `nat.rs:611` |
-| Windows | the overlay adapter, a default route's egress adapter, or every route's egress adapter does not forward (`Forwarding`); `New-NetNat` refused a block that no other active WinNAT instance's prefix contains (`Nat`) | one subnet route's egress refuses forwarding (a VPN miniport): that route stays degraded; a refused block that another active instance's prefix contains is translated by that instance | `windows_forwarding_dead` `nat.rs:520`, `winnat_uncovered` `nat.rs:565` |
+| Linux | `net.ipv4.ip_forward` reads 0 after `sysctl -w` (`Forwarding`); the MASQUERADE rule fails (`Nat`); a FORWARD rule fails and the chain's policy drops (`ForwardChain`) | a FORWARD rule fails under an ACCEPT policy (forwarded traffic passes anyway), or under a policy that cannot be read: never withdraw on a guess. `ip_forward` that cannot be read is no failure either | `linux_v4_outcome` `nat.rs:620` |
+| Windows | the overlay adapter, a default route's egress adapter, or every route's egress adapter does not forward (`Forwarding`); `New-NetNat` refused a block that no other active WinNAT instance's prefix contains (`Nat`) | one subnet route's egress refuses forwarding (a VPN miniport): that route stays degraded; a refused block that another active instance's prefix contains is translated by that instance | `windows_forwarding_dead` `nat.rs:529`, `winnat_uncovered` `nat.rs:574` |
 | macOS | `net.inet.ip.forwarding` cannot be set (`Forwarding`); our pf anchor does not load (`Nat`); `pfctl -E` returns no token (`PfEnable`) | the IPv6 forwarding sysctl fails: IPv6 is not served, IPv4 is | `serve` `pf.rs:606` |
 
 The reason names the step and, where a command failed, that command's own
@@ -235,8 +235,8 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 | Rule | Where | Why |
 |---|---|---|
 | The failed setup is reverted first, off the select loop, and its retry starts only once the revert has finished | `runtime.rs:2970` (the retry arm), `pending_revert` | WinNAT skips an identical prefix and pf reuses the anchor's name: a retry over a half-reverted setup would stack rules that one revert cannot undo |
-| A retry waits 30 s · 2ⁿ, at most 30 min, minus up to 20 % jitter, and runs only while the offer is withdrawn | `nat_retry_delay` `nat.rs:369` | A host that keeps failing costs one setup per half hour, and a fleet does not retry in step |
-| A re-join goes out only when the routes, the failing step or the IPv6 statement change; a new reason text alone never sends one | `OfferTracker::on_setup` `nat.rs:450` | A command's stderr can differ from run to run, and every join rehydrates the node's row |
+| A retry waits 30 s · 2ⁿ, at most 30 min, minus up to 20 % jitter, and runs only while the offer is withdrawn | `nat_retry_delay` `nat.rs:378` | A host that keeps failing costs one setup per half hour, and a fleet does not retry in step |
+| A re-join goes out only when the routes, the failing step or the IPv6 statement change; a new reason text alone never sends one | `OfferTracker::on_setup` `nat.rs:459` | A command's stderr can differ from run to run, and every join rehydrates the node's row |
 | Every re-join is followed by what the server's rehydrate wipes: srflx (the keepalive task's own advert, else the startup snapshot), the relayed endpoint union, and a fresh netcheck | `rejoin_plan` `runtime.rs:4684`, shared with the control-WS Reattach (which sends no netcheck) | A join is an update on the server, and its rehydrate clears srflx, the NAT type, the dialer bit, the relayed endpoints and the measured capability vector |
 | `ROOMLERD_ROUTE_OFFER_UNPROBED=1` keeps the offer whatever the setup did: no withdrawal, no retry, the partial setup kept | `OfferTracker::new` | The probe's own kill switch now covers the setup too |
 
@@ -244,10 +244,10 @@ shows on the admin row and in `roomler status`, where the probe's reason does.
 
 | The node | `exit_serves_v6` in its join | Where |
 |---|---|---|
-| Offers no default route, or its IPv4 setup failed | absent | `offer_after_setup` `nat.rs:330` |
+| Offers no default route, or its IPv4 setup failed | absent | `offer_after_setup` `nat.rs:339` |
 | An exit, before its setup has run (its first join) | `false` | `OfferTracker::new` |
-| A Linux exit | `true` only when the ip6tables rules went in, `net.ipv6.conf.all.forwarding` reads 1, and a usable `::/0` sits on a device other than the overlay that holds a global address (ip6tables applies its rules on a v4-only host too) | `linux_v6_outcome` `nat.rs:674`, `has_v6_uplink` `nat.rs:643` |
-| A Windows exit | `false`: WinNAT has no IPv6 API | `WINNAT_SERVES_V6` `nat.rs:489` |
+| A Linux exit | `true` only when the ip6tables rules went in, `net.ipv6.conf.all.forwarding` reads 1, and a usable `::/0` sits on a device other than the overlay that holds a global address (ip6tables applies its rules on a v4-only host too) | `linux_v6_outcome` `nat.rs:683`, `has_v6_uplink` `nat.rs:652` |
+| A Windows exit | `false`: WinNAT has no IPv6 API | `WINNAT_SERVES_V6` `nat.rs:498` |
 | A macOS exit | `true` only when an unscoped v6 default exists, the IPv6 forwarding sysctl took, the loaded anchor carries an `inet6` translation, and IPv4 came up | `served_v6` `pf.rs:167` |
 | Any node with `ROOMLERD_EXIT_V6_STATEMENT=0` | absent | |
 
@@ -516,7 +516,7 @@ sequenceDiagram
 | The two watchdog exits wait for the DNS purge for `EXIT_DNS_PURGE_WAIT`, 5 s | `agents/roomlerd/src/lib.rs:502`, `:536`, called at `agents/roomlerd/src/watchdog.rs:749`, `:842` | Unloaded, the purge ends in under 2 s, so an unloaded exit still finishes it |
 | A purge still running at the bound is recorded and left running, never killed | `crates/tunnel-core/src/overlay/dns.rs:944` (`purge_exit_dns_before_exit`), `:1095` (`hand_over`) | If nothing comes back on the host, it still removes the rule |
 | If the record cannot be written, the exit waits with no bound, as before | `crates/tunnel-core/src/overlay/dns.rs:944` | The bound is only safe with the handoff |
-| The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:1015`, `crates/tunnel-core/src/overlay/host_ledger.rs:405` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
+| The record lives below `HKLM\SOFTWARE`, beside the host ledger, never in a file | `crates/tunnel-core/src/overlay/dns.rs:1015`, `crates/tunnel-core/src/overlay/host_ledger.rs:426` | Any account may create a file under `%ProgramData%`, and a planted record would hold the SYSTEM daemon's DNS changes for a process of the planter's |
 | A start counts every live entry in flight before its own purge | `crates/tunnel-core/src/overlay/dns.rs:975` (`adopt_handed_over_purges`), called at `agents/roomlerd/src/lib.rs:469` | None of its DNS changes can come before the old purge ends, so the old purge cannot delete a steer the start makes |
 | An entry is live only if its pid runs and was created when the entry says | `crates/tunnel-core/src/overlay/dns.rs:1064` (`open_running`) | A pid is reused; an ended process stays openable while a handle to it is held |
 | The live entries stay in the record, the newest 16 | `crates/tunnel-core/src/overlay/dns.rs:975`, `:1017` | A second stall before the first purge ends hands both over |
@@ -561,6 +561,7 @@ flowchart LR
 | GUIDs are validated strictly before going back into PowerShell | `host_ledger::is_guid` | The ledger is read back at boot |
 | `New-NetNat` failures carry WinNAT's own message to the log | `nat.rs` Windows `setup` | `-ErrorAction SilentlyContinue` used to hide why a NAT never appeared (an overlapping Docker/WSL prefix) |
 | (P0b-2c) Our adapter comes up **not** forwarding | `tun.rs` Windows `up()`, `winroute::forwarding_enabled_v4` | The boot purge cannot reach it: the adapter goes with the process, and Windows re-applies its forwarding setting when it is created again (field: Enabled after `taskkill /F`) |
+| (#5050) The setup script names an interface **before** it turns it on, and the daemon records it as it reads that line; a WinNAT instance is recorded before it is created | `nat.rs` `turn_forwarding_on`, `setup` | What a daemon ended in the middle of a setup had turned on was in no ledger, and the next start read `Enabled` as the administrator's own setting |
 | (P0b-2c) The ledger records our WinNAT instances; the revert forgets them and the purge removes them | `host_ledger::record_nat` / `forget_nat`, `nat::remove_nat_instances` | A crash left `roomler-overlay` behind (field, 0.4.134 and the P0b-2b candidate alike). Only names like ours are removed (`host_ledger::is_nat_name`), never Docker's or WSL's instance for the same prefix |
 
 > ⚠️ Linux is deliberately unchanged: the revert there leaves `ip_forward` on.
@@ -574,6 +575,68 @@ flowchart LR
 > with Hyper-V and Containers off, still absent with Containers on, present
 > once Hyper-V was enabled. A device without it withholds the exit and subnet
 > offer and says so (`roomler status`, and the admin row).
+
+### A stop undoes a Windows router first (#5050)
+
+Up to 0.4.256 a stop could leave a router's WinNAT instance and the forwarding on
+until the next start's purge. Every step of the revert worked. It came last, and
+the service host's 8 s ended before it. Read on a laptop in two orgs, stopped for its
+update to 0.4.249:
+
+| Since the stop | What |
+|---|---|
+| 0.25 s | the clean stop is recorded, and the runtime is let go, for 3 s at most |
+| 3.26 s | the budget ends, "a blocking task was left behind": the runtime's own thread, still dropping the overlay's task |
+| 3.74 s | that thread's MagicDNS reverts end, one PowerShell an org. The router's guard is dropped after them |
+| 3.29 s | the exit's purge drops the overlay's routes. The ledger's purge, behind the exit-DNS purge, never writes its line: the host's 8 s end first |
+| 14.2 s and 16.8 s | the new version's purge removes the instance (2.6 s), then switches forwarding off (6.3 s) |
+
+The two reverts alone took longer than a stop has. So the stop starts them itself,
+as the first thing it does, in one PowerShell instead of two. It names the adapters
+by index: finding one by its GUID there takes `Get-NetAdapter -IncludeHidden`, two
+to three seconds on an idle desktop.
+
+```mermaid
+sequenceDiagram
+    participant H as service host
+    participant W as worker (run loop)
+    participant R as thread router-stop-revert
+    participant P as powershell
+    participant L as host ledger
+    H->>W: stop event; 8 s to leave
+    W->>R: note_stopping(): the gate closes, no setup step starts any more
+    par the revert
+        R->>R: wait for a setup step on its way
+        R->>P: forwarding off, WinNAT out, read both back
+        P-->>R: exit 0: nothing of ours is left
+        R->>L: forget what went
+    and the rest of the stop
+        W->>W: clean stop, runtime let go (3 s at most), the exit's purges
+    end
+    W->>R: host_ledger::purge(): wait for the revert, then purge what the ledger still holds
+    W-->>H: gone
+    Note over P: the host ends the worker, never its children: a started PowerShell ends its work
+```
+
+| How the daemon ends | What undoes the router | Bound |
+|---|---|---|
+| A service stop: `Stop-Service`, the MSI's stop for an upgrade, Windows shutting down | the stop's revert, from the moment the worker hears it | `WORKER_GRACEFUL_STOP_BUDGET`, 8 s (`agents/roomlerd/src/win_service/supervisor.rs:681`), then the worker is terminated. The revert runs beside the rest of the stop and adds no time to it |
+| The updater's own exit once it has started the MSI, `roomler restart` | the same | none of the host's: the exit waits for the revert, as it waited for the purge |
+| A fatal goodbye, a duplicate-instance loser, a watchdog exit | the exit's purge, from the ledger | none, as before |
+| A crash, a kill, a power loss, a stop that ran out of its 8 s | the next start's purge, from the ledger | the next start |
+
+| Rule | Where | Why |
+|---|---|---|
+| Every step a router takes on the host, setup or revert, enters the gate, and a stop closes it | `StopGate`, `crates/tunnel-core/src/overlay/nat/stop.rs:30` | An update's stop often finds a worker a few seconds old, in the middle of its setup. That step is waited for and undone, and the next is refused |
+| The ledger is cleared only once PowerShell has read the host back | `stop::revert` | What is left stays the purge's to undo |
+| Only what we turned on goes off, all orgs at once | `ForwardingHolds::release_all` | The process ends, and every org's router with it. While it runs, one org's end still leaves an interface another holds (the refcount above) |
+| A router's guard does nothing once a stop has begun | `nat.rs` `Drop` | A second PowerShell there would only hold the runtime's end up |
+| Windows only | `nat::note_stopping` | On Linux and macOS the reverts are `iptables`, `pfctl` and `sysctl` calls, which end inside the budget |
+
+Held by `router_stop_tests` (`agents/roomlerd/src/router_stop_tests.rs`), on
+GitHub's own Windows runner alone since it changes the host's network: a worker
+that serves a route is stopped and ends at the runtime's budget, and the host must
+then be as it was before, for the interfaces set to forward after a restart too.
 
 ### Exit-client pins (FR-97 P0e)
 

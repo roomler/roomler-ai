@@ -32,6 +32,12 @@ pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(3);
 /// Shut `rt` down, waiting at most `budget` for its tasks and blocking work.
 /// Returns how long it took; a result at the budget means something blocked
 /// was left behind.
+///
+/// ⚠️ #5050 — a drop that MUST end is not safe here: the runtime's own threads
+/// count as blocking work, so the budget cuts a drop off too. A device in two
+/// orgs took 3.5 s for its DNS reverts alone, and the Windows router's revert
+/// behind them came too late. That one starts with the stop now
+/// (`tunnel_core::overlay::nat::note_stopping`).
 pub fn shut_down(rt: tokio::runtime::Runtime, budget: Duration) -> Duration {
     let started = Instant::now();
     rt.shutdown_timeout(budget);
