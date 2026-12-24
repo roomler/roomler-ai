@@ -3579,8 +3579,14 @@ jobs:
           sudo touch /etc/roomler/disable-auto-update
           ls -l /etc/roomler/disable-auto-update
 
-      - name: Install it
-        run: sudo installer -verbose -pkg dist/smoke.pkg -target /
+      # #3807: `installer` names the product by the title in its Distribution,
+      # the one Installer's window shows. With no title it printed an empty name.
+      - name: Install it, and read the name the installer gives the product
+        run: |
+          set -euo pipefail
+          sudo installer -verbose -pkg dist/smoke.pkg -target / 2>&1 | tee install.out
+          grep -Fxq 'installer: Package name is Roomler' install.out \
+            || { echo "::error::installer does not name the product, it says: [$(grep -F 'Package name is' install.out)]"; exit 1; }
 
       # `installer` reports script failures as one opaque sentence ("An error
       # occurred while running scripts from the package") and puts the actual
