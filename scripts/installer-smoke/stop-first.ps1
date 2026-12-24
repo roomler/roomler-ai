@@ -11,9 +11,10 @@
 #   hold <file> <flag> now|stopping|alone|image   has the file open: sharing everything,
 #                                     at once or from the moment the service no longer
 #                                     runs; sharing nothing; or as a running program
-#   scan <file> <flag> <ms> <every ms> now|image|poll <first ms>   has it open so long,
-#                                     again and again; poll: as a running program, and as
-#                                     another right behind it while the service is away
+#   scan <file> <flag> <ms> <every ms> now|image|poll|poll-away <first ms>   has it open so
+#                                     long, again and again; poll: as a running program,
+#                                     and as another right behind it while the service is
+#                                     away; poll-away: once more as the service has stopped
 #   quiet <flag>                      a desktop app that starts nothing of ours, and says so
 #   bring <file> <flag>               starts `hold ... now`, and leaves once it holds
 #   under <pid> <program> <arguments> starts it as a child of that process, with its token
@@ -91,19 +92,23 @@ static class P {
       return 0;
     }
     if (a[0] == "scan") {
-      int times = 0; long every = int.Parse(a[4]);
+      bool poll = a[5].StartsWith("poll"), away = a[5] == "poll-away";
+      int times = 0, second = 0; long every = int.Parse(a[4]);
       Thread.Sleep(int.Parse(a[6])); Say(a[2], Process.GetCurrentProcess().Id);
       var clock = Stopwatch.StartNew();
       while (!File.Exists(a[2] + ".stop")) {
         // Not there for a moment while an install replaces it.
         try {
-          using (new Held(a[1], a[5] == "poll" ? "image" : a[5])) { times++; Thread.Sleep(int.Parse(a[3])); }
-          if (a[5] == "poll" && State() != "Running") using (new Held(a[1], "image")) { times++; Thread.Sleep(170); }
+          using (new Held(a[1], poll ? "image" : a[5])) { times++; Thread.Sleep(int.Parse(a[3])); }
+          if (poll && State() != "Running") using (new Held(a[1], "image")) { times++; second++; Thread.Sleep(170); }
         } catch (IOException) { } catch (UnauthorizedAccessException) { }
         long due = (clock.ElapsedMilliseconds / every + 1) * every;
-        while (clock.ElapsedMilliseconds < due && !File.Exists(a[2] + ".stop")) Thread.Sleep((int)Math.Min(20, Math.Max(1, due - clock.ElapsedMilliseconds)));
+        while (clock.ElapsedMilliseconds < due && !File.Exists(a[2] + ".stop")) {
+          if (away && State() == "Stopped") { away = false; break; }
+          Thread.Sleep((int)Math.Min(away ? 1 : 20, Math.Max(1, due - clock.ElapsedMilliseconds)));
+        }
       }
-      File.WriteAllText(a[2] + ".left", times + " times");
+      File.WriteAllText(a[2] + ".left", times + " times, " + second + " of them right behind another");
       return 0;
     }
     if (a[0] == "bring") {
@@ -398,7 +403,7 @@ foreach ($s in @(50, 300, 'has had files of ours open for'), @(100, 2500, 'opens
 }
 
 # 10. The desktop app of a signed-in person, before #5204, runs roomlerd.exe for its state,
-#     every 10 s, for as little as 19 ms, and twice where the service is away. The action sees each of
+#     every 10 s, for as little as 12 ms, and twice where the service is away. The action sees each of
 #     them, and the stop and both looks go between two. Here a run lasts some 45 ms, and the
 #     first comes while the action watches. After an install or an update it is the
 #     service's host that has started the app: then these runs come from the host too,
@@ -423,6 +428,22 @@ foreach ($by in 'script', 'service') {
   Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
   $null = Wait-Process -Name 'roomler-desktop' -Timeout 10 -ErrorAction SilentlyContinue
 }
+
+#     Such an app at the moment the service has stopped: its two runs are over before the
+#     looks begin, and then a second has passed without another.
+$label = 'first-15-app-while-away'
+$m = New-Next $label
+$flag = Start-Scan $label 40 10000 'poll-away' 2000 $app
+$r = Measure-Run $label { Invoke-Run $label "/i `"$m`" /qn /norestart" }
+Stop-Other $label $flag
+if ($r.Exit -notin 0, 3010) { Add-Wrong "${label}: exit $($r.Exit)" }
+if ((Get-Content -LiteralPath "$flag.left" -Raw) -match ', 0 of them') { Add-Wrong "${label}: the app made no second run, so this cell proves nothing" }
+Assert-Looks $label $r 2 $false
+$gone = [regex]::Match("$($r.Said)", 'its processes were gone ([\d.]+) s later').Groups[1].Value
+if (-not $gone -or [double]$gone -lt 1) { Add-Wrong "${label}: the looks began '$gone' s after the stop, want a second behind the app's last run" }
+if ($r.Stops -ne 1) { Add-Wrong "${label}: the service stopped $($r.Stops) times" }
+Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
+$null = Wait-Process -Name 'roomler-desktop' -Timeout 10 -ErrorAction SilentlyContinue
 
 #     The app since #5204 asks the service manager itself and says so: nothing is waited for
 #     but the short watch. One that says nothing and shows no run is watched for 22 s.

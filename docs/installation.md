@@ -2071,7 +2071,7 @@ there, by an action of the NEW package: it counts from the first update INTO a r
 
 | Action | Runs | Does |
 |---|---|---|
-| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:951`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:131`, `stop_first`) |
+| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:951`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:134`, `stop_first`) |
 | `StartServiceAfterError`, `StartServiceAfterCancel` (`main.wxs:954`) | as an install ends in an error or is cancelled, after its rollback | start the service, where `StopServiceFirst` stopped it and it does not run yet. A service a person had stopped before stays stopped |
 
 ```mermaid
@@ -2105,7 +2105,7 @@ flowchart TD
   as before #5196.
 - **The desktop app is such a program, up to 0.4.259.** A signed-in person's app of such a release runs
   `roomlerd service status` every
-  10 s (`agents/roomler-desktop/src/front/app.js:192`), from the tray too: 19 to 81 ms long on a test
+  10 s (`agents/roomler-desktop/src/front/app.js:192`), from the tray too: 12 to 81 ms long on a test
   machine, 0.1 to 0.5 s on a busy PC, by Windows' own clock (2026-12-24). They are the app's, not the service's, also where the service's host has
   started the app, as it does after an install and each time it has replaced the app with a newer one. So
   with the app running the action waits for one of them, and stops the service where the next is 4 s off or more. A
@@ -2125,7 +2125,9 @@ flowchart TD
   meets the older app, and the one after it is the first that gains.
 - **While the service is away the older app runs `roomlerd` twice in each round**, 0.2 s in all, by the same
   clock. Where the stop took so
-  long that a run is due within 2 s, the action waits for it to pass, 3 s at most. From its end to the
+  long that a run is due within 2 s, the action waits for it to pass, 3 s at most. Behind a run it saw
+  with the service down it waits 1 s for the second one, so that takes up to 4 s: on a test machine 16 ms at most were
+  between the two, and for a very busy PC, where nobody measured it, up to 0.8 s were reckoned. From its end to the
   end of the second look it was 0.5 s at the longest in 39 installs. Neither run starts the service: both are
   answered before any other part of `roomlerd` (`companion_probe`, `agents/roomlerd/src/service.rs:407`).
 - **It waits for the updater**, because that starts the watcher of its install only after
@@ -2160,8 +2162,10 @@ How much of the app's runs the watch sees, by a simulation of this rule with the
 | the same, slower | 64 ms, 88 ms | 37 % | 50 % | 63 % | 92 % | all | 0 of 40,000 |
 | the same, slower still | 113 ms, 156 ms | 24 % | 33 % | 42 % | 67 % | 99 % | 0.06 % |
 
-The times of the first three lines are measured, whole spreads and not means; the last two are the third with
-longer lists. By the questions alone, as in the first version, it was 0.1, 0.5, 1.0, 1.3 and 1.9 % of the
+The times of the first three lines are measured, whole spreads and not means, but for the time between two
+lists in the first two: 5 and 15 ms were put in. Measured since on that machine with this code it is 2.8 ms
+idle and 7.5 ms under load in the middle, 25 and 40 ms at the longest, and 64 of 64 runs of the app were
+named, none taken for another program's. The last two lines are the third with longer lists. By the questions alone, as in the first version, it was 0.1, 0.5, 1.0, 1.3 and 1.9 % of the
 installs, and that version missed as many runs in the simulation as on the test machine (3 of 31 idle, 10 of
 32 under load). With one of the inputs wrong by a factor of two it is 0.8 % at most, and 1.7 % with runs half
 as long and lists twice as slow on the last line.
@@ -2222,7 +2226,8 @@ installer-smoke measures both looks in the verbose log
 `/passive`, a repair, runs that fail early, fail late and are cancelled, a service a person had
 stopped, a run without the right, and somebody else's program that has the file open before the
 question, comes during the stop or comes after it, comes and goes, or runs `roomlerd` every 10 s as the app
-up to 0.4.259 does, 45 ms long and twice while the service is away, started by the script and as a child of the service's host. An app that says it asks for itself is waited for no longer than nobody.
+up to 0.4.259 does, 45 ms long, started by the script and as a child of the service's host, and once more, twice
+in a row, as the service has stopped. An app that says it asks for itself is waited for no longer than nobody.
 The same package without each of the actions is the
 control. `next-update.ps1` reads the same from an update by the newest published release's own updater.
 

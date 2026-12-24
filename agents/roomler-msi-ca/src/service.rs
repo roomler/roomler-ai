@@ -49,7 +49,7 @@ const APP: &str = "roomler-desktop.exe";
 const QUESTION_BOUND: Duration = Duration::from_secs(5);
 /// Between two lists of the processes. A list takes 2 ms over 130 of them, 6 over 430
 /// and 40 to 65 over 1,600, where the PC has nothing else to do, and the desktop app's
-/// shortest runs stand in the lists for 28 ms.
+/// shortest run lived for 12 ms.
 const GLANCE: Duration = Duration::from_millis(1);
 
 fn wide(s: &str) -> Vec<u16> {
@@ -589,9 +589,13 @@ impl Machine for Live<'_> {
 
     fn watch(&self, how_long: Duration) {
         let until = self.now() + how_long;
-        while self.now() < until {
+        // One at least, whatever this thread waited for in between.
+        loop {
             let _ = self.list();
             std::thread::sleep(GLANCE);
+            if self.now() >= until {
+                break;
+            }
         }
     }
 
