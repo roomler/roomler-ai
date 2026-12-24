@@ -124,11 +124,11 @@ BIN=$S/bin
 STATE=$S/state
 CALLS=$S/calls
 OUT=$S/out
-# The image's own stat and sleep, for the checks and the stand-ins below, whose
-# names take their places in /usr/bin.
+# The image's own stat, sleep and cp, for the checks and the stand-ins below,
+# whose names take their places in /usr/bin.
 REAL=$S/real
 mkdir -p "$BIN" "$REAL" /usr/sbin
-cp "$(command -v stat)" "$(command -v sleep)" "$REAL/"
+cp "$(command -v stat)" "$(command -v sleep)" "$(command -v cp)" "$REAL/"
 REAL_STAT=$REAL/stat
 PATH="$REAL:$PATH"
 
@@ -152,6 +152,22 @@ clock=$(cat "$state/clock")
 for d in "$state"/draining/*; do
     [ -f "$d" ] || continue
     [ "$clock" -lt "$(cat "$d")" ] || rm -f "$state/loaded/$(basename "$d")" "$d"
+done
+# The job gets a process: a new pid.
+starts() {
+    pid=$(( $(cat "$state/pid") + 1 )); echo "$pid" >"$state/pid"
+    printf '\tstate = running\n\tpid = %s\n' "$pid" >"$1"
+}
+# A restarted job (see kickstart, below): its old process ends at the time in
+# leaving/<job>, and its new one comes at the time in coming/<job>.
+for d in "$state"/leaving/*; do
+    [ -f "$d" ] || continue
+    [ "$clock" -lt "$(cat "$d")" ] ||
+        { printf '\tstate = not running\n\tlast exit code = 0\n' >"$state/loaded/$(basename "$d")"; rm -f "$d"; }
+done
+for d in "$state"/coming/*; do
+    [ -f "$d" ] || continue
+    [ "$clock" -lt "$(cat "$d")" ] || { starts "$state/loaded/$(basename "$d")"; rm -f "$d"; }
 done
 case "$sub" in
     print)
@@ -209,8 +225,7 @@ case "$sub" in
             echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
         fi
         [ ! -f "$f" ] || { echo "Bootstrap failed: 37: Operation already in progress" >&2; exit 37; }
-        pid=$(( $(cat "$state/pid") + 1 )); echo "$pid" >"$state/pid"
-        printf '\tstate = running\n\tpid = %s\n' "$pid" >"$f"
+        starts "$f"
         ;;
     kickstart)
         [ "$1" = -k ] || { echo "the stand-in knows kickstart -k alone" >&2; exit 64; }
@@ -219,26 +234,56 @@ case "$sub" in
         if [ -f "$state/fail-kickstart" ]; then
             echo "Could not kickstart service \"${2##*/}\": 5: Input/output error" >&2; exit 5
         fi
-        # The same job, a new process.
-        pid=$(( $(cat "$state/pid") + 1 )); echo "$pid" >"$state/pid"
-        printf '\tstate = running\n\tpid = %s\n' "$pid" >"$f"
+        # The same job, a new process. The file kick holds three words where it
+        # goes another way: the status launchctl answers, the seconds the old
+        # process still runs, and the seconds after that until the new one
+        # comes, or "never".
+        st=0 old=0 new=0
+        [ ! -f "$state/kick" ] || read -r st old new <"$state/kick"
+        if [ "$old $new" = "0 0" ]; then
+            starts "$f"
+        else
+            mkdir -p "$state/leaving" "$state/coming"
+            echo $((clock + old)) >"$state/leaving/$(basename "$f")"
+            [ "$new" = never ] || echo $((clock + old + new)) >"$state/coming/$(basename "$f")"
+        fi
+        [ "$st" = 0 ] || { echo "Could not kickstart service \"${2##*/}\": $st: Input/output error" >&2; exit "$st"; }
         ;;
 esac
 EOF
 
 # stat: the BSD `stat -f FORMAT FILE` forms the script uses, answered by this
-# image's stat; /dev/console's owner is the case's console user.
+# image's stat; /dev/console's owner is the case's console user. An owner whose
+# account cannot be read is named by its uid, as on a Mac.
 cat >"$BIN/stat" <<EOF
 #!/bin/bash
 [ "\${1:-}" = -f ] || exec $REAL_STAT "\$@"
-if [ "\$3" = /dev/console ]; then cat /standin/state/console; exit 0; fi
+if [ "\$3" = /dev/console ]; then
+    owner=\$(cat /standin/state/console)
+    if [ "\$2" = %u ]; then id -u "\$owner" 2>/dev/null || echo "\$owner"; else echo "\$owner"; fi
+    exit 0
+fi
 fmt=\$(printf '%s' "\$2" | sed -e 's/%Su/%U/g; s/%Sg/%G/g; s/%Lp/%a/g; s/%l/%h/g')
 exec $REAL_STAT -c "\$fmt" "\$3"
 EOF
 
+# dscl reads the local directory: a network account has no record in it.
 cat >"$BIN/dscl" <<'EOF'
 #!/bin/bash
+[ ! -f /standin/state/no-record ] || { echo "<dscl_cmd> DS Error: -14136 (eDSRecordNotFound)" >&2; exit 56; }
 echo "NFSHomeDirectory: /Users/${3##*/}"
+EOF
+
+# cp: this image's, but a copy to the path in cp-breaks stops halfway.
+cat >"$BIN/cp" <<'EOF'
+#!/bin/bash
+to=${!#}
+if [ -f /standin/state/cp-breaks ] && [ "$to" = "$(cat /standin/state/cp-breaks)" ]; then
+    n=$(($# - 1))
+    head -c 200 "${!n}" >"$to"
+    echo "cp: $to: No space left on device" >&2; exit 1
+fi
+exec /standin/real/cp "$@"
 EOF
 
 # Nothing of the companion's runs in here: pkill and pgrep match nothing.
@@ -307,7 +352,9 @@ fresh_mac() {
 }
 
 console() { printf '%s' "$1" >"$STATE/console"; }
-loaded() { printf '\tstate = %s\n' "$2" >"$STATE/loaded/$(printf '%s' "$1" | tr '/' '_')"; }
+# launchctl's lines about a job in this state; a running one has a process.
+job_lines() { printf '\tstate = %s\n' "$1"; [ "$1" != running ] || printf '\tpid = 900\n'; }
+loaded() { job_lines "$2" >"$STATE/loaded/$(printf '%s' "$1" | tr '/' '_')"; }
 unloaded() { rm -f "$STATE/loaded/$(printf '%s' "$1" | tr '/' '_')"; }
 # launchctl writes its answer about this job in pieces (see the stand-in).
 in_pieces() { mkdir -p "$STATE/in-pieces"; : >"$STATE/in-pieces/$(printf '%s' "$1" | tr '/' '_')"; }
@@ -379,6 +426,9 @@ loaded_now() {
     j=$(printf '%s' "$1" | tr '/' '_')
     [ -f "$STATE/loaded/$j" ] && [ ! -f "$STATE/draining/$j" ] || fail "$1 is not loaded at the end"
 }
+daemon_runs() {
+    grep -q 'state = running' "$STATE/loaded/system_com.roomler.daemon" 2>/dev/null || fail "no daemon runs at the end"
+}
 slept() { [ "$(cat "$STATE/clock")" = "$1" ] || fail "slept $(cat "$STATE/clock") s, not $1 s"; }
 slept_at_most() { [ "$(cat "$STATE/clock")" -le "$1" ] || fail "slept $(cat "$STATE/clock") s, more than $1 s"; }
 is_the_earlier_ones() { grep -q 'an earlier release' "$1" || fail "$1 is not the plist from before"; }
@@ -386,7 +436,7 @@ is_the_payloads() { cmp -s "$RES/$(basename "$1")" "$1" || fail "$1 is not this 
 absent() { [ ! -e "$1" ] || fail "$1 is still there"; }
 # The job is the one the case loaded: nothing booted it out or started another.
 same_job() {
-    [ "$(cat "$STATE/loaded/$(printf '%s' "$1" | tr '/' '_')" 2>/dev/null)" = "$(printf '\tstate = %s' "$2")" ] ||
+    [ "$(cat "$STATE/loaded/$(printf '%s' "$1" | tr '/' '_')" 2>/dev/null)" = "$(job_lines "$2")" ] ||
         fail "$1 is not the job the case loaded"
 }
 persons_untouched() { [ "$(persons_tree)" = "$PERSONS_BEFORE" ] || fail "something under /Users changed"; }
@@ -426,6 +476,7 @@ daemon_reloaded() {
     in_order "$DAEMON_OUT" "$DAEMON_IN"
     times_called 1 "$DAEMON_IN"
     loaded_now system/com.roomler.daemon
+    daemon_runs
     is_the_payloads "$LD/com.roomler.daemon.plist"
     said "roomler system daemon installed"
     no_plist_left_over
@@ -438,6 +489,7 @@ no_plist_left_over() {
 daemon_never_unloaded() {
     not_called "$DAEMON_OUT"
     loaded_now system/com.roomler.daemon
+    daemon_runs
     is_the_payloads "$LD/com.roomler.daemon.plist"
     said "roomler system daemon installed"
     no_plist_left_over
@@ -766,7 +818,65 @@ daemon_never_unloaded
 same_job system/com.roomler.daemon running
 said "WARNING: launchctl could not restart the daemon: Could not kickstart service"
 said "Restart it by hand: sudo $DAEMON_AGAIN"
+slept_at_most 30
 helper_recycled
+done_case
+
+# launchd latches a spawn that failed, and KeepAlive starts nothing after a
+# clean stop, so a restart can end the old daemon and bring no new one.
+no_daemon_after_the_restart() {
+    same_daemon_plist
+    echo "$1" >"$STATE/kick"
+    run
+    rc_is 0
+    said "WARNING: no daemon runs after that restart"
+    in_order "$DAEMON_AGAIN" "$DAEMON_OUT"
+    in_order "$DAEMON_OUT" "$DAEMON_IN"
+    is_the_payloads "$LD/com.roomler.daemon.plist"
+    helper_recycled
+}
+start "login window, the restart ends the daemon and fails: its job is loaded afresh"
+login_window_two_rows
+no_daemon_after_the_restart "5 0 never"
+daemon_runs
+slept 30
+done_case
+
+start "login window, the restart is answered with 0 and no daemon comes: its job is loaded afresh"
+login_window_two_rows
+no_daemon_after_the_restart "0 0 never"
+daemon_runs
+slept 30
+done_case
+
+start "login window, the old daemon runs on for a while after the restart, and no new one comes: its job is loaded afresh"
+login_window_two_rows
+no_daemon_after_the_restart "0 3 never"
+daemon_runs
+slept 30
+done_case
+
+start "login window, no daemon comes after the restart, and launchd does not load its job afresh: the log says so"
+login_window_two_rows
+touch "$STATE/fail-bootstrap-com.roomler.daemon"
+no_daemon_after_the_restart "0 0 never"
+said "WARNING: daemon bootstrap failed after retries: Bootstrap failed: 5: Input/output error"
+said "Start it by hand: sudo launchctl bootstrap system $LD/com.roomler.daemon.plist"
+done_case
+
+# The old one takes 4 s to stop, and launchd holds the new one back for 10 s,
+# the job's ThrottleInterval.
+start "login window, the new daemon takes its time: it is waited for, and its job is not touched"
+login_window_two_rows
+same_daemon_plist
+echo "0 4 10" >"$STATE/kick"
+run
+rc_is 0
+daemon_never_unloaded
+times_called 1 "$DAEMON_AGAIN"
+said "roomler system daemon restarted in place"
+not_said "WARNING"
+slept 14
 done_case
 
 start "login window, the plist did not change and the daemon's state cannot be read: it is not booted out"
@@ -842,8 +952,9 @@ said "Start it by hand: sudo launchctl bootstrap system $LD/com.roomler.daemon.p
 helper_recycled
 done_case
 
-start "login window: a plist from before the bundle's rename is not put back"
+start "login window: a plist from before the bundle's rename is not put back, nor one an interrupted install kept"
 login_window_two_rows
+cp "$LD/com.roomler.daemon.plist" "$LD/com.roomler.daemon.plist.before"
 echo '<!-- an earlier release -->' >"$LD/com.roomler.daemon.plist"
 touch "$STATE/fail-bootstrap-com.roomler.daemon"
 run
@@ -852,6 +963,32 @@ times_called 5 "$DAEMON_IN"
 is_the_payloads "$LD/com.roomler.daemon.plist"
 no_plist_left_over
 said "Start it by hand: sudo launchctl bootstrap system $LD/com.roomler.daemon.plist"
+done_case
+
+start "login window: a plist copy that stops halfway leaves the one in place whole, and the daemon running"
+login_window_two_rows
+printf '%s' "$LD/com.roomler.daemon.plist.new" >"$STATE/cp-breaks"
+run
+rc_is_not 0
+said "No space left on device"
+is_the_earlier_ones "$LD/com.roomler.daemon.plist"
+not_called "$DAEMON_OUT"
+not_called "$DAEMON_AGAIN"
+same_job system/com.roomler.daemon running
+done_case
+
+# launchd loads a LaunchDaemon only where root owns its plist and nobody else
+# can write it. A copy over a file that is there keeps that file's owner and mode.
+start "login window: the daemon's plist is root's with mode 644, over a leftover that was not"
+login_window_two_rows
+echo x >"$LD/com.roomler.daemon.plist.new"
+chown tester "$LD/com.roomler.daemon.plist.new"
+chmod 666 "$LD/com.roomler.daemon.plist.new"
+run
+rc_is 0
+daemon_reloaded
+[ "$($REAL_STAT -c '%u:%g:%a' "$LD/com.roomler.daemon.plist")" = 0:0:644 ] ||
+    fail "the daemon's plist is $($REAL_STAT -c '%u:%g:%a' "$LD/com.roomler.daemon.plist"), not 0:0:644"
 done_case
 
 # --- N7: a daemon that hangs on shutdown ---------------------------------------
@@ -984,6 +1121,43 @@ rc_is 0
 said "The plist is in place, so it will start at the next login"
 not_said "launchctl kickstart"
 daemon_reloaded
+done_case
+
+start "signed in, the agent's login item cannot be rewritten: the one there is loaded, and the restart line is its own"
+signed_in_two_rows
+rm -f "$RES/com.roomler.agent.plist"
+run
+rc_is 0
+said "login item that was already there, which this install could not rewrite"
+loaded_now gui/501/com.roomler.agent
+said "  $AGENT_AGAIN"
+daemon_reloaded
+done_case
+
+# An account of a network directory has no record in the local one. The person's
+# half then places nothing, and the daemon's restart and the helper's re-arm go on.
+no_home_to_read() {
+    : >"$STATE/no-record"
+    mkdir -p /Library/LaunchAgents
+    same_daemon_plist
+    run
+    rc_is 0
+    said "could not be read as an absolute path"
+    [ -z "$(ls /Library/LaunchAgents)" ] || fail "in /Library/LaunchAgents: $(ls /Library/LaunchAgents)"
+    persons_untouched
+    daemon_never_unloaded
+    times_called 1 "$DAEMON_AGAIN"
+    helper_recycled
+}
+start "signed in with a network account, whose home dscl does not find: the daemon restarts all the same"
+signed_in_two_rows
+no_home_to_read
+done_case
+
+start "signed in with an account that cannot be read at all: the daemon restarts all the same"
+signed_in_two_rows
+console 502
+no_home_to_read
 done_case
 
 start "signed in, the daemon's plist did not change: the person's half reloads, the daemon restarts in place"

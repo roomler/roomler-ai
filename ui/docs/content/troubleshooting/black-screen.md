@@ -37,6 +37,13 @@ Then restart the user half:
 ```bash
 launchctl kickstart -k gui/$(id -u)/com.roomler.agent
 ```
+
+If it answers `Could not find service`, the **root half** runs the screen on this
+Mac, and there is no user half to restart. Restart the root half instead:
+
+```bash
+sudo launchctl kickstart -k system/com.roomler.daemon
+```
 :::
 
 The menu-bar app names whichever grant is missing and opens the right pane. The

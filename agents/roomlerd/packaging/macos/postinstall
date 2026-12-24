@@ -173,18 +173,44 @@ bootstrap_with_retries() {
   return 1
 }
 
-# Is the root daemon running, as far as launchctl tells? Only an answer that
-# it is not makes this false: a daemon whose state cannot be read is taken for
-# a running one, so that nothing boots it out. The whole answer is read first,
-# then matched (see `read_update_helper`). #3809
-daemon_may_be_running() {
+# The root daemon's job, read once into DAEMON_STATE and DAEMON_PID:
+#   running   it has a process, DAEMON_PID
+#   stopped   it has none (between two starts of a crash loop too), or there is
+#             no such job
+#   unread    launchctl gave no answer that says either. The caller takes it
+#             for a running one, so that nothing boots it out.
+# The whole answer is read first, then matched (see `read_update_helper`). #3809
+read_daemon() {
   local answer rc=0
+  DAEMON_PID=""
   answer=$(launchctl print system/com.roomler.daemon 2>&1) || rc=$?
   case "$rc:$answer" in
-    0:*"state = running"*) return 0 ;;
-    0:* | 113:* | *"Could not find service"*) return 1 ;;
+    0:*"state = running"*)
+      DAEMON_STATE=running
+      DAEMON_PID=${answer#*pid = }
+      DAEMON_PID=${DAEMON_PID%%[!0-9]*}
+      ;;
+    0:* | 113:* | *"Could not find service"*) DAEMON_STATE=stopped ;;
+    *) DAEMON_STATE=unread ;;
   esac
-  return 0
+}
+
+# After a restart: true once the daemon runs in another process than $1, the
+# one from before (empty where that was not known). The wait ends as soon as it
+# does. Its bound covers a daemon that launchd has to kill (see DRAIN_WAIT_MAX)
+# and the 10 s launchd may hold the next start back (ThrottleInterval in the
+# daemon's plist). DAEMON_STATE holds the last reading. #3809
+daemon_came_back() {
+  waited=0
+  while :; do
+    read_daemon
+    if [ "$DAEMON_STATE" = running ] && { [ -z "$1" ] || [ "$DAEMON_PID" != "$1" ]; }; then
+      return 0
+    fi
+    [ "$waited" -ge "$DRAIN_WAIT_MAX" ] && return 1
+    waited=$((waited + 1))
+    sleep 1
+  done
 }
 
 # Is the root LaunchDaemon opted in on this Mac?
@@ -272,8 +298,11 @@ root_server_url() {
 persons_half() {
   # The per-user roomlerd this install loaded, for the restart line at the end.
   AGENT_LOADED=0
-  CONSOLE_UID=$(id -u "$CONSOLE_USER")
-  CONSOLE_HOME=$(dscl . -read /Users/"$CONSOLE_USER" NFSHomeDirectory | awk '{print $2}')
+  # An account of a network directory has no record in the local one, and may
+  # not be readable at all. That costs the person's items, which then have no
+  # folder to go to, and never the daemon's restart below. #3809
+  CONSOLE_UID=$(id -u "$CONSOLE_USER" 2>/dev/null) || CONSOLE_UID=$(stat -f "%u" /dev/console)
+  CONSOLE_HOME=$(dscl . -read /Users/"$CONSOLE_USER" NFSHomeDirectory | awk '{print $2}') || CONSOLE_HOME=""
 
   LAUNCH_AGENTS_DIR="$CONSOLE_HOME/Library/LaunchAgents"
   PLIST_SOURCE="/Library/Roomler/roomlerd.app/Contents/Resources/com.roomler.agent.plist"
@@ -700,18 +729,40 @@ if daemon_is_enabled; then
     chmod 644 "$plist_new"
     mv -f "$plist_new" "$DAEMON_PLIST_TARGET"
 
-    if [ "$same_plist" = 1 ] && daemon_may_be_running; then
+    DAEMON_STATE=""
+    [ "$same_plist" = 0 ] || read_daemon
+    if [ "$same_plist" = 1 ] && [ "$DAEMON_STATE" != stopped ]; then
       # A running daemon on the same plist is restarted in place: its job never
-      # leaves the domain, so there is no bootstrap that could fail. If launchd
-      # does not restart it, the daemon runs on, or KeepAlive starts it. The
-      # bootstrap then ends nothing: launchd refuses it for a loaded job, and it
-      # loads one that was not there after all.
-      if RESTART_ERR=$(launchctl kickstart -k system/com.roomler.daemon 2>&1); then
-        echo "roomler system daemon restarted in place (its plist did not change)"
-      elif launchctl bootstrap system "$DAEMON_PLIST_TARGET" 2>/dev/null; then
-        echo "roomler system daemon was not loaded, and now it is"
+      # leaves the domain, so there is no bootstrap that could fail. Where
+      # launchctl refuses that, a bootstrap ends nothing: launchd refuses it for
+      # a loaded job, and it loads one that was not there after all.
+      pid_before=$DAEMON_PID
+      restarted="restarted in place (its plist did not change)"
+      if ! RESTART_ERR=$(launchctl kickstart -k system/com.roomler.daemon 2>&1); then
+        restarted=""
+        if launchctl bootstrap system "$DAEMON_PLIST_TARGET" 2>/dev/null; then
+          restarted="was not loaded, and now it is"
+        fi
+      fi
+      # What launchctl answers is not yet a daemon. The old process can be gone
+      # and no new one come: launchd latches a spawn that failed, and KeepAlive
+      # starts nothing after a clean stop. Then there is no daemon to lose any
+      # more, and a fresh load clears the latch.
+      if daemon_came_back "$pid_before"; then
+        echo "roomler system daemon ${restarted:-restarted in place, although launchctl said: $RESTART_ERR}"
+      elif [ "$DAEMON_STATE" = stopped ]; then
+        echo "WARNING: no daemon runs after that restart; loading its job afresh"
+        if replace_launchd_service system com.roomler.daemon "$DAEMON_PLIST_TARGET"; then
+          echo "roomler system daemon was loaded afresh"
+        else
+          echo "WARNING: daemon bootstrap failed after retries: $BOOTSTRAP_ERR"
+          echo "  Start it by hand: sudo launchctl bootstrap system $DAEMON_PLIST_TARGET"
+        fi
+      elif [ "$DAEMON_STATE" = unread ] && [ -n "$restarted" ]; then
+        echo "roomler system daemon $restarted"
+        echo "  Whether it runs could not be read: sudo launchctl print system/com.roomler.daemon"
       else
-        echo "WARNING: launchctl could not restart the daemon: $RESTART_ERR"
+        echo "WARNING: launchctl could not restart the daemon: ${RESTART_ERR:-the old process runs on}"
         echo "  Its job was left as it is, and this version runs from its next start on."
         echo "  Restart it by hand: sudo launchctl kickstart -k system/com.roomler.daemon"
       fi

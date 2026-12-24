@@ -3941,7 +3941,11 @@ jobs:
           # fail and leave a remote Mac without it. The daemon runs here on a
           # config with no server behind it: nothing answers on this port, so it
           # retries and stays up. A reader asks for the job throughout.
-          echo "=== install 2b: plain, over a running daemon ==="
+          #
+          # Three rounds: the same package again; a package whose program has
+          # other bytes, as the next release's has, which launchd must start in
+          # the job it holds; and that one over a daemon that does not answer a
+          # stop, which launchd has to kill first.
           printf '%s\n' 'server_url = "http://127.0.0.1:9"' 'agent_token = "smoke"' \
             'agent_id = "000000000000000000000000"' 'tenant_id = "000000000000000000000000"' \
             'machine_id = "smoke"' 'machine_name = "smoke"' \
@@ -3949,23 +3953,80 @@ jobs:
           sudo chmod 600 /etc/roomler/config.toml
           sudo launchctl kickstart -k system/com.roomler.daemon
           daemon_pid() { sudo launchctl print system/com.roomler.daemon 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }' || true; }
-          for _ in $(seq 1 30); do [ -n "$(daemon_pid)" ] && break; sleep 1; done
-          sleep 12
-          before=$(daemon_pid)
-          [ -n "$before" ] || { sudo tail -40 /var/log/roomler/daemon.log || true; echo "::error::the daemon did not stay up on a config with no server, so this proves nothing"; exit 1; }
-          ( while [ ! -e "$RUNNER_TEMP/stop-reader" ]; do
-              sudo launchctl print system/com.roomler.daemon >/dev/null 2>&1 && echo there || echo GONE
+          BUNDLE_BIN=/Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd
+          # The inode of the program a process runs: a file replaced on disk
+          # keeps the old inode in a process that still runs it.
+          program_inode() { sudo lsof -a -p "$1" -d txt -Fin 2>/dev/null | awk '/^i/ { i = substr($0, 2) } /^n.*\/MacOS\/roomlerd$/ { print i; exit }' || true; }
+          # How often a daemon said that it was asked to stop and did (#1040).
+          clean_stops() { { sudo grep -rhF 'OS/service-manager stop received' "/var/root/Library/Application Support/live.roomler.roomler/logs" || true; } | wc -l | tr -d ' '; }
+          read_job() {
+            local answer
+            while [ ! -e "$RUNNER_TEMP/stop-reader" ]; do
+              if answer=$(sudo launchctl print system/com.roomler.daemon 2>/dev/null); then
+                printf '%s\n' "$answer" | awk '/^\tstate = /' | sed 's/^.*state = /there, /' || true
+              else
+                echo GONE
+              fi
               sleep 0.05
-            done ) > "$RUNNER_TEMP/daemon-job.txt" &
-          reader=$!
-          sudo installer -verbose -pkg dist/smoke.pkg -target /
-          touch "$RUNNER_TEMP/stop-reader"; wait "$reader" || true
-          dump_log
-          for _ in $(seq 1 30); do after=$(daemon_pid); [ -n "$after" ] && [ "$after" != "$before" ] && break; sleep 1; done
-          echo "  the daemon: pid $before, then ${after:-none}; its job, asked throughout: $(sort "$RUNNER_TEMP/daemon-job.txt" | uniq -c | tr -s ' \n' ' ')"
-          [ -n "$after" ] && [ "$after" != "$before" ] || { echo "::error::the daemon was not restarted"; exit 1; }
-          grep -q there "$RUNNER_TEMP/daemon-job.txt" || { echo "::error::the reader read nothing"; exit 1; }
-          ! grep -q GONE "$RUNNER_TEMP/daemon-job.txt" || { echo "::error::the daemon's job left launchd's domain during the install"; exit 1; }
+            done
+          }
+          # over_a_running_daemon PKG: the daemon has a new process, of the
+          # program now on disk, in a job that was there throughout.
+          over_a_running_daemon() {
+            local before after="" reader began
+            for _ in $(seq 1 30); do [ -n "$(daemon_pid)" ] && break; sleep 1; done
+            # Longer than the 10 s launchd spaces two starts by.
+            sleep 12
+            before=$(daemon_pid)
+            [ -n "$before" ] || { sudo tail -40 /var/log/roomler/daemon.log || true; echo "::error::the daemon did not stay up on a config with no server, so this proves nothing"; return 1; }
+            if [ "${2:-}" = deaf ]; then sudo kill -STOP "$before"; fi
+            rm -f "$RUNNER_TEMP/stop-reader"
+            read_job > "$RUNNER_TEMP/daemon-job.txt" &
+            reader=$!
+            began=$SECONDS
+            sudo installer -verbose -pkg "$1" -target /
+            echo "  the install took $((SECONDS - began)) s"
+            touch "$RUNNER_TEMP/stop-reader"; wait "$reader" || true
+            dump_log
+            # The package waited for the new daemon itself, so it is there now.
+            after=$(daemon_pid)
+            echo "  the daemon: pid $before, then ${after:-none}; its job, asked throughout: $(sort "$RUNNER_TEMP/daemon-job.txt" | uniq -c | tr -s ' \n' ' ')"
+            sudo launchctl print system/com.roomler.daemon | grep -E '^.(state|runs|pid|immediate reason|last exit code|last terminating signal|exit timeout|properties) = ' || true
+            [ -n "$after" ] && [ "$after" != "$before" ] || { echo "::error::the daemon was not restarted"; return 1; }
+            grep -q there "$RUNNER_TEMP/daemon-job.txt" || { echo "::error::the reader read nothing"; return 1; }
+            ! grep -q GONE "$RUNNER_TEMP/daemon-job.txt" || { echo "::error::the daemon's job left launchd's domain during the install"; return 1; }
+            echo "  it runs inode $(program_inode "$after"); on disk: $(stat -f %i "$BUNDLE_BIN")"
+            [ "$(program_inode "$after")" = "$(stat -f %i "$BUNDLE_BIN")" ] || { echo "::error::the daemon does not run the program this install put on disk"; return 1; }
+          }
+
+          echo "=== install 2b: plain, over a running daemon ==="
+          stops=$(clean_stops)
+          over_a_running_daemon dist/smoke.pkg
+          echo "  clean stops in the daemon's log: $stops, then $(clean_stops)"
+          [ "$(clean_stops)" -gt "$stops" ] || { echo "::error::the restart in place did not let the old daemon stop by itself"; exit 1; }
+
+          echo "=== install 2c: over a running daemon, with a program of other bytes ==="
+          # The bundle's seal covers its Info.plist, so a key more there gives
+          # the signed program another code hash.
+          cdhash() { codesign -dvvv "$1" 2>&1 | awk -F= '/^CDHash=/ { print $2 }'; }
+          next=payload/Library/Roomler/roomlerd.app
+          /usr/libexec/PlistBuddy -c 'Add :RoomlerSmokeNext string yes' "$next/Contents/Info.plist"
+          codesign --force --sign - "$next"
+          codesign --verify --strict "$next"
+          pkgbuild --root payload --component-plist component.plist \
+            --scripts scripts --identifier com.roomler.agent \
+            --version 0.0.0-smoke --install-location / component-next.pkg
+          bash scripts/macos-productbuild-gated.sh component-next.pkg dist/smoke-next.pkg 15.0
+          was=$(cdhash "$BUNDLE_BIN")
+          stops=$(clean_stops)
+          over_a_running_daemon dist/smoke-next.pkg
+          echo "  the program's code hash: $was, then $(cdhash "$BUNDLE_BIN")"
+          [ "$(cdhash "$BUNDLE_BIN")" != "$was" ] || { echo "::error::the program on disk did not change, so this proves nothing"; exit 1; }
+          echo "  clean stops in the daemon's log: $stops, then $(clean_stops)"
+          [ "$(clean_stops)" -gt "$stops" ] || { echo "::error::the restart in place did not let the old daemon stop by itself"; exit 1; }
+
+          echo "=== install 2d: over a daemon that does not answer a stop ==="
+          over_a_running_daemon dist/smoke-next.pkg deaf
           sudo rm -f /etc/roomler/config.toml
 
           # And the opt-OUT path must still work: remove the marker, install,
