@@ -393,7 +393,7 @@ wizard's and `install.ps1`'s) and the tunnel CLI's installers do
 which is GitHub's (`github.com/…/releases/download/…`, redirected to
 `release-assets.githubusercontent.com`, measured 2026-10-18):
 - `install.sh`'s daemon and companion packages (`.deb`, `.rpm`, tarball, `.pkg`);
-- `install.ps1`'s companion, `roomler-desktop.exe` (`scripts/install.ps1:430`);
+- `install.ps1`'s companion, `roomler-desktop.exe` (`scripts/install.ps1:418`);
 - every self-update, and the daemon's own refresh of its companion (`download_asset`,
   `agents/roomlerd/src/updater.rs:1437`).
 
@@ -5929,7 +5929,7 @@ precisely so corporate networks can allow-list `roomler.ai` instead of
   either flavour and the companion it placed in `C:\Program Files\Roomler`
   (`roomler-desktop.exe` with its `.old` and `.version`). A run that is not
   elevated removes this account's install only, and names what it left with
-  the way on (`scripts/install.ps1:581-593`, #3247). Either way the settings in
+  the way on (`scripts/install.ps1:569-581`, #3247). Either way the settings in
   `C:\ProgramData\roomler` stay, and so does an anchored device's SYSTEM
   service anchor, the registry key `HKLM\SOFTWARE\Roomler\ExecService` (#3737):
   no installer touches `HKLM\SOFTWARE\Roomler`, so an upgrade keeps it too.
