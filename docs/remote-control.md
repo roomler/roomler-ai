@@ -266,7 +266,7 @@ The overlay reaches a session's ICE three ways. The interface-name rule RC alway
 
 > ⚠️ **A two-row Mac's per-user half runs no overlay either (#4591)**, and it has no delegation channel: launchd starts it, not the daemon. Its own row's sessions are resolved and built in its own process, against its own footprint, which nothing filled before #4591: with `rc_overlay` off, its four filters kept the root half's `utunN` v4 as a host candidate and a viewer's mesh v4 as a remote one. The half now asks its root half for the machine's blocks over the root half's person socket (FR-97 P2g), in a feed of its own that needs no app and no `roomler status` (`person_socket::footprint_feed`, `agents/roomlerd/src/person_socket.rs:1081`):
 >
-> - **What it asks.** `Status`, which the person socket already serves the console person unchanged. A daemon's status names the blocks its own filters hold, `overlay_v4_blocks` (`crates/localapi/src/lib.rs:527`, filled at `agents/roomlerd/src/localapi_state.rs:988`), and the half records them as named (`person_socket.rs:1027`): never the whole `/10` by rule, never by an interface's name. The field is always the daemon's OWN: `with_machine_network` does not lend it, so the half's own status names the blocks its filters hold.
+> - **What it asks.** `Status`, which the person socket already serves the console person unchanged. A daemon's status names the blocks its own filters hold, `overlay_v4_blocks` (`crates/localapi/src/lib.rs:527`, filled at `agents/roomlerd/src/localapi_state.rs:996`), and the half records them as named (`person_socket.rs:1027`): never the whole `/10` by rule, never by an interface's name. The field is always the daemon's OWN: `with_machine_network` does not lend it, so the half's own status names the blocks its filters hold.
 > - **When.** At start; at the next 2 s tick after a new socket is at the root half's path (the root half started again, or serves this person again: one `lstat` a tick); a minute after an answer that named the machine's overlay; and while it learned none, after 2, 4, 8, 16 and 32 s, then each minute (`person_socket.rs:1045`, `person_socket.rs:1053`). Each ask is bounded as the half's other live reads are (1.5 s), and made only while the half holds no overlay address of its own. No session waits for it: the filters read the footprint as it stands.
 > - **An older root half** names no blocks, so the half holds that root half's `overlay_ip` alone, as a `/32` (`person_socket.rs:1004`): the machine's own address stays out, as a host candidate and as a remote one, and a viewer's address elsewhere on the mesh passes. An older root half closes the host side only. **An older per-user half** skips the field, as every reader of `NodeStatus` skips a key it does not know, and its sessions filter as before.
 > - **What is left.** A session in the half's first seconds, before the feed's first answer, and one that starts within the minute after the machine's overlay first comes up, while the half had learned no block. Either keeps what it gathered then for its whole life, as the remote-side window above does.
@@ -300,7 +300,7 @@ A session and a tunnel peer offer a host candidate on exactly the IPv6 addresses
 |---|---|---|
 | Windows, the service | the worker the service starts in the console's session: as SYSTEM where SystemContext runs the machine's own enrollment, else as the person signed in there | the worker's own file, the machine's (`%ProgramData%`) for a SYSTEM worker and the person's (`%APPDATA%`) for the person's (`pick_config_path`, `agents/roomlerd/src/app.rs:1173`), unless the service's environment sets a value: the service reads no file for it, and hands that value on (FR-156's `LIVE_WORK_SWITCHES`, `crates/tunnel-core/src/env.rs:341`) |
 | Linux, a root daemon or a per-user one; Windows, a daemon run without the service | the daemon | its own file (`/etc/roomler/config.toml` for a Linux root daemon) and environment |
-| A one-row Mac | the root daemon, and the screen worker it starts for the person | the root daemon follows its own read. The worker, which is not root, is on only while the root daemon's status and its own read both say on, as the next row says; the root daemon hands the value it reads, from its environment or else its file, on to the worker as its environment (`worker_env_args`, `agents/roomlerd/src/macos_supervisor.rs:478`), which beats the worker's own file. So the worker's file counts only where the root daemon sets no value |
+| A one-row Mac | the root daemon, and the screen worker it starts for the person | the root daemon follows its own read. The worker, which is not root, is on only while the root daemon's status and its own read both say on, as the next row says; the root daemon hands the value it reads, from its environment or else its file, on to the worker as its environment (`worker_env_args`, `agents/roomlerd/src/macos_supervisor.rs:535`), which beats the worker's own file. So the worker's file counts only where the root daemon sets no value |
 | A two-row Mac, with the supervisor off (the default) or on | the per-user half, or the worker the root half supervises: a process that is not root and holds no overlay address | the root half's word and its own read: on only while both are on. The root half's status says the switch it follows (`NodeStatus::ice_host_ipv6`, `crates/localapi/src/lib.rs:535`), and the half's footprint feed (#4591) asks for that status and notes it (`record_machine_switch`, `agents/roomlerd/src/person_socket.rs:1200`), at start, at the next two-second look after the root half's socket is new, and at least once a minute. Until the first answer, and beside a root half older than the field, its own read stands alone; with no answer it keeps the last word it heard. With the supervisor on, the root half hands a value it sets on to the worker as its environment, as on a one-row Mac |
 
 So on a two-row Mac an off reaches the person's sessions from either half: the root half's at the per-user half's next session a few seconds after the root half serves its socket again (a restart of the root half applies it), and the per-user half's own at that half's restart. Two cases remain. An on pushed to the person's row (#4967) under the root half's off reads applied and changes nothing, which is the safe direction. And with the supervisor on, as on a one-row Mac, a root half that sets the key hands its value on as the worker's environment, which beats the person's file: there the person's own off in that file counts only while the root half sets no value. Before #4947's review a two-row Mac's per-user half read only its own file, which nothing the companion, `sudo roomler config set` or a push to the root half's row writes.
@@ -1213,7 +1213,7 @@ names each one through the constants beside them
 never through a literal of its own.
 
 **One function builds it.** `gui_worker_word`
-([`macos_supervisor.rs:197-233`](../agents/roomlerd/src/macos_supervisor.rs#L197-L233))
+([`macos_supervisor.rs:210-246`](../agents/roomlerd/src/macos_supervisor.rs#L210-L246))
 reads three facts the daemon already holds. The first is its switches: root,
 `macos_supervise_gui_worker` and `macos_one_row`, set once at start
 ([`app.rs:5298-5305`](../agents/roomlerd/src/app.rs#L5298-L5305)). The second
@@ -1236,7 +1236,7 @@ never disagree.
 Each connection decides this once, in `connect_once`
 ([`signaling.rs:2526-2532`](../agents/roomlerd/src/signaling.rs#L2526-L2532),
 `says_word` and `word_without_host` at
-[`macos_supervisor.rs:241-260`](../agents/roomlerd/src/macos_supervisor.rs#L241-L260)).
+[`macos_supervisor.rs:254-273`](../agents/roomlerd/src/macos_supervisor.rs#L254-L273)).
 
 ```mermaid
 sequenceDiagram
@@ -1267,7 +1267,7 @@ hold the host, so the heartbeat announces the word at once:
 
 - **The supervisor's new decision.** The supervisor tells the host at the
   transition it already logs once
-  ([`macos_supervisor.rs:1960-1964`](../agents/roomlerd/src/macos_supervisor.rs#L1960-L1964)),
+  ([`macos_supervisor.rs:2019-2023`](../agents/roomlerd/src/macos_supervisor.rs#L2019-L2023)),
   never on its 5 s tick. The host wakes the loops only when the decision
   differs from the last one
   ([`note_supervisor`, `delegate.rs:2337-2350`](../agents/roomlerd/src/delegate.rs#L2337-L2350)).
@@ -4770,8 +4770,8 @@ profile sees it (`consent_cmd`, [`app.rs:2641`](../agents/roomlerd/src/app.rs#L2
 With the file channel off, no other folder stands in for the daemon's own. Until
 issue #3939 a folder below the system's temporary folder did, or that folder
 itself. The LocalAPI still lists every question and decides it
-([`consent_pending`](../agents/roomlerd/src/localapi_state.rs#L1346) reads the
-broker's books, `:1361`), so the tray, `roomlerd consent --list` and
+([`consent_pending`](../agents/roomlerd/src/localapi_state.rs#L1354) reads the
+broker's books, `:1369`), so the tray, `roomlerd consent --list` and
 `--approve` / `--deny` and a native panel all work, and a question nobody answers
 ends at its window, as before. A question then takes one answer: the first
 decides, and a second is refused. The broker keeps its configured mode either way,
@@ -6572,7 +6572,7 @@ sequenceDiagram
 | A9, D6 — the host bumps an attach generation each time a channel ends, however it ends, an I/O error included (a worker gone mid-write is EPIPE), before the next worker can attach: a record of an older one is never claimed, counted or resumed. Each bound record hears its session end as `error`, which the server hears on this connection, or after the next hello, and the worker's `keep-delegated` goes with the channel. The queue, the caps and keep busy's questions are cleared by `run` however the channel ends, outside the switch, a line over the read limit included | `records_channel_ended`, `agents/roomlerd/src/delegate.rs:2694`; `channel_ended`, `:2659`; `prune_records`, `agents/roomlerd/src/session_table.rs:1210` |
 | A10 — kept records count against `rc_max_sessions` | `len`, `agents/roomlerd/src/session_table.rs:1528` |
 | A11 — a loop that holds the host says `rc-resume` with the switch on, as every loop does. The verb asks for a window, and nothing else changes before one (P4-0) | `connection_keeps`, `agents/roomlerd/src/session_table.rs:116` |
-| P4-0 — one device, one switch: the root's `rc_sessions_survive_reattach`, set in its environment or its config, binds the GUI worker, whose own table and hello would otherwise follow the person's config | `WORKER_ENV_FORWARD`, `agents/roomlerd/src/macos_supervisor.rs:459`; `the_roots_resume_switch_binds_the_worker`, `:2647` |
+| P4-0 — one device, one switch: the root's `rc_sessions_survive_reattach`, set in its environment or its config, binds the GUI worker, whose own table and hello would otherwise follow the person's config | `WORKER_ENV_FORWARD`, `agents/roomlerd/src/macos_supervisor.rs:516`; `the_roots_resume_switch_binds_the_worker`, `:2716` |
 | B2 — the worker serves a message about a session whose params said `keepable`, or that its delegated table holds, on that table; anything else as before | `agents/roomlerd/src/signaling.rs:4100` |
 | B3, B6 — such a session's peer is built on a link to the delegation channel, and its own end closes it at once, attached or kept, with its real end: after a roll no server echoes it | `agents/roomlerd/src/signaling.rs:6190`; `forward`, `agents/roomlerd/src/session_table.rs:493`; `serve`, `:1943` |
 | B4 — the orders (`Detached`, `Resumed`, `Close`, `Ended`, and the channel's own `Paused` and `Attached`) travel a lane of their own, served by the delegated table wherever the worker's loop waits, its own connection down included | `worker_lane`, `agents/roomlerd/src/delegate.rs:382`; `obey`, `agents/roomlerd/src/session_table.rs:1079`; `next_side`, `agents/roomlerd/src/signaling.rs:9802`; `serving_delegated`, `:9837` |
@@ -10512,7 +10512,7 @@ where it is. The signaling loop awaits inside its `select!` arms,
 so a stall is one arm whose await never returned, and the INFO log
 is silent while it waits.
 - Every arm therefore enters a named stage first
-  (`watchdog::enter`, `agents/roomlerd/src/watchdog.rs:510`):
+  (`watchdog::enter`, `agents/roomlerd/src/watchdog.rs:522`):
   `shutdown`, `keepalive`, `netchange`, `heartbeat`, `outbound`,
   `carrier_ready`, `consent`, `device_end`, `tunnel_reap`,
   `quic_setup`, `delegated`, and `ws.text` / `ws.ping` / `ws.pong` /
@@ -10526,12 +10526,12 @@ is silent while it waits.
   from the JSON's `t` (`ws.text:rc:ssh.response`; `server_msg_tag`,
   `agents/roomlerd/src/signaling.rs:8075`). The dispatch awaits per
   message, so that is where a stall inside it shows.
-- The `StageGuard` (`watchdog.rs:524`) puts the pump back to
+- The `StageGuard` (`watchdog.rs:536`) puts the pump back to
   `select` when the arm's scope ends, however it ends. An arm that
   leaves early cannot leave its name behind for a later stall to be
   blamed on.
 - The stall report then reads `signaling=93s@ws.text:rc:ssh.response`
-  (`stall_summary`, `watchdog.rs:540`). The `name=Ns` prefix is
+  (`stall_summary`, `watchdog.rs:552`). The `name=Ns` prefix is
   unchanged, so a parser of the old line still finds the pump.
 - ⚠️ Read it from the crash record, not only the log. The summary
   also goes into the crash sidecar that the next worker uploads
@@ -10610,8 +10610,8 @@ sequenceDiagram
 
 | what | where |
 |---|---|
-| The runtime-stall exit. The exit-node routes are dropped first, because the evidence may take its whole budget | `force_exit_on_runtime_stall`, `agents/roomlerd/src/watchdog.rs:736` |
-| The pump-stall exit records the same evidence, and now also drops its routes first | `force_exit_on_stall`, `watchdog.rs:826` |
+| The runtime-stall exit. The exit-node routes are dropped first, because the evidence may take its whole budget | `force_exit_on_runtime_stall`, `agents/roomlerd/src/watchdog.rs:748` |
+| The pump-stall exit records the same evidence, and now also drops its routes first | `force_exit_on_stall`, `watchdog.rs:838` |
 | The evidence runs on a thread of its own, for at most 10 s. Whatever the stuck threads hold (the pump lock, the log writer, a filesystem) can delay the exit by that much, never stop it | `leave_stall_evidence` `:774`, `within` `:811` |
 | Each pump's age and stage, read with `try_lock`: the thread that holds the pump lock may be one of the stuck ones | `pump_ages_now` `:441` |
 | Every thread's stack, read from outside the stuck code: `/usr/bin/sample` on macOS, `/proc/self/task` on Linux, nothing on Windows yet | `thread_dump::capture`, `agents/roomlerd/src/thread_dump.rs:67` |
@@ -10626,7 +10626,7 @@ sequenceDiagram
 - As root, `sample` reads the hardened-runtime daemon: measured on a
   MacBook on 0.4.181, 43 threads with symbolized Rust frames in 1.6 s.
   On macOS the stacks are read **only as root**
-  (`may_read_own_stacks`, `watchdog.rs:793`). The FR-43 GUI worker runs
+  (`may_read_own_stacks`, `watchdog.rs:805`). The FR-43 GUI worker runs
   as the signed-in person, where a request to read the hardened binary
   would be refused, and a refused debugger-style request has no business
   on someone's desktop. Its record names the stall without the stacks.
@@ -10659,7 +10659,7 @@ clocks moved. What each watchdog does with the gap:
 
 | | the async watchdog | the watchdog-of-watchdog |
 |---|---|---|
-| its sleep | 5 s on a tokio timer (`SCAN_INTERVAL`, `agents/roomlerd/src/watchdog.rs:92`) | 30 s of `std::thread::sleep` (`THREAD_WATCHDOG_CHECK_EVERY`, `:263`) |
+| its sleep | 5 s on a tokio timer (`SCAN_INTERVAL`, `agents/roomlerd/src/watchdog.rs:92`) | 30 s of `std::thread::sleep` (`THREAD_WATCHDOG_CHECK_EVERY`, `:275`) |
 | a sleep that came back late | more than 60 s past it (`SUSPEND_TOLERANCE`, `:98`): pump heartbeats reset, no scan (`:610`), line `watchdog detected wall-clock jump (suspend/resume) … lag_secs=N` | more than 10 s late (`THREAD_WATCHDOG_LATE_AFTER`, `:286`): a new baseline instead of a verdict (`:673`), line `watchdog-of-watchdog: its sleep came back Ns late, so this whole process did not run … heartbeat_moved=…` |
 | a runtime that is really stuck | exits at its pump's threshold | exits 60–90 s in, and after a late sleep one check later at most |
 
@@ -10690,7 +10690,7 @@ sequenceDiagram
   late. 10 s leaves 20 s of margin and is still far above any
   scheduler's lateness. The test
   `the_late_bound_catches_every_freeze_that_would_read_as_a_stall`
-  (`watchdog.rs:1867`) walks every φ and F.
+  (`watchdog.rs:1878`) walks every φ and F.
 - **What it costs.** The new baseline throws away at most one interval
   of evidence, so a stuck runtime is caught one check later at most
   (`a_late_sleep_then_a_real_stall_exits_within_one_extra_check`,
@@ -10833,7 +10833,7 @@ ruled out by the rule above. The lock behind that borrow is what held it.
   feature includes `parking_lot`. It is task-fair: once a writer waits,
   a new `read()` parks, even on a thread that already holds a read guard.
 - `DaemonState::status()`
-  (`agents/roomlerd/src/localapi_state.rs:941`) built `NodeStatus` as
+  (`agents/roomlerd/src/localapi_state.rs:949`) built `NodeStatus` as
   one struct literal, and ten of its fields each called
   `self.overlay.borrow()`. A temporary lives until the literal is
   finished, so every field's guard was still held when the next field
@@ -11236,7 +11236,7 @@ Each one now marks its run clean before it ends, through
   the budget
   ([`run_end.rs:252-282`](../agents/roomlerd/src/run_end.rs#L252-L282)). The
   stop's own mark takes it the same way
-  ([`app.rs:6288-6302`](../agents/roomlerd/src/app.rs#L6288-L6302)). A mark
+  ([`app.rs:6297-6311`](../agents/roomlerd/src/app.rs#L6297-L6311)). A mark
   that cannot have it in time is not written: the next start reads the run as
   ended by its host while the lock is still held, and counts it once the lock
   is free.

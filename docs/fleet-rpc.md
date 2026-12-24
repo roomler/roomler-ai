@@ -899,7 +899,7 @@ sequenceDiagram
 
 A server older than FR-168 drops the request it does not know, and the daemon's
 call ends after 60 s with "it may predate `roomler update push`"
-(`agents/roomlerd/src/localapi_state.rs:2341`). The leg needs no capability gate
+(`agents/roomlerd/src/localapi_state.rs:2349`). The leg needs no capability gate
 in the other direction: the origin asks, and only a daemon that knows the verb
 sends it.
 

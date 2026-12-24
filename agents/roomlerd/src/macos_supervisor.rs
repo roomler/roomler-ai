@@ -3038,10 +3038,10 @@ mod tests {
     #[test]
     fn an_ended_session_respawns_with_no_backoff_and_no_crash() {
         use crate::watchdog::{RESTART_REQUESTED_EXIT_CODE, SESSION_ENDED_EXIT_CODE};
-        let ended = Some(WorkerEnd::Code(SESSION_ENDED_EXIT_CODE));
+        let ended = WorkerEnd::Code(SESSION_ENDED_EXIT_CODE);
         let (short, long) = (Duration::from_secs(4), HEALTHY_RUN);
         for ran in [short, long] {
-            let next = respawn_after(ended, ran, BACKOFF_MAX, MAX_FAST_EXITS - 1);
+            let next = respawn_after(Some(ended), ran, BACKOFF_MAX, MAX_FAST_EXITS - 1);
             assert_eq!(
                 next,
                 Respawn {
@@ -3050,7 +3050,7 @@ mod tests {
                     wait: Duration::ZERO
                 }
             );
-            assert_eq!(crash_summary(ended.unwrap(), 501, ran), None);
+            assert_eq!(crash_summary(ended, 501, ran), None);
         }
         for end in [
             Some(WorkerEnd::Code(0)),

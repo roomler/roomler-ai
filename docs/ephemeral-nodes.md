@@ -168,10 +168,10 @@ exec roomlerd run
   ([`wix-perMachine/main.wxs:960-973`](../agents/roomlerd/wix-perMachine/main.wxs#L960-L973),
   [`win_service/lifecycle.rs:299`](../agents/roomlerd/src/win_service/lifecycle.rs#L299)).
   The worker takes either stop as an OS-initiated stop
-  ([`app.rs:6219-6226`](../agents/roomlerd/src/app.rs#L6219-L6226)), finds no
+  ([`app.rs:6228-6235`](../agents/roomlerd/src/app.rs#L6228-L6235)), finds no
   update in flight, and an ephemeral device deletes its own row, the one its
   run started as
-  ([`app.rs:6341-6350`](../agents/roomlerd/src/app.rs#L6341-L6350)).
+  ([`app.rs:6350-6359`](../agents/roomlerd/src/app.rs#L6350-L6359)).
 - `roomler status` on an ephemeral device says so
   (`ephemeral   yes — removes itself after inactivity, or on clean stop`).
 
@@ -331,7 +331,7 @@ and `ephemeral` (`updater::RunRow`, taken at
 (`updater::should_self_unenroll`, `agents/roomlerd/src/updater.rs:481-487`,
 unchanged) reads the run's own `ephemeral`, and the removal targets the run's
 own row (`updater::stop_removal`, `:6264-6293`, at
-`agents/roomlerd/src/app.rs:6341-6369`):
+`agents/roomlerd/src/app.rs:6350-6378`):
 
 | The file at the stop | The stop removes |
 |---|---|
