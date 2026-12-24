@@ -491,6 +491,10 @@ impl AsyncWrite for NsTcpStream {
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // Register for a wake when the stack drains a slot, then retry.
                 this.write_waker.register(cx.waker());
+                if tx.is_closed() {
+                    // The connection went before the wake was registered.
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+                }
                 Poll::Pending
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -541,6 +545,15 @@ struct Conn {
     fin_seen: bool,
     /// Shared with the app's [`NsTcpStream`]: the connection ended without a FIN.
     reset: Arc<AtomicBool>,
+}
+
+/// What waits on a connection ends with it, as an error, however the connection
+/// goes. The queue closes first, so that what is woken finds it closed.
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.from_app.close();
+        self.write_waker.wake();
+    }
 }
 
 /// A connect awaiting its handshake; fires `resp` on Established / failure.
