@@ -321,6 +321,7 @@ button.secondary:hover:not(:disabled) {
 .checklist li.warning .icon::before { content: "⚠"; color: var(--warning-fg); }
 /* #3590: a step still to come, and one the install stopped before. */
 .checklist li.pending .icon::before { content: "○"; }
+.checklist li.later .icon::before { content: "…"; }
 .checklist li.not-reached { opacity: 0.6; }
 .checklist li.not-reached .icon::before { content: "–"; }
 

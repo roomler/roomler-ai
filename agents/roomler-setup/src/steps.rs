@@ -128,6 +128,8 @@ enum RowState {
     Running,
     Done,
     Failed,
+    /// #3674 — not done in this run: the installed service does it by itself.
+    Later,
     /// The run stopped before it.
     NotReached,
 }
@@ -139,6 +141,7 @@ impl RowState {
             RowState::Running => "running",
             RowState::Done => "done",
             RowState::Failed => "failed",
+            RowState::Later => "later",
             RowState::NotReached => "not_reached",
         }
     }
@@ -425,10 +428,22 @@ impl Steps {
     /// `Some(false)` failed with `code` and the install goes on, `None` did not
     /// apply.
     pub fn best_effort(&self, report: Option<bool>, code: ErrorCode) {
+        self.end_as_reported(report, RowState::Failed, code);
+    }
+
+    /// #3674 — [`Steps::best_effort`] for a step that the installed service
+    /// does by itself when the run could not: `Some(false)` ends its row as
+    /// `later`, never as an error, because nobody has to act on it. The
+    /// diagnostics still record `code`.
+    pub fn best_effort_or_later(&self, report: Option<bool>, code: ErrorCode) {
+        self.end_as_reported(report, RowState::Later, code);
+    }
+
+    fn end_as_reported(&self, report: Option<bool>, not_done: RowState, code: ErrorCode) {
         match report {
             Some(true) => self.ok(),
             Some(false) => {
-                self.lock().close(RowState::Failed);
+                self.lock().close(not_done);
                 self.diag.fail(code, false);
                 self.send();
             }
@@ -1109,6 +1124,33 @@ pub(crate) mod tests {
         steps.best_effort(Some(false), ErrorCode::Companion);
         steps.done();
         assert_eq!(states(&steps), [row("companion", "failed")]);
+    }
+
+    /// #3674 — the desktop app is late: the service adds it, with nothing for
+    /// the person to do. An error mark beside that sentence contradicts it.
+    #[test]
+    fn what_the_service_does_later_is_no_error() {
+        let (steps, kept) = tracker();
+        steps.started(PLAN, None);
+        steps.begin(StepId::Companion);
+        steps.saw(&ProgressEvent::CompanionWaiting);
+        steps.saw(&ProgressEvent::CompanionAbsent {
+            message: "Roomler adds it.".into(),
+        });
+        steps.best_effort_or_later(Some(false), ErrorCode::Companion);
+        steps.done();
+        assert_eq!(
+            states(&steps),
+            [row("companion", "later"), row("warning", "warning")]
+        );
+        assert_eq!(
+            records(&kept)[0],
+            (
+                "companion".into(),
+                "failed".into(),
+                Some("companion".into())
+            )
+        );
     }
 
     #[test]
