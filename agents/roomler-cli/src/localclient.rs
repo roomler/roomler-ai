@@ -244,21 +244,16 @@ pub async fn peers(args: PeersArgs) -> Result<()> {
     // cannot say: which enrollments exist but contribute no peers, and why.
     // Human mode only — and BEFORE the name filter, so an unknown `--org` is
     // called that rather than "no peer named".
-    let orgs = if json {
-        Vec::new()
+    let status = if json {
+        None
     } else {
-        client
-            .status()
-            .await
-            .map(|s| s.orgs)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|o| org.as_deref().is_none_or(|w| o.label == w))
-            .collect::<Vec<_>>()
+        client.status().await.ok()
     };
     if !json
         && let Some(want) = &org
-        && orgs.is_empty()
+        && !status
+            .iter()
+            .any(|s| s.orgs.iter().any(|o| &o.label == want))
         && peers.is_empty()
     {
         println!("No enrollment labelled {want:?} — see `roomlerd org ls`.");
@@ -297,8 +292,16 @@ pub async fn peers(args: PeersArgs) -> Result<()> {
     }
     // An org with no rows is only worth explaining when nothing was asked
     // for by name — a filter narrows the screen to what was named.
-    if names.is_empty() {
-        print_dark_orgs(&orgs, &peers);
+    if names.is_empty()
+        && let Some(status) = &status
+    {
+        // #3762 — a root half that answered the peers and then not the status
+        // in time lends no name. That it runs is still known.
+        let second =
+            status.network_from.is_none() && localapi::other_daemon_socket().await.is_some();
+        for line in dark_org_lines(status, org.as_deref(), &peers, second) {
+            println!("{line}");
+        }
     }
     print_other_daemon_hint(crate::other_daemon::Hint::Network).await;
     Ok(())
@@ -481,23 +484,53 @@ async fn ping_target(
 /// The selection is [`dark_orgs`] so it can be locked by a test: the whole
 /// point is which orgs are and are not in it, and getting that wrong rebuilds
 /// the ambiguity this exists to remove.
-fn print_dark_orgs(orgs: &[tunnel_core::localapi::OrgStatus], peers: &[PeerInfo]) {
-    let dark = dark_orgs(orgs, peers);
-    if dark.is_empty() {
-        return;
-    }
-    for o in dark {
-        println!();
-        println!("  ── org: {} ──", o.label);
-        println!(
+///
+/// `org` is `--org`: the one enrollment to look at.
+///
+/// #3762 — a status with a [`NodeStatus::network_from`] (#2892) carries the
+/// network of a two-row Mac's root half, which has the machine's mesh. The
+/// per-user half's enrollment is then off it by design, so the lines name the
+/// root half and advise nothing: joining would put a second node on that Mac.
+/// `status` reads the same field ([`dark_orgs_line`]). With `second`, this host
+/// runs a second daemon that lent no network this time: whose mesh it is stays
+/// unsaid, and nothing is advised either.
+fn dark_org_lines(
+    status: &NodeStatus,
+    org: Option<&str>,
+    peers: &[PeerInfo],
+    second: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let dark = dark_orgs(&status.orgs, peers);
+    for o in dark
+        .into_iter()
+        .filter(|o| org.is_none_or(|w| o.label == w))
+    {
+        out.push(String::new());
+        out.push(format!("  ── org: {} ──", o.label));
+        if let Some(from) = &status.network_from {
+            out.push(format!(
+                "  (overlay OFF — this per-user half stays off the mesh by design. This \
+                 machine's mesh comes from the system half, the root daemon \"{}\", which is \
+                 on it already.)",
+                from.name
+            ));
+            continue;
+        }
+        out.push(
             "  (overlay OFF — this enrollment is not on a mesh, so it has no peers. \
              It is not \"no peers online\".)"
+                .to_string(),
         );
-        println!(
+        if second {
+            continue;
+        }
+        out.push(format!(
             "  join it with: roomlerd org overlay {} netstack   (then restart the daemon)",
             o.label
-        );
+        ));
     }
+    out
 }
 
 /// FR-84 D5b — the flags of `roomler devices`.
@@ -3415,7 +3448,7 @@ fn print_orgs(
     }
 }
 
-/// The orgs `print_dark_orgs` names: enabled, overlay explicitly `off`, and
+/// The orgs [`dark_org_lines`] names: enabled, overlay explicitly `off`, and
 /// contributing no peer rows.
 ///
 /// ⚠️ Four exclusions, each load-bearing:
@@ -4270,6 +4303,75 @@ mod tests {
             .map(|o| o.label.as_str())
             .collect();
         assert_eq!(dark, vec!["dark"]);
+    }
+
+    /// #3762 — the status a two-row Mac's per-user half answers: its own
+    /// enrollment is off the mesh and the root half's network is lent, so
+    /// `peers` says whose mesh this machine is on. The advice to join would
+    /// put a second node on a Mac that has one.
+    /// The whole status goes in, so this also fails if `network_from` is lost
+    /// on its way to the lines.
+    #[test]
+    fn a_two_row_macs_own_enrollment_is_never_told_to_join_a_mesh() {
+        let mut two_rows: NodeStatus = serde_json::from_str(
+            r#"{"node_id":"u","name":"mac-u","version":"0.4.216","mode":"service",
+                "privileged":false,"connected":true,"overlay_ip":"100.64.0.9",
+                "network_from":{"node_id":"d","name":"mac-d"},
+                "orgs":[{"label":"primary","server_url":"https://example.invalid",
+                         "primary":true,"enabled":true,"connected":true,
+                         "overlay_mode":"off"}]}"#,
+        )
+        .unwrap();
+        // The root half's peers, lent to this half: a one-org daemon's rows
+        // carry no org.
+        let peers = vec![peer("node-a", "")];
+        assert_eq!(
+            dark_org_lines(&two_rows, None, &peers, false),
+            vec![
+                "",
+                "  ── org: primary ──",
+                "  (overlay OFF — this per-user half stays off the mesh by design. This machine's \
+                 mesh comes from the system half, the root daemon \"mac-d\", which is on it \
+                 already.)",
+            ]
+        );
+
+        // The root half did not answer the status in time: no name, and still
+        // no advice, since a second daemon runs.
+        two_rows.network_from = None;
+        assert_eq!(
+            dark_org_lines(&two_rows, None, &peers, true),
+            vec![
+                "",
+                "  ── org: primary ──",
+                "  (overlay OFF — this enrollment is not on a mesh, so it has no peers. It is \
+                 not \"no peers online\".)",
+            ]
+        );
+    }
+
+    /// #3762 — with no network lent (Linux, Windows, a one-row Mac) every
+    /// word is the one it was. Written out here, so a change shows.
+    #[test]
+    fn a_daemon_with_its_own_network_keeps_the_words_about_joining() {
+        let mut status: NodeStatus = serde_json::from_str(
+            r#"{"node_id":"n","name":"node","version":"0.4.216","mode":"service",
+                "privileged":true,"connected":true}"#,
+        )
+        .unwrap();
+        status.orgs = vec![org("acme", "off", true), org("beta", "tun", true)];
+        assert_eq!(
+            dark_org_lines(&status, None, &[], false),
+            vec![
+                "",
+                "  ── org: acme ──",
+                "  (overlay OFF — this enrollment is not on a mesh, so it has no peers. It is \
+                 not \"no peers online\".)",
+                "  join it with: roomlerd org overlay acme netstack   (then restart the daemon)",
+            ]
+        );
+        // `--org` narrows the lines to the one it names.
+        assert!(dark_org_lines(&status, Some("beta"), &[], false).is_empty());
     }
 
     /// The single-org case must stay byte-identical: nothing to say, so
