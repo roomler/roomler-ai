@@ -5229,6 +5229,16 @@ fn take_ask_away(ask: &std::path::Path) {
     }
 }
 
+/// A Mac helper's cycle that `began` then is over: whatever lies at `ask` goes, but for an
+/// ask that was made since. The cycle did not know of that one, so the next run judges it.
+/// One dated later than `now` is none.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn take_ask_known_to(began: u64, ask: &std::path::Path, now: u64) {
+    if !ask_made(ask).is_some_and(|at| at > began && at <= now) {
+        take_ask_away(ask);
+    }
+}
+
 /// The helper's rule for this run: try the held release again when somebody `asked` later
 /// than all that `before` knows, the records as the run found them. An older ask was
 /// answered, or came before that release was held. A time that is still to come says
@@ -5613,6 +5623,11 @@ thread_local! {
 /// #5125 — whether a push that names `tag` names the newest release held back here: the one
 /// the root helper would install if it is asked. An ask names none, so a pin on an older one
 /// that is held back too would have the newest tried again.
+///
+/// Where the newest held one was pulled, this goes the wrong way round: a pin on the older
+/// held one, which the feed offers then, is ignored, and a pin on the pulled one makes the
+/// helper try that older one, which nobody named. `--retry-held` on the device says what is
+/// meant.
 fn pins_the_held_release(tag: &str, records: Vec<crate::held_release::Record>) -> bool {
     crate::held_release::to_tell(&records, env!("CARGO_PKG_VERSION"))
         .is_some_and(|newest| parse_version(&newest.version) == parse_version(tag))
@@ -6004,7 +6019,7 @@ mod mac_gate {
     /// How a cycle ended.
     enum Ended {
         /// It looked, and installed or found nothing to install: exit. An ask for a
-        /// held release is answered.
+        /// held release is answered, but for one made since the cycle began.
         Done,
         /// Opted out, an install just ran, or SIGTERM: exit before the answer. An ask
         /// stays for the next run.
@@ -6036,9 +6051,10 @@ mod mac_gate {
         let program = exe.as_deref().and_then(program_id);
         let mut stopped = false;
         loop {
+            let began = unix_now();
             match cycle(&mut budget, path.as_deref(), &mut stop).await? {
                 Ended::Done => {
-                    take_ask_away(&helper_ask());
+                    take_ask_known_to(began, &helper_ask(), unix_now());
                     return Ok(());
                 }
                 Ended::Left => return Ok(()),
@@ -8888,6 +8904,30 @@ mod tests {
         assert_eq!(opens(), HeldRule::TryAgain);
         assert!(!ask.exists(), "answered, whatever the run then finds");
         assert_eq!(opens(), HeldRule::LeaveAlone, "once");
+    }
+
+    /// #5125 — a Mac's helper takes the ask away at the end of a cycle. One that was made
+    /// while the cycle ran is not used up by it; one from a time to come is no ask.
+    #[cfg(unix)]
+    #[test]
+    fn an_ask_made_during_a_cycle_is_left_for_the_next_run() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ask = try_again_path(&tmp.path().join("roomler-update-check"));
+        for (began, now, stays) in [
+            (10, 0, false),
+            (0, 0, false),
+            (-10, 0, true),
+            (-10, -5, false),
+        ] {
+            queue_update_check_at(&ask).expect("ask");
+            let made = ask_made(&ask).expect("its time");
+            let at = |from: i64| made.saturating_add_signed(from);
+            take_ask_known_to(at(began), &ask, at(now));
+            assert_eq!(ask.exists(), stays, "{began} {now}");
+        }
+        std::fs::create_dir(&ask).expect("a planted folder");
+        take_ask_known_to(0, &ask, u64::MAX);
+        assert!(!ask.exists(), "what is no ask goes");
     }
 
     /// #3346 — on a per-user Linux install the person's daemon goes back by itself, an
