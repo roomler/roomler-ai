@@ -1036,7 +1036,7 @@ the pin reads `refused (up_to_date): this device already runs …` (7d), and was
 sent nothing. The exit status is 1 unless every target was pushed, so a release
 script that pins the fleet reads `--json` and takes `up_to_date` as current, not
 as a failure. Targets go to the server as typed; a
-dashboard display name is not translated (`agents/roomler-cli/src/localclient.rs:1089`).
+dashboard display name is not translated (`agents/roomler-cli/src/localclient.rs:1111`).
 
 Turning it on:
 
