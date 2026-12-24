@@ -1227,6 +1227,23 @@ jobs:
           $secure = (Get-Field (Get-Row "SELECT Value FROM Property WHERE Property='SecureCustomProperties'") 'StringData') -split ';'
           if ($secure -cnotcontains 'REBOOTPROMPT') { throw "REBOOTPROMPT is not among the secure properties: $($secure -join ';')" }
           if ((Get-Seq 'SilentRunNeverRestarts') -ge (Get-Seq 'InstallValidate')) { throw 'SilentRunNeverRestarts does not run before InstallValidate' }
+          # #5196 — an update, a repair and a reinstall stop the service before Windows
+          # Installer looks for files in use, and never in the old product's removal
+          # inside an upgrade or in an uninstall. -3 and -2 are the ends in an error and
+          # by a cancel: there it starts again, where that action stopped it. Immediate,
+          # and none of them can fail an install: 0x40 and no other option bit.
+          foreach ($r in @('StopServiceFirst', '(WIX_UPGRADE_DETECTED OR Installed) AND NOT UPGRADINGPRODUCTCODE AND NOT (REMOVE="ALL")', $null),
+                         @('StartServiceAfterError', 'RoomlerServiceStopped', -3),
+                         @('StartServiceAfterCancel', 'RoomlerServiceStopped', -2)) {
+            $n = Get-Seq $r[0]
+            $condition = (Get-Field (Get-Row "SELECT Condition FROM InstallExecuteSequence WHERE Action='$($r[0])'") 'StringData').Trim()
+            $type = [int](Get-Field (Get-Row "SELECT Type FROM CustomAction WHERE Action='$($r[0])'") 'IntegerData')
+            Write-Host "$($r[0])=$n Type $type on $condition"
+            if ($condition -ne $r[1]) { throw "$($r[0]) runs on $condition, want $($r[1])" }
+            if (($type -band 0xFC0) -ne 0x40) { throw "$($r[0]) has Type $type, want the option bits 0x40" }
+            if ($null -ne $r[2]) { if ($n -ne $r[2]) { throw "$($r[0]) has the number $n, want $($r[2])" } }
+            elseif ($n -le (Get-Seq 'CostFinalize') -or $n -ge (Get-Seq 'InstallValidate')) { throw "$($r[0]) ($n) does not run between CostFinalize and InstallValidate" }
+          }
           # #5110 — the old product's removal in an upgrade stops the service and
           # keeps it; only an uninstall deletes it. The rollback action sits right
           # before the stop, and both before RemoveFiles, so a rollback runs it
@@ -1302,10 +1319,10 @@ jobs:
             throw 'the custom-action DLL needs a DLL that a fresh Windows does not have'
           }
           $exports = (& $dumpbin /exports $dll) -join "`n"; if ($LASTEXITCODE -ne 0) { throw "dumpbin /exports exited $LASTEXITCODE" }
-          foreach ($e in 'CaptureServiceEnvironment', 'CaptureSystemContext', 'RestoreServiceEnvironment', 'ListInstalledFiles', 'SpareInstalledFiles', 'SpareInstalledFilesOnRollback', 'DropOlderReplacements', 'DropFinishedReplacements') {
+          foreach ($e in 'CaptureServiceEnvironment', 'CaptureSystemContext', 'RestoreServiceEnvironment', 'ListInstalledFiles', 'SpareInstalledFiles', 'SpareInstalledFilesOnRollback', 'DropOlderReplacements', 'DropFinishedReplacements', 'StopServiceFirst', 'StartServiceAgain') {
             if ($exports -notmatch "\b$e\b") { throw "the DLL does not export $e" }
           }
-          Write-Host 'OK: the DLL imports only what Windows ships, and exports its eight entry points'
+          Write-Host 'OK: the DLL imports only what Windows ships, and exports its ten entry points'
           # Negative control: the same crate built WITHOUT +crt-static imports the
           # VC++ runtime, and the audit has to say so.
           $neg = @(Get-Problems "$env:RUNNER_TEMP\msi-ca\plain-crt.dll")
@@ -1956,13 +1973,13 @@ jobs:
             # Negative control: the field can say yes, or "no" above proves
             # nothing. The installed roomlerd.exe itself, in a console of its
             # own (what a step got before FR-169), with a verb and flag that change nothing.
-            # After the counts, which it is not part of.
-            $direct = Start-Process -FilePath "$env:ProgramFiles\Roomler\roomlerd.exe" -ArgumentList 'cleanup-legacy-install', '--target-flavour', 'perMachine', '--dry-run' -PassThru
+            # After the counts, which it is not part of. Found by its pid AND its start: Windows gives a pid out again.
+            $began = Get-Date; $direct = Start-Process -FilePath "$env:ProgramFiles\Roomler\roomlerd.exe" -ArgumentList 'cleanup-legacy-install', '--target-flavour', 'perMachine', '--dry-run' -PassThru
             $null = $direct.Handle
             if (-not $direct.WaitForExit(60000)) { $direct.Kill(); throw 'FR-169: the direct cleanup-legacy-install --dry-run did not end in 60 s' }
             $line = @(Get-ChildItem "$env:ProgramData\roomler\roomler\service-logs" -Filter 'roomlerd-installer.log*' -File |
               Select-String -SimpleMatch 'installer step started: roomlerd cleanup-legacy-install --target-flavour perMachine --dry-run ' |
-              Where-Object { $_.Line -match "\bpid=$($direct.Id)\b" } | ForEach-Object { $_.Line.Trim() })
+              Where-Object { $_.Line -match "\bpid=$($direct.Id)\b" -and [datetime]($_.Line.Trim() -split ' ')[0] -ge $began } | ForEach-Object { $_.Line.Trim() })
             Write-Host "FR-169: started directly, in a console of its own (exit $($direct.ExitCode)): $($line -join ' | ')"
             if ($direct.ExitCode -ne 0) { throw "FR-169: the direct cleanup-legacy-install --dry-run exited $($direct.ExitCode)" }
             if ($line.Count -ne 1 -or $line[0] -notmatch '\bconsole_window=yes\b') { throw "FR-169: want one start line that says console_window=yes from the direct run (pid $($direct.Id)), found: $($line -join ' | ')" }
@@ -3252,6 +3269,10 @@ jobs:
         timeout-minutes: 10
         shell: pwsh
         run: ./scripts/installer-smoke/failed-release.ps1
+      - name: "The service stops before Windows Installer looks for files in use, and starts again whatever the run's end (#5196)"
+        timeout-minutes: 8
+        shell: pwsh
+        run: ./scripts/installer-smoke/stop-first.ps1
       - name: "The newest release updates itself to this build, and this build to the next (#5122)"
         timeout-minutes: 10
         shell: pwsh

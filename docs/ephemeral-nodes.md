@@ -164,7 +164,8 @@ exec roomlerd run
   ([`win_service/environment.rs:424-440`](../agents/roomlerd/src/win_service/environment.rs#L424-L440)).
   A major upgrade stops it earlier, when the old product's removal runs
   `service stop --as-service --for-upgrade`, or `service uninstall --as-service`
-  from a release before #5110
+  from a release before #5110, and since #5196 the new package stops it before
+  that, so also where the install then fails or is cancelled with nothing replaced
   ([`wix-perMachine/main.wxs:960-973`](../agents/roomlerd/wix-perMachine/main.wxs#L960-L973),
   [`win_service/lifecycle.rs:299`](../agents/roomlerd/src/win_service/lifecycle.rs#L299)).
   The worker takes either stop as an OS-initiated stop

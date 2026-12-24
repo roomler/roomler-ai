@@ -786,7 +786,9 @@ file it asks what the next boot would leave with Windows Installer's copy remove
 fails an upgrade and a reinstall while a program opens the NEW file and lets go the moment its delete is
 pending (#5128). Another fails upgrades over the held file and waits until the service host has removed the
 copy that nothing pending names, which takes about twelve minutes, as the host looks twice, a minute
-apart (#5131). The last step installs the newest published release with SystemContext on, has it update
+apart (#5131). The step before the last reads from the verbose log whether Windows Installer looked for files
+in use, over the service and over a program of the test's own, and that the service is back after every end of
+a run (#5196, [installation.md](installation.md#the-service-stops-before-windows-installer-looks-5196)). The last step installs the newest published release with SystemContext on, has it update
 itself to this build, and this build to the next. That first update still runs the released package's
 removal with Restart Manager on, so the step can lose its runner. It is the last of a job of its own for
 that reason: re-run that job alone.

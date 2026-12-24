@@ -1685,7 +1685,10 @@ follows it (Enable, Disable or Keep), which restarts the service, and then the
 MSI's own StartServices. On an upgrade the carried `Environment` is written back
 between RegisterService and that action
 ([#3375](#what-the-services-environment-keeps-3375)). What happens to the service
-depends on the run (#3115):
+depends on the run (#3115). Since #5196 the NEW package's own `StopServiceFirst` comes before
+everything in the second column, in every run but a fresh install and an uninstall. Where it
+leaves the service running, that column is what stops it
+([below](#the-service-stops-before-windows-installer-looks-5196)):
 
 | The run | What stops the service first | What happens to the `Roomler` entry |
 |---|---|---|
@@ -1761,7 +1764,11 @@ sequenceDiagram
     participant S as SCM
     W->>M: msiexec /i new.msi /qn, the service still running
     Note over W: the worker exits 0, the host stays up and spawns a fresh worker
-    opt an old package that leaves Restart Manager on
+    opt a new package that stops it first, and nobody else has a file of ours open
+        M->>S: StopServiceFirst, once W is gone, stops it and waits for its processes to end
+        Note over M: InstallValidate finds no file of ours in use, so it does not look
+    end
+    opt an old package that leaves Restart Manager on, the service still running
         M->>S: InstallValidate, Restart Manager stops it (roomlerd.exe is in use)
     end
     alt the old product keeps the service
@@ -1828,7 +1835,7 @@ product's first:
 
 | The upgrade fails | The service, while it is undone | At the end |
 |---|---|---|
-| before the old product's removal starts | not touched | runs on |
+| before the old product's removal starts, or is cancelled there | stopped by #5196's `StopServiceFirst`, or not touched where that left it running | `StartServiceAfterError` or `StartServiceAfterCancel` starts it, or it runs on |
 | in the removal, or in the new product's steps up to `RegisterService` | stopped, its entry as it was | the old files are back, then `RestartServiceOnRollback` starts it |
 | at `EnableSystemContext`, the one step that can fail the install | `RollbackSystemContext` puts the switch back as it was before the install and starts it, on the NEW `roomlerd.exe`: the new files are still there. Windows Installer then moves that running file aside (`TBD….tmp`, deleted at the next boot) and puts the old one back | an old product with #5110: `RestartServiceOnRollback` restarts it on the old file, in the mode it had. An older one has no such step, and the service runs on from the file moved aside ([below](#the-mode-a-rollback-puts-back-5113)) |
 
@@ -1838,6 +1845,10 @@ actions run in a maintenance run as well, so a repair that fails ends with the s
 running again on the installed files. A rollback does not undo `RegisterService`'s rewrite: a service a person had disabled is
 automatic after a failure at `EnableSystemContext`, and still disabled, so not
 started, after an earlier one.
+
+Those two start actions run at the very end of every run that does not go through, so after a
+rollback as well. There the service runs already, and they leave it alone (read from the log of
+a hosted run: the last operation on `roomlerd.exe` first, then the start).
 
 **Can anything start the service between the stop and the new files?** Not the
 SCM's recovery actions, which follow a failure and not a requested stop; Restart
@@ -2038,6 +2049,173 @@ one is out (#5125, [update-outcome.md §10](update-outcome.md#10-the-release-a-d
 installer-smoke runs a program of its own that has `roomlerd.exe` open through an upgrade,
 a reinstall, a repair and an uninstall, and through an update from a package without the
 change as the control (`.github/workflows/installer-smoke.yml:2725`).
+
+#### The service stops before Windows Installer looks (#5196)
+
+With Restart Manager off, Windows Installer looks for files in use by itself, through every module
+of every process, and twice in an upgrade: at the `InstallValidate` of the new package and at that
+of the old product's removal. An update to one of the first releases with #5122, 0.4.256 on, took
+minutes for it on a PC with many programs open. Measured on a Windows 11 test machine, 0.4.256 to 0.4.257 (2026-12-24):
+
+| Processes | One look | The whole upgrade |
+|---|---|---|
+| 135 | 1.0 s | 5.3 s |
+| 787, idle and small | 9.5 s | 21.8 s |
+| 1437, idle and small | 24 s | 50.9 s |
+| 440, of which 300 with 141 modules each | 96 and 102 s | 200.4 s |
+| the same 440, the service stopped before the first look | none | 2.0 s |
+
+**It looks only where a file of the package is open, and that is our own service.** With the
+service stopped before the first look both are gone, whatever else runs. So the package stops it
+there, by an action of the NEW package: it counts from the first update INTO a release that has it.
+
+| Action | Runs | Does |
+|---|---|---|
+| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:951`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:129`, `stop_first`) |
+| `StartServiceAfterError`, `StartServiceAfterCancel` (`main.wxs:954`) | as an install ends in an error or is cancelled, after its rollback | start the service, where `StopServiceFirst` stopped it and it does not run yet. A service a person had stopped before stays stopped |
+
+```mermaid
+flowchart TD
+    A["an upgrade or a repair, before InstallValidate"] --> R{"does the service run, and may this run stop and start it?"}
+    R -->|no| T["as before #5196: Windows Installer looks,<br/>and the service's own step stops it later"]
+    R -->|yes| U{"is the updater that started this run gone within 30 s?"}
+    U -->|no| T
+    U -->|yes| H{"watched for 3 s or more: is nobody else at our files, nor due there?"}
+    H -->|"somebody stays, or comes again and again, or no answer"| T
+    H -->|yes| S["stop the service, wait until its processes are gone,<br/>and for a run of the desktop app that is due just then"]
+    S --> H2{"and now, has anybody?"}
+    H2 -->|no| L["no look, the files are replaced, the service starts on the new ones"]
+    H2 -->|"yes, for 2 s on, or no answer"| B["start the service again"] --> T
+```
+
+- **STOPPED is not enough.** The host and what it started have our files open until they are gone.
+  In a run where Restart Manager had stopped the service 0.6 s before, the look still came. So the
+  step waits for the end of those processes, up to 35 s from the stop.
+- **Who has a file open is asked of the file system** (`service.rs:243`, `using`): the same
+  question Restart Manager puts, without its session. It names a plain handle, a loaded library and a
+  running program by their pid, whatever they share. Ours is the service's host and what runs from a
+  file of the package, where the host started it itself or through such programs alone. With another
+  program between, as a shell or the desktop app, it is that program's. Over 1,400 processes the question
+  takes 0.2 s, and one that is not answered within 5 s counts as somebody else's. The line in the
+  installer's log names everybody else by program, pid and parent.
+- **It picks its moment.** A program that opens a file of ours for a moment can be there in one of the
+  looks, and then the service is away for all of it. So the action first watches for 3 s, with the
+  service running. Somebody who was there and left is given 11 s to come back. Whoever stays for 5 s, or
+  comes back so often that 25 s hold no such pause, leaves the service running, and the update is as slow
+  as before #5196.
+- **The desktop app is such a program.** A signed-in person's app runs `roomlerd service status` every
+  10 s (`agents/roomler-desktop/src/front/app.js:192`), from the tray too: 19 to 81 ms long on a test
+  machine, 0.1 to 0.5 s on a busy PC, by Windows' own clock (2026-12-24). They are the app's, not the service's, also where the service's host has
+  started the app, as it does after an install and each time it has replaced the app with a newer one. So
+  with the app running the action waits for one of them, and stops the service where the next is 4 s off or more. A
+  virus scanner that opens the file of each new process is there with it, and counts as the same visit.
+- **The app's runs are read from the list of processes**, because most of them are over before the next
+  question. The action takes one list after another, also while a question is on its way, and every list it
+  takes keeps a program of ours whose parent is the app (`service.rs:455`, `Live::list`). An answer is
+  read against every list since the question before: a run that began and ended in one question was a
+  stranger's until then, 5 of 32 on a PC under load. With no run in 11 s it was missed, so the action
+  watches a second round; after 22 s it takes the app for one that asks nothing.
+- **While the service is away the app runs `roomlerd` twice in each round**, 0.2 s in all, by the same
+  clock (`probe_service_state`, `agents/roomler-desktop/src/commands.rs:4244`). Where the stop took so
+  long that a run is due within 2 s, the action waits for it to pass, 3 s at most. From its end to the
+  end of the second look it was 0.5 s at the longest in 39 installs. Neither run starts the service: both are
+  answered before any other part of `roomlerd` (`companion_probe`, `agents/roomlerd/src/service.rs:407`).
+- **It waits for the updater**, because that starts the watcher of its install only after
+  `msiexec`: 1 to 5 s later, and its process was gone after up to 11 s (one PC, seven updates). A stop
+  before that could end it first, and nobody would watch the install. On a hosted runner the wait
+  took 0.8 to 2.5 s, with the service running.
+- **The time offline** stays about what it was: 1.4 to 2.0 s in the hosted cells, 1.1 to 1.3 s
+  without the action. The install itself takes 3 s longer, and with the app running 3 to 12 s, 7 s on
+  average, less the time it waits for the updater anyway.
+
+How often a look came with the service away, in hosted installs one after another while a program had
+`roomlerd.exe` open for a moment again and again (2026-12-24). Without the watch the action stopped the
+service at the first moment without anybody:
+
+| Open for, every | Without the watch | With it |
+|---|---|---|
+| 0.05 s, 0.3 s | 6 of 20 | 0 of 40, the service left running |
+| 0.05 s, 1 s | 5 of 80 | 0 of 40, the service left running |
+| 0.1 s, 2.5 s | 8 of 80 | 0 of 40, the service left running |
+| 0.1 s, 4 s | 1 of 60 | 4 of 120: see the limits |
+| 0.2 s, 6 s | 2 of 60 | 0 of 40 |
+| 0.4 s, 10 s, as the app's poll | 4 of 150 | 0 of 120, and 0 of 120 with 0.1 and 0.7 s |
+
+How much of the app's runs the watch sees, by a simulation of this rule with the costs measured on each PC,
+40,000 installs a line. A look with the service away took a run that was missed:
+
+| Processes | One list takes, and the next is there after | Runs of 20 ms seen | of 35 ms | of 50 ms | of 100 ms | of 250 ms | A look with the service away |
+|---|---|---|---|---|---|---|---|
+| 130, runs of 28 to 56 ms | 3 ms, 5 ms | 99.8 % | all | all | all | all | 0 of 40,000 |
+| 430 and load, runs of 19 to 81 ms | 10 ms, 15 ms | 96 % | 99.9 % | all | all | all | 0 of 40,000 |
+| 1,600, runs of 0.1 to 0.5 s | 45 ms, 62 ms | 47 % | 65 % | 79 % | 99 % | all | 0 of 40,000 |
+| the same, slower | 64 ms, 88 ms | 37 % | 50 % | 63 % | 92 % | all | 0 of 40,000 |
+| the same, slower still | 113 ms, 156 ms | 24 % | 33 % | 42 % | 67 % | 99 % | 0.06 % |
+
+The times of the first three lines are measured, whole spreads and not means; the last two are the third with
+longer lists. By the questions alone, as in the first version, it was 0.1, 0.5, 1.0, 1.3 and 1.9 % of the
+installs, and that version missed as many runs in the simulation as on the test machine (3 of 31 idle, 10 of
+32 under load). With one of the inputs wrong by a factor of two it is 0.8 % at most, and 1.7 % with runs half
+as long and lists twice as slow on the last line.
+
+⚠️ **The table of visits above is a hosted runner's, with about 135 processes. On a busy PC the watch sees
+less of everybody but the app.** One
+of its questions took 0.33 s with 1,764 processes, and a visit shorter than that can fall between two. There,
+with the service played by a test, it did not see enough of a visit of 0.05 s every 0.3 s in 1 of 3 tries, of
+0.05 s every 1 s in 4 of 6 and of 0.1 s every 2.5 s in 7 of 8, and stopped the service. By a simulation with
+those times a look then comes with the service away in up to about 10 % of such installs. That costs what the
+limits below say, and the update takes no longer than before #5196.
+
+**Whom the question can name, besides a stranger.** Its files are the package's: the three programs, the
+four libraries, the licence and the readme in the install folder.
+
+| Of ours | Named? |
+|---|---|
+| the service's host, its worker, netd, the encoder probes | ours: the host and what it started, through programs of the package alone. Their end is waited for |
+| the desktop app | not for itself. It has its C runtime built in and loads none of our files; the programs of its window (WebView2) run from their own folder. Its runs of `roomlerd` are named, whoever started the app, see above. A library of somebody else's in its process, as a shell extension in a file dialog, can take `vcruntime140.dll` from the folder the app runs from: then the app is named, and Windows Installer would look too |
+| a `roomlerd` of ours that the service did not start, or whose parent is gone: an orphan, `roomlerd run` in a terminal | yes, as somebody else's. The service's own step does not end it either |
+| the command line program in an open console, a session of `roomler ssh` for one | yes, for as long as it runs |
+| the updater that started the install | waited for, by its pid. So is a `roomlerd self-update` a person ran |
+| the watcher of the install | no: it is a copy in the update's own folder, with its libraries beside it. Two exceptions are named: a copy that could not be made, so that it runs from the install folder, and one from an updater that does not run as SYSTEM. That one has no libraries beside it and, on a PC without Microsoft's own runtime, finds ours through `PATH` |
+
+Whoever is named leaves the update as slow as before #5196, and nothing worse.
+
+⚠️ **Limits.**
+
+- Over a file that somebody else's program has open, or opens again and again, an update is as slow as
+  before, because Windows Installer looks either way. The service runs through both looks and stops for its own step alone.
+- **A program that opens one of our files less often than every 3 s is not always seen by the watch**, nor, on a
+  busy PC, one whose visits are shorter than one question. The app's own runs are seen (above). If its next visit falls right into the start of a look (two moments, under 0.1 s and about 0.3 s after the
+  service has stopped), the device is offline for as long as the look takes, and comes back by itself: 2 s
+  with 135 processes, 209 s for both looks with the 300 programs above. The update takes no longer than
+  before #5196. In the lab, with 0.1 s every 4 s, that was 2 of 40 installs in two runs and none of 40 in a
+  third. On one busy PC no such program was there in ten minutes.
+- With the app open in the sessions of two or more people, each has a round of its own. Where no moment is
+  clear of all of them, the service runs through the looks, and the update is as slow as before.
+- The service comes back at the end by the package's steps or by the two start actions, and by the check of
+  the updater's watcher where the install is ended by force.
+- While Windows tells no path of a program that is just starting or ending, one the service started is
+  judged by its name. A foreign program of that name can at worst have the service stopped with a file of
+  ours open: the question after the stop finds it, and the service starts again a few seconds later.
+- An install by hand that is ended by force between the stop and the new files leaves the service
+  stopped until the next boot, or until somebody starts it. The old files are whole and registered.
+- An install that no administrator started has no right to stop the service there, and goes as before.
+- An ephemeral device that is updated by hand removes itself as its service stops
+  ([ephemeral-nodes.md](ephemeral-nodes.md)). It now does so too where that install fails or is
+  cancelled before the old product's removal.
+
+`DisableShutdown` instead of `Disable` would take away the new package's look alone, because only
+the OLD product's property reaches the other: 95.6 s against 209 s with somebody else's program holding
+a file, the service stopped first. It also stops an upgrade with a UI at a question over our own service
+([the table above](#only-our-own-service-is-stopped-5122)), so `Disable` stays.
+
+installer-smoke measures both looks in the verbose log
+(`scripts/installer-smoke/stop-first.ps1`, in the job `windows-held-files`): an upgrade by `/qn` and
+`/passive`, a repair, runs that fail early, fail late and are cancelled, a service a person had
+stopped, a run without the right, and somebody else's program that has the file open before the
+question, comes during the stop or comes after it, comes and goes, or runs `roomlerd` every 10 s as the app
+does, 45 ms long and twice while the service is away, started by the script and as a child of the service's host. The same package without each of the actions is the
+control. `next-update.ps1` reads the same from an update by the newest published release's own updater.
 
 #### The mode a rollback puts back (#5113)
 

@@ -165,6 +165,13 @@ paths:
 - An account that cannot read the machine's list (Setup closes the folders above it) says so, and never plainly "Update available" or "Up to date".
 - Not a held file (the block above): that release is installed, and counts nothing.
 
+⚠️ **The per-Machine MSI stops the service before Windows Installer looks for files in use, and any doubt means the old way** (#5196, `docs/installation.md`, `agents/roomler-msi-ca/src/stop_first.rs`).
+- `StopServiceFirst` stands right before `InstallValidate`: after everything slow, and before both looks of an upgrade. It runs in an upgrade, a repair and a reinstall, never in an uninstall or in the old product's removal.
+- Nothing is stopped while the updater that started the run lives: it starts the watcher of its install only after `msiexec`.
+- Another program at our files, no answer or no right to stop: the service runs through the look, and its own step stops it later. A program is the service's only where every process between it and the host runs a file of the package: the host starts the desktop app too, whose `roomlerd service status` every 10 s is the app's.
+- That run can be over in 19 ms, and a missed one means a stop at its worst moment. So the action's time passes in `watch`, never in a plain `sleep`, and every list of the processes is `Live::list`, which keeps those runs. Nothing there may wait with `recv_timeout`: it comes back with the scheduler's tick, 15 ms later. While the service is away the app runs twice a round.
+- Every way out that does not install starts the service again (`StartServiceAfterError`, `StartServiceAfterCancel`), and only where this run stopped it.
+
 ⚠️ **A per-Machine rollback puts back the SystemContext mode from before the install, never a fixed one** (#5113, `docs/installation.md`).
 - `RollbackSystemContext` runs the verb in the private property `RoomlerSystemContextUndo`. The table declares `disable-system-context`; `CaptureSystemContext` (`agents/roomler-msi-ca`, before `InstallInitialize`) writes `enable-system-context` when the live switch is on.
 - A rollback that always disabled left the switch and the record at off, and every later install goes by one of the two.

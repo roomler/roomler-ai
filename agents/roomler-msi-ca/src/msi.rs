@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use crate::boot_values::{self, Change, Key, Stored, session_manager};
-use crate::{carry, pending_ops};
+use crate::{carry, pending_ops, service, stop_first};
 
 // The pure module's component states are msi.h's.
 const _: () = assert!(
@@ -417,6 +417,56 @@ pub extern "system" fn CaptureSystemContext(install: MSIHANDLE) -> u32 {
         "mode",
         "a rollback turns SystemContext off",
         || capture_mode(install),
+    )
+}
+
+/// #5196 — run `act` on this machine, for this install: its files, and the process
+/// that asked for it.
+fn on_the_service(install: MSIHANDLE, files: Vec<String>, act: impl FnOnce(&service::Live)) {
+    let say = |line: &str| log(install, line);
+    let remember = |stopped: bool| {
+        let value = if stopped { "1" } else { "" };
+        match set_property(install, stop_first::STOPPED_PROPERTY, value) {
+            ERROR_SUCCESS => Ok(()),
+            rc => Err(format!(
+                "handing on that the service is stopped failed (error {rc})"
+            )),
+        }
+    };
+    let client = property(install, "CLIENTPROCESSID").parse().ok();
+    act(&service::Live::new(files, client, &say, &remember));
+}
+
+/// #5196 — immediate, right before `InstallValidate`, on every run that replaces
+/// files: the service is down before Windows Installer looks for files in use
+/// ([`stop_first::stop_first`]). msiexec calls it with the install session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn StopServiceFirst(install: MSIHANDLE) -> u32 {
+    guarded(install, "stop", "the service's own step stops it", || {
+        match installed_files(install) {
+            Ok((files, _)) => on_the_service(install, files, |m| stop_first::stop_first(m)),
+            Err(why) => log(
+                install,
+                &format!("stop: {why}. The service's own step stops it later, as before"),
+            ),
+        }
+        ERROR_SUCCESS
+    })
+}
+
+/// #5196 — immediate, as an install ends in an error or is cancelled, where
+/// [`StopServiceFirst`] stopped the service ([`stop_first::start_again`]). msiexec
+/// calls it with the install session's handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn StartServiceAgain(install: MSIHANDLE) -> u32 {
+    guarded(
+        install,
+        "back",
+        "the service may not run until the next boot",
+        || {
+            on_the_service(install, Vec::new(), |m| stop_first::start_again(m));
+            ERROR_SUCCESS
+        },
     )
 }
 

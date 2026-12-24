@@ -29,6 +29,15 @@ $u6 = New-Release '0.4.9106' 'u6.msi'
 $u7 = New-Release '0.4.9107' 'u7.msi'
 Publish-Release $u6 '0.4.9106'
 $server = Start-Process python -ArgumentList "`"$(Join-Path $env:RUNNER_TEMP 'smoke-feed.py')`"", "$port", "`"$feedDir`"" -PassThru -WindowStyle Hidden
+# #5196 - this build's package stops the service before Windows Installer looks for files
+# in use, whatever release the update comes from: neither of the two looks names anybody.
+function Assert-StoppedFirst([string]$label) {
+  $log = Get-Content -LiteralPath (Join-Path $logDir "$label.log")
+  $log -match 'roomler_msi_ca: (stop|back):' | ForEach-Object { Write-Host "${label}: $($_ -replace '^.*?(roomler_msi_ca: )', '$1')" }
+  if (-not ($log -match 'roomler_msi_ca: stop: the service is stopped')) { Add-Wrong "${label}: the service was not stopped first" }
+  $named = @($log -match 'is being held in use by the following process')
+  if ($named) { Add-Wrong "${label}: Windows Installer found $($named.Count) files in use" }
+}
 function Get-ShutDown([datetime]$since) {
   Start-Sleep -Milliseconds 1500   # the event log's own delay
   @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Microsoft-Windows-RestartManager'; Id = 10002; StartTime = $since } -ErrorAction SilentlyContinue | ForEach-Object { $_.Message -replace '\s+', ' ' })
@@ -50,6 +59,7 @@ try {
   $has = Get-MsiValue $released "SELECT Value FROM Property WHERE Property='MSIRESTARTMANAGERCONTROL'"
   if (-not $has -and -not $shut) { throw 'fleet-1-from-released: Restart Manager shut nobody down, so this is not the update the fleet makes' }
   Assert-Mode 'fleet-1-from-released' $true '0.4.9106'
+  Assert-StoppedFirst 'fleet-1-from-released'
   if ((Get-FileHash -LiteralPath $exe).Hash -ne $env:OUR_EXE_HASH) { Add-Wrong 'fleet-1-from-released: roomlerd.exe is not this build''s' }
   if ((Get-ServiceFile 'fleet-1-from-released') -ne 'roomlerd.exe') { Add-Wrong 'fleet-1-from-released: the service does not run the file at the path' }
 
@@ -62,6 +72,7 @@ try {
   if ($shut) { Add-Wrong "fleet-2-the-next: Restart Manager shut down: $($shut -join '; ')" }
   if ($r.Record.installer_exit_code -ne 0 -or $r.Stops -ne 1) { Add-Wrong "fleet-2-the-next: exit $($r.Record.installer_exit_code), our own stop $($r.Stops) times" }
   Assert-Mode 'fleet-2-the-next' $true '0.4.9107'
+  Assert-StoppedFirst 'fleet-2-the-next'
   if ((Get-ServiceFile 'fleet-2-the-next') -ne 'roomlerd.exe') { Add-Wrong 'fleet-2-the-next: the service does not run the file at the path' }
 } finally {
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
