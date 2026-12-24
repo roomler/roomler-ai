@@ -817,7 +817,8 @@ device that Setup enrolled Windows refuses them the folder of that record.
 - ⚠️ On an attended install that daemon runs as the same person. It knows its own record of a release
   held back, and of the file its answer stays `unknown`. Where Windows refuses it the machine's record
   too, its answer says so (`closed`), and `self-update` and the app add that sentence: a release may be
-  held back there that they cannot name.
+  held back there that they cannot name. A record that another program has open for the moment is not
+  that: the daemon tries it again for up to about a second, and then answers nothing, as an older one does.
 - ⚠️ An elevated `self-update` does not ask. It can look for itself, and a process that installs for the
   whole machine goes by nothing that a person's daemon says.
 - On Linux and on a Mac nobody asks: a person can read root's record there.

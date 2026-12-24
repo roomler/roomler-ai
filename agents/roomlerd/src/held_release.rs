@@ -785,13 +785,23 @@ impl Store {
             .collect()
     }
 
-    /// Whether the machine keeps records beside this account's that this account cannot
+    /// Whether the machine keeps records beside this account's that this account may not
     /// read: what they hold back is then not known here. On Windows Setup seals the
-    /// folders above them for SYSTEM and administrators, so a signed-in person cannot.
+    /// folders above them for SYSTEM and administrators, so a signed-in person may not.
+    /// Not where another program has the record open for the moment.
     pub fn machines_is_closed(&self) -> bool {
         self.also
             .as_ref()
-            .is_some_and(|place| place.read().is_err())
+            .is_some_and(|place| place.read().is_err_and(|why| !in_use(&why)))
+    }
+
+    /// Whether another program has one of these records open: what they hold back is then
+    /// not known, and a moment later it is.
+    pub fn is_in_use(&self) -> bool {
+        [&self.keeps, &self.also]
+            .into_iter()
+            .flatten()
+            .any(|place| place.read().is_err_and(|why| in_use(&why)))
     }
 
     /// The records this process keeps, to be written anew. A file that is read and is not a

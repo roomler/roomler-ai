@@ -755,6 +755,28 @@ fn a_record_in_use_is_left_as_it_is() {
     assert_eq!(known(&store.records()), [("0.4.257", 0), ("0.4.256", 2)]);
 }
 
+/// The machine's record is open in another program for a moment: that is no record this
+/// account may not read, and a person is not sent to an administrator for it.
+#[cfg(windows)]
+#[test]
+fn a_record_in_use_is_not_a_closed_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let machine = dir.path().join("machine");
+    own(&machine).rolled_back("0.4.256", "3 crashes");
+    let store = Store {
+        keeps: Some(Place::Own(dir.path().join("own"))),
+        also: Some(Place::Own(machine.clone())),
+    };
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(machine.join(FILE));
+    let closed = store.machines_is_closed();
+    drop(holder.expect("open"));
+    assert!(!closed);
+}
+
 /// The daemon's release runs, and no product of it is installed: what a failing upgrade
 /// looks like while its rollback is on the way. The look at the installed products keeps
 /// the record.

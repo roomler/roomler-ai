@@ -24,20 +24,34 @@ const LOOK_WITHIN: Duration = Duration::from_millis(1500);
 
 /// What this daemon does not install now, read now: somebody waits for the answer, and
 /// a file can have been let go since the last look. `None` where it could not be read in
-/// time.
+/// time, or another program has the record open all that while.
 pub(crate) async fn here() -> Option<UpdateHoldsInfo> {
+    /// How often a record that is in use is tried, and the pause after each try.
+    const TRIES: u32 = 8;
+    const PAUSE: Duration = Duration::from_millis(50);
     static TURN: Semaphore = Semaphore::const_new(1);
     let look = || {
         let store = Store::here();
+        let mut tries = 1;
+        while store.is_in_use() {
+            if tries == TRIES {
+                tracing::warn!(
+                    "another program has a held release's record open; the asker is told nothing"
+                );
+                return None;
+            }
+            tries += 1;
+            std::thread::sleep(PAUSE);
+        }
         let closed = store.machines_is_closed();
         let itself = crate::updater::updates_itself();
         let waiting = crate::held_files::waiting_here();
         let running = env!("CARGO_PKG_VERSION");
-        holds(running, itself, waiting, store.records(), closed)
+        Some(holds(running, itself, waiting, store.records(), closed))
     };
     #[cfg(test)]
     let look = tests::on_this_threads_device(look);
-    one_at_a_time(&TURN, LOOK_WITHIN, look).await
+    one_at_a_time(&TURN, LOOK_WITHIN, look).await.flatten()
 }
 
 /// `look`, which reads the disk, on a thread of its own, and one at a time (`turn`):
@@ -315,6 +329,41 @@ pub(crate) mod tests {
             last_try_unix: 0,
             why: "a path of this device".into(),
         }
+    }
+
+    /// The daemon's own record is open in another program: it does not say that nothing is
+    /// held back, nor that the record is closed to it. It says nothing, and once the
+    /// record is let go, what it holds.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_record_in_use_is_no_answer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().expect("a folder");
+        let store = Store::at(dir.path());
+        failed_twice(&store, &["99.0.2"]);
+        let record = std::fs::read_dir(dir.path()).expect("the folder").next();
+        let record = record.expect("a record").expect("a record").path();
+        Store::set_for_test(Some(store));
+        let open = || {
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).share_mode(0).open(&record).expect("open")
+        };
+        let holder = open();
+        let said = here().await;
+        drop(holder);
+        assert!(said.is_none(), "{said:?}");
+        // One that is let go meanwhile is read.
+        let holder = open();
+        let lets_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(holder);
+        });
+        let said = here().await;
+        lets_go.join().expect("let go");
+        Store::set_for_test(None);
+        let said = said.expect("an answer");
+        assert_eq!(said.holds[0].version, "99.0.2");
+        assert!(!said.closed);
     }
 
     /// One answer for both: the installed release whose file waits, in every state of
