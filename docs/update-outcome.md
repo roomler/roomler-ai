@@ -701,7 +701,8 @@ rule is `helper_rule`:
   own rollback is older than an ask that woke that run.
 - Whatever lies at that path goes at every run, also a folder or a link that somebody else
   put there, so an ask never answers for a later release and never keeps the next one out.
-  Only a Mac's helper that has to wait leaves it, and reads it again when it goes on.
+  A Mac's helper alone leaves it where it has to wait for live work, or ends before it has
+  looked (opted out, just installed, stopped), and reads it again at its next look.
 
 **When a record goes.** At the install of that release or a newer one, or when the device is
 found running one: at the daemon's start, and again after its clean run. Records of newer

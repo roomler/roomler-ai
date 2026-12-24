@@ -443,6 +443,10 @@ zbus = { version = "5", default-features = false, features = ["blocking-api", "t
 # are already in the lockfile (tauri pulls them for the desktop companion), so
 # this is a target-scoped direct dep rather than new supply-chain surface.
 [target.'cfg(target_os = "macos")'.dependencies]
+# #5125 — the root update helper clears a folder that lies at the path of an ask for a
+# held release as the Linux one clears its wake (`updater::consume_wake`): moved into a
+# fresh folder of root's own, then removed. Already a dev-dep below and in the lockfile.
+tempfile = { workspace = true }
 objc2 = { version = "0.6", optional = true }
 objc2-app-kit = { version = "0.3", optional = true, features = [
     "NSApplication",
