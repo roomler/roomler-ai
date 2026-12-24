@@ -547,6 +547,10 @@ fn wants_banner(live: &[roomler_localapi::RcSessionInfo]) -> bool {
     live.iter().any(|s| !s.asking)
 }
 
+// #5204 — here and not above: the docs point at lines of this file.
+#[cfg(any(windows, test))]
+mod service_state;
+
 #[cfg(test)]
 mod tests {
     use super::*;

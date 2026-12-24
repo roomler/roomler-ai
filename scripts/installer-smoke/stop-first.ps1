@@ -14,6 +14,7 @@
 #   scan <file> <flag> <ms> <every ms> now|image|poll <first ms>   has it open so long,
 #                                     again and again; poll: as a running program, and as
 #                                     another right behind it while the service is away
+#   quiet <flag>                      a desktop app that starts nothing of ours, and says so
 #   bring <file> <flag>               starts `hold ... now`, and leaves once it holds
 #   under <pid> <program> <arguments> starts it as a child of that process, with its token
 #   watch <out> <stop>                every change of the service's state, with its time
@@ -79,6 +80,14 @@ static class P {
         if (held.Ended) return 5;
       }
       File.WriteAllText(a[2] + ".left", "once");
+      return 0;
+    }
+    if (a[0] == "quiet") {
+      using (new EventWaitHandle(false, EventResetMode.ManualReset, "Global\\RoomlerDesktopAsksItself-" + Process.GetCurrentProcess().Id)) {
+        Say(a[1], Process.GetCurrentProcess().Id);
+        while (!File.Exists(a[1] + ".stop")) Thread.Sleep(50);
+      }
+      File.WriteAllText(a[1] + ".left", "once");
       return 0;
     }
     if (a[0] == "scan") {
@@ -388,8 +397,8 @@ foreach ($s in @(50, 300, 'has had files of ours open for'), @(100, 2500, 'opens
   Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
 }
 
-# 10. The desktop app of a signed-in person runs roomlerd.exe for its state, every 10 s,
-#     for as little as 19 ms, and twice where the service is away. The action sees each of
+# 10. The desktop app of a signed-in person, before #5204, runs roomlerd.exe for its state,
+#     every 10 s, for as little as 19 ms, and twice where the service is away. The action sees each of
 #     them, and the stop and both looks go between two. Here a run lasts some 45 ms, and the
 #     first comes while the action watches. After an install or an update it is the
 #     service's host that has started the app: then these runs come from the host too,
@@ -414,6 +423,24 @@ foreach ($by in 'script', 'service') {
   Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
   $null = Wait-Process -Name 'roomler-desktop' -Timeout 10 -ErrorAction SilentlyContinue
 }
+
+#     The app since #5204 asks the service manager itself and says so: nothing is waited for
+#     but the short watch. One that says nothing and shows no run is watched for 22 s.
+$label = 'first-16-app-asks-itself'
+$m = New-Next $label
+$flag = Join-Path $env:RUNNER_TEMP "$label.other"
+$null = (Start-Process -FilePath $app -ArgumentList "quiet `"$flag`"" -PassThru -WindowStyle Hidden).Handle
+foreach ($i in 1..200) { if (Test-Path -LiteralPath $flag) { break }; Start-Sleep -Milliseconds 50 }
+$r = Measure-Run $label { Invoke-Run $label "/i `"$m`" /qn /norestart" }
+if (-not (Get-Process -Name 'roomler-desktop' -ErrorAction SilentlyContinue)) { Add-Wrong "${label}: the app did not run through the install, so this cell proves nothing" }
+Stop-Other $label $flag
+if ($r.Exit -ne 0) { Add-Wrong "${label}: exit $($r.Exit), want 0" }
+Assert-Looks $label $r 2 $false
+Assert-Said $label $r 'the service is stopped.*at our files meanwhile: nobody else\)'
+$all = [regex]::Match("$($r.Said)", '([\d.]+) s in all').Groups[1].Value
+if (-not $all -or [double]$all -ge 6) { Add-Wrong "${label}: the action watched for '$all' s, want about 3" }
+Assert-Runs $label $r "0.4.94$('{0:d2}' -f $n)"
+$null = Wait-Process -Name 'roomler-desktop' -Timeout 10 -ErrorAction SilentlyContinue
 
 # 11. An install started without an administrator's rights, which policy lets through: our
 #    action runs with the rights of whoever started it, and those do not stop a service.

@@ -398,7 +398,7 @@ pub fn repair_session_wants_at_start() {
 /// `service status --as-service`, `None` for everything else (any other
 /// spelling takes the normal path, full startup included).
 ///
-/// The companion runs both every 10 s (`probe_service_state`). They ask the
+/// The companion runs both every 10 s, on Windows up to 0.4.259 (#5204). They ask the
 /// SERVICE MANAGER one question, so the daemon answers them before any of its
 /// own startup — DPI and timer requests, the companion scan, the legacy-tree
 /// migration, the persistent log file — which is read here, ahead of clap and

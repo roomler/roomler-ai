@@ -1562,7 +1562,7 @@ One rule, in one file, decides which task a path acts on, and every path goes th
 |---|---|---|
 | `service install` | the MSI's `RegisterAutostart`, the tray, by hand | registers `Roomler-<SID>` with the account's own descriptor; an elevated run registers again one its account cannot replace, and a refused replace leaves `Roomler start-<SID>` ([FR-150](#what-the-per-user-scheduled-task-runs-3292)); then deletes `Roomler`, or the name before the P3d rename, when its principal is this account, never before its own task is registered (`register`, `agents/roomlerd/src/service/user_task.rs:228`). As one of Windows' service accounts (LocalSystem, LocalService, NetworkService) it registers nothing, exits 1 and says what to run instead: such an account has no per-user task (`install_for`, `agents/roomlerd/src/service.rs:910`). Run on a per-Machine install, by hand and without `--as-service`, it finds the launcher there too since FR-169, so its task runs `roomlerdw.exe` and opens no window (`task_command`, `agents/roomlerd/src/service.rs:1338`) |
 | `service start`; the hard stop's `schtasks /End` | the wizard, the tray's and `roomler restart`'s restart, the updater's watcher after a failed install, the Start menu entry; `service stop` and the MSI's `StopDaemon` and `StopOldDaemon` | `Roomler-<SID>`, else a legacy task whose principal is this account (`own_autostart`, `agents/roomlerd/src/service/user_task.rs:170`). With neither, and no daemon holding its stop event, `StopOldDaemon` has nothing to stop and exits 0 (`nothing_to_stop`, `agents/roomlerd/src/service/user_task.rs:190`) |
-| `service status` | the tray every 10 s, by hand | the same, read (`status`, `agents/roomlerd/src/service/user_task.rs:196`) |
+| `service status` | by hand, and the tray up to 0.4.259 every 10 s; a newer tray asks Task Scheduler itself, by the same rule (#5204) | the same, read (`status`, `agents/roomlerd/src/service/user_task.rs:196`) |
 | `service uninstall` | the MSI's `UnregisterAutostart`, by hand | `Roomler-<SID>`, its start task and its launcher check, and the legacy ones whose principal is this account (`unregister`, `agents/roomlerd/src/service/user_task.rs:353`) |
 | the per-user arm of `cleanup-legacy-install` | an operator, by hand | the tasks of the account signed in to the step's session ([below](#what-the-per-user-arm-of-the-clean-up-removes-3801)), each ended and then deleted, and then that account's daemon still running ([#3885](#the-accounts-running-daemon-3885)) |
 
@@ -2071,7 +2071,7 @@ there, by an action of the NEW package: it counts from the first update INTO a r
 
 | Action | Runs | Does |
 |---|---|---|
-| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:951`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:129`, `stop_first`) |
+| `StopServiceFirst` (`agents/roomlerd/wix-perMachine/main.wxs:951`) | immediate, right before `InstallValidate`, in an upgrade, a repair and a reinstall; never in the old product's removal inside an upgrade, nor in an uninstall | the steps below (`agents/roomler-msi-ca/src/stop_first.rs:131`, `stop_first`) |
 | `StartServiceAfterError`, `StartServiceAfterCancel` (`main.wxs:954`) | as an install ends in an error or is cancelled, after its rollback | start the service, where `StopServiceFirst` stopped it and it does not run yet. A service a person had stopped before stays stopped |
 
 ```mermaid
@@ -2103,7 +2103,8 @@ flowchart TD
   service running. Somebody who was there and left is given 11 s to come back. Whoever stays for 5 s, or
   comes back so often that 25 s hold no such pause, leaves the service running, and the update is as slow
   as before #5196.
-- **The desktop app is such a program.** A signed-in person's app runs `roomlerd service status` every
+- **The desktop app is such a program, up to 0.4.259.** A signed-in person's app of such a release runs
+  `roomlerd service status` every
   10 s (`agents/roomler-desktop/src/front/app.js:192`), from the tray too: 19 to 81 ms long on a test
   machine, 0.1 to 0.5 s on a busy PC, by Windows' own clock (2026-12-24). They are the app's, not the service's, also where the service's host has
   started the app, as it does after an install and each time it has replaced the app with a newer one. So
@@ -2111,12 +2112,19 @@ flowchart TD
   virus scanner that opens the file of each new process is there with it, and counts as the same visit.
 - **The app's runs are read from the list of processes**, because most of them are over before the next
   question. The action takes one list after another, also while a question is on its way, and every list it
-  takes keeps a program of ours whose parent is the app (`service.rs:455`, `Live::list`). An answer is
+  takes keeps a program of ours whose parent is the app (`service.rs:477`, `Live::list`). An answer is
   read against every list since the question before: a run that began and ended in one question was a
   stranger's until then, 5 of 32 on a PC under load. With no run in 11 s it was missed, so the action
   watches a second round; after 22 s it takes the app for one that asks nothing.
-- **While the service is away the app runs `roomlerd` twice in each round**, 0.2 s in all, by the same
-  clock (`probe_service_state`, `agents/roomler-desktop/src/commands.rs:4244`). Where the stop took so
+- **From 0.4.260 on the app starts nothing for the service's state** (#5204). It asks the service manager
+  itself, with the right to read the status alone, and closes both handles before it goes on. Where the
+  service does not run it asks Task Scheduler for the per-user task, over the interface `schtasks` uses,
+  in its own process (`agents/roomler-desktop/src/service_state.rs`). It says so by an event with its pid
+  in its name, and for an app that has one the action watches no longer than for nobody: 3 s. The app that
+  runs during an update is the one of the release it updates from, so the update that brings 0.4.260 still
+  meets the older app, and the one after it is the first that gains.
+- **While the service is away the older app runs `roomlerd` twice in each round**, 0.2 s in all, by the same
+  clock. Where the stop took so
   long that a run is due within 2 s, the action waits for it to pass, 3 s at most. From its end to the
   end of the second look it was 0.5 s at the longest in 39 installs. Neither run starts the service: both are
   answered before any other part of `roomlerd` (`companion_probe`, `agents/roomlerd/src/service.rs:407`).
@@ -2125,7 +2133,7 @@ flowchart TD
   before that could end it first, and nobody would watch the install. On a hosted runner the wait
   took 0.8 to 2.5 s, with the service running.
 - **The time offline** stays about what it was: 1.4 to 2.0 s in the hosted cells, 1.1 to 1.3 s
-  without the action. The install itself takes 3 s longer, and with the app running 3 to 12 s, 7 s on
+  without the action. The install itself takes 3 s longer, and with an app up to 0.4.259 running 3 to 12 s, 7 s on
   average, less the time it waits for the updater anyway.
 
 How often a look came with the service away, in hosted installs one after another while a program had
@@ -2172,7 +2180,7 @@ four libraries, the licence and the readme in the install folder.
 | Of ours | Named? |
 |---|---|
 | the service's host, its worker, netd, the encoder probes | ours: the host and what it started, through programs of the package alone. Their end is waited for |
-| the desktop app | not for itself. It has its C runtime built in and loads none of our files; the programs of its window (WebView2) run from their own folder. Its runs of `roomlerd` are named, whoever started the app, see above. A library of somebody else's in its process, as a shell extension in a file dialog, can take `vcruntime140.dll` from the folder the app runs from: then the app is named, and Windows Installer would look too |
+| the desktop app | not for itself. It has its C runtime built in and loads none of our files; the programs of its window (WebView2) run from their own folder. Its runs of `roomlerd` up to 0.4.259 are named, whoever started the app, see above. A library of somebody else's in its process, as a shell extension in a file dialog, can take `vcruntime140.dll` from the folder the app runs from: then the app is named, and Windows Installer would look too |
 | a `roomlerd` of ours that the service did not start, or whose parent is gone: an orphan, `roomlerd run` in a terminal | yes, as somebody else's. The service's own step does not end it either |
 | the command line program in an open console, a session of `roomler ssh` for one | yes, for as long as it runs |
 | the updater that started the install | waited for, by its pid. So is a `roomlerd self-update` a person ran |
@@ -2190,7 +2198,7 @@ Whoever is named leaves the update as slow as before #5196, and nothing worse.
   with 135 processes, 209 s for both looks with the 300 programs above. The update takes no longer than
   before #5196. In the lab, with 0.1 s every 4 s, that was 2 of 40 installs in two runs and none of 40 in a
   third. On one busy PC no such program was there in ten minutes.
-- With the app open in the sessions of two or more people, each has a round of its own. Where no moment is
+- With the app of a release up to 0.4.259 open in the sessions of two or more people, each has a round of its own. Where no moment is
   clear of all of them, the service runs through the looks, and the update is as slow as before.
 - The service comes back at the end by the package's steps or by the two start actions, and by the check of
   the updater's watcher where the install is ended by force.
@@ -2214,7 +2222,8 @@ installer-smoke measures both looks in the verbose log
 `/passive`, a repair, runs that fail early, fail late and are cancelled, a service a person had
 stopped, a run without the right, and somebody else's program that has the file open before the
 question, comes during the stop or comes after it, comes and goes, or runs `roomlerd` every 10 s as the app
-does, 45 ms long and twice while the service is away, started by the script and as a child of the service's host. The same package without each of the actions is the
+up to 0.4.259 does, 45 ms long and twice while the service is away, started by the script and as a child of the service's host. An app that says it asks for itself is waited for no longer than nobody.
+The same package without each of the actions is the
 control. `next-update.ps1` reads the same from an update by the newest published release's own updater.
 
 #### The mode a rollback puts back (#5113)

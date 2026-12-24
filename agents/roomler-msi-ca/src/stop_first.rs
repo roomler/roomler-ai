@@ -38,7 +38,8 @@ pub const ROUND: Duration = Duration::from_secs(11);
 /// (`pollStatus`, `front/app.js`), from the tray too: a run of our program that is the
 /// app's own, whoever started the app, 19 ms to 0.5 s long. So the next one is known, and
 /// the stop goes between two. While the service is away it keeps that clock, with a second
-/// run right behind each (`probe_service_state`).
+/// run right behind each. Since #5204 the app asks for itself and starts nothing: this is
+/// for an older one, which runs on through the update that brings the newer.
 pub const APP_ROUND: Duration = Duration::from_secs(10);
 /// How long an app is watched whose runs do not show. In one round it was missed; after
 /// two it asks nothing.
@@ -96,7 +97,8 @@ pub trait Machine {
     fn log(&self, line: &str);
     /// The program of ours that started this install's `msiexec`, while it runs.
     fn launcher(&self) -> Option<u32>;
-    /// Whether the desktop app runs, in anybody's session.
+    /// Whether a desktop app that runs our program for the service's state runs, in
+    /// anybody's session.
     fn app_runs(&self) -> bool;
     /// The pid of the service's host, where the service runs, may be stopped by
     /// this install and could be started again. Otherwise the reason.

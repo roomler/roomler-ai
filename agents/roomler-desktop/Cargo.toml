@@ -76,6 +76,17 @@ windows-sys = { version = "0.59", features = [
     # `CreateProcessW`'s signature names `SECURITY_ATTRIBUTES`.
     "Win32_Security",
     "Win32_System_Threading",
+    # #5204 — the service's state, and the SID in the per-user task's name.
+    "Win32_Security_Authorization",
+    "Win32_System_Services",
+] }
+# #5204 — Task Scheduler's interface is COM, which `windows-sys` has not. The version
+# is tauri's own, so nothing new is built.
+windows = { version = "0.61", features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Variant",
 ] }
 
 # FR-27 P9 — the session banner shown WITHOUT taking key status

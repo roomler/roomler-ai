@@ -63,7 +63,7 @@
           ? 'System daemon (root)' + (s.service_running ? ' · running' : ' · stopped')
           : s.service_kind === 'scheduledTask'
             ? 'Per-user auto-start' + (s.service_running ? ' · running' : '')
-            : 'not installed',
+            : s.service_kind === 'unknown' ? 'not known' : 'not installed',
     );
     // Config-file identity is a fallback for the fields the live daemon
     // fills in below when it's reachable.

@@ -32,7 +32,7 @@
           ? 'System daemon (root)' + (s.service_running ? ' · running' : ' · stopped')
           : s.service_kind === 'scheduledTask'
             ? 'Per-user auto-start' + (s.service_running ? ' · running' : '')
-            : 'not installed',
+            : s.service_kind === 'unknown' ? 'not known' : 'not installed',
     );
     setText('st-log-dir', s.log_dir);
     setText('st-config-dir', s.config_dir);

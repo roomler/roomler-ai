@@ -434,6 +434,14 @@ compile.
   `service_kind = "systemDaemon"`, rendered "System daemon (root) · running". It only ever
   read Windows' `Roomler:` line before, so a supervised Mac, whose LaunchAgent FR-43 P2d
   boots out, said "not installed" while its root daemon served the mesh.
+- **The Service line on Windows (#5204).** From 0.4.260 on `probe_service_state` starts nothing
+  there. It asks the service manager, and where the service does not run Task Scheduler, in the
+  app's own process (`agents/roomler-desktop/src/service_state.rs`), by the same rule as
+  `roomlerd service status`. Before, each poll ran `roomlerd` once or twice, and an update had
+  to find its moment between two such runs
+  ([installation.md](installation.md#the-service-stops-before-windows-installer-looks-5196)).
+  Where Windows does not answer, the line says "not known" (`service_kind = "unknown"`) and no
+  longer "not installed"; everything else treats it as no background service, as before.
 - A daemon that predates the grouping sends entries without `group`; the page falls back to
   the flat list.
 - Every new agent knob is registered here (the standing rule): the `config.rs` field, the
