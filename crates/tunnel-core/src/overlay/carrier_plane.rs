@@ -562,6 +562,8 @@ impl CarrierPlane {
         n: usize,
         mut recent_unknown: Option<&mut HashMap<SocketAddr, (Instant, u32)>>,
     ) {
+        // A recv loop brings its limiter, the runtime ([`PlaneHandle::feed`]) none.
+        let fed = recent_unknown.is_none();
         let routed = match Tunn::parse_incoming_packet(&buf[..n]) {
             // Sessionful message types carry OUR receiver index — the exact
             // demux key, unique across engines by construction.
@@ -684,6 +686,11 @@ impl CarrierPlane {
                 if authenticated {
                     self.commit_roam(idx, new_src);
                 }
+            }
+            // As `WgDevice::feed_direct` on the device's own table: no session at
+            // this source, nothing to do.
+            Routed::ForwardInit(_) if fed => {
+                debug!(%src, "carrier plane: fed initiation has no session at its source; dropped");
             }
             Routed::ForwardInit(tx) => {
                 if tx
@@ -1101,7 +1108,8 @@ impl PlaneHandle {
     /// Process ONE datagram as if it had arrived on a plane socket — the
     /// plane twin of `WgDevice::feed_direct` (the accept path answers the
     /// very initiation that triggered its [`DirectInbound`] immediately
-    /// instead of waiting for the ~5 s retransmit).
+    /// instead of waiting for the ~5 s retransmit). No-op, as there, if `src`
+    /// has no session.
     pub(crate) async fn feed(&self, src: SocketAddr, sock: Arc<UdpSocket>, packet: &[u8]) {
         let mut buf = packet.to_vec();
         let n = buf.len();
@@ -2350,6 +2358,48 @@ mod tests {
             .expect("org 2's init was starved by the per-source limiter")
             .unwrap();
         assert_eq!(got2.packet, i2);
+    }
+
+    /// An initiation the runtime feeds is answered by the session of its own
+    /// source, or dropped. The address a probe was started to is no exception once
+    /// its session moved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fed_initiation_goes_to_the_session_of_its_source_or_nowhere() {
+        let (my_kp, peer_kp) = (WgKeypair::generate(), WgKeypair::generate());
+        let plane = CarrierPlane::new();
+        let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (mut dev, _rx) = engine(&plane, &my_kp).await;
+        let mut events = dev.take_direct_events().unwrap();
+        let init = || test_genuine_init(&peer_kp.secret, my_kp.public.to_bytes());
+
+        let started = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let started_at = started.local_addr().unwrap();
+        // First registration in a fresh plane → session index 1.
+        dev.start_direct_probe(
+            sock.clone(),
+            peer_kp.public.to_bytes(),
+            Ipv4Addr::new(100, 65, 4, 9),
+            started_at,
+            false,
+        )
+        .await;
+
+        dev.feed_direct(started_at, sock.clone(), &init()).await;
+        let mut buf = [0u8; 256];
+        timeout(Duration::from_secs(5), started.recv_from(&mut buf))
+            .await
+            .expect("the probe answers its own source")
+            .unwrap();
+        assert_eq!(buf[0], 2, "expected a handshake RESPONSE");
+        assert!(events.try_recv().is_err(), "it went to the probe");
+
+        let other: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        dev.feed_direct(other, sock.clone(), &init()).await;
+        assert!(events.try_recv().is_err(), "no session at this source");
+
+        plane.commit_roam(1, other);
+        dev.feed_direct(started_at, sock.clone(), &init()).await;
+        assert!(events.try_recv().is_err(), "the probe's session moved");
     }
 
     /// The ForwardInit livelock breaker's plane half: a live route whose
