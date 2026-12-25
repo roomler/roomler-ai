@@ -1288,6 +1288,18 @@ match this node`), and an org-relay grant that needs them is refused.
   next sweep rebuilds within ~5 s instead of waiting out the ~20 s rx-flat
   heuristic. `DerpConn` returns an error the moment its WS is down for exactly
   this reason.
+* **A give-up ends on the floor** (#5213) — the sweep that removes a dead carrier,
+  direct or relayed, puts the `/derp` floor in its place before it returns
+  (`install_floor`, the establish walk's own way in) and asks for a better relay
+  beside it. The floor is built from what the node holds, so it waits for neither
+  the server nor the peer. A single-relay dialer has to wait for its anchor's
+  address, and it had no carrier until the next walk, up to 30 s. The other end
+  loses nothing by following: this end's session on the dead path went with the
+  carrier. If that path works after all, its handshake is answered on a probe beside
+  the floor. With `/derp` down, or for a peer without a floor, only the request
+  goes out. The walk that then installs a carrier logs `a walk ended this peer's
+  time without a carrier`, with what started it (`trigger`) and how long that was
+  (`bare_ms`).
 * **Strategy recompute** — a peer's `srflx_endpoints` arrive on a *later* trickle
   than its join, so during that window a UDP-capable peer briefly looks
   UDP-blocked. The relay coordinator therefore stores the strategy each link was
