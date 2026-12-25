@@ -2892,7 +2892,7 @@ pub(crate) mod tests {
         })
         .await
         .expect("the bytes reach the local socket");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
     /// One forward over QUIC on the runners its two ends use. The cell holds
@@ -3242,6 +3242,8 @@ pub(crate) mod tests {
         let mut daemon = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", THIS, "--nocapture"])
             .env(DAEMON, listener.local_addr().unwrap().port().to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let asked = std::time::Instant::now();
