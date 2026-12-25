@@ -477,7 +477,11 @@ compile.
   to find its moment between two such runs
   ([installation.md](installation.md#the-service-stops-before-windows-installer-looks-5196)).
   Where Windows does not answer, the line says "not known" (`service_kind = "unknown"`) and no
-  longer "not installed"; everything else treats it as no background service, as before.
+  longer "not installed". What only reads treats it as no background service, as before. What
+  writes the config (Enroll, Re-enroll, a setting, the device name) writes nothing and answers
+  "Windows did not say which service this device has. Please try again." (#5214,
+  `config_to_write`): the person's own config, which it took before, is one the service never
+  reads. An enroll answers before it sends the token, so the same token works at the next try.
 - A daemon that predates the grouping sends entries without `group`; the page falls back to
   the flat list.
 - Every new agent knob is registered here (the standing rule): the `config.rs` field, the

@@ -483,6 +483,37 @@ fn active_config(is_scm: bool) -> Result<ActiveConfig, String> {
     }
 }
 
+/// #5214 — what a command that writes the config answers where Windows did not say
+/// which service this device has.
+const SERVICE_NOT_KNOWN: &str =
+    "Windows did not say which service this device has. Please try again.";
+
+/// #5214 — [`active_config`] for a command that WRITES it, by the kind of this device's
+/// service ([`probe_service_state`]), `None` where the question itself failed. Every
+/// writer gets its config here, and an enroll before it sends its token, which works
+/// once.
+fn config_to_write(kind: Option<&str>) -> Result<ActiveConfig, String> {
+    active_config(is_the_services(kind, cfg!(windows))?)
+}
+
+/// Pure: whether the config to write is the machine's service's. Not known is an error on
+/// Windows: taken for "no service", as a page that only reads takes it, the write would go
+/// to the person's own config, which the service never reads. Elsewhere there is one
+/// config, whatever the kind.
+fn is_the_services(kind: Option<&str>, windows: bool) -> Result<bool, String> {
+    match kind {
+        None | Some("unknown") if windows => Err(SERVICE_NOT_KNOWN.to_string()),
+        kind => Ok(kind == Some("scmService")),
+    }
+}
+
+/// The kind of this device's service, asked off the async runtime's worker threads, as the
+/// question waits on the OS. `None` where it failed.
+async fn service_kind() -> Option<String> {
+    let asked = tokio::task::spawn_blocking(|| probe_service_state().0).await;
+    asked.ok()
+}
+
 /// [`active_config`] with the machine config under `tree` and the person's
 /// own at `per_user`. A per-user install never looks at the machine config.
 /// A machine-wide service's companion uses the machine config only when this
@@ -752,6 +783,16 @@ pub async fn cmd_enroll(
     token: String,
     device_name: String,
 ) -> Result<StatusReport, String> {
+    enroll_as(service_kind().await.as_deref(), server, token, device_name).await
+}
+
+/// [`cmd_enroll`] on a device with this `kind` of service ([`service_kind`]).
+async fn enroll_as(
+    kind: Option<&str>,
+    server: String,
+    token: String,
+    device_name: String,
+) -> Result<StatusReport, String> {
     let trimmed_token = token.trim().to_string();
     let trimmed_name = device_name.trim().to_string();
     if trimmed_token.is_empty() {
@@ -764,10 +805,7 @@ pub async fn cmd_enroll(
     // unconditional per-user write meant "re-enroll" via Onboarding on an
     // SCM install landed in a file the daemon ignores — manufacturing the
     // exact split-brain the Settings banner warns about.
-    let is_scm = tokio::task::spawn_blocking(|| probe_service_state().0 == "scmService")
-        .await
-        .unwrap_or(false);
-    let path = active_config(is_scm)?.path().clone();
+    let path = config_to_write(kind)?.path().clone();
     let machine_id = roomler_node_core::machine::derive_machine_id(&path);
     let cfg = enrollment::enroll(EnrollInputs {
         server_url: &server,
@@ -838,12 +876,7 @@ pub async fn cmd_re_enroll(token: String) -> Result<StatusReport, String> {
     if trimmed.is_empty() {
         return Err("Enrollment token is empty".to_string());
     }
-    // The flavour probe asks the OS and waits — keep it off the async
-    // runtime's worker thread.
-    let is_scm = tokio::task::spawn_blocking(|| probe_service_state().0 == "scmService")
-        .await
-        .unwrap_or(false);
-    let active = active_config(is_scm)?;
+    let active = config_to_write(service_kind().await.as_deref())?;
     let path = active.path().clone();
     let machine_global = is_machine_global(&path);
     let existing = re_enroll_base(&active)?;
@@ -1318,8 +1351,7 @@ fn config_set_blocking(
     key: String,
     value: Option<String>,
 ) -> Result<localapi::ConfigEntry, String> {
-    let is_scm = probe_service_state().0 == "scmService";
-    let active = active_config(is_scm)?;
+    let active = config_to_write(Some(&probe_service_state().0))?;
     let path = active.path();
     let machine_global = is_machine_global(path);
     let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
@@ -2523,8 +2555,7 @@ fn set_device_name_blocking(name: String) -> Result<StatusReport, String> {
     if trimmed.is_empty() {
         return Err("Device name is empty".to_string());
     }
-    let is_scm = probe_service_state().0 == "scmService";
-    let active = active_config(is_scm)?;
+    let active = config_to_write(Some(&probe_service_state().0))?;
     let path = active.path();
     let machine_global = is_machine_global(path);
     let mut cfg = active.load()?.ok_or_else(|| no_config_here(path))?;
@@ -7265,6 +7296,87 @@ mod tests {
             "paintApply(await invoke('cmd_apply_update', { offer }))",
         ] {
             assert!(js.contains(line), "overview.js: {line}");
+        }
+    }
+
+    /// #5214 — a command that writes refuses where Windows did not say which service this
+    /// device has, or the question failed; the three answers go on as ever, and so does
+    /// everything on the other platforms.
+    #[test]
+    fn a_config_is_written_only_where_windows_said_whose_it_is() {
+        let said = [
+            (Some("scmService"), true),
+            (Some("scheduledTask"), false),
+            (Some("none"), false),
+        ];
+        for (kind, services) in said {
+            assert_eq!(is_the_services(kind, true), Ok(services), "{kind:?}");
+        }
+        for kind in [Some("unknown"), None] {
+            let refused = is_the_services(kind, true).unwrap_err();
+            let want = "Windows did not say which service this device has. Please try again.";
+            assert_eq!(refused, want, "{kind:?}");
+        }
+        for kind in [Some("systemDaemon"), Some("scheduledTask"), Some("none")] {
+            assert_eq!(is_the_services(kind, false), Ok(false), "{kind:?}");
+        }
+        assert_eq!(is_the_services(None, false), Ok(false));
+    }
+
+    /// #5214 — and every command that writes the config asks that first: before the save,
+    /// and before it sends a token, which works once. One more writer has to come here.
+    #[test]
+    fn every_writer_of_the_config_asks_whose_it_is_first() {
+        let src = include_str!("commands.rs").replace("\r\n", "\n");
+        let code = src.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+        let mut writers = Vec::new();
+        for item in code.split("\n}\n") {
+            let lines = item
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"));
+            let body = lines.collect::<Vec<_>>().join("\n");
+            let writes = ["config::save(", "enrollment::enroll("];
+            let Some(first) = writes.iter().filter_map(|w| body.find(w)).min() else {
+                continue;
+            };
+            let (_, name) = body.split_once("fn ").unwrap();
+            let name = name.split('(').next().unwrap().to_string();
+            let asks = body.find("= config_to_write(");
+            assert!(asks.is_some_and(|at| at < first), "{name} asks first");
+            assert!(!body.contains("active_config("), "{name}");
+            writers.push(name);
+        }
+        let want = [
+            "enroll_as",
+            "cmd_re_enroll",
+            "config_set_blocking",
+            "set_device_name_blocking",
+        ];
+        assert_eq!(writers, want);
+        for (file, other) in [
+            ("editor.rs", include_str!("editor.rs")),
+            ("first_run.rs", include_str!("first_run.rs")),
+            ("main.rs", include_str!("main.rs")),
+            ("panels.rs", include_str!("panels.rs")),
+            ("tray.rs", include_str!("tray.rs")),
+        ] {
+            assert!(!other.contains("config::save("), "{file}");
+        }
+    }
+
+    /// #5214 — the token of a refused enroll is still good: nothing asked the server.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_refused_enroll_sends_no_token() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        for kind in [Some("unknown"), None] {
+            let enroll = enroll_as(kind, url.clone(), "token".into(), "a device".into());
+            let said = tokio::time::timeout(Duration::from_secs(2), enroll).await;
+            assert!(server.accept().is_err(), "{kind:?}: the server was asked");
+            let said = said.expect("it answers at once");
+            assert_eq!(said.err().as_deref(), Some(SERVICE_NOT_KNOWN), "{kind:?}");
         }
     }
 
