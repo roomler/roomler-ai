@@ -382,6 +382,11 @@ fn fresh_record_path(path: &Path) -> PathBuf {
 /// #3808 — and on a Mac the machine's record ([`machine_record`]), which either half
 /// may read. Root never looks in a person's folder.
 fn outcome_paths() -> Vec<PathBuf> {
+    // A unit test has no record of its own here, and the one that is there is an
+    // installed daemon's.
+    if cfg!(test) {
+        return Vec::new();
+    }
     let own = record_paths_in(crate::logging::log_dir(), crate::logging::profile_log_dir());
     mac_record::beside(own, machine_record())
 }
