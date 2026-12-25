@@ -3091,6 +3091,11 @@ jobs:
           if (Get-Service Roomler -ErrorAction SilentlyContinue) { throw 'the Roomler service survived install.ps1 -Uninstall' }
           Write-Host 'FR-133 P1: each upgrade left one entry under the new name, and install.ps1 -Uninstall removed both names'
 
+      - name: "install.ps1 with its output captured ends as its enrollment did (#4180)"
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./scripts/installer-smoke/captured-output.ps1
+
       # The MSIs the step above built one version above the newest release at
       # or below this build: what a vmtest field cell installs over that
       # release. CI builds, unsigned: never ship them. Not on a master push:

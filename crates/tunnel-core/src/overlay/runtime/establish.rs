@@ -32,12 +32,12 @@ const CARRIER_QUIET_WHILE_RUNNING: Duration = Duration::from_secs(25 + 2 * FALLB
 /// runs on its own event loop, in milliseconds) has registered its DERP
 /// carrier by the time the initiation arrives. Sent earlier, the initiation
 /// is dropped there, and the handshake waits out boringtun's 5 s retransmit.
-const STAMP_PROBE_INITIATE_AFTER: Duration = Duration::from_millis(500);
+pub(super) const STAMP_PROBE_INITIATE_AFTER: Duration = Duration::from_millis(500);
 
 /// #2820 — how long the `/derp` probe waits for the peer's handshake before
 /// the pair stays on TURN: two retransmits past the initiation, so one lost
 /// initiation is not a verdict.
-const STAMP_PROBE_DEADLINE: Duration = Duration::from_secs(15);
+pub(super) const STAMP_PROBE_DEADLINE: Duration = Duration::from_secs(15);
 
 /// #2952 — what ran [`OverlayRuntime::sweep_upgrade_probes`], logged as `via`
 /// on every promotion. A tick that happens to fall just after a latch looks
@@ -75,6 +75,8 @@ pub(super) struct DirectCtx {
     /// interface IP shares its /24.
     pub(super) socks: Vec<(Ipv4Addr, Arc<UdpSocket>)>,
     pub(super) my_ips: Vec<Ipv4Addr>,
+    /// #5150 — those of `my_ips` on a LAN wider than `/24` ([`direct::wide_lans`]).
+    pub(super) wide_lans: Vec<(Ipv4Addr, u8)>,
     pub(super) endpoints: Vec<String>,
     /// Phase A (`public_direct_enabled`) — a single `0.0.0.0:0` socket used to
     /// DIAL a peer's public endpoint. Unbound to any interface so the OS routing
@@ -103,6 +105,31 @@ pub(super) struct DirectCtx {
     pub(super) my_nat: Option<String>,
 }
 
+impl DirectCtx {
+    /// The context of sockets just bound, on the shared plane or by this runtime.
+    /// `addrs`: [`direct::interface_prefixes`].
+    fn bound(
+        socks: Vec<(Ipv4Addr, Arc<UdpSocket>)>,
+        my_ips: Vec<Ipv4Addr>,
+        endpoints: Vec<String>,
+        public_sock: Option<Arc<UdpSocket>>,
+        addrs: &[(Ipv4Addr, u8)],
+    ) -> Self {
+        Self {
+            socks,
+            wide_lans: direct::wide_lans(&my_ips, addrs),
+            my_ips,
+            endpoints,
+            public_sock,
+            // Set after the startup srflx gather (Phase C) once we know which
+            // interface socket owns our first advertised srflx candidate + the
+            // NAT-type probe on it.
+            punch: None,
+            my_nat: None,
+        }
+    }
+}
+
 /// rc.225 — did a netmap upsert change the peer's DIRECT-dial endpoints (its
 /// LAN addresses or srflx mappings)? Deliberately ignores `endpoints` (the
 /// relay-advert bucket — it churns on every re-allocation and says nothing
@@ -120,7 +147,8 @@ pub(super) fn direct_endpoints_changed(old: &NetmapPeer, new: &NetmapPeer) -> bo
 /// score. Pure reads.
 pub(super) struct DirectCandidates {
     /// Same-subnet LAN endpoint (highest-priority tier): (our matching
-    /// interface IP, the peer's dst). rc.204 — scans the provenance-pure
+    /// interface IP, the peer's dst): in one /24 with us, or in the wider prefix
+    /// of our interface (#5150). rc.204 — scans the provenance-pure
     /// `lan_endpoints` bucket (the peer's join-time NIC sockets), NOT the
     /// `endpoints` union: the union also carries the peer's trickled
     /// coturn-RELAYED addresses, and on this fleet the coturn workers ride
@@ -161,8 +189,12 @@ pub(super) fn resolve_direct_candidates(
     cfg: &PeerConfig,
     rot: CandidateRotation,
 ) -> DirectCandidates {
-    let lan = direct_ctx
+    let near = direct_ctx
         .and_then(|ctx| direct::pick_same_subnet_endpoint(&ctx.my_ips, &cfg.lan_endpoints));
+    let lan = near.or_else(|| {
+        let ctx = direct_ctx?;
+        direct::pick_wide_lan_endpoint(&ctx.my_ips, &ctx.wide_lans, &cfg.lan_endpoints)
+    });
     let public = direct_ctx.and_then(|ctx| {
         (direct::public_direct_enabled() && ctx.public_sock.is_some())
             .then(|| {
@@ -175,7 +207,11 @@ pub(super) fn resolve_direct_candidates(
     // "the tier that actually works", and the hairpin punch unlocks. The
     // LAN candidate itself keeps being dialed — if the AP starts forwarding
     // again (mesh roam), its strikes clear and the premise is restored.
-    let lan_usable = lan.is_some() && rot.lan < LAN_DEAD_STRIKES;
+    //
+    // #5150 — a candidate that only a wider prefix of ours holds never counts:
+    // two guests of one hotel that isolates its clients share that prefix and the
+    // public address. Such a pair keeps the punch it always had.
+    let lan_usable = near.is_some() && rot.lan < LAN_DEAD_STRIKES;
     let srflx = direct_ctx.and_then(|ctx| {
         (direct::srflx_enabled()
             && ctx.punch.is_some()
@@ -294,6 +330,10 @@ pub(super) struct UpgradeProbe {
     /// rc.276 diagnostics — the probe socket's local address, carried into
     /// `Installed.carrier_local` on promote.
     pub(super) local: Option<std::net::SocketAddr>,
+    /// FR-139 — this entry is a demote-follow, and [`OverlayRuntime::drive_follows`]
+    /// settles it, not the sweep. It is here from the moment the question is
+    /// asked, before its `/derp` carrier exists.
+    pub(super) follow: Option<super::follow::Follow>,
 }
 
 impl OverlayRuntime {
@@ -560,8 +600,7 @@ impl OverlayRuntime {
                 // `POKE_SILENCE_AFTER`, or no initiator-role handshake within
                 // `POKE_PROOF_AFTER` (`since_proof` counts from install for a
                 // carrier we never initiated on). One in-flight poke per
-                // carrier; boringtun retries the initiation every ~5 s on its
-                // own.
+                // carrier, asked again every ~5 s until it is answered or judged.
                 let since_proof = wg
                     .peer_initiator_hs_age(&e.pubkey)
                     .map_or(e.since.elapsed(), |age| age.min(e.since.elapsed()));
@@ -600,6 +639,15 @@ impl OverlayRuntime {
                         );
                     }
                 }
+            } else if e
+                .poke
+                .is_some_and(|p| now.saturating_duration_since(p.at) >= POKE_REPEAT_AFTER)
+            {
+                // #5173 — not answered yet, and boringtun may have dropped the
+                // question for one of the peer's. Data on the carrier is no
+                // answer: it proves the peer's outbound, not ours. `PokeArm::at`
+                // stays, so the verdict falls when it would have.
+                wg.repeat_poke(&e.pubkey);
             }
         }
         // #3530 — how late the last sweep tick came (a net-change sweep reads
@@ -890,14 +938,14 @@ impl OverlayRuntime {
         // punch socket + NAT class are stamped by the plane-side gather.
         if let Some(plane) = &self.carrier_plane {
             let v = plane.ensure_bound().await?;
-            return Some(DirectCtx {
-                socks: v.socks,
-                my_ips: v.my_ips,
-                endpoints: v.endpoints,
-                public_sock: v.public_sock,
-                punch: None,
-                my_nat: None,
-            });
+            let addrs = direct::interface_prefixes();
+            return Some(DirectCtx::bound(
+                v.socks,
+                v.my_ips,
+                v.endpoints,
+                v.public_sock,
+                &addrs,
+            ));
         }
         let ifaces = direct::gather_lan_interfaces();
         let my_ips: Vec<Ipv4Addr> = ifaces.iter().map(|(ip, _)| *ip).collect();
@@ -989,17 +1037,14 @@ impl OverlayRuntime {
         } else {
             None
         };
-        Some(DirectCtx {
+        let addrs = direct::interface_prefixes();
+        Some(DirectCtx::bound(
             socks,
             my_ips,
             endpoints,
             public_sock,
-            // Set after the startup srflx gather (Phase C) once we know which
-            // interface socket owns our first advertised srflx candidate + the
-            // NAT-type probe on it.
-            punch: None,
-            my_nat: None,
-        })
+            &addrs,
+        ))
     }
 
     /// Tear one peer's carrier down: WG peer, crypto-routes, OS `/32`, relay
@@ -1123,6 +1168,7 @@ impl OverlayRuntime {
                 since: now,
                 initiated: true,
                 local,
+                follow: None,
             },
         );
         info!(
@@ -2145,6 +2191,7 @@ impl OverlayRuntime {
                 since: now,
                 initiated: true,
                 local: probe_local,
+                follow: None,
             },
         );
         info!(
@@ -2167,6 +2214,7 @@ impl OverlayRuntime {
         by_node: &mut HashMap<ObjectId, Installed>,
         relay: &mut Option<RelayCoordinator>,
         tun: &Arc<dyn TunIo>,
+        current_peers: &HashMap<ObjectId, NetmapPeer>,
         upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
         relay_bq: &mut RelayBuildQueue,
         cause: SweepCause,
@@ -2179,6 +2227,11 @@ impl OverlayRuntime {
         let mbb = crate::overlay::direct::make_before_break_enabled();
         let mut settled: Vec<ObjectId> = Vec::new();
         for (nid, p) in upgrade_probes.iter() {
+            // FR-139 — a follow's probe answers another question
+            // (`drive_follows`).
+            if p.follow.is_some() {
+                continue;
+            }
             // #2820 — a `/derp` probe (the server's DERP stamp on a live TURN
             // pair, `maybe_probe_stamp_to_derp`): promoted over the TURN carrier
             // on a latched handshake, dropped at its own deadline with the pair
@@ -2212,6 +2265,8 @@ impl OverlayRuntime {
                             },
                         );
                         tun.add_peer_route(p.overlay_ip).await.ok();
+                        self.keep_subnets(wg, tun, *nid, p.pubkey, current_peers)
+                            .await;
                         info!(
                             peer = %nid,
                             probe_ms = now.saturating_duration_since(p.since).as_millis() as u64,
@@ -2289,6 +2344,8 @@ impl OverlayRuntime {
                         },
                     );
                     tun.add_peer_route(p.overlay_ip).await.ok();
+                    self.keep_subnets(wg, tun, *nid, p.pubkey, current_peers)
+                        .await;
                     // PR-E — the latch already cleared the tier's strikes in
                     // the monitor (`on_probe_result(Latched)`, fed above).
                     // `probe_ms` is how long THIS probe took to latch; paired
@@ -2768,8 +2825,8 @@ impl OverlayRuntime {
 
     /// #27 — act on one unroutable inbound `/derp` frame: FOLLOW that peer onto
     /// DERP, because a peer only relays to us once it has demoted, so we are
-    /// holding a carrier it has abandoned. Returns `true` when a carrier was
-    /// actually installed (the caller then re-reconciles + republishes).
+    /// holding a carrier it has abandoned. Returns `true` when a pair moved
+    /// (the caller then re-reconciles + republishes).
     ///
     /// Extracted from the select arm so the decision is testable: the arm is
     /// glue, and every gate below is a rule.
@@ -2782,6 +2839,7 @@ impl OverlayRuntime {
         relay: &mut Option<RelayCoordinator>,
         tun: &Arc<dyn TunIo>,
         current_peers: &HashMap<ObjectId, NetmapPeer>,
+        upgrade_probes: &mut HashMap<ObjectId, UpgradeProbe>,
         relay_bq: &mut RelayBuildQueue,
         cooldown: &mut HashMap<ObjectId, Instant>,
     ) -> bool {
@@ -2842,6 +2900,45 @@ impl OverlayRuntime {
         if cooldown.get(&nid).is_some_and(|&t| now < t) {
             return false;
         }
+        // FR-139 — an ESTABLISHED carrier is asked, or held until `/derp` is
+        // proven, before the pair moves (`follow.rs`). What stays on the follow
+        // below: a peer with no carrier, or with one that never handshook
+        // (nothing to protect), and a relay carrier beside a direct probe,
+        // whose slot the follow would need and whose deadline it would wait out.
+        if self.follow_mbb
+            && let Some(e) = by_node.get_mut(&nid)
+            && wg.peer_handshake_done(&e.pubkey) == Some(true)
+        {
+            match upgrade_probes.get(&nid) {
+                None => {
+                    cooldown.insert(nid, now + DERP_FOLLOW_COOLDOWN);
+                    return self
+                        .begin_follow(
+                            nid,
+                            cfg,
+                            wg,
+                            by_node,
+                            relay,
+                            tun,
+                            current_peers,
+                            upgrade_probes,
+                            relay_bq,
+                        )
+                        .await;
+                }
+                // A `/derp` probe is out already: its verdict answers this
+                // frame too.
+                Some(p) if p.tier == DirectTier::Relay => return false,
+                // A direct one has the slot. Its verdict comes first, and this
+                // frame is answered when it is in: the next one can be a
+                // keepalive interval away.
+                Some(_) if e.is_direct => {
+                    e.follow_owed = true;
+                    return false;
+                }
+                Some(_) => {}
+            }
+        }
         let Some(coord) = relay.as_mut() else {
             return false;
         };
@@ -2864,6 +2961,10 @@ impl OverlayRuntime {
                 if let Some(t) = was.filter(|t| t.is_direct()) {
                     let mbb = crate::overlay::direct::make_before_break_enabled();
                     self.shadow(|s| s.mon.on_peer_relayed_instead(&nid, t, mbb, Instant::now()));
+                }
+                if !self.follow_mbb {
+                    crate::evidence::FOLLOW_LEGACY
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 self.install_ready(wg, by_node, tun, link, relay_bq).await;
                 true
@@ -3283,6 +3384,7 @@ mod tests {
         DirectCtx {
             socks: vec![],
             my_ips: vec![Ipv4Addr::new(192, 168, 68, 126)],
+            wide_lans: vec![],
             endpoints: vec![],
             public_sock: None,
             punch,
@@ -3437,6 +3539,39 @@ mod tests {
             CandidateRotation::default(),
         );
         assert!(off_link.lan.is_none());
+    }
+
+    /// #5150 — the context that the sockets are bound into knows the wide LANs, from
+    /// the prefixes this host reports.
+    #[test]
+    fn the_bound_sockets_know_the_wide_lans() {
+        let (me, lo) = (Ipv4Addr::new(10, 1, 4, 10), Ipv4Addr::LOCALHOST);
+        let c = DirectCtx::bound(vec![], vec![me], vec![], None, &[(me, 22), (lo, 8)]);
+        assert_eq!(c.wide_lans, [(me, 22)]);
+        assert!(direct::interface_prefixes().contains(&(lo, 8)));
+    }
+
+    /// #5150 — a candidate found by our own wider prefix is dialed, and holds no
+    /// other tier back: behind one public address the punch stays on the ballot
+    /// from the first failure on, not after [`LAN_DEAD_STRIKES`]. And one that the
+    /// /24 rule finds is still the one that is dialed, wherever it stands.
+    #[tokio::test]
+    async fn a_wider_prefix_adds_the_lan_and_keeps_the_punch() {
+        let mut c = ctx(Some("37.63.112.129:43649"), Some("cone")).await;
+        let me = Ipv4Addr::new(10, 1, 4, 10);
+        c.my_ips = vec![me];
+        c.wide_lans = vec![(me, 22)];
+        let srflx = ["37.63.112.129:43610"];
+        let cands = |lan: &[&str]| {
+            let p = peer(lan, &srflx, Some("cone"));
+            resolve_direct_candidates(Some(&c), &p, CandidateRotation::default())
+        };
+        let wide = cands(&["10.1.6.20:43648"]);
+        assert_eq!(wide.lan, Some((me, "10.1.6.20:43648".parse().unwrap())));
+        assert!(wide.srflx.is_some(), "a guess took the punch away");
+        let both = cands(&["10.1.6.20:43648", "10.1.4.11:43648"]);
+        assert_eq!(both.lan, Some((me, "10.1.4.11:43648".parse().unwrap())));
+        assert!(both.srflx.is_none(), "the /24 rule, as before");
     }
 
     /// #3530 — the slack covers every rx-stale silence a freeze makes, on both

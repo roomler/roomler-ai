@@ -240,11 +240,24 @@ counts() {
     /demote-follow declined/ {dd++}
     /within the promote grace/ {ig++}
     /UNREGISTERED receiver index/ {ur++}
-    /follow verdict/ {fv++}
+    /follow verdict/ {fv++; if (/verdict="?stay/) vs++; if (/verdict="?moved/) vm++; if (/verdict="?gone/) vg++}
     /DERP link ready/ {dl++}
     /direct carrier promoted/ {pr++}
-    END { printf "peer=%s demote_follow=%d follow_declined=%d in_grace=%d unregistered=%d follow_verdict=%d derp_link_ready=%d promoted=%d other_follow=%d rekey_timeout_any=%d\n",
-            id, df, dd, ig, ur, fv, dl, pr, all-df, rk }'
+    END { printf "peer=%s demote_follow=%d follow_declined=%d in_grace=%d unregistered=%d follow_verdict=%d stay=%d moved=%d gone=%d derp_link_ready=%d promoted=%d other_follow=%d rekey_timeout_any=%d\n",
+            id, df, dd, ig, ur, fv, vs, vm, vg, dl, pr, all-df, rk }'
+}
+
+# One restart the daemon takes. It refuses one within 30 s of the last, and the
+# old daemon would then answer the cell's probe: a green that means nothing.
+restart_taken() {
+  local why="$1" out="$2" rc n
+  while :; do
+    roomler restart --reason "$why" > "$out" 2>&1
+    rc=$?
+    n="$(sed -n 's/.*try again in \([0-9]*\) s.*/\1/p' "$out" | head -1)"
+    [ -n "$n" ] || return "$rc"
+    sleep "$((n + 1))"
+  done
 }
 
 cmd_prep() {
@@ -253,7 +266,7 @@ cmd_prep() {
   printf '[Service]\nEnvironment=ROOMLERD_AUTO_UPDATE=0\nLogRateLimitIntervalSec=0\n' > "$BASE"
   systemctl daemon-reload
   p0="$(mainpid)"
-  roomler restart --reason "fr139 prep" > "$D/prep.restart.out" 2>&1
+  restart_taken "fr139 prep" "$D/prep.restart.out" || cat "$D/prep.restart.out"
   p1="$(wait_up "$p0")" || echo "prep: no new daemon with an overlay address within 120 s"
   echo "prep $(hostname): pid $p0->$p1" \
        "version=$(roomlerd --version 2>/dev/null | head -1 | tr ' ' '_')" \
@@ -298,7 +311,7 @@ cmd_a_cell() {
      version="$(roomlerd --version 2>/dev/null | head -1 | tr ' ' '_')" \
      synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null)"
   ev row_before "$(row "$peer")"
-  roomler restart --reason "fr139 $L" > "$D/$L.restart.out" 2>&1
+  restart_taken "fr139 $L" "$D/$L.restart.out"
   ev restart_returned rc=$?
   p1="$(wait_up "$p0")" || ev UP_TIMEOUT
   ev daemon_up pid="$p0->$p1" rust_log="$(envof "$p1" RUST_LOG)"
@@ -419,7 +432,7 @@ cmd_log() {
   local spec=""
   case "${1:-}" in
     off) rm -f "$DROPIN" ;;
-    silent) spec="roomlerd=info,tunnel_core=info,tunnel_core::overlay::wg=debug,tunnel_core::overlay::runtime::establish=debug,boringtun=debug,warn" ;;
+    silent) spec="roomlerd=info,tunnel_core=info,tunnel_core::overlay::wg=debug,tunnel_core::overlay::runtime::establish=debug,tunnel_core::overlay::runtime::follow=debug,boringtun=debug,warn" ;;
     restarting) spec="roomlerd=info,tunnel_core=debug,boringtun=debug,warn" ;;
     *) echo "log: off | silent | restarting" >&2; return 2 ;;
   esac
@@ -520,7 +533,7 @@ cmd_pstop() {
   echo "P count $(counts "$w" "${pid:-}" "${plan:-}")"
   echo "## carrier lines $L (the peer's only: node ${pid:-?}, LAN ${plan:-?})"
   peerlines "$w" "${pid:-NONE}" "${plan:-NONE}" |
-    grep -E 'direct carrier promoted|onto DERP now \(demote-follow\)|demote-follow declined|within the promote grace|UNREGISTERED receiver index|DERP link ready|pathmon|relay link|stamp|make-before-break' | head -400
+    grep -E 'direct carrier promoted|onto DERP now \(demote-follow\)|follow verdict|demote-follow declined|within the promote grace|UNREGISTERED receiver index|DERP link ready|pathmon|relay link|stamp|make-before-break' | head -400
   echo "## log window $L"
   cat "$w"
 }

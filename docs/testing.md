@@ -775,6 +775,13 @@ from before it, old-style builds and the released MSIs, so a policy
 first install on, and in the per-user half of the released-MSI step after them. One step turns it on, the one
 that tests it. The re-run stays: a runner can go away for other reasons.
 
+**`install.ps1` with its output captured (#4180).** One step of the main Windows job runs
+`scripts/installer-smoke/captured-output.ps1`: the script with every stream redirected to a file inside
+Windows PowerShell 5.1 (`*>`), over the MSIs the job built and a small server of its own. A
+good token has to end in `done.`, exit 0 and a service started after the enrollment; the same token again
+has to fail and name the exit code; then the per-user role. There a line on stderr is an error record, so
+a new one in `enroll` would end the script again if the script did not allow for it.
+
 **A held file, and the update the fleet makes next (#5122).** The job `windows-held-files` runs after the
 main Windows job, on the MSI that job built, and its cells are in `scripts/installer-smoke/`. A program
 of the test's own holds `roomlerd.exe`, sharing read only: for 4 s through an upgrade, through an update

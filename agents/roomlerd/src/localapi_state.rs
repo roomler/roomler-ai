@@ -1137,6 +1137,13 @@ impl LocalApiState for DaemonState {
             // #32 — the `/derp` inbound-drop counters, verbatim from the
             // overlay view. `None` when the overlay is not running.
             derp_inbound_drops,
+            // FR-139 — read beside them: what the unrouted frames came to.
+            follow_verdicts: Some((
+                tunnel_core::evidence::FOLLOW_STAY.load(Ordering::Relaxed),
+                tunnel_core::evidence::FOLLOW_MOVED.load(Ordering::Relaxed),
+                tunnel_core::evidence::FOLLOW_GONE.load(Ordering::Relaxed),
+                tunnel_core::evidence::FOLLOW_LEGACY.load(Ordering::Relaxed),
+            )),
             direct_bind_walks: Some(
                 tunnel_core::evidence::DIRECT_BIND_WALKS.load(Ordering::Relaxed),
             ),
