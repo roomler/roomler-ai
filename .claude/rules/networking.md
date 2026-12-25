@@ -52,6 +52,14 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
   - Its agent row comes back as a new device (#3627). Before the row is live, `agent_revived` releases a lease the removal left, through `release_overlay_node` (the same order), and takes the device out of the tunnel policies. Evict = "force a new lease", not a ban.
 - ⚠️ Client-side teardown is keyed by pubkey, never by IP.
 
+#### The OS TUN (`docs/overlay-communication.md`, "A TUN that is taken away")
+
+- ⚠️ **Only the read says that the TUN is gone** (#5253): the runtime ends on it, and the control connection's keepalive starts a new one. Three things carry that, and without any one of them the mesh stays down until a restart, with its peers still listed.
+  - A `TunIo` ends its read when its device is gone.
+  - A device around another one (`SplitTun`) hands that end on.
+  - `SystemTun::is_alive` says no for such a device, or the process-lifetime cache gives it to the next runtime.
+- A refused WRITE is one lost packet, never the device's end: a Linux TUN refuses every one while its link is down.
+
 #### Overlay exit nodes (`docs/overlay-exit-nodes.md`, default-OFF)
 
 - **An admin approval writes `is_exit_node` and adds `/0` to `approved_routes`.** The route list is the data-plane signal, not the flag alone.

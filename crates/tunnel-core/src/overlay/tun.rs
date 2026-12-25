@@ -4199,11 +4199,77 @@ mod system {
         (m == if ones == 0 { 0 } else { !0u32 << (32 - ones) }).then_some(ones as u8)
     }
 
-    /// A live OS TUN device. `tun::AsyncDevice::{recv,send}` take `&self`,
-    /// so a single `Arc<AsyncDevice>` backs the bridge's concurrent read
+    /// The device a [`SystemTun`] reads and writes.
+    #[cfg(target_os = "linux")]
+    type OsDevice = LinuxTun;
+    #[cfg(not(target_os = "linux"))]
+    type OsDevice = tun::AsyncDevice;
+
+    /// Linux: `tun`'s device behind an `AsyncFd` of our own (#5253).
+    ///
+    /// `tun::AsyncDevice` is the same but for one thing: its read waits for
+    /// `READABLE` alone. When the interface is deleted (`ip link del`), the
+    /// kernel reports EPOLLERR on the descriptor and nothing else, tokio files
+    /// that under `ERROR`, and the read waited on for good. Nothing else tells
+    /// the runtime that its device is gone, so the mesh stayed down until the
+    /// daemon was restarted.
+    #[cfg(target_os = "linux")]
+    struct LinuxTun(tokio::io::unix::AsyncFd<tun::Device>);
+
+    #[cfg(target_os = "linux")]
+    impl LinuxTun {
+        async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use tokio::io::Interest;
+            loop {
+                let mut ready = self.0.ready(Interest::READABLE | Interest::ERROR).await?;
+                let gone = ready.ready().is_error();
+                match ready.try_io(|tun| tun.get_ref().recv(buf)) {
+                    Ok(read) => return read,
+                    // The kernel wakes this wait a moment before it takes the
+                    // device off the descriptor. A read in between finds an
+                    // empty queue, and there is no second wake.
+                    Err(_would_block) if gone => {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENODEV));
+                    }
+                    Err(_would_block) => {}
+                }
+            }
+        }
+
+        async fn send(&self, packet: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .async_io(tokio::io::Interest::WRITABLE, |tun| tun.send(packet))
+                .await
+        }
+
+        /// Is the interface deleted? The question [`Self::recv`] waits on,
+        /// asked once. One that is down, or has no address, is still there.
+        fn is_gone(&self) -> bool {
+            use std::os::fd::AsRawFd;
+            let mut asked = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: one valid `pollfd`, and no wait.
+            unsafe { libc::poll(&mut asked, 1, 0) > 0 }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl std::ops::Deref for LinuxTun {
+        type Target = tun::Device;
+
+        fn deref(&self) -> &tun::Device {
+            self.0.get_ref()
+        }
+    }
+
+    /// A live OS TUN device. `OsDevice`'s `recv` and `send` take `&self`,
+    /// so a single `Arc<OsDevice>` backs the bridge's concurrent read
     /// + write loops.
     pub struct SystemTun {
-        dev: Arc<tun::AsyncDevice>,
+        dev: Arc<OsDevice>,
         /// The interface name the OS actually gave this device.
         ///
         /// On Windows and Linux it is the REQUESTED name ([`IF_NAME`] for
@@ -4336,7 +4402,8 @@ mod system {
     ///   without the flag, so the open and `TUNSETIFF` happen here and tun
     ///   gets the descriptor (`raw_fd`). Given a descriptor, tun neither
     ///   attaches nor configures, so the address, netmask, MTU and up are
-    ///   applied here too, as tun's own create applies them.
+    ///   applied here too, as tun's own create applies them. The wait on it is
+    ///   ours as well ([`LinuxTun`]).
     /// - **macOS, on the next line.** A utun is a socket, and macOS takes no
     ///   close-on-exec flag at `socket()`. A child forked on another thread
     ///   in between gets a copy; the long-lived children sweep
@@ -4344,7 +4411,7 @@ mod system {
     fn create_device(
         config: &tun::Configuration,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] name: &str,
-    ) -> std::io::Result<tun::AsyncDevice> {
+    ) -> std::io::Result<OsDevice> {
         let tun_err = |e: tun::Error| std::io::Error::other(e.to_string());
         #[cfg(target_os = "linux")]
         {
@@ -4355,9 +4422,9 @@ mod system {
             config.tun_name(&name).raw_fd(node.into_raw_fd());
             // tun owns the descriptor from here (`close_fd_on_drop` defaults
             // to true), so every failure below closes it, and the device goes.
-            let mut dev = tun::create_as_async(&config).map_err(tun_err)?;
-            tun::AbstractDevice::configure(&mut *dev, &config).map_err(tun_err)?;
-            Ok(dev)
+            let mut dev = tun::create(&config).map_err(tun_err)?;
+            tun::AbstractDevice::configure(&mut dev, &config).map_err(tun_err)?;
+            Ok(LinuxTun(tokio::io::unix::AsyncFd::new(dev)?))
         }
         #[cfg(target_os = "macos")]
         {
@@ -4372,13 +4439,16 @@ mod system {
         }
     }
 
-    /// Linux: the TUN clone device, opened read-write. std opens every file
-    /// close-on-exec, in the `open` itself.
+    /// Linux: the TUN clone device, opened read-write and non-blocking, as
+    /// tokio needs it. std opens every file close-on-exec, in the `open`
+    /// itself.
     #[cfg(target_os = "linux")]
     fn open_tun_node() -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NONBLOCK)
             .open("/dev/net/tun")
     }
 
@@ -4433,12 +4503,72 @@ mod system {
             };
             // SAFETY: F_GETFD on a descriptor `node` owns.
             let flags = unsafe { libc::fcntl(node.as_raw_fd(), libc::F_GETFD) };
+            // SAFETY: the same, F_GETFL.
+            let status = unsafe { libc::fcntl(node.as_raw_fd(), libc::F_GETFL) };
+            assert_ne!(
+                status & libc::O_NONBLOCK,
+                0,
+                "a blocking read would hold a runtime thread (status {status:#x})"
+            );
             assert!(flags >= 0, "F_GETFD: {}", std::io::Error::last_os_error());
             assert_ne!(
                 flags & libc::FD_CLOEXEC,
                 0,
                 "the TUN descriptor must be close-on-exec from its open on (flags {flags:#x})"
             );
+        }
+
+        /// #5253 — an error on the descriptor with nothing to read is the
+        /// device's end. That is what a read finds between the kernel's wake
+        /// for a deleted interface and the moment the device is off the
+        /// descriptor, and no second wake follows.
+        ///
+        /// A UDP socket stands in, which needs no privilege: the timestamp of
+        /// a packet it sent comes on its error queue, so the kernel reports
+        /// EPOLLERR while a read finds nothing. The real device runs in
+        /// roomlerd's `tun_kernel_tests`.
+        #[tokio::test]
+        async fn an_error_with_nothing_to_read_is_the_devices_end() {
+            use std::os::fd::IntoRawFd;
+            let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.connect(sink.local_addr().unwrap()).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let stamps = libc::SOF_TIMESTAMPING_TX_SCHED
+                | libc::SOF_TIMESTAMPING_SOFTWARE
+                | libc::SOF_TIMESTAMPING_OPT_TSONLY;
+            // SAFETY: an option of a socket we own, with its own size.
+            let set = unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_TIMESTAMPING,
+                    std::ptr::from_ref(&stamps).cast(),
+                    std::mem::size_of_val(&stamps) as libc::socklen_t,
+                )
+            };
+            assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+            let mut config = tun::Configuration::default();
+            config.raw_fd(socket.try_clone().unwrap().into_raw_fd());
+            let device = tun::create(&config).unwrap();
+            let tun = super::LinuxTun(tokio::io::unix::AsyncFd::new(device).unwrap());
+
+            let mut buf = [0u8; 64];
+            let wait = std::time::Duration::from_millis(200);
+            assert!(
+                tokio::time::timeout(wait, tun.recv(&mut buf))
+                    .await
+                    .is_err()
+            );
+            assert!(!tun.is_gone(), "idle is not gone");
+
+            socket.send(b"x").unwrap();
+            let end = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv(&mut buf))
+                .await
+                .expect("the read waits on")
+                .expect_err("there was nothing to read");
+            assert_eq!(end.raw_os_error(), Some(libc::ENODEV));
+            assert!(tun.is_gone());
         }
     }
 
@@ -5617,12 +5747,21 @@ mod system {
         /// does the OS still know our LUID? A user disabling/removing the
         /// adapter out from under a cached device must force a fresh create
         /// instead of wedging every future session on a dead handle.
+        ///
+        /// #5253 — Linux asks the descriptor what the read waits on
+        /// (`LinuxTun`), so the two cannot disagree: a device whose read
+        /// ended because it is gone is never handed to the next runtime. A
+        /// macOS utun goes with the descriptor we hold.
         pub fn is_alive(&self) -> bool {
             #[cfg(target_os = "windows")]
             {
                 winroute::identity(self.dev.tun_luid()).0 != 0
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "linux")]
+            {
+                !self.dev.is_gone()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             {
                 true
             }

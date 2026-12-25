@@ -2329,16 +2329,7 @@ impl OverlayRuntime {
 
         // Inbound writer: decrypted packets → TUN. Independent of the
         // device, so it's a plain spawned task.
-        let writer_tun = tun.clone();
-        let inbound = tokio::spawn(async move {
-            let mut rx = tun_rx;
-            while let Some(pkt) = rx.recv().await {
-                if let Err(e) = writer_tun.write_packet(&pkt).await {
-                    debug!(%e, "overlay: TUN write failed; inbound writer exiting");
-                    break;
-                }
-            }
-        });
+        let inbound = tokio::spawn(write_inbound(tun.clone(), tun_rx));
 
         // node_id → installed carrier (pubkey/IP/kind/install-time).
         let mut by_node: HashMap<ObjectId, Installed> = HashMap::new();
@@ -2945,7 +2936,11 @@ impl OverlayRuntime {
                         }
                     }
                     Err(e) => {
-                        debug!(%e, "overlay: TUN read ended; reader exiting");
+                        warn!(
+                            %e,
+                            "overlay: the TUN's read failed, and the overlay ends with it; \
+                             the control connection starts it again on a new one"
+                        );
                         break;
                     }
                 }
@@ -4715,6 +4710,31 @@ impl OverlayRuntime {
             // it (bounded, so a wedged task can't stall a reconnect) so the
             // successor cannot lose the race to its own aborted predecessor.
             let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+        }
+    }
+}
+
+/// The inbound writer: decrypted packets → TUN.
+///
+/// A packet the device refuses is lost, and the writer goes on (#5253): a
+/// Linux TUN refuses every one while its link is down, a Windows one while its
+/// ring is full, and both take them again. A device that is gone ends the
+/// read, and with it the runtime and this writer.
+async fn write_inbound(tun: Arc<dyn TunIo>, mut packets: mpsc::Receiver<Vec<u8>>) {
+    let mut refused: u64 = 0;
+    while let Some(pkt) = packets.recv().await {
+        match tun.write_packet(&pkt).await {
+            Ok(()) if refused > 0 => {
+                debug!(refused, "overlay: the TUN takes inbound packets again");
+                refused = 0;
+            }
+            Ok(()) => {}
+            Err(e) => {
+                if refused == 0 {
+                    debug!(%e, "overlay: the TUN refuses an inbound packet; it is lost");
+                }
+                refused += 1;
+            }
         }
     }
 }
@@ -9891,6 +9911,59 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), run)
             .await
             .expect("runtime must exit once the outbound pump dies")
+            .unwrap();
+    }
+
+    /// #5253 — a packet the device does not take is one lost packet, not the
+    /// end of the inbound path. A Linux TUN whose link is down refuses every
+    /// write (EIO) and takes them again once it is up; a full Wintun ring
+    /// refuses one. The writer left at the first refusal, and nothing came in
+    /// again until the runtime was rebuilt.
+    #[tokio::test]
+    async fn a_refused_write_does_not_end_the_inbound_path() {
+        struct LinkDown {
+            down: std::sync::atomic::AtomicBool,
+            taken: mpsc::UnboundedSender<Vec<u8>>,
+            asked: mpsc::UnboundedSender<()>,
+        }
+        #[async_trait]
+        impl TunIo for LinkDown {
+            async fn read_packet(&self) -> io::Result<Vec<u8>> {
+                std::future::pending().await
+            }
+            async fn write_packet(&self, packet: &[u8]) -> io::Result<()> {
+                let _ = self.asked.send(());
+                if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(io::Error::other("the link is down"));
+                }
+                let _ = self.taken.send(packet.to_vec());
+                Ok(())
+            }
+        }
+        let (taken, mut taken_rx) = mpsc::unbounded_channel();
+        let (asked, mut asked_rx) = mpsc::unbounded_channel();
+        let tun = Arc::new(LinkDown {
+            down: std::sync::atomic::AtomicBool::new(true),
+            taken,
+            asked,
+        });
+        let (packets, rx) = mpsc::channel(8);
+        let writer = tokio::spawn(write_inbound(tun.clone(), rx));
+
+        packets.send(vec![1]).await.unwrap();
+        asked_rx.recv().await.expect("the device was asked");
+        tun.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = packets.send(vec![2]).await;
+        let got = tokio::time::timeout(Duration::from_secs(5), taken_rx.recv())
+            .await
+            .expect("nothing comes in after a refused write");
+        assert_eq!(got, Some(vec![2]));
+
+        // The runtime's own end still ends it.
+        drop(packets);
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the writer ends with its queue")
             .unwrap();
     }
 
