@@ -19,6 +19,8 @@
 //! and which release they are (`artifact_version`) before anything runs.
 
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "windows")]
+use roomler_node_core::no_wait::{self, Deadline};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -1364,7 +1366,7 @@ pub(crate) fn discard_staging(installer_path: &std::path::Path) {
 /// 90s) specifically so the sweep at the NEXT startup can never be unsure
 /// whether THIS update's watcher might still be using its directory.
 #[cfg(target_os = "windows")]
-const STALE_STAGING_DIR_AGE: Duration = Duration::from_secs(3600);
+pub(crate) const STALE_STAGING_DIR_AGE: Duration = Duration::from_secs(3600);
 
 /// Pure half of the sweep's age gate, so the threshold is unit-testable
 /// without fabricating directory timestamps.
@@ -2247,9 +2249,65 @@ pub fn spawn_installer(installer_path: &std::path::Path) -> Result<()> {
 /// `expected_version=None` keeps the legacy "fire and forget" path
 /// ([`spawn_installer`]). No caller takes it: every install the daemon spawns,
 /// the manual `self-update` CLI's included since rc.18, passes its version.
+///
+/// For an install that is not to be put off: the crash-loop rollback has one
+/// try. Where another program has a file of ours open that the watcher's copy
+/// is made from, it goes on with what there is ([`WhenHeld::GoOn`]). An update
+/// is [`spawn_update_with_watch`]'s.
 pub fn spawn_installer_with_watch(
     installer_path: &std::path::Path,
     expected_version: Option<&str>,
+) -> Result<()> {
+    spawn_watched(installer_path, expected_version, WhenHeld::GoOn)
+}
+
+/// [`spawn_installer_with_watch`] for an update, which another check can bring
+/// as well. Where another program has a file of ours open that the watcher's
+/// copy is made from, nothing is begun: no attempt is recorded, no installer
+/// starts, the download is dropped, and the error is [`NotBegun`].
+pub fn spawn_update_with_watch(
+    installer_path: &std::path::Path,
+    expected_version: Option<&str>,
+) -> Result<()> {
+    spawn_watched(installer_path, expected_version, WhenHeld::PutOff)
+}
+
+/// The crash-loop rollback's [`spawn_installer_with_watch`], on a thread that
+/// nothing else needs ([`act_on_outcome_aside`] is an update's).
+pub async fn start_a_rollback(installer_path: PathBuf, tag: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || spawn_installer_with_watch(&installer_path, Some(&tag)))
+        .await
+        .context("the step of the rollback that installs did not end")?
+}
+
+/// What an install does when another program has a file of ours open that the
+/// watcher's copy is made from, and does not let go of it. Windows only: no
+/// other platform makes a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhenHeld {
+    /// Nothing is begun ([`NotBegun`]).
+    PutOff,
+    /// It is begun with what there is.
+    GoOn,
+}
+
+/// The error of an update that was put off ([`spawn_update_with_watch`]): no
+/// failed install, since nothing of it was begun.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+pub struct NotBegun;
+
+#[cfg(target_os = "windows")]
+impl std::fmt::Display for NotBegun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nothing was installed, and a later try can go through")
+    }
+}
+
+fn spawn_watched(
+    installer_path: &std::path::Path,
+    expected_version: Option<&str>,
+    when_held: WhenHeld,
 ) -> Result<()> {
     // A DEBUG build under ROOMLERD_UPDATE_DRY_RUN installs
     // nothing by ANY path. The periodic and pushed updates stop earlier, in
@@ -2263,13 +2321,47 @@ pub fn spawn_installer_with_watch(
             installer_path.display()
         );
     }
+    // Nor does a test: it is told what would have been done.
+    if cfg!(test) {
+        bail!("no install in a test: {expected_version:?}, {when_held:?}");
+    }
+    spawn_watched_with(
+        installer_path,
+        expected_version,
+        when_held,
+        std::env::current_exe,
+        || {
+            record_update_attempt();
+        },
+        spawn_installer_inner,
+    )
+}
+
+/// [`spawn_watched`] with this program's own file, the attempt's record and the
+/// installer's start handed in, so that a test sees what is begun and when.
+fn spawn_watched_with(
+    installer_path: &std::path::Path,
+    expected_version: Option<&str>,
+    when_held: WhenHeld,
+    own_exe: impl Fn() -> std::io::Result<PathBuf>,
+    record_attempt: impl FnOnce(),
+    start_installer: impl FnOnce(&std::path::Path, Option<&str>) -> Result<InstallerSpawn>,
+) -> Result<()> {
+    // The watcher's copy comes before anything that says an install began: it is
+    // made from files that another program can have open.
+    #[cfg(target_os = "windows")]
+    let program = expected_version
+        .map(|_| watcher_before_the_install(own_exe(), installer_path, when_held))
+        .transpose()?;
+    #[cfg(not(target_os = "windows"))]
+    let _ = when_held;
     // Touch the cooldown marker BEFORE spawning the installer. The
     // run_periodic loop in any newly-spawned sibling worker (typical
     // under SCM supervision) reads this marker on its first iteration
     // to skip the immediate update check. Without this, the worker
     // detects the same pending update, spawns another installer, and
     // we get an install-storm. Field repro: operator 2026-05-02.
-    record_update_attempt();
+    record_attempt();
     // #5098 — before the installer: one that fails can leave the per-Machine
     // service gone, its Environment with it, or in the other mode.
     #[cfg(target_os = "windows")]
@@ -2281,7 +2373,7 @@ pub fn spawn_installer_with_watch(
     let service_before: Option<String> = None;
     #[cfg(target_os = "linux")]
     let started_unix = now_unix();
-    let spawned = spawn_installer_inner(installer_path, expected_version);
+    let spawned = start_installer(installer_path, expected_version);
     // #5125 — on Linux the install is over here. Elsewhere its watcher says how it
     // ended.
     #[cfg(target_os = "linux")]
@@ -2290,8 +2382,20 @@ pub fn spawn_installer_with_watch(
         crate::held_release::package_install_ended(&store, tag, started_unix, &spawned);
     }
     let spawned = spawned?;
-    if let Some(tag) = expected_version
-        && let Err(e) = spawn_watcher(spawned, installer_path, tag, service_before.as_deref())
+    // Read after the install here: it is the new program's by now, and
+    // `spawn_watcher` finds the way back to it.
+    #[cfg(not(target_os = "windows"))]
+    let program = expected_version.map(|_| WatcherProgram::unstaged(own_exe()));
+    if let (Some(tag), Some(program)) = (expected_version, program)
+        && let Err(e) = program.and_then(|program| {
+            spawn_watcher(
+                spawned,
+                installer_path,
+                tag,
+                service_before.as_deref(),
+                program,
+            )
+        })
     {
         // Don't fail the whole self-update flow on a watcher spawn
         // failure — the installer is already running and the agent
@@ -3295,26 +3399,88 @@ fn stop_own_std_handles_inheriting() {
     }
 }
 
+/// What the post-install watcher is started from.
+#[derive(Debug)]
+struct WatcherProgram {
+    /// The installed daemon's own file.
+    exe: PathBuf,
+    /// The file to start: a staged copy of `exe`, or `exe` itself.
+    launch: PathBuf,
+    /// Whether `launch` is the copy.
+    staged: bool,
+    /// The file it is made from that another program had open past the
+    /// deadline: there is no copy then.
+    #[cfg(target_os = "windows")]
+    held: Option<anyhow::Error>,
+}
+
+impl WatcherProgram {
+    /// The installed daemon itself.
+    fn unstaged(own_exe: std::io::Result<PathBuf>) -> Result<Self> {
+        let exe = own_exe.context("locating own exe for watcher spawn")?;
+        Ok(Self {
+            launch: exe.clone(),
+            exe,
+            staged: false,
+            #[cfg(target_os = "windows")]
+            held: None,
+        })
+    }
+}
+
+/// The watcher's program, made before the install begins. The outer error is
+/// [`NotBegun`], where `when_held` puts the install off. The inner one is a
+/// watcher that cannot be started and stops no install.
+///
+/// Windows: launch the watcher from a staged COPY so it doesn't
+/// hold the install-dir image — RestartManager shuts down every
+/// manageable process holding a file the MSI replaces, and a
+/// watcher killed at install start defends nothing (field
+/// forensic 2026-08-21: last-install.json frozen at InProgress,
+/// watcher born 02:54:11, RM app-shutdown 02:54:12). Unix package
+/// managers replace files without stopping readers, so the
+/// in-place spawn stays correct there.
+#[cfg(target_os = "windows")]
+fn watcher_before_the_install(
+    own_exe: std::io::Result<PathBuf>,
+    installer_path: &std::path::Path,
+    when_held: WhenHeld,
+) -> Result<Result<WatcherProgram>> {
+    let until = Deadline::after(crate::post_install::HELD_WAIT);
+    let mut program =
+        WatcherProgram::unstaged(own_exe).map(|p| stage_watcher_exe(&p.exe, installer_path, until));
+    if let Ok(program) = &mut program
+        && let Some(held) = program.held.take()
+    {
+        if when_held == WhenHeld::PutOff {
+            // The next check downloads into a folder of its own, so the copy
+            // that was begun here goes with this one.
+            discard_download(installer_path);
+            return Err(held.context(NotBegun));
+        }
+        tracing::warn!(
+            error = format!("{held:#}"),
+            "another program has a file open that the post-install watcher's copy is made from; \
+             the install goes on without the copy"
+        );
+    }
+    Ok(program)
+}
+
 fn spawn_watcher(
     spawned: InstallerSpawn,
     installer_path: &std::path::Path,
     expected_version: &str,
     service_before: Option<&str>,
+    program: WatcherProgram,
 ) -> Result<()> {
     let installer_pid = spawned.pid;
-    let exe = std::env::current_exe().context("locating own exe for watcher spawn")?;
-    // Windows: launch the watcher from a staged COPY so it doesn't
-    // hold the install-dir image — RestartManager shuts down every
-    // manageable process holding a file the MSI replaces, and a
-    // watcher killed at install start defends nothing (field
-    // forensic 2026-08-21: last-install.json frozen at InProgress,
-    // watcher born 02:54:11, RM app-shutdown 02:54:12). Unix package
-    // managers replace files without stopping readers, so the
-    // in-place spawn stays correct there.
-    #[cfg(target_os = "windows")]
-    let (launch, staged) = stage_watcher_exe(&exe, installer_path);
-    #[cfg(not(target_os = "windows"))]
-    let (launch, staged) = (exe.clone(), false);
+    let WatcherProgram {
+        exe,
+        launch,
+        staged,
+        ..
+    } = program;
     // The image we are about to re-exec may have been replaced by the install
     // that just ran. Recover the real path, and refuse rather than hand
     // `Command` something that is not there — an ENOENT here is silent apart
@@ -3382,9 +3548,18 @@ fn spawn_watcher(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(watcher_creation_flags());
     }
-    let _child = cmd
-        .spawn()
-        .context("spawning post-install-watch subprocess")?;
+    // The file that is started is the one kept: `launch` is a full path.
+    #[cfg(target_os = "windows")]
+    let kept = no_wait::keep(
+        &launch,
+        no_wait::Use::Start,
+        Deadline::after(crate::post_install::HELD_WAIT),
+    )
+    .with_context(|| format!("{} was not started", launch.display()))?;
+    let child = cmd.spawn();
+    #[cfg(target_os = "windows")]
+    drop(kept);
+    let _child = child.context("spawning post-install-watch subprocess")?;
     tracing::info!(
         watcher_exe = %launch.display(),
         staged,
@@ -3429,11 +3604,16 @@ fn may_stage_runtime_libs(staging: &std::path::Path, as_system: bool) -> bool {
 /// Copy each of [`WATCHER_RUNTIME_LIBS`] found beside `exe` into `staging`.
 /// A library that is not beside `exe` (a build that does not ship it) is
 /// skipped. Returns how many were placed. Best effort: a failed copy is
-/// logged, and the watcher still runs.
+/// logged, and the watcher still runs. One that another program has open past
+/// `until` is the error: what is there then is no copy to start.
 #[cfg(target_os = "windows")]
-fn stage_runtime_libs(exe: &std::path::Path, staging: &std::path::Path) -> usize {
+fn stage_runtime_libs(
+    exe: &std::path::Path,
+    staging: &std::path::Path,
+    until: Deadline,
+) -> Result<usize> {
     let Some(exe_dir) = exe.parent() else {
-        return 0;
+        return Ok(0);
     };
     let mut placed = 0;
     for lib in WATCHER_RUNTIME_LIBS {
@@ -3441,7 +3621,10 @@ fn stage_runtime_libs(exe: &std::path::Path, staging: &std::path::Path) -> usize
         if !from.is_file() {
             continue;
         }
-        match std::fs::copy(&from, staging.join(lib)) {
+        let kept = keep_to_copy(&from, until)?;
+        let copied = std::fs::copy(&from, staging.join(lib));
+        drop(kept);
+        match copied {
             Ok(_) => placed += 1,
             Err(e) => tracing::warn!(
                 error = %e,
@@ -3450,7 +3633,16 @@ fn stage_runtime_libs(exe: &std::path::Path, staging: &std::path::Path) -> usize
             ),
         }
     }
-    placed
+    Ok(placed)
+}
+
+/// `from`, open while it is copied, so that the copy waits for no other program
+/// ([`no_wait::keep`]). Not what is copied to: a sharing violation there is an
+/// image that runs, and [`stage_watcher_exe`] has a second name for that.
+#[cfg(target_os = "windows")]
+fn keep_to_copy(from: &std::path::Path, until: Deadline) -> Result<no_wait::Kept> {
+    no_wait::keep(from, no_wait::Use::Copy, until)
+        .with_context(|| format!("{} was not copied", from.display()))
 }
 
 /// Copy the running daemon EXE into the update staging directory
@@ -3465,6 +3657,10 @@ fn stage_runtime_libs(exe: &std::path::Path, staging: &std::path::Path) -> usize
 /// #4302 — in a staging dir of ours ([`may_stage_runtime_libs`]) the copy
 /// gets its runtime libraries beside it ([`stage_runtime_libs`]).
 ///
+/// What another program has open past `until`, one deadline for all of it, is
+/// not copied and is in [`WatcherProgram::held`]. A copy without one of its
+/// libraries might not start, so there is none then, and the original EXE it is.
+///
 /// The name deliberately avoids the "install"/"setup"/"update"/
 /// "patch" substrings (Windows UAC's installer-detection heuristic
 /// auto-elevates EXEs matching them — the P4 lib-naming rule).
@@ -3472,11 +3668,12 @@ fn stage_runtime_libs(exe: &std::path::Path, staging: &std::path::Path) -> usize
 fn stage_watcher_exe(
     exe: &std::path::Path,
     installer_path: &std::path::Path,
-) -> (std::path::PathBuf, bool) {
+    until: Deadline,
+) -> WatcherProgram {
     let with_libs = installer_path
         .parent()
         .is_some_and(|dir| may_stage_runtime_libs(dir, running_as_system()));
-    stage_watcher_exe_with(exe, installer_path, with_libs)
+    stage_watcher_exe_with(exe, installer_path, with_libs, until)
 }
 
 /// [`stage_watcher_exe`] with the runtime-library decision made by the caller.
@@ -3485,12 +3682,23 @@ fn stage_watcher_exe_with(
     exe: &std::path::Path,
     installer_path: &std::path::Path,
     with_libs: bool,
-) -> (std::path::PathBuf, bool) {
+    until: Deadline,
+) -> WatcherProgram {
+    let unstaged = |held| WatcherProgram {
+        exe: exe.to_path_buf(),
+        launch: exe.to_path_buf(),
+        staged: false,
+        held,
+    };
     let Some(staging) = installer_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
     else {
-        return (exe.to_path_buf(), false);
+        return unstaged(None);
+    };
+    let kept = match keep_to_copy(exe, until) {
+        Ok(kept) => kept,
+        Err(e) => return unstaged(Some(e)),
     };
     let fixed = staging.join("roomlerd-watch.exe");
     let staged = match std::fs::copy(exe, &fixed) {
@@ -3511,14 +3719,24 @@ fn stage_watcher_exe_with(
             }
         }
     };
+    drop(kept);
     let Some(copy) = staged else {
-        return (exe.to_path_buf(), false);
+        return unstaged(None);
     };
     if with_libs {
-        let placed = stage_runtime_libs(exe, staging);
-        tracing::info!(placed, "runtime libraries placed beside the staged watcher");
+        match stage_runtime_libs(exe, staging, until) {
+            Ok(placed) => {
+                tracing::info!(placed, "runtime libraries placed beside the staged watcher");
+            }
+            Err(e) => return unstaged(Some(e)),
+        }
     }
-    (copy, true)
+    WatcherProgram {
+        exe: exe.to_path_buf(),
+        launch: copy,
+        staged: true,
+        held: None,
+    }
 }
 
 /// Resolve the effective update-check cadence for this run. Order:
@@ -3758,8 +3976,28 @@ thread_local! {
 /// installer + signal shutdown. Returns `true` when the loop should
 /// exit (installer running, agent about to be replaced). Shared by the
 /// periodic and forced paths.
-fn act_on_outcome(outcome: CheckOutcome, shutdown_tx: &tokio::sync::watch::Sender<bool>) -> bool {
-    act_on_outcome_with(outcome, shutdown_tx, spawn_installer_with_watch)
+async fn act_on_outcome(
+    outcome: CheckOutcome,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+) -> bool {
+    act_on_outcome_aside(outcome, shutdown_tx, spawn_update_with_watch).await
+}
+
+/// [`act_on_outcome_with`] on a thread that nothing else needs: the install's
+/// first step copies this daemon's own files, and asks for some seconds for one
+/// that another program has open.
+async fn act_on_outcome_aside(
+    outcome: CheckOutcome,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    spawn: impl FnOnce(&std::path::Path, Option<&str>) -> Result<()> + Send + 'static,
+) -> bool {
+    let tx = shutdown_tx.clone();
+    tokio::task::spawn_blocking(move || act_on_outcome_with(outcome, &tx, spawn))
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "the step of the update that installs did not end");
+            false
+        })
 }
 
 /// [`act_on_outcome`] with the installer's spawn handed in, so a test reaches
@@ -3820,14 +4058,13 @@ fn act_on_outcome_with(
                 "new release available — spawning installer and exiting"
             );
             if let Err(e) = spawn(&installer_path, Some(&latest)) {
-                tracing::error!(error = %e, "installer spawn failed; will retry next cycle");
                 // A failed install is otherwise INVISIBLE: the version the
                 // server sees simply never moves, which reads as "the update
                 // button does nothing". Raise the same operator sentinel the
                 // fatal-Goodbye path uses so the host says why.
-                let _ = crate::notify::raise_attention_machine_aware(&format!(
-                    "Self-update to {latest} failed and this node is still on {current}. {e}"
-                ));
+                if let Some(words) = failed_spawn_words(&current, &latest, &e) {
+                    let _ = crate::notify::raise_attention_machine_aware(&words);
+                }
                 return false;
             }
             let _ = shutdown_tx.send(true);
@@ -3845,6 +4082,26 @@ fn act_on_outcome_with(
             false
         }
     }
+}
+
+/// Log an installer that did not start, and what the operator's sentinel says of
+/// it. Nothing, where the update was put off (`NotBegun`): no install has failed
+/// then, and nobody has to do anything for the next check to try again.
+fn failed_spawn_words(current: &str, latest: &str, e: &anyhow::Error) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    if e.is::<NotBegun>() {
+        tracing::warn!(
+            current,
+            latest,
+            error = format!("{e:#}"),
+            "the update was not begun; the next check tries again"
+        );
+        return None;
+    }
+    tracing::error!(error = %e, "installer spawn failed; will retry next cycle");
+    Some(format!(
+        "Self-update to {latest} failed and this node is still on {current}. {e}"
+    ))
 }
 
 /// Periodic update loop. Returns only on shutdown. Runs `check_once`
@@ -4146,7 +4403,7 @@ pub async fn run_periodic(
                     crate::companion::sync_package().await;
                 }
                 let retry = recheck_after(&outcome, &mut transport_failures, interval);
-                if act_on_outcome(outcome, &shutdown_tx) {
+                if act_on_outcome(outcome, &shutdown_tx).await {
                     return;
                 }
                 schedule_transport_retry(&mut defer_recheck, retry, transport_failures);
@@ -4233,7 +4490,7 @@ pub async fn run_periodic(
             record_the_waiting_push(pending.as_ref(), latest);
         }
         let retry = recheck_after(&outcome, &mut transport_failures, interval);
-        if act_on_outcome(outcome, &shutdown_tx) {
+        if act_on_outcome(outcome, &shutdown_tx).await {
             return;
         }
         schedule_transport_retry(&mut defer_recheck, retry, transport_failures);
@@ -4429,11 +4686,12 @@ async fn look_at_push(
                 latest,
                 installer_path,
             };
-            if act_on_outcome(ready, shutdown_tx) {
+            if act_on_outcome(ready, shutdown_tx).await {
                 return PushLook::Exit;
             }
-            // The installer did not start (logged, the attention sentinel
-            // raised): the record answers no start, and the push ends.
+            // The installer did not start, or the update was put off (logged,
+            // [`failed_spawn_words`]): the record answers no start, and the push
+            // ends. One put off is tried again by the timer's next check.
             if let Some(push_id) = push_id {
                 record_push(&PushRecord {
                     push_id,
@@ -4481,7 +4739,7 @@ async fn push_ends(
     #[cfg(target_os = "linux")]
     crate::companion::sync_package().await;
     let retry = recheck_after(&outcome, transport_failures, interval);
-    if act_on_outcome(outcome, shutdown_tx) {
+    if act_on_outcome(outcome, shutdown_tx).await {
         return PushLook::Exit;
     }
     retry.map_or(PushLook::Settled, PushLook::RetryAfter)
@@ -10480,16 +10738,24 @@ mod tests {
         std::fs::write(&fake_exe, b"MZ-fake").unwrap();
         let installer = staging.join("pkg.msi");
 
-        let (launch, staged) = stage_watcher_exe(&fake_exe, &installer);
+        let until = Deadline::for_a_start();
+        let WatcherProgram {
+            launch,
+            staged,
+            held,
+            ..
+        } = stage_watcher_exe(&fake_exe, &installer, until);
+        assert!(held.is_none(), "{held:?}");
         assert!(staged, "copy into an existing staging dir must stage");
         assert_eq!(launch, staging.join("roomlerd-watch.exe"));
         assert_eq!(std::fs::read(&launch).unwrap(), b"MZ-fake");
 
         // A parent-less installer path has no staging dir — fall back
         // to spawning from the original EXE (pre-fix behaviour).
-        let (fallback, staged) = stage_watcher_exe(&fake_exe, std::path::Path::new("pkg.msi"));
-        assert!(!staged);
-        assert_eq!(fallback, fake_exe);
+        let bare = std::path::Path::new("pkg.msi");
+        let fallback = stage_watcher_exe(&fake_exe, bare, until);
+        assert!(!fallback.staged);
+        assert_eq!(fallback.launch, fake_exe);
 
         let _ = std::fs::remove_dir_all(&staging);
     }
@@ -10512,9 +10778,10 @@ mod tests {
             std::fs::write(install.join(lib), lib.as_bytes()).unwrap();
         }
 
-        let (launch, staged) = stage_watcher_exe_with(&exe, &staging.join("pkg.msi"), true);
-        assert!(staged);
-        assert_eq!(launch, staging.join("roomlerd-watch.exe"));
+        let until = Deadline::for_a_start();
+        let program = stage_watcher_exe_with(&exe, &staging.join("pkg.msi"), true, until);
+        assert!(program.staged && program.held.is_none(), "{program:?}");
+        assert_eq!(program.launch, staging.join("roomlerd-watch.exe"));
         for lib in WATCHER_RUNTIME_LIBS {
             assert_eq!(
                 std::fs::read(staging.join(lib)).unwrap(),
@@ -10523,12 +10790,296 @@ mod tests {
             );
         }
 
-        let (launch, staged) = stage_watcher_exe_with(&exe, &bare.join("pkg.msi"), false);
-        assert!(staged);
-        assert_eq!(launch, bare.join("roomlerd-watch.exe"));
+        let program = stage_watcher_exe_with(&exe, &bare.join("pkg.msi"), false, until);
+        assert!(program.staged);
+        assert_eq!(program.launch, bare.join("roomlerd-watch.exe"));
         for lib in WATCHER_RUNTIME_LIBS {
             assert!(!bare.join(lib).exists(), "{lib} placed without being asked");
         }
+    }
+
+    // ----- an install while another program has a file of ours open -----
+
+    #[cfg(target_os = "windows")]
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+
+    /// What a step that must not wait for another program may take besides the
+    /// time it asks for.
+    #[cfg(target_os = "windows")]
+    const AT_ONCE: Duration = Duration::from_secs(5);
+
+    /// An installed daemon that never runs here, and a download in a staging
+    /// folder of ours: the folder of the first, its EXE, the installer.
+    #[cfg(target_os = "windows")]
+    fn installed_and_downloaded() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let install = tempfile::tempdir().expect("tempdir");
+        let exe = install.path().join("roomlerd.exe");
+        std::fs::write(&exe, b"no program").expect("write the EXE");
+        let installer = stage_dir().expect("stage_dir").join("pkg.msi");
+        std::fs::write(&installer, b"no package").expect("write the installer");
+        (install, exe, installer)
+    }
+
+    /// Each caller says for itself what it does when an install has not begun,
+    /// here where a test starts no installer.
+    #[test]
+    fn each_caller_says_what_it_does_when_an_install_has_not_begun() {
+        type Start = fn(&std::path::Path, Option<&str>) -> Result<()>;
+        let asks: [(Start, WhenHeld); 2] = [
+            (spawn_update_with_watch, WhenHeld::PutOff),
+            (spawn_installer_with_watch, WhenHeld::GoOn),
+        ];
+        let package = std::path::Path::new("no-package.msi");
+        for (start, when_held) in asks {
+            let said = start(package, Some("agent-v0.4.999")).expect_err("a test installs nothing");
+            assert_eq!(
+                said.to_string(),
+                format!("no install in a test: Some(\"agent-v0.4.999\"), {when_held:?}")
+            );
+        }
+    }
+
+    /// An update begins with its copy, or not at all: no attempt is recorded then,
+    /// so no cooldown runs and no try counts, no installer starts, and the
+    /// download goes. The next try goes through.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn an_update_begins_with_its_copy_or_not_at_all() {
+        for kind in Kind::STOP_A_READ {
+            let (_install, exe, installer) = installed_and_downloaded();
+            let holder = Holder::of(&exe, kind);
+            let (own, package) = (exe.clone(), installer.clone());
+            let put_off = within(crate::post_install::HELD_WAIT + AT_ONCE, move || {
+                spawn_watched_with(
+                    &package,
+                    Some("agent-v0.4.999"),
+                    WhenHeld::PutOff,
+                    || Ok(own.clone()),
+                    || panic!("an attempt was recorded"),
+                    |_, _| panic!("an installer was started"),
+                )
+            });
+            let e = put_off
+                .unwrap_or_else(|| panic!("{kind:?}: waited for the other program"))
+                .expect_err("nothing to copy");
+            assert!(e.is::<NotBegun>(), "{kind:?}: {e:#}");
+            assert!(no_wait::comes_from_held(&e), "{kind:?}: {e:#}");
+            assert!(format!("{e:#}").contains("roomlerd.exe"), "{e:#}");
+            assert!(!installer.exists(), "{kind:?}: the download was left");
+            // Put off, it is no failed update, and nobody is called to look.
+            assert_eq!(failed_spawn_words("0.4.1", "agent-v0.4.999", &e), None);
+
+            drop(holder);
+            let (_folder, _, installer) = installed_and_downloaded();
+            let mut recorded = false;
+            let tried = spawn_watched_with(
+                &installer,
+                Some("agent-v0.4.999"),
+                WhenHeld::PutOff,
+                || Ok(exe.clone()),
+                || {
+                    // The copy is made before anything says that an install began.
+                    let copy = installer.with_file_name("roomlerd-watch.exe");
+                    assert!(copy.is_file(), "no copy yet");
+                    recorded = true;
+                },
+                |_, _| bail!("no installer in a test"),
+            );
+            assert!(recorded, "{kind:?}: free again, and not begun");
+            let e = tried.expect_err("the installer's own error");
+            assert!(!e.is::<NotBegun>(), "{e:#}");
+            assert!(failed_spawn_words("0.4.1", "agent-v0.4.999", &e).is_some());
+            discard_staging(&installer);
+        }
+    }
+
+    /// A rollback has one try, and it goes on ([`WhenHeld::GoOn`]).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_rollback_goes_on_while_another_program_has_the_daemons_file() {
+        let (_install, exe, installer) = installed_and_downloaded();
+        let _holder = Holder::of(&exe, Kind::Batch);
+        let package = installer.clone();
+        let (tx, steps) = std::sync::mpsc::channel();
+        let gone_on = within(crate::post_install::HELD_WAIT * 2 + AT_ONCE, move || {
+            let mark = tx.clone();
+            spawn_watched_with(
+                &package,
+                Some("agent-v0.4.1"),
+                WhenHeld::GoOn,
+                || Ok(exe.clone()),
+                || mark.send("recorded").expect("send"),
+                |_, _| {
+                    tx.send("installer").expect("send");
+                    Ok(InstallerSpawn {
+                        pid: 0,
+                        already_exited: false,
+                    })
+                },
+            )
+        });
+        gone_on
+            .expect("waited for the other program")
+            .expect("the installer runs, with a watcher or not");
+        assert_eq!(steps.iter().collect::<Vec<_>>(), ["recorded", "installer"]);
+        assert!(
+            installer.is_file(),
+            "the installer that runs keeps its file"
+        );
+        discard_staging(&installer);
+    }
+
+    /// One deadline is for the whole copy. With a runtime library in use there is
+    /// no copy to start: the watcher is the installed EXE, and the library is said.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_library_in_use_leaves_the_installed_exe_as_the_watcher() {
+        let (install, exe, installer) = installed_and_downloaded();
+        let from = |lib: &str| install.path().join(lib);
+        for lib in WATCHER_RUNTIME_LIBS {
+            std::fs::write(from(lib), lib.as_bytes()).expect("write a library");
+        }
+        let limit = Duration::from_millis(300);
+        for (lib, kind) in [
+            (WATCHER_RUNTIME_LIBS[0], Kind::Batch),
+            (WATCHER_RUNTIME_LIBS[2], Kind::Rwh),
+        ] {
+            let _holder = Holder::of(&from(lib), kind);
+            let (own, package) = (exe.clone(), installer.clone());
+            let program = within(limit + AT_ONCE, move || {
+                stage_watcher_exe_with(&own, &package, true, Deadline::after(limit))
+            });
+            let program = program.expect("waited for the other program");
+            assert!(!program.staged, "{program:?}");
+            assert_eq!((&program.launch, &program.exe), (&exe, &exe));
+            let why = program.held.expect("a library was in use");
+            assert!(no_wait::comes_from_held(&why), "{why:#}");
+            assert!(format!("{why:#}").contains(lib), "{why:#}");
+        }
+        discard_staging(&installer);
+    }
+
+    /// What a check, a push and a person's `self-update` install can be put off,
+    /// and the crash-loop rollback goes on. Which of the two each caller asks for
+    /// is read from the source, since none of them installs in a test.
+    fn asks_for_the_wrong_install(updater: &str, app: &str) -> Option<&'static str> {
+        const PUT_OFF: &str = "spawn_update_with_watch";
+        const GO_ON: &str = "spawn_installer_with_watch";
+        let body = |source: &str, signature: &str| {
+            let from = &source[source.find(signature).expect(signature)..];
+            from[..from.find("\n}\n").expect("its end")].to_string()
+        };
+        // Whether the function calls or hands on `right`, and never the other.
+        let only = |body: &str, right: &str| {
+            let other = if right == PUT_OFF { GO_ON } else { PUT_OFF };
+            let code = body.lines().filter(|l| !l.trim_start().starts_with("//"));
+            let code = code.collect::<Vec<_>>().join("\n");
+            code.matches(right).count() == 1 && !code.contains(other)
+        };
+        let rollback = body(updater, "pub async fn start_a_rollback(");
+        let (mut calls, own_call) = (Vec::new(), "updater::start_a_rollback(");
+        for call in [own_call, "updater::spawn_"] {
+            calls.extend(app.match_indices(call).map(|(at, _)| &app[at..]));
+        }
+        let of_app = |call: &str| calls.iter().filter(|c| c.starts_with(call)).count();
+        if !only(&body(updater, "async fn act_on_outcome("), PUT_OFF) {
+            Some("a check's or a push's update")
+        } else if !only(&body(app, "async fn self_update_cmd("), PUT_OFF) {
+            Some("`self-update`")
+        } else if !only(&rollback, GO_ON) {
+            Some("the rollback")
+        } else if !rollback.contains("spawn_blocking(") {
+            Some("the rollback, on a thread that others need")
+        } else if of_app(own_call) != 1 || calls.len() != 2 {
+            Some("an install of app.rs's own")
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn each_caller_of_the_two_installs_asks_for_its_own() {
+        let read = |source: &str| source.replace("\r\n", "\n");
+        let updater = read(include_str!("updater.rs"));
+        let app = read(include_str!("app.rs"));
+        assert_eq!(asks_for_the_wrong_install(&updater, &app), None);
+
+        // Either one swapped is found, and a call that goes around the two.
+        let (put_off, go_on) = ("spawn_update_with_watch", "spawn_installer_with_watch");
+        let swapped = |source: &str, at: &str, from: &str, to: &str| {
+            let (before, rest) = source.split_at(source.find(at).expect(at));
+            assert!(rest.contains(from));
+            format!("{before}{}", rest.replacen(from, to, 1))
+        };
+        for (updater, app, wrong) in [
+            (
+                swapped(&updater, "async fn act_on_outcome(", put_off, go_on),
+                app.clone(),
+                "a check's or a push's update",
+            ),
+            (
+                updater.clone(),
+                swapped(
+                    &app,
+                    "async fn self_update_cmd(",
+                    "updater::spawn_update_with_watch",
+                    "updater::spawn_installer_with_watch",
+                ),
+                "`self-update`",
+            ),
+            (
+                swapped(&updater, "pub async fn start_a_rollback(", go_on, put_off),
+                app.clone(),
+                "the rollback",
+            ),
+            (
+                updater.clone(),
+                app.replacen(
+                    "updater::start_a_rollback(",
+                    "updater::spawn_installer_with_watch(",
+                    1,
+                ),
+                "an install of app.rs's own",
+            ),
+        ] {
+            assert_eq!(asks_for_the_wrong_install(&updater, &app), Some(wrong));
+        }
+    }
+
+    /// The rollback's start says for itself that it goes on, and its end is the
+    /// caller's to read.
+    #[tokio::test]
+    async fn the_rollbacks_start_goes_on_and_answers() {
+        let said = start_a_rollback("no-package.msi".into(), "agent-v0.4.1".into())
+            .await
+            .expect_err("a test installs nothing");
+        let went_on = "no install in a test: Some(\"agent-v0.4.1\"), GoOn";
+        assert_eq!(said.to_string(), went_on);
+    }
+
+    /// The step that installs can ask for a file for some seconds, so it is not on
+    /// a thread that other work needs. Here there is one such thread, and what the
+    /// step waits for comes from there.
+    #[tokio::test]
+    async fn the_step_that_installs_is_not_on_a_thread_that_others_need() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (others, from_others) = std::sync::mpsc::channel();
+        tokio::spawn(async move { others.send(()) });
+        let exits = act_on_outcome_aside(
+            CheckOutcome::UpdateReady {
+                current: "0.4.216".into(),
+                latest: "agent-v0.4.217".into(),
+                installer_path: PathBuf::from("staged-installer.msi"),
+            },
+            &shutdown_tx,
+            move |_, _| {
+                let went_on = from_others.recv_timeout(Duration::from_secs(10)).is_ok();
+                assert!(went_on, "nothing else ran beside it");
+                Ok(())
+            },
+        )
+        .await;
+        assert!(exits && *shutdown_rx.borrow(), "the installer is running");
     }
 
     /// #4302 — the libraries go beside the copy only in a staging dir of ours,

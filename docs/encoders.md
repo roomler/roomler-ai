@@ -1386,6 +1386,14 @@ something holds its pipe is a unit test with a real process on each OS.
   would show it.
 - **A report lost to the bound on the read** reads as a clean exit with no report: no second
   run, and in `base` no hardware until a later try or the next start.
+- **A child that was not started, on Windows, because another program has our program's file
+  open** (`Ending::Held`) says nothing about the host, in any phase. Our program never waits for
+  another program that has a file open: the daemon asks for it for at most 5 s with an open that
+  answers at once (`kept_for_the_start`, over `no_wait::keep`), or until a session asks for the
+  host, and keeps it open across the start. No cell is denied and nothing is cached for such a
+  child, and [the same try](#a-host-that-ran-out-of-time-gets-another-try) is made again after a
+  minute. A `gpu-cross` or a `gpu-shared` one leaves its question open: the next session asks
+  again.
 
 ### A host that ran out of time gets another try
 
@@ -1435,6 +1443,7 @@ sequenceDiagram
 | `base` gave up and any of its runs hung or was cut off, or it passed its budget | out of time: no hardware | **yes** |
 | A `444` or `gpu` child hung or was cut off | out of time: short by those forms | **yes** |
 | A child that would not die | out of time: short by the Media Foundation cells, whatever else it left | **yes** |
+| A child that was not started (`Ending::Held`), and none that ran out of time | not time, and no word about the host | **yes**, the same row again after 1 min |
 
 **The table** ([`LADDER`](../agents/roomlerd/src/encode/caps.rs#L3381)). Each try is a whole probe, `base` and then `444`
 and `gpu`, because its answer has to stand alone. A later try has an answer in force to fall

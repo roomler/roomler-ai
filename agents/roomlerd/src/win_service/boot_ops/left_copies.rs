@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use roomler_boot_ops::pending_ops;
 use roomler_node_core::machine_tree::{FileId, HeldPath};
+use roomler_node_core::no_wait::Deadline;
 
 use super::{Here, LOOK_AGAIN, LOOK_EVERY, Machine};
 
@@ -193,8 +194,9 @@ impl LeftCopies {
 }
 
 /// Our folder below `base`, reached by handle; `None` where it is not there.
+/// One deadline for the way there and the caller's own open in it.
 fn folder_below(base: &Path) -> Result<Option<HeldPath>, String> {
-    HeldPath::base(base)
+    HeldPath::base_until(base, Deadline::for_a_start())
         .and_then(|base| base.open_dir(crate::updater::INSTALL_FOLDER_NAME))
         .map_err(|why| why.to_string())
 }

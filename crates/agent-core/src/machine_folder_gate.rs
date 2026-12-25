@@ -37,7 +37,7 @@
 //! `std::fs` or `tokio::fs`, one of [`TYPE_WRITES`] (`File::create`,
 //! `OpenOptions::new`, `DirBuilder::new`, `tempfile`'s
 //! `Builder::tempdir_in` and `NamedTempFile::persist`, …),
-//! `machine_tree::create_fresh`, or one of the Win32 calls in
+//! one of [`OUR_WRITES`], or one of the Win32 calls in
 //! [`OS_WRITES`]; called, or passed as a value; by its path, imported by
 //! name, or renamed; and a call of a method of [`METHOD_WRITES`]
 //! (`.tempdir_in`, `.persist`, …), whatever its receiver; in a macro's
@@ -190,8 +190,10 @@ const OS_WRITES: &[&str] = &[
     "SetNamedSecurityInfoW",
 ];
 
-/// `machine_tree`'s new file by path: the by-path branches' own helper.
-const CREATE_FRESH: &str = "create_fresh";
+/// Our own by path: `machine_tree`'s new file, the by-path branches' own
+/// helper, and `no_wait`'s open of an entry as itself, with the access its
+/// caller names.
+const OUR_WRITES: &[&str] = &["create_fresh", "open_itself"];
 
 /// Why a row's writes stay by path.
 #[derive(Clone, Copy, Debug)]
@@ -327,7 +329,7 @@ const BY_PATH: &[Row] = &[
     (
         "crates/agent-core/src/machine_tree.rs",
         "win::open_as",
-        &["OpenOptions::new"],
+        &["open_itself"],
         Why::Switch(
             "an open by path, asked for the owner and the DACL only by `open_by_walk` with the \
              switch at 0; every other caller reads",
@@ -848,7 +850,7 @@ impl Imports {
                 });
                 if let Some(module) = module {
                     Some(format!("{module}::{one}"))
-                } else if OS_WRITES.contains(&one.as_str()) || one == CREATE_FRESH {
+                } else if [OS_WRITES, OUR_WRITES].concat().contains(&one.as_str()) {
                     Some(one.clone())
                 } else {
                     None
@@ -859,7 +861,7 @@ impl Imports {
                     Some(format!("fs::{last}"))
                 } else if TYPE_WRITES.contains(&(module.as_str(), last.as_str())) {
                     Some(format!("{module}::{last}"))
-                } else if OS_WRITES.contains(&last.as_str()) || last == CREATE_FRESH {
+                } else if [OS_WRITES, OUR_WRITES].concat().contains(&last.as_str()) {
                     Some(last.clone())
                 } else {
                     None
@@ -936,7 +938,7 @@ fn fixtures_only(meta: &syn::Meta) -> bool {
 }
 
 /// Is the thing these attributes sit on in a Windows product build?
-fn product(attrs: &[syn::Attribute]) -> bool {
+pub(crate) fn product(attrs: &[syn::Attribute]) -> bool {
     compiled(attrs, Build::Windows)
         && !attrs.iter().any(|attr| {
             attr.path().is_ident("cfg")
@@ -1107,7 +1109,7 @@ fn returns_path(sig: &syn::Signature) -> bool {
 }
 
 /// The name of the type an `impl` is for.
-fn self_type(ty: &syn::Type) -> String {
+pub(crate) fn self_type(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Path(p) => p
             .path

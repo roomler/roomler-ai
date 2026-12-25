@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::machine_tree::held::Refusal;
-use crate::machine_tree::{HeldPath, Seal};
+use crate::machine_tree::{HeldPath, Seal, Why};
 
 #[cfg(test)]
 mod tests;
@@ -136,13 +136,16 @@ impl HeldLogDir {
         let Ok(entries) = self.act(HeldPath::entries) else {
             return;
         };
+        let Ok(pass) = self.act(HeldPath::for_one_pass) else {
+            return;
+        };
         for entry in entries {
             if !entry.is_dir
                 && !entry.is_link
                 && super::is_pruned(&entry.name)
                 && entry.modified_unix < cutoff
             {
-                let _ = self.act(|held| held.remove_file(&entry.name));
+                let _ = pass.remove_file(&entry.name);
             }
         }
     }
@@ -161,6 +164,8 @@ impl HeldLogDir {
         let held = Arc::clone(&self.lock());
         let refused = match act(&held) {
             Ok(done) => return Ok(done),
+            // Another walk of the folder would only ask for as long again.
+            Err(refused) if matches!(refused.why, Why::Held) => return Err(refused.into()),
             Err(refused) => refused,
         };
         let Ok(again) = walk(&self.dir) else {

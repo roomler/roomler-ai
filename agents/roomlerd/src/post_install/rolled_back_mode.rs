@@ -35,8 +35,8 @@
 //! the rollback's, or is written over by it.
 
 use super::missing_service::{
-    Before, INSTALLER_POLL, INSTALLER_QUIET_BUDGET, RegisterHandle, ServiceBefore, answered,
-    watch_service,
+    Before, ENABLE, INSTALLER_POLL, INSTALLER_QUIET_BUDGET, Patience, RegisterHandle,
+    ServiceBefore, answered, in_use, watch_service,
 };
 use super::{InstallOutcome, InstallStatus, ServiceSettle};
 use std::time::Duration;
@@ -57,13 +57,25 @@ pub(super) struct LastSwitch {
     pub(super) at_unix: i64,
 }
 
+/// What a read of that record gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Recorded {
+    /// `None`: there is none, or none to trust.
+    Is(Option<LastSwitch>),
+    /// Another program has it open: what it says is not known now, and may be a
+    /// moment later.
+    InUse,
+}
+
 /// An install that failed, as the watcher found it when it knew.
 pub(super) struct FailedInstall {
     /// The service before it, as the updater read it.
     pub(super) before: ServiceBefore,
     /// When the watcher started, moments after the installer.
     pub(super) started_unix: u64,
-    pub(super) last_switch: Option<LastSwitch>,
+    /// When it knew, moments after the installer's end.
+    pub(super) ended_unix: Option<u64>,
+    pub(super) last_switch: Recorded,
 }
 
 /// The install `watch` has just written `outcome` for, when its rollback can have
@@ -74,7 +86,7 @@ pub(super) fn rolled_back_install(
     per_machine: bool,
     outcome: &InstallOutcome,
     before: Option<ServiceBefore>,
-    last_switch: impl FnOnce() -> Option<LastSwitch>,
+    last_switch: impl FnOnce() -> Recorded,
 ) -> Option<FailedInstall> {
     let before = before.filter(|before| before.system_context == Some(true))?;
     let rolled_back = outcome.status == InstallStatus::InstallerFailed
@@ -82,6 +94,7 @@ pub(super) fn rolled_back_install(
     (per_machine && rolled_back).then(|| FailedInstall {
         before,
         started_unix: outcome.started_unix,
+        ended_unix: outcome.finished_unix,
         last_switch: last_switch(),
     })
 }
@@ -91,14 +104,17 @@ pub(super) fn rolled_back_install(
 pub(super) trait ModeHandle: RegisterHandle {
     /// The service as it is now, read as the updater read it before the install.
     fn service_now(&mut self) -> ServiceBefore;
-    /// The product's record of the last switch, if there is one to trust.
-    fn last_switch(&mut self) -> Option<LastSwitch>;
+    /// The product's record of the last switch.
+    fn last_switch(&mut self) -> Recorded;
 }
 
 /// Turn SystemContext on again, with the installed product's own verb, when it
 /// was on before a failed install and that install's rollback turned it off.
-/// `say` gets each thing worth a place in the record. The answer is how the
-/// service ended, when the verb was run.
+/// `say` gets each thing worth a place in the record, and `None` where that is
+/// only to be written again ([`Patience::again`]). What another program has open,
+/// the record of the last switch or the binary, is asked for again; before each
+/// ask of the binary everything else is looked at again too. The answer is how
+/// the service ended, when the verb was asked for.
 pub(super) fn put_the_mode_back(
     name: &str,
     host: &mut impl ModeHandle,
@@ -106,7 +122,7 @@ pub(super) fn put_the_mode_back(
     failed: &FailedInstall,
     elapsed: impl Fn() -> Duration,
     pause: impl Fn(Duration),
-    mut say: impl FnMut(&str),
+    mut say: impl FnMut(Option<String>),
 ) -> Option<ServiceSettle> {
     let before = &failed.before;
     let was_on = before.state == Before::Registered && before.system_context == Some(true);
@@ -115,61 +131,123 @@ pub(super) fn put_the_mode_back(
     if !was_on || !wanted || host.service_now().system_context == Some(true) {
         return None;
     }
-    let mut leave = |why: &str| {
-        say(&format!(
-            "SystemContext was on before the install, and it is left as it is: {why}"
-        ));
-        None
+    let mut patience = Patience::new();
+    let last = match last_switch_then(failed, host, &mut patience, &elapsed, &pause, &mut say) {
+        Recorded::Is(last) => last,
+        Recorded::InUse => return leave(&mut say, RECORD_IN_USE),
     };
-
     // Somebody else's doing, whatever happens next.
     let since = i64::try_from(failed.started_unix).unwrap_or(i64::MAX);
-    let by_the_rollback = failed
-        .last_switch
-        .as_ref()
-        .is_some_and(|last| last.turned_off && last.at_unix >= since);
-    if !by_the_rollback {
-        return leave("the last switch on record is not this install's rollback");
+    let until = match (&failed.last_switch, failed.ended_unix) {
+        // Read later than the verdict: a switch from after the install is a
+        // person's.
+        (Recorded::InUse, Some(ended)) => i64::try_from(ended).unwrap_or(i64::MAX),
+        _ => i64::MAX,
+    };
+    let by_the_rollback =
+        |last: &LastSwitch| last.turned_off && last.at_unix >= since && last.at_unix <= until;
+    if !last.as_ref().is_some_and(by_the_rollback) {
+        return leave(
+            &mut say,
+            "the last switch on record is not this install's rollback",
+        );
     }
+    let last = Recorded::Is(last);
 
-    // Another installer at work may be about to decide the mode itself.
-    let from = elapsed();
-    while host.installer_running() {
-        let waited = elapsed().saturating_sub(from);
-        if waited >= INSTALLER_QUIET_BUDGET {
-            return leave(&format!(
-                "Windows Installer still ran {} s later",
-                waited.as_secs()
+    let mut quiet = INSTALLER_QUIET_BUDGET;
+    let mut said = false;
+    loop {
+        // Another installer at work may be about to decide the mode itself.
+        let (from, had) = (elapsed(), quiet);
+        while host.installer_running() {
+            quiet = had.saturating_sub(elapsed().saturating_sub(from));
+            if quiet.is_zero() {
+                let waited = INSTALLER_QUIET_BUDGET.as_secs();
+                let why = format!("Windows Installer still ran {waited} s later");
+                return leave(&mut say, &why);
+            }
+            pause(INSTALLER_POLL);
+        }
+
+        let now = host.service_now();
+        match (now.state, now.system_context) {
+            (_, Some(true)) => return None,
+            (Before::Registered, Some(false)) => {}
+            (Before::Disabled, _) => return leave(&mut say, "the service is disabled now"),
+            (Before::Absent, _) => return leave(&mut say, "the service is not registered now"),
+            (Before::Registered | Before::Unreadable, _) => {
+                return leave(&mut say, "the service could not be read");
+            }
+        }
+        let began = elapsed();
+        let read = host.last_switch();
+        if read == Recorded::InUse {
+            if patience.again(RECORD, RECORD_IN_USE, began, &elapsed, &pause, &mut say) {
+                continue;
+            }
+            return leave(&mut say, RECORD_IN_USE);
+        }
+        if read != last {
+            return leave(&mut say, "it was switched again after the install");
+        }
+        let Some(exe) = host.installed_exe() else {
+            return leave(&mut say, "the installed roomlerd.exe is not there");
+        };
+
+        if !said {
+            said = true;
+            tracing::warn!(
+                service = name,
+                "post-install: the failed install's rollback turned SystemContext off, turning it on again"
+            );
+            say(Some(
+                "SystemContext was on before the install, and the install's rollback turned it off"
+                    .to_string(),
             ));
         }
-        pause(INSTALLER_POLL);
-    }
-
-    let now = host.service_now();
-    match (now.state, now.system_context) {
-        (_, Some(true)) => return None,
-        (Before::Registered, Some(false)) => {}
-        (Before::Disabled, _) => return leave("the service is disabled now"),
-        (Before::Absent, _) => return leave("the service is not registered now"),
-        (Before::Registered | Before::Unreadable, _) => {
-            return leave("the service could not be read");
+        let answer = host.enable_system_context(&exe);
+        match in_use(&answer) {
+            Some(why) if patience.again(ENABLE, why, began, &elapsed, &pause, &mut say) => {}
+            Some(_) => break,
+            None => {
+                say(Some(answered(ENABLE, &answer)));
+                break;
+            }
         }
     }
-    if host.last_switch() != failed.last_switch {
-        return leave("it was switched again after the install");
-    }
-    let Some(exe) = host.installed_exe() else {
-        return leave("the installed roomlerd.exe is not there");
-    };
-
-    tracing::warn!(
-        service = name,
-        "post-install: the failed install's rollback turned SystemContext off, turning it on again"
-    );
-    say("SystemContext was on before the install, and the install's rollback turned it off");
-    let answer = host.enable_system_context(&exe);
-    say(&answered("enable-system-context", &answer));
     Some(watch_service(name, host, &elapsed, &pause))
+}
+
+const RECORD: &str = "the record of the last switch";
+const RECORD_IN_USE: &str = "the record of the last switch is in use in another program";
+
+/// The mode stays as it is, and `say` gets why.
+fn leave(say: &mut impl FnMut(Option<String>), why: &str) -> Option<ServiceSettle> {
+    say(Some(format!(
+        "SystemContext was on before the install, and it is left as it is: {why}"
+    )));
+    None
+}
+
+/// What the record of the last switch said when the verdict was known, or, where
+/// it was in use then, says as soon as it can be read.
+fn last_switch_then(
+    failed: &FailedInstall,
+    host: &mut impl ModeHandle,
+    patience: &mut Patience,
+    elapsed: &impl Fn() -> Duration,
+    pause: &impl Fn(Duration),
+    say: &mut impl FnMut(Option<String>),
+) -> Recorded {
+    let mut last = failed.last_switch.clone();
+    let mut began = elapsed();
+    while last == Recorded::InUse
+        && patience.again(RECORD, RECORD_IN_USE, began, elapsed, pause, say)
+    {
+        began = elapsed();
+        last = host.last_switch();
+    }
+    last
 }
 
 #[cfg(test)]

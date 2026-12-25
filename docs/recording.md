@@ -642,6 +642,11 @@ Both token launches use `CreateProcessAsUserW` with a **bounded handle list**
 (stdin, stdout, stderr and nothing else), and the recorder's stderr is copied
 into the daemon's log: a service has no stderr of its own to share.
 
+Our program never waits for another program that has a file open. On Windows the
+daemon asks for `roomlerd.exe` for at most 5 s with an open that answers at once,
+and keeps it open across the start (`kept_for_the_start`,
+`agents/roomlerd/src/recording/launch.rs`). A launch that was refused for it says so.
+
 - ⚠️ **A restricted copy, not the linked token.** An elevated
   administrator's token links to the filtered one, but without `SeTcb`
   (a worker has none) `TokenLinkedToken` hands back an identification-level

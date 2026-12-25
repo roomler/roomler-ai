@@ -12118,10 +12118,16 @@ Crate: `windows-service = "0.7"` for the SCM lifecycle.
     None for the 0xFFFFFFFF "no active session" sentinel.
   - `query_user_token(session_id)` wraps `WTSQueryUserToken`; tolerates
     ERROR_NO_TOKEN and returns None for the M3 SYSTEM-context case.
-  - `unsafe spawn_in_session(token, exe, args)` calls
+  - `unsafe spawn_in_session(token, exe, args, until)` calls
     `CreateEnvironmentBlock` + `CreateProcessAsUserW` with
-    CREATE_UNICODE_ENVIRONMENT + CREATE_NEW_CONSOLE; attaches to
+    CREATE_UNICODE_ENVIRONMENT + CREATE_NO_WINDOW; attaches to
     `winsta0\default` desktop. Returns `OwnedProcess`.
+  - Our program never waits for another program that has a file open. The host
+    opens the EXE first and keeps it open across `CreateProcess*`
+    (`no_wait::keep`, `crates/agent-core/src/no_wait.rs`). A start that it
+    refused for that is tried again every 2 s and is no failure of the worker
+    (`note_failed_start`), and neither is a worker that left because its config
+    was in use (`CONFIG_IN_USE_EXIT_CODE`).
   - `OwnedHandle` / `OwnedProcess` / `EnvBlock` RAII wrappers — no
     handle leaks even on `?` early returns.
   - `decide_spawn(active, current_worker_session) →
@@ -12254,7 +12260,8 @@ sequenceDiagram
   recorder test pins the order.
 - The wait hint is `supervisor::SHUTDOWN_BOUND` plus 10 s. The bound is one poll
   interval, plus the graceful budget, plus the terminate wait, so raising any of
-  those raises the hint with it.
+  those raises the hint with it. What a pass asks for files that another program
+  has open (`PASS_ASKS`, 2 s) is in it too.
 - ⚠️ Field case, CORPLAP-3 on 0.4.126: a stop took 2.31 s, and the SYSTEM task
   running `Restart-Service Roomler -Force` exited 1 that same second. The device
   was offline for 10 min 24 s. The same restart earlier that day took 1.74 s and

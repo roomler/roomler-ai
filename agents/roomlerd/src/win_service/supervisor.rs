@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use roomler_node_core::no_wait::{self, Deadline};
+
 use super::stop_event::HostStopEvent;
 
 use windows_sys::Win32::Foundation::{
@@ -292,16 +294,31 @@ fn encode_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// `exe`, open in this process across its start, which then waits for no other
+/// program ([`no_wait::keep`]).
+fn keep_to_start(exe: &Path, until: Deadline) -> Result<no_wait::Kept> {
+    no_wait::keep(exe, no_wait::Use::Start, until)
+        .with_context(|| format!("{} was not started", exe.display()))
+}
+
 /// Spawn `<exe> <args>` in the user session whose `token` we hold.
 /// Caller is responsible for closing the returned PROCESS_INFORMATION
 /// handles (we do this via [`OwnedProcess`]).
+///
+/// An error that [`no_wait::comes_from_held`]: another program has `exe` open
+/// and has not let go by `until`. Nothing was started, and nothing failed.
 ///
 /// # Safety
 /// `token` must be a valid Win32 user token (typically from
 /// [`query_user_token`]); the function dereferences the raw HANDLE
 /// when handing it to `CreateProcessAsUserW`. Marked unsafe so the
 /// caller's contract about `token`'s liveness is explicit.
-pub unsafe fn spawn_in_session(token: HANDLE, exe: &Path, args: &[&str]) -> Result<OwnedProcess> {
+pub unsafe fn spawn_in_session(
+    token: HANDLE,
+    exe: &Path,
+    args: &[&str],
+    until: Deadline,
+) -> Result<OwnedProcess> {
     let env = EnvBlock::for_token(token).context("CreateEnvironmentBlock")?;
 
     // CreateProcessAsUserW takes the command line in a single mutable
@@ -332,6 +349,7 @@ pub unsafe fn spawn_in_session(token: HANDLE, exe: &Path, args: &[&str]) -> Resu
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
+    let _kept = keep_to_start(exe, until)?;
     // SAFETY: All buffers are alive for the duration of the call;
     // out-params are valid mutable pointers; flags are documented.
     let ok = unsafe {
@@ -685,12 +703,18 @@ pub(super) const WORKER_GRACEFUL_STOP_BUDGET: Duration = Duration::from_secs(8);
 /// would otherwise hold the whole service stop open.
 const NETD_REAP_WAIT: Duration = TERMINATE_WAIT;
 
+/// The longest one pass of the loop asks for files that another program has
+/// open: [`no_wait::START_WAIT`] for each group of them.
+const PASS_ASKS: Duration = no_wait::START_WAIT.saturating_mul(8);
+
 /// #2010 — the longest this supervisor's shutdown takes from the moment Stop or
 /// Preshutdown is posted: up to one [`POLL_INTERVAL`] before the loop sees it,
-/// the crash sweep a start waits for (#3799), the graceful budget, then
+/// what that pass asks for files another program has open ([`PASS_ASKS`]), the
+/// crash sweep a start waits for (#3799), the graceful budget, then
 /// `TerminateProcess` and its reap wait, then netd's kill and its reap wait
 /// (#2087). The `STOP_PENDING` wait hint is built from this and grows with it.
 pub(super) const SHUTDOWN_BOUND: Duration = POLL_INTERVAL
+    .saturating_add(PASS_ASKS)
     .saturating_add(crash_sweep::BEFORE_START_WAIT)
     .saturating_add(WORKER_GRACEFUL_STOP_BUDGET)
     .saturating_add(TERMINATE_WAIT)
@@ -1003,6 +1027,11 @@ pub(crate) fn config_opens_in(
 /// config is taken only through `machine_tree::private_machine_config`: the
 /// chain repaired first, then checked. The SYSTEM profile's own config is a
 /// read open, as before: only SYSTEM and Administrators may write that profile.
+/// A machine config that another program has open is [`Refusal::Held`]: there,
+/// and not judged. The ladder goes to no other config then, and the worker does
+/// not run this one.
+///
+/// [`Refusal::Held`]: roomler_node_core::machine_tree::Refusal::Held
 pub(crate) fn rung(
     tree: &roomler_node_core::machine_tree::MachineTree,
     switches: roomler_node_core::machine_tree::Switches,
@@ -1031,19 +1060,28 @@ fn restorable_copy(tree: &roomler_node_core::machine_tree::MachineTree) -> bool 
         && crate::config::machine_previous_copy(tree) == crate::config::PreviousCopy::Enrolled
 }
 
-/// [`rung`] as a yes or no.
+/// [`rung`] as a yes or no: whether this is the config to go by. One that
+/// another program has open is.
 pub(crate) fn rung_opens(
     tree: &roomler_node_core::machine_tree::MachineTree,
     switches: roomler_node_core::machine_tree::Switches,
     path: &std::path::Path,
 ) -> bool {
-    rung(tree, switches, path).is_ok()
+    use roomler_node_core::machine_tree::Refusal;
+    matches!(rung(tree, switches, path), Ok(()) | Err(Refusal::Held(_)))
 }
 
 /// #3387 — any of `paths` opens for reading. An open, not `exists()`: a file in
-/// a folder that refuses SYSTEM (#3073) lists, and does not open.
+/// a folder that refuses SYSTEM (#3073) lists, and does not open. One that
+/// another program has open is there, and is no reason to go on to the next.
 fn config_opens(paths: impl IntoIterator<Item = PathBuf>) -> bool {
-    paths.into_iter().any(|p| std::fs::File::open(&p).is_ok())
+    let until = Deadline::after(no_wait::START_WAIT);
+    paths
+        .into_iter()
+        .any(|p| match no_wait::open_to_read(&p, until) {
+            Ok(_) => true,
+            Err(e) => no_wait::is_held(&e),
+        })
 }
 
 /// #3387 — whether the user-context arm spawns with the elevated linked token
@@ -1109,6 +1147,23 @@ pub fn worker_end_is_no_crash(code: u32) -> Option<&'static str> {
     }
 }
 
+/// Whether `code` is a worker's that never ran, because its config was open in
+/// another program ([`crate::daemon_error::ConfigInUse`]).
+fn config_was_in_use(code: u32) -> bool {
+    code == crate::daemon_error::CONFIG_IN_USE_EXIT_CODE as u32
+}
+
+/// The word for the next worker after one that ended with `code` and had been
+/// `handed` the last word: its own, or, when it never ran, the same again, for the
+/// run before it is still the last one.
+pub fn word_after(code: u32, handed: Option<&'static str>) -> Option<&'static str> {
+    if config_was_in_use(code) {
+        handed
+    } else {
+        worker_end_is_no_crash(code)
+    }
+}
+
 /// #3289 — the arguments that carry [`worker_end_is_no_crash`]'s word to the next
 /// worker, and nothing when there is no word.
 pub fn prior_end_args(prior_end: Option<&str>) -> Vec<String> {
@@ -1137,6 +1192,10 @@ pub fn decide_exit_reaction(code: u32, consecutive_failures: u32) -> (ExitReacti
         // external tool spamming this exit code must not create a
         // spawn-kill hot loop.
         (ExitReaction::Backoff(RESPAWN_BACKOFF_INITIAL), 0)
+    } else if config_was_in_use(code) {
+        // Nothing of the build was tried, as for a start whose EXE was held.
+        let (wait, same) = after_failed_start(true, consecutive_failures);
+        (ExitReaction::Backoff(wait), same)
     } else {
         let next = consecutive_failures.saturating_add(1);
         (ExitReaction::Backoff(next_backoff(next)), next)
@@ -1170,6 +1229,8 @@ pub fn decide_exit_reaction(code: u32, consecutive_failures: u32) -> (ExitReacti
 ///   * `daemon_error::NO_ENROLLMENT_EXIT_CODE` (#4028) — the worker's account
 ///     has no enrollment on this device: its state, not a crash. The worker
 ///     records none either (#4023), and the backoff is an exit 1's.
+///   * `daemon_error::CONFIG_IN_USE_EXIT_CODE` — the worker's config was open in
+///     another program, so it never ran.
 pub fn should_record_supervisor_crash(code: u32) -> bool {
     code != 0
         && code != crate::watchdog::STALL_EXIT_CODE as u32
@@ -1178,6 +1239,7 @@ pub fn should_record_supervisor_crash(code: u32) -> bool {
         && code != crate::watchdog::RESTART_REQUESTED_EXIT_CODE as u32
         && code != crate::daemon_error::NO_ENROLLMENT_EXIT_CODE as u32
         && code != SESSION_TEARDOWN_EXIT_CODE
+        && !config_was_in_use(code)
 }
 
 /// Phase 1B (Task 9), #4028 — the crash record of a worker's exit `code`, handed
@@ -1207,6 +1269,61 @@ pub fn next_backoff(consecutive_failures: u32) -> Duration {
         RESPAWN_BACKOFF_CAP
     } else {
         backoff
+    }
+}
+
+/// The wait after a start that made no process, and the ladder's count after
+/// it. `held`: nothing of ours was tried and nothing failed, so the count stays
+/// as it was.
+pub fn after_failed_start(held: bool, consecutive_failures: u32) -> (Duration, u32) {
+    if held {
+        return (RESPAWN_BACKOFF_INITIAL, consecutive_failures);
+    }
+    let next = consecutive_failures.saturating_add(1);
+    (next_backoff(next), next)
+}
+
+/// How often a start that stays held back is said.
+const HELD_SAID_EVERY: Duration = Duration::from_secs(60);
+
+/// [`after_failed_start`] for the start of `what` that ended with `e`, on its
+/// `ladder` (the count, and when the next start is due). The backoff, for the
+/// caller's own line, when the start failed; `None` when the EXE was held,
+/// which is said here, once in [`HELD_SAID_EVERY`] (`said`).
+fn note_failed_start(
+    what: &str,
+    e: &anyhow::Error,
+    ladder: (&mut u32, &mut Option<Instant>),
+    said: &mut Option<Instant>,
+) -> Option<Duration> {
+    let (failures, respawn_at) = ladder;
+    let held = no_wait::comes_from_held(e);
+    let (wait, next) = after_failed_start(held, *failures);
+    *failures = next;
+    *respawn_at = Some(Instant::now() + wait);
+    if !held {
+        return Some(wait);
+    }
+    if said.is_none_or(|at| at.elapsed() >= HELD_SAID_EVERY) {
+        *said = Some(Instant::now());
+        tracing::warn!(
+            what,
+            error = %format!("{e:#}"),
+            again_secs = wait.as_secs(),
+            "supervisor: not started: another program has the file open; it is tried again \
+             until that program lets go, and counts as no failure"
+        );
+    }
+    None
+}
+
+/// A start that `started` says was held back is the answer of its whole
+/// attempt: it goes around [`tunnel_core::env::start_handing_on`]'s second
+/// start, which would ask for the same file.
+fn held_is_the_answer<P>(started: Result<P>) -> Result<Result<P>> {
+    match started {
+        Err(e) if no_wait::comes_from_held(&e) => Ok(Err(e)),
+        started => started.map(Ok),
     }
 }
 
@@ -1257,7 +1374,8 @@ pub fn worker_had_nothing_to_run(code: u32) -> bool {
 ///
 /// - **The alarm** counts the ladder's failures less the nothing-to-run exits
 ///   among them ([`worker_had_nothing_to_run`]), and is due only at an exit it
-///   counts, or at AGENT_DELETED's as before. Such an exit neither adds to that
+///   counts, or at AGENT_DELETED's as before (one whose config was in use is no
+///   failure, and not counted). Such an exit neither adds to that
 ///   count nor starts it again: only what starts the ladder again does (a run
 ///   past [`HEALTHY_UPTIME_THRESHOLD`], an exit that resets it). A spawn that
 ///   fails climbs the ladder, and the alarm counts it, as before.
@@ -1303,7 +1421,7 @@ impl ExitTally {
         };
         let alarm_failures = failures.saturating_sub(self.nothing_to_run);
         let alarm_due = code == crate::watchdog::AGENT_DELETED_EXIT_CODE as u32
-            || (!nothing && alarm_failures >= RESPAWN_ALARM_THRESHOLD);
+            || (!nothing && !config_was_in_use(code) && alarm_failures >= RESPAWN_ALARM_THRESHOLD);
         let way_forward = nothing && !self.said;
         self.said = nothing;
         ExitNotice {
@@ -1441,6 +1559,9 @@ struct NetdChild {
     spawned_at: Option<Instant>,
     consecutive_failures: u32,
     respawn_at: Option<Instant>,
+    /// When a start held back by another program was last said
+    /// ([`note_failed_start`]).
+    held_said: Option<Instant>,
 }
 
 impl NetdChild {
@@ -1450,6 +1571,7 @@ impl NetdChild {
             spawned_at: None,
             consecutive_failures: 0,
             respawn_at: None,
+            held_said: None,
         }
     }
 
@@ -1495,11 +1617,13 @@ impl NetdChild {
         use std::os::windows::process::CommandExt;
         // #5098 — a console of its own with no window, as the worker's: this host
         // has none to share, and what netd starts shares netd's.
-        match std::process::Command::new(exe)
-            .arg("netd")
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-        {
+        let started = keep_to_start(exe, Deadline::for_a_start()).and_then(|_kept| {
+            Ok(std::process::Command::new(exe)
+                .arg("netd")
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?)
+        });
+        match started {
             Ok(c) => {
                 tracing::info!(
                     pid = c.id(),
@@ -1509,10 +1633,11 @@ impl NetdChild {
                 self.spawned_at = Some(Instant::now());
             }
             Err(e) => {
-                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                self.respawn_at = Some(Instant::now() + next_backoff(self.consecutive_failures));
-                tracing::warn!(%e, failures = self.consecutive_failures,
-                    "supervisor: netd spawn failed; backing off");
+                let ladder = (&mut self.consecutive_failures, &mut self.respawn_at);
+                if note_failed_start("netd", &e, ladder, &mut self.held_said).is_some() {
+                    tracing::warn!(%e, failures = self.consecutive_failures,
+                        "supervisor: netd spawn failed; backing off");
+                }
             }
         }
     }
@@ -1600,6 +1725,8 @@ pub fn run(
     let mut last_logged_keep_stream_alive: Option<bool> = None;
     let mut consecutive_failures: u32 = 0;
     let mut respawn_at: Option<Instant> = None;
+    // When a worker's start held back by another program was last said.
+    let mut held_said: Option<Instant> = None;
     // rc.51: throttle for the crash-loop alarm `error!` — emit at most
     // once per minute so a looping host surfaces in log aggregation
     // without flooding it.
@@ -1619,6 +1746,9 @@ pub fn run(
     // #3289 — how the last worker ended, when this host saw it and it was not the
     // worker failing. The next spawn hands it over, however long after.
     let mut prior_end: Option<&'static str> = None;
+    // The word the running worker was started with, for the one after a worker
+    // that never ran ([`word_after`]).
+    let mut handed: Option<&'static str> = None;
     // #3799 — the crash sweep: its thread, the SID of the person whose worker
     // started last, and when that person's ledger was last swept.
     let crash_sweep = crash_sweep::CrashSweep::start();
@@ -1770,7 +1900,7 @@ pub fn run(
                     };
                     let (reaction, next_failures) = decide_exit_reaction(code, prior);
                     consecutive_failures = next_failures;
-                    prior_end = worker_end_is_no_crash(code);
+                    prior_end = word_after(code, handed);
                     let notice = exit_tally.reap(code, prior, next_failures);
                     match reaction {
                         ExitReaction::Respawn => {
@@ -2125,13 +2255,23 @@ pub fn run(
                         // A start that hands the switches on and fails is
                         // followed by today's, in this same attempt, after the
                         // sweep above: the worker must start.
+                        // One deadline for the two: they start one file.
+                        let (exe, args) = (&worker_exe, &spawn_args);
+                        let until = Deadline::for_a_start();
                         let spawned = tunnel_core::env::start_handing_on(
                             &env,
-                            || unsafe {
-                                spawn_in_session_env(spawn_handle, &worker_exe, &spawn_args, &env)
+                            || {
+                                held_is_the_answer(unsafe {
+                                    spawn_in_session_env(spawn_handle, exe, args, &env, until)
+                                })
                             },
-                            || unsafe { spawn_in_session(spawn_handle, &worker_exe, &spawn_args) },
-                        );
+                            || {
+                                held_is_the_answer(unsafe {
+                                    spawn_in_session(spawn_handle, exe, args, until)
+                                })
+                            },
+                        )
+                        .and_then(|started| started);
                         match spawned {
                             Ok(p) => {
                                 tracing::info!(
@@ -2151,7 +2291,7 @@ pub fn run(
                                     spawned_at: Instant::now(),
                                     stop_event: stop_ev,
                                 });
-                                prior_end = None;
+                                handed = prior_end.take();
                                 // rc.51: do NOT reset consecutive_failures
                                 // here — a successful SPAWN is not a healthy
                                 // RUN. The reset is now uptime-gated in the
@@ -2161,15 +2301,17 @@ pub fn run(
                                 respawn_at = None;
                             }
                             Err(e) => {
-                                consecutive_failures = consecutive_failures.saturating_add(1);
-                                let bo = next_backoff(consecutive_failures);
-                                tracing::warn!(
-                                    error = %e,
-                                    consecutive_failures,
-                                    backoff_secs = bo.as_secs(),
-                                    "supervisor: spawn failed; backing off"
-                                );
-                                respawn_at = Some(Instant::now() + bo);
+                                let ladder = (&mut consecutive_failures, &mut respawn_at);
+                                if let Some(bo) =
+                                    note_failed_start("the worker", &e, ladder, &mut held_said)
+                                {
+                                    tracing::warn!(
+                                        error = %e,
+                                        consecutive_failures,
+                                        backoff_secs = bo.as_secs(),
+                                        "supervisor: spawn failed; backing off"
+                                    );
+                                }
                             }
                         }
                     }
@@ -2275,7 +2417,7 @@ pub fn run(
                 // #1683 — same stop event as the user-context arm. The
                 // SystemContext worker runs as SYSTEM, covered by the `SY` ACE
                 // of the event's DACL. `ev_args` owns the strings `spawn_args`
-                // borrows; both outlive the `build_cmdline` call below.
+                // borrows; both outlive the start below.
                 let (stop_ev, ev_args) = stop_event_for_spawn();
                 // FR-97 P4a — the relay this SYSTEM worker asks for the real
                 // Ctrl+Alt+Del, which only this (the service) process can send.
@@ -2289,7 +2431,6 @@ pub fn run(
                 spawn_args.extend(sas_args.iter().map(String::as_str));
                 spawn_args.extend(pin_args.iter().map(String::as_str));
                 spawn_args.extend(end_args.iter().map(String::as_str));
-                let cmdline = winlogon_token::build_cmdline(&worker_exe, &spawn_args);
                 crash_sweep::before_start(crash_sweep.as_ref()); // #3799
                 let res = (|| -> anyhow::Result<Option<OwnedProcess>> {
                     let Some(pid) = winlogon_token::find_winlogon_pid_in_session(sid)
@@ -2299,8 +2440,13 @@ pub fn run(
                     };
                     let token = winlogon_token::open_winlogon_primary_token(pid, sid)
                         .context("open_winlogon_primary_token")?;
-                    let child = winlogon_token::spawn_system_in_session(&token, &cmdline)
-                        .context("spawn_system_in_session")?;
+                    let child = winlogon_token::spawn_system_in_session(
+                        &token,
+                        &worker_exe,
+                        &spawn_args,
+                        Deadline::for_a_start(),
+                    )
+                    .context("spawn_system_in_session")?;
                     let (process, thread, child_pid, _child_sid) = child.into_raw_parts();
                     Ok(Some(OwnedProcess::from_raw_parts(
                         process, thread, child_pid,
@@ -2321,7 +2467,7 @@ pub fn run(
                             spawned_at: Instant::now(),
                             stop_event: stop_ev,
                         });
-                        prior_end = None;
+                        handed = prior_end.take();
                         // rc.51: no consecutive_failures reset here —
                         // the reset is uptime-gated in the reap path.
                         respawn_at = None;
@@ -2337,16 +2483,18 @@ pub fn run(
                         );
                     }
                     Err(e) => {
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        let bo = next_backoff(consecutive_failures);
-                        tracing::warn!(
-                            error = %e,
-                            session_id = sid,
-                            consecutive_failures,
-                            backoff_secs = bo.as_secs(),
-                            "supervisor: SYSTEM-context spawn failed; backing off"
-                        );
-                        respawn_at = Some(Instant::now() + bo);
+                        let ladder = (&mut consecutive_failures, &mut respawn_at);
+                        if let Some(bo) =
+                            note_failed_start("the SYSTEM worker", &e, ladder, &mut held_said)
+                        {
+                            tracing::warn!(
+                                error = %e,
+                                session_id = sid,
+                                consecutive_failures,
+                                backoff_secs = bo.as_secs(),
+                                "supervisor: SYSTEM-context spawn failed; backing off"
+                            );
+                        }
                     }
                 }
             }
@@ -2441,6 +2589,7 @@ pub unsafe fn spawn_in_session_captured(
     cmdline: &str,
     cwd: Option<&Path>,
     with_stdin: bool,
+    until: Deadline,
 ) -> Result<CapturedChild> {
     let env = EnvBlock::for_token(token).context("CreateEnvironmentBlock")?;
 
@@ -2500,6 +2649,7 @@ pub unsafe fn spawn_in_session_captured(
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
+    let kept = keep_named_in(cmdline, until)?;
     // SAFETY: every buffer (the attribute list and the handle array it points
     // at among them) outlives the call; out-params are valid; the flags and the
     // TRUE inherit-handles argument are exactly what the pipe wiring above
@@ -2524,6 +2674,7 @@ pub unsafe fn spawn_in_session_captured(
         let err = unsafe { GetLastError() };
         bail!("CreateProcessAsUserW failed (err {err})");
     }
+    drop(kept);
 
     // Drop OUR write ends and our copy of the child's stdin (NUL, or the
     // stdin pipe's read end) NOW. While this process holds a writer, the
@@ -2539,6 +2690,12 @@ pub unsafe fn spawn_in_session_captured(
         stderr: err_r,
         stdin: parent_in,
     })
+}
+
+/// The program `cmdline` names, open in this process across its start
+/// ([`no_wait::keep_program_of`]).
+fn keep_named_in(cmdline: &str, until: Deadline) -> Result<no_wait::Kept> {
+    no_wait::keep_program_of(cmdline, until).context("the command was not started")
 }
 
 /// The pipe for a child's stdin: `(read, write)`, the WRITE end de-inherited
@@ -2945,6 +3102,7 @@ pub unsafe fn spawn_into_job(
     env: &[(OsString, OsString)],
     with_stdin: bool,
     job: &JobObject,
+    until: Deadline,
 ) -> Result<CapturedChild> {
     let base = match who {
         SpawnAs::User(token) => EnvBlock::for_token(token)
@@ -3023,6 +3181,7 @@ pub unsafe fn spawn_into_job(
         | EXTENDED_STARTUPINFO_PRESENT;
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
+    let kept = keep_named_in(cmdline, until)?;
     // SAFETY: every buffer (the command line, the environment block, the
     // directory, the desktop name, the attribute list and the handle array it
     // points at) outlives the call; out-params are valid; inheritance is on
@@ -3064,6 +3223,7 @@ pub unsafe fn spawn_into_job(
         let err = unsafe { GetLastError() };
         bail!("starting the process failed (err {err})");
     }
+    drop(kept);
     // Owned from here, so every return below closes both handles.
     let process = OwnedProcess::from_raw_parts(pi.hProcess, pi.hThread, pi.dwProcessId);
 
@@ -3158,6 +3318,7 @@ pub(crate) unsafe fn spawn_in_session_env(
     exe: &Path,
     args: &[&str],
     env: &[(OsString, OsString)],
+    until: Deadline,
 ) -> Result<OwnedProcess> {
     // The person's block is copied out and freed at the end of this statement
     // (`EnvBlock`'s Drop); the merged copy lives until the process is created.
@@ -3189,6 +3350,7 @@ pub(crate) unsafe fn spawn_in_session_env(
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
+    let _kept = keep_to_start(exe, until)?;
     // SAFETY: all buffers, `block` among them (a well-formed block, from
     // `merge_env_block`), are alive for the duration of the call; out-params
     // are valid mutable pointers; the flags are `spawn_in_session`'s.
@@ -3782,6 +3944,24 @@ mod tests {
         );
     }
 
+    /// A worker whose config another program had open never ran: it comes back
+    /// after the ladder's first wait each time, and counts nowhere. The word for
+    /// the next worker stays the one of the run before it.
+    #[test]
+    fn a_worker_whose_config_was_in_use_counts_as_nothing() {
+        let code = crate::daemon_error::CONFIG_IN_USE_EXIT_CODE as u32;
+        let first_wait = ExitReaction::Backoff(RESPAWN_BACKOFF_INITIAL);
+        for count in [0, 3, RESPAWN_ALARM_THRESHOLD, 40] {
+            assert_eq!(decide_exit_reaction(code, count), (first_wait, count));
+            let mut tally = ExitTally::default();
+            assert!(!tally.reap(code, count, count).alarm_due, "{count}");
+        }
+        assert!(!should_record_supervisor_crash(code));
+        for word in [None, Some(ENDED_BY_HOST)] {
+            assert_eq!(word_after(code, word), word);
+        }
+    }
+
     /// The bug this fixes: a redundant worker loses the instance-lock check
     /// in milliseconds, so mapping its exit to `Respawn` (no backoff) is an
     /// unbounded hot loop, and mapping it to `Backoff` would climb the crash
@@ -3953,6 +4133,11 @@ mod tests {
 
     #[test]
     fn the_word_travels_only_when_there_is_one() {
+        assert_eq!(
+            word_after(SESSION_TEARDOWN_EXIT_CODE, Some(ENDED_BY_HOST)),
+            Some("session-teardown")
+        );
+        assert_eq!(word_after(1, Some(ENDED_BY_HOST)), None);
         assert!(prior_end_args(None).is_empty());
         assert_eq!(
             prior_end_args(Some(ENDED_BY_HOST)),
@@ -4368,6 +4553,7 @@ mod tests {
                 &env,
                 true,
                 &job,
+                Deadline::for_a_start(),
             )
         }
         .unwrap();
@@ -4404,6 +4590,7 @@ mod tests {
                 &[],
                 false,
                 &job,
+                Deadline::for_a_start(),
             )
         }
         .unwrap();
@@ -4437,6 +4624,7 @@ mod tests {
                 &[],
                 false,
                 &job,
+                Deadline::for_a_start(),
             )
         }
         .unwrap();
@@ -4465,6 +4653,7 @@ mod tests {
                 &[],
                 false,
                 &job,
+                Deadline::for_a_start(),
             )
         }
         .unwrap();
@@ -4500,7 +4689,8 @@ mod tests {
         let token = crate::win_token::restricted_medium_copy().unwrap();
         // SAFETY: `token` is a live primary token, alive across the call.
         let child = unsafe {
-            spawn_in_session_captured(token.raw(), &cmd("ping -n 6 127.0.0.1 >NUL"), None, false)
+            let line = cmd("ping -n 6 127.0.0.1 >NUL");
+            spawn_in_session_captured(token.raw(), &line, None, false, Deadline::for_a_start())
         }
         .unwrap();
         let mut sibling = unbounded_sibling();
@@ -4602,9 +4792,10 @@ mod tests {
             crate::watchdog::AGENT_DELETED_EXIT_CODE as u32,
             crate::watchdog::ALREADY_RUNNING_EXIT_CODE as u32,
             crate::watchdog::RESTART_REQUESTED_EXIT_CODE as u32,
+            crate::daemon_error::CONFIG_IN_USE_EXIT_CODE as u32,
             NO_ENROLLMENT,
         ];
-        assert_eq!(named, [2, 7, 8, 9, 78]);
+        assert_eq!(named, [2, 7, 8, 9, 74, 78]);
         for code in 1..=1024 {
             let records = !named.contains(&code);
             assert_eq!(should_record_supervisor_crash(code), records, "code {code}");
@@ -5011,5 +5202,299 @@ mod tests {
             a_record(false, false).way_forward(),
             "a person's worker started while the host waited names its own way forward"
         );
+    }
+
+    // ─── A program that another program has open ────────────────────────────
+
+    use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+
+    /// What a start that waits for nobody may take on a busy runner.
+    const AT_ONCE: Duration = Duration::from_secs(5);
+
+    /// What the starts below run: it stays for half a minute.
+    const STAYS: [&str; 3] = ["-n", "30", "127.0.0.1"];
+
+    /// A copy of one of Windows' own programs, as an EXE of ours.
+    fn an_exe(dir: &tempfile::TempDir, of: &str) -> PathBuf {
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let exe = dir.path().join("a program.exe");
+        std::fs::copy(PathBuf::from(windows).join("System32").join(of), &exe).unwrap();
+        exe
+    }
+
+    fn own_token() -> OwnedHandle {
+        use windows_sys::Win32::Security::{TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let access = TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY;
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: this process's own token, and a valid out-param.
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) };
+        assert_ne!(ok, 0);
+        OwnedHandle::new(token).unwrap()
+    }
+
+    type Start = fn(&Path, Deadline) -> Result<OwnedProcess>;
+
+    /// Every start of a program of ours in the service host and in what it
+    /// lends its starts to, each with [`STAYS`].
+    const STARTS: &[(&str, Start)] = &[
+        // SAFETY (each): a live token, or none, alive across the call.
+        ("spawn_in_session", |exe, until| unsafe {
+            spawn_in_session(own_token().raw(), exe, &STAYS, until)
+        }),
+        ("spawn_in_session_env", |exe, until| unsafe {
+            let env = [(OsString::from("ROOMLER_TEST"), OsString::from("1"))];
+            spawn_in_session_env(own_token().raw(), exe, &STAYS, &env, until)
+        }),
+        ("spawn_in_session_captured", |exe, until| unsafe {
+            let line = super::super::companion_spawn::command_line(exe, &STAYS);
+            let child = spawn_in_session_captured(own_token().raw(), &line, None, false, until)?;
+            Ok(child.process)
+        }),
+        ("spawn_into_job", |exe, until| unsafe {
+            let line = super::super::companion_spawn::command_line(exe, &STAYS);
+            let job = JobObject::kill_on_close()?;
+            let child = spawn_into_job(SpawnAs::Daemon, &line, None, &[], false, &job, until)?;
+            job.let_go()?;
+            Ok(child.process)
+        }),
+        ("spawn_detached_no_inherit", |exe, until| {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            };
+            let pid = super::super::companion_spawn::spawn_detached_no_inherit(exe, &STAYS, until)?;
+            // SAFETY: our own child, opened to be asked about and ended.
+            let child = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+            Ok(OwnedProcess::from_raw_parts(
+                child,
+                std::ptr::null_mut(),
+                pid,
+            ))
+        }),
+        #[cfg(feature = "system-context")]
+        ("spawn_system_in_session", |exe, until| {
+            use crate::system_context::winlogon_token::{OwnedToken, spawn_system_in_session};
+            let token = OwnedToken::new(own_token().into_raw()).unwrap();
+            let child = spawn_system_in_session(&token, exe, &STAYS, until)?;
+            let (process, thread, pid, _) = child.into_raw_parts();
+            Ok(OwnedProcess::from_raw_parts(process, thread, pid))
+        }),
+    ];
+
+    /// No start waits for another program that has the EXE open: it says so
+    /// within its deadline, and starts it once that program let go. Its own
+    /// handle on the EXE is then closed, and the child has none: no handle of
+    /// ours is left on the file.
+    #[test]
+    fn a_start_never_waits_for_another_program() {
+        let cells = STARTS
+            .iter()
+            .flat_map(|start| Kind::STOP_A_READ.map(|kind| (*start, kind)));
+        let cells: Vec<_> = cells
+            .map(|((name, start), kind)| {
+                std::thread::spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let exe = an_exe(&dir, "PING.EXE");
+                    let holder = Holder::of(&exe, kind);
+                    let asked = exe.clone();
+                    let limit = Duration::from_millis(100);
+                    let said = within(limit + AT_ONCE, move || {
+                        start(&asked, Deadline::after(limit))
+                    });
+                    let said = said.unwrap_or_else(|| panic!("{name}, {kind:?}: waits"));
+                    let e = said.err().expect("the EXE is held");
+                    assert!(no_wait::comes_from_held(&e), "{name}, {kind:?}: {e:#}");
+
+                    drop(holder);
+                    let child = start(&exe, Deadline::after(AT_ONCE)).unwrap();
+                    let mut taken = Holder::try_of(&exe, Kind::Batch);
+                    let end = Instant::now() + AT_ONCE;
+                    while taken.is_err() && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(20));
+                        taken = Holder::try_of(&exe, Kind::Batch);
+                    }
+                    let runs = !child.wait_for_exit(Duration::ZERO);
+                    child.terminate();
+                    let _ = child.wait_for_exit(TERMINATE_WAIT);
+                    assert!(runs, "{name}, {kind:?}: it ran meanwhile");
+                    assert!(taken.is_ok(), "{name}, {kind:?}: somebody has it open");
+                })
+            })
+            .collect();
+        let ended: Vec<_> = cells.into_iter().map(|cell| cell.join()).collect();
+        assert!(ended.iter().all(|cell| cell.is_ok()));
+    }
+
+    /// An EXE that cannot be opened ahead of its start for another reason is
+    /// started all the same, and the start answers as it always has: not there,
+    /// or no access. A command line that leaves out `.exe` starts its program,
+    /// which only Windows finds.
+    #[test]
+    fn a_start_goes_on_where_the_exe_cannot_be_opened_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = an_exe(&dir, "PING.EXE");
+        let mut started = Vec::new();
+        for (name, start) in STARTS {
+            match start(&exe.with_extension(""), Deadline::for_a_start()) {
+                Ok(child) => {
+                    child.terminate();
+                    let _ = child.wait_for_exit(TERMINATE_WAIT);
+                    started.push(*name);
+                }
+                Err(e) => assert!(format!("{e:#}").ends_with("(err 2)"), "{name}: {e:#}"),
+            }
+        }
+        assert!(started.contains(&"spawn_into_job"), "{started:?}");
+        assert!(started.contains(&"spawn_in_session_captured"));
+
+        let denied = std::process::Command::new("icacls")
+            .arg(&exe)
+            .args(["/deny", "*S-1-1-0:(RX)"])
+            .output()
+            .unwrap();
+        assert!(denied.status.success());
+        for (name, start) in STARTS {
+            let e = start(&exe, Deadline::for_a_start()).err();
+            let e = format!("{:#}", e.expect("no access"));
+            let own = ["(err 5)", "win32 error 5"];
+            assert!(own.iter().any(|own| e.ends_with(own)), "{name}: {e}");
+        }
+    }
+
+    /// A start that hands the switches on and is held back is not followed by
+    /// the other start of the same file.
+    #[test]
+    fn a_held_exe_is_not_tried_a_second_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = an_exe(&dir, "PING.EXE");
+        let _holder = Holder::of(&exe, Kind::Batch);
+        let started = within(AT_ONCE, move || {
+            let env = [(OsString::from("ROOMLER_TEST"), OsString::from("1"))];
+            let until = Deadline::one_ask();
+            tunnel_core::env::start_handing_on(
+                &env,
+                // SAFETY: a live token, alive across the call.
+                || {
+                    held_is_the_answer(unsafe {
+                        spawn_in_session_env(own_token().raw(), &exe, &STAYS, &env, until)
+                    })
+                },
+                || Ok(Err(anyhow!("asked again"))),
+            )
+            .and_then(|started| started)
+        });
+        let e = started.expect("no wait").err().expect("the EXE is held");
+        assert!(no_wait::comes_from_held(&e), "{e:#}");
+        // Any other failure is followed by it, as before.
+        let failed = held_is_the_answer::<()>(Err(anyhow!("failed (err 5)")));
+        assert!(failed.is_err());
+    }
+
+    /// However often a worker's start is held back, the ladder stays where it
+    /// was, with all that reads it, and the next try comes after the same short
+    /// wait. A start that fails climbs as before.
+    #[test]
+    fn a_held_start_counts_toward_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = an_exe(&dir, "PING.EXE");
+        let holder = Holder::of(&exe, Kind::Batch);
+        for before in [0, 3, RESPAWN_ALARM_THRESHOLD - 1] {
+            let (mut failures, mut respawn_at, mut said) = (before, None, None);
+            for _ in 0..3 * RESPAWN_ALARM_THRESHOLD {
+                let asked = exe.clone();
+                // SAFETY: a live token, alive across the call.
+                let e = within(AT_ONCE, move || unsafe {
+                    spawn_in_session(own_token().raw(), &asked, &STAYS, Deadline::one_ask())
+                });
+                let ladder = (&mut failures, &mut respawn_at);
+                let e = e.expect("no wait").err().expect("the EXE is held");
+                assert_eq!(note_failed_start("a worker", &e, ladder, &mut said), None);
+                let due = respawn_at.expect("tried again");
+                assert!(due <= Instant::now() + RESPAWN_BACKOFF_INITIAL);
+            }
+            assert_eq!(failures, before);
+            // The next worker's exit is judged as if none of them had been.
+            let (_, after) = decide_exit_reaction(1, failures);
+            let notice = ExitTally::default().reap(1, failures, after);
+            assert_eq!(notice.alarm_failures, before + 1);
+
+            let e = anyhow!("CreateProcessAsUserW(x) failed (err 5)");
+            let ladder = (&mut failures, &mut respawn_at);
+            let backoff = note_failed_start("a worker", &e, ladder, &mut said);
+            assert_eq!(backoff, Some(next_backoff(before + 1)));
+            assert_eq!(failures, before + 1);
+        }
+        drop(holder);
+        // SAFETY: as above.
+        let child =
+            unsafe { spawn_in_session(own_token().raw(), &exe, &STAYS, Deadline::after(AT_ONCE)) };
+        child.expect("starts once it is free").terminate();
+    }
+
+    /// The same of netd's start, through its own tick.
+    #[test]
+    fn netd_held_back_counts_toward_nothing_and_starts_once_it_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        // It knows no `netd` and ends at once.
+        let exe = an_exe(&dir, "HOSTNAME.EXE");
+        let holder = Holder::of(&exe, Kind::Batch);
+        let mut netd = NetdChild::new();
+        netd.consecutive_failures = 3;
+        for _ in 0..4 {
+            netd.respawn_at = None;
+            let exe = exe.clone();
+            netd = within(AT_ONCE, move || {
+                netd.tick(&exe);
+                netd
+            })
+            .expect("the tick waits for nobody");
+            assert!(netd.child.is_none());
+            assert_eq!(netd.consecutive_failures, 3);
+            let due = netd.respawn_at.expect("tried again");
+            assert!(due <= Instant::now() + RESPAWN_BACKOFF_INITIAL);
+        }
+        drop(holder);
+        netd.respawn_at = None;
+        netd.tick(&exe);
+        assert!(netd.child.is_some());
+        netd.shutdown();
+        // A start that fails climbs its ladder, as before.
+        netd.respawn_at = None;
+        netd.tick(&dir.path().join("missing.exe"));
+        assert_eq!(netd.consecutive_failures, 4);
+    }
+
+    /// Both arms that start a worker hand a start that made no process to
+    /// [`note_failed_start`].
+    #[test]
+    fn every_worker_start_that_fails_is_noted_by_the_one_rule() {
+        let source = include_str!("supervisor.rs");
+        let source = &source[..source.find("\nmod tests {").unwrap()];
+        // In two parts: `crash_sweep`'s test reads this whole file for them.
+        for spawn in [
+            concat!("  spawn_in_session(", "spawn_handle,"),
+            concat!("winlogon_token::", "spawn_system_in_session("),
+        ] {
+            let at = source.find(spawn).expect("the start is in supervisor.rs");
+            let arm = &source[at..];
+            let arm = &arm[..arm.find("SpawnDecision::").unwrap()];
+            assert!(arm.contains("note_failed_start("), "{spawn}");
+        }
+    }
+
+    /// A config that another program has open is there: the ladder never goes
+    /// on to the next one for it.
+    #[test]
+    fn a_held_config_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "x").unwrap();
+        for kind in Kind::STOP_A_READ {
+            let _holder = Holder::of(&config, kind);
+            let asked = config.clone();
+            let opens = within(AT_ONCE, move || config_opens([asked]));
+            assert_eq!(opens, Some(true), "{kind:?}");
+        }
+        assert!(!config_opens([dir.path().join("absent.toml")]));
     }
 }

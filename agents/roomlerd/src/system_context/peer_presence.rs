@@ -345,9 +345,13 @@ pub fn snapshot_in(base: &Path) -> Snapshot {
     if !held_switch_on(LOCK_SITE) {
         return snapshot_at(path);
     }
+    let in_use = std::cell::Cell::new(false);
+    // One deadline for the folders and the lock: the service's host looks here
+    // in each pass of its loop (`PASS_ASKS`).
+    let until = roomler_node_core::no_wait::Deadline::for_a_start();
     let held = || -> Result<Option<SystemTime>, (bool, String)> {
         let not_read = |why: String| (false, why);
-        let Some(folder) = HeldPath::base(base)
+        let Some(folder) = HeldPath::base_until(base, until)
             .and_then(|program_data| program_data.open_dir(LOCK_FOLDER))
             .map_err(|refusal| not_read(refusal.to_string()))?
         else {
@@ -355,8 +359,11 @@ pub fn snapshot_in(base: &Path) -> Snapshot {
         };
         let Some(lock) = folder
             .folder()
-            .file(LOCK_FILE, OpenFor::Read)
-            .map_err(not_read)?
+            .file_until(LOCK_FILE, OpenFor::Read, until)
+            .map_err(|not| {
+                in_use.set(not.held);
+                (not.held, not.why)
+            })?
         else {
             return Ok(None);
         };
@@ -364,7 +371,12 @@ pub fn snapshot_in(base: &Path) -> Snapshot {
             .map(Some)
             .map_err(|e| (true, format!("modified() failed: {e}")))
     };
-    snapshot_of(path, held())
+    let mut snapshot = snapshot_of(path, held());
+    // The lock is there and another program has it open, so when it was written
+    // is not known: as fresh for this look, as one written in the future is, so
+    // that a connected session is never shown as gone.
+    snapshot.fresh |= in_use.get();
+    snapshot
 }
 
 /// The lock at `path`, read by its path.
@@ -617,6 +629,24 @@ mod tests {
             let stale = lock.snapshot();
             assert!(stale.exists && !stale.fresh, "{stale:?}");
         }
+    }
+
+    /// The lock is there and another program has it open: when it was written
+    /// is not known, and the session it stands for is not taken as over.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_lock_in_use_is_there_and_no_session_is_taken_as_over() {
+        use roomler_node_core::no_wait::test_support::{Holder, Kind, within};
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join(LOCK_FOLDER);
+        fs::create_dir(&folder).unwrap();
+        let lock = folder.join(LOCK_FILE);
+        fs::write(&lock, b"1\n").unwrap();
+        let _holder = Holder::of(&lock, Kind::Batch);
+        let base = root.path().to_path_buf();
+        let seen = within(Duration::from_secs(8), move || snapshot_in(&base)).expect("it waits");
+        assert!(seen.exists && seen.fresh && seen.age.is_none(), "{seen:?}");
+        assert!(seen.error.is_some_and(|e| e.contains(LOCK_FILE)));
     }
 
     /// FR-145 P3a — the lock below a stand-in `%PROGRAMDATA%` made by

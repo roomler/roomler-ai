@@ -1202,9 +1202,33 @@ fn pick_config_path(
 /// #3609 — why the SystemContext ladder named the machine config although it
 /// failed the machine tree's check, set once by [`resolve_config_path`]. A
 /// SYSTEM worker (`Run`) refuses to load the config while this holds a
-/// reason; every other command runs as before.
+/// reason ([`not_run_as_system`]); every other command runs as before.
 #[cfg(all(feature = "system-context", target_os = "windows"))]
-static MACHINE_CONFIG_REFUSED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static MACHINE_CONFIG_REFUSED: std::sync::OnceLock<roomler_node_core::machine_tree::Refusal> =
+    std::sync::OnceLock::new();
+
+/// What `Run` ends with for a machine config that was `refused`: that another
+/// program has it open is an error of its own, which the host does not count.
+#[cfg(all(feature = "system-context", target_os = "windows"))]
+fn not_run_as_system(
+    path: &std::path::Path,
+    refused: &roomler_node_core::machine_tree::Refusal,
+) -> anyhow::Error {
+    use roomler_node_core::machine_tree::Refusal;
+    match refused {
+        Refusal::Held(why) => roomlerd::daemon_error::ConfigInUse {
+            path: path.to_path_buf(),
+            why: why.clone(),
+        }
+        .into(),
+        Refusal::NotPrivate(why) => anyhow::anyhow!(
+            "the machine config at {} is not run as SYSTEM: {why}",
+            path.display()
+        ),
+        // Not kept: with no machine config there is nothing to refuse.
+        Refusal::Absent => roomlerd::daemon_error::NoConfig::at(path).into(),
+    }
+}
 
 /// Resolve the config path by wiring [`pick_config_path`] to the real
 /// environment: the worker-role probe, the candidate paths, and a read open.
@@ -1237,7 +1261,10 @@ fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
         // the machine config #3609's repair, then its check. The SYSTEM
         // worker never runs a machine config that fails it: the last rung
         // still names the machine path, and `Run` refuses to load it then.
-        let tree = roomler_node_core::machine_tree::MachineTree::here();
+        // A worker has nothing else to do before it has its config, so it asks
+        // longer than the host for one that another program has open.
+        let until = roomler_node_core::no_wait::Deadline::after(roomlerd::post_install::HELD_WAIT);
+        let tree = roomler_node_core::machine_tree::MachineTree::here().asking_until(until);
         let switches = roomler_node_core::machine_tree::Switches::from_env();
         let refused = std::cell::RefCell::new(None);
         let chosen = pick_config_path(
@@ -1248,11 +1275,14 @@ fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
             &roomlerd::appdirs::system_profile(),
             |p| match roomlerd::win_service::supervisor::rung(&tree, switches, p) {
                 Ok(()) => true,
-                Err(roomler_node_core::machine_tree::Refusal::NotPrivate(why)) => {
-                    *refused.borrow_mut() = Some(why);
-                    false
-                }
                 Err(roomler_node_core::machine_tree::Refusal::Absent) => false,
+                Err(why) => {
+                    // One in use is there: no other config is taken for it, and
+                    // it is not run before it has been judged.
+                    let there = matches!(why, roomler_node_core::machine_tree::Refusal::Held(_));
+                    *refused.borrow_mut() = Some(why);
+                    there
+                }
             },
         );
         if chosen == machine_global
@@ -1475,6 +1505,29 @@ pub fn main() -> Result<()> {
     let (error, exit_code) = step_outcome(&res);
     logging::end_step(error.as_deref(), exit_code);
     roomlerd::daemon_error::leave(res)
+}
+
+#[cfg(all(test, feature = "system-context", target_os = "windows"))]
+mod machine_config_refused_tests {
+    use roomler_node_core::machine_tree::Refusal;
+    use roomlerd::daemon_error::{CONFIG_IN_USE_EXIT_CODE, exit_code, record_worker_exit};
+
+    /// A machine config that another program has open ends the worker with a code
+    /// of its own and no crash record. One that fails its check ends it as before.
+    #[test]
+    fn a_machine_config_in_use_ends_the_worker_with_its_own_code() {
+        let path = std::path::Path::new(r"C:\ProgramData\roomler\config.toml");
+        let ends = |refused: Refusal| {
+            let e = super::not_run_as_system(path, &refused);
+            let mut recorded = false;
+            record_worker_exit(&e, |_| recorded = true);
+            assert!(e.to_string().contains(r"roomler\config.toml"), "{e:#}");
+            (exit_code(&e), recorded)
+        };
+        let in_use = Refusal::Held("in use".into());
+        assert_eq!(ends(in_use), (Some(CONFIG_IN_USE_EXIT_CODE), false));
+        assert_eq!(ends(Refusal::NotPrivate("not".into())), (None, true));
+    }
 }
 
 /// #3230 — the log role of the command this process runs, which decides where
@@ -1987,15 +2040,13 @@ async fn daemon_main() -> Result<()> {
             let _ = gpu_pin_event;
             // #3609 — a SYSTEM worker loads the machine config only while it
             // passes the machine tree's check. The host asks the same question
-            // before it starts one, so this answers only a tree that changed
-            // in between; the host then runs the device as one with no machine
-            // enrollment.
+            // before it starts one, so this answers a tree that changed in
+            // between (the host then runs the device as one with no machine
+            // enrollment), and one that another program has open, which the host
+            // takes for the config to go by: it starts this worker again.
             #[cfg(all(feature = "system-context", target_os = "windows"))]
-            if let Some(why) = MACHINE_CONFIG_REFUSED.get() {
-                bail!(
-                    "the machine config at {} is not run as SYSTEM: {why}",
-                    config_path.display()
-                );
+            if let Some(refused) = MACHINE_CONFIG_REFUSED.get() {
+                return Err(not_run_as_system(&config_path, refused));
             }
             run_cmd(
                 &config_path,
@@ -4812,7 +4863,7 @@ async fn run_cmd(
                     // #3346 — first the release this leaves, so that the older one
                     // does not take it again at its next check. Not in the config: the
                     // clean-run promotion resets what that knows of the crash loop.
-                    // It waits for a record in use, so not on this thread.
+                    // It asks for a record in use, so not on this thread.
                     let held = roomlerd::held_release::Store::here();
                     let noted = held.clone();
                     let why = format!("{} crashes; back to {target}", cfg.crash_count);
@@ -4820,9 +4871,7 @@ async fn run_cmd(
                         noted.rolled_back(env!("CARGO_PKG_VERSION"), &why)
                     })
                     .await;
-                    if let Err(e) =
-                        updater::spawn_installer_with_watch(&installer_path, Some(&latest))
-                    {
+                    if let Err(e) = updater::start_a_rollback(installer_path, latest).await {
                         tracing::error!(error = %e, "rollback installer spawn failed");
                         held.did_not_leave(current_pkg);
                         // FR-53: the build being accused, so a later healthy
@@ -4839,7 +4888,7 @@ async fn run_cmd(
                     } else {
                         // Installer is running, agent is about to exit.
                         // The post-install watcher (spawned by
-                        // spawn_installer_with_watch) will record the
+                        // start_a_rollback) will record the
                         // verdict in last-install.json; the new binary
                         // can surface it on next start. #3289 — this exit is
                         // our own, so the next start must not count it.
@@ -6872,21 +6921,34 @@ fn disable_system_context_cmd(_no_restart: bool) -> Result<()> {
 /// An unreadable record reads as "off": that is what an install with no
 /// property always did, so no host is worse off than before. #3609 — the
 /// record's folder is repaired first, and a record that SYSTEM and
-/// Administrators are not alone to change reads as unreadable, so as off.
+/// Administrators are not alone to change reads as unreadable, so as off. One
+/// that another program has open changes nothing: the switch stays as the
+/// service has it, and the record as it is.
 #[cfg(target_os = "windows")]
 fn keep_system_context_cmd(no_restart: bool) -> Result<()> {
     use roomlerd::win_service::system_context_attempt as attempt;
 
     // #3230 — a warning, so the installer log has it: Windows Installer keeps
     // nothing on stderr.
-    let last = attempt::read_last_private().unwrap_or_else(|e| {
+    let last = attempt::read_last_private();
+    let Some(on) = attempt::switch_to_keep(&last) else {
+        tracing::warn!(
+            "keep-system-context: another program has {} open, so the last switch is not \
+             known; SystemContext is left as it is",
+            attempt::path().display()
+        );
+        logging::answer(
+            "keep-system-context: the record of the last switch is in use -> nothing is changed",
+        );
+        return Ok(());
+    };
+    let last = last.unwrap_or_else(|e| {
         tracing::warn!(
             "keep-system-context: cannot read {} ({e}); treating it as off",
             attempt::path().display()
         );
         None
     });
-    let on = attempt::last_switched_on(last.as_ref());
     match &last {
         Some(a) => logging::answer(format!(
             "keep-system-context: the last recorded switch was `{}` ({:?}) at {} -> SystemContext {}",
@@ -7156,14 +7218,14 @@ async fn self_update_cmd(check_only: bool, retry_held: bool, config_path: &PathB
             installer_path,
             ..
         } if !check_only => {
-            // rc.18: route through spawn_installer_with_watch so the
+            // rc.18: route through spawn_update_with_watch so the
             // manual self-update produces a `last-install.json` trail
             // (matches the BG auto-update path). The watcher subprocess
             // outlives this process and records the installer's exit
             // code + the new binary's --version result. Diagnoses the
             // perMachine UAC-declined / silent-fail case that bit
             // the field-test host on 2026-05-10.
-            updater::spawn_installer_with_watch(&installer_path, Some(&latest))
+            updater::spawn_update_with_watch(&installer_path, Some(&latest))
                 .context("spawning installer")?;
             // P5/A2 — this process::exit bypasses RAII; drop any exit-node
             // split-default so the update window can't blackhole egress (the new

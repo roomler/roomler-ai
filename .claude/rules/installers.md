@@ -247,6 +247,11 @@ paths:
 - Never `DETACHED_PROCESS`: a console tool the watcher runs without `CREATE_NO_WINDOW` of its own would open a window on the signed-in desktop (`run_recovery_cmd`'s `taskkill` has had one since FR-169; a future spawn may not).
 - Its handler only notes the stop in `last-install.json`, waiting at most 200 ms for the record (`console_event_answer`, `agents/roomlerd/src/post_install.rs`). `docs/update-outcome.md` §3.
 
+⚠️ **The watcher's copy is made before the attempt marker and the installer, and the watcher starts after the installer.** Our program never waits for another program that has a file open (`crates/agent-core/src/no_wait.rs`, `docs/update-outcome.md` §3).
+- An update begins with its copy or not at all, and the next check tries again (`spawn_update_with_watch`). The rollback goes on (`spawn_installer_with_watch`): its one try is marked as used before it gets there. `each_caller_of_the_two_installs_asks_for_its_own` reads who calls which.
+- A start of the installed binary goes through `run_and_read`, which keeps the file open for the start alone and has a budget. Never a bare `Command`.
+- A try that was not started, because the binary was in use, is none of the watcher's three: it is asked again within `IN_USE_BUDGET`. A new wait there is counted in `longest_after_the_verdict`.
+
 ⚠️ **The watcher registers a per-Machine service an update left unregistered, and never undoes a person** (#5098, `agents/roomlerd/src/post_install/missing_service.rs`, `docs/update-outcome.md` §3).
 - What the service was is read by the UPDATER, before the installer starts, and handed on in the watcher's own environment. Read later it is gone, and after a rollback the record of the last switch can say OFF.
 - Only a service that was registered and not disabled comes back, and not one the watcher saw removed after the install. A new reason to register needs its own proof that the service was there.
