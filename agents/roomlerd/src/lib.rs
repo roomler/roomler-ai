@@ -495,7 +495,8 @@ pub const START_DNS_PURGE_WAIT: std::time::Duration = std::time::Duration::from_
 /// typed calls into the IP helper, with no child process to wait on.
 ///
 /// #3440 — a purge an earlier exit handed over is counted first, so the start's
-/// DNS changes wait for it as they wait for the start's own.
+/// DNS changes wait for it as they wait for the start's own. So is a DNS change
+/// that outlived the start before (#5236), for a bound of its own.
 pub fn purge_exit_routes_at_start() {
     #[cfg(feature = "overlay-l3")]
     {
@@ -503,8 +504,8 @@ pub fn purge_exit_routes_at_start() {
         if !adopted.is_empty() {
             tracing::info!(
                 ?adopted,
-                "boot reconcile: an exit-DNS purge an earlier exit handed over is still running; \
-                 DNS changes wait for it too (#3440)"
+                "boot reconcile: an exit-DNS purge or a DNS change of the start before is still \
+                 running; DNS changes wait for it too (#3440, #5236)"
             );
         }
         tunnel_core::overlay::tun::purge_split_default(tunnel_core::overlay::tun::IF_NAME);

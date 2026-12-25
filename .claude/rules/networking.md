@@ -62,6 +62,7 @@ Start at `docs/overlay-communication.md`. Sub-topics: `overlay-nat-traversal.md`
 - ⚠️ **A DNS rule of ours on Windows is known by its comment, never by its namespace** (#5223, `overlay/dns/ours.rs`, `docs/overlay-exit-nodes.md`): another program's rule can be for the same one.
   - The purge starts its `powershell` only where the registry shows such a rule. Whatever does not read is a doubt, and a doubt runs it: never turn an error there into "nothing left".
   - A new change of the rules holds `ours::CHANGES` while its program runs, and none starts once a stop has begun: a late one outlives the daemon and works against the next start's.
+  - Its program is started through `run_change`, which puts it on the next start's record while it runs (#5236): a stop can come in the middle of it.
 - ⚠️ An exit reroutes the host's own inbound-reply traffic, so it breaks un-exempted SSH. Never run the exit field-test on a prod cluster node.
 
 #### Multi-org (`docs/multi-org.md`)

@@ -65,7 +65,7 @@ impl Drop for Clean {
                 ),
             ])
             .status();
-        super::handoff::keep(&[]);
+        super::handoff::store_entries(&[]);
     }
 }
 
@@ -182,7 +182,7 @@ fn on_record_after_eight_at_the_same_moment() -> usize {
         for child in &children {
             s.spawn(|| {
                 at_once.wait();
-                super::handoff::hand_over(child)
+                super::handoff::record_change(child)
             });
         }
     });

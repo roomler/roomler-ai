@@ -32,7 +32,7 @@ says `active` only on that answer
 The org's MagicDNS domain and its upstream resolvers are the org's settings
 (`…/magic-dns`, the web app's **Network → MagicDNS** page), and every overlay node of
 the org applies them: its resolver answers for the domain and forwards every other
-name upstream, and under an exit node the host's whole DNS goes there (`dns.rs:690`).
+name upstream, and under an exit node the host's whole DNS goes there (`dns.rs:716`).
 
 | Route | Who | Why |
 |---|---|---|
