@@ -3876,3 +3876,29 @@ jobs:
       - uses: actions/checkout@v4
       - name: rc-pair.cjs, rc-rig.cjs and rc-path-timeline.cjs self-tests
         run: node scripts/rc-pair.cjs --self-test && node scripts/rc-rig.cjs --self-test && node scripts/rc-path-timeline.cjs --self-test
+
+  install-fetch:
+    # #3509 — what the two served install scripts do when a download fails: a
+    # 504 kept for one address, a body cut part-way, a 404. Their own download
+    # functions run against a server on the runner's loopback, under the shells
+    # people have: dash and bash, Windows PowerShell 5.1 and PowerShell 7.
+    # Needs only Node and the checkout, and takes a minute or two, so it runs on
+    # every pull request with no `needs`.
+    #
+    # Appended after the last job, so no line a doc anchors moved.
+    name: Install scripts retry a failed download (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail the scripts' downloads and read what they do
+        run: node scripts/install-fetch-check.cjs
