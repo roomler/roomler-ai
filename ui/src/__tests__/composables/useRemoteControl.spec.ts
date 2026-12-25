@@ -5999,13 +5999,11 @@ describe('S3 resilience: isRetryableTerminateReason', () => {
 describe('#2781: noPathRetryMs, the page\'s patience with a device that names no path', () => {
   const waits = (s: { everConnected: boolean; external: boolean }) => [1, 2, 3, 4, 5, 6, 7, 50].map((run) => noPathRetryMs(run, s))
 
-  it('never connected: once more after 30 s, then no more', () => {
-    expect(waits({ everConnected: false, external: false })).toEqual([30_000, ...Array(7).fill(null)])
+  it('never connected: again after 5 s, once more after 30 s, then no more', () => {
+    expect(waits({ everConnected: false, external: false })).toEqual([5_000, 30_000, ...Array(6).fill(null)])
   })
-  it('once connected: never the end, at the dead-air ladder\'s pace', () => {
-    expect(waits({ everConnected: true, external: false })).toEqual([
-      0, 0, 30_000, 60_000, 120_000, 300_000, 300_000, 300_000,
-    ])
+  it('once connected: never the end, two quick tries, then never more than 30 s apart', () => {
+    expect(waits({ everConnected: true, external: false })).toEqual([0, 0, ...Array(6).fill(30_000)])
   })
   it('external: never, since its login opened one session', () => {
     expect(waits({ everConnected: false, external: true })).toEqual(Array(8).fill(null))
@@ -6124,6 +6122,12 @@ describe('FR-27: friendlyEndReason', () => {
     expect(on).not.toContain('Mesh:')
     // The words explain only the `error` they ride on.
     expect(friendlyEndReason('idle_timeout', 'no_path')).toBeNull()
+    // Someone from outside the organization can follow none of the advice:
+    // the cause alone, and the same for both.
+    const cause = "This device can't reach a relay server: its network seems to block them."
+    expect(friendlyEndReason('error', 'no_path_mesh_off', null, true)).toBe(cause)
+    expect(friendlyEndReason('error', 'no_path', null, true)).toBe(cause)
+    expect(friendlyEndReason('consent_timeout', undefined, null, true)).toBe(friendlyEndReason('consent_timeout'))
   })
 })
 

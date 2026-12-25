@@ -5537,8 +5537,8 @@ sequenceDiagram
     S->>V: rc:terminate error, limit=no_path_mesh_off
     Note over S: audit: session_ended reason=error, limit=no_path_mesh_off
     Note over V: says why and what helps, offers "Try again"
-    V->>S: 30 s later, one more rc:session.request
-    Note over V: a connect that never stood stops at the second verdict in a row
+    V->>S: 5 s later, and 30 s after a second verdict: rc:session.request
+    Note over V: a connect that never stood stops at the third verdict in a row
 ```
 
 | The device's fact | Read from | What it means |
@@ -5558,14 +5558,14 @@ needs one road that is shut on the far side's word or by its silence, and none t
 | a TCP connection still in the making at 11 s: the name lookup, the connect or the TLS handshake | no proof, and no objection where another road is shut | a resolver that answers nothing, a slow first handshake |
 | a URL of a kind this build never asks (`turn:` over TCP) | left out | |
 
-**What the viewer does with a verdict** (`noPathRetryMs`, `ui/src/composables/useRemoteControl.ts:428`). A short fault
+**What the viewer does with a verdict** (`noPathRetryMs`, `ui/src/composables/useRemoteControl.ts:434`). A short fault
 on a good network reads the same as a network that blocks everything, so one verdict ends nothing by itself.
 The reason stands on the page from the first one, with a **Try again** that asks at once:
 
 | The connect | After a verdict |
 |---|---|
-| no attempt of it ever connected | one more request 30 s later (`RC_NO_PATH_RECHECK_MS`). The second verdict in a row ends it. On a network that blocks everything that is two requests, where it was one every 15 s or less |
-| an attempt of it connected once | never given up: the next tries follow at the dead-air ladder's pace (two at once, then after 30, 60, 120 and 300 s), and the picture comes back by itself with the path |
+| no attempt of it ever connected | asked again 5 s after the first verdict (`RC_NO_PATH_FIRST_RECHECK_MS`: a network still coming up) and 30 s after the second (`RC_NO_PATH_RECHECK_MS`: relays or a mesh that take longer). The third verdict in a row ends it, about 70 s after the click. On a network that blocks everything that is three requests, where it was one every 23 s for good |
+| an attempt of it connected once | never given up: two tries that wait for nothing, then one 30 s after every verdict. The picture comes back by itself, and nothing but the next try finds the path again, so that wait never grows |
 | a session from outside the organization | ended with the reason: its login opened one session (FR-52) |
 
 Verdicts count in a row only. A connection, any other end of an attempt, this page's own signalling socket coming
@@ -5576,7 +5576,7 @@ back, and the person's own click each start the count over.
 | Decided by | the **agent** (`verdict`, `agents/roomlerd/src/peer/no_path.rs:81`), not before 8 s (an unanswered TURN allocation makes its seven tries in 7.8 s) and not after 11 s (the viewer's own limit is 15 s, `RC_SIGNALING_TIMEOUT_MS`, and runs from `rc:ready`). Where the mesh is allowed it gets the whole 11 s |
 | Wire | `LIMIT_NO_PATH_MESH_OFF` and `LIMIT_NO_PATH` (`crates/remote_control/src/signaling.rs:145`, `:149`). They name no address and no network |
 | Hub | passes only these two words, only from the agent and only with `error` (`device_end_limit`, `crates/modules/fleet/src/hub.rs:746`) |
-| Words | `friendlyEndReason` (`ui/src/composables/useRemoteControl.ts:999`): the cause, the Devices page's **Mesh: on** where the policy is the way out and who can set it, another network. On the page while it still asks (`ui/src/views/remote/RemoteControl.vue:1294`) and after it stopped (`:1123`) |
+| Words | `friendlyEndReason` (`ui/src/composables/useRemoteControl.ts:1009`): the cause, the Devices page's **Mesh: on** where the policy is the way out and who can set it, another network. On the page while it still asks (`ui/src/views/remote/RemoteControl.vue:1230`, ahead of what the redial keeps from the session before: that the computer sleeps, or why there was no picture) and after it stopped (`:1123`) |
 | Switch | `ROOMLERD_SESSION_WATCHDOG=0` turns it off with the stuck-session watchdog |
 | Older halves | a device without it says nothing, a server without it drops the word, a viewer without it reads a plain `error`: each is the retry of before |
 
@@ -5589,9 +5589,16 @@ returned the failed transaction's empty message, and reading a NONCE from it sai
 certificate the stream showed and when the far end closed it (`TlsSeen`, `crates/tcp-turn-conn/src/lib.rs:148`). An issuer that is
 not the TURN server's own, with a close a few milliseconds after the handshake, is a middlebox that opens TLS up.
 
-**Not covered.** A viewer whose own network is the blocked one: the device's relays then answer. A self-hosted
-server that hands out no TURN URL: the device has no relay to judge by. In both the retry of before stays. And the
-device cannot tell a network that blocks the relays from relays that are down, so the words say "seems to".
+**Not covered.** The retry of before stays, and nobody is told why, on these:
+
+- a viewer whose own network is the blocked one: the device's relays then answer;
+- a self-hosted server that hands out no TURN URL: the device has no relay to judge by;
+- a packet filter on the device itself: its sends fail on this host's own word, which is "not asked", for good;
+- a network that answers a TCP connect with an ICMP "prohibited": the stack says "no route", which is "not asked" too;
+- a relay over TLS whose handshake takes longer than about 3 s and which then stays silent: its seven tries are
+  still running at 11 s.
+
+And the device cannot tell a network that blocks the relays from relays that are down, so the words say "seems to".
 
 **The cells.** The decision and its words (`no_path::tests`); the real signalling loop against a TURN server that never
 answers, without and with a STUN server that does (`agents/roomlerd/src/session_setup_cells.rs:874`, `:926`); the gather's report on a

@@ -1208,6 +1208,36 @@
         </v-dialog>
       </div>
 
+      <!-- #2781 - the device named no network path, and this page asks again by
+           itself, half a minute later at most. The notice above says why and
+           what helps. Ahead of the two stages below, which say what a session
+           before the redial left (the computer sleeps, no picture): the device
+           has spoken since, and only here can the person ask at once. -->
+      <div
+        v-else-if="rc.phase.value === 'reconnecting' && rc.noPathRetrying.value"
+        class="empty-state"
+        data-testid="rc-no-path-waiting"
+      >
+        <v-icon size="96" color="warning">mdi-lan-disconnect</v-icon>
+        <p class="text-h6 mt-2">{{ t('remote.session.noPath.title') }}</p>
+        <p class="text-body-2 text-medium-emphasis">{{ t('remote.session.noPath.waiting') }}</p>
+        <div class="d-flex justify-center ga-2 mt-3">
+          <v-btn
+            color="primary"
+            variant="flat"
+            size="small"
+            prepend-icon="mdi-refresh"
+            data-testid="rc-no-path-retry-now"
+            @click="rc.retryNow()"
+          >
+            {{ t('remote.session.noPath.retry') }}
+          </v-btn>
+          <v-btn variant="tonal" size="small" data-testid="rc-no-path-cancel" @click="leave()">
+            Cancel
+          </v-btn>
+        </div>
+      </div>
+
       <!-- FR-93 P5j — the computer said it was going to sleep, and this viewer
            is redialling it. Before, every attempt read "Requesting session…" or
            "Connection lost" for as long as the computer slept. -->
@@ -1272,34 +1302,6 @@
       >
         <v-progress-circular indeterminate size="64" />
         <p class="text-body-1 mt-4">{{ phaseLabel }}</p>
-      </div>
-
-      <!-- #2781 - the device named no network path, and this page asks again by
-           itself: after half a minute, or later still for a session that once
-           worked. The notice above says why and what helps. -->
-      <div
-        v-else-if="rc.phase.value === 'reconnecting' && rc.noPathRetrying.value"
-        class="empty-state"
-        data-testid="rc-no-path-waiting"
-      >
-        <v-icon size="96" color="warning">mdi-lan-disconnect</v-icon>
-        <p class="text-h6 mt-2">{{ t('remote.session.noPath.title') }}</p>
-        <p class="text-body-2 text-medium-emphasis">{{ t('remote.session.noPath.waiting') }}</p>
-        <div class="d-flex justify-center ga-2 mt-3">
-          <v-btn
-            color="primary"
-            variant="flat"
-            size="small"
-            prepend-icon="mdi-refresh"
-            data-testid="rc-no-path-retry-now"
-            @click="rc.retryNow()"
-          >
-            {{ t('remote.session.noPath.retry') }}
-          </v-btn>
-          <v-btn variant="tonal" size="small" data-testid="rc-no-path-cancel" @click="leave()">
-            Cancel
-          </v-btn>
-        </div>
       </div>
 
       <!-- S3 — previously the 'reconnecting' and 'error' phases fell

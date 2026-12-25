@@ -405,9 +405,13 @@ export function endedForNoPath(reason: unknown, limit: unknown): boolean {
   return reason === 'error' && (limit === 'no_path_mesh_off' || limit === 'no_path')
 }
 
-/** #2781 - how far the second try of a connect stays behind the first verdict
- *  (`noPathRetryMs`): the relays and the mesh of a device that just woke or
- *  moved to another network can take that long to come back. */
+/** #2781 - how soon a connect that never stood asks again after the FIRST
+ *  verdict (`noPathRetryMs`): a device whose network is still coming up. */
+export const RC_NO_PATH_FIRST_RECHECK_MS = 5_000
+
+/** #2781 - the longest any connect waits after a verdict (`noPathRetryMs`):
+ *  the relays and the mesh of a device that just woke or moved to another
+ *  network can take that long to come back. */
 export const RC_NO_PATH_RECHECK_MS = 30_000
 
 /**
@@ -417,18 +421,21 @@ export const RC_NO_PATH_RECHECK_MS = 30_000
  * The device asks its relays once an attempt, so each verdict is about one
  * moment, and a short fault on a good network reads the same as a network that
  * blocks everything. So:
- * - a connect that never stood asks once more, `RC_NO_PATH_RECHECK_MS` later,
- *   and the second verdict ends it: on a network that does block everything
- *   that is two requests, where the page used to ask every 15 s for good;
- * - one that once connected had a path, so no verdict ends it. It keeps the
- *   dead-air ladder's pace, whose first two tries wait for nothing, and comes
- *   back by itself with the path;
+ * - a connect that never stood asks again after `RC_NO_PATH_FIRST_RECHECK_MS`,
+ *   once more after `RC_NO_PATH_RECHECK_MS`, and the third verdict ends it: on
+ *   a network that does block everything that is three requests, where the page
+ *   used to ask for good;
+ * - one that once connected had a path, so no verdict ends it. Two tries that
+ *   wait for nothing, then one every `RC_NO_PATH_RECHECK_MS`, and it comes back
+ *   by itself with the path. Not the dead-air ladder's later steps, minutes
+ *   long: nothing but the next try tells this page that the path is back;
  * - an external session never asks again: its login opened one session (FR-52).
  */
 export function noPathRetryMs(run: number, s: { everConnected: boolean; external: boolean }): number | null {
   if (s.external) return null
-  if (s.everConnected) return deadAirDelayMs(run)
-  return run <= 1 ? RC_NO_PATH_RECHECK_MS : null
+  if (s.everConnected) return Math.min(deadAirDelayMs(run), RC_NO_PATH_RECHECK_MS)
+  if (run <= 1) return RC_NO_PATH_FIRST_RECHECK_MS
+  return run === 2 ? RC_NO_PATH_RECHECK_MS : null
 }
 
 /**
@@ -995,11 +1002,15 @@ export function awaitingConsentLabel(asks: ConsentAsks | null): string {
  * person. `null` (an `auto` grant, or an older server) keeps the host
  * wording, which is also right for a device whose own floor prompts its host
  * under an `auto` directive.
+ *
+ * #2781 - `external` is a viewer from outside the organization (FR-52): no
+ * advice about the device's settings or its mesh, which that person cannot use.
  */
 export function friendlyEndReason(
   reason: unknown,
   limit?: unknown,
   asks?: ConsentAsks | null,
+  external = false,
 ): string | null {
   // FR-101 P4b — a limit the organization set ended it (`rc:terminate`'s
   // `limit`). Said as such: "idle" would be the wrong story for someone who
@@ -1027,6 +1038,7 @@ export function friendlyEndReason(
   // change it. "Seems": the device cannot tell a relay that is down.
   if (endedForNoPath(reason, limit)) {
     const cause = "This device can't reach a relay server: its network seems to block them."
+    if (external) return cause
     return limit === 'no_path_mesh_off'
       ? `${cause} Whoever manages the device can set it to "Mesh: on" under Devices; then connect from a computer on the same mesh. Moving the device to another network works too.`
       : `${cause} The mesh did not connect it to this computer either. Connect from a computer on the same mesh, or move the device to another network.`
@@ -10258,7 +10270,7 @@ export function useRemoteControl(
         // FR-27 - a non-nominal end gets a sentence, not the enum name. The
         // mapping returns null for every nominal reason, so the set of
         // reasons that surface is the set that has something to say.
-        const friendly = friendlyEndReason(msg.reason, msg.limit, consentAsks.value)
+        const friendly = friendlyEndReason(msg.reason, msg.limit, consentAsks.value, externalMode)
         if (friendly) error.value = friendly
       }
       teardown()
@@ -10385,8 +10397,6 @@ export function useRemoteControl(
     // terminator to release. teardown() bumps `connectGen`, so a connect()
     // still in its pre-flight stops at its next check.
     requestSent = false
-    // FR-52 P4e — a failed external session's login is spent either way.
-    forgetExternalAuth()
     teardown()
   }
 
@@ -10547,7 +10557,8 @@ export function useRemoteControl(
     reconnectAttempt.value = attemptIdx + 1
     phase.value = 'reconnecting'
     // FR-93 P5j — a computer going to sleep keeps saying so through the redial.
-    const kept = waitKeptAcrossReconnect(mediaWaiting.value, Date.now())
+    // #2781 - until it names no network path: only one that is awake can.
+    const kept = opts.noPath ? null : waitKeptAcrossReconnect(mediaWaiting.value, Date.now())
     // FR-135 R2 — so is why this page has no picture, until one comes.
     const keptStop = mediaStop.value
     const keptSilent = mediaSilent.value
@@ -10745,6 +10756,9 @@ export function useRemoteControl(
     // longer one to hold.
     endHold('teardown')
     hold.disarm()
+    // FR-52 P4e — and its login: an external session has no redial, so every
+    // teardown is its end, and the key is zeroed here, whatever ended it.
+    forgetExternalAuth()
     videoPaintMark.reset()
     // #1631 - invalidate any connect() still in its pre-flight (see
     // `connectGen`): the peer it would build belongs to a state that just
@@ -12822,8 +12836,6 @@ export function useRemoteControl(
     // evidence a timeout would have produced.
     logConnectTiming('closed')
     lastConnectArgs = null
-    // FR-52 P4e — the operator hung up: the login's key goes with the session.
-    forgetExternalAuth()
     // End of this agent's session: later picker changes are global-only
     // until the next connect() names an agent again.
     codecAgentId = null
