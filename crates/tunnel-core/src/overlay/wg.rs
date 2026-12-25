@@ -2225,6 +2225,14 @@ impl WgDevice {
         self.probes.contains_key(peer_public)
     }
 
+    /// #5213 — is that probe on a relay carrier (`/derp`)? Then it holds the
+    /// one session the mux keeps for the peer.
+    pub fn has_relay_probe(&self, peer_public: &[u8; 32]) -> bool {
+        self.probes
+            .get(peer_public)
+            .is_some_and(|p| !p.carrier.is_direct())
+    }
+
     /// P3 PR-B — the probe's REAL latch latency: ms between `since` (the
     /// probe start the runtime recorded) and the instant `process_inbound`
     /// latched its handshake. `None` while unlatched or with no probe in

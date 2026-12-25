@@ -1331,6 +1331,10 @@ pub struct OverlayRuntime {
     /// once the adapter exists (at once, then every ten minutes), read into
     /// every published view; shared because that task is not the run loop.
     host_firewall: Arc<std::sync::Mutex<Option<crate::localapi::HostFirewallStatus>>>,
+    /// #5213 — since when a peer has had no carrier. Kept by the health sweep and
+    /// by `install_peers`, whose line about the end of such a gap reads it.
+    /// ⚠️ Log only: no verdict and no carrier action reads it.
+    bare_since: std::sync::Mutex<HashMap<ObjectId, Instant>>,
     /// C4 stage 1 — the warm allocation's state, published into
     /// [`OverlayView::warm_relay`](crate::localapi::OverlayView) on every
     /// view publish. `None` while the feature is off.
@@ -1575,6 +1579,7 @@ impl OverlayRuntime {
             dns_status: None,
             srflx_status: None,
             host_firewall: Default::default(),
+            bare_since: Default::default(),
             warm_relay_status: None,
             carrier_plane: None,
             disco_rounds: std::sync::atomic::AtomicU64::new(0),
@@ -1615,6 +1620,7 @@ impl OverlayRuntime {
             dns_status: None,
             srflx_status: None,
             host_firewall: Default::default(),
+            bare_since: Default::default(),
             warm_relay_status: None,
             carrier_plane: None,
             disco_rounds: std::sync::atomic::AtomicU64::new(0),
@@ -6192,6 +6198,281 @@ mod tests {
             by_node.get(&nid).is_some_and(|e| e.poke.is_none()),
             "an answered poke clears and the carrier survives"
         );
+    }
+
+    /// #5213 — this node and one peer both speak `/derp`. `to_server` and
+    /// `on_derp` hold what this node sent to the server and over `/derp`.
+    struct GiveUp {
+        rt: OverlayRuntime,
+        wg: WgDevice,
+        ours: WgKeypair,
+        theirs: WgKeypair,
+        relay: Option<RelayCoordinator>,
+        by_node: HashMap<ObjectId, Installed>,
+        probes: HashMap<ObjectId, UpgradeProbe>,
+        peers: HashMap<ObjectId, NetmapPeer>,
+        cooldown: HashMap<ObjectId, Instant>,
+        tun: Arc<dyn TunIo>,
+        sock: Arc<UdpSocket>,
+        mux: Arc<DerpMux>,
+        to_server: mpsc::Receiver<ClientMsg>,
+        on_derp: mpsc::Receiver<crate::transport::derp::OutboundFrame>,
+        nid: ObjectId,
+    }
+
+    impl GiveUp {
+        const IP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 7);
+
+        async fn new() -> Self {
+            let (ours, theirs) = (WgKeypair::generate(), WgKeypair::generate());
+            let (tx, to_server) = mpsc::channel::<ClientMsg>(16);
+            let (tun_mock, _inj, _del) = MockTun::new();
+            let tf: TunFactory = {
+                let m = tun_mock.clone();
+                Box::new(move |_, _, _| Ok(m.clone() as Arc<dyn TunIo>))
+            };
+            let rt = OverlayRuntime::new_relay(ours.clone(), tx.clone(), tf, 1280);
+            let pk = ours.public.to_bytes();
+            let (mux, on_derp) = DerpMux::new(pk);
+            let relay = RelayCoordinator::new(tx, pk, true, vec![], Some(mux.clone()));
+            let (mut wg, _rx) = WgDevice::new(ours.secret.clone());
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            wg.ensure_direct_demux(sock.clone());
+            let nid = ObjectId::from_bytes([52, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            Self {
+                rt,
+                wg,
+                relay: Some(relay),
+                by_node: HashMap::new(),
+                probes: HashMap::new(),
+                peers: HashMap::from([(nid, test_netmap_peer(nid, Self::IP, &theirs))]),
+                cooldown: HashMap::new(),
+                tun: tun_mock,
+                sock,
+                mux,
+                to_server,
+                on_derp,
+                nid,
+                ours,
+                theirs,
+            }
+        }
+
+        /// The peer sits on a carrier that reached nobody for `tier`'s whole
+        /// handshake deadline: the next sweep gives it up.
+        async fn on_a_dead(&mut self, tier: DirectTier, kind: Option<RelayKind>) {
+            let pk = self.theirs.public.to_bytes();
+            if kind.is_none() {
+                let nobody = "127.0.0.1:9".parse().unwrap();
+                self.wg
+                    .add_direct_peer(self.sock.clone(), pk, Self::IP, nobody, false)
+                    .await;
+            } else {
+                let conn = DerpMux::new([7; 32]).0.conn_for(pk);
+                let dst = conn.synth_peer();
+                self.wg
+                    .add_peer(pk, Self::IP, Carrier::relay(Arc::new(conn), dst), false);
+            }
+            let since = Instant::now() - tier.handshake_deadline() - Duration::from_secs(3);
+            self.by_node.insert(
+                self.nid,
+                Installed {
+                    relay_kind: kind,
+                    ..Installed::base(pk, Self::IP, tier, since)
+                },
+            );
+        }
+
+        async fn sweep(&mut self) {
+            self.rt
+                .sweep_carrier_health(
+                    &mut self.wg,
+                    &mut self.by_node,
+                    &mut self.relay,
+                    &self.tun,
+                    &mut self.cooldown,
+                    &self.peers,
+                    ForcedPoke::No,
+                )
+                .await;
+        }
+
+        async fn walk(&mut self, trigger: &'static str) {
+            let peers: Vec<NetmapPeer> = self.peers.values().cloned().collect();
+            self.rt
+                .install_peers(
+                    &mut self.wg,
+                    &mut self.by_node,
+                    &mut self.relay,
+                    &self.tun,
+                    &peers,
+                    None,
+                    &mut self.probes,
+                    &mut test_relay_bq(),
+                    trigger,
+                )
+                .await;
+        }
+
+        /// What the peer is on: `None` without a carrier, `Some(None)` direct.
+        fn on(&self) -> Option<Option<RelayKind>> {
+            self.by_node.get(&self.nid).map(|e| e.relay_kind)
+        }
+
+        /// Was the server asked for a relay to the peer since the last look?
+        fn asked_for_a_relay(&mut self) -> bool {
+            std::iter::from_fn(|| self.to_server.try_recv().ok())
+                .any(|m| matches!(m, ClientMsg::OverlayRelayRequest { .. }))
+        }
+    }
+
+    /// #5213 — a sweep that gives a carrier up leaves the peer on the `/derp`
+    /// floor, which waits for no answer. Without it the peer had nothing until
+    /// the next walk, up to 30 s later. Whatever died, and the better relay is
+    /// asked for all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_given_up_carrier_leaves_the_peer_on_its_floor() {
+        for (tier, kind) in [
+            (DirectTier::Lan, None),
+            (DirectTier::Srflx, None),
+            (DirectTier::Relay, Some(RelayKind::Turn)),
+            (DirectTier::Relay, Some(RelayKind::Derp)),
+        ] {
+            let mut g = GiveUp::new().await;
+            g.on_a_dead(tier, kind).await;
+            g.sweep().await;
+            assert_eq!(g.on(), Some(Some(RelayKind::Derp)), "{tier:?} {kind:?}");
+            let pk = g.theirs.public.to_bytes();
+            assert_eq!(g.wg.test_route(&GiveUp::IP), Some(pk), "packets go there");
+            assert!(g.on_derp.try_recv().is_ok(), "the peer hears of it");
+            assert!(g.asked_for_a_relay(), "{tier:?} {kind:?}: a better one");
+        }
+    }
+
+    /// #5213 — on a relay the end with the smaller key asks. When the other end
+    /// gave up first, its question came before our floor, and it repeats it only
+    /// after 5 s. So this end asks once on its own floor, whichever key it has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_floor_of_a_give_up_asks_once_from_either_end() {
+        for smaller in [true, false] {
+            let mut g = loop {
+                let g = GiveUp::new().await;
+                if (g.ours.public.to_bytes() < g.theirs.public.to_bytes()) == smaller {
+                    break g;
+                }
+            };
+            g.on_a_dead(DirectTier::Lan, None).await;
+            g.sweep().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let asked = std::iter::from_fn(|| g.on_derp.try_recv().ok())
+                .filter(|(_, frame)| frame[32] == 1)
+                .count();
+            assert_eq!(asked, 1, "our key is the smaller one: {smaller}");
+        }
+    }
+
+    /// #5213 — the floor takes nothing from the way back. The peer may still
+    /// hold the direct path and ask over it. A node with no carrier at all drops
+    /// that on a tier it has just struck; on the floor it answers beside it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_still_on_the_direct_path_is_answered_from_the_floor() {
+        let _env = direct::MBB_ENV.lock().await;
+        let mut g = GiveUp::new().await;
+        g.on_a_dead(DirectTier::Lan, None).await;
+        g.sweep().await;
+        let struck = {
+            let s = g.rt.path_shadow.lock().unwrap();
+            !s.mon.eligible(&g.nid, DirectTier::Lan, Instant::now())
+        };
+        assert!(struck, "precondition: LAN is penalized");
+        let packet =
+            crate::overlay::wg::test_genuine_init(&g.theirs.secret, g.ours.public.to_bytes());
+        let inbound = crate::overlay::wg::DirectInbound {
+            src: "192.168.50.9:41000".parse().unwrap(),
+            sock: g.sock.clone(),
+            packet,
+        };
+        g.rt.handle_direct_inbound(
+            &mut g.wg,
+            &mut g.by_node,
+            &mut g.relay,
+            &g.tun,
+            &g.peers,
+            &mut g.probes,
+            &mut test_relay_bq(),
+            inbound,
+        )
+        .await;
+        assert_eq!(g.wg.probe_count(), 1, "answered, on a probe");
+        assert_eq!(g.on(), Some(Some(RelayKind::Derp)), "beside the floor");
+    }
+
+    /// #5213 — where the walk builds no floor the sweep builds none either, and
+    /// a relay is asked for as before: for a peer the server calls reachable.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_give_up_without_a_way_over_derp_asks_for_a_relay_only() {
+        type Without = fn(&mut GiveUp);
+        let cells: [(&str, bool, Without); 3] = [
+            ("our /derp is down", true, |g| g.mux.mark_down()),
+            ("the peer has no floor", true, |g| {
+                g.peers.get_mut(&g.nid).unwrap().supports_derp_floor = false;
+            }),
+            ("the server says the peer is gone", false, |g| {
+                g.peers.get_mut(&g.nid).unwrap().reachable = false;
+            }),
+        ];
+        for (cell, asks, without) in cells {
+            let mut g = GiveUp::new().await;
+            g.on_a_dead(DirectTier::Lan, None).await;
+            without(&mut g);
+            g.sweep().await;
+            assert_eq!(g.on(), None, "{cell}");
+            assert!(g.on_derp.try_recv().is_err(), "{cell}: nothing sent");
+            assert_eq!(g.asked_for_a_relay(), asks, "{cell}");
+        }
+    }
+
+    /// #5213 — a `/derp` probe of the peer is already asking on the one session
+    /// `/derp` has for it. A floor beside it would take its answers away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_give_up_leaves_a_derp_probe_in_flight_alone() {
+        let mut g = GiveUp::new().await;
+        g.on_a_dead(DirectTier::Relay, Some(RelayKind::Turn)).await;
+        let pk = g.theirs.public.to_bytes();
+        let conn = g.mux.conn_for(pk);
+        let dst = conn.synth_peer();
+        let carrier = Carrier::relay(Arc::new(conn), dst);
+        g.wg.start_relay_probe(pk, GiveUp::IP, carrier, Duration::from_secs(60))
+            .await;
+        g.sweep().await;
+        assert_eq!((g.on(), g.wg.probe_count()), (None, 1));
+        assert!(g.asked_for_a_relay());
+    }
+
+    /// #5213 — the walk that ends a peer's time without a carrier says what
+    /// started it and how long that was, once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_walk_that_ends_a_gap_says_what_started_it() {
+        const LINE: &str = "a walk ended this peer's time without a carrier";
+        let mut g = GiveUp::new().await;
+        g.on_a_dead(DirectTier::Lan, None).await;
+        g.peers.get_mut(&g.nid).unwrap().supports_derp_floor = false;
+        g.sweep().await;
+        let (lines, _guard) = crate::overlay::said::Lines::start();
+        g.walk("reupgrade").await;
+        assert!(g.on().is_none() && lines.with(LINE).is_empty());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        g.peers.get_mut(&g.nid).unwrap().supports_derp_floor = true;
+        g.walk("delta").await;
+        g.walk("netmap").await;
+        assert_eq!(g.on(), Some(Some(RelayKind::Derp)));
+        let said = lines.with(LINE);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].level, tracing::Level::INFO);
+        assert!(said[0].text.contains("trigger=\"delta\""), "{said:?}");
+        let ms = said[0].text.split("bare_ms=").nth(1).unwrap();
+        let ms: u64 = ms.split(' ').next().unwrap().parse().unwrap();
+        assert!((30..5_000).contains(&ms), "{said:?}");
     }
 
     /// A `TunIo` that records every peer-route add/remove, so the tests can

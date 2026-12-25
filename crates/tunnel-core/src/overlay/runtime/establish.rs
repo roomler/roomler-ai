@@ -916,9 +916,29 @@ impl OverlayRuntime {
                 // + the typed reason, so the server's churn escalation can
                 // log/act on WHAT died instead of inferring from timing.
                 coord.note_refresh_context(nid, e.relay_kind, reason.as_str());
-                coord.request(nid, cfg).await;
+                coord.request(nid, cfg.clone()).await;
+                // #5213 — the request waits for the server, and a single relay's
+                // dialer then for the peer. The floor waits for nobody, so the
+                // peer is on it before this sweep returns, not at the next walk.
+                // Not beside a `/derp` probe: the mux keeps one session a peer,
+                // and that one is asking already.
+                if !wg.has_relay_probe(&cfg.public_key) {
+                    self.install_floor(wg, by_node, tun, coord, nid, &cfg).await;
+                    // On a relay the end with the smaller key asks. When that is
+                    // the other one and it gave up first, its question came here
+                    // before the floor, and it asks again only after 5 s.
+                    if self.keypair.public.to_bytes() > cfg.public_key {
+                        wg.poke_handshake(&cfg.public_key);
+                    }
+                }
+            }
+            if !by_node.contains_key(&nid) {
+                self.bare_since.lock().unwrap().insert(nid, now);
             }
         }
+        self.bare_since.lock().unwrap().retain(|nid, _| {
+            !by_node.contains_key(nid) && current_peers.get(nid).is_some_and(|p| p.reachable)
+        });
         // P3 PR-A — the 10-min shadow summary rides the 5 s sweep cadence.
         self.shadow(|s| s.maybe_summary(now));
     }
@@ -1327,6 +1347,12 @@ impl OverlayRuntime {
             crate::overlay::netstate::snapshot()
                 .map(|s| s.lan_captures.clone())
                 .unwrap_or_default();
+        // #5213 — who has no carrier as this walk starts, for its line at the end.
+        let bare: Vec<ObjectId> = peers
+            .iter()
+            .filter(|np| np.reachable && !by_node.contains_key(&np.node_id))
+            .map(|np| np.node_id)
+            .collect();
         for np in peers {
             // P9 — presence: never dial / probe / relay-request a peer the
             // server marked unreachable (ghost enrollment, stale heartbeat,
@@ -2004,11 +2030,10 @@ impl OverlayRuntime {
                     // now instead of never. `build_floor` clears the `derping`
                     // entry it satisfies.
                     if let Some(coord) = relay.as_mut()
-                        && let Some(link) = coord.build_floor(np.node_id, &cfg)
+                        && self
+                            .install_floor(wg, by_node, tun, coord, np.node_id, &cfg)
+                            .await
                     {
-                        let t0 = Instant::now();
-                        self.install_ready(wg, by_node, tun, link, relay_bq).await;
-                        warn_if_slow("install_ready(floor)", t0);
                         if !coord.strategy_is_derp(&np.node_id, &cfg) {
                             coord.request(np.node_id, cfg.clone()).await;
                         }
@@ -2150,6 +2175,21 @@ impl OverlayRuntime {
                         }
                     }
                 }
+            }
+        }
+        // #5213 — the walk that ends a peer's time without a carrier says what
+        // started it. A peer that this walk is the first to see has had no such
+        // time, and one that stays without a carrier starts its own here.
+        let mut bare_since = self.bare_since.lock().unwrap();
+        for nid in bare {
+            if !by_node.contains_key(&nid) {
+                bare_since.entry(nid).or_insert(now);
+            } else if let Some(t) = bare_since.remove(&nid) {
+                info!(
+                    peer = %nid, trigger,
+                    bare_ms = now.saturating_duration_since(t).as_millis() as u64,
+                    "overlay: a walk ended this peer's time without a carrier"
+                );
             }
         }
     }
@@ -2587,16 +2627,33 @@ impl OverlayRuntime {
             .await;
         info!(peer = %node_id, overlay_ip = %cfg.overlay_ip, %dst, "overlay: srflx hole-punch carrier (NAT-traversal Phase C) — skipping relay");
     }
-    /// Install a ready carrier as a WG peer, add its `/32` route, and record
-    /// it (pubkey + IP) for later removal.
-    pub(super) async fn install_ready(
+    /// Put a peer that has no carrier on its `/derp` floor: the one way in, for
+    /// the walk and for the sweep that gave its carrier up (#5213). It is built
+    /// from what this node holds, so it waits for no answer. `false` when
+    /// [`RelayCoordinator::build_floor`] refused, which says why.
+    async fn install_floor(
         &self,
         wg: &mut WgDevice,
         by_node: &mut HashMap<ObjectId, Installed>,
         tun: &Arc<dyn TunIo>,
-        link: ReadyLink,
-        relay_bq: &mut RelayBuildQueue,
-    ) {
+        coord: &mut RelayCoordinator,
+        node_id: ObjectId,
+        cfg: &PeerConfig,
+    ) -> bool {
+        let Some(link) = coord.build_floor(node_id, cfg) else {
+            return false;
+        };
+        let t0 = Instant::now();
+        // `install_ready` for a link that never goes over QUIC.
+        self.open_relay_link(&link).await;
+        self.install_built(wg, by_node, tun, link, None).await;
+        warn_if_slow("install_ready(floor)", t0);
+        true
+    }
+
+    /// The first half of every relay install: the monitor's switch, and the
+    /// datagram that opens our side of the relay.
+    async fn open_relay_link(&self, link: &ReadyLink) {
         // P3 PR-A — a relay install is a switch too (production mode only:
         // the Direct/test carrier mode funnels loopback links through here,
         // which aren't relay-tier decisions).
@@ -2651,6 +2708,19 @@ impl OverlayRuntime {
             // its error means coturn drops this peer's inbound wholesale.
             let _ = crate::overlay::wg::assert_relay_permission(conn, *dst, "install").await;
         }
+    }
+
+    /// Install a ready carrier as a WG peer, add its `/32` route, and record
+    /// it (pubkey + IP) for later removal.
+    pub(super) async fn install_ready(
+        &self,
+        wg: &mut WgDevice,
+        by_node: &mut HashMap<ObjectId, Installed>,
+        tun: &Arc<dyn TunIo>,
+        link: ReadyLink,
+        relay_bq: &mut RelayBuildQueue,
+    ) {
+        self.open_relay_link(&link).await;
         // Phase D — a single-relay link FORCES the QUIC carrier, ignoring the
         // `OVERLAY_QUIC` opt-in: a raw `Carrier::Relay` discards the recv source
         // (wg.rs recv), so the anchor would reply to the dialer's ADVERTISED
