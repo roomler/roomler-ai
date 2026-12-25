@@ -4546,10 +4546,16 @@ on macOS 15.7). Restart it in any of three ways:
 | **Restart roomlerd** in the menu-bar app's permission card | the LocalAPI `RestartDaemon` verb (the same as Settings' *Apply now*) |
 | `launchctl kickstart -k gui/$(id -u)/com.roomler.agent` in Terminal | the restart that works on every version |
 
-A one-row Mac has no LaunchAgent to kickstart. There `sudo launchctl kickstart -k
-system/com.roomler.daemon` restarts the root half, and since a worker never outlives its
-daemon, the worker it starts next holds the grant. That is the line `install.sh
---one-row` prints.
+A one-row Mac has no LaunchAgent to kickstart, nor has any Mac whose root daemon runs the
+screen worker. There `sudo launchctl kickstart -k system/com.roomler.daemon` restarts the
+root half, and since a worker never outlives its daemon, the worker it starts next holds
+the grant. Each surface names the restart that exists on the Mac it speaks for (#3751):
+
+| Surface | Which line it prints |
+|---|---|
+| `install.sh` | the daemon's with `--one-row`, else the LaunchAgent's (`scripts/install.sh:1205-1212`) |
+| the package's script, in `/var/log/install.log` | the daemon's where the daemon owns the screen worker, the LaunchAgent's where this install loaded it, else none (`agents/roomlerd/packaging/macos/postinstall:607-624`) |
+| roomlerd's log, at its start and at a capture's | the daemon's in a worker of the daemon and in the daemon itself, else the LaunchAgent's (`mac_restart_command`, `agents/roomlerd/src/supervision.rs:817`) |
 
 Accessibility is read live: input works from the next remote event, with no
 restart (up to 0.4.189 the first session's failed input backend was kept until
@@ -4781,7 +4787,9 @@ console user are skipped and every root row runs as on any install
   account's), the message says which
   (`agents/roomlerd/packaging/macos/postinstall:302-335`). A home that `dscl`
   did not give as an absolute path is named as the reason instead, never the
-  folder its path would land on.
+  folder its path would land on. An account of a network directory has no record
+  there: its login items are skipped, and the root daemon and the update helper
+  are handled as on any install (#3809).
 - **A command is printed only for an administrator's own home.** The script
   prints a `sudo` line for a folder only when root's tests and reads find all of
   this (`agents/roomlerd/packaging/macos/postinstall:285-291`): the person at the
@@ -6032,10 +6040,14 @@ flowchart TD
     H["update helper (root)<br/>installer -pkg … -target /"] --> P["postinstall"]
     P --> C{"a person at the console?"}
     C -- yes --> S["the person's half<br/>login items written as that person,<br/>loaded in gui/&lt;uid&gt;, menu-bar app restarted"]
-    C -- "no: login window, root or nobody" --> N["skipped, and said in install.log:<br/>NO GUI session is logged in"]
-    S --> D["root daemon, where enable-daemon is set:<br/>bootout, a wait of up to 30 s for it to go,<br/>then bootstrap on the new plist"]
+    C -- "no: login window, a system account or nobody" --> N["skipped, and said in install.log:<br/>NO GUI session is logged in"]
+    S --> D{"root daemon, where enable-daemon is set:<br/>running, on the same plist?"}
     N --> D
-    D --> U{"the update helper's state, read once"}
+    D -- "yes, or its state is unread" --> K["kickstart -k: restarted in place,<br/>and a wait of up to 30 s for another process"]
+    D -- "no" --> E["bootout, a wait of up to 30 s for it to go,<br/>then bootstrap on the new plist"]
+    K -- "it runs, or the old one runs on" --> U
+    K -- "none runs" --> E
+    E --> U{"the update helper's state, read once"}
     U -- "not loaded" --> B["bootstrap"]
     U -- "loaded, idle" --> R["bootout, then bootstrap:<br/>update helper re-cycled"]
     U -- "running: this very install, or one that waits (FR-151)" --> L["left alone; its plist applies at its next load"]
@@ -6049,14 +6061,43 @@ flowchart TD
 | The update helper (default on; `/etc/roomler/disable-auto-update` opts out) | re-armed by its state (`postinstall:731-788`), or removed when opted out and idle (`postinstall:789-833`) | the same lines |
 | `install.log` says | `roomlerd installed and started for <person>` | `NO GUI session is logged in`, what was not touched, and what waits for a sign-in |
 
-The root daemon is replaced by `replace_launchd_service`
-(`postinstall:145-164`): a bootout, a wait for the old daemon to leave its
+**A system account at the console is nobody.** macOS names each of them with a leading
+`_`, as `_mbsetupuser`, which runs Setup Assistant, when a management tool may already
+install packages. The script takes the road with nobody signed in
+(`nobody_signed_in`, `postinstall:654-659`), by the rule roomlerd itself reads the console
+with (#3809).
+
+**A running daemon is not unloaded for an update that does not change its plist**
+(#3809). It can be the only way into a remote Mac, and a bootstrap that fails after a
+bootout leaves the Mac without it. So the script asks two things first:
+
+| The daemon's plist on this Mac | The daemon | What the script does |
+|---|---|---|
+| the same as this package's | runs, or its state cannot be read | `launchctl kickstart -k`: a new process on the new version, in a job that never leaves its domain. Then the script waits until the daemon runs in another process than before (`daemon_came_back`, up to 30 s). If the old one is gone by then and none has come, the next row's road follows. If launchctl refuses the restart and the old one runs on, the job stays as it is, and the log says so. A bootstrap follows a refusal, which ends nothing: it only loads a daemon that was not there |
+| the same | is not running, or not loaded | bootout and bootstrap, below: there is no daemon to lose, and it clears a latched failed init |
+| another one, or none | any | bootout and bootstrap, below. If launchd does not take this package's plist, the one from before goes back in its place and is loaded |
+
+The wait is there because launchctl's answer is not yet a daemon. launchd latches a
+start that failed, and the plist's `KeepAlive` starts nothing after a clean stop
+(`SuccessfulExit` false), so a restart can end the old daemon and bring no new one.
+On such a restart launchd sends the old daemon a SIGTERM, as a bootout does, and the
+daemon stops by itself: it marks the run as ended well (`terminate_signal`) and takes its
+exit routes and its DNS steer out of the Mac (`purge_after_daemon`, both in `app.rs`). One
+that still runs 5 s later (`exit timeout` in `launchctl print`) is killed. CI's macOS 15
+runner reads that whenever the package changes, and also that launchd starts a program
+with other bytes in the job it holds (`.github/workflows/installer-smoke.yml:3975-4029`).
+
+The plist is written beside the one in place and moved over it, so a copy that fails
+leaves the old one whole.
+
+The bootout and the bootstrap are `replace_launchd_service`
+(`postinstall:151-175`): a bootout, a wait for the old daemon to leave its
 domain, then up to five bootstraps 2 s apart. The wait ends as soon as the old
 daemon is gone, so the usual update is no slower, and gives up after 30 s
-(`DRAIN_WAIT_MAX`, `postinstall:143`). That outlasts launchd's exit timeout,
-after which launchd kills a job that ignores the bootout's SIGTERM: 20 s by
-default, and no roomler plist sets `ExitTimeOut` (the check below fails if one
-does). Before #3783's review the wait gave up at 15 s, so a daemon that hung on
+(`DRAIN_WAIT_MAX`, `postinstall:149`). That outlasts launchd's exit timeout,
+after which launchd kills a job that ignores the bootout's SIGTERM: 5 s by
+default on macOS 15, 20 s in launchd's older manuals, and no roomler plist sets
+`ExitTimeOut` (the check below fails if one does). Before #3783's review the wait gave up at 15 s, so a daemon that hung on
 shutdown was still leaving when the bootstraps ran out, and stayed unloaded.
 
 The update helper's state is read once, by `read_update_helper`
@@ -6076,7 +6117,8 @@ under `pipefail`: a launchctl still writing when `grep -q` exits can die of
 SIGPIPE, and the failed pipe read as "idle", as did a print that failed.
 `scripts/macos-postinstall-check.sh` runs the real script on both roads in a
 container: a case for each reading, one where launchctl writes its answer in
-pieces, and a daemon that hangs on shutdown. CI's "macOS post-install roads"
+pieces, a daemon that hangs on shutdown, and each row of the daemon's table above. CI's
+"macOS post-install roads"
 job runs it under the container's bash and again under bash 3.2, the version
 macOS ships (`--bash 3.2`, `.github/workflows/ci.yml:3331-3332`), and "macOS overlay
 compile check" parses the script with a Mac's own `/bin/bash` (`bash -n`,
@@ -6107,7 +6149,8 @@ Two things #3783 did not change:
   log-out, then a sign-in), and its menu-bar app stays on the old version too,
   while the root daemon moves on. The script cannot see that session: the
   console reads root.
-- **A daemon bootstrap that fails five times** leaves the daemon unloaded, on
+- **A daemon that launchd loads on neither plist**, this package's nor the one from
+  before (five bootstraps each, since #3809), stays unloaded, on
   both roads. `install.log` says `WARNING: daemon bootstrap failed after retries`
   with launchd's error and the command that starts it by hand
   (`postinstall:636-637`). An old daemon that was still leaving after the wait

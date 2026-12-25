@@ -26,6 +26,11 @@
 
 set -euo pipefail
 
+# Root runs the tools below by name, so the names resolve in the system's own
+# folders and nowhere else, whatever PATH the installer passes on. #3809
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
 CONSOLE_USER=$(stat -f "%Su" /dev/console)
 
 # Sweep the pre-rc.457 location. The daemon bundle used to live in
@@ -135,9 +140,10 @@ fi
 # The last attempt's error text is left in BOOTSTRAP_ERR for the caller.
 #
 # The bound outlasts launchd's own: a job that ignores the bootout's SIGTERM
-# gets SIGKILL when its exit timeout runs out, launchd's default of 20 s (none
-# of our plists sets ExitTimeOut; scripts/macos-postinstall-check.sh fails if
-# one does). At 15 s, such a daemon was still draining when the bootstraps ran
+# gets SIGKILL when its exit timeout runs out, launchd's default: 5 s on macOS
+# 15 (`exit timeout` in `launchctl print`), 20 s in its older manuals (none of
+# our plists sets ExitTimeOut; scripts/macos-postinstall-check.sh fails if one
+# does). At 15 s, such a daemon was still draining when the bootstraps ran
 # out, and stayed unloaded with nobody at the keyboard (#3783). A job that is
 # gone ends the wait at once, so the usual update is no slower.
 DRAIN_WAIT_MAX=30
@@ -151,16 +157,61 @@ replace_launchd_service() {
     [ "$waited" -ge "$DRAIN_WAIT_MAX" ] && break
     sleep 1
   done
+  bootstrap_with_retries "$domain" "$plist"
+}
+
+# Load a plist into a domain: up to five tries, 2 s apart. Ends nothing.
+bootstrap_with_retries() {
   attempt=0
   while :; do
     attempt=$((attempt + 1))
-    if BOOTSTRAP_ERR=$(launchctl bootstrap "$domain" "$plist" 2>&1); then
+    if BOOTSTRAP_ERR=$(launchctl bootstrap "$1" "$2" 2>&1); then
       return 0
     fi
     [ "$attempt" -ge 5 ] && break
     sleep 2
   done
   return 1
+}
+
+# The root daemon's job, read once into DAEMON_STATE and DAEMON_PID:
+#   running   it has a process, DAEMON_PID
+#   stopped   it has none (between two starts of a crash loop too), or there is
+#             no such job
+#   unread    launchctl gave no answer that says either. The caller takes it
+#             for a running one, so that nothing boots it out.
+# The whole answer is read first, then matched (see `read_update_helper`). #3809
+read_daemon() {
+  local answer rc=0
+  DAEMON_PID=""
+  answer=$(launchctl print system/com.roomler.daemon 2>&1) || rc=$?
+  case "$rc:$answer" in
+    0:*"state = running"*)
+      DAEMON_STATE=running
+      DAEMON_PID=${answer#*pid = }
+      DAEMON_PID=${DAEMON_PID%%[!0-9]*}
+      ;;
+    0:* | 113:* | *"Could not find service"*) DAEMON_STATE=stopped ;;
+    *) DAEMON_STATE=unread ;;
+  esac
+}
+
+# After a restart: true once the daemon runs in another process than $1, the
+# one from before (empty where that was not known). The wait ends as soon as it
+# does. Its bound covers a daemon that launchd has to kill (see DRAIN_WAIT_MAX)
+# and the 10 s launchd may hold the next start back (ThrottleInterval in the
+# daemon's plist). DAEMON_STATE holds the last reading. #3809
+daemon_came_back() {
+  waited=0
+  while :; do
+    read_daemon
+    if [ "$DAEMON_STATE" = running ] && { [ -z "$1" ] || [ "$DAEMON_PID" != "$1" ]; }; then
+      return 0
+    fi
+    [ "$waited" -ge "$DRAIN_WAIT_MAX" ] && return 1
+    waited=$((waited + 1))
+    sleep 1
+  done
 }
 
 # Is the root LaunchDaemon opted in on this Mac?
@@ -246,8 +297,13 @@ root_server_url() {
 # top level.
 # ---------------------------------------------------------------------------
 persons_half() {
-  CONSOLE_UID=$(id -u "$CONSOLE_USER")
-  CONSOLE_HOME=$(dscl . -read /Users/"$CONSOLE_USER" NFSHomeDirectory | awk '{print $2}')
+  # The per-user roomlerd this install loaded, for the restart line at the end.
+  AGENT_LOADED=0
+  # An account of a network directory has no record in the local one, and may
+  # not be readable at all. That costs the person's items, which then have no
+  # folder to go to, and never the daemon's restart below. #3809
+  CONSOLE_UID=$(id -u "$CONSOLE_USER" 2>/dev/null) || CONSOLE_UID=$(stat -f "%u" /dev/console)
+  CONSOLE_HOME=$(dscl . -read /Users/"$CONSOLE_USER" NFSHomeDirectory | awk '{print $2}') || CONSOLE_HOME=""
 
   LAUNCH_AGENTS_DIR="$CONSOLE_HOME/Library/LaunchAgents"
   PLIST_SOURCE="/Library/Roomler/roomlerd.app/Contents/Resources/com.roomler.agent.plist"
@@ -448,9 +504,11 @@ persons_half() {
       echo "  The plist is in place, so it will start at the next login, or now via:"
       echo "    launchctl bootstrap gui/$CONSOLE_UID \"$PLIST_TARGET\""
     elif [ "$ITEM_STALE" = 1 ]; then
+      AGENT_LOADED=1
       echo "roomlerd installed for $CONSOLE_USER (uid=$CONSOLE_UID), and started on the"
       echo "  login item that was already there, which this install could not rewrite"
     else
+      AGENT_LOADED=1
       echo "roomlerd installed and started for $CONSOLE_USER (uid=$CONSOLE_UID)"
     fi
   fi
@@ -546,9 +604,24 @@ persons_half() {
   # "Quit & Reopen" restarts the agent instead of leaving it offline.
   echo "In System Settings > Privacy & Security, turn on 'roomlerd' under Screen &"
   echo "System Audio Recording and under Accessibility ('Roomler' is the menu-bar app)."
-  echo "macOS applies Screen Recording after roomlerd restarts: choose Quit & Reopen"
-  echo "when macOS offers it, Restart in the Roomler menu-bar app, or run:"
-  echo "  launchctl kickstart -k gui/$CONSOLE_UID/com.roomler.agent"
+  # #3751 — the restart that exists on this Mac: the root daemon's where it owns
+  # the GUI worker, which never outlives it, else the LaunchAgent's, where this
+  # install loaded it. The agent's own sentence goes by the same rule
+  # (`supervision::mac_restart_command`).
+  if daemon_supervises_gui_worker; then
+    restart_line="sudo launchctl kickstart -k system/com.roomler.daemon"
+  elif [ "$AGENT_LOADED" = 1 ]; then
+    restart_line="launchctl kickstart -k gui/$CONSOLE_UID/com.roomler.agent"
+  else
+    restart_line=""
+  fi
+  if [ -n "$restart_line" ]; then
+    echo "macOS applies Screen Recording after roomlerd restarts: choose Quit & Reopen"
+    echo "when macOS offers it, Restart in the Roomler menu-bar app, or run:"
+    echo "  $restart_line"
+  else
+    echo "macOS applies Screen Recording to a roomlerd that starts after it is turned on."
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -572,8 +645,20 @@ persons_half() {
 # place (every update of a Mac a person has used), launchd loads them at that
 # person's next sign-in (RunAtLoad), and they start the bundle on disk, which
 # is this install's.
+#
+# A system account at the console is nobody too: macOS names each of them with a
+# leading `_`, as `_mbsetupuser`, which runs Setup Assistant, when a management
+# tool may already install packages. The daemon reads the console's owner by the
+# same rule (`companion::console_owner_person`). #3809
 # ---------------------------------------------------------------------------
-if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = root ]; then
+nobody_signed_in() {
+  case "$CONSOLE_USER" in
+    "" | root | _*) return 0 ;;
+  esac
+  return 1
+}
+
+if nobody_signed_in; then
   echo "roomlerd: payload installed, but NO GUI session is logged in"
   echo "  (console user is '${CONSOLE_USER:-unknown}'), so the per-user half was not"
   echo "  touched: no login item placed or loaded, the menu-bar app not restarted."
@@ -625,17 +710,83 @@ if daemon_is_enabled; then
     echo "WARNING: daemon requested but $DAEMON_PLIST_SOURCE is missing; skipping"
   else
     mkdir -p /etc/roomler /var/log/roomler
-    cp "$DAEMON_PLIST_SOURCE" "$DAEMON_PLIST_TARGET"
-    chown root:wheel "$DAEMON_PLIST_TARGET"
-    chmod 644 "$DAEMON_PLIST_TARGET"
-
-    # Drain-aware replacement here too. The old form was a BARE `bootstrap`
-    # under `set -e` — a drain-race EIO would have aborted postinstall halfway,
-    # reported as an opaque install failure. Report-and-continue instead.
-    if ! replace_launchd_service system com.roomler.daemon "$DAEMON_PLIST_TARGET"; then
-      echo "WARNING: daemon bootstrap failed after retries: $BOOTSTRAP_ERR"
-      echo "  Start it by hand: sudo launchctl bootstrap system $DAEMON_PLIST_TARGET"
+    # #3809 — this daemon can be the only way into a remote Mac, so no step here
+    # may cost it one that works. The plist is written beside the one in place
+    # and moved over it: a copy that fails leaves the old one whole. A plist
+    # that this one replaces is kept until launchd has taken this one, where it
+    # starts the program this package has: one from before the bundle's rename
+    # starts nothing. Neither name ends in .plist, so launchd never reads them.
+    plist_new="$DAEMON_PLIST_TARGET.new"
+    plist_before="$DAEMON_PLIST_TARGET.before"
+    same_plist=0
+    rm -f "$plist_before"
+    if cmp -s "$DAEMON_PLIST_SOURCE" "$DAEMON_PLIST_TARGET"; then
+      same_plist=1
+    elif grep -qsF '<string>/Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd</string>' "$DAEMON_PLIST_TARGET"; then
+      cp -p "$DAEMON_PLIST_TARGET" "$plist_before"
     fi
+    cp "$DAEMON_PLIST_SOURCE" "$plist_new"
+    chown root:wheel "$plist_new"
+    chmod 644 "$plist_new"
+    mv -f "$plist_new" "$DAEMON_PLIST_TARGET"
+
+    DAEMON_STATE=""
+    [ "$same_plist" = 0 ] || read_daemon
+    if [ "$same_plist" = 1 ] && [ "$DAEMON_STATE" != stopped ]; then
+      # A running daemon on the same plist is restarted in place: its job never
+      # leaves the domain, so there is no bootstrap that could fail. Where
+      # launchctl refuses that, a bootstrap ends nothing: launchd refuses it for
+      # a loaded job, and it loads one that was not there after all.
+      pid_before=$DAEMON_PID
+      restarted="restarted in place (its plist did not change)"
+      if ! RESTART_ERR=$(launchctl kickstart -k system/com.roomler.daemon 2>&1); then
+        restarted=""
+        if launchctl bootstrap system "$DAEMON_PLIST_TARGET" 2>/dev/null; then
+          restarted="was not loaded, and now it is"
+        fi
+      fi
+      # What launchctl answers is not yet a daemon. The old process can be gone
+      # and no new one come: launchd latches a spawn that failed, and KeepAlive
+      # starts nothing after a clean stop. Then there is no daemon to lose any
+      # more, and a fresh load clears the latch.
+      if daemon_came_back "$pid_before"; then
+        echo "roomler system daemon ${restarted:-restarted in place, although launchctl said: $RESTART_ERR}"
+      elif [ "$DAEMON_STATE" = stopped ]; then
+        echo "WARNING: no daemon runs after that restart; loading its job afresh"
+        if replace_launchd_service system com.roomler.daemon "$DAEMON_PLIST_TARGET"; then
+          echo "roomler system daemon was loaded afresh"
+        else
+          echo "WARNING: daemon bootstrap failed after retries: $BOOTSTRAP_ERR"
+          echo "  Start it by hand: sudo launchctl bootstrap system $DAEMON_PLIST_TARGET"
+        fi
+      elif [ "$DAEMON_STATE" = unread ] && [ -n "$restarted" ]; then
+        echo "roomler system daemon $restarted"
+        echo "  Whether it runs could not be read: sudo launchctl print system/com.roomler.daemon"
+      else
+        echo "WARNING: launchctl could not restart the daemon: ${RESTART_ERR:-the old process runs on}"
+        echo "  Its job was left as it is, and this version runs from its next start on."
+        echo "  Restart it by hand: sudo launchctl kickstart -k system/com.roomler.daemon"
+      fi
+    # A changed plist needs a bootout and a bootstrap, and so does a daemon that
+    # is not running: there is none to lose, and it clears a latched failed init
+    # (see the update helper, below). Drain-aware, and reported rather than
+    # fatal: under `set -e` a bare `bootstrap` would end the script halfway.
+    elif ! replace_launchd_service system com.roomler.daemon "$DAEMON_PLIST_TARGET"; then
+      echo "WARNING: daemon bootstrap failed after retries: $BOOTSTRAP_ERR"
+      if [ -f "$plist_before" ]; then
+        mv -f "$plist_before" "$DAEMON_PLIST_TARGET"
+        echo "  The plist from before this install is back in its place."
+        if bootstrap_with_retries system "$DAEMON_PLIST_TARGET"; then
+          echo "  launchd took that one: the daemon runs this version on it."
+        else
+          echo "  launchd did not take that one either: $BOOTSTRAP_ERR"
+          echo "  Start it by hand: sudo launchctl bootstrap system $DAEMON_PLIST_TARGET"
+        fi
+      else
+        echo "  Start it by hand: sudo launchctl bootstrap system $DAEMON_PLIST_TARGET"
+      fi
+    fi
+    rm -f "$plist_before"
 
     echo "roomler system daemon installed (overlay/tunnel run as root)."
     if [ ! -f /etc/roomler/config.toml ]; then

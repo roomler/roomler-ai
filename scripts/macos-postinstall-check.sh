@@ -12,8 +12,9 @@
 # This runs the REAL script, byte for byte, as root in a throwaway Linux
 # container whose / stands in for the Mac's: the bundle's plists under
 # /Library/Roomler, the markers under /etc/roomler, a person's home under
-# /Users. Stand-ins on PATH answer for launchctl and the other macOS tools and
-# record every call, and each case checks what the script did on its road.
+# /Users. Stand-ins in the container's /usr/bin, one of the folders the script
+# sets its PATH to, answer for launchctl and the other macOS tools and record
+# every call, and each case checks what the script did on its road.
 # `launchctl` keeps the loaded jobs in files, so a bootout of a job that is not
 # loaded fails as it does on a Mac.
 #
@@ -123,8 +124,13 @@ BIN=$S/bin
 STATE=$S/state
 CALLS=$S/calls
 OUT=$S/out
-REAL_STAT=$(command -v stat)
-mkdir -p "$BIN" /usr/sbin
+# The image's own stat, sleep and cp, for the checks and the stand-ins below,
+# whose names take their places in /usr/bin.
+REAL=$S/real
+mkdir -p "$BIN" "$REAL" /usr/sbin
+cp "$(command -v stat)" "$(command -v sleep)" "$(command -v cp)" "$REAL/"
+REAL_STAT=$REAL/stat
+PATH="$REAL:$PATH"
 
 # The person at the console when someone is signed in: uid 501, as on a Mac.
 grep -q '^tester:' /etc/passwd || echo 'tester:x:501:20:tester:/Users/tester:/bin/sh' >>/etc/passwd
@@ -146,6 +152,22 @@ clock=$(cat "$state/clock")
 for d in "$state"/draining/*; do
     [ -f "$d" ] || continue
     [ "$clock" -lt "$(cat "$d")" ] || rm -f "$state/loaded/$(basename "$d")" "$d"
+done
+# The job gets a process: a new pid.
+starts() {
+    pid=$(( $(cat "$state/pid") + 1 )); echo "$pid" >"$state/pid"
+    printf '\tstate = running\n\tpid = %s\n' "$pid" >"$1"
+}
+# A restarted job (see kickstart, below): its old process ends at the time in
+# leaving/<job>, and its new one comes at the time in coming/<job>.
+for d in "$state"/leaving/*; do
+    [ -f "$d" ] || continue
+    [ "$clock" -lt "$(cat "$d")" ] ||
+        { printf '\tstate = not running\n\tlast exit code = 0\n' >"$state/loaded/$(basename "$d")"; rm -f "$d"; }
+done
+for d in "$state"/coming/*; do
+    [ -f "$d" ] || continue
+    [ "$clock" -lt "$(cat "$d")" ] || { starts "$state/loaded/$(basename "$d")"; rm -f "$d"; }
 done
 case "$sub" in
     print)
@@ -169,7 +191,7 @@ case "$sub" in
             printf '%s = {\n' "$1" || exit
             while IFS= read -r line; do printf '%s\n' "$line" || exit; done <"$f"
             for n in 1 2 3 4 5 6 7 8 9 10; do
-                /bin/sleep 0.05
+                /standin/real/sleep 0.05
                 printf '\tendpoint %s = {}\n' "$n" || exit
             done
             printf '}\n'
@@ -198,26 +220,70 @@ case "$sub" in
             echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
         fi
         [ -f "$2" ] || { echo "Bootstrap failed: 2: No such file or directory" >&2; exit 2; }
+        # A plist launchd does not take: one that holds the text in refuse-text.
+        if [ -f "$state/refuse-text" ] && grep -qF "$(cat "$state/refuse-text")" "$2"; then
+            echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
+        fi
         [ ! -f "$f" ] || { echo "Bootstrap failed: 37: Operation already in progress" >&2; exit 37; }
-        pid=$(( $(cat "$state/pid") + 1 )); echo "$pid" >"$state/pid"
-        printf '\tstate = running\n\tpid = %s\n' "$pid" >"$f"
+        starts "$f"
+        ;;
+    kickstart)
+        [ "$1" = -k ] || { echo "the stand-in knows kickstart -k alone" >&2; exit 64; }
+        f=$(job "$2")
+        [ -f "$f" ] || { echo "Could not find service \"${2##*/}\" in domain" >&2; exit 113; }
+        if [ -f "$state/fail-kickstart" ]; then
+            echo "Could not kickstart service \"${2##*/}\": 5: Input/output error" >&2; exit 5
+        fi
+        # The same job, a new process. The file kick holds three words where it
+        # goes another way: the status launchctl answers, the seconds the old
+        # process still runs, and the seconds after that until the new one
+        # comes, or "never".
+        st=0 old=0 new=0
+        [ ! -f "$state/kick" ] || read -r st old new <"$state/kick"
+        if [ "$old $new" = "0 0" ]; then
+            starts "$f"
+        else
+            mkdir -p "$state/leaving" "$state/coming"
+            echo $((clock + old)) >"$state/leaving/$(basename "$f")"
+            [ "$new" = never ] || echo $((clock + old + new)) >"$state/coming/$(basename "$f")"
+        fi
+        [ "$st" = 0 ] || { echo "Could not kickstart service \"${2##*/}\": $st: Input/output error" >&2; exit "$st"; }
         ;;
 esac
 EOF
 
 # stat: the BSD `stat -f FORMAT FILE` forms the script uses, answered by this
-# image's stat; /dev/console's owner is the case's console user.
+# image's stat; /dev/console's owner is the case's console user. An owner whose
+# account cannot be read is named by its uid, as on a Mac.
 cat >"$BIN/stat" <<EOF
 #!/bin/bash
 [ "\${1:-}" = -f ] || exec $REAL_STAT "\$@"
-if [ "\$3" = /dev/console ]; then cat /standin/state/console; exit 0; fi
+if [ "\$3" = /dev/console ]; then
+    owner=\$(cat /standin/state/console)
+    if [ "\$2" = %u ]; then id -u "\$owner" 2>/dev/null || echo "\$owner"; else echo "\$owner"; fi
+    exit 0
+fi
 fmt=\$(printf '%s' "\$2" | sed -e 's/%Su/%U/g; s/%Sg/%G/g; s/%Lp/%a/g; s/%l/%h/g')
 exec $REAL_STAT -c "\$fmt" "\$3"
 EOF
 
+# dscl reads the local directory: a network account has no record in it.
 cat >"$BIN/dscl" <<'EOF'
 #!/bin/bash
+[ ! -f /standin/state/no-record ] || { echo "<dscl_cmd> DS Error: -14136 (eDSRecordNotFound)" >&2; exit 56; }
 echo "NFSHomeDirectory: /Users/${3##*/}"
+EOF
+
+# cp: this image's, but a copy to the path in cp-breaks stops halfway.
+cat >"$BIN/cp" <<'EOF'
+#!/bin/bash
+to=${!#}
+if [ -f /standin/state/cp-breaks ] && [ "$to" = "$(cat /standin/state/cp-breaks)" ]; then
+    n=$(($# - 1))
+    head -c 200 "${!n}" >"$to"
+    echo "cp: $to: No space left on device" >&2; exit 1
+fi
+exec /standin/real/cp "$@"
 EOF
 
 # Nothing of the companion's runs in here: pkill and pgrep match nothing.
@@ -249,6 +315,14 @@ exec chroot --userspec="$uid:$gid" --groups="$gid" / "$@"
 EOF
 printf '#!/bin/bash\necho "dseditgroup $*" >>/standin/calls\nexit 1\n' >/usr/sbin/dseditgroup
 chmod 755 "$BIN"/* /usr/bin/sudo /usr/sbin/dseditgroup
+cp "$BIN"/* /usr/bin/
+# Another folder with tools of these names, first on the PATH of one case.
+STRAY=$S/stray
+mkdir -p "$STRAY"
+for tool in launchctl stat cp chown chmod mkdir mv rm grep awk id; do
+    printf '#!/bin/bash\necho "stray %s $*" >>/standin/calls\nexit 1\n' "$tool" >"$STRAY/$tool"
+done
+chmod 755 "$STRAY"/*
 
 # ---------------------------------------------------------------------------
 # A case: a fresh Mac, the case's setup, one run of the script, its checks.
@@ -278,7 +352,9 @@ fresh_mac() {
 }
 
 console() { printf '%s' "$1" >"$STATE/console"; }
-loaded() { printf '\tstate = %s\n' "$2" >"$STATE/loaded/$(printf '%s' "$1" | tr '/' '_')"; }
+# launchctl's lines about a job in this state; a running one has a process.
+job_lines() { printf '\tstate = %s\n' "$1"; [ "$1" != running ] || printf '\tpid = 900\n'; }
+loaded() { job_lines "$2" >"$STATE/loaded/$(printf '%s' "$1" | tr '/' '_')"; }
 unloaded() { rm -f "$STATE/loaded/$(printf '%s' "$1" | tr '/' '_')"; }
 # launchctl writes its answer about this job in pieces (see the stand-in).
 in_pieces() { mkdir -p "$STATE/in-pieces"; : >"$STATE/in-pieces/$(printf '%s' "$1" | tr '/' '_')"; }
@@ -292,9 +368,12 @@ enrolled() { mkdir -p /etc/roomler && printf '%s\n' "${1:-}" >/etc/roomler/confi
 # What an earlier install left: both LaunchDaemons, older than this payload's.
 earlier_install() {
     for j in daemon update; do
-        echo '<!-- an earlier release -->' >"$LD/com.roomler.$j.plist"
+        printf '%s\n' '<!-- an earlier release -->' \
+            '<string>/Library/Roomler/roomlerd.app/Contents/MacOS/roomlerd</string>' >"$LD/com.roomler.$j.plist"
     done
 }
+# What an earlier install of a release with the same daemon plist left.
+same_daemon_plist() { cp "$RES/com.roomler.daemon.plist" "$LD/com.roomler.daemon.plist"; }
 # The person's two login items, placed by an earlier install as that person.
 persons_items() {
     mkdir -p "$LA"
@@ -313,10 +392,11 @@ start() {
     fresh_mac
 }
 
+# With a folder named, it is the first one on the PATH the script is given.
 run() {
     PERSONS_BEFORE=$(persons_tree)
     # PackageKit gives package scripts a bare environment and these arguments.
-    (cd / && env -i PATH="$BIN:/usr/sbin:/usr/bin:/sbin:/bin" \
+    (cd / && env -i PATH="${1:+$1:}/usr/sbin:/usr/bin:/sbin:/bin" \
         "$POSTINSTALL_BASH" /src/postinstall /tmp/roomler.pkg / / /) >"$OUT" 2>&1
     RC=$?
 }
@@ -346,13 +426,17 @@ loaded_now() {
     j=$(printf '%s' "$1" | tr '/' '_')
     [ -f "$STATE/loaded/$j" ] && [ ! -f "$STATE/draining/$j" ] || fail "$1 is not loaded at the end"
 }
+daemon_runs() {
+    grep -q 'state = running' "$STATE/loaded/system_com.roomler.daemon" 2>/dev/null || fail "no daemon runs at the end"
+}
 slept() { [ "$(cat "$STATE/clock")" = "$1" ] || fail "slept $(cat "$STATE/clock") s, not $1 s"; }
 slept_at_most() { [ "$(cat "$STATE/clock")" -le "$1" ] || fail "slept $(cat "$STATE/clock") s, more than $1 s"; }
+is_the_earlier_ones() { grep -q 'an earlier release' "$1" || fail "$1 is not the plist from before"; }
 is_the_payloads() { cmp -s "$RES/$(basename "$1")" "$1" || fail "$1 is not this payload's plist"; }
 absent() { [ ! -e "$1" ] || fail "$1 is still there"; }
 # The job is the one the case loaded: nothing booted it out or started another.
 same_job() {
-    [ "$(cat "$STATE/loaded/$(printf '%s' "$1" | tr '/' '_')" 2>/dev/null)" = "$(printf '\tstate = %s' "$2")" ] ||
+    [ "$(cat "$STATE/loaded/$(printf '%s' "$1" | tr '/' '_')" 2>/dev/null)" = "$(job_lines "$2")" ] ||
         fail "$1 is not the job the case loaded"
 }
 persons_untouched() { [ "$(persons_tree)" = "$PERSONS_BEFORE" ] || fail "something under /Users changed"; }
@@ -369,6 +453,8 @@ done_case() {
 
 DAEMON_OUT="launchctl bootout system/com.roomler.daemon"
 DAEMON_IN="launchctl bootstrap system $LD/com.roomler.daemon.plist"
+DAEMON_AGAIN="launchctl kickstart -k system/com.roomler.daemon"
+AGENT_AGAIN="launchctl kickstart -k gui/501/com.roomler.agent"
 HELPER_OUT="launchctl bootout system/com.roomler.update"
 HELPER_IN="launchctl bootstrap system $LD/com.roomler.update.plist"
 
@@ -390,8 +476,23 @@ daemon_reloaded() {
     in_order "$DAEMON_OUT" "$DAEMON_IN"
     times_called 1 "$DAEMON_IN"
     loaded_now system/com.roomler.daemon
+    daemon_runs
     is_the_payloads "$LD/com.roomler.daemon.plist"
     said "roomler system daemon installed"
+    no_plist_left_over
+}
+# The daemon's plist is the one file of its name in the folder.
+no_plist_left_over() {
+    [ "$(ls "$LD" | grep -c '^com.roomler.daemon')" = 1 ] || fail "left in $LD: $(ls "$LD" | tr '\n' ' ')"
+}
+# #3809: its job never left the domain.
+daemon_never_unloaded() {
+    not_called "$DAEMON_OUT"
+    loaded_now system/com.roomler.daemon
+    daemon_runs
+    is_the_payloads "$LD/com.roomler.daemon.plist"
+    said "roomler system daemon installed"
+    no_plist_left_over
 }
 # The update helper's three states, each with what the script must do to it.
 # Loaded and idle: re-cycled, a bootout then a bootstrap on this payload's
@@ -669,23 +770,232 @@ daemon_reloaded
 called "$HELPER_IN"
 done_case
 
+# --- #3809: Setup Assistant's account at the console is nobody ------------------
+start "a system account at the console, as during Setup Assistant: nobody is signed in"
+login_window_two_rows
+console _mbsetupuser
+run
+rc_is 0
+said "console user is '_mbsetupuser'"
+persons_half_skipped
+daemon_reloaded
+helper_recycled
+done_case
+
+# --- #3809: the script's own PATH ----------------------------------------------
+start "a folder with tools of the same names is first on the installer's PATH: none of them runs"
+login_window_two_rows
+run "$STRAY"
+rc_is 0
+no_call_with "stray "
+daemon_reloaded
+helper_recycled
+done_case
+
+# --- #3809: a running daemon whose plist did not change ---------------------------
+start "login window, the daemon's plist did not change: it is restarted in place"
+login_window_two_rows
+same_daemon_plist
+run
+rc_is 0
+persons_half_skipped
+daemon_never_unloaded
+times_called 1 "$DAEMON_AGAIN"
+not_called "$DAEMON_IN"
+grep -q 'pid = ' "$STATE/loaded/system_com.roomler.daemon" || fail "the daemon has no new process"
+said "roomler system daemon restarted in place"
+slept 0
+helper_recycled
+done_case
+
+start "login window, the plist did not change and the restart fails: the daemon keeps its job"
+login_window_two_rows
+same_daemon_plist
+: >"$STATE/fail-kickstart"
+run
+rc_is 0
+daemon_never_unloaded
+same_job system/com.roomler.daemon running
+said "WARNING: launchctl could not restart the daemon: Could not kickstart service"
+said "Restart it by hand: sudo $DAEMON_AGAIN"
+slept_at_most 30
+helper_recycled
+done_case
+
+# launchd latches a spawn that failed, and KeepAlive starts nothing after a
+# clean stop, so a restart can end the old daemon and bring no new one.
+no_daemon_after_the_restart() {
+    same_daemon_plist
+    echo "$1" >"$STATE/kick"
+    run
+    rc_is 0
+    said "WARNING: no daemon runs after that restart"
+    in_order "$DAEMON_AGAIN" "$DAEMON_OUT"
+    in_order "$DAEMON_OUT" "$DAEMON_IN"
+    is_the_payloads "$LD/com.roomler.daemon.plist"
+    helper_recycled
+}
+start "login window, the restart ends the daemon and fails: its job is loaded afresh"
+login_window_two_rows
+no_daemon_after_the_restart "5 0 never"
+daemon_runs
+slept 30
+done_case
+
+start "login window, the restart is answered with 0 and no daemon comes: its job is loaded afresh"
+login_window_two_rows
+no_daemon_after_the_restart "0 0 never"
+daemon_runs
+slept 30
+done_case
+
+start "login window, the old daemon runs on for a while after the restart, and no new one comes: its job is loaded afresh"
+login_window_two_rows
+no_daemon_after_the_restart "0 3 never"
+daemon_runs
+slept 30
+done_case
+
+start "login window, no daemon comes after the restart, and launchd does not load its job afresh: the log says so"
+login_window_two_rows
+touch "$STATE/fail-bootstrap-com.roomler.daemon"
+no_daemon_after_the_restart "0 0 never"
+said "WARNING: daemon bootstrap failed after retries: Bootstrap failed: 5: Input/output error"
+said "Start it by hand: sudo launchctl bootstrap system $LD/com.roomler.daemon.plist"
+done_case
+
+# The old one takes 4 s to stop, and launchd holds the new one back for 10 s,
+# the job's ThrottleInterval.
+start "login window, the new daemon takes its time: it is waited for, and its job is not touched"
+login_window_two_rows
+same_daemon_plist
+echo "0 4 10" >"$STATE/kick"
+run
+rc_is 0
+daemon_never_unloaded
+times_called 1 "$DAEMON_AGAIN"
+said "roomler system daemon restarted in place"
+not_said "WARNING"
+slept 14
+done_case
+
+start "login window, the plist did not change and the daemon's state cannot be read: it is not booted out"
+login_window_two_rows
+same_daemon_plist
+print_fails_after system/com.roomler.daemon 0
+run
+rc_is 0
+daemon_never_unloaded
+times_called 1 "$DAEMON_AGAIN"
+said "roomler system daemon restarted in place"
+done_case
+
+start "login window, the plist did not change, its state cannot be read and it is not loaded: it is loaded"
+login_window_two_rows
+same_daemon_plist
+unloaded system/com.roomler.daemon
+print_fails_after system/com.roomler.daemon 0
+run
+rc_is 0
+daemon_never_unloaded
+times_called 1 "$DAEMON_IN"
+said "roomler system daemon was not loaded, and now it is"
+done_case
+
+# Nothing runs, so there is nothing to lose, and the reload clears a latched
+# failed init, as it does for the update helper.
+start "login window, the plist did not change and the daemon is not running: it is loaded afresh"
+login_window_two_rows
+same_daemon_plist
+loaded system/com.roomler.daemon "spawn scheduled"
+run
+rc_is 0
+daemon_reloaded
+not_called "$DAEMON_AGAIN"
+done_case
+
+start "login window, the plist did not change and the daemon is not loaded: it is loaded"
+login_window_two_rows
+same_daemon_plist
+unloaded system/com.roomler.daemon
+run
+rc_is 0
+daemon_reloaded
+not_called "$DAEMON_AGAIN"
+done_case
+
 # --- failures on the login-window road -----------------------------------------
+start "login window: launchd does not take this package's plist, and the daemon runs on the one it had"
+login_window_two_rows
+echo ProcessType >"$STATE/refuse-text"
+run
+rc_is 0
+loaded_now system/com.roomler.daemon
+is_the_earlier_ones "$LD/com.roomler.daemon.plist"
+no_plist_left_over
+said "WARNING: daemon bootstrap failed after retries: Bootstrap failed: 5: Input/output error"
+said "launchd took that one: the daemon runs this version on it."
+helper_recycled
+done_case
+
 start "login window: a bootstrap that keeps failing is said, and the install goes on"
 login_window_two_rows
 touch "$STATE/fail-bootstrap-com.roomler.daemon"
 run
 rc_is 0
-times_called 5 "$DAEMON_IN"
+# Five for this package's plist, five for the one from before.
+times_called 10 "$DAEMON_IN"
+is_the_earlier_ones "$LD/com.roomler.daemon.plist"
+no_plist_left_over
 said "WARNING: daemon bootstrap failed after retries: Bootstrap failed: 5: Input/output error"
 said "Start it by hand: sudo launchctl bootstrap system $LD/com.roomler.daemon.plist"
 helper_recycled
 done_case
 
+start "login window: a plist from before the bundle's rename is not put back, nor one an interrupted install kept"
+login_window_two_rows
+cp "$LD/com.roomler.daemon.plist" "$LD/com.roomler.daemon.plist.before"
+echo '<!-- an earlier release -->' >"$LD/com.roomler.daemon.plist"
+touch "$STATE/fail-bootstrap-com.roomler.daemon"
+run
+rc_is 0
+times_called 5 "$DAEMON_IN"
+is_the_payloads "$LD/com.roomler.daemon.plist"
+no_plist_left_over
+said "Start it by hand: sudo launchctl bootstrap system $LD/com.roomler.daemon.plist"
+done_case
+
+start "login window: a plist copy that stops halfway leaves the one in place whole, and the daemon running"
+login_window_two_rows
+printf '%s' "$LD/com.roomler.daemon.plist.new" >"$STATE/cp-breaks"
+run
+rc_is_not 0
+said "No space left on device"
+is_the_earlier_ones "$LD/com.roomler.daemon.plist"
+not_called "$DAEMON_OUT"
+not_called "$DAEMON_AGAIN"
+same_job system/com.roomler.daemon running
+done_case
+
+# launchd loads a LaunchDaemon only where root owns its plist and nobody else
+# can write it. A copy over a file that is there keeps that file's owner and mode.
+start "login window: the daemon's plist is root's with mode 644, over a leftover that was not"
+login_window_two_rows
+echo x >"$LD/com.roomler.daemon.plist.new"
+chown tester "$LD/com.roomler.daemon.plist.new"
+chmod 666 "$LD/com.roomler.daemon.plist.new"
+run
+rc_is 0
+daemon_reloaded
+[ "$($REAL_STAT -c '%u:%g:%a' "$LD/com.roomler.daemon.plist")" = 0:0:644 ] ||
+    fail "the daemon's plist is $($REAL_STAT -c '%u:%g:%a' "$LD/com.roomler.daemon.plist"), not 0:0:644"
+done_case
+
 # --- N7: a daemon that hangs on shutdown ---------------------------------------
 # launchd answers the bootout with SIGTERM and kills the job with SIGKILL when
-# its exit timeout runs out (20 s by default). This one leaves the domain 5 s
-# after that. Before #3783's review the wait gave up at 15 s and the bootstraps
-# at 22 s, and the daemon stayed unloaded.
+# its exit timeout runs out (20 s in its older manuals, 5 s on macOS 15). This
+# one leaves the domain 5 s after the longer one. Before #3783's review the wait
+# gave up at 15 s and the bootstraps at 22 s, and the daemon stayed unloaded.
 start "login window, the daemon hangs on shutdown: it is loaded again once launchd has killed it"
 login_window_two_rows
 lingers system/com.roomler.daemon 25
@@ -704,9 +1014,9 @@ login_window_two_rows
 lingers system/com.roomler.daemon 1000
 run
 rc_is 0
-times_called 5 "$DAEMON_IN"
+times_called 10 "$DAEMON_IN"
 said "WARNING: daemon bootstrap failed after retries: Bootstrap failed: 5: Input/output error"
-slept_at_most 40
+slept_at_most 50
 helper_recycled
 done_case
 
@@ -786,6 +1096,79 @@ helper_recycled
 loaded_now gui/501/com.roomler.agent
 is_the_payloads "$LA/com.roomler.agent.plist"
 is_the_payloads "$LA/com.roomler.desktop.plist"
+# #3751: the restart line names the job that runs this person's roomlerd.
+said "  $AGENT_AGAIN"
+not_said "$DAEMON_AGAIN"
+done_case
+
+start "signed in, the agent's login item is not placed: no restart line for a job this install did not load"
+signed_in_two_rows
+rm -rf "$LA"
+ln -s /tmp "$LA"
+run
+rc_is 0
+said "SKIPPED the login item $LA/com.roomler.agent.plist"
+not_said "launchctl kickstart"
+said "macOS applies Screen Recording to a roomlerd that starts after it is turned on."
+daemon_reloaded
+done_case
+
+start "signed in, launchd does not load the agent: no restart line for it"
+signed_in_two_rows
+touch "$STATE/fail-bootstrap-com.roomler.agent"
+run
+rc_is 0
+said "The plist is in place, so it will start at the next login"
+not_said "launchctl kickstart"
+daemon_reloaded
+done_case
+
+start "signed in, the agent's login item cannot be rewritten: the one there is loaded, and the restart line is its own"
+signed_in_two_rows
+rm -f "$RES/com.roomler.agent.plist"
+run
+rc_is 0
+said "login item that was already there, which this install could not rewrite"
+loaded_now gui/501/com.roomler.agent
+said "  $AGENT_AGAIN"
+daemon_reloaded
+done_case
+
+# An account of a network directory has no record in the local one. The person's
+# half then places nothing, and the daemon's restart and the helper's re-arm go on.
+no_home_to_read() {
+    : >"$STATE/no-record"
+    mkdir -p /Library/LaunchAgents
+    same_daemon_plist
+    run
+    rc_is 0
+    said "could not be read as an absolute path"
+    [ -z "$(ls /Library/LaunchAgents)" ] || fail "in /Library/LaunchAgents: $(ls /Library/LaunchAgents)"
+    persons_untouched
+    daemon_never_unloaded
+    times_called 1 "$DAEMON_AGAIN"
+    helper_recycled
+}
+start "signed in with a network account, whose home dscl does not find: the daemon restarts all the same"
+signed_in_two_rows
+no_home_to_read
+done_case
+
+start "signed in with an account that cannot be read at all: the daemon restarts all the same"
+signed_in_two_rows
+console 502
+no_home_to_read
+done_case
+
+start "signed in, the daemon's plist did not change: the person's half reloads, the daemon restarts in place"
+signed_in_two_rows
+same_daemon_plist
+run
+rc_is 0
+said "roomlerd installed and started for tester (uid=501)"
+daemon_never_unloaded
+times_called 1 "$DAEMON_AGAIN"
+helper_recycled
 done_case
 
 start "signed in, helper not loaded: an update bootstraps it, with no bootout"
@@ -828,6 +1211,8 @@ absent "$LA/com.roomler.agent.plist"
 said "is owned by the ROOT DAEMON"
 said "To go back to the per-user LaunchAgent, set that key false"
 not_said "no per-user roomlerd to go back to"
+said "  sudo $DAEMON_AGAIN"
+not_said "$AGENT_AGAIN"
 daemon_reloaded
 done_case
 
@@ -848,6 +1233,8 @@ said "no per-user roomlerd to go back to"
 said "curl -fsSL https://roomler.example/api/setup/install.sh | sh -s -- --uninstall"
 not_said "To go back to the per-user LaunchAgent"
 not_said "one-row --revert"
+said "  sudo $DAEMON_AGAIN"
+not_said "$AGENT_AGAIN"
 daemon_reloaded
 done_case
 
