@@ -185,7 +185,7 @@ while `roomler status` said `v6 on`. Now the exit states it (`exit_serves_v6`,
 [below](#the-offer-follows-the-setup-3562)), and the client keeps v6
 fail-closed and says why: `active, v6 fail-closed: the exit serves IPv4 only, …`.
 The WG carrier is v4-only (webrtc-rs TURN is v4-only), so v6 rides *inside* the
-tunnel; MTU is 1280 (v6 minimum, safe).
+tunnel; MTU is 1280 (the v6 minimum; a full packet is up to 1,382 B on the wire, #2819).
 
 ## The offer follows the setup (#3562)
 

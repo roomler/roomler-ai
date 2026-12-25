@@ -6314,6 +6314,39 @@ mod tests {
                 .await;
         }
 
+        /// The probes' half of the 5 s tick.
+        async fn tick_probes(&mut self) {
+            self.rt
+                .sweep_upgrade_probes(
+                    &mut self.wg,
+                    &mut self.by_node,
+                    &mut self.relay,
+                    &self.tun,
+                    &self.peers,
+                    &mut self.probes,
+                    &mut test_relay_bq(),
+                    SweepCause::Tick,
+                )
+                .await;
+        }
+
+        /// #2819: the pair is in its half hour on `/derp`, and there it is.
+        async fn on_derp_for_want_of_room(&mut self) {
+            let relay = self.relay.as_mut().unwrap();
+            assert!(relay.note_too_small(self.nid, Instant::now()));
+            self.walk("netmap").await;
+            assert_eq!(self.on(), Some(Some(RelayKind::Derp)));
+            assert!(!self.asked_for_a_relay(), "not while /derp is up");
+        }
+
+        /// A packet was sent into a carrier that is gone, and the sweep sees it.
+        async fn lose_the_carrier(&mut self) {
+            let pk = self.theirs.public.to_bytes();
+            self.wg.test_carrier(&pk).mark_dead();
+            self.cooldown.clear();
+            self.sweep().await;
+        }
+
         /// What the peer is on: `None` without a carrier, `Some(None)` direct.
         fn on(&self) -> Option<Option<RelayKind>> {
             self.by_node.get(&self.nid).map(|e| e.relay_kind)
@@ -6473,6 +6506,379 @@ mod tests {
         let ms = said[0].text.split("bare_ms=").nth(1).unwrap();
         let ms: u64 = ms.split(' ').next().unwrap().parse().unwrap();
         assert!((30..5_000).contains(&ms), "{said:?}");
+    }
+
+    /// #2819: this node and the peer on a QUIC-over-TURN carrier, with a real
+    /// WireGuard session over it, and a `/derp` between them. `way` is this node's way
+    /// out over TURN.
+    struct OnQuic {
+        g: GiveUp,
+        peer: WgDevice,
+        peer_got: mpsc::Receiver<Vec<u8>>,
+        peer_mux: Arc<DerpMux>,
+        peer_hears: mpsc::Receiver<crate::transport::derp::MuxEvent>,
+        way: Arc<std::sync::atomic::AtomicUsize>,
+        /// This node's way out over `/derp`: the longest frame it takes, 0 for
+        /// any. It is one TCP stream, so a longer one holds up all behind it.
+        derp_way: Arc<std::sync::atomic::AtomicUsize>,
+        sent: u8,
+    }
+
+    impl OnQuic {
+        const US: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+
+        async fn new() -> Self {
+            let mut g = GiveUp::new().await;
+            let (us, pk) = (g.ours.public.to_bytes(), g.theirs.public.to_bytes());
+            let (peer_mux, back) = DerpMux::new(pk);
+            let (hears, peer_hears) = mpsc::channel(DerpMux::EVENT_SINK_DEPTH);
+            peer_mux.set_event_sink(hears);
+            let out = std::mem::replace(&mut g.on_derp, mpsc::channel(1).1);
+            let derp_way = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            for (from, mut frames, to, way) in [
+                (us, out, peer_mux.clone(), derp_way.clone()),
+                (pk, back, g.mux.clone(), Arc::default()),
+            ] {
+                tokio::spawn(async move {
+                    while let Some((_, f)) = frames.recv().await {
+                        while (1..f.len()).contains(&way.load(std::sync::atomic::Ordering::Relaxed))
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        to.deliver(&[&from[..], &f[32..]].concat());
+                    }
+                });
+            }
+            let way = Arc::default();
+            let (ours, theirs) = crate::overlay::wg::test_quic_pair(1280 + WG_OVERHEAD, &way).await;
+            let (mut peer, peer_got) = WgDevice::new(g.theirs.secret.clone());
+            peer.add_peer(us, Self::US, theirs, pk < us);
+            let link = ReadyLink {
+                node_id: g.nid,
+                public_key: pk,
+                overlay_ip: GiveUp::IP,
+                carrier: ours.clone(),
+                relay_parts: None,
+                extra_permission_targets: Vec::new(),
+                supports_quic: true,
+                single_relay: Some(false),
+                relay_kind: RelayKind::Turn,
+                subnets: Vec::new(),
+            };
+            g.rt.install_built(&mut g.wg, &mut g.by_node, &g.tun, link, Some(ours))
+                .await;
+            let t0 = Instant::now();
+            while g.wg.peer_handshake_done(&pk) != Some(true) {
+                assert!(t0.elapsed() < Duration::from_secs(20), "no handshake");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Self {
+                g,
+                peer,
+                peer_got,
+                peer_mux,
+                peer_hears,
+                way,
+                derp_way,
+                sent: 0,
+            }
+        }
+
+        /// The peer goes onto `/derp` once it hears this node there, as every
+        /// release does.
+        fn peer_follows(&mut self) -> bool {
+            let heard = self.peer_hears.try_recv().is_ok();
+            if heard {
+                let us = self.g.ours.public.to_bytes();
+                let conn = self.peer_mux.conn_for(us);
+                let dst = conn.synth_peer();
+                let carrier = Carrier::relay(Arc::new(conn), dst);
+                self.peer.add_peer(us, Self::US, carrier, false);
+            }
+            heard
+        }
+
+        /// The 5 s tick: the carriers' health, then the probes. The peer's small
+        /// packets keep coming.
+        async fn tick(&mut self) {
+            let small = synthetic_ipv4(GiveUp::IP, Self::US, &[7; 64]);
+            let us = self.g.ours.public.to_bytes();
+            self.peer.send_to_peer(&us, &small).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.g.sweep().await;
+            self.g.tick_probes().await;
+        }
+
+        /// Does an overlay packet of `len` reach the peer? Asked for up to a
+        /// second, as TCP repeats one. Each call's packet has its own content: one
+        /// from a call before that comes late is not taken for it.
+        async fn arrives(&mut self, len: usize) -> bool {
+            self.sent = self.sent.wrapping_add(1);
+            let packet = synthetic_ipv4(Self::US, GiveUp::IP, &vec![self.sent; len - 20]);
+            let pk = self.g.theirs.public.to_bytes();
+            for _ in 0..5 {
+                self.g.wg.send_to_peer(&pk, &packet).await;
+                let until = tokio::time::Instant::now() + Duration::from_millis(200);
+                while let Ok(Some(p)) = tokio::time::timeout_at(until, self.peer_got.recv()).await {
+                    if p == packet {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        /// The path under the carrier is small from now on, until that shows.
+        async fn a_small_path(&mut self) {
+            use crate::overlay::wg::way;
+            self.way
+                .store(way::SMALL, std::sync::atomic::Ordering::Relaxed);
+            let pk = self.g.theirs.public.to_bytes();
+            let t0 = Instant::now();
+            while !self.g.wg.peer_too_small(&pk, Instant::now()) {
+                assert!(!self.arrives(1280).await, "the path is narrow");
+                assert!(self.g.probes.is_empty(), "a moment says nothing");
+                self.tick().await;
+                assert!(t0.elapsed() < Duration::from_secs(60), "it never showed");
+            }
+        }
+    }
+
+    /// #2819, the whole way: the path under a QUIC-over-TURN carrier takes no full
+    /// packet any more. The pair asks over `/derp`, keeps what it has until the peer
+    /// answers there, and then full packets pass again. No relay is asked for, then
+    /// or when the `/derp` carrier dies: it would lie on the same path. Only when the
+    /// peer is not on `/derp` any more is TURN the better one again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_whose_path_is_too_small_goes_on_over_derp() {
+        let _env = direct::QUIC_TOO_SMALL_ENV.lock().await;
+        let mut q = OnQuic::new().await;
+        assert!(q.arrives(1280).await, "a full packet passes");
+        let (lines, _guard) = crate::overlay::said::Lines::start();
+        q.a_small_path().await;
+        q.tick().await;
+        assert_eq!(q.g.on(), Some(Some(RelayKind::Turn)), "not moved yet");
+        assert_eq!(q.g.probes.len(), 1, "it asks over /derp");
+        assert_eq!(lines.with("takes no full packet any more").len(), 1);
+        assert!(q.g.by_node[&q.g.nid].stalled, "and does not read healthy");
+        assert!(q.arrives(500).await, "small packets pass meanwhile");
+
+        // The peer follows the first frame onto /derp, as every release does.
+        let us = q.g.ours.public.to_bytes();
+        let conn = q.peer_mux.conn_for(us);
+        let dst = conn.synth_peer();
+        q.peer
+            .add_peer(us, OnQuic::US, Carrier::relay(Arc::new(conn), dst), false);
+        let t0 = Instant::now();
+        while q.g.on() != Some(Some(RelayKind::Derp)) {
+            assert!(t0.elapsed() < Duration::from_secs(12), "never moved");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            q.tick().await;
+        }
+        assert!(q.arrives(1280).await, "full packets pass over /derp");
+        assert!(!q.g.asked_for_a_relay());
+
+        let pk = q.g.theirs.public.to_bytes();
+        q.peer.remove_peer(&us).await;
+        q.g.wg.test_carrier(&pk).mark_dead();
+        q.tick().await;
+        assert_eq!(q.g.on(), Some(Some(RelayKind::Derp)), "a new one at once");
+        assert!(!q.g.asked_for_a_relay(), "TURN is no way for this pair");
+        assert_eq!(lines.with("takes no full packet any more").len(), 1);
+
+        // Nobody answers on the new one.
+        let e = q.g.by_node.get_mut(&q.g.nid).unwrap();
+        e.since -= Duration::from_secs(60);
+        q.g.cooldown.clear();
+        q.tick().await;
+        assert!(
+            q.g.asked_for_a_relay(),
+            "small packets are better than none"
+        );
+    }
+
+    /// #2819: the peer does not answer over `/derp`. The pair keeps the carrier that
+    /// still passes its small packets, and when the path is whole again it takes full
+    /// ones, reads healthy, and nothing holds it off TURN.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_without_derp_keeps_a_carrier_that_heals() {
+        let _env = direct::QUIC_TOO_SMALL_ENV.lock().await;
+        let mut q = OnQuic::new().await;
+        q.a_small_path().await;
+        q.tick().await;
+        let p = q.g.probes.get_mut(&q.g.nid).expect("it asks over /derp");
+        p.since -= Duration::from_secs(16);
+        q.tick().await;
+        assert!(q.g.probes.is_empty(), "no answer");
+        assert_eq!(q.g.on(), Some(Some(RelayKind::Turn)));
+        assert!(q.arrives(500).await, "small packets pass");
+        q.tick().await;
+        assert!(q.g.probes.is_empty(), "and it does not ask again at once");
+        assert!(!q.g.asked_for_a_relay(), "nor give the carrier up");
+
+        let whole = crate::overlay::wg::way::WHOLE;
+        q.way.store(whole, std::sync::atomic::Ordering::Relaxed);
+        let t0 = Instant::now();
+        while !q.arrives(1280).await {
+            assert!(t0.elapsed() < Duration::from_secs(12), "never healed");
+        }
+        q.tick().await;
+        assert!(!q.g.by_node[&q.g.nid].stalled);
+        assert!(!q.g.relay.as_ref().unwrap().too_small_for_turn(&q.g.nid));
+    }
+
+    /// #2819: `/derp` loses long segments as well, on a path whose narrow hop says
+    /// nothing, and one lost for good holds up all behind it. A handshake alone would
+    /// fit there and take the pair off the carrier that still passes small packets.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_derp_that_takes_no_full_packet_does_not_take_the_pair() {
+        let _env = direct::QUIC_TOO_SMALL_ENV.lock().await;
+        let mut q = OnQuic::new().await;
+        q.derp_way
+            .store(1_200, std::sync::atomic::Ordering::Relaxed);
+        q.a_small_path().await;
+        q.tick().await;
+        assert_eq!(q.g.probes.len(), 1, "it asks over /derp");
+        let t0 = Instant::now();
+        while let Some(p) = q.g.probes.get_mut(&q.g.nid) {
+            if t0.elapsed() > Duration::from_secs(3) {
+                p.since -= Duration::from_secs(16);
+            }
+            q.peer_follows();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            q.tick().await;
+        }
+        assert_eq!(q.g.on(), Some(Some(RelayKind::Turn)), "it stays");
+        assert!(q.arrives(500).await, "small packets pass");
+        assert!(!q.g.asked_for_a_relay());
+    }
+
+    /// #2819: in its half hour on `/derp` a pair loses that as well. A relay is asked
+    /// for in the same sweep: one that passes only small packets is better than none.
+    /// When `/derp` is back first the pair takes it, and a relay that comes late takes
+    /// nothing. When the relay was first, the pair asks over `/derp` again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_that_loses_derp_in_its_half_hour_asks_for_a_relay() {
+        let mut g = GiveUp::new().await;
+        // The peer's end of a relay, on the worker this node's will be on.
+        g.peers.get_mut(&g.nid).unwrap().endpoints = vec!["127.0.0.1:9".into()];
+        g.on_derp_for_want_of_room().await;
+        g.mux.mark_down();
+        g.lose_the_carrier().await;
+        assert_eq!(g.on(), None);
+        assert!(g.asked_for_a_relay(), "in the same sweep");
+
+        g.mux.mark_up();
+        g.walk("reupgrade").await;
+        assert_eq!(g.on(), Some(Some(RelayKind::Derp)));
+        let relay = g.relay.as_mut().unwrap();
+        let late = relay.grant_accept(g.nid, vec![], "pair".into());
+        assert!(late.is_none(), "it has what it wants");
+
+        // Down again, and a relay is there before /derp is.
+        g.mux.mark_down();
+        g.lose_the_carrier().await;
+        assert!(g.asked_for_a_relay());
+        let relay = g.relay.as_mut().unwrap();
+        assert!(relay.grant_accept(g.nid, vec![], "pair".into()).is_some());
+        let ours = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ours = Arc::new(crate::transport::relay::UdpRelayConn(ours));
+        let link = relay.commit_alloc(g.nid, ours).await.expect("built");
+        g.rt.install_built(&mut g.wg, &mut g.by_node, &g.tun, link, None)
+            .await;
+        assert_eq!(g.on(), Some(Some(RelayKind::Turn)));
+        g.tick_probes().await;
+        g.walk("reupgrade").await;
+        assert!(g.probes.is_empty(), "/derp is down");
+        g.mux.mark_up();
+        g.walk("reupgrade").await;
+        assert_eq!(g.probes.len(), 1, "a new carrier says nothing of the path");
+        assert_eq!(
+            g.on(),
+            Some(Some(RelayKind::Turn)),
+            "until the peer answers"
+        );
+    }
+
+    /// #2819: the peer did not answer over `/derp` a moment ago, and now the pair loses
+    /// TURN as well. A relay is asked for in the same sweep, beside the floor: to wait on
+    /// `/derp` for the answer that did not come would leave the pair with nothing for 45 s.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_unanswered_over_derp_asks_for_a_relay_at_once() {
+        let mut g = GiveUp::new().await;
+        g.on_a_dead(DirectTier::Relay, Some(RelayKind::Turn)).await;
+        let now = Instant::now();
+        let relay = g.relay.as_mut().unwrap();
+        assert!(relay.note_too_small(g.nid, now));
+        relay.note_stamp_probe_failed(g.nid, now);
+        g.sweep().await;
+        assert!(g.asked_for_a_relay());
+        assert_eq!(g.on(), Some(Some(RelayKind::Derp)), "its floor meanwhile");
+        let relay = g.relay.as_mut().unwrap();
+        let grant = relay.grant_accept(g.nid, vec![], "pair".into());
+        assert!(grant.is_some(), "and the relay is still wanted");
+        // It does not rest on that floor, so nothing long goes ahead there: lost, it
+        // would hold up the node's other pairs.
+        while let Ok((_, frame)) = g.on_derp.try_recv() {
+            assert!(frame.len() < 300, "{} B", frame.len());
+        }
+    }
+
+    /// #2819: the `/derp` carrier a pair got in its half hour works, so it stays when
+    /// the half hour is over, as the one it was moved to does. The next establishment
+    /// asks for a relay as ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pair_rebuilt_on_derp_stays_there_when_its_half_hour_ends() {
+        let mut g = GiveUp::new().await;
+        g.on_derp_for_want_of_room().await;
+        g.lose_the_carrier().await;
+        assert_eq!(g.on(), Some(Some(RelayKind::Derp)), "a new one at once");
+        assert!(!g.asked_for_a_relay());
+        let pk = g.theirs.public.to_bytes();
+        let carrier = g.wg.test_carrier(&pk);
+
+        g.relay.as_mut().unwrap().forget_too_small();
+        g.walk("reupgrade").await;
+        assert_eq!(g.on(), Some(Some(RelayKind::Derp)), "nothing takes it");
+        assert!(Arc::ptr_eq(&carrier, &g.wg.test_carrier(&pk)));
+        assert!(!g.asked_for_a_relay());
+
+        g.lose_the_carrier().await;
+        assert!(g.asked_for_a_relay());
+    }
+
+    /// #2819: the half hour is about the paths of one network. A rebuild of the direct
+    /// plane says that this node is on another one, and ends it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_network_ends_the_half_hour_on_derp() {
+        let mut g = GiveUp::new().await;
+        g.on_derp_for_want_of_room().await;
+        // A mode that binds no socket of this host.
+        g.rt.mode = CarrierMode::Direct(Arc::new(LoopbackLinks {
+            sock: g.sock.clone(),
+            dst: "127.0.0.1:9".parse().unwrap(),
+        }));
+        let (tx, _rx) = mpsc::channel(4);
+        let mut allocs = RelayAllocQueue {
+            in_flight: HashMap::new(),
+            epoch: 0,
+            tx,
+        };
+        g.rt.rebuild_direct_plane_sockets(
+            &mut g.wg,
+            &mut g.by_node,
+            &mut g.probes,
+            &mut g.relay,
+            &mut test_relay_bq(),
+            &mut allocs,
+            &g.tun,
+            &mut None,
+        )
+        .await;
+        g.rt.mode = CarrierMode::Relay;
+        assert_eq!(g.on(), Some(Some(RelayKind::Derp)), "it works, it stays");
+        g.lose_the_carrier().await;
+        assert!(g.asked_for_a_relay(), "TURN may do here");
     }
 
     /// A `TunIo` that records every peer-route add/remove, so the tests can
