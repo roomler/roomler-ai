@@ -2752,6 +2752,7 @@ async fn connect_once(
     let mut overlay_evt_tx = serving_kept(
         crate::overlay::maybe_start(
             cfg,
+            &crate::overlay::LAN,
             ctx.token.clone(),
             outbound_tx.clone(),
             overlay_view_tx.clone(),
@@ -3017,6 +3018,7 @@ async fn connect_once(
                     );
                     overlay_evt_tx = crate::overlay::maybe_start(
                         cfg,
+                        &crate::overlay::LAN,
                         ctx.token.clone(),
                         outbound_tx.clone(),
                         overlay_view_tx.clone(),

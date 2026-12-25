@@ -866,7 +866,9 @@ pub enum OverlayEvent {
     /// told, so both held direct sockets and the new one walked the
     /// stable-port band). The runtime now rebuilds its direct plane in
     /// place instead. Also useful for tests and future embedder triggers.
-    RebuildDirect,
+    ///
+    /// #3471 — `lan_ips` is the set it found.
+    LanFound { lan_ips: Vec<Ipv4Addr> },
 }
 
 /// Builds the WG carrier for a peer. Production wires a direct UDP socket
@@ -2217,7 +2219,7 @@ impl OverlayRuntime {
                 Some(OverlayEvent::RttSample { .. }) => continue,   // pre-netmap; ignore
                 Some(OverlayEvent::OrgRelaySession { .. }) => continue, // pre-netmap; ignore
                 Some(OverlayEvent::OrgRelayRevoke { .. }) => continue, // pre-netmap; ignore
-                Some(OverlayEvent::RebuildDirect) => continue,      // pre-netmap; no plane yet
+                Some(OverlayEvent::LanFound { .. }) => continue,    // pre-netmap; no plane yet
                 None => return,
             }
         };
@@ -4645,7 +4647,7 @@ impl OverlayRuntime {
                             });
                         }
                     }
-                    Some(OverlayEvent::RebuildDirect) => {
+                    Some(OverlayEvent::LanFound { .. }) => {
                         // R4 — the embedder saw the LAN-IP fingerprint change
                         // on a WS reconnect. Authoritative: bypass the
                         // cooldown; the tick executor runs the sequence.
@@ -9487,6 +9489,136 @@ mod tests {
 
         second.task.abort();
         rebuilt.task.abort();
+    }
+
+    /// An adapter on a busy computer: a route takes 5 s.
+    struct SlowTun;
+
+    #[async_trait]
+    impl TunIo for SlowTun {
+        async fn read_packet(&self) -> io::Result<Vec<u8>> {
+            std::future::pending().await
+        }
+        async fn write_packet(&self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        async fn add_peer_route(&self, _: Ipv4Addr) -> io::Result<()> {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        }
+    }
+
+    /// A runtime of one organisation, on `plane` or with sockets of its own,
+    /// that has bound them and joined.
+    struct Joined {
+        events: mpsc::Sender<OverlayEvent>,
+        said: mpsc::Receiver<ClientMsg>,
+        _runtime: crate::driver::AbortOnDrop<()>,
+    }
+
+    impl Joined {
+        async fn start(plane: Option<Arc<super::super::carrier_plane::CarrierPlane>>) -> Self {
+            let (out, said) = mpsc::channel(1024);
+            let tun: TunFactory = Box::new(|_, _, _| Ok(Arc::new(SlowTun) as Arc<dyn TunIo>));
+            let runtime = OverlayRuntime::new_relay(WgKeypair::generate(), out, tun, 1280)
+                .with_carrier_plane(plane);
+            let (events, for_it) = mpsc::channel(16);
+            let task = tokio::spawn(runtime.run(for_it, vec![]));
+            let mut joined = Self {
+                events,
+                said,
+                _runtime: crate::driver::AbortOnDrop::new(task),
+            };
+            assert_eq!(joined.joins().await.len(), 1, "the first join");
+            joined
+        }
+
+        async fn gets_its_netmap(&self, peers: Vec<NetmapPeer>) {
+            let netmap = OverlayEvent::Netmap {
+                self_ip: "100.64.0.1".into(),
+                network: net(),
+                peers,
+            };
+            self.events.send(netmap).await.unwrap();
+        }
+
+        async fn hears_of(&self, lan_ips: &[Ipv4Addr]) {
+            let lan_ips = lan_ips.to_vec();
+            let found = OverlayEvent::LanFound { lan_ips };
+            self.events.send(found).await.unwrap();
+        }
+
+        /// The endpoints of each join in the time a rebuild takes: 3 s for the
+        /// acknowledgements, a tick, and room. A rebuild is one join.
+        async fn joins(&mut self) -> Vec<Vec<String>> {
+            let until = tokio::time::Instant::now() + Duration::from_secs(16);
+            let mut joins = Vec::new();
+            while let Ok(Some(msg)) = tokio::time::timeout_at(until, self.said.recv()).await {
+                if let ClientMsg::OverlayJoin { endpoints, .. } = msg {
+                    joins.push(endpoints);
+                }
+            }
+            joins
+        }
+    }
+
+    /// #3471 — what a look at the LAN found, on its way through a runtime:
+    /// another set than the one the sockets are bound to is one rebuild, also
+    /// before the first netmap, and the same set is none.
+    #[tokio::test(start_paused = true)]
+    async fn another_lan_is_one_rebuild_and_the_same_one_is_none() {
+        let here = direct::gather_lan_ips();
+        if here.is_empty() {
+            eprintln!("no LAN address here: nothing to compare with");
+            return;
+        }
+        let away = vec![Ipv4Addr::new(198, 51, 100, 7)];
+        let (mut found, mut wanted) = (Vec::new(), Vec::new());
+        for shared in [true, false] {
+            for early in [false, true] {
+                for (lan, rebuilds) in [(&here, 0), (&away, 1)] {
+                    let plane = shared.then(super::super::carrier_plane::CarrierPlane::new);
+                    let mut runtime = Joined::start(plane).await;
+                    if early {
+                        runtime.hears_of(lan).await;
+                    }
+                    runtime.gets_its_netmap(vec![]).await;
+                    if !early {
+                        runtime.hears_of(lan).await;
+                    }
+                    let at = format!("shared {shared}, early {early}, moved {}", rebuilds == 1);
+                    found.push((at.clone(), runtime.joins().await.len()));
+                    wanted.push((at, rebuilds));
+                }
+            }
+        }
+        assert_eq!(found, wanted, "rebuilds");
+    }
+
+    /// The shared sockets are bound anew, for another organisation, while this
+    /// one's runtime waits for its first netmap and is not told: it moves off
+    /// the old ones all the same. Nobody reads those any more.
+    #[tokio::test(start_paused = true)]
+    async fn a_plane_bound_anew_before_the_first_netmap_is_followed() {
+        let plane = super::super::carrier_plane::CarrierPlane::new();
+        let Some(first) = plane.ensure_bound().await else {
+            eprintln!("no LAN address here: nothing to bind");
+            return;
+        };
+        let mut runtime = Joined::start(Some(plane.clone())).await;
+        plane.request_rebuild("another organisation", true);
+        let anew = async {
+            loop {
+                match plane.view() {
+                    Some(now) if now.endpoints != first.endpoints => return now.endpoints,
+                    _ => tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        };
+        let anew = tokio::time::timeout(Duration::from_secs(60), anew).await;
+        let anew = anew.expect("the old ports are held, so the new ones are others");
+        runtime.gets_its_netmap(vec![]).await;
+        assert_eq!(runtime.joins().await, [anew], "what it says it listens on");
     }
 
     /// rc.307 (B) — the reattach flow end to end: a runtime whose control-WS

@@ -95,9 +95,9 @@ impl HostLooks {
 }
 
 /// One question to the operating system.
-struct Look<T: 'static> {
+pub(crate) struct Look<T: 'static> {
     what: &'static str,
-    ask: fn() -> Option<T>,
+    pub(crate) ask: fn() -> Option<T>,
     state: Mutex<State<T>>,
     /// Rung as a look ends.
     ended: Notify,
@@ -114,7 +114,7 @@ struct State<T> {
 }
 
 impl<T: Clone + Send + 'static> Look<T> {
-    const fn new(what: &'static str, ask: fn() -> Option<T>) -> Self {
+    pub(crate) const fn new(what: &'static str, ask: fn() -> Option<T>) -> Self {
         Self {
             what,
             ask,

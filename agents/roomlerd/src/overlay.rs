@@ -20,6 +20,7 @@
 //! Default-OFF regardless: `overlay_enabled` config **and** a build carrying
 //! the relevant feature are both required to join the mesh.
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use roomler_ai_remote_control::signaling;
@@ -39,6 +40,7 @@ use tunnel_core::overlay::tun::SystemTun;
 use tunnel_core::overlay::tun::TunIo;
 
 use crate::config::AgentConfig;
+use crate::host_looks::Look;
 
 /// Overlay MTU: 1280, the IPv6 minimum. A full packet is 1340 to 1382 B on the wire,
 /// by carrier, so an uplink below that carries it in fragments or not at all (#2819).
@@ -73,7 +75,7 @@ impl RuntimeFingerprint {
     /// R4 — do the fields that REQUIRE a runtime respawn all match?
     /// `lan_ips` is deliberately excluded: it is the one runtime-variable
     /// input, and a changed set is handled by an IN-PLACE direct-plane
-    /// rebuild (`OverlayEvent::RebuildDirect`) instead of the old
+    /// rebuild (`OverlayEvent::LanFound`) instead of the old
     /// spawn-a-second-runtime path — which never told the first runtime,
     /// left both holding direct sockets, and made the new one walk the
     /// stable-port band, forfeiting the very 5-tuple stability rc.307/308
@@ -87,6 +89,13 @@ impl RuntimeFingerprint {
             && self.server_url == other.server_url
     }
 }
+
+/// This computer's LAN addresses, sorted.
+pub(crate) static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+    let mut ips = tunnel_core::overlay::direct::gather_lan_ips();
+    ips.sort_unstable();
+    Some(ips)
+});
 
 struct RuntimeSlot {
     fingerprint: RuntimeFingerprint,
@@ -203,12 +212,31 @@ fn shared_carrier_plane()
     )
 }
 
+fn fingerprint_of(
+    cfg: &AgentConfig,
+    keypair: &WgKeypair,
+    lan_ips: Vec<String>,
+) -> RuntimeFingerprint {
+    RuntimeFingerprint {
+        wg_public_key: keypair.public_base64(),
+        netstack_port: netstack_socks_port(cfg),
+        advertised_routes: cfg.effective_overlay_advertised_routes(),
+        exit_node: cfg.overlay_exit_node.clone(),
+        tenant_id: cfg.tenant_id.clone(),
+        server_url: cfg.server_url.clone(),
+        lan_ips,
+    }
+}
+
 /// If overlay is enabled, spawn the node runtime (relay mode) and return
 /// the channel its control events arrive on. `None` when overlay is
 /// disabled or the node has no persisted WG key (generated at startup in
 /// `main`, so a missing one here means a misconfiguration).
-pub async fn maybe_start(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn maybe_start(
     cfg: &AgentConfig,
+    // #3471 — the look at the LAN addresses: [`LAN`], or a test's own.
+    lan: &'static Look<Vec<Ipv4Addr>>,
     // FR-103 — this enrollment's LIVE token. The DERP dialer below outlives
     // the connection that built it (the runtime persists across reconnects),
     // so it reads this per dial rather than keeping a copy.
@@ -242,22 +270,9 @@ pub async fn maybe_start(
 
     // rc.307 (B) — re-attach the persistent runtime when nothing that shaped
     // it changed. Take the sender clone OUTSIDE the lock before awaiting.
-    let fingerprint = RuntimeFingerprint {
-        wg_public_key: keypair.public_base64(),
-        netstack_port: netstack_socks_port(cfg),
-        advertised_routes: cfg.effective_overlay_advertised_routes(),
-        exit_node: cfg.overlay_exit_node.clone(),
-        tenant_id: cfg.tenant_id.clone(),
-        server_url: cfg.server_url.clone(),
-        lan_ips: {
-            let mut ips: Vec<String> = tunnel_core::overlay::direct::gather_lan_interfaces()
-                .into_iter()
-                .map(|(ip, _)| ip.to_string())
-                .collect();
-            ips.sort();
-            ips
-        },
-    };
+    let found = (lan.ask)().unwrap_or_default();
+    let lan_ips = found.iter().map(|ip| ip.to_string()).collect();
+    let fingerprint = fingerprint_of(cfg, &keypair, lan_ips);
     let existing = {
         let slots = RUNTIME_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         slots
@@ -288,7 +303,7 @@ pub async fn maybe_start(
                     info!(
                         "overlay: re-attached the persistent runtime; LAN addresses changed — requesting a direct-plane rebuild"
                     );
-                    let _ = evt_tx.send(OverlayEvent::RebuildDirect).await;
+                    let _ = evt_tx.send(OverlayEvent::LanFound { lan_ips: found }).await;
                     // Store the NEW set so the next reconnect compares
                     // against what the rebuild actually bound.
                     if let Some(s) = RUNTIME_SLOTS
@@ -1679,6 +1694,149 @@ mod runtime_alive_tests {
     }
 }
 
+/// #3471 — the look at the LAN addresses on a connect.
+#[cfg(test)]
+mod lan_look_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    pub(super) fn services(dir: &std::path::Path) -> crate::ssh::SessionServices {
+        crate::ssh::SessionServices {
+            power_activity: None,
+            asker: crate::ssh::Asker::Here {
+                broker: crate::consent::ConsentBroker::new(
+                    crate::consent::Mode::AutoGrant,
+                    dir.join("consent"),
+                )
+                .expect("a consent folder"),
+                indicator: crate::indicator::ViewerIndicator::disabled(),
+                companion: crate::companion::Companion::Fixed(false),
+            },
+            activity: None,
+        }
+    }
+
+    /// A device whose running overlay is a channel the cell reads.
+    struct Node {
+        cfg: AgentConfig,
+        dir: tempfile::TempDir,
+        events: mpsc::Receiver<OverlayEvent>,
+    }
+
+    impl Node {
+        /// The slots are process-global: each cell has a `tenant` of its own.
+        fn new(tenant: &str) -> Self {
+            let mut cfg = crate::config::test_fixture();
+            let keypair = WgKeypair::generate();
+            cfg.tenant_id = tenant.into();
+            cfg.overlay_enabled = true;
+            cfg.overlay_wg_secret_key = Some(keypair.secret_base64());
+            let (evt_tx, events) = mpsc::channel(8);
+            let slot = RuntimeSlot {
+                fingerprint: fingerprint_of(&cfg, &keypair, Vec::new()),
+                evt_tx,
+            };
+            RUNTIME_SLOTS.lock().unwrap().insert(tenant.into(), slot);
+            let dir = tempfile::tempdir().unwrap();
+            Self { cfg, dir, events }
+        }
+
+        /// The overlay's part of a connect. `false`: the overlay is off.
+        async fn connects(&self, lan: &'static Look<Vec<Ipv4Addr>>) -> bool {
+            let (outbound, _) = mpsc::channel(1);
+            maybe_start(
+                &self.cfg,
+                lan,
+                crate::token_slot::TokenSlot::new("token"),
+                outbound,
+                watch::channel(OverlayView::default()).0,
+                Default::default(),
+                services(self.dir.path()),
+            )
+            .await
+            .is_some()
+        }
+
+        /// What the runtime is told next.
+        async fn told(&mut self) -> String {
+            self.told_within(Duration::from_secs(10)).await
+        }
+
+        /// What it is told beyond that: longer than any look of a cell.
+        async fn told_more(&mut self) -> String {
+            self.told_within(Duration::from_millis(700)).await
+        }
+
+        async fn told_within(&mut self, wait: Duration) -> String {
+            match tokio::time::timeout(wait, self.events.recv()).await {
+                Ok(Some(OverlayEvent::Reattach { .. })) => "re-attach".into(),
+                Ok(Some(OverlayEvent::LanFound { lan_ips })) => format!("on {lan_ips:?}"),
+                Ok(Some(_)) => "something else".into(),
+                Ok(None) => "no sender is left".into(),
+                Err(_) => "nothing".into(),
+            }
+        }
+    }
+
+    /// A look that never returns holds no connect. Five of them leave one
+    /// thread and one task behind, and the runtime is told nothing. It does
+    /// not keep the overlay of an organisation that is switched off: with no
+    /// sender left, its runtime ends.
+    #[tokio::test]
+    async fn a_lan_look_that_never_returns_holds_no_connect() {
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        static NEVER: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(30));
+            None
+        });
+        let mut node = Node::new("t-3471-never");
+        for _ in 0..5 {
+            let began = Instant::now();
+            assert!(node.connects(&NEVER).await);
+            let took = began.elapsed();
+            assert!(took < Duration::from_secs(1), "the connect stood {took:?}");
+            assert_eq!(node.told().await, "re-attach");
+            assert_eq!(node.told_more().await, "nothing");
+        }
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1, "looks");
+        let tasks = tokio::runtime::Handle::current().metrics();
+        assert_eq!(tasks.num_alive_tasks(), 1, "tasks that wait for it");
+        node.cfg.overlay_enabled = false;
+        assert!(!node.connects(&NEVER).await);
+        assert_eq!(node.told().await, "no sender is left");
+    }
+
+    /// Each connect tells the runtime what its look found, once, behind the
+    /// re-attach, late or not. The same set too: the runtime knows what its
+    /// sockets are bound to, the last connect does not. A look that failed is
+    /// not known, which is neither "no addresses" nor the last answer.
+    #[tokio::test]
+    async fn each_connect_tells_the_runtime_what_its_look_found() {
+        static SAYS: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
+        static LAN: Look<Vec<Ipv4Addr>> = Look::new("the LAN addresses", || {
+            std::thread::sleep(Duration::from_millis(100));
+            SAYS.lock().unwrap().map(|ip| vec![ip])
+        });
+        let home = Some(Ipv4Addr::new(192, 0, 2, 5));
+        let away = Some(Ipv4Addr::new(198, 51, 100, 7));
+        let mut node = Node::new("t-3471-tells");
+        let looks = [None, home, None, home, home, away];
+        for (at, says) in looks.into_iter().enumerate() {
+            *SAYS.lock().unwrap() = says;
+            assert!(node.connects(&LAN).await);
+            assert_eq!(node.told().await, "re-attach", "connect {at}");
+            if let Some(ip) = says {
+                assert_eq!(node.told().await, format!("on [{ip}]"), "connect {at}");
+            }
+            assert_eq!(node.told_more().await, "nothing", "connect {at}: {says:?}");
+        }
+        RUNTIME_SLOTS.lock().unwrap().remove("t-3471-tells");
+    }
+}
+
 #[cfg(all(test, feature = "overlay-netstack"))]
 mod fresh_view_tests {
     use super::*;
@@ -1699,24 +1857,13 @@ mod fresh_view_tests {
         cfg.overlay_enabled = true;
         cfg.overlay_wg_secret_key = Some(WgKeypair::generate().secret_base64());
         cfg.netstack_socks_port = Some(41084);
-        let services = crate::ssh::SessionServices {
-            power_activity: None,
-            asker: crate::ssh::Asker::Here {
-                broker: crate::consent::ConsentBroker::new(
-                    crate::consent::Mode::AutoGrant,
-                    dir.path().join("consent"),
-                )
-                .expect("a consent folder"),
-                indicator: crate::indicator::ViewerIndicator::disabled(),
-                companion: crate::companion::Companion::Fixed(false),
-            },
-            activity: None,
-        };
+        let services = lan_look_tests::services(dir.path());
         let (view, _) = watch::channel(OverlayView::default());
         let (outbound, _outbound_rx) = mpsc::channel(8);
         let start = || {
             maybe_start(
                 &cfg,
+                &LAN,
                 crate::token_slot::TokenSlot::new("token"),
                 outbound.clone(),
                 view.clone(),
