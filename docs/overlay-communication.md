@@ -374,7 +374,7 @@ only on a typed carrier death. Best latency first, server-dependency last.
 
 ```mermaid
 flowchart TD
-    START["Peer appears in netmap"] --> LAN{"Shares one of<br/>our /24s?"}
+    START["Peer appears in netmap"] --> LAN{"On one of<br/>our LANs?"}
     LAN -->|yes| T1["TIER 1 · LAN direct<br/>UDP on the interface socket"]
     LAN -->|no| PUB{"Peer NIC holds<br/>a public IP?"}
     PUB -->|yes| T2["TIER 2 · direct-to-public<br/>UDP via egress socket"]
@@ -400,7 +400,7 @@ flowchart TD
 
 | # | Tier | Carrier | Wins when | Flag — `ROOMLERD_OVERLAY_…` |
 |---|---|---|---|---|
-| 1 | LAN direct | UDP, interface socket | peer shares a /24 | `DIRECT` (**on**) |
+| 1 | LAN direct | UDP, interface socket | peer is on our LAN: the same /24, or our own prefix down to /16 | `DIRECT` (**on**) |
 | 2 | direct-to-public | UDP, egress socket | peer's NIC is public | `PUBLIC_DIRECT` (off) |
 | 3 | srflx hole-punch | UDP, punch socket | both NAT'd, not both symmetric | `SRFLX` (**on**, rc.200) |
 | 4 | single-relay | 1 coturn alloc + raw dialer, QUIC | ≥1 side UDP-capable | `RELAY_SINGLE` (**on**, rc.200) |

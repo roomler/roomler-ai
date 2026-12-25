@@ -75,6 +75,8 @@ pub(super) struct DirectCtx {
     /// interface IP shares its /24.
     pub(super) socks: Vec<(Ipv4Addr, Arc<UdpSocket>)>,
     pub(super) my_ips: Vec<Ipv4Addr>,
+    /// #5150 — those of `my_ips` on a LAN wider than `/24` ([`direct::wide_lans`]).
+    pub(super) wide_lans: Vec<(Ipv4Addr, u8)>,
     pub(super) endpoints: Vec<String>,
     /// Phase A (`public_direct_enabled`) — a single `0.0.0.0:0` socket used to
     /// DIAL a peer's public endpoint. Unbound to any interface so the OS routing
@@ -103,6 +105,31 @@ pub(super) struct DirectCtx {
     pub(super) my_nat: Option<String>,
 }
 
+impl DirectCtx {
+    /// The context of sockets just bound, on the shared plane or by this runtime.
+    /// `addrs`: [`direct::interface_prefixes`].
+    fn bound(
+        socks: Vec<(Ipv4Addr, Arc<UdpSocket>)>,
+        my_ips: Vec<Ipv4Addr>,
+        endpoints: Vec<String>,
+        public_sock: Option<Arc<UdpSocket>>,
+        addrs: &[(Ipv4Addr, u8)],
+    ) -> Self {
+        Self {
+            socks,
+            wide_lans: direct::wide_lans(&my_ips, addrs),
+            my_ips,
+            endpoints,
+            public_sock,
+            // Set after the startup srflx gather (Phase C) once we know which
+            // interface socket owns our first advertised srflx candidate + the
+            // NAT-type probe on it.
+            punch: None,
+            my_nat: None,
+        }
+    }
+}
+
 /// rc.225 — did a netmap upsert change the peer's DIRECT-dial endpoints (its
 /// LAN addresses or srflx mappings)? Deliberately ignores `endpoints` (the
 /// relay-advert bucket — it churns on every re-allocation and says nothing
@@ -120,7 +147,8 @@ pub(super) fn direct_endpoints_changed(old: &NetmapPeer, new: &NetmapPeer) -> bo
 /// score. Pure reads.
 pub(super) struct DirectCandidates {
     /// Same-subnet LAN endpoint (highest-priority tier): (our matching
-    /// interface IP, the peer's dst). rc.204 — scans the provenance-pure
+    /// interface IP, the peer's dst): in one /24 with us, or in the wider prefix
+    /// of our interface (#5150). rc.204 — scans the provenance-pure
     /// `lan_endpoints` bucket (the peer's join-time NIC sockets), NOT the
     /// `endpoints` union: the union also carries the peer's trickled
     /// coturn-RELAYED addresses, and on this fleet the coturn workers ride
@@ -161,8 +189,12 @@ pub(super) fn resolve_direct_candidates(
     cfg: &PeerConfig,
     rot: CandidateRotation,
 ) -> DirectCandidates {
-    let lan = direct_ctx
+    let near = direct_ctx
         .and_then(|ctx| direct::pick_same_subnet_endpoint(&ctx.my_ips, &cfg.lan_endpoints));
+    let lan = near.or_else(|| {
+        let ctx = direct_ctx?;
+        direct::pick_wide_lan_endpoint(&ctx.my_ips, &ctx.wide_lans, &cfg.lan_endpoints)
+    });
     let public = direct_ctx.and_then(|ctx| {
         (direct::public_direct_enabled() && ctx.public_sock.is_some())
             .then(|| {
@@ -175,7 +207,11 @@ pub(super) fn resolve_direct_candidates(
     // "the tier that actually works", and the hairpin punch unlocks. The
     // LAN candidate itself keeps being dialed — if the AP starts forwarding
     // again (mesh roam), its strikes clear and the premise is restored.
-    let lan_usable = lan.is_some() && rot.lan < LAN_DEAD_STRIKES;
+    //
+    // #5150 — a candidate that only a wider prefix of ours holds never counts:
+    // two guests of one hotel that isolates its clients share that prefix and the
+    // public address. Such a pair keeps the punch it always had.
+    let lan_usable = near.is_some() && rot.lan < LAN_DEAD_STRIKES;
     let srflx = direct_ctx.and_then(|ctx| {
         (direct::srflx_enabled()
             && ctx.punch.is_some()
@@ -902,14 +938,14 @@ impl OverlayRuntime {
         // punch socket + NAT class are stamped by the plane-side gather.
         if let Some(plane) = &self.carrier_plane {
             let v = plane.ensure_bound().await?;
-            return Some(DirectCtx {
-                socks: v.socks,
-                my_ips: v.my_ips,
-                endpoints: v.endpoints,
-                public_sock: v.public_sock,
-                punch: None,
-                my_nat: None,
-            });
+            let addrs = direct::interface_prefixes();
+            return Some(DirectCtx::bound(
+                v.socks,
+                v.my_ips,
+                v.endpoints,
+                v.public_sock,
+                &addrs,
+            ));
         }
         let ifaces = direct::gather_lan_interfaces();
         let my_ips: Vec<Ipv4Addr> = ifaces.iter().map(|(ip, _)| *ip).collect();
@@ -1001,17 +1037,14 @@ impl OverlayRuntime {
         } else {
             None
         };
-        Some(DirectCtx {
+        let addrs = direct::interface_prefixes();
+        Some(DirectCtx::bound(
             socks,
             my_ips,
             endpoints,
             public_sock,
-            // Set after the startup srflx gather (Phase C) once we know which
-            // interface socket owns our first advertised srflx candidate + the
-            // NAT-type probe on it.
-            punch: None,
-            my_nat: None,
-        })
+            &addrs,
+        ))
     }
 
     /// Tear one peer's carrier down: WG peer, crypto-routes, OS `/32`, relay
@@ -3351,6 +3384,7 @@ mod tests {
         DirectCtx {
             socks: vec![],
             my_ips: vec![Ipv4Addr::new(192, 168, 68, 126)],
+            wide_lans: vec![],
             endpoints: vec![],
             public_sock: None,
             punch,
@@ -3505,6 +3539,39 @@ mod tests {
             CandidateRotation::default(),
         );
         assert!(off_link.lan.is_none());
+    }
+
+    /// #5150 — the context that the sockets are bound into knows the wide LANs, from
+    /// the prefixes this host reports.
+    #[test]
+    fn the_bound_sockets_know_the_wide_lans() {
+        let (me, lo) = (Ipv4Addr::new(10, 1, 4, 10), Ipv4Addr::LOCALHOST);
+        let c = DirectCtx::bound(vec![], vec![me], vec![], None, &[(me, 22), (lo, 8)]);
+        assert_eq!(c.wide_lans, [(me, 22)]);
+        assert!(direct::interface_prefixes().contains(&(lo, 8)));
+    }
+
+    /// #5150 — a candidate found by our own wider prefix is dialed, and holds no
+    /// other tier back: behind one public address the punch stays on the ballot
+    /// from the first failure on, not after [`LAN_DEAD_STRIKES`]. And one that the
+    /// /24 rule finds is still the one that is dialed, wherever it stands.
+    #[tokio::test]
+    async fn a_wider_prefix_adds_the_lan_and_keeps_the_punch() {
+        let mut c = ctx(Some("37.63.112.129:43649"), Some("cone")).await;
+        let me = Ipv4Addr::new(10, 1, 4, 10);
+        c.my_ips = vec![me];
+        c.wide_lans = vec![(me, 22)];
+        let srflx = ["37.63.112.129:43610"];
+        let cands = |lan: &[&str]| {
+            let p = peer(lan, &srflx, Some("cone"));
+            resolve_direct_candidates(Some(&c), &p, CandidateRotation::default())
+        };
+        let wide = cands(&["10.1.6.20:43648"]);
+        assert_eq!(wide.lan, Some((me, "10.1.6.20:43648".parse().unwrap())));
+        assert!(wide.srflx.is_some(), "a guess took the punch away");
+        let both = cands(&["10.1.6.20:43648", "10.1.4.11:43648"]);
+        assert_eq!(both.lan, Some((me, "10.1.4.11:43648".parse().unwrap())));
+        assert!(both.srflx.is_none(), "the /24 rule, as before");
     }
 
     /// #3530 — the slack covers every rx-stale silence a freeze makes, on both
