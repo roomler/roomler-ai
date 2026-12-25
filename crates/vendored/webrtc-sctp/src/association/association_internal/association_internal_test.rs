@@ -2023,3 +2023,66 @@ fn test_an_unset_size_keeps_upstreams_over_bundle() -> Result<()> {
     assert_eq!(wire_sizes(&packets)?, vec![12 + 16 + 1152, 12 + 16 + 52]);
     Ok(())
 }
+
+// roomler (#5211): a chunk's stamp is on tokio's clock, which never goes back,
+// and no reader of it ends the association over one that lies after now.
+// Upstream stamped chunks with the wall clock, and the acknowledgement of a
+// chunk sent before that clock was set back closed the association, and every
+// stream with it.
+
+/// An association with 10 and 11 in flight, 100 bytes each, `later` of them
+/// stamped an hour after now.
+fn stamped_after_now(later: u32) -> AssociationInternal {
+    let mut a = delivery_association(12);
+    a.use_forward_tsn = false;
+    (a.source_port, a.destination_port) = (5000, 5000);
+    a.min_tsn2measure_rtt = 10;
+    for tsn in [10, 11] {
+        let mut c = sent(tsn, 100, false);
+        if tsn == later {
+            c.since += Duration::from_secs(3600);
+        }
+        a.inflight_queue.push_no_check(c);
+    }
+    a
+}
+
+/// `s` in a packet, taken as the read loop takes one: an error is what ends
+/// that loop, and with it the association.
+async fn take_sack(a: &mut AssociationInternal, s: ChunkSelectiveAck) -> Result<()> {
+    let raw = a.create_packet(vec![Box::new(s)]).marshal()?;
+    Ok(a.handle_inbound(&raw).await?)
+}
+
+/// The association goes on: a message written now leaves as 12 and is
+/// acknowledged, and its delay is the gauges' newest again.
+async fn assert_it_goes_on(a: &mut AssociationInternal) -> Result<()> {
+    let gauges = a.gauge_reader();
+    assert_eq!(gauges.take().ack_delay, None, "no delay from such a stamp");
+    assert!(a.pending_queue.push(message()).await);
+    assert_eq!(new_chunks_sent(a).await, 1);
+    take_sack(a, sack(12, &[])).await?;
+    assert_eq!(acked_bytes(a), 100 + 100 + 1_200);
+    assert!(a.inflight_queue.is_empty());
+    assert!(gauges.take().ack_delay.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_chunk_stamped_after_now_is_acknowledged_by_the_cumulative_tsn() -> Result<()> {
+    let mut a = stamped_after_now(10);
+    take_sack(&mut a, sack(10, &[])).await?;
+    assert_eq!(a.cumulative_tsn_ack_point, 10);
+    assert_eq!(acked_bytes(&a), 100, "10 is acknowledged");
+    assert_it_goes_on(&mut a).await
+}
+
+#[tokio::test]
+async fn test_a_chunk_stamped_after_now_is_acknowledged_by_a_gap_block() -> Result<()> {
+    let mut a = stamped_after_now(11);
+    // 10 is missing, 11 arrived.
+    take_sack(&mut a, sack(9, &[(2, 2)])).await?;
+    assert_eq!(a.cumulative_tsn_ack_point, 9);
+    assert_eq!(acked_bytes(&a), 100, "11 is acknowledged");
+    assert_it_goes_on(&mut a).await
+}
