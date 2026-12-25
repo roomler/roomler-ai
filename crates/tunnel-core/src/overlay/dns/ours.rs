@@ -146,12 +146,22 @@ impl Changes {
         Some(Running(self))
     }
 
-    /// The process ends. Never undone: every caller ends the process.
-    pub(super) fn stop(&self) {
-        self.state().stopping = true;
+    /// The process ends. Whether this is the first word of it. Never undone: every
+    /// caller ends the process.
+    pub(super) fn stop(&self) -> bool {
+        !std::mem::replace(&mut self.state().stopping, true)
+    }
+
+    /// Whether the process ends.
+    pub(super) fn stopping(&self) -> bool {
+        self.state().stopping
     }
 
     /// What is left of ours by `stores`.
+    ///
+    /// #5236 — it does not say what a program of the start before may still add. The
+    /// look of this start sees to that once the program has ended, and at a stop a
+    /// purge that waits for it (`dns::purge_behind_running_changes`).
     pub(super) fn left(&self, stores: impl FnOnce() -> Vec<Store>) -> Left {
         let running = self.state().running;
         match running {
@@ -262,7 +272,10 @@ mod tests {
         assert_eq!(CHANGES.left(stored), Left::Zones, "that one has ended");
         let adding = CHANGES.begin().expect("no stop yet");
 
-        CHANGES.stop();
+        assert!(!CHANGES.stopping());
+        assert!(CHANGES.stop(), "the first word of it");
+        assert!(!CHANGES.stop(), "and only the first");
+        assert!(CHANGES.stopping());
         assert!(CHANGES.begin().is_none(), "the exit's purge has it now");
         let left = CHANGES.left(|| panic!("a rule may come yet: nothing to look at"));
         assert!(matches!(left, Left::Unsure(_)), "{left:?}");

@@ -91,32 +91,61 @@ async fn the_start_before() {
         return;
     };
     assert!(on_githubs_runner());
-    let late = |name: &str, secs: u32, change: &str| {
-        let script = format!(
-            "$null = New-Item -Path '{marks}\\{name}-begun'; Start-Sleep -Seconds {secs}; \
-             {change}; $null = New-Item -Path '{marks}\\{name}-ended'"
-        );
-        let args = ["powershell", "-NoProfile", "-Command", &script];
-        super::run_cmd(args.map(String::from).into())
-    };
-    tokio::join!(
-        late(
-            "clear",
-            12,
-            &format!(
-                "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '.{NEXT}' }} | \
-                 Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
-            )
-        ),
-        late(
-            "add",
-            15,
-            &format!(
-                "Add-DnsClientNrptRule -Namespace '.{LATE}' -NameServers '127.0.0.1' \
-                 -Comment '{EXIT_DNS_NRPT_TAG}'"
-            )
-        ),
+    let clear = format!(
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '.{NEXT}' }} | \
+         Remove-DnsClientNrptRule -Force -ErrorAction SilentlyContinue"
     );
+    tokio::join!(late(&marks, "clear", 12, &clear), adds_late(&marks));
+}
+
+/// A DNS change of the daemon's whose program needs `secs` for it. It leaves a mark
+/// as it begins and one as it ends.
+async fn late(marks: &str, name: &str, secs: u32, change: &str) {
+    let script = format!(
+        "$null = New-Item -Path '{marks}\\{name}-begun'; Start-Sleep -Seconds {secs}; \
+         {change}; $null = New-Item -Path '{marks}\\{name}-ended'"
+    );
+    let args = ["powershell", "-NoProfile", "-Command", &script];
+    super::run_cmd(args.map(String::from).into()).await;
+}
+
+async fn adds_late(marks: &str) {
+    let add = format!(
+        "Add-DnsClientNrptRule -Namespace '.{LATE}' -NameServers '127.0.0.1' \
+         -Comment '{EXIT_DNS_NRPT_TAG}'"
+    );
+    late(marks, "add", 15, &add).await;
+}
+
+/// Set for the process that plays a daemon with no start behind it
+/// ([`a_daemon_that_stops`]): [`AMID_ITS_CHANGE`] or [`AMID_ITS_WAIT`].
+const STOPS: &str = "ROOMLER_TEST_5236_STOPS";
+const AMID_ITS_CHANGE: &str = "amid its change";
+const AMID_ITS_WAIT: &str = "amid its wait";
+
+/// #5236 — not a test of its own: a daemon that stops, for the cell below. A DNS
+/// change of its own still runs then, or it still waits for those of the start before.
+#[tokio::test]
+async fn a_daemon_that_stops() {
+    let (Ok(amid), Ok(marks)) = (std::env::var(STOPS), std::env::var(START_BEFORE)) else {
+        return;
+    };
+    assert!(on_githubs_runner());
+    let there = |mark: &str| std::path::Path::new(&marks).join(mark).exists();
+    if amid == AMID_ITS_CHANGE {
+        let marks = marks.clone();
+        tokio::spawn(async move { adds_late(&marks).await });
+        within_60s("its change starts", || there("add-begun")).await;
+    } else {
+        assert_eq!(super::adopt_handed_over_purges().len(), 2);
+        assert!(super::purge_exit_dns_within(Duration::ZERO));
+    }
+    // What an exit that nothing replaces does for the DNS rules: the stop says so
+    // first, and the exit's purge once more.
+    super::note_stopping();
+    super::note_stopping();
+    super::purge_exit_dns();
+    std::process::exit(0);
 }
 
 async fn within_60s(what: &str, done: impl Fn() -> bool) {
@@ -145,6 +174,31 @@ struct Met {
     zones_end_on_record: usize,
 }
 
+/// This test binary once more, as the daemon that `test` plays.
+fn daemon(test: &str, marks: &std::path::Path) -> std::process::Command {
+    let mut daemon = std::process::Command::new(std::env::current_exe().expect("this binary"));
+    daemon
+        .args(["--exact", &format!("overlay::dns::hosted_rules::{test}")])
+        .env(START_BEFORE, marks)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    daemon
+}
+
+/// The start before ([`the_start_before`]), killed while its programs run.
+async fn killed_amid_its_changes(marks: &std::path::Path) {
+    let mut before = daemon("the_start_before", marks)
+        .spawn()
+        .expect("the start before");
+    within_60s("the slow programs start", || {
+        ["clear-begun", "add-begun"].map(|m| marks.join(m).exists()) == [true, true]
+    })
+    .await;
+    before.kill().expect("their worker is killed");
+    let _ = before.wait();
+}
+
 /// #5236 — a worker is killed while two of its DNS changes run. The next start
 /// looks at the stored rules, finds none of ours, and sets its zone. The program
 /// that clears the zone late leaves that rule alone, and the rule that the other
@@ -161,18 +215,8 @@ async fn the_start_after() -> Met {
         (vec![], None)
     );
 
-    let mut before = std::process::Command::new(std::env::current_exe().expect("this binary"))
-        .args(["--exact", "overlay::dns::hosted_rules::the_start_before"])
-        .env(START_BEFORE, &marks)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("the start before");
-    let both = |what: &str| there(&format!("clear-{what}")) && there(&format!("add-{what}"));
-    within_60s("the slow programs start", || both("begun")).await;
-    before.kill().expect("their worker is killed");
-    let _ = before.wait();
+    killed_amid_its_changes(&marks).await;
+    let both_ended = || there("clear-ended") && there("add-ended");
     let on_record = super::handoff::live().len();
 
     // As a start does: the record first, then its own look and purge.
@@ -200,9 +244,9 @@ async fn the_start_after() -> Met {
          the slow programs of the start before {}",
         went_on.as_micros(),
         waited.as_millis(),
-        if both("ended") { "ended" } else { "running" }
+        if both_ended() { "ended" } else { "running" }
     ));
-    within_60s("the slow programs end", || both("ended")).await;
+    within_60s("the slow programs end", both_ended).await;
     // Their last line is the mark, and then they end.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let (stored, on_record_at_the_end) = (stored(), super::handoff::live().len());
@@ -218,6 +262,59 @@ async fn the_start_after() -> Met {
     say(&format!("the start after a killed one: {met:?}"));
     let _ = std::fs::remove_dir_all(&marks);
     met
+}
+
+/// What a stop left that no start follows ([`nothing_follows`]).
+#[derive(Debug, PartialEq)]
+struct Behind {
+    /// Whether the exit waited for the program that adds a rule late.
+    exit_waited: bool,
+    /// The programs on the record once the daemon has gone.
+    on_record: usize,
+    /// The rules stored once all of them have ended.
+    stored: String,
+}
+
+/// #5236 — a daemon stops while the program of a DNS change runs, one of its own or
+/// one of the start before, and no start comes to look again. That program adds a
+/// rule with the exit node's comment after the exit's own look and purge.
+async fn nothing_follows(amid: &str) -> Behind {
+    let marks = std::env::temp_dir().join(format!("roomler-5236-stop-{}", std::process::id()));
+    std::fs::create_dir_all(&marks).expect("a folder for the marks");
+    if amid == AMID_ITS_WAIT {
+        killed_amid_its_changes(&marks).await;
+    }
+    let from = Instant::now();
+    let left = daemon("a_daemon_that_stops", &marks)
+        .env(STOPS, amid)
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .expect("the daemon");
+    assert!(left.success(), "{amid}: {left}");
+    let took = from.elapsed();
+    let ended = || marks.join("add-ended").exists();
+    let (exit_waited, on_record) = (ended(), super::handoff::live().len());
+    within_60s("the slow program ends", ended).await;
+    within_60s("every program on record ends", || {
+        super::handoff::live().is_empty()
+    })
+    .await;
+    let behind = Behind {
+        exit_waited,
+        on_record,
+        stored: stored(),
+    };
+    say(&format!(
+        "a stop {amid}, its daemon there for {} ms in all: {behind:?}",
+        took.as_millis()
+    ));
+    let _ = std::fs::remove_dir_all(&marks);
+    // What this one left is not the next one's: a start with that rule stored purges it.
+    powershell(&format!(
+        "Get-DnsClientNrptRule | Where-Object {{ $_.Namespace -eq '.{LATE}' }} | \
+         Remove-DnsClientNrptRule -Force"
+    ));
+    behind
 }
 
 /// How many programs are on the next start's record while `change` runs. None may
@@ -359,6 +456,18 @@ async fn a_rule_of_ours_is_known_and_another_programs_stays() {
     );
     assert_eq!(on_record_after_eight_at_the_same_moment(), 8);
     assert_eq!(stored(), with_zone);
+
+    // On record are the slow programs, and the purge that comes behind them.
+    let behind = [
+        nothing_follows(AMID_ITS_CHANGE).await,
+        nothing_follows(AMID_ITS_WAIT).await,
+    ];
+    let nothing_of_ours = |on_record| Behind {
+        exit_waited: false,
+        on_record,
+        stored: with_zone.clone(),
+    };
+    assert_eq!(behind, [2, 3].map(nothing_of_ours));
 
     // The daemon stops with a zone set. Its setup clears by namespace, so the
     // rule another program had for it is gone.

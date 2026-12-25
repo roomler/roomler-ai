@@ -709,7 +709,43 @@ fn run_change(cmd: &mut std::process::Command) -> std::io::Result<std::process::
         .stderr(Stdio::piped())
         .spawn()?;
     handoff::record_change(&child);
+    // The stop can have begun since this one was let through, and have read the
+    // record before its entry was on it.
+    if ours::CHANGES.stopping() {
+        purge_behind_running_changes();
+    }
     child.wait_with_output()
+}
+
+/// #5236 — a purge of its own, as this process ends, for what a DNS change adds whose
+/// program still runs: one of this process's, or of the start before that this one
+/// still waits for. Every look and purge of the exit can come before that rule, and
+/// after a plain stop, a removed device or an uninstall no start comes to look again.
+/// The exit node's catch-all would name an address that is gone, across reboots.
+///
+/// The `powershell` itself waits for those programs, so no exit takes longer, and it
+/// lives on where the service host ends this process. On the next start's record as
+/// every purge: that start waits for it. If it cannot be put there it is ended again,
+/// for it would take that start's rules out. Returns the pids it waits for, none where
+/// it does not run. Where no such program does, nothing is started.
+///
+/// ⚠️ Only once no DNS change of this process starts any more ([`note_stopping`]). No
+/// log line: a watchdog's exit comes here too.
+#[cfg(target_os = "windows")]
+fn purge_behind_running_changes() -> Vec<u32> {
+    let changes: Vec<_> = handoff::live().into_iter().map(|(e, _)| e).collect();
+    let Some((pids, wait)) = handoff::wait_script(&changes, handoff::now()) else {
+        return Vec::new();
+    };
+    let script = format!("{wait}{}", ours::purge_script());
+    match spawn_powershell(&script) {
+        Some(child) if handoff::hand_over(&child) => pids,
+        Some(mut child) => {
+            let _ = child.kill();
+            Vec::new()
+        }
+        None => Vec::new(),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -915,16 +951,24 @@ pub fn purge_exit_dns() {
 /// every exit runs. The first thing a stop does (`roomlerd::note_stopping`), and
 /// an exit that skips the run loop's stop (`roomlerd::purge_exit_routes`).
 ///
+/// #5236 — where the program of a DNS change still runs, the first call starts a purge
+/// of its own that waits for it (`purge_behind_running_changes`). Returns the pids of
+/// those programs, for the caller to log where it may.
+///
 /// Windows only: elsewhere a change is quick, and its link ends with the process.
 ///
 /// ⚠️ Never undone, as `netstate::note_stopping`: every caller ends the process,
 /// and runs [`purge_exit_dns`] or [`purge_exit_dns_before_exit`] first.
-pub fn note_stopping() {
+pub fn note_stopping() -> Vec<u32> {
     #[cfg(target_os = "windows")]
     {
-        ours::CHANGES.stop();
+        let first = ours::CHANGES.stop();
         EXIT_DNS_PURGES.give_up();
+        if first {
+            return purge_behind_running_changes();
+        }
     }
+    Vec::new()
 }
 
 /// [`purge_exit_dns`]'s child, from its start to its end.
@@ -968,25 +1012,34 @@ fn say_left(left: ours::Left) -> ours::Left {
 
 /// #3440 — the purge's child, with null stdio (#3291). `None` when it cannot
 /// be started, which [`purge_exit_dns`] has always ignored.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(target_os = "windows")]
 fn spawn_exit_dns_purge() -> Option<std::process::Child> {
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        use std::os::windows::process::CommandExt;
-        // FR-169 — a console of its own with no window, whatever console this
-        // process has.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut cmd = std::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-Command", &ours::purge_script()]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
-    };
-    #[cfg(target_os = "linux")]
-    let mut cmd = {
-        let mut cmd = std::process::Command::new("resolvectl");
-        cmd.args(["revert", DNS_IF_NAME]);
-        cmd
-    };
+    spawn_powershell(&ours::purge_script())
+}
+
+/// The same on Linux: the link reverted.
+#[cfg(target_os = "linux")]
+fn spawn_exit_dns_purge() -> Option<std::process::Child> {
+    let mut cmd = std::process::Command::new("resolvectl");
+    cmd.args(["revert", DNS_IF_NAME]);
+    spawn_unread(cmd)
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_powershell(script: &str) -> Option<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    // FR-169 — a console of its own with no window, whatever console this
+    // process has.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", script]);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    spawn_unread(cmd)
+}
+
+/// `cmd` with null stdio: it may outlive this process (#3291).
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn spawn_unread(mut cmd: std::process::Command) -> Option<std::process::Child> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1184,7 +1237,7 @@ mod handoff {
     }
 
     /// The time of day in [`Entry::created`]'s units.
-    fn now() -> u64 {
+    pub(super) fn now() -> u64 {
         const UNIX_EPOCH_HERE: u64 = 116_444_736_000_000_000;
         let since = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1327,6 +1380,39 @@ mod handoff {
         } else if entry.change {
             look();
         }
+    }
+
+    /// #5236 — the start of a purge's script that waits for the DNS changes' programs
+    /// among `entries`, and their pids. `None` where there is none to wait for.
+    ///
+    /// Each is known by its pid and its creation time, as in the record, and all are
+    /// waited for together until the youngest is [`CHANGE_WAIT`] old. The next start
+    /// waits as long for the programs themselves, so what this adds to its wait is the
+    /// time a purge takes. Cmdlets and a [datetime]'s own method alone: PowerShell's
+    /// constrained language runs these.
+    pub(super) fn wait_script(entries: &[Entry], now: u64) -> Option<(Vec<u32>, String)> {
+        let waits: Vec<(&Entry, Duration)> = entries
+            .iter()
+            .filter_map(|e| Some((e, e.bound(now)?)))
+            .filter(|(_, left)| !left.is_zero())
+            .collect();
+        let secs = waits.iter().map(|(_, left)| *left).max()?;
+        let secs = secs.as_millis().div_ceil(1000);
+        let pids: Vec<u32> = waits.iter().map(|(e, _)| e.pid).collect();
+        let list = |each: &dyn Fn(&Entry) -> String| {
+            let all: Vec<String> = waits.iter().map(|(e, _)| each(e)).collect();
+            all.join(",")
+        };
+        let script = format!(
+            "$born = @({}); $late = @(Get-Process -Id {} -ErrorAction SilentlyContinue | \
+             Where-Object {{ $born -contains \
+               ([string]$_.Id + ' ' + $_.StartTime.ToFileTimeUtc()) }}); \
+             if ($late) {{ Wait-Process -InputObject $late -Timeout {secs} \
+               -ErrorAction SilentlyContinue }}; ",
+            list(&|e| format!("'{} {}'", e.pid, e.created)),
+            list(&|e| e.pid.to_string()),
+        );
+        Some((pids, script))
     }
 
     /// The entries to record: those still running, then `own`, the newest
@@ -1599,6 +1685,81 @@ mod handoff {
                 left > CHANGE_WAIT - Duration::from_secs(20) && left <= CHANGE_WAIT,
                 "{left:?}"
             );
+        }
+
+        /// #5236 — what a stop's own purge waits for: the DNS changes on the record that
+        /// a next start would still wait for as well, and for no longer than that.
+        #[test]
+        fn a_stops_purge_waits_for_the_changes_alone_and_until_the_youngest_is_2_min_old() {
+            const SECOND: u64 = 10_000_000;
+            let now = 133_000_000_000_000_000;
+            let entry = |pid, age: u64, change| Entry {
+                pid,
+                created: now - age * SECOND,
+                change,
+            };
+            assert_eq!(wait_script(&[], now), None);
+            let none = [entry(7, 5, false), entry(8, 120, true), entry(9, 600, true)];
+            assert_eq!(wait_script(&none, now), None, "a purge, and two too old");
+            let some = [none[0], entry(10, 100, true), none[1], entry(11, 30, true)];
+            let (pids, script) = wait_script(&some, now).expect("two to wait for");
+            assert_eq!(pids, [10, 11]);
+            assert!(script.contains("-Id 10,11 "), "{script}");
+            assert!(script.contains("-Timeout 90 "), "{script}");
+        }
+
+        /// #5236 — the script itself, in PowerShell's constrained language: it waits for
+        /// the program by its pid and its creation time, and then goes on. No DNS cmdlet
+        /// runs here: what follows the wait is a line of the test's.
+        #[test]
+        fn the_wait_ends_with_the_program_or_at_its_bound_and_not_for_another_of_its_pid() {
+            // Whether the program still runs behind the wait, and how long that took.
+            let behind = |entry: Entry, now: u64| {
+                let (_, wait) = wait_script(&[entry], now).expect("one to wait for");
+                let script = format!(
+                    "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'; \
+                     {wait}$ExecutionContext.SessionState.LanguageMode; \
+                     @(Get-Process -Id {} -ErrorAction SilentlyContinue | \
+                       Where-Object {{ -not $_.HasExited }}).Count",
+                    entry.pid
+                );
+                let from = Instant::now();
+                let out = Command::new("powershell")
+                    .args(["-NoProfile", "-Command", &script])
+                    .output()
+                    .expect("powershell runs");
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(err.is_empty(), "{err}");
+                let out = String::from_utf8_lossy(&out.stdout);
+                let mut lines = out.lines().map(str::trim);
+                assert_eq!(lines.next(), Some("ConstrainedLanguage"));
+                (lines.next() == Some("1"), from.elapsed())
+            };
+            let change = |child: &Child| Entry {
+                change: true,
+                ..entry_of(child)
+            };
+
+            let mut child = sleeper(15);
+            let entry = change(&child);
+            let (runs, _) = behind(entry, entry.created);
+            assert!(!runs, "it has ended by then");
+            let _ = child.wait();
+
+            let mut child = sleeper(60);
+            let entry = change(&child);
+            // As one that has a second left of its 2 min.
+            let (runs, took) = behind(entry, entry.created + 1_190_000_000);
+            assert!(runs && took >= Duration::from_secs(1), "{runs} {took:?}");
+            // One created at another time had this pid before.
+            let other = Entry {
+                created: entry.created - 1,
+                ..entry
+            };
+            let (runs, took) = behind(other, other.created);
+            assert!(runs && took < Duration::from_secs(40), "{runs} {took:?}");
+            let _ = child.kill();
+            let _ = child.wait();
         }
 
         /// #5236 — a DNS change that never ends holds the next start's changes for its
