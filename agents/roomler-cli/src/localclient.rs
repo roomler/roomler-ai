@@ -27,6 +27,7 @@ use tunnel_core::localapi::{
 };
 
 use crate::names::{self, NamedPeer, Need, Resolution};
+use crate::other_daemon::{SystemHalf, system_half};
 
 /// Em-dash for an absent / null field — matches the tray's `devices.js`
 /// convention so the two surfaces read the same.
@@ -45,7 +46,7 @@ pub async fn status(json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&status)?);
     } else {
-        print_status(&status);
+        print_status(&status, system_half_of(&status).await);
         print_other_daemon_hint(crate::other_daemon::Hint::Status).await;
     }
     Ok(())
@@ -70,6 +71,19 @@ async fn print_other_daemon_hint(hint: crate::other_daemon::Hint) {
     for line in crate::other_daemon::note(hint, other.as_deref(), one_row) {
         eprintln!("{line}");
     }
+}
+
+/// #3762 — what this host shows of its system half, for a `status` that carries
+/// no network of it. One that does (`network_from`) names that half itself.
+async fn system_half_of(status: &NodeStatus) -> SystemHalf {
+    if status.network_from.is_some() {
+        return SystemHalf::Runs;
+    }
+    system_half(
+        localapi::other_daemon_socket().await.is_some(),
+        status.privileged,
+        crate::other_daemon::system_half_installed(),
+    )
 }
 
 /// #3898 — does this Mac's root daemon run one row (FR-43 P3a)? Its own word
@@ -295,11 +309,8 @@ pub async fn peers(args: PeersArgs) -> Result<()> {
     if names.is_empty()
         && let Some(status) = &status
     {
-        // #3762 — a root half that answered the peers and then not the status
-        // in time lends no name. That it runs is still known.
-        let second =
-            status.network_from.is_none() && localapi::other_daemon_socket().await.is_some();
-        for line in dark_org_lines(status, org.as_deref(), &peers, second) {
+        let half = system_half_of(status).await;
+        for line in dark_org_lines(status, org.as_deref(), &peers, half) {
             println!("{line}");
         }
     }
@@ -491,14 +502,15 @@ async fn ping_target(
 /// network of a two-row Mac's root half, which has the machine's mesh. The
 /// per-user half's enrollment is then off it by design, so the lines name the
 /// root half and advise nothing: joining would put a second node on that Mac.
-/// `status` reads the same field ([`dark_orgs_line`]). With `second`, this host
-/// runs a second daemon that lent no network this time: whose mesh it is stays
-/// unsaid, and nothing is advised either.
+/// `status` reads the same field ([`dark_orgs_line`]). Where the root half lent
+/// no network this time, `half` says what is known of it. One that runs answered
+/// too late to be named: whose mesh it is stays unsaid, and nothing is advised
+/// either.
 fn dark_org_lines(
     status: &NodeStatus,
     org: Option<&str>,
     peers: &[PeerInfo],
-    second: bool,
+    half: SystemHalf,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let dark = dark_orgs(&status.orgs, peers);
@@ -522,7 +534,7 @@ fn dark_org_lines(
              It is not \"no peers online\".)"
                 .to_string(),
         );
-        if second {
+        if half == SystemHalf::Runs {
             continue;
         }
         out.push(format!(
@@ -2585,7 +2597,11 @@ fn network_from_line(from: &tunnel_core::localapi::NetworkOrigin) -> String {
 /// DESIGN (FR-43) — the machine's mesh is the root half's — so the netstack
 /// advice would put a second node on a Mac that has one. Byte-identical to
 /// before for every daemon that carries its own network.
-fn dark_orgs_line(dark: &[&str], from: Option<&tunnel_core::localapi::NetworkOrigin>) -> String {
+fn dark_orgs_line(
+    dark: &[&str],
+    from: Option<&tunnel_core::localapi::NetworkOrigin>,
+    _half: SystemHalf,
+) -> String {
     match from {
         Some(from) => format!(
             "not on the mesh itself: {} — this machine's mesh is the root daemon's (\"{}\"); \
@@ -2678,7 +2694,7 @@ const WAITING_FOR_MACHINE_ENROLLMENT: &str = "no machine enrollment yet: the Roo
      runs this person's own enrollment as them, so the lock and sign-in screens cannot be \
      controlled. Run Roomler Setup, or `roomlerd enroll --machine-global` from an elevated prompt";
 
-fn print_status(s: &NodeStatus) {
+fn print_status(s: &NodeStatus, half: SystemHalf) {
     let mode = mode_label(s.mode, s.privileged);
     println!("{} {}", up_glyph(s.connected), s.name);
     println!("  node id     {}", short_id(&s.node_id));
@@ -2754,7 +2770,7 @@ fn print_status(s: &NodeStatus) {
     if let Some(p) = &s.power {
         println!("  power       {}", power_line(p, cfg!(target_os = "macos")));
     }
-    print_orgs(&s.orgs, lent);
+    print_orgs(&s.orgs, lent, half);
     // P5/S4 — exit-node routing (only when this node is configured as a client).
     // S3b — when active, also report whether global IPv6 rides the exit or is
     // fail-closed (Windows exit / no v6 uplink). S4b — and whether DNS is steered
@@ -3500,6 +3516,7 @@ fn unix_now() -> i64 {
 fn print_orgs(
     orgs: &[tunnel_core::localapi::OrgStatus],
     network_from: Option<&tunnel_core::localapi::NetworkOrigin>,
+    half: SystemHalf,
 ) {
     if orgs.len() < 2 {
         return;
@@ -3546,7 +3563,10 @@ fn print_orgs(
         .map(|o| o.label.as_str())
         .collect();
     if !dark.is_empty() {
-        println!("                   {}", dark_orgs_line(&dark, network_from));
+        println!(
+            "                   {}",
+            dark_orgs_line(&dark, network_from, half)
+        );
     }
 }
 
@@ -4094,16 +4114,24 @@ mod tests {
         // carries its own network (unchanged), #2892's reading for a per-user
         // half beside a root half — no netstack prescription for it.
         assert_eq!(
-            dark_orgs_line(&["primary", "acme"], None),
+            dark_orgs_line(&["primary", "acme"], None, SystemHalf::Absent),
             "⚠️ enrolled but NOT on the mesh: primary, acme (`roomlerd org overlay <label> netstack`)"
         );
-        let lent = dark_orgs_line(&["primary"], Some(&from));
+        let lent = dark_orgs_line(&["primary"], Some(&from), SystemHalf::Runs);
         assert!(lent.contains("primary") && lent.contains("mac-d"), "{lent}");
         assert!(
             lent.contains("root daemon") && lent.contains("FR-43"),
             "{lent}"
         );
         assert!(!lent.contains("netstack"), "{lent}");
+        // #3762 — the root half is installed and does not answer: no name, and
+        // no advice either.
+        let silent = dark_orgs_line(&["primary", "acme"], None, SystemHalf::Silent);
+        assert_eq!(
+            silent,
+            "not on the mesh itself: primary, acme — this Mac's mesh is the root daemon's, \
+             which does not answer right now; a per-user half stays off it by design (FR-43)"
+        );
     }
 
     /// FR-92 — the line uses the agent's own sentence and never a paraphrase;
@@ -4428,7 +4456,7 @@ mod tests {
         // carry no org.
         let peers = vec![peer("node-a", "")];
         assert_eq!(
-            dark_org_lines(&two_rows, None, &peers, false),
+            dark_org_lines(&two_rows, None, &peers, SystemHalf::Runs),
             vec![
                 "",
                 "  ── org: primary ──",
@@ -4442,13 +4470,58 @@ mod tests {
         // no advice, since a second daemon runs.
         two_rows.network_from = None;
         assert_eq!(
-            dark_org_lines(&two_rows, None, &peers, true),
+            dark_org_lines(&two_rows, None, &peers, SystemHalf::Runs),
             vec![
                 "",
                 "  ── org: primary ──",
                 "  (overlay OFF — this enrollment is not on a mesh, so it has no peers. It is \
                  not \"no peers online\".)",
             ]
+        );
+    }
+
+    /// #3762 — the same half while the root half is stopped or restarts, as the
+    /// field read it: no peers, no network lent, no second daemon that answers.
+    /// The root half's job file says that this Mac has one.
+    #[test]
+    fn a_two_row_mac_whose_system_half_is_down_is_told_so_and_never_to_join() {
+        let answers = |orgs: &str| -> NodeStatus {
+            serde_json::from_str(&format!(
+                r#"{{"node_id":"u","name":"mac-u","version":"0.4.259","mode":"service",
+                     "privileged":false,"connected":true,"orgs":[{orgs}]}}"#
+            ))
+            .unwrap()
+        };
+        let half = |s: &NodeStatus| system_half(false, s.privileged, true);
+        let per_user = answers(
+            r#"{"label":"primary","server_url":"https://example.invalid","primary":true,
+                "enabled":true,"connected":true,"overlay_mode":"off"}"#,
+        );
+        assert_eq!(
+            dark_org_lines(&per_user, None, &[], half(&per_user)),
+            vec![
+                "",
+                "  ── org: primary ──",
+                "  (overlay OFF — this per-user half stays off the mesh by design. This Mac's \
+                 mesh comes from the system half, the root daemon, which does not answer right \
+                 now.)",
+            ]
+        );
+        // A one-row Mac has the same file. The screen worker that answers the
+        // person there names no enrollment while the one daemon is away, and
+        // that daemon itself, asked with `sudo`, reads what it read before.
+        let worker = answers("");
+        assert!(dark_org_lines(&worker, None, &[], half(&worker)).is_empty());
+        let one_row = NodeStatus {
+            privileged: Some(true),
+            ..per_user
+        };
+        assert_eq!(
+            dark_org_lines(&one_row, None, &[], half(&one_row)).last(),
+            Some(
+                &"  join it with: roomlerd org overlay primary netstack   (then restart the daemon)"
+                    .to_string()
+            )
         );
     }
 
@@ -4463,7 +4536,7 @@ mod tests {
         .unwrap();
         status.orgs = vec![org("acme", "off", true), org("beta", "tun", true)];
         assert_eq!(
-            dark_org_lines(&status, None, &[], false),
+            dark_org_lines(&status, None, &[], SystemHalf::Absent),
             vec![
                 "",
                 "  ── org: acme ──",
@@ -4473,7 +4546,7 @@ mod tests {
             ]
         );
         // `--org` narrows the lines to the one it names.
-        assert!(dark_org_lines(&status, Some("beta"), &[], false).is_empty());
+        assert!(dark_org_lines(&status, Some("beta"), &[], SystemHalf::Absent).is_empty());
     }
 
     /// The single-org case must stay byte-identical: nothing to say, so
