@@ -1573,17 +1573,17 @@ with its exclusion control `a_kept_peer_keeps_its_live_flows`
 
 A program that reads until the end of the stream (a download without a length, `cat` over a
 pipe, a database dump; at the target, an upload into a file) takes a normal end for the whole.
-So a flow writes a normal end where the far program's own end arrived, and closes the socket
-with a reset where it was cut. The ⚠️ cells still read as a whole stream:
+So a flow writes a normal end once it has come to the far program's own end, and closes the
+socket with a reset where it was cut before that. The ⚠️ cells still read as a whole stream:
 
 | What ends the flow | `webrtc-dc-v1` | `quic-v1` (the default), `quic-derp-v1` |
 |---|---|---|
 | the far program ends its stream | end of stream, behind every byte | the same |
-| the session ends or its connection is lost: a server roll, the loss of the exit's control socket, a stop at the other end | reset | reset |
+| the session ends or its connection is lost: a server roll, the loss of the exit's control socket, a stop at the other end | reset | reset; ⚠️ in a brief race end of stream at the target, where the client's daemon stops during an upload that has no answer yet (below) |
 | the daemon at this end stops, updates or is killed | reset | reset |
 | this one flow is ended at this end (FR-163) | reset | reset |
-| this one flow is ended at its other end alone (FR-163) | ⚠️ end of stream: the in-band end marker is the one word a data channel has | reset; ⚠️ end of stream where the client ended it before the exit had answered a byte |
-| the far program resets its connection | ⚠️ end of stream, by the same marker | reset |
+| this one flow is ended at its other end alone (FR-163) | ⚠️ end of stream: the in-band end marker is the one word a data channel has | reset; ⚠️ end of stream where the client ended it before the exit had answered a byte, which for an upload into a file is the whole upload |
+| the far program resets its connection | ⚠️ end of stream, by the same marker | reset; ⚠️ end of stream with no byte at the target, where the app resets before it has sent one |
 | the forward is refused, or its session ends before it opened | ⚠️ end of stream with no byte; a SOCKS5 client is told of a refusal first | the same |
 
 - **The socket resets from the flow's start, and the end takes that off** (`UntilEnd`,
@@ -1595,8 +1595,13 @@ with a reset where it was cut. The ⚠️ cells still read as a whole stream:
 - **On QUIC every read error is a cut** (`pump_flow_quic`): quinn hands out what had arrived,
   the end included, before it says that the connection is gone. The flow's other half stops with
   it, or a program that only waits for more would wait for ever.
-- **Each direction is cut for itself.** An upload whose end had arrived stays whole at the
-  target, while the app, whose answer was still to come, gets the reset.
+- **Each direction is cut for itself, and what counts is the end written to the local socket.**
+  An upload whose end had been written to the target's socket stays whole at the target, while
+  the app, whose answer was still to come, gets the reset. An end that has only come as far as
+  the exit is not enough: the session's stop ends the exit's flow at once, so an upload that
+  still waits there behind a slow target gets the reset, although every byte had arrived on that
+  host. On QUIC the client's flow is not stopped with its session: it writes out what had
+  arrived, the end included.
 - ⚠️ **The price: a reset throws away what the program had not read yet**, also the tail of an
   answer that was complete on a connection that stays open. The daemon cannot tell that one from
   a cut one. It is loud, and a retry heals it. A stream whose end was written keeps every byte,
@@ -1605,11 +1610,20 @@ with a reset where it was cut. The ⚠️ cells still read as a whole stream:
 - **Each end decides for its own program.** An end on a release without this writes a normal end
   there, whatever the other end runs, and a flow it ends alone (FR-163) reaches the other end as
   a finished stream.
-- ⚠️ **A client resets its own QUIC stream only once the exit has answered a byte**
-  (`SendUntilEnd`). A reset discards what the exit has not read, and an exit from before #4501
-  ends the whole session over a stream that fails before its `flow_id` preamble. An answer proves
-  that the preamble was read; bytes sent do not. The exit's stream carries no preamble, so the
-  exit always resets.
+- ⚠️ **A client's QUIC stream that is dropped is reset only once the exit has answered a byte**
+  (`SendUntilEnd`); until then it is finished. A reset discards what the exit has not read, and
+  an exit from before #4501 ends the whole session over a stream that fails before its `flow_id`
+  preamble. An answer proves that the preamble was read; bytes sent do not. This is not only the
+  start of a flow: an upload whose target answers at its end or never (`nc -N` into a file) is in
+  this state for its whole length, and one that the client ends alone then (FR-163) reads as whole
+  at the target. A stop of the client's daemon during such an upload can do the same: while its
+  tasks are being dropped the connection may still send the stream's end. That race is brief, and
+  it was read in tokio and quinn, not reproduced; without it the exit loses the connection and
+  resets. The exit's stream carries no preamble, so the exit always resets.
+- **An app whose own connection fails resets the client's stream at once after its first byte**,
+  answered or not. Before its first byte the stream is finished (#4501), also when the answer is
+  already flowing: the target reads a normal end with no byte. Nothing is cut short there, but the
+  target does not hear of the reset.
 
 Locked by `forward::tests` (`crates/tunnel-core/src/forward.rs`):
 `a_cut_quic_flow_ends_in_an_error_not_in_an_end_of_stream`,

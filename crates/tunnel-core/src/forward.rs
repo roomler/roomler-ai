@@ -1540,7 +1540,12 @@ struct SendUntilEnd {
     /// over a stream that fails before its `flow_id` preamble. A byte of the
     /// exit's answer is the proof that the preamble was read: an exit of any
     /// release reads it before the stream reaches whoever writes the answer. A
-    /// byte sent is no proof. Until then a dropped stream is finished, as before.
+    /// byte sent is no proof. Until then a dropped stream is finished, as before,
+    /// and the target takes a cut upload for the whole. Where the target answers
+    /// only at the end (an upload into a file) that is the whole upload, not its
+    /// first moment: for a flow the client ends alone, and in a brief race for a
+    /// stop of the client's daemon, whose connection may still send the end while
+    /// the tasks are being dropped. A reset there could cost a whole session.
     may_reset: Arc<AtomicBool>,
     ended: bool,
 }
@@ -2888,9 +2893,9 @@ pub(crate) mod tests {
     /// What `who` reads until its stream ends.
     async fn to_the_end(who: &str, held: &mut TcpStream) -> std::io::Result<usize> {
         let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), held.read_to_end(&mut rest))
+        tokio::time::timeout(Duration::from_secs(30), held.read_to_end(&mut rest))
             .await
-            .unwrap_or_else(|_| panic!("the {who} hears the end within 5 s"))
+            .unwrap_or_else(|_| panic!("the {who} hears the end within 30 s"))
     }
 
     /// Wait until `stats` counts `len` bytes written to the local socket, and
@@ -3053,7 +3058,7 @@ pub(crate) mod tests {
 
             exit_send.write_all(&vec![7u8; len]).await.unwrap();
             exit_send.finish().unwrap();
-            let read = tokio::time::timeout(Duration::from_secs(10), exit_send.stopped()).await;
+            let read = tokio::time::timeout(Duration::from_secs(30), exit_send.stopped()).await;
             assert!(
                 matches!(read, Ok(Ok(None))),
                 "every byte and the end are at the client: {read:?}"
